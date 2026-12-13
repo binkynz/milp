@@ -123,15 +123,19 @@ pub enum BoundUpdate {
     Infeasible,
 }
 
-/// Parallel binary run merge descriptor `orig_merged -> rep`.
+/// Parallel box run merge descriptor `orig_merged -> rep`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ParallelMerge {
     /// Original column absorbed.
     pub absorbed: u32,
     /// Representative column holding run sum.
     pub rep: u32,
-    /// Original column's upper bound (`lower == 0`).
-    pub upper: i64,
+    /// Absorbed column's lower bound at merge time.
+    pub absorbed_lower: i64,
+    /// Absorbed column's upper bound at merge time.
+    pub absorbed_upper: i64,
+    /// Representative column's lower bound immediately prior to absorbing this column.
+    pub rep_lower: i64,
 }
 
 /// Chronological variable-elimination step replayed in reverse order during postsolve.
@@ -209,6 +213,8 @@ pub struct Working {
     pub col_in_queue: Vec<bool>,
     /// True when binary bounds or structure changed since the previous clique rebuild.
     pub binary_dirty: bool,
+    /// Incrementally maintained total live nonzeros across linear, indicator, and cardinality rows.
+    pub live_nnz: usize,
     /// Rows that lost a side (or were retired) as implied by cliques of other rows.
     pub clique_weakened_rows: BTreeSet<usize>,
     /// Rows whose cliques justified such a reduction, so they must keep their sides.
@@ -434,6 +440,23 @@ impl Working {
             .unwrap_or(u64::MAX),
         );
 
+        let mut live_nnz = 0_usize;
+        for r in &rows {
+            if r.live {
+                live_nnz = live_nnz.saturating_add(r.terms.len());
+            }
+        }
+        for i in &indicators {
+            if i.live {
+                live_nnz = live_nnz.saturating_add(i.terms.len().saturating_add(1));
+            }
+        }
+        for c in &cardinalities {
+            if c.live {
+                live_nnz = live_nnz.saturating_add(c.columns.len());
+            }
+        }
+
         let mut ws = Self {
             num_orig_cols: num_cols,
             num_orig_constraints: num_cons,
@@ -467,6 +490,7 @@ impl Working {
             dirty_cols,
             col_in_queue,
             binary_dirty: true,
+            live_nnz,
             clique_weakened_rows: BTreeSet::new(),
             clique_backing_rows: BTreeSet::new(),
         };
@@ -507,9 +531,15 @@ impl Working {
         }
     }
 
-    /// Returns total live linear + indicator + cardinality non-zeros (work unit baseline).
+    /// Returns total live linear + indicator + cardinality non-zeros in `O(1)`.
     #[must_use]
-    pub fn total_live_nnz(&self) -> usize {
+    pub const fn total_live_nnz(&self) -> usize {
+        self.live_nnz
+    }
+
+    /// Recomputes live nonzeros from scratch (used by consistency assertions and tests).
+    #[must_use]
+    pub fn compute_live_nnz(&self) -> usize {
         let lin: usize = self
             .rows
             .iter()
@@ -530,6 +560,17 @@ impl Working {
             .sum();
 
         lin.saturating_add(ind).saturating_add(card)
+    }
+
+    /// Counts uneliminated unfixed binary columns.
+    #[must_use]
+    pub fn count_unfixed_binaries(&self) -> usize {
+        (0..self.boxes.len())
+            .filter(|&idx| {
+                !self.eliminated.get(idx).copied().unwrap_or(true)
+                    && u32::try_from(idx).is_ok_and(|s| self.is_binary(s))
+            })
+            .count()
     }
 
     /// Enqueues row `r_idx` onto dirty queue if live and absent.
@@ -684,6 +725,9 @@ impl Working {
     /// Appends a synthesized or promoted linear row and registers all column incidences.
     pub fn push_linear_row(&mut self, row: WorkingRow) -> usize {
         let r_idx = self.rows.len();
+        if row.live {
+            self.live_nnz = self.live_nnz.saturating_add(row.terms.len());
+        }
         for &(slot, _) in &row.terms {
             if let Some(list) = self.row_inc.get_mut(slot as usize)
                 && list.last().copied() != Some(r_idx)
@@ -697,21 +741,153 @@ impl Working {
         r_idx
     }
 
-    /// Replaces linear row terms in place while updating incidence links safely.
-    pub fn replace_row_terms(&mut self, r_idx: usize, new_terms: Vec<(u32, i64)>) {
-        if let Some(r) = self.rows.get_mut(r_idx) {
-            r.terms = new_terms;
+    /// Updates row `r_idx` terms in place while keeping `row_inc` sorted and `live_nnz` exact.
+    fn update_row_terms_and_inc(&mut self, r_idx: usize, new_terms: Vec<(u32, i64)>) {
+        let Some((was_live, old_terms)) = self
+            .rows
+            .get_mut(r_idx)
+            .map(|r| (r.live, std::mem::replace(&mut r.terms, new_terms)))
+        else {
+            return;
+        };
+        let new_len = self.rows.get(r_idx).map_or(0, |r| r.terms.len());
+        if was_live {
+            self.live_nnz = self
+                .live_nnz
+                .saturating_sub(old_terms.len())
+                .saturating_add(new_len);
         }
-        if let Some(terms) = self.rows.get(r_idx).map(|r| &r.terms) {
-            for &(slot, _) in terms {
-                if let Some(list) = self.row_inc.get_mut(slot as usize)
-                    && !list.contains(&r_idx)
-                {
-                    list.push(r_idx);
+
+        // Prune stale `r_idx` from dropped columns and insert into newly added columns in sorted order.
+        let mut oi = 0_usize;
+        let mut ni = 0_usize;
+        let new_slice = self
+            .rows
+            .get(r_idx)
+            .map(|r| r.terms.as_slice())
+            .unwrap_or(&[]);
+        while oi < old_terms.len() || ni < new_slice.len() {
+            match (old_terms.get(oi), new_slice.get(ni)) {
+                (Some(&(os, _)), Some(&(ns, _))) => match os.cmp(&ns) {
+                    std::cmp::Ordering::Less => {
+                        if let Some(list) = self.row_inc.get_mut(os as usize)
+                            && let Ok(pos) = list.binary_search(&r_idx)
+                        {
+                            list.remove(pos);
+                        }
+                        oi = oi.saturating_add(1);
+                    }
+                    std::cmp::Ordering::Greater => {
+                        if let Some(list) = self.row_inc.get_mut(ns as usize)
+                            && let Err(pos) = list.binary_search(&r_idx)
+                        {
+                            list.insert(pos, r_idx);
+                        }
+                        ni = ni.saturating_add(1);
+                    }
+                    std::cmp::Ordering::Equal => {
+                        oi = oi.saturating_add(1);
+                        ni = ni.saturating_add(1);
+                    }
+                },
+                (Some(&(os, _)), None) => {
+                    if let Some(list) = self.row_inc.get_mut(os as usize)
+                        && let Ok(pos) = list.binary_search(&r_idx)
+                    {
+                        list.remove(pos);
+                    }
+                    oi = oi.saturating_add(1);
                 }
+                (None, Some(&(ns, _))) => {
+                    if let Some(list) = self.row_inc.get_mut(ns as usize)
+                        && let Err(pos) = list.binary_search(&r_idx)
+                    {
+                        list.insert(pos, r_idx);
+                    }
+                    ni = ni.saturating_add(1);
+                }
+                (None, None) => break,
             }
         }
+    }
+
+    /// Replaces linear row terms in place while updating sorted incidence links and `live_nnz`.
+    pub fn replace_row_terms(&mut self, r_idx: usize, new_terms: Vec<(u32, i64)>) {
+        self.update_row_terms_and_inc(r_idx, new_terms);
         self.mark_row_dirty(r_idx);
+    }
+
+    /// Retires linear row `r_idx` cleanly and updates `live_nnz`.
+    pub fn retire_row(&mut self, r_idx: usize) -> bool {
+        let Some(row) = self.rows.get_mut(r_idx) else {
+            return false;
+        };
+        if !row.live {
+            return false;
+        }
+        row.live = false;
+        self.live_nnz = self.live_nnz.saturating_sub(row.terms.len());
+        true
+    }
+
+    /// Retires native indicator `i_idx` cleanly and updates `live_nnz`.
+    pub fn retire_indicator(&mut self, i_idx: usize) -> bool {
+        let Some(ind) = self.indicators.get_mut(i_idx) else {
+            return false;
+        };
+        if !ind.live {
+            return false;
+        }
+        ind.live = false;
+        self.live_nnz = self
+            .live_nnz
+            .saturating_sub(ind.terms.len().saturating_add(1));
+        true
+    }
+
+    /// Replaces native indicator `i_idx` payload terms while updating `live_nnz`.
+    pub fn replace_indicator_terms(&mut self, i_idx: usize, new_terms: Vec<(u32, i64)>) {
+        let Some(ind) = self.indicators.get_mut(i_idx) else {
+            return;
+        };
+        let old_len = ind.terms.len();
+        let new_len = new_terms.len();
+        ind.terms = new_terms;
+        if ind.live {
+            self.live_nnz = self
+                .live_nnz
+                .saturating_sub(old_len)
+                .saturating_add(new_len);
+        }
+    }
+
+    /// Retires native cardinality `k_idx` cleanly and updates `live_nnz`.
+    pub fn retire_cardinality(&mut self, k_idx: usize) -> bool {
+        let Some(card) = self.cardinalities.get_mut(k_idx) else {
+            return false;
+        };
+        if !card.live {
+            return false;
+        }
+        card.live = false;
+        self.live_nnz = self.live_nnz.saturating_sub(card.columns.len());
+        true
+    }
+
+    /// Replaces native cardinality `k_idx` columns while updating `live_nnz`.
+    pub fn replace_cardinality_columns(&mut self, k_idx: usize, new_cols: Vec<u32>) {
+        let Some(card) = self.cardinalities.get_mut(k_idx) else {
+            return;
+        };
+        let old_len = card.columns.len();
+        let new_len = new_cols.len();
+        card.columns = new_cols;
+        if card.live {
+            self.live_nnz = self
+                .live_nnz
+                .saturating_sub(old_len)
+                .saturating_add(new_len);
+        }
     }
 
     /// Records the first primal contradiction if none is recorded yet.
@@ -1007,9 +1183,9 @@ impl Working {
             }
             None => None,
         };
-        row.terms = kept;
         row.lower = next_lo;
         row.upper = next_hi;
+        self.update_row_terms_and_inc(r_idx, kept);
 
         Some(BoundUpdate::Updated)
     }

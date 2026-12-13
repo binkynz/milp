@@ -106,16 +106,19 @@ pub fn run(
             if can_retire_rows
                 && cand.pure_at_most_one
                 && let Some(r_idx) = cand.linear_row_idx
-                && let Some(row) = ws.rows.get_mut(r_idx)
-                && row.live
-                && matches!(row.guard, working::Guard::Open)
+                && ws
+                    .rows
+                    .get(r_idx)
+                    .is_some_and(|row| row.live && matches!(row.guard, working::Guard::Open))
             {
-                row.live = false;
-                ws.counts.rows_removed = ws.counts.rows_removed.saturating_add(1);
-                if let Some(id) = row.orig_id {
-                    ws.records.push(record::Record::RowRemoved { row: id });
+                let orig_id = ws.rows.get(r_idx).and_then(|row| row.orig_id);
+                if ws.retire_row(r_idx) {
+                    ws.counts.rows_removed = ws.counts.rows_removed.saturating_add(1);
+                    if let Some(id) = orig_id {
+                        ws.records.push(record::Record::RowRemoved { row: id });
+                    }
+                    subsumption_modified = true;
                 }
-                subsumption_modified = true;
             }
             // Keep `ExactlyOne` cliques when only a strictly larger clique subsumes them
             // so `GubTable` and `== 1` implications retain the exact partition.
@@ -2647,10 +2650,7 @@ fn tighten_with_cliques(
                 .lower
                 .is_none_or(|lo| open_least == 0 && clique_least >= lo);
             let weakened = if upper_redundant && lower_redundant {
-                if let Some(r_mut) = ws.rows.get_mut(r_idx)
-                    && r_mut.live
-                {
-                    r_mut.live = false;
+                if ws.retire_row(r_idx) {
                     ws.counts.rows_removed = ws.counts.rows_removed.saturating_add(1);
                     if let Some(id) = row.orig_id {
                         ws.records.push(record::Record::RowRemoved { row: id });
@@ -3094,64 +3094,71 @@ fn tighten_row_coefficients(
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> bool {
+    let Some(row) = ws.rows.get(r_idx).cloned() else {
+        return false;
+    };
+    if !row.live
+        || !matches!(row.guard, working::Guard::Open)
+        || row.shadow_of_indicator.is_some()
+        || row.terms.len() < 2
+        || row.lower.is_none() == row.upper.is_none()
+    {
+        return false;
+    }
+    clock.record(
+        clock::CounterFamily::Detection,
+        u64::try_from(row.terms.len().div_ceil(8)).unwrap_or(u64::MAX),
+    );
+    let Some(mut groups) = assign_row_clique_groups(
+        ws,
+        row.orig_id,
+        &row.terms,
+        col_cliques,
+        cliques,
+        cancel,
+        clock,
+    ) else {
+        return false;
+    };
+    if groups.is_empty() {
+        return false;
+    }
+    let mut term_group: Vec<Option<usize>> = vec![None; row.terms.len()];
+    for (g_idx, grp) in groups.iter().enumerate() {
+        for &(t_idx, _, _, _) in &grp.terms {
+            if let Some(slot) = term_group.get_mut(t_idx) {
+                *slot = Some(g_idx);
+            }
+        }
+    }
+    let Some((mut clique_least, open_least, mut clique_most, open_most)) =
+        compute_clique_row_span(ws, &row.terms, &term_group, &groups)
+    else {
+        return false;
+    };
+
+    let upper_side = match (row.lower, row.upper) {
+        (None, Some(_)) if open_most == 0 => true,
+        (Some(_), None) if open_least == 0 => false,
+        _ => return false,
+    };
+
+    let mut terms = row.terms;
+    let mut cur_lo = row.lower;
+    let mut cur_hi = row.upper;
+    let orig_id = row.orig_id;
     let mut any_changed = false;
+
     loop {
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             break;
         }
-        let Some(row) = ws.rows.get(r_idx).cloned() else {
-            break;
-        };
-        if !row.live
-            || !matches!(row.guard, working::Guard::Open)
-            || row.shadow_of_indicator.is_some()
-            || row.terms.len() < 2
-            || row.lower.is_none() == row.upper.is_none()
-        {
-            break;
-        }
         clock.record(
             clock::CounterFamily::Detection,
-            u64::try_from(row.terms.len().div_ceil(8)).unwrap_or(u64::MAX),
+            u64::try_from(terms.len().div_ceil(8)).unwrap_or(u64::MAX),
         );
-        let Some(mut groups) = assign_row_clique_groups(
-            ws,
-            row.orig_id,
-            &row.terms,
-            col_cliques,
-            cliques,
-            cancel,
-            clock,
-        ) else {
-            break;
-        };
-        if groups.is_empty() {
-            break;
-        }
-        let mut term_group: Vec<Option<usize>> = vec![None; row.terms.len()];
-        for (g_idx, grp) in groups.iter().enumerate() {
-            for &(t_idx, _, _, _) in &grp.terms {
-                if let Some(slot) = term_group.get_mut(t_idx) {
-                    *slot = Some(g_idx);
-                }
-            }
-        }
-        let Some((mut clique_least, open_least, mut clique_most, open_most)) =
-            compute_clique_row_span(ws, &row.terms, &term_group, &groups)
-        else {
-            break;
-        };
-
-        let upper_side = match (row.lower, row.upper) {
-            (None, Some(_)) if open_most == 0 => true,
-            (Some(_), None) if open_least == 0 => false,
-            _ => break,
-        };
-
-        let mut terms = row.terms;
-        let mut cur_lo = row.lower;
-        let mut cur_hi = row.upper;
         let mut step_applied = false;
+        let mut state_ok = true;
 
         for pos in 0..terms.len() {
             if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
@@ -3212,7 +3219,7 @@ fn tighten_row_coefficients(
             cur_lo = step.next_lower;
             cur_hi = step.next_upper;
             ws.counts.coeffs_tightened = ws.counts.coeffs_tightened.saturating_add(1);
-            if let Some(id) = row.orig_id {
+            if let Some(id) = orig_id {
                 ws.records.push(record::Record::CoefficientTightened {
                     row: id,
                     column: problem::column::Id::new(slot),
@@ -3233,6 +3240,7 @@ fn tighten_row_coefficients(
                 &mut clique_least,
                 &mut clique_most,
             ) {
+                state_ok = false;
                 break;
             }
         }
@@ -3241,12 +3249,15 @@ fn tighten_row_coefficients(
             break;
         }
         if let Some(row_mut) = ws.rows.get_mut(r_idx) {
-            row_mut.terms = terms;
+            row_mut.terms = terms.clone();
             row_mut.lower = cur_lo;
             row_mut.upper = cur_hi;
         }
         ws.mark_row_dirty(r_idx);
         any_changed = true;
+        if !state_ok {
+            break;
+        }
     }
 
     any_changed

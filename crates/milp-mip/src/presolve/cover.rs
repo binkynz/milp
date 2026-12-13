@@ -918,10 +918,6 @@ pub(crate) fn run_cardinality_covering_refutations(
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Result<bool, record::Contradiction> {
-    const MIN_WARMUP_SWITCHES: u64 = 24;
-    const MIN_WARMUP_WORK_UNITS: u64 = 1_024;
-    const MIN_REDUCTIONS_PER_K_WU: u64 = 2;
-
     if groups.is_empty() || clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
         return Ok(false);
     }
@@ -931,6 +927,15 @@ pub(crate) fn run_cardinality_covering_refutations(
     let _ = engine;
     let start_sub = clock.spent_sub_ticks();
     let start_fixings = ws.counts.probing_fixings;
+    let start_bounds = ws.counts.bounds_tightened;
+    let total_switches: u64 = groups
+        .iter()
+        .map(|g| u64::try_from(g.literals.len()).unwrap_or(0))
+        .sum();
+    let live_nnz = u64::try_from(ws.total_live_nnz()).unwrap_or(0);
+    let cover_base_wu = live_nnz
+        .saturating_add(total_switches.saturating_mul(16))
+        .max(1_024);
     let mut switches_probed = 0_u64;
 
     for group in groups {
@@ -940,12 +945,14 @@ pub(crate) fn run_cardinality_covering_refutations(
         let spent_wu = clock::DetClock::sub_ticks_to_work_units(
             clock.spent_sub_ticks().saturating_sub(start_sub),
         );
-        let reductions =
-            u64::try_from(ws.counts.probing_fixings.saturating_sub(start_fixings)).unwrap_or(0);
-        if switches_probed >= MIN_WARMUP_SWITCHES
-            && spent_wu >= MIN_WARMUP_WORK_UNITS
-            && reductions.saturating_mul(1_000) < spent_wu.saturating_mul(MIN_REDUCTIONS_PER_K_WU)
-        {
+        let yield_score = u128::try_from(ws.counts.probing_fixings.saturating_sub(start_fixings))
+            .unwrap_or(0)
+            .saturating_add(
+                u128::try_from(ws.counts.bounds_tightened.saturating_sub(start_bounds))
+                    .unwrap_or(0),
+            )
+            .saturating_mul(100);
+        if !math::roi_budget_allows(spent_wu, cover_base_wu, switches_probed, yield_score, true) {
             break;
         }
         let k = group.literals.len();

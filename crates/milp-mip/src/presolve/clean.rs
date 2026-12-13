@@ -54,7 +54,7 @@ pub fn run(
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             return Ok(false);
         }
-        any_change |= eliminate_trivial_columns(ws, acceptance, clock);
+        any_change |= eliminate_trivial_columns(ws, acceptance, cancel, clock);
 
         if !any_change && ws.dirty_rows.is_empty() {
             break;
@@ -120,8 +120,7 @@ fn process_dirty_rows(
                 ws.record_contradiction(c.clone());
                 return Err(c);
             }
-            if is_open_guard && let Some(r) = ws.rows.get_mut(r_idx) {
-                r.live = false;
+            if is_open_guard && ws.retire_row(r_idx) {
                 ws.counts.rows_removed = ws.counts.rows_removed.saturating_add(1);
                 if let Some(id) = orig_id {
                     ws.records.push(record::Record::RowRemoved { row: id });
@@ -162,8 +161,7 @@ fn process_dirty_rows(
                 return Err(c);
             }
             math::ScaleResult::Tautological => {
-                if is_open_guard && let Some(r) = ws.rows.get_mut(r_idx) {
-                    r.live = false;
+                if is_open_guard && ws.retire_row(r_idx) {
                     ws.counts.rows_removed = ws.counts.rows_removed.saturating_add(1);
                     if let Some(id) = orig_id {
                         ws.records.push(record::Record::RowRemoved { row: id });
@@ -211,8 +209,7 @@ fn process_dirty_rows(
         }
 
         if is_open_guard && span.always_satisfied(lo_side, hi_side) {
-            if let Some(r) = ws.rows.get_mut(r_idx) {
-                r.live = false;
+            if ws.retire_row(r_idx) {
                 ws.counts.rows_removed = ws.counts.rows_removed.saturating_add(1);
                 if let Some(id) = orig_id {
                     ws.records.push(record::Record::RowRemoved { row: id });
@@ -314,8 +311,7 @@ fn simplify_singleton_row(
             ws.record_contradiction(c.clone());
             return Err(c);
         }
-        if is_open_guard && let Some(r) = ws.rows.get_mut(r_idx) {
-            r.live = false;
+        if is_open_guard && ws.retire_row(r_idx) {
             ws.counts.rows_removed = ws.counts.rows_removed.saturating_add(1);
             if let Some(id) = witness {
                 ws.records.push(record::Record::RowRemoved { row: id });
@@ -401,11 +397,7 @@ fn simplify_singleton_row(
             ws.record_contradiction(c.clone());
             return Err(c);
         }
-        if is_open_guard
-            && span.always_satisfied(lower, upper)
-            && let Some(r) = ws.rows.get_mut(r_idx)
-        {
-            r.live = false;
+        if is_open_guard && span.always_satisfied(lower, upper) && ws.retire_row(r_idx) {
             ws.counts.rows_removed = ws.counts.rows_removed.saturating_add(1);
             if let Some(id) = witness {
                 ws.records.push(record::Record::RowRemoved { row: id });
@@ -539,9 +531,9 @@ pub fn reduce_cardinalities(
             }
             rhs = rhs.saturating_sub(fixed_ones);
             if let Some(card_mut) = ws.cardinalities.get_mut(k_idx) {
-                card_mut.columns = free_cols.clone();
                 card_mut.rhs = rhs;
             }
+            ws.replace_cardinality_columns(k_idx, free_cols.clone());
             ws.counts.cardinalities_reduced = ws.counts.cardinalities_reduced.saturating_add(1);
             if let Some(id) = orig_id {
                 ws.records
@@ -554,8 +546,7 @@ pub fn reduce_cardinalities(
         match sense {
             problem::constraint::CardinalitySense::AtMost => {
                 if rhs >= free_u32 {
-                    if let Some(c) = ws.cardinalities.get_mut(k_idx) {
-                        c.live = false;
+                    if ws.retire_cardinality(k_idx) {
                         ws.counts.rows_removed = ws.counts.rows_removed.saturating_add(1);
                         progress = true;
                     }
@@ -579,8 +570,7 @@ pub fn reduce_cardinalities(
                             working::BoundUpdate::Unchanged => {}
                         }
                     }
-                    if let Some(c) = ws.cardinalities.get_mut(k_idx) {
-                        c.live = false;
+                    if ws.retire_cardinality(k_idx) {
                         ws.counts.rows_removed = ws.counts.rows_removed.saturating_add(1);
                         progress = true;
                     }
@@ -588,8 +578,7 @@ pub fn reduce_cardinalities(
             }
             problem::constraint::CardinalitySense::AtLeast => {
                 if rhs == 0 {
-                    if let Some(c) = ws.cardinalities.get_mut(k_idx) {
-                        c.live = false;
+                    if ws.retire_cardinality(k_idx) {
                         ws.counts.rows_removed = ws.counts.rows_removed.saturating_add(1);
                         progress = true;
                     }
@@ -622,8 +611,7 @@ pub fn reduce_cardinalities(
                             working::BoundUpdate::Unchanged => {}
                         }
                     }
-                    if let Some(c) = ws.cardinalities.get_mut(k_idx) {
-                        c.live = false;
+                    if ws.retire_cardinality(k_idx) {
                         ws.counts.rows_removed = ws.counts.rows_removed.saturating_add(1);
                         progress = true;
                     }
@@ -659,8 +647,7 @@ pub fn reduce_cardinalities(
                             working::BoundUpdate::Unchanged => {}
                         }
                     }
-                    if let Some(c) = ws.cardinalities.get_mut(k_idx) {
-                        c.live = false;
+                    if ws.retire_cardinality(k_idx) {
                         ws.counts.rows_removed = ws.counts.rows_removed.saturating_add(1);
                         progress = true;
                     }
@@ -684,8 +671,7 @@ pub fn reduce_cardinalities(
                             working::BoundUpdate::Unchanged => {}
                         }
                     }
-                    if let Some(c) = ws.cardinalities.get_mut(k_idx) {
-                        c.live = false;
+                    if ws.retire_cardinality(k_idx) {
                         ws.counts.rows_removed = ws.counts.rows_removed.saturating_add(1);
                         progress = true;
                     }
@@ -703,62 +689,102 @@ fn infer_implied_integers(
     clock: &mut clock::DetClock,
 ) -> bool {
     let mut progress = false;
-    for r_idx in 0..ws.rows.len() {
-        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
-            return progress;
-        }
-        let Some(row) = ws.rows.get(r_idx) else {
-            continue;
-        };
-        if !row.live {
-            continue;
-        }
-        let (Some(lo), Some(hi)) = (row.lower, row.upper) else {
-            continue;
-        };
-        if lo != hi || row.terms.is_empty() {
-            continue;
-        }
-        clock.record(
-            clock::CounterFamily::Scan,
-            u64::try_from(row.terms.len()).unwrap_or(u64::MAX),
-        );
 
-        let mut cont_cand: Option<(u32, i64)> = None;
-        let mut multiple_cont = false;
-        for &(slot, a) in &row.terms {
-            if a == 0 {
+    loop {
+        let mut iter_progress = false;
+        for r_idx in 0..ws.rows.len() {
+            if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+                return progress;
+            }
+            let Some(row) = ws.rows.get(r_idx) else {
+                continue;
+            };
+            if !row.live {
                 continue;
             }
-            if ws
-                .kinds
-                .get(slot as usize)
-                .copied()
-                .is_some_and(|k| matches!(k, problem::column::Integrality::Continuous))
-            {
-                if cont_cand.is_some() {
-                    multiple_cont = true;
-                    break;
+            let (Some(lo), Some(hi)) = (row.lower, row.upper) else {
+                continue;
+            };
+            if lo != hi || row.terms.is_empty() {
+                continue;
+            }
+            clock.record(
+                clock::CounterFamily::Scan,
+                u64::try_from(row.terms.len()).unwrap_or(u64::MAX),
+            );
+
+            let mut rhs_eff = lo;
+            let mut cont_cand: Option<(u32, i64)> = None;
+            let mut multiple_cont = false;
+            let mut arith_ok = true;
+
+            for &(slot, a) in &row.terms {
+                if a == 0 {
+                    continue;
                 }
-                cont_cand = Some((slot, a));
+                if let Some(fixed_val) = ws.fixed_value(slot) {
+                    let Some(next_rhs) = i128::from(a)
+                        .checked_mul(i128::from(fixed_val))
+                        .and_then(|prod| rhs_eff.checked_sub(prod))
+                    else {
+                        arith_ok = false;
+                        break;
+                    };
+                    rhs_eff = next_rhs;
+                    continue;
+                }
+                if ws
+                    .kinds
+                    .get(slot as usize)
+                    .copied()
+                    .is_some_and(|k| matches!(k, problem::column::Integrality::Continuous))
+                {
+                    if cont_cand.is_some() {
+                        multiple_cont = true;
+                        break;
+                    }
+                    cont_cand = Some((slot, a));
+                }
+            }
+            if !arith_ok || multiple_cont {
+                continue;
+            }
+            let Some((target, a_k)) = cont_cand else {
+                continue;
+            };
+            let divisor = i128::from(a_k).abs();
+            if divisor == 0 || rhs_eff % divisor != 0 {
+                continue;
+            }
+            let all_divisible = row.terms.iter().all(|&(slot, a)| {
+                a == 0
+                    || slot == target
+                    || ws.fixed_value(slot).is_some()
+                    || i128::from(a) % divisor == 0
+            });
+            if !all_divisible {
+                continue;
+            }
+            if let Some(kind) = ws.kinds.get_mut(target as usize) {
+                *kind = problem::column::Integrality::Integer;
+                if let (Some(&b), Some(&o)) =
+                    (ws.boxes.get(target as usize), ws.opens.get(target as usize))
+                    && o.both_bounded()
+                    && b.lower() >= 0
+                    && b.upper() <= 1
+                {
+                    ws.binary_dirty = true;
+                }
+                ws.records.push(record::Record::ImpliedInteger {
+                    column: problem::column::Id::new(target),
+                });
+                ws.mark_col_rows_dirty(target);
+                iter_progress = true;
+                progress = true;
             }
         }
-        if multiple_cont {
-            continue;
-        }
-        let Some((target, a_k)) = cont_cand else {
-            continue;
-        };
-        if a_k.unsigned_abs() != 1 {
-            continue;
-        }
-        if let Some(kind) = ws.kinds.get_mut(target as usize) {
-            *kind = problem::column::Integrality::Integer;
-            ws.records.push(record::Record::ImpliedInteger {
-                column: problem::column::Id::new(target),
-            });
-            ws.mark_col_rows_dirty(target);
-            progress = true;
+        if !iter_progress {
+            break;
         }
     }
 
@@ -768,6 +794,7 @@ fn infer_implied_integers(
 fn eliminate_trivial_columns(
     ws: &mut working::Working,
     acceptance: space::Acceptance,
+    cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> bool {
     if matches!(acceptance, space::Acceptance::Refusing) {
@@ -777,32 +804,58 @@ fn eliminate_trivial_columns(
     let n = ws.boxes.len();
     clock.record(
         clock::CounterFamily::Scan,
-        u64::try_from(ws.rows.len().saturating_add(n)).unwrap_or(u64::MAX),
+        u64::try_from(n.div_ceil(8).max(1)).unwrap_or(u64::MAX),
     );
     let mut col_touched = vec![false; n];
     for row in &ws.rows {
+        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+            return false;
+        }
         if row.live {
-            for &(s, _) in &row.terms {
-                if let Some(f) = col_touched.get_mut(s as usize) {
+            clock.record(
+                clock::CounterFamily::Scan,
+                u64::try_from(row.terms.len().div_ceil(8).max(1)).unwrap_or(u64::MAX),
+            );
+            for &(s, a) in &row.terms {
+                if a != 0
+                    && let Some(f) = col_touched.get_mut(s as usize)
+                {
                     *f = true;
                 }
             }
         }
     }
     for ind in &ws.indicators {
+        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+            return false;
+        }
         if ind.live {
+            clock.record(
+                clock::CounterFamily::Scan,
+                u64::try_from(ind.terms.len().saturating_add(1).div_ceil(8).max(1))
+                    .unwrap_or(u64::MAX),
+            );
             if let Some(f) = col_touched.get_mut(ind.literal as usize) {
                 *f = true;
             }
-            for &(s, _) in &ind.terms {
-                if let Some(f) = col_touched.get_mut(s as usize) {
+            for &(s, a) in &ind.terms {
+                if a != 0
+                    && let Some(f) = col_touched.get_mut(s as usize)
+                {
                     *f = true;
                 }
             }
         }
     }
     for card in &ws.cardinalities {
+        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+            return false;
+        }
         if card.live {
+            clock.record(
+                clock::CounterFamily::Scan,
+                u64::try_from(card.columns.len().div_ceil(8).max(1)).unwrap_or(u64::MAX),
+            );
             for &s in &card.columns {
                 if let Some(f) = col_touched.get_mut(s as usize) {
                     *f = true;
@@ -812,17 +865,21 @@ fn eliminate_trivial_columns(
     }
 
     for slot in 0..n {
+        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+            return progress;
+        }
         let Ok(slot_u32) = u32::try_from(slot) else {
             break;
         };
-        if ws.eliminated.get(slot).copied().unwrap_or(true) {
+        if ws.eliminated.get(slot).copied().unwrap_or(true)
+            || ws.col_guards.get(slot).copied() == Some(working::Guard::Protected)
+            || ws.level_cols.get(slot).copied().unwrap_or(false)
+            || col_touched.get(slot).copied().unwrap_or(false)
+        {
             continue;
         }
-        if ws.col_guards.get(slot).copied() == Some(working::Guard::Protected) {
-            continue;
-        }
-        if col_touched.get(slot).copied().unwrap_or(false) {
-            continue;
+        if slot.is_multiple_of(8) {
+            clock.record(clock::CounterFamily::Scan, 1);
         }
         let (all_zero, all_nonneg, all_nonpos) = ws.column_cost_sign(slot_u32);
         let Some(&b) = ws.boxes.get(slot) else {

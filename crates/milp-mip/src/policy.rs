@@ -881,6 +881,13 @@ pub struct PresolvePolicy {
     pub indicator: IndicatorPresolveMode,
     /// Numeric Big-M conditioning cap permitting optional linear shadow rows.
     pub big_m_numeric_limit: PositiveU64,
+    /// Cumulative net nonzero fill budget in per-mille of initial live nonzeros for
+    /// Markowitz multi-term equality aggregation (`150` = `+15%` net fill).
+    pub aggregate_fill_per_mille: PerMille,
+    /// Maximum pivot-to-partner coefficient dynamism ratio permitted during equality aggregation.
+    pub aggregate_max_dynamism: PositiveU64,
+    /// Adaptive return-on-investment work-budget scaling during binary probing and cover passes.
+    pub probing_roi: Switch,
     /// Solve disconnected trivial component blocks directly in exact arithmetic during presolve.
     pub trivial_block_solve: Switch,
     /// Retain partial reductions cleanly without destructive rollbacks.
@@ -900,6 +907,9 @@ impl Default for PresolvePolicy {
             structure: Switch::On,
             indicator: IndicatorPresolveMode::SixPhase,
             big_m_numeric_limit: PositiveU64::const_new(1_000_000),
+            aggregate_fill_per_mille: PerMille::const_clamped(150),
+            aggregate_max_dynamism: PositiveU64::const_new(1_000_000),
+            probing_roi: Switch::On,
             trivial_block_solve: Switch::On,
             partial_crush_no_rollback: Switch::On,
         }

@@ -18,12 +18,17 @@ use std::collections::BTreeMap;
 
 use milp_core::{clock, domain, problem, space};
 
-use super::{cover, disjunctive, math, record, working};
-use crate::kernel;
+use super::{cover, disjunctive, math, record, reduce, working};
+use crate::{kernel, policy};
 
-const MIN_WARMUP_PROBES: u64 = 24;
-const MIN_WARMUP_WORK_UNITS: u64 = 1_024;
-const MIN_REDUCTIONS_PER_K_WU: u64 = 2;
+const ROI_WEIGHT_FIXING: u128 = 100;
+const ROI_WEIGHT_AGG: u128 = 80;
+const ROI_WEIGHT_COEFF: u128 = 60;
+const ROI_WEIGHT_BOUND: u128 = 60;
+const ROI_WEIGHT_CLIQUE: u128 = 20;
+const MAX_NONBIN_OBS_CREDIT_PER_PROBE: usize = 1;
+const MAX_CROSS_ROW_EQ_LEN: usize = 8;
+const MAX_CROSS_ROW_SCALE: i128 = 16;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct ProbeCandidateKey {
@@ -44,19 +49,46 @@ pub fn run(
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Result<bool, record::Contradiction> {
+    run_with_policy(
+        ws,
+        implications,
+        acceptance,
+        16,
+        policy::Switch::On,
+        cancel,
+        clock,
+    )
+}
+
+/// Runs ranked probing and conditional covering refutations scaled by `effort_factor` and `probing_roi`.
+pub(crate) fn run_with_policy(
+    ws: &mut working::Working,
+    implications: &mut kernel::structure::ImplicationTable,
+    acceptance: space::Acceptance,
+    effort_factor: u64,
+    probing_roi: policy::Switch,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> Result<bool, record::Contradiction> {
     if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
         return Ok(false);
     }
 
-    let eff_nnz = math::effective_presolve_nnz(ws.total_live_nnz());
-    let slice_cap_sub = clock::DetClock::work_units_to_sub_ticks(eff_nnz.saturating_mul(2))
-        .max(clock::DetClock::work_units_to_sub_ticks(2_048));
-    let cover_cap_sub = clock::DetClock::work_units_to_sub_ticks(eff_nnz.saturating_mul(2))
-        .max(clock::DetClock::work_units_to_sub_ticks(1_024));
+    let live_nnz = ws.total_live_nnz();
+    let unfixed_bins = ws.count_unfixed_binaries();
+    let total_budget_wu = math::probing_work_budget_wu(live_nnz, unfixed_bins, effort_factor);
+    let slice_cap_wu = (total_budget_wu * 2 / 3).max(2_048);
+    let rest_cap_wu = (total_budget_wu / 2).max(1_536);
+    let cover_cap_wu = (total_budget_wu / 2).max(2_048);
+    let slice_cap_sub = clock::DetClock::work_units_to_sub_ticks(slice_cap_wu);
+    let rest_cap_sub = clock::DetClock::work_units_to_sub_ticks(rest_cap_wu);
+    let cover_cap_sub = clock::DetClock::work_units_to_sub_ticks(cover_cap_wu);
     let total_probe_sub = slice_cap_sub
-        .saturating_mul(2)
+        .saturating_add(rest_cap_sub)
         .saturating_add(cover_cap_sub)
-        .saturating_add(clock::DetClock::work_units_to_sub_ticks(eff_nnz));
+        .saturating_add(clock::DetClock::work_units_to_sub_ticks(
+            (total_budget_wu / 4).max(1_024),
+        ));
     let mut probe_frame = clock.push_frame_sub_ticks(total_probe_sub);
     let clock = probe_frame.clock_mut();
     let mut engine = disjunctive::SparseBranchEngine::new(ws, clock);
@@ -67,7 +99,12 @@ pub fn run(
     let (ind_triggers, rest_candidates) =
         rank_binary_probe_candidates_metered(ws, cancel, Some(clock));
     let root_val = kernel::structure::global_validity();
-    let cond_cover_base = eff_nnz.saturating_mul(2_048).max(4_194_304);
+    let cond_cover_base =
+        clock::DetClock::work_units_to_sub_ticks(total_budget_wu.saturating_mul(2));
+    let slice_roi_base_wu = u64::try_from(live_nnz / 4)
+        .unwrap_or(0)
+        .saturating_add(u64::try_from(unfixed_bins).unwrap_or(0))
+        .max(1_024);
     let mut loop_state = ProbeLoopState {
         cond_cover_base,
         cond_cover_rem: cond_cover_base,
@@ -78,6 +115,8 @@ pub fn run(
     let slice_opts = ProbeLoopOpts {
         acceptance,
         root_val,
+        probing_roi,
+        slice_roi_base_wu,
         cancel,
     };
 
@@ -125,7 +164,7 @@ pub fn run(
     }
 
     if !rest_candidates.is_empty() {
-        let mut slice_frame = clock.push_frame_sub_ticks(slice_cap_sub);
+        let mut slice_frame = clock.push_frame_sub_ticks(rest_cap_sub);
         probe_candidate_slice(
             ws,
             &mut engine,
@@ -145,6 +184,8 @@ pub fn run(
 struct ProbeLoopOpts<'a> {
     acceptance: space::Acceptance,
     root_val: milp_core::space::validity::Validity,
+    probing_roi: policy::Switch,
+    slice_roi_base_wu: u64,
     cancel: Option<&'a clock::CancelToken>,
 }
 
@@ -168,7 +209,9 @@ fn probe_candidate_slice(
     let cancel = opts.cancel;
     let slice_start_sub = clock.spent_sub_ticks();
     let mut slice_probes = 0_u64;
-    let mut slice_reductions = 0_u64;
+    let mut slice_yield_score = 0_u128;
+    let mut strong_yield_credit = 0_u64;
+    let adaptive_roi = opts.probing_roi.is_on();
 
     for &col_slot in candidates {
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
@@ -177,11 +220,18 @@ fn probe_candidate_slice(
         let spent_wu = clock::DetClock::sub_ticks_to_work_units(
             clock.spent_sub_ticks().saturating_sub(slice_start_sub),
         );
-        if slice_probes >= MIN_WARMUP_PROBES
-            && spent_wu >= MIN_WARMUP_WORK_UNITS
-            && slice_reductions.saturating_mul(1_000)
-                < spent_wu.saturating_mul(MIN_REDUCTIONS_PER_K_WU)
-        {
+        let roi_base = opts.slice_roi_base_wu.saturating_add(if adaptive_roi {
+            strong_yield_credit
+        } else {
+            0
+        });
+        if !math::roi_budget_allows(
+            spent_wu,
+            roi_base,
+            slice_probes,
+            slice_yield_score,
+            adaptive_roi,
+        ) {
             break;
         }
         if !ws.is_binary(col_slot) {
@@ -247,8 +297,11 @@ fn probe_candidate_slice(
                         .probing_fixings
                         .saturating_sub(prev_fixings)
                         .max(1);
-                    slice_reductions =
-                        slice_reductions.saturating_add(u64::try_from(gained).unwrap_or(1));
+                    let gained_u128 = u128::try_from(gained).unwrap_or(1);
+                    slice_yield_score = slice_yield_score
+                        .saturating_add(gained_u128.saturating_mul(ROI_WEIGHT_FIXING));
+                    strong_yield_credit = strong_yield_credit
+                        .saturating_add(u64::try_from(gained).unwrap_or(1).saturating_mul(1_024));
                     state.progress = true;
                     engine.refresh_base(ws, clock);
                 }
@@ -264,8 +317,11 @@ fn probe_candidate_slice(
                         .probing_fixings
                         .saturating_sub(prev_fixings)
                         .max(1);
-                    slice_reductions =
-                        slice_reductions.saturating_add(u64::try_from(gained).unwrap_or(1));
+                    let gained_u128 = u128::try_from(gained).unwrap_or(1);
+                    slice_yield_score = slice_yield_score
+                        .saturating_add(gained_u128.saturating_mul(ROI_WEIGHT_FIXING));
+                    strong_yield_credit = strong_yield_credit
+                        .saturating_add(u64::try_from(gained).unwrap_or(1).saturating_mul(1_024));
                     state.progress = true;
                     engine.refresh_base(ws, clock);
                 }
@@ -274,20 +330,58 @@ fn probe_candidate_slice(
                 disjunctive::BranchOutcome::Feasible { changes: c0 },
                 disjunctive::BranchOutcome::Feasible { changes: c1 },
             ) => {
-                let _obs_0 =
+                let (nonbin0, bin_edge0, _obs_0) =
                     record_feasible_probe(ws, implications, col_slot, 0, &c0, opts.root_val);
-                let _obs_1 =
+                let (nonbin1, bin_edge1, _obs_1) =
                     record_feasible_probe(ws, implications, col_slot, 1, &c1, opts.root_val);
+                let obs_credit = nonbin0
+                    .saturating_add(nonbin1)
+                    .min(MAX_NONBIN_OBS_CREDIT_PER_PROBE);
+                let bin_edge_credit = bin_edge0.saturating_add(bin_edge1).min(1);
+                slice_yield_score = slice_yield_score
+                    .saturating_add(u128::try_from(obs_credit).unwrap_or(0))
+                    .saturating_add(
+                        u128::try_from(bin_edge_credit)
+                            .unwrap_or(0)
+                            .saturating_mul(ROI_WEIGHT_CLIQUE),
+                    );
+
                 let prev_fixings = ws.counts.probing_fixings;
-                let harvested = harvest_common_and_equiv(ws, col_slot, &c0, &c1, opts.acceptance)?;
-                if harvested {
-                    let gained = ws
-                        .counts
-                        .probing_fixings
-                        .saturating_sub(prev_fixings)
+                let prev_subs = ws.substitutions.len();
+                let prev_coeffs = ws.counts.coeffs_tightened;
+                let harvested =
+                    harvest_common_and_equiv(ws, col_slot, &c0, &c1, opts.acceptance, clock)?;
+                let lifted =
+                    lift_probed_row_coefficients(ws, col_slot, &c0, &c1, opts.acceptance, clock);
+                let cancelled_rows = if lifted || harvested {
+                    cross_row_cancel_probed(ws, col_slot, opts.acceptance, clock)
+                } else {
+                    false
+                };
+                if harvested || lifted || cancelled_rows {
+                    let fix_gain = ws.counts.probing_fixings.saturating_sub(prev_fixings);
+                    let agg_gain = ws.substitutions.len().saturating_sub(prev_subs);
+                    let coeff_gain = ws.counts.coeffs_tightened.saturating_sub(prev_coeffs);
+                    let fix_u128 = u128::try_from(fix_gain).unwrap_or(0);
+                    let agg_u128 = u128::try_from(agg_gain).unwrap_or(0);
+                    let coeff_u128 = u128::try_from(coeff_gain).unwrap_or(0);
+                    let total_strong = fix_gain
+                        .saturating_add(agg_gain)
+                        .saturating_add(coeff_gain)
                         .max(1);
-                    slice_reductions =
-                        slice_reductions.saturating_add(u64::try_from(gained).unwrap_or(1));
+                    let bound_credit = if fix_gain == 0 && agg_gain == 0 && coeff_gain == 0 {
+                        ROI_WEIGHT_BOUND
+                    } else {
+                        0
+                    };
+                    slice_yield_score = slice_yield_score
+                        .saturating_add(fix_u128.saturating_mul(ROI_WEIGHT_FIXING))
+                        .saturating_add(agg_u128.saturating_mul(ROI_WEIGHT_AGG))
+                        .saturating_add(coeff_u128.saturating_mul(ROI_WEIGHT_COEFF))
+                        .saturating_add(bound_credit);
+                    strong_yield_credit = strong_yield_credit.saturating_add(
+                        u64::try_from(total_strong).unwrap_or(1).saturating_mul(512),
+                    );
                     state.progress = true;
                     engine.refresh_base(ws, clock);
                 }
@@ -445,12 +539,31 @@ fn rank_binary_probe_candidates_metered(
                 let wu = u64::try_from(rs.len().div_ceil(8)).unwrap_or(1);
                 clk.record(clock::CounterFamily::Propagation, wu);
             }
-            let deg = rs
-                .iter()
-                .filter(|&&r| ws.rows.get(r).is_some_and(|rw| rw.live))
-                .count();
+            let mut deg = 0_usize;
+            let mut weighted_deg = 0_usize;
+            for &r in rs {
+                let Some(rw) = ws.rows.get(r) else {
+                    continue;
+                };
+                if !rw.live {
+                    continue;
+                }
+                deg = deg.saturating_add(1);
+                let is_eq = rw.lower.is_some() && rw.lower == rw.upper;
+                let short_bonus = if rw.terms.len() <= 4 {
+                    2_usize
+                } else if rw.terms.len() <= 8 {
+                    1_usize
+                } else {
+                    0_usize
+                };
+                weighted_deg = weighted_deg
+                    .saturating_add(1)
+                    .saturating_add(if is_eq { 2 } else { 0 })
+                    .saturating_add(short_bonus);
+            }
             if let Some(dst) = live_row_deg.get_mut(slot) {
-                *dst = deg;
+                *dst = weighted_deg.max(deg);
             }
         }
     }
@@ -861,9 +974,11 @@ fn record_feasible_probe(
     val: i64,
     changes: &[disjunctive::BranchChange],
     validity: milp_core::space::validity::Validity,
-) -> bool {
+) -> (usize, usize, bool) {
     let mut learned = Vec::new();
     let mut pending_edges = Vec::new();
+    let mut nonbin_count = 0_usize;
+    let mut bin_count = 0_usize;
     let trigger = kernel::trail::Literal::from_indicator(
         problem::column::Id::new(col_slot),
         if val == 1 {
@@ -882,8 +997,14 @@ fn record_feasible_probe(
         let Some(&open) = ws.opens.get(ch.col as usize) else {
             continue;
         };
+        let is_bin_target = ws.is_binary(ch.col);
         if open.lower_open || ch.lower > orig.lower() {
             learned.push((ch.col, domain::Side::Lower, ch.lower));
+            if is_bin_target {
+                bin_count = bin_count.saturating_add(1);
+            } else {
+                nonbin_count = nonbin_count.saturating_add(1);
+            }
             pending_edges.push(kernel::structure::ImplicationEdge {
                 trigger,
                 implied: kernel::trail::Literal::lower(problem::column::Id::new(ch.col), ch.lower),
@@ -893,6 +1014,11 @@ fn record_feasible_probe(
         }
         if open.upper_open || ch.upper < orig.upper() {
             learned.push((ch.col, domain::Side::Upper, ch.upper));
+            if is_bin_target {
+                bin_count = bin_count.saturating_add(1);
+            } else {
+                nonbin_count = nonbin_count.saturating_add(1);
+            }
             pending_edges.push(kernel::structure::ImplicationEdge {
                 trigger,
                 implied: kernel::trail::Literal::upper(problem::column::Id::new(ch.col), ch.upper),
@@ -909,7 +1035,7 @@ fn record_feasible_probe(
                 && obs.implied == learned
         })
     {
-        return false;
+        return (nonbin_count, 0, false);
     }
 
     for edge in pending_edges {
@@ -922,7 +1048,7 @@ fn record_feasible_probe(
         implied: learned,
     });
 
-    true
+    (nonbin_count, bin_count, true)
 }
 
 fn harvest_common_and_equiv(
@@ -931,6 +1057,7 @@ fn harvest_common_and_equiv(
     c0: &[disjunctive::BranchChange],
     c1: &[disjunctive::BranchChange],
     acceptance: space::Acceptance,
+    clock: &mut clock::DetClock,
 ) -> Result<bool, record::Contradiction> {
     let mut map0: BTreeMap<u32, (i64, i64)> = BTreeMap::new();
     for ch in c0 {
@@ -994,46 +1121,637 @@ fn harvest_common_and_equiv(
             working::BoundUpdate::Unchanged => {}
         }
 
-        // Binary equivalence harvesting (`x_target == probe_col` or `1 - probe_col`).
-        if !matches!(acceptance, space::Acceptance::Refusing)
-            && ch1.col > probe_col
-            && ws.is_binary(ch1.col)
-            && ws.col_guards.get(ch1.col as usize).copied() == Some(working::Guard::Open)
-            && lo0 == hi0
-            && ch1.lower == ch1.upper
-            && lo0 != ch1.lower
+        if matches!(acceptance, space::Acceptance::Refusing)
+            || lo0 != hi0
+            || ch1.lower != ch1.upper
+            || lo0 == ch1.lower
         {
-            let same = lo0 == 0 && ch1.lower == 1;
-            let (probe_coeff, rhs_val) = if same {
-                (-1_i64, 0_i128)
-            } else {
-                (1_i64, 1_i128)
-            };
-            let eq_row = working::WorkingRow {
-                terms: vec![(probe_col, probe_coeff), (ch1.col, 1)],
-                lower: Some(rhs_val),
-                upper: Some(rhs_val),
-                live: true,
-                guard: working::Guard::Open,
-                origin: problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
-                orig_id: None,
-                shadow_of_indicator: None,
-            };
-            ws.push_linear_row(eq_row);
-            ws.records.push(record::Record::BinaryEquivalent {
-                target: problem::column::Id::new(ch1.col),
-                source: problem::column::Id::new(probe_col),
-                relation: if same {
-                    record::Relation::Equal
+            continue;
+        }
+
+        // Binary equivalence harvesting (`x_target == probe_col` or `1 - probe_col`).
+        if ws.is_binary(ch1.col) {
+            if ch1.col > probe_col
+                && ws.col_guards.get(ch1.col as usize).copied() == Some(working::Guard::Open)
+            {
+                let same = lo0 == 0 && ch1.lower == 1;
+                let (probe_coeff, rhs_val) = if same {
+                    (-1_i64, 0_i128)
                 } else {
-                    record::Relation::Complement
-                },
-            });
+                    (1_i64, 1_i128)
+                };
+                let eq_row = working::WorkingRow {
+                    terms: vec![(probe_col, probe_coeff), (ch1.col, 1)],
+                    lower: Some(rhs_val),
+                    upper: Some(rhs_val),
+                    live: true,
+                    guard: working::Guard::Open,
+                    origin: problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+                    orig_id: None,
+                    shadow_of_indicator: None,
+                };
+                ws.push_linear_row(eq_row);
+                ws.records.push(record::Record::BinaryEquivalent {
+                    target: problem::column::Id::new(ch1.col),
+                    source: problem::column::Id::new(probe_col),
+                    relation: if same {
+                        record::Relation::Equal
+                    } else {
+                        record::Relation::Complement
+                    },
+                });
+                progress = true;
+            }
+            continue;
+        }
+
+        // Non-binary affine probing aggregation: `x_target = at_zero + (at_one - at_zero) * probe_col`.
+        if apply_probing_aggregation(ws, ch1.col, probe_col, lo0, ch1.lower, clock) {
             progress = true;
         }
     }
 
     Ok(progress)
+}
+
+fn apply_probing_aggregation(
+    ws: &mut working::Working,
+    target_col: u32,
+    probe_col: u32,
+    at_zero: i64,
+    at_one: i64,
+    clock: &mut clock::DetClock,
+) -> bool {
+    let Ok(t_idx) = usize::try_from(target_col) else {
+        return false;
+    };
+    if ws.eliminated.get(t_idx).copied().unwrap_or(true)
+        || ws.col_guards.get(t_idx).copied() != Some(working::Guard::Open)
+        || ws.level_cols.get(t_idx).copied().unwrap_or(false)
+        || reduce::has_live_indicator_or_card(ws, t_idx)
+    {
+        return false;
+    }
+    let Some(delta) = at_one.checked_sub(at_zero) else {
+        return false;
+    };
+    if delta == 0 || !domain::Coefficient::admits(i128::from(delta)) {
+        return false;
+    }
+    let formula = working::Formula {
+        column: target_col,
+        denom: 1,
+        rhs: i128::from(at_zero),
+        terms: vec![(probe_col, delta)],
+    };
+
+    let inc_rows = ws.row_inc.get(t_idx).cloned().unwrap_or_default();
+    let mut pending_rewrites = Vec::new();
+    for r_idx in inc_rows {
+        let Some(row) = ws.rows.get(r_idx) else {
+            continue;
+        };
+        if !row.live {
+            continue;
+        }
+        clock.record(
+            clock::CounterFamily::Detection,
+            u64::try_from(row.terms.len().div_ceil(8).max(1)).unwrap_or(1),
+        );
+        if row.guard == working::Guard::Protected || row.shadow_of_indicator.is_some() {
+            return false;
+        }
+        let Some(&(_, a_piv)) = row.terms.iter().find(|&&(s, _)| s == target_col) else {
+            continue;
+        };
+        let a_piv_i = i128::from(a_piv);
+        let mut acc: BTreeMap<u32, i128> = BTreeMap::new();
+        for &(s, c) in &row.terms {
+            if s != target_col {
+                acc.insert(s, i128::from(c));
+            }
+        }
+        let Some(probe_add) = i128::from(delta).checked_mul(a_piv_i) else {
+            return false;
+        };
+        let entry = acc.entry(probe_col).or_insert(0);
+        let Some(next_probe_coeff) = entry.checked_add(probe_add) else {
+            return false;
+        };
+        *entry = next_probe_coeff;
+
+        let mut new_terms = Vec::with_capacity(acc.len());
+        for (s, val) in acc {
+            if val == 0 {
+                continue;
+            }
+            let Ok(c64) = i64::try_from(val) else {
+                return false;
+            };
+            if !domain::Coefficient::admits(i128::from(c64)) {
+                return false;
+            }
+            new_terms.push((s, c64));
+        }
+
+        let Some(shift) = formula.rhs.checked_mul(a_piv_i) else {
+            return false;
+        };
+        let new_lo = match row.lower {
+            Some(l) => {
+                let Some(nl) = l.checked_sub(shift) else {
+                    return false;
+                };
+                if !math::side_fits(nl) {
+                    return false;
+                }
+                Some(nl)
+            }
+            None => None,
+        };
+        let new_hi = match row.upper {
+            Some(u) => {
+                let Some(nu) = u.checked_sub(shift) else {
+                    return false;
+                };
+                if !math::side_fits(nu) {
+                    return false;
+                }
+                Some(nu)
+            }
+            None => None,
+        };
+        pending_rewrites.push((r_idx, new_terms, new_lo, new_hi));
+    }
+
+    let mut pending_obj_updates = Vec::new();
+    for (o_idx, obj) in ws.objectives.iter().enumerate() {
+        if let Some(&c_piv) = obj.terms.get(&target_col)
+            && c_piv != 0
+        {
+            let Some(const_delta) = formula.rhs.checked_mul(c_piv) else {
+                return false;
+            };
+            if obj.constant.checked_add(const_delta).is_none() {
+                return false;
+            }
+            let Some(probe_add) = i128::from(delta).checked_mul(c_piv) else {
+                return false;
+            };
+            let cur_probe = obj.terms.get(&probe_col).copied().unwrap_or(0);
+            if cur_probe.checked_add(probe_add).is_none() {
+                return false;
+            }
+            pending_obj_updates.push((o_idx, probe_add, const_delta));
+        }
+    }
+
+    for (r_idx, new_terms, new_lo, new_hi) in pending_rewrites {
+        if let Some(row_mut) = ws.rows.get_mut(r_idx) {
+            row_mut.lower = new_lo;
+            row_mut.upper = new_hi;
+        }
+        ws.replace_row_terms(r_idx, new_terms);
+    }
+    for (o_idx, probe_add, const_delta) in pending_obj_updates {
+        if let Some(obj) = ws.objectives.get_mut(o_idx) {
+            let _ = obj.terms.remove(&target_col);
+            if let Some(next_const) = obj.constant.checked_add(const_delta) {
+                obj.constant = next_const;
+            }
+            let entry = obj.terms.entry(probe_col).or_insert(0);
+            if let Some(next_val) = entry.checked_add(probe_add) {
+                *entry = next_val;
+            }
+            if *entry == 0 {
+                let _ = obj.terms.remove(&probe_col);
+            }
+        }
+    }
+
+    if let Some(elim) = ws.eliminated.get_mut(t_idx) {
+        *elim = true;
+        ws.counts.cols_removed = ws.counts.cols_removed.saturating_add(1);
+    }
+    ws.records.push(record::Record::ProbingAggregated {
+        column: problem::column::Id::new(target_col),
+        binary: problem::column::Id::new(probe_col),
+        at_zero,
+        at_one,
+    });
+    ws.transforms
+        .push(working::Transform::Substitute(formula.clone()));
+    ws.substitutions.push(formula);
+
+    true
+}
+
+fn branch_rest_span(
+    terms: &[(u32, i64)],
+    probe_col: u32,
+    ws: &working::Working,
+    branch_map: &BTreeMap<u32, (i64, i64)>,
+) -> Option<(i128, i128, u32, u32)> {
+    let mut least = 0_i128;
+    let mut most = 0_i128;
+    let mut open_least = 0_u32;
+    let mut open_most = 0_u32;
+
+    for &(s, a) in terms {
+        if a == 0 || s == probe_col {
+            continue;
+        }
+        let idx = usize::try_from(s).ok()?;
+        let (&b, &o) = (ws.boxes.get(idx)?, ws.opens.get(idx)?);
+        let (lo, hi, lo_open, hi_open) = if let Some(&(blo, bhi)) = branch_map.get(&s) {
+            (blo, bhi, false, false)
+        } else {
+            (b.lower(), b.upper(), o.lower_open, o.upper_open)
+        };
+        let a_i = i128::from(a);
+        if a > 0 {
+            if lo_open {
+                open_least = open_least.saturating_add(1);
+            } else {
+                least = least.checked_add(a_i.checked_mul(i128::from(lo))?)?;
+            }
+            if hi_open {
+                open_most = open_most.saturating_add(1);
+            } else {
+                most = most.checked_add(a_i.checked_mul(i128::from(hi))?)?;
+            }
+        } else {
+            if hi_open {
+                open_least = open_least.saturating_add(1);
+            } else {
+                least = least.checked_add(a_i.checked_mul(i128::from(hi))?)?;
+            }
+            if lo_open {
+                open_most = open_most.saturating_add(1);
+            } else {
+                most = most.checked_add(a_i.checked_mul(i128::from(lo))?)?;
+            }
+        }
+    }
+
+    Some((least, most, open_least, open_most))
+}
+
+/// Savelsbergh residual-activity coefficient lifting on inequalities incident to `probe_col`.
+fn lift_probed_row_coefficients(
+    ws: &mut working::Working,
+    probe_col: u32,
+    c0: &[disjunctive::BranchChange],
+    c1: &[disjunctive::BranchChange],
+    acceptance: space::Acceptance,
+    clock: &mut clock::DetClock,
+) -> bool {
+    if matches!(acceptance, space::Acceptance::Refusing) {
+        return false;
+    }
+    let Some(inc) = ws.row_inc.get(probe_col as usize).cloned() else {
+        return false;
+    };
+    let mut map0: BTreeMap<u32, (i64, i64)> = BTreeMap::new();
+    for ch in c0 {
+        map0.insert(ch.col, (ch.lower, ch.upper));
+    }
+    let mut map1: BTreeMap<u32, (i64, i64)> = BTreeMap::new();
+    for ch in c1 {
+        map1.insert(ch.col, (ch.lower, ch.upper));
+    }
+
+    let mut progress = false;
+    for r_idx in inc {
+        if clock.is_frame_expired() {
+            break;
+        }
+        let Some(row) = ws.rows.get(r_idx).cloned() else {
+            continue;
+        };
+        if !row.live || row.guard == working::Guard::Protected || row.shadow_of_indicator.is_some()
+        {
+            continue;
+        }
+        if row.lower.is_some() && row.upper.is_some() {
+            continue;
+        }
+        let Some(&(_, a_y)) = row.terms.iter().find(|&&(s, _)| s == probe_col) else {
+            continue;
+        };
+        if a_y == 0 {
+            continue;
+        }
+        clock.record(
+            clock::CounterFamily::Detection,
+            u64::try_from(row.terms.len().div_ceil(8).max(1)).unwrap_or(1),
+        );
+
+        let a_y_i = i128::from(a_y);
+        let abs_ay = a_y_i.abs();
+        let mut new_a: Option<i64> = None;
+        let mut new_lo = row.lower;
+        let mut new_hi = row.upper;
+
+        if let (None, Some(u)) = (row.lower, row.upper) {
+            if a_y > 0
+                && let Some((_, most0, _, open_most0)) =
+                    branch_rest_span(&row.terms, probe_col, ws, &map0)
+                && open_most0 == 0
+                && let Some(slack) = u.checked_sub(most0)
+                && slack > 0
+            {
+                let lift = slack.min(abs_ay);
+                if let (Some(na), Some(nu)) = (a_y_i.checked_sub(lift), u.checked_sub(lift))
+                    && math::side_fits(nu)
+                    && let Ok(na64) = i64::try_from(na)
+                    && (na64 == 0 || domain::Coefficient::admits(na))
+                {
+                    new_a = Some(na64);
+                    new_hi = Some(nu);
+                }
+            } else if a_y < 0
+                && let Some((_, most1, _, open_most1)) =
+                    branch_rest_span(&row.terms, probe_col, ws, &map1)
+                && open_most1 == 0
+                && let Some(u_minus_ay) = u.checked_sub(a_y_i)
+                && let Some(slack) = u_minus_ay.checked_sub(most1)
+                && slack > 0
+            {
+                let lift = slack.min(abs_ay);
+                if let Some(na) = a_y_i.checked_add(lift)
+                    && let Ok(na64) = i64::try_from(na)
+                    && (na64 == 0 || domain::Coefficient::admits(na))
+                {
+                    new_a = Some(na64);
+                }
+            }
+        } else if let (Some(l), None) = (row.lower, row.upper) {
+            if a_y < 0
+                && let Some((least0, _, open_least0, _)) =
+                    branch_rest_span(&row.terms, probe_col, ws, &map0)
+                && open_least0 == 0
+                && let Some(slack) = least0.checked_sub(l)
+                && slack > 0
+            {
+                let lift = slack.min(abs_ay);
+                if let (Some(na), Some(nl)) = (a_y_i.checked_add(lift), l.checked_add(lift))
+                    && math::side_fits(nl)
+                    && let Ok(na64) = i64::try_from(na)
+                    && (na64 == 0 || domain::Coefficient::admits(na))
+                {
+                    new_a = Some(na64);
+                    new_lo = Some(nl);
+                }
+            } else if a_y > 0
+                && let Some((least1, _, open_least1, _)) =
+                    branch_rest_span(&row.terms, probe_col, ws, &map1)
+                && open_least1 == 0
+                && let Some(l_minus_ay) = l.checked_sub(a_y_i)
+                && let Some(slack) = least1.checked_sub(l_minus_ay)
+                && slack > 0
+            {
+                let lift = slack.min(abs_ay);
+                if let Some(na) = a_y_i.checked_sub(lift)
+                    && let Ok(na64) = i64::try_from(na)
+                    && (na64 == 0 || domain::Coefficient::admits(na))
+                {
+                    new_a = Some(na64);
+                }
+            }
+        }
+
+        let Some(na64) = new_a else {
+            continue;
+        };
+        if na64 == a_y {
+            continue;
+        }
+        let mut next_terms = Vec::with_capacity(row.terms.len());
+        for &(s, c) in &row.terms {
+            if s == probe_col {
+                if na64 != 0 {
+                    next_terms.push((s, na64));
+                }
+            } else {
+                next_terms.push((s, c));
+            }
+        }
+        if let Some(row_mut) = ws.rows.get_mut(r_idx) {
+            row_mut.lower = new_lo;
+            row_mut.upper = new_hi;
+        }
+        ws.replace_row_terms(r_idx, next_terms);
+        ws.counts.coeffs_tightened = ws.counts.coeffs_tightened.saturating_add(1);
+        if let Some(row_id) = row.orig_id {
+            ws.records.push(record::Record::CoefficientTightened {
+                row: row_id,
+                column: problem::column::Id::new(probe_col),
+                coeff: na64,
+            });
+        }
+        progress = true;
+    }
+
+    progress
+}
+
+struct CrossRowRewrite {
+    terms: Vec<(u32, i64)>,
+    lower: Option<i128>,
+    upper: Option<i128>,
+}
+
+/// Applies net-nnz-reducing cross-row elimination between short equalities and rows incident to `probe_col`.
+fn cross_row_cancel_probed(
+    ws: &mut working::Working,
+    probe_col: u32,
+    acceptance: space::Acceptance,
+    clock: &mut clock::DetClock,
+) -> bool {
+    if matches!(acceptance, space::Acceptance::Refusing) {
+        return false;
+    }
+    let Some(inc) = ws.row_inc.get(probe_col as usize).cloned() else {
+        return false;
+    };
+    let mut eq_sources = Vec::new();
+    for &r_eq_idx in &inc {
+        let Some(row) = ws.rows.get(r_eq_idx) else {
+            continue;
+        };
+        if !row.live
+            || row.guard == working::Guard::Protected
+            || row.shadow_of_indicator.is_some()
+            || row.terms.len() < 2
+            || row.terms.len() > MAX_CROSS_ROW_EQ_LEN
+        {
+            continue;
+        }
+        let (Some(lo), Some(hi)) = (row.lower, row.upper) else {
+            continue;
+        };
+        if lo == hi
+            && let Some(&(_, a_eq)) = row.terms.iter().find(|&&(s, _)| s == probe_col)
+            && a_eq != 0
+        {
+            eq_sources.push((r_eq_idx, a_eq, lo, row.terms.clone()));
+        }
+    }
+    if eq_sources.is_empty() {
+        return false;
+    }
+
+    let mut progress = false;
+    for &r_other_idx in &inc {
+        if clock.is_frame_expired() {
+            break;
+        }
+        let Some(r_other) = ws.rows.get(r_other_idx).cloned() else {
+            continue;
+        };
+        if !r_other.live
+            || r_other.guard == working::Guard::Protected
+            || r_other.shadow_of_indicator.is_some()
+            || r_other.terms.len() < 3
+        {
+            continue;
+        }
+        let Some(&(_, a_other)) = r_other.terms.iter().find(|&&(s, _)| s == probe_col) else {
+            continue;
+        };
+        if a_other == 0 {
+            continue;
+        }
+
+        let mut best_rewrite: Option<CrossRowRewrite> = None;
+        for (r_eq_idx, a_eq, rhs_eq, eq_terms) in &eq_sources {
+            if *r_eq_idx == r_other_idx {
+                continue;
+            }
+            clock.record(
+                clock::CounterFamily::Detection,
+                u64::try_from(
+                    r_other
+                        .terms
+                        .len()
+                        .saturating_add(eq_terms.len())
+                        .div_ceil(8)
+                        .max(1),
+                )
+                .unwrap_or(1),
+            );
+            let a_eq_i = i128::from(*a_eq);
+            let a_other_i = i128::from(a_other);
+            let g = math::RowMath::gcd_u128(a_eq_i.unsigned_abs(), a_other_i.unsigned_abs());
+            if g == 0 {
+                continue;
+            }
+            let Ok(g_i) = i128::try_from(g) else {
+                continue;
+            };
+            let scale_other = i128::try_from(a_eq_i.unsigned_abs() / g).unwrap_or(i128::MAX);
+            if scale_other <= 0 || scale_other > MAX_CROSS_ROW_SCALE {
+                continue;
+            }
+            let Some(scale_eq) = (-(a_other_i / g_i)).checked_mul(a_eq_i.signum()) else {
+                continue;
+            };
+
+            let mut acc: BTreeMap<u32, i128> = BTreeMap::new();
+            let mut overflow = false;
+            for &(s, c) in &r_other.terms {
+                let Some(v) = i128::from(c).checked_mul(scale_other) else {
+                    overflow = true;
+                    break;
+                };
+                acc.insert(s, v);
+            }
+            if overflow {
+                continue;
+            }
+            for &(s, c) in eq_terms {
+                let Some(v) = i128::from(c).checked_mul(scale_eq) else {
+                    overflow = true;
+                    break;
+                };
+                let entry = acc.entry(s).or_insert(0);
+                let Some(sum) = entry.checked_add(v) else {
+                    overflow = true;
+                    break;
+                };
+                *entry = sum;
+            }
+            if overflow {
+                continue;
+            }
+
+            let mut new_terms = Vec::with_capacity(acc.len());
+            for (s, val) in acc {
+                if val == 0 {
+                    continue;
+                }
+                let Ok(c64) = i64::try_from(val) else {
+                    overflow = true;
+                    break;
+                };
+                if !domain::Coefficient::admits(i128::from(c64)) {
+                    overflow = true;
+                    break;
+                }
+                new_terms.push((s, c64));
+            }
+            if overflow {
+                continue;
+            }
+            let best_len = best_rewrite
+                .as_ref()
+                .map_or(r_other.terms.len(), |rw| rw.terms.len());
+            if new_terms.len() >= best_len {
+                continue;
+            }
+
+            let Some(shift) = rhs_eq.checked_mul(scale_eq) else {
+                continue;
+            };
+            let Some(new_lo) = (match r_other.lower {
+                Some(l) => l
+                    .checked_mul(scale_other)
+                    .and_then(|v| v.checked_add(shift))
+                    .filter(|&v| math::side_fits(v))
+                    .map(Some),
+                None => Some(None),
+            }) else {
+                continue;
+            };
+            let Some(new_hi) = (match r_other.upper {
+                Some(u) => u
+                    .checked_mul(scale_other)
+                    .and_then(|v| v.checked_add(shift))
+                    .filter(|&v| math::side_fits(v))
+                    .map(Some),
+                None => Some(None),
+            }) else {
+                continue;
+            };
+            best_rewrite = Some(CrossRowRewrite {
+                terms: new_terms,
+                lower: new_lo,
+                upper: new_hi,
+            });
+        }
+
+        if let Some(rewrite) = best_rewrite {
+            if let Some(row_mut) = ws.rows.get_mut(r_other_idx) {
+                row_mut.lower = rewrite.lower;
+                row_mut.upper = rewrite.upper;
+            }
+            ws.replace_row_terms(r_other_idx, rewrite.terms);
+            progress = true;
+        }
+    }
+
+    progress
 }
 
 #[cfg(test)]
@@ -1548,8 +2266,8 @@ mod tests {
             .expect("probing ok");
         assert!(!progressed);
         assert!(
-            ws.counts.columns_probed >= usize::try_from(super::MIN_WARMUP_PROBES).unwrap_or(24),
-            "expected at least warmup probes, got {}",
+            ws.counts.columns_probed >= 24,
+            "expected at least 24 warmup-equivalent probes before ROI stop, got {}",
             ws.counts.columns_probed
         );
         assert!(
@@ -1664,6 +2382,8 @@ mod tests {
         let opts = super::ProbeLoopOpts {
             acceptance: space::Acceptance::Every,
             root_val: crate::kernel::structure::global_validity(),
+            probing_roi: policy::Switch::On,
+            slice_roi_base_wu: 4_096,
             cancel: None,
         };
         super::probe_candidate_slice(
@@ -1736,6 +2456,8 @@ mod tests {
         let opts = super::ProbeLoopOpts {
             acceptance: space::Acceptance::Every,
             root_val: crate::kernel::structure::global_validity(),
+            probing_roi: policy::Switch::On,
+            slice_roi_base_wu: 4_096,
             cancel: None,
         };
         let mut frame = clk.push_frame_sub_ticks(frame_sub);

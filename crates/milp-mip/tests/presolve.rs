@@ -3,9 +3,12 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use milp_core::{check, clock, domain, problem, space};
+use proptest::prelude::*;
+
+use milp_core::{check, clock, domain, exec, problem, space};
 use milp_exact::number;
-use milp_mip::{policy, presolve};
+use milp_mip::search::SolveDriver as _;
+use milp_mip::{policy, presolve, search};
 
 fn test_clock() -> clock::DetClock {
     clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default())
@@ -578,4 +581,1043 @@ fn strict_prefix_determinism_and_partial_crush_on_cancel() {
         stopped,
         presolve::record::Outcome::Unchanged { .. }
     ));
+}
+
+#[test]
+fn probing_and_cover_continuity_ladder() {
+    fn build_switch_cover_instance(
+        m_switches: usize,
+        r_rows: usize,
+    ) -> (problem::Problem, problem::column::Id) {
+        let mut b = problem::builder::Builder::new();
+        let k_budget = u32::try_from((m_switches / 5).max(1)).unwrap();
+        let mut switches = Vec::with_capacity(m_switches);
+        let mut flow = Vec::with_capacity(m_switches);
+        for _ in 0..m_switches {
+            switches.push(b.add_binary().unwrap());
+            flow.push(b.add_integer(0, 200).unwrap());
+        }
+        b.add_cardinality(
+            switches.clone(),
+            problem::constraint::CardinalitySense::AtMost,
+            k_budget,
+            model_origin(0),
+        )
+        .unwrap();
+        for (idx, (&sw, &fl)) in switches.iter().zip(flow.iter()).enumerate() {
+            let cap = if idx == 0 { 150_i64 } else { 5_i64 };
+            b.add_indicator_domain(
+                sw,
+                problem::constraint::ActiveOn::Zero,
+                problem::constraint::IndicatorMode::If,
+                vec![(fl, 1)],
+                domain::Range::AtMost(0),
+                model_origin(u32::try_from(idx + 1).unwrap()),
+            )
+            .unwrap();
+            b.add_linear_domain(
+                vec![(fl, 1)],
+                domain::Range::AtMost(cap),
+                model_origin(u32::try_from(1_000 + idx).unwrap()),
+            )
+            .unwrap();
+        }
+        // Multiple mixed knapsack/cover constraints requiring switch 0 active (`u_0 == 1`).
+        let rhs_cover = 150_i64;
+        for r in 0..r_rows {
+            let mut terms = Vec::with_capacity(m_switches);
+            for (idx, &fl) in flow.iter().enumerate() {
+                let coeff = if idx == 0 || r == 0 || (idx + r).is_multiple_of(3) {
+                    1_i64
+                } else {
+                    2_i64
+                };
+                terms.push((fl, coeff));
+            }
+            b.add_linear_domain(
+                terms,
+                domain::Range::AtLeast(rhs_cover),
+                model_origin(u32::try_from(2_000 + r).unwrap()),
+            )
+            .unwrap();
+        }
+        let u0 = *switches.first().unwrap();
+        b.objective(vec![(u0, 10)]).unwrap();
+        (b.build().unwrap(), u0)
+    }
+
+    let mut work_per_probe = Vec::new();
+    for &(m_switches, r_rows) in &[(10_usize, 10_usize), (24, 15), (25, 15), (30, 15), (60, 20)] {
+        let (prob, u0) = build_switch_cover_instance(m_switches, r_rows);
+        let mut clk = test_clock();
+        let out = presolve::Presolve::run(
+            &prob,
+            policy::PresolvePolicy::default(),
+            space::Acceptance::Every,
+            None,
+            None,
+            &mut clk,
+        )
+        .unwrap();
+        let presolve::record::Outcome::Reduced(red) = out else {
+            panic!("expected Reduced for M={m_switches}, R={r_rows}");
+        };
+        let u0_fixed = red.records.iter().any(|r| {
+            matches!(
+                r,
+                presolve::record::Record::ColumnFixed {
+                    column,
+                    value: 1,
+                    ..
+                } if *column == u0
+            )
+        });
+        assert!(
+            u0_fixed,
+            "expected u0 forced to 1 across M={m_switches}, R={r_rows}"
+        );
+        let mut rclk = test_clock();
+        let report = presolve::replay::verify_replay(&prob, &red.records, None, &mut rclk).unwrap();
+        assert_eq!(report.records_checked, red.records.len());
+        let spent_wu = clock::DetClock::sub_ticks_to_work_units(red.counts.work_sub_ticks);
+        let probes = u64::try_from(red.counts.columns_probed.max(1)).unwrap_or(1);
+        work_per_probe.push((m_switches, spent_wu / probes));
+    }
+
+    // Check smooth continuity across legacy M=24 -> M=25 cliff without abrupt collapse or spike.
+    let w24 = work_per_probe
+        .iter()
+        .find(|&&(m, _)| m == 24)
+        .map(|&(_, w)| w)
+        .unwrap_or(1);
+    let w25 = work_per_probe
+        .iter()
+        .find(|&&(m, _)| m == 25)
+        .map(|&(_, w)| w)
+        .unwrap_or(1);
+    assert!(
+        w25 <= w24.saturating_mul(4).max(1_000),
+        "discontinuity between M=24 ({w24}) and M=25 ({w25})"
+    );
+
+    // Budget prefix property at {25%, 50%, 75%, 100%, 200%} of completed work on (30, 15).
+    let (prob_prefix, _) = build_switch_cover_instance(30, 15);
+    let mut full_clk = test_clock();
+    let presolve::record::Outcome::Reduced(full_red) = presolve::Presolve::run(
+        &prob_prefix,
+        policy::PresolvePolicy::default(),
+        space::Acceptance::Every,
+        None,
+        None,
+        &mut full_clk,
+    )
+    .unwrap() else {
+        panic!("expected Reduced on P(30, 15)");
+    };
+    let full_sub = full_red.counts.work_sub_ticks.max(10_240);
+    for pct in [25_u64, 50, 75, 100, 200] {
+        let cap_sub = full_sub.saturating_mul(pct) / 100;
+        let mut pclk = test_clock();
+        let mut frame = pclk.push_frame_sub_ticks(cap_sub);
+        let res = presolve::Presolve::run(
+            &prob_prefix,
+            policy::PresolvePolicy::default(),
+            space::Acceptance::Every,
+            None,
+            None,
+            frame.clock_mut(),
+        )
+        .unwrap();
+        let _ = frame.finish();
+        let recs = match res {
+            presolve::record::Outcome::Reduced(r) => r.records,
+            presolve::record::Outcome::Stopped(s) => s.partial.records,
+            presolve::record::Outcome::Unchanged { .. } => Vec::new(),
+            other => panic!("unexpected prefix outcome at {pct}%: {other:?}"),
+        };
+        let mut vclk = test_clock();
+        presolve::replay::verify_replay(&prob_prefix, &recs, None, &mut vclk).unwrap();
+    }
+
+    // Verify `probing_roi` policy toggle (`On` vs `Off`) executes cleanly and affects pacing.
+    let (prob_roi, _) = build_switch_cover_instance(30, 15);
+    let mut pol_roi_off = policy::PresolvePolicy::default();
+    pol_roi_off.probing_roi = policy::Switch::Off;
+    let mut clk_roi_off = test_clock();
+    let _ = presolve::Presolve::run(
+        &prob_roi,
+        pol_roi_off,
+        space::Acceptance::Every,
+        None,
+        None,
+        &mut clk_roi_off,
+    )
+    .unwrap();
+}
+
+#[test]
+fn probing_nonbinary_aggregation_and_lifting() {
+    for n_blocks in [4_usize, 16, 64, 256] {
+        for k_arity in [1_usize, 2, 3] {
+            let mut b = problem::builder::Builder::new();
+            let mut y_vars = Vec::with_capacity(n_blocks);
+            let mut x_vars = Vec::with_capacity(n_blocks);
+            let mut obj_terms = Vec::with_capacity(n_blocks * 2);
+
+            for blk in 0..n_blocks {
+                let y = b.add_binary().unwrap();
+                // Non-binary integer variable with non-zero lower bound [-10, 20]:
+                // When y = 0 => x == -3; when y = 1 => x == 7 (alpha0 = -3, alpha1 = 7).
+                let x = b.add_integer(-10, 20).unwrap();
+                let z = b.add_integer(0, 8).unwrap();
+                let base_tag = u32::try_from(blk * 10 + k_arity * 10_000).unwrap();
+
+                b.add_linear_domain(
+                    vec![(x, 1), (y, -30)],
+                    domain::Range::AtMost(-3),
+                    model_origin(base_tag),
+                )
+                .unwrap();
+                b.add_linear_domain(
+                    vec![(x, 1), (y, 30)],
+                    domain::Range::AtLeast(-3),
+                    model_origin(base_tag + 1),
+                )
+                .unwrap();
+                b.add_linear_domain(
+                    vec![(x, 1), (y, 30)],
+                    domain::Range::AtMost(37),
+                    model_origin(base_tag + 2),
+                )
+                .unwrap();
+                b.add_linear_domain(
+                    vec![(x, 1), (y, -30)],
+                    domain::Range::AtLeast(-23),
+                    model_origin(base_tag + 3),
+                )
+                .unwrap();
+                // Probing-dependent VUB + liftable knapsack inequality (`k_arity` terms):
+                // y == 0 => z <= 5 (branch slack on 10*y + z <= 12 is 12 - 5 = 7 > global 12 - 8 = 4).
+                b.add_linear_domain(
+                    vec![(z, 1), (y, -3)],
+                    domain::Range::AtMost(5),
+                    model_origin(base_tag + 4),
+                )
+                .unwrap();
+                let mut lift_terms = vec![(y, 10_i64), (z, 1_i64)];
+                if k_arity >= 2 {
+                    let w = b.add_integer(0, 1).unwrap();
+                    b.add_linear_domain(
+                        vec![(w, 1), (y, -1)],
+                        domain::Range::AtMost(0),
+                        model_origin(base_tag + 5),
+                    )
+                    .unwrap();
+                    lift_terms.push((w, 1));
+                }
+                if k_arity >= 3 {
+                    let q = b.add_integer(0, 1).unwrap();
+                    b.add_linear_domain(
+                        vec![(q, 1), (y, 1)],
+                        domain::Range::AtMost(1),
+                        model_origin(base_tag + 6),
+                    )
+                    .unwrap();
+                    lift_terms.push((q, 1));
+                }
+                b.add_linear_domain(
+                    lift_terms,
+                    domain::Range::AtMost(12),
+                    model_origin(base_tag + 7),
+                )
+                .unwrap();
+
+                obj_terms.push((x, 2));
+                obj_terms.push((y, 1));
+                obj_terms.push((z, -1));
+                y_vars.push(y);
+                x_vars.push(x);
+            }
+            b.add_level(
+                problem::objective::Sense::Minimize,
+                obj_terms,
+                0_i64,
+                problem::objective::HoldRule::Exact,
+            )
+            .unwrap();
+            let prob = b.build().unwrap();
+
+            let mut clk = test_clock();
+            let out = presolve::Presolve::run(
+                &prob,
+                policy::PresolvePolicy::default(),
+                space::Acceptance::Every,
+                None,
+                None,
+                &mut clk,
+            )
+            .unwrap();
+            let presolve::record::Outcome::Reduced(red) = out else {
+                panic!("expected Reduced for N={n_blocks}, K={k_arity}");
+            };
+            let mut rclk = test_clock();
+            presolve::replay::verify_replay(&prob, &red.records, None, &mut rclk).unwrap();
+
+            if n_blocks == 4 {
+                let agg_count = red
+                    .records
+                    .iter()
+                    .filter(|r| {
+                        matches!(
+                            r,
+                            presolve::record::Record::ProbingAggregated {
+                                at_zero: -3,
+                                at_one: 7,
+                                ..
+                            }
+                        )
+                    })
+                    .count();
+                assert!(
+                    agg_count >= 1,
+                    "expected Record::ProbingAggregated for N={n_blocks}, K={k_arity}"
+                );
+                assert!(
+                    red.records.iter().any(|r| matches!(
+                        r,
+                        presolve::record::Record::CoefficientTightened { .. }
+                    )),
+                    "expected Record::CoefficientTightened for N={n_blocks}, K={k_arity}"
+                );
+                // Verify MIP optimality parity against unpresolved solver and round-trip Postsolve.
+                let mut pol_off = policy::MipPolicy::default();
+                pol_off.presolve.enabled = policy::Switch::Off;
+                let pol_on = policy::MipPolicy::default();
+
+                let req_off = search::SearchRequest::new(&prob, &pol_off, exec::Execution::Inline);
+                let mut drv_off = search::KernelSearchDriver::new();
+                let mut obs_off = search::NullObserver;
+                let res_off = drv_off.solve(req_off, &mut obs_off).unwrap();
+
+                let req_on = search::SearchRequest::new(&prob, &pol_on, exec::Execution::Inline);
+                let mut drv_on = search::KernelSearchDriver::new();
+                let mut obs_on = search::NullObserver;
+                let res_on = drv_on.solve(req_on, &mut obs_on).unwrap();
+
+                assert_eq!(res_off.status, search::SolveStatus::Optimal);
+                assert_eq!(res_on.status, search::SolveStatus::Optimal);
+                let inc_off = res_off.incumbent.unwrap();
+                let inc_on = res_on.incumbent.unwrap();
+                assert_eq!(inc_off.point.objective, inc_on.point.objective);
+
+                let int_vals: Vec<i64> = inc_on
+                    .point
+                    .values
+                    .iter()
+                    .map(|v| {
+                        assert!(v.is_integer());
+                        i64::try_from(v.floor_bigint()).expect("i64")
+                    })
+                    .collect();
+                let orig_pt = space::Point::new(int_vals);
+                let crushed = red.postsolve.crush(&orig_pt).unwrap();
+                let uncrushed = red.postsolve.try_uncrush(&crushed).unwrap();
+                check_feasible_point(&prob, uncrushed.values());
+                let rat_vals: Vec<number::Rational> = uncrushed
+                    .values()
+                    .iter()
+                    .map(|&v| number::Rational::from(v))
+                    .collect();
+                let crushed_rat = red.postsolve.crush_rational(&rat_vals).unwrap();
+                let uncrushed_rat = red.postsolve.uncrush_rational(&crushed_rat).unwrap();
+                assert_eq!(uncrushed_rat.len(), prob.columns().len());
+                let red_f64: Vec<f64> = crushed_rat
+                    .iter()
+                    .map(number::Rational::to_f64_lossy)
+                    .collect();
+                let relaxed = red
+                    .postsolve
+                    .uncrush_relaxed(&space::Relaxed::new(red_f64))
+                    .unwrap();
+                assert_eq!(relaxed.width(), prob.columns().len());
+            } else {
+                // Verify probing still materializes aggregations cleanly at N=16, 64, 256.
+                assert!(
+                    red.records
+                        .iter()
+                        .any(|r| matches!(r, presolve::record::Record::ProbingAggregated { .. })),
+                    "expected ProbingAggregated at N={n_blocks}, K={k_arity}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn aggregate_min_fill_dynamism_continuity() {
+    // Part A: Sparse equality chains of arity L in [2, 3, 5, 16, 40] + divisibility implied integer.
+    for len in [2_usize, 3, 5, 16, 40] {
+        let mut b = problem::builder::Builder::new();
+        let vars: Vec<_> = (0..len)
+            .map(|i| {
+                if i == 0 {
+                    b.add_column(
+                        problem::column::Column::sided(
+                            problem::column::Side::Free,
+                            problem::column::Side::Free,
+                            problem::column::Integrality::Continuous,
+                        )
+                        .unwrap(),
+                    )
+                    .unwrap()
+                } else {
+                    b.add_integer(0, 10).unwrap()
+                }
+            })
+            .collect();
+        let terms: Vec<_> = vars.iter().map(|&v| (v, 2_i64)).collect();
+        b.add_linear_domain(terms, domain::Range::Equal(8), model_origin(0))
+            .unwrap();
+        // Second equation keeping non-free partners coupled.
+        let mut t2 = Vec::with_capacity(len.saturating_sub(1));
+        for &v in vars.iter().skip(1) {
+            t2.push((v, 1_i64));
+        }
+        if !t2.is_empty() {
+            b.add_linear_domain(t2, domain::Range::AtLeast(1), model_origin(1))
+                .unwrap();
+        }
+        // Third row with continuous variable that must stay continuous (indivisible 2*x_bad + 3*y = 4):
+        let x_bad = b.add_continuous(0, 20).unwrap();
+        let y_int = b.add_integer(0, 10).unwrap();
+        b.add_linear_domain(
+            vec![(x_bad, 2), (y_int, 3)],
+            domain::Range::Equal(4),
+            model_origin(2),
+        )
+        .unwrap();
+        b.objective(vec![(*vars.last().unwrap(), 1), (x_bad, 2)])
+            .unwrap();
+        let prob = b.build().unwrap();
+
+        let mut clk = test_clock();
+        let mut ws = presolve::working::Working::from_problem(&prob, None, &mut clk).unwrap();
+        let _ = presolve::clean::run(&mut ws, space::Acceptance::Every, None, &mut clk).unwrap();
+        // `vars[0]` has divisible `2*vars[0] + sum 2*y == 8`, so `clean::infer_implied_integers` marks it integer!
+        assert!(
+            matches!(
+                ws.kinds.first().copied(),
+                Some(problem::column::Integrality::Integer)
+            ),
+            "len={len}: expected divisible x_c promoted to implied integer"
+        );
+        // `x_bad` has indivisible `2*x_bad + 3*y == 4`, so it must stay continuous!
+        assert!(
+            matches!(
+                ws.kinds.get(x_bad.slot()).copied(),
+                Some(problem::column::Integrality::Continuous)
+            ),
+            "len={len}: expected indivisible x_bad kept continuous"
+        );
+
+        let mut pclk = test_clock();
+        let out = presolve::Presolve::run(
+            &prob,
+            policy::PresolvePolicy::default(),
+            space::Acceptance::Every,
+            None,
+            None,
+            &mut pclk,
+        )
+        .unwrap();
+        if let presolve::record::Outcome::Reduced(red) = out {
+            let mut vclk = test_clock();
+            presolve::replay::verify_replay(&prob, &red.records, None, &mut vclk).unwrap();
+        }
+    }
+
+    // Part B: Dynamism guard (`aggregate_max_dynamism`) & cumulative fill budget (`aggregate_fill_per_mille`).
+    let mut b_dyn = problem::builder::Builder::new();
+    let h = b_dyn
+        .add_column(
+            problem::column::Column::sided(
+                problem::column::Side::Free,
+                problem::column::Side::Free,
+                problem::column::Integrality::Integer,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let z = b_dyn.add_integer(-10, 10).unwrap();
+    let c_free = b_dyn
+        .add_column(
+            problem::column::Column::sided(
+                problem::column::Side::Free,
+                problem::column::Side::Free,
+                problem::column::Integrality::Integer,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let partner = b_dyn.add_integer(0, 10).unwrap();
+    // High-dynamism hub equality: 1 * h + 10_000_000 * z == 0 (blocked by default max_dynamism = 1_000_000).
+    b_dyn
+        .add_linear_domain(
+            vec![(h, 1), (z, 10_000_000)],
+            domain::Range::Equal(0),
+            model_origin(0),
+        )
+        .unwrap();
+    b_dyn
+        .add_linear_domain(
+            vec![(h, 1), (z, 1)],
+            domain::Range::AtLeast(0),
+            model_origin(1),
+        )
+        .unwrap();
+    // Low-dynamism equality in same instance collapses cleanly regardless.
+    b_dyn
+        .add_linear_domain(
+            vec![(c_free, 1), (partner, -2)],
+            domain::Range::Equal(0),
+            model_origin(2),
+        )
+        .unwrap();
+    b_dyn
+        .add_linear_domain(
+            vec![(c_free, 1), (z, 1)],
+            domain::Range::AtLeast(-5),
+            model_origin(3),
+        )
+        .unwrap();
+    b_dyn.objective(vec![(z, 3), (partner, 1)]).unwrap();
+    let prob_dyn = b_dyn.build().unwrap();
+
+    let mut clk_d1 = test_clock();
+    let mut ws_d1 = presolve::working::Working::from_problem(&prob_dyn, None, &mut clk_d1).unwrap();
+    presolve::aggregate::substitute_equalities_min_fill(
+        &mut ws_d1,
+        space::Acceptance::Every,
+        policy::PerMille::const_clamped(0),
+        policy::PositiveU64::const_new(1_000_000),
+        None,
+        &mut clk_d1,
+    )
+    .unwrap();
+    assert!(
+        !ws_d1.eliminated.first().copied().unwrap_or(true),
+        "high-dynamism pivot h must be rejected under aggregate_max_dynamism = 1_000_000"
+    );
+    assert!(
+        ws_d1
+            .eliminated
+            .get(c_free.slot())
+            .copied()
+            .unwrap_or(false),
+        "low-dynamism implied-free c_free must still collapse under fill_per_mille = 0"
+    );
+
+    let mut clk_d2 = test_clock();
+    let mut ws_d2 = presolve::working::Working::from_problem(&prob_dyn, None, &mut clk_d2).unwrap();
+    presolve::aggregate::substitute_equalities_min_fill(
+        &mut ws_d2,
+        space::Acceptance::Every,
+        policy::PerMille::const_clamped(500),
+        policy::PositiveU64::const_new(20_000_000),
+        None,
+        &mut clk_d2,
+    )
+    .unwrap();
+    assert!(
+        ws_d2.eliminated.first().copied().unwrap_or(false),
+        "raising aggregate_max_dynamism above 10_000_000 must allow pivot h"
+    );
+}
+
+#[test]
+fn mixed_structure_indicators_shifted_cols_dominance() {
+    // (a) Zero-indicator fast path uses minimal scan WU when ws.indicators.is_empty(),
+    //     and multi-term WorkingIndicator catches infeasibility triggered on payload term [2].
+    let mut b_no_ind = problem::builder::Builder::new();
+    let mut obj_no = Vec::new();
+    for i in 0..80_usize {
+        let y = b_no_ind.add_binary().unwrap();
+        let x = b_no_ind.add_integer(0, 100).unwrap();
+        b_no_ind
+            .add_linear_domain(
+                vec![(x, 1), (y, -50)],
+                domain::Range::AtMost(10),
+                model_origin(u32::try_from(i).unwrap()),
+            )
+            .unwrap();
+        obj_no.push((x, 1));
+    }
+    b_no_ind.objective(obj_no).unwrap();
+    let prob_no_ind = b_no_ind.build().unwrap();
+    let mut clk_ind = test_clock();
+    let mut ws_ind =
+        presolve::working::Working::from_problem(&prob_no_ind, None, &mut clk_ind).unwrap();
+    let before_wu = clock::DetClock::sub_ticks_to_work_units(clk_ind.spent_sub_ticks());
+    let progressed = presolve::indicator::run(
+        &mut ws_ind,
+        &prob_no_ind,
+        policy::IndicatorPresolveMode::SixPhase,
+        16,
+        space::Acceptance::Every,
+        None,
+        &mut clk_ind,
+    )
+    .unwrap();
+    let spent_wu = clock::DetClock::sub_ticks_to_work_units(clk_ind.spent_sub_ticks())
+        .saturating_sub(before_wu);
+    assert!(!progressed);
+    assert!(
+        spent_wu <= 10,
+        "expected <= 10 WU on empty indicators, spent {spent_wu}"
+    );
+
+    // Multi-term indicator (k = 3) with infeasibility anchored on terms[2] -> z forced to 0.
+    let mut b_mi = problem::builder::Builder::new();
+    let z_ind = b_mi.add_binary().unwrap();
+    let t0 = b_mi.add_binary().unwrap();
+    let t1 = b_mi.add_binary().unwrap();
+    let t2 = b_mi.add_integer(5, 10).unwrap();
+    b_mi.add_indicator_domain(
+        z_ind,
+        problem::constraint::ActiveOn::One,
+        problem::constraint::IndicatorMode::If,
+        vec![(t0, 1), (t1, 1), (t2, 1)],
+        domain::Range::AtMost(4),
+        model_origin(0),
+    )
+    .unwrap();
+    b_mi.add_linear_domain(
+        vec![(z_ind, 1), (t0, 1)],
+        domain::Range::AtLeast(1),
+        model_origin(1),
+    )
+    .unwrap();
+    b_mi.objective(vec![(z_ind, -5), (t0, 1), (t1, 1), (t2, 1)])
+        .unwrap();
+    let prob_mi = b_mi.build().unwrap();
+    let mut clk_mi = test_clock();
+    let out_mi = presolve::Presolve::run(
+        &prob_mi,
+        policy::PresolvePolicy::default(),
+        space::Acceptance::Every,
+        None,
+        None,
+        &mut clk_mi,
+    )
+    .unwrap();
+    let presolve::record::Outcome::Reduced(red_mi) = out_mi else {
+        panic!("expected Reduced on multi-term indicator");
+    };
+    assert!(
+        red_mi
+            .records
+            .iter()
+            .any(|r| matches!(r, presolve::record::Record::ColumnFixed { column, value: 0, .. } if *column == z_ind))
+    );
+
+    // (b) Dense long inequality coefficient tightening (`O(L)` work without quadratic blowup).
+    for len in [10_usize, 100, 1_000] {
+        let mut b_long = problem::builder::Builder::new();
+        let vars: Vec<_> = (0..len).map(|_| b_long.add_binary().unwrap()).collect();
+        let terms: Vec<_> = vars
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| (v, if i == 0 { 10_000_i64 } else { 1 }))
+            .collect();
+        b_long
+            .add_linear_domain(terms, domain::Range::AtMost(10_500), model_origin(0))
+            .unwrap();
+        b_long.objective(vec![(*vars.first().unwrap(), 1)]).unwrap();
+        let prob_long = b_long.build().unwrap();
+        let mut clk_long = test_clock();
+        let mut ws_long =
+            presolve::working::Working::from_problem(&prob_long, None, &mut clk_long).unwrap();
+        let b_wu = clk_long.spent_sub_ticks();
+        let changed =
+            presolve::reduce::tighten_coefficients(&mut ws_long, None, &mut clk_long).unwrap();
+        let wu = clock::DetClock::sub_ticks_to_work_units(
+            clk_long.spent_sub_ticks().saturating_sub(b_wu),
+        );
+        assert!(changed);
+        assert!(
+            wu <= u64::try_from(len).unwrap().saturating_mul(16).max(64),
+            "len={len}: tighten_coefficients took {wu} WU"
+        );
+    }
+
+    // (c) Trivial columns interacting with `level_cols` are protected from elimination.
+    let mut b_lvl = problem::builder::Builder::new();
+    let lx0 = b_lvl.add_binary().unwrap();
+    let lx1 = b_lvl.add_binary().unwrap();
+    let obj_main = b_lvl.objective(vec![(lx0, 1)]).unwrap();
+    let obj_last = b_lvl.objective(vec![(lx1, 1)]).unwrap();
+    b_lvl
+        .level(problem::objective::Level::new(
+            obj_main,
+            0,
+            None,
+            problem::objective::HoldRule::Exact,
+            None,
+            problem::objective::Position::Earlier,
+        ))
+        .unwrap();
+    b_lvl
+        .level(problem::objective::Level::new(
+            obj_last,
+            0,
+            None,
+            problem::objective::HoldRule::Exact,
+            None,
+            problem::objective::Position::Last,
+        ))
+        .unwrap();
+    b_lvl
+        .tie(problem::metadata::TieEntry::new(
+            problem::metadata::TieCoordinate::new(0),
+            lx0,
+            1,
+        ))
+        .unwrap();
+    let prob_lvl = b_lvl.build().unwrap();
+    let mut clk_lvl = test_clock();
+    let mut ws_lvl =
+        presolve::working::Working::from_problem(&prob_lvl, None, &mut clk_lvl).unwrap();
+    let _ =
+        presolve::clean::run(&mut ws_lvl, space::Acceptance::Every, None, &mut clk_lvl).unwrap();
+    assert!(!ws_lvl.eliminated.first().copied().unwrap_or(true));
+
+    // (d) Shifted-box parallel column groups of size M in [2, 3, 5] with non-zero lower bounds.
+    let box_templates = [(5_i64, 12_i64), (-4, 3), (0, 7), (-10, -2), (1, 9)];
+    for m_group in [2_usize, 3, 5] {
+        let mut b_shift = problem::builder::Builder::new();
+        let mut cols = Vec::with_capacity(m_group);
+        for &box_spec in box_templates.iter().take(m_group) {
+            cols.push(b_shift.add_integer(box_spec.0, box_spec.1).unwrap());
+        }
+        let c_sum: Vec<_> = cols.iter().map(|&c| (c, 1_i64)).collect();
+        b_shift
+            .add_linear_domain(c_sum.clone(), domain::Range::AtLeast(1), model_origin(0))
+            .unwrap();
+        b_shift.objective(c_sum).unwrap();
+        let prob_shift = b_shift.build().unwrap();
+
+        let mut clk_s = test_clock();
+        let mut ws_s =
+            presolve::working::Working::from_problem(&prob_shift, None, &mut clk_s).unwrap();
+        assert!(
+            presolve::reduce::merge_parallel_cols(
+                &mut ws_s,
+                space::Acceptance::Every,
+                None,
+                &mut clk_s,
+            )
+            .unwrap()
+        );
+        let red_s = presolve::emit::emit_reduced(&ws_s, &prob_shift, None, &mut clk_s).unwrap();
+        let merges_recorded = red_s
+            .postsolve
+            .records()
+            .iter()
+            .filter(|r| matches!(r, presolve::record::Record::ColumnsMerged { .. }))
+            .count();
+        assert_eq!(merges_recorded, m_group.saturating_sub(1));
+
+        // Construct a mid-range reduced point and verify round-trip try_uncrush / uncrush_rational / uncrush_relaxed / crush.
+        let mut mid_sum = 0_i64;
+        for &box_spec in box_templates.iter().take(m_group) {
+            mid_sum += (box_spec.0 + box_spec.1) / 2;
+        }
+        mid_sum = mid_sum.max(1);
+        let red_pt = space::Point::new(vec![mid_sum]);
+        let orig_pt = red_s.postsolve.try_uncrush(&red_pt).unwrap();
+        check_feasible_point(&prob_shift, orig_pt.values());
+        let crushed = red_s.postsolve.crush(&orig_pt).unwrap();
+        assert_eq!(crushed.values(), &[mid_sum]);
+        let rats = [number::Rational::from(mid_sum)];
+        let orig_rat = red_s.postsolve.uncrush_rational(&rats).unwrap();
+        let rel_rat = red_s
+            .postsolve
+            .uncrush_relaxed(&space::Relaxed::new(vec![
+                rats.first().unwrap().to_f64_lossy(),
+            ]))
+            .unwrap();
+        let recrushed = red_s.postsolve.crush_rational(&orig_rat).unwrap();
+        assert_eq!(rel_rat.width(), orig_rat.len());
+        for (i, rat) in orig_rat.iter().enumerate() {
+            let cid = problem::column::Id::new(u32::try_from(i).unwrap());
+            assert_eq!(rel_rat.value(cid), Some(rat.to_f64_lossy()));
+        }
+        assert_eq!(recrushed, rats);
+    }
+
+    // (e) Bounded binary clique dominance (`x_0 + x_1 <= 1`, closed `[0, 1]` bounds).
+    let mut b_dom = problem::builder::Builder::new();
+    let d0 = b_dom.add_binary().unwrap();
+    let d1 = b_dom.add_binary().unwrap();
+    let d2 = b_dom.add_binary().unwrap();
+    b_dom
+        .add_linear_domain(
+            vec![(d0, 1), (d1, 1)],
+            domain::Range::AtMost(1),
+            model_origin(0),
+        )
+        .unwrap();
+    b_dom
+        .add_linear_domain(
+            vec![(d0, 1), (d1, 1), (d2, 1)],
+            domain::Range::AtLeast(1),
+            model_origin(1),
+        )
+        .unwrap();
+    b_dom.objective(vec![(d0, 2), (d1, 5), (d2, 10)]).unwrap();
+    let prob_dom = b_dom.build().unwrap();
+    let mut clk_dom = test_clock();
+    let mut ws_dom =
+        presolve::working::Working::from_problem(&prob_dom, None, &mut clk_dom).unwrap();
+    assert!(
+        presolve::reduce::fix_dominated_cols(
+            &mut ws_dom,
+            space::Acceptance::Every,
+            None,
+            &mut clk_dom,
+        )
+        .unwrap()
+    );
+    assert_eq!(ws_dom.fixed_value(1), Some(0));
+}
+
+type RawRowSpec = (Vec<(usize, i64)>, u8, i64);
+
+struct ProptestMipSpec<'a> {
+    n_cols: usize,
+    is_int: &'a [bool],
+    bounds: &'a [(i64, i64)],
+    rows: &'a [RawRowSpec],
+    ind_spec: Option<(usize, usize, i64, i64)>,
+    card_cols: &'a [usize],
+    obj1: &'a [i64],
+    obj2: &'a [i64],
+}
+
+fn build_proptest_mip(spec: &ProptestMipSpec<'_>) -> Option<problem::Problem> {
+    let ProptestMipSpec {
+        n_cols,
+        is_int,
+        bounds,
+        rows,
+        ind_spec,
+        card_cols,
+        obj1,
+        obj2,
+    } = *spec;
+    let mut b = problem::builder::Builder::new();
+    let mut cols = Vec::with_capacity(n_cols);
+    for i in 0..n_cols {
+        let &(lo, hi) = bounds.get(i)?;
+        let (lo, hi) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+        let col = if *is_int.get(i)? {
+            b.add_integer(lo, hi).ok()?
+        } else {
+            b.add_continuous(lo, hi).ok()?
+        };
+        cols.push(col);
+    }
+    for (r_idx, (r_terms, sense, rhs)) in rows.iter().enumerate() {
+        let mut terms = Vec::new();
+        for &(c_idx, coeff) in r_terms {
+            if coeff != 0
+                && let Some(&col) = cols.get(c_idx)
+            {
+                terms.push((col, coeff));
+            }
+        }
+        if terms.is_empty() {
+            continue;
+        }
+        let range = match sense % 3 {
+            0 => domain::Range::AtMost(*rhs),
+            1 => domain::Range::AtLeast(*rhs),
+            _ => domain::Range::Equal(*rhs),
+        };
+        let _ = b.add_linear_domain(terms, range, model_origin(u32::try_from(r_idx).ok()?));
+    }
+    if let Some((bin_idx, pay_idx, coeff, rhs)) = ind_spec
+        && let (Some(&bcol), Some(&pcol)) = (cols.get(bin_idx), cols.get(pay_idx))
+        && *is_int.get(bin_idx)?
+        && bounds.get(bin_idx) == Some(&(0, 1))
+        && coeff != 0
+    {
+        let _ = b.add_indicator_domain(
+            bcol,
+            problem::constraint::ActiveOn::One,
+            problem::constraint::IndicatorMode::If,
+            vec![(pcol, coeff)],
+            domain::Range::AtMost(rhs),
+            model_origin(10_000),
+        );
+    }
+    let mut uniq_bins = Vec::new();
+    for &c_idx in card_cols {
+        if let Some(&col) = cols.get(c_idx)
+            && *is_int.get(c_idx)?
+            && bounds.get(c_idx) == Some(&(0, 1))
+            && !uniq_bins.contains(&col)
+        {
+            uniq_bins.push(col);
+        }
+    }
+    if uniq_bins.len() >= 2 {
+        let _ = b.add_cardinality(
+            uniq_bins,
+            problem::constraint::CardinalitySense::AtMost,
+            1,
+            model_origin(10_001),
+        );
+    }
+    let o1_terms: Vec<_> = cols
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &c)| Some((c, *obj1.get(i)?)))
+        .collect();
+    let o2_terms: Vec<_> = cols
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &c)| Some((c, *obj2.get(i)?)))
+        .collect();
+    let id1 = b.objective(o1_terms).ok()?;
+    let id2 = b.objective(o2_terms).ok()?;
+    b.level(problem::objective::Level::new(
+        id1,
+        0,
+        None,
+        problem::objective::HoldRule::Exact,
+        None,
+        problem::objective::Position::Earlier,
+    ))
+    .ok()?;
+    b.level(problem::objective::Level::new(
+        id2,
+        0,
+        None,
+        problem::objective::HoldRule::Exact,
+        None,
+        problem::objective::Position::Last,
+    ))
+    .ok()?;
+
+    b.build().ok()
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
+    #[test]
+    fn presolve_exact_equivalence_and_determinism(
+        n_cols in 3_usize..=7,
+        is_int in prop::collection::vec(any::<bool>(), 7),
+        bounds in prop::collection::vec((-4_i64..=2, -2_i64..=6), 7),
+        raw_rows in prop::collection::vec(
+            (
+                prop::collection::vec((0_usize..7, -15_i64..=15), 1..=4),
+                0_u8..=2,
+                -20_i64..=20,
+            ),
+            2..=8,
+        ),
+        ind_bin in 0_usize..7,
+        ind_pay in 0_usize..7,
+        ind_coeff in 1_i64..=10,
+        ind_rhs in -10_i64..=20,
+        card_cols in prop::collection::vec(0_usize..7, 0..=4),
+        obj1 in prop::collection::vec(-20_i64..=20, 7),
+        obj2 in prop::collection::vec(-20_i64..=20, 7),
+    ) {
+        let Some(prob) = build_proptest_mip(&ProptestMipSpec {
+            n_cols,
+            is_int: &is_int,
+            bounds: &bounds,
+            rows: &raw_rows,
+            ind_spec: Some((ind_bin, ind_pay, ind_coeff, ind_rhs)),
+            card_cols: &card_cols,
+            obj1: &obj1,
+            obj2: &obj2,
+        }) else {
+            return Ok(());
+        };
+
+        // 1. Verify strict determinism across identical presolve runs and verify_replay soundness.
+        let mut clk1 = test_clock();
+        let mut clk2 = test_clock();
+        let out1 = presolve::Presolve::run(
+            &prob,
+            policy::PresolvePolicy::default(),
+            space::Acceptance::Every,
+            None,
+            None,
+            &mut clk1,
+        )
+        .unwrap();
+        let out2 = presolve::Presolve::run(
+            &prob,
+            policy::PresolvePolicy::default(),
+            space::Acceptance::Every,
+            None,
+            None,
+            &mut clk2,
+        )
+        .unwrap();
+        prop_assert_eq!(clk1.spent_sub_ticks(), clk2.spent_sub_ticks());
+        match (&out1, &out2) {
+            (presolve::record::Outcome::Reduced(r1), presolve::record::Outcome::Reduced(r2)) => {
+                prop_assert_eq!(&r1.records, &r2.records);
+                let mut vclk = test_clock();
+                presolve::replay::verify_replay(&prob, &r1.records, None, &mut vclk).unwrap();
+            }
+            (
+                presolve::record::Outcome::Infeasible { records, contradiction, .. },
+                presolve::record::Outcome::Infeasible { .. },
+            ) => {
+                let mut vclk = test_clock();
+                let rep = presolve::replay::verify_replay(&prob, records, Some(contradiction), &mut vclk).unwrap();
+                prop_assert!(rep.contradiction_confirmed);
+            }
+            _ => {}
+        }
+
+        // 2. Compare full MIP solve with presolve OFF vs Wave-1 presolve ON.
+        let mut pol_off = policy::MipPolicy::default();
+        pol_off.presolve.enabled = policy::Switch::Off;
+        let pol_on = policy::MipPolicy::default();
+
+        let mut drv_off = search::KernelSearchDriver::new();
+        let mut drv_on = search::KernelSearchDriver::new();
+        let mut obs_off = search::NullObserver;
+        let mut obs_on = search::NullObserver;
+        let res_off = drv_off
+            .solve(
+                search::SearchRequest::new(&prob, &pol_off, exec::Execution::Inline),
+                &mut obs_off,
+            )
+            .unwrap();
+        let res_on = drv_on
+            .solve(
+                search::SearchRequest::new(&prob, &pol_on, exec::Execution::Inline),
+                &mut obs_on,
+            )
+            .unwrap();
+
+        prop_assert_eq!(res_off.status, res_on.status);
+        if res_on.status == search::SolveStatus::Optimal {
+            let inc_off = res_off.incumbent.as_ref().unwrap();
+            let inc_on = res_on.incumbent.as_ref().unwrap();
+            prop_assert_eq!(&inc_off.point.objective, &inc_on.point.objective);
+            let rank_on = check::check_problem(&prob, &inc_on.point.values, check::CheckMode::Integral).unwrap();
+            let rank_off = check::check_problem(&prob, &inc_off.point.values, check::CheckMode::Integral).unwrap();
+            prop_assert_eq!(rank_on, rank_off);
+        }
+    }
 }

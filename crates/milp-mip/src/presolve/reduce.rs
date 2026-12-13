@@ -18,7 +18,8 @@ use std::collections::BTreeMap;
 
 use milp_core::{clock, domain, problem, space};
 
-use super::{math, record, working};
+use super::{aggregate, math, record, working};
+use crate::policy;
 
 const MAX_SUBSTITUTE_FILL: i128 = 12;
 const MAX_SCALED_SUBSTITUTE_FILL: i128 = 8;
@@ -93,9 +94,13 @@ pub fn tighten_coefficients(
                     }
                     lo = step.next_lower;
                     hi = step.next_upper;
-                    if let Some(next_span) = math::Span::over(&terms, &ws.boxes, &ws.opens) {
+                    let open = ws.opens.get(slot as usize).copied().unwrap_or_default();
+                    if !span.adjust_term_coeff(coeff, step.new_coeff, bounds, open)
+                        && let Some(next_span) = math::Span::over(&terms, &ws.boxes, &ws.opens)
+                    {
                         span = next_span;
                     }
+                    debug_assert_eq!(math::Span::over(&terms, &ws.boxes, &ws.opens), Some(span));
                     sweep_changed = true;
                     changed = true;
                     ws.counts.coeffs_tightened = ws.counts.coeffs_tightened.saturating_add(1);
@@ -282,10 +287,7 @@ fn absorb_parallel_row(
     k_row.lower = next_lo;
     k_row.upper = next_hi;
 
-    if let Some(o_mut) = ws.rows.get_mut(other_idx) {
-        o_mut.live = false;
-        ws.counts.rows_removed = ws.counts.rows_removed.saturating_add(1);
-    }
+    ws.retire_row(other_idx);
     if let (Some(into), Some(absorbed)) = (keeper_id, other_id) {
         ws.records
             .push(record::Record::RowMerged { into, absorbed });
@@ -305,80 +307,19 @@ pub fn substitute_equalities(
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Result<bool, record::Contradiction> {
-    if matches!(acceptance, space::Acceptance::Refusing) {
-        return Ok(false);
-    }
-    let mut progress = false;
-    let mut degrees = LiveDegreeMemo::new(ws.boxes.len());
-
-    for r_idx in 0..ws.rows.len() {
-        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
-            return Ok(progress);
-        }
-        let Some(row) = ws.rows.get(r_idx).cloned() else {
-            continue;
-        };
-        if !row.live
-            || row.guard == working::Guard::Protected
-            || row.shadow_of_indicator.is_some()
-            || row.terms.len() < 2
-        {
-            continue;
-        }
-        let (Some(lo), Some(hi)) = (row.lower, row.upper) else {
-            continue;
-        };
-        if lo != hi {
-            continue;
-        }
-        clock.record(
-            clock::CounterFamily::Scan,
-            u64::try_from(row.terms.len()).unwrap_or(u64::MAX),
-        );
-
-        let Some(choice) = select_pivot_candidate(ws, r_idx, &row.terms, lo, &mut degrees, clock)
-        else {
-            continue;
-        };
-        degrees.invalidate();
-        let applied = match choice {
-            PivotChoice::Implied(formula) => apply_formula_substitution(
-                ws,
-                r_idx,
-                row.orig_id,
-                formula,
-                SubstitutionRecordKind::Equality,
-                clock,
-            )?,
-            PivotChoice::SingletonBound(formula) => apply_singleton_bound_substitution(
-                ws,
-                r_idx,
-                row.orig_id,
-                &row.terms,
-                lo,
-                formula,
-                clock,
-            )?,
-        };
-        if applied {
-            progress = true;
-        }
-    }
-
-    if !clock::CancelToken::any_cancelled(cancel) && !clock.is_frame_expired() {
-        progress |= fold_continuous_inequalities(ws, acceptance, cancel, clock)?;
-    }
-
-    Ok(progress)
-}
-
-enum PivotChoice {
-    Implied(working::Formula),
-    SingletonBound(working::Formula),
+    let policy = policy::PresolvePolicy::default();
+    aggregate::substitute_equalities_min_fill(
+        ws,
+        acceptance,
+        policy.aggregate_fill_per_mille,
+        policy.aggregate_max_dynamism,
+        cancel,
+        clock,
+    )
 }
 
 #[derive(Clone, Copy)]
-enum SubstitutionRecordKind {
+pub(super) enum SubstitutionRecordKind {
     Equality,
     SlackFold,
     BoundSingleton,
@@ -424,14 +365,14 @@ fn substitution_preserves_sparsity(row_len: usize, deg: usize, max_net_fill: i12
 /// when a substitution rewrites rows. Each rewrite advances `epoch`, which invalidates every
 /// cached degree in `O(1)`; between rewrites a column that is a candidate in many equality
 /// rows is counted once instead of once per row.
-struct LiveDegreeMemo {
+pub(super) struct LiveDegreeMemo {
     epoch: u32,
     stamps: Vec<u32>,
     degrees: Vec<usize>,
 }
 
 impl LiveDegreeMemo {
-    fn new(num_cols: usize) -> Self {
+    pub(super) fn new(num_cols: usize) -> Self {
         Self {
             epoch: 1,
             stamps: vec![0; num_cols],
@@ -439,7 +380,7 @@ impl LiveDegreeMemo {
         }
     }
 
-    fn invalidate(&mut self) {
+    pub(super) fn invalidate(&mut self) {
         if let Some(next) = self.epoch.checked_add(1) {
             self.epoch = next;
         } else {
@@ -448,7 +389,7 @@ impl LiveDegreeMemo {
         }
     }
 
-    fn degree(&mut self, ws: &working::Working, idx: usize, slot: u32) -> usize {
+    pub(super) fn degree(&mut self, ws: &working::Working, idx: usize, slot: u32) -> usize {
         if self.stamps.get(idx) == Some(&self.epoch)
             && let Some(&deg) = self.degrees.get(idx)
         {
@@ -476,97 +417,7 @@ fn live_degree(ws: &working::Working, idx: usize, slot: u32) -> usize {
     })
 }
 
-fn select_pivot_candidate(
-    ws: &working::Working,
-    pivot_row_idx: usize,
-    terms: &[(u32, i64)],
-    rhs_eq: i128,
-    degrees: &mut LiveDegreeMemo,
-    clock: &mut clock::DetClock,
-) -> Option<PivotChoice> {
-    let mut best_implied: Option<(bool, i64, usize, working::Formula)> = None;
-    let mut best_singleton: Option<(bool, i64, working::Formula)> = None;
-
-    for &(slot, a_k) in terms {
-        if clock.is_frame_expired() {
-            break;
-        }
-        if a_k == 0 {
-            continue;
-        }
-        let Ok(idx) = usize::try_from(slot) else {
-            continue;
-        };
-        if ws.eliminated.get(idx).copied().unwrap_or(true)
-            || ws.col_guards.get(idx).copied() == Some(working::Guard::Protected)
-            || ws.level_cols.get(idx).copied().unwrap_or(false)
-            || has_live_indicator_or_card(ws, idx)
-        {
-            continue;
-        }
-        let Some(kind) = ws.kinds.get(idx).copied() else {
-            continue;
-        };
-        let is_int = matches!(kind, problem::column::Integrality::Integer);
-        let inc_len = ws.row_inc.get(idx).map_or(0, Vec::len);
-        clock.record(
-            clock::CounterFamily::Detection,
-            u64::try_from(inc_len.div_ceil(8).max(1)).unwrap_or(1),
-        );
-        let deg = degrees.degree(ws, idx, slot);
-        if deg == 0 {
-            continue;
-        }
-
-        let max_fill = if a_k.unsigned_abs() == 1 {
-            MAX_SUBSTITUTE_FILL
-        } else {
-            MAX_SCALED_SUBSTITUTE_FILL
-        };
-        if substitution_preserves_sparsity(terms.len(), deg, max_fill)
-            && let Some(formula) = build_formula(ws, slot, a_k, rhs_eq, terms, is_int)
-        {
-            clock.record(
-                clock::CounterFamily::Detection,
-                u64::try_from(inc_len.div_ceil(8).max(1)).unwrap_or(1),
-            );
-            if pivot_implied_free(ws, slot, a_k, rhs_eq, terms, is_int)
-                || is_implied_free_with_incident_witnesses(ws, pivot_row_idx, &formula, idx)
-            {
-                let scaled = formula.denom > 1;
-                let key = (scaled, formula.denom, deg, slot);
-                if best_implied
-                    .as_ref()
-                    .is_none_or(|b| (b.0, b.1, b.2, b.3.column) > key)
-                {
-                    best_implied = Some((scaled, formula.denom, deg, formula));
-                }
-                continue;
-            }
-        }
-
-        if best_implied.is_none()
-            && deg == 1
-            && is_zero_cost(ws, slot)
-            && let Some(formula) = build_formula(ws, slot, a_k, rhs_eq, terms, is_int)
-        {
-            let scaled = formula.denom > 1;
-            let key = (scaled, formula.denom, slot);
-            if best_singleton
-                .as_ref()
-                .is_none_or(|b| (b.0, b.1, b.2.column) > key)
-            {
-                best_singleton = Some((scaled, formula.denom, formula));
-            }
-        }
-    }
-
-    best_implied
-        .map(|(_, _, _, f)| PivotChoice::Implied(f))
-        .or_else(|| best_singleton.map(|(_, _, f)| PivotChoice::SingletonBound(f)))
-}
-
-fn is_implied_free_with_incident_witnesses(
+pub(super) fn is_implied_free_with_incident_witnesses(
     ws: &working::Working,
     pivot_row_idx: usize,
     formula: &working::Formula,
@@ -589,13 +440,13 @@ fn is_implied_free_with_incident_witnesses(
     })
 }
 
-fn is_zero_cost(ws: &working::Working, slot: u32) -> bool {
+pub(super) fn is_zero_cost(ws: &working::Working, slot: u32) -> bool {
     ws.objectives
         .iter()
         .all(|obj| obj.terms.get(&slot).copied().unwrap_or(0) == 0)
 }
 
-fn pivot_implied_free(
+pub(super) fn pivot_implied_free(
     ws: &working::Working,
     slot: u32,
     a_k: i64,
@@ -691,7 +542,7 @@ fn pivot_implied_free(
     lo_ok && hi_ok
 }
 
-fn build_formula(
+pub(super) fn build_formula(
     ws: &working::Working,
     pivot: u32,
     a_k: i64,
@@ -766,7 +617,7 @@ fn build_formula(
     })
 }
 
-fn apply_singleton_bound_substitution(
+pub(super) fn apply_singleton_bound_substitution(
     ws: &mut working::Working,
     pivot_row_idx: usize,
     pivot_row_id: Option<problem::constraint::Id>,
@@ -842,11 +693,10 @@ fn apply_singleton_bound_substitution(
         return Ok(false);
     }
     if let Some(row_mut) = ws.rows.get_mut(pivot_row_idx) {
-        row_mut.terms = remaining;
         row_mut.lower = new_lo;
         row_mut.upper = new_hi;
     }
-    ws.mark_row_dirty(pivot_row_idx);
+    ws.replace_row_terms(pivot_row_idx, remaining);
 
     if let Some(elim) = ws.eliminated.get_mut(idx) {
         *elim = true;
@@ -871,6 +721,27 @@ fn apply_formula_substitution(
     pivot_row_id: Option<problem::constraint::Id>,
     formula: working::Formula,
     record_kind: SubstitutionRecordKind,
+    clock: &mut clock::DetClock,
+) -> Result<bool, record::Contradiction> {
+    let mut ignored = Vec::new();
+    apply_formula_substitution_tracking(
+        ws,
+        pivot_row_idx,
+        pivot_row_id,
+        formula,
+        record_kind,
+        &mut ignored,
+        clock,
+    )
+}
+
+pub(super) fn apply_formula_substitution_tracking(
+    ws: &mut working::Working,
+    pivot_row_idx: usize,
+    pivot_row_id: Option<problem::constraint::Id>,
+    formula: working::Formula,
+    record_kind: SubstitutionRecordKind,
+    rewritten_rows: &mut Vec<usize>,
     clock: &mut clock::DetClock,
 ) -> Result<bool, record::Contradiction> {
     let pivot = formula.column;
@@ -1022,6 +893,7 @@ fn apply_formula_substitution(
 
     // Commit row rewrites.
     for (r_idx, new_terms, new_lo, new_hi) in pending_rewrites {
+        rewritten_rows.push(r_idx);
         if let Some(row_mut) = ws.rows.get_mut(r_idx) {
             row_mut.lower = new_lo;
             row_mut.upper = new_hi;
@@ -1050,10 +922,8 @@ fn apply_formula_substitution(
     }
 
     // Retire defining equality row & mark column eliminated cleanly.
-    if let Some(r_mut) = ws.rows.get_mut(pivot_row_idx) {
-        r_mut.live = false;
-        ws.counts.rows_removed = ws.counts.rows_removed.saturating_add(1);
-    }
+    rewritten_rows.push(pivot_row_idx);
+    ws.retire_row(pivot_row_idx);
     if let Some(elim) = ws.eliminated.get_mut(pivot as usize) {
         *elim = true;
         ws.counts.cols_removed = ws.counts.cols_removed.saturating_add(1);
@@ -1090,7 +960,7 @@ fn apply_formula_substitution(
     Ok(true)
 }
 
-fn fold_continuous_inequalities(
+pub(super) fn fold_continuous_inequalities(
     ws: &mut working::Working,
     acceptance: space::Acceptance,
     cancel: Option<&clock::CancelToken>,
@@ -1515,7 +1385,10 @@ pub fn merge_parallel_cols(
     let n = ws.boxes.len();
     type ColSignature = (bool, Vec<i128>, Vec<(usize, i64)>);
     let mut sig_groups: BTreeMap<ColSignature, Vec<u32>> = BTreeMap::new();
-    let live_by_col = live_row_coefficients_by_column(ws, n);
+    let live_by_col = live_row_coefficients_by_column_metered(ws, n, cancel, clock);
+    if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+        return Ok(false);
+    }
 
     for idx in 0..n {
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
@@ -1536,7 +1409,7 @@ pub fn merge_parallel_cols(
         else {
             continue;
         };
-        if !o.both_bounded() || b.lower() != 0 || b.upper() <= 0 {
+        if !o.both_bounded() || b.lower() >= b.upper() {
             continue;
         }
         let is_int = matches!(kind, problem::column::Integrality::Integer);
@@ -1584,33 +1457,50 @@ pub fn merge_parallel_cols(
         let Some(&rep) = cols.first() else {
             continue;
         };
-        let mut combined_hi = i128::from(ws.boxes.get(rep as usize).map_or(0, |b| b.upper()));
+        let Some(&rep_box) = ws.boxes.get(rep as usize) else {
+            continue;
+        };
+        let mut combined_lo = i128::from(rep_box.lower());
+        let mut combined_hi = i128::from(rep_box.upper());
         let mut absorbed_list = Vec::new();
         for &other in cols.iter().skip(1) {
-            let other_hi = ws.boxes.get(other as usize).map_or(0, |b| b.upper());
-            let Some(next_hi) = combined_hi.checked_add(i128::from(other_hi)) else {
+            let Some(&other_box) = ws.boxes.get(other as usize) else {
+                continue;
+            };
+            let other_lo = other_box.lower();
+            let other_hi = other_box.upper();
+            let (Some(next_lo), Some(next_hi)) = (
+                combined_lo.checked_add(i128::from(other_lo)),
+                combined_hi.checked_add(i128::from(other_hi)),
+            ) else {
                 break;
             };
-            if !domain::Bounds::admits(next_hi) {
+            if !domain::Bounds::admits(next_lo) || !domain::Bounds::admits(next_hi) {
                 break;
             }
+            let Ok(step_rep_lo) = i64::try_from(combined_lo) else {
+                break;
+            };
+            combined_lo = next_lo;
             combined_hi = next_hi;
-            absorbed_list.push((other, other_hi));
+            absorbed_list.push((other, other_lo, other_hi, step_rep_lo));
         }
         if absorbed_list.is_empty() {
             continue;
         }
-        let Ok(rep_hi64) = i64::try_from(combined_hi) else {
+        let (Ok(rep_lo64), Ok(rep_hi64)) = (i64::try_from(combined_lo), i64::try_from(combined_hi))
+        else {
             continue;
         };
-        let Ok(new_rep_box) = domain::Bounds::new(0, rep_hi64) else {
+        let Ok(new_rep_box) = domain::Bounds::new(rep_lo64, rep_hi64) else {
             continue;
         };
         if let Some(b) = ws.boxes.get_mut(rep as usize) {
             *b = new_rep_box;
         }
+        ws.binary_dirty = true;
 
-        for (absorbed, upper) in absorbed_list {
+        for (absorbed, absorbed_lower, absorbed_upper, rep_lower) in absorbed_list {
             // Remove absorbed column from all live linear rows & objectives cleanly (`rep` represents sum!).
             let inc = ws
                 .row_inc
@@ -1618,10 +1508,15 @@ pub fn merge_parallel_cols(
                 .cloned()
                 .unwrap_or_default();
             for r_idx in inc {
-                if let Some(row_mut) = ws.rows.get_mut(r_idx) {
-                    row_mut.terms.retain(|&(s, _)| s != absorbed);
+                if let Some(next_terms) = ws.rows.get(r_idx).map(|row| {
+                    row.terms
+                        .iter()
+                        .copied()
+                        .filter(|&(s, _)| s != absorbed)
+                        .collect::<Vec<_>>()
+                }) {
+                    ws.replace_row_terms(r_idx, next_terms);
                 }
-                ws.mark_row_dirty(r_idx);
             }
             for obj in &mut ws.objectives {
                 obj.terms.remove(&absorbed);
@@ -1633,7 +1528,9 @@ pub fn merge_parallel_cols(
             let merge = working::ParallelMerge {
                 absorbed,
                 rep,
-                upper,
+                absorbed_lower,
+                absorbed_upper,
+                rep_lower,
             };
             ws.merges.push(merge);
             ws.transforms.push(working::Transform::Merge(merge));
@@ -1650,20 +1547,25 @@ pub fn merge_parallel_cols(
 }
 
 /// Transposes the live linear rows into per-column `(row, coefficient)` lists in one
-/// `O(nnz)` sweep.
-///
-/// Rows are visited in ascending index order, so every list is sorted by row and a column's
-/// coefficient in a row is found by binary search. When a row repeats a column, only its
-/// first occurrence is kept, matching a front-to-back scan of the row terms.
-fn live_row_coefficients_by_column(
+/// `O(nnz)` sweep metered cleanly onto [`clock::DetClock`].
+fn live_row_coefficients_by_column_metered(
     ws: &working::Working,
     num_cols: usize,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
 ) -> Vec<Vec<(usize, i64)>> {
     let mut by_col: Vec<Vec<(usize, i64)>> = vec![Vec::new(); num_cols];
     for (r_idx, row) in ws.rows.iter().enumerate() {
+        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+            break;
+        }
         if !row.live {
             continue;
         }
+        clock.record(
+            clock::CounterFamily::Detection,
+            u64::try_from(row.terms.len().div_ceil(8).max(1)).unwrap_or(1),
+        );
         for &(slot, coeff) in &row.terms {
             if let Ok(col) = usize::try_from(slot)
                 && let Some(list) = by_col.get_mut(col)
@@ -1677,8 +1579,8 @@ fn live_row_coefficients_by_column(
 }
 
 /// Eliminates dominated columns (honoring [`space::Acceptance`], protected columns/rows,
-/// indicator/cardinality incidence, and multi-objective cost dominance) by fixing dominated
-/// variables at their non-worsening extreme feasible bound.
+/// indicator/cardinality incidence, open- and bounded-dominator proofs, and multi-objective cost dominance)
+/// by fixing dominated variables at their non-worsening extreme feasible bound under continuous ROI pacing.
 pub fn fix_dominated_cols(
     ws: &mut working::Working,
     acceptance: space::Acceptance,
@@ -1689,23 +1591,27 @@ pub fn fix_dominated_cols(
         return Ok(false);
     }
     let num_cols = ws.boxes.len();
-    let any_open_dom = (0..num_cols).any(|idx| {
-        is_col_eligible_for_dominance(ws, idx)
-            && ws
-                .opens
-                .get(idx)
-                .is_some_and(|o| o.upper_open || o.lower_open)
-    });
-    if !any_open_dom {
-        return Ok(false);
-    }
+    let dom_base_wu = u64::try_from(ws.total_live_nnz() / 2)
+        .unwrap_or(0)
+        .saturating_add(u64::try_from(num_cols).unwrap_or(0))
+        .max(1_024);
+    let start_sub = clock.spent_sub_ticks();
+    let mut cols_checked = 0_u64;
+    let mut dom_fixed = 0_u128;
 
     let mut row_stamp = vec![0_u32; ws.rows.len()];
     let mut cur_stamp = 0_u32;
+    let mut row_span_cache: Vec<Option<Option<math::Span>>> = vec![None; ws.rows.len()];
     let mut progress = false;
 
     for c_i in 0..num_cols {
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+            return Ok(progress);
+        }
+        let spent_wu = clock::DetClock::sub_ticks_to_work_units(
+            clock.spent_sub_ticks().saturating_sub(start_sub),
+        );
+        if !math::roi_budget_allows(spent_wu, dom_base_wu, cols_checked, dom_fixed, true) {
             return Ok(progress);
         }
         let Ok(col_i) = u32::try_from(c_i) else {
@@ -1722,17 +1628,18 @@ pub fn fix_dominated_cols(
         if o_i.lower_open && o_i.upper_open {
             continue;
         }
+        cols_checked = cols_checked.saturating_add(1);
 
         let inc_len = ws.row_inc.get(c_i).map_or(0, Vec::len);
         clock.record(
             clock::CounterFamily::Detection,
-            u64::try_from(inc_len.max(1)).unwrap_or(1),
+            u64::try_from(inc_len.div_ceil(8).max(1)).unwrap_or(1),
         );
 
         let locking = find_shortest_locking_rows(ws, c_i, col_i);
 
         // Decreasing `i` (`x_i -> x_i - d`, `x_j -> x_j + d`): requires finite lower bound on `i`
-        // and open upper bound on dominator `j`.
+        // and either open upper bound on dominator `j` or linear row certificate proving `x_i + x_j <= u_j + l_i`.
         let mut fixed_dom = false;
         if !o_i.lower_open
             && let Some((lock_r, a_i)) = locking.down
@@ -1761,12 +1668,13 @@ pub fn fix_dominated_cols(
                     if !is_col_eligible_for_dominance(ws, c_j) {
                         continue;
                     }
-                    let (Some(&o_j), Some(&k_j)) = (ws.opens.get(c_j), ws.kinds.get(c_j)) else {
+                    let (Some(&b_j), Some(&o_j), Some(&k_j)) =
+                        (ws.boxes.get(c_j), ws.opens.get(c_j), ws.kinds.get(c_j))
+                    else {
                         continue;
                     };
-                    if !o_j.upper_open
-                        || (matches!(k_i, problem::column::Integrality::Continuous)
-                            && matches!(k_j, problem::column::Integrality::Integer))
+                    if matches!(k_i, problem::column::Integrality::Continuous)
+                        && matches!(k_j, problem::column::Integrality::Integer)
                     {
                         continue;
                     }
@@ -1781,6 +1689,20 @@ pub fn fix_dominated_cols(
                         continue;
                     }
                     if !dominates_all_objectives(ws, col_j, col_i) {
+                        continue;
+                    }
+                    if !dominator_upper_headroom_ok(
+                        ws,
+                        col_i,
+                        b_i.lower(),
+                        k_i,
+                        col_j,
+                        b_j,
+                        o_j,
+                        k_j,
+                        &mut row_span_cache,
+                        clock,
+                    ) {
                         continue;
                     }
                     if shift_dominates(
@@ -1803,11 +1725,13 @@ pub fn fix_dominated_cols(
                                 ));
                             }
                             working::BoundUpdate::Updated => {
+                                invalidate_incident_row_spans(ws, c_i, &mut row_span_cache);
                                 ws.dominated.push((col_i, target));
                                 ws.records.push(record::Record::ColumnDominated {
                                     column: problem::column::Id::new(col_i),
                                     value: target,
                                 });
+                                dom_fixed = dom_fixed.saturating_add(100);
                                 progress = true;
                                 fixed_dom = true;
                             }
@@ -1823,7 +1747,7 @@ pub fn fix_dominated_cols(
         }
 
         // Increasing `i` (`x_i -> x_i + d`, `x_j -> x_j - d`): requires finite upper bound on `i`
-        // and open lower bound on dominator `j`.
+        // and either open lower bound on dominator `j` or linear row certificate proving `x_i + x_j >= l_j + u_i`.
         if !o_i.upper_open
             && let Some((lock_r, a_i)) = locking.up
         {
@@ -1851,12 +1775,13 @@ pub fn fix_dominated_cols(
                     if !is_col_eligible_for_dominance(ws, c_j) {
                         continue;
                     }
-                    let (Some(&o_j), Some(&k_j)) = (ws.opens.get(c_j), ws.kinds.get(c_j)) else {
+                    let (Some(&b_j), Some(&o_j), Some(&k_j)) =
+                        (ws.boxes.get(c_j), ws.opens.get(c_j), ws.kinds.get(c_j))
+                    else {
                         continue;
                     };
-                    if !o_j.lower_open
-                        || (matches!(k_i, problem::column::Integrality::Continuous)
-                            && matches!(k_j, problem::column::Integrality::Integer))
+                    if matches!(k_i, problem::column::Integrality::Continuous)
+                        && matches!(k_j, problem::column::Integrality::Integer)
                     {
                         continue;
                     }
@@ -1871,6 +1796,20 @@ pub fn fix_dominated_cols(
                         continue;
                     }
                     if !dominates_all_objectives(ws, col_i, col_j) {
+                        continue;
+                    }
+                    if !dominator_lower_headroom_ok(
+                        ws,
+                        col_i,
+                        b_i.upper(),
+                        k_i,
+                        col_j,
+                        b_j,
+                        o_j,
+                        k_j,
+                        &mut row_span_cache,
+                        clock,
+                    ) {
                         continue;
                     }
                     if shift_dominates(
@@ -1893,11 +1832,13 @@ pub fn fix_dominated_cols(
                                 ));
                             }
                             working::BoundUpdate::Updated => {
+                                invalidate_incident_row_spans(ws, c_i, &mut row_span_cache);
                                 ws.dominated.push((col_i, target));
                                 ws.records.push(record::Record::ColumnDominated {
                                     column: problem::column::Id::new(col_i),
                                     value: target,
                                 });
+                                dom_fixed = dom_fixed.saturating_add(100);
                                 progress = true;
                             }
                             working::BoundUpdate::Unchanged => {}
@@ -1910,6 +1851,378 @@ pub fn fix_dominated_cols(
     }
 
     Ok(progress)
+}
+
+fn invalidate_incident_row_spans(
+    ws: &working::Working,
+    col_idx: usize,
+    cache: &mut [Option<Option<math::Span>>],
+) {
+    if let Some(inc) = ws.row_inc.get(col_idx) {
+        for &r_idx in inc {
+            if let Some(slot) = cache.get_mut(r_idx) {
+                *slot = None;
+            }
+        }
+    }
+}
+
+fn cached_row_span(
+    ws: &working::Working,
+    r_idx: usize,
+    cache: &mut Vec<Option<Option<math::Span>>>,
+    clock: &mut clock::DetClock,
+) -> Option<math::Span> {
+    if r_idx >= cache.len() {
+        cache.resize(ws.rows.len(), None);
+    }
+    if let Some(Some(span_opt)) = cache.get(r_idx).copied() {
+        return span_opt;
+    }
+    let row = ws.rows.get(r_idx)?;
+    clock.record(
+        clock::CounterFamily::Detection,
+        u64::try_from(row.terms.len().div_ceil(8).max(1)).unwrap_or(1),
+    );
+    let computed = math::Span::over(&row.terms, &ws.boxes, &ws.opens);
+    if let Some(slot) = cache.get_mut(r_idx) {
+        *slot = Some(computed);
+    }
+    computed
+}
+
+fn remainder_min_activity(
+    ws: &working::Working,
+    terms: &[(u32, i64)],
+    span: math::Span,
+    col_i: u32,
+    adj_i: i64,
+    col_j: u32,
+    adj_j: i64,
+) -> Option<i128> {
+    let a_i = row_coeff(terms, col_i);
+    let a_j = row_coeff(terms, col_j);
+    let mut rem = span.least;
+    let mut open_cnt = span.open_least;
+
+    for &(s, old_a, new_a) in &[(col_i, a_i, adj_i), (col_j, a_j, adj_j)] {
+        let idx = usize::try_from(s).ok()?;
+        let (&b, &o) = (ws.boxes.get(idx)?, ws.opens.get(idx)?);
+        let (old_open, old_val) = if old_a > 0 {
+            (
+                o.lower_open,
+                i128::from(old_a).checked_mul(i128::from(b.lower())),
+            )
+        } else if old_a < 0 {
+            (
+                o.upper_open,
+                i128::from(old_a).checked_mul(i128::from(b.upper())),
+            )
+        } else {
+            (false, Some(0))
+        };
+        if old_open {
+            open_cnt = open_cnt.checked_sub(1)?;
+        } else {
+            rem = rem.checked_sub(old_val?)?;
+        }
+        let (new_open, new_val) = if new_a > 0 {
+            (
+                o.lower_open,
+                i128::from(new_a).checked_mul(i128::from(b.lower())),
+            )
+        } else if new_a < 0 {
+            (
+                o.upper_open,
+                i128::from(new_a).checked_mul(i128::from(b.upper())),
+            )
+        } else {
+            (false, Some(0))
+        };
+        if new_open {
+            return None;
+        }
+        rem = rem.checked_add(new_val?)?;
+    }
+
+    (open_cnt == 0).then_some(rem)
+}
+
+fn remainder_max_activity(
+    ws: &working::Working,
+    terms: &[(u32, i64)],
+    span: math::Span,
+    col_i: u32,
+    adj_i: i64,
+    col_j: u32,
+    adj_j: i64,
+) -> Option<i128> {
+    let a_i = row_coeff(terms, col_i);
+    let a_j = row_coeff(terms, col_j);
+    let mut rem = span.most;
+    let mut open_cnt = span.open_most;
+
+    for &(s, old_a, new_a) in &[(col_i, a_i, adj_i), (col_j, a_j, adj_j)] {
+        let idx = usize::try_from(s).ok()?;
+        let (&b, &o) = (ws.boxes.get(idx)?, ws.opens.get(idx)?);
+        let (old_open, old_val) = if old_a > 0 {
+            (
+                o.upper_open,
+                i128::from(old_a).checked_mul(i128::from(b.upper())),
+            )
+        } else if old_a < 0 {
+            (
+                o.lower_open,
+                i128::from(old_a).checked_mul(i128::from(b.lower())),
+            )
+        } else {
+            (false, Some(0))
+        };
+        if old_open {
+            open_cnt = open_cnt.checked_sub(1)?;
+        } else {
+            rem = rem.checked_sub(old_val?)?;
+        }
+        let (new_open, new_val) = if new_a > 0 {
+            (
+                o.upper_open,
+                i128::from(new_a).checked_mul(i128::from(b.upper())),
+            )
+        } else if new_a < 0 {
+            (
+                o.lower_open,
+                i128::from(new_a).checked_mul(i128::from(b.lower())),
+            )
+        } else {
+            (false, Some(0))
+        };
+        if new_open {
+            return None;
+        }
+        rem = rem.checked_add(new_val?)?;
+    }
+
+    (open_cnt == 0).then_some(rem)
+}
+
+/// Proves `x_j + (x_i - l_i) <= u_j` (`x_i + x_j <= u_j + l_i`) from an open upper bound
+/// or a linear constraint spanning both columns.
+#[allow(clippy::too_many_arguments)]
+fn dominator_upper_headroom_ok(
+    ws: &working::Working,
+    col_i: u32,
+    l_i: i64,
+    k_i: problem::column::Integrality,
+    col_j: u32,
+    b_j: domain::Bounds,
+    o_j: math::Open,
+    k_j: problem::column::Integrality,
+    row_span_cache: &mut Vec<Option<Option<math::Span>>>,
+    clock: &mut clock::DetClock,
+) -> bool {
+    if o_j.upper_open {
+        return true;
+    }
+    let Some(target_sum) = i128::from(b_j.upper()).checked_add(i128::from(l_i)) else {
+        return false;
+    };
+    let both_int = matches!(k_i, problem::column::Integrality::Integer)
+        && matches!(k_j, problem::column::Integrality::Integer);
+
+    let (Some(inc_i), Some(inc_j)) = (
+        ws.row_inc.get(col_i as usize),
+        ws.row_inc.get(col_j as usize),
+    ) else {
+        return false;
+    };
+    let mut p_i = 0_usize;
+    let mut p_j = 0_usize;
+    while p_i < inc_i.len() && p_j < inc_j.len() {
+        let (Some(&r_i), Some(&r_j)) = (inc_i.get(p_i), inc_j.get(p_j)) else {
+            break;
+        };
+        match r_i.cmp(&r_j) {
+            Ordering::Less => {
+                p_i = p_i.saturating_add(1);
+            }
+            Ordering::Greater => {
+                p_j = p_j.saturating_add(1);
+            }
+            Ordering::Equal => {
+                p_i = p_i.saturating_add(1);
+                p_j = p_j.saturating_add(1);
+                let Some(row) = ws.rows.get(r_i) else {
+                    continue;
+                };
+                if !row.live {
+                    continue;
+                }
+                let a_i = row_coeff(&row.terms, col_i);
+                let a_j = row_coeff(&row.terms, col_j);
+                if a_i == 0 || a_j == 0 {
+                    continue;
+                }
+                if a_i > 0
+                    && a_j > 0
+                    && let Some(u) = row.upper
+                    && let Some(span) = cached_row_span(ws, r_i, row_span_cache, clock)
+                {
+                    let m = a_i.min(a_j);
+                    if let Some(rem_min) =
+                        remainder_min_activity(ws, &row.terms, span, col_i, a_i - m, col_j, a_j - m)
+                        && let Some(rhs) = u.checked_sub(rem_min)
+                    {
+                        let m_i = i128::from(m);
+                        let ok = if both_int {
+                            math::RowMath::floor_div(rhs, m_i)
+                                .is_some_and(|bound| bound <= target_sum)
+                        } else {
+                            target_sum.checked_mul(m_i).is_some_and(|lim| rhs <= lim)
+                        };
+                        if ok {
+                            return true;
+                        }
+                    }
+                }
+                if a_i < 0
+                    && a_j < 0
+                    && let Some(l) = row.lower
+                    && let Some(span) = cached_row_span(ws, r_i, row_span_cache, clock)
+                    && let Some(neg_i) = a_i.checked_neg()
+                    && let Some(neg_j) = a_j.checked_neg()
+                {
+                    let m = neg_i.min(neg_j);
+                    if let Some(rem_max) =
+                        remainder_max_activity(ws, &row.terms, span, col_i, a_i + m, col_j, a_j + m)
+                        && let Some(rhs) = rem_max.checked_sub(l)
+                    {
+                        let m_i = i128::from(m);
+                        let ok = if both_int {
+                            math::RowMath::floor_div(rhs, m_i)
+                                .is_some_and(|bound| bound <= target_sum)
+                        } else {
+                            target_sum.checked_mul(m_i).is_some_and(|lim| rhs <= lim)
+                        };
+                        if ok {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    false
+}
+
+/// Proves `x_j - (u_i - x_i) >= l_j` (`x_i + x_j >= l_j + u_i`) from an open lower bound
+/// or a linear constraint spanning both columns.
+#[allow(clippy::too_many_arguments)]
+fn dominator_lower_headroom_ok(
+    ws: &working::Working,
+    col_i: u32,
+    u_i: i64,
+    k_i: problem::column::Integrality,
+    col_j: u32,
+    b_j: domain::Bounds,
+    o_j: math::Open,
+    k_j: problem::column::Integrality,
+    row_span_cache: &mut Vec<Option<Option<math::Span>>>,
+    clock: &mut clock::DetClock,
+) -> bool {
+    if o_j.lower_open {
+        return true;
+    }
+    let Some(target_sum) = i128::from(b_j.lower()).checked_add(i128::from(u_i)) else {
+        return false;
+    };
+    let both_int = matches!(k_i, problem::column::Integrality::Integer)
+        && matches!(k_j, problem::column::Integrality::Integer);
+
+    let (Some(inc_i), Some(inc_j)) = (
+        ws.row_inc.get(col_i as usize),
+        ws.row_inc.get(col_j as usize),
+    ) else {
+        return false;
+    };
+    let mut p_i = 0_usize;
+    let mut p_j = 0_usize;
+    while p_i < inc_i.len() && p_j < inc_j.len() {
+        let (Some(&r_i), Some(&r_j)) = (inc_i.get(p_i), inc_j.get(p_j)) else {
+            break;
+        };
+        match r_i.cmp(&r_j) {
+            Ordering::Less => {
+                p_i = p_i.saturating_add(1);
+            }
+            Ordering::Greater => {
+                p_j = p_j.saturating_add(1);
+            }
+            Ordering::Equal => {
+                p_i = p_i.saturating_add(1);
+                p_j = p_j.saturating_add(1);
+                let Some(row) = ws.rows.get(r_i) else {
+                    continue;
+                };
+                if !row.live {
+                    continue;
+                }
+                let a_i = row_coeff(&row.terms, col_i);
+                let a_j = row_coeff(&row.terms, col_j);
+                if a_i == 0 || a_j == 0 {
+                    continue;
+                }
+                if a_i > 0
+                    && a_j > 0
+                    && let Some(l) = row.lower
+                    && let Some(span) = cached_row_span(ws, r_i, row_span_cache, clock)
+                {
+                    let m = a_i.min(a_j);
+                    if let Some(rem_max) =
+                        remainder_max_activity(ws, &row.terms, span, col_i, a_i - m, col_j, a_j - m)
+                        && let Some(lhs) = l.checked_sub(rem_max)
+                    {
+                        let m_i = i128::from(m);
+                        let ok = if both_int {
+                            math::RowMath::ceil_div(lhs, m_i)
+                                .is_some_and(|bound| bound >= target_sum)
+                        } else {
+                            target_sum.checked_mul(m_i).is_some_and(|lim| lhs >= lim)
+                        };
+                        if ok {
+                            return true;
+                        }
+                    }
+                }
+                if a_i < 0
+                    && a_j < 0
+                    && let Some(u) = row.upper
+                    && let Some(span) = cached_row_span(ws, r_i, row_span_cache, clock)
+                    && let Some(neg_i) = a_i.checked_neg()
+                    && let Some(neg_j) = a_j.checked_neg()
+                {
+                    let m = neg_i.min(neg_j);
+                    if let Some(rem_min) =
+                        remainder_min_activity(ws, &row.terms, span, col_i, a_i + m, col_j, a_j + m)
+                        && let Some(lhs) = rem_min.checked_sub(u)
+                    {
+                        let m_i = i128::from(m);
+                        let ok = if both_int {
+                            math::RowMath::ceil_div(lhs, m_i)
+                                .is_some_and(|bound| bound >= target_sum)
+                        } else {
+                            target_sum.checked_mul(m_i).is_some_and(|lim| lhs >= lim)
+                        };
+                        if ok {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    false
 }
 
 /// Applies global dual lock fixing across objective terms + linear + indicator + cardinality locks.
@@ -2643,7 +2956,7 @@ fn normalized_row_signature(
     ))
 }
 
-fn has_live_indicator_or_card(ws: &working::Working, idx: usize) -> bool {
+pub(super) fn has_live_indicator_or_card(ws: &working::Working, idx: usize) -> bool {
     let in_lit = ws.ind_lit_inc.get(idx).is_some_and(|v| {
         v.iter()
             .any(|&i| ws.indicators.get(i).is_some_and(|ind| ind.live))
@@ -3286,7 +3599,10 @@ mod tests {
             )
             .unwrap();
         pb_cnt
-            .add_linear_domain(vec![(xrc, 1), (yc, 1)], domain::Range::Equal(1), tag(1))
+            .add_linear_domain(vec![(xrc, 2), (yc, 1)], domain::Range::AtMost(2), tag(1))
+            .unwrap();
+        pb_cnt
+            .add_linear_domain(vec![(xrc, 2), (yc, 3)], domain::Range::AtLeast(1), tag(2))
             .unwrap();
         pb_cnt.objective(vec![(x1, -10), (x2, -12)]).unwrap();
         let prob_cnt = pb_cnt.build().unwrap();
@@ -3433,7 +3749,10 @@ mod tests {
             )
             .unwrap();
         b_exact
-            .add_linear_domain(vec![(z, 1), (w, 1)], domain::Range::Equal(1), tag(1))
+            .add_linear_domain(vec![(z, 2), (w, 1)], domain::Range::AtMost(2), tag(1))
+            .unwrap();
+        b_exact
+            .add_linear_domain(vec![(z, 2), (w, 3)], domain::Range::AtLeast(1), tag(2))
             .unwrap();
         let ex_o0 = b_exact.objective(vec![(x1, -1_i64)]).unwrap();
         let ex_o1 = b_exact.objective(vec![(x2, -100_i64)]).unwrap();
@@ -3492,7 +3811,10 @@ mod tests {
             )
             .unwrap();
         b_tol
-            .add_linear_domain(vec![(tz, 1), (tw, 1)], domain::Range::Equal(1), tag(1))
+            .add_linear_domain(vec![(tz, 2), (tw, 1)], domain::Range::AtMost(2), tag(1))
+            .unwrap();
+        b_tol
+            .add_linear_domain(vec![(tz, 2), (tw, 3)], domain::Range::AtLeast(1), tag(2))
             .unwrap();
         b_tol
             .add_level(
@@ -3543,7 +3865,10 @@ mod tests {
             )
             .unwrap();
         b_guard
-            .add_linear_domain(vec![(gz, 1), (gw, 1)], domain::Range::Equal(1), tag(1))
+            .add_linear_domain(vec![(gz, 2), (gw, 1)], domain::Range::AtMost(2), tag(1))
+            .unwrap();
+        b_guard
+            .add_linear_domain(vec![(gz, 2), (gw, 3)], domain::Range::AtLeast(1), tag(2))
             .unwrap();
         let o0 = b_guard
             .objective(vec![(gx_mixed, -5), (gx_tie, -5), (gx_grid, -5)])
@@ -3980,7 +4305,8 @@ mod tests {
                 row.live = false;
             }
             let n = ws.boxes.len();
-            let by_col = reduce::live_row_coefficients_by_column(&ws, n);
+            let mut clk = test_clock();
+            let by_col = reduce::live_row_coefficients_by_column_metered(&ws, n, None, &mut clk);
             assert_eq!(by_col.len(), n);
             for idx in 0..n {
                 let slot = u32::try_from(idx).unwrap();

@@ -172,6 +172,18 @@ pub enum Record {
         /// Equivalence polarity.
         relation: Relation,
     },
+    /// Non-binary column eliminated via affine binary probing relation
+    /// `column = at_zero + (at_one - at_zero) * binary`.
+    ProbingAggregated {
+        /// Eliminated column.
+        column: problem::column::Id,
+        /// Probed binary column.
+        binary: problem::column::Id,
+        /// Exact value of `column` when `binary == 0`.
+        at_zero: i64,
+        /// Exact value of `column` when `binary == 1`.
+        at_one: i64,
+    },
 }
 
 /// Exact primal contradiction witness discovered during presolve.

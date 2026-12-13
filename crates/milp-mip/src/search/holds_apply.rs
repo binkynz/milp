@@ -196,12 +196,13 @@ fn invert_merged_run_fixing(
     let (Some(rep_lo), Some(rep_hi)) = (rep_col.lower().finite(), rep_col.upper().finite()) else {
         return;
     };
-    if rep_lo != 0 || rep_hi < 0 {
+    if rep_lo > rep_hi {
         return;
     }
 
     let mut run_members = Vec::with_capacity(run.members.len().saturating_add(1));
-    run_members.push((run.orig_rep, rep_hi));
+    run_members.push((run.orig_rep, rep_lo, rep_hi));
+    let mut total_lower = i128::from(rep_lo);
     let mut total_upper = i128::from(rep_hi);
     for &(col_id, upper_hint) in &run.members {
         let Some(col) = parent.columns().get(col_id) else {
@@ -210,34 +211,45 @@ fn invert_merged_run_fixing(
         let (Some(lo), Some(hi)) = (col.lower().finite(), col.upper().finite()) else {
             return;
         };
-        if lo != 0 || hi < 0 || hi != upper_hint {
+        if lo > hi || hi != upper_hint {
             return;
         }
+        total_lower = match total_lower.checked_add(i128::from(lo)) {
+            Some(sum) => sum,
+            None => return,
+        };
         total_upper = match total_upper.checked_add(i128::from(hi)) {
             Some(sum) => sum,
             None => return,
         };
-        run_members.push((col_id, hi));
+        run_members.push((col_id, lo, hi));
     }
 
     match side {
-        domain::Side::Upper if val >= 0 => {
-            for (col_id, hi) in run_members {
-                if val < hi {
-                    out.push((col_id, domain::Side::Upper, val));
+        domain::Side::Upper => {
+            let val128 = i128::from(val);
+            if val128 < total_lower {
+                return;
+            }
+            for (col_id, lo, hi) in run_members {
+                let others_lo = total_lower.saturating_sub(i128::from(lo));
+                let ub = val128.saturating_sub(others_lo);
+                if ub < i128::from(hi)
+                    && let Ok(ub_i64) = i64::try_from(ub)
+                {
+                    out.push((col_id, domain::Side::Upper, ub_i64));
                 }
             }
         }
-        domain::Side::Upper => {}
         domain::Side::Lower => {
             let val128 = i128::from(val);
             if val128 > total_upper {
                 return;
             }
-            for (col_id, hi) in run_members {
-                let others = total_upper.saturating_sub(i128::from(hi));
-                let lb = val128.saturating_sub(others);
-                if lb > 0
+            for (col_id, lo, hi) in run_members {
+                let others_hi = total_upper.saturating_sub(i128::from(hi));
+                let lb = val128.saturating_sub(others_hi);
+                if lb > i128::from(lo)
                     && let Ok(lb_i64) = i64::try_from(lb)
                 {
                     out.push((col_id, domain::Side::Lower, lb_i64));

@@ -111,6 +111,62 @@ impl Span {
         })
     }
 
+    /// Updates `self` in `O(1)` when a single closed-box term's coefficient changes
+    /// from `old_a` to `new_a`. Returns `false` if the column is open-ended or `i128` overflows.
+    #[must_use]
+    pub fn adjust_term_coeff(
+        &mut self,
+        old_a: i64,
+        new_a: i64,
+        bounds: domain::Bounds,
+        open: Open,
+    ) -> bool {
+        if !open.both_bounded() {
+            return false;
+        }
+        let lo = i128::from(bounds.lower());
+        let hi = i128::from(bounds.upper());
+        let old_c = i128::from(old_a);
+        let new_c = i128::from(new_a);
+
+        let (old_min, old_max) = if old_a >= 0 {
+            let (Some(mn), Some(mx)) = (old_c.checked_mul(lo), old_c.checked_mul(hi)) else {
+                return false;
+            };
+            (mn, mx)
+        } else {
+            let (Some(mn), Some(mx)) = (old_c.checked_mul(hi), old_c.checked_mul(lo)) else {
+                return false;
+            };
+            (mn, mx)
+        };
+        let (new_min, new_max) = if new_a >= 0 {
+            let (Some(mn), Some(mx)) = (new_c.checked_mul(lo), new_c.checked_mul(hi)) else {
+                return false;
+            };
+            (mn, mx)
+        } else {
+            let (Some(mn), Some(mx)) = (new_c.checked_mul(hi), new_c.checked_mul(lo)) else {
+                return false;
+            };
+            (mn, mx)
+        };
+
+        let (Some(next_least), Some(next_most)) = (
+            self.least
+                .checked_sub(old_min)
+                .and_then(|v| v.checked_add(new_min)),
+            self.most
+                .checked_sub(old_max)
+                .and_then(|v| v.checked_add(new_max)),
+        ) else {
+            return false;
+        };
+        self.least = next_least;
+        self.most = next_most;
+        true
+    }
+
     /// Returns `(open_least, open_most)` pair.
     #[must_use]
     pub const fn open(self) -> (usize, usize) {
@@ -789,39 +845,60 @@ pub fn side_fits(value: i128) -> bool {
         .is_ok_and(|side| side.unsigned_abs() <= domain::Bounds::LIMIT.unsigned_abs())
 }
 
-/// Deterministic integer square root `floor(sqrt(n))`.
+/// Linear nonzeros work-scaling anchor shared between presolve rounds and pass budgets.
 #[must_use]
-pub(crate) fn integer_sqrt(n: u64) -> u64 {
-    if n < 2 {
-        return n;
-    }
-    let mut lo = 1_u64;
-    let mut hi = n.min(1_u64 << 32);
-    while lo < hi {
-        let mid = lo.saturating_add(hi.saturating_sub(lo).saturating_add(1) / 2);
-        if mid.saturating_mul(mid) <= n {
-            lo = mid;
-        } else {
-            hi = mid.saturating_sub(1);
-        }
-    }
-
-    lo
+pub(crate) fn presolve_work_base(live_nnz: usize) -> u64 {
+    u64::try_from(live_nnz.max(1)).unwrap_or(1)
 }
 
-/// Sublinear nonzeros work-scaling anchor shared between presolve rounds and probing budgets.
+/// Additive-floor plus linear work-unit budget for probing and cover passes.
 #[must_use]
-pub(crate) fn effective_presolve_nnz(live_nnz: usize) -> u64 {
-    const SATURATION_NNZ: u64 = 24_576;
-    const SUBLINEAR_SLOPE: u64 = 64;
+pub(crate) fn probing_work_budget_wu(
+    live_nnz: usize,
+    unfixed_bins: usize,
+    effort_factor: u64,
+) -> u64 {
+    const PROBING_ADDITIVE_FLOOR_WU: u64 = 4_096;
+    const PROBING_WU_PER_NNZ: u64 = 1;
+    const PROBING_WU_PER_BIN: u64 = 2;
 
-    let nnz = u64::try_from(live_nnz.max(1)).unwrap_or(1);
-    if nnz <= SATURATION_NNZ {
-        return nnz;
-    }
-    let tail = integer_sqrt(nnz).saturating_sub(integer_sqrt(SATURATION_NNZ));
+    let eff = effort_factor.max(1);
+    let nnz_term = u64::try_from(live_nnz)
+        .unwrap_or(u64::MAX)
+        .saturating_mul(PROBING_WU_PER_NNZ);
+    let bin_term = u64::try_from(unfixed_bins)
+        .unwrap_or(u64::MAX)
+        .saturating_mul(PROBING_WU_PER_BIN);
+    let scaled = nnz_term.saturating_add(bin_term).saturating_mul(eff) / 16;
 
-    SATURATION_NNZ.saturating_add(tail.saturating_mul(SUBLINEAR_SLOPE))
+    PROBING_ADDITIVE_FLOOR_WU.saturating_add(scaled)
+}
+
+/// Continuous integer cross-multiplication ROI pacing check (`spent_wu * 1000 <= base_wu * roi_pm`).
+#[must_use]
+pub(crate) fn roi_budget_allows(
+    spent_wu: u64,
+    base_wu: u64,
+    attempts: u64,
+    yield_score: u128,
+    adaptive: bool,
+) -> bool {
+    const ROI_BASE_PM: u128 = 750;
+    const ROI_MIN_PM: u128 = 500;
+    const ROI_MAX_PM: u128 = 8_000;
+    const ROI_SCALE_DIV: u128 = 10;
+
+    let roi_pm = if adaptive {
+        let denom = u128::from(attempts.max(1)).saturating_mul(ROI_SCALE_DIV);
+        let boost = yield_score.saturating_mul(1_000) / denom;
+        ROI_BASE_PM
+            .saturating_add(boost)
+            .clamp(ROI_MIN_PM, ROI_MAX_PM)
+    } else {
+        ROI_BASE_PM
+    };
+
+    u128::from(spent_wu).saturating_mul(1_000) <= u128::from(base_wu).saturating_mul(roi_pm)
 }
 
 #[cfg(test)]

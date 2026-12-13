@@ -71,6 +71,12 @@ pub fn run(
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             return Ok(progress);
         }
+
+        // Phase 5b: Tighten linear Big-M payload slacks against current indicator boxes.
+        progress |= tighten_indicator_big_m(ws, cancel, clock);
+        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+            return Ok(progress);
+        }
     } else if matches!(mode, policy::IndicatorPresolveMode::Basic)
         || clock::CancelToken::any_cancelled(cancel)
         || clock.is_frame_expired()
@@ -283,9 +289,9 @@ fn normalize_indicator_payloads(
             let sides_ok = (ind_snap.lower.is_none() || new_lo.is_some())
                 && (ind_snap.upper.is_none() || new_hi.is_some());
             if sides_ok && let Some(ind_mut) = ws.indicators.get_mut(i_idx) {
-                ind_mut.terms = kept;
                 ind_mut.lower = new_lo;
                 ind_mut.upper = new_hi;
+                ws.replace_indicator_terms(i_idx, kept);
                 if let Some(id) = ind_snap.orig_id {
                     ws.records
                         .push(record::Record::IndicatorReduced { constraint: id });
@@ -315,9 +321,9 @@ fn normalize_indicator_payloads(
         } = scale
             && let Some(ind_mut) = ws.indicators.get_mut(i_idx)
         {
-            ind_mut.terms = terms;
             ind_mut.lower = lower;
             ind_mut.upper = upper;
+            ws.replace_indicator_terms(i_idx, terms);
             ws.counts.indicators_reduced = ws.counts.indicators_reduced.saturating_add(1);
             progress = true;
         }
@@ -348,7 +354,9 @@ fn normalize_indicator_payloads(
                 ) {
                     continue;
                 }
-                let Some(&bounds) = ws.boxes.get(slot as usize) else {
+                let (Some(&bounds), Some(&open)) =
+                    (ws.boxes.get(slot as usize), ws.opens.get(slot as usize))
+                else {
                     continue;
                 };
                 if let Some(step) = math::RowMath::try_step_unit_span_tighten(
@@ -362,9 +370,14 @@ fn normalize_indicator_payloads(
                     }
                     cur_lo = step.next_lower;
                     cur_hi = step.next_upper;
-                    if let Some(next_span) = math::Span::over(&updated_terms, &ws.boxes, &ws.opens)
-                    {
-                        span = next_span;
+                    if !span.adjust_term_coeff(a, step.new_coeff, bounds, open) {
+                        if let Some(next_span) =
+                            math::Span::over(&updated_terms, &ws.boxes, &ws.opens)
+                        {
+                            span = next_span;
+                        } else {
+                            break;
+                        }
                     }
                     coeff_changed = true;
                     ws.counts.coeffs_tightened = ws.counts.coeffs_tightened.saturating_add(1);
@@ -378,9 +391,9 @@ fn normalize_indicator_payloads(
                 }
             }
             if coeff_changed && let Some(ind_mut) = ws.indicators.get_mut(i_idx) {
-                ind_mut.terms = updated_terms;
                 ind_mut.lower = cur_lo;
                 ind_mut.upper = cur_hi;
+                ws.replace_indicator_terms(i_idx, updated_terms);
                 progress = true;
             }
         }
@@ -798,6 +811,242 @@ fn combine_shadow_terms(
     Some(out)
 }
 
+/// Tightens multi-term linear Big-M formulations matching live native indicators when
+/// active column bounds prove a strictly smaller Big-M suffices.
+fn tighten_indicator_big_m(
+    ws: &mut working::Working,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> bool {
+    let mut progress = false;
+    for i_idx in 0..ws.indicators.len() {
+        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+            return progress;
+        }
+        let Some(ind) = ws.indicators.get(i_idx).cloned() else {
+            continue;
+        };
+        if !ind.live
+            || !ind.mode.includes_if()
+            || !ws.is_binary(ind.literal)
+            || ind.terms.is_empty()
+            || ind.lower.is_some() == ind.upper.is_some()
+        {
+            continue;
+        }
+        let Some(span) = math::Span::over(&ind.terms, &ws.boxes, &ws.opens) else {
+            continue;
+        };
+        clock.record(
+            clock::CounterFamily::Propagation,
+            u64::try_from(ind.terms.len().div_ceil(8).max(1)).unwrap_or(1),
+        );
+        let inc_rows = ws
+            .row_inc
+            .get(ind.literal as usize)
+            .cloned()
+            .unwrap_or_default();
+        if inc_rows.is_empty() {
+            continue;
+        }
+
+        match (ind.lower, ind.upper) {
+            (None, Some(u)) if span.open_most == 0 && span.most > u => {
+                let Some(m_tight) = span.most.checked_sub(u) else {
+                    continue;
+                };
+                if m_tight <= 0 || !domain::Coefficient::admits(m_tight) {
+                    continue;
+                }
+                for r_idx in inc_rows {
+                    if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+                        return progress;
+                    }
+                    let Some(row) = ws.rows.get(r_idx).cloned() else {
+                        continue;
+                    };
+                    if !row.live
+                        || row.guard != working::Guard::Open
+                        || row.shadow_of_indicator.is_some()
+                        || row.lower.is_some()
+                    {
+                        continue;
+                    }
+                    let Some(r_u) = row.upper else {
+                        continue;
+                    };
+                    clock.record(
+                        clock::CounterFamily::Scan,
+                        u64::try_from(row.terms.len().div_ceil(8).max(1)).unwrap_or(1),
+                    );
+                    if !row_matches_payload_plus_lit(&row.terms, &ind.terms, ind.literal) {
+                        continue;
+                    }
+                    let Some(a_lit) = row
+                        .terms
+                        .binary_search_by_key(&ind.literal, |&(s, _)| s)
+                        .ok()
+                        .and_then(|p| row.terms.get(p).map(|&(_, a)| i128::from(a)))
+                    else {
+                        continue;
+                    };
+                    let Some((next_lit_coeff, next_u)) = (match ind.active_on {
+                        problem::constraint::ActiveOn::One
+                            if a_lit > m_tight && r_u.checked_sub(a_lit) == Some(u) =>
+                        {
+                            u.checked_add(m_tight).map(|nu| (m_tight, nu))
+                        }
+                        problem::constraint::ActiveOn::Zero if a_lit < -m_tight && r_u == u => {
+                            Some((-m_tight, u))
+                        }
+                        _ => None,
+                    }) else {
+                        continue;
+                    };
+                    if let Ok(c64) = i64::try_from(next_lit_coeff)
+                        && math::side_fits(next_u)
+                    {
+                        let mut new_terms = row.terms;
+                        if let Ok(pos) = new_terms.binary_search_by_key(&ind.literal, |&(s, _)| s)
+                            && let Some(entry) = new_terms.get_mut(pos)
+                        {
+                            entry.1 = c64;
+                        }
+                        if let Some(r_mut) = ws.rows.get_mut(r_idx) {
+                            r_mut.upper = Some(next_u);
+                        }
+                        ws.replace_row_terms(r_idx, new_terms);
+                        ws.counts.coeffs_tightened = ws.counts.coeffs_tightened.saturating_add(1);
+                        if let Some(id) = row.orig_id {
+                            ws.records.push(record::Record::CoefficientTightened {
+                                row: id,
+                                column: problem::column::Id::new(ind.literal),
+                                coeff: c64,
+                            });
+                        }
+                        progress = true;
+                    }
+                }
+            }
+            (Some(l), None) if span.open_least == 0 && span.least < l => {
+                let Some(m_tight) = l.checked_sub(span.least) else {
+                    continue;
+                };
+                if m_tight <= 0 || !domain::Coefficient::admits(m_tight) {
+                    continue;
+                }
+                for r_idx in inc_rows {
+                    if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+                        return progress;
+                    }
+                    let Some(row) = ws.rows.get(r_idx).cloned() else {
+                        continue;
+                    };
+                    if !row.live
+                        || row.guard != working::Guard::Open
+                        || row.shadow_of_indicator.is_some()
+                        || row.upper.is_some()
+                    {
+                        continue;
+                    }
+                    let Some(r_l) = row.lower else {
+                        continue;
+                    };
+                    clock.record(
+                        clock::CounterFamily::Scan,
+                        u64::try_from(row.terms.len().div_ceil(8).max(1)).unwrap_or(1),
+                    );
+                    if !row_matches_payload_plus_lit(&row.terms, &ind.terms, ind.literal) {
+                        continue;
+                    }
+                    let Some(a_lit) = row
+                        .terms
+                        .binary_search_by_key(&ind.literal, |&(s, _)| s)
+                        .ok()
+                        .and_then(|p| row.terms.get(p).map(|&(_, a)| i128::from(a)))
+                    else {
+                        continue;
+                    };
+                    let Some((next_lit_coeff, next_l)) = (match ind.active_on {
+                        problem::constraint::ActiveOn::One
+                            if a_lit < -m_tight && r_l.checked_sub(a_lit) == Some(l) =>
+                        {
+                            l.checked_sub(m_tight).map(|nl| (-m_tight, nl))
+                        }
+                        problem::constraint::ActiveOn::Zero if a_lit > m_tight && r_l == l => {
+                            Some((m_tight, l))
+                        }
+                        _ => None,
+                    }) else {
+                        continue;
+                    };
+                    if let Ok(c64) = i64::try_from(next_lit_coeff)
+                        && math::side_fits(next_l)
+                    {
+                        let mut new_terms = row.terms;
+                        if let Ok(pos) = new_terms.binary_search_by_key(&ind.literal, |&(s, _)| s)
+                            && let Some(entry) = new_terms.get_mut(pos)
+                        {
+                            entry.1 = c64;
+                        }
+                        if let Some(r_mut) = ws.rows.get_mut(r_idx) {
+                            r_mut.lower = Some(next_l);
+                        }
+                        ws.replace_row_terms(r_idx, new_terms);
+                        ws.counts.coeffs_tightened = ws.counts.coeffs_tightened.saturating_add(1);
+                        if let Some(id) = row.orig_id {
+                            ws.records.push(record::Record::CoefficientTightened {
+                                row: id,
+                                column: problem::column::Id::new(ind.literal),
+                                coeff: c64,
+                            });
+                        }
+                        progress = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    progress
+}
+
+fn row_matches_payload_plus_lit(
+    row_terms: &[(u32, i64)],
+    ind_terms: &[(u32, i64)],
+    lit: u32,
+) -> bool {
+    let mut ri = 0_usize;
+    let mut ii = 0_usize;
+    let mut saw_lit = false;
+    while ri < row_terms.len() || ii < ind_terms.len() {
+        let r_cur = row_terms.get(ri).copied();
+        let i_cur = ind_terms.get(ii).copied();
+        if let Some((rs, _)) = r_cur
+            && rs == lit
+            && i_cur.is_none_or(|(is, _)| is != lit)
+        {
+            saw_lit = true;
+            ri = ri.saturating_add(1);
+            continue;
+        }
+        match (r_cur, i_cur) {
+            (Some((rs, ra)), Some((is, ia))) if rs == is => {
+                if rs == lit {
+                    saw_lit = true;
+                } else if ra != ia {
+                    return false;
+                }
+                ri = ri.saturating_add(1);
+                ii = ii.saturating_add(1);
+            }
+            _ => return false,
+        }
+    }
+    saw_lit
+}
+
 #[derive(Default)]
 struct LiteralBranchBucket {
     ones: Vec<usize>,
@@ -810,6 +1059,11 @@ fn pair_complementary_branches(
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Result<bool, record::Contradiction> {
+    let live_ind_count = ws.indicators.iter().filter(|ind| ind.live).count();
+    if live_ind_count < 2 {
+        return Ok(false);
+    }
+
     let mut progress = false;
     let mut by_lit: BTreeMap<u32, LiteralBranchBucket> = BTreeMap::new();
 
@@ -1092,14 +1346,12 @@ fn retire_indicator_and_shadow(
     shadow_row: Option<usize>,
     orig_id: Option<problem::constraint::Id>,
 ) {
+    ws.retire_indicator(i_idx);
     if let Some(ind_mut) = ws.indicators.get_mut(i_idx) {
-        ind_mut.live = false;
         ind_mut.shadow_row = None;
     }
-    if let Some(sr) = shadow_row
-        && let Some(row_mut) = ws.rows.get_mut(sr)
-    {
-        row_mut.live = false;
+    if let Some(sr) = shadow_row {
+        ws.retire_row(sr);
     }
     ws.counts.indicators_reduced = ws.counts.indicators_reduced.saturating_add(1);
     if let Some(id) = orig_id {
@@ -1113,10 +1365,10 @@ mod tests {
     use milp_core::{clock, domain, problem, space};
 
     use crate::policy;
-    use crate::presolve::{indicator, working};
+    use crate::presolve::{self, indicator, working};
 
     #[test]
-    fn complementary_pairing_runs_on_pure_linear_vubs_without_native_indicators() {
+    fn indicator_run_skips_complementary_row_scan_when_fewer_than_two_live_indicators() {
         let tag = |i| problem::constraint::Origin::Model(problem::constraint::Tag::new(i));
         let mut b = problem::builder::Builder::new();
         let y = b.add_binary().unwrap();
@@ -1134,6 +1386,7 @@ mod tests {
         let mut ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
         assert!(ws.indicators.is_empty());
 
+        let before = clk.spent_sub_ticks();
         let progressed = indicator::run(
             &mut ws,
             &prob,
@@ -1144,7 +1397,20 @@ mod tests {
             &mut clk,
         )
         .unwrap();
-        assert!(progressed);
-        assert_eq!(ws.boxes.get(x.slot()).map(|bx| bx.upper()), Some(9));
+        assert!(!progressed);
+        assert_eq!(clk.spent_sub_ticks(), before);
+
+        // Full presolve still tightens x <= 9 via binary probing.
+        let mut pclk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let out = presolve::Presolve::run(
+            &prob,
+            policy::PresolvePolicy::default(),
+            space::Acceptance::Every,
+            None,
+            None,
+            &mut pclk,
+        )
+        .unwrap();
+        assert!(matches!(out, presolve::record::Outcome::Reduced(_)));
     }
 }

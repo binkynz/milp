@@ -232,7 +232,7 @@ pub(super) fn collect_row_implied(
 }
 
 /// Evaluates exact 1-row Farkas activity dominance (`den * ind_act` vs `rem + num * row_rhs`)
-/// across candidate live linear rows sharing columns with an activated indicator payload,
+/// across candidate live linear rows sharing any payload column with an activated indicator,
 /// detecting multi-variable infeasibility across arbitrary row lengths cleanly.
 pub(super) fn check_activated_indicator_against_rows(
     boxes: BranchBoxes<'_>,
@@ -240,12 +240,39 @@ pub(super) fn check_activated_indicator_against_rows(
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> bool {
-    let Some(&(first_col, _)) = ind.terms.first() else {
+    if ind.terms.is_empty() {
         return true;
+    }
+    let single_slice;
+    let mut merged_rows = Vec::new();
+    let cand_rows: &[usize] = if let Some(&(first_col, first_a)) = ind.terms.first()
+        && ind.terms.len() == 1
+    {
+        if first_a == 0 {
+            return true;
+        }
+        let Some(list) = boxes.ws.row_inc.get(first_col as usize) else {
+            return true;
+        };
+        single_slice = list.as_slice();
+        single_slice
+    } else {
+        for &(slot, coeff) in ind.terms {
+            if coeff == 0 {
+                continue;
+            }
+            if let Some(list) = boxes.ws.row_inc.get(slot as usize) {
+                merged_rows.extend_from_slice(list);
+            }
+        }
+        if merged_rows.is_empty() {
+            return true;
+        }
+        merged_rows.sort_unstable();
+        merged_rows.dedup();
+        merged_rows.as_slice()
     };
-    let Some(cand_rows) = boxes.ws.row_inc.get(first_col as usize) else {
-        return true;
-    };
+
     for &r_idx in cand_rows {
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             return true;
@@ -267,7 +294,7 @@ pub(super) fn check_activated_indicator_against_rows(
             )
             .unwrap_or(1),
         );
-        if !farkas_row_pair_feasible(boxes, ind, row) {
+        if !farkas_row_pair_feasible(boxes, ind, row, cancel, clock) {
             return false;
         }
     }
@@ -352,69 +379,95 @@ fn farkas_row_pair_feasible(
     boxes: BranchBoxes<'_>,
     ind: RowSpec<'_>,
     row: &working::WorkingRow,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
 ) -> bool {
-    let Some(&(anchor_col, anchor_a)) = ind.terms.first() else {
-        return true;
-    };
-    let Some(anchor_b) = row
-        .terms
-        .binary_search_by_key(&anchor_col, |&(s, _)| s)
-        .ok()
-        .and_then(|pos| row.terms.get(pos))
-        .map(|&(_, b)| b)
-    else {
-        return true;
-    };
-    if anchor_a == 0 || anchor_b == 0 {
-        return true;
-    }
-    let g = i128::from(math::RowMath::gcd_u64(
-        anchor_a.unsigned_abs(),
-        anchor_b.unsigned_abs(),
-    ));
-    let den = i128::from(anchor_a).abs() / g;
-    let num = i128::from(anchor_b).abs() / g;
-    let same_sign = (anchor_a > 0) == (anchor_b > 0);
-    let scale_b = if same_sign { -num } else { num };
+    let mut ia = 0_usize;
+    let mut ib = 0_usize;
+    let mut seen_scales: Vec<(i128, i128, bool)> = Vec::new();
 
-    if let Some(l_ind) = ind.lower {
-        let rhs_opt = if same_sign {
-            row.upper
-        } else {
-            row.lower.map(|v| -v)
-        };
-        if let Some(rhs_r) = rhs_opt
-            && let Some(rem_span) = combined_span(boxes, ind.terms, &row.terms, den, scale_b)
-            && rem_span.open_most == 0
-            && let (Some(lhs), Some(rhs_sum)) = (
-                den.checked_mul(l_ind),
-                rem_span
-                    .most
-                    .checked_add(num.checked_mul(rhs_r).unwrap_or(i128::MAX)),
-            )
-            && lhs > rhs_sum
-        {
-            return false;
+    while let (Some(&(ca, anchor_a)), Some(&(cb, anchor_b))) =
+        (ind.terms.get(ia), row.terms.get(ib))
+    {
+        match ca.cmp(&cb) {
+            std::cmp::Ordering::Less => {
+                ia = ia.saturating_add(1);
+                continue;
+            }
+            std::cmp::Ordering::Greater => {
+                ib = ib.saturating_add(1);
+                continue;
+            }
+            std::cmp::Ordering::Equal => {
+                ia = ia.saturating_add(1);
+                ib = ib.saturating_add(1);
+            }
         }
-    }
-    if let Some(u_ind) = ind.upper {
-        let rhs_opt = if same_sign {
-            row.lower
-        } else {
-            row.upper.map(|v| -v)
-        };
-        if let Some(rhs_r) = rhs_opt
-            && let Some(rem_span) = combined_span(boxes, ind.terms, &row.terms, den, scale_b)
-            && rem_span.open_least == 0
-            && let (Some(lhs), Some(rhs_sum)) = (
-                den.checked_mul(u_ind),
-                rem_span
-                    .least
-                    .checked_add(num.checked_mul(rhs_r).unwrap_or(i128::MIN)),
+        if anchor_a == 0 || anchor_b == 0 {
+            continue;
+        }
+        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+            return true;
+        }
+        let g = i128::from(math::RowMath::gcd_u64(
+            anchor_a.unsigned_abs(),
+            anchor_b.unsigned_abs(),
+        ));
+        let den = i128::from(anchor_a).abs() / g;
+        let num = i128::from(anchor_b).abs() / g;
+        let same_sign = (anchor_a > 0) == (anchor_b > 0);
+        let scale_b = if same_sign { -num } else { num };
+        if seen_scales.contains(&(den, scale_b, same_sign)) {
+            continue;
+        }
+        seen_scales.push((den, scale_b, same_sign));
+        clock.record(
+            clock::CounterFamily::Propagation,
+            u64::try_from(
+                row.terms
+                    .len()
+                    .saturating_add(ind.terms.len())
+                    .div_ceil(8)
+                    .max(1),
             )
-            && lhs < rhs_sum
-        {
-            return false;
+            .unwrap_or(1),
+        );
+
+        let Some(rem_span) = combined_span(boxes, ind.terms, &row.terms, den, scale_b) else {
+            continue;
+        };
+
+        if let Some(l_ind) = ind.lower {
+            let rhs_opt = if same_sign {
+                row.upper
+            } else {
+                row.lower.and_then(i128::checked_neg)
+            };
+            if let Some(rhs_r) = rhs_opt
+                && rem_span.open_most == 0
+                && let Some(prod) = num.checked_mul(rhs_r)
+                && let (Some(lhs), Some(rhs_sum)) =
+                    (den.checked_mul(l_ind), rem_span.most.checked_add(prod))
+                && lhs > rhs_sum
+            {
+                return false;
+            }
+        }
+        if let Some(u_ind) = ind.upper {
+            let rhs_opt = if same_sign {
+                row.lower
+            } else {
+                row.upper.and_then(i128::checked_neg)
+            };
+            if let Some(rhs_r) = rhs_opt
+                && rem_span.open_least == 0
+                && let Some(prod) = num.checked_mul(rhs_r)
+                && let (Some(lhs), Some(rhs_sum)) =
+                    (den.checked_mul(u_ind), rem_span.least.checked_add(prod))
+                && lhs < rhs_sum
+            {
+                return false;
+            }
         }
     }
 

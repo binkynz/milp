@@ -17,6 +17,7 @@
 //! - M. W. P. Savelsbergh (1994). Preprocessing and probing techniques for mixed
 //!   integer programming problems. ORSA Journal on Computing 6(4):445-454.
 
+pub mod aggregate;
 pub mod clean;
 pub mod clique;
 pub mod component;
@@ -105,13 +106,14 @@ impl Presolve {
         let mut ws = working::Working::from_problem(problem, hold_lowering, clock)?;
         let init_nnz = ws.total_live_nnz().max(1);
         let max_rounds = policy.rounds.as_usize();
-        let effort_base = math::effective_presolve_nnz(init_nnz);
-        // Scale default `effort_factor = 16` to 16 * eff_nnz WorkUnits (16,384 WU floor) for round 0,
-        // decaying smoothly toward a 4,096 WU floor on subsequent rounds.
-        let mut round_budget_sub_ticks = effort_base
-            .saturating_mul(u64::from(policy.effort_factor.get()))
-            .saturating_mul(1_024)
-            .max(16_777_216);
+        let effort_base = math::presolve_work_base(init_nnz);
+        // Additive floor (16,384 WU) plus linear work scaling (`init_nnz * effort_factor` WU)
+        // for round 0, decaying smoothly toward a 4,096 WU floor on subsequent rounds.
+        let mut round_budget_sub_ticks = 16_777_216_u64.saturating_add(
+            effort_base
+                .saturating_mul(u64::from(policy.effort_factor.get()))
+                .saturating_mul(1_024),
+        );
 
         let mut last_cliques: Option<clique::CliqueAnalysis> = None;
         let mut stopped_reason: Option<clock::StopReason> = None;
@@ -235,6 +237,8 @@ impl Presolve {
                 round_idx,
                 nnz: cur_nnz,
                 effort,
+                aggregate_fill_per_mille: policy.aggregate_fill_per_mille,
+                aggregate_max_dynamism: policy.aggregate_max_dynamism,
                 cancel,
             };
             match run_fast_column_reductions(
@@ -300,12 +304,20 @@ impl Presolve {
                 }
                 if policy.strengthen.is_on() && !frame.is_expired() {
                     if gates.probing.should_run(round_idx, ws_revision(&ws)) {
-                        let probe_cap = presolve_pass_sub_ticks(clique_nnz, 4, effort);
+                        let probe_wu = math::probing_work_budget_wu(
+                            ws.total_live_nnz(),
+                            ws.count_unfixed_binaries(),
+                            u64::from(effort),
+                        );
+                        let probe_cap =
+                            clock::DetClock::work_units_to_sub_ticks(probe_wu.saturating_mul(2));
                         let mut pframe = frame.push_frame_sub_ticks(probe_cap);
-                        let res = probing::run(
+                        let res = probing::run_with_policy(
                             &mut ws,
                             &mut ca.implications,
                             acceptance,
+                            u64::from(effort),
+                            policy.probing_roi,
                             cancel,
                             pframe.clock_mut(),
                         );
@@ -362,6 +374,8 @@ impl Presolve {
                     round_idx,
                     nnz: ws.total_live_nnz().max(1),
                     effort,
+                    aggregate_fill_per_mille: policy.aggregate_fill_per_mille,
+                    aggregate_max_dynamism: policy.aggregate_max_dynamism,
                     cancel,
                 };
                 match run_fast_column_reductions(
@@ -529,6 +543,8 @@ struct FastColCtx<'a> {
     round_idx: usize,
     nnz: usize,
     effort: u32,
+    aggregate_fill_per_mille: policy::PerMille,
+    aggregate_max_dynamism: policy::PositiveU64,
     cancel: Option<&'a clock::CancelToken>,
 }
 
@@ -560,7 +576,14 @@ fn run_fast_column_reductions(
 
     if gates.subst_eq.should_run(ctx.round_idx, ws_revision(ws)) {
         let mut sframe = clock.push_frame_sub_ticks(pass_cap);
-        let res = reduce::substitute_equalities(ws, ctx.acceptance, ctx.cancel, sframe.clock_mut());
+        let res = aggregate::substitute_equalities_min_fill(
+            ws,
+            ctx.acceptance,
+            ctx.aggregate_fill_per_mille,
+            ctx.aggregate_max_dynamism,
+            ctx.cancel,
+            sframe.clock_mut(),
+        );
         let _ = sframe.finish();
         gates.subst_eq.record(res?, ws_revision(ws));
     }
@@ -605,11 +628,12 @@ fn unchanged_outcome(
 }
 
 fn presolve_pass_sub_ticks(nnz: usize, mult: u64, effort_factor: u32) -> u64 {
-    math::effective_presolve_nnz(nnz)
-        .saturating_mul(mult)
-        .saturating_mul(u64::from(effort_factor.max(1)))
-        .saturating_mul(64)
-        .max(mult.saturating_mul(1_048_576))
+    mult.saturating_mul(1_048_576).saturating_add(
+        math::presolve_work_base(nnz)
+            .saturating_mul(mult)
+            .saturating_mul(u64::from(effort_factor.max(1)))
+            .saturating_mul(64),
+    )
 }
 
 fn stop_reason_now(
@@ -824,12 +848,12 @@ mod tests {
         let x1 = b.add_binary().unwrap();
         let x2 = b.add_binary().unwrap();
         b.add_linear_domain(
-            vec![(x0, 2), (x1, 2), (x2, 2)],
-            domain::Range::AtLeast(3),
+            vec![(x0, 2), (x1, 3), (x2, 4)],
+            domain::Range::AtLeast(5),
             problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
         )
         .unwrap();
-        b.objective(vec![(x0, 3), (x1, 4), (x2, 5)]).unwrap();
+        b.objective(vec![(x0, 4), (x1, 5), (x2, 6)]).unwrap();
         let prob = b.build().unwrap();
 
         let off_pol = policy::PresolvePolicy {
@@ -987,11 +1011,20 @@ mod tests {
 
         let mut clk = test_clock();
         let mut ws = super::working::Working::from_problem(&prob, None, &mut clk).unwrap();
-        let sub =
+        // Verify implied-free check still rejects fractional bound excursion on `x_cont`,
+        // while doubleton box projection preserves `y_bin = 0` cleanly.
+        assert!(!super::reduce::pivot_implied_free(
+            &ws,
+            0,
+            2,
+            0,
+            &[(0, 2), (1, -1)],
+            false,
+        ));
+        let _sub =
             super::reduce::substitute_equalities(&mut ws, space::Acceptance::Every, None, &mut clk)
                 .unwrap();
-        assert!(!sub);
-        assert!(ws.rows.iter().any(|r| r.live));
+        assert_eq!(ws.fixed_value(1), Some(0));
     }
 
     #[test]

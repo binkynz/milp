@@ -208,13 +208,6 @@ pub(crate) fn run_root_cut_loop(
     while state.rounds_done < state.max_rounds {
         let round_idx = state.rounds_done;
         let check = flush_clock_and_check(det_clock, global_clock, mip_policy, cancel);
-        search::report_dual_bound(
-            observer,
-            active_level,
-            state.root_node.bound.lower.as_ref(),
-            initial_incumbent.map(|i| &i.point.objective),
-            global_clock.cumulative_sub_ticks(),
-        );
         if let clock::CheckOutcome::Stop(reason) = check {
             let best_dual_bound = state.root_node.bound.lower.clone();
             return Ok(RootCutLoopOutcome::Stopped {
@@ -223,6 +216,13 @@ pub(crate) fn run_root_cut_loop(
                 state: resumable.then_some(state),
             });
         }
+        search::report_dual_bound(
+            observer,
+            active_level,
+            state.root_node.bound.lower.as_ref(),
+            initial_incumbent.map(|i| &i.point.objective),
+            global_clock.cumulative_sub_ticks(),
+        );
         let budget = state.controller.next_round_budget();
         if budget.cuts_remaining == 0 || budget.work_remaining == 0 {
             break;

@@ -274,7 +274,9 @@ impl Postsolve {
             match step {
                 working::Transform::Merge(m) => {
                     let rem = out.get(m.rep as usize).copied().unwrap_or(0);
-                    let take = rem.clamp(0, i128::from(m.upper));
+                    let take = rem
+                        .saturating_sub(i128::from(m.rep_lower))
+                        .clamp(i128::from(m.absorbed_lower), i128::from(m.absorbed_upper));
                     if let Some(o) = out.get_mut(m.absorbed as usize) {
                         *o = take;
                     }
@@ -360,13 +362,16 @@ impl Postsolve {
                         .get(m.rep as usize)
                         .cloned()
                         .unwrap_or_else(|| zero.clone());
-                    let hi_r = BigRational::from_integer(BigInt::from(m.upper));
-                    let take = if rem <= zero {
-                        zero.clone()
-                    } else if rem >= hi_r {
+                    let rep_lo_r = BigRational::from_integer(BigInt::from(m.rep_lower));
+                    let lo_r = BigRational::from_integer(BigInt::from(m.absorbed_lower));
+                    let hi_r = BigRational::from_integer(BigInt::from(m.absorbed_upper));
+                    let shifted = &rem - &rep_lo_r;
+                    let take = if shifted <= lo_r {
+                        lo_r
+                    } else if shifted >= hi_r {
                         hi_r
                     } else {
-                        rem.clone()
+                        shifted
                     };
                     if let Some(dst) = out.get_mut(m.absorbed as usize) {
                         *dst = take.clone();
@@ -432,8 +437,10 @@ impl Postsolve {
             match step {
                 working::Transform::Merge(m) => {
                     let rem = out.get(m.rep as usize).copied().unwrap_or(0.0);
-                    let hi_f = i128::from(m.upper).to_f64().unwrap_or(0.0);
-                    let take = rem.clamp(0.0, hi_f);
+                    let rep_lo_f = i128::from(m.rep_lower).to_f64().unwrap_or(0.0);
+                    let lo_f = i128::from(m.absorbed_lower).to_f64().unwrap_or(0.0);
+                    let hi_f = i128::from(m.absorbed_upper).to_f64().unwrap_or(0.0);
+                    let take = (rem - rep_lo_f).clamp(lo_f, hi_f);
                     if let Some(dst) = out.get_mut(m.absorbed as usize) {
                         *dst = take;
                     }

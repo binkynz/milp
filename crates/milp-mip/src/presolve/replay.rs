@@ -140,9 +140,56 @@ pub fn verify_replay(
                     }
                 }
             }
+            record::Record::ProbingAggregated {
+                column,
+                at_zero,
+                at_one,
+                ..
+            } => {
+                let slot = u32::try_from(column.slot()).unwrap_or(u32::MAX);
+                let lo = (*at_zero).min(*at_one);
+                let hi = (*at_zero).max(*at_one);
+                if ws.tighten_bound(slot, domain::Side::Lower, lo, record::Fixing::Probed, None)
+                    == working::BoundUpdate::Infeasible
+                    || ws.tighten_bound(slot, domain::Side::Upper, hi, record::Fixing::Probed, None)
+                        == working::BoundUpdate::Infeasible
+                {
+                    if let Some(c) = contradiction {
+                        return Ok(ReplayReport {
+                            records_checked: idx.saturating_add(1),
+                            minimal_dependency: extract_dependency(records, idx, c),
+                            contradiction_confirmed: true,
+                        });
+                    }
+                    return Err(ReplayError::InconsistentBound {
+                        index: idx,
+                        column: slot,
+                    });
+                }
+            }
             record::Record::CoefficientTightened { .. } => {}
-            record::Record::ColumnsMerged { .. }
-            | record::Record::ColumnDominated { .. }
+            record::Record::ColumnsMerged { into, absorbed } => {
+                let into_idx = into.slot();
+                let abs_idx = absorbed.slot();
+                if let (Some(&b_into), Some(&o_into), Some(&b_abs), Some(&o_abs)) = (
+                    ws.boxes.get(into_idx),
+                    ws.opens.get(into_idx),
+                    ws.boxes.get(abs_idx),
+                    ws.opens.get(abs_idx),
+                ) && o_into.both_bounded()
+                    && o_abs.both_bounded()
+                    && let (Some(nlo), Some(nhi)) = (
+                        i128::from(b_into.lower()).checked_add(i128::from(b_abs.lower())),
+                        i128::from(b_into.upper()).checked_add(i128::from(b_abs.upper())),
+                    )
+                    && let (Ok(lo64), Ok(hi64)) = (i64::try_from(nlo), i64::try_from(nhi))
+                    && let Ok(widened) = domain::Bounds::new(lo64, hi64)
+                    && let Some(dst) = ws.boxes.get_mut(into_idx)
+                {
+                    *dst = widened;
+                }
+            }
+            record::Record::ColumnDominated { .. }
             | record::Record::Substituted { .. }
             | record::Record::ScaledSubstituted { .. }
             | record::Record::SlackFolded { .. }
@@ -353,6 +400,9 @@ fn record_touches(rec: &record::Record, cols: &BTreeSet<usize>, cons: &BTreeSet<
         record::Record::BinaryEquivalent { target, source, .. } => {
             cols.contains(&target.slot()) || cols.contains(&source.slot())
         }
+        record::Record::ProbingAggregated { column, binary, .. } => {
+            cols.contains(&column.slot()) || cols.contains(&binary.slot())
+        }
     }
 }
 
@@ -389,6 +439,10 @@ fn expand_record_dependencies(
         record::Record::BinaryEquivalent { target, source, .. } => {
             cols.insert(target.slot());
             cols.insert(source.slot());
+        }
+        record::Record::ProbingAggregated { column, binary, .. } => {
+            cols.insert(column.slot());
+            cols.insert(binary.slot());
         }
         record::Record::BoundTightened { column, .. }
         | record::Record::ColumnDominated { column, .. }

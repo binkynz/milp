@@ -714,13 +714,18 @@ pub(crate) fn run_root_stage(
                         cancel_atomic,
                     );
                     global_metrics.merge_delta(&polish_delta);
-                    search::report_dual_bound(
-                        observer,
-                        active_level,
-                        root_lb.as_ref(),
-                        best_incumbent.as_ref().map(|i| &i.point.objective),
-                        global_clock.cumulative_sub_ticks(),
-                    );
+                    if matches!(
+                        search::check_budget(mip_policy, global_clock, cancel),
+                        clock::CheckOutcome::Continue
+                    ) {
+                        search::report_dual_bound(
+                            observer,
+                            active_level,
+                            root_lb.as_ref(),
+                            best_incumbent.as_ref().map(|i| &i.point.objective),
+                            global_clock.cumulative_sub_ticks(),
+                        );
+                    }
 
                     let root_node_id = space::node::NodeId::new(0, 0);
                     let mut root_node = store::StoredNode::root(root_node_id, 0);
@@ -1229,13 +1234,18 @@ pub(crate) fn run_root_stage(
                         cancel.map(clock::CancelToken::as_atomic),
                     );
                     global_metrics.merge_delta(&polish_delta3);
-                    search::report_dual_bound(
-                        observer,
-                        active_level,
-                        root_lb.as_ref(),
-                        best_incumbent.as_ref().map(|i| &i.point.objective),
-                        global_clock.cumulative_sub_ticks(),
-                    );
+                    if matches!(
+                        search::check_budget(mip_policy, global_clock, cancel),
+                        clock::CheckOutcome::Continue
+                    ) {
+                        search::report_dual_bound(
+                            observer,
+                            active_level,
+                            root_lb.as_ref(),
+                            best_incumbent.as_ref().map(|i| &i.point.objective),
+                            global_clock.cumulative_sub_ticks(),
+                        );
+                    }
                     if let Some(ref b) = root_lb
                         && final_node.bound.lower.as_ref().is_none_or(|old| b > old)
                     {

@@ -268,26 +268,17 @@ fn solve_tiny_integer_component(
     }
 
     for &r_idx in &comp.rows {
-        if let Some(row) = ws.rows.get_mut(r_idx)
-            && row.live
-        {
-            row.live = false;
+        if ws.retire_row(r_idx) {
             ws.counts.rows_removed = ws.counts.rows_removed.saturating_add(1);
         }
     }
     for &i_idx in &comp.indicators {
-        if let Some(ind) = ws.indicators.get_mut(i_idx)
-            && ind.live
-        {
-            ind.live = false;
+        if ws.retire_indicator(i_idx) {
             ws.counts.indicators_reduced = ws.counts.indicators_reduced.saturating_add(1);
         }
     }
     for &k_idx in &comp.cardinalities {
-        if let Some(card) = ws.cardinalities.get_mut(k_idx)
-            && card.live
-        {
-            card.live = false;
+        if ws.retire_cardinality(k_idx) {
             ws.counts.cardinalities_reduced = ws.counts.cardinalities_reduced.saturating_add(1);
         }
     }
@@ -308,7 +299,9 @@ fn enum_block_dfs(
         if !block_point_feasible(ws, comp, ranges, current) {
             return;
         }
-        let rank = eval_lex_rank(ws, ranges, current);
+        let Some(rank) = eval_lex_rank(ws, ranges, current) else {
+            return;
+        };
         if best_rank.as_ref().is_none_or(|b| &rank < b) {
             *best_rank = Some(rank);
             *best_point = Some(current.to_vec());
@@ -355,11 +348,12 @@ fn block_point_feasible(
         if !row.live {
             continue;
         }
-        let act: i128 = row
-            .terms
-            .iter()
-            .map(|&(s, a)| i128::from(a).saturating_mul(i128::from(val_of(s))))
-            .sum();
+        let Some(act) = row.terms.iter().try_fold(0_i128, |acc, &(s, a)| {
+            let prod = i128::from(a).checked_mul(i128::from(val_of(s)))?;
+            acc.checked_add(prod)
+        }) else {
+            return false;
+        };
         if row.lower.is_some_and(|lo| act < lo) || row.upper.is_some_and(|hi| act > hi) {
             return false;
         }
@@ -373,11 +367,12 @@ fn block_point_feasible(
             continue;
         }
         let lit_active = ind.active_on.matches_i64(val_of(ind.literal));
-        let act: i128 = ind
-            .terms
-            .iter()
-            .map(|&(s, a)| i128::from(a).saturating_mul(i128::from(val_of(s))))
-            .sum();
+        let Some(act) = ind.terms.iter().try_fold(0_i128, |acc, &(s, a)| {
+            let prod = i128::from(a).checked_mul(i128::from(val_of(s)))?;
+            acc.checked_add(prod)
+        }) else {
+            return false;
+        };
         let payload_sat =
             ind.lower.is_none_or(|lo| act >= lo) && ind.upper.is_none_or(|hi| act <= hi);
         if ind.mode.includes_if() && lit_active && !payload_sat {
@@ -414,19 +409,23 @@ fn block_point_feasible(
     true
 }
 
-fn eval_lex_rank(ws: &working::Working, ranges: &[(u32, i64, i64)], vals: &[i64]) -> Vec<i128> {
+fn eval_lex_rank(
+    ws: &working::Working,
+    ranges: &[(u32, i64, i64)],
+    vals: &[i64],
+) -> Option<Vec<i128>> {
     ws.objectives
         .iter()
         .map(|obj| {
             ranges
                 .iter()
                 .enumerate()
-                .map(|(i, &(slot, _, _))| {
+                .try_fold(0_i128, |acc, (i, &(slot, _, _))| {
                     let c = obj.terms.get(&slot).copied().unwrap_or(0);
                     let v = i128::from(vals.get(i).copied().unwrap_or(0));
-                    c.saturating_mul(v)
+                    let prod = c.checked_mul(v)?;
+                    acc.checked_add(prod)
                 })
-                .sum()
         })
         .collect()
 }

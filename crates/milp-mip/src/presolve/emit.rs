@@ -103,7 +103,7 @@ pub fn emit_reduced(
     let mut merged_info: Vec<Option<(u32, i64)>> = vec![None; n];
     for m in &ws.merges {
         if let Some(slot) = merged_info.get_mut(m.absorbed as usize) {
-            *slot = Some((m.rep, m.upper));
+            *slot = Some((m.rep, m.absorbed_upper));
         }
     }
 
@@ -235,7 +235,7 @@ pub fn emit_reduced(
         runs_map
             .entry(m.rep)
             .or_default()
-            .push((problem::column::Id::new(m.absorbed), m.upper));
+            .push((problem::column::Id::new(m.absorbed), m.absorbed_upper));
     }
     let mut runs = Vec::new();
     for (rep_slot, mut members) in runs_map {
