@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use milp_core::{check, clock, problem, proof, space};
 use milp_exact::number;
 
-use crate::branch::{self, candidate, learn, pseudocost, reduced_costs, state, store};
+use crate::branch::{self, candidate, eval, learn, pseudocost, reduced_costs, state, store};
 #[cfg(feature = "vipr")]
 use crate::cert;
 use crate::cuts::pool;
@@ -61,6 +61,8 @@ pub(crate) struct CoordinatorState {
     pub(crate) fixings_at_restart: usize,
     pub(crate) solutions_found: u32,
     pub(crate) tree_estimate: estimate::TreeEstimator,
+    pub(crate) leaf_closure_proof: eval::LeafClosureProof,
+    pub(crate) candidate_ray: Option<proof::Ray>,
 }
 
 impl CoordinatorState {
@@ -110,7 +112,15 @@ impl CoordinatorState {
             fixings_at_restart: 0,
             solutions_found: 0,
             tree_estimate: estimate::TreeEstimator::default(),
+            leaf_closure_proof: eval::LeafClosureProof::Proven,
+            candidate_ray: None,
         }
+    }
+
+    /// Returns `true` if any closed integral leaf lacked a confirmed dual bound.
+    #[must_use]
+    pub(crate) const fn has_unproved_leaf_closure(&self) -> bool {
+        matches!(self.leaf_closure_proof, eval::LeafClosureProof::Unproved)
     }
 
     /// Returns the cached active global fixings slice for `active_level`, recomputing only
@@ -306,6 +316,7 @@ pub(crate) fn commit_barrier_epoch(
     for res in results {
         record_node_overhead(targets.global_metrics, &res);
         coord.tree_estimate.merge_barrier_delta(res.tree_delta);
+        coord.leaf_closure_proof = coord.leaf_closure_proof.combine(res.leaf_closure_proof);
         clk_deltas.push(res.clock_delta);
         targets.global_metrics.merge_delta(&res.epoch_delta.metrics);
         let rens_calls = res.heur_ledger.slot(ledger::RuleFamily::Rens.slot()).calls;
@@ -550,6 +561,7 @@ pub(crate) fn commit_barrier_epoch(
     let mut candidate_lb = coord.frontier.min_dual_bound();
     if coord.frontier.is_empty()
         && coord.paused_tasks.is_empty()
+        && !coord.has_unproved_leaf_closure()
         && let Some(ref inc) = coord.incumbent
     {
         candidate_lb = Some(inc.point.objective.clone());
@@ -1267,6 +1279,7 @@ mod tests {
                 separated_cuts: Vec::new(),
                 heur_ledger: wl,
                 tree_delta: super::estimate::TreeDelta::default(),
+                leaf_closure_proof: super::super::branch::eval::LeafClosureProof::Proven,
                 last_primals: None,
                 frac_snapshot: None,
                 clock_delta: clock::ClockDelta::zero(clock::WorkerId::new(wid)),

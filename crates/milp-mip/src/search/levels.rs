@@ -276,6 +276,8 @@ pub(crate) fn solve_all_levels_with_overrides(
         };
 
         let mut closed_tree_progress: Option<estimate::TreeProgress> = None;
+        let mut block_unbounded = vec![false; num_blocks];
+        let mut block_inf_or_unb = vec![false; num_blocks];
 
         for &pass in passes {
             let mut fatal_stop = false;
@@ -284,7 +286,10 @@ pub(crate) fn solve_all_levels_with_overrides(
                 let Some(block) = blocks.get_mut(b_idx) else {
                     continue;
                 };
-                if block.settled_optimal {
+                if block.settled_optimal
+                    || block_unbounded.get(b_idx).copied().unwrap_or(false)
+                    || block_inf_or_unb.get(b_idx).copied().unwrap_or(false)
+                {
                     continue;
                 }
 
@@ -487,15 +492,21 @@ pub(crate) fn solve_all_levels_with_overrides(
                     }
                     search::SolveStatus::Unbounded => {
                         level_unbounded = true;
-                        final_ray = parent_ray(res.ray, block.orig_col_map.as_deref());
-                        fatal_stop = true;
-                        break;
+                        if let Some(slot) = block_unbounded.get_mut(b_idx) {
+                            *slot = true;
+                        }
+                        if final_ray.is_none() || level_inf_or_unb {
+                            final_ray = parent_ray(res.ray, block.orig_col_map.as_deref());
+                        }
                     }
                     search::SolveStatus::InfeasibleOrUnbounded => {
                         level_inf_or_unb = true;
-                        final_ray = parent_ray(res.ray, block.orig_col_map.as_deref());
-                        fatal_stop = true;
-                        break;
+                        if let Some(slot) = block_inf_or_unb.get_mut(b_idx) {
+                            *slot = true;
+                        }
+                        if final_ray.is_none() {
+                            final_ray = parent_ray(res.ray, block.orig_col_map.as_deref());
+                        }
                     }
                     search::SolveStatus::FeasibleStopped { reason }
                     | search::SolveStatus::UnsettledStopped { reason } => {
@@ -526,7 +537,13 @@ pub(crate) fn solve_all_levels_with_overrides(
                 }
             }
 
-            if fatal_stop || blocks.iter().all(|b| b.settled_optimal) {
+            if fatal_stop
+                || blocks.iter().enumerate().all(|(i, b)| {
+                    b.settled_optimal
+                        || block_unbounded.get(i).copied().unwrap_or(false)
+                        || block_inf_or_unb.get(i).copied().unwrap_or(false)
+                })
+            {
                 break;
             }
         }
@@ -574,8 +591,25 @@ pub(crate) fn solve_all_levels_with_overrides(
             break;
         }
         if level_unbounded || level_inf_or_unb {
-            let st = if level_unbounded {
+            let all_blocks_known_feasible = (0..num_blocks).all(|i| {
+                blocks
+                    .get(i)
+                    .is_some_and(|b| b.settled_optimal || b.working.carried_incumbent.is_some())
+                    || block_unbounded.get(i).copied().unwrap_or(false)
+                    || block_readings.get(i).is_some_and(Option::is_some)
+            });
+            let st = if level_unbounded && all_blocks_known_feasible {
                 search::SolveStatus::Unbounded
+            } else if level_stop_reason.is_some()
+                && (final_ray.is_none()
+                    || blocks.iter().any(|b| {
+                        search::recession::has_unfixed_indicators_or_families(
+                            &b.working.current_problem,
+                        )
+                    }))
+            {
+                let reason = level_stop_reason.unwrap_or(clock::StopReason::WorkLimit);
+                search::SolveStatus::UnsettledStopped { reason }
             } else {
                 search::SolveStatus::InfeasibleOrUnbounded
             };

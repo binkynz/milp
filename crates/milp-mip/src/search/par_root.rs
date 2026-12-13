@@ -44,14 +44,18 @@ pub(crate) struct ParRootContinuation {
     pub(crate) safe_bound: Option<number::Rational>,
     pub(crate) reduced_costs: Option<verify::RawReducedCostBundle>,
     pub(crate) incumbent: Option<search::IncumbentRecord>,
+    pub(crate) candidate_ray: Option<proof::Ray>,
 }
 
 /// Outcome of the initial root LP + parallel root portfolio phase prior to root cuts.
 pub(crate) enum ParRootOutcome {
     /// Root relaxation settled infeasible.
     Infeasible,
-    /// Root relaxation proved unbounded with an optional verified recession ray.
-    Unbounded { ray: Option<proof::Ray> },
+    /// Root relaxation proved unbounded with an optional verified recession ray and incumbent.
+    Unbounded {
+        ray: Option<proof::Ray>,
+        incumbent: Option<search::IncumbentRecord>,
+    },
     /// Cut/branch transition ready with accumulated bounds, primals, warm basis, and cuts.
     ContinueToCuts(Box<ParRootContinuation>),
     /// Work limit or external cancellation stopped Node 0 early.
@@ -59,6 +63,7 @@ pub(crate) enum ParRootOutcome {
         reason: clock::StopReason,
         best_dual_bound: Option<number::Rational>,
         incumbent: Option<search::IncumbentRecord>,
+        candidate_ray: Option<proof::Ray>,
     },
 }
 
@@ -92,6 +97,7 @@ pub(crate) fn run_par_root(
     let mut best_reduced_costs: Option<verify::RawReducedCostBundle> = None;
     let mut cut_loop_advanced = false;
     let mut cut_loop_lp: Option<Box<session::LpSession>> = None;
+    let mut candidate_ray: Option<proof::Ray> = None;
 
     let effective_workers = execution.workers().get() as usize;
     let cancel_atomic = cancel.map(clock::CancelToken::as_atomic);
@@ -107,6 +113,7 @@ pub(crate) fn run_par_root(
                 reason,
                 best_dual_bound: best_safe_bound,
                 incumbent: best_incumbent,
+                candidate_ray,
             });
         }
 
@@ -173,7 +180,13 @@ pub(crate) fn run_par_root(
                         det_clock,
                     )
                 {
-                    return Ok(ParRootOutcome::Unbounded { ray: Some(ray) });
+                    if best_incumbent.is_some() {
+                        return Ok(ParRootOutcome::Unbounded {
+                            ray: Some(ray),
+                            incumbent: best_incumbent,
+                        });
+                    }
+                    candidate_ray = Some(ray);
                 }
                 if let Some(rc) = primary_lp.take_reduced_costs() {
                     best_reduced_costs = Some(rc);
@@ -189,6 +202,7 @@ pub(crate) fn run_par_root(
                             safe_bound: best_safe_bound,
                             reduced_costs: best_reduced_costs,
                             incumbent: best_incumbent,
+                            candidate_ray,
                         },
                     )));
                 }
@@ -220,6 +234,7 @@ pub(crate) fn run_par_root(
                         reason: clock::StopReason::Cancelled,
                         best_dual_bound: best_safe_bound,
                         incumbent: best_incumbent,
+                        candidate_ray,
                     });
                 }
                 if steering_primals.is_none() {
@@ -239,6 +254,7 @@ pub(crate) fn run_par_root(
                             reason,
                             best_dual_bound: best_safe_bound,
                             incumbent: best_incumbent,
+                            candidate_ray: candidate_ray.clone(),
                         });
                     }
                     best_incumbent = run_single_thread_steering_heuristics(
@@ -258,6 +274,7 @@ pub(crate) fn run_par_root(
                             reason,
                             best_dual_bound: best_safe_bound,
                             incumbent: best_incumbent,
+                            candidate_ray: candidate_ray.clone(),
                         });
                     }
                     let t1 = det_clock.spent_sub_ticks();
@@ -305,6 +322,24 @@ pub(crate) fn run_par_root(
                                     best_incumbent.as_ref().map(|i| &i.point.objective),
                                     global_clock.cumulative_sub_ticks(),
                                 );
+                            } else if !prob.boxed()
+                                && candidate_ray.is_none()
+                                && let Some(ray) = pure_lp::detect_unbounded_ray(
+                                    prob,
+                                    ctx.objective.active_level,
+                                    primary_lp.lowered(),
+                                    mip_policy,
+                                    cancel,
+                                    det_clock,
+                                )
+                            {
+                                if best_incumbent.is_some() {
+                                    return Ok(ParRootOutcome::Unbounded {
+                                        ray: Some(ray),
+                                        incumbent: best_incumbent,
+                                    });
+                                }
+                                candidate_ray = Some(ray);
                             }
                             if let Some(rc) = primary_lp.take_reduced_costs() {
                                 best_reduced_costs = Some(rc);
@@ -325,6 +360,7 @@ pub(crate) fn run_par_root(
                                     reason: clock::StopReason::Cancelled,
                                     best_dual_bound: best_safe_bound,
                                     incumbent: best_incumbent,
+                                    candidate_ray,
                                 });
                             }
                             steering_primals = primary_lp.primal_iterate().or(steering_primals);
@@ -338,6 +374,7 @@ pub(crate) fn run_par_root(
                             reason,
                             best_dual_bound: best_safe_bound,
                             incumbent: best_incumbent,
+                            candidate_ray: candidate_ray.clone(),
                         });
                     }
                 }
@@ -352,6 +389,7 @@ pub(crate) fn run_par_root(
             reason,
             best_dual_bound: best_safe_bound,
             incumbent: best_incumbent,
+            candidate_ray,
         });
     }
 
@@ -364,6 +402,7 @@ pub(crate) fn run_par_root(
                 safe_bound: best_safe_bound,
                 reduced_costs: best_reduced_costs,
                 incumbent: best_incumbent,
+                candidate_ray,
             },
         )));
     }
@@ -380,6 +419,7 @@ pub(crate) fn run_par_root(
                 reason,
                 best_dual_bound: best_safe_bound,
                 incumbent: best_incumbent,
+                candidate_ray,
             });
         }
 
@@ -444,6 +484,7 @@ pub(crate) fn run_par_root(
                     reason: clock::StopReason::Cancelled,
                     best_dual_bound: best_safe_bound,
                     incumbent: best_incumbent,
+                    candidate_ray,
                 });
             }
             Err(source) => return Err(search::SearchError::Exec { source }),
@@ -559,6 +600,7 @@ pub(crate) fn run_par_root(
                                     reason,
                                     best_dual_bound: best_safe_bound,
                                     incumbent: best_incumbent,
+                                    candidate_ray,
                                 });
                             }
                             return Ok(ParRootOutcome::Infeasible);
@@ -610,6 +652,7 @@ pub(crate) fn run_par_root(
                 reason,
                 best_dual_bound: best_safe_bound,
                 incumbent: best_incumbent,
+                candidate_ray,
             });
         }
 
@@ -626,6 +669,7 @@ pub(crate) fn run_par_root(
                     reason,
                     best_dual_bound: best_safe_bound,
                     incumbent: best_incumbent,
+                    candidate_ray,
                 });
             }
             let global_rem = search::remaining_work_sub_ticks(mip_policy, global_clock);
@@ -788,6 +832,33 @@ pub(crate) fn run_par_root(
         }
     }
 
+    if candidate_ray.is_none()
+        && !prob.boxed()
+        && matches!(
+            last_lp_outcome,
+            Some(session::LpOutcome::Optimal {
+                safe_bound: None,
+                ..
+            })
+        )
+        && let Some(ray) = pure_lp::detect_unbounded_ray(
+            prob,
+            ctx.objective.active_level,
+            primary_lp.lowered(),
+            mip_policy,
+            cancel,
+            det_clock,
+        )
+    {
+        if best_incumbent.is_some() {
+            return Ok(ParRootOutcome::Unbounded {
+                ray: Some(ray),
+                incumbent: best_incumbent,
+            });
+        }
+        candidate_ray = Some(ray);
+    }
+
     Ok(ParRootOutcome::ContinueToCuts(Box::new(
         ParRootContinuation {
             primals: settled_primals,
@@ -796,6 +867,7 @@ pub(crate) fn run_par_root(
             safe_bound: best_safe_bound,
             reduced_costs: best_reduced_costs,
             incumbent: best_incumbent,
+            candidate_ray,
         },
     )))
 }

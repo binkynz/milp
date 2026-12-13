@@ -8,6 +8,7 @@ use milp_core::problem::{self, column, constraint, objective};
 use milp_core::space::{self, lazy, validity};
 use milp_core::{clock, domain, row_origin};
 use milp_exact::{number, value};
+use milp_simplex::solve as simplex_solve;
 
 use crate::branch::{self, candidate, candidate_lazy, spawn, state, store, trail};
 use crate::cuts::{cut, exact, gomory, pool, round, scheduler, separate, settings};
@@ -942,8 +943,23 @@ fn run_node_cut_round_with_controller(
     }
 
     if round_applied_any {
+        if clock.is_frame_expired() || clock.frame_budget_remaining_sub_ticks() == Some(0) {
+            out.resolved_lp = Some(session::LpOutcome::Unsolved {
+                cause: simplex_solve::Cause::Budget,
+                bound: None,
+            });
+            return Ok((out, stats, pre_cut_basis));
+        }
         let lp_pol = lp.policy();
+        let remaining_frame = clock.frame_budget_remaining_sub_ticks();
+        let lp_work = match remaining_frame {
+            Some(rem) => {
+                policy::DetBudget::from_sub_ticks(lp_pol.node_work_cap.sub_ticks().min(rem))
+            }
+            None => lp_pol.node_work_cap,
+        };
         let lp_req = session::LpRequest::from_policy(&lp_pol)
+            .with_budget(lp_pol.max_node_pivots, lp_work)
             .with_cutoff(req.lp_cutoff)
             .with_reduced_costs(if capture_rc {
                 policy::Switch::On
@@ -951,9 +967,17 @@ fn run_node_cut_round_with_controller(
                 policy::Switch::Off
             });
         let lp_before = clock.spent_sub_ticks();
-        let next_outcome = lp
-            .solve(lp_req, req.cancel, clock)
-            .map_err(branch::BranchError::Session)?;
+        let next_outcome = if let Some(rem) = remaining_frame {
+            let mut lp_frame = clock.push_frame_sub_ticks(rem);
+            let res = lp
+                .solve(lp_req, req.cancel, lp_frame.clock_mut())
+                .map_err(branch::BranchError::Session)?;
+            let _ = lp_frame.finish();
+            res
+        } else {
+            lp.solve(lp_req, req.cancel, clock)
+                .map_err(branch::BranchError::Session)?
+        };
         let lp_delta = clock.spent_sub_ticks().saturating_sub(lp_before);
         metrics_delta.add_phase_sub_ticks(metrics::Phase::NodeLp, lp_delta);
         metrics_delta.node_lp_sub_ticks = metrics_delta.node_lp_sub_ticks.saturating_add(lp_delta);
@@ -962,6 +986,28 @@ fn run_node_cut_round_with_controller(
     }
 
     Ok((out, stats, pre_cut_basis))
+}
+
+/// Whether a closed integral leaf carries a confirmed dual lower bound (or a fixed-singleton box).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LeafClosureProof {
+    /// A safe dual bound was established for this node, or its column box is a fixed singleton.
+    #[default]
+    Proven,
+    /// Feasibility of the integral incumbent was verified, but no safe dual bound could be confirmed
+    /// for this node's relaxation (for example due to a 2^53 steering stand-in).
+    Unproved,
+}
+
+impl LeafClosureProof {
+    /// Merges two leaf closure proofs conservatively: `Unproved` dominates `Proven`.
+    #[must_use]
+    pub const fn combine(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Proven, Self::Proven) => Self::Proven,
+            (Self::Unproved, _) | (_, Self::Unproved) => Self::Unproved,
+        }
+    }
 }
 
 /// Request parameters for evaluating an LP-integral relaxation point inside a worker step.
@@ -980,8 +1026,10 @@ pub struct IntegralNodeRequest<'a> {
     pub incumbent_rank: Option<&'a space::Rank>,
     /// Held exact upper limits from prior lexicographic levels.
     pub held_limits: &'a [number::Rational],
-    /// Verified dual lower bound for the current node.
+    /// Verified dual lower bound for the current node (may come from parent inheritance).
     pub node_lower: Option<&'a number::Rational>,
+    /// Whether this node's own LP relaxation produced a safe dual bound.
+    pub own_lower_proven: LeafClosureProof,
     /// Parent LP approximate objective value.
     pub objective_approx: f64,
     /// Cooperative cancellation flag.
@@ -998,6 +1046,8 @@ pub enum IntegralNodeDisposition {
         incumbent: state::IncumbentState,
         /// Optional tie-order branching children when ties are non-empty.
         children: Vec<store::StoredNode>,
+        /// Whether closing this leaf without children is backed by a dual proof.
+        closure_proof: LeafClosureProof,
     },
     /// Integral candidate failed lazy checks and produced a child node with appended cuts.
     LazyReenqueue {
@@ -1010,8 +1060,12 @@ pub enum IntegralNodeDisposition {
     },
     /// Candidate failed verification or completion without viable re-enqueue cuts.
     Rejected,
-    /// Verified candidate failed objective dominance cutoff and safely closes this subtree.
-    CutoffRejected,
+    /// Candidate failed cutoff dominance; `closure_proof` records whether the node's own
+    /// relaxation/box proved the cutoff or only checked one stand-in point.
+    CutoffRejected {
+        /// Whether closing this subtree by cutoff is backed by a dual proof or singleton box.
+        closure_proof: LeafClosureProof,
+    },
     /// Candidate verification was cancelled, the fixed-integer completion re-solve stopped on its
     /// work budget and can resume from `resume_basis`, or the completion stayed undecided (no
     /// resume basis), which proves nothing about the subtree and must not close it.
@@ -1092,6 +1146,8 @@ pub fn evaluate_integral_node(
     );
 
     if let Some(inc) = eval_res.incumbent {
+        let closure_proof =
+            confirm_leaf_closure(&req, Some(&inc.candidate.active_value), trail, lp, clock);
         let parent_basis = lp.capture_basis(policy::Switch::On);
         let tie_children = spawn::tie_branch_children(
             spawn::TieBranchRequest {
@@ -1111,6 +1167,7 @@ pub fn evaluate_integral_node(
         return Ok(IntegralNodeDisposition::Accepted {
             incumbent: inc,
             children: tie_children,
+            closure_proof,
         });
     }
 
@@ -1147,13 +1204,63 @@ pub fn evaluate_integral_node(
     }
 
     match eval_res.rejection {
-        Some(candidate::RejectionReason::Cutoff) => Ok(IntegralNodeDisposition::CutoffRejected),
+        Some(candidate::RejectionReason::Cutoff) => {
+            let closure_proof = confirm_leaf_closure(&req, req.incumbent_bound, trail, lp, clock);
+            Ok(IntegralNodeDisposition::CutoffRejected { closure_proof })
+        }
         Some(candidate::RejectionReason::Cancelled) => Ok(IntegralNodeDisposition::Paused {
             cancelled: true,
             resume_basis: None,
         }),
         _ => Ok(IntegralNodeDisposition::Rejected),
     }
+}
+
+/// Confirms whether a closing integral leaf has a proven dual bound dominating `target_bound`
+/// (typically the leaf incumbent objective or cutoff bound) or a fixed-singleton column box.
+fn confirm_leaf_closure(
+    req: &IntegralNodeRequest<'_>,
+    target_bound: Option<&number::Rational>,
+    trail: &trail::BranchTrail,
+    lp: &mut session::LpSession,
+    clock: &mut clock::DetClock,
+) -> LeafClosureProof {
+    let dominates_target = |lb: &number::Rational| target_bound.is_none_or(|t| lb >= t);
+    if req.own_lower_proven == LeafClosureProof::Proven
+        && req.node_lower.is_some_and(dominates_target)
+    {
+        return LeafClosureProof::Proven;
+    }
+    let prob = &req.ctx.problems.problem;
+    let num_cols = prob.columns().len();
+    clock.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(num_cols.max(1)).unwrap_or(u64::MAX),
+    );
+    let fixed_singleton = prob.columns().iter().all(|(col_id, _)| {
+        trail.box_of(col_id).is_some_and(|cbox| {
+            matches!(
+                (cbox.lower, cbox.upper),
+                (domain::Endpoint::Finite(lo), domain::Endpoint::Finite(hi)) if lo == hi
+            )
+        })
+    });
+    if fixed_singleton {
+        return LeafClosureProof::Proven;
+    }
+    if let Some(raw) = lp.exact_dual_polish(
+        &req.ctx.problems.kernel_model,
+        lp.policy().node_work_cap,
+        clock,
+        req.cancel,
+    ) {
+        let polished = req.ctx.objective.snap_rational_to_lattice(&raw);
+        if dominates_target(&polished) {
+            return LeafClosureProof::Proven;
+        }
+    }
+
+    LeafClosureProof::Unproved
 }
 
 enum NodeLpCandidate {
@@ -2161,6 +2268,7 @@ mod tests {
             incumbent_rank: None,
             held_limits: &[],
             node_lower: None,
+            own_lower_proven: eval::LeafClosureProof::Proven,
             objective_approx: 0.0,
             cancel: None,
         };
@@ -2326,5 +2434,145 @@ mod tests {
         assert!(run.accepted.is_none());
         assert!(run.paused_without_resume);
         assert!(run.charged_sub_ticks > 0);
+    }
+
+    #[test]
+    fn post_cut_lp_resolve_respects_remaining_frame_budget() {
+        use milp_core::clock;
+        use milp_simplex::solve as simplex_solve;
+
+        use crate::cuts::{cut, pool};
+        use crate::kernel::metrics as kernel_metrics;
+        use crate::lp_bridge::session;
+        use crate::policy;
+
+        for copies in [1_usize, 2, 4] {
+            let mut mb = builder::Builder::new();
+            let mut obj_terms = Vec::with_capacity(copies * 2);
+            for i in 0..copies {
+                let x0 = mb.add_binary().unwrap();
+                let x1 = mb.add_binary().unwrap();
+                mb.add_linear_domain(
+                    vec![(x0, 2), (x1, 2)],
+                    domain::Range::AtLeast(3),
+                    constraint::Origin::Model(constraint::Tag::new(u32::try_from(i).unwrap())),
+                )
+                .unwrap();
+                obj_terms.push((x0, 1_i64));
+                obj_terms.push((x1, 2_i64));
+            }
+            mb.add_level(
+                objective::Sense::Minimize,
+                obj_terms,
+                0_i64,
+                objective::HoldRule::exact(),
+            )
+            .unwrap();
+            let prob = Arc::new(mb.build().unwrap());
+            let bundle = state::ProblemBundle::unreduced(prob).unwrap();
+            let ctx = state::LevelContext::new(bundle, 0, None);
+            let mut mip = policy::MipPolicy::default();
+            mip.cuts.family_bits = 1_u32 << cut::SeparatorSlot::Gomory.bit();
+            let mut lp =
+                session::LpSession::from_problem(&ctx.problems.problem, mip.lp_bridge).unwrap();
+            let tr =
+                crate::branch::trail::BranchTrail::from_problem(&ctx.problems.problem).unwrap();
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+            let session::LpOutcome::Optimal { primal, .. } = lp
+                .solve(
+                    session::LpRequest::from_policy(&mip.lp_bridge),
+                    None,
+                    &mut clk,
+                )
+                .unwrap()
+            else {
+                panic!("copies={copies}: expected initial Optimal LP");
+            };
+
+            let nid = space_node::NodeId::new(0, 2);
+            let mut node = store::StoredNode::root(nid, 0);
+            node.tree.depth = 1;
+            let mut cuts_policy = mip.cuts;
+            cuts_policy.family_bits = 1_u32 << cut::SeparatorSlot::Gomory.bit();
+
+            // Measure an uncapped cut round first to calibrate a frame strictly smaller than
+            // separation + post-cut LP re-solve (`total_unframed_sub - 1`), so cuts still apply
+            // while the post-cut LP re-solve hits the remaining frame budget cleanly.
+            let mut unframed_lp =
+                session::LpSession::from_problem(&ctx.problems.problem, mip.lp_bridge).unwrap();
+            let _ = unframed_lp
+                .solve(
+                    session::LpRequest::from_policy(&mip.lp_bridge),
+                    None,
+                    &mut clk,
+                )
+                .unwrap();
+            let mut unframed_pool = pool::CutPool::with_capacity(64);
+            let mut unframed_metrics = kernel_metrics::MetricsDelta::new();
+            let before_unframed = clk.spent_sub_ticks();
+            let unframed_res = eval::run_node_cut_round(
+                eval::NodeCutRoundRequest {
+                    ctx: &ctx,
+                    node: &node,
+                    primals: &primal,
+                    cuts_policy,
+                    lp_cutoff: None,
+                    cancel: None,
+                },
+                &tr,
+                &mut unframed_lp,
+                &mut unframed_pool,
+                &mut unframed_metrics,
+                &mut clk,
+            )
+            .unwrap();
+            let total_unframed_sub = clk.spent_sub_ticks().saturating_sub(before_unframed);
+            assert!(
+                unframed_res.cuts_applied_count > 0,
+                "copies={copies}: expected Gomory cuts applied"
+            );
+            assert!(
+                total_unframed_sub > 1,
+                "copies={copies}: expected non-trivial unframed work"
+            );
+
+            let mut framed_pool = pool::CutPool::with_capacity(64);
+            let mut framed_metrics = kernel_metrics::MetricsDelta::new();
+            let frame_cap = (total_unframed_sub / 2).max(1);
+            let mut frame = clk.push_frame_sub_ticks(frame_cap);
+            let framed_res = eval::run_node_cut_round(
+                eval::NodeCutRoundRequest {
+                    ctx: &ctx,
+                    node: &node,
+                    primals: &primal,
+                    cuts_policy,
+                    lp_cutoff: None,
+                    cancel: None,
+                },
+                &tr,
+                &mut lp,
+                &mut framed_pool,
+                &mut framed_metrics,
+                frame.clock_mut(),
+            )
+            .unwrap();
+            let _ = frame.finish();
+            assert!(
+                framed_res.cuts_applied_count > 0,
+                "copies={copies}: expected cuts applied before post-cut LP budget halt"
+            );
+            assert!(
+                matches!(
+                    framed_res.resolved_lp,
+                    Some(session::LpOutcome::Unsolved {
+                        cause: simplex_solve::Cause::Budget,
+                        ..
+                    })
+                ),
+                "copies={copies}: expected post-cut LP resolve to halt on Budget, got {:?}",
+                framed_res.resolved_lp
+            );
+        }
     }
 }

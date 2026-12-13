@@ -20,10 +20,10 @@ use std::sync::atomic::AtomicBool;
 
 use num_bigint::BigInt;
 use num_rational::BigRational;
-use num_traits::{Signed as _, ToPrimitive as _, Zero as _};
+use num_traits::{Signed as _, Zero as _};
 
-use milp_core::{clock, domain, problem, proof};
-use milp_exact::{integer, number, rational};
+use milp_core::{clock, domain, problem, proof, space};
+use milp_exact::{number, rational};
 use milp_simplex::solve as simplex_solve;
 
 use crate::kernel::model;
@@ -45,7 +45,8 @@ pub(crate) enum Recession {
 }
 
 /// Solves the recession LP of `problem` at `active_level` and returns an exact improving ray, or
-/// `None` when its optimum is zero or the solve or its certification fails.
+/// `None` when its optimum is zero, `problem` has unfixed indicators or lazy families, or the
+/// solve or its certification fails.
 pub(crate) fn ray(
     problem: &problem::Problem,
     active_level: problem::objective::LevelId,
@@ -53,18 +54,23 @@ pub(crate) fn ray(
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Option<proof::Ray> {
+    if has_unfixed_indicators_or_families(problem) {
+        return None;
+    }
     let request = session::LpRequest::from_policy(&mip_policy.lp_bridge);
     let cone = Cone::solve(problem, active_level, mip_policy, request, cancel, clock).ok()?;
 
-    cone.ray(problem, active_level, clock)
+    cone.ray(problem, active_level, None, clock)
 }
 
 /// Solves the recession LP of `problem` at `active_level` within the policy node budget and
 /// returns what it proves: a ray, boundedness from a nonnegative safe or exact dual bound, or
-/// neither.
-pub(crate) fn settle(
+/// neither. Also certifies any candidate ray against `base_point` via [`proof::Ray::check_at`]
+/// (required whenever `problem` has unfixed indicators or lazy families).
+pub(crate) fn settle_at(
     problem: &problem::Problem,
     active_level: problem::objective::LevelId,
+    base_point: Option<&space::Point>,
     mip_policy: &policy::MipPolicy,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
@@ -83,7 +89,7 @@ pub(crate) fn settle(
     {
         return Recession::Bounded;
     }
-    if let Some(ray) = cone.ray(problem, active_level, clock) {
+    if let Some(ray) = cone.ray(problem, active_level, base_point, clock) {
         return Recession::Ray(ray);
     }
     let exact_dual = cone
@@ -101,6 +107,58 @@ pub(crate) fn settle(
     };
 
     Recession::Undecided { reason }
+}
+
+/// Returns `true` when `problem` has lazy families or any `If`/`Iff` indicator whose literal is
+/// not fixed in its column bounds (requiring a base feasible point to verify a recession ray).
+pub(crate) fn has_unfixed_indicators_or_families(problem: &problem::Problem) -> bool {
+    if !problem.families().is_empty() {
+        return true;
+    }
+    problem.constraints().iter().any(|(_, constraint)| {
+        if let problem::constraint::ConstraintKind::Indicator(ind) = constraint.kind()
+            && matches!(
+                ind.mode(),
+                problem::constraint::IndicatorMode::If | problem::constraint::IndicatorMode::Iff
+            )
+            && let Some(lit) = problem.columns().get(ind.literal())
+        {
+            lit.lower() != lit.upper()
+        } else {
+            false
+        }
+    })
+}
+
+/// Converts exact rational coordinate values to a [`space::Point`] for [`proof::Ray::check_at`],
+/// requiring all integer columns (including indicator literals) to fit in `i64`.
+pub(crate) fn values_to_point(
+    problem: &problem::Problem,
+    values: &[number::Rational],
+) -> Option<space::Point> {
+    if values.len() != problem.columns().len() {
+        return None;
+    }
+    let mut vals = Vec::with_capacity(values.len());
+    for ((_, col), q) in problem.columns().iter().zip(values.iter()) {
+        if let Some(i) = q.as_i128().and_then(|v| i64::try_from(v).ok()) {
+            vals.push(i);
+        } else if col.integrality() == problem::column::Integrality::Continuous {
+            vals.push(0);
+        } else {
+            return None;
+        }
+    }
+    Some(space::Point::new(vals))
+}
+
+/// Converts a verified incumbent to a [`space::Point`] for [`proof::Ray::check_at`], requiring
+/// all integer columns (including indicator literals) to fit in `i64`.
+pub(crate) fn incumbent_to_point(
+    problem: &problem::Problem,
+    inc: &crate::search::IncumbentRecord,
+) -> Option<space::Point> {
+    values_to_point(problem, &inc.point.values)
 }
 
 /// The recession LP of one level, solved to an optimal basis.
@@ -129,7 +187,7 @@ impl<'a> Cone<'a> {
             .and_then(|level| problem.objectives().objective(level.objective()))
             .map(|objective| objective.terms().to_vec())
             .ok_or(clock::StopReason::Fault)?;
-        let km = cone(problem, costs.clone())
+        let km = cone(problem, active_level, costs.clone())
             .and_then(|cone| model::Model::from_problem(&cone).ok())
             .ok_or(clock::StopReason::Fault)?;
         let lowered = direct::lower_kernel_model(&km).map_err(|_| clock::StopReason::Fault)?;
@@ -163,6 +221,7 @@ impl<'a> Cone<'a> {
         &self,
         problem: &problem::Problem,
         active_level: problem::objective::LevelId,
+        base_point: Option<&space::Point>,
         clock: &mut clock::DetClock,
     ) -> Option<proof::Ray> {
         let completion::CompletionStatus::OptimalExact { values } =
@@ -177,7 +236,7 @@ impl<'a> Cone<'a> {
             return None;
         };
 
-        improving_ray(problem, active_level, &self.costs, &values)
+        improving_ray(problem, active_level, base_point, &self.costs, &values)
     }
 }
 
@@ -186,6 +245,7 @@ impl<'a> Cone<'a> {
 fn improving_ray(
     problem: &problem::Problem,
     active_level: problem::objective::LevelId,
+    base_point: Option<&space::Point>,
     costs: &[(problem::column::Id, i64)],
     values: &[number::Rational],
 ) -> Option<proof::Ray> {
@@ -203,29 +263,55 @@ fn improving_ray(
     if !gain.is_negative() {
         return None;
     }
-    let entries = integral(&values)?
+    let entries = rational::Rational::scale_to_primitive_i128(&values)?
         .into_iter()
         .enumerate()
         .filter(|&(_, step)| step != 0)
         .map(|(slot, step)| Some((problem::column::Id::new(u32::try_from(slot).ok()?), step)))
         .collect::<Option<Vec<_>>>()?;
     let ray = proof::Ray::new(entries);
-    ray.check(problem, active_level, &[], &[]).ok()?;
+    let families = problem.families().listed();
+    if let Some(pt) = base_point {
+        ray.check_at(problem, pt, active_level, &[], &families)
+            .ok()?;
+    } else {
+        if has_unfixed_indicators_or_families(problem) {
+            return None;
+        }
+        ray.check(problem, active_level, &[], &families).ok()?;
+    }
 
     Some(ray)
 }
 
-// The continuous recession cone of `problem`'s linear rows under `costs`: each finite side at
-// zero, each open column side at unit distance. Other constraint kinds are left to the final
-// exact check.
+// The continuous recession cone of `problem`'s linear rows, fixed-active indicator payloads, lazy
+// family locks, and earlier held-level objectives under `costs`: each finite side at zero, each
+// open column side at unit distance.
 fn cone(
     problem: &problem::Problem,
+    active_level: problem::objective::LevelId,
     costs: Vec<(problem::column::Id, i64)>,
 ) -> Option<problem::Problem> {
     let mut builder = problem::builder::Builder::new();
-    for (_, column) in problem.columns().iter() {
-        let lower = column.lower().finite().map_or(-1, |_| 0);
-        let upper = column.upper().finite().map_or(1, |_| 0);
+    for (col_id, column) in problem.columns().iter() {
+        let mut lower = column.lower().finite().map_or(-1, |_| 0);
+        let mut upper = column.upper().finite().map_or(1, |_| 0);
+        for family in problem.families().listed() {
+            match family.locks(col_id) {
+                None => {
+                    lower = 0;
+                    upper = 0;
+                }
+                Some(locks) => {
+                    if locks.down() > 0 {
+                        lower = 0;
+                    }
+                    if locks.up() > 0 {
+                        upper = 0;
+                    }
+                }
+            }
+        }
         builder
             .column(
                 domain::Bounds::new(lower, upper).ok()?,
@@ -238,11 +324,39 @@ fn cone(
             builder
                 .add_linear_domain(
                     linear.terms().to_vec(),
-                    cone_range(linear.range()),
+                    linear.range().recession(),
+                    constraint.origin(),
+                )
+                .ok()?;
+        } else if let problem::constraint::ConstraintKind::Indicator(ind) = constraint.kind()
+            && matches!(
+                ind.mode(),
+                problem::constraint::IndicatorMode::If | problem::constraint::IndicatorMode::Iff
+            )
+            && let Some(lit) = problem.columns().get(ind.literal())
+            && is_fixed_active(lit, ind.active_on())
+        {
+            builder
+                .add_linear_domain(
+                    ind.terms().to_vec(),
+                    ind.range().recession(),
                     constraint.origin(),
                 )
                 .ok()?;
         }
+    }
+    for (earlier_id, earlier_lvl) in problem.objectives().levels() {
+        if earlier_id >= active_level {
+            break;
+        }
+        let obj = problem.objectives().objective(earlier_lvl.objective())?;
+        builder
+            .add_linear_domain(
+                obj.terms().to_vec(),
+                domain::Range::AtMost(0),
+                problem::constraint::Origin::Level(earlier_id),
+            )
+            .ok()?;
     }
     let objective = builder.objective(costs).ok()?;
     builder
@@ -259,31 +373,13 @@ fn cone(
     builder.build().ok()
 }
 
-fn cone_range(range: domain::Range) -> domain::Range {
-    match range {
-        domain::Range::Equal(_) | domain::Range::Between(_) => domain::Range::Equal(0),
-        domain::Range::AtLeast(_) => domain::Range::AtLeast(0),
-        domain::Range::AtMost(_) => domain::Range::AtMost(0),
-    }
-}
-
-// The smallest integral multiple of `values`; `None` if it is zero or an entry leaves `i128`.
-fn integral(values: &[BigRational]) -> Option<Vec<i128>> {
-    let common = rational::Rational::common_denom(values.iter());
-    let scaled: Vec<BigInt> = values
-        .iter()
-        .map(|value| rational::Rational::scale_to(value, &common))
-        .collect();
-    let divisor = scaled.iter().fold(BigInt::zero(), |acc, value| {
-        integer::gcd_bigint(&acc, value)
-    });
-    if divisor.is_zero() {
-        return None;
-    }
-    scaled
-        .iter()
-        .map(|value| (value / &divisor).to_i128())
-        .collect()
+fn is_fixed_active(
+    lit: &problem::column::Column,
+    active_on: problem::constraint::ActiveOn,
+) -> bool {
+    let target = active_on.value();
+    lit.lower() == problem::column::Side::Finite(target)
+        && lit.upper() == problem::column::Side::Finite(target)
 }
 
 #[cfg(test)]
@@ -436,7 +532,7 @@ mod tests {
 
     fn settle(prob: &problem::Problem, pol: &policy::MipPolicy) -> super::Recession {
         let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, pol.execution.family_weights());
-        super::settle(prob, level(prob), pol, None, &mut clk)
+        super::settle_at(prob, level(prob), None, pol, None, &mut clk)
     }
 
     fn solve(prob: &problem::Problem, pol: &policy::MipPolicy) -> search::SolveOutcome {

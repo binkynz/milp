@@ -728,32 +728,47 @@ pub(crate) fn solve_single_level_with_control(
                         resumable: None,
                     });
                 }
-                root::RootStageOutcome::Unbounded { ray } => {
+                root::RootStageOutcome::Unbounded { ray, incumbent } => {
+                    let final_inc = commit::merge_inc(initial_incumbent, incumbent);
+                    let orig_prob = &ctx_arc.problems.original_problem;
+                    let base_pt = final_inc
+                        .as_ref()
+                        .and_then(|inc| search::recession::incumbent_to_point(orig_prob, inc));
                     // The root's ray lives in the presolved columns; the result's in this block's.
-                    // Without one verified there, the level stops rather than claim unboundedness.
-                    let ray = if ctx_arc.problems.postsolve.is_identity() {
-                        ray.ok_or(clock::StopReason::Fault)
-                    } else {
-                        let mut ray_clock = clock::DetClock::new(
-                            clock::WorkerId::MAIN,
-                            mip_policy.execution.family_weights(),
-                        );
-                        let ray = pure_lp::original_ray(
-                            ray,
-                            &ctx_arc.problems.original_problem,
-                            active_level,
-                            mip_policy,
-                            cancel,
-                            &mut ray_clock,
-                        );
-                        global_clock.merge_deltas([ray_clock.take_delta()]);
-                        ray
-                    };
-                    let status = match ray {
-                        Ok(_) => search::SolveStatus::Unbounded,
-                        Err(reason) => {
-                            commit::strict_anytime_stop_status(initial_incumbent.as_ref(), reason)
+                    // Without one verified at a feasible point (or indicator/lazy-free linear
+                    // ray), the level never claims unboundedness.
+                    let mut ray_clock = clock::DetClock::new(
+                        clock::WorkerId::MAIN,
+                        mip_policy.execution.family_weights(),
+                    );
+                    let ray = pure_lp::original_ray_at(
+                        ray,
+                        orig_prob,
+                        active_level,
+                        base_pt.as_ref(),
+                        mip_policy,
+                        cancel,
+                        &mut ray_clock,
+                    );
+                    global_clock.merge_deltas([ray_clock.take_delta()]);
+                    let (status, verified_ray) = match ray {
+                        Ok(r) if final_inc.is_some() && base_pt.is_some() => {
+                            (search::SolveStatus::Unbounded, Some(r))
                         }
+                        Ok(r) if final_inc.is_none() => {
+                            (search::SolveStatus::InfeasibleOrUnbounded, Some(r))
+                        }
+                        Ok(_) => (
+                            commit::strict_anytime_stop_status(
+                                final_inc.as_ref(),
+                                clock::StopReason::Fault,
+                            ),
+                            None,
+                        ),
+                        Err(reason) => (
+                            commit::strict_anytime_stop_status(final_inc.as_ref(), reason),
+                            None,
+                        ),
                     };
                     return Ok(ControlledSliceResult {
                         result: SingleLevelResult {
@@ -761,7 +776,7 @@ pub(crate) fn solve_single_level_with_control(
                                 level: active_level,
                                 status,
                                 best_dual_bound: None,
-                                best_incumbent: initial_incumbent
+                                best_incumbent: final_inc
                                     .as_ref()
                                     .map(|i| i.point.objective.clone()),
                                 hold_state: search::HoldState::None,
@@ -769,8 +784,8 @@ pub(crate) fn solve_single_level_with_control(
                                 work_spent_sub_ticks: global_clock.level_sub_ticks(),
                                 incumbent_trail: search::IncumbentTrail::default(),
                             },
-                            incumbent: initial_incumbent,
-                            ray: ray.ok(),
+                            incumbent: final_inc,
+                            ray: verified_ray,
                             optimality: None,
                             final_basis: input.clone_state.carried_basis,
                             surviving_cuts: input.clone_state.carried_cuts,
@@ -903,6 +918,7 @@ pub(crate) fn solve_single_level_with_control(
                     incumbent,
                     root_reduced_costs,
                     suspended,
+                    candidate_ray,
                 } => {
                     let merged_inc = commit::merge_inc(initial_incumbent, incumbent);
                     let final_inc = if control.mode == SolvePhaseMode::Full {
@@ -963,12 +979,37 @@ pub(crate) fn solve_single_level_with_control(
                     } else {
                         None
                     };
+                    let inf_or_unb_ray = if final_inc.is_none()
+                        && resumable.is_none()
+                        && reason != clock::StopReason::Cancelled
+                        && let Some(ray) = candidate_ray
+                    {
+                        let mut ray_clock = clock::DetClock::new(
+                            clock::WorkerId::MAIN,
+                            mip_policy.execution.family_weights(),
+                        );
+                        let orig = pure_lp::original_ray_at(
+                            Some(ray),
+                            &ctx_arc.problems.original_problem,
+                            active_level,
+                            None,
+                            mip_policy,
+                            cancel,
+                            &mut ray_clock,
+                        )
+                        .ok();
+                        global_clock.merge_deltas([ray_clock.take_delta()]);
+                        orig
+                    } else {
+                        None
+                    };
                     return finalize_root_stop_result(
                         RootStopPayload {
                             active_level,
                             reason,
                             best_dual_bound,
                             final_inc,
+                            infeasible_or_unbounded_ray: inf_or_unb_ray,
                             root_reduced_costs,
                             initial_postsolve,
                             table_retention: control.table_retention,
@@ -1035,6 +1076,7 @@ pub(crate) fn solve_single_level_with_control(
                                 reason: clock::StopReason::WorkLimit,
                                 best_dual_bound,
                                 final_inc,
+                                infeasible_or_unbounded_ray: None,
                                 root_reduced_costs,
                                 initial_postsolve,
                                 table_retention: control.table_retention,
@@ -1077,6 +1119,7 @@ pub(crate) fn solve_single_level_with_control(
     let zero_root_flags = ready.zero_root_flags;
     let initial_worker0_lp = ready.initial_worker0_lp;
     let root_completion = ready.completion;
+    let candidate_ray = ready.candidate_ray;
 
     let mut initial_kernel_pool = Vec::new();
     for vi in &ready.verified_incumbents {
@@ -1100,6 +1143,7 @@ pub(crate) fn solve_single_level_with_control(
         held_limits: input.exact_held,
         root_primals,
     });
+    coord.candidate_ray = candidate_ray;
     if input.clone_state.carried_clauses.unit_count() > 0
         || input.clone_state.carried_clauses.live_multi_count() > 0
     {
@@ -1529,6 +1573,20 @@ fn run_tree_search_loop(
             }
         }
 
+        let stalled_paused_snapshot: Option<Vec<(space::node::NodeId, usize)>> =
+            (!tree.coord.paused_tasks.is_empty()).then(|| {
+                tree.coord
+                    .paused_tasks
+                    .iter()
+                    .map(|p| (p.node.id, p.node.payload.deltas.len()))
+                    .collect()
+            });
+        let frontier_len_before_epoch = tree.coord.frontier.len();
+        let nodes_before_epoch = global_metrics.nodes_processed();
+        let inc_rev_before_epoch = tree.coord.incumbent_rev;
+        let fix_rev_before_epoch = tree.coord.global_fixings_rev;
+        let pool_rev_before_epoch = tree.coord.pool_rev;
+
         let plan = epoch::plan_epoch(epoch::EpochPlanInput {
             epoch_index: tree.coord.epoch_index,
             num_workers: tree.barrier_runner.num_workers(),
@@ -1651,6 +1709,30 @@ fn run_tree_search_loop(
                 }
             }
         }
+        let prev_paused_count =
+            u64::try_from(stalled_paused_snapshot.as_ref().map_or(0, Vec::len)).unwrap_or(u64::MAX);
+        if let Some(prev_paused) = stalled_paused_snapshot
+            && matches!(restart_decision, restart::RestartDecision::None)
+            && tree.coord.frontier.len() == frontier_len_before_epoch
+            && !summary.incumbent_improved
+            && !summary.dual_bound_improved
+            && global_metrics.nodes_processed()
+                <= nodes_before_epoch.saturating_add(prev_paused_count)
+            && tree.coord.incumbent_rev == inc_rev_before_epoch
+            && tree.coord.global_fixings_rev == fix_rev_before_epoch
+            && tree.coord.pool_rev == pool_rev_before_epoch
+        {
+            let after_paused: Vec<_> = tree
+                .coord
+                .paused_tasks
+                .iter()
+                .map(|p| (p.node.id, p.node.payload.deltas.len()))
+                .collect();
+            if after_paused == prev_paused {
+                stop_reason_opt = Some(clock::StopReason::WorkLimit);
+                break;
+            }
+        }
     }
 
     if let Some(reason) = stop_reason_opt
@@ -1711,6 +1793,7 @@ fn run_tree_search_loop(
 
     #[cfg(feature = "vipr")]
     let mut vipr_recorder = tree.vipr_recorder;
+    let candidate_ray = tree.coord.candidate_ray.take();
 
     let result = restart::finalize_tree_search(
         restart::TreeFinalizeInput {
@@ -1729,6 +1812,7 @@ fn run_tree_search_loop(
             proved_infeasible: proved_infeasible_during_search,
             stop_reason: stop_reason_opt,
             root_dual_bound: tree.initial_root_dual,
+            candidate_ray,
             #[cfg(not(feature = "vipr"))]
             is_vipr,
             table_retention: env.table_retention,
@@ -1800,6 +1884,7 @@ struct RootStopPayload<'a> {
     reason: clock::StopReason,
     best_dual_bound: Option<number::Rational>,
     final_inc: Option<search::IncumbentRecord>,
+    infeasible_or_unbounded_ray: Option<proof::Ray>,
     root_reduced_costs: Option<reduced_costs::SafeReducedCostTable>,
     initial_postsolve: Arc<postsolve::Postsolve>,
     table_retention: restart::TableRetention,
@@ -1843,6 +1928,8 @@ fn finalize_root_stop_result(
         };
     let status = if gap_closed {
         search::SolveStatus::Optimal
+    } else if payload.final_inc.is_none() && payload.infeasible_or_unbounded_ray.is_some() {
+        search::SolveStatus::InfeasibleOrUnbounded
     } else {
         commit::strict_anytime_stop_status(payload.final_inc.as_ref(), payload.reason)
     };
@@ -1926,7 +2013,7 @@ fn finalize_root_stop_result(
                 incumbent_trail: search::IncumbentTrail::default(),
             },
             incumbent: payload.final_inc,
-            ray: None,
+            ray: payload.infeasible_or_unbounded_ray,
             optimality: opt_w,
             final_basis: surviving.final_basis,
             surviving_cuts: surviving.surviving_cuts,

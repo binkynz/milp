@@ -13,7 +13,9 @@ use crate::kernel::{lp_cost, metrics, propagation};
 use crate::lp_bridge::{basis, direct, session, verify};
 use crate::policy;
 use crate::search;
-use crate::search::{before_lp, commit, epoch, node_tasks, par_root, root_cuts};
+use crate::search::{
+    before_lp, commit, epoch, node_tasks, par_root, pure_lp, recession, root_cuts,
+};
 
 /// Persistent LP session, trail, and cut-loop state across `RootCuts` quantum slices.
 pub(crate) struct ResumableRootCutSession {
@@ -72,6 +74,7 @@ pub(crate) struct SuspendedRootStage {
     pub(crate) incumbent: Option<search::IncumbentRecord>,
     /// Completion account of the root heuristics, with any parked attempt.
     pub(crate) completion: ledger::CompletionAccount,
+    pub(crate) candidate_ray: Option<proof::Ray>,
 }
 
 /// Frontier handoff payload returned inside [`RootStageOutcome::ReadyForTree`].
@@ -88,6 +91,7 @@ pub(crate) struct RootReadyState {
     pub(crate) initial_worker0_lp: Option<(Box<session::LpSession>, Vec<pool::WorkerCutRecord>)>,
     /// Completion account the tree heuristics of worker 0 adopt.
     pub(crate) completion: ledger::CompletionAccount,
+    pub(crate) candidate_ray: Option<proof::Ray>,
 }
 
 /// Outcome produced after completing Node 0 before entering the epoch tree search loop.
@@ -100,8 +104,11 @@ pub(crate) enum RootStageOutcome {
     },
     /// Root relaxation or cuts proved exact infeasibility.
     Infeasible,
-    /// Root relaxation proved unboundedness.
-    Unbounded { ray: Option<proof::Ray> },
+    /// Root relaxation proved unboundedness with verified ray and optional base incumbent.
+    Unbounded {
+        ray: Option<proof::Ray>,
+        incumbent: Option<search::IncumbentRecord>,
+    },
     /// Solver hit work/cancel budget cleanly during Node 0.
     Stopped {
         reason: clock::StopReason,
@@ -109,6 +116,7 @@ pub(crate) enum RootStageOutcome {
         incumbent: Option<search::IncumbentRecord>,
         root_reduced_costs: Option<reduced_costs::SafeReducedCostTable>,
         suspended: Option<Box<SuspendedRootStage>>,
+        candidate_ray: Option<proof::Ray>,
     },
     /// Node 0 finished and prepared initial frontier node(s) cleanly for EpochTreeSearch.
     ReadyForTree(Box<RootReadyState>),
@@ -175,9 +183,11 @@ pub(crate) fn run_root_stage(
 
     let mut best_incumbent = req_in.carried_incumbent;
     let mut resumed_completion = ledger::CompletionAccount::default();
+    let mut candidate_ray: Option<proof::Ray> = None;
     let mut resume_point = req_in.resume.map(|r| {
         best_incumbent = merge_best_incumbent_for_ctx(ctx, best_incumbent.take(), r.incumbent);
         resumed_completion = r.completion;
+        candidate_ray = r.candidate_ray;
         r.point
     });
     let mut verified_incumbents: Vec<search::IncumbentRecord> = Vec::new();
@@ -201,6 +211,7 @@ pub(crate) fn run_root_stage(
                 point,
                 incumbent: best_incumbent.clone(),
                 completion: std::mem::take(&mut resumed_completion),
+                candidate_ray: candidate_ray.clone(),
             })
         });
         return Ok(RootStageOutcome::Stopped {
@@ -209,6 +220,7 @@ pub(crate) fn run_root_stage(
             incumbent: best_incumbent,
             root_reduced_costs: None,
             suspended,
+            candidate_ray,
         });
     }
 
@@ -456,6 +468,7 @@ pub(crate) fn run_root_stage(
                                         },
                                         incumbent: best_incumbent.clone(),
                                         completion: std::mem::take(&mut resumed_completion),
+                                        candidate_ray: candidate_ray.clone(),
                                     }));
                                     return Ok(RootStageOutcome::Stopped {
                                         reason,
@@ -463,6 +476,7 @@ pub(crate) fn run_root_stage(
                                         incumbent: best_incumbent,
                                         root_reduced_costs: None,
                                         suspended,
+                                        candidate_ray,
                                     });
                                 }
                                 (blf, None, None, None, blf_heur_spent)
@@ -529,14 +543,49 @@ pub(crate) fn run_root_stage(
                             par_root::ParRootOutcome::Infeasible => {
                                 return Ok(RootStageOutcome::Infeasible);
                             }
-                            par_root::ParRootOutcome::Unbounded { ray } => {
-                                return Ok(RootStageOutcome::Unbounded { ray });
+                            par_root::ParRootOutcome::Unbounded { ray, incumbent } => {
+                                if let Some(ref inc) = incumbent {
+                                    record_verified_incumbent(
+                                        &mut verified_incumbents,
+                                        inc.clone(),
+                                    );
+                                }
+                                best_incumbent =
+                                    merge_best_incumbent_for_ctx(ctx, best_incumbent, incumbent);
+                                if let Some(ref inc) = best_incumbent
+                                    && let Some(orig_ray) = try_certify_unbounded_at_incumbent(
+                                        ctx,
+                                        active_level,
+                                        ray.as_ref(),
+                                        inc,
+                                        mip_policy,
+                                        cancel,
+                                        (&mut main_clk, global_clock),
+                                    )
+                                {
+                                    return Ok(RootStageOutcome::Unbounded {
+                                        ray: Some(orig_ray),
+                                        incumbent: Some(inc.clone()),
+                                    });
+                                }
+                                return Ok(RootStageOutcome::Stopped {
+                                    reason: clock::StopReason::Fault,
+                                    best_dual_bound: resumed_lb,
+                                    incumbent: best_incumbent,
+                                    root_reduced_costs: None,
+                                    suspended: None,
+                                    candidate_ray: ray,
+                                });
                             }
                             par_root::ParRootOutcome::Stopped {
                                 reason,
                                 best_dual_bound,
                                 incumbent,
+                                candidate_ray: par_ray,
                             } => {
+                                if par_ray.is_some() {
+                                    candidate_ray = par_ray;
+                                }
                                 let merged_inc =
                                     merge_best_incumbent_for_ctx(ctx, best_incumbent, incumbent);
                                 let merged_lb = merge_best_bound(resumed_lb, best_dual_bound);
@@ -566,6 +615,7 @@ pub(crate) fn run_root_stage(
                                     },
                                     incumbent: merged_inc.clone(),
                                     completion: std::mem::take(&mut resumed_completion),
+                                    candidate_ray: candidate_ray.clone(),
                                 }));
                                 return Ok(RootStageOutcome::Stopped {
                                     reason,
@@ -573,9 +623,13 @@ pub(crate) fn run_root_stage(
                                     incumbent: merged_inc,
                                     root_reduced_costs: None,
                                     suspended,
+                                    candidate_ray,
                                 });
                             }
                             par_root::ParRootOutcome::ContinueToCuts(cont) => {
+                                if cont.candidate_ray.is_some() {
+                                    candidate_ray = cont.candidate_ray;
+                                }
                                 if let Some(ref inc) = cont.incumbent {
                                     record_verified_incumbent(
                                         &mut verified_incumbents,
@@ -587,6 +641,23 @@ pub(crate) fn run_root_stage(
                                     best_incumbent,
                                     cont.incumbent,
                                 );
+                                if let Some(ref inc) = best_incumbent
+                                    && let Some(ref ray) = candidate_ray
+                                    && let Some(orig_ray) = try_certify_unbounded_at_incumbent(
+                                        ctx,
+                                        active_level,
+                                        Some(ray),
+                                        inc,
+                                        mip_policy,
+                                        cancel,
+                                        (&mut main_clk, global_clock),
+                                    )
+                                {
+                                    return Ok(RootStageOutcome::Unbounded {
+                                        ray: Some(orig_ray),
+                                        incumbent: Some(inc.clone()),
+                                    });
+                                }
                                 let merged_lb = merge_best_bound(resumed_lb, cont.safe_bound);
                                 (
                                     cont.primals,
@@ -640,6 +711,11 @@ pub(crate) fn run_root_stage(
                             &empty_u64,
                         );
                         if fracs.is_empty() {
+                            let own_lower_proven = if root_lb.is_some() {
+                                eval::LeafClosureProof::Proven
+                            } else {
+                                eval::LeafClosureProof::Unproved
+                            };
                             let int_req = eval::IntegralNodeRequest {
                                 ctx,
                                 node: &root_node,
@@ -650,20 +726,23 @@ pub(crate) fn run_root_stage(
                                 incumbent_rank: None,
                                 held_limits: req_in.exact_held,
                                 node_lower: root_lb.as_ref(),
+                                own_lower_proven,
                                 objective_approx: 0.0,
                                 cancel: cancel_atomic,
                             };
-                            if let eval::IntegralNodeDisposition::Accepted { incumbent, .. } =
-                                eval::evaluate_integral_node(
-                                    int_req,
-                                    prims,
-                                    &root_trail,
-                                    &mut primary_lp,
-                                    Some(cut_pool),
-                                    &mut node_allocator,
-                                    &mut main_clk,
-                                )?
-                            {
+                            if let eval::IntegralNodeDisposition::Accepted {
+                                incumbent,
+                                closure_proof,
+                                ..
+                            } = eval::evaluate_integral_node(
+                                int_req,
+                                prims,
+                                &root_trail,
+                                &mut primary_lp,
+                                Some(cut_pool),
+                                &mut node_allocator,
+                                &mut main_clk,
+                            )? {
                                 let d = main_clk.take_delta();
                                 global_clock.merge_deltas([d]);
                                 if let Some(inc) = node_tasks::incumbent_from_eval_candidate(
@@ -696,6 +775,23 @@ pub(crate) fn run_root_stage(
                                         );
                                         search::adopt_incumbent(&mut best_incumbent, inc);
                                     }
+                                    if let Some(ref inc_fin) = best_incumbent
+                                        && let Some(ref ray) = candidate_ray
+                                        && let Some(orig_ray) = try_certify_unbounded_at_incumbent(
+                                            ctx,
+                                            active_level,
+                                            Some(ray),
+                                            inc_fin,
+                                            mip_policy,
+                                            cancel,
+                                            (&mut main_clk, global_clock),
+                                        )
+                                    {
+                                        return Ok(RootStageOutcome::Unbounded {
+                                            ray: Some(orig_ray),
+                                            incumbent: Some(inc_fin.clone()),
+                                        });
+                                    }
                                     let mut polish_delta2 = metrics::MetricsDelta::new();
                                     root_cuts::polish_root_lp_dual_bound(
                                         ctx,
@@ -707,6 +803,13 @@ pub(crate) fn run_root_stage(
                                         cancel_atomic,
                                     );
                                     global_metrics.merge_delta(&polish_delta2);
+                                    if closure_proof == eval::LeafClosureProof::Proven
+                                        && root_lb.is_none()
+                                        && !has_frac_lazy
+                                        && let Some(ref inc_fin) = best_incumbent
+                                    {
+                                        root_lb = Some(inc_fin.point.objective.clone());
+                                    }
                                     root_node.bound.lower = root_lb.clone();
                                     if let Some(ref inc_fin) = best_incumbent
                                         && root_lb
@@ -795,6 +898,24 @@ pub(crate) fn run_root_stage(
                             (global_clock, global_metrics, &mut main_clk),
                         )?;
                         root_heur_spent = root_heur_spent.saturating_add(spent);
+                        if let Some(ref inc) = best_incumbent
+                            && let Some(ref ray) = candidate_ray
+                            && let Some(orig_ray) = try_certify_unbounded_at_incumbent(
+                                ctx,
+                                active_level,
+                                Some(ray),
+                                inc,
+                                mip_policy,
+                                cancel,
+                                (&mut main_clk, global_clock),
+                            )
+                        {
+                            heur_ledger.merge_barrier_delta(&suite_driver.ledger);
+                            return Ok(RootStageOutcome::Unbounded {
+                                ray: Some(orig_ray),
+                                incumbent: Some(inc.clone()),
+                            });
+                        }
                         if let (Some(lb), Some(inc)) = (&root_lb, &best_incumbent)
                             && *lb >= inc.point.objective
                             && !has_frac_lazy
@@ -839,6 +960,7 @@ pub(crate) fn run_root_stage(
                             },
                             incumbent: best_incumbent.clone(),
                             completion: suite_driver.take_completion_account(),
+                            candidate_ray: candidate_ray.clone(),
                         }));
                         return Ok(RootStageOutcome::Stopped {
                             reason: clock::StopReason::WorkLimit,
@@ -846,6 +968,7 @@ pub(crate) fn run_root_stage(
                             incumbent: best_incumbent,
                             root_reduced_costs: rc_table,
                             suspended,
+                            candidate_ray,
                         });
                     }
 
@@ -986,6 +1109,7 @@ pub(crate) fn run_root_stage(
                         },
                         incumbent: best_incumbent.clone(),
                         completion: suite_driver.take_completion_account(),
+                        candidate_ray: candidate_ray.clone(),
                     }));
                     return Ok(RootStageOutcome::Stopped {
                         reason,
@@ -993,9 +1117,40 @@ pub(crate) fn run_root_stage(
                         incumbent: best_incumbent,
                         root_reduced_costs: rc_table,
                         suspended,
+                        candidate_ray,
                     });
                 }
                 root_cuts::RootCutLoopOutcome::ReadyForBranch(branch_ready) => {
+                    if let Some(inc) = branch_ready.discovered_incumbent {
+                        record_verified_incumbent(&mut verified_incumbents, inc.clone());
+                        if is_better_incumbent(ctx, &inc, best_incumbent.as_ref()) {
+                            observer.on_event(&search::SearchEvent::IncumbentAccepted {
+                                level: active_level,
+                                objective: inc.point.objective.clone(),
+                                source: inc.point.source,
+                                cumulative_sub_ticks: global_clock.cumulative_sub_ticks(),
+                            });
+                            search::adopt_incumbent(&mut best_incumbent, inc);
+                        }
+                        if let Some(ref inc_fin) = best_incumbent
+                            && let Some(ref ray) = candidate_ray
+                            && let Some(orig_ray) = try_certify_unbounded_at_incumbent(
+                                ctx,
+                                active_level,
+                                Some(ray),
+                                inc_fin,
+                                mip_policy,
+                                cancel,
+                                (&mut main_clk, global_clock),
+                            )
+                        {
+                            heur_ledger.merge_barrier_delta(&suite_driver.ledger);
+                            return Ok(RootStageOutcome::Unbounded {
+                                ray: Some(orig_ray),
+                                incumbent: Some(inc_fin.clone()),
+                            });
+                        }
+                    }
                     if branch_ready.reduced_costs.is_some() {
                         root_rc_raw = branch_ready.reduced_costs;
                     }
@@ -1121,44 +1276,47 @@ pub(crate) fn run_root_stage(
 
             let root_lp_ref = root_lp_reference_sub(global_metrics, km, prior_root_lp_sub_ticks);
             let pass0_rules = stage4_pass0_rules(IncumbentPresence::of(best_incumbent.as_ref()));
-            let mut run_stage4_pass =
-                |pass_cap_raw: u64,
-                 comp_cap_for_pass: u64,
-                 selected_rules: &[heur::ledger::RuleFamily],
-                 targets: RootIncumbentTargets<'_>,
-                 (global_clk, global_mets): (&mut clock::GlobalClock, &mut metrics::Metrics)|
-                 -> Result<(bool, u64), search::SearchError> {
-                    let cap = remaining_root_cap
-                        .map_or(pass_cap_raw, |c| pass_cap_raw.min(c.max(1)))
-                        .max(1);
-                    let gap = classify_heur_gap(
-                        root_lb.as_ref(),
-                        targets.best.as_ref(),
-                        &mip_policy.heur.ledger,
-                    );
-                    run_root_heur_pass(
-                        &RootHeurPassContext {
-                            ctx,
-                            mip_policy,
-                            km,
-                            st,
-                            relaxation: relaxed_opt.as_ref(),
-                            exact_held: req_in.exact_held,
-                            gap,
-                            pass_cap: cap,
-                            completion_headroom_cap: if remaining_root_cap.is_none() {
-                                comp_cap_for_pass
-                            } else {
-                                0
-                            },
-                            selected_rules,
-                            cancel,
+            let mut run_stage4_pass = |pass_cap_raw: u64,
+                                       comp_cap_for_pass: u64,
+                                       selected_rules: &[heur::ledger::RuleFamily],
+                                       targets: RootIncumbentTargets<'_>,
+                                       (global_clk, global_mets, local_clk): (
+                &mut clock::GlobalClock,
+                &mut metrics::Metrics,
+                &mut clock::DetClock,
+            )|
+             -> Result<(bool, u64), search::SearchError> {
+                let cap = remaining_root_cap
+                    .map_or(pass_cap_raw, |c| pass_cap_raw.min(c.max(1)))
+                    .max(1);
+                let gap = classify_heur_gap(
+                    root_lb.as_ref(),
+                    targets.best.as_ref(),
+                    &mip_policy.heur.ledger,
+                );
+                run_root_heur_pass(
+                    &RootHeurPassContext {
+                        ctx,
+                        mip_policy,
+                        km,
+                        st,
+                        relaxation: relaxed_opt.as_ref(),
+                        exact_held: req_in.exact_held,
+                        gap,
+                        pass_cap: cap,
+                        completion_headroom_cap: if remaining_root_cap.is_none() {
+                            comp_cap_for_pass
+                        } else {
+                            0
                         },
-                        targets,
-                        primary_lp_opt.as_deref_mut(),
-                        (global_clk, global_mets, &mut main_clk),
-                    )
-                };
+                        selected_rules,
+                        cancel,
+                    },
+                    targets,
+                    primary_lp_opt.as_deref_mut(),
+                    (global_clk, global_mets, local_clk),
+                )
+            };
 
             let lns_cap = mip_policy.heur.submip.submip_work_cap.sub_ticks();
             // Pass-0 search shares are bounded by priced sweeps: rounding sweeps once per
@@ -1281,11 +1439,29 @@ pub(crate) fn run_root_stage(
                                 verified: &mut verified_incumbents,
                                 observer: &mut *observer,
                             },
-                            (global_clock, global_metrics),
+                            (global_clock, global_metrics, &mut main_clk),
                         )?;
                         let r_comp = r_spent.saturating_sub(rounding_share);
                         stage_used = stage_used.saturating_add(r_spent.saturating_sub(r_comp));
                         stage4_comp_used = stage4_comp_used.saturating_add(r_comp);
+                        if let Some(ref inc) = best_incumbent
+                            && let Some(ref ray) = candidate_ray
+                            && let Some(orig_ray) = try_certify_unbounded_at_incumbent(
+                                ctx,
+                                active_level,
+                                Some(ray),
+                                inc,
+                                mip_policy,
+                                cancel,
+                                (&mut main_clk, global_clock),
+                            )
+                        {
+                            heur_ledger.merge_barrier_delta(&suite_driver.ledger);
+                            return Ok(RootStageOutcome::Unbounded {
+                                ray: Some(orig_ray),
+                                incumbent: Some(inc.clone()),
+                            });
+                        }
                         if let (Some(lb), Some(inc)) = (&root_lb, &best_incumbent)
                             && *lb >= inc.point.objective
                             && !has_frac_lazy
@@ -1300,6 +1476,24 @@ pub(crate) fn run_root_stage(
                                     fixings,
                                     &before_lp_fixings,
                                 ),
+                            });
+                        }
+                        if let Some(ref inc) = best_incumbent
+                            && let Some(ref ray) = candidate_ray
+                            && let Some(orig_ray) = try_certify_unbounded_at_incumbent(
+                                ctx,
+                                active_level,
+                                Some(ray),
+                                inc,
+                                mip_policy,
+                                cancel,
+                                (&mut main_clk, global_clock),
+                            )
+                        {
+                            heur_ledger.merge_barrier_delta(&suite_driver.ledger);
+                            return Ok(RootStageOutcome::Unbounded {
+                                ray: Some(orig_ray),
+                                incumbent: Some(inc.clone()),
                             });
                         }
                         if let (Some(lb), Some(inc)) = (&root_lb, &best_incumbent)
@@ -1338,7 +1532,7 @@ pub(crate) fn run_root_stage(
                                     verified: &mut verified_incumbents,
                                     observer: &mut *observer,
                                 },
-                                (global_clock, global_metrics),
+                                (global_clock, global_metrics, &mut main_clk),
                             )?;
                             let c_comp = c_spent.saturating_sub(rem_constructive);
                             stage_used = stage_used.saturating_add(c_spent.saturating_sub(c_comp));
@@ -1356,7 +1550,7 @@ pub(crate) fn run_root_stage(
                                 verified: &mut verified_incumbents,
                                 observer: &mut *observer,
                             },
-                            (global_clock, global_metrics),
+                            (global_clock, global_metrics, &mut main_clk),
                         )?;
                         let p0_comp = c_spent.saturating_sub(p0_cap);
                         stage_used = stage_used.saturating_add(c_spent.saturating_sub(p0_comp));
@@ -1489,6 +1683,24 @@ pub(crate) fn run_root_stage(
                                 ));
                                 break;
                             }
+                            if let Some(ref inc) = best_incumbent
+                                && let Some(ref ray) = candidate_ray
+                                && let Some(orig_ray) = try_certify_unbounded_at_incumbent(
+                                    ctx,
+                                    active_level,
+                                    Some(ray),
+                                    inc,
+                                    mip_policy,
+                                    cancel,
+                                    (&mut main_clk, global_clock),
+                                )
+                            {
+                                heur_ledger.merge_barrier_delta(&suite_driver.ledger);
+                                return Ok(RootStageOutcome::Unbounded {
+                                    ray: Some(orig_ray),
+                                    incumbent: Some(inc.clone()),
+                                });
+                            }
                             if let (Some(lb), Some(inc)) = (&root_lb, &best_incumbent)
                                 && *lb >= inc.point.objective
                                 && !has_frac_lazy
@@ -1560,7 +1772,7 @@ pub(crate) fn run_root_stage(
                         verified: &mut verified_incumbents,
                         observer: &mut *observer,
                     },
-                    (global_clock, global_metrics),
+                    (global_clock, global_metrics, &mut main_clk),
                 )?;
                 let pass_comp = spent.saturating_sub(raw_share);
                 stage_used = stage_used.saturating_add(spent.saturating_sub(pass_comp));
@@ -1608,6 +1820,7 @@ pub(crate) fn run_root_stage(
             },
             incumbent: best_incumbent.clone(),
             completion: suite_driver.take_completion_account(),
+            candidate_ray: candidate_ray.clone(),
         }));
         return Ok(RootStageOutcome::Stopped {
             reason,
@@ -1615,9 +1828,28 @@ pub(crate) fn run_root_stage(
             incumbent: best_incumbent,
             root_reduced_costs: rc_table,
             suspended,
+            candidate_ray,
         });
     }
     heur_ledger.merge_barrier_delta(&suite_driver.ledger);
+
+    if let Some(ref inc) = best_incumbent
+        && let Some(ref ray) = candidate_ray
+        && let Some(orig_ray) = try_certify_unbounded_at_incumbent(
+            ctx,
+            active_level,
+            Some(ray),
+            inc,
+            mip_policy,
+            cancel,
+            (&mut main_clk, global_clock),
+        )
+    {
+        return Ok(RootStageOutcome::Unbounded {
+            ray: Some(orig_ray),
+            incumbent: Some(inc.clone()),
+        });
+    }
 
     // Check root gap closure after root heuristics without clearing wide-gap carried incumbents.
     if let (Some(lb), Some(inc)) = (&root_lb, &best_incumbent)
@@ -1709,7 +1941,36 @@ pub(crate) fn run_root_stage(
         zero_root_flags,
         initial_worker0_lp,
         completion: suite_driver.take_completion_account(),
+        candidate_ray,
     })))
+}
+
+fn try_certify_unbounded_at_incumbent(
+    ctx: &state::LevelContext,
+    active_level: problem::objective::LevelId,
+    ray: Option<&proof::Ray>,
+    incumbent: &search::IncumbentRecord,
+    mip_policy: &policy::MipPolicy,
+    cancel: Option<&clock::CancelToken>,
+    clocks: (&mut clock::DetClock, &mut clock::GlobalClock),
+) -> Option<proof::Ray> {
+    let (main_clk, global_clock) = clocks;
+    let pt = recession::incumbent_to_point(&ctx.problems.original_problem, incumbent)?;
+    let res = pure_lp::original_ray_at(
+        ray.cloned(),
+        &ctx.problems.original_problem,
+        active_level,
+        Some(&pt),
+        mip_policy,
+        cancel,
+        main_clk,
+    )
+    .ok();
+    let d = main_clk.take_delta();
+    if d.sub_ticks() > 0 {
+        global_clock.merge_deltas([d]);
+    }
+    res
 }
 
 fn build_safe_reduced_cost_table(
@@ -3620,6 +3881,7 @@ mod tests {
             },
             incumbent: None,
             completion: crate::heur::ledger::CompletionAccount::default(),
+            candidate_ray: None,
         });
         let out = super::run_root_stage(
             super::RootStageRequest {
@@ -3746,6 +4008,7 @@ mod tests {
                 },
                 incumbent: None,
                 completion: crate::heur::ledger::CompletionAccount::default(),
+                candidate_ray: None,
             });
             let outcome = super::run_root_stage(
                 super::RootStageRequest {

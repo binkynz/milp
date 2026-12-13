@@ -559,9 +559,14 @@ pub enum NodeStepKind {
         incumbent: state::IncumbentState,
         /// Optional tie-order branching children when ties are non-empty.
         children: Vec<store::StoredNode>,
+        /// Whether closing this leaf without children carries a dual proof.
+        closure_proof: eval::LeafClosureProof,
     },
     /// Integral node failed verification, held-level, or lazy checks with no viable re-enqueue cuts.
-    IntegralRejected,
+    IntegralRejected {
+        /// Whether closing this leaf carries a dual proof (cutoff on a stand-in corner is unproved).
+        closure_proof: eval::LeafClosureProof,
+    },
     /// Lazy separation produced feasible reduced cuts requiring child node re-solve.
     LazyReenqueue {
         /// Child node inheriting parent basis and newly appended lazy cuts.
@@ -841,9 +846,9 @@ fn run_node_step_inner(
                 if pass == 0 {
                     record_child_lp_pseudocost(node, objective_approx, worker);
                 }
-                let mut node_lb = safe_bound
-                    .map(|sb| spec.ctx.objective.bound_from_safe(sb.value()))
-                    .max(node.bound.lower.clone());
+                let mut own_lb =
+                    safe_bound.map(|sb| spec.ctx.objective.bound_from_safe(sb.value()));
+                let mut node_lb = own_lb.clone().max(node.bound.lower.clone());
                 let polish_out = eval::polish_optimal_dual_bound(
                     &mut worker.relaxation.lp,
                     eval::DualPolishRequest {
@@ -868,6 +873,9 @@ fn run_node_step_inner(
                         .saturating_add(polish_out.spent_sub_ticks);
                 }
                 polish_out.apply_monotone(&mut node_lb);
+                if let Some(ref polished) = polish_out.polished_lb {
+                    own_lb = own_lb.max(Some(polished.clone()));
+                }
                 if eval::is_bound_dominated(
                     &spec.ctx.problems.problem,
                     spec.ctx.objective.position,
@@ -979,12 +987,23 @@ fn run_node_step_inner(
                         continue;
                     }
                 }
+                let own_lower_proven = if own_lb.is_some() {
+                    eval::LeafClosureProof::Proven
+                } else {
+                    eval::LeafClosureProof::Unproved
+                };
                 match handle_optimal_node(
                     spec,
                     node,
                     worker,
                     tables,
-                    (objective_approx, node_lb, &primal, lp_cutoff),
+                    (
+                        objective_approx,
+                        node_lb,
+                        own_lower_proven,
+                        &primal,
+                        lp_cutoff,
+                    ),
                     pass,
                     &mut artifacts,
                 )? {
@@ -1106,11 +1125,17 @@ fn handle_optimal_node(
     node: &mut store::StoredNode,
     worker: &mut WorkerState,
     tables: &mut NodeStepTables<'_>,
-    view: (f64, Option<number::Rational>, &[f64], Option<i64>),
+    view: (
+        f64,
+        Option<number::Rational>,
+        eval::LeafClosureProof,
+        &[f64],
+        Option<i64>,
+    ),
     resolve_pass: usize,
     artifacts: &mut StepArtifacts,
 ) -> Result<OptimalDisposition, branch::BranchError> {
-    let (objective_approx, node_lb, primals, lp_cutoff) = view;
+    let (objective_approx, node_lb, own_lower_proven, primals, lp_cutoff) = view;
     worker.sync_pending_conflicts_to_steering();
     // Candidate collection sweeps every problem column (integrality, trail bounds, LP value).
     worker.runtime.clock.record(
@@ -1143,6 +1168,7 @@ fn handle_optimal_node(
             incumbent_rank: spec.incumbent_rank,
             held_limits: spec.held_limits,
             node_lower: node_lb.as_ref(),
+            own_lower_proven,
             objective_approx,
             cancel: tables.cancel,
         };
@@ -1159,9 +1185,11 @@ fn handle_optimal_node(
             eval::IntegralNodeDisposition::Accepted {
                 incumbent,
                 children,
+                closure_proof,
             } => NodeStepKind::IntegralAccepted {
                 incumbent,
                 children,
+                closure_proof,
             },
             eval::IntegralNodeDisposition::LazyReenqueue {
                 child,
@@ -1183,7 +1211,9 @@ fn handle_optimal_node(
                 ) {
                     NodeStepKind::Branched { step, children }
                 } else {
-                    NodeStepKind::IntegralRejected
+                    NodeStepKind::IntegralRejected {
+                        closure_proof: eval::LeafClosureProof::Proven,
+                    }
                 }
             }
             eval::IntegralNodeDisposition::Paused {
@@ -1211,7 +1241,9 @@ fn handle_optimal_node(
                     None => build_paused_step_kind(node, worker, node_lb.as_ref(), resume_basis),
                 }
             }
-            eval::IntegralNodeDisposition::CutoffRejected => NodeStepKind::IntegralRejected,
+            eval::IntegralNodeDisposition::CutoffRejected { closure_proof } => {
+                NodeStepKind::IntegralRejected { closure_proof }
+            }
         };
 
         return Ok(OptimalDisposition::Finished(Box::new(step_kind)));
@@ -1759,6 +1791,7 @@ mod tests {
             (
                 1.5,
                 Some(number::Rational::from(1_i128)),
+                super::eval::LeafClosureProof::Proven,
                 &[0.5, 0.5, 0.5, 0.0],
                 None,
             ),

@@ -984,16 +984,19 @@ pub(crate) struct TreeFinalizeInput<'a> {
     pub(crate) stop_reason: Option<clock::StopReason>,
     /// Safe dual bound of the root relaxation the tree searched, `None` if none was proven.
     pub(crate) root_dual_bound: Option<number::Rational>,
+    /// Candidate linear recession ray detected at the root prior to tree search.
+    pub(crate) candidate_ray: Option<proof::Ray>,
     #[cfg(not(feature = "vipr"))]
     pub(crate) is_vipr: bool,
     pub(crate) table_retention: TableRetention,
     pub(crate) cancel: Option<&'a clock::CancelToken>,
 }
 
-/// Confirms an optimum the exhausted tree claims. Its leaves closed on relaxations that steer
-/// unboxed sides through 2^53 stand-ins, so without a safe root bound they prove nothing unless
-/// the level's recession LP proves the relaxation bounded; a verified ray makes the level
-/// unbounded, and neither proof stops it with the recession LP's reason and no dual bound.
+/// Confirms an optimum the exhausted tree claims. Whenever any leaf closed without a confirmed
+/// dual bound (or no safe root/global dual bound was established), the tree's leaves may have
+/// closed on 2^53 steering stand-ins: only a recession ray verified at the incumbent proves
+/// `Unbounded`, and any `Bounded` or `Undecided` recession result stops the solve cleanly with
+/// no dual bound (never claiming `Optimal`).
 fn settle_exhausted_tree(
     input: &TreeFinalizeInput<'_>,
     status: search::SolveStatus,
@@ -1002,28 +1005,45 @@ fn settle_exhausted_tree(
     global_clock: &mut clock::GlobalClock,
 ) -> (search::SolveStatus, Option<proof::Ray>) {
     if status != search::SolveStatus::Optimal
-        || input.root_dual_bound.is_some()
-        || input.ctx.problems.problem.boxed()
+        || (!coord.has_unproved_leaf_closure()
+            && (input.root_dual_bound.is_some() || coord.best_dual_bound.is_some()))
     {
         return (status, None);
     }
+    let orig_prob = &input.ctx.problems.original_problem;
+    let base_pt = incumbent.and_then(|inc| search::recession::incumbent_to_point(orig_prob, inc));
     let mut clk = clock::DetClock::new(
         clock::WorkerId::MAIN,
         input.mip_policy.execution.family_weights(),
     );
-    let recession = search::recession::settle(
-        &input.ctx.problems.original_problem,
+    let recession = search::recession::settle_at(
+        orig_prob,
         input.active_level,
+        base_pt.as_ref(),
         input.mip_policy,
         input.cancel,
         &mut clk,
     );
     global_clock.merge_deltas([clk.take_delta()]);
     match recession {
-        search::recession::Recession::Bounded => (status, None),
         search::recession::Recession::Ray(ray) => {
+            if incumbent.is_some() && base_pt.is_some() {
+                coord.best_dual_bound = None;
+                (search::SolveStatus::Unbounded, Some(ray))
+            } else {
+                coord.best_dual_bound = None;
+                (
+                    commit::strict_anytime_stop_status(incumbent, clock::StopReason::Fault),
+                    None,
+                )
+            }
+        }
+        search::recession::Recession::Bounded => {
             coord.best_dual_bound = None;
-            (search::SolveStatus::Unbounded, Some(ray))
+            (
+                commit::strict_anytime_stop_status(incumbent, clock::StopReason::Fault),
+                None,
+            )
         }
         search::recession::Recession::Undecided { reason } => {
             coord.best_dual_bound = None;
@@ -1065,13 +1085,66 @@ pub(crate) fn finalize_tree_search(
     } else {
         search::SolveStatus::Infeasible
     };
-    let (final_status, ray) = settle_exhausted_tree(
+    let (mut final_status, mut ray) = settle_exhausted_tree(
         &input,
         final_status,
         polished_inc.as_ref(),
         &mut coord,
         &mut global_clock,
     );
+    if matches!(
+        final_status,
+        search::SolveStatus::UnsettledStopped {
+            reason
+        } if reason != clock::StopReason::Cancelled
+    ) && let Some(ref cand_ray) = input.candidate_ray
+    {
+        let mut ray_clk = clock::DetClock::new(
+            clock::WorkerId::MAIN,
+            input.mip_policy.execution.family_weights(),
+        );
+        if let Ok(orig_ray) = search::pure_lp::original_ray_at(
+            Some(cand_ray.clone()),
+            &input.ctx.problems.original_problem,
+            input.active_level,
+            None,
+            input.mip_policy,
+            input.cancel,
+            &mut ray_clk,
+        ) {
+            final_status = search::SolveStatus::InfeasibleOrUnbounded;
+            ray = Some(orig_ray);
+        }
+        global_clock.merge_deltas([ray_clk.take_delta()]);
+    } else if matches!(
+        final_status,
+        search::SolveStatus::FeasibleStopped {
+            reason
+        } if reason != clock::StopReason::Cancelled
+    ) && let Some(ref inc) = polished_inc
+        && let Some(ref cand_ray) = input.candidate_ray
+        && let Some(pt) =
+            search::recession::incumbent_to_point(&input.ctx.problems.original_problem, inc)
+    {
+        let mut ray_clk = clock::DetClock::new(
+            clock::WorkerId::MAIN,
+            input.mip_policy.execution.family_weights(),
+        );
+        if let Ok(orig_ray) = search::pure_lp::original_ray_at(
+            Some(cand_ray.clone()),
+            &input.ctx.problems.original_problem,
+            input.active_level,
+            Some(&pt),
+            input.mip_policy,
+            input.cancel,
+            &mut ray_clk,
+        ) {
+            coord.best_dual_bound = None;
+            final_status = search::SolveStatus::Unbounded;
+            ray = Some(orig_ray);
+        }
+        global_clock.merge_deltas([ray_clk.take_delta()]);
+    }
 
     if matches!(
         final_status,

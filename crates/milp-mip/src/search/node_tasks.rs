@@ -9,7 +9,7 @@ use milp_core::problem::column;
 use milp_core::{check, clock, domain, problem, row_origin, space};
 use milp_exact::number;
 
-use crate::branch::{self, candidate, reduced_costs, state, store, worker};
+use crate::branch::{self, candidate, eval, reduced_costs, state, store, worker};
 #[cfg(feature = "vipr")]
 use crate::cert::{self, leaf as cert_leaf, stitch};
 use crate::cuts::{cut, pool};
@@ -176,6 +176,7 @@ pub(crate) struct WorkerTaskResult {
     pub(crate) separated_cuts: Vec<cut::Cut>,
     pub(crate) heur_ledger: heur::HeuristicLedger,
     pub(crate) tree_delta: estimate::TreeDelta,
+    pub(crate) leaf_closure_proof: eval::LeafClosureProof,
     pub(crate) last_primals: Option<Vec<f64>>,
     pub(crate) frac_snapshot: Option<FractionalNodeSnapshot>,
     pub(crate) clock_delta: clock::ClockDelta,
@@ -308,6 +309,7 @@ pub(crate) fn execute_worker_assignment(
 
     let mut heur_ledger = heur::HeuristicLedger::new();
     let mut tree_delta = estimate::TreeDelta::default();
+    let mut leaf_closure_proof = eval::LeafClosureProof::Proven;
     let mut spawned = Vec::new();
     let mut paused_task = None;
     let mut candidates = Vec::new();
@@ -431,7 +433,11 @@ pub(crate) fn execute_worker_assignment(
                         worker::NodeStepKind::IntegralAccepted {
                             incumbent,
                             children,
+                            closure_proof,
                         } => {
+                            if children.is_empty() {
+                                leaf_closure_proof = leaf_closure_proof.combine(closure_proof);
+                            }
                             if let Some(rec) = incumbent_from_eval_candidate(
                                 &view.ctx,
                                 &incumbent.candidate,
@@ -488,12 +494,15 @@ pub(crate) fn execute_worker_assignment(
                                 local_queue.push(updated_node);
                             }
                         }
+                        worker::NodeStepKind::IntegralRejected { closure_proof } => {
+                            leaf_closure_proof = leaf_closure_proof.combine(closure_proof);
+                            tree_delta.record_step(node.tree.depth, []);
+                        }
                         worker::NodeStepKind::DomainCrossed
                         | worker::NodeStepKind::Narrowed
                         | worker::NodeStepKind::ClosedInfeasible
                         | worker::NodeStepKind::ClosedCutoff
-                        | worker::NodeStepKind::ClosedDominated
-                        | worker::NodeStepKind::IntegralRejected => {
+                        | worker::NodeStepKind::ClosedDominated => {
                             tree_delta.record_step(node.tree.depth, []);
                         }
                     }
@@ -635,6 +644,7 @@ pub(crate) fn execute_worker_assignment(
         separated_cuts,
         heur_ledger,
         tree_delta,
+        leaf_closure_proof,
         last_primals,
         frac_snapshot,
         clock_delta,

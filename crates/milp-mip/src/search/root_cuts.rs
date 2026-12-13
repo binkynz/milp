@@ -72,6 +72,7 @@ pub(crate) struct BranchReadyState {
     pub(crate) reduced_costs: Option<verify::RawReducedCostBundle>,
     pub(crate) cuts_applied: usize,
     pub(crate) zero_root_flags_on_branch_entry: bool,
+    pub(crate) discovered_incumbent: Option<search::IncumbentRecord>,
 }
 
 /// Status returned by [`run_root_cut_loop`] upon stopping or proving root closure.
@@ -141,6 +142,7 @@ pub(crate) fn run_root_cut_loop(
                     .cut_loop
                     .zero_root_flags_on_branch_entry
                     .is_on(),
+                discovered_incumbent: None,
             },
         )));
     }
@@ -880,6 +882,11 @@ pub(crate) fn run_root_cut_loop(
                     prob, root_trail, &primal, &empty_f64, &empty_u64,
                 );
                 if fracs.is_empty() {
+                    let own_lower_proven = if state.root_node.bound.lower.is_some() {
+                        eval::LeafClosureProof::Proven
+                    } else {
+                        eval::LeafClosureProof::Unproved
+                    };
                     let int_req = eval::IntegralNodeRequest {
                         ctx,
                         node: &state.root_node,
@@ -888,39 +895,60 @@ pub(crate) fn run_root_cut_loop(
                         incumbent_rank: None,
                         held_limits: exact_held,
                         node_lower: state.root_node.bound.lower.as_ref(),
+                        own_lower_proven,
                         objective_approx,
                         cancel: cancel_atomic,
                     };
-                    if let eval::IntegralNodeDisposition::Accepted { incumbent, .. } =
-                        eval::evaluate_integral_node(
-                            int_req,
-                            &primal,
-                            root_trail,
-                            lp,
-                            Some(cut_pool),
-                            node_allocator,
-                            det_clock,
-                        )?
-                        && let Some(inc) = node_tasks::incumbent_from_eval_candidate(
-                            ctx,
-                            &incumbent.candidate,
-                            crate::heur::CandidateSource::Rounding,
-                            policy::HeuristicSlot::GLOBAL,
-                            0,
-                            global_clock.level_sub_ticks(),
-                            search::Discovery::new(
-                                crate::heur::ExecutionStage::Root,
-                                metrics::Phase::RootCuts,
-                                global_clock.cumulative_sub_ticks(),
-                            ),
-                        )
-                    {
-                        let obj_rat = inc.point.objective.clone();
-                        return Ok(RootCutLoopOutcome::Optimal {
-                            dual_bound: obj_rat,
-                            incumbent: inc,
-                            reduced_costs: state.best_reduced_costs.take().map(Box::new),
-                        });
+                    if let eval::IntegralNodeDisposition::Accepted {
+                        incumbent,
+                        closure_proof,
+                        ..
+                    } = eval::evaluate_integral_node(
+                        int_req,
+                        &primal,
+                        root_trail,
+                        lp,
+                        Some(cut_pool),
+                        node_allocator,
+                        det_clock,
+                    )? && let Some(inc) = node_tasks::incumbent_from_eval_candidate(
+                        ctx,
+                        &incumbent.candidate,
+                        crate::heur::CandidateSource::Rounding,
+                        policy::HeuristicSlot::GLOBAL,
+                        0,
+                        global_clock.level_sub_ticks(),
+                        search::Discovery::new(
+                            crate::heur::ExecutionStage::Root,
+                            metrics::Phase::RootCuts,
+                            global_clock.cumulative_sub_ticks(),
+                        ),
+                    ) {
+                        if closure_proof == eval::LeafClosureProof::Proven {
+                            let obj_rat = inc.point.objective.clone();
+                            return Ok(RootCutLoopOutcome::Optimal {
+                                dual_bound: obj_rat,
+                                incumbent: inc,
+                                reduced_costs: state.best_reduced_costs.take().map(Box::new),
+                            });
+                        }
+                        return Ok(RootCutLoopOutcome::ReadyForBranch(Box::new(
+                            BranchReadyState {
+                                root_node: state.root_node,
+                                primals: state.last_primals,
+                                basis: Some(
+                                    lp.capture_basis(mip_policy.search.lex_hold.carry_warm_basis),
+                                ),
+                                reduced_costs: state.best_reduced_costs,
+                                cuts_applied: state.applied_refs_total,
+                                zero_root_flags_on_branch_entry: mip_policy
+                                    .search
+                                    .cut_loop
+                                    .zero_root_flags_on_branch_entry
+                                    .is_on(),
+                                discovered_incumbent: Some(inc),
+                            },
+                        )));
                     }
                 }
 
@@ -1029,6 +1057,7 @@ pub(crate) fn run_root_cut_loop(
                 .cut_loop
                 .zero_root_flags_on_branch_entry
                 .is_on(),
+            discovered_incumbent: None,
         },
     )))
 }

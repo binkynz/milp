@@ -548,6 +548,7 @@ pub(crate) struct DetailedSessionOutcome {
     pub(crate) outcome: DirectOutcome,
     pub(crate) reduced_costs: Option<verify::RawReducedCostBundle>,
     pub(crate) farkas: Option<cert::Farkas>,
+    pub(crate) vertex_confirmation: Option<solve::solution::VertexConfirmation>,
 }
 
 pub(crate) fn solve_session_with_request(
@@ -588,6 +589,7 @@ pub(crate) fn solve_session_detailed(
             verified: Box<verify::VerifiedBounds>,
             primal: Vec<f64>,
             reduced_costs: Option<verify::RawReducedCostBundle>,
+            vertex_confirmation: solve::solution::VertexConfirmation,
         },
         Infeasible(cert::Farkas),
         Cutoff(bound::Safe),
@@ -598,6 +600,7 @@ pub(crate) fn solve_session_detailed(
         let outcome = sess.solve_with_clock(req, cancel, clock)?;
         match outcome {
             solve::Outcome::Optimal(view) => {
+                let vertex_confirmation = view.vertex_confirmation();
                 let objective_approx = view.objective();
                 let verified = Box::new(verify::extract_safe_bounds(
                     &view,
@@ -636,6 +639,7 @@ pub(crate) fn solve_session_detailed(
                     verified,
                     primal,
                     reduced_costs,
+                    vertex_confirmation,
                 }
             }
             solve::Outcome::Infeasible(farkas) => RawSolved::Infeasible(farkas),
@@ -651,6 +655,7 @@ pub(crate) fn solve_session_detailed(
             verified,
             primal,
             mut reduced_costs,
+            vertex_confirmation,
         } => {
             if let Some(ref mut bundle) = reduced_costs {
                 for entry in &mut bundle.entries {
@@ -680,6 +685,7 @@ pub(crate) fn solve_session_detailed(
                 },
                 reduced_costs,
                 farkas: None,
+                vertex_confirmation: Some(vertex_confirmation),
             })
         }
         RawSolved::Infeasible(farkas) => {
@@ -690,12 +696,14 @@ pub(crate) fn solve_session_detailed(
                 outcome: DirectOutcome::Infeasible { verified, margin },
                 reduced_costs: None,
                 farkas: verified.then_some(farkas),
+                vertex_confirmation: None,
             })
         }
         RawSolved::Cutoff(safe_bound) => Ok(DetailedSessionOutcome {
             outcome: DirectOutcome::Cutoff { safe_bound },
             reduced_costs: None,
             farkas: None,
+            vertex_confirmation: None,
         }),
         RawSolved::Unsolved(unsolved) => Ok(DetailedSessionOutcome {
             outcome: DirectOutcome::Unsolved {
@@ -704,6 +712,7 @@ pub(crate) fn solve_session_detailed(
             },
             reduced_costs: None,
             farkas: None,
+            vertex_confirmation: None,
         }),
     }
 }

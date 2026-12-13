@@ -295,6 +295,7 @@ pub struct LpSession {
     last_farkas_ray: Option<FarkasRay>,
     base_row_origins: Option<Vec<Option<BaseRowOrigin>>>,
     restricted_base_rows: bool,
+    last_vertex_confirmation: solve::solution::VertexConfirmation,
     /// Entries basis captures and engine rebuilds touched since the last solve, recorded on that
     /// solve's clock.
     unrecorded_captures: u64,
@@ -323,6 +324,7 @@ impl LpSession {
             last_farkas_ray: None,
             base_row_origins: None,
             restricted_base_rows: false,
+            last_vertex_confirmation: solve::solution::VertexConfirmation::Confirmed,
             unrecorded_captures: 0,
         }
     }
@@ -379,6 +381,7 @@ impl LpSession {
     /// Switches active minimization objective to level slot `obj_slot`.
     pub fn activate_objective(&mut self, obj_slot: usize) -> Result<(), SessionError> {
         self.last_farkas_ray = None;
+        self.last_vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
         let oid = self
             .lowered
             .objective_ids
@@ -390,11 +393,21 @@ impl LpSession {
             .map_err(|_| SessionError::InvalidObjective { slot: obj_slot })
     }
 
+    /// Captures a full simplex basis snapshot (including pricing weights) for warm re-solve ladders.
+    pub(crate) fn snapshot(&self) -> simplex_basis::Snapshot {
+        self.simplex.basis(simplex_basis::Weights::Keep)
+    }
+
     /// Rebuilds the simplex engine for the re-solve `pass`, keeping the active objective and, for
-    /// a warm pass, the current basis. Returns `false`, leaving the session unchanged, when that
-    /// basis does not load. Only for a session without dynamic cuts or bound changes. The rebuild
-    /// scans the model and the basis copy, both recorded on the next [`Self::solve`]'s clock.
-    pub(crate) fn reseat(&mut self, pass: simplex_policy::Polish) -> Result<bool, SessionError> {
+    /// a warm pass, loading `warm_snapshot` (or the session's current basis when `None`). Returns
+    /// `false`, leaving the session unchanged, when that basis does not load. Only for a session
+    /// without dynamic cuts or bound changes. The rebuild scans the model and the basis copy, both
+    /// recorded on the next [`Self::solve`]'s clock.
+    pub(crate) fn reseat(
+        &mut self,
+        pass: simplex_policy::Polish,
+        warm_snapshot: Option<&simplex_basis::Snapshot>,
+    ) -> Result<bool, SessionError> {
         let objective = self.simplex.active_objective();
         let mut simplex = simplex_session::Session::new(
             Arc::clone(&self.lowered.simplex_model),
@@ -412,10 +425,21 @@ impl LpSession {
         })?;
         let mut copied = 0_u64;
         if pass.start() == simplex_policy::PolishStart::Warm {
-            let snapshot = self.simplex.basis(simplex_basis::Weights::Keep);
+            let owned_snapshot;
+            let snapshot = match warm_snapshot {
+                Some(snap) => snap,
+                None => {
+                    owned_snapshot = self.simplex.basis(simplex_basis::Weights::Keep);
+                    &owned_snapshot
+                }
+            };
             let (statuses, weights) = snapshot.footprint();
             copied = u64::from(statuses).saturating_add(u64::from(weights));
-            if simplex.load(&snapshot).is_err() {
+            if simplex.load(snapshot).is_err() {
+                self.unrecorded_captures = self
+                    .unrecorded_captures
+                    .saturating_add(self.lowered.simplex_model.nonzeros())
+                    .saturating_add(copied);
                 return Ok(false);
             }
         }
@@ -427,6 +451,7 @@ impl LpSession {
         self.loaded_basis = None;
         self.last_reduced_costs = None;
         self.last_farkas_ray = None;
+        self.last_vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
 
         Ok(true)
     }
@@ -451,6 +476,12 @@ impl LpSession {
         self.last_farkas_ray.as_ref()
     }
 
+    /// Vertex confirmation classification from the latest [`Self::solve`].
+    #[must_use]
+    pub(crate) const fn last_vertex_confirmation(&self) -> solve::solution::VertexConfirmation {
+        self.last_vertex_confirmation
+    }
+
     /// Executes incremental dual simplex metered onto `clock`, honoring `request.bound_mode`.
     pub fn solve(
         &mut self,
@@ -459,6 +490,7 @@ impl LpSession {
         clock: &mut clock::DetClock,
     ) -> Result<LpOutcome, SessionError> {
         self.last_farkas_ray = None;
+        self.last_vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
         let captured = std::mem::take(&mut self.unrecorded_captures);
         if captured > 0 {
             clock.record(clock::CounterFamily::Scan, captured);
@@ -498,6 +530,9 @@ impl LpSession {
                 primal_dual_verified,
                 primal,
             } => {
+                self.last_vertex_confirmation = detailed
+                    .vertex_confirmation
+                    .unwrap_or(solve::solution::VertexConfirmation::Confirmed);
                 self.last_reduced_costs = detailed.reduced_costs;
                 let after_counters = self.simplex.counters();
                 if after_counters.pivots != before_counters.pivots
@@ -545,6 +580,7 @@ impl LpSession {
     /// Rewinds simplex domain bounds back to `mark`.
     pub fn undo(&mut self, mark: simplex_session::trail::Mark) -> Result<(), SessionError> {
         self.last_farkas_ray = None;
+        self.last_vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
         self.simplex.undo(mark)?;
 
         Ok(())
@@ -590,6 +626,7 @@ impl LpSession {
     /// Restores the basis, factorization, and pricing weights saved in `hold`.
     pub fn resume(&mut self, hold: &LpHold) -> Result<(), SessionError> {
         self.last_farkas_ray = None;
+        self.last_vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
         self.simplex.resume(&hold.0)?;
         self.loaded_basis = self.held_basis.clone();
 
@@ -604,6 +641,7 @@ impl LpSession {
         value: i64,
     ) -> Result<bound::Tightened, SessionError> {
         self.last_farkas_ray = None;
+        self.last_vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
         let sid = self
             .lowered
             .col_map
@@ -623,6 +661,7 @@ impl LpSession {
         value: i64,
     ) -> Result<bound::Tightened, SessionError> {
         self.last_farkas_ray = None;
+        self.last_vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
         let rid = self
             .lowered
             .linear_row_map
@@ -692,6 +731,7 @@ impl LpSession {
         self.loaded_basis = None;
         self.held_basis = None;
         self.last_farkas_ray = None;
+        self.last_vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
 
         Ok(basis::DynamicRowId::from_simplex(rid))
     }
@@ -788,6 +828,7 @@ impl LpSession {
         self.loaded_basis = None;
         self.held_basis = None;
         self.last_farkas_ray = None;
+        self.last_vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
 
         Ok(out)
     }
@@ -985,6 +1026,7 @@ impl LpSession {
     /// Loads `state` onto the underlying simplex session.
     pub fn load_basis(&mut self, state: &basis::BasisState) -> Result<(), SessionError> {
         self.last_farkas_ray = None;
+        self.last_vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
         if self
             .loaded_basis
             .as_ref()
@@ -1005,6 +1047,7 @@ impl LpSession {
     /// when dynamic cut counts or row lineage differ.
     pub fn load_basis_or_adapt(&mut self, state: &basis::BasisState) -> Result<(), SessionError> {
         self.last_farkas_ray = None;
+        self.last_vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
         if self
             .loaded_basis
             .as_ref()
@@ -1089,6 +1132,7 @@ impl LpSession {
         ids: &[basis::DynamicRowId],
     ) -> Result<(), SessionError> {
         self.last_farkas_ray = None;
+        self.last_vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
         if ids.is_empty() {
             return Ok(());
         }
@@ -1126,6 +1170,7 @@ impl LpSession {
     /// rebuilds the underlying simplex session from lowered problem bounds.
     pub fn deactivate_dynamic_cuts_since(&mut self, mark: usize) -> Result<(), SessionError> {
         self.last_farkas_ray = None;
+        self.last_vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
         let Some(slice) = self.dynamic_cuts.get_mut(mark..) else {
             return Ok(());
         };
@@ -2100,7 +2145,7 @@ mod tests {
         let expected = bound_of(lp.solve(req, None, &mut clk).unwrap());
         assert_eq!(expected.and_then(|b| b.floor()), Some(3));
         for pass in milp_simplex::policy::Polish::LADDER {
-            assert!(lp.reseat(pass).unwrap());
+            assert!(lp.reseat(pass, None).unwrap());
             let pivots = lp.counters().pivots;
             assert_eq!(bound_of(lp.solve(req, None, &mut clk).unwrap()), expected);
             if pass.start() == milp_simplex::policy::PolishStart::Warm {

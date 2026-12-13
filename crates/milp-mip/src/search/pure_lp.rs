@@ -15,6 +15,7 @@ use crate::heur;
 use crate::kernel::metrics;
 use crate::lp_bridge::{basis, completion, direct, session};
 use crate::policy;
+use crate::presolve::record as presolve_record;
 use crate::search::{self, root_cuts};
 
 /// Internal result produced when attempting immediate exact LP dispatch on a problem.
@@ -40,20 +41,30 @@ impl PureLpResult {
         }
     }
 
-    /// Returns `true` when this unproven result is better than `other`: it has an incumbent and
-    /// `other` does not, or neither has one and its dual bound is stronger.
+    /// Returns `true` when this unproven result is better than `other`: it has an incumbent where
+    /// `other` does not, a strictly better incumbent objective, or (with equal or absent
+    /// incumbent) a strictly stronger exact dual bound.
     fn improves_on(&self, other: &Self) -> bool {
         match (&self.incumbent, &other.incumbent) {
             (Some(_), None) => true,
-            (None, None) => match (
-                &self.outcome.best_dual_bound,
-                &other.outcome.best_dual_bound,
-            ) {
-                (Some(a), Some(b)) => a > b,
-                (Some(_), None) => true,
-                (None, _) => false,
-            },
-            (_, Some(_)) => false,
+            (None, Some(_)) => false,
+            (Some(a), Some(b)) => {
+                a.point.objective < b.point.objective
+                    || (a.point.objective == b.point.objective
+                        && self.has_stronger_dual_than(other))
+            }
+            (None, None) => self.has_stronger_dual_than(other),
+        }
+    }
+
+    fn has_stronger_dual_than(&self, other: &Self) -> bool {
+        match (
+            &self.outcome.best_dual_bound,
+            &other.outcome.best_dual_bound,
+        ) {
+            (Some(a), Some(b)) => a > b,
+            (Some(_), None) => true,
+            (None, _) => false,
         }
     }
 
@@ -182,12 +193,17 @@ pub(crate) fn solve_pure_lp(
     let lp_outcome = run_lp(&dispatch, &mut lp, req, global_clock, global_metrics)?;
     // A numerical stop or an optimal basis that does not verify exactly is re-solved along the
     // polish ladder within the same allowance, keeping the most informative unproven result.
+    // Capture the initial basis snapshot once before the ladder so every Warm pass starts from it.
     let mut ladder = simplex_policy::Polish::LADDER.into_iter();
     let mut best = settle(&dispatch, &mut lp, lp_outcome, global_clock)?;
+    let initial_snapshot =
+        (best.stop_reason() == Some(clock::StopReason::Fault)).then(|| lp.snapshot());
     while best.stop_reason() == Some(clock::StopReason::Fault) {
         let reseated = loop {
             match ladder.next() {
-                Some(pass) if lp.reseat(pass)? => break true,
+                Some(pass) if lp.reseat(pass, initial_snapshot.as_ref())? => {
+                    break true;
+                }
                 Some(_) => {}
                 None => break false,
             }
@@ -211,8 +227,26 @@ pub(crate) fn solve_pure_lp(
         let Some(reason) = next.stop_reason() else {
             return Ok(next);
         };
+        let merged_dual = match (&best.outcome.best_dual_bound, &next.outcome.best_dual_bound) {
+            (Some(a), Some(b)) => Some(if b > a { b.clone() } else { a.clone() }),
+            (a, b) => a.clone().or_else(|| b.clone()),
+        };
         if next.improves_on(&best) {
             best = next;
+        }
+        best.outcome.best_dual_bound = merged_dual;
+        if let Some(ref inc) = best.incumbent
+            && best
+                .outcome
+                .best_dual_bound
+                .as_ref()
+                .is_some_and(|db| *db >= inc.point.objective)
+        {
+            best.outcome.status = search::SolveStatus::Optimal;
+            best.outcome.best_dual_bound = Some(inc.point.objective.clone());
+            best.outcome.work_spent_sub_ticks = global_clock.level_sub_ticks();
+            best.optimality = super::commit::build_opt_witness(problem, inc, active_level);
+            return Ok(best);
         }
         best.restate_stop(reason, global_clock.level_sub_ticks());
     }
@@ -292,10 +326,11 @@ fn settle(
             }
 
             // Detect primal unboundedness when an unboxed LP landed against a steering side without
-            // a valid finite safe dual bound.
+            // a valid finite safe dual bound. Never declare `Unbounded` without certifying exact
+            // primal feasibility (either directly at the current vertex or via zero-objective LP).
             if safe_bound.is_none()
                 && !problem.boxed()
-                && let Some(ray) = detect_unbounded_ray(
+                && let Some((ray, ray_vc)) = detect_unbounded_ray_with_confirmation(
                     problem,
                     active_level,
                     lowered,
@@ -304,25 +339,70 @@ fn settle(
                     &mut work_clock,
                 )
             {
+                let mut current_feasible = false;
+                if lp.last_vertex_confirmation()
+                    == simplex_solve::solution::VertexConfirmation::Confirmed
+                    && ray_vc == simplex_solve::solution::VertexConfirmation::Confirmed
+                {
+                    let bundle = state::ProblemBundle::unreduced(Arc::clone(problem))?;
+                    if let completion::CompletionStatus::OptimalExact { values } =
+                        completion::certify_lp_vertex_within(
+                            lp,
+                            &bundle.kernel_model,
+                            allowance.left(global_clock),
+                            cancel_atomic,
+                            &mut work_clock,
+                        )
+                    {
+                        let ctx = state::LevelContext::new(bundle, active_level.slot(), None);
+                        let eval_req = candidate::EvalRequest {
+                            ctx: &ctx,
+                            lp_policy: &mip_policy.lp_bridge,
+                            incumbent_bound: None,
+                            incumbent_rank: None,
+                            held_limits: &[],
+                            cutoff_rule: candidate::CutoffRule::AtMost,
+                            source: space::lazy::Source::Node,
+                        };
+                        let check_res = candidate::CandidateEvaluator::evaluate(
+                            eval_req,
+                            candidate::CandidatePoint::ReducedRational(values),
+                            cancel_atomic,
+                            &mut work_clock,
+                        );
+                        if let Some(ref inc) = check_res.incumbent {
+                            let families = problem.families().listed();
+                            current_feasible = search::recession::values_to_point(
+                                problem,
+                                &inc.candidate.rational_values,
+                            )
+                            .is_some_and(|pt| {
+                                ray.check_at(problem, &pt, active_level, &[], &families)
+                                    .is_ok()
+                            });
+                        }
+                    }
+                }
+                if current_feasible {
+                    let rd = work_clock.take_delta();
+                    global_clock.merge_deltas([rd]);
+                    return Ok(unbounded_pure_lp_result(
+                        active_level,
+                        ray,
+                        saved_basis,
+                        global_clock.level_sub_ticks(),
+                    ));
+                }
+                let feas = prove_primal_feasibility(
+                    dispatch,
+                    saved_basis,
+                    ray,
+                    &mut work_clock,
+                    global_clock,
+                )?;
                 let rd = work_clock.take_delta();
                 global_clock.merge_deltas([rd]);
-                return Ok(PureLpResult {
-                    outcome: search::LevelOutcome {
-                        level: active_level,
-                        status: search::SolveStatus::Unbounded,
-                        best_dual_bound: None,
-                        best_incumbent: None,
-                        hold_state: search::HoldState::None,
-                        nodes_explored: 1,
-                        work_spent_sub_ticks: global_clock.level_sub_ticks(),
-                        incumbent_trail: search::IncumbentTrail::default(),
-                    },
-                    incumbent: None,
-                    ray: Some(ray),
-                    optimality: None,
-                    basis: saved_basis,
-                    reduced_costs: None,
-                });
+                return Ok(feas);
             }
 
             // The floating-point iterate is rarely exactly feasible, so verify the exact vertex of
@@ -378,8 +458,13 @@ fn settle(
                 )
                 .map(|raw| ctx.objective.snap_rational_to_lattice(&raw))
             };
+            let pd_proof = if primal_dual_verified {
+                PrimalDualProof::Verified
+            } else {
+                PrimalDualProof::Unverified
+            };
             let Some(inc_state) = check_res.incumbent else {
-                let dual = strongest_dual(safe_rat, None, primal_dual_verified, exact_dual);
+                let dual = strongest_dual(safe_rat, None, pd_proof, exact_dual);
                 let polish_delta = work_clock.take_delta();
                 global_clock.merge_deltas([polish_delta]);
                 let stop = allowance.unverified_stop_reason(mip_policy, global_clock, cancel);
@@ -393,7 +478,7 @@ fn settle(
             };
 
             let exact_obj = inc_state.candidate.active_value.clone();
-            let dual = strongest_dual(safe_rat, Some(&exact_obj), primal_dual_verified, exact_dual);
+            let dual = strongest_dual(safe_rat, Some(&exact_obj), pd_proof, exact_dual);
             let verified_dual_gap = dual.as_ref().is_some_and(|b| b >= &exact_obj);
             let polish_delta = work_clock.take_delta();
             global_clock.merge_deltas([polish_delta]);
@@ -535,7 +620,26 @@ pub(crate) fn detect_unbounded_ray(
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Option<proof::Ray> {
-    if problem.boxed() {
+    detect_unbounded_ray_with_confirmation(
+        problem,
+        active_level,
+        lowered,
+        mip_policy,
+        cancel,
+        clock,
+    )
+    .map(|(ray, _)| ray)
+}
+
+fn detect_unbounded_ray_with_confirmation(
+    problem: &problem::Problem,
+    active_level: problem::objective::LevelId,
+    lowered: &direct::LoweredModel,
+    mip_policy: &policy::MipPolicy,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> Option<(proof::Ray, simplex_solve::solution::VertexConfirmation)> {
+    if problem.boxed() || search::recession::has_unfixed_indicators_or_families(problem) {
         return None;
     }
     let mut sess = simplex_session::Session::new(
@@ -545,15 +649,19 @@ pub(crate) fn detect_unbounded_ray(
     if let Some(&oid) = lowered.objective_ids.get(active_level.slot()) {
         let _ = sess.activate(oid);
     }
-    let req = simplex_solve::Request::new(simplex_solve::Budget::new(simplex_solve::Pivots::new(
-        mip_policy.lp_bridge.max_node_pivots.get(),
-    )))
+    let req = simplex_solve::Request::new(
+        simplex_solve::Budget::new(simplex_solve::Pivots::new(
+            mip_policy.lp_bridge.max_node_pivots.get(),
+        ))
+        .with_work(mip_policy.lp_bridge.node_work_cap.as_cap()),
+    )
     .with_bound(direct::map_bound_eval_mode(policy::BoundEvalMode::Direct));
     let cancel_atom = cancel.map(clock::CancelToken::as_atomic);
     let out = sess.solve_with_clock(req, cancel_atom, clock).ok()?;
     let simplex_solve::Outcome::Optimal(view) = out else {
         return None;
     };
+    let vc = view.vertex_confirmation();
 
     // Invert lowered.col_map to translate simplex column IDs back to problem columns.
     let mut s_to_p: BTreeMap<milp_simplex::model::column::Id, problem::column::Id> =
@@ -567,50 +675,339 @@ pub(crate) fn detect_unbounded_ray(
     let mut steered = false;
     for (scol, _) in view.ray_candidates() {
         steered = true;
-        if let Some(s_ray) = view.ray(scol) {
-            let mut mapped: Vec<(problem::column::Id, i128)> = Vec::new();
-            for &(rc_col, step) in s_ray.entries() {
-                if let Some(&pcol) = s_to_p.get(&rc_col)
-                    && step != 0
-                {
-                    mapped.push((pcol, step));
-                }
-            }
-            mapped.sort_by_key(|(c, _)| *c);
-            let candidate_ray = proof::Ray::new(mapped);
-            if candidate_ray.check(problem, active_level, &[], &[]).is_ok() {
-                return Some(candidate_ray);
-            }
+        if let Some(s_ray) = view.ray(scol)
+            && let Some(ray) = map_and_check_ray(&s_ray, &s_to_p, problem, active_level)
+        {
+            return Some((ray, vc));
         }
     }
-    // No single edge may carry the ray: the recession LP decides an optimum resting on outward
-    // stand-ins.
-    steered |= view.row_ray_candidates().next().is_some();
+    for (srow, _) in view.row_ray_candidates() {
+        steered = true;
+        if let Some(s_ray) = view.row_ray(srow)
+            && let Some(ray) = map_and_check_ray(&s_ray, &s_to_p, problem, active_level)
+        {
+            return Some((ray, vc));
+        }
+    }
     if !steered {
         return None;
     }
     let _ = view;
 
-    search::recession::ray(problem, active_level, mip_policy, cancel, clock)
+    search::recession::ray(problem, active_level, mip_policy, cancel, clock).map(|r| (r, vc))
+}
+
+fn unbounded_pure_lp_result(
+    active_level: problem::objective::LevelId,
+    ray: proof::Ray,
+    basis_state: Option<basis::BasisState>,
+    work_spent_sub_ticks: u64,
+) -> PureLpResult {
+    PureLpResult {
+        outcome: search::LevelOutcome {
+            level: active_level,
+            status: search::SolveStatus::Unbounded,
+            best_dual_bound: None,
+            best_incumbent: None,
+            hold_state: search::HoldState::None,
+            nodes_explored: 1,
+            work_spent_sub_ticks,
+            incumbent_trail: search::IncumbentTrail::default(),
+        },
+        incumbent: None,
+        ray: Some(ray),
+        optimality: None,
+        basis: basis_state,
+        reduced_costs: None,
+    }
+}
+
+fn prove_primal_feasibility(
+    dispatch: &Dispatch<'_>,
+    saved_basis: Option<basis::BasisState>,
+    ray: proof::Ray,
+    work_clock: &mut clock::DetClock,
+    global_clock: &mut clock::GlobalClock,
+) -> Result<PureLpResult, search::SearchError> {
+    let Dispatch {
+        problem,
+        active_level,
+        mip_policy,
+        cancel,
+        allowance,
+        ..
+    } = *dispatch;
+    let cancel_atomic = cancel.map(clock::CancelToken::as_atomic);
+    let mut builder = problem::builder::Builder::new();
+    let map_build_err = |err: problem::builder::Error| {
+        search::SearchError::from(presolve_record::PresolveError::ModelBuild(err))
+    };
+    for (_, col) in problem.columns().iter() {
+        builder.add_column(*col).map_err(map_build_err)?;
+    }
+    for (_, con) in problem.constraints().iter() {
+        if let Some(lin) = con.as_linear() {
+            builder
+                .add_linear_domain(lin.terms().to_vec(), lin.range(), con.origin())
+                .map_err(map_build_err)?;
+        }
+    }
+    let zero_obj = builder.objective(Vec::new()).map_err(map_build_err)?;
+    builder
+        .level(problem::objective::Level::new(
+            zero_obj,
+            0_i128,
+            None,
+            problem::objective::HoldRule::Exact,
+            None,
+            problem::objective::Position::Last,
+        ))
+        .map_err(map_build_err)?;
+    let zero_prob = Arc::new(builder.build().map_err(map_build_err)?);
+    let zero_level = zero_prob
+        .objectives()
+        .levels()
+        .next()
+        .map_or(active_level, |(id, _)| id);
+    let zero_lowered = Arc::new(direct::lower_problem(&zero_prob)?);
+    let mut zero_lp = session::LpSession::from_lowered(zero_lowered, mip_policy.lp_bridge);
+    let mut req = root_cuts::root_lp_request(
+        mip_policy,
+        zero_prob.constraints().len(),
+        Some(allowance.left(global_clock).sub_ticks()),
+    );
+    req.pivots = policy::PositiveCount::const_new(u32::MAX);
+    req.bound_mode = policy::BoundEvalMode::Direct;
+
+    let mut out = zero_lp.solve(req, cancel_atomic, work_clock)?;
+    if matches!(out, session::LpOutcome::Optimal { .. })
+        && (zero_lp.last_vertex_confirmation()
+            != simplex_solve::solution::VertexConfirmation::Confirmed
+            || {
+                let bundle = state::ProblemBundle::unreduced(Arc::clone(&zero_prob))?;
+                !matches!(
+                    completion::certify_lp_vertex_within(
+                        &zero_lp,
+                        &bundle.kernel_model,
+                        allowance.left(global_clock),
+                        cancel_atomic,
+                        work_clock,
+                    ),
+                    completion::CompletionStatus::OptimalExact { .. }
+                )
+            })
+    {
+        let zero_snap = zero_lp.snapshot();
+        for pass in simplex_policy::Polish::LADDER {
+            if allowance.exhausted(global_clock)
+                || !matches!(
+                    search::check_budget(mip_policy, global_clock, cancel),
+                    clock::CheckOutcome::Continue
+                )
+            {
+                break;
+            }
+            if !zero_lp.reseat(pass, Some(&zero_snap))? {
+                continue;
+            }
+            req.work =
+                policy::DetBudget::from_sub_ticks(allowance.left(global_clock).sub_ticks().max(1));
+            let next_out = zero_lp.solve(req, cancel_atomic, work_clock)?;
+            out = next_out;
+            if matches!(out, session::LpOutcome::Infeasible { verified: true, .. }) {
+                break;
+            }
+            if matches!(out, session::LpOutcome::Optimal { .. })
+                && zero_lp.last_vertex_confirmation()
+                    == simplex_solve::solution::VertexConfirmation::Confirmed
+            {
+                break;
+            }
+        }
+    }
+    match out {
+        session::LpOutcome::Infeasible { verified: true, .. } => Ok(PureLpResult {
+            outcome: search::LevelOutcome {
+                level: active_level,
+                status: search::SolveStatus::Infeasible,
+                best_dual_bound: None,
+                best_incumbent: None,
+                hold_state: search::HoldState::None,
+                nodes_explored: 1,
+                work_spent_sub_ticks: global_clock.level_sub_ticks(),
+                incumbent_trail: search::IncumbentTrail::default(),
+            },
+            incumbent: None,
+            ray: None,
+            optimality: None,
+            basis: saved_basis,
+            reduced_costs: None,
+        }),
+        session::LpOutcome::Optimal { .. }
+            if zero_lp.last_vertex_confirmation()
+                == simplex_solve::solution::VertexConfirmation::Confirmed =>
+        {
+            let bundle = state::ProblemBundle::unreduced(Arc::clone(&zero_prob))?;
+            if let completion::CompletionStatus::OptimalExact { values } =
+                completion::certify_lp_vertex_within(
+                    &zero_lp,
+                    &bundle.kernel_model,
+                    allowance.left(global_clock),
+                    cancel_atomic,
+                    work_clock,
+                )
+            {
+                let ctx = state::LevelContext::new(bundle, zero_level.slot(), None);
+                let eval_req = candidate::EvalRequest {
+                    ctx: &ctx,
+                    lp_policy: &mip_policy.lp_bridge,
+                    incumbent_bound: None,
+                    incumbent_rank: None,
+                    held_limits: &[],
+                    cutoff_rule: candidate::CutoffRule::AtMost,
+                    source: space::lazy::Source::Node,
+                };
+                let check_res = candidate::CandidateEvaluator::evaluate(
+                    eval_req,
+                    candidate::CandidatePoint::ReducedRational(values),
+                    cancel_atomic,
+                    work_clock,
+                );
+                if let Some(ref inc) = check_res.incumbent {
+                    let families = problem.families().listed();
+                    if search::recession::values_to_point(problem, &inc.candidate.rational_values)
+                        .is_some_and(|pt| {
+                            ray.check_at(problem, &pt, active_level, &[], &families)
+                                .is_ok()
+                        })
+                    {
+                        return Ok(unbounded_pure_lp_result(
+                            active_level,
+                            ray,
+                            saved_basis,
+                            global_clock.level_sub_ticks(),
+                        ));
+                    }
+                }
+            }
+            Ok(infeasible_or_unbounded_result(
+                active_level,
+                ray,
+                saved_basis,
+                global_clock.level_sub_ticks(),
+            ))
+        }
+        session::LpOutcome::Unsolved {
+            cause: simplex_solve::Cause::Cancelled,
+            ..
+        } => Ok(stopped_result(
+            active_level,
+            clock::StopReason::Cancelled,
+            None,
+            saved_basis,
+            global_clock.level_sub_ticks(),
+        )),
+        _ if clock::CancelToken::any_cancelled(cancel) => Ok(stopped_result(
+            active_level,
+            clock::StopReason::Cancelled,
+            None,
+            saved_basis,
+            global_clock.level_sub_ticks(),
+        )),
+        _ => Ok(infeasible_or_unbounded_result(
+            active_level,
+            ray,
+            saved_basis,
+            global_clock.level_sub_ticks(),
+        )),
+    }
+}
+
+fn infeasible_or_unbounded_result(
+    active_level: problem::objective::LevelId,
+    ray: proof::Ray,
+    basis_state: Option<basis::BasisState>,
+    work_spent_sub_ticks: u64,
+) -> PureLpResult {
+    PureLpResult {
+        outcome: search::LevelOutcome {
+            level: active_level,
+            status: search::SolveStatus::InfeasibleOrUnbounded,
+            best_dual_bound: None,
+            best_incumbent: None,
+            hold_state: search::HoldState::None,
+            nodes_explored: 1,
+            work_spent_sub_ticks,
+            incumbent_trail: search::IncumbentTrail::default(),
+        },
+        incumbent: None,
+        ray: Some(ray),
+        optimality: None,
+        basis: basis_state,
+        reduced_costs: None,
+    }
+}
+
+fn map_and_check_ray(
+    s_ray: &milp_simplex::cert::Ray,
+    s_to_p: &BTreeMap<milp_simplex::model::column::Id, problem::column::Id>,
+    problem: &problem::Problem,
+    active_level: problem::objective::LevelId,
+) -> Option<proof::Ray> {
+    let mut mapped: Vec<(problem::column::Id, i128)> = Vec::new();
+    for &(rc_col, step) in s_ray.entries() {
+        if let Some(&pcol) = s_to_p.get(&rc_col)
+            && step != 0
+        {
+            mapped.push((pcol, step));
+        }
+    }
+    mapped.sort_by_key(|(c, _)| *c);
+    let candidate_ray = proof::Ray::new(mapped);
+    let families = problem.families().listed();
+    candidate_ray
+        .check(problem, active_level, &[], &families)
+        .ok()
+        .map(|()| candidate_ray)
 }
 
 /// Certifies `ray`, found on a presolved form of `original`, against `original`'s own columns;
 /// one that does not verify there is derived again from `original`'s recession LP, whose stop
-/// reason is returned when it proves no ray.
-pub(crate) fn original_ray(
+/// reason is returned when it proves no ray. Verifies the candidate or derived ray at `base_point`
+/// via [`proof::Ray::check_at`] when `base_point` is `Some` (and refuses unfixed indicators or
+/// lazy families when `base_point` is `None`).
+pub(crate) fn original_ray_at(
     ray: Option<proof::Ray>,
     original: &problem::Problem,
     active_level: problem::objective::LevelId,
+    base_point: Option<&space::Point>,
     mip_policy: &policy::MipPolicy,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Result<proof::Ray, clock::StopReason> {
-    if let Some(ray) = ray
-        && ray.check(original, active_level, &[], &[]).is_ok()
-    {
-        return Ok(ray);
+    let families = original.families().listed();
+    if let Some(ray) = ray {
+        let verified = match base_point {
+            Some(pt) => ray
+                .check_at(original, pt, active_level, &[], &families)
+                .is_ok(),
+            None => {
+                !search::recession::has_unfixed_indicators_or_families(original)
+                    && ray.check(original, active_level, &[], &families).is_ok()
+            }
+        };
+        if verified {
+            return Ok(ray);
+        }
     }
-    match search::recession::settle(original, active_level, mip_policy, cancel, clock) {
+    match search::recession::settle_at(
+        original,
+        active_level,
+        base_point,
+        mip_policy,
+        cancel,
+        clock,
+    ) {
         search::recession::Recession::Ray(ray) => Ok(ray),
         // The presolved relaxation recedes where the original provably does not.
         search::recession::Recession::Bounded => Err(clock::StopReason::Fault),
@@ -664,16 +1061,25 @@ impl Allowance {
     }
 }
 
+/// Whether the simplex session confirmed the iterate's primal-dual optimality at the terminal basis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrimalDualProof {
+    Verified,
+    Unverified,
+}
+
 /// Strongest proven dual bound of the level: `exact_obj` when the session verified the basis
 /// primal-dual optimal for it, else the larger of the safe bound and the exact dual bound
 /// `exact_dual` computes, which runs only when the safe bound does not already reach `exact_obj`.
 fn strongest_dual(
     safe_bound: Option<number::Rational>,
     exact_obj: Option<&number::Rational>,
-    primal_dual_verified: bool,
+    primal_dual: PrimalDualProof,
     exact_dual: impl FnOnce() -> Option<number::Rational>,
 ) -> Option<number::Rational> {
-    if primal_dual_verified && let Some(obj) = exact_obj {
+    if primal_dual == PrimalDualProof::Verified
+        && let Some(obj) = exact_obj
+    {
         return Some(obj.clone());
     }
     if let (Some(safe), Some(obj)) = (&safe_bound, exact_obj)
@@ -879,7 +1285,12 @@ mod tests {
         let below = number::Rational::from(2_i128);
         let closed =
             |safe: Option<&number::Rational>, verified, exact: Option<&number::Rational>| {
-                super::strongest_dual(safe.cloned(), Some(&obj), verified, || exact.cloned())
+                let proof = if verified {
+                    super::PrimalDualProof::Verified
+                } else {
+                    super::PrimalDualProof::Unverified
+                };
+                super::strongest_dual(safe.cloned(), Some(&obj), proof, || exact.cloned())
                     .is_some_and(|b| b >= obj)
             };
         // No safe bound proves nothing; a dual-infeasible basis yields no exact dual bound or one
@@ -898,7 +1309,12 @@ mod tests {
         let low = number::Rational::from(1_i128);
         let high = number::Rational::from(2_i128);
         let best = |safe: Option<&number::Rational>, exact: Option<&number::Rational>| {
-            super::strongest_dual(safe.cloned(), None, true, || exact.cloned())
+            super::strongest_dual(
+                safe.cloned(),
+                None,
+                super::PrimalDualProof::Verified,
+                || exact.cloned(),
+            )
         };
         assert_eq!(best(Some(&low), Some(&high)), Some(high.clone()));
         assert_eq!(best(Some(&high), Some(&low)), Some(high.clone()));
