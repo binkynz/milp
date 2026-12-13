@@ -12,6 +12,8 @@ use num_bigint::{BigInt, BigUint, Sign};
 use num_rational::BigRational;
 use num_traits::{One as _, Signed as _, ToPrimitive as _, Zero as _};
 
+use crate::integer;
+
 /// Exact dyadic representation `mantissa * 2^exponent` of a finite `f64`, with `0` encoded as
 /// `(0, 0)` and every nonzero `mantissa` odd (`|mantissa| < 2^53`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -255,6 +257,26 @@ impl Rational {
         } else {
             value.numer() * (common_den / value.denom())
         }
+    }
+
+    /// Scales rational direction `values` to their smallest non-zero primitive `i128` multiple,
+    /// returning `None` if all entries are zero or any scaled entry overflows `i128`.
+    pub fn scale_to_primitive_i128(values: &[BigRational]) -> Option<Vec<i128>> {
+        let common = Rational::common_denom(values.iter());
+        let scaled: Vec<BigInt> = values
+            .iter()
+            .map(|value| Rational::scale_to(value, &common))
+            .collect();
+        let divisor = scaled.iter().fold(BigInt::zero(), |acc, value| {
+            integer::gcd_bigint(&acc, value)
+        });
+        if divisor.is_zero() {
+            return None;
+        }
+        scaled
+            .iter()
+            .map(|value| (value / &divisor).to_i128())
+            .collect()
     }
 
     /// Returns `Some(k)` if `value == 2^k` for a positive integer `value`, or `None` otherwise.

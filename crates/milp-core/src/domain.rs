@@ -227,6 +227,16 @@ impl Range {
             }
         }
     }
+
+    /// Returns the recession-cone range of `self`: each finite endpoint becomes `0`, while open
+    /// sides stay open.
+    pub const fn recession(self) -> Range {
+        match self {
+            Range::Equal(_) | Range::Between(_) => Range::Equal(0),
+            Range::AtLeast(_) => Range::AtLeast(0),
+            Range::AtMost(_) => Range::AtMost(0),
+        }
+    }
 }
 
 /// Validated non-zero integer coefficient within `[-COEFFICIENT_LIMIT, COEFFICIENT_LIMIT]`.
