@@ -4,6 +4,7 @@
 //! orthogonality filters, two-pass numerical tightening triggers, and continuous work-normalized
 //! dual-bound stopping rules.
 
+use milp_core::clock;
 use milp_core::problem::value;
 
 use crate::cuts::cut;
@@ -309,6 +310,53 @@ impl Default for CglpSettings {
     }
 }
 
+/// Adaptive tree-node cutting-plane policy settings derived from [`policy::CutsPolicy`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TreeCutSettings {
+    /// Maximum normalized distance `(node_lb - best_bound) / norm` (in PPM) before separation
+    /// smoothly shuts off.
+    pub bound_distance_horizon_ppm: u32,
+    /// Minimum continuous bound-proximity activation weight (in PPM) required to separate cuts.
+    pub min_activation_weight_ppm: u32,
+    /// Failure-streak backoff divisor (`stride = fail_streak / backoff_scale + 1`).
+    pub backoff_scale: PositiveCount,
+    /// Maximum node stride cap under per-family failure backoff.
+    pub max_backoff_stride: PositiveCount,
+    /// Efficacy exponential moving average smoothing factor (in PPM).
+    pub ema_alpha_ppm: u32,
+    /// Minimum smoothed efficacy EMA floor (in PPM) before applying extra backoff.
+    pub min_ema_efficacy_ppm: u32,
+    /// Target share of cumulative `NodeLp` work allotted to tree cuts (in PPM).
+    pub work_share_ppm: u32,
+    /// Baseline sub-tick work allowance floor before `NodeLp` work accumulates.
+    pub work_share_floor_sub_ticks: u64,
+    /// Row growth ratio relative to initial root LP (in per-mille, `2_000` = 2.0x) saturating bloat pressure.
+    pub max_row_growth_milli: PositiveCount,
+    /// Nonzero growth ratio relative to initial root LP (in per-mille, `2_500` = 2.5x) saturating bloat pressure.
+    pub max_nnz_growth_milli: PositiveCount,
+    /// Smooth average-row-nnz pivot governing intrinsic matrix density throttling.
+    pub dense_row_nnz_pivot: PositiveCount,
+}
+
+impl Default for TreeCutSettings {
+    fn default() -> Self {
+        Self {
+            bound_distance_horizon_ppm: 500_000,
+            min_activation_weight_ppm: 50_000,
+            backoff_scale: PositiveCount::new(2),
+            max_backoff_stride: PositiveCount::new(64),
+            ema_alpha_ppm: 250_000,
+            min_ema_efficacy_ppm: 100,
+            work_share_ppm: 125_000,
+            work_share_floor_sub_ticks: clock::DetClock::work_units_to_sub_ticks(16_384),
+            max_row_growth_milli: PositiveCount::new(2_000),
+            max_nnz_growth_milli: PositiveCount::new(2_500),
+            dense_row_nnz_pivot: PositiveCount::new(64),
+        }
+    }
+}
+
 /// Unified cutting-plane configuration constructed directly from [`policy::CutsPolicy`].
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -331,6 +379,8 @@ pub struct CutSettings {
     pub gomory: GomorySettings,
     /// Localized disjunctive CGLP configuration.
     pub cglp: CglpSettings,
+    /// Adaptive tree-node cutting-plane settings.
+    pub tree: TreeCutSettings,
 }
 
 impl Default for CutSettings {
@@ -344,6 +394,11 @@ impl CutSettings {
     /// smoothly with zero discontinuous row-count blacklists.
     #[must_use]
     pub fn from_policy(policy: policy::CutsPolicy) -> Self {
+        let mut tree = TreeCutSettings {
+            work_share_floor_sub_ticks: (policy.work_cap_floor.sub_ticks() / 4)
+                .max(clock::DetClock::work_units_to_sub_ticks(16_384)),
+            ..TreeCutSettings::default()
+        };
         let mut settings = Self {
             policy,
             families: FamilyMask::new(policy.family_bits),
@@ -354,20 +409,28 @@ impl CutSettings {
             structural: StructuralCutSettings::default(),
             gomory: GomorySettings::default(),
             cglp: CglpSettings::default(),
+            tree,
         };
         match policy.strategy {
             policy::CutStrategy::Conservative => {
                 settings.gomory.candidates = PositiveCount::new(24);
                 settings.cglp.max_disjunctions = PositiveCount::new(2);
                 settings.knapsack.max_dp_cover = PositiveCount::new(16);
+                tree.bound_distance_horizon_ppm = 350_000;
+                tree.backoff_scale = PositiveCount::new(1);
+                tree.work_share_ppm = 100_000;
             }
             policy::CutStrategy::Balanced => {}
             policy::CutStrategy::Aggressive => {
                 settings.gomory.candidates = PositiveCount::new(128);
                 settings.cglp.max_disjunctions = PositiveCount::new(16);
                 settings.knapsack.max_dp_cover = PositiveCount::new(384);
+                tree.bound_distance_horizon_ppm = 750_000;
+                tree.backoff_scale = PositiveCount::new(3);
+                tree.work_share_ppm = 200_000;
             }
         }
+        settings.tree = tree;
 
         settings
     }

@@ -367,6 +367,7 @@ impl BarrierRunner {
             global_fixings: input
                 .coord
                 .active_global_fixings_slice(input.ctx.objective.active_level),
+            best_dual_bound: input.coord.best_dual_bound.clone(),
             incumbent_bound: input
                 .coord
                 .incumbent

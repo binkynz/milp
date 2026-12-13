@@ -18,7 +18,7 @@ use milp_core::clock;
 use milp_core::space::validity;
 use milp_exact::number;
 
-use crate::cuts::{cut, exact, separate, settings};
+use crate::cuts::{cut, exact, separate, settings, tree_policy};
 use crate::policy;
 
 /// Minimum deterministic work floor reserved for each active auxiliary cutting-plane family so
@@ -106,7 +106,7 @@ impl RoundBudget {
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum StopReason {
-    /// Master cuts switch disabled or problem ineligible (e.g., node depth > limit).
+    /// Master cuts switch disabled or round budget disabled (e.g., zero configured rounds).
     Disabled,
     /// Maximum configured root or node rounds reached smoothly.
     MaxRounds,
@@ -351,6 +351,8 @@ pub struct CutLoopController {
     last_round_ran: [bool; cut::SeparatorSlot::ALL.len()],
     family_cut_cost: [u64; cut::SeparatorSlot::ALL.len()],
     funded_families: settings::FamilyMask,
+    lp_size: Option<tree_policy::LpSizeSnapshot>,
+    family_order: Option<[cut::SeparatorSlot; cut::SeparatorSlot::ALL.len()]>,
     pub(crate) round_cache: RoundStaticCache,
 }
 
@@ -393,6 +395,8 @@ impl CutLoopController {
             last_round_ran: [false; cut::SeparatorSlot::ALL.len()],
             family_cut_cost: [0; cut::SeparatorSlot::ALL.len()],
             funded_families: settings::FamilyMask::new(0),
+            lp_size: None,
+            family_order: None,
             round_cache: RoundStaticCache::default(),
         }
     }
@@ -447,12 +451,106 @@ impl CutLoopController {
             .min(self.remaining_total_work)
     }
 
-    /// Computes dynamic pool density thresholds from rolling LP re-solve work growth.
+    /// Attaches a deterministic priority ordering over active cutting-plane families for the next
+    /// round, filling any remaining canonical slots in default order.
+    #[must_use]
+    pub fn with_family_order(mut self, ranked: &[cut::SeparatorSlot]) -> Self {
+        let mut order = [cut::SeparatorSlot::Gomory; cut::SeparatorSlot::ALL.len()];
+        let mut used = settings::FamilyMask::new(0);
+        let mut cursor = 0_usize;
+        for &slot in ranked {
+            if !used.contains(slot)
+                && let Some(dst) = order.get_mut(cursor)
+            {
+                *dst = slot;
+                used = used.with(slot);
+                cursor = cursor.saturating_add(1);
+            }
+        }
+        for slot in [
+            cut::SeparatorSlot::Gomory,
+            cut::SeparatorSlot::Knapsack,
+            cut::SeparatorSlot::Mir,
+            cut::SeparatorSlot::Clique,
+            cut::SeparatorSlot::ZeroHalf,
+            cut::SeparatorSlot::Flow,
+            cut::SeparatorSlot::StrongCg,
+            cut::SeparatorSlot::Implied,
+            cut::SeparatorSlot::Cglp,
+        ] {
+            if !used.contains(slot)
+                && let Some(dst) = order.get_mut(cursor)
+            {
+                *dst = slot;
+                used = used.with(slot);
+                cursor = cursor.saturating_add(1);
+            }
+        }
+        self.family_order = Some(order);
+        self
+    }
+
+    /// Returns the deterministic execution order across all nine separator slots for this context.
+    #[must_use]
+    pub fn separation_order(&self) -> [cut::SeparatorSlot; cut::SeparatorSlot::ALL.len()] {
+        self.family_order.unwrap_or([
+            cut::SeparatorSlot::Gomory,
+            cut::SeparatorSlot::Knapsack,
+            cut::SeparatorSlot::Mir,
+            cut::SeparatorSlot::Clique,
+            cut::SeparatorSlot::ZeroHalf,
+            cut::SeparatorSlot::Flow,
+            cut::SeparatorSlot::StrongCg,
+            cut::SeparatorSlot::Implied,
+            cut::SeparatorSlot::Cglp,
+        ])
+    }
+
+    /// Attaches root LP baseline `(initial_rows, initial_nnz)` for dynamic density headroom
+    /// guarding.
+    #[must_use]
+    pub fn with_lp_baseline(mut self, initial_rows: usize, initial_nnz: usize) -> Self {
+        self.lp_size = Some(tree_policy::LpSizeSnapshot::new(
+            initial_rows,
+            initial_nnz,
+            initial_rows,
+            initial_nnz,
+        ));
+        self
+    }
+
+    /// Sets both root baseline and current active LP row/nonzero counts for density headroom.
+    pub fn set_density_baseline(
+        &mut self,
+        initial_rows: usize,
+        initial_nnz: usize,
+        current_rows: usize,
+        current_nnz: usize,
+    ) {
+        self.lp_size = Some(tree_policy::LpSizeSnapshot::new(
+            initial_rows,
+            initial_nnz,
+            current_rows,
+            current_nnz,
+        ));
+    }
+
+    /// Computes dynamic LP-density headroom relative to root LP size when baseline counts were
+    /// provided.
+    #[must_use]
+    pub fn density_headroom(&self) -> Option<tree_policy::DensityHeadroom> {
+        let snap = self.lp_size?;
+        let tree_pol = tree_policy::TreeCutPolicy::from_settings(&self.cfg.tree);
+        Some(tree_policy::DensityHeadroom::compute(snap, &tree_pol))
+    }
+
+    /// Computes dynamic pool density thresholds from rolling LP re-solve work growth and LP
+    /// row/nonzero density headroom.
     #[must_use]
     pub fn density_control(&self) -> DensityControl {
         let baseline = self.lp_work_initial.max(TINY_WORK_FLOOR);
         let growth_milli = self.lp_work_rolling.saturating_mul(1_000) / baseline;
-        let pressure_milli = if growth_milli <= GROWTH_LOW_MILLI {
+        let work_pressure_milli = if growth_milli <= GROWTH_LOW_MILLI {
             0
         } else if growth_milli >= GROWTH_HIGH_MILLI {
             1_000
@@ -463,8 +561,23 @@ impl CutLoopController {
                 .saturating_mul(1_000)
                 / span
         };
+        let mut control = DensityControl::from_pressure_milli(work_pressure_milli);
+        if let Some(hd) = self.density_headroom() {
+            let hd_eff = hd.tighten_min_efficacy(BASE_MIN_EFFICACY);
+            let base_ortho = self.cfg.policy.min_ortho_per_mille.get().min(999);
+            let tight_ortho = hd.tighten_min_ortho_per_mille(base_ortho);
+            let base_sim = f64::from(1_000_u32.saturating_sub(base_ortho)).max(1.0);
+            let hd_cos_scale =
+                (f64::from(1_000_u32.saturating_sub(tight_ortho)) / base_sim).clamp(0.75, 1.0);
+            let hd_cap_milli = u32::try_from(hd.scale_budget_milli())
+                .unwrap_or(1_000)
+                .clamp(750, 1_000);
+            control.min_efficacy = control.min_efficacy.max(hd_eff);
+            control.max_cosine_scale = control.max_cosine_scale.min(hd_cos_scale);
+            control.round_cap_scale_milli = control.round_cap_scale_milli.min(hd_cap_milli);
+        }
 
-        DensityControl::from_pressure_milli(pressure_milli)
+        control
     }
 
     /// Overrides the configured round limit for this context (clamped to at least 1).
@@ -474,7 +587,8 @@ impl CutLoopController {
         self
     }
 
-    /// Returns whether cutting planes should execute at all under `(policy, mode)`.
+    /// Returns whether cutting planes should execute under `(policy, mode)` without a fixed
+    /// tree-depth wall.
     #[must_use]
     pub const fn is_eligible(policy: policy::CutsPolicy, mode: ContextMode) -> bool {
         if !policy.enabled.is_on() {
@@ -482,10 +596,39 @@ impl CutLoopController {
         }
         match mode {
             ContextMode::Root => policy.root_rounds.get() > 0,
-            ContextMode::TreeNode { depth } => {
-                policy.node_rounds.get() > 0 && depth <= policy.node_max_depth.get()
-            }
+            ContextMode::TreeNode { .. } => policy.node_rounds.get() > 0,
         }
+    }
+
+    /// Evaluates continuous adaptive tree-node cut eligibility via [`tree_policy::TreeCutPolicy`]
+    /// without any fixed depth cliff.
+    #[must_use]
+    pub fn is_node_eligible(
+        input: &tree_policy::TreeCutEligibilityInput<'_>,
+        tracker: &tree_policy::TreeFamilyTracker,
+    ) -> tree_policy::NodeCutDecision {
+        tree_policy::TreeCutPolicy::from_policy(input.policy).evaluate(input, tracker)
+    }
+
+    /// Evaluates bound-distance and work-share node cut eligibility for epoch-level planning
+    /// without per-worker family backoff history and without any fixed depth cliff.
+    #[must_use]
+    pub fn evaluate_node_eligibility(
+        policy: policy::CutsPolicy,
+        depth: u32,
+        node_lb: Option<&number::Rational>,
+        global_dual_bound: Option<&number::Rational>,
+        incumbent_bound: Option<&number::Rational>,
+        cum_node_lp_sub: u64,
+        cum_tree_cuts_sub: u64,
+    ) -> tree_policy::NodeCutDecision {
+        let tracker = tree_policy::TreeFamilyTracker::new();
+        let input = tree_policy::TreeCutEligibilityInput::new(policy, depth, 0)
+            .with_bounds(node_lb, global_dual_bound, incumbent_bound)
+            .with_domination_mode(tree_policy::IncumbentDominationMode::StrictOnly)
+            .with_work(cum_node_lp_sub, cum_tree_cuts_sub);
+
+        Self::is_node_eligible(&input, &tracker)
     }
 
     /// Returns the smooth ROI factor in parts per million `[250_000 ..= 1_000_000]`.
@@ -2446,5 +2589,78 @@ mod tests {
             w_1999.saturating_sub(w_2001) <= w_1999 / 500,
             "unexpected cliff around 2_000 rows: {w_1999} vs {w_2001}"
         );
+    }
+
+    #[test]
+    fn adaptive_tree_node_eligibility_replaces_depth_cliff_with_bound_distance_and_density_guard() {
+        use crate::cuts::tree_policy;
+
+        let pol = policy::CutsPolicy::default();
+        assert!(scheduler::CutLoopController::is_eligible(
+            pol,
+            scheduler::ContextMode::TreeNode { depth: 20 }
+        ));
+        assert!(scheduler::CutLoopController::is_eligible(
+            pol,
+            scheduler::ContextMode::TreeNode { depth: 100 }
+        ));
+
+        let best = number::Rational::from(100_i64);
+        let inc = number::Rational::from(120_i64);
+        let deep_dec = scheduler::CutLoopController::evaluate_node_eligibility(
+            pol,
+            20,
+            Some(&best),
+            Some(&best),
+            Some(&inc),
+            0,
+            0,
+        );
+        assert!(deep_dec.is_eligible());
+
+        let far = number::Rational::from(115_i64);
+        let shallow_far_dec = scheduler::CutLoopController::evaluate_node_eligibility(
+            pol,
+            2,
+            Some(&far),
+            Some(&best),
+            Some(&inc),
+            0,
+            0,
+        );
+        assert!(!shallow_far_dec.is_eligible());
+        assert_eq!(
+            shallow_far_dec.eligibility,
+            tree_policy::NodeCutEligibility::FarFromGlobalBound
+        );
+
+        let mut ctrl = scheduler::CutLoopController::new(
+            pol,
+            scheduler::ContextMode::TreeNode { depth: 20 },
+            100,
+            100,
+            clock::DetClock::work_units_to_sub_ticks(16_384),
+            Some(best),
+        )
+        .with_lp_baseline(100, 400);
+        let base_dc = ctrl.density_control();
+        let mut prev_eff = base_dc.min_efficacy();
+        let mut prev_cos = base_dc.max_cosine_scale();
+        for factor in [12_usize, 15, 20, 25] {
+            ctrl.set_density_baseline(100, 400, 100 * factor / 10, 400 * factor / 10);
+            let dc = ctrl.density_control();
+            assert!(dc.min_efficacy() >= prev_eff);
+            assert!(dc.max_cosine_scale() <= prev_cos);
+            prev_eff = dc.min_efficacy();
+            prev_cos = dc.max_cosine_scale();
+        }
+        assert!(prev_eff > base_dc.min_efficacy());
+        assert!(prev_cos < base_dc.max_cosine_scale());
+
+        let ranked_ctrl =
+            ctrl.with_family_order(&[cut::SeparatorSlot::Implied, cut::SeparatorSlot::Mir]);
+        let ord = ranked_ctrl.separation_order();
+        assert_eq!(ord.first().copied(), Some(cut::SeparatorSlot::Implied));
+        assert_eq!(ord.get(1).copied(), Some(cut::SeparatorSlot::Mir));
     }
 }

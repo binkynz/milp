@@ -52,6 +52,8 @@ pub struct CutRoundOutcome {
     pub generated_by_family: BTreeMap<cut::SeparatorSlot, usize>,
     /// Per-family deterministic work charged on `DetClock`.
     pub work_by_family: BTreeMap<cut::SeparatorSlot, u64>,
+    /// Bitmask of configured families skipped due to structural formulation filters (not budget).
+    pub structural_skipped_mask: u32,
     /// Separation execution status (`Completed` or `Cancelled`).
     pub status: separate::SeparationStatus,
 }
@@ -239,6 +241,7 @@ impl CutRound {
                 work_spent,
                 generated_by_family: BTreeMap::new(),
                 work_by_family: BTreeMap::new(),
+                structural_skipped_mask: 0,
                 status,
             };
         }
@@ -668,7 +671,8 @@ impl CutRound {
             None
         };
 
-        for slot in SEPARATION_ORDER {
+        let structural_skipped_mask = input.settings.families.bits() & !eff_families.bits();
+        for slot in controller.separation_order() {
             if clock::CancelToken::any_cancelled(input.cancel) {
                 status = separate::SeparationStatus::Cancelled;
                 break;
@@ -859,6 +863,7 @@ impl CutRound {
             work_spent,
             generated_by_family,
             work_by_family,
+            structural_skipped_mask,
             status,
         }
     }

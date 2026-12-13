@@ -500,6 +500,11 @@ impl WorkerState {
             .record_pending_work(&mut self.runtime.clock);
     }
 
+    /// Synchronizes coordinator best global dual bound into worker-local tree cut controller.
+    pub(crate) fn set_tree_cut_global_dual_bound(&mut self, bound: Option<&number::Rational>) {
+        self.tree_cuts.set_global_dual_bound(bound);
+    }
+
     /// Synchronizes worker-local normalized steering table from coordinator barrier state.
     pub(crate) fn sync_steering(&mut self, steering: &pseudocost::SteeringTable) {
         self.policies.branch_selector.sync_steering(steering);

@@ -11,27 +11,28 @@ use milp_exact::{number, value};
 use milp_simplex::solve as simplex_solve;
 
 use crate::branch::{self, candidate, candidate_lazy, spawn, state, store, trail};
-use crate::cuts::{cut, exact, gomory, pool, round, scheduler, separate, settings};
+use crate::cuts::{cut, exact, gomory, pool, round, scheduler, separate, settings, tree_policy};
 use crate::kernel::{metrics, model, structure};
 use crate::lp_bridge::{basis, completion, session};
 use crate::policy;
 
 const MIN_TREE_CUT_WORK_SUB_TICKS: u64 = clock::DetClock::work_units_to_sub_ticks(16_384);
-const TREE_CUT_WORK_SHARE_DENOM: u64 = 8;
-const TREE_CUT_WORK_SHARE_FLOOR_SUB_TICKS: u64 = clock::DetClock::work_units_to_sub_ticks(16_384);
-const TREE_CUT_FAMILY_COOLDOWN_TRIGGER: u32 = 2;
-const TREE_CUT_FAMILY_MAX_COOLDOWN_EXP: u32 = 3;
 const DUAL_POLISH_GAP_INV_TOL: i128 = 10_000_000;
 
-/// Persistent cross-node tree cutting-plane ROI, work-share, and per-family cooldown controller
-/// owned per worker.
+/// Persistent cross-node tree cutting-plane ROI, work-share, bound-proximity, and per-family
+/// adaptive backoff controller owned per worker.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct TreeCutController {
     cum_tree_cuts_sub: u64,
     cum_node_lp_sub: u64,
-    family_zero_rounds: [u32; cut::SeparatorSlot::ALL.len()],
-    family_cooldown: [u32; cut::SeparatorSlot::ALL.len()],
+    family_tracker: tree_policy::TreeFamilyTracker,
     nodes_observed: u64,
+    explicit_global_dual_bound: Option<number::Rational>,
+    best_observed_dual_bound: Option<number::Rational>,
+    initial_lp_rows: usize,
+    initial_lp_nnz: usize,
+    last_added_rows: usize,
+    last_added_nnz: usize,
 }
 
 impl TreeCutController {
@@ -51,65 +52,139 @@ impl TreeCutController {
         self.cum_node_lp_sub = self.cum_node_lp_sub.saturating_add(node_lp_sub);
     }
 
-    fn work_share_allows(&self) -> bool {
-        let lp_share = self.cum_node_lp_sub / TREE_CUT_WORK_SHARE_DENOM;
-
-        self.cum_tree_cuts_sub <= lp_share.saturating_add(TREE_CUT_WORK_SHARE_FLOOR_SUB_TICKS)
+    /// Updates the coordinator-supplied global dual bound used for bound-distance gating.
+    pub(crate) fn set_global_dual_bound(&mut self, bound: Option<&number::Rational>) {
+        self.explicit_global_dual_bound = bound.cloned();
     }
 
+    fn observe_node_bound(&mut self, node_lb: Option<&number::Rational>) {
+        if let Some(lb) = node_lb
+            && self
+                .best_observed_dual_bound
+                .as_ref()
+                .is_none_or(|cur| lb < cur)
+        {
+            self.best_observed_dual_bound = Some(lb.clone());
+        }
+    }
+
+    fn effective_global_dual_bound(&self) -> Option<&number::Rational> {
+        self.explicit_global_dual_bound
+            .as_ref()
+            .or(self.best_observed_dual_bound.as_ref())
+    }
+
+    fn update_lp_footprint(
+        &mut self,
+        initial_rows: usize,
+        initial_nnz: usize,
+        active_rows: usize,
+        active_nnz: usize,
+    ) {
+        self.initial_lp_rows = initial_rows.max(1);
+        self.initial_lp_nnz = initial_nnz.max(1);
+        self.last_added_rows = active_rows;
+        self.last_added_nnz = active_nnz;
+    }
+
+    fn record_tree_cut_scan_work(&mut self, scan_sub: u64) {
+        self.cum_tree_cuts_sub = self.cum_tree_cuts_sub.saturating_add(scan_sub);
+    }
+
+    fn lp_size_snapshot(&self) -> Option<tree_policy::LpSizeSnapshot> {
+        if self.initial_lp_rows == 0 || self.initial_lp_nnz == 0 {
+            return None;
+        }
+        Some(tree_policy::LpSizeSnapshot::new(
+            self.initial_lp_rows,
+            self.initial_lp_nnz,
+            self.initial_lp_rows.saturating_add(self.last_added_rows),
+            self.initial_lp_nnz.saturating_add(self.last_added_nnz),
+        ))
+    }
+
+    fn work_share_allows(&self, cuts_policy: policy::CutsPolicy) -> bool {
+        let tree_pol = tree_policy::TreeCutPolicy::from_policy(cuts_policy);
+        self.cum_tree_cuts_sub < tree_pol.total_work_allowance_sub_ticks(self.cum_node_lp_sub)
+    }
+
+    fn evaluate_node(
+        &mut self,
+        cuts_policy: policy::CutsPolicy,
+        depth: u32,
+        node_lb: Option<&number::Rational>,
+        incumbent_bound: Option<&number::Rational>,
+        domination_mode: tree_policy::IncumbentDominationMode,
+        state: &mut scheduler::CutSchedulerState,
+    ) -> tree_policy::NodeCutDecision {
+        self.observe_node_bound(node_lb);
+        if cuts_policy.enabled.is_on()
+            && cuts_policy.node_rounds.get() > 0
+            && cuts_policy.family_bits != 0
+        {
+            self.nodes_observed = self.nodes_observed.saturating_add(1);
+        }
+        let global_bound = self.effective_global_dual_bound().cloned();
+        let lp_size = self.lp_size_snapshot();
+        let input =
+            tree_policy::TreeCutEligibilityInput::new(cuts_policy, depth, self.nodes_observed)
+                .with_bounds(node_lb, global_bound.as_ref(), incumbent_bound)
+                .with_domination_mode(domination_mode)
+                .with_lp_size(lp_size)
+                .with_work(self.cum_node_lp_sub, self.cum_tree_cuts_sub);
+        let decision = scheduler::CutLoopController::is_node_eligible(&input, &self.family_tracker);
+        state.cuts_active = !matches!(
+            decision.eligibility,
+            tree_policy::NodeCutEligibility::PolicyDisabled
+                | tree_policy::NodeCutEligibility::WorkShareExhausted
+        );
+
+        decision
+    }
+
+    #[cfg(test)]
     fn can_separate_node(
         &mut self,
         cuts_policy: policy::CutsPolicy,
         depth: u32,
         state: &mut scheduler::CutSchedulerState,
     ) -> Option<u32> {
-        if !scheduler::CutLoopController::is_eligible(
+        let decision = self.evaluate_node(
             cuts_policy,
-            scheduler::ContextMode::TreeNode { depth },
-        ) {
-            return None;
-        }
-        if !self.work_share_allows() {
-            state.cuts_active = false;
-            return None;
-        }
-        state.cuts_active = true;
-
-        let mut active_bits = cuts_policy.family_bits;
-        for slot in cut::SeparatorSlot::ALL {
-            let idx = slot.bit() as usize;
-            if let Some(cd) = self.family_cooldown.get_mut(idx)
-                && *cd > 0
-            {
-                *cd = cd.saturating_sub(1);
-                active_bits &= !(1_u32 << slot.bit());
-            }
-        }
-        if active_bits == 0 {
-            return None;
-        }
-
-        Some(active_bits)
+            depth,
+            None,
+            None,
+            tree_policy::IncumbentDominationMode::EqualPermitted,
+            state,
+        );
+        decision
+            .is_eligible()
+            .then_some(decision.active_family_bits)
     }
 
     fn build_node_controller(
         &self,
         cuts_policy: policy::CutsPolicy,
         depth: u32,
-        prob: &problem::Problem,
+        ctx: &state::LevelContext,
         node_lp_sub: u64,
         init_lb: Option<number::Rational>,
         cut_pool: &pool::CutPool,
     ) -> scheduler::CutLoopController {
         let baseline_lp = node_lp_sub.max(MIN_TREE_CUT_WORK_SUB_TICKS);
+        let init_rows = ctx.problems.problem.constraints().linear_count().max(1);
+        let init_nnz = ctx.problems.kernel_model.total_nnz().max(1);
+        let ranked = self.family_tracker.ranked_families(cuts_policy.family_bits);
         let mut ctrl = scheduler::CutLoopController::new(
             cuts_policy,
             scheduler::ContextMode::TreeNode { depth },
-            prob.constraints().linear_count().max(1),
-            prob.columns().len().max(1),
+            init_rows,
+            ctx.problems.problem.columns().len().max(1),
             baseline_lp,
             init_lb,
-        );
+        )
+        .with_lp_baseline(init_rows, init_nnz)
+        .with_family_order(&ranked);
         if cut_pool.total_accepted() > 0 {
             ctrl.seed_from_pool_history(cut_pool.accepted_by_slot());
         }
@@ -120,18 +195,42 @@ impl TreeCutController {
     fn node_round_budget(
         &self,
         controller: &scheduler::CutLoopController,
-        depth: u32,
+        decision: &tree_policy::NodeCutDecision,
         state: &scheduler::CutSchedulerState,
     ) -> scheduler::RoundBudget {
         let mut budget = controller.next_round_budget();
-        let depth_scaled =
-            budget.work_remaining.saturating_mul(4) / 4_u64.saturating_add(u64::from(depth));
+        let density_scale_milli =
+            usize::try_from(decision.density_headroom.scale_budget_milli()).unwrap_or(1_000);
+        if budget.cuts_remaining > 0 {
+            budget.cuts_remaining = budget
+                .cuts_remaining
+                .saturating_mul(density_scale_milli)
+                .div_ceil(1_000)
+                .max(1);
+        }
+        if budget.nnz_remaining > 0 {
+            budget.nnz_remaining = budget
+                .nnz_remaining
+                .saturating_mul(density_scale_milli)
+                .div_ceil(1_000)
+                .max(1);
+        }
+        let scale_ppm_f = (decision.budget_scale.clamp(0.0, 1.0) * 1_000_000.0).round();
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "scale_ppm_f is explicitly clamped to [0.0, 1_000_000.0]"
+        )]
+        let scale_ppm = (scale_ppm_f as u64).clamp(1, 1_000_000);
+        let scaled_work = u64::try_from(
+            u128::from(budget.work_remaining).saturating_mul(u128::from(scale_ppm)) / 1_000_000,
+        )
+        .unwrap_or(budget.work_remaining);
         let stall_shift = state
             .zero_rounds
             .saturating_add(state.stagnant_rounds)
             .min(2);
-        let floor = MIN_TREE_CUT_WORK_SUB_TICKS.min(budget.work_remaining);
-        budget.work_remaining = (depth_scaled >> stall_shift).max(floor);
+        let shifted = (scaled_work >> stall_shift).max(1);
+        budget.work_remaining = shifted.min(decision.work_allowance_sub_ticks);
 
         budget
     }
@@ -148,12 +247,12 @@ impl TreeCutController {
         ),
     ) {
         let (controller, state) = cut_state;
-        let requested_family_bits = round_stats.requested_family_bits;
-        self.nodes_observed = self.nodes_observed.saturating_add(1);
         self.cum_tree_cuts_sub = self.cum_tree_cuts_sub.saturating_add(round_stats.sep_work);
         self.cum_node_lp_sub = self
             .cum_node_lp_sub
             .saturating_add(round_stats.lp_resolve_work);
+        self.last_added_rows = round_stats.added_rows;
+        self.last_added_nnz = round_stats.added_nnz;
 
         state.rounds_completed = state.rounds_completed.saturating_add(1);
         state.total_cuts_applied = state
@@ -165,17 +264,19 @@ impl TreeCutController {
         state.total_work_spent = self.cum_tree_cuts_sub;
 
         let cancelled = clock::CancelToken::flag_cancelled(req.cancel);
-        let mut productive = false;
+        let domination_mode = incumbent_domination_mode(req.ctx);
+        let (round_val, post_lb) = evaluate_tree_cut_round_value(
+            req.ctx,
+            req.mip.cuts,
+            init_lb,
+            req.incumbent_bound,
+            domination_mode,
+            resolved_lp,
+        );
+        let productive = round_stats.applied_total > 0 && round_val.is_productive();
         if round_stats.applied_total > 0 {
             state.zero_rounds = 0;
-            productive = is_tree_cut_round_productive(
-                req.ctx,
-                req.mip.cuts,
-                init_lb,
-                req.incumbent_bound,
-                resolved_lp,
-            );
-            if productive {
+            if productive || round_val.is_pruned() {
                 state.stagnant_rounds = 0;
             } else {
                 state.stagnant_rounds = state.stagnant_rounds.saturating_add(1);
@@ -188,7 +289,7 @@ impl TreeCutController {
                     round_stats.applied_total,
                     round_stats.nnz_applied,
                     (round_stats.sep_work, roi_work),
-                    None,
+                    post_lb.as_ref(),
                     req.incumbent_bound,
                     cancelled,
                 );
@@ -203,36 +304,33 @@ impl TreeCutController {
         state.family_dual_gain = c_state.family_dual_gain;
         state.last_round_applied = c_state.last_round_applied;
 
-        if productive {
-            self.family_cooldown = [0; cut::SeparatorSlot::ALL.len()];
-        }
-        for slot in cut::SeparatorSlot::ALL {
-            let idx = slot.bit() as usize;
+        let mut mean_eff_by_slot = [0.0_f64; cut::SeparatorSlot::ALL.len()];
+        for idx in 0..cut::SeparatorSlot::ALL.len() {
             let applied = round_stats.applied_by_slot.get(idx).copied().unwrap_or(0);
             if applied > 0 {
-                if let Some(zr) = self.family_zero_rounds.get_mut(idx) {
-                    *zr = 0;
-                }
-                if let Some(cd) = self.family_cooldown.get_mut(idx) {
-                    *cd = 0;
-                }
-            } else if (round_stats.ran_contains(slot)
-                || (requested_family_bits & (1_u32 << slot.bit())) != 0)
-                && let Some(zr) = self.family_zero_rounds.get_mut(idx)
-            {
-                *zr = zr.saturating_add(1);
-                if !productive && *zr >= TREE_CUT_FAMILY_COOLDOWN_TRIGGER {
-                    let exp = zr
-                        .saturating_sub(TREE_CUT_FAMILY_COOLDOWN_TRIGGER)
-                        .min(TREE_CUT_FAMILY_MAX_COOLDOWN_EXP);
-                    if let Some(cd) = self.family_cooldown.get_mut(idx) {
-                        *cd = 1_u32 << exp;
-                    }
+                let eff_sum = round_stats
+                    .efficacy_sum_by_slot
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(0.0);
+                if let Some(dst) = mean_eff_by_slot.get_mut(idx) {
+                    *dst = eff_sum / (applied as f64);
                 }
             }
         }
+        let tree_pol = tree_policy::TreeCutPolicy::from_policy(req.mip.cuts);
+        self.family_tracker.observe_round(
+            round_stats.ran_family_mask,
+            round_stats.structural_skipped_mask,
+            &round_stats.applied_by_slot,
+            &mean_eff_by_slot,
+            &tree_pol,
+        );
+        if round_val.is_pruned() || (round_val.is_productive() && round_val.rel_gain > 0.0) {
+            self.family_tracker.reset_structural_skips();
+        }
 
-        state.cuts_active = self.work_share_allows();
+        state.cuts_active = self.work_share_allows(req.mip.cuts);
     }
 }
 
@@ -243,61 +341,63 @@ struct NodeCutRoundStats {
     sep_work: u64,
     lp_resolve_work: u64,
     applied_by_slot: [u64; cut::SeparatorSlot::ALL.len()],
+    efficacy_sum_by_slot: [f64; cut::SeparatorSlot::ALL.len()],
     ran_family_mask: u32,
-    requested_family_bits: u32,
+    structural_skipped_mask: u32,
+    added_rows: usize,
+    added_nnz: usize,
 }
 
-impl NodeCutRoundStats {
-    fn ran_contains(self, slot: cut::SeparatorSlot) -> bool {
-        (self.ran_family_mask & (1_u32 << slot.bit())) != 0
+fn incumbent_domination_mode(ctx: &state::LevelContext) -> tree_policy::IncumbentDominationMode {
+    if ctx.problems.problem.tie().entries().is_empty()
+        && ctx.objective.position == objective::Position::Last
+    {
+        tree_policy::IncumbentDominationMode::EqualPermitted
+    } else {
+        tree_policy::IncumbentDominationMode::StrictOnly
     }
 }
 
-fn is_tree_cut_round_productive(
+fn evaluate_tree_cut_round_value(
     ctx: &state::LevelContext,
     cuts_policy: policy::CutsPolicy,
     init_lb: Option<&number::Rational>,
     incumbent_bound: Option<&number::Rational>,
+    domination_mode: tree_policy::IncumbentDominationMode,
     resolved_lp: Option<&session::LpOutcome>,
-) -> bool {
+) -> (tree_policy::RoundValue, Option<number::Rational>) {
     let Some(outcome) = resolved_lp else {
-        return false;
+        return (
+            tree_policy::RoundValue {
+                productivity: tree_policy::RoundProductivity::Stagnant,
+                closure: tree_policy::RoundClosure::Open,
+                rel_gain: 0.0,
+            },
+            None,
+        );
     };
-    match outcome {
-        session::LpOutcome::Infeasible { .. } | session::LpOutcome::Cutoff { .. } => true,
-        session::LpOutcome::Optimal { safe_bound, .. } => {
-            let post_lb = safe_bound
-                .map(|sb| ctx.objective.bound_from_safe(sb.value()))
-                .max(init_lb.cloned());
-            match (init_lb, post_lb.as_ref()) {
-                (None, Some(_)) => true,
-                (Some(prev), Some(curr)) if curr > prev => {
-                    let gain = curr.to_f64_lossy() - prev.to_f64_lossy();
-                    if !gain.is_finite() || gain <= 0.0 {
-                        return false;
-                    }
-                    let prev_scale = prev.to_f64_lossy().abs().max(1.0);
-                    let base_rel = gain / prev_scale;
-                    let rel_gain = match incumbent_bound {
-                        Some(inc) => {
-                            let inc_f = inc.to_f64_lossy();
-                            let gap = (inc_f - prev.to_f64_lossy()).abs();
-                            if gap > 1e-9 && inc_f > prev.to_f64_lossy() {
-                                base_rel.max(gain / gap)
-                            } else {
-                                base_rel
-                            }
-                        }
-                        None => base_rel,
-                    };
-                    let threshold = f64::from(cuts_policy.tail_off_rel_ppm.get()) * 1e-6 * 0.5;
-                    rel_gain >= threshold
-                }
-                _ => false,
-            }
-        }
-        _ => false,
-    }
+    let (kind, post_lb) = match outcome {
+        session::LpOutcome::Infeasible { .. } => (tree_policy::RoundOutcomeKind::Infeasible, None),
+        session::LpOutcome::Cutoff { safe_bound } => (
+            tree_policy::RoundOutcomeKind::Cutoff,
+            Some(ctx.objective.bound_from_safe(safe_bound.value())),
+        ),
+        session::LpOutcome::Optimal { safe_bound, .. } => (
+            tree_policy::RoundOutcomeKind::Optimal,
+            safe_bound.map(|sb| ctx.objective.bound_from_safe(sb.value())),
+        ),
+        session::LpOutcome::Unsolved { .. } => (tree_policy::RoundOutcomeKind::Unsolved, None),
+    };
+    let val = tree_policy::evaluate_round_value(
+        init_lb,
+        post_lb.as_ref(),
+        kind,
+        incumbent_bound,
+        domination_mode,
+        cuts_policy.tail_off_rel_ppm.get(),
+    );
+
+    (val, post_lb)
 }
 
 /// Checks whether a verified dual lower bound `node_lb` is dominated by `incumbent_bound`.
@@ -644,16 +744,19 @@ pub fn run_node_cut_round(
     clock: &mut clock::DetClock,
 ) -> Result<NodeCutRoundResult, branch::BranchError> {
     let prob = &req.ctx.problems.problem;
+    let initial_rows = prob.constraints().linear_count().max(1);
+    let initial_nnz = req.ctx.problems.kernel_model.total_nnz().max(1);
     let mut controller = scheduler::CutLoopController::new(
         req.cuts_policy,
         scheduler::ContextMode::TreeNode {
             depth: req.node.tree.depth,
         },
-        prob.constraints().linear_count().max(1),
+        initial_rows,
         prob.columns().len().max(1),
         MIN_TREE_CUT_WORK_SUB_TICKS,
         None,
-    );
+    )
+    .with_lp_baseline(initial_rows, initial_nnz);
     if cut_pool.total_accepted() > 0 {
         controller.seed_from_pool_history(cut_pool.accepted_by_slot());
     }
@@ -700,15 +803,13 @@ fn run_node_cut_round_with_controller(
     let clock = &mut *rt.clock;
     let capture_rc = rt.capture_reduced_costs;
     let mut out = NodeCutRoundResult::default();
-    let mut stats = NodeCutRoundStats {
-        requested_family_bits: req.cuts_policy.family_bits,
-        ..NodeCutRoundStats::default()
-    };
+    let mut stats = NodeCutRoundStats::default();
     let mut pre_cut_basis: Option<basis::BasisState> = None;
     let mut round_applied_any = false;
     let prob = &req.ctx.problems.problem;
 
     if !budget.exhausted() && !clock::CancelToken::flag_cancelled(req.cancel) {
+        let sep_before = clock.spent_sub_ticks();
         let col_sides = build_column_sides(prob, trail);
         let row_sides = build_linear_row_sides(prob);
         let node_val = node_validity(req.ctx, req.node);
@@ -728,8 +829,25 @@ fn run_node_cut_round_with_controller(
             })
             .cloned()
             .collect();
-        // The column and row sides built above, every pool entry tested for validity, and each
-        // active entry cloned with its terms.
+        let (_, _, dyn_total_slots) = lp.dynamic_cut_footprint();
+        let active_dyn_rows = lp.active_dynamic_cut_rows();
+        let dyn_rows_count = active_dyn_rows.len();
+        let dyn_rows_nnz: usize = active_dyn_rows
+            .iter()
+            .map(|r| r.terms.len())
+            .fold(0_usize, usize::saturating_add);
+        stats.added_rows = dyn_rows_count;
+        stats.added_nnz = dyn_rows_nnz;
+        let initial_rows = prob.constraints().linear_count().max(1);
+        let initial_nnz = req.ctx.problems.kernel_model.total_nnz().max(1);
+        controller.set_density_baseline(
+            initial_rows,
+            initial_nnz,
+            initial_rows.saturating_add(dyn_rows_count),
+            initial_nnz.saturating_add(dyn_rows_nnz),
+        );
+        // The column and row sides built above, every pool entry tested for validity, each
+        // active entry cloned with its terms, all dynamic cut slots, and active dynamic cut nnz.
         let cloned_terms = active_entries
             .iter()
             .map(|entry| u64::try_from(entry.cut.terms().len()).unwrap_or(u64::MAX))
@@ -740,6 +858,8 @@ fn run_node_cut_round_with_controller(
             pool_scanned,
             u64::try_from(active_entries.len()).unwrap_or(u64::MAX),
             cloned_terms,
+            u64::try_from(dyn_total_slots).unwrap_or(u64::MAX),
+            u64::try_from(dyn_rows_nnz).unwrap_or(u64::MAX),
         ]
         .into_iter()
         .fold(0_u64, u64::saturating_add);
@@ -765,39 +885,42 @@ fn run_node_cut_round_with_controller(
                 .entry((entry.cut.terms(), entry.cut.upper()))
                 .or_insert(idx);
         }
-        let mapping_rows: Vec<(basis::DynamicRowId, separate::ActiveCutSnapshot<'_>)> = lp
-            .active_dynamic_cut_rows()
-            .into_iter()
-            .filter_map(|row| {
-                let domain::Range::AtMost(upper) = row.range else {
-                    return None;
-                };
-                let idx = *active_by_sig.get(&(row.terms, upper))?;
-                let entry = active_entries.get(idx)?;
-                Some((
-                    row.row_id,
-                    separate::ActiveCutSnapshot::new(
-                        entry.row_ref,
-                        Some(&entry.cut),
-                        Some(entry.cut.proof()),
-                        entry.cut.validity(),
-                    ),
-                ))
-            })
-            .collect();
+        let mapping_rows: Vec<(basis::DynamicRowId, separate::ActiveCutSnapshot<'_>)> =
+            active_dyn_rows
+                .into_iter()
+                .filter_map(|row| {
+                    let domain::Range::AtMost(upper) = row.range else {
+                        return None;
+                    };
+                    let idx = *active_by_sig.get(&(row.terms, upper))?;
+                    let entry = active_entries.get(idx)?;
+                    Some((
+                        row.row_id,
+                        separate::ActiveCutSnapshot::new(
+                            entry.row_ref,
+                            Some(&entry.cut),
+                            Some(entry.cut.proof()),
+                            entry.cut.validity(),
+                        ),
+                    ))
+                })
+                .collect();
         let mapping = gomory::TableauRowMapping::new(mapping_rows);
+
+        let setup_delta = clock.spent_sub_ticks().saturating_sub(sep_before);
+        let mut round_budget = budget;
+        round_budget.work_remaining = round_budget.work_remaining.saturating_sub(setup_delta);
 
         let cut_settings = settings::CutSettings::from_policy(req.cuts_policy);
         let round_input = round::CutRoundInput::new(
             separate::ModelContext::new(prob, &req.ctx.problems.structure),
             separate::RelaxationState::new(&col_sides, &row_sides, req.primals),
             scope,
-            budget,
+            round_budget,
             cut_settings,
         )
         .with_certified(policy::CertifiedMode::Off);
 
-        let sep_before = clock.spent_sub_ticks();
         let round_out = round::CutRound::new(req.cuts_policy).run_with_controller(
             round_input,
             &active_snaps,
@@ -812,6 +935,7 @@ fn run_node_cut_round_with_controller(
         let sep_delta = clock.spent_sub_ticks().saturating_sub(sep_before);
         metrics_delta.add_phase_sub_ticks(metrics::Phase::TreeCuts, sep_delta);
         stats.sep_work = sep_delta;
+        stats.structural_skipped_mask = round_out.structural_skipped_mask;
 
         for &slot in round_out.generated_by_family.keys() {
             stats.ran_family_mask |= 1_u32 << slot.bit();
@@ -882,6 +1006,13 @@ fn run_node_cut_round_with_controller(
                 let slot_idx = cut_ref.slot().bit() as usize;
                 if let Some(dst) = stats.applied_by_slot.get_mut(slot_idx) {
                     *dst = dst.saturating_add(1);
+                }
+                let eff = cut_ref.efficacy(req.primals);
+                if eff.is_finite()
+                    && eff >= 0.0
+                    && let Some(dst_eff) = stats.efficacy_sum_by_slot.get_mut(slot_idx)
+                {
+                    *dst_eff += eff;
                 }
                 if is_new {
                     newly_applied = newly_applied.saturating_add(1);
@@ -1576,8 +1707,37 @@ pub(crate) fn solve_relaxation_with_tree_cuts_and_basis(
         let has_fractional_lazy = candidate_lazy::LazyEvaluator::has_fractional_families(
             &req.ctx.problems.original_problem,
         );
-        let active_family_bits =
-            tree_cuts.can_separate_node(req.mip.cuts, req.node.tree.depth, cut_scheduler);
+        let initial_rows = req.ctx.problems.problem.constraints().linear_count().max(1);
+        let initial_nnz = req.ctx.problems.kernel_model.total_nnz().max(1);
+        let (dyn_rows, dyn_nnz, scanned_slots) = lp.dynamic_cut_footprint();
+        if scanned_slots > 0 {
+            let scan_ops = u64::try_from(scanned_slots)
+                .unwrap_or(u64::MAX)
+                .saturating_add(u64::try_from(dyn_nnz).unwrap_or(u64::MAX));
+            let scan_before = clock.spent_sub_ticks();
+            clock.record(clock::CounterFamily::Scan, scan_ops);
+            let scan_delta = clock.spent_sub_ticks().saturating_sub(scan_before);
+            targets
+                .metrics
+                .add_phase_sub_ticks(metrics::Phase::TreeCuts, scan_delta);
+            tree_cuts.record_tree_cut_scan_work(scan_delta);
+        }
+        tree_cuts.update_lp_footprint(initial_rows, initial_nnz, dyn_rows, dyn_nnz);
+        let decision = if dominated {
+            None
+        } else {
+            Some(tree_cuts.evaluate_node(
+                req.mip.cuts,
+                req.node.tree.depth,
+                init_lb.as_ref(),
+                req.incumbent_bound,
+                incumbent_domination_mode(req.ctx),
+                cut_scheduler,
+            ))
+        };
+        let active_family_bits = decision
+            .filter(tree_policy::NodeCutDecision::is_eligible)
+            .map(|dec| dec.active_family_bits);
         let separate_cuts = active_family_bits.is_some();
         if !dominated
             && (separate_cuts || has_fractional_lazy)
@@ -1590,16 +1750,17 @@ pub(crate) fn solve_relaxation_with_tree_cuts_and_basis(
             let mut controller = tree_cuts.build_node_controller(
                 eff_cuts_policy,
                 req.node.tree.depth,
-                &req.ctx.problems.problem,
+                req.ctx,
                 lp_delta,
                 init_lb.clone(),
                 pool,
             );
-            let budget = if separate_cuts {
-                tree_cuts.node_round_budget(&controller, req.node.tree.depth, cut_scheduler)
-            } else {
-                scheduler::RoundBudget::new(0, 0, 0)
-            };
+            let budget =
+                if let Some(dec) = decision.filter(tree_policy::NodeCutDecision::is_eligible) {
+                    tree_cuts.node_round_budget(&controller, &dec, cut_scheduler)
+                } else {
+                    scheduler::RoundBudget::new(0, 0, 0)
+                };
             let mut runtime = NodeCutRoundRuntime {
                 cut_pool: pool,
                 controller: &mut controller,
@@ -2106,7 +2267,7 @@ mod tests {
             node: &node,
             mip: policy::MipPolicy {
                 cuts: policy::CutsPolicy {
-                    node_max_depth: policy::BoundCount::const_new(0),
+                    node_rounds: policy::BoundCount::const_new(0),
                     ..mip.cuts
                 },
                 ..mip
@@ -2574,5 +2735,260 @@ mod tests {
                 framed_res.resolved_lp
             );
         }
+    }
+
+    #[test]
+    fn adaptive_tree_cuts_allow_deep_bound_defining_nodes_and_throttle_distant_shallow_nodes() {
+        use milp_core::clock;
+
+        use crate::cuts::{cut, pool, scheduler, tree_policy};
+        use crate::lp_bridge::session;
+        use crate::policy;
+
+        let mut mb = builder::Builder::new();
+        let x0 = mb.add_binary().unwrap();
+        let x1 = mb.add_binary().unwrap();
+        mb.add_linear_domain(
+            vec![(x0, 2), (x1, 2)],
+            domain::Range::AtLeast(3),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x0, 1), (x1, 2)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = Arc::new(mb.build().unwrap());
+        let bundle = state::ProblemBundle::unreduced(prob).unwrap();
+        let ctx = state::LevelContext::new(bundle, 0, None);
+        let mut mip = policy::MipPolicy::default();
+        mip.cuts.family_bits = 1_u32 << cut::SeparatorSlot::Gomory.bit();
+        let mut lp =
+            session::LpSession::from_problem(&ctx.problems.problem, mip.lp_bridge).unwrap();
+        let tr = crate::branch::trail::BranchTrail::from_problem(&ctx.problems.problem).unwrap();
+        let mut cpool = pool::CutPool::with_capacity(64);
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let mut metrics_delta = crate::kernel::metrics::MetricsDelta::default();
+        let mut tree_cuts = eval::TreeCutController::default();
+        let mut cut_sched = scheduler::CutSchedulerState::new(mip.cuts.strategy);
+
+        // Deep node (depth = 20, far beyond legacy node_max_depth = 4) at global bound separates cuts!
+        let global_best = number::Rational::from(2_i64);
+        let inc = number::Rational::from(10_i64);
+        tree_cuts.set_global_dual_bound(Some(&global_best));
+
+        let nid_deep = space_node::NodeId::new(0, 20);
+        let mut deep_node = store::StoredNode::root(nid_deep, 0);
+        deep_node.tree.depth = 20;
+        let deep_req = eval::RelaxSolveRequest {
+            ctx: &ctx,
+            node: &deep_node,
+            mip,
+            tree_cuts_enabled: policy::Switch::On,
+            incumbent_bound: Some(&inc),
+            lp_cutoff: None,
+            cancel: None,
+        };
+        let _ = eval::solve_relaxation_with_tree_cuts(
+            deep_req,
+            &tr,
+            &mut lp,
+            eval::RelaxSolveTargets {
+                cut_pool: Some(&mut cpool),
+                metrics: &mut metrics_delta,
+                emitted_cuts: &mut Vec::new(),
+                applied_cut_refs: &mut Vec::new(),
+            },
+            &mut tree_cuts,
+            &mut cut_sched,
+            &mut clk,
+        )
+        .unwrap();
+        assert_eq!(cut_sched.rounds_completed, 1);
+        assert!(cut_sched.total_cuts_applied >= 1);
+        assert_eq!(
+            tree_cuts
+                .family_tracker
+                .fail_streak(cut::SeparatorSlot::Gomory),
+            0
+        );
+        assert!(
+            tree_cuts
+                .family_tracker
+                .efficacy_ema(cut::SeparatorSlot::Gomory)
+                > 0.0
+        );
+
+        // Shallow node (depth = 2) far above global bound is smoothly throttled without running separation.
+        let far_lb = number::Rational::from(8_i64);
+        let dec_shallow = tree_cuts.evaluate_node(
+            mip.cuts,
+            2,
+            Some(&far_lb),
+            Some(&inc),
+            tree_policy::IncumbentDominationMode::EqualPermitted,
+            &mut cut_sched,
+        );
+        assert!(!dec_shallow.is_eligible());
+        assert_eq!(
+            dec_shallow.eligibility,
+            tree_policy::NodeCutEligibility::FarFromGlobalBound
+        );
+    }
+
+    #[test]
+    fn tree_cut_controller_advances_global_bound_avoids_nnz_ratchet_and_respects_allowance() {
+        use milp_core::clock;
+
+        use crate::cuts::{cut, pool, scheduler, tree_policy};
+        use crate::lp_bridge::session;
+        use crate::policy;
+
+        let mut mb = builder::Builder::new();
+        let x0 = mb.add_binary().unwrap();
+        let x1 = mb.add_binary().unwrap();
+        mb.add_linear_domain(
+            vec![(x0, 2), (x1, 2)],
+            domain::Range::AtLeast(3),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x0, 1), (x1, 2)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = Arc::new(mb.build().unwrap());
+        let bundle = state::ProblemBundle::unreduced(prob).unwrap();
+        let ctx = state::LevelContext::new(bundle, 0, None);
+        let mip = policy::MipPolicy::default();
+        let tr = crate::branch::trail::BranchTrail::from_problem(&ctx.problems.problem).unwrap();
+        let mut lp =
+            session::LpSession::from_problem(&ctx.problems.problem, mip.lp_bridge).unwrap();
+        let mut cpool = pool::CutPool::with_capacity(32);
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let mut metrics_delta = crate::kernel::metrics::MetricsDelta::default();
+        let mut tree_cuts = eval::TreeCutController::default();
+        let mut cut_sched = scheduler::CutSchedulerState::new(mip.cuts.strategy);
+
+        // 1. Advancing coordinator global dual bound from 100 -> 118 with incumbent 120 keeps
+        //    depth-10 node at 118 eligible with bound_weight = 1.0 (never stalled at 100).
+        let b100 = number::Rational::from(100_i64);
+        let b118 = number::Rational::from(118_i64);
+        let inc120 = number::Rational::from(120_i64);
+        tree_cuts.observe_node_bound(Some(&b100));
+        tree_cuts.set_global_dual_bound(Some(&b118));
+        let dec_adv = tree_cuts.evaluate_node(
+            mip.cuts,
+            10,
+            Some(&b118),
+            Some(&inc120),
+            tree_policy::IncumbentDominationMode::EqualPermitted,
+            &mut cut_sched,
+        );
+        assert!(dec_adv.is_eligible());
+        assert!((dec_adv.bound_weight - 1.0).abs() < 1e-12);
+
+        // 2. Fluctuating dynamic cut footprint (10x20 -> 1x2 -> 10x2) never ratchets phantom nnz.
+        tree_cuts.update_lp_footprint(100, 400, 10, 200);
+        tree_cuts.update_lp_footprint(100, 400, 1, 2);
+        tree_cuts.update_lp_footprint(100, 400, 10, 20);
+        let snap = tree_cuts.lp_size_snapshot().expect("lp_size_snapshot");
+        assert_eq!(snap.current_rows, 110);
+        assert_eq!(snap.current_nnz, 420);
+        let hd = tree_policy::DensityHeadroom::compute(
+            snap,
+            &tree_policy::TreeCutPolicy::from_policy(mip.cuts),
+        );
+        assert!(
+            hd.pressure_milli() <= 150,
+            "sparse cuts must not inflate phantom nnz pressure: {}",
+            hd.pressure_milli()
+        );
+
+        // 3. node_round_budget strictly respects tiny work_allowance_sub_ticks and small budget_scale.
+        let ctrl = tree_cuts.build_node_controller(mip.cuts, 10, &ctx, 50_000, None, &cpool);
+        let tiny_allow_dec = tree_policy::NodeCutDecision {
+            eligibility: tree_policy::NodeCutEligibility::Eligible,
+            bound_weight: 0.06,
+            density_headroom: hd,
+            budget_scale: 0.015,
+            work_allowance_sub_ticks: 1,
+            active_family_bits: 1_u32 << cut::SeparatorSlot::Gomory.bit(),
+        };
+        let b_tiny = tree_cuts.node_round_budget(&ctrl, &tiny_allow_dec, &cut_sched);
+        assert_eq!(b_tiny.work_remaining, 1);
+
+        let scaled_dec = tree_policy::NodeCutDecision {
+            work_allowance_sub_ticks: clock::DetClock::work_units_to_sub_ticks(1_000_000),
+            ..tiny_allow_dec
+        };
+        let b_scaled = tree_cuts.node_round_budget(&ctrl, &scaled_dec, &cut_sched);
+        assert!(
+            b_scaled.work_remaining < eval::MIN_TREE_CUT_WORK_SUB_TICKS,
+            "small budget_scale must not be flattened up to 16_384 WU ({})",
+            b_scaled.work_remaining
+        );
+
+        // 4. Unexecuted trailing families (budget-starved) keep fail_streak == 0 in record_round_outcome.
+        let _ = lp
+            .solve(
+                session::LpRequest::from_policy(&mip.lp_bridge),
+                None,
+                &mut clk,
+            )
+            .unwrap();
+        let nid = space_node::NodeId::new(0, 3);
+        let mut node = store::StoredNode::root(nid, 0);
+        node.tree.depth = 5;
+        let req = eval::RelaxSolveRequest {
+            ctx: &ctx,
+            node: &node,
+            mip,
+            tree_cuts_enabled: policy::Switch::On,
+            incumbent_bound: None,
+            lp_cutoff: None,
+            cancel: None,
+        };
+        let mut stats = eval::NodeCutRoundStats {
+            applied_total: 0,
+            nnz_applied: 0,
+            sep_work: 100,
+            lp_resolve_work: 0,
+            applied_by_slot: [0; cut::SeparatorSlot::ALL.len()],
+            efficacy_sum_by_slot: [0.0; cut::SeparatorSlot::ALL.len()],
+            ran_family_mask: 1_u32 << cut::SeparatorSlot::Gomory.bit(),
+            structural_skipped_mask: 0,
+            added_rows: 0,
+            added_nnz: 0,
+        };
+        let _ = &mut stats;
+        let mut local_ctrl =
+            tree_cuts.build_node_controller(mip.cuts, 5, &ctx, 50_000, None, &cpool);
+        tree_cuts.record_round_outcome(req, None, stats, None, (&mut local_ctrl, &mut cut_sched));
+        assert_eq!(
+            tree_cuts
+                .family_tracker
+                .fail_streak(cut::SeparatorSlot::Gomory),
+            1
+        );
+        assert_eq!(
+            tree_cuts
+                .family_tracker
+                .fail_streak(cut::SeparatorSlot::Implied),
+            0
+        );
+        assert_eq!(
+            tree_cuts
+                .family_tracker
+                .fail_streak(cut::SeparatorSlot::Cglp),
+            0
+        );
+        let _ = (&tr, &mut cpool, &mut metrics_delta);
     }
 }

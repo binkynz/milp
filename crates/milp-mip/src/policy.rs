@@ -1093,8 +1093,6 @@ pub struct CutsPolicy {
     pub root_rounds: BoundCount,
     /// Maximum tree-node cutting-plane rounds at eligible nodes.
     pub node_rounds: BoundCount,
-    /// Maximum search depth eligible for node separation.
-    pub node_max_depth: BoundCount,
     /// Minimum cosine orthogonality threshold in per mille.
     pub min_ortho_per_mille: PerMille,
     /// Scale-aware stopping strategy preventing root stalls without row cliffs.
@@ -1128,7 +1126,6 @@ impl Default for CutsPolicy {
             root_fixing: Switch::On,
             root_rounds: BoundCount::const_new(16),
             node_rounds: BoundCount::const_new(1),
-            node_max_depth: BoundCount::const_new(4),
             min_ortho_per_mille: PerMille::const_clamped(100),
             tail_off_mode: CutTailOffMode::ScaleAwareRelative,
             tail_off_rel_ppm: RatioPpm::const_clamped(1_000),

@@ -1267,6 +1267,20 @@ impl LpSession {
             .count()
     }
 
+    /// Returns `(active_rows, active_nnz, scanned_slots)` over dynamic cuts in this session.
+    #[must_use]
+    pub(crate) fn dynamic_cut_footprint(&self) -> (usize, usize, usize) {
+        let mut active_rows = 0_usize;
+        let mut active_nnz = 0_usize;
+        for entry in &self.dynamic_cuts {
+            if entry.active {
+                active_rows = active_rows.saturating_add(1);
+                active_nnz = active_nnz.saturating_add(entry.terms.len());
+            }
+        }
+        (active_rows, active_nnz, self.dynamic_cuts.len())
+    }
+
     /// Returns active dynamic cut row statuses directly from the current simplex iterate in
     /// `O(|dynamic_cuts|)` without constructing a full [`LpTableau`].
     #[must_use]

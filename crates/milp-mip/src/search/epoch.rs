@@ -4,6 +4,7 @@ use milp_core::clock;
 use milp_exact::number;
 
 use crate::branch::store;
+use crate::cuts;
 use crate::heur::{self, dive, scheduler, verify};
 use crate::kernel::{metrics, model, propagation, regime};
 use crate::policy;
@@ -244,10 +245,13 @@ pub(crate) fn plan_epoch(input: EpochPlanInput<'_>) -> EpochPlan {
 
     let cuts_enabled_in_tree = input.mip_policy.cuts.enabled.is_on()
         && input.mip_policy.cuts.node_rounds.get() > 0
-        && input.mip_policy.cuts.node_max_depth.get() > 0
         && tree_cuts_budget_allows(input.search_metrics, &input.mip_policy.cuts);
 
     let node_lp_sub = input.search_metrics.phase_sub_ticks(metrics::Phase::NodeLp);
+    let tree_cuts_sub = input
+        .search_metrics
+        .phase_sub_ticks(metrics::Phase::TreeCuts);
+    let inc_bound = input.best_incumbent.map(|i| &i.point.objective);
     let root_lp_sub = input.search_metrics.phase_sub_ticks(metrics::Phase::RootLp);
     let deferred_gate_sub = (root_lp_sub / 4).max(clock::DetClock::work_units_to_sub_ticks(16_384));
     let deferred_root_pass = if input.mip_policy.heur.enabled.is_on()
@@ -302,7 +306,16 @@ pub(crate) fn plan_epoch(input: EpochPlanInput<'_>) -> EpochPlan {
         {
             let paused = input.paused_tasks.remove(pos);
             let apply_cuts = cuts_enabled_in_tree
-                && paused.node.tree.depth <= input.mip_policy.cuts.node_max_depth.get();
+                && cuts::scheduler::CutLoopController::evaluate_node_eligibility(
+                    input.mip_policy.cuts,
+                    paused.node.tree.depth,
+                    paused.node.bound.lower.as_ref(),
+                    input.best_dual_bound,
+                    inc_bound,
+                    node_lp_sub,
+                    tree_cuts_sub,
+                )
+                .is_eligible();
             assignments.push(WorkerEpochAssignment {
                 worker_id: wid,
                 kind: search::EpochTaskKind::NodeBatch,
@@ -350,7 +363,16 @@ pub(crate) fn plan_epoch(input: EpochPlanInput<'_>) -> EpochPlan {
         // 3. Pop next frontier node deterministically for NodeBatch / shallow strong-branch probe.
         if let Some(node) = input.frontier.pop_next() {
             let apply_cuts = cuts_enabled_in_tree
-                && node.tree.depth <= input.mip_policy.cuts.node_max_depth.get();
+                && cuts::scheduler::CutLoopController::evaluate_node_eligibility(
+                    input.mip_policy.cuts,
+                    node.tree.depth,
+                    node.bound.lower.as_ref(),
+                    input.best_dual_bound,
+                    inc_bound,
+                    node_lp_sub,
+                    tree_cuts_sub,
+                )
+                .is_eligible();
             let task_kind = if workers > 1 && input.frontier.is_empty() && node.tree.depth < 2 {
                 search::EpochTaskKind::StrongBranchProbe
             } else {

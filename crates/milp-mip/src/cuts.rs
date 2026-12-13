@@ -29,6 +29,7 @@ pub mod scheduler;
 pub mod separate;
 pub mod settings;
 pub mod strong_cg;
+pub mod tree_policy;
 pub mod zerohalf;
 
 use crate::policy;

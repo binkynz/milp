@@ -12,7 +12,7 @@ use milp_exact::number;
 use crate::branch::{self, candidate, eval, reduced_costs, state, store, worker};
 #[cfg(feature = "vipr")]
 use crate::cert::{self, leaf as cert_leaf, stitch};
-use crate::cuts::{cut, pool};
+use crate::cuts::{self, cut, pool};
 use crate::heur::{self, dive, ledger, scheduler, suite, verify};
 use crate::kernel::{conflict, estimate, metrics, model, regime, trail};
 use crate::lp_bridge::{basis, direct, session};
@@ -271,6 +271,7 @@ pub(crate) struct EpochSharedView {
     pub(crate) pseudocost_rev: u64,
     pub(crate) pseudocost_last_writer: Option<(clock::WorkerId, u64)>,
     pub(crate) global_fixings: Arc<Vec<reduced_costs::GlobalFixing>>,
+    pub(crate) best_dual_bound: Option<number::Rational>,
     pub(crate) incumbent_bound: Option<number::Rational>,
     pub(crate) incumbent_kernel_pool: Arc<Vec<Arc<heur::PrimalCandidate>>>,
     pub(crate) incumbent_rev: u64,
@@ -346,14 +347,24 @@ pub(crate) fn execute_worker_assignment(
 
                 while let Some(mut node) = local_queue.pop() {
                     let cuts_on_node = view.mip_policy.cuts.enabled.is_on()
+                        && view.mip_policy.cuts.node_rounds.get() > 0
                         && view.mip_policy.cert.mode != policy::CertifiedMode::Vipr
-                        && node.tree.depth <= view.mip_policy.cuts.node_max_depth.get()
                         && if first_node_in_batch {
                             assignment.apply_tree_cuts
                         } else {
                             let mut combined = view.metrics.clone();
                             combined.merge_delta(&slot.state.pending.metrics);
                             epoch::tree_cuts_budget_allows(&combined, &view.mip_policy.cuts)
+                                && cuts::scheduler::CutLoopController::evaluate_node_eligibility(
+                                    view.mip_policy.cuts,
+                                    node.tree.depth,
+                                    node.bound.lower.as_ref(),
+                                    view.best_dual_bound.as_ref(),
+                                    view.incumbent_bound.as_ref(),
+                                    combined.phase_sub_ticks(metrics::Phase::NodeLp),
+                                    combined.phase_sub_ticks(metrics::Phase::TreeCuts),
+                                )
+                                .is_eligible()
                         };
                     let tree_cuts_switch = if cuts_on_node {
                         if slot.synced_local_pool_rev != view.pool_rev {
@@ -891,6 +902,8 @@ fn sync_worker_local_pool_if_self_written(slot: &mut WorkerSlot, view: &EpochSha
 }
 
 fn sync_worker_epoch_state(slot: &mut WorkerSlot, view: &EpochSharedView) {
+    slot.state
+        .set_tree_cut_global_dual_bound(view.best_dual_bound.as_ref());
     if slot.synced_clauses_rev != view.clauses_rev {
         if view.shared_clauses.is_none()
             && view.clauses_last_writer == Some((slot.worker_id, slot.synced_clauses_rev))
@@ -2029,6 +2042,7 @@ mod tests {
             pseudocost_rev: 1,
             pseudocost_last_writer: None,
             global_fixings: Arc::new(Vec::<reduced_costs::GlobalFixing>::new()),
+            best_dual_bound: None,
             incumbent_bound: None,
             incumbent_kernel_pool: Arc::new(Vec::new()),
             incumbent_rev: 0,
@@ -2130,6 +2144,7 @@ mod tests {
             pseudocost_rev: 1,
             pseudocost_last_writer: None,
             global_fixings: Arc::new(Vec::<reduced_costs::GlobalFixing>::new()),
+            best_dual_bound: None,
             incumbent_bound: Some(milp_exact::number::Rational::from(10_i64)),
             incumbent_kernel_pool: Arc::new(Vec::new()),
             incumbent_rev: 1,
@@ -2278,6 +2293,7 @@ mod tests {
             pseudocost_rev: 1,
             pseudocost_last_writer: None,
             global_fixings: Arc::new(Vec::<reduced_costs::GlobalFixing>::new()),
+            best_dual_bound: None,
             incumbent_bound: None,
             incumbent_kernel_pool: Arc::new(Vec::new()),
             incumbent_rev: 0,
@@ -2416,6 +2432,7 @@ mod tests {
             pseudocost_rev: 1,
             pseudocost_last_writer: None,
             global_fixings: Arc::new(Vec::<reduced_costs::GlobalFixing>::new()),
+            best_dual_bound: None,
             incumbent_bound: None,
             incumbent_kernel_pool: Arc::new(Vec::new()),
             incumbent_rev: 0,
@@ -2513,6 +2530,7 @@ mod tests {
             pseudocost_rev: 1,
             pseudocost_last_writer: None,
             global_fixings: Arc::new(Vec::<reduced_costs::GlobalFixing>::new()),
+            best_dual_bound: None,
             incumbent_bound: None,
             incumbent_kernel_pool: Arc::new(Vec::new()),
             incumbent_rev: 0,
@@ -2579,6 +2597,7 @@ mod tests {
             pseudocost_rev: 1,
             pseudocost_last_writer: None,
             global_fixings: Arc::new(Vec::<reduced_costs::GlobalFixing>::new()),
+            best_dual_bound: None,
             incumbent_bound: None,
             incumbent_kernel_pool: Arc::new(Vec::new()),
             incumbent_rev: 0,

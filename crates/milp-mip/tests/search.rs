@@ -749,12 +749,71 @@ fn node_local_mir_and_shift_cuts_never_overprune_free_upper_integer_siblings() {
     // With aggressive root + node cuts across sibling subtrees (`node_rounds = 2`):
     let mut pol_cuts = policy::MipPolicy::default();
     pol_cuts.cuts.node_rounds = policy::BoundCount::const_new(2);
-    pol_cuts.cuts.node_max_depth = policy::BoundCount::const_new(16);
     let (cut_out, _) = solve_prob(&prob, &pol_cuts, exec::Execution::Inline, &[], None);
     assert_eq!(cut_out.status, search::SolveStatus::Optimal);
     let cut_inc = cut_out.incumbent.unwrap();
     assert_eq!(cut_inc.point.objective, ref_obj);
     assert!(check::check_problem(&prob, &cut_inc.point.values, check::CheckMode::Integral).is_ok());
+}
+
+#[test]
+fn adaptive_tree_cuts_fire_beyond_depth_four_in_end_to_end_search_ladder() {
+    use milp_mip::kernel::metrics as mip_metrics;
+
+    for blocks in [6_usize, 8, 10] {
+        let mut b = problem::builder::Builder::new();
+        let mut obj = Vec::with_capacity(blocks * 3);
+        for i in 0..blocks {
+            let x0 = b.add_binary().unwrap();
+            let x1 = b.add_binary().unwrap();
+            let x2 = b.add_binary().unwrap();
+            b.add_linear_domain(
+                vec![(x0, 2), (x1, 2), (x2, 2)],
+                domain::Range::AtLeast(3),
+                origin(u32::try_from(i).unwrap()),
+            )
+            .unwrap();
+            obj.push((x0, 3_i64));
+            obj.push((x1, 5_i64));
+            obj.push((x2, 7_i64));
+        }
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            obj,
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .unwrap();
+        let prob = b.build().unwrap();
+
+        let mut pol_off = policy::MipPolicy::default();
+        pol_off.presolve.enabled = policy::Switch::Off;
+        pol_off.heur.enabled = policy::Switch::Off;
+        pol_off.cuts.enabled = policy::Switch::Off;
+        let (off_out, _) = solve_prob(&prob, &pol_off, exec::Execution::Inline, &[], None);
+        assert_eq!(off_out.status, search::SolveStatus::Optimal);
+        let expected_obj = off_out.incumbent.unwrap().point.objective;
+
+        // Disable root cuts and presolve/heuristics so tree search reaches depth >= 6
+        // and adaptive tree cuts execute under default node_rounds = 1 (no depth cliff).
+        let mut pol_tree = policy::MipPolicy::default();
+        pol_tree.presolve.enabled = policy::Switch::Off;
+        pol_tree.heur.enabled = policy::Switch::Off;
+        pol_tree.cuts.root_rounds = policy::BoundCount::const_new(0);
+        for exec_mode in [
+            exec::Execution::Inline,
+            exec::Execution::Dedicated(exec::WorkerCount::new(2).unwrap()),
+        ] {
+            let (out, _) = solve_prob(&prob, &pol_tree, exec_mode.clone(), &[], None);
+            assert_eq!(out.status, search::SolveStatus::Optimal);
+            let inc = out.incumbent.unwrap();
+            assert_eq!(inc.point.objective, expected_obj);
+            assert!(
+                out.metrics.phase_sub_ticks(mip_metrics::Phase::TreeCuts) > 0,
+                "blocks={blocks} ({exec_mode:?}): expected active tree cuts during search"
+            );
+        }
+    }
 }
 
 #[test]
