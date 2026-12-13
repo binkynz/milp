@@ -362,9 +362,8 @@ fn substitution_preserves_sparsity(row_len: usize, deg: usize, max_net_fill: i12
 /// Live column degrees memoized across the candidate scans of one equality sweep.
 ///
 /// Pivot selection reads the workspace immutably, so a column's live degree can only change
-/// when a substitution rewrites rows. Each rewrite advances `epoch`, which invalidates every
-/// cached degree in `O(1)`; between rewrites a column that is a candidate in many equality
-/// rows is counted once instead of once per row.
+/// when a substitution rewrites rows. Affected columns are invalidated or decremented
+/// incrementally via [`Self::invalidate_col`] and [`Self::decrement_if_cached`].
 pub(super) struct LiveDegreeMemo {
     epoch: u32,
     stamps: Vec<u32>,
@@ -380,13 +379,20 @@ impl LiveDegreeMemo {
         }
     }
 
-    pub(super) fn invalidate(&mut self) {
-        if let Some(next) = self.epoch.checked_add(1) {
-            self.epoch = next;
-        } else {
-            self.stamps.fill(0);
-            self.epoch = 1;
+    pub(super) fn invalidate_col(&mut self, idx: usize) {
+        if let Some(stamp) = self.stamps.get_mut(idx) {
+            *stamp = 0;
         }
+    }
+
+    pub(super) fn decrement_if_cached(&mut self, idx: usize) -> Option<usize> {
+        if self.stamps.get(idx) == Some(&self.epoch)
+            && let Some(deg) = self.degrees.get_mut(idx)
+        {
+            *deg = deg.saturating_sub(1);
+            return Some(*deg);
+        }
+        None
     }
 
     pub(super) fn degree(&mut self, ws: &working::Working, idx: usize, slot: u32) -> usize {
@@ -1777,15 +1783,50 @@ enum DomStep {
 }
 
 struct DomPacing<'a> {
-    eligible: &'a mut [bool],
+    eligible: &'a mut [Option<bool>],
     row_span_cache: &'a mut Vec<Option<Option<math::Span>>>,
     row_stamp: &'a mut Vec<u32>,
     cur_stamp: &'a mut u32,
     dom_base_wu: u64,
+    dom_yield_credit: u64,
     start_sub: u64,
     cols_checked: u64,
     dom_fixed: u128,
     probing_roi: policy::Switch,
+}
+
+impl DomPacing<'_> {
+    fn is_eligible(
+        &mut self,
+        ws: &working::Working,
+        idx: usize,
+        clock: &mut clock::DetClock,
+    ) -> bool {
+        if let Some(Some(flag)) = self.eligible.get(idx).copied() {
+            return flag;
+        }
+        let inc_work = ws.ind_lit_inc.get(idx).map_or(0, Vec::len)
+            + ws.ind_pay_inc.get(idx).map_or(0, Vec::len)
+            + ws.card_inc.get(idx).map_or(0, Vec::len);
+        clock.record(
+            clock::CounterFamily::Detection,
+            u64::try_from(inc_work.saturating_add(1).div_ceil(8)).unwrap_or(1),
+        );
+        let flag = is_col_eligible_for_dominance(ws, idx);
+        if let Some(slot) = self.eligible.get_mut(idx) {
+            *slot = Some(flag);
+        }
+        flag
+    }
+
+    fn effective_base_wu(&self) -> u64 {
+        self.dom_base_wu
+            .saturating_add(if self.probing_roi.is_on() {
+                self.dom_yield_credit
+            } else {
+                0
+            })
+    }
 }
 
 pub(crate) fn fix_dominated_cols_with_policy(
@@ -1799,39 +1840,12 @@ pub(crate) fn fix_dominated_cols_with_policy(
         return Ok(false);
     }
     let num_cols = ws.boxes.len();
-    let dom_base_wu = u64::try_from(ws.total_live_nnz() / 2)
-        .unwrap_or(0)
-        .saturating_add(u64::try_from(num_cols).unwrap_or(0))
-        .max(1_024);
+    let dom_base_wu =
+        1_024_u64.saturating_add(math::effective_presolve_nnz(ws.total_live_nnz()) / 32);
     let start_sub = clock.spent_sub_ticks();
     let mut progress = false;
 
-    let mut eligible = vec![false; num_cols];
-    let mut elig_work = 0_usize;
-    for (idx, flag) in eligible.iter_mut().enumerate() {
-        *flag = is_col_eligible_for_dominance(ws, idx);
-        let inc_work = ws.ind_lit_inc.get(idx).map_or(0, Vec::len)
-            + ws.ind_pay_inc.get(idx).map_or(0, Vec::len)
-            + ws.card_inc.get(idx).map_or(0, Vec::len);
-        elig_work = elig_work.saturating_add(1).saturating_add(inc_work);
-        if elig_work >= 64 {
-            clock.record(
-                clock::CounterFamily::Detection,
-                u64::try_from(elig_work.div_ceil(8)).unwrap_or(1),
-            );
-            elig_work = 0;
-            if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
-                return Ok(progress);
-            }
-        }
-    }
-    if elig_work > 0 {
-        clock.record(
-            clock::CounterFamily::Detection,
-            u64::try_from(elig_work.div_ceil(8)).unwrap_or(1),
-        );
-    }
-
+    let mut eligible = vec![None; num_cols];
     let mut row_stamp = vec![0_u32; ws.rows.len()];
     let mut cur_stamp = 0_u32;
     let mut row_span_cache: Vec<Option<Option<math::Span>>> = vec![None; ws.rows.len()];
@@ -1841,6 +1855,7 @@ pub(crate) fn fix_dominated_cols_with_policy(
         row_stamp: &mut row_stamp,
         cur_stamp: &mut cur_stamp,
         dom_base_wu,
+        dom_yield_credit: 0,
         start_sub,
         cols_checked: 0,
         dom_fixed: 0,
@@ -1856,7 +1871,7 @@ pub(crate) fn fix_dominated_cols_with_policy(
         );
         if !math::roi_budget_allows(
             spent_wu,
-            pacing.dom_base_wu,
+            pacing.effective_base_wu(),
             pacing.cols_checked,
             pacing.dom_fixed,
             pacing.probing_roi.is_on(),
@@ -1866,7 +1881,7 @@ pub(crate) fn fix_dominated_cols_with_policy(
         let Ok(col_i) = u32::try_from(c_i) else {
             break;
         };
-        if !pacing.eligible.get(c_i).copied().unwrap_or(false) {
+        if !pacing.is_eligible(ws, c_i, clock) {
             continue;
         }
         let (Some(&b_i), Some(&o_i), Some(&k_i)) =
@@ -1970,7 +1985,7 @@ fn try_dominate_direction(
             );
             if !math::roi_budget_allows(
                 spent_wu,
-                pacing.dom_base_wu,
+                pacing.effective_base_wu(),
                 pacing.cols_checked,
                 pacing.dom_fixed,
                 pacing.probing_roi.is_on(),
@@ -1982,7 +1997,7 @@ fn try_dominate_direction(
             continue;
         }
         let c_j = col_j as usize;
-        if !pacing.eligible.get(c_j).copied().unwrap_or(false) {
+        if !pacing.is_eligible(ws, c_j, clock) {
             continue;
         }
         let Some(&k_j) = ws.kinds.get(c_j) else {
@@ -2038,7 +2053,7 @@ fn try_dominate_direction(
             working::BoundUpdate::Updated => {
                 invalidate_incident_row_spans(ws, c_i, pacing.row_span_cache);
                 if let Some(flag) = pacing.eligible.get_mut(c_i) {
-                    *flag = false;
+                    *flag = Some(false);
                 }
                 ws.dominated.push((col_i, target));
                 ws.records.push(record::Record::ColumnDominated {
@@ -2046,6 +2061,7 @@ fn try_dominate_direction(
                     value: target,
                 });
                 pacing.dom_fixed = pacing.dom_fixed.saturating_add(100);
+                pacing.dom_yield_credit = pacing.dom_yield_credit.saturating_add(512);
                 return Ok(DomStep::Fixed);
             }
             working::BoundUpdate::Unchanged => return Ok(DomStep::NoFix),
@@ -4601,7 +4617,9 @@ mod tests {
             for row in ws.rows.iter_mut().step_by(2) {
                 row.live = false;
             }
-            memo.invalidate();
+            for idx in 0..n {
+                memo.invalidate_col(idx);
+            }
             for idx in 0..n {
                 let slot = u32::try_from(idx).unwrap();
                 assert_eq!(

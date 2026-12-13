@@ -58,6 +58,7 @@ struct RowSummary {
 }
 
 struct AggregateScoreCtx<'a> {
+    max_cum_fill: i128,
     max_dynamism: policy::PositiveU64,
     degrees: &'a mut reduce::LiveDegreeMemo,
     row_span_cache: &'a mut Vec<Option<Option<math::Span>>>,
@@ -94,6 +95,7 @@ pub fn substitute_equalities_min_fill(
     let mut row_span_cache: Vec<Option<Option<math::Span>>> = vec![None; num_rows];
     let mut heap: BTreeSet<AggregateHeapKey> = BTreeSet::new();
     let mut score_ctx = AggregateScoreCtx {
+        max_cum_fill,
         max_dynamism,
         degrees: &mut degrees,
         row_span_cache: &mut row_span_cache,
@@ -210,20 +212,45 @@ pub fn substitute_equalities_min_fill(
         }
 
         progress = true;
-        score_ctx.degrees.invalidate();
         let nnz_after = i128::try_from(ws.total_live_nnz()).unwrap_or(0);
         cum_net_fill = cum_net_fill.saturating_add(nnz_after.saturating_sub(nnz_before));
 
-        // Invalidate cached spans and re-score rewritten rows + neighbors touching affected columns.
+        // Update cached degrees and re-score only affected equality rows.
         let mut touched_rows: BTreeSet<usize> = BTreeSet::new();
         touched_rows.insert(key.row_idx);
-        for r_idx in rewritten_rows {
-            touched_rows.insert(r_idx);
-        }
-        for &(c_slot, _) in &entry.formula.terms {
-            if let Some(inc) = ws.row_inc.get(c_slot as usize) {
-                for &r_idx in inc {
-                    touched_rows.insert(r_idx);
+        score_ctx
+            .degrees
+            .invalidate_col(entry.formula.column as usize);
+        if matches!(entry.key.tier, AggregateTier::Singleton) {
+            for &(c_slot, _) in &entry.formula.terms {
+                if score_ctx
+                    .degrees
+                    .decrement_if_cached(c_slot as usize)
+                    .is_some_and(|d| d <= 2)
+                    && let Some(inc) = ws.row_inc.get(c_slot as usize)
+                {
+                    touched_rows.extend(inc.iter().copied());
+                }
+            }
+        } else {
+            for r_idx in rewritten_rows {
+                touched_rows.insert(r_idx);
+            }
+            if matches!(entry.key.tier, AggregateTier::Doubleton)
+                && let Some(&(q_slot, _)) = entry.formula.terms.first()
+                && let Some(inc) = ws.row_inc.get(q_slot as usize)
+            {
+                touched_rows.extend(inc.iter().copied());
+            }
+            for &(c_slot, _) in &entry.formula.terms {
+                score_ctx.degrees.invalidate_col(c_slot as usize);
+                if score_ctx
+                    .degrees
+                    .degree_metered(ws, c_slot as usize, c_slot, clock)
+                    <= 2
+                    && let Some(inc) = ws.row_inc.get(c_slot as usize)
+                {
+                    touched_rows.extend(inc.iter().copied());
                 }
             }
         }
@@ -377,6 +404,9 @@ fn score_equality_row(
     }
 
     let is_doubleton = row.terms.len() == 2;
+    let is_pure_partitioning = row.terms.len() >= 3
+        && lo == 1
+        && row.terms.iter().all(|&(s, c)| c == 1 && ws.is_binary(s));
     let mut best: Option<(AggregateHeapKey, i64, bool)> = None;
     let mut term_batch = 0_usize;
 
@@ -490,16 +520,20 @@ fn score_equality_row(
                 )
             });
 
-        let candidate_tier = if (lo_piv && hi_piv)
-            || reduce::has_incident_witnesses_metered(
-                ws,
-                r_idx,
-                slot,
-                (lo_piv, hi_piv),
-                ctx.row_span_cache,
-                cancel,
-                clock,
-            ) {
+        let candidate_tier = if is_pure_partitioning && deg >= 2 {
+            None
+        } else if net_fill <= ctx.max_cum_fill
+            && ((lo_piv && hi_piv)
+                || reduce::has_incident_witnesses_metered(
+                    ws,
+                    r_idx,
+                    slot,
+                    (lo_piv, hi_piv),
+                    ctx.row_span_cache,
+                    cancel,
+                    clock,
+                ))
+        {
             Some((AggregateTier::Implied, net_fill))
         } else if is_doubleton {
             let doubleton_ok = reduce::build_formula(ws, slot, a_k, lo, &row.terms, is_int)

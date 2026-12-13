@@ -25,7 +25,7 @@ const ROI_WEIGHT_FIXING: u128 = 100;
 const ROI_WEIGHT_AGG: u128 = 80;
 const ROI_WEIGHT_COEFF: u128 = 60;
 const ROI_WEIGHT_BOUND: u128 = 60;
-const ROI_WEIGHT_CLIQUE: u128 = 20;
+const ROI_WEIGHT_CLIQUE: u128 = 1;
 const MAX_NONBIN_OBS_CREDIT_PER_PROBE: usize = 1;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -99,10 +99,15 @@ pub(crate) fn run_with_policy(
     let root_val = kernel::structure::global_validity();
     let cond_cover_base =
         clock::DetClock::work_units_to_sub_ticks(total_budget_wu.saturating_mul(2));
-    let slice_roi_base_wu = u64::try_from(live_nnz / 4)
-        .unwrap_or(0)
-        .saturating_add(u64::try_from(unfixed_bins).unwrap_or(0))
-        .max(1_024);
+    let eff_nnz = math::effective_presolve_nnz(live_nnz);
+    let eff_bins = if unfixed_bins == 0 {
+        0
+    } else {
+        math::effective_presolve_nnz(unfixed_bins)
+    };
+    let slice_roi_base_wu = (eff_nnz / 32)
+        .saturating_add(eff_bins / 16)
+        .saturating_add(1_024);
     let mut loop_state = ProbeLoopState {
         cond_cover_base,
         cond_cover_rem: cond_cover_base,

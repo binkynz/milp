@@ -998,13 +998,48 @@ pub(crate) fn cancel_column_with_equality(
     })
 }
 
-/// Linear nonzeros work-scaling anchor shared between presolve rounds and pass budgets.
+/// Deterministic integer square root `floor(sqrt(n))`.
 #[must_use]
-pub(crate) fn presolve_work_base(live_nnz: usize) -> u64 {
-    u64::try_from(live_nnz.max(1)).unwrap_or(1)
+pub(crate) fn integer_sqrt(n: u64) -> u64 {
+    if n < 2 {
+        return n;
+    }
+    let mut lo = 1_u64;
+    let mut hi = n.min(1_u64 << 32);
+    while lo < hi {
+        let mid = lo.saturating_add(hi.saturating_sub(lo).saturating_add(1) / 2);
+        if mid.saturating_mul(mid) <= n {
+            lo = mid;
+        } else {
+            hi = mid.saturating_sub(1);
+        }
+    }
+
+    lo
 }
 
-/// Additive-floor plus linear work-unit budget for probing and cover passes.
+/// Sublinear nonzeros work-scaling anchor shared between presolve rounds and probing budgets.
+#[must_use]
+pub(crate) fn effective_presolve_nnz(live_nnz: usize) -> u64 {
+    const SATURATION_NNZ: u64 = 24_576;
+    const SUBLINEAR_SLOPE: u64 = 64;
+
+    let nnz = u64::try_from(live_nnz.max(1)).unwrap_or(1);
+    if nnz <= SATURATION_NNZ {
+        return nnz;
+    }
+    let tail = integer_sqrt(nnz).saturating_sub(integer_sqrt(SATURATION_NNZ));
+
+    SATURATION_NNZ.saturating_add(tail.saturating_mul(SUBLINEAR_SLOPE))
+}
+
+/// Sublinear nonzeros work-scaling anchor shared between presolve rounds and pass budgets.
+#[must_use]
+pub(crate) fn presolve_work_base(live_nnz: usize) -> u64 {
+    effective_presolve_nnz(live_nnz)
+}
+
+/// Additive-floor plus sublinear work-unit budget for probing and cover passes.
 #[must_use]
 pub(crate) fn probing_work_budget_wu(
     live_nnz: usize,
@@ -1016,12 +1051,12 @@ pub(crate) fn probing_work_budget_wu(
     const PROBING_WU_PER_BIN: u64 = 2;
 
     let eff = effort_factor.max(1);
-    let nnz_term = u64::try_from(live_nnz)
-        .unwrap_or(u64::MAX)
-        .saturating_mul(PROBING_WU_PER_NNZ);
-    let bin_term = u64::try_from(unfixed_bins)
-        .unwrap_or(u64::MAX)
-        .saturating_mul(PROBING_WU_PER_BIN);
+    let nnz_term = effective_presolve_nnz(live_nnz).saturating_mul(PROBING_WU_PER_NNZ);
+    let bin_term = if unfixed_bins == 0 {
+        0
+    } else {
+        effective_presolve_nnz(unfixed_bins).saturating_mul(PROBING_WU_PER_BIN)
+    };
     let scaled = nnz_term.saturating_add(bin_term).saturating_mul(eff) / 16;
 
     PROBING_ADDITIVE_FLOOR_WU.saturating_add(scaled)
@@ -1191,5 +1226,41 @@ mod tests {
             value: 1,
         }));
         let _ = cols;
+    }
+
+    #[test]
+    fn sublinear_presolve_and_probing_budgets_scale_smoothly_without_cliffs() {
+        let nnz_ladder = [100_usize, 1_000, 10_000, 24_576, 24_577, 100_000, 500_000];
+        let mut prev_base = 0_u64;
+        let mut prev_probe = 0_u64;
+        for &nnz in &nnz_ladder {
+            let base = math::presolve_work_base(nnz);
+            let bins = (nnz / 10).max(1);
+            let probe = math::probing_work_budget_wu(nnz, bins, 16);
+            assert!(base >= prev_base, "monotone base at nnz={nnz}");
+            assert!(probe >= prev_probe, "monotone probe at nnz={nnz}");
+            assert!(probe >= 4_096, "additive floor at nnz={nnz}");
+            prev_base = base;
+            prev_probe = probe;
+        }
+
+        // Exact linearity up to the knee and smooth continuity right across the knee.
+        assert_eq!(math::presolve_work_base(100), 100);
+        assert_eq!(math::presolve_work_base(10_000), 10_000);
+        assert_eq!(math::presolve_work_base(24_576), 24_576);
+        assert_eq!(math::presolve_work_base(24_577), 24_576);
+
+        // Sublinear taper at 500_000 nnz and 48k binary columns (orders of magnitude below linear).
+        let big_base = math::presolve_work_base(500_000);
+        assert!(
+            big_base < 80_000 && big_base > 40_000,
+            "expected smooth sublinear base at 500k nnz, got {big_base}"
+        );
+        let big_probe = math::probing_work_budget_wu(500_000, 48_417, 16);
+        assert!(
+            big_probe < 150_000 && big_probe > 60_000,
+            "expected tapered probing budget at 500k nnz / 48k bins, got {big_probe}"
+        );
+        assert_eq!(math::probing_work_budget_wu(100, 0, 16), 4_096 + 100);
     }
 }

@@ -931,10 +931,15 @@ pub(crate) fn run_cardinality_covering_refutations(
         .iter()
         .map(|g| u64::try_from(g.literals.len()).unwrap_or(0))
         .sum();
-    let live_nnz = u64::try_from(ws.total_live_nnz()).unwrap_or(0);
-    let cover_base_wu = live_nnz
-        .saturating_add(total_switches.saturating_mul(16))
-        .max(1_024);
+    let eff_nnz = math::effective_presolve_nnz(ws.total_live_nnz());
+    let eff_switches = if total_switches == 0 {
+        0
+    } else {
+        math::effective_presolve_nnz(usize::try_from(total_switches).unwrap_or(usize::MAX))
+    };
+    let cover_base_wu = (eff_nnz / 16)
+        .saturating_add(eff_switches)
+        .saturating_add(1_024);
     let mut switches_probed = 0_u64;
 
     for group in groups {

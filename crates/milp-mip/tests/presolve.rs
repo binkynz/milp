@@ -1410,6 +1410,85 @@ fn aggregate_min_fill_dynamism_continuity() {
     );
     let mut vclk_fill = test_clock();
     presolve::replay::verify_replay(&prob_fill, &ws_f500.records, None, &mut vclk_fill).unwrap();
+
+    // Part D: Pure 0-1 set-partitioning (`sum x_j == 1`) preserves multi-occurrence partitioning
+    // columns (`deg >= 2`) instead of expanding dense complements into partner inequalities, while
+    // zero-cost `deg == 1` singleton slacks across many equality rows remain `O(nnz)` fast.
+    let mut b_part = problem::builder::Builder::new();
+    let p_vars: Vec<_> = (0..5).map(|_| b_part.add_binary().unwrap()).collect();
+    let part_terms: Vec<_> = p_vars.iter().map(|&v| (v, 1_i64)).collect();
+    b_part
+        .add_linear_domain(part_terms, domain::Range::Equal(1), model_origin(30))
+        .unwrap();
+    // Couple `p_vars[0]` to a clique/implication row and witness `sum_{1..5} p_vars <= 1`.
+    b_part
+        .add_linear_domain(
+            p_vars.iter().skip(1).map(|&v| (v, 1_i64)).collect(),
+            domain::Range::AtMost(1),
+            model_origin(31),
+        )
+        .unwrap();
+    let p0 = *p_vars.first().unwrap();
+    let p1 = *p_vars.get(1).unwrap();
+    b_part
+        .add_linear_domain(
+            vec![(p0, 1), (p1, -1)],
+            domain::Range::AtMost(0),
+            model_origin(32),
+        )
+        .unwrap();
+    // Also add 40 equality rows each with a `deg == 1` zero-cost non-implied-free singleton slack
+    // (`slack in [1, 100]` so `2 - p0 - p1` can drop below 1, exercising `AggregateTier::Singleton`).
+    for row_i in 0..40_u32 {
+        let slack = b_part.add_continuous(1, 100).unwrap();
+        b_part
+            .add_linear_domain(
+                vec![(p0, 1), (p1, 1), (slack, 1)],
+                domain::Range::Equal(2),
+                model_origin(40 + row_i),
+            )
+            .unwrap();
+    }
+    b_part
+        .objective(p_vars.iter().map(|&v| (v, 1_i64)).collect())
+        .unwrap();
+    let prob_part = b_part.build().unwrap();
+
+    let mut clk_part = test_clock();
+    let mut ws_part =
+        presolve::working::Working::from_problem(&prob_part, None, &mut clk_part).unwrap();
+    let before_part_wu = clock::DetClock::sub_ticks_to_work_units(clk_part.spent_sub_ticks());
+    let progressed_part = presolve::aggregate::substitute_equalities_min_fill(
+        &mut ws_part,
+        space::Acceptance::Every,
+        policy::PerMille::const_clamped(150),
+        policy::PositiveU64::const_new(1_000_000),
+        None,
+        &mut clk_part,
+    )
+    .unwrap();
+    let spent_part_wu = clock::DetClock::sub_ticks_to_work_units(clk_part.spent_sub_ticks())
+        .saturating_sub(before_part_wu);
+    assert!(progressed_part);
+    for (idx, &pv) in p_vars.iter().enumerate() {
+        assert!(
+            !ws_part.eliminated.get(pv.slot()).copied().unwrap_or(true),
+            "pure set-partitioning binary p_vars[{idx}] must stay intact"
+        );
+    }
+    assert!(
+        ws_part
+            .records
+            .iter()
+            .filter(|r| matches!(r, presolve::record::Record::BoundSubstituted { .. }))
+            .count()
+            == 40,
+        "expected all 40 deg == 1 zero-cost singleton slacks eliminated"
+    );
+    assert!(
+        spent_part_wu < 4_096,
+        "expected targeted Singleton updates to finish in < 4_096 WU, spent {spent_part_wu}"
+    );
 }
 
 #[test]

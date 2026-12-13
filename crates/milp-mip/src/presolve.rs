@@ -107,7 +107,7 @@ impl Presolve {
         let init_nnz = ws.total_live_nnz().max(1);
         let max_rounds = policy.rounds.as_usize();
         let effort_base = math::presolve_work_base(init_nnz);
-        // Additive floor (16,384 WU) plus linear work scaling (`init_nnz * effort_factor` WU)
+        // Additive floor (16,384 WU) plus smooth sublinear work scaling (`effort_base * effort_factor` WU)
         // for round 0, decaying smoothly toward a 4,096 WU floor on subsequent rounds.
         let mut round_budget_sub_ticks = 16_777_216_u64.saturating_add(
             effort_base
