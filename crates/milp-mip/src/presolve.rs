@@ -468,6 +468,13 @@ impl Presolve {
         ws.counts.work_sub_ticks = clock.spent_sub_ticks();
 
         if let Some(reason) = stopped_reason {
+            if let Some(contradiction) = emit::first_empty_row_contradiction(&ws)? {
+                return Ok(infeasible_outcome(
+                    &ws,
+                    contradiction,
+                    clock.spent_sub_ticks(),
+                ));
+            }
             if policy.partial_crush_no_rollback.is_off() && !any_modification {
                 return unchanged_outcome(problem, ws.counts, clock);
             }
@@ -485,6 +492,14 @@ impl Presolve {
                 reason,
                 partial,
             })));
+        }
+
+        if let Some(contradiction) = emit::first_empty_row_contradiction(&ws)? {
+            return Ok(infeasible_outcome(
+                &ws,
+                contradiction,
+                clock.spent_sub_ticks(),
+            ));
         }
 
         if !any_modification

@@ -14,7 +14,7 @@
 //!   Weninger (2020). Presolve reductions in mixed integer programming. INFORMS
 //!   Journal on Computing 32(2):473-506.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use milp_core::{clock, domain, problem, space};
 
@@ -359,7 +359,7 @@ fn probe_candidate_slice(
                     clock,
                 );
                 let cancelled_rows = if lifted || harvested {
-                    cross_row_cancel_probed(ws, col_slot, opts.acceptance, cancel, clock)
+                    cross_row_cancel_probed(ws, col_slot, opts.acceptance, cancel, clock)?
                 } else {
                     false
                 };
@@ -1562,29 +1562,24 @@ fn lift_probed_row_coefficients(
     progress
 }
 
-struct CrossRowSource {
-    row_idx: usize,
-    orig_id: Option<problem::constraint::Id>,
-    a_eq: i64,
-    rhs_eq: i128,
-    terms: Vec<(u32, i64)>,
-}
-
 /// Applies net-nnz-reducing cross-row elimination between equalities and rows incident to `probe_col`.
+///
+/// Tracks `used_as_source` and `rewritten_targets` disjointly and reads live rows directly from
+/// `ws.rows` so no equality pair can mutually cancel via stale snapshots or emit out-of-sync logs.
 fn cross_row_cancel_probed(
     ws: &mut working::Working,
     probe_col: u32,
     acceptance: space::Acceptance,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
-) -> bool {
+) -> Result<bool, record::Contradiction> {
     if matches!(acceptance, space::Acceptance::Refusing) {
-        return false;
+        return Ok(false);
     }
     let Some(inc) = ws.row_inc.get(probe_col as usize).cloned() else {
-        return false;
+        return Ok(false);
     };
-    let mut eq_sources = Vec::new();
+    let mut eq_source_candidates: Vec<(usize, usize)> = Vec::new();
     for &r_eq_idx in &inc {
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             break;
@@ -1603,32 +1598,33 @@ fn cross_row_cancel_probed(
             continue;
         };
         if lo == hi
-            && let Some(&(_, a_eq)) = row.terms.iter().find(|&&(s, _)| s == probe_col)
-            && a_eq != 0
+            && row
+                .terms
+                .iter()
+                .any(|&(s, coeff)| s == probe_col && coeff != 0)
         {
             clock.record(
                 clock::CounterFamily::Scan,
                 u64::try_from(row.terms.len().div_ceil(8).max(1)).unwrap_or(1),
             );
-            eq_sources.push(CrossRowSource {
-                row_idx: r_eq_idx,
-                orig_id: row.orig_id,
-                a_eq,
-                rhs_eq: lo,
-                terms: row.terms.clone(),
-            });
+            eq_source_candidates.push((row.terms.len(), r_eq_idx));
         }
     }
-    if eq_sources.is_empty() {
-        return false;
+    if eq_source_candidates.is_empty() {
+        return Ok(false);
     }
     // Evaluate shortest equalities first deterministically without any length cutoff.
-    eq_sources.sort_unstable_by_key(|src| (src.terms.len(), src.row_idx));
+    eq_source_candidates.sort_unstable();
 
+    let mut used_as_source: BTreeSet<usize> = BTreeSet::new();
+    let mut rewritten_targets: BTreeSet<usize> = BTreeSet::new();
     let mut progress = false;
     for &r_other_idx in &inc {
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             break;
+        }
+        if used_as_source.contains(&r_other_idx) {
+            continue;
         }
         let Some(r_other) = ws.rows.get(r_other_idx).cloned() else {
             continue;
@@ -1640,35 +1636,60 @@ fn cross_row_cancel_probed(
         {
             continue;
         }
-        let Some(&(_, a_other)) = r_other.terms.iter().find(|&&(s, _)| s == probe_col) else {
+        let Some(&(_, a_other)) = r_other
+            .terms
+            .iter()
+            .find(|&&(s, coeff)| s == probe_col && coeff != 0)
+        else {
             continue;
         };
-        if a_other == 0 {
-            continue;
-        }
 
-        let mut best: Option<(usize, Option<problem::constraint::Id>, math::CrossRowCancel)> = None;
-        for src in &eq_sources {
+        let mut best: Option<(
+            usize,
+            usize,
+            Option<problem::constraint::Id>,
+            math::CrossRowCancel,
+        )> = None;
+        for &(_, src_idx) in &eq_source_candidates {
             if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
                 break;
             }
-            if src.row_idx == r_other_idx {
+            if src_idx == r_other_idx || rewritten_targets.contains(&src_idx) {
                 continue;
             }
+            let Some(src_row) = ws.rows.get(src_idx) else {
+                continue;
+            };
+            if !src_row.live
+                || src_row.guard == working::Guard::Protected
+                || src_row.shadow_of_indicator.is_some()
+                || src_row.terms.len() < 2
+            {
+                continue;
+            }
+            let (Some(rhs_eq), Some(hi_eq)) = (src_row.lower, src_row.upper) else {
+                continue;
+            };
+            if rhs_eq != hi_eq {
+                continue;
+            }
+            let Some(&(_, a_eq)) = src_row
+                .terms
+                .iter()
+                .find(|&&(s, coeff)| s == probe_col && coeff != 0)
+            else {
+                continue;
+            };
             let current_best_len = best
                 .as_ref()
-                .map_or(r_other.terms.len(), |(_, _, rw)| rw.terms.len());
-            // A combined row must retain at least distinct non-overlapping terms from `src`
-            // minus cancelling `probe_col`; once `src` alone cannot possibly strictly improve
-            // `current_best_len`? No — shared variables can cancel, so still meter & evaluate
-            // honestly under DetClock until budget expires!
+                .map_or(r_other.terms.len(), |(_, _, _, rw)| rw.terms.len());
             clock.record(
                 clock::CounterFamily::Detection,
                 u64::try_from(
                     r_other
                         .terms
                         .len()
-                        .saturating_add(src.terms.len())
+                        .saturating_add(src_row.terms.len())
                         .div_ceil(8)
                         .max(1),
                 )
@@ -1679,23 +1700,27 @@ fn cross_row_cancel_probed(
                 r_other.lower,
                 r_other.upper,
                 a_other,
-                &src.terms,
-                src.rhs_eq,
-                src.a_eq,
+                &src_row.terms,
+                rhs_eq,
+                a_eq,
             ) else {
                 continue;
             };
             if cancelled.terms.len() < current_best_len {
-                best = Some((src.terms.len(), src.orig_id, cancelled));
+                best = Some((src_row.terms.len(), src_idx, src_row.orig_id, cancelled));
             }
         }
 
-        if let Some((_, src_orig_id, rewrite)) = best {
+        if let Some((_, best_src_idx, src_orig_id, rewrite)) = best {
+            let is_empty = rewrite.terms.is_empty();
+            let empty_infeasible = rewrite.is_empty_infeasible();
             if let Some(row_mut) = ws.rows.get_mut(r_other_idx) {
                 row_mut.lower = rewrite.lower;
                 row_mut.upper = rewrite.upper;
             }
             ws.replace_row_terms(r_other_idx, rewrite.terms);
+            used_as_source.insert(best_src_idx);
+            rewritten_targets.insert(r_other_idx);
             if let (Some(row_id), Some(source_id)) = (r_other.orig_id, src_orig_id) {
                 ws.records.push(record::Record::CrossRowSimplified {
                     row: row_id,
@@ -1703,11 +1728,25 @@ fn cross_row_cancel_probed(
                     column: problem::column::Id::new(probe_col),
                 });
             }
+            if empty_infeasible {
+                let c = record::Contradiction::Row {
+                    row: r_other.orig_id.unwrap_or_else(|| {
+                        problem::constraint::Id::new(u32::try_from(r_other_idx).unwrap_or(0))
+                    }),
+                    least: 0,
+                    most: 0,
+                };
+                ws.record_contradiction(c.clone());
+                return Err(c);
+            }
+            if is_empty {
+                ws.retire_row(r_other_idx);
+            }
             progress = true;
         }
     }
 
-    progress
+    Ok(progress)
 }
 
 #[cfg(test)]
@@ -2614,7 +2653,8 @@ mod tests {
             space::Acceptance::Every,
             None,
             &mut clk,
-        );
+        )
+        .expect("cross_row_cancel");
         assert!(changed, "expected long equality cross-row cancellation");
         assert!(
             ws.records
@@ -2625,5 +2665,179 @@ mod tests {
         let mut rclk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
         crate::presolve::replay::verify_replay(&prob, &ws.records, None, &mut rclk)
             .expect("replay must accept CrossRowSimplified");
+    }
+
+    #[test]
+    fn cross_row_cancel_never_mutually_cancels_or_breaks_sequential_replay() {
+        // Construct two equalities sharing `p` (`E1: 2p + 2x1 + x2 + x3 == 3`,
+        // `E2: 2p + 2x1 + 3x2 + 3x3 == 5`) plus `E0: 2p + 2x1 + 5x2 + 5x3 == 7`.
+        // Simplifying any target locks its source so mutual cancellation cannot erase rank and
+        // every emitted CrossRowSimplified record replays cleanly in sequence.
+        let mut b = problem::builder::Builder::new();
+        let p = b.add_integer(0, 1).expect("p");
+        let x1 = b.add_integer(0, 10).expect("x1");
+        let x2 = b.add_integer(0, 10).expect("x2");
+        let x3 = b.add_integer(0, 10).expect("x3");
+        b.add_linear(
+            vec![(p, 2_i64), (x1, 2), (x2, 5), (x3, 5)],
+            problem::scalar::LinearRange::eq(7_i64),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .expect("e0");
+        b.add_linear(
+            vec![(p, 2_i64), (x1, 2), (x2, 1), (x3, 1)],
+            problem::scalar::LinearRange::eq(3_i64),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(1)),
+        )
+        .expect("e1");
+        b.add_linear(
+            vec![(p, 2_i64), (x1, 2), (x2, 3), (x3, 3)],
+            problem::scalar::LinearRange::eq(5_i64),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(2)),
+        )
+        .expect("e2");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            vec![(x1, 1_i64)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("lvl");
+        let prob = b.build().expect("prob");
+
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let mut ws =
+            crate::presolve::working::Working::from_problem(&prob, None, &mut clk).expect("ws");
+        let p_slot = u32::try_from(p.slot()).expect("slot");
+        let changed = super::cross_row_cancel_probed(
+            &mut ws,
+            p_slot,
+            space::Acceptance::Every,
+            None,
+            &mut clk,
+        )
+        .expect("consistent cross_row_cancel");
+        assert!(changed, "expected non-mutual cancellation on E0..E2");
+
+        // At least one equality retaining `p` MUST remain intact (never mutual rank loss).
+        let live_eq_with_p = ws
+            .rows
+            .iter()
+            .filter(|r| {
+                r.live && r.lower == r.upper && r.terms.iter().any(|&(s, c)| s == p_slot && c != 0)
+            })
+            .count();
+        assert!(
+            live_eq_with_p >= 1,
+            "at least one equality containing p must stay untouched (rank preserved)"
+        );
+
+        let mut rclk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let report = crate::presolve::replay::verify_replay(&prob, &ws.records, None, &mut rclk)
+            .expect("sequential CrossRowSimplified replay must succeed");
+        assert_eq!(report.records_checked, ws.records.len());
+
+        // Verify replay rejects a fabricated stale CrossRowSimplified whose source lacks `p`.
+        let mut bad_records = ws.records.clone();
+        bad_records.push(record::Record::CrossRowSimplified {
+            row: problem::constraint::Id::new(0),
+            source: problem::constraint::Id::new(1),
+            column: p,
+        });
+        let mut bad_clk =
+            clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let bad_res =
+            crate::presolve::replay::verify_replay(&prob, &bad_records, None, &mut bad_clk);
+        assert!(
+            matches!(
+                bad_res,
+                Err(crate::presolve::replay::ReplayError::InvalidRecord { .. })
+            ),
+            "replay must fail with InvalidRecord when row or source no longer contains column"
+        );
+    }
+
+    #[test]
+    fn cross_row_empty_contradiction_and_emit_preserve_infeasibility() {
+        // Part A: `cross_row_cancel_probed` detects 0-term contradiction `0 in [2, 2]`.
+        let mut b = problem::builder::Builder::new();
+        let p = b.add_integer(0, 1).expect("p");
+        let x1 = b.add_integer(0, 5).expect("x1");
+        let x2 = b.add_integer(0, 5).expect("x2");
+        b.add_linear(
+            vec![(p, 1_i64), (x1, 1), (x2, 1)],
+            problem::scalar::LinearRange::eq(1_i64),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .expect("e_eq");
+        b.add_linear(
+            vec![(p, 1_i64), (x1, 1), (x2, 1)],
+            problem::scalar::LinearRange::ge(3_i64),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(1)),
+        )
+        .expect("e_ge");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            vec![(p, 1_i64)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("lvl");
+        let prob = b.build().expect("prob");
+
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let mut ws =
+            crate::presolve::working::Working::from_problem(&prob, None, &mut clk).expect("ws");
+        let p_slot = u32::try_from(p.slot()).expect("slot");
+        let err = super::cross_row_cancel_probed(
+            &mut ws,
+            p_slot,
+            space::Acceptance::Every,
+            None,
+            &mut clk,
+        )
+        .expect_err("expected empty-row contradiction from 0 >= 2");
+        let mut rclk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let rep = crate::presolve::replay::verify_replay(&prob, &ws.records, Some(&err), &mut rclk)
+            .expect("replay must confirm empty-row contradiction");
+        assert!(rep.contradiction_confirmed);
+
+        // Part B: Direct `emit_reduced` / `first_empty_row_contradiction` never drop empty
+        // infeasible rows when column fixings precede cleanup.
+        let mut b2 = problem::builder::Builder::new();
+        let z = b2.add_integer(0, 2).expect("z");
+        b2.add_linear(
+            vec![(z, 1_i64)],
+            problem::scalar::LinearRange::ge(1_i64),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .expect("r");
+        b2.add_level(
+            problem::objective::Sense::Minimize,
+            vec![(z, 1_i64)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("lvl");
+        let prob2 = b2.build().expect("prob2");
+        let mut clk2 = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let mut ws2 =
+            crate::presolve::working::Working::from_problem(&prob2, None, &mut clk2).expect("ws2");
+        let z_slot = u32::try_from(z.slot()).expect("slot");
+        let upd = ws2.fix_column(z_slot, 0, record::Fixing::Dual, None);
+        assert_eq!(upd, crate::presolve::working::BoundUpdate::Updated);
+        assert!(
+            crate::presolve::emit::first_empty_row_contradiction(&ws2)
+                .expect("empty check")
+                .is_some(),
+            "first_empty_row_contradiction must detect folded infeasible empty row"
+        );
+        let emitted =
+            crate::presolve::emit::emit_reduced(&ws2, &prob2, None, &mut clk2).expect("emit");
+        assert_eq!(
+            emitted.problem.constraints().len(),
+            1,
+            "emit_reduced must never drop an infeasible empty row"
+        );
     }
 }

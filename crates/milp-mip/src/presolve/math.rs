@@ -907,6 +907,21 @@ pub(crate) struct CrossRowCancel {
     pub upper: Option<i128>,
 }
 
+impl CrossRowCancel {
+    /// Returns `true` when cancellation left zero nonzero terms and `0` violates `[lower, upper]`.
+    #[must_use]
+    pub fn is_empty_infeasible(&self) -> bool {
+        self.terms.is_empty()
+            && Span {
+                least: 0,
+                most: 0,
+                open_least: 0,
+                open_most: 0,
+            }
+            .is_infeasible(self.lower, self.upper)
+    }
+}
+
 /// Cancels `pivot` (`a_other != 0`) from `(other_terms, other_lower, other_upper)` using a
 /// positive multiple `scale_other > 0` plus `scale_eq` times `(eq_terms, rhs_eq)` when net
 /// nonzero count strictly shrinks (`new_terms.len() < other_terms.len()`).

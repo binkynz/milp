@@ -30,6 +30,54 @@ pub struct EmittedReduction {
     pub probe_observations: Vec<record::ProbeObservation>,
 }
 
+/// Scans live linear rows in `ws` and returns the first contradiction whose variables are all
+/// eliminated/fixed (`terms.is_empty()` after folding) while the constant violates `[lower, upper]`.
+pub(crate) fn first_empty_row_contradiction(
+    ws: &working::Working,
+) -> Result<Option<record::Contradiction>, record::PresolveError> {
+    let dummy_keep = vec![None; ws.num_orig_cols];
+    for (r_idx, row) in ws.rows.iter().enumerate() {
+        if !row.live {
+            continue;
+        }
+        let (terms, constant_shift) = remap_and_fold_terms(&row.terms, &dummy_keep, ws)?;
+        let empty = terms.is_empty()
+            && row
+                .terms
+                .iter()
+                .all(|&(slot, coeff)| coeff == 0 || ws.fixed_value(slot).is_some());
+        if !empty {
+            continue;
+        }
+        let rem_lo = match row.lower {
+            Some(l) => Some(
+                l.checked_sub(constant_shift)
+                    .ok_or(record::PresolveError::ArithmeticOverflow)?,
+            ),
+            None => None,
+        };
+        let rem_hi = match row.upper {
+            Some(u) => Some(
+                u.checked_sub(constant_shift)
+                    .ok_or(record::PresolveError::ArithmeticOverflow)?,
+            ),
+            None => None,
+        };
+        if rem_lo.is_some_and(|l| l > 0) || rem_hi.is_some_and(|u| u < 0) {
+            let row_id = row
+                .orig_id
+                .unwrap_or_else(|| problem::constraint::Id::new(u32::try_from(r_idx).unwrap_or(0)));
+            return Ok(Some(record::Contradiction::Row {
+                row: row_id,
+                least: constant_shift,
+                most: constant_shift,
+            }));
+        }
+    }
+
+    Ok(None)
+}
+
 /// Emits a validated reduced [`problem::Problem`], [`postsolve::Postsolve`], and
 /// [`kernel::structure::Structure`] from `ws`.
 pub fn emit_reduced(
@@ -274,7 +322,9 @@ pub fn emit_reduced(
             ),
             None => None,
         };
-        if terms.is_empty() {
+        let empty_infeasible =
+            terms.is_empty() && (rem_lo.is_some_and(|l| l > 0) || rem_hi.is_some_and(|u| u < 0));
+        if terms.is_empty() && !empty_infeasible {
             continue;
         }
         let range = range_from_opt_i128(rem_lo, rem_hi)?;

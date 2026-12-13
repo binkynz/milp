@@ -31,6 +31,12 @@ pub enum ReplayError {
         /// Column slot.
         column: u32,
     },
+    /// Recorded reduction could not be validated against workspace state.
+    #[error("record {index} could not be replayed against current workspace state")]
+    InvalidRecord {
+        /// Zero-based record index.
+        index: usize,
+    },
     /// Contradiction witness could not be confirmed after replaying preceding records.
     #[error("contradiction witness {0:?} not confirmed by replay")]
     UnconfirmedContradiction(record::Contradiction),
@@ -172,39 +178,76 @@ pub fn verify_replay(
                 source,
                 column,
             } => {
-                if let (Some(&r_idx), Some(&s_idx)) = (
+                let (Some(&r_idx), Some(&s_idx)) = (
                     ws.orig_row_map.get(row.slot()).and_then(|o| o.as_ref()),
                     ws.orig_row_map.get(source.slot()).and_then(|o| o.as_ref()),
-                ) && let (Some(r_snap), Some(s_snap)) =
+                ) else {
+                    return Err(ReplayError::InvalidRecord { index: idx });
+                };
+                if r_idx == s_idx {
+                    return Err(ReplayError::InvalidRecord { index: idx });
+                }
+                let (Some(r_snap), Some(s_snap)) =
                     (ws.rows.get(r_idx).cloned(), ws.rows.get(s_idx).cloned())
-                    && r_snap.live
-                    && s_snap.live
-                    && s_snap.lower.is_some()
-                    && s_snap.lower == s_snap.upper
-                    && let (Some(&(_, a_other)), Some(&(_, a_eq)), Some(rhs_eq)) =
-                        (
-                            r_snap.terms.iter().find(|&&(c, _)| {
-                                c == u32::try_from(column.slot()).unwrap_or(u32::MAX)
-                            }),
-                            s_snap.terms.iter().find(|&&(c, _)| {
-                                c == u32::try_from(column.slot()).unwrap_or(u32::MAX)
-                            }),
-                            s_snap.lower,
-                        )
-                    && let Some(cancelled) = math::cancel_column_with_equality(
-                        &r_snap.terms,
-                        r_snap.lower,
-                        r_snap.upper,
-                        a_other,
-                        &s_snap.terms,
-                        rhs_eq,
-                        a_eq,
-                    )
-                    && let Some(dst) = ws.rows.get_mut(r_idx)
+                else {
+                    return Err(ReplayError::InvalidRecord { index: idx });
+                };
+                if !r_snap.live
+                    || !s_snap.live
+                    || s_snap.lower.is_none()
+                    || s_snap.lower != s_snap.upper
                 {
-                    dst.lower = cancelled.lower;
-                    dst.upper = cancelled.upper;
-                    ws.replace_row_terms(r_idx, cancelled.terms);
+                    return Err(ReplayError::InvalidRecord { index: idx });
+                }
+                let Ok(col_slot) = u32::try_from(column.slot()) else {
+                    return Err(ReplayError::InvalidRecord { index: idx });
+                };
+                let (Some(&(_, a_other)), Some(&(_, a_eq)), Some(rhs_eq)) = (
+                    r_snap
+                        .terms
+                        .iter()
+                        .find(|&&(c, coeff)| c == col_slot && coeff != 0),
+                    s_snap
+                        .terms
+                        .iter()
+                        .find(|&&(c, coeff)| c == col_slot && coeff != 0),
+                    s_snap.lower,
+                ) else {
+                    return Err(ReplayError::InvalidRecord { index: idx });
+                };
+                let Some(cancelled) = math::cancel_column_with_equality(
+                    &r_snap.terms,
+                    r_snap.lower,
+                    r_snap.upper,
+                    a_other,
+                    &s_snap.terms,
+                    rhs_eq,
+                    a_eq,
+                ) else {
+                    return Err(ReplayError::InvalidRecord { index: idx });
+                };
+                let is_empty = cancelled.terms.is_empty();
+                let empty_infeasible = cancelled.is_empty_infeasible();
+                let Some(dst) = ws.rows.get_mut(r_idx) else {
+                    return Err(ReplayError::InvalidRecord { index: idx });
+                };
+                dst.lower = cancelled.lower;
+                dst.upper = cancelled.upper;
+                ws.replace_row_terms(r_idx, cancelled.terms);
+                if empty_infeasible {
+                    if let Some(c) = contradiction
+                        && confirm_contradiction(&mut ws, orig_problem, c, clock)
+                    {
+                        return Ok(ReplayReport {
+                            records_checked: idx.saturating_add(1),
+                            minimal_dependency: extract_dependency(records, idx, c),
+                            contradiction_confirmed: true,
+                        });
+                    }
+                    return Err(ReplayError::InvalidRecord { index: idx });
+                }
+                if is_empty {
+                    ws.retire_row(r_idx);
                 }
             }
             record::Record::CoefficientTightened { .. } => {}
