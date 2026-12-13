@@ -911,10 +911,7 @@ pub fn presolve_with_clock(
     if working::cancel_state(cancel) == working::CancelState::Cancelled {
         return Outcome::Cancelled;
     }
-    let setup_ops = model
-        .nonzeros()
-        .saturating_add(u64::from(model.rows()))
-        .saturating_add(u64::from(model.columns()));
+    let setup_ops = u64::from(model.rows()).saturating_add(u64::from(model.columns()));
     clock.record(clock::CounterFamily::Setup, setup_ops);
 
     if model.objectives() == 0
@@ -922,6 +919,11 @@ pub fn presolve_with_clock(
         || model.rows() == 0
         || clock.is_frame_expired()
     {
+        return Outcome::Presolved(Box::new(unchanged(model)));
+    }
+
+    clock.record(clock::CounterFamily::Scan, model.nonzeros());
+    if clock.is_frame_expired() {
         return Outcome::Presolved(Box::new(unchanged(model)));
     }
 
@@ -943,15 +945,7 @@ pub fn presolve_with_clock(
     }
 
     match working.into_presolved(model) {
-        Some(presolved) => {
-            let emit_ops = presolved
-                .model()
-                .nonzeros()
-                .saturating_add(u64::from(presolved.model().rows()))
-                .saturating_add(u64::from(presolved.model().columns()));
-            clock.record(clock::CounterFamily::Scan, emit_ops);
-            Outcome::Presolved(Box::new(presolved))
-        }
+        Some(presolved) => Outcome::Presolved(Box::new(presolved)),
         None => Outcome::Presolved(Box::new(unchanged(model))),
     }
 }
@@ -1271,6 +1265,16 @@ mod working {
             0
         }
 
+        fn row_elimination_count(stats: &presolve::Stats) -> u64 {
+            u64::from(stats.rows.empty_rows)
+                .saturating_add(u64::from(stats.rows.singleton_rows))
+                .saturating_add(u64::from(stats.rows.redundant_rows))
+                .saturating_add(u64::from(stats.rows.forcing_rows))
+                .saturating_add(u64::from(stats.columns.free_col_singletons))
+                .saturating_add(u64::from(stats.columns.dual_col_singletons))
+                .saturating_add(u64::from(stats.columns.doubletons))
+        }
+
         pub(super) fn run(
             &mut self,
             config: presolve::PresolveConfig,
@@ -1288,23 +1292,26 @@ mod working {
                 return WorkingStatus::Ready;
             }
 
-            for _round in 0..config.max_rounds {
+            let mut last_row_elims = 0_u64;
+            for round in 0..config.max_rounds {
                 if clock.is_frame_expired() {
                     break;
                 }
                 let before = self.stats;
-                let (fix_status, fix_scan) = self.fix_initially_fixed_vars();
-                if fix_scan > 0 {
-                    clock.record(clock::CounterFamily::Scan, fix_scan);
-                }
-                if fix_status == WorkingStatus::Infeasible {
-                    return WorkingStatus::Infeasible;
-                }
-                if cancel_state(cancel) == CancelState::Cancelled {
-                    return WorkingStatus::Cancelled;
-                }
-                if clock.is_frame_expired() {
-                    break;
+                if round == 0 {
+                    let (fix_status, fix_scan) = self.fix_initially_fixed_vars();
+                    if fix_scan > 0 {
+                        clock.record(clock::CounterFamily::Scan, fix_scan);
+                    }
+                    if fix_status == WorkingStatus::Infeasible {
+                        return WorkingStatus::Infeasible;
+                    }
+                    if cancel_state(cancel) == CancelState::Cancelled {
+                        return WorkingStatus::Cancelled;
+                    }
+                    if clock.is_frame_expired() {
+                        break;
+                    }
                 }
 
                 let (row_status, row_scan) = self.process_rows();
@@ -1373,21 +1380,25 @@ mod working {
                     break;
                 }
 
-                let empty_scan = self.eliminate_empty_cols();
-                if empty_scan > 0 {
-                    clock.record(clock::CounterFamily::Scan, empty_scan);
-                }
-                if self.is_single_objective() && !clock.is_frame_expired() {
-                    let dual_scan = self.dual_fix_cols();
-                    if dual_scan > 0 {
-                        clock.record(clock::CounterFamily::Scan, dual_scan);
+                let curr_row_elims = Working::row_elimination_count(&self.stats);
+                if round == 0 || curr_row_elims > last_row_elims {
+                    let empty_scan = self.eliminate_empty_cols();
+                    if empty_scan > 0 {
+                        clock.record(clock::CounterFamily::Scan, empty_scan);
                     }
-                    if !clock.is_frame_expired() {
-                        let par_scan = self.reduce_parallel_cols();
-                        if par_scan > 0 {
-                            clock.record(clock::CounterFamily::Scan, par_scan);
+                    if self.is_single_objective() && !clock.is_frame_expired() {
+                        let dual_scan = self.dual_fix_cols();
+                        if dual_scan > 0 {
+                            clock.record(clock::CounterFamily::Scan, dual_scan);
+                        }
+                        if !clock.is_frame_expired() {
+                            let par_scan = self.reduce_parallel_cols();
+                            if par_scan > 0 {
+                                clock.record(clock::CounterFamily::Scan, par_scan);
+                            }
                         }
                     }
+                    last_row_elims = Working::row_elimination_count(&self.stats);
                 }
                 if cancel_state(cancel) == CancelState::Cancelled {
                     return WorkingStatus::Cancelled;

@@ -556,8 +556,7 @@ impl LpSession {
             .saturating_sub(t_pre);
         if warm_frame.clock_mut().is_frame_expired()
             || !presolved.stats().reduced()
-            || (presolved.model().rows() >= orig_model.rows()
-                && presolved.model().columns() >= orig_model.columns())
+            || !has_meaningful_presolve_reduction(orig_model, presolved.model(), presolved.stats())
         {
             return Ok(PresolveWarmOutcome {
                 applied_warm: false,
@@ -699,6 +698,54 @@ impl LpSession {
             red_pivots,
             presolve_sub_ticks: pre_spent,
         })
+    }
+
+    /// Certifies an exact safe dual lower bound from the current stopped or uncrushed basis on
+    /// `self.simplex`, falling back to multiplier shifting when free-column steering sides refuse
+    /// direct correction.
+    pub(crate) fn certify_stopped_bound(
+        &mut self,
+        cancel: Option<&AtomicBool>,
+        clock: &mut clock::DetClock,
+    ) -> Result<Option<bound::Safe>, SessionError> {
+        if self.simplex.iterate().is_none() {
+            let req = solve::Request::new(solve::Budget::new(solve::Pivots::new(0)))
+                .with_bound(solve::Bound::Each);
+            let out = self
+                .simplex
+                .solve_with_clock(req, cancel, clock)
+                .map_err(direct::DirectError::from)?;
+            match out {
+                solve::Outcome::Optimal(view) => {
+                    let verified =
+                        verify::extract_safe_bounds(&view, policy::BoundEvalMode::Each, clock)
+                            .map_err(direct::DirectError::from)?;
+                    if let Some(sb) = verified.safe_bound {
+                        return Ok(Some(sb));
+                    }
+                }
+                solve::Outcome::Cutoff(sb) => return Ok(Some(sb)),
+                solve::Outcome::Unsolved(unsolved) => {
+                    if let Some(sb) = unsolved.bound {
+                        return Ok(Some(sb));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(sb) = self
+            .simplex
+            .bound_with_clock(clock)
+            .map_err(direct::DirectError::from)?
+        {
+            return Ok(Some(sb));
+        }
+
+        self.simplex
+            .root_bound_with_clock(solve::Pivots::new(64), clock)
+            .map_err(direct::DirectError::from)
+            .map_err(Into::into)
     }
 
     /// Executes incremental dual simplex metered onto `clock`, honoring `request.bound_mode`.
@@ -2115,6 +2162,28 @@ impl LpSession {
     }
 }
 
+/// Returns `true` when LP presolve shrunk rows, columns, or nonzeros by at least 5%,
+/// tightened bounds at least once per column on average, or solved the model completely,
+/// avoiding duplicate session allocation and `SteeringOnly` solving on negligible reductions.
+fn has_meaningful_presolve_reduction(
+    orig: &simplex_model::Model,
+    red: &simplex_model::Model,
+    stats: simplex_presolve::Stats,
+) -> bool {
+    if red.rows() == 0 && red.columns() == 0 {
+        return true;
+    }
+    let row_diff = u64::from(orig.rows().saturating_sub(red.rows()));
+    let col_diff = u64::from(orig.columns().saturating_sub(red.columns()));
+    let nnz_diff = orig.nonzeros().saturating_sub(red.nonzeros());
+    let row_ok = orig.rows() > 0 && row_diff.saturating_mul(20) >= u64::from(orig.rows());
+    let col_ok = orig.columns() > 0 && col_diff.saturating_mul(20) >= u64::from(orig.columns());
+    let nnz_ok = orig.nonzeros() > 0 && nnz_diff.saturating_mul(20) >= orig.nonzeros();
+    let tighten_ok = orig.columns() > 0
+        && u64::from(stats.rows.activity_tightenings) >= u64::from(orig.columns());
+    row_ok || col_ok || nnz_ok || tighten_ok
+}
+
 /// Entries a basis capture touches: one per packed variable status and one per carried weight,
 /// which the capture reads in variable order from its basic position.
 fn capture_entries(captured: &basis::BasisState) -> u64 {
@@ -3294,6 +3363,76 @@ mod tests {
                 observed_partial,
                 "blocks={blocks} never hit Budget mid-red_sess (full red_pivots={})",
                 fw_out.red_pivots
+            );
+        }
+    }
+
+    #[test]
+    fn presolve_warm_start_skips_negligible_reduction_and_certifies_stopped_bound_ladder() {
+        use milp_core::problem::{builder, column, constraint, objective};
+        use milp_core::{clock, domain};
+
+        for k in [20_usize, 40, 80] {
+            // Build an LP where only 1 column/row out of `k` reduces (< 5% reduction, 0 activity
+            // tightenings) and confirm `presolve_warm_start` skips duplicate `red_sess` solving.
+            let mut mb = builder::Builder::new();
+            let mut vars = Vec::with_capacity(k + 1);
+            for idx in 0..=k {
+                let col = if idx == 0 {
+                    column::Column::bounded(3, 3, column::Integrality::Continuous).unwrap()
+                } else {
+                    column::Column::bounded(0, 10, column::Integrality::Continuous).unwrap()
+                };
+                vars.push(mb.add_column(col).unwrap());
+            }
+            for win in vars.get(1..).unwrap_or(&[]).windows(2) {
+                if let [a, b] = *win {
+                    mb.add_linear_domain(
+                        vec![(a, 1), (b, 2)],
+                        domain::Range::AtLeast(3),
+                        constraint::Origin::Model(constraint::Tag::new(0)),
+                    )
+                    .unwrap();
+                }
+            }
+            let obj: Vec<_> = vars
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| (v, i64::try_from(1 + (i % 5)).unwrap_or(1)))
+                .collect();
+            mb.add_level(
+                objective::Sense::Minimize,
+                obj,
+                0_i64,
+                objective::HoldRule::exact(),
+            )
+            .unwrap();
+            let prob = mb.build().unwrap();
+            let lp_pol = policy::LpBridgePolicy::default();
+            let req = session::LpRequest::from_policy(&lp_pol);
+            let mut lp = session::LpSession::from_problem(&prob, lp_pol).unwrap();
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+            let out = lp.presolve_warm_start(req, 0, None, &mut clk).unwrap();
+            assert!(
+                !out.applied_warm,
+                "k={k}: <5% reduction must skip duplicate red_sess"
+            );
+            assert_eq!(out.red_pivots, 0);
+
+            // Also verify `certify_stopped_bound` recovers an exact safe dual bound when `solve`
+            // stops short at a tight pivot cap under `Direct` mode.
+            let tight_req = session::LpRequest {
+                pivots: policy::PositiveCount::const_new(1),
+                bound_mode: policy::BoundEvalMode::Direct,
+                ..req
+            };
+            let lp_out = lp.solve(tight_req, None, &mut clk).unwrap();
+            assert!(matches!(lp_out, session::LpOutcome::Unsolved { .. }));
+            let certified = lp.certify_stopped_bound(None, &mut clk).unwrap();
+            assert!(
+                certified.is_some(),
+                "k={k}: certify_stopped_bound must yield an exact safe dual bound"
             );
         }
     }

@@ -37,10 +37,10 @@ impl working::Working {
             let Some(row_list) = self.col_rows.get(c_idx) else {
                 continue;
             };
-            scanned = scanned.saturating_add(u64::try_from(row_list.len()).unwrap_or(u64::MAX));
             let mut only_row: Option<u32> = None;
             let mut multiple = false;
             for &r_u32 in row_list {
+                scanned = scanned.saturating_add(1);
                 if self
                     .rows
                     .get(r_u32 as usize)
@@ -158,10 +158,10 @@ impl working::Working {
             let Some(row_list) = self.col_rows.get(c_idx) else {
                 continue;
             };
-            scanned = scanned.saturating_add(u64::try_from(row_list.len()).unwrap_or(u64::MAX));
             let mut only_row: Option<u32> = None;
             let mut multiple = false;
             for &r_u32 in row_list {
+                scanned = scanned.saturating_add(1);
                 if self
                     .rows
                     .get(r_u32 as usize)
@@ -478,19 +478,16 @@ impl working::Working {
         hypersparse_density: usize,
     ) -> (working::WorkingStatus, u64) {
         let mut scanned = 0_u64;
-        let total_nnz: usize = self
-            .rows
-            .iter()
-            .filter(|row| row.status.is_alive())
-            .map(|row| row.entries.len())
-            .sum();
+        let mut total_nnz = 0_usize;
+        let mut live_rows = 0_usize;
+        for row in &self.rows {
+            if row.status.is_alive() {
+                live_rows += 1;
+                total_nnz = total_nnz.saturating_add(row.entries.len());
+            }
+        }
         scanned = scanned.saturating_add(u64::try_from(self.rows.len()).unwrap_or(u64::MAX));
-        let live_rows = self
-            .rows
-            .iter()
-            .filter(|row| row.status.is_alive())
-            .count()
-            .max(1);
+        let live_rows = live_rows.max(1);
         // Allow degree-3 doubleton chains only when average row density is hypersparse.
         let max_other_degree: usize = if total_nnz <= live_rows.saturating_mul(hypersparse_density)
         {
@@ -506,13 +503,13 @@ impl working::Working {
             if !row.status.is_alive() {
                 continue;
             }
-            scanned = scanned.saturating_add(u64::try_from(row.entries.len()).unwrap_or(u64::MAX));
             let (Some(rhs), Some(rhs_hi)) = (row.lower, row.upper) else {
                 continue;
             };
             if rhs != rhs_hi {
                 continue;
             }
+            scanned = scanned.saturating_add(u64::try_from(row.entries.len()).unwrap_or(u64::MAX));
 
             let mut pair = [(0_u32, 0_i64); 2];
             let mut count = 0_usize;

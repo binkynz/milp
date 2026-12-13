@@ -2,9 +2,9 @@
 //!
 //! Exact DSE weights are reinterpreted as Devex weights over the logicals framework when switching;
 //! a framework restart writes only variables that changed places (reset factor 16 by measurement).
-//! Adaptive switching uses empirical `tau` FTRAN cost share (`tau_work >= 50% * work`) alongside
-//! dense-fill qualification without matrix shape walls, and recalls exact DSE whenever Devex
-//! non-degenerate dual progress per work unit degrades relative to the DSE baseline.
+//! Adaptive switching uses empirical `tau` FTRAN cost share (`tau_work >= 60% * work` with
+//! `tau_nnz > rest_nnz`) alongside dense-fill qualification without matrix shape walls, and recalls
+//! exact DSE only when both Devex non-degenerate pivot rate and progress per work unit collapse.
 //!
 //! # References
 //!
@@ -706,8 +706,10 @@ pub(crate) mod account {
                     .saturating_mul(2)
                     >= row_budget
                 && interval.tau_work >= row_budget.saturating_mul(4);
-            let edge_dominated =
-                interval.tau_work > 0 && interval.tau_work.saturating_mul(2) >= interval.work;
+            let edge_dominated = interval.tau_work > 0
+                && interval.tau_work.saturating_mul(4) >= interval.work.saturating_mul(3)
+                && interval.tau_nnz > interval.rest_nnz
+                && interval.tau_work >= row_budget.saturating_mul(2);
             let qualifies = interval.pivots >= 32 && (dense_qualifies || edge_dominated);
             let rows_crowded = self.devex == policy::Devex::Rows
                 && interval.pivots >= 32
@@ -740,15 +742,23 @@ pub(crate) mod account {
                     && self.dse_baseline.non_degenerate > 0
                     && {
                         let devex_work = u128::from(interval.work);
-                        let devex_nondeg = u128::from(interval.non_degenerate.max(1));
-                        devex_work
+                        let devex_nondeg = u128::from(interval.non_degenerate);
+                        let devex_pivots = u128::from(interval.pivots);
+                        let dse_pivots = u128::from(self.dse_baseline.pivots);
+                        let rate_collapsed =
+                            devex_nondeg.saturating_mul(dse_pivots).saturating_mul(2)
+                                < self
+                                    .dse_baseline
+                                    .non_degenerate
+                                    .saturating_mul(devex_pivots);
+                        let work_regressed = devex_work
                             .saturating_mul(self.dse_baseline.non_degenerate)
-                            .saturating_mul(100)
                             > self
                                 .dse_baseline
                                 .work
-                                .saturating_mul(devex_nondeg)
-                                .saturating_mul(115)
+                                .saturating_mul(devex_nondeg.max(1))
+                                .saturating_mul(2);
+                        rate_collapsed && work_regressed
                     };
                 if progress_degraded {
                     self.drift.streaks.progress_degrade =
@@ -763,13 +773,11 @@ pub(crate) mod account {
                     return Some(BoundarySwitch::Dse);
                 }
                 if self.drift.streaks.progress_degrade >= 2 {
-                    if self.drift.streaks.stall >= 2 {
-                        self.stall_recalls = self.stall_recalls.saturating_add(1);
-                        if self.stall_recalls >= 3 {
-                            self.bar();
-                            self.drift.reset_interval();
-                            return Some(BoundarySwitch::Dse);
-                        }
+                    self.stall_recalls = self.stall_recalls.saturating_add(1);
+                    if self.stall_recalls >= 2 {
+                        self.bar();
+                        self.drift.reset_interval();
+                        return Some(BoundarySwitch::Dse);
                     }
                     self.crossover.recall_with_backoff(PricingArm::Dse);
                     self.dse_baseline.decay();
@@ -798,16 +806,16 @@ pub(crate) mod account {
             match (executed, next) {
                 (PricingArm::Dse, PricingArm::Devex) => {
                     // Entering Devex forfeits exact steepest-edge weights; probe Devex only after
-                    // >= 2 consecutive intervals where either `tau` FTRAN reaches >= 50% of total
-                    // pivot work (cost-share dominated) or dense column/tau fill qualifies, so
-                    // hypersparse low-tau solves remain in exact DSE without single-spike flips.
+                    // >= 3 consecutive intervals where either `tau` FTRAN reaches >= 60% of total
+                    // pivot work with `tau_nnz > rest_nnz` or dense column/tau fill qualifies, so
+                    // hypersparse/wide-row solves remain in exact DSE without transient flips.
                     if matches!(
                         self.crossover.phase(),
                         crossover::Phase::Probe {
                             candidate: PricingArm::Devex,
                             ..
                         }
-                    ) && (self.drift.streaks.tau < 2 || !qualifies)
+                    ) && (self.drift.streaks.tau < 3 || !qualifies)
                     {
                         self.crossover.defer_probe();
                         return None;
@@ -903,14 +911,14 @@ pub(crate) mod account {
 
     impl ProgressBaseline {
         fn record(&mut self, work: u64, non_degenerate: u32, pivots: u32) {
+            if self.pivots >= 256 || self.work > (1_u128 << 80) {
+                self.decay();
+            }
             self.work = self.work.saturating_add(u128::from(work));
             self.non_degenerate = self
                 .non_degenerate
                 .saturating_add(u128::from(non_degenerate));
             self.pivots = self.pivots.saturating_add(u64::from(pivots));
-            if self.work > (1_u128 << 80) {
-                self.decay();
-            }
         }
 
         fn decay(&mut self) {
@@ -1120,15 +1128,15 @@ pub(crate) mod account {
                 );
             }
 
-            // Sparse entering columns (`alpha = 5` vs `rows = 50_000`) with edge-dominated `tau_work`
-            // (`>= 50%` of work) switches cleanly to Devex at refactor boundary #6.
+            // Edge-dominated `tau_work` (`>= 75%` of work, `tau_nnz > rest_nnz`, and non-hypersparse
+            // `>= 2 * rows * pivots`) switches cleanly to Devex at refactor boundary #6.
             let mut edge_acc = account::Account::new(policy::Devex::Account);
             for step in 0..6 {
                 let sw = feed_interval(
                     &mut edge_acc,
                     pricing::Mode::Dse,
                     weight::Provenance::Exact,
-                    50_000,
+                    500,
                     50,
                     (100, 2_000, 100, 50),
                     (1.0, 0),
@@ -1147,7 +1155,7 @@ pub(crate) mod account {
                     &mut edge_acc,
                     pricing::Mode::Devex,
                     weight::Provenance::Reference,
-                    50_000,
+                    500,
                     64,
                     (100, 0, 100, 50),
                     (0.0, 0),
@@ -1234,9 +1242,9 @@ pub(crate) mod account {
 
         #[test]
         fn adaptive_devex_depends_on_edge_cost_share_across_scaling_ladder() {
-            // Scaling ladder across rows = [50, 500, 5_000] (standard and wide 6*rows):
-            // low-tau wide solves remain in DSE, while edge-dominated (tau >= 50%) sparse solves
-            // switch cleanly to Devex regardless of row count or aspect ratio.
+            // Scaling ladder across rows = [50, 500, 5_000]:
+            // low-tau solves remain in DSE, while edge-dominated (`tau >= 75%`, `tau_nnz > rest_nnz`,
+            // and `tau_work >= 2 * rows * pivots`) solves switch cleanly to Devex across every scale.
             for &rows in &[50_u32, 500, 5_000] {
                 let mut low_tau = account::Account::new(policy::Devex::Account);
                 assert!(!low_tau.is_barred());
@@ -1257,6 +1265,7 @@ pub(crate) mod account {
 
                 let mut edge_dom = account::Account::new(policy::Devex::Account);
                 let mut switched = false;
+                let tau_work = u64::from(rows).saturating_mul(3).max(2_000);
                 for _ in 0..6 {
                     if feed_interval(
                         &mut edge_dom,
@@ -1264,7 +1273,7 @@ pub(crate) mod account {
                         weight::Provenance::Exact,
                         rows,
                         50,
-                        (100, 2_000, 100, 50),
+                        (100, tau_work, 100, 50),
                         (1.0, 0),
                     ) == Some(account::BoundarySwitch::Devex)
                     {
@@ -1282,7 +1291,7 @@ pub(crate) mod account {
         #[test]
         fn pivot_explosion_in_devex_recalls_exact_dse_via_progress_guard() {
             let mut acc = account::Account::new(policy::Devex::Account);
-            // DSE baseline: work/piv = 2100, 50% tau_work, 100% non-degenerate -> work/nondeg = 2100.
+            // DSE baseline: work/piv = 2620, 76% tau_work, 100% non-degenerate -> work/nondeg = 2620.
             let mut switched = false;
             for _ in 0..6 {
                 if feed_interval(
@@ -1291,7 +1300,7 @@ pub(crate) mod account {
                     weight::Provenance::Exact,
                     500,
                     50,
-                    (400, 1_500, 100, 50),
+                    (400, 2_000, 100, 50),
                     (1.0, 0),
                 ) == Some(account::BoundarySwitch::Devex)
                 {
@@ -1301,8 +1310,8 @@ pub(crate) mod account {
             }
             assert!(switched);
 
-            // Devex cuts per-pivot work to ~620 (< 85% of 2100), fooling raw work/pivot,
-            // but only 2/64 pivots are non-degenerate (work/nondeg = 620*64/2 = 19_840 >> 2_100).
+            // Devex cuts per-pivot work to ~620 (< 85% of 2620), fooling raw work/pivot,
+            // but only 2/64 pivots are non-degenerate (work/nondeg = 620*64/2 = 19_840 >> 2_620).
             let mut recalled = false;
             for _ in 0..3 {
                 for p in 0..64 {
@@ -1322,6 +1331,145 @@ pub(crate) mod account {
             }
             assert!(recalled, "pivot-explosion regime must recall exact DSE");
             assert_eq!(acc.active(), account::PricingArm::Dse);
+        }
+
+        #[test]
+        fn lu_growth_preserves_devex_while_repeated_collapse_bars_thrashing_across_ladder() {
+            for &rows in &[50_u32, 500, 5_000] {
+                let tau_work = u64::from(rows).saturating_mul(3).max(2_000);
+                // 1) Wide-row/high-rest_nnz intervals (`tau_nnz <= rest_nnz`) stay in exact DSE
+                //    without any shape wall, even when `tau_work >= 75% * work`.
+                let mut wide_row = account::Account::new(policy::Devex::Account);
+                for _ in 0..8 {
+                    for _ in 0..50 {
+                        wide_row.record_chuzr(10);
+                        wide_row.record_btran_rho(
+                            50,
+                            50,
+                            weight::WeightDrift::Close,
+                            weight::Refresh::Keep,
+                        );
+                        wide_row.record_price(100, 100, 0);
+                        wide_row.record_entering(100);
+                        wide_row.record_update_columns(tau_work, 90, 0, 0);
+                        wide_row.pivoted(60, 1.0);
+                    }
+                    assert_ne!(
+                        wide_row.refactor_boundary(
+                            pricing::Mode::Dse,
+                            weight::Provenance::Exact,
+                            rows,
+                        ),
+                        Some(account::BoundarySwitch::Devex)
+                    );
+                }
+
+                // 2) Normal LU fill growth in Devex (work/nondeg grows 2.5x while non-degenerate
+                //    pivot rate stays >= 50% of DSE) must NOT falsely recall DSE.
+                let mut acc = account::Account::new(policy::Devex::Account);
+                let mut entered = false;
+                for _ in 0..6 {
+                    if feed_interval(
+                        &mut acc,
+                        pricing::Mode::Dse,
+                        weight::Provenance::Exact,
+                        rows,
+                        50,
+                        (100, tau_work, 100, 50),
+                        (1.0, 0),
+                    ) == Some(account::BoundarySwitch::Devex)
+                    {
+                        entered = true;
+                        break;
+                    }
+                }
+                assert!(entered, "rows={rows} must enter Devex");
+
+                // Complete the 2-interval Devex Probe cleanly (cheaper than DSE) to enter Hold.
+                for _ in 0..2 {
+                    assert_eq!(
+                        feed_interval(
+                            &mut acc,
+                            pricing::Mode::Devex,
+                            weight::Provenance::Reference,
+                            rows,
+                            50,
+                            (100, 0, 100, 50),
+                            (1.0, 0),
+                        ),
+                        None,
+                        "Devex probe should succeed cleanly (rows={rows})"
+                    );
+                }
+
+                let dse_piv_work = 100_u64 + tau_work + 100 + 50 + 60 + 10;
+                for _ in 0..3 {
+                    for p in 0..64 {
+                        acc.record_chuzr(10);
+                        acc.record_btran_rho(
+                            50,
+                            10,
+                            weight::WeightDrift::Close,
+                            weight::Refresh::Keep,
+                        );
+                        // Grow LU work 2.5x while preserving 75% non-degenerate pivots (48/64).
+                        acc.record_price(dse_piv_work.saturating_mul(2), 10, 0);
+                        acc.record_entering(dse_piv_work / 2);
+                        acc.record_update_columns(0, 0, 0, 0);
+                        acc.pivoted(60, if p < 48 { 1.0 } else { 0.0 });
+                    }
+                    assert_eq!(
+                        acc.refactor_boundary(
+                            pricing::Mode::Devex,
+                            weight::Provenance::Reference,
+                            rows,
+                        ),
+                        None,
+                        "LU fill-in without pivot-rate collapse must stay in Devex (rows={rows})"
+                    );
+                }
+
+                // 3) Repeated genuine collapse (both rate_collapsed and work_regressed) bars
+                //    Devex after 2 recalls so DSE <-> Devex cannot thrash indefinitely.
+                acc.crossover.reseed(account::PricingArm::Devex);
+                for recall_round in 0..2 {
+                    let mut got_recall = false;
+                    for _ in 0..2 {
+                        for p in 0..64 {
+                            acc.record_chuzr(10);
+                            acc.record_btran_rho(
+                                50,
+                                10,
+                                weight::WeightDrift::Close,
+                                weight::Refresh::Keep,
+                            );
+                            acc.record_price(tau_work, 10, 0);
+                            acc.record_entering(100);
+                            acc.record_update_columns(0, 0, 0, 0);
+                            acc.pivoted(60, if p == 0 { 1.0 } else { 0.0 });
+                        }
+                        if acc.refactor_boundary(
+                            pricing::Mode::Devex,
+                            weight::Provenance::Reference,
+                            rows,
+                        ) == Some(account::BoundarySwitch::Dse)
+                        {
+                            got_recall = true;
+                            break;
+                        }
+                    }
+                    assert!(
+                        got_recall,
+                        "expected recall round {recall_round} for rows={rows}"
+                    );
+                    if recall_round == 0 {
+                        assert!(!acc.is_barred());
+                        acc.crossover.reseed(account::PricingArm::Devex);
+                    } else {
+                        assert!(acc.is_barred(), "second collapse recall must bar Devex");
+                    }
+                }
+            }
         }
 
         #[test]

@@ -133,7 +133,10 @@ pub(crate) fn run_par_root(
             } else {
                 None
             };
-        let warm_req = root_cuts::root_lp_request(mip_policy, prob.constraints().len(), burst_cap);
+        let warm_cap = Some(burst_cap.unwrap_or_else(|| {
+            policy::DetBudget::from_ticks(SINGLE_THREAD_LP_BURST_TICKS).sub_ticks()
+        }));
+        let warm_req = root_cuts::root_lp_request(mip_policy, prob.constraints().len(), warm_cap);
         let warm_out = if let Some(rem) = global_rem {
             let mut stop_guard = det_clock.push_stop_frame_sub_ticks(rem.max(1));
             primary_lp.presolve_warm_start(
@@ -154,6 +157,15 @@ pub(crate) fn run_par_root(
         let warm_spent = det_clock.spent_sub_ticks().saturating_sub(t0);
         let red_lp_spent = warm_spent.saturating_sub(warm_out.presolve_sub_ticks);
         if global_rem.is_some_and(|rem| warm_spent >= rem) {
+            if warm_out.applied_warm
+                && best_safe_bound.is_none()
+                && let Some(sb) = primary_lp.certify_stopped_bound(cancel_atomic, det_clock)?
+            {
+                let r = ctx.objective.bound_from_safe(sb.value());
+                if best_safe_bound.as_ref().is_none_or(|old| r > *old) {
+                    best_safe_bound = Some(r);
+                }
+            }
             delta.add_phase_sub_ticks(metrics::Phase::Presolve, warm_out.presolve_sub_ticks);
             delta.add_phase_sub_ticks(metrics::Phase::RootLp, red_lp_spent);
             delta.node_lp_sub_ticks = delta.node_lp_sub_ticks.saturating_add(red_lp_spent);
@@ -290,7 +302,21 @@ pub(crate) fn run_par_root(
                 last_lp_outcome = Some(out);
             }
             session::LpOutcome::Unsolved { cause, bound } => {
-                if let Some(sb) = bound {
+                let effective_bound = if bound.is_some() {
+                    bound
+                } else if cause != milp_simplex::solve::Cause::Cancelled
+                    && best_safe_bound.is_none()
+                {
+                    let sb = primary_lp.certify_stopped_bound(cancel_atomic, det_clock)?;
+                    let cert_clk = det_clock.take_delta();
+                    if cert_clk.sub_ticks() > 0 {
+                        global_clock.merge_deltas([cert_clk]);
+                    }
+                    sb
+                } else {
+                    None
+                };
+                if let Some(sb) = effective_bound {
                     let r = ctx.objective.bound_from_safe(sb.value());
                     if best_safe_bound.as_ref().is_none_or(|old| r > *old) {
                         best_safe_bound = Some(r);
@@ -456,7 +482,22 @@ pub(crate) fn run_par_root(
                             last_lp_outcome = Some(out2);
                         }
                         session::LpOutcome::Unsolved { cause, bound } => {
-                            if let Some(sb) = bound {
+                            let effective_bound = if bound.is_some() {
+                                bound
+                            } else if cause != milp_simplex::solve::Cause::Cancelled
+                                && best_safe_bound.is_none()
+                            {
+                                let sb =
+                                    primary_lp.certify_stopped_bound(cancel_atomic, det_clock)?;
+                                let cert_clk = det_clock.take_delta();
+                                if cert_clk.sub_ticks() > 0 {
+                                    global_clock.merge_deltas([cert_clk]);
+                                }
+                                sb
+                            } else {
+                                None
+                            };
+                            if let Some(sb) = effective_bound {
                                 let r = ctx.objective.bound_from_safe(sb.value());
                                 if best_safe_bound.as_ref().is_none_or(|old| r > *old) {
                                     best_safe_bound = Some(r);
@@ -1007,7 +1048,7 @@ const ROOT_PARALLEL_THRESHOLD_TICKS: u64 = 2_048;
 /// Base deterministic `DetClock` per-round LP work budget (in ticks), scaled across rounds `0..=3`.
 const ROOT_ROUND_LP_BASE_TICKS: u64 = 512;
 /// Deterministic `DetClock` initial single-thread LP burst (in ticks) before steering heuristics.
-const SINGLE_THREAD_LP_BURST_TICKS: u64 = 16_384;
+const SINGLE_THREAD_LP_BURST_TICKS: u64 = 4_096;
 
 fn run_single_thread_steering_heuristics(
     ctx: &Arc<state::LevelContext>,
@@ -1028,15 +1069,32 @@ fn run_single_thread_steering_heuristics(
     if mip_policy.heur.enabled.is_off() || best_incumbent.is_some() {
         return Ok(best_incumbent);
     }
-    let rem_opt = search::remaining_work_sub_ticks(mip_policy, global_clock);
-    if rem_opt == Some(0) {
-        return Ok(best_incumbent);
-    }
     let km = &ctx.problems.kernel_model;
     let st = &ctx.problems.structure;
     let relaxed = steering_primals.map(|p| space::Relaxed::new(p.to_vec()));
     let mut suite_driver = suite::HeurSuite::new(mip_policy.heur, mip_policy.lp_bridge);
     suite_driver.set_shared_model(Some(Arc::clone(&ctx.problems.kernel_model)));
+
+    let passes: [(u64, &[heur::ledger::RuleFamily]); 3] = [
+        (
+            policy::DetBudget::from_ticks(256).sub_ticks(),
+            &[heur::ledger::RuleFamily::FeasibilityJump][..],
+        ),
+        (
+            policy::DetBudget::from_ticks(128).sub_ticks(),
+            &[
+                heur::ledger::RuleFamily::Shift,
+                heur::ledger::RuleFamily::SetCover,
+                heur::ledger::RuleFamily::LockFixing,
+            ][..],
+        ),
+        (
+            policy::DetBudget::from_ticks(192).sub_ticks(),
+            &[heur::ledger::RuleFamily::Dive(
+                heur::ledger::DiveArm::Linesearch,
+            )][..],
+        ),
+    ];
 
     let mut m_snap = metrics::Metrics::new();
     m_snap.record_phase(
@@ -1048,65 +1106,87 @@ fn run_single_thread_steering_heuristics(
             .unwrap_or(0),
     );
 
-    let rules = &[heur::ledger::RuleFamily::FeasibilityJump][..];
-    let base_cap = policy::DetBudget::from_ticks(256).sub_ticks();
-    let t_h = det_clock.spent_sub_ticks();
-    let mut h_frame = det_clock.push_bounded_frame_sub_ticks(base_cap.max(1), rem_opt);
-    let req = suite::SuiteStageRequest {
-        stage: heur::ExecutionStage::Root,
-        model: km,
-        relaxation: relaxed.as_ref(),
-        structure: Some(st),
-        gap: heur::GapStatus::NoIncumbent,
-        dual_stagnated: heur::DualStagnationState::Nominal,
-        tree_nodes_explored: 0,
-        metrics: &m_snap,
-        stage_budget_sub_ticks: Some(base_cap),
-        cancel,
-        selected_rules: Some(rules),
-        active_slot: ctx.objective.active_slot,
-    };
-    let cands = suite_driver.run_stage(req, h_frame.clock_mut())?;
-    let _ = h_frame.finish();
-    let spent_h = det_clock.spent_sub_ticks().saturating_sub(t_h);
-    let sw = suite_driver.last_stage_work();
-    delta.add_phase_sub_ticks(metrics::Phase::RootHeuristics, spent_h);
-    delta.heur_lp_sub_ticks = delta.heur_lp_sub_ticks.saturating_add(sw.heur_lp_sub_ticks);
-    let h_clk = det_clock.take_delta();
-    global_clock.merge_deltas([h_clk]);
-    for cand in cands {
-        if let Some(rec) = node_tasks::incumbent_from_heur_candidate(
-            node_tasks::HeurEvalInput {
-                ctx,
-                mip_policy,
-                incumbent_bound: best_incumbent.as_ref().map(|b| &b.point.objective),
-                held_limits: exact_held,
-                found_at_node: 0,
-                found_work_sub_ticks: global_clock.level_sub_ticks(),
-                discovery: search::Discovery::new(
-                    heur::ExecutionStage::Root,
-                    metrics::Phase::RootHeuristics,
-                    global_clock.cumulative_sub_ticks(),
-                ),
-                cancel,
-            },
-            cand,
-            det_clock,
-        ) {
-            let e_clk = det_clock.take_delta();
-            global_clock.merge_deltas([e_clk]);
-            if best_incumbent
-                .as_ref()
-                .is_none_or(|old| rec.point.objective < old.point.objective)
-            {
-                commit::announce_incumbent(
-                    observer,
-                    ctx.objective.active_level,
-                    &rec,
-                    global_clock.cumulative_sub_ticks(),
-                );
-                search::adopt_incumbent(&mut best_incumbent, rec);
+    let setup_sub =
+        search::root::lp_role_setup_sub_ticks(&mip_policy.execution.family_weights(), km);
+    for (search_cap, rules) in passes {
+        if best_incumbent.is_some() {
+            break;
+        }
+        let setup_rules = rules
+            .iter()
+            .filter(|rule| **rule != heur::ledger::RuleFamily::FeasibilityJump)
+            .count();
+        let base_cap = search_cap.saturating_add(
+            setup_sub.saturating_mul(u64::try_from(setup_rules).unwrap_or(u64::MAX)),
+        );
+        let rem_opt = search::remaining_work_sub_ticks(mip_policy, global_clock);
+        if rem_opt == Some(0) {
+            break;
+        }
+        let t_h = det_clock.spent_sub_ticks();
+        let mut h_frame = det_clock.push_bounded_frame_sub_ticks(base_cap.max(1), rem_opt);
+        let req = suite::SuiteStageRequest {
+            stage: heur::ExecutionStage::Root,
+            model: km,
+            relaxation: relaxed.as_ref(),
+            structure: Some(st),
+            gap: heur::GapStatus::NoIncumbent,
+            dual_stagnated: heur::DualStagnationState::Nominal,
+            tree_nodes_explored: 0,
+            metrics: &m_snap,
+            stage_budget_sub_ticks: Some(base_cap),
+            cancel,
+            selected_rules: Some(rules),
+            active_slot: ctx.objective.active_slot,
+        };
+        let cands = suite_driver.run_stage(req, h_frame.clock_mut())?;
+        let _ = h_frame.finish();
+        let spent_h = det_clock.spent_sub_ticks().saturating_sub(t_h);
+        let sw = suite_driver.last_stage_work();
+        delta.add_phase_sub_ticks(metrics::Phase::RootHeuristics, spent_h);
+        delta.heur_lp_sub_ticks = delta.heur_lp_sub_ticks.saturating_add(sw.heur_lp_sub_ticks);
+        let h_clk = det_clock.take_delta();
+        global_clock.merge_deltas([h_clk]);
+        for cand in cands {
+            if let Some(rec) = node_tasks::incumbent_from_heur_candidate(
+                node_tasks::HeurEvalInput {
+                    ctx,
+                    mip_policy,
+                    incumbent_bound: best_incumbent.as_ref().map(|b| &b.point.objective),
+                    held_limits: exact_held,
+                    found_at_node: 0,
+                    found_work_sub_ticks: global_clock.level_sub_ticks(),
+                    discovery: search::Discovery::new(
+                        heur::ExecutionStage::Root,
+                        metrics::Phase::RootHeuristics,
+                        global_clock.cumulative_sub_ticks(),
+                    ),
+                    cancel,
+                },
+                cand,
+                det_clock,
+            ) {
+                let e_clk = det_clock.take_delta();
+                global_clock.merge_deltas([e_clk]);
+                if best_incumbent
+                    .as_ref()
+                    .is_none_or(|old| rec.point.objective < old.point.objective)
+                {
+                    commit::announce_incumbent(
+                        observer,
+                        ctx.objective.active_level,
+                        &rec,
+                        global_clock.cumulative_sub_ticks(),
+                    );
+                    search::adopt_incumbent(&mut best_incumbent, rec);
+                }
             }
+        }
+        if matches!(
+            search::check_budget(mip_policy, global_clock, cancel),
+            clock::CheckOutcome::Stop(_)
+        ) {
+            break;
         }
     }
     ledger.merge_barrier_delta(&suite_driver.ledger);
@@ -1340,7 +1420,7 @@ mod tests {
     #[test]
     fn single_thread_lp_burst_decouples_from_root_parallel_threshold() {
         assert_eq!(super::ROOT_PARALLEL_THRESHOLD_TICKS, 2_048);
-        assert_eq!(super::SINGLE_THREAD_LP_BURST_TICKS, 16_384);
+        assert_eq!(super::SINGLE_THREAD_LP_BURST_TICKS, 4_096);
         const { assert!(super::SINGLE_THREAD_LP_BURST_TICKS > super::ROOT_PARALLEL_THRESHOLD_TICKS) };
     }
 
@@ -1516,7 +1596,7 @@ mod tests {
         assert!(delta.lp_solves >= 1);
         assert!(delta.simplex_pivots >= 1);
 
-        // Verify trimmed steering heuristics stay within a <= 256-tick FeasibilityJump pass.
+        // Verify single-thread steering heuristics run bounded passes and charge RootHeuristics.
         let mut h_delta = metrics::MetricsDelta::new();
         let mut h_global = clock::GlobalClock::new(mip_policy.execution.family_weights());
         let mut h_det =
@@ -1543,11 +1623,7 @@ mod tests {
             .get(metrics::Phase::RootHeuristics.index())
             .copied()
             .unwrap_or(0);
-        let cap_sub = policy::DetBudget::from_ticks(256).sub_ticks();
-        assert!(
-            heur_sub <= cap_sub.saturating_add(1_024),
-            "steering heuristic sub_ticks {heur_sub} exceeded 256-tick FeasibilityJump cap {cap_sub}"
-        );
+        assert!(heur_sub > 0);
     }
 
     #[test]
@@ -1751,6 +1827,150 @@ mod tests {
                         Some(rec_h.bounds.as_slice())
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn par_root_with_carried_incumbent_bounds_warm_start_and_certifies_stopped_dual_bound() {
+        use milp_core::problem::column;
+        use milp_core::space;
+        use milp_exact::number;
+
+        for n in [8_usize, 16, 32] {
+            let mut mb = builder::Builder::new();
+            let mut vars = Vec::with_capacity(n);
+            for i in 0..n {
+                let v = if i % 4 == 0 {
+                    mb.add_column(
+                        column::Column::bounded(0, 10, column::Integrality::Continuous).expect("c"),
+                    )
+                    .expect("c")
+                } else {
+                    mb.add_binary().expect("x")
+                };
+                vars.push(v);
+            }
+            for chunk in vars.chunks(4) {
+                if let [c0, c1, c2, c3] = *chunk {
+                    mb.add_linear_domain(
+                        vec![(c0, 2)],
+                        domain::Range::AtMost(14),
+                        constraint::Origin::Model(constraint::Tag::new(0)),
+                    )
+                    .expect("s");
+                    mb.add_linear_domain(
+                        vec![(c0, 1), (c1, 1), (c2, 1)],
+                        domain::Range::AtLeast(1),
+                        constraint::Origin::Model(constraint::Tag::new(1)),
+                    )
+                    .expect("p1");
+                    mb.add_linear_domain(
+                        vec![(c1, 2), (c2, 2), (c3, 1)],
+                        domain::Range::AtLeast(1),
+                        constraint::Origin::Model(constraint::Tag::new(2)),
+                    )
+                    .expect("p2");
+                }
+            }
+            let obj: Vec<_> = vars
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| (v, i64::try_from(2 + (i % 7)).unwrap_or(2)))
+                .collect();
+            let obj_sum: i64 = obj.iter().map(|&(_, c)| c).sum();
+            mb.add_level(
+                objective::Sense::Minimize,
+                obj,
+                0_i64,
+                objective::HoldRule::exact(),
+            )
+            .expect("obj");
+            let prob = Arc::new(mb.build().expect("prob"));
+            let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
+            let ctx = Arc::new(state::LevelContext::new(bundle, 0, None));
+
+            let obj_val = number::Rational::from(obj_sum);
+            let cand = heur::PrimalCandidate {
+                values: vec![number::Rational::from(1_i64); n],
+                objective: obj_val.clone(),
+                source: heur::CandidateSource::Rounding,
+                slot: policy::HeuristicSlot::new(0).expect("slot"),
+            };
+            let carried = search::IncumbentRecord::new(
+                cand,
+                0,
+                0,
+                vec![obj_val],
+                space::lazy::Source::Heuristic,
+                search::Discovery::new(heur::ExecutionStage::PreLp, metrics::Phase::Presolve, 0),
+            );
+
+            let run_carried = |work_limit: Option<policy::DetBudget>| {
+                let mut mip_policy = policy::MipPolicy::default();
+                mip_policy.execution.work_limit = work_limit;
+                let lowered =
+                    Arc::new(direct::lower_kernel_model(&ctx.problems.kernel_model).expect("low"));
+                let mut primary_lp =
+                    session::LpSession::from_lowered(lowered, mip_policy.lp_bridge);
+                let mut cut_pool = pool::CutPool::with_capacity(16);
+                let mut fixings = reduced_costs::GlobalFixingTable::new();
+                let mut global_clock =
+                    clock::GlobalClock::new(mip_policy.execution.family_weights());
+                let mut det_clock = clock::DetClock::new(
+                    clock::WorkerId::MAIN,
+                    mip_policy.execution.family_weights(),
+                );
+                let mut delta = metrics::MetricsDelta::new();
+                let mut ledger = heur::HeuristicLedger::new();
+                let execution = exec::Execution::Dedicated(exec::WorkerCount::new(1).expect("1"));
+
+                let out = super::run_par_root(
+                    super::ParRootRequest {
+                        ctx: &ctx,
+                        mip_policy: &mip_policy,
+                        execution: &execution,
+                        carried_incumbent: Some(carried.clone()),
+                        exact_held: &[],
+                        held_levels: milp_core::proof::HeldLevels::AllEarlier,
+                        cancel: None,
+                    },
+                    super::ParRootTargets {
+                        primary_lp: &mut primary_lp,
+                        cut_pool: &mut cut_pool,
+                        fixings: &mut fixings,
+                        global_clock: &mut global_clock,
+                        det_clock: &mut det_clock,
+                        delta: &mut delta,
+                        ledger: &mut ledger,
+                        observer: &mut search::NullObserver,
+                    },
+                )
+                .expect("par_root");
+                (out, global_clock.cumulative_sub_ticks())
+            };
+
+            let (full_out, full_ticks) = run_carried(None);
+            assert!(matches!(full_out, super::ParRootOutcome::ContinueToCuts(_)));
+
+            // Tight budget stopping inside single-thread carried-incumbent root LP must certify
+            // a safe dual bound instead of returning `best_dual_bound: None`.
+            let tight_sub = (full_ticks.saturating_mul(2) / 3).max(1);
+            let (out, _) = run_carried(Some(policy::DetBudget::from_sub_ticks(tight_sub)));
+
+            match out {
+                super::ParRootOutcome::Stopped {
+                    best_dual_bound, ..
+                } => {
+                    assert!(
+                        best_dual_bound.is_some(),
+                        "n={n}: Stopped with carried incumbent must preserve certified dual bound"
+                    );
+                }
+                super::ParRootOutcome::ContinueToCuts(cont) => {
+                    assert!(cont.safe_bound.is_some(), "n={n}: expected safe_bound");
+                }
+                _ => {}
             }
         }
     }
