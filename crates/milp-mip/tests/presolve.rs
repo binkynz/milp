@@ -647,7 +647,14 @@ fn probing_and_cover_continuity_ladder() {
     }
 
     let mut work_per_probe = Vec::new();
-    for &(m_switches, r_rows) in &[(10_usize, 10_usize), (24, 15), (25, 15), (30, 15), (60, 20)] {
+    for &(m_switches, r_rows) in &[
+        (10_usize, 10_usize),
+        (24, 15),
+        (25, 15),
+        (30, 15),
+        (60, 20),
+        (120, 30),
+    ] {
         let (prob, u0) = build_switch_cover_instance(m_switches, r_rows);
         let mut clk = test_clock();
         let out = presolve::Presolve::run(
@@ -737,14 +744,27 @@ fn probing_and_cover_continuity_ladder() {
         };
         let mut vclk = test_clock();
         presolve::replay::verify_replay(&prob_prefix, &recs, None, &mut vclk).unwrap();
+        assert!(
+            full_red.records.starts_with(&recs),
+            "expected strict record prefix at {pct}% ({} vs {} records)",
+            recs.len(),
+            full_red.records.len()
+        );
+        if pct >= 200 {
+            assert_eq!(
+                recs, full_red.records,
+                "expected identical record list at {pct}% budget"
+            );
+        }
     }
 
-    // Verify `probing_roi` policy toggle (`On` vs `Off`) executes cleanly and affects pacing.
-    let (prob_roi, _) = build_switch_cover_instance(30, 15);
+    // Verify `probing_roi` policy toggle (`On` vs `Off`) executes cleanly and genuinely alters pacing:
+    // 1) Yielding switch-cover problem still proves u0 == 1 under `Switch::Off`.
+    let (prob_roi, u0_roi) = build_switch_cover_instance(30, 15);
     let mut pol_roi_off = policy::PresolvePolicy::default();
     pol_roi_off.probing_roi = policy::Switch::Off;
     let mut clk_roi_off = test_clock();
-    let _ = presolve::Presolve::run(
+    let presolve::record::Outcome::Reduced(red_off) = presolve::Presolve::run(
         &prob_roi,
         pol_roi_off,
         space::Acceptance::Every,
@@ -752,7 +772,98 @@ fn probing_and_cover_continuity_ladder() {
         None,
         &mut clk_roi_off,
     )
+    .unwrap() else {
+        panic!("expected Reduced on switch-cover instance with probing_roi = Off");
+    };
+    assert!(
+        red_off.records.iter().any(|r| {
+            matches!(
+                r,
+                presolve::record::Record::ColumnFixed {
+                    column,
+                    value: 1,
+                    ..
+                } if *column == u0_roi
+            )
+        }),
+        "expected u0 forced to 1 even when probing_roi = Switch::Off"
+    );
+    let mut vclk_off = test_clock();
+    presolve::replay::verify_replay(&prob_roi, &red_off.records, None, &mut vclk_off).unwrap();
+
+    // 2) High-yield probing gadget ladder: adaptive `probing_roi = Switch::On` expands its ROI
+    // ceiling above the static 0.75x cap of `Switch::Off`, tightening strictly more bounds.
+    let mut b_yield = problem::builder::Builder::new();
+    let mut obj_yield = Vec::new();
+    for i in 0..450_usize {
+        let bin_i = b_yield.add_binary().unwrap();
+        let origin = model_origin(u32::try_from(i).unwrap());
+        obj_yield.push((bin_i, 1));
+        for _k in 0..8_usize {
+            let cont_ik = b_yield.add_integer(0, 20).unwrap();
+            b_yield
+                .add_linear_domain(
+                    vec![(bin_i, 10), (cont_ik, 1)],
+                    domain::Range::AtLeast(10),
+                    origin,
+                )
+                .unwrap();
+            b_yield
+                .add_linear_domain(
+                    vec![(bin_i, -10), (cont_ik, 1)],
+                    domain::Range::AtLeast(0),
+                    origin,
+                )
+                .unwrap();
+            obj_yield.push((cont_ik, 1));
+        }
+    }
+    b_yield.objective(obj_yield).unwrap();
+    let prob_yield = b_yield.build().unwrap();
+
+    let mut clk_yield_on = test_clock();
+    let out_on = presolve::Presolve::run(
+        &prob_yield,
+        policy::PresolvePolicy::default(),
+        space::Acceptance::Every,
+        None,
+        None,
+        &mut clk_yield_on,
+    )
     .unwrap();
+    let mut pol_yield_off = policy::PresolvePolicy::default();
+    pol_yield_off.probing_roi = policy::Switch::Off;
+    let mut clk_yield_off = test_clock();
+    let out_off = presolve::Presolve::run(
+        &prob_yield,
+        pol_yield_off,
+        space::Acceptance::Every,
+        None,
+        None,
+        &mut clk_yield_off,
+    )
+    .unwrap();
+    let counts_on = match out_on {
+        presolve::record::Outcome::Reduced(r) => r.counts,
+        presolve::record::Outcome::Stopped(s) => s.partial.counts,
+        presolve::record::Outcome::Unchanged { counts, .. } => counts,
+        other => panic!("unexpected probing_roi = On outcome: {other:?}"),
+    };
+    let counts_off = match out_off {
+        presolve::record::Outcome::Reduced(r) => r.counts,
+        presolve::record::Outcome::Stopped(s) => s.partial.counts,
+        presolve::record::Outcome::Unchanged { counts, .. } => counts,
+        other => panic!("unexpected probing_roi = Off outcome: {other:?}"),
+    };
+    assert!(
+        counts_on.bounds_tightened > counts_off.bounds_tightened
+            || counts_on.columns_probed > counts_off.columns_probed,
+        "expected adaptive probing_roi = On (probed={}, tightened={}) to outperform static Off (probed={}, tightened={})",
+        counts_on.columns_probed,
+        counts_on.bounds_tightened,
+        counts_off.columns_probed,
+        counts_off.bounds_tightened,
+    );
 }
 
 #[test]
@@ -1030,13 +1141,25 @@ fn aggregate_min_fill_dynamism_continuity() {
             &mut pclk,
         )
         .unwrap();
-        if let presolve::record::Outcome::Reduced(red) = out {
-            let mut vclk = test_clock();
-            presolve::replay::verify_replay(&prob, &red.records, None, &mut vclk).unwrap();
-        }
+        let presolve::record::Outcome::Reduced(red) = out else {
+            panic!("len={len}: expected Reduced outcome");
+        };
+        let v0 = vars.first().copied().unwrap();
+        assert!(
+            red.records.iter().any(|r| {
+                matches!(
+                    r,
+                    presolve::record::Record::Substituted { column, .. } if *column == v0
+                )
+            }),
+            "len={len}: expected vars[0] eliminated by equality substitution"
+        );
+        let mut vclk = test_clock();
+        presolve::replay::verify_replay(&prob, &red.records, None, &mut vclk).unwrap();
     }
 
-    // Part B: Dynamism guard (`aggregate_max_dynamism`) & cumulative fill budget (`aggregate_fill_per_mille`).
+    // Part B: Dynamism guard (`aggregate_max_dynamism`), full chain collapse, implied-free before
+    // positive-fill ordering, and explicit positive-fill (`net_fill > 0`) budget gating.
     let mut b_dyn = problem::builder::Builder::new();
     let h = b_dyn
         .add_column(
@@ -1132,6 +1255,161 @@ fn aggregate_min_fill_dynamism_continuity() {
         ws_d2.eliminated.first().copied().unwrap_or(false),
         "raising aggregate_max_dynamism above 10_000_000 must allow pivot h"
     );
+
+    // Part C: Equality chain collapse, zero/negative-fill-before-positive-fill ordering, and
+    // explicit positive-fill (`net_fill > 0`) budget gating.
+    let mut b_fill = problem::builder::Builder::new();
+    let x_pos = b_fill
+        .add_column(
+            problem::column::Column::sided(
+                problem::column::Side::Free,
+                problem::column::Side::Free,
+                problem::column::Integrality::Integer,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let q1 = b_fill.add_integer(0, 10).unwrap();
+    let q2 = b_fill.add_integer(0, 10).unwrap();
+    let q3 = b_fill.add_integer(0, 10).unwrap();
+    // Positive-fill equality on `x_pos`: row len = 4, total degree of `x_pos` = 9 ->
+    // net_fill = (4 - 1)*(9 - 1) - (4 + 8) = +12 > 0, exceeding the -5 nnz saved by the chain.
+    b_fill
+        .add_linear_domain(
+            vec![(x_pos, 1), (q1, 1), (q2, 1), (q3, 1)],
+            domain::Range::Equal(10),
+            model_origin(10),
+        )
+        .unwrap();
+    for k in 0..8_u32 {
+        let slack_k = b_fill.add_integer(0, 20).unwrap();
+        b_fill
+            .add_linear_domain(
+                vec![(x_pos, 1), (slack_k, 1), (q1, 1)],
+                domain::Range::AtLeast(i64::from(k) + 1),
+                model_origin(11 + k),
+            )
+            .unwrap();
+    }
+    // Coupled 3-step zero/negative-fill equality chain: c1 -> c2 -> c3 -> q2 (all free).
+    let chain: Vec<_> = (0..3)
+        .map(|_| {
+            b_fill
+                .add_column(
+                    problem::column::Column::sided(
+                        problem::column::Side::Free,
+                        problem::column::Side::Free,
+                        problem::column::Integrality::Integer,
+                    )
+                    .unwrap(),
+                )
+                .unwrap()
+        })
+        .collect();
+    let [c0, c1, c2] = chain.as_slice() else {
+        panic!("expected 3 chain variables");
+    };
+    b_fill
+        .add_linear_domain(
+            vec![(*c0, 1), (*c1, -1)],
+            domain::Range::Equal(0),
+            model_origin(20),
+        )
+        .unwrap();
+    b_fill
+        .add_linear_domain(
+            vec![(*c1, 1), (*c2, -1)],
+            domain::Range::Equal(1),
+            model_origin(21),
+        )
+        .unwrap();
+    b_fill
+        .add_linear_domain(
+            vec![(*c2, 1), (q2, -1)],
+            domain::Range::Equal(2),
+            model_origin(22),
+        )
+        .unwrap();
+    b_fill.objective(vec![(q1, 1), (q2, 2), (q3, 3)]).unwrap();
+    let prob_fill = b_fill.build().unwrap();
+
+    // `aggregate_fill_per_mille = 0` collapses the entire zero-fill chain while blocking `x_pos`.
+    let mut clk_f0 = test_clock();
+    let mut ws_f0 =
+        presolve::working::Working::from_problem(&prob_fill, None, &mut clk_f0).unwrap();
+    presolve::aggregate::substitute_equalities_min_fill(
+        &mut ws_f0,
+        space::Acceptance::Every,
+        policy::PerMille::const_clamped(0),
+        policy::PositiveU64::const_new(1_000_000),
+        None,
+        &mut clk_f0,
+    )
+    .unwrap();
+    for (step, &c_id) in chain.iter().enumerate() {
+        assert!(
+            ws_f0.eliminated.get(c_id.slot()).copied().unwrap_or(false),
+            "chain node {step} must collapse under fill_per_mille = 0"
+        );
+    }
+    assert!(
+        !ws_f0.eliminated.get(x_pos.slot()).copied().unwrap_or(true),
+        "positive-fill pivot x_pos must be blocked under aggregate_fill_per_mille = 0"
+    );
+
+    // `aggregate_fill_per_mille = 500` pops all non-positive chain substitutions BEFORE positive-fill `x_pos`.
+    let mut clk_f500 = test_clock();
+    let mut ws_f500 =
+        presolve::working::Working::from_problem(&prob_fill, None, &mut clk_f500).unwrap();
+    presolve::aggregate::substitute_equalities_min_fill(
+        &mut ws_f500,
+        space::Acceptance::Every,
+        policy::PerMille::const_clamped(500),
+        policy::PositiveU64::const_new(1_000_000),
+        None,
+        &mut clk_f500,
+    )
+    .unwrap();
+    assert!(
+        ws_f500
+            .eliminated
+            .get(x_pos.slot())
+            .copied()
+            .unwrap_or(false),
+        "positive-fill pivot x_pos must be eliminated under aggregate_fill_per_mille = 500"
+    );
+    let pos_x = ws_f500
+        .records
+        .iter()
+        .position(|r| {
+            matches!(
+                r,
+                presolve::record::Record::Substituted { column, .. } if *column == x_pos
+            )
+        })
+        .expect("x_pos must emit Substituted record");
+    let chain_substs: Vec<_> = ws_f500
+        .records
+        .iter()
+        .enumerate()
+        .filter_map(|(pos, r)| match r {
+            presolve::record::Record::Substituted { column, .. } if chain.contains(column) => {
+                Some(pos)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        chain_substs.len(),
+        chain.len(),
+        "expected every chain link to collapse via Substituted"
+    );
+    assert!(
+        chain_substs.iter().all(|&p| p < pos_x),
+        "all zero/negative-fill chain links ({chain_substs:?}) must pop before positive-fill x_pos ({pos_x})"
+    );
+    let mut vclk_fill = test_clock();
+    presolve::replay::verify_replay(&prob_fill, &ws_f500.records, None, &mut vclk_fill).unwrap();
 }
 
 #[test]

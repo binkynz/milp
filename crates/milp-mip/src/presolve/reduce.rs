@@ -23,7 +23,7 @@ use crate::policy;
 
 const MAX_SUBSTITUTE_FILL: i128 = 12;
 const MAX_SCALED_SUBSTITUTE_FILL: i128 = 8;
-const MAX_PIVOT_DENOM: i64 = 64;
+pub(super) const MAX_PIVOT_DENOM: i64 = 64;
 const MAX_FOLD_DEGREE: usize = 2;
 
 /// Runs Savelsbergh unit-span coefficient tightening on open linear constraints
@@ -402,6 +402,26 @@ impl LiveDegreeMemo {
         }
         deg
     }
+
+    pub(super) fn degree_metered(
+        &mut self,
+        ws: &working::Working,
+        idx: usize,
+        slot: u32,
+        clock: &mut clock::DetClock,
+    ) -> usize {
+        if self.stamps.get(idx) == Some(&self.epoch)
+            && let Some(&deg) = self.degrees.get(idx)
+        {
+            return deg;
+        }
+        let inc_len = ws.row_inc.get(idx).map_or(0, Vec::len);
+        clock.record(
+            clock::CounterFamily::Detection,
+            u64::try_from(inc_len.div_ceil(8).max(1)).unwrap_or(1),
+        );
+        self.degree(ws, idx, slot)
+    }
 }
 
 /// Counts the live rows on the incidence list of column `idx` holding a nonzero coefficient.
@@ -417,27 +437,216 @@ fn live_degree(ws: &working::Working, idx: usize, slot: u32) -> usize {
     })
 }
 
-pub(super) fn is_implied_free_with_incident_witnesses(
+pub(super) fn pivot_implied_free_sides_from_rest_span(
+    bounds: domain::Bounds,
+    open: math::Open,
+    a_k: i64,
+    rhs_eq: i128,
+    rest_span: math::Span,
+    all_int: bool,
+) -> (bool, bool) {
+    if open.lower_open && open.upper_open {
+        return (true, true);
+    }
+    let a = i128::from(a_k);
+    if a == 0 {
+        return (false, false);
+    }
+    let (num_min, num_max, open_min, open_max) = if a > 0 {
+        (
+            rhs_eq.checked_sub(rest_span.most),
+            rhs_eq.checked_sub(rest_span.least),
+            rest_span.open_most > 0,
+            rest_span.open_least > 0,
+        )
+    } else {
+        (
+            rhs_eq.checked_sub(rest_span.least),
+            rhs_eq.checked_sub(rest_span.most),
+            rest_span.open_least > 0,
+            rest_span.open_most > 0,
+        )
+    };
+    let (Some(num_min), Some(num_max)) = (num_min, num_max) else {
+        return (false, false);
+    };
+
+    let lo_ok = if open.lower_open {
+        true
+    } else if open_min {
+        false
+    } else if all_int {
+        math::RowMath::ceil_div(num_min, a)
+            .is_some_and(|imp_lo| imp_lo >= i128::from(bounds.lower()))
+    } else {
+        // For continuous pivots (or mixed integer/continuous rows), `num / a >= b.lower()` must
+        // hold without integer rounding (`ceil_div` would falsely accept e.g. `-0.5 >= 0`).
+        a.checked_mul(i128::from(bounds.lower()))
+            .is_some_and(|prod_lo| {
+                if a > 0 {
+                    num_min >= prod_lo
+                } else {
+                    num_min <= prod_lo
+                }
+            })
+    };
+
+    let hi_ok = if open.upper_open {
+        true
+    } else if open_max {
+        false
+    } else if all_int {
+        math::RowMath::floor_div(num_max, a)
+            .is_some_and(|imp_hi| imp_hi <= i128::from(bounds.upper()))
+    } else {
+        a.checked_mul(i128::from(bounds.upper()))
+            .is_some_and(|prod_hi| {
+                if a > 0 {
+                    num_max <= prod_hi
+                } else {
+                    num_max >= prod_hi
+                }
+            })
+    };
+
+    (lo_ok, hi_ok)
+}
+
+pub(super) fn has_incident_witnesses_metered(
     ws: &working::Working,
     pivot_row_idx: usize,
-    formula: &working::Formula,
-    col_idx: usize,
+    col_slot: u32,
+    init_sides: (bool, bool),
+    row_span_cache: &mut Vec<Option<Option<math::Span>>>,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
 ) -> bool {
+    let (mut lo_ok, mut hi_ok) = init_sides;
+    if lo_ok && hi_ok {
+        return true;
+    }
+    let col_idx = col_slot as usize;
     let (Some(&bounds), Some(&open)) = (ws.boxes.get(col_idx), ws.opens.get(col_idx)) else {
         return false;
     };
-    if is_implied_free_with_witness(ws, formula, bounds, open, None) {
-        return true;
+    let Some(inc) = ws.row_inc.get(col_idx) else {
+        return false;
+    };
+
+    let mut skipped_batch = 0_usize;
+    for &w_idx in inc {
+        if w_idx == pivot_row_idx {
+            continue;
+        }
+        let Some(row) = ws.rows.get(w_idx) else {
+            continue;
+        };
+        if !row.live || row.guard != working::Guard::Open || row.shadow_of_indicator.is_some() {
+            skipped_batch = skipped_batch.saturating_add(1);
+            if skipped_batch >= 16 {
+                clock.record(
+                    clock::CounterFamily::Detection,
+                    u64::try_from(skipped_batch.div_ceil(8)).unwrap_or(1),
+                );
+                skipped_batch = 0;
+                if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+                    return false;
+                }
+            }
+            continue;
+        }
+        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+            if skipped_batch > 0 {
+                clock.record(
+                    clock::CounterFamily::Detection,
+                    u64::try_from(skipped_batch.div_ceil(8)).unwrap_or(1),
+                );
+            }
+            return false;
+        }
+
+        let coeff = row_coeff(&row.terms, col_slot);
+        if coeff == 0 {
+            skipped_batch = skipped_batch.saturating_add(1);
+            continue;
+        }
+        clock.record(clock::CounterFamily::Detection, 1);
+
+        let rest_opt = cached_row_span(ws, w_idx, row_span_cache, clock)
+            .and_then(|span| span.without_term(coeff, bounds, open));
+        if let Some(rest_span) = rest_opt {
+            if !lo_ok
+                && row_implies_column_side_from_rest(
+                    row,
+                    coeff,
+                    domain::Side::Lower,
+                    bounds.lower(),
+                    rest_span,
+                )
+            {
+                lo_ok = true;
+            }
+            if !hi_ok
+                && row_implies_column_side_from_rest(
+                    row,
+                    coeff,
+                    domain::Side::Upper,
+                    bounds.upper(),
+                    rest_span,
+                )
+            {
+                hi_ok = true;
+            }
+        } else {
+            // Span overflow fallback keeps the slower O(row_len) scan explicitly charged.
+            clock.record(
+                clock::CounterFamily::Detection,
+                u64::try_from(row.terms.len().div_ceil(8).max(1)).unwrap_or(1),
+            );
+            if !lo_ok
+                && row_implies_column_side(
+                    row,
+                    col_slot,
+                    domain::Side::Lower,
+                    bounds.lower(),
+                    &ws.boxes,
+                    &ws.opens,
+                )
+            {
+                lo_ok = true;
+            }
+            if !hi_ok
+                && row_implies_column_side(
+                    row,
+                    col_slot,
+                    domain::Side::Upper,
+                    bounds.upper(),
+                    &ws.boxes,
+                    &ws.opens,
+                )
+            {
+                hi_ok = true;
+            }
+        }
+
+        if lo_ok && hi_ok {
+            if skipped_batch > 0 {
+                clock.record(
+                    clock::CounterFamily::Detection,
+                    u64::try_from(skipped_batch.div_ceil(8)).unwrap_or(1),
+                );
+            }
+            return true;
+        }
     }
 
-    ws.row_inc.get(col_idx).is_some_and(|inc| {
-        inc.iter().any(|&w_idx| {
-            w_idx != pivot_row_idx
-                && ws.rows.get(w_idx).is_some_and(|row| {
-                    is_implied_free_with_witness(ws, formula, bounds, open, Some(row))
-                })
-        })
-    })
+    if skipped_batch > 0 {
+        clock.record(
+            clock::CounterFamily::Detection,
+            u64::try_from(skipped_batch.div_ceil(8)).unwrap_or(1),
+        );
+    }
+    false
 }
 
 pub(super) fn is_zero_cost(ws: &working::Working, slot: u32) -> bool {
@@ -446,6 +655,7 @@ pub(super) fn is_zero_cost(ws: &working::Working, slot: u32) -> bool {
         .all(|obj| obj.terms.get(&slot).copied().unwrap_or(0) == 0)
 }
 
+#[cfg(test)]
 pub(super) fn pivot_implied_free(
     ws: &working::Working,
     slot: u32,
@@ -467,27 +677,6 @@ pub(super) fn pivot_implied_free(
     let Some(rest_span) = math::Span::over(&rest, &ws.boxes, &ws.opens) else {
         return false;
     };
-    let a = i128::from(a_k);
-
-    let (num_min, num_max, open_min, open_max) = if a > 0 {
-        (
-            rhs_eq.checked_sub(rest_span.most),
-            rhs_eq.checked_sub(rest_span.least),
-            rest_span.open_most > 0,
-            rest_span.open_least > 0,
-        )
-    } else {
-        (
-            rhs_eq.checked_sub(rest_span.least),
-            rhs_eq.checked_sub(rest_span.most),
-            rest_span.open_least > 0,
-            rest_span.open_most > 0,
-        )
-    };
-    let (Some(num_min), Some(num_max)) = (num_min, num_max) else {
-        return false;
-    };
-
     let rest_all_int = rest.iter().all(|&(s, c)| {
         c == 0
             || ws
@@ -496,49 +685,14 @@ pub(super) fn pivot_implied_free(
                 .copied()
                 .is_some_and(|k| matches!(k, problem::column::Integrality::Integer))
     });
-
-    let lo_ok = if o.lower_open {
-        true
-    } else if open_min {
-        false
-    } else if pivot_is_int && rest_all_int {
-        let Some(imp_lo) = math::RowMath::ceil_div(num_min, a) else {
-            return false;
-        };
-        imp_lo >= i128::from(b.lower())
-    } else {
-        // For continuous pivots (or mixed integer/continuous rows), `num / a >= b.lower()` must
-        // hold without integer rounding (`ceil_div` would falsely accept e.g. `-0.5 >= 0`).
-        let Some(prod_lo) = a.checked_mul(i128::from(b.lower())) else {
-            return false;
-        };
-        if a > 0 {
-            num_min >= prod_lo
-        } else {
-            num_min <= prod_lo
-        }
-    };
-
-    let hi_ok = if o.upper_open {
-        true
-    } else if open_max {
-        false
-    } else if pivot_is_int && rest_all_int {
-        let Some(imp_hi) = math::RowMath::floor_div(num_max, a) else {
-            return false;
-        };
-        imp_hi <= i128::from(b.upper())
-    } else {
-        let Some(prod_hi) = a.checked_mul(i128::from(b.upper())) else {
-            return false;
-        };
-        if a > 0 {
-            num_max <= prod_hi
-        } else {
-            num_max >= prod_hi
-        }
-    };
-
+    let (lo_ok, hi_ok) = pivot_implied_free_sides_from_rest_span(
+        b,
+        o,
+        a_k,
+        rhs_eq,
+        rest_span,
+        pivot_is_int && rest_all_int,
+    );
     lo_ok && hi_ok
 }
 
@@ -1250,8 +1404,8 @@ fn row_implies_column_side(
     let mut target_coeff: Option<i64> = None;
     let mut rest_min = 0_i128;
     let mut rest_max = 0_i128;
-    let mut open_min = 0_u32;
-    let mut open_max = 0_u32;
+    let mut open_min = 0_usize;
+    let mut open_max = 0_usize;
 
     for &(slot, coeff) in &row.terms {
         if slot == col_slot {
@@ -1320,23 +1474,47 @@ fn row_implies_column_side(
         }
     }
 
-    let Some(a_k) = target_coeff.map(i128::from) else {
+    let Some(a_k) = target_coeff else {
         return false;
     };
+    let rest_span = math::Span {
+        least: rest_min,
+        most: rest_max,
+        open_least: open_min,
+        open_most: open_max,
+    };
+    row_implies_column_side_from_rest(row, a_k, side, bound, rest_span)
+}
+
+fn row_implies_column_side_from_rest(
+    row: &working::WorkingRow,
+    coeff: i64,
+    side: domain::Side,
+    bound: i64,
+    rest_span: math::Span,
+) -> bool {
+    if !row.live || row.guard != working::Guard::Open || row.shadow_of_indicator.is_some() {
+        return false;
+    }
+    if coeff == 0 {
+        return false;
+    }
+    let a_k = i128::from(coeff);
     let bound_i = i128::from(bound);
     match side {
         domain::Side::Lower => {
             if a_k > 0 {
-                open_max == 0
+                rest_span.open_most == 0
                     && row.lower.is_some_and(|l| {
-                        l.checked_sub(rest_max)
+                        l.checked_sub(rest_span.most)
                             .zip(a_k.checked_mul(bound_i))
                             .is_some_and(|(lhs, rhs)| lhs >= rhs)
                     })
             } else {
-                open_min == 0
+                rest_span.open_least == 0
                     && row.upper.is_some_and(|u| {
-                        rest_min
+                        rest_span
+                            .least
                             .checked_sub(u)
                             .zip(
                                 a_k.checked_neg()
@@ -1348,16 +1526,17 @@ fn row_implies_column_side(
         }
         domain::Side::Upper => {
             if a_k > 0 {
-                open_min == 0
+                rest_span.open_least == 0
                     && row.upper.is_some_and(|u| {
-                        u.checked_sub(rest_min)
+                        u.checked_sub(rest_span.least)
                             .zip(a_k.checked_mul(bound_i))
                             .is_some_and(|(lhs, rhs)| lhs <= rhs)
                     })
             } else {
-                open_max == 0
+                rest_span.open_most == 0
                     && row.lower.is_some_and(|l| {
-                        rest_max
+                        rest_span
+                            .most
                             .checked_sub(l)
                             .zip(
                                 a_k.checked_neg()
@@ -1587,6 +1766,35 @@ pub fn fix_dominated_cols(
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Result<bool, record::Contradiction> {
+    fix_dominated_cols_with_policy(ws, acceptance, policy::Switch::On, cancel, clock)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DomStep {
+    NoFix,
+    Fixed,
+    Stop,
+}
+
+struct DomPacing<'a> {
+    eligible: &'a mut [bool],
+    row_span_cache: &'a mut Vec<Option<Option<math::Span>>>,
+    row_stamp: &'a mut Vec<u32>,
+    cur_stamp: &'a mut u32,
+    dom_base_wu: u64,
+    start_sub: u64,
+    cols_checked: u64,
+    dom_fixed: u128,
+    probing_roi: policy::Switch,
+}
+
+pub(crate) fn fix_dominated_cols_with_policy(
+    ws: &mut working::Working,
+    acceptance: space::Acceptance,
+    probing_roi: policy::Switch,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> Result<bool, record::Contradiction> {
     if matches!(acceptance, space::Acceptance::Refusing) {
         return Ok(false);
     }
@@ -1596,28 +1804,69 @@ pub fn fix_dominated_cols(
         .saturating_add(u64::try_from(num_cols).unwrap_or(0))
         .max(1_024);
     let start_sub = clock.spent_sub_ticks();
-    let mut cols_checked = 0_u64;
-    let mut dom_fixed = 0_u128;
+    let mut progress = false;
+
+    let mut eligible = vec![false; num_cols];
+    let mut elig_work = 0_usize;
+    for (idx, flag) in eligible.iter_mut().enumerate() {
+        *flag = is_col_eligible_for_dominance(ws, idx);
+        let inc_work = ws.ind_lit_inc.get(idx).map_or(0, Vec::len)
+            + ws.ind_pay_inc.get(idx).map_or(0, Vec::len)
+            + ws.card_inc.get(idx).map_or(0, Vec::len);
+        elig_work = elig_work.saturating_add(1).saturating_add(inc_work);
+        if elig_work >= 64 {
+            clock.record(
+                clock::CounterFamily::Detection,
+                u64::try_from(elig_work.div_ceil(8)).unwrap_or(1),
+            );
+            elig_work = 0;
+            if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+                return Ok(progress);
+            }
+        }
+    }
+    if elig_work > 0 {
+        clock.record(
+            clock::CounterFamily::Detection,
+            u64::try_from(elig_work.div_ceil(8)).unwrap_or(1),
+        );
+    }
 
     let mut row_stamp = vec![0_u32; ws.rows.len()];
     let mut cur_stamp = 0_u32;
     let mut row_span_cache: Vec<Option<Option<math::Span>>> = vec![None; ws.rows.len()];
-    let mut progress = false;
+    let mut pacing = DomPacing {
+        eligible: &mut eligible,
+        row_span_cache: &mut row_span_cache,
+        row_stamp: &mut row_stamp,
+        cur_stamp: &mut cur_stamp,
+        dom_base_wu,
+        start_sub,
+        cols_checked: 0,
+        dom_fixed: 0,
+        probing_roi,
+    };
 
     for c_i in 0..num_cols {
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             return Ok(progress);
         }
         let spent_wu = clock::DetClock::sub_ticks_to_work_units(
-            clock.spent_sub_ticks().saturating_sub(start_sub),
+            clock.spent_sub_ticks().saturating_sub(pacing.start_sub),
         );
-        if !math::roi_budget_allows(spent_wu, dom_base_wu, cols_checked, dom_fixed, true) {
+        if !math::roi_budget_allows(
+            spent_wu,
+            pacing.dom_base_wu,
+            pacing.cols_checked,
+            pacing.dom_fixed,
+            pacing.probing_roi.is_on(),
+        ) {
             return Ok(progress);
         }
         let Ok(col_i) = u32::try_from(c_i) else {
             break;
         };
-        if !is_col_eligible_for_dominance(ws, c_i) {
+        if !pacing.eligible.get(c_i).copied().unwrap_or(false) {
             continue;
         }
         let (Some(&b_i), Some(&o_i), Some(&k_i)) =
@@ -1628,229 +1877,183 @@ pub fn fix_dominated_cols(
         if o_i.lower_open && o_i.upper_open {
             continue;
         }
-        cols_checked = cols_checked.saturating_add(1);
+        pacing.cols_checked = pacing.cols_checked.saturating_add(1);
 
-        let inc_len = ws.row_inc.get(c_i).map_or(0, Vec::len);
-        clock.record(
-            clock::CounterFamily::Detection,
-            u64::try_from(inc_len.div_ceil(8).max(1)).unwrap_or(1),
-        );
+        let Some(locking) = find_shortest_locking_rows_metered(ws, c_i, col_i, cancel, clock)
+        else {
+            return Ok(progress);
+        };
 
-        let locking = find_shortest_locking_rows(ws, c_i, col_i);
-
-        // Decreasing `i` (`x_i -> x_i - d`, `x_j -> x_j + d`): requires finite lower bound on `i`
-        // and either open upper bound on dominator `j` or linear row certificate proving `x_i + x_j <= u_j + l_i`.
-        let mut fixed_dom = false;
-        if !o_i.lower_open
-            && let Some((lock_r, a_i)) = locking.down
-        {
-            let lock_terms = ws
-                .rows
-                .get(lock_r)
-                .map(|r| r.terms.clone())
-                .unwrap_or_default();
-            let lock_bounds = ws.rows.get(lock_r).map(|r| {
-                (
-                    r.lower,
-                    r.upper,
-                    r.guard == working::Guard::Protected || r.shadow_of_indicator.is_some(),
-                )
-            });
-            if let Some((r_lo, r_hi, r_prot)) = lock_bounds {
-                for &(col_j, a_j) in &lock_terms {
-                    if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
-                        return Ok(progress);
-                    }
-                    if col_j == col_i || a_j == 0 {
-                        continue;
-                    }
-                    let c_j = col_j as usize;
-                    if !is_col_eligible_for_dominance(ws, c_j) {
-                        continue;
-                    }
-                    let (Some(&b_j), Some(&o_j), Some(&k_j)) =
-                        (ws.boxes.get(c_j), ws.opens.get(c_j), ws.kinds.get(c_j))
-                    else {
-                        continue;
-                    };
-                    if matches!(k_i, problem::column::Integrality::Continuous)
-                        && matches!(k_j, problem::column::Integrality::Integer)
-                    {
-                        continue;
-                    }
-                    if !row_delta_compatible(
-                        r_lo,
-                        r_hi,
-                        r_prot,
-                        a_i,
-                        a_j,
-                        DominanceShift::DecreaseFirst,
-                    ) {
-                        continue;
-                    }
-                    if !dominates_all_objectives(ws, col_j, col_i) {
-                        continue;
-                    }
-                    if !dominator_upper_headroom_ok(
-                        ws,
-                        col_i,
-                        b_i.lower(),
-                        k_i,
-                        col_j,
-                        b_j,
-                        o_j,
-                        k_j,
-                        &mut row_span_cache,
-                        clock,
-                    ) {
-                        continue;
-                    }
-                    if shift_dominates(
-                        ws,
-                        col_i,
-                        col_j,
-                        DominanceShift::DecreaseFirst,
-                        &mut row_stamp,
-                        &mut cur_stamp,
-                        clock,
-                    ) {
-                        let target = b_i.lower();
-                        match ws.fix_column(col_i, target, record::Fixing::Dual, None) {
-                            working::BoundUpdate::Infeasible => {
-                                return Err(ws.contradiction.clone().unwrap_or(
-                                    record::Contradiction::Column {
-                                        column: problem::column::Id::new(col_i),
-                                        row: None,
-                                    },
-                                ));
-                            }
-                            working::BoundUpdate::Updated => {
-                                invalidate_incident_row_spans(ws, c_i, &mut row_span_cache);
-                                ws.dominated.push((col_i, target));
-                                ws.records.push(record::Record::ColumnDominated {
-                                    column: problem::column::Id::new(col_i),
-                                    value: target,
-                                });
-                                dom_fixed = dom_fixed.saturating_add(100);
-                                progress = true;
-                                fixed_dom = true;
-                            }
-                            working::BoundUpdate::Unchanged => {}
-                        }
-                        break;
-                    }
+        for (shift, target_opt, lock_opt) in [
+            (
+                DominanceShift::DecreaseFirst,
+                (!o_i.lower_open).then_some(b_i.lower()),
+                locking.down,
+            ),
+            (
+                DominanceShift::IncreaseFirst,
+                (!o_i.upper_open).then_some(b_i.upper()),
+                locking.up,
+            ),
+        ] {
+            let (Some(target), Some(lock)) = (target_opt, lock_opt) else {
+                continue;
+            };
+            match try_dominate_direction(
+                ws,
+                (col_i, target, k_i),
+                shift,
+                lock,
+                &mut pacing,
+                cancel,
+                clock,
+            )? {
+                DomStep::Fixed => {
+                    progress = true;
+                    break;
                 }
-            }
-        }
-        if fixed_dom {
-            continue;
-        }
-
-        // Increasing `i` (`x_i -> x_i + d`, `x_j -> x_j - d`): requires finite upper bound on `i`
-        // and either open lower bound on dominator `j` or linear row certificate proving `x_i + x_j >= l_j + u_i`.
-        if !o_i.upper_open
-            && let Some((lock_r, a_i)) = locking.up
-        {
-            let lock_terms = ws
-                .rows
-                .get(lock_r)
-                .map(|r| r.terms.clone())
-                .unwrap_or_default();
-            let lock_bounds = ws.rows.get(lock_r).map(|r| {
-                (
-                    r.lower,
-                    r.upper,
-                    r.guard == working::Guard::Protected || r.shadow_of_indicator.is_some(),
-                )
-            });
-            if let Some((r_lo, r_hi, r_prot)) = lock_bounds {
-                for &(col_j, a_j) in &lock_terms {
-                    if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
-                        return Ok(progress);
-                    }
-                    if col_j == col_i || a_j == 0 {
-                        continue;
-                    }
-                    let c_j = col_j as usize;
-                    if !is_col_eligible_for_dominance(ws, c_j) {
-                        continue;
-                    }
-                    let (Some(&b_j), Some(&o_j), Some(&k_j)) =
-                        (ws.boxes.get(c_j), ws.opens.get(c_j), ws.kinds.get(c_j))
-                    else {
-                        continue;
-                    };
-                    if matches!(k_i, problem::column::Integrality::Continuous)
-                        && matches!(k_j, problem::column::Integrality::Integer)
-                    {
-                        continue;
-                    }
-                    if !row_delta_compatible(
-                        r_lo,
-                        r_hi,
-                        r_prot,
-                        a_i,
-                        a_j,
-                        DominanceShift::IncreaseFirst,
-                    ) {
-                        continue;
-                    }
-                    if !dominates_all_objectives(ws, col_i, col_j) {
-                        continue;
-                    }
-                    if !dominator_lower_headroom_ok(
-                        ws,
-                        col_i,
-                        b_i.upper(),
-                        k_i,
-                        col_j,
-                        b_j,
-                        o_j,
-                        k_j,
-                        &mut row_span_cache,
-                        clock,
-                    ) {
-                        continue;
-                    }
-                    if shift_dominates(
-                        ws,
-                        col_i,
-                        col_j,
-                        DominanceShift::IncreaseFirst,
-                        &mut row_stamp,
-                        &mut cur_stamp,
-                        clock,
-                    ) {
-                        let target = b_i.upper();
-                        match ws.fix_column(col_i, target, record::Fixing::Dual, None) {
-                            working::BoundUpdate::Infeasible => {
-                                return Err(ws.contradiction.clone().unwrap_or(
-                                    record::Contradiction::Column {
-                                        column: problem::column::Id::new(col_i),
-                                        row: None,
-                                    },
-                                ));
-                            }
-                            working::BoundUpdate::Updated => {
-                                invalidate_incident_row_spans(ws, c_i, &mut row_span_cache);
-                                ws.dominated.push((col_i, target));
-                                ws.records.push(record::Record::ColumnDominated {
-                                    column: problem::column::Id::new(col_i),
-                                    value: target,
-                                });
-                                dom_fixed = dom_fixed.saturating_add(100);
-                                progress = true;
-                            }
-                            working::BoundUpdate::Unchanged => {}
-                        }
-                        break;
-                    }
-                }
+                DomStep::Stop => return Ok(progress),
+                DomStep::NoFix => {}
             }
         }
     }
 
     Ok(progress)
+}
+
+fn flush_dom_cand_work(cand_work: &mut usize, clock: &mut clock::DetClock) {
+    if *cand_work > 0 {
+        clock.record(
+            clock::CounterFamily::Detection,
+            u64::try_from(cand_work.div_ceil(8)).unwrap_or(1),
+        );
+        *cand_work = 0;
+    }
+}
+
+fn try_dominate_direction(
+    ws: &mut working::Working,
+    col_info: (u32, i64, problem::column::Integrality),
+    shift: DominanceShift,
+    lock: (usize, i64),
+    pacing: &mut DomPacing<'_>,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> Result<DomStep, record::Contradiction> {
+    let (col_i, target, k_i) = col_info;
+    let c_i = col_i as usize;
+    let (lock_r, a_i) = lock;
+    let Some(row_ref) = ws.rows.get(lock_r) else {
+        return Ok(DomStep::NoFix);
+    };
+    let lock_terms = row_ref.terms.clone();
+    let r_lo = row_ref.lower;
+    let r_hi = row_ref.upper;
+    let r_prot =
+        row_ref.guard == working::Guard::Protected || row_ref.shadow_of_indicator.is_some();
+    clock.record(
+        clock::CounterFamily::Detection,
+        u64::try_from(lock_terms.len().div_ceil(8).max(1)).unwrap_or(1),
+    );
+
+    let obj_cost = ws.objectives.len().max(1);
+    let mut cand_work = 0_usize;
+    for &(col_j, a_j) in &lock_terms {
+        cand_work = cand_work.saturating_add(1);
+        if cand_work >= 8 {
+            flush_dom_cand_work(&mut cand_work, clock);
+            if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+                return Ok(DomStep::Stop);
+            }
+            let spent_wu = clock::DetClock::sub_ticks_to_work_units(
+                clock.spent_sub_ticks().saturating_sub(pacing.start_sub),
+            );
+            if !math::roi_budget_allows(
+                spent_wu,
+                pacing.dom_base_wu,
+                pacing.cols_checked,
+                pacing.dom_fixed,
+                pacing.probing_roi.is_on(),
+            ) {
+                return Ok(DomStep::Stop);
+            }
+        }
+        if col_j == col_i || a_j == 0 {
+            continue;
+        }
+        let c_j = col_j as usize;
+        if !pacing.eligible.get(c_j).copied().unwrap_or(false) {
+            continue;
+        }
+        let Some(&k_j) = ws.kinds.get(c_j) else {
+            continue;
+        };
+        if matches!(k_i, problem::column::Integrality::Continuous)
+            && matches!(k_j, problem::column::Integrality::Integer)
+        {
+            continue;
+        }
+        if !row_delta_compatible(r_lo, r_hi, r_prot, a_i, a_j, shift) {
+            continue;
+        }
+        cand_work = cand_work.saturating_add(obj_cost);
+        let obj_ok = match shift {
+            DominanceShift::DecreaseFirst => dominates_all_objectives(ws, col_j, col_i),
+            DominanceShift::IncreaseFirst => dominates_all_objectives(ws, col_i, col_j),
+        };
+        if !obj_ok {
+            continue;
+        }
+        flush_dom_cand_work(&mut cand_work, clock);
+        match dominator_headroom_ok(
+            ws,
+            shift,
+            col_i,
+            col_j,
+            pacing.row_span_cache,
+            cancel,
+            clock,
+        ) {
+            None => return Ok(DomStep::Stop),
+            Some(false) => continue,
+            Some(true) => {}
+        }
+        let mut stamp_pair = (&mut *pacing.row_stamp, &mut *pacing.cur_stamp);
+        match shift_dominates(ws, col_i, col_j, shift, &mut stamp_pair, cancel, clock) {
+            None => return Ok(DomStep::Stop),
+            Some(false) => continue,
+            Some(true) => {}
+        }
+
+        match ws.fix_column(col_i, target, record::Fixing::Dual, None) {
+            working::BoundUpdate::Infeasible => {
+                return Err(ws
+                    .contradiction
+                    .clone()
+                    .unwrap_or(record::Contradiction::Column {
+                        column: problem::column::Id::new(col_i),
+                        row: None,
+                    }));
+            }
+            working::BoundUpdate::Updated => {
+                invalidate_incident_row_spans(ws, c_i, pacing.row_span_cache);
+                if let Some(flag) = pacing.eligible.get_mut(c_i) {
+                    *flag = false;
+                }
+                ws.dominated.push((col_i, target));
+                ws.records.push(record::Record::ColumnDominated {
+                    column: problem::column::Id::new(col_i),
+                    value: target,
+                });
+                pacing.dom_fixed = pacing.dom_fixed.saturating_add(100);
+                return Ok(DomStep::Fixed);
+            }
+            working::BoundUpdate::Unchanged => return Ok(DomStep::NoFix),
+        }
+    }
+    flush_dom_cand_work(&mut cand_work, clock);
+
+    Ok(DomStep::NoFix)
 }
 
 fn invalidate_incident_row_spans(
@@ -2005,39 +2208,68 @@ fn remainder_max_activity(
     (open_cnt == 0).then_some(rem)
 }
 
-/// Proves `x_j + (x_i - l_i) <= u_j` (`x_i + x_j <= u_j + l_i`) from an open upper bound
-/// or a linear constraint spanning both columns.
-#[allow(clippy::too_many_arguments)]
-fn dominator_upper_headroom_ok(
+/// Proves bounded-dominator slack headroom across shared linear constraints under metered
+/// `DetClock` accounting (`DecreaseFirst`: `x_i + x_j <= u_j + l_i`; `IncreaseFirst`: `x_i + x_j >= l_j + u_i`).
+/// Returns `None` if cancelled or the frame clock expired mid-scan.
+fn dominator_headroom_ok(
     ws: &working::Working,
+    shift: DominanceShift,
     col_i: u32,
-    l_i: i64,
-    k_i: problem::column::Integrality,
     col_j: u32,
-    b_j: domain::Bounds,
-    o_j: math::Open,
-    k_j: problem::column::Integrality,
     row_span_cache: &mut Vec<Option<Option<math::Span>>>,
+    cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
-) -> bool {
-    if o_j.upper_open {
-        return true;
-    }
-    let Some(target_sum) = i128::from(b_j.upper()).checked_add(i128::from(l_i)) else {
-        return false;
+) -> Option<bool> {
+    let (c_i, c_j) = (col_i as usize, col_j as usize);
+    let (Some(&b_i), Some(&k_i)) = (ws.boxes.get(c_i), ws.kinds.get(c_i)) else {
+        return Some(false);
+    };
+    let (Some(&b_j), Some(&o_j), Some(&k_j)) =
+        (ws.boxes.get(c_j), ws.opens.get(c_j), ws.kinds.get(c_j))
+    else {
+        return Some(false);
+    };
+    let (dom_open, target_sum) = match shift {
+        DominanceShift::DecreaseFirst => {
+            if o_j.upper_open {
+                return Some(true);
+            }
+            (
+                false,
+                i128::from(b_j.upper()).checked_add(i128::from(b_i.lower())),
+            )
+        }
+        DominanceShift::IncreaseFirst => {
+            if o_j.lower_open {
+                return Some(true);
+            }
+            (
+                false,
+                i128::from(b_j.lower()).checked_add(i128::from(b_i.upper())),
+            )
+        }
+    };
+    let _ = dom_open;
+    let Some(target_sum) = target_sum else {
+        return Some(false);
     };
     let both_int = matches!(k_i, problem::column::Integrality::Integer)
         && matches!(k_j, problem::column::Integrality::Integer);
 
-    let (Some(inc_i), Some(inc_j)) = (
-        ws.row_inc.get(col_i as usize),
-        ws.row_inc.get(col_j as usize),
-    ) else {
-        return false;
+    let (Some(inc_i), Some(inc_j)) = (ws.row_inc.get(c_i), ws.row_inc.get(c_j)) else {
+        return Some(false);
     };
     let mut p_i = 0_usize;
     let mut p_j = 0_usize;
+    let mut merge_work = 0_usize;
     while p_i < inc_i.len() && p_j < inc_j.len() {
+        merge_work = merge_work.saturating_add(1);
+        if merge_work >= 16 {
+            flush_dom_cand_work(&mut merge_work, clock);
+            if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+                return None;
+            }
+        }
         let (Some(&r_i), Some(&r_j)) = (inc_i.get(p_i), inc_j.get(p_j)) else {
             break;
         };
@@ -2057,171 +2289,131 @@ fn dominator_upper_headroom_ok(
                 if !row.live {
                     continue;
                 }
+                merge_work = merge_work.saturating_add(4);
                 let a_i = row_coeff(&row.terms, col_i);
                 let a_j = row_coeff(&row.terms, col_j);
                 if a_i == 0 || a_j == 0 {
                     continue;
                 }
-                if a_i > 0
-                    && a_j > 0
-                    && let Some(u) = row.upper
-                    && let Some(span) = cached_row_span(ws, r_i, row_span_cache, clock)
-                {
-                    let m = a_i.min(a_j);
-                    if let Some(rem_min) =
-                        remainder_min_activity(ws, &row.terms, span, col_i, a_i - m, col_j, a_j - m)
-                        && let Some(rhs) = u.checked_sub(rem_min)
-                    {
-                        let m_i = i128::from(m);
-                        let ok = if both_int {
-                            math::RowMath::floor_div(rhs, m_i)
-                                .is_some_and(|bound| bound <= target_sum)
-                        } else {
-                            target_sum.checked_mul(m_i).is_some_and(|lim| rhs <= lim)
-                        };
-                        if ok {
-                            return true;
-                        }
-                    }
-                }
-                if a_i < 0
-                    && a_j < 0
-                    && let Some(l) = row.lower
-                    && let Some(span) = cached_row_span(ws, r_i, row_span_cache, clock)
-                    && let Some(neg_i) = a_i.checked_neg()
-                    && let Some(neg_j) = a_j.checked_neg()
-                {
-                    let m = neg_i.min(neg_j);
-                    if let Some(rem_max) =
-                        remainder_max_activity(ws, &row.terms, span, col_i, a_i + m, col_j, a_j + m)
-                        && let Some(rhs) = rem_max.checked_sub(l)
-                    {
-                        let m_i = i128::from(m);
-                        let ok = if both_int {
-                            math::RowMath::floor_div(rhs, m_i)
-                                .is_some_and(|bound| bound <= target_sum)
-                        } else {
-                            target_sum.checked_mul(m_i).is_some_and(|lim| rhs <= lim)
-                        };
-                        if ok {
-                            return true;
-                        }
-                    }
+                let ok = headroom_row_proves(
+                    ws,
+                    shift,
+                    r_i,
+                    (col_i, a_i),
+                    (col_j, a_j),
+                    (both_int, target_sum),
+                    row_span_cache,
+                    clock,
+                );
+                if ok {
+                    flush_dom_cand_work(&mut merge_work, clock);
+                    return Some(true);
                 }
             }
         }
     }
+    flush_dom_cand_work(&mut merge_work, clock);
 
-    false
+    Some(false)
 }
 
-/// Proves `x_j - (u_i - x_i) >= l_j` (`x_i + x_j >= l_j + u_i`) from an open lower bound
-/// or a linear constraint spanning both columns.
 #[allow(clippy::too_many_arguments)]
-fn dominator_lower_headroom_ok(
+fn headroom_row_proves(
     ws: &working::Working,
-    col_i: u32,
-    u_i: i64,
-    k_i: problem::column::Integrality,
-    col_j: u32,
-    b_j: domain::Bounds,
-    o_j: math::Open,
-    k_j: problem::column::Integrality,
+    shift: DominanceShift,
+    r_idx: usize,
+    term_i: (u32, i64),
+    term_j: (u32, i64),
+    bound_ctx: (bool, i128),
     row_span_cache: &mut Vec<Option<Option<math::Span>>>,
     clock: &mut clock::DetClock,
 ) -> bool {
-    if o_j.lower_open {
-        return true;
-    }
-    let Some(target_sum) = i128::from(b_j.lower()).checked_add(i128::from(u_i)) else {
+    let (col_i, a_i) = term_i;
+    let (col_j, a_j) = term_j;
+    let (both_int, target_sum) = bound_ctx;
+    let Some(row) = ws.rows.get(r_idx) else {
         return false;
     };
-    let both_int = matches!(k_i, problem::column::Integrality::Integer)
-        && matches!(k_j, problem::column::Integrality::Integer);
+    let check_bound = |rhs: i128, m_i: i128, is_upper_check: bool| -> bool {
+        if both_int {
+            if is_upper_check {
+                math::RowMath::floor_div(rhs, m_i).is_some_and(|bound| bound <= target_sum)
+            } else {
+                math::RowMath::ceil_div(rhs, m_i).is_some_and(|bound| bound >= target_sum)
+            }
+        } else if is_upper_check {
+            target_sum.checked_mul(m_i).is_some_and(|lim| rhs <= lim)
+        } else {
+            target_sum.checked_mul(m_i).is_some_and(|lim| rhs >= lim)
+        }
+    };
 
-    let (Some(inc_i), Some(inc_j)) = (
-        ws.row_inc.get(col_i as usize),
-        ws.row_inc.get(col_j as usize),
-    ) else {
-        return false;
-    };
-    let mut p_i = 0_usize;
-    let mut p_j = 0_usize;
-    while p_i < inc_i.len() && p_j < inc_j.len() {
-        let (Some(&r_i), Some(&r_j)) = (inc_i.get(p_i), inc_j.get(p_j)) else {
-            break;
-        };
-        match r_i.cmp(&r_j) {
-            Ordering::Less => {
-                p_i = p_i.saturating_add(1);
-            }
-            Ordering::Greater => {
-                p_j = p_j.saturating_add(1);
-            }
-            Ordering::Equal => {
-                p_i = p_i.saturating_add(1);
-                p_j = p_j.saturating_add(1);
-                let Some(row) = ws.rows.get(r_i) else {
-                    continue;
-                };
-                if !row.live {
-                    continue;
-                }
-                let a_i = row_coeff(&row.terms, col_i);
-                let a_j = row_coeff(&row.terms, col_j);
-                if a_i == 0 || a_j == 0 {
-                    continue;
-                }
-                if a_i > 0
-                    && a_j > 0
-                    && let Some(l) = row.lower
-                    && let Some(span) = cached_row_span(ws, r_i, row_span_cache, clock)
+    match shift {
+        DominanceShift::DecreaseFirst => {
+            if a_i > 0
+                && a_j > 0
+                && let Some(u) = row.upper
+                && let Some(span) = cached_row_span(ws, r_idx, row_span_cache, clock)
+            {
+                let m = a_i.min(a_j);
+                if let Some(rem_min) =
+                    remainder_min_activity(ws, &row.terms, span, col_i, a_i - m, col_j, a_j - m)
+                    && let Some(rhs) = u.checked_sub(rem_min)
+                    && check_bound(rhs, i128::from(m), true)
                 {
-                    let m = a_i.min(a_j);
-                    if let Some(rem_max) =
-                        remainder_max_activity(ws, &row.terms, span, col_i, a_i - m, col_j, a_j - m)
-                        && let Some(lhs) = l.checked_sub(rem_max)
-                    {
-                        let m_i = i128::from(m);
-                        let ok = if both_int {
-                            math::RowMath::ceil_div(lhs, m_i)
-                                .is_some_and(|bound| bound >= target_sum)
-                        } else {
-                            target_sum.checked_mul(m_i).is_some_and(|lim| lhs >= lim)
-                        };
-                        if ok {
-                            return true;
-                        }
-                    }
+                    return true;
                 }
-                if a_i < 0
-                    && a_j < 0
-                    && let Some(u) = row.upper
-                    && let Some(span) = cached_row_span(ws, r_i, row_span_cache, clock)
-                    && let Some(neg_i) = a_i.checked_neg()
-                    && let Some(neg_j) = a_j.checked_neg()
+            }
+            if a_i < 0
+                && a_j < 0
+                && let Some(l) = row.lower
+                && let Some(span) = cached_row_span(ws, r_idx, row_span_cache, clock)
+                && let Some(neg_i) = a_i.checked_neg()
+                && let Some(neg_j) = a_j.checked_neg()
+            {
+                let m = neg_i.min(neg_j);
+                if let Some(rem_max) =
+                    remainder_max_activity(ws, &row.terms, span, col_i, a_i + m, col_j, a_j + m)
+                    && let Some(rhs) = rem_max.checked_sub(l)
+                    && check_bound(rhs, i128::from(m), true)
                 {
-                    let m = neg_i.min(neg_j);
-                    if let Some(rem_min) =
-                        remainder_min_activity(ws, &row.terms, span, col_i, a_i + m, col_j, a_j + m)
-                        && let Some(lhs) = rem_min.checked_sub(u)
-                    {
-                        let m_i = i128::from(m);
-                        let ok = if both_int {
-                            math::RowMath::ceil_div(lhs, m_i)
-                                .is_some_and(|bound| bound >= target_sum)
-                        } else {
-                            target_sum.checked_mul(m_i).is_some_and(|lim| lhs >= lim)
-                        };
-                        if ok {
-                            return true;
-                        }
-                    }
+                    return true;
+                }
+            }
+        }
+        DominanceShift::IncreaseFirst => {
+            if a_i > 0
+                && a_j > 0
+                && let Some(l) = row.lower
+                && let Some(span) = cached_row_span(ws, r_idx, row_span_cache, clock)
+            {
+                let m = a_i.min(a_j);
+                if let Some(rem_max) =
+                    remainder_max_activity(ws, &row.terms, span, col_i, a_i - m, col_j, a_j - m)
+                    && let Some(lhs) = l.checked_sub(rem_max)
+                    && check_bound(lhs, i128::from(m), false)
+                {
+                    return true;
+                }
+            }
+            if a_i < 0
+                && a_j < 0
+                && let Some(u) = row.upper
+                && let Some(span) = cached_row_span(ws, r_idx, row_span_cache, clock)
+                && let Some(neg_i) = a_i.checked_neg()
+                && let Some(neg_j) = a_j.checked_neg()
+            {
+                let m = neg_i.min(neg_j);
+                if let Some(rem_min) =
+                    remainder_min_activity(ws, &row.terms, span, col_i, a_i + m, col_j, a_j + m)
+                    && let Some(lhs) = rem_min.checked_sub(u)
+                    && check_bound(lhs, i128::from(m), false)
+                {
+                    return true;
                 }
             }
         }
     }
-
     false
 }
 
@@ -2233,10 +2425,21 @@ pub fn dual_fix(
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Result<bool, record::Contradiction> {
+    dual_fix_with_policy(ws, problem, acceptance, policy::Switch::On, cancel, clock)
+}
+
+pub(crate) fn dual_fix_with_policy(
+    ws: &mut working::Working,
+    problem: &problem::Problem,
+    acceptance: space::Acceptance,
+    probing_roi: policy::Switch,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> Result<bool, record::Contradiction> {
     if matches!(acceptance, space::Acceptance::Refusing) {
         return Ok(false);
     }
-    let mut progress = fix_dominated_cols(ws, acceptance, cancel, clock)?;
+    let mut progress = fix_dominated_cols_with_policy(ws, acceptance, probing_roi, cancel, clock)?;
     if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
         return Ok(progress);
     }
@@ -2999,24 +3202,43 @@ struct LockingRows {
     up: Option<(usize, i64)>,
 }
 
-fn find_shortest_locking_rows(ws: &working::Working, c_i: usize, col_i: u32) -> LockingRows {
+fn find_shortest_locking_rows_metered(
+    ws: &working::Working,
+    c_i: usize,
+    col_i: u32,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> Option<LockingRows> {
     let mut best_down: Option<(usize, usize, i64)> = None;
     let mut best_up: Option<(usize, usize, i64)> = None;
     let mut best_any: Option<(usize, usize, i64)> = None;
     let Some(inc) = ws.row_inc.get(c_i) else {
-        return LockingRows {
+        return Some(LockingRows {
             down: None,
             up: None,
-        };
+        });
     };
 
+    let mut scan_work = 0_usize;
     for &r_idx in inc {
+        scan_work = scan_work.saturating_add(1);
+        if scan_work >= 16 {
+            clock.record(
+                clock::CounterFamily::Detection,
+                u64::try_from(scan_work.div_ceil(4)).unwrap_or(1),
+            );
+            scan_work = 0;
+            if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+                return None;
+            }
+        }
         let Some(row) = ws.rows.get(r_idx) else {
             continue;
         };
         if !row.live {
             continue;
         }
+        scan_work = scan_work.saturating_add(2);
         let a_i = row_coeff(&row.terms, col_i);
         if a_i == 0 {
             continue;
@@ -3040,11 +3262,17 @@ fn find_shortest_locking_rows(ws: &working::Working, c_i: usize, col_i: u32) -> 
             best_up = Some((len, r_idx, a_i));
         }
     }
+    if scan_work > 0 {
+        clock.record(
+            clock::CounterFamily::Detection,
+            u64::try_from(scan_work.div_ceil(4)).unwrap_or(1),
+        );
+    }
 
-    LockingRows {
+    Some(LockingRows {
         down: best_down.or(best_any).map(|(_, r, a)| (r, a)),
         up: best_up.or(best_any).map(|(_, r, a)| (r, a)),
-    }
+    })
 }
 
 fn dominates_all_objectives(ws: &working::Working, better_col: u32, worse_col: u32) -> bool {
@@ -3091,26 +3319,37 @@ fn shift_dominates(
     col_i: u32,
     col_j: u32,
     shift: DominanceShift,
-    row_stamp: &mut Vec<u32>,
-    cur_stamp: &mut u32,
+    stamp_state: &mut (&mut Vec<u32>, &mut u32),
+    cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
-) -> bool {
+) -> Option<bool> {
+    let (row_stamp, cur_stamp) = stamp_state;
     if row_stamp.len() < ws.rows.len() {
         row_stamp.resize(ws.rows.len(), 0);
     }
-    if *cur_stamp >= u32::MAX - 2 {
+    if **cur_stamp >= u32::MAX - 2 {
         row_stamp.fill(0);
-        *cur_stamp = 0;
+        **cur_stamp = 0;
     }
-    *cur_stamp = cur_stamp.saturating_add(1);
-    let stamp = *cur_stamp;
+    **cur_stamp = cur_stamp.saturating_add(1);
+    let stamp = **cur_stamp;
 
     let mut checked = 0_u64;
+    let mut batch = 0_usize;
     for inc_col in [col_i as usize, col_j as usize] {
         let Some(inc) = ws.row_inc.get(inc_col) else {
             continue;
         };
         for &r_idx in inc {
+            batch = batch.saturating_add(1);
+            if batch >= 8 {
+                clock.record(clock::CounterFamily::Detection, checked.max(1));
+                checked = 0;
+                batch = 0;
+                if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+                    return None;
+                }
+            }
             let Some(st) = row_stamp.get_mut(r_idx) else {
                 continue;
             };
@@ -3134,13 +3373,15 @@ fn shift_dominates(
                 row.guard == working::Guard::Protected || row.shadow_of_indicator.is_some();
             if !row_delta_compatible(row.lower, row.upper, is_prot, a_i, a_j, shift) {
                 clock.record(clock::CounterFamily::Detection, checked.max(1));
-                return false;
+                return Some(false);
             }
         }
     }
-    clock.record(clock::CounterFamily::Detection, checked.max(1));
+    if checked > 0 || batch > 0 {
+        clock.record(clock::CounterFamily::Detection, checked.max(1));
+    }
 
-    true
+    Some(true)
 }
 
 #[cfg(test)]

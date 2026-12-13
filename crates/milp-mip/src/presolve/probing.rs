@@ -27,8 +27,6 @@ const ROI_WEIGHT_COEFF: u128 = 60;
 const ROI_WEIGHT_BOUND: u128 = 60;
 const ROI_WEIGHT_CLIQUE: u128 = 20;
 const MAX_NONBIN_OBS_CREDIT_PER_PROBE: usize = 1;
-const MAX_CROSS_ROW_EQ_LEN: usize = 8;
-const MAX_CROSS_ROW_SCALE: i128 = 16;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct ProbeCandidateKey {
@@ -143,10 +141,10 @@ pub(crate) fn run_with_policy(
         let mut cover_frame = clock.push_frame_sub_ticks(cover_cap_sub);
         let any_cover_progress = cover::run_cardinality_covering_refutations(
             ws,
-            &mut engine,
             implications,
             &groups,
             &mut loop_state.cost,
+            probing_roi,
             cancel,
             cover_frame.clock_mut(),
         )?;
@@ -351,10 +349,17 @@ fn probe_candidate_slice(
                 let prev_coeffs = ws.counts.coeffs_tightened;
                 let harvested =
                     harvest_common_and_equiv(ws, col_slot, &c0, &c1, opts.acceptance, clock)?;
-                let lifted =
-                    lift_probed_row_coefficients(ws, col_slot, &c0, &c1, opts.acceptance, clock);
+                let lifted = lift_probed_row_coefficients(
+                    ws,
+                    col_slot,
+                    &c0,
+                    &c1,
+                    opts.acceptance,
+                    cancel,
+                    clock,
+                );
                 let cancelled_rows = if lifted || harvested {
-                    cross_row_cancel_probed(ws, col_slot, opts.acceptance, clock)
+                    cross_row_cancel_probed(ws, col_slot, opts.acceptance, cancel, clock)
                 } else {
                     false
                 };
@@ -1404,6 +1409,7 @@ fn lift_probed_row_coefficients(
     c0: &[disjunctive::BranchChange],
     c1: &[disjunctive::BranchChange],
     acceptance: space::Acceptance,
+    cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> bool {
     if matches!(acceptance, space::Acceptance::Refusing) {
@@ -1423,7 +1429,7 @@ fn lift_probed_row_coefficients(
 
     let mut progress = false;
     for r_idx in inc {
-        if clock.is_frame_expired() {
+        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             break;
         }
         let Some(row) = ws.rows.get(r_idx).cloned() else {
@@ -1556,17 +1562,20 @@ fn lift_probed_row_coefficients(
     progress
 }
 
-struct CrossRowRewrite {
+struct CrossRowSource {
+    row_idx: usize,
+    orig_id: Option<problem::constraint::Id>,
+    a_eq: i64,
+    rhs_eq: i128,
     terms: Vec<(u32, i64)>,
-    lower: Option<i128>,
-    upper: Option<i128>,
 }
 
-/// Applies net-nnz-reducing cross-row elimination between short equalities and rows incident to `probe_col`.
+/// Applies net-nnz-reducing cross-row elimination between equalities and rows incident to `probe_col`.
 fn cross_row_cancel_probed(
     ws: &mut working::Working,
     probe_col: u32,
     acceptance: space::Acceptance,
+    cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> bool {
     if matches!(acceptance, space::Acceptance::Refusing) {
@@ -1577,6 +1586,9 @@ fn cross_row_cancel_probed(
     };
     let mut eq_sources = Vec::new();
     for &r_eq_idx in &inc {
+        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+            break;
+        }
         let Some(row) = ws.rows.get(r_eq_idx) else {
             continue;
         };
@@ -1584,7 +1596,6 @@ fn cross_row_cancel_probed(
             || row.guard == working::Guard::Protected
             || row.shadow_of_indicator.is_some()
             || row.terms.len() < 2
-            || row.terms.len() > MAX_CROSS_ROW_EQ_LEN
         {
             continue;
         }
@@ -1595,16 +1606,28 @@ fn cross_row_cancel_probed(
             && let Some(&(_, a_eq)) = row.terms.iter().find(|&&(s, _)| s == probe_col)
             && a_eq != 0
         {
-            eq_sources.push((r_eq_idx, a_eq, lo, row.terms.clone()));
+            clock.record(
+                clock::CounterFamily::Scan,
+                u64::try_from(row.terms.len().div_ceil(8).max(1)).unwrap_or(1),
+            );
+            eq_sources.push(CrossRowSource {
+                row_idx: r_eq_idx,
+                orig_id: row.orig_id,
+                a_eq,
+                rhs_eq: lo,
+                terms: row.terms.clone(),
+            });
         }
     }
     if eq_sources.is_empty() {
         return false;
     }
+    // Evaluate shortest equalities first deterministically without any length cutoff.
+    eq_sources.sort_unstable_by_key(|src| (src.terms.len(), src.row_idx));
 
     let mut progress = false;
     for &r_other_idx in &inc {
-        if clock.is_frame_expired() {
+        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             break;
         }
         let Some(r_other) = ws.rows.get(r_other_idx).cloned() else {
@@ -1624,129 +1647,62 @@ fn cross_row_cancel_probed(
             continue;
         }
 
-        let mut best_rewrite: Option<CrossRowRewrite> = None;
-        for (r_eq_idx, a_eq, rhs_eq, eq_terms) in &eq_sources {
-            if *r_eq_idx == r_other_idx {
+        let mut best: Option<(usize, Option<problem::constraint::Id>, math::CrossRowCancel)> = None;
+        for src in &eq_sources {
+            if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+                break;
+            }
+            if src.row_idx == r_other_idx {
                 continue;
             }
+            let current_best_len = best
+                .as_ref()
+                .map_or(r_other.terms.len(), |(_, _, rw)| rw.terms.len());
+            // A combined row must retain at least distinct non-overlapping terms from `src`
+            // minus cancelling `probe_col`; once `src` alone cannot possibly strictly improve
+            // `current_best_len`? No — shared variables can cancel, so still meter & evaluate
+            // honestly under DetClock until budget expires!
             clock.record(
                 clock::CounterFamily::Detection,
                 u64::try_from(
                     r_other
                         .terms
                         .len()
-                        .saturating_add(eq_terms.len())
+                        .saturating_add(src.terms.len())
                         .div_ceil(8)
                         .max(1),
                 )
                 .unwrap_or(1),
             );
-            let a_eq_i = i128::from(*a_eq);
-            let a_other_i = i128::from(a_other);
-            let g = math::RowMath::gcd_u128(a_eq_i.unsigned_abs(), a_other_i.unsigned_abs());
-            if g == 0 {
-                continue;
-            }
-            let Ok(g_i) = i128::try_from(g) else {
-                continue;
-            };
-            let scale_other = i128::try_from(a_eq_i.unsigned_abs() / g).unwrap_or(i128::MAX);
-            if scale_other <= 0 || scale_other > MAX_CROSS_ROW_SCALE {
-                continue;
-            }
-            let Some(scale_eq) = (-(a_other_i / g_i)).checked_mul(a_eq_i.signum()) else {
+            let Some(cancelled) = math::cancel_column_with_equality(
+                &r_other.terms,
+                r_other.lower,
+                r_other.upper,
+                a_other,
+                &src.terms,
+                src.rhs_eq,
+                src.a_eq,
+            ) else {
                 continue;
             };
-
-            let mut acc: BTreeMap<u32, i128> = BTreeMap::new();
-            let mut overflow = false;
-            for &(s, c) in &r_other.terms {
-                let Some(v) = i128::from(c).checked_mul(scale_other) else {
-                    overflow = true;
-                    break;
-                };
-                acc.insert(s, v);
+            if cancelled.terms.len() < current_best_len {
+                best = Some((src.terms.len(), src.orig_id, cancelled));
             }
-            if overflow {
-                continue;
-            }
-            for &(s, c) in eq_terms {
-                let Some(v) = i128::from(c).checked_mul(scale_eq) else {
-                    overflow = true;
-                    break;
-                };
-                let entry = acc.entry(s).or_insert(0);
-                let Some(sum) = entry.checked_add(v) else {
-                    overflow = true;
-                    break;
-                };
-                *entry = sum;
-            }
-            if overflow {
-                continue;
-            }
-
-            let mut new_terms = Vec::with_capacity(acc.len());
-            for (s, val) in acc {
-                if val == 0 {
-                    continue;
-                }
-                let Ok(c64) = i64::try_from(val) else {
-                    overflow = true;
-                    break;
-                };
-                if !domain::Coefficient::admits(i128::from(c64)) {
-                    overflow = true;
-                    break;
-                }
-                new_terms.push((s, c64));
-            }
-            if overflow {
-                continue;
-            }
-            let best_len = best_rewrite
-                .as_ref()
-                .map_or(r_other.terms.len(), |rw| rw.terms.len());
-            if new_terms.len() >= best_len {
-                continue;
-            }
-
-            let Some(shift) = rhs_eq.checked_mul(scale_eq) else {
-                continue;
-            };
-            let Some(new_lo) = (match r_other.lower {
-                Some(l) => l
-                    .checked_mul(scale_other)
-                    .and_then(|v| v.checked_add(shift))
-                    .filter(|&v| math::side_fits(v))
-                    .map(Some),
-                None => Some(None),
-            }) else {
-                continue;
-            };
-            let Some(new_hi) = (match r_other.upper {
-                Some(u) => u
-                    .checked_mul(scale_other)
-                    .and_then(|v| v.checked_add(shift))
-                    .filter(|&v| math::side_fits(v))
-                    .map(Some),
-                None => Some(None),
-            }) else {
-                continue;
-            };
-            best_rewrite = Some(CrossRowRewrite {
-                terms: new_terms,
-                lower: new_lo,
-                upper: new_hi,
-            });
         }
 
-        if let Some(rewrite) = best_rewrite {
+        if let Some((_, src_orig_id, rewrite)) = best {
             if let Some(row_mut) = ws.rows.get_mut(r_other_idx) {
                 row_mut.lower = rewrite.lower;
                 row_mut.upper = rewrite.upper;
             }
             ws.replace_row_terms(r_other_idx, rewrite.terms);
+            if let (Some(row_id), Some(source_id)) = (r_other.orig_id, src_orig_id) {
+                ws.records.push(record::Record::CrossRowSimplified {
+                    row: row_id,
+                    source: source_id,
+                    column: problem::column::Id::new(probe_col),
+                });
+            }
             progress = true;
         }
     }
@@ -2609,5 +2565,65 @@ mod tests {
             ws.counts.columns_probed < n_sw,
             "expected trigger slice to exhaust its sub-frame before probing all {n_sw} switches"
         );
+    }
+
+    #[test]
+    fn cross_row_simplification_handles_long_equalities_and_replays() {
+        // Construct a >= 10-term equality (exceeding the legacy length-8 cap) and an inequality
+        // carrying a large probing scale multiplier (`25 > 16`) on a shared probed column.
+        let mut b = problem::builder::Builder::new();
+        let y = b.add_binary().expect("y");
+        let probed = b.add_integer(0, 1).expect("probed");
+        let shared: Vec<_> = (0..10_usize)
+            .map(|_| b.add_binary().expect("shared"))
+            .collect();
+        let mut eq_terms = vec![(probed, 1_i64)];
+        let mut ineq_terms = vec![(y, 1_i64), (probed, 25_i64)];
+        for &s in &shared {
+            eq_terms.push((s, 1_i64));
+            ineq_terms.push((s, 25_i64));
+        }
+        b.add_linear(
+            eq_terms,
+            problem::scalar::LinearRange::eq(1_i64),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .expect("eq");
+        b.add_linear(
+            ineq_terms,
+            problem::scalar::LinearRange::le(26_i64),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(1)),
+        )
+        .expect("ineq");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            vec![(y, 1_i64)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("lvl");
+        let prob = b.build().expect("prob");
+
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let mut ws =
+            crate::presolve::working::Working::from_problem(&prob, None, &mut clk).expect("ws");
+        let probed_slot = u32::try_from(probed.slot()).expect("slot");
+        let changed = super::cross_row_cancel_probed(
+            &mut ws,
+            probed_slot,
+            space::Acceptance::Every,
+            None,
+            &mut clk,
+        );
+        assert!(changed, "expected long equality cross-row cancellation");
+        assert!(
+            ws.records
+                .iter()
+                .any(|r| matches!(r, record::Record::CrossRowSimplified { .. })),
+            "expected Record::CrossRowSimplified emitted"
+        );
+        let mut rclk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        crate::presolve::replay::verify_replay(&prob, &ws.records, None, &mut rclk)
+            .expect("replay must accept CrossRowSimplified");
     }
 }

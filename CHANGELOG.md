@@ -37,7 +37,7 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 - **Markowitz min-fill equality aggregator and non-binary probing reductions (`milp-mip`, breaking):**
   - Added `presolve::aggregate::substitute_equalities_min_fill` with a deterministic `BTreeSet` min-fill heap, zero/negative-fill priority for implied-free pivots, doubleton box-image projection, singleton bound substitution, dynamic neighbor re-scoring, cumulative net-fill budget (`PresolvePolicy::aggregate_fill_per_mille`), and pivot dynamism limits (`PresolvePolicy::aggregate_max_dynamism`).
-  - Materialized non-binary probing affine aggregations (`Record::ProbingAggregated`), Savelsbergh residual-activity probing coefficient lifting, and net-nnz cross-row cancellation in `presolve::probing` with full `Postsolve` and `replay::verify_replay` verification.
+  - Materialized non-binary probing affine aggregations (`Record::ProbingAggregated`), Savelsbergh residual-activity probing coefficient lifting, and unbounded-length net-nnz cross-row cancellation (`Record::CrossRowSimplified`) in `presolve::probing` with full `Postsolve` and `replay::verify_replay` verification.
 
 - **Clean-room In-Place Primal Sifting with optional Dual subproblem mode (`milp-simplex`, `milp`, `milp-mip`, `milp-bench`):**
   - Added `milp-simplex::sifting` (`working_set`, `pricing`, `dual_sub`) sharing immutable parent `Model`, `Scaling`, `Basis`, `State`, and `Primal` via `ColumnScope::WorkingSet`, preserving warm primal feasibility across outer rounds, certifying Phase I infeasibility with exact `cert::Farkas` proofs, and maintaining `QuantizedCap::from_ticks(1)` chunk bit-determinism.

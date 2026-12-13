@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use milp_core::{clock, domain, problem};
 
 use super::{disjunctive, disjunctive_eval, math, record, working};
-use crate::kernel;
+use crate::{kernel, policy};
 
 /// Cardinality covering group `sum_{i=0..k} literal_i <= budget_k` (`budget_k >= 1`).
 #[derive(Clone, Debug)]
@@ -911,10 +911,10 @@ fn collect_candidate_rows(
 /// - If activating `t` (`delta_t` + top-`K-1` others) breaks feasibility, forces `y_t = 0`.
 pub(crate) fn run_cardinality_covering_refutations(
     ws: &mut working::Working,
-    engine: &mut disjunctive::SparseBranchEngine,
     implications: &kernel::structure::ImplicationTable,
     groups: &[CoveringGroup],
     cost: &mut ProbeCost,
+    probing_roi: policy::Switch,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Result<bool, record::Contradiction> {
@@ -924,7 +924,6 @@ pub(crate) fn run_cardinality_covering_refutations(
 
     let mut progress = false;
     let mut prober = SwitchProber::new(ws);
-    let _ = engine;
     let start_sub = clock.spent_sub_ticks();
     let start_fixings = ws.counts.probing_fixings;
     let start_bounds = ws.counts.bounds_tightened;
@@ -952,7 +951,13 @@ pub(crate) fn run_cardinality_covering_refutations(
                     .unwrap_or(0),
             )
             .saturating_mul(100);
-        if !math::roi_budget_allows(spent_wu, cover_base_wu, switches_probed, yield_score, true) {
+        if !math::roi_budget_allows(
+            spent_wu,
+            cover_base_wu,
+            switches_probed,
+            yield_score,
+            probing_roi.is_on(),
+        ) {
             break;
         }
         let k = group.literals.len();

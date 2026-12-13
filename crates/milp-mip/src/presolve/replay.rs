@@ -167,6 +167,46 @@ pub fn verify_replay(
                     });
                 }
             }
+            record::Record::CrossRowSimplified {
+                row,
+                source,
+                column,
+            } => {
+                if let (Some(&r_idx), Some(&s_idx)) = (
+                    ws.orig_row_map.get(row.slot()).and_then(|o| o.as_ref()),
+                    ws.orig_row_map.get(source.slot()).and_then(|o| o.as_ref()),
+                ) && let (Some(r_snap), Some(s_snap)) =
+                    (ws.rows.get(r_idx).cloned(), ws.rows.get(s_idx).cloned())
+                    && r_snap.live
+                    && s_snap.live
+                    && s_snap.lower.is_some()
+                    && s_snap.lower == s_snap.upper
+                    && let (Some(&(_, a_other)), Some(&(_, a_eq)), Some(rhs_eq)) =
+                        (
+                            r_snap.terms.iter().find(|&&(c, _)| {
+                                c == u32::try_from(column.slot()).unwrap_or(u32::MAX)
+                            }),
+                            s_snap.terms.iter().find(|&&(c, _)| {
+                                c == u32::try_from(column.slot()).unwrap_or(u32::MAX)
+                            }),
+                            s_snap.lower,
+                        )
+                    && let Some(cancelled) = math::cancel_column_with_equality(
+                        &r_snap.terms,
+                        r_snap.lower,
+                        r_snap.upper,
+                        a_other,
+                        &s_snap.terms,
+                        rhs_eq,
+                        a_eq,
+                    )
+                    && let Some(dst) = ws.rows.get_mut(r_idx)
+                {
+                    dst.lower = cancelled.lower;
+                    dst.upper = cancelled.upper;
+                    ws.replace_row_terms(r_idx, cancelled.terms);
+                }
+            }
             record::Record::CoefficientTightened { .. } => {}
             record::Record::ColumnsMerged { into, absorbed } => {
                 let into_idx = into.slot();
@@ -403,6 +443,15 @@ fn record_touches(rec: &record::Record, cols: &BTreeSet<usize>, cons: &BTreeSet<
         record::Record::ProbingAggregated { column, binary, .. } => {
             cols.contains(&column.slot()) || cols.contains(&binary.slot())
         }
+        record::Record::CrossRowSimplified {
+            row,
+            source,
+            column,
+        } => {
+            cols.contains(&column.slot())
+                || cons.contains(&row.slot())
+                || cons.contains(&source.slot())
+        }
     }
 }
 
@@ -458,6 +507,15 @@ fn expand_record_dependencies(
         }
         record::Record::ShadowMaterialized { indicator, .. } => {
             cons.insert(indicator.slot());
+        }
+        record::Record::CrossRowSimplified {
+            row,
+            source,
+            column,
+        } => {
+            cols.insert(column.slot());
+            cons.insert(row.slot());
+            cons.insert(source.slot());
         }
     }
 }

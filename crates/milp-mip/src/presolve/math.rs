@@ -8,6 +8,8 @@
 //! - M. W. P. Savelsbergh (1994). Preprocessing and probing techniques for mixed
 //!   integer programming problems. ORSA Journal on Computing 6(4):445-454.
 
+use std::collections::BTreeMap;
+
 use milp_core::{domain, problem};
 
 /// Side boundedness tracking open lower/upper infinity counts on columns and spans.
@@ -165,6 +167,59 @@ impl Span {
         self.least = next_least;
         self.most = next_most;
         true
+    }
+
+    /// Removes one term's exact contribution (`coeff`, `bounds`, `open`) from `self` in `O(1)`.
+    ///
+    /// Returns `None` if removing the term would underflow open counts or overflow `i128`.
+    #[must_use]
+    pub fn without_term(&self, coeff: i64, bounds: domain::Bounds, open: Open) -> Option<Self> {
+        if coeff == 0 {
+            return Some(*self);
+        }
+        let c = i128::from(coeff);
+        let (min_open, min_val, max_open, max_val) = if coeff > 0 {
+            (
+                open.lower_open,
+                (!open.lower_open).then(|| c.checked_mul(i128::from(bounds.lower()))),
+                open.upper_open,
+                (!open.upper_open).then(|| c.checked_mul(i128::from(bounds.upper()))),
+            )
+        } else {
+            (
+                open.upper_open,
+                (!open.upper_open).then(|| c.checked_mul(i128::from(bounds.upper()))),
+                open.lower_open,
+                (!open.lower_open).then(|| c.checked_mul(i128::from(bounds.lower()))),
+            )
+        };
+        let open_least = if min_open {
+            self.open_least.checked_sub(1)?
+        } else {
+            self.open_least
+        };
+        let open_most = if max_open {
+            self.open_most.checked_sub(1)?
+        } else {
+            self.open_most
+        };
+        let least = if let Some(v_opt) = min_val {
+            self.least.checked_sub(v_opt?)?
+        } else {
+            self.least
+        };
+        let most = if let Some(v_opt) = max_val {
+            self.most.checked_sub(v_opt?)?
+        } else {
+            self.most
+        };
+
+        Some(Self {
+            least,
+            most,
+            open_least,
+            open_most,
+        })
     }
 
     /// Returns `(open_least, open_most)` pair.
@@ -843,6 +898,89 @@ fn clamp_implied_endpoint(
 pub fn side_fits(value: i128) -> bool {
     i64::try_from(value)
         .is_ok_and(|side| side.unsigned_abs() <= domain::Bounds::LIMIT.unsigned_abs())
+}
+
+/// Result of cancelling one column from a linear row against a live equality row.
+pub(crate) struct CrossRowCancel {
+    pub terms: Vec<(u32, i64)>,
+    pub lower: Option<i128>,
+    pub upper: Option<i128>,
+}
+
+/// Cancels `pivot` (`a_other != 0`) from `(other_terms, other_lower, other_upper)` using a
+/// positive multiple `scale_other > 0` plus `scale_eq` times `(eq_terms, rhs_eq)` when net
+/// nonzero count strictly shrinks (`new_terms.len() < other_terms.len()`).
+pub(crate) fn cancel_column_with_equality(
+    other_terms: &[(u32, i64)],
+    other_lower: Option<i128>,
+    other_upper: Option<i128>,
+    a_other: i64,
+    eq_terms: &[(u32, i64)],
+    rhs_eq: i128,
+    a_eq: i64,
+) -> Option<CrossRowCancel> {
+    let a_eq_i = i128::from(a_eq);
+    let a_other_i = i128::from(a_other);
+    let g = RowMath::gcd_u128(a_eq_i.unsigned_abs(), a_other_i.unsigned_abs());
+    if g == 0 {
+        return None;
+    }
+    let g_i = i128::try_from(g).ok()?;
+    let scale_other = i128::try_from(a_eq_i.unsigned_abs() / g).ok()?;
+    if scale_other <= 0 {
+        return None;
+    }
+    let scale_eq = (-(a_other_i / g_i)).checked_mul(a_eq_i.signum())?;
+
+    let mut acc: BTreeMap<u32, i128> = BTreeMap::new();
+    for &(s, c) in other_terms {
+        let v = i128::from(c).checked_mul(scale_other)?;
+        acc.insert(s, v);
+    }
+    for &(s, c) in eq_terms {
+        let v = i128::from(c).checked_mul(scale_eq)?;
+        let entry = acc.entry(s).or_insert(0);
+        *entry = entry.checked_add(v)?;
+    }
+
+    let mut new_terms = Vec::with_capacity(acc.len());
+    for (s, val) in acc {
+        if val == 0 {
+            continue;
+        }
+        let c64 = i64::try_from(val).ok()?;
+        if !domain::Coefficient::admits(i128::from(c64)) {
+            return None;
+        }
+        new_terms.push((s, c64));
+    }
+    if new_terms.len() >= other_terms.len() {
+        return None;
+    }
+
+    let shift = rhs_eq.checked_mul(scale_eq)?;
+    let new_lo = match other_lower {
+        Some(l) => Some(
+            l.checked_mul(scale_other)?
+                .checked_add(shift)
+                .filter(|&v| side_fits(v))?,
+        ),
+        None => None,
+    };
+    let new_hi = match other_upper {
+        Some(u) => Some(
+            u.checked_mul(scale_other)?
+                .checked_add(shift)
+                .filter(|&v| side_fits(v))?,
+        ),
+        None => None,
+    };
+
+    Some(CrossRowCancel {
+        terms: new_terms,
+        lower: new_lo,
+        upper: new_hi,
+    })
 }
 
 /// Linear nonzeros work-scaling anchor shared between presolve rounds and pass budgets.

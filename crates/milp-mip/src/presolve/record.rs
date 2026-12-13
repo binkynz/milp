@@ -163,6 +163,15 @@ pub enum Record {
         /// Positive GCD divisor applied.
         gcd: u64,
     },
+    /// Linear constraint simplified in place via exact cross-row cancellation with an equality.
+    CrossRowSimplified {
+        /// Constraint simplified in place.
+        row: problem::constraint::Id,
+        /// Equality constraint providing the cancelling multiple.
+        source: problem::constraint::Id,
+        /// Column cancelled from `row`.
+        column: problem::column::Id,
+    },
     /// Binary implication/equivalence relation forced (`target = source` or complement).
     BinaryEquivalent {
         /// Eliminated binary column.

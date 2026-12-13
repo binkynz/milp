@@ -239,6 +239,7 @@ impl Presolve {
                 effort,
                 aggregate_fill_per_mille: policy.aggregate_fill_per_mille,
                 aggregate_max_dynamism: policy.aggregate_max_dynamism,
+                probing_roi: policy.probing_roi,
                 cancel,
             };
             match run_fast_column_reductions(
@@ -376,6 +377,7 @@ impl Presolve {
                     effort,
                     aggregate_fill_per_mille: policy.aggregate_fill_per_mille,
                     aggregate_max_dynamism: policy.aggregate_max_dynamism,
+                    probing_roi: policy.probing_roi,
                     cancel,
                 };
                 match run_fast_column_reductions(
@@ -545,6 +547,7 @@ struct FastColCtx<'a> {
     effort: u32,
     aggregate_fill_per_mille: policy::PerMille,
     aggregate_max_dynamism: policy::PositiveU64,
+    probing_roi: policy::Switch,
     cancel: Option<&'a clock::CancelToken>,
 }
 
@@ -604,7 +607,14 @@ fn run_fast_column_reductions(
     }
     if gates.dual_fix.should_run(ctx.round_idx, ws_revision(ws)) {
         let mut dframe = clock.push_frame_sub_ticks(pass_cap);
-        let res = reduce::dual_fix(ws, problem, ctx.acceptance, ctx.cancel, dframe.clock_mut());
+        let res = reduce::dual_fix_with_policy(
+            ws,
+            problem,
+            ctx.acceptance,
+            ctx.probing_roi,
+            ctx.cancel,
+            dframe.clock_mut(),
+        );
         let _ = dframe.finish();
         gates.dual_fix.record(res?, ws_revision(ws));
     }

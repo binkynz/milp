@@ -46,6 +46,23 @@ struct AggregateEntry {
     formula: working::Formula,
 }
 
+struct RowSummary {
+    row_span: Option<math::Span>,
+    max_abs1: u128,
+    max_abs1_count: usize,
+    max_abs2: u128,
+    non_int_count: usize,
+    first_non_int_slot: Option<u32>,
+    prefix_gcd: Vec<u128>,
+    suffix_gcd: Vec<u128>,
+}
+
+struct AggregateScoreCtx<'a> {
+    max_dynamism: policy::PositiveU64,
+    degrees: &'a mut reduce::LiveDegreeMemo,
+    row_span_cache: &'a mut Vec<Option<Option<math::Span>>>,
+}
+
 /// Runs deterministic Markowitz min-fill multi-term equality aggregation over `ws`.
 ///
 /// Honors `Acceptance::Refusing`, `Guard::Protected`, indicator/cardinality safety,
@@ -73,18 +90,24 @@ pub fn substitute_equalities_min_fill(
     let mut cum_net_fill = 0_i128;
     let mut degrees = reduce::LiveDegreeMemo::new(ws.boxes.len());
     let num_rows = ws.rows.len();
-    let mut best_for_row: Vec<Option<AggregateHeapKey>> = vec![None; num_rows];
+    let mut best_for_row: Vec<Option<AggregateEntry>> = vec![None; num_rows];
+    let mut row_span_cache: Vec<Option<Option<math::Span>>> = vec![None; num_rows];
     let mut heap: BTreeSet<AggregateHeapKey> = BTreeSet::new();
+    let mut score_ctx = AggregateScoreCtx {
+        max_dynamism,
+        degrees: &mut degrees,
+        row_span_cache: &mut row_span_cache,
+    };
 
     for r_idx in 0..num_rows {
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             return Ok(progress);
         }
-        if let Some(key) = score_equality_row(ws, r_idx, max_dynamism, &mut degrees, clock) {
+        if let Some(entry) = score_equality_row(ws, r_idx, &mut score_ctx, cancel, clock) {
+            heap.insert(entry.key);
             if let Some(slot) = best_for_row.get_mut(r_idx) {
-                *slot = Some(key);
+                *slot = Some(entry);
             }
-            heap.insert(key);
         }
     }
 
@@ -92,11 +115,14 @@ pub fn substitute_equalities_min_fill(
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             return Ok(progress);
         }
-        if best_for_row.get(key.row_idx).copied().flatten() != Some(key) {
+        let Some(cached_entry) = best_for_row.get_mut(key.row_idx).and_then(Option::take) else {
             continue;
-        }
-        if let Some(slot) = best_for_row.get_mut(key.row_idx) {
-            *slot = None;
+        };
+        if cached_entry.key != key {
+            if let Some(slot) = best_for_row.get_mut(key.row_idx) {
+                *slot = Some(cached_entry);
+            }
+            continue;
         }
         if key.net_fill > 0 && cum_net_fill.saturating_add(key.net_fill) > max_cum_fill {
             continue;
@@ -120,23 +146,16 @@ pub fn substitute_equalities_min_fill(
         }
 
         // Re-score this row lazily if its candidate may have gone stale since last touch.
-        let Some(fresh) = score_equality_row(ws, key.row_idx, max_dynamism, &mut degrees, clock)
-        else {
+        let Some(entry) = score_equality_row(ws, key.row_idx, &mut score_ctx, cancel, clock) else {
             continue;
         };
-        if fresh != key {
+        if entry.key != key {
+            heap.insert(entry.key);
             if let Some(slot) = best_for_row.get_mut(key.row_idx) {
-                *slot = Some(fresh);
+                *slot = Some(entry);
             }
-            heap.insert(fresh);
             continue;
         }
-
-        let Some(entry) =
-            build_entry_for_row_pivot(ws, key.row_idx, &row.terms, lo, &fresh, max_dynamism)
-        else {
-            continue;
-        };
 
         let nnz_before = i128::try_from(ws.total_live_nnz()).unwrap_or(0);
         let mut rewritten_rows = Vec::new();
@@ -191,12 +210,13 @@ pub fn substitute_equalities_min_fill(
         }
 
         progress = true;
-        degrees.invalidate();
+        score_ctx.degrees.invalidate();
         let nnz_after = i128::try_from(ws.total_live_nnz()).unwrap_or(0);
         cum_net_fill = cum_net_fill.saturating_add(nnz_after.saturating_sub(nnz_before));
 
-        // Dynamically re-score rewritten rows and equality neighbors touching affected columns.
+        // Invalidate cached spans and re-score rewritten rows + neighbors touching affected columns.
         let mut touched_rows: BTreeSet<usize> = BTreeSet::new();
+        touched_rows.insert(key.row_idx);
         for r_idx in rewritten_rows {
             touched_rows.insert(r_idx);
         }
@@ -207,6 +227,14 @@ pub fn substitute_equalities_min_fill(
                 }
             }
         }
+        if score_ctx.row_span_cache.len() < ws.rows.len() {
+            score_ctx.row_span_cache.resize(ws.rows.len(), None);
+        }
+        for &r_idx in &touched_rows {
+            if let Some(span_slot) = score_ctx.row_span_cache.get_mut(r_idx) {
+                *span_slot = None;
+            }
+        }
         for r_idx in touched_rows {
             if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
                 return Ok(progress);
@@ -214,15 +242,14 @@ pub fn substitute_equalities_min_fill(
             if r_idx >= best_for_row.len() {
                 best_for_row.resize(ws.rows.len(), None);
             }
-            if let Some(old_key) = best_for_row.get_mut(r_idx).and_then(Option::take) {
-                let _ = heap.remove(&old_key);
+            if let Some(old_entry) = best_for_row.get_mut(r_idx).and_then(Option::take) {
+                let _ = heap.remove(&old_entry.key);
             }
-            if let Some(new_key) = score_equality_row(ws, r_idx, max_dynamism, &mut degrees, clock)
-            {
+            if let Some(new_entry) = score_equality_row(ws, r_idx, &mut score_ctx, cancel, clock) {
+                heap.insert(new_entry.key);
                 if let Some(slot) = best_for_row.get_mut(r_idx) {
-                    *slot = Some(new_key);
+                    *slot = Some(new_entry);
                 }
-                heap.insert(new_key);
             }
         }
     }
@@ -234,13 +261,91 @@ pub fn substitute_equalities_min_fill(
     Ok(progress)
 }
 
+fn summarize_row(ws: &working::Working, terms: &[(u32, i64)]) -> RowSummary {
+    let len = terms.len();
+    let row_span = math::Span::over(terms, &ws.boxes, &ws.opens);
+
+    let mut max_abs1 = 0_u128;
+    let mut max_abs1_count = 0_usize;
+    let mut max_abs2 = 0_u128;
+    let mut non_int_count = 0_usize;
+    let mut first_non_int_slot: Option<u32> = None;
+
+    let mut prefix_gcd = vec![0_u128; len];
+    let mut acc_pre = 0_u128;
+    for (pos, &(slot, c)) in terms.iter().enumerate() {
+        if let Some(out) = prefix_gcd.get_mut(pos) {
+            *out = acc_pre;
+        }
+        if c != 0 {
+            let abs_c = u128::from(c.unsigned_abs());
+            acc_pre = math::RowMath::gcd_u128(acc_pre, abs_c);
+            if abs_c > max_abs1 {
+                max_abs2 = max_abs1;
+                max_abs1 = abs_c;
+                max_abs1_count = 1;
+            } else if abs_c == max_abs1 {
+                max_abs1_count = max_abs1_count.saturating_add(1);
+            } else if abs_c > max_abs2 {
+                max_abs2 = abs_c;
+            }
+            if ws
+                .kinds
+                .get(slot as usize)
+                .copied()
+                .is_some_and(|k| !matches!(k, problem::column::Integrality::Integer))
+            {
+                non_int_count = non_int_count.saturating_add(1);
+                if first_non_int_slot.is_none() {
+                    first_non_int_slot = Some(slot);
+                }
+            }
+        }
+    }
+
+    let mut suffix_gcd = vec![0_u128; len];
+    let mut acc_suf = 0_u128;
+    for (pos, &(_, c)) in terms.iter().enumerate().rev() {
+        if let Some(out) = suffix_gcd.get_mut(pos) {
+            *out = acc_suf;
+        }
+        if c != 0 {
+            acc_suf = math::RowMath::gcd_u128(acc_suf, u128::from(c.unsigned_abs()));
+        }
+    }
+
+    RowSummary {
+        row_span,
+        max_abs1,
+        max_abs1_count,
+        max_abs2,
+        non_int_count,
+        first_non_int_slot,
+        prefix_gcd,
+        suffix_gcd,
+    }
+}
+
+fn passes_dynamism_fast(summary: &RowSummary, a_k: i64, max_dynamism: policy::PositiveU64) -> bool {
+    let piv_abs = u128::from(a_k.unsigned_abs());
+    if piv_abs == 0 {
+        return false;
+    }
+    let max_other = if piv_abs == summary.max_abs1 && summary.max_abs1_count == 1 {
+        summary.max_abs2
+    } else {
+        summary.max_abs1
+    };
+    max_other <= piv_abs.saturating_mul(u128::from(max_dynamism.get()))
+}
+
 fn score_equality_row(
     ws: &working::Working,
     r_idx: usize,
-    max_dynamism: policy::PositiveU64,
-    degrees: &mut reduce::LiveDegreeMemo,
+    ctx: &mut AggregateScoreCtx<'_>,
+    cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
-) -> Option<AggregateHeapKey> {
+) -> Option<AggregateEntry> {
     let row = ws.rows.get(r_idx)?;
     if !row.live
         || row.guard == working::Guard::Protected
@@ -259,13 +364,33 @@ fn score_equality_row(
         clock::CounterFamily::Scan,
         u64::try_from(row.terms.len().div_ceil(4).max(1)).unwrap_or(1),
     );
+    if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+        return None;
+    }
+
+    let summary = summarize_row(ws, &row.terms);
+    if ctx.row_span_cache.len() <= r_idx {
+        ctx.row_span_cache.resize(ws.rows.len(), None);
+    }
+    if let Some(span_slot) = ctx.row_span_cache.get_mut(r_idx) {
+        *span_slot = Some(summary.row_span);
+    }
 
     let is_doubleton = row.terms.len() == 2;
-    let mut best_key: Option<AggregateHeapKey> = None;
+    let mut best: Option<(AggregateHeapKey, i64, bool)> = None;
+    let mut term_batch = 0_usize;
 
-    for &(slot, a_k) in &row.terms {
-        if clock.is_frame_expired() {
-            break;
+    for (pos, &(slot, a_k)) in row.terms.iter().enumerate() {
+        term_batch = term_batch.saturating_add(1);
+        if term_batch >= 8 {
+            clock.record(
+                clock::CounterFamily::Detection,
+                u64::try_from(term_batch.div_ceil(8)).unwrap_or(1),
+            );
+            term_batch = 0;
+            if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+                break;
+            }
         }
         if a_k == 0 {
             continue;
@@ -280,31 +405,49 @@ fn score_equality_row(
         {
             continue;
         }
-        let Some(kind) = ws.kinds.get(idx).copied() else {
+        let (Some(&bounds), Some(&open), Some(kind)) =
+            (ws.boxes.get(idx), ws.opens.get(idx), ws.kinds.get(idx))
+        else {
             continue;
         };
         let is_int = matches!(kind, problem::column::Integrality::Integer);
-        if !passes_dynamism_guard(&row.terms, slot, a_k, max_dynamism) {
+        let rest_all_int = summary.non_int_count == 0
+            || (summary.non_int_count == 1 && summary.first_non_int_slot == Some(slot));
+        if is_int && !rest_all_int {
+            continue;
+        }
+        if !passes_dynamism_fast(&summary, a_k, ctx.max_dynamism) {
             continue;
         }
 
-        let inc_len = ws.row_inc.get(idx).map_or(0, Vec::len);
-        clock.record(
-            clock::CounterFamily::Detection,
-            u64::try_from(inc_len.div_ceil(8).max(1)).unwrap_or(1),
+        let (Some(&pre_g), Some(&suf_g)) =
+            (summary.prefix_gcd.get(pos), summary.suffix_gcd.get(pos))
+        else {
+            continue;
+        };
+        let denom_abs = u128::from(a_k.unsigned_abs());
+        let rhs_num = if a_k > 0 { lo } else { lo.checked_neg()? };
+        let g = math::RowMath::gcd_u128(
+            math::RowMath::gcd_u128(denom_abs, rhs_num.unsigned_abs()),
+            math::RowMath::gcd_u128(pre_g, suf_g),
         );
-        let deg = degrees.degree(ws, idx, slot);
+        if g == 0 {
+            continue;
+        }
+        let Ok(denom) = i64::try_from(denom_abs / g) else {
+            continue;
+        };
+        if denom < 1 || (denom > 1 && (is_int || denom > reduce::MAX_PIVOT_DENOM)) {
+            continue;
+        }
+        if !objective_divisible(ws, slot, denom) {
+            continue;
+        }
+
+        let deg = ctx.degrees.degree_metered(ws, idx, slot, clock);
         if deg == 0 {
             continue;
         }
-
-        let Some(formula) = reduce::build_formula(ws, slot, a_k, lo, &row.terms, is_int) else {
-            continue;
-        };
-        if !objective_divisible(ws, slot, formula.denom) {
-            continue;
-        }
-
         let added = i128::try_from(
             row.terms
                 .len()
@@ -316,16 +459,52 @@ fn score_equality_row(
             .unwrap_or(i128::MAX);
         let net_fill = added.saturating_sub(removed);
 
-        clock.record(
-            clock::CounterFamily::Detection,
-            u64::try_from(inc_len.div_ceil(8).max(1)).unwrap_or(1),
-        );
-        let candidate_tier = if reduce::pivot_implied_free(ws, slot, a_k, lo, &row.terms, is_int)
-            || reduce::is_implied_free_with_incident_witnesses(ws, r_idx, &formula, idx)
+        let tentative_implied = AggregateHeapKey {
+            positive_fill: net_fill > 0,
+            tier: AggregateTier::Implied,
+            net_fill,
+            scaled: denom > 1,
+            denom,
+            row_len: row.terms.len(),
+            row_idx: r_idx,
+            col_slot: slot,
+        };
+        if best
+            .as_ref()
+            .is_some_and(|&(best_key, _, _)| tentative_implied >= best_key)
         {
+            continue;
+        }
+
+        let (lo_piv, hi_piv) = summary
+            .row_span
+            .and_then(|sp| sp.without_term(a_k, bounds, open))
+            .map_or((false, false), |rest_sp| {
+                reduce::pivot_implied_free_sides_from_rest_span(
+                    bounds,
+                    open,
+                    a_k,
+                    lo,
+                    rest_sp,
+                    is_int && rest_all_int,
+                )
+            });
+
+        let candidate_tier = if (lo_piv && hi_piv)
+            || reduce::has_incident_witnesses_metered(
+                ws,
+                r_idx,
+                slot,
+                (lo_piv, hi_piv),
+                ctx.row_span_cache,
+                cancel,
+                clock,
+            ) {
             Some((AggregateTier::Implied, net_fill))
-        } else if is_doubleton && doubleton_box_projection(ws, &formula).is_some() {
-            Some((AggregateTier::Doubleton, net_fill))
+        } else if is_doubleton {
+            let doubleton_ok = reduce::build_formula(ws, slot, a_k, lo, &row.terms, is_int)
+                .is_some_and(|formula| doubleton_box_projection(ws, &formula).is_some());
+            doubleton_ok.then_some((AggregateTier::Doubleton, net_fill))
         } else if deg == 1 && reduce::is_zero_cost(ws, slot) {
             Some((AggregateTier::Singleton, -1))
         } else {
@@ -340,84 +519,26 @@ fn score_equality_row(
             positive_fill: eff_fill > 0,
             tier,
             net_fill: eff_fill,
-            scaled: formula.denom > 1,
-            denom: formula.denom,
+            scaled: denom > 1,
+            denom,
             row_len: row.terms.len(),
             row_idx: r_idx,
             col_slot: slot,
         };
-        if best_key.is_none_or(|b| key < b) {
-            best_key = Some(key);
+        if best.as_ref().is_none_or(|&(best_key, _, _)| key < best_key) {
+            best = Some((key, a_k, is_int));
         }
     }
-
-    best_key
-}
-
-fn build_entry_for_row_pivot(
-    ws: &working::Working,
-    r_idx: usize,
-    terms: &[(u32, i64)],
-    rhs_eq: i128,
-    key: &AggregateHeapKey,
-    max_dynamism: policy::PositiveU64,
-) -> Option<AggregateEntry> {
-    let (_, a_k) = terms.iter().copied().find(|&(s, _)| s == key.col_slot)?;
-    if a_k == 0 {
-        return None;
-    }
-    let idx = usize::try_from(key.col_slot).ok()?;
-    if ws.eliminated.get(idx).copied().unwrap_or(true)
-        || ws.col_guards.get(idx).copied() == Some(working::Guard::Protected)
-        || ws.level_cols.get(idx).copied().unwrap_or(false)
-        || reduce::has_live_indicator_or_card(ws, idx)
-        || !passes_dynamism_guard(terms, key.col_slot, a_k, max_dynamism)
-    {
-        return None;
-    }
-    let is_int = matches!(
-        ws.kinds.get(idx).copied()?,
-        problem::column::Integrality::Integer
-    );
-    let formula = reduce::build_formula(ws, key.col_slot, a_k, rhs_eq, terms, is_int)?;
-    if !objective_divisible(ws, key.col_slot, formula.denom) {
-        return None;
-    }
-    let valid = match key.tier {
-        AggregateTier::Implied => {
-            reduce::pivot_implied_free(ws, key.col_slot, a_k, rhs_eq, terms, is_int)
-                || reduce::is_implied_free_with_incident_witnesses(ws, r_idx, &formula, idx)
-        }
-        AggregateTier::Doubleton => {
-            terms.len() == 2 && doubleton_box_projection(ws, &formula).is_some()
-        }
-        AggregateTier::Singleton => reduce::is_zero_cost(ws, key.col_slot),
-    };
-    if !valid {
-        return None;
+    if term_batch > 0 {
+        clock.record(
+            clock::CounterFamily::Detection,
+            u64::try_from(term_batch.div_ceil(8)).unwrap_or(1),
+        );
     }
 
-    Some(AggregateEntry { key: *key, formula })
-}
-
-fn passes_dynamism_guard(
-    terms: &[(u32, i64)],
-    pivot: u32,
-    a_k: i64,
-    max_dynamism: policy::PositiveU64,
-) -> bool {
-    let piv_abs = u128::from(a_k.unsigned_abs());
-    if piv_abs == 0 {
-        return false;
-    }
-    let limit = piv_abs.saturating_mul(u128::from(max_dynamism.get()));
-    for &(s, c) in terms {
-        if s != pivot && c != 0 && u128::from(c.unsigned_abs()) > limit {
-            return false;
-        }
-    }
-
-    true
+    let (key, a_k, is_int) = best?;
+    let formula = reduce::build_formula(ws, key.col_slot, a_k, lo, &row.terms, is_int)?;
+    Some(AggregateEntry { key, formula })
 }
 
 fn objective_divisible(ws: &working::Working, slot: u32, denom: i64) -> bool {
