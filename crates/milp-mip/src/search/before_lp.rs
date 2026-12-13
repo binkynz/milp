@@ -15,18 +15,19 @@
 //! The sequential phase stops at the first verified incumbent. Every stage owns its own
 //! size-relative limit ([`policy::PreLpStageLimit`], affine in nonzeros and integer
 //! columns), and [`policy::BeforeLpGatePolicy::total_work_cap`] bounds the combined pre-LP
-//! pipeline in deterministic model-local work units (scaling stages proportionally whenever
-//! the unscaled sum exceeds the ceiling) so huge-nonzero models never starve the root LP.
-//! Each stage splits its limit evenly across its jobs and charges honestly to the
-//! deterministic clock; the optional root stage cap (a policy constant) combines with the
-//! model-local ceiling to bound the whole pre-LP pipeline without shaping by remaining
-//! global work. The global work limit never sizes a stage or a job: it only acts as a
-//! stop frame around each job (invisible to the job's planning, see
-//! `clock::DetClock::push_stop_frame_sub_ticks`) and as a check after each job in canonical
-//! order. Once the cumulative work reaches the limit no further candidate is verified,
-//! because it was discovered past the limit, and no later stage runs. Everything the
-//! pipeline emits before the limit is therefore identical under any larger limit (strict
-//! prefix determinism).
+//! pipeline in deterministic model-local work units. Whenever the unscaled early stages
+//! (root propagation, box repair, fix-and-propagate, and constructive search) exceed `60%`
+//! of that ceiling, they scale proportionally into that `60%` share while keeping root
+//! propagation within `1/8` of it; execution reserves the remaining `40%` floor for
+//! [`PreLpStage::WalkRepair`] (passing any unused early slack forward) so neither early
+//! stages nor the root LP are starved on large-nonzero models. Each stage splits its limit
+//! evenly across its jobs and charges honestly to the deterministic clock; the optional root
+//! stage cap (a policy constant) combines with the model-local ceiling to bound the whole
+//! pre-LP pipeline without shaping by remaining global work. The global work limit never
+//! sizes a stage or a job: it only acts as a stop frame around each job (invisible to the
+//! job's planning, see `clock::DetClock::push_stop_frame_sub_ticks`) and as a check after
+//! each job in canonical order. Everything the pipeline emits before the limit is therefore
+//! identical under any larger limit (strict prefix determinism).
 //!
 //! With several workers, the jobs of one stage run concurrently from the same stage-start
 //! seed, merge at a barrier in canonical job order, and the global clock advances by the
@@ -50,6 +51,16 @@ use crate::kernel::{metrics, propagation, regime, structure, trail};
 use crate::policy;
 use crate::search;
 use crate::search::node_tasks;
+
+/// Share of [`policy::BeforeLpGatePolicy::total_work_cap`] available to the combined early
+/// stages (root propagation, box repair, fix-and-propagate, and constructive search); the
+/// remaining `40%` is reserved as a guaranteed floor for [`PreLpStage::WalkRepair`].
+const EARLY_CAP_PERCENT: u64 = 60;
+
+const fn early_stage_cap_sub_ticks(total_cap_sub_ticks: u64) -> u64 {
+    let scaled = total_cap_sub_ticks.saturating_mul(EARLY_CAP_PERCENT) / 100;
+    if scaled > 0 { scaled } else { 1 }
+}
 
 /// Canonical pre-LP primal stages, executed in declaration order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -200,7 +211,20 @@ impl BeforeLpGate {
             .map(|stage| stage.limit(gate_policy).sub_ticks(nnz, integers).max(1))
             .fold(0_u64, u64::saturating_add);
         let policy_cap_sub_ticks = gate_policy.total_work_cap.sub_ticks().max(1);
-        let early_stage_cap = (policy_cap_sub_ticks / 2).max(1);
+        let early_cap_sub_ticks = early_stage_cap_sub_ticks(policy_cap_sub_ticks);
+        let raw_early_stages = [
+            PreLpStage::BoxRepair,
+            PreLpStage::FixPropagate,
+            PreLpStage::Constructive,
+        ]
+        .into_iter()
+        .map(|s| s.limit(gate_policy).sub_ticks(nnz, integers).max(1))
+        .fold(0_u64, u64::saturating_add);
+        let raw_early_sum = raw_prop.saturating_add(raw_early_stages);
+        let raw_walk = PreLpStage::WalkRepair
+            .limit(gate_policy)
+            .sub_ticks(nnz, integers)
+            .max(1);
         let raw_sum = raw_prop.saturating_add(raw_stage_sum);
         let headroom_allowance = if km.has_continuous_columns() {
             clock::DetClock::work_units_to_sub_ticks(suite::SIBLING_COMPLETION_MIN_WU)
@@ -212,18 +236,34 @@ impl BeforeLpGate {
             .saturating_add(headroom_allowance)
             .min(policy_cap_sub_ticks)
             .max(1);
-        let propagation_sub_ticks = raw_prop.min(early_stage_cap).max(1);
+        let propagation_sub_ticks = if raw_early_sum <= early_cap_sub_ticks {
+            raw_prop
+        } else {
+            raw_prop.min((early_cap_sub_ticks / 8).max(1))
+        };
+        let early_stages_cap = early_cap_sub_ticks
+            .saturating_sub(propagation_sub_ticks)
+            .max(1);
         let stages = PreLpStage::CANONICAL.map(|stage| {
             let raw = stage.limit(gate_policy).sub_ticks(nnz, integers).max(1);
-            let cap = match stage {
-                PreLpStage::WalkRepair => policy_cap_sub_ticks,
+            let limit_sub_ticks = match stage {
+                PreLpStage::WalkRepair => raw_walk.min(policy_cap_sub_ticks).max(1),
                 PreLpStage::BoxRepair | PreLpStage::FixPropagate | PreLpStage::Constructive => {
-                    early_stage_cap
+                    if raw_early_sum <= early_cap_sub_ticks {
+                        raw
+                    } else {
+                        u64::try_from(
+                            u128::from(raw).saturating_mul(u128::from(early_stages_cap))
+                                / u128::from(raw_early_stages.max(1)),
+                        )
+                        .unwrap_or(1)
+                        .max(1)
+                    }
                 }
             };
             PreLpStagePlan {
                 stage,
-                limit_sub_ticks: raw.min(cap).max(1),
+                limit_sub_ticks,
             }
         });
         let race_workers = available_workers
@@ -323,7 +363,10 @@ impl BeforeLpGate {
         }
 
         let mut seed: Option<Arc<[i64]>> = None;
-        for stage_plan in plan.stages {
+        let walk_floor_sub_ticks = plan
+            .total_cap_sub_ticks
+            .saturating_sub(early_stage_cap_sub_ticks(plan.total_cap_sub_ticks));
+        for (stage_idx, stage_plan) in plan.stages.into_iter().enumerate() {
             if let clock::CheckOutcome::Stop(_) =
                 search::check_budget(mip_policy, global_clock, cancel)
             {
@@ -332,12 +375,26 @@ impl BeforeLpGate {
             if outer_remaining(effective_outer_cap, pipeline_spent) == Some(0) {
                 break;
             }
+            let later_reserved_sub_ticks =
+                plan.stages
+                    .get(stage_idx.saturating_add(1)..)
+                    .map_or(0, |rest| {
+                        rest.iter()
+                            .map(|s| match s.stage {
+                                PreLpStage::WalkRepair => {
+                                    s.limit_sub_ticks.min(walk_floor_sub_ticks)
+                                }
+                                _ => s.limit_sub_ticks,
+                            })
+                            .fold(0_u64, u64::saturating_add)
+                    });
             let stage_req = StageRunRequest {
                 ctx: req.ctx,
                 mip_policy,
                 execution: req.execution,
                 plan: &plan,
                 stage_plan,
+                later_reserved_sub_ticks,
                 seed: seed.clone(),
                 outer_cap_sub_ticks: effective_outer_cap,
                 exact_held: req.exact_held,
@@ -384,6 +441,7 @@ struct StageRunRequest<'a> {
     execution: &'a exec::Execution,
     plan: &'a PreLpPlan,
     stage_plan: PreLpStagePlan,
+    later_reserved_sub_ticks: u64,
     seed: Option<Arc<[i64]>>,
     outer_cap_sub_ticks: Option<u64>,
     exact_held: &'a [number::Rational],
@@ -440,7 +498,22 @@ fn run_stage(
     // stop frame (invisible to every planning decision inside the job) and as the post-job check
     // below, so what a job does before the limit is identical under any larger limit.
     let job_count_u64 = u64::try_from(jobs.len()).unwrap_or(1).max(1);
-    let stage_outer_rem = outer_remaining(req.outer_cap_sub_ticks, *pipeline_spent);
+    let stage_outer_rem = outer_remaining(req.outer_cap_sub_ticks, *pipeline_spent).map(|rem| {
+        let rem_limits = req
+            .stage_plan
+            .limit_sub_ticks
+            .saturating_add(req.later_reserved_sub_ticks);
+        if rem >= rem_limits {
+            rem.saturating_sub(req.later_reserved_sub_ticks)
+        } else {
+            u64::try_from(
+                u128::from(rem).saturating_mul(u128::from(req.stage_plan.limit_sub_ticks))
+                    / u128::from(rem_limits.max(1)),
+            )
+            .unwrap_or(rem)
+            .max(1)
+        }
+    });
     let frame_cap = clip_to_budget(
         job_spec.frame_sub_ticks,
         stage_outer_rem.map(|rem| rem / job_count_u64),
@@ -1666,9 +1739,10 @@ mod tests {
 
     #[test]
     fn total_work_cap_bounds_stages_and_pipeline_across_size_ladder() {
-        // Parametric continuity: across small, medium, and large models, `BeforeLpGate::decide`
-        // keeps `total_cap_sub_ticks <= total_work_cap`, caps every pre-`WalkRepair` stage to at
-        // most half of `total_work_cap` without starving early stages, bounds `WalkRepair` by
+        // Parametric continuity: across small, medium, large, and huge models,
+        // `BeforeLpGate::decide` keeps `total_cap_sub_ticks <= total_work_cap`, keeps
+        // `propagation + early stages` within the 60% early share without starving any early
+        // stage or `WalkRepair` (which retains its >= 40% share), bounds `WalkRepair` by
         // `total_work_cap`, and stays strictly invariant to worker count.
         let gate = policy::BeforeLpGatePolicy {
             total_work_cap: policy::DetBudget::from_ticks(128),
@@ -1676,13 +1750,16 @@ mod tests {
         };
         let heur = policy::HeurPolicy::default();
         let cap_sub = gate.total_work_cap.sub_ticks();
-        let early_cap_sub = (cap_sub / 2).max(1);
+        let early_cap_sub = super::early_stage_cap_sub_ticks(cap_sub);
+        let walk_floor_sub = cap_sub.saturating_sub(early_cap_sub);
 
+        let mut prev_total = 0_u64;
         for (nrows, nbin, ncont) in [
             (16_usize, 32_usize, 0_usize),
             (120, 240, 60),
             (600, 1_200, 300),
             (2_400, 4_800, 1_200),
+            (9_600, 19_200, 2_400),
         ] {
             let km = model::Model::from_problem(&cover_model(nrows, nbin, ncont)).unwrap();
             let before_lp::GateDecision::Run(p1) =
@@ -1696,19 +1773,47 @@ mod tests {
                 panic!("expected plan");
             };
             assert!(p1.total_cap_sub_ticks <= cap_sub);
+            assert!(p1.total_cap_sub_ticks >= prev_total);
+            prev_total = p1.total_cap_sub_ticks;
             assert_eq!(p1.total_cap_sub_ticks, p4.total_cap_sub_ticks);
             assert_eq!(p1.stages, p4.stages);
             assert_eq!(p1.propagation_sub_ticks, p4.propagation_sub_ticks);
             assert!(p1.propagation_sub_ticks <= early_cap_sub);
 
+            let early_stage_sum: u64 = p1
+                .stages
+                .iter()
+                .filter(|s| s.stage != before_lp::PreLpStage::WalkRepair)
+                .map(|s| s.limit_sub_ticks)
+                .sum();
+            assert!(
+                p1.propagation_sub_ticks.saturating_add(early_stage_sum)
+                    <= early_cap_sub.saturating_add(4),
+                "{nrows}x{nbin}: early pipeline {} exceeded early cap {early_cap_sub}",
+                p1.propagation_sub_ticks.saturating_add(early_stage_sum)
+            );
+
             for stage_plan in &p1.stages {
                 assert!(stage_plan.limit_sub_ticks > 0);
                 if stage_plan.stage == before_lp::PreLpStage::WalkRepair {
+                    let raw_walk = gate
+                        .walk_repair
+                        .sub_ticks(
+                            u64::try_from(km.total_nnz()).unwrap_or(u64::MAX),
+                            u64::try_from(km.num_integer_cols()).unwrap_or(u64::MAX),
+                        )
+                        .max(1);
                     assert!(stage_plan.limit_sub_ticks <= cap_sub);
+                    assert!(
+                        stage_plan.limit_sub_ticks >= walk_floor_sub.min(raw_walk),
+                        "{nrows}x{nbin}: WalkRepair ({}) fell below floor {}",
+                        stage_plan.limit_sub_ticks,
+                        walk_floor_sub.min(raw_walk)
+                    );
                 } else {
                     assert!(
                         stage_plan.limit_sub_ticks <= early_cap_sub,
-                        "{nrows}x{nbin}: early stage {:?} ({}) exceeded half cap {}",
+                        "{nrows}x{nbin}: early stage {:?} ({}) exceeded early cap {}",
                         stage_plan.stage,
                         stage_plan.limit_sub_ticks,
                         early_cap_sub
@@ -1791,6 +1896,95 @@ mod tests {
         assert_eq!(outcomes.get(1), outcomes.get(2));
         if let Some((spent_l, _)) = outcomes.first() {
             assert!(*spent_l <= limit_l.sub_ticks().saturating_add(wu(4_096)));
+        }
+    }
+
+    #[test]
+    fn walk_repair_retains_guaranteed_share_when_early_stages_saturate_across_ladder() {
+        // Parametric continuity: even when `total_work_cap` is tight relative to model size so
+        // early stages hit their proportional 60% ceiling without solving, `WalkRepair` retains
+        // its guaranteed >= 40% share (`FeasibilityJump` still runs) and total spend stays
+        // bounded by `total_work_cap`.
+        let gate_policy = policy::BeforeLpGatePolicy {
+            total_work_cap: policy::DetBudget::from_ticks(16),
+            ..policy::BeforeLpGatePolicy::default()
+        };
+        for &(nrows, nbin) in &[(40_usize, 80_usize), (120, 240)] {
+            // Infeasible-by-pair-conflict covering-style model (forces all pre-LP stages to run).
+            let mut mb = problem::builder::Builder::new();
+            let origin = problem::constraint::Origin::Model(problem::constraint::Tag::new(0));
+            let vars: Vec<_> = (0..nbin).map(|_| mb.add_binary().unwrap()).collect();
+            for r in 0..nrows {
+                let a = (r * 3) % nbin;
+                let b = (a + 1) % nbin;
+                let c = (a + 2) % nbin;
+                mb.add_linear_domain(
+                    vec![
+                        (vars.get(a).copied().unwrap(), 1),
+                        (vars.get(b).copied().unwrap(), 1),
+                        (vars.get(c).copied().unwrap(), 1),
+                    ],
+                    domain::Range::AtLeast(1),
+                    origin,
+                )
+                .unwrap();
+            }
+            // Conflicting parity on the first two columns undetected by simple root bounds until
+            // local search/branching, wait: x0 + x1 >= 2 and x0 + x1 <= 0 would be detected by
+            // root prop; use a 3-SAT style contradiction x0+x1<=1, x1+x2<=1, x0+x2<=1, x0+x1+x2>=2.
+            let x0 = vars.first().copied().unwrap();
+            let x1 = vars.get(1).copied().unwrap();
+            let x2 = vars.get(2).copied().unwrap();
+            mb.add_linear_domain(vec![(x0, 1), (x1, 1)], domain::Range::AtMost(1), origin)
+                .unwrap();
+            mb.add_linear_domain(vec![(x1, 1), (x2, 1)], domain::Range::AtMost(1), origin)
+                .unwrap();
+            mb.add_linear_domain(vec![(x0, 1), (x2, 1)], domain::Range::AtMost(1), origin)
+                .unwrap();
+            mb.add_linear_domain(
+                vec![(x0, 1), (x1, 1), (x2, 1)],
+                domain::Range::AtLeast(2),
+                origin,
+            )
+            .unwrap();
+            mb.add_level(
+                problem::objective::Sense::Minimize,
+                vars.iter().map(|&v| (v, 1)),
+                0,
+                problem::objective::HoldRule::Exact,
+            )
+            .unwrap();
+            let prob = mb.build().unwrap();
+            let mut pol = policy::MipPolicy {
+                search: policy::SearchPolicy {
+                    before_lp_gate: gate_policy,
+                    ..policy::SearchPolicy::default()
+                },
+                ..policy::MipPolicy::default()
+            };
+            pol.presolve.enabled = policy::Switch::Off;
+            let ctx = level_ctx(prob, &pol);
+            let out = execute_gate(&ctx, &pol, 1, false).expect("gate runs");
+            assert!(out.best_candidate.is_none());
+            let sched = replay_delta(&out.heur_delta);
+            let fj = sched.account(crate::heur::RuleFamily::FeasibilityJump);
+            assert!(
+                fj.calls > 0 && fj.work_spent_sub_ticks > 0,
+                "{nrows}x{nbin}: WalkRepair was starved (calls={}, spent={})",
+                fj.calls,
+                fj.work_spent_sub_ticks
+            );
+            let total_spent: u64 = crate::heur::RuleFamily::ALL
+                .iter()
+                .map(|r| sched.account(*r).work_spent_sub_ticks)
+                .sum();
+            assert!(
+                total_spent
+                    <= gate_policy
+                        .total_work_cap
+                        .sub_ticks()
+                        .saturating_add(clock::DetClock::SUB_TICKS_PER_TICK.saturating_mul(2))
+            );
         }
     }
 }
