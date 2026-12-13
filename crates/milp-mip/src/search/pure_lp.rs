@@ -400,21 +400,16 @@ fn settle(
                         );
                         if let Some(ref inc) = check_res.incumbent {
                             let families = problem.families().listed();
-                            current_feasible = search::recession::values_to_point(
-                                problem,
-                                &inc.candidate.rational_values,
-                            )
-                            .is_some_and(|pt| {
-                                ray.check_at_with_held_levels(
+                            current_feasible = ray
+                                .check_at_rationals_with_held_levels(
                                     problem,
-                                    &pt,
+                                    &inc.candidate.rational_values,
                                     active_level,
                                     &[],
                                     &families,
                                     held_levels,
                                 )
-                                .is_ok()
-                            });
+                                .is_ok();
                         }
                     }
                 }
@@ -958,18 +953,16 @@ fn prove_primal_feasibility(
                 );
                 if let Some(ref inc) = check_res.incumbent {
                     let families = problem.families().listed();
-                    if search::recession::values_to_point(problem, &inc.candidate.rational_values)
-                        .is_some_and(|pt| {
-                            ray.check_at_with_held_levels(
-                                problem,
-                                &pt,
-                                active_level,
-                                &[],
-                                &families,
-                                dispatch.held_levels,
-                            )
-                            .is_ok()
-                        })
+                    if ray
+                        .check_at_rationals_with_held_levels(
+                            problem,
+                            &inc.candidate.rational_values,
+                            active_level,
+                            &[],
+                            &families,
+                            dispatch.held_levels,
+                        )
+                        .is_ok()
                     {
                         return Ok(unbounded_pure_lp_result(
                             active_level,
@@ -1370,13 +1363,13 @@ fn map_and_check_ray(
 /// Certifies `ray`, found on a presolved form of `original`, against `original`'s own columns;
 /// one that does not verify there is derived again from `original`'s recession LP, whose stop
 /// reason is returned when it proves no ray. Verifies the candidate or derived ray at `base_point`
-/// via [`proof::Ray::check_at`] when `base_point` is `Some` (and refuses unfixed indicators or
-/// lazy families when `base_point` is `None`).
+/// via [`proof::Ray::check_at_rationals`] when `base_point` is `Some` (and refuses unfixed
+/// indicators or lazy families when `base_point` is `None`).
 pub(crate) fn original_ray_at(
     ray: Option<proof::Ray>,
     original: &problem::Problem,
     active_level: problem::objective::LevelId,
-    base_point: Option<&space::Point>,
+    base_point: Option<&[number::Rational]>,
     mip_policy: &policy::MipPolicy,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
@@ -1398,7 +1391,7 @@ pub(crate) fn original_ray_at_with_held_levels(
     original: &problem::Problem,
     active_level: problem::objective::LevelId,
     held_levels: proof::HeldLevels<'_>,
-    base_point: Option<&space::Point>,
+    base_point: Option<&[number::Rational]>,
     opts: (&policy::MipPolicy, Option<&clock::CancelToken>),
     clock: &mut clock::DetClock,
 ) -> Result<proof::Ray, clock::StopReason> {
@@ -1407,7 +1400,14 @@ pub(crate) fn original_ray_at_with_held_levels(
     if let Some(ray) = ray {
         let verified = match base_point {
             Some(pt) => ray
-                .check_at_with_held_levels(original, pt, active_level, &[], &families, held_levels)
+                .check_at_rationals_with_held_levels(
+                    original,
+                    pt,
+                    active_level,
+                    &[],
+                    &families,
+                    held_levels,
+                )
                 .is_ok(),
             None => {
                 !search::recession::has_unfixed_indicators_or_families(original)

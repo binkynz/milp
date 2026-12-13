@@ -10,7 +10,7 @@ use num_bigint::BigInt;
 use num_traits::Zero as _;
 use thiserror::Error;
 
-use milp_core::{check as core_check, problem, proof, space};
+use milp_core::{check as core_check, problem, proof};
 use milp_exact::number;
 
 #[cfg(feature = "mps")]
@@ -276,18 +276,34 @@ fn check_ray_with_held_levels(
     let core_ray = proof::Ray::new(scaled_entries);
     if let Some(sol) = base {
         let _ = check_point(built, sol.values(), CheckMode::Integral)?;
-        let raw_ints: Option<Vec<i64>> = sol.values().iter().map(|r| r.as_i64()).collect();
-        if prob.rescale().is_none()
-            && let Some(ints) = raw_ints
-        {
-            let pt = space::Point::new(ints);
-            core_ray
-                .check_at_with_held_levels(prob, &pt, lvl, &[], &[], held_levels)
-                .map_err(|e| Violation::InvalidRay {
-                    detail: format!("{e:?}"),
-                })?;
-            return Ok(());
-        }
+        let raw_rats: Vec<number::Rational> = sol
+            .values()
+            .iter()
+            .cloned()
+            .map(exact::Rational::into_number)
+            .collect();
+        let scaled_base = match prob.rescale() {
+            Some(rs) => {
+                let mut scaled =
+                    rs.scale_primal(&raw_rats)
+                        .map_err(|_| Violation::InvalidInput {
+                            detail: String::from(
+                                "base point failed problem rescaling during ray check",
+                            ),
+                        })?;
+                if prob.columns().len() > scaled.len() {
+                    scaled.resize(prob.columns().len(), number::Rational::zero());
+                }
+                scaled
+            }
+            None => raw_rats,
+        };
+        core_ray
+            .check_at_rationals_with_held_levels(prob, &scaled_base, lvl, &[], &[], held_levels)
+            .map_err(|e| Violation::InvalidRay {
+                detail: format!("{e:?}"),
+            })?;
+        return Ok(());
     }
 
     core_ray
@@ -493,5 +509,32 @@ mod tests {
             ]);
             assert!(check::check_ray(&built, Some(&base_zero), &fake_ray).is_err());
         }
+    }
+
+    #[test]
+    fn check_ray_rejects_rescaled_fractional_base_point_on_unfixed_only_if() {
+        let half = exact::Rational::from_i64(1)
+            .checked_div(&exact::Rational::from_i64(2))
+            .expect("1/2");
+        let one = exact::Rational::from_i64(1);
+        let mut m = model::Model::new();
+        let w = m.real_var(half.clone()..=one).expect("w");
+        let x = m.int_var(0..).expect("x");
+        let y = m.bin_var().expect("y");
+        m.constrain(y.is_one().implies(x.le(0))).expect("if");
+        m.constrain(y.is_one().only_if((x + 2 * w).ge(5)))
+            .expect("only_if");
+        m.minimize(-x).expect("obj");
+        let built = m.build().expect("builds");
+        assert!(built.core_problem().rescale().is_some());
+
+        let base = outcome::Solution::new(vec![half, exact::Rational::ZERO, exact::Rational::ZERO]);
+        let invalid_ray = outcome::Ray::new(model::LevelId::from_slot(0), vec![(x, 1)]);
+        assert!(check::check_ray(&built, Some(&base), &invalid_ray).is_err());
+
+        let out = built.solve(&options::Options::default()).expect("solves");
+        assert!(out.is_optimal(), "expected Optimal(-3), got {out:?}");
+        assert_eq!(out.objective(), Some(&exact::Rational::from_i64(-3)));
+        check::check_outcome(&built, &out).expect("outcome checks");
     }
 }

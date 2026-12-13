@@ -1,6 +1,10 @@
 //! Child node construction from branching steps, tie-order integer splitting, and
 //! deterministic midpoint fallback branching when LP relaxations stop short of optimality.
 
+use num_bigint::BigInt;
+use num_rational::BigRational;
+use num_traits::ToPrimitive as _;
+
 use milp_core::clock;
 use milp_core::domain;
 use milp_core::problem::{self, column, objective};
@@ -554,20 +558,51 @@ fn split_unfixed_interval(approx: f64, lo: i64, hi: i64) -> (i64, i64) {
     probe::split_bounds_around_lp(approx, lo, hi)
 }
 
+enum RoundDir {
+    Floor,
+    Ceil,
+}
+
+fn exact_rounded_clamped(approx: f64, lo: i64, hi: i64, dir: RoundDir) -> Option<i64> {
+    if !approx.is_finite() {
+        return None;
+    }
+    let rat = BigRational::from_float(approx)?;
+    let num = number::Rational::from_big(rat);
+    let rounded = match dir {
+        RoundDir::Floor => num.floor_bigint(),
+        RoundDir::Ceil => num.ceil_bigint(),
+    };
+    let clamped = rounded.clamp(BigInt::from(lo), BigInt::from(hi));
+    clamped.to_i64()
+}
+
+fn is_approx_outside_limit(approx: f64, positive_side: bool) -> bool {
+    let Some(rat) = approx
+        .is_finite()
+        .then(|| BigRational::from_float(approx))
+        .flatten()
+    else {
+        return true;
+    };
+    let limit = BigRational::from_integer(BigInt::from(domain::BOUND_LIMIT));
+    if positive_side {
+        rat >= limit
+    } else {
+        rat <= -limit
+    }
+}
+
 fn split_open_upper(approx: f64, lo: i64) -> Option<(i64, i64)> {
     let cap = domain::BOUND_LIMIT - 1;
     if lo >= cap {
         return None;
     }
-    let floor_val = if !approx.is_finite() || approx >= (domain::BOUND_LIMIT as f64) {
+    let floor_val = if is_approx_outside_limit(approx, true) {
         lo.saturating_add(cap.saturating_sub(lo) / 2)
     } else {
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "clamped within lo..cap <= BOUND_LIMIT - 1"
-        )]
-        let clamped = approx.floor().clamp(lo as f64, cap as f64) as i64;
-        clamped.clamp(lo, cap)
+        exact_rounded_clamped(approx, lo, cap, RoundDir::Floor)
+            .unwrap_or_else(|| lo.saturating_add(cap.saturating_sub(lo) / 2))
     };
     Some((floor_val, floor_val.saturating_add(1)))
 }
@@ -577,31 +612,23 @@ fn split_open_lower(approx: f64, hi: i64) -> Option<(i64, i64)> {
     if hi <= min_lo {
         return None;
     }
-    let ceil_val = if !approx.is_finite() || approx <= (-domain::BOUND_LIMIT as f64) {
+    let ceil_val = if is_approx_outside_limit(approx, false) {
         hi.saturating_sub(hi.saturating_sub(min_lo) / 2)
     } else {
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "clamped within min_lo..hi inside +/-BOUND_LIMIT"
-        )]
-        let clamped = approx.ceil().clamp(min_lo as f64, hi as f64) as i64;
-        clamped.clamp(min_lo, hi)
+        exact_rounded_clamped(approx, min_lo, hi, RoundDir::Ceil)
+            .unwrap_or_else(|| hi.saturating_sub(hi.saturating_sub(min_lo) / 2))
     };
     Some((ceil_val.saturating_sub(1), ceil_val))
 }
 
 fn split_open_both(approx: f64) -> (i64, i64) {
     let lim = domain::BOUND_LIMIT - 1;
-    let floor_val = if !approx.is_finite() || approx.abs() >= (domain::BOUND_LIMIT as f64) {
-        0
-    } else {
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "clamped strictly within +/- (BOUND_LIMIT - 1)"
-        )]
-        let clamped = approx.floor().clamp((-lim) as f64, lim as f64) as i64;
-        clamped.clamp(-lim, lim)
-    };
+    let floor_val =
+        if is_approx_outside_limit(approx, true) || is_approx_outside_limit(approx, false) {
+            0
+        } else {
+            exact_rounded_clamped(approx, -lim, lim, RoundDir::Floor).unwrap_or(0)
+        };
     (floor_val, floor_val.saturating_add(1))
 }
 

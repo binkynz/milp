@@ -732,9 +732,7 @@ pub(crate) fn solve_single_level_with_control(
                 root::RootStageOutcome::Unbounded { ray, incumbent } => {
                     let final_inc = commit::merge_inc(initial_incumbent, incumbent);
                     let orig_prob = &ctx_arc.problems.original_problem;
-                    let base_pt = final_inc
-                        .as_ref()
-                        .and_then(|inc| search::recession::incumbent_to_point(orig_prob, inc));
+                    let base_pt = final_inc.as_ref().map(|inc| inc.point.values.as_slice());
                     let held_ids: Vec<problem::objective::LevelId> =
                         input.held_limits.iter().map(|h| h.level()).collect();
                     // The root's ray lives in the presolved columns; the result's in this block's.
@@ -749,7 +747,7 @@ pub(crate) fn solve_single_level_with_control(
                         orig_prob,
                         active_level,
                         proof::HeldLevels::Only(&held_ids),
-                        base_pt.as_ref(),
+                        base_pt,
                         (mip_policy, cancel),
                         &mut ray_clock,
                     );

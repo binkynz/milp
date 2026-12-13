@@ -10,6 +10,8 @@ use std::fmt;
 
 use thiserror::Error;
 
+use milp_exact::number;
+
 use crate::problem::{self, column, constraint, objective, value};
 use crate::space::{self, hold, lazy, validity};
 
@@ -334,29 +336,101 @@ impl Ray {
             return Err(Refusal::PointMismatch);
         }
         self.check_common(problem, level, effects, families, held_levels)?;
+        self.check_indicators_at(
+            problem,
+            |ind| {
+                let lit_val = point.value(ind.literal())?;
+                if lit_val == ind.active_on().value() {
+                    Some(LiteralSide::Active)
+                } else if lit_val == ind.active_on().other().value() {
+                    Some(LiteralSide::Inactive)
+                } else {
+                    None
+                }
+            },
+            |ind| dot_with_slice(ind.terms(), point.values()).map(number::Rational::from),
+        )
+    }
 
+    /// Verifies both global recession compatibility and base-point indicator activation
+    /// compatibility at an exact rational coordinate slice `point` across all `If`, `OnlyIf`, and
+    /// `Iff` indicators, preserving fractional and wide continuous values.
+    pub fn check_at_rationals(
+        &self,
+        problem: &problem::Problem,
+        point: &[number::Rational],
+        level: objective::LevelId,
+        effects: &[hold::Effect],
+        families: &[&dyn lazy::LazyFamily],
+    ) -> Result<(), Refusal> {
+        self.check_at_rationals_with_held_levels(
+            problem,
+            point,
+            level,
+            effects,
+            families,
+            HeldLevels::AllEarlier,
+        )
+    }
+
+    /// Verifies [`Ray::check_at_rationals`] while restricting earlier-level objective non-increase
+    /// checks to `held_levels`.
+    pub fn check_at_rationals_with_held_levels(
+        &self,
+        problem: &problem::Problem,
+        point: &[number::Rational],
+        level: objective::LevelId,
+        effects: &[hold::Effect],
+        families: &[&dyn lazy::LazyFamily],
+        held_levels: HeldLevels<'_>,
+    ) -> Result<(), Refusal> {
+        if point.len() != problem.columns().len() {
+            return Err(Refusal::PointMismatch);
+        }
+        self.check_common(problem, level, effects, families, held_levels)?;
+        self.check_indicators_at(
+            problem,
+            |ind| {
+                let lit_val = point.get(ind.literal().slot())?.as_i128()?;
+                if lit_val == i128::from(ind.active_on().value()) {
+                    Some(LiteralSide::Active)
+                } else if lit_val == i128::from(ind.active_on().other().value()) {
+                    Some(LiteralSide::Inactive)
+                } else {
+                    None
+                }
+            },
+            |ind| dot_with_rationals(ind.terms(), point),
+        )
+    }
+
+    fn check_indicators_at(
+        &self,
+        problem: &problem::Problem,
+        mut lit_side: impl FnMut(&constraint::IndicatorConstraint) -> Option<LiteralSide>,
+        mut eval_base: impl FnMut(&constraint::IndicatorConstraint) -> Result<number::Rational, Refusal>,
+    ) -> Result<(), Refusal> {
         for (cid, item) in problem.constraints().iter() {
             if let constraint::ConstraintKind::Indicator(ind) = item.kind() {
-                let Some(lit_val) = point.value(ind.literal()) else {
-                    return Err(Refusal::Indicator(cid));
-                };
-                if lit_val == ind.active_on().value() {
-                    if ind.mode().includes_if() {
-                        let activity = dot_with_entries(ind.terms(), &self.entries)?;
-                        if !recedes_inside_range(activity, ind.range()) {
-                            return Err(Refusal::Indicator(cid));
+                match lit_side(ind) {
+                    Some(LiteralSide::Active) => {
+                        if ind.mode().includes_if() {
+                            let activity = dot_with_entries(ind.terms(), &self.entries)?;
+                            if !recedes_inside_range(activity, ind.range()) {
+                                return Err(Refusal::Indicator(cid));
+                            }
                         }
                     }
-                } else if lit_val == ind.active_on().other().value() {
-                    if ind.mode().includes_only_if() {
-                        let activity = dot_with_entries(ind.terms(), &self.entries)?;
-                        let base_activity = dot_with_slice(ind.terms(), point.values())?;
-                        if !recedes_outside_range(activity, base_activity, ind.range()) {
-                            return Err(Refusal::Indicator(cid));
+                    Some(LiteralSide::Inactive) => {
+                        if ind.mode().includes_only_if() {
+                            let activity = dot_with_entries(ind.terms(), &self.entries)?;
+                            let base_activity = eval_base(ind)?;
+                            if !recedes_outside_range(activity, &base_activity, ind.range()) {
+                                return Err(Refusal::Indicator(cid));
+                            }
                         }
                     }
-                } else {
-                    return Err(Refusal::Indicator(cid));
+                    None => return Err(Refusal::Indicator(cid)),
                 }
             }
         }
@@ -571,6 +645,29 @@ fn dot_with_slice(terms: &[(column::Id, i64)], values: &[i64]) -> Result<i128, R
     Ok(total)
 }
 
+fn dot_with_rationals(
+    terms: &[(column::Id, i64)],
+    values: &[number::Rational],
+) -> Result<number::Rational, Refusal> {
+    let mut total = number::Rational::zero();
+    for &(col, coeff) in terms {
+        if coeff == 0 {
+            continue;
+        }
+        let val = values.get(col.slot()).ok_or(Refusal::Unknown(col))?;
+        let scaled = number::Rational::from(i128::from(coeff)) * val;
+        total = total + scaled;
+    }
+
+    Ok(total)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LiteralSide {
+    Active,
+    Inactive,
+}
+
 fn recedes_inside_range(activity: i128, range: crate::domain::Range) -> bool {
     let (lower, upper) = range.bounds();
     if lower.is_some() && activity < 0 {
@@ -594,8 +691,15 @@ fn recedes_outside_range_unanchored(activity: i128, range: crate::domain::Range)
     }
 }
 
-fn recedes_outside_range(activity: i128, base_activity: i128, range: crate::domain::Range) -> bool {
-    if range.contains(base_activity) {
+fn recedes_outside_range(
+    activity: i128,
+    base_activity: &number::Rational,
+    range: crate::domain::Range,
+) -> bool {
+    let (lo, hi) = range.bounds();
+    let in_lo = lo.is_none_or(|l| *base_activity >= number::Rational::from(i128::from(l)));
+    let in_hi = hi.is_none_or(|u| *base_activity <= number::Rational::from(i128::from(u)));
+    if in_lo && in_hi {
         return false;
     }
     if activity == 0 {
@@ -605,16 +709,14 @@ fn recedes_outside_range(activity: i128, base_activity: i128, range: crate::doma
         crate::domain::Range::AtLeast(_) => activity <= 0,
         crate::domain::Range::AtMost(_) => activity >= 0,
         crate::domain::Range::Equal(target) => {
-            if base_activity < i128::from(target) {
+            if *base_activity < number::Rational::from(i128::from(target)) {
                 activity <= 0
             } else {
                 activity >= 0
             }
         }
         crate::domain::Range::Between(_) => {
-            if let (Some(lo), _) = range.bounds()
-                && base_activity < i128::from(lo)
-            {
+            if lo.is_some_and(|l| *base_activity < number::Rational::from(i128::from(l))) {
                 activity <= 0
             } else {
                 activity >= 0

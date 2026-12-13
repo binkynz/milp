@@ -641,4 +641,68 @@ fn ray_checks_only_if_inactive_iff_and_held_levels() {
             .check_with_held_levels(&prob_lex, level1, &[], &[], proof::HeldLevels::Only(&[]))
             .is_ok()
     );
+
+    // Exact fractional continuous coordinates in `check_at_rationals` must not be zeroed:
+    // `w1 = 9/10, w2 = 3/5` makes `2*w1 + 2*w2 + 2*u1 - 2*u2 = 3 > 2` (outside `<= 2`),
+    // whereas zeroing `w1, w2` would falsely evaluate `0 <= 2` (inside) and reject the ray.
+    let mut br = builder::Builder::new();
+    let w1 = br
+        .add_column(column::Column::bounded(0, 1, column::Integrality::Continuous).unwrap())
+        .unwrap();
+    let w2 = br
+        .add_column(column::Column::bounded(0, 1, column::Integrality::Continuous).unwrap())
+        .unwrap();
+    let u1 = br
+        .add_column(
+            column::Column::sided(
+                column::Side::Finite(0),
+                column::Side::Free,
+                column::Integrality::Integer,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let u2 = br
+        .add_column(
+            column::Column::sided(
+                column::Side::Finite(0),
+                column::Side::Free,
+                column::Integrality::Integer,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let yr = br.add_binary().unwrap();
+    br.add_linear_domain(vec![(u1, 1), (u2, -1)], domain::Range::Equal(0), tag(0))
+        .unwrap();
+    br.add_indicator_domain(
+        yr,
+        constraint::ActiveOn::One,
+        constraint::IndicatorMode::OnlyIf,
+        vec![(w1, 2), (w2, 2), (u1, 2), (u2, -2)],
+        domain::Range::AtMost(2),
+        tag(1),
+    )
+    .unwrap();
+    br.add_level(
+        objective::Sense::Minimize,
+        vec![(u1, -1)],
+        0,
+        objective::HoldRule::exact(),
+    )
+    .unwrap();
+    let prob_rat = br.build().unwrap();
+    let base_rat = vec![
+        number::Rational::new(9, 10).unwrap(),
+        number::Rational::new(3, 5).unwrap(),
+        number::Rational::from(10_i128),
+        number::Rational::from(10_i128),
+        number::Rational::from(0_i128),
+    ];
+    let ray_u = proof::Ray::new(vec![(u1, 1), (u2, 1)]);
+    assert!(
+        ray_u
+            .check_at_rationals(&prob_rat, &base_rat, first_level(), &[], &[])
+            .is_ok()
+    );
 }

@@ -13,9 +13,7 @@ use crate::kernel::{lp_cost, metrics, propagation};
 use crate::lp_bridge::{basis, direct, session, verify};
 use crate::policy;
 use crate::search;
-use crate::search::{
-    before_lp, commit, epoch, node_tasks, par_root, pure_lp, recession, root_cuts,
-};
+use crate::search::{before_lp, commit, epoch, node_tasks, par_root, pure_lp, root_cuts};
 
 /// Persistent LP session, trail, and cut-loop state across `RootCuts` quantum slices.
 pub(crate) struct ResumableRootCutSession {
@@ -1955,12 +1953,11 @@ fn try_certify_unbounded_at_incumbent(
     clocks: (&mut clock::DetClock, &mut clock::GlobalClock),
 ) -> Option<proof::Ray> {
     let (main_clk, global_clock) = clocks;
-    let pt = recession::incumbent_to_point(&ctx.problems.original_problem, incumbent)?;
     let res = pure_lp::original_ray_at(
         ray.cloned(),
         &ctx.problems.original_problem,
         active_level,
-        Some(&pt),
+        Some(incumbent.point.values.as_slice()),
         mip_policy,
         cancel,
         main_clk,

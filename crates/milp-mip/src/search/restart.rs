@@ -1011,7 +1011,7 @@ fn settle_exhausted_tree(
         return (status, None);
     }
     let orig_prob = &input.ctx.problems.original_problem;
-    let base_pt = incumbent.and_then(|inc| search::recession::incumbent_to_point(orig_prob, inc));
+    let base_pt = incumbent.map(|inc| inc.point.values.as_slice());
     let held_ids = &coord.held_level_ids;
     let held_levels = proof::HeldLevels::Only(held_ids);
     let mut clk = clock::DetClock::new(
@@ -1021,7 +1021,7 @@ fn settle_exhausted_tree(
     let recession = search::recession::settle_at_with_held_levels(
         orig_prob,
         input.active_level,
-        base_pt.as_ref(),
+        base_pt,
         held_levels,
         input.mip_policy,
         input.cancel,
@@ -1124,31 +1124,24 @@ pub(crate) fn finalize_tree_search(
     ) && let Some(ref inc) = polished_inc
         && let Some(ref cand_ray) = input.candidate_ray
     {
-        let pt = search::recession::incumbent_to_point(&input.ctx.problems.original_problem, inc);
-        let valid_without_pt = pt.is_some()
-            || !search::recession::has_unfixed_indicators_or_families(
-                &input.ctx.problems.original_problem,
-            );
-        if valid_without_pt {
-            let mut ray_clk = clock::DetClock::new(
-                clock::WorkerId::MAIN,
-                input.mip_policy.execution.family_weights(),
-            );
-            if let Ok(orig_ray) = search::pure_lp::original_ray_at_with_held_levels(
-                Some(cand_ray.clone()),
-                &input.ctx.problems.original_problem,
-                input.active_level,
-                proof::HeldLevels::Only(&coord.held_level_ids),
-                pt.as_ref(),
-                (input.mip_policy, input.cancel),
-                &mut ray_clk,
-            ) {
-                coord.best_dual_bound = None;
-                final_status = search::SolveStatus::Unbounded;
-                ray = Some(orig_ray);
-            }
-            global_clock.merge_deltas([ray_clk.take_delta()]);
+        let mut ray_clk = clock::DetClock::new(
+            clock::WorkerId::MAIN,
+            input.mip_policy.execution.family_weights(),
+        );
+        if let Ok(orig_ray) = search::pure_lp::original_ray_at_with_held_levels(
+            Some(cand_ray.clone()),
+            &input.ctx.problems.original_problem,
+            input.active_level,
+            proof::HeldLevels::Only(&coord.held_level_ids),
+            Some(inc.point.values.as_slice()),
+            (input.mip_policy, input.cancel),
+            &mut ray_clk,
+        ) {
+            coord.best_dual_bound = None;
+            final_status = search::SolveStatus::Unbounded;
+            ray = Some(orig_ray);
         }
+        global_clock.merge_deltas([ray_clk.take_delta()]);
     }
 
     if matches!(

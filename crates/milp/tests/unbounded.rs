@@ -854,3 +854,89 @@ fn drop_hold_coupled_multi_level_recession_and_large_threshold_unbounded() {
         support::assert_outcome_valid("bounded-mip-steered-row-no-fault", &built, &out);
     }
 }
+
+#[test]
+fn only_if_1uip_conflict_never_prunes_optimal_solution() {
+    let mut m = model::Model::new();
+    let y = m.bin_var().unwrap();
+    let b1 = m.bin_var().unwrap();
+    let d = m.bin_var().unwrap();
+    let b2 = m.bin_var().unwrap();
+    let z = m.bin_var().unwrap();
+    let u = m.bin_var().unwrap();
+    let x1 = m.int_var(0..=5).unwrap();
+    let x2 = m.int_var(0..=6).unwrap();
+    let q1 = m.int_var(..).unwrap();
+    let q2 = m.int_var(..).unwrap();
+
+    m.constrain((2 * y - b1).le(1)).unwrap();
+    m.constrain((2 * d - b2).le(1)).unwrap();
+    m.constrain(model::LinearExpr::eq(z - d, 0)).unwrap();
+    m.constrain(model::LinearExpr::eq(u - d, 0)).unwrap();
+    m.constrain((x2 + 3 * u).le(6)).unwrap();
+    m.constrain((x1 + q1 - q2 + 20 * z).le(22)).unwrap();
+    m.constrain((x1 - q1 + q2 + 20 * z).le(22)).unwrap();
+    m.constrain(y.is_one().only_if((x1 + x2).le(5))).unwrap();
+    m.minimize(-1000 * y + 1005 * b1 - 100 * d + 80 * b2)
+        .unwrap();
+    let built = m.build().unwrap();
+
+    let no_extras = options::Options::default().with_effort(options::Effort::custom(
+        options::Presolve::Off,
+        options::Cuts::Off,
+        options::Heuristics::Off,
+    ));
+    let expected = milp::exact::Rational::from(-15);
+    for (label, opts) in [
+        ("no-extras", no_extras),
+        ("default", options::Options::default()),
+    ] {
+        let out = built.solve(&opts).unwrap();
+        assert!(
+            out.is_optimal(),
+            "{label}: expected Optimal(-15), got {out:?}"
+        );
+        assert_eq!(out.objective(), Some(&expected), "{label}");
+        support::assert_outcome_valid(&format!("only-if-1uip-{label}"), &built, &out);
+    }
+}
+
+#[test]
+fn fractional_continuous_only_if_unbounded_mip_never_zeroes_base_activity() {
+    let mut m = model::Model::new();
+    let w1 = m.real_var(0..=1).unwrap();
+    let w2 = m.real_var(0..=1).unwrap();
+    let u1 = m.int_var(0..).unwrap();
+    let u2 = m.int_var(0..).unwrap();
+    let y = m.bin_var().unwrap();
+
+    m.constrain((10 * w1).ge(6)).unwrap();
+    m.constrain((10 * w1).le(9)).unwrap();
+    m.constrain((10 * w2).ge(6)).unwrap();
+    m.constrain((10 * w2).le(9)).unwrap();
+    m.constrain(model::LinearExpr::eq(2 * w1 + 2 * w2, 3))
+        .unwrap();
+    m.constrain(model::LinearExpr::eq(u1 - u2, 0)).unwrap();
+    m.constrain(y.is_one().implies(u1.le(0))).unwrap();
+    m.constrain(
+        y.is_one()
+            .only_if((2 * w1 + 2 * w2 + 2 * u1 - 2 * u2).le(2)),
+    )
+    .unwrap();
+    m.minimize(-u1).unwrap();
+    let built = m.build().unwrap();
+
+    let no_pre = options::Options::default().with_effort(options::Effort::custom(
+        options::Presolve::Off,
+        options::Cuts::Standard,
+        options::Heuristics::Standard,
+    ));
+    for (label, opts) in [("default", options::Options::default()), ("no-pre", no_pre)] {
+        let out = built.solve(&opts).unwrap();
+        assert!(
+            out.is_unbounded(),
+            "{label}: expected Unbounded, got {out:?}"
+        );
+        support::assert_outcome_valid(&format!("fractional-cont-onlyif-{label}"), &built, &out);
+    }
+}

@@ -59,16 +59,95 @@ pub fn explain_trail_bound(
                 if derived_lit.column == ind.literal {
                     return ExplainOutcome::Unexplainable;
                 }
-                let trigger_lit = match ind.active_on {
-                    constraint::ActiveOn::Zero => kernel_trail::Literal::lower(ind.literal, 1),
-                    constraint::ActiveOn::One => kernel_trail::Literal::upper(ind.literal, 0),
+                let Some(lit_box) = branch_trail.box_of(ind.literal) else {
+                    return ExplainOutcome::Unexplainable;
+                };
+                let lit_fixed = lit_box.fixed_value();
+                let uses_active_trigger = match ind.mode {
+                    constraint::IndicatorMode::If => {
+                        if lit_fixed != Some(ind.active_on.value()) {
+                            return ExplainOutcome::Unexplainable;
+                        }
+                        true
+                    }
+                    constraint::IndicatorMode::OnlyIf => {
+                        if lit_fixed != Some(ind.active_on.other().value()) {
+                            return ExplainOutcome::Unexplainable;
+                        }
+                        false
+                    }
+                    constraint::IndicatorMode::Iff => match lit_fixed {
+                        Some(v) if v == ind.active_on.value() => true,
+                        Some(v) if v == ind.active_on.other().value() => false,
+                        _ => return ExplainOutcome::Unexplainable,
+                    },
+                    _ => return ExplainOutcome::Unexplainable,
+                };
+                let terms = km.indicator_terms(ind_slot);
+                let mut coeff_target = 0_i64;
+                for &t in terms {
+                    if t.column == derived_lit.column {
+                        coeff_target = coeff_target.saturating_add(t.coeff);
+                    }
+                }
+                if coeff_target == 0 {
+                    return ExplainOutcome::Unexplainable;
+                }
+                let uses_row_lower = match derived_lit.side {
+                    domain::Side::Lower => coeff_target > 0,
+                    domain::Side::Upper => coeff_target < 0,
+                };
+                let polarity_ok = if uses_active_trigger {
+                    let (lo, hi) = ind.range.bounds();
+                    if uses_row_lower {
+                        lo.is_some()
+                    } else {
+                        hi.is_some()
+                    }
+                } else {
+                    let all_int =
+                        km.columns()
+                            .get(derived_lit.column.slot())
+                            .is_some_and(|c| c.integrality == column::Integrality::Integer)
+                            && terms.iter().all(|t| {
+                                t.coeff == 0
+                                    || km.columns().get(t.column.slot()).is_some_and(|c| {
+                                        c.integrality == column::Integrality::Integer
+                                    })
+                            });
+                    all_int
+                        && if uses_row_lower {
+                            matches!(ind.range, domain::Range::AtMost(_))
+                        } else {
+                            matches!(ind.range, domain::Range::AtLeast(_))
+                        }
+                };
+                if !polarity_ok {
+                    return ExplainOutcome::Unexplainable;
+                }
+                let trigger_premise_side =
+                    if uses_active_trigger == (ind.active_on == constraint::ActiveOn::One) {
+                        domain::Side::Lower
+                    } else {
+                        domain::Side::Upper
+                    };
+                if branch_trail.origin_of(ind.literal, trigger_premise_side)
+                    == trail::BoxOrigin::Steered
+                {
+                    return ExplainOutcome::Unexplainable;
+                }
+                let trigger_tainted =
+                    branch_trail.is_sym_tainted(ind.literal, trigger_premise_side);
+                let trigger_lit = match trigger_premise_side {
+                    domain::Side::Lower => kernel_trail::Literal::upper(ind.literal, 0),
+                    domain::Side::Upper => kernel_trail::Literal::lower(ind.literal, 1),
                 };
                 explain_linear_terms(
                     km,
                     branch_trail,
-                    km.indicator_terms(ind_slot),
+                    terms,
                     derived_lit,
-                    Some(trigger_lit),
+                    Some((trigger_lit, trigger_tainted)),
                 )
             }
             Some(model::ConstraintSlot::Cardinality(card_slot)) => {
@@ -196,7 +275,7 @@ fn explain_linear_terms(
     branch_trail: &trail::BranchTrail,
     terms: &[model::CsrTerm],
     derived_lit: kernel_trail::Literal,
-    extra_trigger_disjunct: Option<kernel_trail::Literal>,
+    extra_trigger_disjunct: Option<(kernel_trail::Literal, bool)>,
 ) -> ExplainOutcome {
     let mut coeff_target = 0_i64;
     for &t in terms {
@@ -218,11 +297,11 @@ fn explain_linear_terms(
 
     let mut lits = Vec::with_capacity(terms.len().saturating_add(2));
     lits.push(derived_lit);
-    if let Some(extra) = extra_trigger_disjunct {
-        lits.push(extra);
-    }
-
     let mut tainted = false;
+    if let Some((extra, extra_tainted)) = extra_trigger_disjunct {
+        lits.push(extra);
+        tainted |= extra_tainted;
+    }
     for &t in terms {
         if t.column == derived_lit.column || t.coeff == 0 {
             continue;
@@ -1035,5 +1114,62 @@ mod tests {
         assert_eq!(bp.first().unwrap().branched_val, 1);
         assert_eq!(bp.get(1).unwrap().branched_val, 0);
         assert!(!bp.first().unwrap().sibling_explored);
+    }
+
+    #[test]
+    fn explains_inactive_only_if_and_iff_with_positive_trigger_disjunct() {
+        for mode in [
+            constraint::IndicatorMode::OnlyIf,
+            constraint::IndicatorMode::Iff,
+        ] {
+            let mut mb = builder::Builder::new();
+            let y = mb.add_binary().unwrap();
+            let x1 = mb.add_integer(0, 5).unwrap();
+            let x2 = mb.add_integer(0, 6).unwrap();
+            // y == 1 [OnlyIf / Iff] (x1 + x2 <= 5): when y = 0, x1 + x2 >= 6 holds.
+            mb.add_indicator_domain(
+                y,
+                constraint::ActiveOn::One,
+                mode,
+                vec![(x1, 1), (x2, 1)],
+                domain::Range::AtMost(5),
+                constraint::Origin::Model(constraint::Tag::new(0)),
+            )
+            .unwrap();
+            mb.add_level(
+                objective::Sense::Minimize,
+                vec![(y, -1)],
+                0_i64,
+                objective::HoldRule::exact(),
+            )
+            .unwrap();
+            let prob = mb.build().unwrap();
+            let km = model::Model::from_problem(&prob).unwrap();
+            let mut tr = trail::BranchTrail::from_model(&km, prob.validity());
+            let _ = tr
+                .push_decision(kernel_trail::Literal::upper(y, 0), trail::BoxOrigin::Exact)
+                .unwrap();
+            let _ = tr
+                .push_decision(kernel_trail::Literal::upper(x2, 3), trail::BoxOrigin::Exact)
+                .unwrap();
+            let ind_id = km.indicators().first().expect("indicator").id;
+            let derived = kernel_trail::Literal::lower(x1, 3);
+            let out = explain::explain_trail_bound(
+                &km,
+                None,
+                &tr,
+                derived,
+                kernel_trail::TrailReason::Constraint { id: ind_id },
+            );
+            let explain::ExplainOutcome::Antecedent { literals, tainted } = out else {
+                panic!("expected Antecedent for {mode:?}");
+            };
+            assert!(!tainted);
+            // Must emit `y >= 1` (`Literal::lower(y, 1)`), NEVER `y <= 0` (`If` trigger polarity).
+            assert!(literals.contains(&kernel_trail::Literal::lower(y, 1)));
+            assert!(!literals.contains(&kernel_trail::Literal::upper(y, 0)));
+            assert!(literals.contains(&kernel_trail::Literal::lower(x2, 4)));
+            assert!(literals.contains(&derived));
+        }
     }
 }
