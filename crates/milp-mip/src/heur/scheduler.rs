@@ -22,14 +22,14 @@ use crate::heur::{self, ledger};
 use crate::kernel::{metrics, regime};
 use crate::policy;
 
-const DEFAULT_STD_LP_SHARE_MIN: f64 = 0.04;
-const DEFAULT_STD_LP_SHARE_MAX: f64 = 0.09;
+const DEFAULT_STD_LP_SHARE_MIN: f64 = 0.06;
+const DEFAULT_STD_LP_SHARE_MAX: f64 = 0.16;
 const DEFAULT_LNS_LP_SHARE_MIN: f64 = 0.08;
 const DEFAULT_LNS_LP_SHARE_MAX: f64 = 0.18;
 const DEFAULT_STD_INIT_WU: u64 = 16_384;
 const DEFAULT_LNS_INIT_WU: u64 = 262_144;
-const DEFAULT_LIVE_DIVE_LP_SHARE: f64 = 0.03;
-const DEFAULT_LIVE_DIVE_MIN_WU: u64 = 3_072;
+const DEFAULT_LIVE_DIVE_LP_SHARE: f64 = 0.025;
+const DEFAULT_LIVE_DIVE_MIN_WU: u64 = 2_048;
 const DEFAULT_LIVE_DIVE_MAX_WU: u64 = 32_768;
 const DEFAULT_LIVE_DIVE_WARMUP_NODE_LP_WU: u64 = 32_768;
 const DEFAULT_ROI_EMA_ALPHA: f64 = 0.30;
@@ -622,7 +622,7 @@ impl HeurScheduler {
             ((acc.successes.saturating_add(1)) as f64) / ((acc.calls.saturating_add(2)) as f64);
         let cost_wu = clock::DetClock::sub_ticks_to_work_units(ctx.expected_cost_sub_ticks.max(1))
             .max(1) as f64;
-        let cost_norm = 1.0 / (1.0 + 0.18 * (cost_wu / 1024.0).max(1.0).log2());
+        let cost_norm = 1.0 / (1.0 + 0.05 * cost_wu.log2().max(1.0));
         let base_roi = (0.65 * acc.ema_roi + 0.35 * laplace_rate + explore_bonus) * cost_norm;
 
         let max_shift = match rule.lns_class() {
@@ -636,7 +636,7 @@ impl HeurScheduler {
             .lp_axis_sub_ticks
             .saturating_sub(acc.last_lp_axis_sub_ticks);
         let freshness = if ctx.cooldown_sub_ticks > 0 {
-            1.0 + 0.20 * ((idle_lp as f64) / (ctx.cooldown_sub_ticks as f64)).min(4.0)
+            1.0 + 0.35 * ((idle_lp as f64) / (ctx.cooldown_sub_ticks as f64)).min(6.0)
         } else {
             1.0
         };
@@ -644,7 +644,8 @@ impl HeurScheduler {
         (base_roi * role_weight * backoff * freshness).max(0.0)
     }
 
-    /// Selects the highest-ranked due and affordable tree heuristic rule without static ring slices.
+    /// Selects the highest-ranked due and affordable tree heuristic rule with head-of-line
+    /// reservation for Standard rules so cheap LP-free rules never starve LP-backed rules.
     #[must_use]
     pub fn select_best_tree_rule(&self, req: &TreeSelectionRequest<'_>) -> Option<PlannedTreeRule> {
         if req.heur_policy.enabled.is_off() || req.regime.is_gap_closed() {
@@ -657,7 +658,8 @@ impl HeurScheduler {
             .map_or(req.incumbent_pool_len, |n| n.min(req.incumbent_pool_len));
         let gap_status = gap_status_from_regime(req.regime, &req.heur_policy.ledger);
 
-        let mut best: Option<PlannedTreeRule> = None;
+        let mut best_lns: Option<PlannedTreeRule> = None;
+        let mut best_std_head: Option<(PlannedTreeRule, u64)> = None;
 
         for desc in ledger::RULE_DESCRIPTORS {
             let rule = desc.rule;
@@ -717,21 +719,22 @@ impl HeurScheduler {
                 req.heur_policy,
             );
 
-            let (cap_sub_ticks, expected_cost_sub_ticks) = match lns_class {
+            let (cap_sub_ticks, expected_cost_sub_ticks, std_floor) = match lns_class {
                 heur::LnsClass::Lns => {
                     let rem = self.lns_pool_credit_sub_ticks;
                     if allowance.sub_ticks() < lns_need || rem < lns_need {
                         continue;
                     }
-                    (rem, lns_need.max(1))
+                    (rem, lns_need.max(1), None)
                 }
                 heur::LnsClass::Standard => {
                     let rem = self.std_pool_credit_sub_ticks;
                     let floor = req.cost_model.min_useful_sub_ticks(rule);
-                    if rem < floor {
-                        continue;
-                    }
-                    (rem.min(allowance.sub_ticks().max(floor)), floor.max(1))
+                    (
+                        rem.min(allowance.sub_ticks().max(floor)),
+                        floor.max(1),
+                        Some(floor),
+                    )
                 }
             };
 
@@ -753,16 +756,38 @@ impl HeurScheduler {
                 cap_sub_ticks,
                 score,
             };
-            if best.is_none_or(|cur| {
+            let wins_over = |cur: &PlannedTreeRule| {
                 candidate.score.total_cmp(&cur.score) == Ordering::Greater
                     || (candidate.score.total_cmp(&cur.score) == Ordering::Equal
                         && candidate.slot < cur.slot)
-            }) {
-                best = Some(candidate);
+            };
+            if let Some(floor) = std_floor {
+                if best_std_head.as_ref().is_none_or(|(cur, _)| wins_over(cur)) {
+                    best_std_head = Some((candidate, floor));
+                }
+            } else if best_lns.as_ref().is_none_or(wins_over) {
+                best_lns = Some(candidate);
             }
         }
 
-        best
+        // Reserve the Standard pool for the top-ranked rule rather than allowing cheap LP-free
+        // rules to spend ahead of a due LP-backed rule awaiting credit.
+        let best_std = best_std_head
+            .and_then(|(head, floor)| (self.std_pool_credit_sub_ticks >= floor).then_some(head));
+
+        match (best_lns, best_std) {
+            (Some(lns), Some(std)) => {
+                if std.score.total_cmp(&lns.score) == Ordering::Greater
+                    || (std.score.total_cmp(&lns.score) == Ordering::Equal && std.slot < lns.slot)
+                {
+                    Some(std)
+                } else {
+                    Some(lns)
+                }
+            }
+            (lns, None) => lns,
+            (None, std) => std,
+        }
     }
 
     /// Evaluates whether live-node warm-basis diving is credit-funded at the current node.

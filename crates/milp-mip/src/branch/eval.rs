@@ -127,7 +127,7 @@ impl TreeCutController {
         let tree_pol = tree_policy::TreeCutPolicy::from_policy(cuts_policy);
         let headroom = tree_policy::DensityHeadroom::compute(snap, &tree_pol);
         let regime_scale =
-            (0.75 + 0.50 * self.search_regime.steering().dual_weight).clamp(0.75, 1.25);
+            (0.35 + 1.00 * self.search_regime.steering().dual_weight).clamp(0.35, 1.35);
         decision.density_headroom = headroom;
         decision.budget_scale =
             (decision.bound_weight * headroom.headroom_factor() * regime_scale).clamp(0.0, 1.0);
@@ -344,11 +344,16 @@ impl TreeCutController {
                 }
             }
         }
+        let productive_applied = if productive || round_val.is_pruned() {
+            round_stats.applied_by_slot
+        } else {
+            [0; cut::SeparatorSlot::ALL.len()]
+        };
         let tree_pol = tree_policy::TreeCutPolicy::from_policy(req.mip.cuts);
         self.family_tracker.observe_round(
             round_stats.ran_family_mask,
             round_stats.structural_skipped_mask,
-            &round_stats.applied_by_slot,
+            &productive_applied,
             &mean_eff_by_slot,
             &tree_pol,
         );

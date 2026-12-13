@@ -355,24 +355,28 @@ fn clairvoyant_stall_restart_decision(
         return RestartDecision::None;
     }
 
-    let combined_vel = monitor.dual_velocity_ema + monitor.primal_velocity_ema;
-    let stall_ratio =
-        (0.15 * (1.0 + 0.5 * monitor.search_regime.primal_stall_ema())).clamp(0.15, 0.225);
-    let stalled_by_ema = monitor.peak_velocity_ema <= 1e-12
-        || combined_vel <= stall_ratio * monitor.peak_velocity_ema;
-    if !stalled_by_ema {
-        return RestartDecision::None;
-    }
-
     let has_mappable = active_fixings.iter().any(|fix| {
         ctx.problems
             .postsolve
             .unmerged_original_column(fix.column)
             .is_some()
     });
+    let combined_vel = monitor.dual_velocity_ema + monitor.primal_velocity_ema;
+    let stall_ratio =
+        (0.15 * (1.0 + 0.5 * monitor.search_regime.primal_stall_ema())).clamp(0.15, 0.225);
+    let observed_stall = monitor.peak_velocity_ema > 1e-12
+        && combined_vel <= stall_ratio * monitor.peak_velocity_ema;
+    let stalled_without_progress = monitor.peak_velocity_ema <= 1e-12
+        && (has_mappable || coord.conflict_store.unit_count() > 0);
+    if !(observed_stall || stalled_without_progress) {
+        return RestartDecision::None;
+    }
+
     if has_mappable {
         RestartDecision::RestartRoot
-    } else if has_learned_restart_state(coord) {
+    } else if (coord.incumbent.is_none() || monitor.peak_velocity_ema > 1e-12)
+        && has_learned_restart_state(coord)
+    {
         RestartDecision::CleanFrontier
     } else {
         RestartDecision::None
@@ -380,10 +384,14 @@ fn clairvoyant_stall_restart_decision(
 }
 
 fn has_learned_restart_state(coord: &commit::CoordinatorState) -> bool {
-    !coord.cut_pool.is_empty()
-        || coord.conflict_store.unit_count() > 0
-        || coord.conflict_store.live_multi_count() > 0
-        || coord.pseudocost_rev > 1
+    if coord.incumbent.is_none() {
+        coord.conflict_store.unit_count() > 0 || coord.conflict_store.live_multi_count() >= 16
+    } else {
+        coord.conflict_store.unit_count() > 0
+            || coord.conflict_store.live_multi_count() >= 8
+            || !coord.cut_pool.is_empty()
+            || coord.pseudocost_rev >= 64
+    }
 }
 
 /// Whether the root should restart on entering the tree, once the root cut loop and heuristics
@@ -2336,7 +2344,7 @@ mod tests {
 
         // With zero global fixings and matured pseudocosts, clairvoyant stall triggers CleanFrontier.
         coord.global_fixings = reduced_costs::GlobalFixingTable::new();
-        coord.pseudocost_rev = 2;
+        coord.pseudocost_rev = 64;
         assert_eq!(
             super::evaluate_restart(
                 &coord,
@@ -2485,7 +2493,7 @@ mod tests {
                 held_limits: Vec::new(),
                 root_primals: None,
             });
-            coord.pseudocost_rev = 2;
+            coord.pseudocost_rev = 64;
 
             for restarts_done in 0..=5_u32 {
                 let threshold_wu = base_wu.saturating_mul(2_u64 << restarts_done.min(4));
@@ -2508,8 +2516,18 @@ mod tests {
                     coord.incumbent.as_ref(),
                 );
                 mon_below.record_epoch(
+                    wu(1),
+                    Some(&number::Rational::from(5_i64)),
+                    coord.incumbent.as_ref(),
+                    super::EpochProgress {
+                        dual: super::DualProgress::Improved,
+                        primal: super::PrimalProgress::Unchanged,
+                    },
+                    wu(1_000),
+                );
+                mon_below.record_epoch(
                     wu(below_wu),
-                    coord.best_dual_bound.as_ref(),
+                    Some(&number::Rational::from(5_i64)),
                     coord.incumbent.as_ref(),
                     super::EpochProgress {
                         dual: super::DualProgress::Unchanged,
@@ -2540,8 +2558,18 @@ mod tests {
                     coord.incumbent.as_ref(),
                 );
                 mon_at.record_epoch(
-                    wu(threshold_wu),
-                    coord.best_dual_bound.as_ref(),
+                    wu(1),
+                    Some(&number::Rational::from(5_i64)),
+                    coord.incumbent.as_ref(),
+                    super::EpochProgress {
+                        dual: super::DualProgress::Improved,
+                        primal: super::PrimalProgress::Unchanged,
+                    },
+                    wu(1_000),
+                );
+                mon_at.record_epoch(
+                    wu(threshold_wu.saturating_add(1)),
+                    Some(&number::Rational::from(5_i64)),
                     coord.incumbent.as_ref(),
                     super::EpochProgress {
                         dual: super::DualProgress::Unchanged,
