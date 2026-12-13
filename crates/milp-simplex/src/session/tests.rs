@@ -1040,6 +1040,20 @@ pub(super) mod asked_batch {
         barred.restore_crossover(&devex_snap);
         assert_eq!(barred.crossover_snapshot(), barred_before);
         assert_eq!(barred.dual().pricing().mode(), pricing::Mode::Dse);
+
+        // Restoring a Barred snapshot onto an active unbarred Mode::Devex session must switch back
+        // to Mode::Dse and bar future Devex switches while still solving cleanly.
+        let mut active_devex = session::Session::new(Arc::clone(&model), adaptive);
+        active_devex.restore_crossover(&devex_snap);
+        assert_eq!(active_devex.dual().pricing().mode(), pricing::Mode::Devex);
+        active_devex.restore_crossover(&barred_before);
+        assert_eq!(active_devex.dual().pricing().mode(), pricing::Mode::Dse);
+        assert_eq!(active_devex.crossover_snapshot(), barred_before);
+        assert!(matches!(
+            active_devex.solve(full).unwrap(),
+            solve::Outcome::Optimal(_)
+        ));
+        assert_eq!(active_devex.dual().pricing().mode(), pricing::Mode::Dse);
         let _ = account::PricingArm::Dse;
     }
 

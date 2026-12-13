@@ -8,6 +8,18 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Added
 
+- **Exact basis uncrushing & metered LP presolve (`milp-simplex`, `milp-mip`):** Added
+  `presolve::PostsolveStack::row_map()`, `presolve::PostsolveStack::restore_basis`,
+  `presolve::RowRestSide`, and `row` / `row_side` fields on `#[non_exhaustive]`
+  `presolve::Reduction::{SubstitutedCol, SubstitutedScaledCol}`, with per-pass `DetClock`
+  scan metering and frame cutoff handling in `presolve::presolve_with_clock`. Wired cold Node-0
+  Root-LP presolve handoff and decoupled single-thread burst limits (`SINGLE_THREAD_LP_BURST_TICKS`)
+  in `milp-mip` alongside `lp_bridge::session::LpSession::last_solve_pivots` telemetry across
+  root search and strong branching.
+- **Cost-share & progress-guarded Adaptive Devex (`milp-simplex`):** Switched Devex eligibility
+  from structural density ratios to normalized `tau` work-share accounting with a non-degenerate
+  progress-per-work recall guard and stall bar persistence across `crossover_snapshot` /
+  `restore_crossover` resets.
 - **Dynamic barrier-synchronized search control (`milp-mip`):** Added `kernel::regime::SearchRegime`
   continuous normalized-gap and search-steering weights synced deterministically at coordinator
   barriers into heuristics, tree cuts, strong-branching selection, node frontier scoring, and

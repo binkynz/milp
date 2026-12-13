@@ -87,15 +87,19 @@ impl Pricing {
     pub(crate) fn restore_crossover(&mut self, snapshot: &CrossoverSnapshot) {
         self.account.restore(&snapshot.account);
         self.selection.restore_regime(&snapshot.chuzr);
-        if matches!(self.devex, policy::Devex::Account | policy::Devex::Rows)
-            && !self.account.is_barred()
-        {
-            match (self.account.active(), self.weights.mode()) {
-                (account::PricingArm::Devex, Mode::Dse) => {
+        if matches!(self.devex, policy::Devex::Account | policy::Devex::Rows) {
+            let target =
+                if self.account.is_barred() || self.account.active() == account::PricingArm::Dse {
+                    Mode::Dse
+                } else {
+                    Mode::Devex
+                };
+            match (target, self.weights.mode()) {
+                (Mode::Devex, Mode::Dse) => {
                     self.weights.switch(Mode::Devex);
                     self.rewritten();
                 }
-                (account::PricingArm::Dse, Mode::Devex) => {
+                (Mode::Dse, Mode::Devex) => {
                     self.weights.switch(Mode::Dse);
                     self.weights.schedule_reweigh();
                     self.rewritten();

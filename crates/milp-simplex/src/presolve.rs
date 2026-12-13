@@ -548,30 +548,19 @@ impl PostsolveStack {
                     rhs,
                     terms,
                 } => {
-                    let col_slot =
-                        usize::try_from(col.get()).map_err(|_| PostsolveError::InvalidIndex)?;
-                    let row_slot =
-                        usize::try_from(row.get()).map_err(|_| PostsolveError::InvalidIndex)?;
-                    *col_statuses
-                        .get_mut(col_slot)
-                        .ok_or(PostsolveError::InvalidIndex)? = basis::Status::Basic;
-                    *row_statuses
-                        .get_mut(row_slot)
-                        .ok_or(PostsolveError::InvalidIndex)? = match row_side {
-                        RowRestSide::Lower => basis::Status::Lower,
-                        RowRestSide::Upper => basis::Status::Upper,
-                    };
-                    if let Some(p) = primals.as_mut() {
-                        let mut acc = *rhs as f64;
-                        for &(other, a) in terms {
-                            let other_slot = usize::try_from(other.get())
-                                .map_err(|_| PostsolveError::InvalidIndex)?;
-                            let x_other = *p.get(other_slot).ok_or(PostsolveError::InvalidIndex)?;
-                            acc -= x_other * (a.get() as f64);
-                        }
-                        *p.get_mut(col_slot).ok_or(PostsolveError::InvalidIndex)? =
-                            acc * (coeff.as_i64() as f64);
-                    }
+                    restore_substituted_basis_col(
+                        SubstitutedColSpec {
+                            col: *col,
+                            row: *row,
+                            row_side: *row_side,
+                            divisor: coeff.as_i64(),
+                            rhs: *rhs,
+                            terms,
+                        },
+                        &mut col_statuses,
+                        &mut row_statuses,
+                        primals.as_deref_mut(),
+                    )?;
                 }
                 Reduction::SubstitutedScaledCol {
                     col,
@@ -581,30 +570,19 @@ impl PostsolveStack {
                     rhs,
                     terms,
                 } => {
-                    let col_slot =
-                        usize::try_from(col.get()).map_err(|_| PostsolveError::InvalidIndex)?;
-                    let row_slot =
-                        usize::try_from(row.get()).map_err(|_| PostsolveError::InvalidIndex)?;
-                    *col_statuses
-                        .get_mut(col_slot)
-                        .ok_or(PostsolveError::InvalidIndex)? = basis::Status::Basic;
-                    *row_statuses
-                        .get_mut(row_slot)
-                        .ok_or(PostsolveError::InvalidIndex)? = match row_side {
-                        RowRestSide::Lower => basis::Status::Lower,
-                        RowRestSide::Upper => basis::Status::Upper,
-                    };
-                    if let Some(p) = primals.as_mut() {
-                        let mut acc = *rhs as f64;
-                        for &(other, a) in terms {
-                            let other_slot = usize::try_from(other.get())
-                                .map_err(|_| PostsolveError::InvalidIndex)?;
-                            let x_other = *p.get(other_slot).ok_or(PostsolveError::InvalidIndex)?;
-                            acc -= x_other * (a.get() as f64);
-                        }
-                        *p.get_mut(col_slot).ok_or(PostsolveError::InvalidIndex)? =
-                            acc / (*coeff as f64);
-                    }
+                    restore_substituted_basis_col(
+                        SubstitutedColSpec {
+                            col: *col,
+                            row: *row,
+                            row_side: *row_side,
+                            divisor: *coeff,
+                            rhs: *rhs,
+                            terms,
+                        },
+                        &mut col_statuses,
+                        &mut row_statuses,
+                        primals.as_deref_mut(),
+                    )?;
                 }
                 Reduction::ParallelMerged {
                     col,
@@ -647,6 +625,48 @@ impl PostsolveStack {
         all.extend(row_statuses);
         basis::Snapshot::from_statuses(orig_model, &all).map_err(|_| PostsolveError::InvalidIndex)
     }
+}
+
+struct SubstitutedColSpec<'a> {
+    col: column::Id,
+    row: row::Id,
+    row_side: RowRestSide,
+    divisor: i64,
+    rhs: i64,
+    terms: &'a [(column::Id, term::Coefficient)],
+}
+
+fn restore_substituted_basis_col(
+    spec: SubstitutedColSpec<'_>,
+    col_statuses: &mut [basis::Status],
+    row_statuses: &mut [basis::Status],
+    primals: Option<&mut [f64]>,
+) -> Result<(), PostsolveError> {
+    if spec.divisor == 0 {
+        return Err(PostsolveError::ArithmeticOverflow);
+    }
+    let col_slot = usize::try_from(spec.col.get()).map_err(|_| PostsolveError::InvalidIndex)?;
+    let row_slot = usize::try_from(spec.row.get()).map_err(|_| PostsolveError::InvalidIndex)?;
+    *col_statuses
+        .get_mut(col_slot)
+        .ok_or(PostsolveError::InvalidIndex)? = basis::Status::Basic;
+    *row_statuses
+        .get_mut(row_slot)
+        .ok_or(PostsolveError::InvalidIndex)? = match spec.row_side {
+        RowRestSide::Lower => basis::Status::Lower,
+        RowRestSide::Upper => basis::Status::Upper,
+    };
+    if let Some(p) = primals {
+        let mut acc = spec.rhs as f64;
+        for &(other, a) in spec.terms {
+            let other_slot =
+                usize::try_from(other.get()).map_err(|_| PostsolveError::InvalidIndex)?;
+            let x_other = *p.get(other_slot).ok_or(PostsolveError::InvalidIndex)?;
+            acc -= x_other * (a.get() as f64);
+        }
+        *p.get_mut(col_slot).ok_or(PostsolveError::InvalidIndex)? = acc / (spec.divisor as f64);
+    }
+    Ok(())
 }
 
 fn restore_parallel_basis_pair(
