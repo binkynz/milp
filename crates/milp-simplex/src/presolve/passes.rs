@@ -6,7 +6,9 @@
 //! - Tobias Achterberg, Robert E. Bixby, Zonghao Gu, Edward Rothberg, Dieter Weninger (2020). Presolve reductions in mixed integer programming. INFORMS Journal on Computing 32(2):473-506.
 
 use std::num::NonZeroU64;
+use std::sync::atomic::AtomicBool;
 
+use milp_core::clock;
 use milp_exact::integer;
 
 use crate::model::{column, term};
@@ -38,11 +40,13 @@ struct ParallelCandidate {
 }
 
 impl working::Working {
-    pub(super) fn reduce_row_gcds(&mut self) {
+    pub(super) fn reduce_row_gcds(&mut self) -> u64 {
+        let mut scanned = 0_u64;
         for row in &mut self.rows {
             if !row.status.is_alive() || row.entries.is_empty() {
                 continue;
             }
+            scanned = scanned.saturating_add(u64::try_from(row.entries.len()).unwrap_or(u64::MAX));
             let mut g = 0_u64;
             for &(_, coeff) in &row.entries {
                 g = working::gcd_u64(g, coeff.unsigned_abs());
@@ -96,11 +100,14 @@ impl working::Working {
             self.stats.scaling.gcd_scaled_rows =
                 self.stats.scaling.gcd_scaled_rows.saturating_add(1);
         }
+        scanned
     }
 
-    pub(super) fn reduce_objective_gcd(&mut self) {
+    pub(super) fn reduce_objective_gcd(&mut self) -> u64 {
+        let mut scanned = 0_u64;
         let num_objs = self.num_objectives();
         for obj_idx in 0..num_objs {
+            scanned = scanned.saturating_add(u64::try_from(self.cols.len()).unwrap_or(u64::MAX));
             let mut g = 0_u128;
             for (c_idx, col) in self.cols.iter().enumerate() {
                 if !col.status.is_alive() {
@@ -144,10 +151,13 @@ impl working::Working {
                 *slot = g_i128;
             }
         }
+        scanned
     }
 
-    pub(super) fn fix_initially_fixed_vars(&mut self) -> working::WorkingStatus {
+    pub(super) fn fix_initially_fixed_vars(&mut self) -> (working::WorkingStatus, u64) {
+        let mut scanned = 0_u64;
         for c_slot in 0..self.cols.len() {
+            scanned = scanned.saturating_add(1);
             let Some(col) = self.cols.get(c_slot).copied() else {
                 continue;
             };
@@ -163,7 +173,7 @@ impl working::Working {
             };
             let _ = self.try_fix_var(c_u32, col.lower, None);
         }
-        working::WorkingStatus::Ready
+        (working::WorkingStatus::Ready, scanned)
     }
 
     fn try_fix_var(&mut self, c_slot: u32, val: i64, partner: Option<u32>) -> FixOutcome {
@@ -285,8 +295,10 @@ impl working::Working {
         FixOutcome::Applied
     }
 
-    pub(super) fn process_rows(&mut self) -> working::WorkingStatus {
+    pub(super) fn process_rows(&mut self) -> (working::WorkingStatus, u64) {
+        let mut scanned = 0_u64;
         for r_idx in 0..self.rows.len() {
+            scanned = scanned.saturating_add(1);
             let alive_and_pruned = {
                 let Some(row) = self.rows.get_mut(r_idx) else {
                     continue;
@@ -294,6 +306,8 @@ impl working::Working {
                 if !row.status.is_alive() {
                     continue;
                 }
+                scanned =
+                    scanned.saturating_add(u64::try_from(row.entries.len()).unwrap_or(u64::MAX));
                 row.entries.retain(|&(c, _)| {
                     self.cols
                         .get(c as usize)
@@ -306,7 +320,7 @@ impl working::Working {
                 if alive_and_pruned.lower.is_some_and(|lo| lo > 0)
                     || alive_and_pruned.upper.is_some_and(|hi| hi < 0)
                 {
-                    return working::WorkingStatus::Infeasible;
+                    return (working::WorkingStatus::Infeasible, scanned);
                 }
                 if let Some(row) = self.rows.get_mut(r_idx) {
                     row.status = working::EntityStatus::Eliminated;
@@ -318,7 +332,7 @@ impl working::Working {
             if let (Some(lo), Some(hi)) = (alive_and_pruned.lower, alive_and_pruned.upper)
                 && lo > hi
             {
-                return working::WorkingStatus::Infeasible;
+                return (working::WorkingStatus::Infeasible, scanned);
             }
 
             if alive_and_pruned.lower.is_none() && alive_and_pruned.upper.is_none() {
@@ -335,7 +349,7 @@ impl working::Working {
                 {
                     match self.try_singleton_row(r_idx, col_idx, coeff, &alive_and_pruned) {
                         working::SingletonOutcome::Infeasible => {
-                            return working::WorkingStatus::Infeasible;
+                            return (working::WorkingStatus::Infeasible, scanned);
                         }
                         working::SingletonOutcome::Eliminated | working::SingletonOutcome::Kept => {
                         }
@@ -354,7 +368,7 @@ impl working::Working {
                             .upper
                             .is_some_and(|hi| act.min > i128::from(hi))
                 {
-                    return working::WorkingStatus::Infeasible;
+                    return (working::WorkingStatus::Infeasible, scanned);
                 }
                 let lo_redundant = alive_and_pruned
                     .lower
@@ -401,7 +415,7 @@ impl working::Working {
                 }
             }
         }
-        working::WorkingStatus::Ready
+        (working::WorkingStatus::Ready, scanned)
     }
 
     fn try_singleton_row(
@@ -488,12 +502,14 @@ impl working::Working {
         working::SingletonOutcome::Eliminated
     }
 
-    pub(super) fn eliminate_empty_cols(&mut self) {
+    pub(super) fn eliminate_empty_cols(&mut self) -> u64 {
+        let mut scanned = 0_u64;
         let mut live_deg = vec![0_u32; self.cols.len()];
         for row in &self.rows {
             if !row.status.is_alive() {
                 continue;
             }
+            scanned = scanned.saturating_add(u64::try_from(row.entries.len()).unwrap_or(u64::MAX));
             for &(c, _) in &row.entries {
                 if let Some(deg) = live_deg.get_mut(c as usize) {
                     *deg = deg.saturating_add(1);
@@ -535,10 +551,13 @@ impl working::Working {
                 let _ = self.try_fix_var(c_u32, val, None);
             }
         }
+        scanned.saturating_add(u64::try_from(self.cols.len()).unwrap_or(u64::MAX))
     }
 
-    pub(super) fn dual_fix_cols(&mut self) {
+    pub(super) fn dual_fix_cols(&mut self) -> u64 {
+        let mut scanned = 0_u64;
         for c_idx in 0..self.cols.len() {
+            scanned = scanned.saturating_add(1);
             let Some(col) = self.cols.get(c_idx).copied() else {
                 continue;
             };
@@ -559,6 +578,7 @@ impl working::Working {
             let mut lock_lower = can_try_lower;
             let mut lock_upper = can_try_upper;
             for &r_u32 in row_list {
+                scanned = scanned.saturating_add(1);
                 let Some(row) = self.rows.get(r_u32 as usize) else {
                     continue;
                 };
@@ -585,14 +605,17 @@ impl working::Working {
                 let _ = self.try_fix_var(c_u32, col.upper, None);
             }
         }
+        scanned
     }
 
-    pub(super) fn reduce_parallel_cols(&mut self) {
+    pub(super) fn reduce_parallel_cols(&mut self) -> u64 {
+        let mut scanned = 0_u64;
         let mut raw_sigs: Vec<Vec<(u32, i64)>> = vec![Vec::new(); self.cols.len()];
         for (r_idx, row) in self.rows.iter().enumerate() {
             if !row.status.is_alive() {
                 continue;
             }
+            scanned = scanned.saturating_add(u64::try_from(row.entries.len()).unwrap_or(u64::MAX));
             let Ok(r_u32) = u32::try_from(r_idx) else {
                 continue;
             };
@@ -639,8 +662,9 @@ impl working::Working {
             })
             .collect();
         if candidates.len() < 2 {
-            return;
+            return scanned.saturating_add(u64::try_from(self.cols.len()).unwrap_or(u64::MAX));
         }
+        scanned = scanned.saturating_add(u64::try_from(candidates.len()).unwrap_or(u64::MAX));
         let cols = &self.cols;
         candidates.sort_unstable_by(|left, right| {
             left.sig.cmp(&right.sig).then_with(|| {
@@ -709,6 +733,7 @@ impl working::Working {
             }
             start = end;
         }
+        scanned
     }
 
     fn try_parallel_pair(&mut self, partner: u32, col: u32, kind: presolve::ParallelKind) {
@@ -797,7 +822,12 @@ impl working::Working {
         }
     }
 
-    pub(super) fn propagate_activity_bounds(&mut self, max_passes: u32) -> working::WorkingStatus {
+    pub(super) fn propagate_activity_bounds(
+        &mut self,
+        max_passes: u32,
+        cancel: Option<&AtomicBool>,
+        clock: &mut clock::DetClock,
+    ) -> working::WorkingStatus {
         let div_floor_i128 = |num: i128, den: i128| -> Option<i128> {
             let q = num.checked_div(den)?;
             let r = num.checked_rem(den)?;
@@ -810,7 +840,14 @@ impl working::Working {
         };
 
         for _pass in 0..max_passes {
+            if working::cancel_state(cancel) == working::CancelState::Cancelled {
+                return working::WorkingStatus::Cancelled;
+            }
+            if clock.is_frame_expired() {
+                break;
+            }
             let mut changed = false;
+            let mut pass_scan = 0_u64;
             for r_idx in 0..self.rows.len() {
                 let (row_lo, row_hi, entries) = {
                     let Some(row) = self.rows.get(r_idx) else {
@@ -824,6 +861,8 @@ impl working::Working {
                     }
                     (row.lower, row.upper, row.entries.clone())
                 };
+                pass_scan =
+                    pass_scan.saturating_add(u64::try_from(entries.len()).unwrap_or(u64::MAX));
 
                 let mut free_lo_count = 0_u32;
                 let mut free_hi_count = 0_u32;
@@ -923,6 +962,7 @@ impl working::Working {
                                     .checked_mul(i128::from(col.upper))
                                     .is_some_and(|max_term| rem > max_term)
                             {
+                                clock.record(clock::CounterFamily::Scan, pass_scan);
                                 return working::WorkingStatus::Infeasible;
                             }
                             if !col.steering.lower.is_steering()
@@ -943,6 +983,7 @@ impl working::Working {
                                     .checked_mul(i128::from(col.lower))
                                     .is_some_and(|max_term| rem > max_term)
                             {
+                                clock.record(clock::CounterFamily::Scan, pass_scan);
                                 return working::WorkingStatus::Infeasible;
                             }
                             if !col.steering.upper.is_steering()
@@ -961,6 +1002,7 @@ impl working::Working {
                                 && !updated.steering.upper.is_steering()
                                 && updated.lower > updated.upper
                             {
+                                clock.record(clock::CounterFamily::Scan, pass_scan);
                                 return working::WorkingStatus::Infeasible;
                             }
                             if doubletons::keep_steered_strict(&mut updated)
@@ -1026,6 +1068,7 @@ impl working::Working {
                                     .checked_mul(i128::from(col.lower))
                                     .is_some_and(|min_term| rem < min_term)
                             {
+                                clock.record(clock::CounterFamily::Scan, pass_scan);
                                 return working::WorkingStatus::Infeasible;
                             }
                             if !col.steering.upper.is_steering()
@@ -1046,6 +1089,7 @@ impl working::Working {
                                     .checked_mul(i128::from(col.upper))
                                     .is_some_and(|min_term| rem < min_term)
                             {
+                                clock.record(clock::CounterFamily::Scan, pass_scan);
                                 return working::WorkingStatus::Infeasible;
                             }
                             if !col.steering.lower.is_steering()
@@ -1064,6 +1108,7 @@ impl working::Working {
                                 && !updated.steering.upper.is_steering()
                                 && updated.lower > updated.upper
                             {
+                                clock.record(clock::CounterFamily::Scan, pass_scan);
                                 return working::WorkingStatus::Infeasible;
                             }
                             if doubletons::keep_steered_strict(&mut updated)
@@ -1087,7 +1132,10 @@ impl working::Working {
                     }
                 }
             }
-            if !changed {
+            if pass_scan > 0 {
+                clock.record(clock::CounterFamily::Scan, pass_scan);
+            }
+            if !changed || clock.is_frame_expired() {
                 break;
             }
         }

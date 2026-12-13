@@ -513,6 +513,7 @@ pub(crate) mod account {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) struct Snapshot {
         crossover: crossover::Crossover<PricingArm>,
+        standing: Standing,
     }
 
     impl Default for Account {
@@ -543,6 +544,9 @@ pub(crate) mod account {
 
         pub(crate) fn bar(&mut self) {
             self.standing = Standing::Barred;
+            if matches!(self.devex, policy::Devex::Account | policy::Devex::Rows) {
+                self.crossover.reseed(PricingArm::Dse);
+            }
         }
 
         pub(crate) fn is_barred(&self) -> bool {
@@ -556,6 +560,7 @@ pub(crate) mod account {
         pub(crate) fn snapshot(&self) -> Snapshot {
             Snapshot {
                 crossover: self.crossover,
+                standing: self.standing,
             }
         }
 
@@ -566,6 +571,7 @@ pub(crate) mod account {
                 return;
             }
             self.crossover = snapshot.crossover;
+            self.standing = snapshot.standing;
         }
 
         pub(crate) fn record_btran_rho(
@@ -1316,6 +1322,35 @@ pub(crate) mod account {
             }
             assert!(recalled, "pivot-explosion regime must recall exact DSE");
             assert_eq!(acc.active(), account::PricingArm::Dse);
+        }
+
+        #[test]
+        fn bar_on_stall_resets_crossover_arm_and_snapshot_preserves_barred_dse() {
+            let mut stalled = account::Account::new(policy::Devex::Account);
+            stalled.crossover.reseed(account::PricingArm::Devex);
+            for step in 0..3 {
+                let sw = feed_interval(
+                    &mut stalled,
+                    pricing::Mode::Devex,
+                    weight::Provenance::Reference,
+                    200,
+                    32,
+                    (100, 0, 100, 50),
+                    (0.0, 0),
+                );
+                if step == 2 {
+                    assert_eq!(sw, Some(account::BoundarySwitch::Dse));
+                }
+            }
+            assert!(stalled.is_barred());
+            assert_eq!(stalled.active(), account::PricingArm::Dse);
+
+            // Snapshot -> restore onto a fresh Account must preserve DSE and Barred standing.
+            let snap = stalled.snapshot();
+            let mut restored = account::Account::new(policy::Devex::Account);
+            restored.restore(&snap);
+            assert!(restored.is_barred());
+            assert_eq!(restored.active(), account::PricingArm::Dse);
         }
 
         #[test]

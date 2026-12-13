@@ -122,47 +122,81 @@ pub(crate) fn run_par_root(
 
         let t0 = det_clock.spent_sub_ticks();
         let global_rem = search::remaining_work_sub_ticks(mip_policy, global_clock);
-        let initial_cap =
+        let burst_cap =
             if (par_pol.enabled.is_on() && effective_workers > 1) || best_incumbent.is_none() {
                 let burst_ticks = if par_pol.enabled.is_on() && effective_workers > 1 {
                     ROOT_PARALLEL_THRESHOLD_TICKS
                 } else {
                     SINGLE_THREAD_LP_BURST_TICKS
                 };
-                let burst = policy::DetBudget::from_ticks(burst_ticks).sub_ticks();
-                Some(global_rem.map_or(burst, |r| r.min(burst)).max(1))
+                Some(policy::DetBudget::from_ticks(burst_ticks).sub_ticks())
             } else {
-                global_rem.map(|r| r.max(1))
+                None
             };
-        let req = root_cuts::root_lp_request(mip_policy, prob.constraints().len(), initial_cap);
-        let (applied_warm, warm_pivots) = primary_lp.presolve_warm_start(
-            req,
-            ctx.objective.active_slot,
-            cancel_atomic,
-            det_clock,
-        )?;
-        delta.simplex_pivots = delta.simplex_pivots.saturating_add(warm_pivots);
+        let warm_req = root_cuts::root_lp_request(mip_policy, prob.constraints().len(), burst_cap);
+        let warm_out = if let Some(rem) = global_rem {
+            let mut stop_guard = det_clock.push_stop_frame_sub_ticks(rem.max(1));
+            primary_lp.presolve_warm_start(
+                warm_req,
+                ctx.objective.active_slot,
+                cancel_atomic,
+                stop_guard.clock_mut(),
+            )?
+        } else {
+            primary_lp.presolve_warm_start(
+                warm_req,
+                ctx.objective.active_slot,
+                cancel_atomic,
+                det_clock,
+            )?
+        };
+        delta.simplex_pivots = delta.simplex_pivots.saturating_add(warm_out.red_pivots);
         let warm_spent = det_clock.spent_sub_ticks().saturating_sub(t0);
-        let polish_cap = initial_cap.map(|cap| {
+        let red_lp_spent = warm_spent.saturating_sub(warm_out.presolve_sub_ticks);
+        if global_rem.is_some_and(|rem| warm_spent >= rem) {
+            delta.add_phase_sub_ticks(metrics::Phase::Presolve, warm_out.presolve_sub_ticks);
+            delta.add_phase_sub_ticks(metrics::Phase::RootLp, red_lp_spent);
+            delta.node_lp_sub_ticks = delta.node_lp_sub_ticks.saturating_add(red_lp_spent);
+            let lp_clk = det_clock.take_delta();
+            global_clock.merge_deltas([lp_clk]);
+            if let clock::CheckOutcome::Stop(reason) =
+                search::check_budget(mip_policy, global_clock, cancel)
+            {
+                return Ok(ParRootOutcome::Stopped {
+                    reason,
+                    best_dual_bound: best_safe_bound,
+                    incumbent: best_incumbent,
+                    candidate_ray,
+                });
+            }
+        }
+        let polish_cap = burst_cap.map(|cap| {
             let rem = cap.saturating_sub(warm_spent);
-            let floor = if applied_warm {
+            let floor = if warm_out.applied_warm {
                 policy::DetBudget::from_ticks(256).sub_ticks()
             } else {
                 1
             };
-            let next = rem.max(floor);
-            global_rem.map_or(next, |g| next.min(g.saturating_sub(warm_spent).max(1)))
+            rem.max(floor)
         });
         let polish_req =
             root_cuts::root_lp_request(mip_policy, prob.constraints().len(), polish_cap);
-        let out = primary_lp.solve(polish_req, cancel_atomic, det_clock)?;
+        let t_polish = det_clock.spent_sub_ticks();
+        let out = if let Some(rem) = global_rem.map(|g| g.saturating_sub(warm_spent).max(1)) {
+            let mut stop_guard = det_clock.push_stop_frame_sub_ticks(rem);
+            primary_lp.solve(polish_req, cancel_atomic, stop_guard.clock_mut())?
+        } else {
+            primary_lp.solve(polish_req, cancel_atomic, det_clock)?
+        };
         delta.lp_solves = delta.lp_solves.saturating_add(1);
         delta.simplex_pivots = delta
             .simplex_pivots
             .saturating_add(primary_lp.last_solve_pivots());
-        let lp_delta = det_clock.spent_sub_ticks().saturating_sub(t0);
-        delta.add_phase_sub_ticks(metrics::Phase::RootLp, lp_delta);
-        delta.node_lp_sub_ticks = delta.node_lp_sub_ticks.saturating_add(lp_delta);
+        let lp_delta = det_clock.spent_sub_ticks().saturating_sub(t_polish);
+        let root_lp_delta = lp_delta.saturating_add(red_lp_spent);
+        delta.add_phase_sub_ticks(metrics::Phase::Presolve, warm_out.presolve_sub_ticks);
+        delta.add_phase_sub_ticks(metrics::Phase::RootLp, root_lp_delta);
+        delta.node_lp_sub_ticks = delta.node_lp_sub_ticks.saturating_add(root_lp_delta);
         let lp_clk = det_clock.take_delta();
         global_clock.merge_deltas([lp_clk]);
         best_basis = Some(primary_lp.capture_basis(mip_policy.search.lex_hold.carry_warm_basis));
@@ -325,11 +359,15 @@ pub(crate) fn run_par_root(
                         });
                     }
                     let t1 = det_clock.spent_sub_ticks();
-                    let rem_after = search::remaining_work_sub_ticks(mip_policy, global_clock)
-                        .map(|r| r.max(1));
+                    let rem_after = search::remaining_work_sub_ticks(mip_policy, global_clock);
                     let req2 =
-                        root_cuts::root_lp_request(mip_policy, prob.constraints().len(), rem_after);
-                    let out2 = primary_lp.solve(req2, cancel_atomic, det_clock)?;
+                        root_cuts::root_lp_request(mip_policy, prob.constraints().len(), None);
+                    let out2 = if let Some(rem) = rem_after {
+                        let mut stop_guard = det_clock.push_stop_frame_sub_ticks(rem.max(1));
+                        primary_lp.solve(req2, cancel_atomic, stop_guard.clock_mut())?
+                    } else {
+                        primary_lp.solve(req2, cancel_atomic, det_clock)?
+                    };
                     delta.lp_solves = delta.lp_solves.saturating_add(1);
                     delta.simplex_pivots = delta
                         .simplex_pivots
@@ -1510,5 +1548,210 @@ mod tests {
             heur_sub <= cap_sub.saturating_add(1_024),
             "steering heuristic sub_ticks {heur_sub} exceeded 256-tick FeasibilityJump cap {cap_sub}"
         );
+    }
+
+    #[test]
+    fn par_root_preserves_l_vs_2l_prefix_determinism_with_presolve_warm_start_across_ladder() {
+        use milp_core::problem::column;
+        use milp_core::space;
+        use milp_exact::number;
+
+        #[derive(Default)]
+        struct Recorder {
+            bounds: Vec<u64>,
+        }
+        impl search::SearchObserver for Recorder {
+            fn on_event(&mut self, event: &search::SearchEvent) {
+                if let search::SearchEvent::DualBoundImproved {
+                    cumulative_sub_ticks,
+                    ..
+                } = event
+                {
+                    self.bounds.push(*cumulative_sub_ticks);
+                }
+            }
+        }
+
+        for n in [8_usize, 16, 32] {
+            let mut mb = builder::Builder::new();
+            let mut vars = Vec::with_capacity(n);
+            for i in 0..n {
+                // Include a binary block and continuous singleton/parallel structure so Root-LP
+                // presolve triggers (`stats().reduced()`).
+                let v = if i % 4 == 0 {
+                    mb.add_column(
+                        column::Column::bounded(0, 10, column::Integrality::Continuous).expect("c"),
+                    )
+                    .expect("c")
+                } else {
+                    mb.add_binary().expect("x")
+                };
+                vars.push(v);
+            }
+            for chunk in vars.chunks(4) {
+                if let [c0, c1, c2, c3] = *chunk {
+                    // Singleton + parallel pair + linking row per 4-variable block.
+                    mb.add_linear_domain(
+                        vec![(c0, 2)],
+                        domain::Range::AtMost(14),
+                        constraint::Origin::Model(constraint::Tag::new(0)),
+                    )
+                    .expect("s");
+                    mb.add_linear_domain(
+                        vec![(c0, 1), (c1, 1), (c2, 1)],
+                        domain::Range::AtLeast(1),
+                        constraint::Origin::Model(constraint::Tag::new(1)),
+                    )
+                    .expect("p1");
+                    mb.add_linear_domain(
+                        vec![(c1, 2), (c2, 2), (c3, 1)],
+                        domain::Range::AtLeast(1),
+                        constraint::Origin::Model(constraint::Tag::new(2)),
+                    )
+                    .expect("p2");
+                }
+            }
+            let global_lhs: Vec<_> = vars.iter().map(|&v| (v, 1_i64)).collect();
+            mb.add_linear_domain(
+                global_lhs,
+                domain::Range::AtLeast(i64::try_from(n / 3).unwrap_or(2)),
+                constraint::Origin::Model(constraint::Tag::new(9)),
+            )
+            .expect("global");
+            let obj: Vec<_> = vars
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| (v, i64::try_from(2 + (i % 7)).unwrap_or(2)))
+                .collect();
+            let obj_sum: i64 = obj.iter().map(|&(_, c)| c).sum();
+            mb.add_level(
+                objective::Sense::Minimize,
+                obj,
+                0_i64,
+                objective::HoldRule::exact(),
+            )
+            .expect("obj");
+            let prob = Arc::new(mb.build().expect("prob"));
+            let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
+            let ctx = Arc::new(state::LevelContext::new(bundle, 0, None));
+
+            let obj_val = number::Rational::from(obj_sum);
+            let cand = heur::PrimalCandidate {
+                values: vec![number::Rational::from(1_i64); n],
+                objective: obj_val.clone(),
+                source: heur::CandidateSource::Rounding,
+                slot: policy::HeuristicSlot::new(0).expect("slot"),
+            };
+            let carried = search::IncumbentRecord::new(
+                cand,
+                0,
+                0,
+                vec![obj_val],
+                space::lazy::Source::Heuristic,
+                search::Discovery::new(heur::ExecutionStage::PreLp, metrics::Phase::Presolve, 0),
+            );
+
+            let run_with_limit = |work_limit: Option<policy::DetBudget>,
+                                  with_inc: bool,
+                                  workers: u16| {
+                let mut mip_policy = policy::MipPolicy::default();
+                mip_policy.execution.work_limit = work_limit;
+                let lowered =
+                    Arc::new(direct::lower_kernel_model(&ctx.problems.kernel_model).expect("low"));
+                let mut primary_lp =
+                    session::LpSession::from_lowered(lowered, mip_policy.lp_bridge);
+                let mut cut_pool = pool::CutPool::with_capacity(16);
+                let mut fixings = reduced_costs::GlobalFixingTable::new();
+                let mut global_clock =
+                    clock::GlobalClock::new(mip_policy.execution.family_weights());
+                let mut det_clock = clock::DetClock::new(
+                    clock::WorkerId::MAIN,
+                    mip_policy.execution.family_weights(),
+                );
+                let mut delta = metrics::MetricsDelta::new();
+                let mut ledger = heur::HeuristicLedger::new();
+                let mut rec = Recorder::default();
+                let execution =
+                    exec::Execution::Dedicated(exec::WorkerCount::new(workers).expect("w"));
+
+                let out = super::run_par_root(
+                    super::ParRootRequest {
+                        ctx: &ctx,
+                        mip_policy: &mip_policy,
+                        execution: &execution,
+                        carried_incumbent: with_inc.then(|| carried.clone()),
+                        exact_held: &[],
+                        held_levels: milp_core::proof::HeldLevels::AllEarlier,
+                        cancel: None,
+                    },
+                    super::ParRootTargets {
+                        primary_lp: &mut primary_lp,
+                        cut_pool: &mut cut_pool,
+                        fixings: &mut fixings,
+                        global_clock: &mut global_clock,
+                        det_clock: &mut det_clock,
+                        delta: &mut delta,
+                        ledger: &mut ledger,
+                        observer: &mut rec,
+                    },
+                )
+                .expect("par_root");
+                (out, global_clock.cumulative_sub_ticks(), delta, rec)
+            };
+
+            // Measure unlimited baseline and test tight L < burst with and without incumbent
+            // (so both burst-capped and `burst_cap = None` single-thread paths are exercised).
+            for (with_inc, workers) in [(false, 1_u16), (true, 1_u16), (false, 2_u16)] {
+                let (out_inf, ticks_inf, delta_inf, rec_inf) =
+                    run_with_limit(None, with_inc, workers);
+                assert!(matches!(out_inf, super::ParRootOutcome::ContinueToCuts(_)));
+                let burst_sub = policy::DetBudget::from_ticks(if workers > 1 {
+                    super::ROOT_PARALLEL_THRESHOLD_TICKS
+                } else {
+                    super::SINGLE_THREAD_LP_BURST_TICKS
+                })
+                .sub_ticks();
+                // Pick L strictly below both `burst_sub` and `ticks_inf * 2`, and verify L >= ticks_inf
+                // matches 2*L and Unlimited identically while L_mid < ticks_inf preserves prefix events.
+                let l_exact = policy::DetBudget::from_sub_ticks(ticks_inf.max(1));
+                assert!(l_exact.sub_ticks() < burst_sub);
+                let l_double =
+                    policy::DetBudget::from_sub_ticks(ticks_inf.saturating_mul(2).max(2));
+                let (_out_l, ticks_l, delta_l, rec_l) =
+                    run_with_limit(Some(l_exact), with_inc, workers);
+                let (_out_2l, ticks_2l, delta_2l, rec_2l) =
+                    run_with_limit(Some(l_double), with_inc, workers);
+
+                assert_eq!(ticks_l, ticks_inf, "n={n} inc={with_inc} w={workers}");
+                assert_eq!(ticks_2l, ticks_inf, "n={n} inc={with_inc} w={workers}");
+                assert_eq!(delta_l.lp_solves, delta_inf.lp_solves);
+                assert_eq!(delta_2l.lp_solves, delta_inf.lp_solves);
+                assert_eq!(delta_l.simplex_pivots, delta_inf.simplex_pivots);
+                assert_eq!(delta_2l.simplex_pivots, delta_inf.simplex_pivots);
+                assert_eq!(rec_l.bounds, rec_inf.bounds);
+                assert_eq!(rec_2l.bounds, rec_inf.bounds);
+
+                if ticks_inf > 4 {
+                    let l_half = policy::DetBudget::from_sub_ticks((ticks_inf / 2).max(1));
+                    let (out_h, ticks_h, delta_h, rec_h) =
+                        run_with_limit(Some(l_half), with_inc, workers);
+                    let (_out_2h, ticks_2h, _delta_2h, rec_2h) = run_with_limit(
+                        Some(policy::DetBudget::from_sub_ticks(
+                            l_half.sub_ticks().saturating_mul(2),
+                        )),
+                        with_inc,
+                        workers,
+                    );
+                    assert!(matches!(out_h, super::ParRootOutcome::Stopped { .. }));
+                    assert!(ticks_h <= ticks_2h);
+                    assert!(delta_h.lp_solves <= delta_inf.lp_solves);
+                    assert!(rec_h.bounds.len() <= rec_2h.bounds.len());
+                    assert_eq!(
+                        rec_2h.bounds.get(..rec_h.bounds.len()),
+                        Some(rec_h.bounds.as_slice())
+                    );
+                }
+            }
+        }
     }
 }

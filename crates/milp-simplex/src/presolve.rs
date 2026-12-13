@@ -612,68 +612,15 @@ impl PostsolveStack {
                     partner_bounds,
                     col_bounds,
                 } => {
-                    let partner_slot =
-                        usize::try_from(partner.get()).map_err(|_| PostsolveError::InvalidIndex)?;
-                    let col_slot =
-                        usize::try_from(col.get()).map_err(|_| PostsolveError::InvalidIndex)?;
-                    let partner_status = *col_statuses
-                        .get(partner_slot)
-                        .ok_or(PostsolveError::InvalidIndex)?;
-                    match partner_status {
-                        basis::Status::Lower | basis::Status::Upper => {
-                            *col_statuses
-                                .get_mut(col_slot)
-                                .ok_or(PostsolveError::InvalidIndex)? = partner_status;
-                            if let Some(p) = primals.as_mut() {
-                                let (x_part, x_col) = if partner_status == basis::Status::Lower {
-                                    (partner_bounds.lower() as f64, col_bounds.lower() as f64)
-                                } else {
-                                    (partner_bounds.upper() as f64, col_bounds.upper() as f64)
-                                };
-                                *p.get_mut(partner_slot)
-                                    .ok_or(PostsolveError::InvalidIndex)? = x_part;
-                                *p.get_mut(col_slot).ok_or(PostsolveError::InvalidIndex)? = x_col;
-                            }
-                        }
-                        basis::Status::Basic => {
-                            if let Some(p) = primals.as_mut() {
-                                let sum_val =
-                                    *p.get(partner_slot).ok_or(PostsolveError::InvalidIndex)?;
-                                let col_lo = col_bounds.lower() as f64;
-                                let part_lo = partner_bounds.lower() as f64;
-                                let part_hi = partner_bounds.upper() as f64;
-                                let cand_partner = sum_val - col_lo;
-                                if cand_partner <= part_hi + 1e-9 {
-                                    *col_statuses
-                                        .get_mut(col_slot)
-                                        .ok_or(PostsolveError::InvalidIndex)? =
-                                        basis::Status::Lower;
-                                    *p.get_mut(col_slot).ok_or(PostsolveError::InvalidIndex)? =
-                                        col_lo;
-                                    *p.get_mut(partner_slot)
-                                        .ok_or(PostsolveError::InvalidIndex)? =
-                                        cand_partner.max(part_lo);
-                                } else {
-                                    *col_statuses
-                                        .get_mut(partner_slot)
-                                        .ok_or(PostsolveError::InvalidIndex)? =
-                                        basis::Status::Upper;
-                                    *col_statuses
-                                        .get_mut(col_slot)
-                                        .ok_or(PostsolveError::InvalidIndex)? =
-                                        basis::Status::Basic;
-                                    *p.get_mut(partner_slot)
-                                        .ok_or(PostsolveError::InvalidIndex)? = part_hi;
-                                    *p.get_mut(col_slot).ok_or(PostsolveError::InvalidIndex)? =
-                                        sum_val - part_hi;
-                                }
-                            } else {
-                                *col_statuses
-                                    .get_mut(col_slot)
-                                    .ok_or(PostsolveError::InvalidIndex)? = basis::Status::Lower;
-                            }
-                        }
-                    }
+                    restore_parallel_basis_pair(
+                        *col,
+                        *partner,
+                        *partner_bounds,
+                        *col_bounds,
+                        1.0,
+                        &mut col_statuses,
+                        primals.as_deref_mut(),
+                    )?;
                 }
                 Reduction::ParallelScaledMerged {
                     col,
@@ -682,69 +629,15 @@ impl PostsolveStack {
                     col_bounds,
                     scale,
                 } => {
-                    let partner_slot =
-                        usize::try_from(partner.get()).map_err(|_| PostsolveError::InvalidIndex)?;
-                    let col_slot =
-                        usize::try_from(col.get()).map_err(|_| PostsolveError::InvalidIndex)?;
-                    let partner_status = *col_statuses
-                        .get(partner_slot)
-                        .ok_or(PostsolveError::InvalidIndex)?;
-                    let scale_f = scale.get() as f64;
-                    match partner_status {
-                        basis::Status::Lower | basis::Status::Upper => {
-                            *col_statuses
-                                .get_mut(col_slot)
-                                .ok_or(PostsolveError::InvalidIndex)? = partner_status;
-                            if let Some(p) = primals.as_mut() {
-                                let (x_part, x_col) = if partner_status == basis::Status::Lower {
-                                    (partner_bounds.lower() as f64, col_bounds.lower() as f64)
-                                } else {
-                                    (partner_bounds.upper() as f64, col_bounds.upper() as f64)
-                                };
-                                *p.get_mut(partner_slot)
-                                    .ok_or(PostsolveError::InvalidIndex)? = x_part;
-                                *p.get_mut(col_slot).ok_or(PostsolveError::InvalidIndex)? = x_col;
-                            }
-                        }
-                        basis::Status::Basic => {
-                            if let Some(p) = primals.as_mut() {
-                                let sum_val =
-                                    *p.get(partner_slot).ok_or(PostsolveError::InvalidIndex)?;
-                                let col_lo = col_bounds.lower() as f64;
-                                let part_lo = partner_bounds.lower() as f64;
-                                let part_hi = partner_bounds.upper() as f64;
-                                let cand_partner = sum_val - scale_f * col_lo;
-                                if cand_partner <= part_hi + 1e-9 {
-                                    *col_statuses
-                                        .get_mut(col_slot)
-                                        .ok_or(PostsolveError::InvalidIndex)? =
-                                        basis::Status::Lower;
-                                    *p.get_mut(col_slot).ok_or(PostsolveError::InvalidIndex)? =
-                                        col_lo;
-                                    *p.get_mut(partner_slot)
-                                        .ok_or(PostsolveError::InvalidIndex)? =
-                                        cand_partner.max(part_lo);
-                                } else {
-                                    *col_statuses
-                                        .get_mut(partner_slot)
-                                        .ok_or(PostsolveError::InvalidIndex)? =
-                                        basis::Status::Upper;
-                                    *col_statuses
-                                        .get_mut(col_slot)
-                                        .ok_or(PostsolveError::InvalidIndex)? =
-                                        basis::Status::Basic;
-                                    *p.get_mut(partner_slot)
-                                        .ok_or(PostsolveError::InvalidIndex)? = part_hi;
-                                    *p.get_mut(col_slot).ok_or(PostsolveError::InvalidIndex)? =
-                                        (sum_val - part_hi) / scale_f;
-                                }
-                            } else {
-                                *col_statuses
-                                    .get_mut(col_slot)
-                                    .ok_or(PostsolveError::InvalidIndex)? = basis::Status::Lower;
-                            }
-                        }
-                    }
+                    restore_parallel_basis_pair(
+                        *col,
+                        *partner,
+                        *partner_bounds,
+                        *col_bounds,
+                        scale.get() as f64,
+                        &mut col_statuses,
+                        primals.as_deref_mut(),
+                    )?;
                 }
             }
         }
@@ -754,6 +647,72 @@ impl PostsolveStack {
         all.extend(row_statuses);
         basis::Snapshot::from_statuses(orig_model, &all).map_err(|_| PostsolveError::InvalidIndex)
     }
+}
+
+fn restore_parallel_basis_pair(
+    col: column::Id,
+    partner: column::Id,
+    partner_bounds: column::Bounds,
+    col_bounds: column::Bounds,
+    scale_f: f64,
+    col_statuses: &mut [basis::Status],
+    primals: Option<&mut [f64]>,
+) -> Result<(), PostsolveError> {
+    let partner_slot = usize::try_from(partner.get()).map_err(|_| PostsolveError::InvalidIndex)?;
+    let col_slot = usize::try_from(col.get()).map_err(|_| PostsolveError::InvalidIndex)?;
+    let partner_status = *col_statuses
+        .get(partner_slot)
+        .ok_or(PostsolveError::InvalidIndex)?;
+    match partner_status {
+        basis::Status::Lower | basis::Status::Upper => {
+            *col_statuses
+                .get_mut(col_slot)
+                .ok_or(PostsolveError::InvalidIndex)? = partner_status;
+            if let Some(p) = primals {
+                let (x_part, x_col) = if partner_status == basis::Status::Lower {
+                    (partner_bounds.lower() as f64, col_bounds.lower() as f64)
+                } else {
+                    (partner_bounds.upper() as f64, col_bounds.upper() as f64)
+                };
+                *p.get_mut(partner_slot)
+                    .ok_or(PostsolveError::InvalidIndex)? = x_part;
+                *p.get_mut(col_slot).ok_or(PostsolveError::InvalidIndex)? = x_col;
+            }
+        }
+        basis::Status::Basic => {
+            if let Some(p) = primals {
+                let sum_val = *p.get(partner_slot).ok_or(PostsolveError::InvalidIndex)?;
+                let col_lo = col_bounds.lower() as f64;
+                let part_lo = partner_bounds.lower() as f64;
+                let part_hi = partner_bounds.upper() as f64;
+                let cand_partner = sum_val - scale_f * col_lo;
+                if cand_partner <= part_hi + 1e-9 {
+                    *col_statuses
+                        .get_mut(col_slot)
+                        .ok_or(PostsolveError::InvalidIndex)? = basis::Status::Lower;
+                    *p.get_mut(col_slot).ok_or(PostsolveError::InvalidIndex)? = col_lo;
+                    *p.get_mut(partner_slot)
+                        .ok_or(PostsolveError::InvalidIndex)? = cand_partner.max(part_lo);
+                } else {
+                    *col_statuses
+                        .get_mut(partner_slot)
+                        .ok_or(PostsolveError::InvalidIndex)? = basis::Status::Upper;
+                    *col_statuses
+                        .get_mut(col_slot)
+                        .ok_or(PostsolveError::InvalidIndex)? = basis::Status::Basic;
+                    *p.get_mut(partner_slot)
+                        .ok_or(PostsolveError::InvalidIndex)? = part_hi;
+                    *p.get_mut(col_slot).ok_or(PostsolveError::InvalidIndex)? =
+                        (sum_val - part_hi) / scale_f;
+                }
+            } else {
+                *col_statuses
+                    .get_mut(col_slot)
+                    .ok_or(PostsolveError::InvalidIndex)? = basis::Status::Lower;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Errors returned when reconstructing original-model values via [`PostsolveStack::restore_dyadic`].
@@ -938,12 +897,16 @@ pub fn presolve_with_clock(
         .saturating_add(u64::from(model.columns()));
     clock.record(clock::CounterFamily::Setup, setup_ops);
 
-    if model.objectives() == 0 || model.columns() == 0 || model.rows() == 0 {
+    if model.objectives() == 0
+        || model.columns() == 0
+        || model.rows() == 0
+        || clock.is_frame_expired()
+    {
         return Outcome::Presolved(Box::new(unchanged(model)));
     }
 
     let mut working = working::Working::from_model(model);
-    match working.run(config, cancel) {
+    match working.run(config, cancel, clock) {
         working::WorkingStatus::Infeasible => {
             record_presolve_work(clock, &working.stats);
             return Outcome::Infeasible;
@@ -960,7 +923,15 @@ pub fn presolve_with_clock(
     }
 
     match working.into_presolved(model) {
-        Some(presolved) => Outcome::Presolved(Box::new(presolved)),
+        Some(presolved) => {
+            let emit_ops = presolved
+                .model()
+                .nonzeros()
+                .saturating_add(u64::from(presolved.model().rows()))
+                .saturating_add(u64::from(presolved.model().columns()));
+            clock.record(clock::CounterFamily::Scan, emit_ops);
+            Outcome::Presolved(Box::new(presolved))
+        }
         None => Outcome::Presolved(Box::new(unchanged(model))),
     }
 }
@@ -1015,6 +986,7 @@ mod working {
     use std::cmp::Ordering;
     use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
+    use milp_core::clock;
     use milp_exact::{value, wide};
 
     use crate::index::Key as _;
@@ -1283,68 +1255,134 @@ mod working {
             &mut self,
             config: presolve::PresolveConfig,
             cancel: Option<&AtomicBool>,
+            clock: &mut clock::DetClock,
         ) -> WorkingStatus {
-            self.reduce_row_gcds();
+            let gcd_scan = self.reduce_row_gcds();
+            if gcd_scan > 0 {
+                clock.record(clock::CounterFamily::Scan, gcd_scan);
+            }
             if cancel_state(cancel) == CancelState::Cancelled {
                 return WorkingStatus::Cancelled;
             }
+            if clock.is_frame_expired() {
+                return WorkingStatus::Ready;
+            }
 
             for _round in 0..config.max_rounds {
+                if clock.is_frame_expired() {
+                    break;
+                }
                 let before = self.stats;
-                if self.fix_initially_fixed_vars() == WorkingStatus::Infeasible {
+                let (fix_status, fix_scan) = self.fix_initially_fixed_vars();
+                if fix_scan > 0 {
+                    clock.record(clock::CounterFamily::Scan, fix_scan);
+                }
+                if fix_status == WorkingStatus::Infeasible {
                     return WorkingStatus::Infeasible;
                 }
                 if cancel_state(cancel) == CancelState::Cancelled {
                     return WorkingStatus::Cancelled;
                 }
-                if self.process_rows() == WorkingStatus::Infeasible {
+                if clock.is_frame_expired() {
+                    break;
+                }
+
+                let (row_status, row_scan) = self.process_rows();
+                if row_scan > 0 {
+                    clock.record(clock::CounterFamily::Scan, row_scan);
+                }
+                if row_status == WorkingStatus::Infeasible {
                     return WorkingStatus::Infeasible;
                 }
                 if cancel_state(cancel) == CancelState::Cancelled {
                     return WorkingStatus::Cancelled;
                 }
-                self.eliminate_free_col_singletons();
+                if clock.is_frame_expired() {
+                    break;
+                }
+
+                let free_scan = self.eliminate_free_col_singletons();
+                if free_scan > 0 {
+                    clock.record(clock::CounterFamily::Scan, free_scan);
+                }
                 if cancel_state(cancel) == CancelState::Cancelled {
                     return WorkingStatus::Cancelled;
                 }
+                if clock.is_frame_expired() {
+                    break;
+                }
+
                 if self.is_single_objective() {
-                    self.eliminate_inequality_col_singletons();
+                    let ineq_scan = self.eliminate_inequality_col_singletons();
+                    if ineq_scan > 0 {
+                        clock.record(clock::CounterFamily::Scan, ineq_scan);
+                    }
                     if cancel_state(cancel) == CancelState::Cancelled {
                         return WorkingStatus::Cancelled;
                     }
-                    if self.eliminate_equality_doubletons(config.doubleton_hypersparse_density)
-                        == WorkingStatus::Infeasible
-                    {
+                    if clock.is_frame_expired() {
+                        break;
+                    }
+                    let (dbl_status, dbl_scan) =
+                        self.eliminate_equality_doubletons(config.doubleton_hypersparse_density);
+                    if dbl_scan > 0 {
+                        clock.record(clock::CounterFamily::Scan, dbl_scan);
+                    }
+                    if dbl_status == WorkingStatus::Infeasible {
                         return WorkingStatus::Infeasible;
                     }
                     if cancel_state(cancel) == CancelState::Cancelled {
                         return WorkingStatus::Cancelled;
                     }
+                    if clock.is_frame_expired() {
+                        break;
+                    }
                 }
-                if self.propagate_activity_bounds(config.activity_passes)
-                    == WorkingStatus::Infeasible
-                {
+
+                let prop_status =
+                    self.propagate_activity_bounds(config.activity_passes, cancel, clock);
+                if prop_status == WorkingStatus::Infeasible {
                     return WorkingStatus::Infeasible;
                 }
+                if prop_status == WorkingStatus::Cancelled
+                    || cancel_state(cancel) == CancelState::Cancelled
+                {
+                    return WorkingStatus::Cancelled;
+                }
+                if clock.is_frame_expired() {
+                    break;
+                }
+
+                let empty_scan = self.eliminate_empty_cols();
+                if empty_scan > 0 {
+                    clock.record(clock::CounterFamily::Scan, empty_scan);
+                }
+                if self.is_single_objective() && !clock.is_frame_expired() {
+                    let dual_scan = self.dual_fix_cols();
+                    if dual_scan > 0 {
+                        clock.record(clock::CounterFamily::Scan, dual_scan);
+                    }
+                    if !clock.is_frame_expired() {
+                        let par_scan = self.reduce_parallel_cols();
+                        if par_scan > 0 {
+                            clock.record(clock::CounterFamily::Scan, par_scan);
+                        }
+                    }
+                }
                 if cancel_state(cancel) == CancelState::Cancelled {
                     return WorkingStatus::Cancelled;
                 }
-                if self.is_single_objective() {
-                    self.eliminate_empty_cols();
-                    self.dual_fix_cols();
-                    self.reduce_parallel_cols();
-                } else {
-                    self.eliminate_empty_cols();
-                }
-                if cancel_state(cancel) == CancelState::Cancelled {
-                    return WorkingStatus::Cancelled;
-                }
-                if self.stats == before {
+                if self.stats == before || clock.is_frame_expired() {
                     break;
                 }
             }
 
-            self.reduce_objective_gcd();
+            if !clock.is_frame_expired() {
+                let obj_scan = self.reduce_objective_gcd();
+                if obj_scan > 0 {
+                    clock.record(clock::CounterFamily::Scan, obj_scan);
+                }
+            }
             WorkingStatus::Ready
         }
 
@@ -2289,7 +2327,44 @@ mod tests {
             let presolve::Outcome::Presolved(presolved) = presolve::presolve(&orig) else {
                 panic!("expected presolved for k={k}");
             };
-            assert!(presolved.stats().reduced());
+            let stats = presolved.stats();
+            assert!(stats.reduced(), "k={k} should reduce");
+            let ku = u32::try_from(k).unwrap();
+            assert!(
+                stats.columns.fixed_vars >= ku,
+                "k={k} fixed_vars={}",
+                stats.columns.fixed_vars
+            );
+            assert!(
+                stats.rows.singleton_rows >= ku,
+                "k={k} singleton_rows={}",
+                stats.rows.singleton_rows
+            );
+            assert!(
+                stats.rows.redundant_rows >= ku,
+                "k={k} redundant_rows={}",
+                stats.rows.redundant_rows
+            );
+            assert!(
+                stats.columns.free_col_singletons >= ku,
+                "k={k} free_col_singletons={}",
+                stats.columns.free_col_singletons
+            );
+            assert!(
+                stats.columns.dual_col_singletons >= ku,
+                "k={k} dual_col_singletons={}",
+                stats.columns.dual_col_singletons
+            );
+            assert!(
+                stats.columns.doubletons >= ku,
+                "k={k} doubletons={}",
+                stats.columns.doubletons
+            );
+            assert!(
+                stats.columns.parallel_cols >= ku * 2,
+                "k={k} parallel_cols={}",
+                stats.columns.parallel_cols
+            );
 
             let req = solve::Request::new(solve::Budget::new(solve::Pivots::new(5_000)));
             let mut direct_eng =
@@ -2337,6 +2412,103 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn presolve_with_clock_charges_scan_and_stops_cleanly_at_budget_across_ladder() {
+        use milp_core::clock;
+
+        use crate::session::basis;
+
+        let mut prev_scan = 0_u64;
+        for k in [2_usize, 6, 14] {
+            let mut b = builder::Builder::new();
+            let mut obj_terms = Vec::new();
+            for idx in 0..k {
+                let x = b.column(fixture::bounds(0, 10)).unwrap();
+                let y = b.column(fixture::bounds(0, 10)).unwrap();
+                let z = b.column(fixture::bounds(0, 10)).unwrap();
+                b.row(fixture::terms([(x, 1), (y, -1)]), row::Range::Equal(2))
+                    .unwrap();
+                b.row(fixture::terms([(y, 1), (z, 1)]), row::Range::AtLeast(3))
+                    .unwrap();
+                let w = i64::try_from(idx + 1).unwrap();
+                obj_terms.extend([(x, 3 + w), (y, 2), (z, 5)]);
+            }
+            let (b, _) = b.objective(fixture::terms(obj_terms)).unwrap();
+            let orig = Arc::new(b.build());
+
+            let mut full_clk =
+                clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+            let presolve::Outcome::Presolved(full_pre) = presolve::presolve_with_clock(
+                &orig,
+                presolve::PresolveConfig::default(),
+                None,
+                &mut full_clk,
+            ) else {
+                panic!("expected full presolve for k={k}");
+            };
+            assert!(full_pre.stats().reduced());
+            let full_scan = full_clk.family_count(clock::CounterFamily::Scan);
+            assert!(
+                full_scan > prev_scan,
+                "expected monotonic Scan scaling across k={k}: prev={prev_scan}, curr={full_scan}"
+            );
+            prev_scan = full_scan;
+
+            // A tight frame budget strictly below `full_clk.spent_sub_ticks()` must stop cleanly
+            // without panicking while keeping any partial PostsolveStack::restore_basis valid.
+            let tight_sub = (full_clk.spent_sub_ticks() / 3).max(1);
+            let mut tight_clk =
+                clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+            let tight_outcome = {
+                let mut frame = tight_clk.push_frame_sub_ticks(tight_sub);
+                presolve::presolve_with_clock(
+                    &orig,
+                    presolve::PresolveConfig::default(),
+                    None,
+                    frame.clock_mut(),
+                )
+            };
+            let presolve::Outcome::Presolved(tight_pre) = tight_outcome else {
+                panic!("expected clean Presolved outcome on tight clock for k={k}");
+            };
+            assert!(
+                tight_clk.spent_sub_ticks() < full_clk.spent_sub_ticks(),
+                "expected tight budget stop for k={k}: tight={} full={}",
+                tight_clk.spent_sub_ticks(),
+                full_clk.spent_sub_ticks()
+            );
+
+            let req = solve::Request::new(solve::Budget::new(solve::Pivots::new(2_000)));
+            let red_model = Arc::new(tight_pre.model().clone());
+            let mut red_eng =
+                session::Session::new(Arc::clone(&red_model), policy::SimplexPolicy::default());
+            let solve::Outcome::Optimal(red_view) = red_eng.solve(req).unwrap() else {
+                panic!("expected reduced optimal on tight budget for k={k}");
+            };
+            let red_safe = red_view.safe().unwrap().unwrap().value();
+            let red_primals: Vec<f64> = (0..red_model.columns())
+                .map(|c| {
+                    red_model
+                        .column_id(c)
+                        .and_then(|cid| red_view.value(cid))
+                        .unwrap_or(0.0)
+                })
+                .collect();
+            let red_snap = red_eng.basis(basis::Weights::Drop);
+            let uncrushed = tight_pre
+                .stack()
+                .restore_basis(&orig, &red_snap, Some(&red_primals))
+                .unwrap();
+            let mut warm_eng =
+                session::Session::new(Arc::clone(&orig), policy::SimplexPolicy::default());
+            warm_eng.load(&uncrushed).unwrap();
+            let solve::Outcome::Optimal(warm_view) = warm_eng.solve(req).unwrap() else {
+                panic!("expected warm optimal on tight budget for k={k}");
+            };
+            assert_eq!(warm_view.safe().unwrap().unwrap().value(), red_safe);
         }
     }
 }

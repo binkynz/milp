@@ -23,9 +23,11 @@ enum PartnerPresence {
 }
 
 impl working::Working {
-    pub(super) fn eliminate_free_col_singletons(&mut self) {
+    pub(super) fn eliminate_free_col_singletons(&mut self) -> u64 {
+        let mut scanned = 0_u64;
         let coeff_limit = i128::from(term::Coefficient::LIMIT);
         for c_idx in 0..self.cols.len() {
+            scanned = scanned.saturating_add(1);
             let Some(col) = self.cols.get(c_idx).copied() else {
                 continue;
             };
@@ -35,6 +37,7 @@ impl working::Working {
             let Some(row_list) = self.col_rows.get(c_idx) else {
                 continue;
             };
+            scanned = scanned.saturating_add(u64::try_from(row_list.len()).unwrap_or(u64::MAX));
             let mut only_row: Option<u32> = None;
             let mut multiple = false;
             for &r_u32 in row_list {
@@ -135,14 +138,17 @@ impl working::Working {
             self.stats.columns.free_col_singletons =
                 self.stats.columns.free_col_singletons.saturating_add(1);
         }
+        scanned
     }
 
-    pub(super) fn eliminate_inequality_col_singletons(&mut self) {
+    pub(super) fn eliminate_inequality_col_singletons(&mut self) -> u64 {
         if !self.is_single_objective() {
-            return;
+            return 0;
         }
+        let mut scanned = 0_u64;
         let coeff_limit = i128::from(term::Coefficient::LIMIT);
         for c_idx in 0..self.cols.len() {
+            scanned = scanned.saturating_add(1);
             let Some(col) = self.cols.get(c_idx).copied() else {
                 continue;
             };
@@ -152,6 +158,7 @@ impl working::Working {
             let Some(row_list) = self.col_rows.get(c_idx) else {
                 continue;
             };
+            scanned = scanned.saturating_add(u64::try_from(row_list.len()).unwrap_or(u64::MAX));
             let mut only_row: Option<u32> = None;
             let mut multiple = false;
             for &r_u32 in row_list {
@@ -308,6 +315,7 @@ impl working::Working {
                 }
             }
         }
+        scanned
     }
 
     fn singleton_rest_activity(
@@ -468,13 +476,15 @@ impl working::Working {
     pub(super) fn eliminate_equality_doubletons(
         &mut self,
         hypersparse_density: usize,
-    ) -> working::WorkingStatus {
+    ) -> (working::WorkingStatus, u64) {
+        let mut scanned = 0_u64;
         let total_nnz: usize = self
             .rows
             .iter()
             .filter(|row| row.status.is_alive())
             .map(|row| row.entries.len())
             .sum();
+        scanned = scanned.saturating_add(u64::try_from(self.rows.len()).unwrap_or(u64::MAX));
         let live_rows = self
             .rows
             .iter()
@@ -496,6 +506,7 @@ impl working::Working {
             if !row.status.is_alive() {
                 continue;
             }
+            scanned = scanned.saturating_add(u64::try_from(row.entries.len()).unwrap_or(u64::MAX));
             let (Some(rhs), Some(rhs_hi)) = (row.lower, row.upper) else {
                 continue;
             };
@@ -581,12 +592,12 @@ impl working::Working {
                     working::SingletonOutcome::Eliminated => break,
                     working::SingletonOutcome::Kept => {}
                     working::SingletonOutcome::Infeasible => {
-                        return working::WorkingStatus::Infeasible;
+                        return (working::WorkingStatus::Infeasible, scanned);
                     }
                 }
             }
         }
-        working::WorkingStatus::Ready
+        (working::WorkingStatus::Ready, scanned)
     }
 
     fn live_row_degree(&self, col_u32: u32) -> usize {

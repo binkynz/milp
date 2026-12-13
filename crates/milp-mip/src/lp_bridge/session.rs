@@ -303,6 +303,17 @@ pub struct LpSession {
     unrecorded_captures: u64,
 }
 
+/// Outcome of attempting a bounded LP presolve warm start on [`LpSession`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct PresolveWarmOutcome {
+    /// Whether an uncrushed reduced basis was loaded onto `self.simplex`.
+    pub(crate) applied_warm: bool,
+    /// Dual simplex pivots executed while solving the reduced LP.
+    pub(crate) red_pivots: u64,
+    /// Deterministic work sub-ticks spent inside LP presolve (`Phase::Presolve`).
+    pub(crate) presolve_sub_ticks: u64,
+}
+
 impl LpSession {
     /// Builds an incremental [`LpSession`] from an already lowered LP model.
     #[must_use]
@@ -492,54 +503,92 @@ impl LpSession {
     /// [`Self::solve`] certifies exact bounds, reduced costs, and live tableau in minimal polish
     /// pivots.
     ///
-    /// Returns `(applied_warm_basis, reduced_pivots)`.
+    /// Runs a bounded LP presolve (`presolve_with_clock`) + reduced LP solve (`SteeringOnly`) when
+    /// `self` starts cold with no loaded basis or dynamic cuts, uncrushing the resulting basis onto
+    /// `self.simplex` so `self.solve` can certify exact `Safe` bounds and the live LU tableau in
+    /// near-zero polish pivots.
+    ///
+    /// `request.work` must be a strictly prefix-invariant local cap independent of remaining global
+    /// work; any outer global work limit must be enforced by a parent [`clock::DetClock`] stop
+    /// frame (`push_stop_frame_sub_ticks`).
     pub(crate) fn presolve_warm_start(
         &mut self,
         request: LpRequest,
         active_obj_slot: usize,
         cancel: Option<&AtomicBool>,
         clock: &mut clock::DetClock,
-    ) -> Result<(bool, u64), SessionError> {
+    ) -> Result<PresolveWarmOutcome, SessionError> {
         if self.loaded_basis.is_some()
             || !self.dynamic_cuts.is_empty()
             || self.restricted_base_rows
             || self.simplex.is_optimal()
             || self.simplex.counters().pivots > 0
         {
-            return Ok((false, 0));
+            return Ok(PresolveWarmOutcome::default());
         }
 
+        let warm_budget_sub = request.work.sub_ticks().max(1);
+        let mut warm_frame = clock.push_frame_sub_ticks(warm_budget_sub);
         let orig_model = self.lowered.simplex_model.as_ref();
-        let t_pre = clock.spent_sub_ticks();
+        let t_pre = warm_frame.clock_mut().spent_sub_ticks();
         let presolved = match simplex_presolve::presolve_with_clock(
             orig_model,
             simplex_presolve::PresolveConfig::default(),
             cancel,
-            clock,
+            warm_frame.clock_mut(),
         ) {
             simplex_presolve::Outcome::Presolved(p) => p,
-            _ => return Ok((false, 0)),
+            _ => {
+                let pre_spent = warm_frame
+                    .clock_mut()
+                    .spent_sub_ticks()
+                    .saturating_sub(t_pre);
+                return Ok(PresolveWarmOutcome {
+                    applied_warm: false,
+                    red_pivots: 0,
+                    presolve_sub_ticks: pre_spent,
+                });
+            }
         };
-        if !presolved.stats().reduced()
+        let pre_spent = warm_frame
+            .clock_mut()
+            .spent_sub_ticks()
+            .saturating_sub(t_pre);
+        if warm_frame.clock_mut().is_frame_expired()
+            || !presolved.stats().reduced()
             || (presolved.model().rows() >= orig_model.rows()
                 && presolved.model().columns() >= orig_model.columns())
         {
-            return Ok((false, 0));
+            return Ok(PresolveWarmOutcome {
+                applied_warm: false,
+                red_pivots: 0,
+                presolve_sub_ticks: pre_spent,
+            });
         }
 
-        let pre_spent = clock.spent_sub_ticks().saturating_sub(t_pre);
         let red_model = presolved.model();
         let (red_snap, red_primals, red_pivots) = if red_model.columns() == 0
             && red_model.rows() == 0
         {
             let Ok(snap) = simplex_basis::Snapshot::from_statuses(red_model, &[]) else {
-                return Ok((false, 0));
+                return Ok(PresolveWarmOutcome {
+                    applied_warm: false,
+                    red_pivots: 0,
+                    presolve_sub_ticks: pre_spent,
+                });
             };
             (snap, Some(Vec::new()), 0_u64)
         } else {
-            // Reserve 25% of the request work budget so `primary_lp.solve` can always certify
-            // exact `Safe` bounds (or emit a partial safe bound if the reduced LP hits budget).
-            let avail_sub = request.work.sub_ticks().saturating_sub(pre_spent);
+            // Reserve 25% of the remaining prefix-invariant warm-start budget so `primary_lp.solve`
+            // can certify exact `Safe` bounds (or emit a partial safe bound if reduced LP hits budget).
+            let avail_sub = warm_budget_sub.saturating_sub(pre_spent);
+            if avail_sub == 0 {
+                return Ok(PresolveWarmOutcome {
+                    applied_warm: false,
+                    red_pivots: 0,
+                    presolve_sub_ticks: pre_spent,
+                });
+            }
             let rem_sub = (avail_sub.saturating_mul(3) / 4).max(1);
             let rem_cap = clock::QuantizedCap::from_sub_ticks(rem_sub);
             let mut red_sess = simplex_session::Session::new(
@@ -566,10 +615,17 @@ impl LpSession {
             )
             .with_bound(solve::Bound::SteeringOnly);
 
-            let red_outcome = match red_sess.solve_with_clock(red_req, cancel, clock) {
-                Ok(out) => out,
-                Err(_) => return Ok((false, red_sess.counters().pivots)),
-            };
+            let red_outcome =
+                match red_sess.solve_with_clock(red_req, cancel, warm_frame.clock_mut()) {
+                    Ok(out) => out,
+                    Err(_) => {
+                        return Ok(PresolveWarmOutcome {
+                            applied_warm: false,
+                            red_pivots: red_sess.counters().pivots,
+                            presolve_sub_ticks: pre_spent,
+                        });
+                    }
+                };
             let (primals, usable) = match red_outcome {
                 solve::Outcome::Optimal(view) => {
                     let vals: Vec<f64> = (0..red_model.columns())
@@ -600,7 +656,11 @@ impl LpSession {
             };
             let red_pivots = red_sess.counters().pivots;
             if !usable {
-                return Ok((false, red_pivots));
+                return Ok(PresolveWarmOutcome {
+                    applied_warm: false,
+                    red_pivots,
+                    presolve_sub_ticks: pre_spent,
+                });
             }
             let snap = red_sess.basis(simplex_basis::Weights::Drop);
             (snap, primals, red_pivots)
@@ -611,10 +671,18 @@ impl LpSession {
             &red_snap,
             red_primals.as_deref(),
         ) else {
-            return Ok((false, red_pivots));
+            return Ok(PresolveWarmOutcome {
+                applied_warm: false,
+                red_pivots,
+                presolve_sub_ticks: pre_spent,
+            });
         };
         if self.simplex.load(&uncrushed).is_err() {
-            return Ok((false, red_pivots));
+            return Ok(PresolveWarmOutcome {
+                applied_warm: false,
+                red_pivots,
+                presolve_sub_ticks: pre_spent,
+            });
         }
 
         let (statuses_fp, weights_fp) = uncrushed.footprint();
@@ -626,7 +694,11 @@ impl LpSession {
         self.last_farkas_ray = None;
         self.last_vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
 
-        Ok((true, red_pivots))
+        Ok(PresolveWarmOutcome {
+            applied_warm: true,
+            red_pivots,
+            presolve_sub_ticks: pre_spent,
+        })
     }
 
     /// Executes incremental dual simplex metered onto `clock`, honoring `request.bound_mode`.
@@ -3009,11 +3081,14 @@ mod tests {
             let mut warm_lp = session::LpSession::from_problem(&prob, lp_pol).unwrap();
             let mut warm_clk =
                 clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
-            let (applied, red_pivots) = warm_lp
+            let warm_out = warm_lp
                 .presolve_warm_start(req, 0, None, &mut warm_clk)
                 .unwrap();
-            assert!(applied, "expected presolve_warm_start for blocks={blocks}");
-            assert!(red_pivots > 0 || blocks == 1);
+            assert!(
+                warm_out.applied_warm,
+                "expected presolve_warm_start for blocks={blocks}"
+            );
+            assert!(warm_out.red_pivots > 0 || blocks == 1);
 
             let session::LpOutcome::Optimal {
                 safe_bound: warm_safe,
@@ -3030,10 +3105,196 @@ mod tests {
             );
 
             // Second call after solve must be a no-op (session already ran pivots).
-            let (reapplied, _) = warm_lp
+            let second_warm = warm_lp
                 .presolve_warm_start(req, 0, None, &mut warm_clk)
                 .unwrap();
-            assert!(!reapplied);
+            assert!(!second_warm.applied_warm);
+        }
+    }
+
+    #[test]
+    fn presolve_warm_start_uncrushes_partial_budget_basis_and_supports_active_obj_slot() {
+        for blocks in [6_usize, 10] {
+            let mut mb = builder::Builder::new();
+            let mut obj0 = Vec::new();
+            let mut obj1 = Vec::new();
+            let mut coupling = Vec::new();
+            let mut xs = Vec::new();
+            let mut ys = Vec::new();
+
+            for b_idx in 0..blocks {
+                let x = mb
+                    .add_column(
+                        column::Column::bounded(0, 10, column::Integrality::Continuous).unwrap(),
+                    )
+                    .unwrap();
+                let y = mb
+                    .add_column(
+                        column::Column::bounded(0, 10, column::Integrality::Continuous).unwrap(),
+                    )
+                    .unwrap();
+                let p1 = mb
+                    .add_column(
+                        column::Column::bounded(0, 4, column::Integrality::Continuous).unwrap(),
+                    )
+                    .unwrap();
+                let p2 = mb
+                    .add_column(
+                        column::Column::bounded(0, 4, column::Integrality::Continuous).unwrap(),
+                    )
+                    .unwrap();
+                let free_s = mb
+                    .add_column(
+                        column::Column::bounded(-50, 50, column::Integrality::Continuous).unwrap(),
+                    )
+                    .unwrap();
+
+                // Singleton + parallel + coupling so presolve shrinks the LP meaningfully while
+                // keeping a multi-pivot reduced model.
+                mb.add_linear_domain(
+                    vec![(x, 2)],
+                    domain::Range::AtMost(14),
+                    constraint::Origin::Model(constraint::Tag::new(0)),
+                )
+                .unwrap();
+                mb.add_linear_domain(
+                    vec![(free_s, 1), (x, 1)],
+                    domain::Range::Equal(8),
+                    constraint::Origin::Model(constraint::Tag::new(1)),
+                )
+                .unwrap();
+                mb.add_linear_domain(
+                    vec![(x, 1), (p1, 1), (p2, 1)],
+                    domain::Range::AtLeast(5),
+                    constraint::Origin::Model(constraint::Tag::new(2)),
+                )
+                .unwrap();
+                mb.add_linear_domain(
+                    vec![(y, 1), (p1, 2), (p2, 2)],
+                    domain::Range::AtLeast(7),
+                    constraint::Origin::Model(constraint::Tag::new(3)),
+                )
+                .unwrap();
+                let w = i64::try_from(b_idx + 1).unwrap();
+                obj0.extend([(x, 3 + w), (y, 5), (p1, 2), (p2, 2), (free_s, 1)]);
+                obj1.extend([(x, 2), (y, 7 + w), (p1, 4), (p2, 4), (free_s, 1)]);
+                coupling.push((x, 1));
+                coupling.push((y, 1));
+                xs.push(x);
+                ys.push(y);
+            }
+            for win in xs.windows(2).chain(ys.windows(2)) {
+                if let [a, b] = *win {
+                    mb.add_linear_domain(
+                        vec![(a, 1), (b, 1)],
+                        domain::Range::AtLeast(5),
+                        constraint::Origin::Model(constraint::Tag::new(4)),
+                    )
+                    .unwrap();
+                }
+            }
+            mb.add_linear_domain(
+                coupling,
+                domain::Range::AtLeast(i64::try_from(blocks * 4).unwrap()),
+                constraint::Origin::Model(constraint::Tag::new(5)),
+            )
+            .unwrap();
+
+            mb.add_level(
+                objective::Sense::Minimize,
+                obj0,
+                0_i64,
+                objective::HoldRule::exact(),
+            )
+            .unwrap();
+            mb.add_level(
+                objective::Sense::Minimize,
+                obj1,
+                0_i64,
+                objective::HoldRule::exact(),
+            )
+            .unwrap();
+            let prob = mb.build().unwrap();
+            let lp_pol = policy::LpBridgePolicy::default();
+            let full_req = session::LpRequest::from_policy(&lp_pol);
+
+            // (a) Full reduced warm start on `active_obj_slot = 1`.
+            let mut direct_s1 = session::LpSession::from_problem(&prob, lp_pol).unwrap();
+            direct_s1.activate_objective(1).unwrap();
+            let mut d_clk =
+                clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+            let session::LpOutcome::Optimal {
+                safe_bound: direct_safe_s1,
+                ..
+            } = direct_s1.solve(full_req, None, &mut d_clk).unwrap()
+            else {
+                panic!("expected direct slot-1 Optimal");
+            };
+
+            let mut full_warm = session::LpSession::from_problem(&prob, lp_pol).unwrap();
+            full_warm.activate_objective(1).unwrap();
+            let mut fw_clk =
+                clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+            let fw_out = full_warm
+                .presolve_warm_start(full_req, 1, None, &mut fw_clk)
+                .unwrap();
+            assert!(fw_out.applied_warm, "blocks={blocks} slot 1 warm start");
+            assert!(
+                fw_out.red_pivots >= 2,
+                "blocks={blocks} red_pivots={}",
+                fw_out.red_pivots
+            );
+            let session::LpOutcome::Optimal {
+                safe_bound: fw_safe,
+                ..
+            } = full_warm.solve(full_req, None, &mut fw_clk).unwrap()
+            else {
+                panic!("expected warm slot-1 Optimal");
+            };
+            assert_eq!(fw_safe.unwrap().value(), direct_safe_s1.unwrap().value());
+            assert!(full_warm.last_solve_pivots() <= 2);
+
+            // (b) Budget-stopped partial uncrushing: cap `red_sess` mid-solve (`Cause::Budget`
+            // after `>= 1` pivot) and confirm uncrushed partial basis still lets `primary_lp.solve`
+            // certify exact slot-1 optimality.
+            let total_warm_ticks = fw_clk.spent_sub_ticks();
+            let red_ticks = total_warm_ticks.saturating_sub(fw_out.presolve_sub_ticks);
+            // Sweep tight caps near `presolve_sub_ticks + red_ticks / 2` to catch mid-solve Budget.
+            let mut observed_partial = false;
+            for num in [1_u64, 2, 3] {
+                let tight_sub = fw_out
+                    .presolve_sub_ticks
+                    .saturating_add((red_ticks.saturating_mul(num) / 4).max(1));
+                let tight_req = session::LpRequest {
+                    work: policy::DetBudget::from_sub_ticks(tight_sub),
+                    ..full_req
+                };
+                let mut part_lp = session::LpSession::from_problem(&prob, lp_pol).unwrap();
+                part_lp.activate_objective(1).unwrap();
+                let mut p_clk =
+                    clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+                let part_out = part_lp
+                    .presolve_warm_start(tight_req, 1, None, &mut p_clk)
+                    .unwrap();
+                if part_out.applied_warm
+                    && part_out.red_pivots > 0
+                    && part_out.red_pivots < fw_out.red_pivots
+                {
+                    observed_partial = true;
+                }
+                let session::LpOutcome::Optimal {
+                    safe_bound: p_safe, ..
+                } = part_lp.solve(full_req, None, &mut p_clk).unwrap()
+                else {
+                    panic!("expected partial warm polish Optimal");
+                };
+                assert_eq!(p_safe.unwrap().value(), direct_safe_s1.unwrap().value());
+            }
+            assert!(
+                observed_partial,
+                "blocks={blocks} never hit Budget mid-red_sess (full red_pivots={})",
+                fw_out.red_pivots
+            );
         }
     }
 }
