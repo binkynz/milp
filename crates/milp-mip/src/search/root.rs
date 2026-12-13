@@ -877,9 +877,13 @@ pub(crate) fn run_root_stage(
                             root_stage_cap_sub,
                         );
                         let fast_rules: &[heur::RuleFamily] = &[heur::RuleFamily::Rounding];
-                        // One measured completion attempt for rounded skeletons.
+                        // One measured completion attempt for rounded skeletons, bounded by the root
+                        // sub-MIP cap so giant root LPs never burn an entire budget on one pre-cut
+                        // completion.
                         let pre_cut_comp_cap = if root_stage_cap_sub.is_none() {
-                            suite_driver.completion_attempt_cap_sub(km, global_metrics)
+                            suite_driver
+                                .completion_attempt_cap_sub(km, global_metrics)
+                                .min(mip_policy.heur.submip.submip_work_cap.sub_ticks())
                         } else {
                             0
                         };
@@ -1416,8 +1420,9 @@ pub(crate) fn run_root_stage(
                 let unclipped_phase_cap = raw_phase_cap.saturating_sub(root_heur_spent);
                 let phase_cap =
                     remaining_root_cap.map_or(unclipped_phase_cap, |c| unclipped_phase_cap.min(c));
-                // Completion work shares half of the phase.
-                let max_stage4_comp = phase_cap / 2;
+                // Completion work shares half of the phase, bounded by `lns_cap` so giant root
+                // LPs cannot let completion LP solves starve tree search or node-1 dual bounds.
+                let max_stage4_comp = stage4_completion_cap_sub(phase_cap, lns_cap);
                 let pass_comp_cap = max_stage4_comp.saturating_sub(stage4_comp_used);
 
                 if pass_kind == Stage4PassKind::Constructive {
@@ -1458,7 +1463,7 @@ pub(crate) fn run_root_stage(
                             (global_clock, global_metrics, &mut main_clk),
                         )?;
                         let r_comp = r_spent.saturating_sub(rounding_share);
-                        stage_used = stage_used.saturating_add(r_spent.saturating_sub(r_comp));
+                        stage_used = stage_used.saturating_add(r_spent);
                         stage4_comp_used = stage4_comp_used.saturating_add(r_comp);
                         if let Some(ref inc) = best_incumbent
                             && let Some(ref ray) = candidate_ray
@@ -1550,7 +1555,7 @@ pub(crate) fn run_root_stage(
                                 (global_clock, global_metrics, &mut main_clk),
                             )?;
                             let c_comp = c_spent.saturating_sub(rem_constructive);
-                            stage_used = stage_used.saturating_add(c_spent.saturating_sub(c_comp));
+                            stage_used = stage_used.saturating_add(c_spent);
                             stage4_comp_used = stage4_comp_used.saturating_add(c_comp);
                         }
                     } else {
@@ -1570,7 +1575,7 @@ pub(crate) fn run_root_stage(
                             (global_clock, global_metrics, &mut main_clk),
                         )?;
                         let p0_comp = c_spent.saturating_sub(p0_cap);
-                        stage_used = stage_used.saturating_add(c_spent.saturating_sub(p0_comp));
+                        stage_used = stage_used.saturating_add(c_spent);
                         stage4_comp_used = stage4_comp_used.saturating_add(p0_comp);
                     }
                     completed_mask |= pass_kind.mask_bit();
@@ -1789,7 +1794,7 @@ pub(crate) fn run_root_stage(
                     (global_clock, global_metrics, &mut main_clk),
                 )?;
                 let pass_comp = spent.saturating_sub(raw_share);
-                stage_used = stage_used.saturating_add(spent.saturating_sub(pass_comp));
+                stage_used = stage_used.saturating_add(spent);
                 stage4_comp_used = stage4_comp_used.saturating_add(pass_comp);
                 if spent > 0 {
                     completed_mask |= pass_kind.mask_bit();
@@ -2626,6 +2631,12 @@ fn compute_stage4_budgets(root_lp_sub: u64, remaining_root_cap: Option<u64>) -> 
         min_stage_floor: w_ref / 2,
         w_ref,
     }
+}
+
+/// Stage-4 completion headroom cap: half the phase budget, capped at one sub-MIP work cap.
+const fn stage4_completion_cap_sub(phase_cap: u64, lns_cap: u64) -> u64 {
+    let half = phase_cap / 2;
+    if half < lns_cap { half } else { lns_cap }
 }
 
 fn apply_before_lp_fixings_to_trail(
@@ -3821,6 +3832,18 @@ mod tests {
             roles.pump.cap_with_incumbent.sub_ticks()
                 < roles.pump.cap_without_incumbent.sub_ticks()
         );
+
+        let lns_cap = policy::SubMipPolicy::default().submip_work_cap.sub_ticks();
+        let mut prev_comp = 0_u64;
+        for phase_ticks in [0_u64, 512, 2_048, 8_192, 65_536] {
+            let comp = super::stage4_completion_cap_sub(
+                policy::DetBudget::from_ticks(phase_ticks).sub_ticks(),
+                lns_cap,
+            );
+            assert!(comp >= prev_comp);
+            assert!(comp <= lns_cap);
+            prev_comp = comp;
+        }
     }
 
     #[test]

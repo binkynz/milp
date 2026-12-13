@@ -616,15 +616,8 @@ pub(crate) fn run_par_root(
             && (root_lp_spent >= policy::DetBudget::from_ticks(16).sub_ticks()
                 || par_pol.initial_lp_before_spawn.is_off());
 
-        let round_lp_cap = root_lp_spent
-            .max(policy::DetBudget::from_ticks(ROOT_ROUND_LP_BASE_TICKS).sub_ticks())
-            .saturating_mul(1_u64 << round_idx.min(3));
-        let base_worker_budget = mip_policy
-            .search
-            .budgets
-            .root_stage_cap
-            .map_or(round_lp_cap, |c| c.sub_ticks().min(round_lp_cap))
-            .max(1);
+        let base_worker_budget =
+            par_root_round_lp_cap_sub_ticks(round_idx, mip_policy.search.budgets.root_stage_cap);
 
         let role_plan = build_role_plan(effective_workers, par_pol, allow_aux);
         let env = Arc::new(root_tasks::ParRootEnv {
@@ -1084,6 +1077,75 @@ const ROOT_PARALLEL_THRESHOLD_TICKS: u64 = 2_048;
 const ROOT_ROUND_LP_BASE_TICKS: u64 = 512;
 /// Deterministic `DetClock` initial single-thread LP burst (in ticks) before steering heuristics.
 const SINGLE_THREAD_LP_BURST_TICKS: u64 = 4_096;
+/// Lightweight per-pass steering caps (in ticks) when single-thread initial root LP hits the burst.
+const STEERING_JUMP_CAP_TICKS: u64 = 256;
+const STEERING_CONSTRUCTIVE_CAP_TICKS: u64 = 128;
+const STEERING_DIVE_CAP_TICKS: u64 = 192;
+
+const fn par_root_round_lp_cap_sub_ticks(
+    round_idx: u32,
+    root_stage_cap: Option<policy::DetBudget>,
+) -> u64 {
+    let shift = if round_idx > 3 { 3 } else { round_idx };
+    let round_lp_cap = policy::DetBudget::from_ticks(ROOT_ROUND_LP_BASE_TICKS << shift).sub_ticks();
+    match root_stage_cap {
+        Some(cap) if cap.sub_ticks() < round_lp_cap => {
+            if cap.sub_ticks() == 0 {
+                1
+            } else {
+                cap.sub_ticks()
+            }
+        }
+        _ => round_lp_cap,
+    }
+}
+
+const fn single_thread_steering_pass_cap(
+    share: policy::RootRoleShare,
+    has_incumbent: bool,
+    max_ticks: u64,
+) -> u64 {
+    if share.weight_per_mille.get() == 0 {
+        return 0;
+    }
+    let burst_ref = policy::DetBudget::from_ticks(SINGLE_THREAD_LP_BURST_TICKS).sub_ticks();
+    let cap = policy::DetBudget::from_ticks(max_ticks).sub_ticks();
+    let shared = share.share_sub_ticks(burst_ref, has_incumbent);
+    let bounded = if shared < cap { shared } else { cap };
+    if bounded == 0 { 1 } else { bounded }
+}
+
+const fn single_thread_steering_passes(
+    roles: &policy::RootRolePolicy,
+    has_incumbent: bool,
+) -> [(u64, &'static [heur::RuleFamily]); 3] {
+    [
+        (
+            single_thread_steering_pass_cap(roles.jump, has_incumbent, STEERING_JUMP_CAP_TICKS),
+            &[heur::RuleFamily::FeasibilityJump],
+        ),
+        (
+            single_thread_steering_pass_cap(
+                roles.constructive,
+                has_incumbent,
+                STEERING_CONSTRUCTIVE_CAP_TICKS,
+            ),
+            &[
+                heur::RuleFamily::Shift,
+                heur::RuleFamily::SetCover,
+                heur::RuleFamily::LockFixing,
+            ],
+        ),
+        (
+            single_thread_steering_pass_cap(
+                roles.dive_secondary,
+                has_incumbent,
+                STEERING_DIVE_CAP_TICKS,
+            ),
+            &[heur::RuleFamily::Dive(heur::DiveArm::Linesearch)],
+        ),
+    ]
+}
 
 fn run_single_thread_steering_heuristics(
     ctx: &Arc<state::LevelContext>,
@@ -1113,42 +1175,12 @@ fn run_single_thread_steering_heuristics(
 
     let roles = &mip_policy.search.root_roles;
     let has_incumbent = best_incumbent.is_some();
-    let weights = mip_policy.execution.family_weights();
     let root_lp_spent = delta
         .phase_sub_ticks
         .get(metrics::Phase::RootLp.index())
         .copied()
         .unwrap_or(0);
-    let root_lp_ref =
-        root_lp_spent.max(policy::DetBudget::from_ticks(SINGLE_THREAD_LP_BURST_TICKS).sub_ticks());
-    let sweep_call = search::epoch::TreeRuleCosts::for_model(km, weights).sweep_call_sub_ticks(1);
-    let scale_role = |share: policy::RootRoleShare| {
-        if share.weight_per_mille.get() == 0 {
-            0
-        } else {
-            share
-                .share_sub_ticks(root_lp_ref, has_incumbent)
-                .max(sweep_call)
-        }
-    };
-    let passes: [(u64, &[heur::RuleFamily]); 3] = [
-        (
-            scale_role(roles.jump),
-            &[heur::RuleFamily::FeasibilityJump][..],
-        ),
-        (
-            scale_role(roles.constructive),
-            &[
-                heur::RuleFamily::Shift,
-                heur::RuleFamily::SetCover,
-                heur::RuleFamily::LockFixing,
-            ][..],
-        ),
-        (
-            scale_role(roles.dive_secondary),
-            &[heur::RuleFamily::Dive(heur::DiveArm::Linesearch)][..],
-        ),
-    ];
+    let passes = single_thread_steering_passes(roles, has_incumbent);
 
     let mut m_snap = metrics::Metrics::new();
     m_snap.record_phase(metrics::Phase::RootLp, root_lp_spent);
@@ -1623,7 +1655,8 @@ mod tests {
         let mut det_clock =
             clock::DetClock::new(clock::WorkerId::MAIN, mip_policy.execution.family_weights());
         let mut delta = metrics::MetricsDelta::new();
-        let mut ledger = heur::HeuristicLedger::new();
+        let mut heur_scheduler = scheduler::HeurScheduler::from_heur_policy(&mip_policy.heur);
+        let mut heur_delta = scheduler::SchedulerDelta::new();
         let execution = exec::Execution::Dedicated(exec::WorkerCount::new(1).expect("1"));
 
         let out = super::run_par_root(
@@ -1643,7 +1676,8 @@ mod tests {
                 global_clock: &mut global_clock,
                 det_clock: &mut det_clock,
                 delta: &mut delta,
-                ledger: &mut ledger,
+                heur_scheduler: &mut heur_scheduler,
+                heur_delta: &mut heur_delta,
                 observer: &mut search::NullObserver,
             },
         )
@@ -1658,7 +1692,8 @@ mod tests {
         let mut h_global = clock::GlobalClock::new(mip_policy.execution.family_weights());
         let mut h_det =
             clock::DetClock::new(clock::WorkerId::MAIN, mip_policy.execution.family_weights());
-        let mut h_ledger = heur::HeuristicLedger::new();
+        let mut h_scheduler = scheduler::HeurScheduler::from_heur_policy(&mip_policy.heur);
+        let mut h_heur_delta = scheduler::SchedulerDelta::new();
         let _ = super::run_single_thread_steering_heuristics(
             &ctx,
             &mip_policy,
@@ -1670,7 +1705,8 @@ mod tests {
                 &mut h_det,
                 &mut h_global,
                 &mut h_delta,
-                &mut h_ledger,
+                &mut h_scheduler,
+                &mut h_heur_delta,
                 &mut search::NullObserver,
             ),
         )
@@ -1773,7 +1809,7 @@ mod tests {
                 values: vec![number::Rational::from(1_i64); n],
                 objective: obj_val.clone(),
                 source: heur::CandidateSource::Rounding,
-                slot: policy::HeuristicSlot::new(0).expect("slot"),
+                rule: None,
             };
             let carried = search::IncumbentRecord::new(
                 cand,
@@ -1802,7 +1838,8 @@ mod tests {
                     mip_policy.execution.family_weights(),
                 );
                 let mut delta = metrics::MetricsDelta::new();
-                let mut ledger = heur::HeuristicLedger::new();
+                let mut heur_scheduler = scheduler::HeurScheduler::from_heur_policy(&mip_policy.heur);
+                let mut heur_delta = scheduler::SchedulerDelta::new();
                 let mut rec = Recorder::default();
                 let execution =
                     exec::Execution::Dedicated(exec::WorkerCount::new(workers).expect("w"));
@@ -1824,7 +1861,8 @@ mod tests {
                         global_clock: &mut global_clock,
                         det_clock: &mut det_clock,
                         delta: &mut delta,
-                        ledger: &mut ledger,
+                        heur_scheduler: &mut heur_scheduler,
+                        heur_delta: &mut heur_delta,
                         observer: &mut rec,
                     },
                 )
@@ -1943,7 +1981,7 @@ mod tests {
                 values: vec![number::Rational::from(1_i64); n + 1],
                 objective: obj_val.clone(),
                 source: heur::CandidateSource::Rounding,
-                slot: policy::HeuristicSlot::new(0).expect("slot"),
+                rule: None,
             };
             let carried = search::IncumbentRecord::new(
                 cand,
@@ -1970,7 +2008,8 @@ mod tests {
                     mip_policy.execution.family_weights(),
                 );
                 let mut delta = metrics::MetricsDelta::new();
-                let mut ledger = heur::HeuristicLedger::new();
+                let mut heur_scheduler = scheduler::HeurScheduler::from_heur_policy(&mip_policy.heur);
+                let mut heur_delta = scheduler::SchedulerDelta::new();
                 let execution = exec::Execution::Dedicated(exec::WorkerCount::new(1).expect("1"));
 
                 let out = super::run_par_root(
@@ -1990,7 +2029,8 @@ mod tests {
                         global_clock: &mut global_clock,
                         det_clock: &mut det_clock,
                         delta: &mut delta,
-                        ledger: &mut ledger,
+                        heur_scheduler: &mut heur_scheduler,
+                        heur_delta: &mut heur_delta,
                         observer: &mut search::NullObserver,
                     },
                 )
@@ -2027,5 +2067,59 @@ mod tests {
                 _ => {}
             }
         }
+    }
+
+    #[test]
+    fn par_root_round_lp_cap_remains_bounded_across_rounds_and_respects_root_stage_cap() {
+        let ticks = |t: u64| policy::DetBudget::from_ticks(t).sub_ticks();
+        let expected = [512_u64, 1_024, 2_048, 4_096, 4_096, 4_096];
+        for (idx, &exp_ticks) in expected.iter().enumerate() {
+            let round = u32::try_from(idx).unwrap_or(u32::MAX);
+            assert_eq!(
+                super::par_root_round_lp_cap_sub_ticks(round, None),
+                ticks(exp_ticks)
+            );
+            assert_eq!(
+                super::par_root_round_lp_cap_sub_ticks(
+                    round,
+                    Some(policy::DetBudget::from_ticks(768))
+                ),
+                ticks(exp_ticks.min(768))
+            );
+        }
+    }
+
+    #[test]
+    fn single_thread_steering_passes_stay_lightweight_and_respect_zero_weights() {
+        let ticks = |t: u64| policy::DetBudget::from_ticks(t).sub_ticks();
+        let default_roles = policy::RootRolePolicy::default();
+        for has_inc in [false, true] {
+            let [(jump_cap, _), (cons_cap, _), (dive_cap, _)] =
+                super::single_thread_steering_passes(&default_roles, has_inc);
+            assert!(jump_cap > 0 && jump_cap <= ticks(super::STEERING_JUMP_CAP_TICKS));
+            assert!(cons_cap > 0 && cons_cap <= ticks(super::STEERING_CONSTRUCTIVE_CAP_TICKS));
+            assert!(dive_cap > 0 && dive_cap <= ticks(super::STEERING_DIVE_CAP_TICKS));
+        }
+
+        let mut boosted = default_roles;
+        boosted.jump = policy::RootRoleShare::new(1_000, 100_000, 100_000);
+        boosted.constructive = policy::RootRoleShare::new(1_000, 100_000, 100_000);
+        boosted.dive_secondary = policy::RootRoleShare::new(1_000, 100_000, 100_000);
+        let [(jump_cap, _), (cons_cap, _), (dive_cap, _)] =
+            super::single_thread_steering_passes(&boosted, false);
+        assert_eq!(jump_cap, ticks(super::STEERING_JUMP_CAP_TICKS));
+        assert_eq!(cons_cap, ticks(super::STEERING_CONSTRUCTIVE_CAP_TICKS));
+        assert_eq!(dive_cap, ticks(super::STEERING_DIVE_CAP_TICKS));
+
+        let mut zeroed = default_roles;
+        zeroed.jump = policy::RootRoleShare::new(0, 1_000, 1_000);
+        zeroed.constructive = policy::RootRoleShare::new(0, 1_000, 1_000);
+        zeroed.dive_secondary = policy::RootRoleShare::new(0, 1_000, 1_000);
+        let [(jump_cap, _), (cons_cap, _), (dive_cap, _)] =
+            super::single_thread_steering_passes(&zeroed, false);
+        assert_eq!(jump_cap, 0);
+        assert_eq!(cons_cap, 0);
+        assert_eq!(dive_cap, 0);
+    }
     }
 }

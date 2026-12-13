@@ -47,13 +47,6 @@ pub(crate) struct ParRootEnv {
 }
 
 impl ParRootEnv {
-    fn effective_frame_cap(&self) -> u64 {
-        self.global_rem_sub_ticks
-            .map_or(self.worker_stage_budget_sub_ticks, |rem| {
-                self.worker_stage_budget_sub_ticks.min(rem.max(1))
-            })
-    }
-
     /// Remaining global work as a stop cap: it ends a task's frame at the limit without
     /// entering the budget the task plans against.
     fn stop_cap(&self) -> Option<u64> {
@@ -88,12 +81,12 @@ pub(crate) fn run_root_worker_task(
             }
 
             let t_lp = clk.spent_sub_ticks();
-            let frame_cap = env.effective_frame_cap();
-            let mut frame = clk.push_frame_sub_ticks(frame_cap);
+            let frame_cap = env.worker_stage_budget_sub_ticks.max(1);
+            let mut frame = clk.push_bounded_frame_sub_ticks(frame_cap, env.stop_cap());
             let req = crate::search::root_cuts::root_lp_request(
                 &env.mip_policy,
                 prob.constraints().len(),
-                Some(frame_cap.max(1)),
+                Some(frame_cap),
             );
             let out = lp.solve(req, cancel_atomic, frame.clock_mut())?;
             let _ = frame.finish();
@@ -487,6 +480,22 @@ mod tests {
             super::dive_worker_budget_sub_ticks(large_anchor, 0, zero_share, false, wu(100)),
             0
         );
+
+        let huge_anchor = policy::DetBudget::from_ticks(100_000).sub_ticks();
+        let cap = roles.dive_fractional.cap_without_incumbent.sub_ticks();
+        for round in 0..=4_u32 {
+            let shift = round.min(2);
+            assert_eq!(
+                super::dive_worker_budget_sub_ticks(
+                    huge_anchor,
+                    round,
+                    roles.dive_fractional,
+                    false,
+                    0
+                ),
+                cap >> shift
+            );
+        }
     }
 
     #[test]
