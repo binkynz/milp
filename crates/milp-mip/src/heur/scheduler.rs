@@ -588,6 +588,7 @@ impl HeurScheduler {
                     && matches!(
                         rule,
                         ledger::RuleFamily::DepGraph
+                            | ledger::RuleFamily::RapidClique
                             | ledger::RuleFamily::IntervalSweep
                             | ledger::RuleFamily::SetCover
                     ) {
@@ -595,7 +596,7 @@ impl HeurScheduler {
                 } else {
                     1.0
                 };
-                fast_prior * (0.55 + 0.45 * w.primal_urgency + 0.30 * w.primal_weight)
+                fast_prior * (0.45 + 0.35 * w.primal_urgency + 0.25 * w.primal_weight)
             }
             RuleEligibility::Discovery => {
                 let gap_decay = if regime.incumbent_state().is_absent() {
@@ -603,7 +604,7 @@ impl HeurScheduler {
                 } else {
                     (-self.config.gap_decay_rate * (1.0 - w.normalized_gap)).exp()
                 };
-                (0.45 + 0.40 * w.primal_urgency + 0.25 * w.primal_weight) * gap_decay
+                (0.58 + 0.52 * w.primal_urgency + 0.30 * w.primal_weight) * gap_decay
             }
             RuleEligibility::Improvement => {
                 if regime.incumbent_state().is_absent() {
