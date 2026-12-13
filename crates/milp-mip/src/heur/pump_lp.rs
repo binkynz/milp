@@ -212,6 +212,7 @@ impl ProjectionLp {
                 &self.simplex,
                 proj.target,
                 proj.prev_lp,
+                clock,
             )?;
         }
 
@@ -417,7 +418,15 @@ fn build_interior_session(
     base_simplex: &simplex_session::Session,
     target: &[i64],
     prev_lp: &[f64],
+    clock: &mut clock::DetClock,
 ) -> Result<Option<Box<InteriorSession>>, heur::HeurError> {
+    if clock.is_frame_expired() {
+        return Ok(None);
+    }
+    clock.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(km.num_cols().saturating_mul(2).div_ceil(8).max(1)).unwrap_or(1),
+    );
     let mut pb = simplex_model::builder::Builder::new();
     let mut orig_col_map = Vec::with_capacity(km.num_cols());
     for col_spec in km.columns() {
@@ -473,11 +482,23 @@ fn build_interior_session(
         .objective(empty_terms)
         .map_err(|rej| direct::DirectError::Builder { error: rej.error() })?;
 
+    let mut row_scan_ops = 0_usize;
     let mut base_rows = 0_usize;
     for (row_slot, row_spec) in km.linear_rows().iter().enumerate() {
         let terms_slice = km.linear_terms(row_slot);
         if terms_slice.is_empty() {
             continue;
+        }
+        row_scan_ops = row_scan_ops.saturating_add(terms_slice.len().max(1));
+        if row_scan_ops >= 64 {
+            clock.record(
+                clock::CounterFamily::Scan,
+                u64::try_from(row_scan_ops.div_ceil(8)).unwrap_or(1),
+            );
+            row_scan_ops = 0;
+            if clock.is_frame_expired() {
+                return Ok(None);
+            }
         }
         let mapped = terms_slice.iter().filter_map(|term| {
             orig_col_map
@@ -499,6 +520,17 @@ fn build_interior_session(
         let cols_slice = km.cardinality_columns(card_slot);
         if cols_slice.is_empty() {
             continue;
+        }
+        row_scan_ops = row_scan_ops.saturating_add(cols_slice.len().max(1));
+        if row_scan_ops >= 64 {
+            clock.record(
+                clock::CounterFamily::Scan,
+                u64::try_from(row_scan_ops.div_ceil(8)).unwrap_or(1),
+            );
+            row_scan_ops = 0;
+            if clock.is_frame_expired() {
+                return Ok(None);
+            }
         }
         let mapped = cols_slice.iter().filter_map(|col| {
             orig_col_map
@@ -539,6 +571,16 @@ fn build_interior_session(
             return Ok(None);
         }
     }
+    let rem_ops = row_scan_ops.saturating_add(active_pairs.len().saturating_mul(2));
+    if rem_ops > 0 {
+        clock.record(
+            clock::CounterFamily::Scan,
+            u64::try_from(rem_ops.div_ceil(8).max(1)).unwrap_or(1),
+        );
+    }
+    if clock.is_frame_expired() {
+        return Ok(None);
+    }
 
     let interior_model = Arc::new(ob.build());
     let mut int_simplex =
@@ -551,6 +593,10 @@ fn build_interior_session(
         let total = usize::try_from(interior_model.columns())
             .unwrap_or(0)
             .saturating_add(usize::try_from(interior_model.rows()).unwrap_or(0));
+        clock.record(
+            clock::CounterFamily::Scan,
+            u64::try_from(total.div_ceil(8).max(1)).unwrap_or(1),
+        );
         let mut statuses = Vec::with_capacity(total);
         for c_idx in 0..orig_col_map.len() {
             let st = u32::try_from(c_idx)

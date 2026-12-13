@@ -25,6 +25,8 @@ pub struct PolishConfig {
     pub target_fixing_per_mille: u32,
     /// Maximum outer LNS fixing rounds attempted inside budget.
     pub max_passes: usize,
+    /// Active objective level slot for multi-level optimization.
+    pub active_slot: usize,
 }
 
 impl Default for PolishConfig {
@@ -33,6 +35,7 @@ impl Default for PolishConfig {
             mode: policy::PolishMode::Auto,
             target_fixing_per_mille: 500,
             max_passes: 2,
+            active_slot: 0,
         }
     }
 }
@@ -94,8 +97,9 @@ pub(crate) fn run_polish_detailed(
     };
 
     let slot = ledger::RuleFamily::Polish.slot();
-    let obj_coeffs = verify::objective_coeffs_i64(km);
-    let mut best_obj = verify::evaluate_level_objective_exact(km, 0, base_vals);
+    let active_slot = req.cfg.active_slot;
+    let obj_coeffs = verify::objective_coeffs_i64_at(km, active_slot);
+    let mut best_obj = verify::evaluate_level_objective_exact(km, active_slot, base_vals);
     let mut best_cand: Option<heur::PrimalCandidate> = None;
     let mut total_lp_solves = 0_u64;
 
@@ -119,7 +123,13 @@ pub(crate) fn run_polish_detailed(
                 integrality: s.integrality,
             })
             .collect();
-        let mut frame = clock.push_frame(clock::QuantizedCap::from_sub_ticks(u64::MAX / 4));
+        let nnz_u64 = u64::try_from(km.total_nnz().max(1)).unwrap_or(1);
+        let fallback_sweep =
+            clock::DetClock::work_units_to_sub_ticks(nnz_u64.saturating_mul(8).max(4_096));
+        let init_sweep_cap = clock
+            .frame_budget_remaining_sub_ticks()
+            .map_or(fallback_sweep, |rem| (rem / 4).max(1));
+        let mut frame = clock.push_frame(clock::QuantizedCap::from_sub_ticks(init_sweep_cap));
         if let Some(mut inc) = row_eval::IncrementalRows::from_model(km, &int_seed, &mut frame) {
             let _ = interval_sweep::sweep_in_place(
                 km,
@@ -135,12 +145,16 @@ pub(crate) fn run_polish_detailed(
         let _ = frame.finish();
 
         if !expired
-            && let Some(cand) = verify::complete_and_verify_i64(
+            && let Some(cand) = verify::complete_and_verify_target(
                 km,
                 &int_seed,
                 lp_policy,
-                heur::CandidateSource::Polish,
-                slot,
+                verify::CompletionTarget::new(
+                    heur::CandidateSource::Polish,
+                    slot,
+                    false,
+                    active_slot,
+                ),
                 cancel,
                 clock,
             )?
@@ -232,6 +246,10 @@ pub(crate) fn run_polish_detailed(
             break;
         }
         int_candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        clock.record(
+            clock::CounterFamily::Scan,
+            u64::try_from(km.num_cols().div_ceil(4).max(1)).unwrap_or(1),
+        );
 
         let target_fix = (int_candidates
             .len()
@@ -255,7 +273,7 @@ pub(crate) fn run_polish_detailed(
             cutoff_objective_upper: Some(best_obj.clone()),
             source: heur::CandidateSource::Polish,
             slot,
-            active_slot: 0,
+            active_slot,
             stop_mode: submip::SubMipStopMode::ContinueImproving,
         };
 

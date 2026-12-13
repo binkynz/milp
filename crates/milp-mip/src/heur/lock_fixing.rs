@@ -61,7 +61,7 @@ pub(crate) struct LockFixingSuiteResult {
     pub(crate) free_integers: usize,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FixingOrder {
     LockScore,
     CoupledSlack,
@@ -82,34 +82,28 @@ enum PrefRule {
 struct OrderConfig {
     order: FixingOrder,
     pref: PrefRule,
-    max_backtracks: usize,
 }
 
 const ORDER_CONFIGS: [OrderConfig; 5] = [
     OrderConfig {
         order: FixingOrder::LockScore,
         pref: PrefRule::LocksThenCost,
-        max_backtracks: 8,
     },
     OrderConfig {
         order: FixingOrder::CoupledSlack,
         pref: PrefRule::PullThenLocks,
-        max_backtracks: 8,
     },
     OrderConfig {
         order: FixingOrder::DegreeFirst,
         pref: PrefRule::CostEnd,
-        max_backtracks: 10,
     },
     OrderConfig {
         order: FixingOrder::ObjectiveWeighted,
         pref: PrefRule::CostEnd,
-        max_backtracks: 10,
     },
     OrderConfig {
         order: FixingOrder::TightRowDegree,
         pref: PrefRule::LocksThenPull,
-        max_backtracks: 12,
     },
 ];
 
@@ -203,25 +197,16 @@ pub(crate) fn run_lock_fixing_in_suite(
 
     let frame_start = clock.spent_sub_ticks();
     let frame_budget_sub_ticks = opts.frame_budget_sub_ticks;
-    let mixed_split = if opts.defer_completion {
-        frame_budget_sub_ticks
-            .filter(|&total| total > 0)
-            .map(|total| {
-                let reserve = (total.saturating_mul(15) / 100).max(1);
-                let search_cap = total.saturating_sub(reserve).max(1);
-
-                (search_cap, reserve)
-            })
-    } else {
-        suite::split_mixed_integer_frame_budget(km, lp_policy, frame_budget_sub_ticks)
-    };
+    let mixed_split = (!opts.defer_completion)
+        .then(|| suite::split_mixed_integer_frame_budget(km, lp_policy, frame_budget_sub_ticks))
+        .flatten();
     let slot = heur::ledger::RuleFamily::LockFixing.slot();
-    let target = verify::CompletionTarget {
-        source: heur::CandidateSource::Rounding,
+    let target = verify::CompletionTarget::new(
+        heur::CandidateSource::Rounding,
         slot,
-        defer_completion: opts.defer_completion,
-        active_slot: opts.active_slot,
-    };
+        opts.defer_completion,
+        opts.active_slot,
+    );
     let owned_st;
     let st = match st_opt {
         Some(existing) => existing,
@@ -320,7 +305,7 @@ pub(crate) fn run_lock_fixing_in_suite(
     {
         let nnz = u64::try_from(km.total_nnz().max(1)).unwrap_or(1);
         let raw_sweep_cap =
-            clock::DetClock::work_units_to_sub_ticks(nnz.saturating_mul(4).clamp(1_024, 32_768));
+            clock::DetClock::work_units_to_sub_ticks(nnz.saturating_mul(4).max(1_024));
         let frame_capped_sweep =
             frame_budget_sub_ticks.map_or(raw_sweep_cap, |fb| raw_sweep_cap.min(fb / 4));
         let sweep_cap =
@@ -492,7 +477,7 @@ pub(crate) fn run_lock_fixing_in_suite(
                     deepest_boxes = None;
                 }
 
-                guard_tracker.sync_from_trail(&cur_trail);
+                guard_tracker.sync_from_trail(&cur_trail, o_clk);
                 let mut forced_enable_val: Option<i64> = None;
                 if let Some(&cur_c) = ranked.get(pos)
                     && guard_tracker.is_hub(cur_c)
@@ -655,7 +640,15 @@ pub(crate) fn run_lock_fixing_in_suite(
                         if !prop_active {
                             break;
                         }
-                        if backtracks >= cfg.max_backtracks {
+                        if prop_spent_sub_ticks >= prop_budget_sub_ticks
+                            || (backtracks > 0
+                                && projected_overrun(
+                                    prop_spent_sub_ticks,
+                                    deepest_fixed,
+                                    ranked.len(),
+                                    prop_budget_sub_ticks,
+                                ))
+                        {
                             pos = pos.saturating_add(1);
                             continue;
                         }
@@ -716,7 +709,14 @@ pub(crate) fn run_lock_fixing_in_suite(
                                     }
                                 }
                             }
-                            if backtracks >= cfg.max_backtracks {
+                            if prop_spent_sub_ticks >= prop_budget_sub_ticks
+                                || projected_overrun(
+                                    prop_spent_sub_ticks,
+                                    deepest_fixed,
+                                    ranked.len(),
+                                    prop_budget_sub_ticks,
+                                )
+                            {
                                 pos = prev.pos.saturating_add(1);
                                 unwound = true;
                                 break;
@@ -749,6 +749,16 @@ pub(crate) fn run_lock_fixing_in_suite(
             }
         }
         let mut vals = seed_vals_from_boxes(km, st, &metrics.obj_coeffs, eval_boxes);
+        clock.record(
+            clock::CounterFamily::Scan,
+            u64::try_from(
+                free_integers
+                    .saturating_add(km.num_cols())
+                    .div_ceil(8)
+                    .max(1),
+            )
+            .unwrap_or(1),
+        );
 
         let mut integer_ok = false;
         let mut sweep_viol: Option<usize> = None;
@@ -1715,11 +1725,12 @@ impl GuardCoverTracker {
         u64::try_from(touched).unwrap_or(u64::MAX)
     }
 
-    fn sync_from_trail(&mut self, cur_trail: &trail::Trail) {
+    fn sync_from_trail(&mut self, cur_trail: &trail::Trail, clock: &mut clock::DetClock) {
         if self.hub_cols.is_empty() {
             return;
         }
         let entries = cur_trail.entries();
+        let mut ops = 1_usize;
         if entries.len() < self.synced_entries {
             let target = entries.len().max(self.base_entries_len);
             while let Some(&(e_idx, tr)) = self.undo_log.last() {
@@ -1727,6 +1738,7 @@ impl GuardCoverTracker {
                     break;
                 }
                 self.undo_log.pop();
+                ops = ops.saturating_add(1);
                 if let Some(cnt) = self.row_covered.get_mut(tr) {
                     *cnt = cnt.saturating_sub(1);
                     if *cnt == 0 {
@@ -1739,6 +1751,7 @@ impl GuardCoverTracker {
                     break;
                 }
                 self.hub_undo.pop();
+                ops = ops.saturating_add(1);
                 if let Some(ha) = self.hub_active.get_mut(u) {
                     *ha = false;
                 }
@@ -1747,6 +1760,7 @@ impl GuardCoverTracker {
         }
 
         for e_idx in self.synced_entries..entries.len() {
+            ops = ops.saturating_add(1);
             let Some(entry) = entries.get(e_idx) else {
                 continue;
             };
@@ -1765,6 +1779,7 @@ impl GuardCoverTracker {
                 }
                 self.hub_undo.push((e_idx, u));
                 if let Some(rows) = self.hub_rows.get(u) {
+                    ops = ops.saturating_add(rows.len());
                     for &tr in rows {
                         if let Some(cnt) = self.row_covered.get_mut(tr) {
                             if *cnt == 0 {
@@ -1778,6 +1793,10 @@ impl GuardCoverTracker {
             }
         }
         self.synced_entries = entries.len();
+        clock.record(
+            clock::CounterFamily::Scan,
+            u64::try_from(ops.div_ceil(8).max(1)).unwrap_or(1),
+        );
     }
 
     fn pick_best_guard(
@@ -2759,12 +2778,20 @@ mod tests {
     }
 
     #[test]
-    fn order_configs_pin_per_order_backtrack_limits() {
-        let limits: Vec<usize> = super::ORDER_CONFIGS
+    fn order_configs_cover_five_distinct_orders_without_backtrack_cliff() {
+        let orders: Vec<(super::FixingOrder, super::PrefRule)> = super::ORDER_CONFIGS
             .iter()
-            .map(|c| c.max_backtracks)
+            .map(|c| (c.order, c.pref))
             .collect();
-        assert_eq!(limits, vec![8, 8, 10, 10, 12]);
+        assert_eq!(orders.len(), 5);
+        assert_eq!(
+            orders.first().map(|o| o.0),
+            Some(super::FixingOrder::LockScore)
+        );
+        assert_eq!(
+            orders.get(4).map(|o| o.0),
+            Some(super::FixingOrder::TightRowDegree)
+        );
     }
 
     #[test]

@@ -35,8 +35,8 @@ pub(crate) struct TreeRuleCosts {
     setup_sub_ticks: u64,
     /// One fixpoint sweep from the full root queue: the step of an LP-free rule.
     pass_sub_ticks: u64,
-    /// Percent of an LP-backed frame left to search after the completion reserve.
-    search_share_percent: u64,
+    /// Whether the model has continuous columns (inline completion reserve applies to `FeasibilityPump`).
+    has_continuous: bool,
     /// Sub-MIP setup (sub-model build, LP session, propagator and trail; Scan work).
     lns_setup_sub_ticks: u64,
     /// Model nonzeros, to scale the measured cold root LP to the model.
@@ -50,18 +50,13 @@ impl TreeRuleCosts {
         let setup_ops = propagation::Propagation::setup_ops_for(km)
             .saturating_add(verify::trail_setup_ops(km, None))
             .saturating_add(verify::objective_coeffs_ops(km, 0).saturating_mul(2));
-        let search_share_percent = if verify::has_continuous_columns(km) {
-            100_u64.saturating_sub(dive::DEFERRED_COMPLETION_RESERVE_PERCENT)
-        } else {
-            100
-        };
         Self {
             setup_sub_ticks: weights.charge_for(clock::CounterFamily::Scan, setup_ops),
             pass_sub_ticks: weights.charge_for(
                 clock::CounterFamily::Propagation,
                 propagation::Propagation::sweep_ops_for(km),
             ),
-            search_share_percent,
+            has_continuous: verify::has_continuous_columns(km),
             lns_setup_sub_ticks: heur::ledger::LnsCostPrior::for_model(&weights, km, 0)
                 .setup_sub_ticks,
             nnz: km.total_nnz(),
@@ -93,10 +88,13 @@ impl TreeRuleCosts {
         let search_need = self
             .setup_sub_ticks
             .saturating_add(lp_step_sub.saturating_mul(steps));
-        search_need
-            .saturating_mul(100)
-            .checked_div(self.search_share_percent)
-            .unwrap_or(search_need)
+        // Only rules that run inline mixed-integer completion reserve 25% of their frame;
+        // deferred-completion rules (`Dive`) spend their full search frame on search.
+        if self.has_continuous && rule == heur::ledger::RuleFamily::FeasibilityPump {
+            search_need.saturating_mul(4) / 3
+        } else {
+            search_need
+        }
     }
 }
 
@@ -504,7 +502,7 @@ fn select_due_tree_slot(
             incumbent_pool_len: input.incumbent_pool_len,
             num_workers: input.num_workers.max(1),
         },
-        scheduler::SchedulerConfig::default(),
+        scheduler::SchedulerConfig::from_heur_policy(heur_pol),
     );
     let cost_model = EpochTreeCostModel {
         costs: input.rule_costs,
@@ -1054,7 +1052,7 @@ mod tests {
                 incumbent_pool_len: 0,
                 num_workers: 1,
             },
-            crate::heur::scheduler::SchedulerConfig::default(),
+            crate::heur::scheduler::SchedulerConfig::from_heur_policy(&mip_policy.heur),
         )
         .lns_pool_credit_sub_ticks();
 
@@ -1884,12 +1882,6 @@ mod tests {
 
         // Give Dive(BasisRoom) (never in old NO_INC_RULES) a verified hit and put others behind.
         let basis_room = h_ledger::RuleFamily::Dive(h_ledger::DiveArm::BasisRoom);
-        ledger.record(heur::LedgerDelta::new(
-            basis_room.slot(),
-            wu(512),
-            heur::SlotOutcome::FoundSolution,
-            500_000,
-        ));
         for desc in h_ledger::RULE_DESCRIPTORS {
             if desc.lns_class == heur::LnsClass::Standard && desc.rule != basis_room {
                 ledger.record(heur::LedgerDelta::new(
@@ -1900,6 +1892,12 @@ mod tests {
                 ));
             }
         }
+        ledger.record(heur::LedgerDelta::new(
+            basis_room.slot(),
+            wu(512),
+            heur::SlotOutcome::FoundSolution,
+            500_000,
+        ));
 
         let mut f1 = store::FrontierQueue::new(mip_policy.branch.node_selection);
         f1.push(store::StoredNode::root(space_node::NodeId::new(0, 1), 0));

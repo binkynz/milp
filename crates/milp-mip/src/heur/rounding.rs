@@ -70,12 +70,8 @@ pub(crate) fn run_rounding_in_suite(
         heur::CandidateSource::Rounding
     };
     let slot = heur::ledger::RuleFamily::Rounding.slot();
-    let target = verify::CompletionTarget {
-        source,
-        slot,
-        defer_completion: opts.defer_completion,
-        active_slot: opts.active_slot,
-    };
+    let target =
+        verify::CompletionTarget::new(source, slot, opts.defer_completion, opts.active_slot);
     let owned_st;
     let st = match st_opt {
         Some(existing) => existing,
@@ -148,18 +144,11 @@ pub(crate) fn run_rounding_in_suite(
         .get(opts.active_slot)
         .map_or(problem::objective::LevelId::new(0), |l| l.id);
 
-    let mixed_split = if opts.defer_completion {
-        opts.frame_budget_sub_ticks
-            .filter(|&total| total > 0)
-            .map(|total| {
-                let reserve = (total.saturating_mul(15) / 100).max(1);
-                let search_cap = total.saturating_sub(reserve).max(1);
-
-                (search_cap, reserve)
-            })
-    } else {
-        suite::split_mixed_integer_frame_budget(km, lp_policy, opts.frame_budget_sub_ticks)
-    };
+    let mixed_split = (!opts.defer_completion)
+        .then(|| {
+            suite::split_mixed_integer_frame_budget(km, lp_policy, opts.frame_budget_sub_ticks)
+        })
+        .flatten();
     let search_budget = mixed_split
         .map(|(search_cap, _)| search_cap)
         .or(opts.frame_budget_sub_ticks);
@@ -535,13 +524,11 @@ fn rounding_prop_budget_sub_ticks(
 ) -> u64 {
     let col_wu = u64::try_from(ncols.max(1)).unwrap_or(1).saturating_mul(16);
     let nnz_wu = u64::try_from(nnz.max(1)).unwrap_or(1);
-    let target_wu = col_wu.max(nnz_wu).clamp(4_096, 262_144);
+    let target_wu = col_wu.max(nnz_wu).max(4_096);
     let target_sub = clock::DetClock::work_units_to_sub_ticks(target_wu);
-    let max_sub = clock::DetClock::work_units_to_sub_ticks(262_144);
     let budget_cap = stage_budget_sub_ticks
         .unwrap_or(node_work_cap_sub_ticks)
         .saturating_div(4)
-        .min(max_sub)
         .max(1);
 
     target_sub.min(budget_cap).max(1)
@@ -739,7 +726,7 @@ mod tests {
         );
         assert_eq!(
             super::rounding_prop_budget_sub_ticks(10_000, 500_000, Some(big_cap), big_cap),
-            wu(262_144)
+            wu(500_000)
         );
         assert_eq!(
             super::rounding_prop_budget_sub_ticks(10_000, 500_000, Some(wu(40_000)), big_cap),

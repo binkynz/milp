@@ -76,7 +76,6 @@ impl HeurClockMark {
 }
 
 pub(crate) const SIBLING_COMPLETION_MIN_WU: u64 = 65_536;
-pub(crate) const SIBLING_COMPLETION_MAX_WU: u64 = 2_097_152;
 
 /// Measured cost of one warm re-solve: the mean node LP, or `None` before any node.
 pub(crate) fn warm_resolve_cost_sub(metrics: &metrics::Metrics) -> Option<u64> {
@@ -85,6 +84,33 @@ pub(crate) fn warm_resolve_cost_sub(metrics: &metrics::Metrics) -> Option<u64> {
         .then(|| node_lp.checked_div(metrics.nodes_processed()))
         .flatten()
         .map(|mean| mean.max(1))
+}
+
+/// Unified mixed-integer inline completion cap (bounded by `policy_cap_sub`, without
+/// hardcoded WU ceilings): `4 * lp_cost_hint` (floored at `min(policy_cap_sub, SIBLING_COMPLETION_MIN_WU)`)
+/// when an LP cost hint is known, otherwise `32 * max(nnz, ncols, 1)` WU (floored at `min(policy_cap_sub, 8_192 WU)`).
+pub(crate) fn inline_completion_cap_sub(
+    nnz: usize,
+    ncols: usize,
+    policy_cap_sub: u64,
+    lp_cost_hint_sub_ticks: Option<u64>,
+) -> u64 {
+    let policy_cap = policy_cap_sub.max(1);
+    if let Some(lp_cost) = lp_cost_hint_sub_ticks.filter(|&h| h > 0) {
+        let min_sub =
+            clock::DetClock::work_units_to_sub_ticks(SIBLING_COMPLETION_MIN_WU).min(policy_cap);
+
+        lp_cost.saturating_mul(4).clamp(min_sub, policy_cap).max(1)
+    } else {
+        let scale_wu = u64::try_from(nnz.max(ncols).max(1))
+            .unwrap_or(u64::MAX)
+            .saturating_mul(32);
+        let min_sub = clock::DetClock::work_units_to_sub_ticks(8_192).min(policy_cap);
+
+        clock::DetClock::work_units_to_sub_ticks(scale_wu)
+            .clamp(min_sub, policy_cap)
+            .max(1)
+    }
 }
 
 /// Work for one completion attempt: the measured warm re-solve cost, else the measured cold
@@ -115,8 +141,7 @@ pub(crate) fn pre_lp_fixing_submip_cap_sub(
         return 0;
     }
     let nnz_u64 = u64::try_from(km.total_nnz().max(1)).unwrap_or(u64::MAX);
-    let raw =
-        clock::DetClock::work_units_to_sub_ticks(nnz_u64.saturating_mul(8).clamp(8_192, 131_072));
+    let raw = clock::DetClock::work_units_to_sub_ticks(nnz_u64.saturating_mul(8).max(8_192));
 
     raw.min(submip_policy.submip_work_cap.sub_ticks().max(1))
 }
@@ -647,7 +672,10 @@ impl RuleAdapter {
                         incumbent: input.incumbent,
                         heur_policy: &sub_heur_policy,
                         lp_policy: &self.lp_policy,
-                        cfg: polish::PolishConfig::default(),
+                        cfg: polish::PolishConfig {
+                            active_slot: artifacts.active_slot,
+                            ..polish::PolishConfig::default()
+                        },
                     },
                     cancel,
                     frame.clock_mut(),
@@ -900,6 +928,14 @@ impl HeurSuite {
         self.completion.adopt(account);
     }
 
+    /// Minimum useful budget for a pre-LP partial-fixing sub-MIP on `km` (scaled from setup cost).
+    fn lock_fixing_submip_min_sub(km: &model::Model) -> u64 {
+        ledger::LnsCostPrior::for_model(&clock::FamilyWeights::default(), km, 0)
+            .setup_sub_ticks
+            .saturating_mul(2)
+            .max(clock::DetClock::work_units_to_sub_ticks(4_096))
+    }
+
     /// Budget of the pre-LP partial-fixing sub-MIP that follows a lock-fixing rule fixing at
     /// least half of its free integers, or `None` when that sub-MIP does not run.
     fn lock_fixing_submip_budget(
@@ -923,8 +959,9 @@ impl HeurSuite {
         let avail = req
             .stage_budget_sub_ticks
             .map_or(raw, |cap| raw.min(cap.saturating_sub(search_spent)));
+        let gate = Self::lock_fixing_submip_min_sub(req.model);
 
-        (avail >= clock::DetClock::work_units_to_sub_ticks(16_384)).then_some(avail)
+        (avail >= gate).then_some(avail)
     }
 
     /// Notifies the 49-slot ledger of a global dual-bound improvement, halving
@@ -1206,12 +1243,10 @@ impl HeurSuite {
                     bounded_elastic
                 } else if req.stage == heur::ExecutionStage::Tree
                     && rule.lns_class() == heur::LnsClass::Lns
-                    && raw_allowance.sub_ticks() > 0
                 {
-                    raw_allowance
-                        .sub_ticks()
-                        .max(tree_lns_need)
-                        .min(bounded_elastic.max(tree_lns_need).min(rem_stage))
+                    // The tree scheduler and compute_tree_heur_budget already applied pool credit,
+                    // useful floor, and submip_work_cap; honor rem_stage without legacy re-clamping.
+                    bounded_elastic.max(tree_lns_need).min(rem_stage)
                 } else if req.stage == heur::ExecutionStage::Tree
                     && rule.lns_class() == heur::LnsClass::Standard
                 {
@@ -1329,7 +1364,12 @@ impl HeurSuite {
                 && !clock.is_frame_expired()
                 && !clock::CancelToken::any_cancelled(req.cancel)
             {
-                verify::rank_skeletons_by_int_obj(req.model, req.active_slot, &mut skeletons);
+                verify::rank_skeletons_by_int_obj(
+                    req.model,
+                    req.active_slot,
+                    &mut skeletons,
+                    clock,
+                );
                 let resumed = if has_resume {
                     self.completion.take_pending()
                 } else {
@@ -1538,6 +1578,7 @@ impl HeurSuite {
 
             let prev_best_obj = self.pool.best().map(|e| e.candidate.objective.clone());
             let mut improved_best = false;
+            let mut improvement_ppm = 0_u64;
             let outcome = if let Some(c) = cand {
                 let inserted = self.pool.insert(req.model, c.clone());
                 if let ledger::RuleFamily::Dive(arm) = rule {
@@ -1548,6 +1589,15 @@ impl HeurSuite {
                     improved_best = prev_best_obj
                         .as_ref()
                         .is_none_or(|prev| c.objective < *prev);
+                    improvement_ppm = if improved_best {
+                        ledger::compute_improvement_ppm(
+                            prev_best_obj.as_ref(),
+                            &c.objective,
+                            self.dual_bound,
+                        )
+                    } else {
+                        100_000
+                    };
                     discovered.push(c);
                     heur::SlotOutcome::FoundSolution
                 } else {
@@ -1564,7 +1614,7 @@ impl HeurSuite {
                 slot: rule.slot(),
                 work_spent_sub_ticks: rule_spent_total,
                 outcome,
-                improvement_ppm: 0,
+                improvement_ppm,
             });
             if req.stage == heur::ExecutionStage::Tree {
                 self.ledger.record_tree_work(rule_spent_total);
@@ -1634,10 +1684,7 @@ impl HeurSuite {
                         let nnz_u64 = u64::try_from(nnz).unwrap_or(1);
                         let short_raw =
                             clock::DetClock::work_units_to_sub_ticks(nnz_u64.saturating_mul(4))
-                                .clamp(
-                                    clock::DetClock::work_units_to_sub_ticks(512),
-                                    clock::DetClock::work_units_to_sub_ticks(8_192),
-                                );
+                                .max(clock::DetClock::work_units_to_sub_ticks(512));
                         let jump_cap = rem_for_jump
                             .map_or(short_raw, |rem| short_raw.min(rem))
                             .max(1);
@@ -1695,21 +1742,28 @@ impl HeurSuite {
                             heur::HeurOutcome::Multiple(mut list) => list.pop(),
                             heur::HeurOutcome::NoCandidate => None,
                         };
-                        let jump_outcome = if let Some(jc) = jump_cand {
+                        let jump_prev_best =
+                            self.pool.best().map(|e| e.candidate.objective.clone());
+                        let (jump_outcome, jump_imp_ppm) = if let Some(jc) = jump_cand {
                             if self.pool.insert(req.model, jc.clone()) {
+                                let ppm = ledger::compute_improvement_ppm(
+                                    jump_prev_best.as_ref(),
+                                    &jc.objective,
+                                    self.dual_bound,
+                                );
                                 discovered.push(jc);
-                                heur::SlotOutcome::FoundSolution
+                                (heur::SlotOutcome::FoundSolution, ppm)
                             } else {
-                                heur::SlotOutcome::NoSolution
+                                (heur::SlotOutcome::NoSolution, 0)
                             }
                         } else {
-                            heur::SlotOutcome::NoSolution
+                            (heur::SlotOutcome::NoSolution, 0)
                         };
                         self.ledger.record(heur::LedgerDelta {
                             slot: ledger::RuleFamily::CutoffJump.slot(),
                             work_spent_sub_ticks: jump_spent,
                             outcome: jump_outcome,
-                            improvement_ppm: 0,
+                            improvement_ppm: jump_imp_ppm,
                         });
                         if req.stage == heur::ExecutionStage::Tree {
                             self.ledger.record_tree_work(jump_spent);
@@ -1926,6 +1980,7 @@ impl HeurSuite {
         }
     }
 
+    #[inline(never)]
     fn run_pre_lp_fixing_submip(
         &self,
         model: &model::Model,
@@ -2016,14 +2071,26 @@ pub(crate) fn split_mixed_integer_frame_budget(
     lp_policy: &policy::LpBridgePolicy,
     frame_budget_sub_ticks: Option<u64>,
 ) -> Option<(u64, u64)> {
+    split_mixed_integer_frame_budget_with_hint(km, lp_policy, frame_budget_sub_ticks, None)
+}
+
+/// Splits a local rule frame budget using an optional measured `lp_cost_hint_sub_ticks`.
+pub(crate) fn split_mixed_integer_frame_budget_with_hint(
+    km: &model::Model,
+    lp_policy: &policy::LpBridgePolicy,
+    frame_budget_sub_ticks: Option<u64>,
+    lp_cost_hint_sub_ticks: Option<u64>,
+) -> Option<(u64, u64)> {
     let total = frame_budget_sub_ticks?;
     if !crate::heur::verify::has_continuous_columns(km) || total == 0 {
         return None;
     }
-    let nnz = u64::try_from(km.total_nnz().max(1)).unwrap_or(1);
-    let completion_wu = nnz.saturating_mul(32).clamp(8_192, 131_072);
-    let completion_min = clock::DetClock::work_units_to_sub_ticks(completion_wu)
-        .min(lp_policy.node_work_cap.sub_ticks());
+    let completion_min = inline_completion_cap_sub(
+        km.total_nnz(),
+        km.num_cols(),
+        lp_policy.node_work_cap.sub_ticks(),
+        lp_cost_hint_sub_ticks,
+    );
     let reserve = (total / 4).max(completion_min.min(total / 2));
     let search_cap = total.saturating_sub(reserve).max(1);
 
@@ -3316,9 +3383,9 @@ mod tests {
             policy::LpBridgePolicy::default(),
         );
         let m = metrics::Metrics::default();
-        let gate = clock::DetClock::work_units_to_sub_ticks(16_384);
         for n in [4_usize, 16, 64] {
             let km = facility_model(n);
+            let gate = super::HeurSuite::lock_fixing_submip_min_sub(&km);
             let ids: Vec<_> = km.columns().iter().map(|c| c.id).collect();
             let partial = |fixed: usize| super::LockFixingPartialFixing {
                 seed: None,
@@ -3364,5 +3431,41 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn parametric_continuity_no_arbitrary_wu_cliffs_and_nonzero_improvement_ppm() {
+        let wu = clock::DetClock::work_units_to_sub_ticks;
+        let big_cap = wu(8_388_608);
+
+        // Scaling ladder past historical 131_072 / 524_288 / 2_097_152 WU cliffs:
+        // inline completion cap grows monotonically without hitting a hidden constant plateau.
+        let mut prev_cap = 0_u64;
+        for &nnz in &[256_usize, 4_096, 32_768, 131_072] {
+            let cap = super::inline_completion_cap_sub(nnz, nnz, big_cap, None);
+            assert!(
+                cap > prev_cap,
+                "nnz={nnz}: completion cap stalled at {cap} <= {prev_cap}"
+            );
+            prev_cap = cap;
+        }
+        assert_eq!(
+            super::inline_completion_cap_sub(131_072, 131_072, big_cap, None),
+            wu(131_072 * 32)
+        );
+
+        // Nonzero improvement_ppm across tiny and large objective improvements.
+        let best_big = milp_exact::number::Rational::from(100_i64);
+        let better_tiny = milp_exact::number::Rational::new(99_999, 1_000).expect("rational");
+        assert!(super::ledger::compute_improvement_ppm(Some(&best_big), &better_tiny, None) > 0);
+        let better_big = milp_exact::number::Rational::from(50_i64);
+        assert_eq!(
+            super::ledger::compute_improvement_ppm(Some(&best_big), &better_big, None),
+            500_000
+        );
+        assert_eq!(
+            super::ledger::compute_improvement_ppm(Some(&best_big), &best_big, None),
+            0
+        );
     }
 }

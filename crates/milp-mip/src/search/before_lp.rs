@@ -177,14 +177,21 @@ impl BeforeLpGate {
     /// Decides whether the pre-LP pipeline runs and sizes each stage from the model size.
     pub(crate) fn decide(
         gate_policy: &policy::BeforeLpGatePolicy,
+        heur_policy: &policy::HeurPolicy,
         km: &crate::kernel::model::Model,
         has_incumbent: bool,
         available_workers: usize,
     ) -> GateDecision {
-        if gate_policy.enabled.is_off() {
+        if heur_policy.enabled.is_off()
+            || heur_policy.pre_lp_enabled.is_off()
+            || gate_policy.enabled.is_off()
+        {
             return GateDecision::Skip;
         }
-        if gate_policy.skip_when_incumbent_present.is_on() && has_incumbent {
+        if (gate_policy.skip_when_incumbent_present.is_on()
+            || heur_policy.pre_lp_skip_when_incumbent_present.is_on())
+            && has_incumbent
+        {
             return GateDecision::Skip;
         }
         // Exact integer count (not the per-mille density, which rounds a handful of integer
@@ -645,7 +652,7 @@ fn run_pre_lp_job(req: JobRequest<'_>) -> Result<JobOutput, search::SearchError>
     let job_worker = clock::WorkerId::new(u16::try_from(req.job_index).unwrap_or(u16::MAX));
     let mut clk = clock::DetClock::new(job_worker, mip_policy.execution.family_weights());
     let t0 = clk.spent_sub_ticks();
-    let mut suite_driver = suite::HeurSuite::new(mip_policy.heur, mip_policy.lp_bridge);
+    let mut suite_driver = Box::new(suite::HeurSuite::new(mip_policy.heur, mip_policy.lp_bridge));
     suite_driver.set_shared_model(Some(Arc::clone(req.km)));
     suite_driver.set_pre_lp_seed(req.seed.map(<[i64]>::to_vec));
     let m_snap = metrics::Metrics::new();
@@ -731,6 +738,7 @@ mod tests {
         let km = model::Model::from_problem(&cover_model(nrows, nbin, ncont)).unwrap();
         match before_lp::BeforeLpGate::decide(
             &policy::BeforeLpGatePolicy::default(),
+            &policy::HeurPolicy::default(),
             &km,
             false,
             workers,
@@ -816,6 +824,7 @@ mod tests {
         let execution = pool_execution(workers);
         let decision = before_lp::BeforeLpGate::decide(
             &mip_policy.search.before_lp_gate,
+            &mip_policy.heur,
             &ctx.problems.kernel_model,
             has_incumbent,
             usize::from(workers),
@@ -896,15 +905,28 @@ mod tests {
     #[test]
     fn gate_skips_with_incumbent_disabled_policy_or_no_integer_columns() {
         let gate = policy::BeforeLpGatePolicy::default();
+        let heur = policy::HeurPolicy::default();
         let km = model::Model::from_problem(&cover_model(10, 40, 0)).unwrap();
         assert_eq!(
-            before_lp::BeforeLpGate::decide(&gate, &km, true, 4),
+            before_lp::BeforeLpGate::decide(&gate, &heur, &km, true, 4),
             before_lp::GateDecision::Skip
         );
         let mut off = gate;
         off.enabled = policy::Switch::Off;
         assert_eq!(
-            before_lp::BeforeLpGate::decide(&off, &km, false, 4),
+            before_lp::BeforeLpGate::decide(&off, &heur, &km, false, 4),
+            before_lp::GateDecision::Skip
+        );
+        let mut heur_off = heur;
+        heur_off.enabled = policy::Switch::Off;
+        assert_eq!(
+            before_lp::BeforeLpGate::decide(&gate, &heur_off, &km, false, 4),
+            before_lp::GateDecision::Skip
+        );
+        let mut pre_lp_off = heur;
+        pre_lp_off.pre_lp_enabled = policy::Switch::Off;
+        assert_eq!(
+            before_lp::BeforeLpGate::decide(&gate, &pre_lp_off, &km, false, 4),
             before_lp::GateDecision::Skip
         );
 
@@ -919,7 +941,7 @@ mod tests {
         .unwrap();
         let lp_only = model::Model::from_problem(&mb.build().unwrap()).unwrap();
         assert_eq!(
-            before_lp::BeforeLpGate::decide(&gate, &lp_only, false, 4),
+            before_lp::BeforeLpGate::decide(&gate, &heur, &lp_only, false, 4),
             before_lp::GateDecision::Skip
         );
     }
@@ -1005,6 +1027,7 @@ mod tests {
             let out = execute_gate(&ctx, &mip_policy, 1, false).expect("gate runs");
             let before_lp::GateDecision::Run(plan) = before_lp::BeforeLpGate::decide(
                 &mip_policy.search.before_lp_gate,
+                &mip_policy.heur,
                 &ctx.problems.kernel_model,
                 false,
                 1,
@@ -1035,6 +1058,7 @@ mod tests {
             );
             let before_lp::GateDecision::Run(plan) = before_lp::BeforeLpGate::decide(
                 &policy::BeforeLpGatePolicy::default(),
+                &policy::HeurPolicy::default(),
                 &km,
                 false,
                 1,
@@ -1317,6 +1341,7 @@ mod tests {
             .unwrap();
             let before_lp::GateDecision::Run(plan) = before_lp::BeforeLpGate::decide(
                 &policy::BeforeLpGatePolicy::default(),
+                &policy::HeurPolicy::default(),
                 &km,
                 false,
                 1,

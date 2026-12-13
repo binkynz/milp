@@ -353,25 +353,16 @@ pub(crate) fn run_shift_in_suite(
 
     let cfg = opts.cfg;
     let frame_start = clock.spent_sub_ticks();
-    let mixed_split = if opts.defer_completion {
-        cfg.frame_budget_sub_ticks
-            .filter(|&total| total > 0)
-            .map(|total| {
-                let reserve = (total.saturating_mul(15) / 100).max(1);
-                let search_cap = total.saturating_sub(reserve).max(1);
-
-                (search_cap, reserve)
-            })
-    } else {
-        suite::split_mixed_integer_frame_budget(km, lp_policy, cfg.frame_budget_sub_ticks)
-    };
+    let mixed_split = (!opts.defer_completion)
+        .then(|| suite::split_mixed_integer_frame_budget(km, lp_policy, cfg.frame_budget_sub_ticks))
+        .flatten();
     let slot = heur::ledger::RuleFamily::Shift.slot();
-    let target = verify::CompletionTarget {
-        source: heur::CandidateSource::Rounding,
+    let target = verify::CompletionTarget::new(
+        heur::CandidateSource::Rounding,
         slot,
-        defer_completion: opts.defer_completion,
-        active_slot: opts.active_slot,
-    };
+        opts.defer_completion,
+        opts.active_slot,
+    );
     let owned_st;
     let st = match st_opt {
         Some(existing) => existing,
@@ -398,6 +389,11 @@ pub(crate) fn run_shift_in_suite(
 
     let obj_coeffs = verify::objective_coeffs_i64_at(km, opts.active_slot);
     let relaxed_vec = verify::relaxation_values(km, relaxation);
+    clock.record(
+        clock::CounterFamily::Scan,
+        verify::objective_coeffs_ops(km, opts.active_slot)
+            .saturating_add(u64::try_from(ncols.div_ceil(8).max(1)).unwrap_or(1)),
+    );
     if !verify::setup_fits_frame(
         clock,
         verify::propagation_setup_ops(km, opts.shared_model, opts.local_boxes),
@@ -556,6 +552,10 @@ pub(crate) fn run_shift_in_suite(
         // True shift-and-propagate: iterative variable fixing + domain
         // propagation with reversible trail backtracking bounded by `DetClock`.
         let mut active_trail = base_trail.clone();
+        frame.record(
+            clock::CounterFamily::Scan,
+            verify::trail_setup_ops(km, opts.local_boxes),
+        );
         prop.rollback_to(base_prop_mark);
         if initial_prop_ok && !frame.is_expired() && !clock::CancelToken::any_cancelled(cancel) {
             let mut prop_ctx = ShiftPropCtx {
@@ -606,6 +606,10 @@ pub(crate) fn run_shift_in_suite(
         let mut col_stamps = vec![0_u64; ncols];
         let mut heap: BinaryHeap<ShiftQueueItem> = BinaryHeap::new();
         let mut dirty = DirtyColTracker::new(ncols);
+        frame.record(
+            clock::CounterFamily::Scan,
+            u64::try_from(ncols.saturating_mul(2).div_ceil(8).max(1)).unwrap_or(1),
+        );
         let mut sync_cursor = WidthSyncCursor::new(cfg.width_sync_stride);
 
         if !inc.is_all_satisfied() {
@@ -976,9 +980,18 @@ fn fixing_order(
         let frac_q = ((frac.clamp(0.0, 1.0) * 1_000_000.0).round() as u64).min(1_000_000);
         ordered.push((frac_q, u128::from(hi.abs_diff(lo)), c));
     }
+    let sort_log = usize::BITS
+        .saturating_sub(ordered.len().max(1).leading_zeros())
+        .max(1) as usize;
     frame.record(
         clock::CounterFamily::Scan,
-        u64::try_from(ctx.km.num_cols().max(1)).unwrap_or(u64::MAX),
+        u64::try_from(
+            ctx.km
+                .num_cols()
+                .saturating_add(ordered.len().saturating_mul(sort_log).div_ceil(8))
+                .max(1),
+        )
+        .unwrap_or(u64::MAX),
     );
     let confidence = ctx.confidence_order;
     ordered.sort_unstable_by(|a, b| {

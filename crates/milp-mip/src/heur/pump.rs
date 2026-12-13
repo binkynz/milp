@@ -24,7 +24,8 @@ use crate::{heur, policy};
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PumpConfig {
-    /// Maximum pump projection-and-rounding rounds (overrides policy default if smaller).
+    /// Maximum pump projection-and-rounding rounds (`u32::MAX` defers to policy).
+    #[deprecated(note = "governed by DiveAndPumpPolicy::feasibility_pump_rounds and DetClock")]
     pub max_rounds: u32,
     /// Initial objective blending alpha in per-mille units (`0..=1_000`).
     pub initial_alpha_ppm: u32,
@@ -53,9 +54,10 @@ impl PumpConfig {
 }
 
 impl Default for PumpConfig {
+    #[allow(deprecated)]
     fn default() -> Self {
         Self {
-            max_rounds: 2_000,
+            max_rounds: u32::MAX,
             initial_alpha_ppm: 500,
             alpha_decay_per_mille: 700,
             min_perturbation_flips: 8,
@@ -143,12 +145,12 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
     }
 
     let slot = heur::ledger::RuleFamily::FeasibilityPump.slot();
-    let comp_target = verify::CompletionTarget {
-        source: heur::CandidateSource::FeasibilityPump,
+    let comp_target = verify::CompletionTarget::new(
+        heur::CandidateSource::FeasibilityPump,
         slot,
-        defer_completion: opts.defer_completion,
-        active_slot: opts.active_slot,
-    };
+        opts.defer_completion,
+        opts.active_slot,
+    );
     let owned_st;
     let st = match st_opt {
         Some(existing) => existing,
@@ -222,7 +224,7 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
     }
     let proj_pivots = u32::try_from(nrows.saturating_mul(2).max(ncols / 8))
         .unwrap_or(u32::MAX)
-        .clamp(2_000, 8_192);
+        .max(2_000);
     let pivots_cap = lp_policy.max_node_pivots.get().min(proj_pivots);
     let frame_wu = cfg.frame_budget_sub_ticks.map_or_else(
         || clock::DetClock::sub_ticks_to_work_units(lp_policy.node_work_cap.sub_ticks()),
@@ -234,11 +236,16 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
             .min(lp_policy.node_work_cap.as_cap());
     lp_engine.set_projection_work_cap(proj_work_cap);
 
-    let mixed_split = if opts.defer_completion {
-        None
-    } else {
-        suite::split_mixed_integer_frame_budget(km, lp_policy, cfg.frame_budget_sub_ticks)
-    };
+    let mixed_split = (!opts.defer_completion)
+        .then(|| {
+            suite::split_mixed_integer_frame_budget_with_hint(
+                km,
+                lp_policy,
+                cfg.frame_budget_sub_ticks,
+                cfg.lp_cost_hint_sub_ticks,
+            )
+        })
+        .flatten();
 
     let initial_lp = if let Some(rel) = relaxation {
         let seeded: Vec<f64> = km
@@ -290,6 +297,7 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
     );
 
     let policy_rounds = heur_policy.dive_and_pump.feasibility_pump_rounds.get();
+    #[allow(deprecated)]
     let rounds_limit = policy_rounds.min(cfg.max_rounds.max(1));
 
     if !verify::setup_fits_frame(clock, verify::propagator_setup_ops(km, opts.shared_model)) {
@@ -311,10 +319,8 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
     if frame_rem_now == 0 || clock.is_frame_expired() {
         return Ok(verify::RuleOutcome::None);
     }
-    let init_prop_cap = (frame_total_budget / 16)
-        .min(clock::DetClock::work_units_to_sub_ticks(
-            (nnz / 4).clamp(256, 2_048),
-        ))
+    let init_prop_cap = verify::initial_propagation_cap_sub_ticks(clock, km)
+        .min(frame_rem_now)
         .max(1);
     {
         let mut pframe = clock.push_frame_sub_ticks(init_prop_cap);
@@ -407,6 +413,10 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
         }
         if restart > 0 {
             cur_lp = perturb_seed_primals(&seed_lp, &trial_trail, km, &mut restart_rng);
+            clock.record(
+                clock::CounterFamily::Scan,
+                u64::try_from(seed_lp.len().div_ceil(8).max(1)).unwrap_or(1),
+            );
         }
 
         for &binary_only in stages {
@@ -598,8 +608,11 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
                     let mut repaired_sat = false;
                     if r_rem != Some(0) && !clock.is_frame_expired() {
                         let sweep_t0 = clock.spent_sub_ticks();
+                        let sweep_est = clock::DetClock::work_units_to_sub_ticks(
+                            nnz.saturating_mul(2).max(1_024),
+                        );
                         let fixed_sweep_cap = (frame_total_budget / 8)
-                            .min(clock::DetClock::work_units_to_sub_ticks(4_096))
+                            .max(sweep_est.min(frame_total_budget / 4))
                             .max(1);
                         let sweep_cap = r_rem
                             .map_or(fixed_sweep_cap, |sr| fixed_sweep_cap.min(sr))
@@ -701,6 +714,10 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
                 // Detect cycles cleanly via sorted hash set; try DetClock-bounded mid-pump jump escape
                 // before perturbing non-zero deviation active columns.
                 let h = hash_int_vector(&target, &active_mask);
+                clock.record(
+                    clock::CounterFamily::Scan,
+                    u64::try_from(active_mask.len().div_ceil(16).max(1)).unwrap_or(1),
+                );
                 let cycled = visited_hashes.binary_search(&h).is_ok();
                 let rem_mid_repair = mid_repair_budget_sub.saturating_sub(mid_repair_spent_sub);
                 if (alpha_ppm == 0 || stall_rounds > 0)
@@ -716,9 +733,7 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
                             .cloned()
                     });
                     if mid_seed.is_none() && !clock.is_frame_expired() {
-                        let eval_cap = (frame_total_budget / 16)
-                            .min(clock::DetClock::work_units_to_sub_ticks(2_048))
-                            .max(1);
+                        let eval_cap = (frame_total_budget / 16).max(1);
                         let mut eframe = clock.push_frame_sub_ticks(eval_cap);
                         if let Some(inc) = row_eval::IncrementalRows::from_model_widened_continuous(
                             km,
@@ -853,6 +868,10 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
                         (lv - tv).abs()
                     })
                     .sum();
+                clock.record(
+                    clock::CounterFamily::Scan,
+                    u64::try_from(active_mask.len().div_ceil(8).max(1)).unwrap_or(1),
+                );
                 if best_dist.is_none_or(|b| dist < b * 0.9) {
                     best_dist = Some(dist);
                     stall_rounds = 0;
@@ -1017,21 +1036,7 @@ fn pump_completion_cap_sub(
     policy_cap_sub: u64,
     lp_cost_hint_sub_ticks: Option<u64>,
 ) -> u64 {
-    let max_sub = clock::DetClock::work_units_to_sub_ticks(2_097_152)
-        .min(policy_cap_sub)
-        .max(1);
-    if let Some(lp_cost) = lp_cost_hint_sub_ticks {
-        let min_sub = clock::DetClock::work_units_to_sub_ticks(131_072).min(max_sub);
-
-        lp_cost.saturating_mul(4).clamp(min_sub, max_sub).max(1)
-    } else {
-        let nnz_wu = u64::try_from(nnz.max(1)).unwrap_or(1).saturating_mul(32);
-        let min_sub = clock::DetClock::work_units_to_sub_ticks(8_192).min(max_sub);
-
-        clock::DetClock::work_units_to_sub_ticks(nnz_wu)
-            .clamp(min_sub, max_sub)
-            .max(1)
-    }
+    suite::inline_completion_cap_sub(nnz, nnz, policy_cap_sub, lp_cost_hint_sub_ticks)
 }
 
 enum PumpCompletionOutcome {
@@ -1070,6 +1075,10 @@ fn try_complete_pump_point(
     }
 
     let skel_hash = verify::hash_int_columns(ctx.km, vals);
+    clock.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(ctx.km.num_cols().div_ceil(16).max(1)).unwrap_or(1),
+    );
     if state.tried.contains(&skel_hash) {
         return Ok(PumpCompletionOutcome::InfeasibleOrSkipped);
     }
@@ -1090,6 +1099,7 @@ fn try_complete_pump_point(
         ctx.lp_policy,
         verify::CompletionTarget {
             defer_completion: false,
+            work_cap_override_sub_ticks: Some(skel_sub),
             ..ctx.comp_target
         },
         ctx.cancel,
@@ -2088,7 +2098,7 @@ mod tests {
         let big_cap = wu(4_194_304);
         assert_eq!(
             super::pump_completion_cap_sub(100, big_cap, Some(wu(10_000))),
-            wu(131_072)
+            wu(crate::heur::suite::SIBLING_COMPLETION_MIN_WU)
         );
         assert_eq!(
             super::pump_completion_cap_sub(100, big_cap, Some(wu(100_000))),
@@ -2096,7 +2106,7 @@ mod tests {
         );
         assert_eq!(
             super::pump_completion_cap_sub(100, big_cap, Some(wu(1_000_000))),
-            wu(2_097_152)
+            wu(4_000_000)
         );
         assert_eq!(
             super::pump_completion_cap_sub(100, wu(50_000), Some(wu(100_000))),

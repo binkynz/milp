@@ -22,7 +22,6 @@ use crate::{heur, policy};
 
 pub(crate) use crate::heur::submip::SubMipStopMode;
 
-const MAX_SOFT_FIXING_RATIO_PER_MILLE: usize = 250;
 const MAX_COMPATIBLE_ROUND_DIFF: f64 = 0.25;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,6 +105,10 @@ pub(crate) fn run_rens_with_context(
     }
 
     let mut abs_costs = vec![0_u64; km.num_cols()];
+    clock.record(
+        clock::CounterFamily::Scan,
+        verify::objective_coeffs_ops(km, ctx.active_slot),
+    );
     if km.levels().get(ctx.active_slot).is_some() {
         for term in km.level_terms(ctx.active_slot) {
             if let Some(cell) = abs_costs.get_mut(term.column.slot()) {
@@ -223,9 +226,13 @@ pub(crate) fn run_rens_with_context(
     append_local_box_tightenings(km, ctx.local_boxes, &mut tightened_bounds);
     let base_tightened_len = tightened_bounds.len();
     let mut unfixed_tracker = UnfixedIntTracker::new(km, &trial_trail);
+    clock.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(km.num_cols().div_ceil(8).max(1)).unwrap_or(1),
+    );
     let target_pm = usize::try_from(heur_policy.submip.min_fixing_ratio_per_mille.get())
         .unwrap_or(0)
-        .min(MAX_SOFT_FIXING_RATIO_PER_MILLE);
+        .min(999);
     let target = (total_ints.saturating_mul(target_pm))
         .div_ceil(1_000)
         .min(total_ints.saturating_sub(1));
@@ -579,9 +586,13 @@ pub(crate) fn run_rins_with_context(
 
     let mut fixed = Vec::new();
     let mut unfixed_tracker = UnfixedIntTracker::new(km, &trial_trail);
+    clock.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(km.num_cols().div_ceil(8).max(1)).unwrap_or(1),
+    );
     let target_pm = usize::try_from(heur_policy.submip.min_fixing_ratio_per_mille.get())
         .unwrap_or(0)
-        .min(MAX_SOFT_FIXING_RATIO_PER_MILLE);
+        .min(999);
     let target = (total_ints.saturating_mul(target_pm))
         .div_ceil(1_000)
         .min(total_ints.saturating_sub(1));
@@ -975,6 +986,16 @@ pub(crate) fn run_local_branching_with_context(
 
     let inc_obj = verify::evaluate_level_objective_exact(km, ctx.active_slot, incumbent);
     let mut extra_rows = build_strict_cutoff_rows(km, ctx.active_slot, &inc_obj);
+    clock.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(
+            dist.tracked_vars
+                .saturating_add(km.level_terms(ctx.active_slot).len())
+                .div_ceil(8)
+                .max(1),
+        )
+        .unwrap_or(1),
+    );
     extra_rows.append(&mut dist.extra_rows);
     let raw_radius = match radius {
         LocalBranchingRadius::Explicit(r) => r,
@@ -1083,6 +1104,16 @@ pub(crate) fn run_proximity_with_context(
 
     let inc_obj = verify::evaluate_level_objective_exact(km, ctx.active_slot, incumbent);
     let mut extra_rows = build_strict_cutoff_rows(km, ctx.active_slot, &inc_obj);
+    clock.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(
+            dist.tracked_vars
+                .saturating_add(km.level_terms(ctx.active_slot).len())
+                .div_ceil(8)
+                .max(1),
+        )
+        .unwrap_or(1),
+    );
     if extra_rows.is_empty() {
         return Ok(submip::SubMipOutcome::default());
     }
@@ -1185,8 +1216,8 @@ impl UnfixedIntTracker {
 }
 
 fn prop_budget_sub_ticks(km: &model::Model, heur_policy: &policy::HeurPolicy) -> u64 {
-    let nnz = u64::try_from(km.total_nnz().max(1)).unwrap_or(1);
-    let scaled_sub = clock::DetClock::work_units_to_sub_ticks((nnz / 2).clamp(1_024, 16_384));
+    let nnz = u64::try_from(km.total_nnz().max(1)).unwrap_or(u64::MAX);
+    let scaled_sub = clock::DetClock::work_units_to_sub_ticks((nnz / 2).max(1_024));
     let cap_eighth = heur_policy.submip.submip_work_cap.sub_ticks() / 8;
 
     scaled_sub.min(cap_eighth)
@@ -1953,7 +1984,7 @@ mod tests {
         assert_eq!(prop_sub, clock::DetClock::work_units_to_sub_ticks(1_024));
         assert!(prop_sub <= clock::DetClock::work_units_to_sub_ticks(16_384));
 
-        // Large models scale up to 16_384 WU under default submip_work_cap and cap at submip_work_cap / 8.
+        // Large models scale continuously at nnz / 2 WU under default submip_work_cap and cap at submip_work_cap / 8.
         let mut big_b = problem::builder::Builder::new();
         let big_vars: Vec<_> = (0..100).map(|_| big_b.add_binary().expect("bin")).collect();
         for _ in 0..400 {
@@ -1967,9 +1998,12 @@ mod tests {
         }
         let big_prob = big_b.build().expect("big prob");
         let big_km = model::Model::from_problem(&big_prob).expect("big km");
+        let expected_big = clock::DetClock::work_units_to_sub_ticks(
+            u64::try_from(big_km.total_nnz() / 2).expect("nnz"),
+        );
         assert_eq!(
             super::prop_budget_sub_ticks(&big_km, &heur_pol),
-            clock::DetClock::work_units_to_sub_ticks(16_384)
+            expected_big
         );
         heur_pol.submip.submip_work_cap = policy::DetBudget::from_ticks(16);
         assert_eq!(

@@ -360,6 +360,8 @@ pub struct LiveNodeDiveRequest<'a> {
     pub node: &'a store::StoredNode,
     /// Optimal LP relaxation vector solved at `node`.
     pub initial_primals: &'a [f64],
+    /// Optional root LP primal vector orienting [`ledger::DiveArm::Linesearch`] before incumbent discovery.
+    pub root_point: Option<&'a [f64]>,
     /// Optional best-known incumbent coordinate vector in kernel column order.
     pub incumbent_f64: Option<&'a [f64]>,
     /// Selected diving arm guiding fixing order and direction.
@@ -405,6 +407,7 @@ struct LiveDiveChoiceContext<'a> {
     branch_trail: &'a trail::BranchTrail,
     primal: &'a [f64],
     obj_coeffs: &'a [f64],
+    root_point: Option<&'a [f64]>,
     incumbent_f64: Option<&'a [f64]>,
     pc_table: &'a branch::PseudocostTable,
     arm: ledger::DiveArm,
@@ -851,6 +854,7 @@ impl WorkerState {
                     branch_trail: &self.relaxation.trail,
                     primal: &cur_primal,
                     obj_coeffs: &obj_coeffs,
+                    root_point: req.root_point,
                     incumbent_f64: req.incumbent_f64,
                     pc_table: self.policies.branch_selector.table(),
                     arm: req.arm,
@@ -1182,7 +1186,16 @@ fn collect_live_dive_choices(
                 (frac / ((conf_deg as f64) + 1.0), closer_up)
             }
             ledger::DiveArm::Linesearch => {
-                if let Some(inc_x) = ctx.incumbent_f64.and_then(|inc| inc.get(c).copied())
+                if let Some(r_val) = ctx.root_point.and_then(|rp| rp.get(c).copied()) {
+                    let diff = x - r_val;
+                    if diff > 1e-6 {
+                        (up_frac / diff, true)
+                    } else if diff < -1e-6 {
+                        (down_frac / (-diff), false)
+                    } else {
+                        (1e9 + frac, closer_up)
+                    }
+                } else if let Some(inc_x) = ctx.incumbent_f64.and_then(|inc| inc.get(c).copied())
                     && (x - inc_x).abs() > 1e-6
                 {
                     let ray = (x - inc_x).abs();
@@ -3197,6 +3210,7 @@ mod tests {
                 spec: &spec,
                 node: &root,
                 initial_primals: &primals,
+                root_point: None,
                 incumbent_f64: None,
                 arm: crate::heur::ledger::DiveArm::Fractional,
                 budget_sub_ticks: clock::DetClock::work_units_to_sub_ticks(65_536),
@@ -3292,6 +3306,7 @@ mod tests {
                 spec: &spec,
                 node: &root,
                 initial_primals: &primals,
+                root_point: None,
                 incumbent_f64: None,
                 arm: crate::heur::ledger::DiveArm::Fractional,
                 budget_sub_ticks: clock::DetClock::work_units_to_sub_ticks(65_536),
@@ -3389,6 +3404,7 @@ mod tests {
                 spec: &replay_spec,
                 node: &child,
                 initial_primals: &primals,
+                root_point: None,
                 incumbent_f64: None,
                 arm: crate::heur::ledger::DiveArm::Fractional,
                 budget_sub_ticks: clock::DetClock::work_units_to_sub_ticks(65_536),
@@ -3473,6 +3489,7 @@ mod tests {
                 spec: &spec,
                 node: &root,
                 initial_primals: &primals,
+                root_point: None,
                 incumbent_f64: None,
                 arm: crate::heur::ledger::DiveArm::Fractional,
                 budget_sub_ticks: wu(budget_wu),

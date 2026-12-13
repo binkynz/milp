@@ -547,6 +547,19 @@ fn build_sub_model(
         .chain(extra_cols.iter().map(|c| side_to_endpoint(c.upper())))
         .collect();
 
+    // Dense setup: the fixed table, the lower/upper bound collects, the crossing and
+    // fixed-value sweep, and the old-to-new map (one op per entry each), plus one op per
+    // tightened bound and per fixed integer applied. Recorded before conflict checks so rejected
+    // sub-models are metered too.
+    let dense_setup_ops = base_cols
+        .saturating_add(total_cols.saturating_mul(4))
+        .saturating_add(spec.tightened_bounds.len())
+        .saturating_add(spec.fixed_integers.len());
+    frame.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(dense_setup_ops.max(1)).unwrap_or(u64::MAX),
+    );
+
     for &(col, side, val) in &spec.tightened_bounds {
         let slot = col.slot();
         match side {
@@ -610,17 +623,6 @@ fn build_sub_model(
     let mut b = problem::builder::Builder::new();
     let mut old_to_new: Vec<Option<problem::column::Id>> = vec![None; total_cols];
     let mut new_to_old: Vec<usize> = Vec::new();
-    // Dense setup: the fixed table, the lower/upper bound collects, the crossing and
-    // fixed-value sweep, and the old-to-new map (one op per entry each), plus one op per
-    // tightened bound and per fixed integer applied.
-    let dense_setup_ops = base_cols
-        .saturating_add(total_cols.saturating_mul(4))
-        .saturating_add(spec.tightened_bounds.len())
-        .saturating_add(spec.fixed_integers.len());
-    frame.record(
-        clock::CounterFamily::Scan,
-        u64::try_from(dense_setup_ops.max(1)).unwrap_or(u64::MAX),
-    );
 
     for (c, col_spec) in km.columns().iter().enumerate() {
         if frame.is_expired() {
@@ -969,9 +971,9 @@ fn problem_total_nnz(prob: &problem::Problem) -> (usize, usize) {
 fn open_sub_lp_session(
     presolved_km: &model::Model,
     lp_policy: policy::LpBridgePolicy,
-) -> Result<Option<session::LpSession>, heur::HeurError> {
+) -> Result<Option<Box<session::LpSession>>, heur::HeurError> {
     match session::LpSession::from_kernel_model(presolved_km, lp_policy) {
-        Ok(lp) => Ok(Some(lp)),
+        Ok(lp) => Ok(Some(Box::new(lp))),
         Err(session::SessionError::Direct {
             error:
                 direct::DirectError::Builder {
@@ -1204,7 +1206,12 @@ pub(crate) fn run_submip_with_extras(
         clock::CounterFamily::Scan,
         verify::trail_setup_ops(&presolved_km, None),
     );
-    let root_prop_cap = clock::DetClock::work_units_to_sub_ticks(2_048);
+    let frame_rem = frame
+        .budget_remaining_sub_ticks()
+        .map_or(u64::MAX, |rem| (rem / 4).max(1));
+    let root_prop_cap = verify::initial_propagation_cap_sub_ticks(frame.clock_mut(), &presolved_km)
+        .min(frame_rem)
+        .max(1);
     let root_prop_out = {
         let mut rframe = frame.clock_mut().push_frame_sub_ticks(root_prop_cap);
         let out = prop.propagate(&mut root_trail, &sub_st, level_id, None, rframe.clock_mut());
@@ -1293,6 +1300,10 @@ pub(crate) fn run_submip_with_extras(
     let mut root_lp_end_sub_ticks: Option<u64> = None;
     let mut first_leaf_sub_ticks: Option<u64> = None;
     let mut pcosts = SubPseudocosts::new(sub_ncols);
+    frame.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(sub_ncols.saturating_mul(2).div_ceil(8).max(1)).unwrap_or(1),
+    );
     let node_limit = usize::try_from(submip_pol.submip_node_limit.get()).unwrap_or(500);
     let mut best_cand: Option<heur::PrimalCandidate> = None;
     let mut best_active_obj: Option<number::Rational> = None;
@@ -2086,6 +2097,10 @@ fn map_proj_to_orig_and_verify(
     heur::HeurError,
 > {
     let ncols = orig_km.num_cols();
+    frame.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(ncols.saturating_mul(3).div_ceil(8).max(1)).unwrap_or(1),
+    );
     let mut orig_rats = vec![number::Rational::zero(); ncols];
     for (old_c, slot_ref) in orig_rats.iter_mut().enumerate() {
         if let Some(fv) = proj.fixed_dense.get(old_c).copied().flatten() {
@@ -2123,12 +2138,7 @@ fn map_proj_to_orig_and_verify(
         && spec.override_objective.is_none()
         && verify::has_continuous_columns(orig_km)
     {
-        let target = verify::CompletionTarget {
-            source: spec.source,
-            slot: spec.slot,
-            defer_completion: false,
-            active_slot: spec.active_slot,
-        };
+        let target = verify::CompletionTarget::new(spec.source, spec.slot, false, spec.active_slot);
         if let Some(cand) = verify::verify_rational_candidate_at(
             orig_km,
             None,
@@ -2149,12 +2159,7 @@ fn map_proj_to_orig_and_verify(
         orig_km,
         &orig_vals,
         lp_policy,
-        verify::CompletionTarget {
-            source: spec.source,
-            slot: spec.slot,
-            defer_completion: false,
-            active_slot: spec.active_slot,
-        },
+        verify::CompletionTarget::new(spec.source, spec.slot, false, spec.active_slot),
         cancel,
         frame.clock_mut(),
     )?;

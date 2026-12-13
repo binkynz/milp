@@ -143,6 +143,10 @@ pub fn sweep_in_place(
     frame: &mut clock::ClockFrame<'_>,
 ) -> bool {
     let lin_weights = vec![1_u64; km.num_linear()];
+    frame.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(km.num_linear().div_ceil(8).max(1)).unwrap_or(1),
+    );
 
     for _pass in 0..max_passes.max(1) {
         if frame.is_expired() {
@@ -163,6 +167,17 @@ pub fn sweep_in_place(
             let cur_v = vals.get(col).copied().unwrap_or(0);
             let obj_c = obj_coeffs.get(col).copied().unwrap_or(0);
 
+            let extra_touches = km
+                .col_cardinality_slots(spec.id)
+                .len()
+                .saturating_add(km.col_indicator_payload_entries(spec.id).len())
+                .saturating_add(km.literal_indicator_slots(spec.id).len());
+            if extra_touches > 0 {
+                frame.record(
+                    clock::CounterFamily::Polish,
+                    u64::try_from(extra_touches).unwrap_or(1),
+                );
+            }
             if let Some((ilo, ihi)) =
                 feasible_linear_interval_for_col(km, col, cur_v, cbox, inc, frame)
             {
@@ -382,12 +397,12 @@ pub(crate) fn run_interval_sweep_in_suite(
             km,
             &vals,
             lp_policy,
-            verify::CompletionTarget {
-                source: heur::CandidateSource::Rounding,
+            verify::CompletionTarget::new(
+                heur::CandidateSource::Rounding,
                 slot,
-                defer_completion: false,
-                active_slot: opts.active_slot,
-            },
+                false,
+                opts.active_slot,
+            ),
             cancel,
             clock,
         )? {

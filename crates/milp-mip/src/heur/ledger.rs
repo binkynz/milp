@@ -511,10 +511,18 @@ const TREE_COOLDOWN_MEDIUM_WU: u64 = 16_384;
 const TREE_COOLDOWN_HEAVY_WU: u64 = 32_768;
 const MAX_LNS_BACKOFF_SHIFT: u32 = 3;
 const MAX_COOLDOWN_SHIFT: u32 = 16;
+pub(crate) const DIVE_FAMILY_SLOT: policy::HeuristicSlot = policy::HeuristicSlot::const_clamped(26);
 const DEFERRED_ROOT_SLOT: policy::HeuristicSlot = policy::HeuristicSlot::const_clamped(47);
 const TREE_GLOBAL_SLOT: policy::HeuristicSlot = policy::HeuristicSlot::const_clamped(48);
 const LIVE_DIVE_BASE_SLOT: u8 = 30;
 const LIVE_DIVE_GLOBAL_SLOT: policy::HeuristicSlot = policy::HeuristicSlot::const_clamped(38);
+
+/// Returns `true` when `slot` belongs to periodic `RuleFamily::Dive(_)` (`11..=18`).
+#[must_use]
+pub(crate) const fn is_dive_family_slot(slot: policy::HeuristicSlot) -> bool {
+    let idx = slot.get();
+    idx >= 11 && idx <= 18
+}
 
 /// Isolated ledger slot (`30..=37`) for inline live-node diving arm `arm`, keeping
 /// periodic `RuleFamily::Dive(arm)` slots (`11..=18`) and checkpoints untouched.
@@ -640,39 +648,78 @@ impl CompletionAccount {
 /// heuristic attempts for `slot`.
 #[must_use]
 pub fn base_tree_cooldown_sub_ticks(slot: policy::HeuristicSlot, has_incumbent: bool) -> u64 {
-    let wu = match rule_for_slot(slot) {
-        Some(RuleFamily::Rounding) => TREE_COOLDOWN_SHALLOW_WU,
-        Some(RuleFamily::Dive(_)) => {
-            if has_incumbent {
-                TREE_COOLDOWN_MEDIUM_WU
-            } else {
-                TREE_COOLDOWN_SHALLOW_WU
+    let wu = if slot == DIVE_FAMILY_SLOT {
+        TREE_COOLDOWN_MEDIUM_WU
+    } else {
+        match rule_for_slot(slot) {
+            Some(RuleFamily::Rounding) => TREE_COOLDOWN_SHALLOW_WU,
+            Some(RuleFamily::FeasibilityJump | RuleFamily::Shift) => {
+                if has_incumbent {
+                    TREE_COOLDOWN_HEAVY_WU
+                } else {
+                    TREE_COOLDOWN_SHALLOW_WU
+                }
             }
+            Some(RuleFamily::Dive(_) | RuleFamily::LockFixing | RuleFamily::FeasibilityPump) => {
+                TREE_COOLDOWN_MEDIUM_WU
+            }
+            Some(
+                RuleFamily::Rens
+                | RuleFamily::CutoffJump
+                | RuleFamily::DepGraph
+                | RuleFamily::RapidClique
+                | RuleFamily::IntervalSweep
+                | RuleFamily::SetCover
+                | RuleFamily::Rins
+                | RuleFamily::Crossover
+                | RuleFamily::Dins
+                | RuleFamily::LocalBranching
+                | RuleFamily::Proximity
+                | RuleFamily::Polish,
+            )
+            | None => TREE_COOLDOWN_HEAVY_WU,
         }
-        Some(
-            RuleFamily::LockFixing
-            | RuleFamily::FeasibilityJump
-            | RuleFamily::FeasibilityPump
-            | RuleFamily::Rens,
-        ) => TREE_COOLDOWN_MEDIUM_WU,
-        Some(
-            RuleFamily::CutoffJump
-            | RuleFamily::Shift
-            | RuleFamily::DepGraph
-            | RuleFamily::RapidClique
-            | RuleFamily::IntervalSweep
-            | RuleFamily::SetCover
-            | RuleFamily::Rins
-            | RuleFamily::Crossover
-            | RuleFamily::Dins
-            | RuleFamily::LocalBranching
-            | RuleFamily::Proximity
-            | RuleFamily::Polish,
-        )
-        | None => TREE_COOLDOWN_HEAVY_WU,
     };
 
     clock::DetClock::work_units_to_sub_ticks(wu)
+}
+
+/// Computes normalized gap closure `(frac, ppm)` for a verified improving primal candidate.
+#[must_use]
+pub(crate) fn compute_improvement_frac_and_ppm(
+    prev_obj: Option<&number::Rational>,
+    new_obj: &number::Rational,
+    dual_bound_f64: Option<f64>,
+) -> (f64, u64) {
+    if prev_obj.is_some_and(|old| new_obj >= old) {
+        return (0.0, 0);
+    }
+    let new_ub = new_obj.to_f64_lossy();
+    match (prev_obj.map(number::Rational::to_f64_lossy), dual_bound_f64) {
+        (None, _) => (1.0, 1_000_000_u64),
+        (Some(old_ub), Some(lb)) if old_ub.is_finite() && lb.is_finite() && old_ub > lb + 1e-9 => {
+            let frac = ((old_ub - new_ub) / (old_ub - lb)).clamp(0.0, 1.0);
+            let ppm = (frac * 1_000_000.0).round() as u64;
+            (frac, ppm.clamp(1, 1_000_000))
+        }
+        (Some(old_ub), _) if old_ub.is_finite() && new_ub.is_finite() && new_ub < old_ub => {
+            let denom = old_ub.abs().max(1.0);
+            let frac = ((old_ub - new_ub) / denom).clamp(0.01, 1.0);
+            let ppm = (frac * 1_000_000.0).round() as u64;
+            (frac, ppm.clamp(1, 1_000_000))
+        }
+        _ => (0.1, 100_000),
+    }
+}
+
+/// Computes integer improvement in parts-per-million (`1..=1_000_000`) for ledger recording.
+#[must_use]
+pub(crate) fn compute_improvement_ppm(
+    prev_obj: Option<&number::Rational>,
+    new_obj: &number::Rational,
+    dual_bound_f64: Option<f64>,
+) -> u64 {
+    compute_improvement_frac_and_ppm(prev_obj, new_obj, dual_bound_f64).1
 }
 
 /// Priced cost of a sub-MIP call whose rule has not measured one yet.
@@ -902,6 +949,12 @@ impl super::HeuristicLedger {
         if let Some(entry) = self.slots.get_mut(slot.index()) {
             entry.tree_lp_checkpoint_sub_ticks = entry.tree_lp_checkpoint_sub_ticks.max(lp_sub);
         }
+        if is_dive_family_slot(slot)
+            && let Some(dive_entry) = self.slots.get_mut(DIVE_FAMILY_SLOT.index())
+        {
+            dive_entry.tree_lp_checkpoint_sub_ticks =
+                dive_entry.tree_lp_checkpoint_sub_ticks.max(lp_sub);
+        }
     }
 
     /// Records one tree-stage call of `slot` that spent `work_sub_ticks`.
@@ -912,6 +965,14 @@ impl super::HeuristicLedger {
         if let Some(entry) = self.slots.get_mut(slot.index()) {
             entry.tree_calls = entry.tree_calls.saturating_add(1);
             entry.tree_work_spent_sub_ticks = entry
+                .tree_work_spent_sub_ticks
+                .saturating_add(work_sub_ticks);
+        }
+        if is_dive_family_slot(slot)
+            && let Some(dive_entry) = self.slots.get_mut(DIVE_FAMILY_SLOT.index())
+        {
+            dive_entry.tree_calls = dive_entry.tree_calls.saturating_add(1);
+            dive_entry.tree_work_spent_sub_ticks = dive_entry
                 .tree_work_spent_sub_ticks
                 .saturating_add(work_sub_ticks);
         }
@@ -1139,6 +1200,103 @@ impl DiveBandit {
     #[must_use]
     pub fn arm_window_len(&self, arm: DiveArm) -> usize {
         self.arms.get(arm.index()).map_or(0, |st| st.window.len())
+    }
+
+    /// Selects the highest-priority enabled [`DiveArm`] directly from ledger [`heur::SlotStats`]
+    /// using `cfg` (`RoundRobin` vs `SlidingWindowUcb`), ensuring deterministic consistency across
+    /// periodic diving, live-node diving, and parallel root diving.
+    #[must_use]
+    pub fn select_arm_from_slot_stats(
+        stats: &[heur::SlotStats; 8],
+        cfg: &policy::DiveAndPumpPolicy,
+        enabled_mask: u8,
+    ) -> Option<DiveArm> {
+        if enabled_mask == 0 {
+            return None;
+        }
+        if cfg.bandit_mode == policy::DiveBanditMode::RoundRobin {
+            let mut best: Option<(u64, DiveArm)> = None;
+            for arm in DiveArm::ALL {
+                let idx = arm.index();
+                if (enabled_mask & (1_u8 << idx)) == 0 {
+                    continue;
+                }
+                let calls = stats.get(idx).map_or(0, |st| st.calls);
+                if best.is_none_or(|(bc, ba)| calls < bc || (calls == bc && idx < ba.index())) {
+                    best = Some((calls, arm));
+                }
+            }
+            return best.map(|(_, arm)| arm);
+        }
+
+        for arm in DiveArm::ALL {
+            let idx = arm.index();
+            if (enabled_mask & (1_u8 << idx)) == 0 {
+                continue;
+            }
+            if stats.get(idx).is_some_and(|st| st.calls == 0) {
+                return Some(arm);
+            }
+        }
+
+        let window_cap = u64::from(cfg.bandit_window.get()).max(1);
+        let total_pulls = stats
+            .iter()
+            .map(|st| st.calls.min(window_cap))
+            .sum::<u64>()
+            .max(1);
+        let ln_total = ((total_pulls as f64) + 1.0).ln().max(0.0);
+        let c_explore = f64::from(cfg.bandit_exploration_per_mille.get()) / 1_000.0;
+
+        let mut best: Option<(f64, DiveArm)> = None;
+        for arm in DiveArm::ALL {
+            let idx = arm.index();
+            if (enabled_mask & (1_u8 << idx)) == 0 {
+                continue;
+            }
+            let Some(st) = stats.get(idx) else {
+                continue;
+            };
+            let n_win = (st.calls.min(window_cap).max(1)) as f64;
+            let hit_rate = (st.successes as f64) / (st.calls.max(1) as f64);
+            let imp_bonus = ((st.best_improvement_ppm as f64) / 1_000_000.0).clamp(0.0, 1.0);
+            let miss_shift = i32::try_from(st.consecutive_misses.min(4)).unwrap_or(4);
+            let miss_decay = 0.5_f64.powi(miss_shift);
+            let mean_reward = (hit_rate * (0.5 + 0.5 * imp_bonus) * miss_decay).clamp(0.0, 1.0);
+            let mean_work = ((st.work_spent_sub_ticks / st.calls.max(1)).max(1) as f64)
+                .log2()
+                .max(1.0);
+            let efficiency = mean_reward / mean_work;
+            let ucb = c_explore * (ln_total / n_win).sqrt();
+            let score = efficiency + ucb;
+
+            if best.is_none_or(|(bs, ba)| {
+                score.total_cmp(&bs).is_gt() || (score.total_cmp(&bs).is_eq() && idx < ba.index())
+            }) {
+                best = Some((score, arm));
+            }
+        }
+
+        best.map(|(_, arm)| arm)
+    }
+
+    /// Ranks all 8 [`DiveArm`]s deterministically from `ledger` using `cfg`, placing the
+    /// highest-scoring bandit choice first.
+    #[must_use]
+    pub fn rank_arms_from_ledger(
+        ledger: &heur::HeuristicLedger,
+        cfg: &policy::DiveAndPumpPolicy,
+    ) -> [DiveArm; 8] {
+        let stats = DiveArm::ALL.map(|arm| ledger.slot(RuleFamily::Dive(arm).slot()));
+        let mut mask = u8::MAX;
+        let mut out = DiveArm::ALL;
+        for slot in &mut out {
+            if let Some(arm) = Self::select_arm_from_slot_stats(&stats, cfg, mask) {
+                *slot = arm;
+                mask &= !(1_u8 << arm.index());
+            }
+        }
+        out
     }
 }
 

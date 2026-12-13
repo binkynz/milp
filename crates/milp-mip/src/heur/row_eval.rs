@@ -459,10 +459,15 @@ impl IncrementalRows {
                 continue;
             }
             if self.overflowed.get(r).copied().unwrap_or(false) {
+                let row_terms = km.linear_terms(r);
+                frame.record(
+                    clock::CounterFamily::Polish,
+                    u64::try_from(row_terms.len().max(1)).unwrap_or(1),
+                );
                 let (exact, ovf) = if self.mode == RowFilterMode::WidenedContinuous {
-                    eval_int_terms_checked(km, km.linear_terms(r), vals)
+                    eval_int_terms_checked(km, row_terms, vals)
                 } else {
-                    eval_terms_checked(km.linear_terms(r), vals)
+                    eval_terms_checked(row_terms, vals)
                 };
                 if let Some(a) = self.acts.get_mut(r) {
                     *a = exact;
@@ -524,10 +529,15 @@ impl IncrementalRows {
                 continue;
             }
             if self.ind_overflowed.get(ind_slot).copied().unwrap_or(false) {
+                let ind_terms = km.indicator_terms(ind_slot);
+                frame.record(
+                    clock::CounterFamily::Polish,
+                    u64::try_from(ind_terms.len().max(1)).unwrap_or(1),
+                );
                 let (exact, ovf) = if self.mode == RowFilterMode::WidenedContinuous {
-                    eval_int_terms_checked(km, km.indicator_terms(ind_slot), vals)
+                    eval_int_terms_checked(km, ind_terms, vals)
                 } else {
-                    eval_terms_checked(km.indicator_terms(ind_slot), vals)
+                    eval_terms_checked(ind_terms, vals)
                 };
                 if let Some(a) = self.ind_acts.get_mut(ind_slot) {
                     *a = exact;

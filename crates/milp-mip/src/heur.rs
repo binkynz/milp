@@ -380,11 +380,18 @@ impl HeuristicLedger {
         self.slot(policy::HeuristicSlot::GLOBAL)
     }
 
-    /// Records a single invocation delta into both `delta.slot` and slot `0`.
+    /// Records a single invocation delta into `delta.slot`, the pooled periodic `Dive`
+    /// family slot when applicable, and slot `0`.
     pub fn record(&mut self, delta: LedgerDelta) {
         let idx = delta.slot.index();
         if let Some(entry) = self.slots.get_mut(idx) {
             apply_delta(entry, delta);
+        }
+
+        if ledger::is_dive_family_slot(delta.slot)
+            && let Some(dive_entry) = self.slots.get_mut(ledger::DIVE_FAMILY_SLOT.index())
+        {
+            apply_delta(dive_entry, delta);
         }
 
         if idx != policy::HeuristicSlot::GLOBAL.index()

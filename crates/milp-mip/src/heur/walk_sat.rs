@@ -25,7 +25,6 @@ const JUMP_WEIGHT_CAP: u64 = 1_u64 << 20;
 const JUMP_SAMPLE_SIZE: usize = 35;
 /// Default number of sweeps without progress that ends one walk pass (see [`IdleRule`]).
 const JUMP_IDLE_SWEEPS: u64 = 4;
-const JUMP_POLISH_TICKS: u64 = 32;
 
 /// Operating regime governing [`run_walk_sat`].
 #[non_exhaustive]
@@ -60,7 +59,8 @@ pub struct WalkSatConfig {
     pub idle_sweeps: u64,
     /// Plateau allowance: a pass also idles `2 * breakout_patience` steps past its sweeps.
     pub breakout_patience: usize,
-    /// Maximum coupled two-opt equality moves examined per stall step.
+    /// Maximum coupled two-opt equality moves examined per stall step (`usize::MAX` defers to `DetClock`).
+    #[deprecated(note = "governed by DetClock budget in try_two_opt_escape")]
     pub max_eq_two_opt_pairs: usize,
     /// Optional local rule frame budget used to reserve continuous LP completion headroom.
     pub(crate) frame_budget_sub_ticks: Option<u64>,
@@ -83,13 +83,14 @@ impl WalkSatConfig {
 }
 
 impl Default for WalkSatConfig {
+    #[allow(deprecated)]
     fn default() -> Self {
         Self {
             mode: WalkSatMode::Feasibility,
             noise_per_mille: 0,
             idle_sweeps: JUMP_IDLE_SWEEPS,
             breakout_patience: 16,
-            max_eq_two_opt_pairs: 24,
+            max_eq_two_opt_pairs: usize::MAX,
             frame_budget_sub_ticks: None,
             lp_cost_hint_sub_ticks: None,
         }
@@ -1260,7 +1261,15 @@ impl<'a> WalkSatState<'a> {
             return false;
         }
 
-        let gather_cap = clock::DetClock::work_units_to_sub_ticks(8_192).max(1);
+        let scaled_wu = u64::try_from(total)
+            .unwrap_or(u64::MAX)
+            .saturating_mul(16)
+            .max(2_048);
+        let base_cap = clock::DetClock::work_units_to_sub_ticks(scaled_wu);
+        let gather_cap = frame
+            .budget_remaining_sub_ticks()
+            .map_or(base_cap, |rem| (rem / 4).max(base_cap.min(rem / 2)))
+            .max(1);
         let mut escape_frame = frame.push_frame_sub_ticks(gather_cap);
         self.visited.reset();
         let mut row_cols: Vec<usize> = Vec::new();
@@ -1885,8 +1894,23 @@ impl<'a> WalkSatState<'a> {
     /// state both only accept moves that keep every row satisfied and strictly lower the
     /// objective, so the point stays within any objective cutoff and the descent terminates
     /// (every probe is charged). Like the single-column polish, the two-opt descent runs in its
-    /// own `JUMP_POLISH_TICKS` sub-frame, so a long chain of unit-step swaps cannot consume the
-    /// remaining pass budget. The pre-polish copy is kept only as a defensive fallback.
+    fn polish_budget_cap(km: &model::Model, frame: &clock::ClockFrame<'_>) -> clock::QuantizedCap {
+        let nnz_wu = u64::try_from(km.total_nnz().max(1))
+            .unwrap_or(u64::MAX)
+            .saturating_mul(2);
+        let col_wu = u64::try_from(km.num_cols().max(1)).unwrap_or(u64::MAX) / 4;
+        let scaled = clock::DetClock::work_units_to_sub_ticks(nnz_wu.max(col_wu).max(2_048));
+        let cap_sub = frame
+            .budget_remaining_sub_ticks()
+            .map_or(scaled, |rem| scaled.min((rem / 4).max(1)))
+            .max(1);
+        clock::QuantizedCap::from_sub_ticks(cap_sub)
+    }
+
+    /// Runs single-column objective descent, then equality two-opt descent. From a feasible
+    /// state both only accept moves that keep every row satisfied and strictly lower the
+    /// objective, so the point stays within any objective cutoff and the descent terminates
+    /// (every probe is charged). Both stages operate in model-scaled `DetClock` sub-frames.
     fn polished_feasible_copy(
         &mut self,
         max_two_opt_pairs: usize,
@@ -1896,7 +1920,7 @@ impl<'a> WalkSatState<'a> {
         charge_dense_scan(frame, self.vals.len());
         let before = self.vals.clone();
         self.polish_feasible_objective(cancel, frame);
-        let mut d_frame = frame.push_frame(clock::QuantizedCap::from_ticks(JUMP_POLISH_TICKS));
+        let mut d_frame = frame.push_frame(Self::polish_budget_cap(self.km, frame));
         while self.total_violated() == 0
             && !d_frame.is_expired()
             && !clock::CancelToken::any_cancelled(cancel)
@@ -1922,7 +1946,7 @@ impl<'a> WalkSatState<'a> {
         if self.inc.total_violated() != 0 {
             return;
         }
-        let mut p_frame = frame.push_frame(clock::QuantizedCap::from_ticks(JUMP_POLISH_TICKS));
+        let mut p_frame = frame.push_frame(Self::polish_budget_cap(self.km, frame));
         // Every row is satisfied and every learned weight is at least 1, so a weighted delta of
         // zero under `lin_weights` is exactly "no row becomes violated"; this avoids an `O(rows)`
         // unit-weight table per call.
@@ -2744,8 +2768,9 @@ fn run_walk_sat_pass_with_completion(
 
     let mut best_feasible: Option<Vec<i64>> = None;
     if in_loop_completion.is_none() && state.total_violated() == 0 {
-        best_feasible =
-            Some(state.polished_feasible_copy(ctx.cfg.max_eq_two_opt_pairs, cancel, &mut frame));
+        #[allow(deprecated)]
+        let two_opt_cap = ctx.cfg.max_eq_two_opt_pairs;
+        best_feasible = Some(state.polished_feasible_copy(two_opt_cap, cancel, &mut frame));
     }
 
     let mut mixed_int_cols_cache: Option<Vec<usize>> = None;
@@ -2807,18 +2832,19 @@ fn run_walk_sat_pass_with_completion(
                         if frame.is_expired() {
                             break;
                         }
-                        let target = verify::CompletionTarget {
-                            source: comp.source,
-                            slot: comp.slot,
-                            defer_completion: false,
-                            active_slot: comp.active_slot,
-                        };
                         let skel_sub = walk_sat_completion_cap_sub(
                             km.total_nnz(),
                             ncols,
                             comp.lp_policy.node_work_cap.sub_ticks(),
                             ctx.cfg.lp_cost_hint_sub_ticks,
                         );
+                        let target = verify::CompletionTarget::new(
+                            comp.source,
+                            comp.slot,
+                            false,
+                            comp.active_slot,
+                        )
+                        .with_work_cap_sub_ticks(Some(skel_sub));
                         let mut cframe = frame.push_frame_sub_ticks(skel_sub);
                         let lp_res = verify_then_complete(
                             km,
@@ -2861,11 +2887,9 @@ fn run_walk_sat_pass_with_completion(
             } else {
                 // Every row (and the objective cutoff, if any) holds: no column has a positive
                 // jump score, so further iterations cannot move. Polish and stop in both modes.
-                best_feasible = Some(state.polished_feasible_copy(
-                    ctx.cfg.max_eq_two_opt_pairs,
-                    cancel,
-                    &mut frame,
-                ));
+                #[allow(deprecated)]
+                let two_opt_cap = ctx.cfg.max_eq_two_opt_pairs;
+                best_feasible = Some(state.polished_feasible_copy(two_opt_cap, cancel, &mut frame));
                 break;
             }
         }
@@ -3018,24 +3042,7 @@ fn walk_sat_completion_cap_sub(
     policy_cap_sub: u64,
     lp_cost_hint_sub_ticks: Option<u64>,
 ) -> u64 {
-    let max_sub = clock::DetClock::work_units_to_sub_ticks(suite::SIBLING_COMPLETION_MAX_WU)
-        .min(policy_cap_sub)
-        .max(1);
-    if let Some(lp_cost) = lp_cost_hint_sub_ticks {
-        let min_sub =
-            clock::DetClock::work_units_to_sub_ticks(suite::SIBLING_COMPLETION_MIN_WU).min(max_sub);
-
-        lp_cost.saturating_mul(4).clamp(min_sub, max_sub).max(1)
-    } else {
-        let scale_wu = u64::try_from(nnz.max(ncols).max(1))
-            .unwrap_or(1)
-            .saturating_mul(32);
-        let min_sub = clock::DetClock::work_units_to_sub_ticks(8_192).min(max_sub);
-
-        clock::DetClock::work_units_to_sub_ticks(scale_wu)
-            .clamp(min_sub, max_sub)
-            .max(1)
-    }
+    suite::inline_completion_cap_sub(nnz, ncols, policy_cap_sub, lp_cost_hint_sub_ticks)
 }
 
 fn remaining_search_budget(
@@ -3143,12 +3150,12 @@ fn run_walk_sat_inner(
         WalkSatMode::Feasibility => heur::ledger::RuleFamily::FeasibilityJump.slot(),
         WalkSatMode::Cutoff { .. } => heur::ledger::RuleFamily::CutoffJump.slot(),
     };
-    let target = verify::CompletionTarget {
-        source: heur::CandidateSource::Rounding,
+    let target = verify::CompletionTarget::new(
+        heur::CandidateSource::Rounding,
         slot,
-        defer_completion: opts.defer_completion,
-        active_slot: opts.active_slot,
-    };
+        opts.defer_completion,
+        opts.active_slot,
+    );
     let owned_st;
     let st = match st_opt {
         Some(existing) => existing,
@@ -3405,7 +3412,7 @@ fn run_walk_sat_inner(
 
     if !pending_skeletons.is_empty() {
         if is_mixed_feas {
-            verify::rank_skeletons_by_int_obj(km, opts.active_slot, &mut pending_skeletons);
+            verify::rank_skeletons_by_int_obj(km, opts.active_slot, &mut pending_skeletons, clock);
         }
         return Ok(verify::RuleOutcome::PendingSkeletons(pending_skeletons));
     }
@@ -5132,7 +5139,7 @@ mod tests {
         );
         assert_eq!(
             super::walk_sat_completion_cap_sub(100, 20, big_cap, Some(wu(1_000_000))),
-            wu(2_097_152)
+            wu(4_000_000)
         );
         assert_eq!(
             super::walk_sat_completion_cap_sub(100, 20, wu(32_768), Some(wu(100_000))),
@@ -5735,12 +5742,12 @@ mod tests {
     fn full_point_screen_rejects_any_violated_row_and_certifies_feasible_points() {
         for &n in &[1_usize, 4, 33] {
             let km = vub_demand_model(n);
-            let target = verify::CompletionTarget {
-                source: crate::heur::CandidateSource::Rounding,
-                slot: crate::heur::ledger::RuleFamily::FeasibilityJump.slot(),
-                defer_completion: false,
-                active_slot: 0,
-            };
+            let target = verify::CompletionTarget::new(
+                crate::heur::CandidateSource::Rounding,
+                crate::heur::ledger::RuleFamily::FeasibilityJump.slot(),
+                false,
+                0,
+            );
             let mut clk =
                 clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
             // Every y at 1 and three units of demand on the continuous columns: feasible.
@@ -6025,12 +6032,12 @@ mod tests {
             if let Some(v) = vals.get_mut(1) {
                 *v = 4;
             }
-            let target = crate::heur::verify::CompletionTarget {
-                source: crate::heur::CandidateSource::Rounding,
-                slot: crate::heur::ledger::RuleFamily::FeasibilityJump.slot(),
-                defer_completion: false,
-                active_slot: 0,
-            };
+            let target = crate::heur::verify::CompletionTarget::new(
+                crate::heur::CandidateSource::Rounding,
+                crate::heur::ledger::RuleFamily::FeasibilityJump.slot(),
+                false,
+                0,
+            );
 
             let mut clk =
                 clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());

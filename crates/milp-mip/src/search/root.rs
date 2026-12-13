@@ -403,6 +403,7 @@ pub(crate) fn run_root_stage(
                                 // no-incumbent primal pipeline, skipped when an incumbent exists).
                                 let gate_decision = before_lp::BeforeLpGate::decide(
                                     &mip_policy.search.before_lp_gate,
+                                    &mip_policy.heur,
                                     km,
                                     best_incumbent.is_some(),
                                     usize::from(execution.workers().get()),
@@ -2310,14 +2311,12 @@ fn stage4_role_share(input: Stage4ShareInput<'_>) -> u64 {
             .share_sub_ticks(input.phase_cap, has_incumbent)
             .saturating_add(input.setup_sub),
         Stage4PassKind::LnsRens => {
+            let base = weighted(roles.lns_weight_per_mille);
             if has_incumbent {
-                weighted(roles.lns_weight_per_mille).min(stage4_rens_cap(
-                    input.phase_cap,
-                    input.w_ref,
-                    false,
-                ))
+                base.min(stage4_rens_cap(input.phase_cap, input.w_ref, false))
             } else {
-                stage4_rens_cap(input.phase_cap, input.w_ref, true)
+                base.saturating_mul(2)
+                    .min(stage4_rens_cap(input.phase_cap, input.w_ref, true))
             }
         }
         Stage4PassKind::CrossoverDins => {

@@ -305,8 +305,12 @@ fn big_range_contains(range: domain::Range, value: &BigRational) -> bool {
 fn verify_indicators_and_cardinalities_exact(
     km: &model::Model,
     values: &[number::Rational],
+    clock: &mut clock::DetClock,
 ) -> bool {
+    let mut scan_ops = 0_usize;
     for (slot, ind) in km.indicators().iter().enumerate() {
+        let ind_terms = km.indicator_terms(slot);
+        scan_ops = scan_ops.saturating_add(ind_terms.len().max(1));
         let Some(lit_val) = values.get(ind.literal.slot()) else {
             return false;
         };
@@ -318,7 +322,7 @@ fn verify_indicators_and_cardinalities_exact(
         }
 
         let mut act = BigRational::zero();
-        for term in km.indicator_terms(slot) {
+        for term in ind_terms {
             let Some(val) = values.get(term.column.slot()) else {
                 return false;
             };
@@ -333,13 +337,21 @@ fn verify_indicators_and_cardinalities_exact(
             _ => false,
         };
         if !holds {
+            if scan_ops > 0 {
+                clock.record(
+                    clock::CounterFamily::Scan,
+                    u64::try_from(scan_ops.div_ceil(8).max(1)).unwrap_or(1),
+                );
+            }
             return false;
         }
     }
 
     for (slot, card) in km.cardinalities().iter().enumerate() {
+        let cols_slice = km.cardinality_columns(slot);
+        scan_ops = scan_ops.saturating_add(cols_slice.len().max(1));
         let mut ones: i128 = 0;
-        for col in km.cardinality_columns(slot) {
+        for col in cols_slice {
             let Some(val) = values.get(col.slot()) else {
                 return false;
             };
@@ -358,8 +370,20 @@ fn verify_indicators_and_cardinalities_exact(
             problem::constraint::CardinalitySense::Equal => ones == rhs,
         };
         if !holds {
+            if scan_ops > 0 {
+                clock.record(
+                    clock::CounterFamily::Scan,
+                    u64::try_from(scan_ops.div_ceil(8).max(1)).unwrap_or(1),
+                );
+            }
             return false;
         }
+    }
+    if scan_ops > 0 {
+        clock.record(
+            clock::CounterFamily::Scan,
+            u64::try_from(scan_ops.div_ceil(8).max(1)).unwrap_or(1),
+        );
     }
 
     true
@@ -381,12 +405,7 @@ pub fn verify_rational_candidate(
         km,
         problem_ref,
         values,
-        CompletionTarget {
-            source,
-            slot,
-            defer_completion: false,
-            active_slot: 0,
-        },
+        CompletionTarget::new(source, slot, false, 0),
         clock,
     )
 }
@@ -428,7 +447,7 @@ pub(crate) fn verify_rational_candidate_at(
         Err(other) => return Err(heur::HeurError::from(other)),
     }
 
-    if !verify_indicators_and_cardinalities_exact(km, &values) {
+    if !verify_indicators_and_cardinalities_exact(km, &values, clock) {
         return Ok(None);
     }
 
@@ -478,12 +497,7 @@ pub(crate) fn verify_integer_values_at(
         km,
         None,
         rationals,
-        CompletionTarget {
-            source,
-            slot,
-            defer_completion: false,
-            active_slot,
-        },
+        CompletionTarget::new(source, slot, false, active_slot),
         clock,
     )
 }
@@ -775,19 +789,23 @@ pub(crate) fn hash_int_columns(km: &model::Model, vals: &[i64]) -> u64 {
 fn completion_budgets(
     km: &model::Model,
     lp_policy: &policy::LpBridgePolicy,
+    work_cap_override_sub: Option<u64>,
 ) -> (clock::QuantizedCap, u32) {
-    let nnz = u64::try_from(km.total_nnz().max(1)).unwrap_or(1);
-    let work_wu = nnz.saturating_mul(64).clamp(16_384, 524_288);
-    let work_cap =
+    let default_work_cap = || {
+        let nnz = u64::try_from(km.total_nnz().max(1)).unwrap_or(u64::MAX);
+        let work_wu = nnz.saturating_mul(64).max(16_384);
         clock::QuantizedCap::from_sub_ticks(clock::DetClock::work_units_to_sub_ticks(work_wu))
-            .min(lp_policy.node_work_cap.as_cap());
+    };
+    let work_cap = work_cap_override_sub
+        .map_or_else(default_work_cap, clock::QuantizedCap::from_sub_ticks)
+        .min(lp_policy.node_work_cap.as_cap());
     let pivot_cap = u32::try_from(
         km.num_cols()
             .saturating_add(km.num_linear())
             .saturating_mul(16)
-            .clamp(512, 16_384),
+            .max(512),
     )
-    .unwrap_or(16_384)
+    .unwrap_or(u32::MAX)
     .min(lp_policy.max_node_pivots.get());
 
     (work_cap, pivot_cap)
@@ -818,6 +836,31 @@ pub(crate) struct CompletionTarget {
     pub(crate) slot: policy::HeuristicSlot,
     pub(crate) defer_completion: bool,
     pub(crate) active_slot: usize,
+    pub(crate) work_cap_override_sub_ticks: Option<u64>,
+}
+
+impl CompletionTarget {
+    #[must_use]
+    pub(crate) const fn new(
+        source: heur::CandidateSource,
+        slot: policy::HeuristicSlot,
+        defer_completion: bool,
+        active_slot: usize,
+    ) -> Self {
+        Self {
+            source,
+            slot,
+            defer_completion,
+            active_slot,
+            work_cap_override_sub_ticks: None,
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn with_work_cap_sub_ticks(mut self, cap_sub_ticks: Option<u64>) -> Self {
+        self.work_cap_override_sub_ticks = cap_sub_ticks;
+        self
+    }
 }
 
 /// Initializes a [`trail::Trail`] from `km`, tightening bounds from `local_boxes`
@@ -991,12 +1034,18 @@ pub(crate) fn rank_skeletons_by_int_obj(
     km: &model::Model,
     active_slot: usize,
     skeletons: &mut [PendingSkeleton],
+    clock: &mut clock::DetClock,
 ) {
     if skeletons.len() <= 1 || active_slot >= km.levels().len() {
         return;
     }
     let cols = km.columns();
     let terms = km.level_terms(active_slot);
+    let rank_ops = skeletons.len().saturating_mul(terms.len().max(1));
+    clock.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(rank_ops.div_ceil(8).max(1)).unwrap_or(1),
+    );
     let mut keyed: Vec<(BigInt, usize, PendingSkeleton)> = skeletons
         .iter()
         .cloned()
@@ -1200,7 +1249,7 @@ pub(crate) fn complete_pending_skeleton(
     let status = match warm_status {
         Some(status) => status,
         None => {
-            let (_, default_pivots) = completion_budgets(km, ctx.lp_policy);
+            let (_, default_pivots) = completion_budgets(km, ctx.lp_policy, None);
             let rem_work = attempt
                 .budget_remaining_sub_ticks()
                 .map_or(eff_work, clock::QuantizedCap::from_sub_ticks);
@@ -1228,12 +1277,7 @@ pub(crate) fn complete_pending_skeleton(
             km,
             None,
             values,
-            CompletionTarget {
-                source: skeleton.source,
-                slot: skeleton.slot,
-                defer_completion: false,
-                active_slot: skeleton.active_slot,
-            },
+            CompletionTarget::new(skeleton.source, skeleton.slot, false, skeleton.active_slot),
             clock,
         )?,
         completion::CompletionStatus::Infeasible | completion::CompletionStatus::Undecided => None,
@@ -1285,12 +1329,7 @@ pub fn complete_and_verify_i64(
         km,
         vals,
         lp_policy,
-        CompletionTarget {
-            source,
-            slot,
-            defer_completion: false,
-            active_slot: 0,
-        },
+        CompletionTarget::new(source, slot, false, 0),
         cancel,
         clock,
     )
@@ -1337,7 +1376,8 @@ pub(crate) fn complete_and_verify_target(
         u64::try_from(fixed.len().div_ceil(16).max(1)).unwrap_or(1),
     );
 
-    let (work_cap, pivot_cap) = completion_budgets(km, lp_policy);
+    let (work_cap, pivot_cap) =
+        completion_budgets(km, lp_policy, target.work_cap_override_sub_ticks);
     let req = completion::CompletionRequest::new(km, &fixed, lp_policy)
         .with_objective(target.active_slot);
     let status = completion::solve_exact_completion_metered(
@@ -1353,12 +1393,7 @@ pub(crate) fn complete_and_verify_target(
             km,
             None,
             values,
-            CompletionTarget {
-                source: target.source,
-                slot: target.slot,
-                defer_completion: false,
-                active_slot: target.active_slot,
-            },
+            CompletionTarget::new(target.source, target.slot, false, target.active_slot),
             clock,
         ),
         completion::CompletionStatus::Infeasible | completion::CompletionStatus::Undecided => {
@@ -1393,7 +1428,7 @@ pub fn complete_fixed_integers(
         u64::try_from(fixed.len().div_ceil(16).max(1)).unwrap_or(1),
     );
 
-    let (work_cap, pivot_cap) = completion_budgets(km, lp_policy);
+    let (work_cap, pivot_cap) = completion_budgets(km, lp_policy, None);
     let req = completion::CompletionRequest::new(km, fixed, lp_policy).with_objective(0);
     let status = completion::solve_exact_completion_metered(
         &req,
@@ -1642,7 +1677,7 @@ mod tests {
                 || clk_feas.family_count(clock::CounterFamily::Factorisation) > 0
         );
 
-        let (work_cap, pivot_cap) = super::completion_budgets(&km, &lp_pol);
+        let (work_cap, pivot_cap) = super::completion_budgets(&km, &lp_pol, None);
         assert!(work_cap.sub_ticks() >= clock::DetClock::work_units_to_sub_ticks(16_384));
         assert!(pivot_cap >= 512);
 
@@ -1712,14 +1747,13 @@ mod tests {
                 active_slot: 1,
             },
         ];
-        super::rank_skeletons_by_int_obj(&km, 1, &mut skels);
+        let mut clk =
+            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+        super::rank_skeletons_by_int_obj(&km, 1, &mut skels, &mut clk);
         assert_eq!(
             skels.first().map(|s| s.values.as_slice()),
             Some(&[0, 1, 0][..])
         );
-
-        let mut clk =
-            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
         let mut frame = clk.push_frame(clock::QuantizedCap::from_ticks(100_000));
         let top = skels.first().expect("top");
         let cand = super::complete_pending_skeleton(

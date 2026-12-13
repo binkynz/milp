@@ -630,6 +630,7 @@ pub(crate) fn run_par_root(
             worker_stage_budget_sub_ticks: base_worker_budget,
             global_rem_sub_ticks,
             root_lp_sub_ticks: root_lp_spent,
+            heur_ledger: Box::new(*ledger),
         });
 
         let solve_id = exec::SolveId::new(u64::from(round_idx) + 1);
@@ -1099,13 +1100,31 @@ fn run_single_thread_steering_heuristics(
     let mut suite_driver = suite::HeurSuite::new(mip_policy.heur, mip_policy.lp_bridge);
     suite_driver.set_shared_model(Some(Arc::clone(&ctx.problems.kernel_model)));
 
+    let roles = &mip_policy.search.root_roles;
+    let has_incumbent = best_incumbent.is_some();
+    let weights = mip_policy.execution.family_weights();
+    let root_lp_spent = delta
+        .phase_sub_ticks
+        .get(metrics::Phase::RootLp.index())
+        .copied()
+        .unwrap_or(0);
+    let root_lp_ref =
+        root_lp_spent.max(policy::DetBudget::from_ticks(SINGLE_THREAD_LP_BURST_TICKS).sub_ticks());
+    let sweep_call = search::epoch::TreeRuleCosts::for_model(km, weights).sweep_call_sub_ticks(1);
+    let min_role_floor = policy::DetBudget::from_ticks(64).sub_ticks();
     let passes: [(u64, &[heur::ledger::RuleFamily]); 3] = [
         (
-            policy::DetBudget::from_ticks(256).sub_ticks(),
+            roles
+                .jump
+                .share_sub_ticks(root_lp_ref, has_incumbent)
+                .max(min_role_floor),
             &[heur::ledger::RuleFamily::FeasibilityJump][..],
         ),
         (
-            policy::DetBudget::from_ticks(128).sub_ticks(),
+            roles
+                .constructive
+                .share_sub_ticks(root_lp_ref, has_incumbent)
+                .max(sweep_call),
             &[
                 heur::ledger::RuleFamily::Shift,
                 heur::ledger::RuleFamily::SetCover,
@@ -1113,7 +1132,10 @@ fn run_single_thread_steering_heuristics(
             ][..],
         ),
         (
-            policy::DetBudget::from_ticks(192).sub_ticks(),
+            roles
+                .dive_secondary
+                .share_sub_ticks(root_lp_ref, has_incumbent)
+                .max(min_role_floor),
             &[heur::ledger::RuleFamily::Dive(
                 heur::ledger::DiveArm::Linesearch,
             )][..],
@@ -1121,14 +1143,7 @@ fn run_single_thread_steering_heuristics(
     ];
 
     let mut m_snap = metrics::Metrics::new();
-    m_snap.record_phase(
-        metrics::Phase::RootLp,
-        delta
-            .phase_sub_ticks
-            .get(metrics::Phase::RootLp.index())
-            .copied()
-            .unwrap_or(0),
-    );
+    m_snap.record_phase(metrics::Phase::RootLp, root_lp_spent);
 
     let setup_sub =
         search::root::lp_role_setup_sub_ticks(&mip_policy.execution.family_weights(), km);

@@ -798,7 +798,7 @@ fn build_worker_live_scheduler(
             incumbent_pool_len: view.incumbent_kernel_pool.len(),
             num_workers,
         },
-        scheduler::SchedulerConfig::default(),
+        scheduler::SchedulerConfig::from_heur_policy(&view.mip_policy.heur),
     )
 }
 
@@ -846,6 +846,7 @@ fn maybe_run_live_node_dive(
         spec,
         node,
         initial_primals: node_primals,
+        root_point: view.root_primals.as_deref().map(Vec::as_slice),
         incumbent_f64: inc_f64.as_deref(),
         arm: grant.arm,
         budget_sub_ticks: grant.budget_sub_ticks,
@@ -897,27 +898,11 @@ fn maybe_run_live_node_dive(
 
     let inc_outcome = scheduler::IncumbentOutcome::from_option(out.candidates.first());
     let (gap_closed_frac, gap_closed_ppm) = if let Some(accepted) = out.candidates.first() {
-        let new_ub = accepted.point.objective.to_f64_lossy();
-        match (
-            view.incumbent_bound
-                .as_ref()
-                .map(number::Rational::to_f64_lossy),
+        ledger::compute_improvement_frac_and_ppm(
+            view.incumbent_bound.as_ref(),
+            &accepted.point.objective,
             dual_bound.map(number::Rational::to_f64_lossy),
-        ) {
-            (None, _) => (1.0, 1_000_000_u64),
-            (Some(old_ub), Some(lb)) if old_ub > lb + 1e-9 => {
-                let frac = ((old_ub - new_ub) / (old_ub - lb)).clamp(0.0, 1.0);
-                let ppm = (frac * 1_000_000.0).round() as u64;
-                (frac, ppm.clamp(1, 1_000_000))
-            }
-            (Some(old_ub), _) if new_ub < old_ub => {
-                let denom = old_ub.abs().max(1.0);
-                let frac = ((old_ub - new_ub) / denom).clamp(0.01, 1.0);
-                let ppm = (frac * 1_000_000.0).round() as u64;
-                (frac, ppm.clamp(1, 1_000_000))
-            }
-            _ => (0.1, 100_000),
-        }
+        )
     } else {
         (0.0, 0)
     };
@@ -1349,6 +1334,17 @@ fn run_deferred_root_pass(
     out.ledger
         .absorb_cost_samples(&ledger_before, &slot.heur_suite.ledger);
     out.candidates = evaluate_tree_candidates(slot, view, cands, cancel);
+    let best_cand_ppm = out
+        .candidates
+        .iter()
+        .min_by(|a, b| a.point.objective.cmp(&b.point.objective))
+        .map_or(0, |best| {
+            ledger::compute_improvement_ppm(
+                view.incumbent_bound.as_ref(),
+                &best.point.objective,
+                dual_bound_f64,
+            )
+        });
 
     let node_lp_sub = cumulative_node_lp_sub(slot, view);
     let root_lp_sub = view.metrics.phase_sub_ticks(metrics::Phase::RootLp);
@@ -1360,14 +1356,17 @@ fn run_deferred_root_pass(
             let delta_work = after
                 .work_spent_sub_ticks
                 .saturating_sub(before.work_spent_sub_ticks);
-            let outcome = if after.successes > before.successes {
+            let slot_hit = after.successes > before.successes
+                || out.candidates.iter().any(|c| c.point.slot == desc.slot);
+            let outcome = if slot_hit {
                 heur::SlotOutcome::FoundSolution
             } else {
                 heur::SlotOutcome::NoSolution
             };
-            out.ledger
-                .record(heur::LedgerDelta::new(desc.slot, delta_work, outcome, 0));
-            out.ledger.record_tree_work(delta_work);
+            let imp_ppm = if slot_hit { best_cand_ppm.max(1) } else { 0 };
+            out.ledger.record(heur::LedgerDelta::new(
+                desc.slot, delta_work, outcome, imp_ppm,
+            ));
             let lp_sub = epoch::tree_lp_axis_sub_ticks(
                 desc.lns_class == heur::LnsClass::Lns,
                 node_lp_sub,
@@ -1379,17 +1378,17 @@ fn run_deferred_root_pass(
     }
     let unattributed = spent.saturating_sub(recorded_total);
     if unattributed > 0 || out.ledger.global().calls == 0 {
+        let any_hit = !out.candidates.is_empty();
         out.ledger.record(heur::LedgerDelta::new(
             policy::HeuristicSlot::GLOBAL,
             unattributed,
-            if out.candidates.is_empty() {
-                heur::SlotOutcome::NoSolution
-            } else {
+            if any_hit {
                 heur::SlotOutcome::FoundSolution
+            } else {
+                heur::SlotOutcome::NoSolution
             },
-            0,
+            if any_hit { best_cand_ppm.max(1) } else { 0 },
         ));
-        out.ledger.record_tree_work(unattributed);
     }
     out.ledger.mark_deferred_root_fired();
 
@@ -1546,15 +1545,80 @@ fn run_tree_heur_pass(
     let root_lp_sub = view.metrics.phase_sub_ticks(metrics::Phase::RootLp);
     let is_lns = ledger::slot_lns_class(heur_slot) == heur::LnsClass::Lns;
     let lp_sub = epoch::tree_lp_axis_sub_ticks(is_lns, node_lp_sub, root_lp_sub);
-    let delta_outcome = if out.candidates.is_empty() {
-        heur::SlotOutcome::NoSolution
+
+    // Propagate any post-incumbent CutoffJump ledger delta from run_rules_with_live_lp so
+    // CutoffJump ROI, misses, and spend are not overwritten on the next epoch ledger sync.
+    let jump_slot = ledger::RuleFamily::CutoffJump.slot();
+    let jump_before = ledger_before.slot(jump_slot);
+    let jump_after = slot.heur_suite.ledger.slot(jump_slot);
+    let jump_work = if heur_slot != jump_slot && jump_after.calls > jump_before.calls {
+        let jw = jump_after
+            .work_spent_sub_ticks
+            .saturating_sub(jump_before.work_spent_sub_ticks);
+        let jump_cand = out
+            .candidates
+            .iter()
+            .filter(|c| c.point.slot == jump_slot)
+            .min_by(|a, b| a.point.objective.cmp(&b.point.objective));
+        let jump_hit = jump_after.successes > jump_before.successes || jump_cand.is_some();
+        let jump_outcome = if jump_hit {
+            heur::SlotOutcome::FoundSolution
+        } else {
+            heur::SlotOutcome::NoSolution
+        };
+        let jump_ppm = jump_cand.map_or_else(
+            || if jump_hit { 100_000 } else { 0 },
+            |c| {
+                ledger::compute_improvement_ppm(
+                    view.incumbent_bound.as_ref(),
+                    &c.point.objective,
+                    dual_bound_f64,
+                )
+            },
+        );
+        out.ledger.record(heur::LedgerDelta::new(
+            jump_slot,
+            jw,
+            jump_outcome,
+            jump_ppm,
+        ));
+        out.ledger.record_tree_work(jw);
+        out.ledger.record_tree_call(jump_slot, jw);
+        out.ledger.record_tree_lp_checkpoint(
+            jump_slot,
+            epoch::tree_lp_axis_sub_ticks(false, node_lp_sub, root_lp_sub),
+        );
+        jw
     } else {
-        heur::SlotOutcome::FoundSolution
+        0
     };
-    out.ledger
-        .record(heur::LedgerDelta::new(heur_slot, spent, delta_outcome, 0));
-    out.ledger.record_tree_work(spent);
-    out.ledger.record_tree_call(heur_slot, spent);
+
+    let main_spent = spent.saturating_sub(jump_work);
+    let main_cand = out
+        .candidates
+        .iter()
+        .filter(|c| c.point.slot == heur_slot || jump_work == 0)
+        .min_by(|a, b| a.point.objective.cmp(&b.point.objective));
+    let delta_outcome = if main_cand.is_some() {
+        heur::SlotOutcome::FoundSolution
+    } else {
+        heur::SlotOutcome::NoSolution
+    };
+    let main_ppm = main_cand.map_or(0, |c| {
+        ledger::compute_improvement_ppm(
+            view.incumbent_bound.as_ref(),
+            &c.point.objective,
+            dual_bound_f64,
+        )
+    });
+    out.ledger.record(heur::LedgerDelta::new(
+        heur_slot,
+        main_spent,
+        delta_outcome,
+        main_ppm,
+    ));
+    out.ledger.record_tree_work(main_spent);
+    out.ledger.record_tree_call(heur_slot, main_spent);
     out.ledger.record_tree_lp_checkpoint(heur_slot, lp_sub);
 
     Ok(out)
@@ -1570,10 +1634,15 @@ fn compute_tree_heur_budget(
     let root_lp_sub = view.metrics.phase_sub_ticks(metrics::Phase::RootLp);
     let lp_ref = node_lp_sub.saturating_add(root_lp_sub.min(node_lp_sub));
     if ledger::slot_lns_class(heur_slot) == heur::LnsClass::Lns {
-        // Smoothly scale LNS share in [0.25, 0.375] of the LP reference from SearchRegime
-        // normalized gap (no step cliff at incumbent presence), never below one useful call.
+        // Smoothly scale LNS share from SearchRegime normalized gap, bounding pre-incumbent
+        // RENS spend strictly below incumbent-based LNS so Standard discovery isn't crowded out.
         let lns_cap = view.mip_policy.heur.submip.submip_work_cap.sub_ticks();
-        let share_frac = 0.25 + 0.125 * view.search_regime.normalized_gap();
+        let share_frac =
+            if heur_slot == ledger::RuleFamily::Rens.slot() && view.incumbent_bound.is_none() {
+                0.125 + 0.075 * view.search_regime.normalized_gap()
+            } else {
+                0.25 + 0.125 * view.search_regime.normalized_gap()
+            };
         let share = ((lp_ref as f64) * share_frac).round() as u64;
         let raw = share.max(lns_need_sub_ticks).min(lns_cap);
         return Some(phase_rem_cap_sub_ticks.map_or(raw, |cap| raw.min(cap).max(1)));

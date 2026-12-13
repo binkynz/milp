@@ -123,6 +123,8 @@ struct ClauseTracker {
     hub_undo_log: Vec<usize>,
     nogoods: Vec<Clause>,
     col_to_nogoods: Vec<Vec<(usize, i64)>>,
+    unit_nogood_queue: Vec<usize>,
+    in_unit_nogood_queue: Vec<bool>,
     nogood_seen: Vec<u64>,
     nogood_stamp: u64,
     open_heap: BinaryHeap<Reverse<HeapKey>>,
@@ -271,6 +273,18 @@ impl ClauseTracker {
             });
         }
 
+        frame.record(
+            clock::CounterFamily::Detection,
+            u64::try_from(
+                clauses
+                    .len()
+                    .saturating_mul(2)
+                    .saturating_add(ncols)
+                    .div_ceil(8)
+                    .max(1),
+            )
+            .unwrap_or(1),
+        );
         let col_total_deg: Vec<usize> = col_to_clauses.iter().map(Vec::len).collect();
         let mut col_couple_deg = col_total_deg.clone();
         let mut direct_span = vec![0_usize; ncols];
@@ -453,6 +467,10 @@ impl ClauseTracker {
         }
 
         let num_clauses = clauses.len();
+        frame.record(
+            clock::CounterFamily::Scan,
+            u64::try_from(num_clauses.div_ceil(8).max(1)).unwrap_or(1),
+        );
         Some(Self {
             clauses,
             clause_tie_inv,
@@ -467,6 +485,8 @@ impl ClauseTracker {
             hub_undo_log: Vec::new(),
             nogoods: Vec::new(),
             col_to_nogoods: vec![Vec::new(); ncols],
+            unit_nogood_queue: Vec::new(),
+            in_unit_nogood_queue: Vec::new(),
             nogood_seen: vec![0; ncols],
             nogood_stamp: 0,
             open_heap,
@@ -476,6 +496,19 @@ impl ClauseTracker {
             undo_log: Vec::new(),
             synced_entries: 0,
         })
+    }
+
+    fn push_unit_nogood_if_due(&mut self, nid: usize) {
+        if self
+            .nogoods
+            .get(nid)
+            .is_some_and(|ng| ng.true_count == 0 && ng.open_count == 1)
+            && let Some(flag) = self.in_unit_nogood_queue.get_mut(nid)
+            && !*flag
+        {
+            *flag = true;
+            self.unit_nogood_queue.push(nid);
+        }
     }
 
     fn undo_mark(&self) -> (usize, usize, usize) {
@@ -527,14 +560,26 @@ impl ClauseTracker {
                 if let Some(prev_val) = prev
                     && let Some(ng_list) = self.col_to_nogoods.get(col)
                 {
-                    for &(nid, true_val) in ng_list {
-                        if let Some(ng) = self.nogoods.get_mut(nid) {
+                    let len = ng_list.len();
+                    for idx in 0..len {
+                        let Some(&(nid, true_val)) =
+                            self.col_to_nogoods.get(col).and_then(|l| l.get(idx))
+                        else {
+                            continue;
+                        };
+                        let become_unit = if let Some(ng) = self.nogoods.get_mut(nid) {
                             ng.open_count = ng.open_count.saturating_add(1);
                             if prev_val == true_val {
                                 ng.true_count = ng.true_count.saturating_sub(1);
                             } else {
                                 ng.false_count = ng.false_count.saturating_sub(1);
                             }
+                            ng.true_count == 0 && ng.open_count == 1
+                        } else {
+                            false
+                        };
+                        if become_unit {
+                            self.push_unit_nogood_if_due(nid);
                         }
                     }
                 }
@@ -543,7 +588,17 @@ impl ClauseTracker {
         self.synced_entries = trail_len;
     }
 
-    fn reset_states_from_trail(&mut self, trail_state: &trail::Trail) {
+    fn reset_states_from_trail(&mut self, trail_state: &trail::Trail, clock: &mut clock::DetClock) {
+        let work_ops = self
+            .clauses
+            .len()
+            .saturating_mul(2)
+            .saturating_add(self.nogoods.len())
+            .saturating_add(trail_state.boxes().len());
+        clock.record(
+            clock::CounterFamily::Scan,
+            u64::try_from(work_ops.div_ceil(8).max(1)).unwrap_or(1),
+        );
         self.lit_state.fill(None);
         self.lit_undo.clear();
         for cl in &mut self.clauses {
@@ -551,10 +606,19 @@ impl ClauseTracker {
             cl.false_count = 0;
             cl.open_count = cl.lits.len();
         }
-        for ng in &mut self.nogoods {
+        self.unit_nogood_queue.clear();
+        self.in_unit_nogood_queue.fill(false);
+        for (nid, ng) in self.nogoods.iter_mut().enumerate() {
             ng.true_count = 0;
             ng.false_count = 0;
             ng.open_count = ng.lits.len();
+            if ng.open_count == 1
+                && let Some(flag) = self.in_unit_nogood_queue.get_mut(nid)
+                && !*flag
+            {
+                *flag = true;
+                self.unit_nogood_queue.push(nid);
+            }
         }
         self.open_heap.clear();
         self.covered_heap.clear();
@@ -818,18 +882,28 @@ impl ClauseTracker {
             }
         }
 
-        if let Some(ng_list) = self.col_to_nogoods.get(col) {
-            for &(nid, true_val) in ng_list {
-                if let Some(ng) = self.nogoods.get_mut(nid) {
+        if let Some(ng_len) = self.col_to_nogoods.get(col).map(Vec::len) {
+            for idx in 0..ng_len {
+                let Some(&(nid, true_val)) = self.col_to_nogoods.get(col).and_then(|l| l.get(idx))
+                else {
+                    continue;
+                };
+                let (conflict, become_unit) = if let Some(ng) = self.nogoods.get_mut(nid) {
                     ng.open_count = ng.open_count.saturating_sub(1);
                     if val == true_val {
                         ng.true_count = ng.true_count.saturating_add(1);
                     } else {
                         ng.false_count = ng.false_count.saturating_add(1);
                     }
-                    if ng.is_conflict() {
-                        return false;
-                    }
+                    (ng.is_conflict(), ng.true_count == 0 && ng.open_count == 1)
+                } else {
+                    (false, false)
+                };
+                if conflict {
+                    return false;
+                }
+                if become_unit {
+                    self.push_unit_nogood_if_due(nid);
                 }
             }
         }
@@ -894,6 +968,8 @@ impl ClauseTracker {
             false_count,
             open_count,
         });
+        self.in_unit_nogood_queue.push(false);
+        self.push_unit_nogood_if_due(nid);
     }
 
     fn uncovered_hub_span(&self, hub_col: usize) -> usize {
@@ -911,14 +987,21 @@ impl ClauseTracker {
             .count()
     }
 
-    fn find_unit_nogood(&self) -> Option<(usize, i64)> {
-        for ng in &self.nogoods {
-            if ng.true_count == 0 && ng.open_count == 1 {
-                for lit in &ng.lits {
-                    if self.lit_state.get(lit.col).copied().flatten().is_none() {
-                        return Some((lit.col, lit.true_val));
-                    }
-                }
+    fn find_unit_nogood(&mut self) -> Option<(usize, i64)> {
+        while let Some(&nid) = self.unit_nogood_queue.last() {
+            if let Some(ng) = self.nogoods.get(nid)
+                && ng.true_count == 0
+                && ng.open_count == 1
+                && let Some(unit) = ng
+                    .lits
+                    .iter()
+                    .find(|lit| self.lit_state.get(lit.col).copied().flatten().is_none())
+            {
+                return Some((unit.col, unit.true_val));
+            }
+            let _ = self.unit_nogood_queue.pop();
+            if let Some(flag) = self.in_unit_nogood_queue.get_mut(nid) {
+                *flag = false;
             }
         }
         None
@@ -949,7 +1032,7 @@ impl ClauseTracker {
     ) -> bool {
         let entries = trail_state.entries();
         if self.synced_entries > entries.len() {
-            self.reset_states_from_trail(trail_state);
+            self.reset_states_from_trail(trail_state, frame.clock_mut());
             return true;
         }
 
@@ -1158,12 +1241,12 @@ pub(crate) fn run_rapid_clique_in_suite(
 
     let cfg = opts.cfg;
     let slot = heur::ledger::RuleFamily::RapidClique.slot();
-    let target = verify::CompletionTarget {
-        source: heur::CandidateSource::Rounding,
+    let target = verify::CompletionTarget::new(
+        heur::CandidateSource::Rounding,
         slot,
-        defer_completion: opts.defer_completion,
-        active_slot: opts.active_slot,
-    };
+        opts.defer_completion,
+        opts.active_slot,
+    );
     let owned_st;
     let st = match st_opt {
         Some(existing) => existing,
@@ -1237,7 +1320,7 @@ pub(crate) fn run_rapid_clique_in_suite(
         }
         let mut cur_trail = base_trail.clone();
         prop.rollback_to(base_prop_mark);
-        tracker.reset_states_from_trail(&cur_trail);
+        tracker.reset_states_from_trail(&cur_trail, clock);
 
         let mut best_partial: Option<PartialSnapshot> = None;
         let mut leaf_cand: Option<heur::PrimalCandidate> = None;
@@ -1335,6 +1418,10 @@ fn seed_and_sweep_boxes(
     clock: &mut clock::DetClock,
 ) -> (Vec<i64>, bool) {
     let ncols = km.num_cols();
+    clock.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(ncols.div_ceil(8).max(1)).unwrap_or(1),
+    );
     let mut vals = vec![0_i64; ncols];
     for (idx, spec) in km.columns().iter().enumerate() {
         let Some(cbox) = boxes.get(idx) else {
@@ -2354,6 +2441,46 @@ mod tests {
                     "rapid_clique failed for ({items}x{groups}, K={k_cap}, perm={perm_mode})"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn incremental_unit_nogood_queue_finds_unit_and_clears_across_rollback() {
+        for &count in &[4_usize, 32, 256] {
+            let mut b = problem::builder::Builder::new();
+            let x = b.add_binary().expect("x");
+            let y = b.add_binary().expect("y");
+            b.add_linear(
+                [(x, 1_i64), (y, 1_i64)],
+                problem::scalar::LinearRange::ge(1_i64),
+                problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+            )
+            .expect("lin");
+            let prob = b.build().expect("prob");
+            let km = model::Model::from_problem(&prob).expect("km");
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+            let st = crate::kernel::structure::Structure::extract_from_model(&km, &mut clk);
+            let mut frame = clk.push_frame(clock::QuantizedCap::from_ticks(10_000));
+            let mut tracker =
+                super::ClauseTracker::build(&km, &st, &mut frame).expect("tracker built");
+
+            for _ in 0..count {
+                tracker.add_nogood(&[(0, 1), (1, 1)], &mut frame);
+            }
+            assert_eq!(tracker.find_unit_nogood(), None);
+
+            let mark = tracker.undo_mark();
+            assert!(tracker.assign_col(0, 1));
+            assert_eq!(tracker.find_unit_nogood(), Some((1, 0)));
+
+            tracker.rollback_to_undo(mark, 0);
+            assert_eq!(tracker.find_unit_nogood(), None);
+
+            let fresh_trail = trail::Trail::from_model(&km);
+            tracker.reset_states_from_trail(&fresh_trail, frame.clock_mut());
+            assert_eq!(tracker.find_unit_nogood(), None);
+            let _ = frame.finish();
         }
     }
 }

@@ -70,6 +70,10 @@ impl SparseGraph {
         let mut clique_members = Vec::new();
         let mut out_degree = vec![0_u32; ncols];
         let obj_coeffs = verify::objective_coeffs_i64_at(km, active_slot);
+        frame.record(
+            clock::CounterFamily::Scan,
+            verify::objective_coeffs_ops(km, active_slot),
+        );
 
         for (slot, spec) in cols.iter().enumerate() {
             if frame.is_expired() {
@@ -388,12 +392,12 @@ pub(crate) fn run_dep_graph_in_suite(
 
     let cfg = opts.cfg;
     let slot = heur::ledger::RuleFamily::DepGraph.slot();
-    let target = verify::CompletionTarget {
-        source: heur::CandidateSource::Rounding,
+    let target = verify::CompletionTarget::new(
+        heur::CandidateSource::Rounding,
         slot,
-        defer_completion: opts.defer_completion,
-        active_slot: opts.active_slot,
-    };
+        opts.defer_completion,
+        opts.active_slot,
+    );
     let owned_st;
     let st = match st_opt {
         Some(existing) => existing,
@@ -481,6 +485,10 @@ pub(crate) fn run_dep_graph_in_suite(
         }
 
         let mut cursor = TrailSyncCursor::new(ncols, &graph);
+        clock.record(
+            clock::CounterFamily::Scan,
+            u64::try_from(ncols.div_ceil(8).max(1)).unwrap_or(1),
+        );
         let use_buckets = restart >= 1;
         let mut heap: BinaryHeap<Reverse<(u32, i64, usize)>> = BinaryHeap::new();
         let mut buckets = DegreeBuckets::new(ncols);
@@ -502,6 +510,7 @@ pub(crate) fn run_dep_graph_in_suite(
                 if pass_frame.is_expired() {
                     break;
                 }
+                pass_frame.record(clock::CounterFamily::Scan, 1);
                 if cursor.is_fixed_binary.get(c).copied().unwrap_or(false) {
                     continue;
                 }
@@ -640,6 +649,10 @@ pub(crate) fn run_dep_graph_in_suite(
             continue;
         }
 
+        clock.record(
+            clock::CounterFamily::Scan,
+            u64::try_from(ncols.div_ceil(8).max(1)).unwrap_or(1),
+        );
         let mut cand_vals = vec![0_i64; ncols];
         for (slot_idx, spec) in km.columns().iter().enumerate() {
             let Some(cbox) = cur_trail.box_of(spec.id) else {

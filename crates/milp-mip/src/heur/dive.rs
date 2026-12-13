@@ -25,9 +25,6 @@ use crate::{branch, heur, policy};
 /// Fewest LP re-solves a dive plans for; also the tree scheduler's smallest useful dive.
 pub(crate) const MIN_USEFUL_LP_STEPS: usize = 4;
 
-/// Percent of a dive frame reserved for deferred continuous completion on mixed models.
-pub(crate) const DEFERRED_COMPLETION_RESERVE_PERCENT: u64 = 15;
-
 /// Steps a dive plans its fixing batches over: `dive_max_depth`, or `64` when unset.
 #[must_use]
 pub(crate) fn planning_depth(heur_policy: &policy::HeurPolicy) -> usize {
@@ -344,7 +341,7 @@ fn run_dive_with_session(
     {
         let _ = lp.load_basis_or_adapt(basis_state);
     }
-    let dive_pivots = u32::try_from(ncols).unwrap_or(u32::MAX).clamp(512, 4_096);
+    let dive_pivots = u32::try_from(ncols).unwrap_or(u32::MAX).max(512);
     let pivots_cap = lp_policy.max_node_pivots.get().min(dive_pivots);
     let frame_wu = cfg.frame_budget_sub_ticks.map_or_else(
         || clock::DetClock::sub_ticks_to_work_units(lp_policy.node_work_cap.sub_ticks()),
@@ -403,10 +400,7 @@ fn run_dive_with_session(
         .map_or(problem::objective::LevelId::new(0), |l| l.id);
 
     if relaxation.is_none() || opts.local_boxes.is_some() {
-        let init_prop_wu = u64::try_from(ncols / 2)
-            .unwrap_or(u64::MAX)
-            .clamp(256, 2_048);
-        let init_prop_cap = clock::DetClock::work_units_to_sub_ticks(init_prop_wu);
+        let init_prop_cap = verify::initial_propagation_cap_sub_ticks(clock, km);
         let mut pframe = clock.push_frame_sub_ticks(init_prop_cap.max(1));
         let init_out = prop.propagate(&mut cur_trail, st, level_id, None, pframe.clock_mut());
         let _ = pframe.finish();
@@ -468,6 +462,10 @@ fn run_dive_with_session(
                 let obj = if objective_approx.is_finite() {
                     objective_approx
                 } else {
+                    clock.record(
+                        clock::CounterFamily::Scan,
+                        u64::try_from(obj_coeffs.len().div_ceil(8).max(1)).unwrap_or(1),
+                    );
                     obj_dot(&obj_coeffs, &primal)
                 };
                 if lp_cutoff.is_some_and(|cut| obj > (cut as f64) + 1e-6) {
@@ -502,19 +500,16 @@ fn run_dive_with_session(
     };
     let mut batch_cap = explicit_batch_cap;
     let mut backtracks_left = cfg.max_backtracks;
-    let mixed_split = if opts.defer_completion {
-        cfg.frame_budget_sub_ticks
-            .filter(|&total| total > 0)
-            .map(|total| {
-                let reserve =
-                    (total.saturating_mul(DEFERRED_COMPLETION_RESERVE_PERCENT) / 100).max(1);
-                let search_cap = total.saturating_sub(reserve).max(1);
-
-                (search_cap, reserve)
-            })
-    } else {
-        suite::split_mixed_integer_frame_budget(km, lp_policy, cfg.frame_budget_sub_ticks)
-    };
+    let mixed_split = (!opts.defer_completion)
+        .then(|| {
+            suite::split_mixed_integer_frame_budget_with_hint(
+                km,
+                lp_policy,
+                cfg.frame_budget_sub_ticks,
+                cfg.lp_cost_hint_sub_ticks,
+            )
+        })
+        .flatten();
     let search_rem = mixed_split.map(|(search_cap, _)| {
         search_cap.saturating_sub(clock.spent_sub_ticks().saturating_sub(frame_start))
     });
@@ -531,12 +526,12 @@ fn run_dive_with_session(
         })
         .max(1);
     let mut early_outcome: Option<verify::RuleOutcome> = None;
-    let target = verify::CompletionTarget {
-        source: heur::CandidateSource::Diving,
+    let target = verify::CompletionTarget::new(
+        heur::CandidateSource::Diving,
         slot,
-        defer_completion: opts.defer_completion,
-        active_slot: opts.active_slot,
-    };
+        opts.defer_completion,
+        opts.active_slot,
+    );
 
     if search_rem != Some(0) {
         let search_start = clock.spent_sub_ticks();
@@ -661,6 +656,10 @@ fn run_dive_with_session(
                             let next_obj = if objective_approx.is_finite() {
                                 objective_approx
                             } else {
+                                s_clk.record(
+                                    clock::CounterFamily::Scan,
+                                    u64::try_from(obj_coeffs.len().div_ceil(8).max(1)).unwrap_or(1),
+                                );
                                 obj_dot(&obj_coeffs, &primal)
                             };
                             if lp_cutoff.is_none_or(|cut| next_obj <= (cut as f64) + 1e-6) {
@@ -789,6 +788,10 @@ fn run_dive_with_session(
                             let next_obj = if objective_approx.is_finite() {
                                 objective_approx
                             } else {
+                                s_clk.record(
+                                    clock::CounterFamily::Scan,
+                                    u64::try_from(obj_coeffs.len().div_ceil(8).max(1)).unwrap_or(1),
+                                );
                                 obj_dot(&obj_coeffs, &primal)
                             };
                             if lp_cutoff.is_none_or(|cut| next_obj <= (cut as f64) + 1e-6) {
@@ -958,9 +961,7 @@ fn propagate_dive_step(
     s_clk_rem: u64,
     s_clk: &mut clock::DetClock,
 ) -> bool {
-    let step_prop_cap = (s_clk_rem / 16)
-        .min(clock::DetClock::work_units_to_sub_ticks(2_048))
-        .max(1);
+    let step_prop_cap = (s_clk_rem / 16).max(1);
     let mut pframe = s_clk.push_frame_sub_ticks(step_prop_cap);
     let prop_out = prop.propagate(cur_trail, st, level_id, None, pframe.clock_mut());
     let _ = pframe.finish();
@@ -1647,7 +1648,12 @@ fn round_values_from_trail(
     km: &model::Model,
     trail_state: &trail::Trail,
     primal: &[f64],
+    clock: &mut clock::DetClock,
 ) -> Vec<i64> {
+    clock.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(km.num_cols().div_ceil(8).max(1)).unwrap_or(1),
+    );
     km.columns()
         .iter()
         .enumerate()
@@ -1691,7 +1697,8 @@ fn tail_complete(
             inp.cancel,
             &mut frame,
         );
-        let mut rounded = round_values_from_trail(inp.km, &work_trail, inp.primal);
+        let mut rounded =
+            round_values_from_trail(inp.km, &work_trail, inp.primal, frame.clock_mut());
         if !frame.is_expired()
             && let Some(mut inc) = row_eval::IncrementalRows::from_model_widened_continuous(
                 inp.km, &rounded, &mut frame,
@@ -1715,7 +1722,7 @@ fn tail_complete(
         }
         rounded
     } else {
-        round_values_from_trail(inp.km, inp.cur_trail, inp.primal)
+        round_values_from_trail(inp.km, inp.cur_trail, inp.primal, clock)
     };
 
     if clock.is_frame_expired() && !inp.target.defer_completion {
@@ -2455,12 +2462,12 @@ mod tests {
             primal: &primal,
             obj_i64: &obj_i64,
             lp_policy: &lp_pol,
-            target: crate::heur::verify::CompletionTarget {
-                source: crate::heur::CandidateSource::Diving,
-                slot: ledger::RuleFamily::Dive(ledger::DiveArm::Fractional).slot(),
-                defer_completion: false,
-                active_slot: 0,
-            },
+            target: crate::heur::verify::CompletionTarget::new(
+                crate::heur::CandidateSource::Diving,
+                ledger::RuleFamily::Dive(ledger::DiveArm::Fractional).slot(),
+                false,
+                0,
+            ),
             sweep_cap: None,
             cancel: None,
         };

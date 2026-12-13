@@ -38,16 +38,18 @@ pub(crate) struct SetCoverSuiteOpts<'a> {
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SetCoverConfig {
-    /// Maximum Lagrangian subgradient multiplier updates per invocation.
+    /// Maximum Lagrangian subgradient multiplier updates per invocation (`usize::MAX` defers to `DetClock` / step decay).
+    #[deprecated(note = "governed by DetClock budget and subgradient step decay")]
     pub max_subgradient_iters: usize,
     /// Minimum number of extracted covering/partition rows to activate search.
     pub min_cover_rows: usize,
 }
 
 impl Default for SetCoverConfig {
+    #[allow(deprecated)]
     fn default() -> Self {
         Self {
-            max_subgradient_iters: 24,
+            max_subgradient_iters: usize::MAX,
             min_cover_rows: 1,
         }
     }
@@ -436,6 +438,10 @@ impl CoverModel {
         if n_cov == 0 {
             return None;
         }
+        frame.record(
+            clock::CounterFamily::Detection,
+            u64::try_from(n_cov.saturating_add(ncols).div_ceil(8).max(1)).unwrap_or(1),
+        );
 
         let mut col_to_local = vec![None; ncols];
         for (local, &orig) in cover_cols.iter().enumerate() {
@@ -524,6 +530,15 @@ impl CoverModel {
                 cap: rp.cap,
             });
         }
+        let csr_ops: usize = cover_rows
+            .iter()
+            .map(|r| r.terms.len().max(1))
+            .sum::<usize>()
+            .saturating_add(pack_rows.iter().map(|p| p.terms.len().max(1)).sum());
+        frame.record(
+            clock::CounterFamily::Scan,
+            u64::try_from(csr_ops.div_ceil(8).max(1)).unwrap_or(1),
+        );
 
         Some(Self {
             cover_cols,
@@ -1009,6 +1024,18 @@ fn run_greedy_and_prune(
     let mut cov_sum = vec![0_i64; m_cov];
     let mut rem_def = vec![0_i64; m_cov];
     let mut uncovered_count = 0_usize;
+    let init_ops: usize = model
+        .cover_rows
+        .iter()
+        .map(|r| r.terms.len().max(1))
+        .sum::<usize>()
+        .saturating_mul(3)
+        .saturating_add(n_cov.saturating_mul(2))
+        .saturating_add(m_pack);
+    frame.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(init_ops.div_ceil(8).max(1)).unwrap_or(1),
+    );
 
     for (r_idx, r_spec) in model.cover_rows.iter().enumerate() {
         let mut init_cov = 0_i64;
@@ -1603,6 +1630,17 @@ fn run_lagrangian_cover_search(
         };
 
     let (mut lambda, mut mu) = initialize_multipliers(model);
+    let init_mult_ops = model
+        .cover_rows
+        .iter()
+        .map(|r| r.terms.len().max(1))
+        .sum::<usize>()
+        .saturating_mul(2)
+        .saturating_add(model.cover_rows.len().saturating_mul(4));
+    frame.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(init_mult_ops.div_ceil(8).max(1)).unwrap_or(1),
+    );
     let mut rc = model.costs.clone();
     let has_dual_guidance = model
         .cover_row_duals
@@ -1737,6 +1775,9 @@ fn run_lagrangian_cover_search(
             if no_lb_improve >= 8 {
                 step_scale *= 0.5;
                 no_lb_improve = 0;
+                if step_scale <= 1e-4 {
+                    break;
+                }
             }
         }
 
@@ -1933,7 +1974,7 @@ fn finalize_cover_solution(
                     .levels()
                     .get(ctx.target.active_slot)
                     .map_or(problem::objective::LevelId::new(0), |l| l.id);
-                let prop_cap = clock::DetClock::work_units_to_sub_ticks(8_192);
+                let prop_cap = verify::initial_propagation_cap_sub_ticks(clock, km);
                 let mut pframe = clock.push_frame_sub_ticks(prop_cap);
                 let prop_out = prop.propagate(&mut t_trail, st, level_id, None, pframe.clock_mut());
                 let _ = pframe.finish();
@@ -1954,7 +1995,11 @@ fn finalize_cover_solution(
         }
         if !verify::pure_integer_rows_satisfied(km, &full_vals, clock) {
             let boxes = sweep_boxes.as_deref().unwrap_or_else(|| base_trail.boxes());
-            let sweep_cap = clock::DetClock::work_units_to_sub_ticks(8_192);
+            let nnz_wu = u64::try_from(km.total_nnz().max(1))
+                .unwrap_or(u64::MAX)
+                .saturating_mul(4)
+                .max(4_096);
+            let sweep_cap = clock::DetClock::work_units_to_sub_ticks(nnz_wu);
             let mut sframe = clock.push_frame_sub_ticks(sweep_cap);
             if let Some(mut inc) = row_eval::IncrementalRows::from_model_widened_continuous(
                 km,
@@ -2016,12 +2061,12 @@ pub(crate) fn run_set_cover_in_suite(
         return Ok(verify::RuleOutcome::None);
     }
 
-    let target = verify::CompletionTarget {
-        source: heur::CandidateSource::Rounding,
-        slot: heur::ledger::RuleFamily::SetCover.slot(),
-        defer_completion: opts.defer_completion,
-        active_slot: opts.active_slot,
-    };
+    let target = verify::CompletionTarget::new(
+        heur::CandidateSource::Rounding,
+        heur::ledger::RuleFamily::SetCover.slot(),
+        opts.defer_completion,
+        opts.active_slot,
+    );
     let owned_st;
     let st = match st_opt {
         Some(existing) => existing,
@@ -2074,6 +2119,7 @@ pub(crate) fn run_set_cover_in_suite(
         let mut search_frame = clock.push_frame(clock::QuantizedCap::from_sub_ticks(u64::MAX / 4));
         let sols = run_lagrangian_cover_search(
             &cover,
+            #[allow(deprecated)]
             opts.cfg.max_subgradient_iters,
             &mut rng,
             &mut search_frame,
@@ -2134,7 +2180,7 @@ fn finalize_ranked_solutions(
         return Ok(verify::RuleOutcome::Candidate(cand));
     }
     if !skeletons.is_empty() {
-        verify::rank_skeletons_by_int_obj(fctx.km, active_slot, &mut skeletons);
+        verify::rank_skeletons_by_int_obj(fctx.km, active_slot, &mut skeletons, clock);
         return Ok(verify::RuleOutcome::PendingSkeletons(skeletons));
     }
 
@@ -2543,12 +2589,12 @@ mod tests {
             has_relaxation: false,
             local_boxes: None,
             lp_policy: &lp_pol,
-            target: crate::heur::verify::CompletionTarget {
-                source: crate::heur::CandidateSource::Rounding,
-                slot: crate::heur::ledger::RuleFamily::SetCover.slot(),
-                defer_completion: false,
-                active_slot: 0,
-            },
+            target: crate::heur::verify::CompletionTarget::new(
+                crate::heur::CandidateSource::Rounding,
+                crate::heur::ledger::RuleFamily::SetCover.slot(),
+                false,
+                0,
+            ),
             cancel: None,
         };
 
