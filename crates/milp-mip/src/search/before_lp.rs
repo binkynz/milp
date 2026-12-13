@@ -14,16 +14,19 @@
 //!
 //! The sequential phase stops at the first verified incumbent. Every stage owns its own
 //! size-relative limit ([`policy::PreLpStageLimit`], affine in nonzeros and integer
-//! columns), split evenly across the stage's jobs and charged honestly to the
-//! deterministic clock; the optional root stage cap (a policy constant) is split evenly
-//! into every job's budget frame. There is no fixed pre-LP ceiling and no shaping by the
-//! remaining budget: the global work limit never sizes a stage or a job. It only acts as a
-//! stop, both as a stop frame around each job (which ends work at the limit but is invisible
-//! to the job's planning, see `clock::DetClock::push_stop_frame_sub_ticks`) and as a check
-//! after each job in canonical order. Once the cumulative work reaches the limit no further
-//! candidate is verified, because it was discovered past the limit, and no later stage runs.
-//! Everything the pipeline emits before the limit is therefore identical under any larger
-//! limit (strict prefix determinism).
+//! columns), and [`policy::BeforeLpGatePolicy::total_work_cap`] bounds the combined pre-LP
+//! pipeline in deterministic model-local work units (scaling stages proportionally whenever
+//! the unscaled sum exceeds the ceiling) so huge-nonzero models never starve the root LP.
+//! Each stage splits its limit evenly across its jobs and charges honestly to the
+//! deterministic clock; the optional root stage cap (a policy constant) combines with the
+//! model-local ceiling to bound the whole pre-LP pipeline without shaping by remaining
+//! global work. The global work limit never sizes a stage or a job: it only acts as a
+//! stop frame around each job (invisible to the job's planning, see
+//! `clock::DetClock::push_stop_frame_sub_ticks`) and as a check after each job in canonical
+//! order. Once the cumulative work reaches the limit no further candidate is verified,
+//! because it was discovered past the limit, and no later stage runs. Everything the
+//! pipeline emits before the limit is therefore identical under any larger limit (strict
+//! prefix determinism).
 //!
 //! With several workers, the jobs of one stage run concurrently from the same stage-start
 //! seed, merge at a barrier in canonical job order, and the global clock advances by the
@@ -114,6 +117,7 @@ impl PreLpStagePlan {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PreLpPlan {
     pub(crate) propagation_sub_ticks: u64,
+    pub(crate) total_cap_sub_ticks: u64,
     pub(crate) stages: [PreLpStagePlan; 4],
     pub(crate) race_workers: usize,
 }
@@ -190,16 +194,47 @@ impl BeforeLpGate {
         }
 
         let nnz = u64::try_from(km.total_nnz()).unwrap_or(u64::MAX);
+        let raw_prop = gate_policy.propagation.sub_ticks(nnz, integers).max(1);
+        let raw_stage_sum = PreLpStage::CANONICAL
+            .iter()
+            .map(|stage| stage.limit(gate_policy).sub_ticks(nnz, integers).max(1))
+            .fold(0_u64, u64::saturating_add);
+        let policy_cap_sub_ticks = gate_policy.total_work_cap.sub_ticks().max(1);
+        let raw_sum = raw_prop.saturating_add(raw_stage_sum);
+        let headroom_allowance = if km.has_continuous_columns() {
+            clock::DetClock::work_units_to_sub_ticks(suite::SIBLING_COMPLETION_MIN_WU)
+                .saturating_mul(2)
+        } else {
+            0
+        };
+        let total_cap_sub_ticks = raw_sum
+            .saturating_add(headroom_allowance)
+            .min(policy_cap_sub_ticks)
+            .max(1);
+        let scale_limit = |raw: u64| -> u64 {
+            if raw_sum <= policy_cap_sub_ticks {
+                raw
+            } else {
+                u64::try_from(
+                    u128::from(raw).saturating_mul(u128::from(policy_cap_sub_ticks))
+                        / u128::from(raw_sum),
+                )
+                .unwrap_or(1)
+                .max(1)
+            }
+        };
+        let propagation_sub_ticks = scale_limit(raw_prop);
         let stages = PreLpStage::CANONICAL.map(|stage| PreLpStagePlan {
             stage,
-            limit_sub_ticks: stage.limit(gate_policy).sub_ticks(nnz, integers).max(1),
+            limit_sub_ticks: scale_limit(stage.limit(gate_policy).sub_ticks(nnz, integers).max(1)),
         });
         let race_workers = available_workers
             .min(usize::from(gate_policy.max_race_workers.get()))
             .max(1);
 
         GateDecision::Run(PreLpPlan {
-            propagation_sub_ticks: gate_policy.propagation.sub_ticks(nnz, integers).max(1),
+            propagation_sub_ticks,
+            total_cap_sub_ticks,
             stages,
             race_workers,
         })
@@ -234,9 +269,15 @@ impl BeforeLpGate {
             prop.setup_ops()
                 .saturating_add(heur::verify::trail_setup_ops(km, None)),
         );
+        let effective_outer_cap = Some(
+            req.outer_cap_sub_ticks
+                .map_or(plan.total_cap_sub_ticks, |cap| {
+                    cap.min(plan.total_cap_sub_ticks)
+                }),
+        );
         let prop_cap = clip_to_budget(
             plan.propagation_sub_ticks,
-            outer_remaining(req.outer_cap_sub_ticks, main_clk.spent_sub_ticks()),
+            outer_remaining(effective_outer_cap, main_clk.spent_sub_ticks()),
         );
         let (prop_res, implied_fixings) = {
             let mut frame = main_clk.push_bounded_frame_sub_ticks(
@@ -284,23 +325,32 @@ impl BeforeLpGate {
         }
 
         let mut seed: Option<Arc<[i64]>> = None;
-        for stage_plan in plan.stages {
+        for (stage_idx, stage_plan) in plan.stages.into_iter().enumerate() {
             if let clock::CheckOutcome::Stop(_) =
                 search::check_budget(mip_policy, global_clock, cancel)
             {
                 break;
             }
-            if outer_remaining(req.outer_cap_sub_ticks, pipeline_spent) == Some(0) {
+            if outer_remaining(effective_outer_cap, pipeline_spent) == Some(0) {
                 break;
             }
+            let later_reserved_sub_ticks =
+                plan.stages
+                    .get(stage_idx.saturating_add(1)..)
+                    .map_or(0, |rest| {
+                        rest.iter()
+                            .map(|s| s.limit_sub_ticks)
+                            .fold(0_u64, u64::saturating_add)
+                    });
             let stage_req = StageRunRequest {
                 ctx: req.ctx,
                 mip_policy,
                 execution: req.execution,
                 plan: &plan,
                 stage_plan,
+                later_reserved_sub_ticks,
                 seed: seed.clone(),
-                outer_cap_sub_ticks: req.outer_cap_sub_ticks,
+                outer_cap_sub_ticks: effective_outer_cap,
                 exact_held: req.exact_held,
                 cancel,
             };
@@ -345,6 +395,7 @@ struct StageRunRequest<'a> {
     execution: &'a exec::Execution,
     plan: &'a PreLpPlan,
     stage_plan: PreLpStagePlan,
+    later_reserved_sub_ticks: u64,
     seed: Option<Arc<[i64]>>,
     outer_cap_sub_ticks: Option<u64>,
     exact_held: &'a [number::Rational],
@@ -395,15 +446,33 @@ fn run_stage(
     };
 
     // Every job's budget frame is fixed at stage start from the plan and an even split of the
-    // remaining outer (root stage) cap, so the sequential and concurrent schedules hand each
-    // job identical budgets and the stage as a whole never overshoots the outer cap. Neither
-    // input depends on the global work limit: that limit only enters as a stop frame (invisible
-    // to every planning decision inside the job) and as the post-job check below, so what a
-    // job does before the limit is identical under any larger limit.
+    // stage's share of the remaining outer cap (preserving `later_reserved_sub_ticks` for
+    // subsequent stages when slack covers the remaining plan, or apportioning smoothly under a
+    // tight cap), so sequential and concurrent schedules hand each job identical budgets and early
+    // stages never consume later stages' shares via completion headroom. Neither input depends on
+    // the global work limit: that limit only enters as a stop frame (invisible to every planning
+    // decision inside the job) and as the post-job check below, so what a job does before the
+    // limit is identical under any larger limit.
     let job_count_u64 = u64::try_from(jobs.len()).unwrap_or(1).max(1);
+    let stage_outer_rem = outer_remaining(req.outer_cap_sub_ticks, *pipeline_spent).map(|rem| {
+        let rem_limits = req
+            .stage_plan
+            .limit_sub_ticks
+            .saturating_add(req.later_reserved_sub_ticks);
+        if rem >= rem_limits {
+            rem.saturating_sub(req.later_reserved_sub_ticks)
+        } else {
+            u64::try_from(
+                u128::from(rem).saturating_mul(u128::from(req.stage_plan.limit_sub_ticks))
+                    / u128::from(rem_limits.max(1)),
+            )
+            .unwrap_or(rem)
+            .max(1)
+        }
+    });
     let frame_cap = clip_to_budget(
         job_spec.frame_sub_ticks,
-        outer_remaining(req.outer_cap_sub_ticks, *pipeline_spent).map(|rem| rem / job_count_u64),
+        stage_outer_rem.map(|rem| rem / job_count_u64),
     );
 
     if req.plan.race_workers <= 1 || jobs.len() <= 1 {
@@ -1621,6 +1690,139 @@ mod tests {
                     "{label}: 4-worker pre-LP pipeline must find feasible incumbent"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn total_work_cap_scales_stages_proportionally_across_size_ladder() {
+        // Parametric continuity: across small, medium, and large models (and across tight vs
+        // generous `total_work_cap` values), `BeforeLpGate::decide` never exceeds
+        // `total_work_cap`, preserves proportional stage shares (keeping `WalkRepair` dominant),
+        // and stays strictly invariant to worker count.
+        let gate = policy::BeforeLpGatePolicy {
+            total_work_cap: policy::DetBudget::from_ticks(128),
+            ..policy::BeforeLpGatePolicy::default()
+        };
+        let heur = policy::HeurPolicy::default();
+        let cap_sub = gate.total_work_cap.sub_ticks();
+
+        for (nrows, nbin, ncont) in [
+            (16_usize, 32_usize, 0_usize),
+            (120, 240, 60),
+            (600, 1_200, 300),
+            (2_400, 4_800, 1_200),
+        ] {
+            let km = model::Model::from_problem(&cover_model(nrows, nbin, ncont)).unwrap();
+            let before_lp::GateDecision::Run(p1) =
+                before_lp::BeforeLpGate::decide(&gate, &heur, &km, false, 1)
+            else {
+                panic!("expected plan");
+            };
+            let before_lp::GateDecision::Run(p4) =
+                before_lp::BeforeLpGate::decide(&gate, &heur, &km, false, 4)
+            else {
+                panic!("expected plan");
+            };
+            assert!(p1.total_cap_sub_ticks <= cap_sub);
+            assert_eq!(p1.total_cap_sub_ticks, p4.total_cap_sub_ticks);
+            assert_eq!(p1.stages, p4.stages);
+            assert_eq!(p1.propagation_sub_ticks, p4.propagation_sub_ticks);
+
+            let stage_sum: u64 = p1.stages.iter().map(|s| s.limit_sub_ticks).sum();
+            let total_planned = p1.propagation_sub_ticks.saturating_add(stage_sum);
+            assert!(
+                total_planned <= p1.total_cap_sub_ticks.saturating_add(8),
+                "{nrows}x{nbin}: planned {total_planned} exceeded cap {}",
+                p1.total_cap_sub_ticks
+            );
+            let walk_limit = p1
+                .stages
+                .iter()
+                .find(|s| s.stage == before_lp::PreLpStage::WalkRepair)
+                .map_or(0, |s| s.limit_sub_ticks);
+            assert!(walk_limit > 0);
+            if km.total_nnz() >= 1_000 {
+                assert!(
+                    walk_limit.saturating_mul(5) >= stage_sum.saturating_mul(2),
+                    "{nrows}x{nbin}: WalkRepair ({walk_limit}) must remain >= 40% of {stage_sum}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn total_work_cap_is_prefix_deterministic_across_global_work_limits() {
+        // Strict prefix determinism: varying `search.budgets.level_work_limit` across L, 2*L,
+        // and Unlimited (`None`) never alters `BeforeLpGate::decide` or pre-limit execution.
+        let base_policy = policy::MipPolicy {
+            search: policy::SearchPolicy {
+                before_lp_gate: policy::BeforeLpGatePolicy {
+                    total_work_cap: policy::DetBudget::from_ticks(64),
+                    ..policy::BeforeLpGatePolicy::default()
+                },
+                ..policy::SearchPolicy::default()
+            },
+            ..policy::MipPolicy::default()
+        };
+        let prob = build_cond_card_cover_level0_problem(60, 24, 2, 1);
+        let ctx = level_ctx(prob, &base_policy);
+        let km = &ctx.problems.kernel_model;
+
+        let wu = clock::DetClock::work_units_to_sub_ticks;
+        let limit_l = policy::DetBudget::from_sub_ticks(wu(16_384));
+        let limit_2l = policy::DetBudget::from_sub_ticks(wu(32_768));
+
+        let mut plans = Vec::new();
+        let mut outcomes = Vec::new();
+        for budget in [Some(limit_l), Some(limit_2l), None] {
+            let mut pol = base_policy;
+            pol.search.budgets.level_work_limit = budget;
+            let decision = before_lp::BeforeLpGate::decide(
+                &pol.search.before_lp_gate,
+                &pol.heur,
+                km,
+                false,
+                1,
+            );
+            let before_lp::GateDecision::Run(plan) = decision else {
+                panic!("gate must run");
+            };
+            plans.push(plan);
+
+            let mut g_clk = clock::GlobalClock::new(pol.execution.family_weights());
+            let exec = pool_execution(1);
+            let out = before_lp::BeforeLpGate::execute(
+                before_lp::BeforeLpExecRequest {
+                    ctx: &ctx,
+                    mip_policy: &pol,
+                    execution: &exec,
+                    decision,
+                    exact_held: &[],
+                    outer_cap_sub_ticks: None,
+                    cancel: None,
+                },
+                &mut g_clk,
+            )
+            .expect("gate executes");
+            let out_sched = replay_delta(&out.heur_delta);
+            let spent: u64 = crate::heur::RuleFamily::ALL
+                .iter()
+                .map(|r| out_sched.account(*r).work_spent_sub_ticks)
+                .sum();
+            assert!(spent <= plan.total_cap_sub_ticks);
+            outcomes.push((
+                g_clk.cumulative_sub_ticks(),
+                out.best_candidate.as_ref().map(|b| b.point.values.clone()),
+            ));
+        }
+
+        assert_eq!(plans.first(), plans.get(1));
+        assert_eq!(plans.first(), plans.get(2));
+        // On the 2*L and Unlimited runs (both above `total_work_cap`), outcomes are identical,
+        // and the L run spends at most L without altering the shared decision plan.
+        assert_eq!(outcomes.get(1), outcomes.get(2));
+        if let Some((spent_l, _)) = outcomes.first() {
+            assert!(*spent_l <= limit_l.sub_ticks().saturating_add(wu(4_096)));
         }
     }
 }

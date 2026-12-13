@@ -1263,12 +1263,12 @@ impl<'a> WalkSatState<'a> {
 
         let scaled_wu = u64::try_from(total)
             .unwrap_or(u64::MAX)
-            .saturating_mul(16)
+            .saturating_mul(4)
             .max(2_048);
         let base_cap = clock::DetClock::work_units_to_sub_ticks(scaled_wu);
         let gather_cap = frame
             .budget_remaining_sub_ticks()
-            .map_or(base_cap, |rem| (rem / 4).max(base_cap.min(rem / 2)))
+            .map_or(base_cap, |rem| base_cap.min((rem / 8).max(1)))
             .max(1);
         let mut escape_frame = frame.push_frame_sub_ticks(gather_cap);
         self.visited.reset();
@@ -1881,14 +1881,12 @@ impl<'a> WalkSatState<'a> {
     /// objective, so the point stays within any objective cutoff and the descent terminates
     /// (every probe is charged). Like the single-column polish, the two-opt descent runs in its
     fn polish_budget_cap(km: &model::Model, frame: &clock::ClockFrame<'_>) -> clock::QuantizedCap {
-        let nnz_wu = u64::try_from(km.total_nnz().max(1))
-            .unwrap_or(u64::MAX)
-            .saturating_mul(2);
+        let nnz_wu = u64::try_from(km.total_nnz().max(1)).unwrap_or(u64::MAX) / 4;
         let col_wu = u64::try_from(km.num_cols().max(1)).unwrap_or(u64::MAX) / 4;
         let scaled = clock::DetClock::work_units_to_sub_ticks(nnz_wu.max(col_wu).max(2_048));
         let cap_sub = frame
             .budget_remaining_sub_ticks()
-            .map_or(scaled, |rem| scaled.min((rem / 4).max(1)))
+            .map_or(scaled, |rem| scaled.min((rem / 8).max(1)))
             .max(1);
         clock::QuantizedCap::from_sub_ticks(cap_sub)
     }
@@ -2816,12 +2814,15 @@ fn run_walk_sat_pass_with_completion(
                         if frame.is_expired() {
                             break;
                         }
-                        let skel_sub = walk_sat_completion_cap_sub(
+                        let raw_skel_sub = walk_sat_completion_cap_sub(
                             km.total_nnz(),
                             ncols,
                             comp.lp_policy.node_work_cap.sub_ticks(),
                             ctx.cfg.lp_cost_hint_sub_ticks,
                         );
+                        let skel_sub = frame
+                            .budget_remaining_sub_ticks()
+                            .map_or(raw_skel_sub, |rem| raw_skel_sub.min((rem / 2).max(1)));
                         let target = verify::CompletionTarget::new(
                             comp.source,
                             comp.rule,
@@ -3442,7 +3443,7 @@ fn walk_completion_reserve_sub(
         cfg.lp_cost_hint_sub_ticks,
     );
 
-    Some(one_completion.min(total / 2).max(1))
+    Some(one_completion.min(total / 4).max(1))
 }
 
 /// Charges one dense pass over `len` entries directly on `clock` (see [`charge_dense_scan`]).
@@ -5962,7 +5963,7 @@ mod tests {
     }
 
     #[test]
-    fn walk_completion_reserve_is_one_priced_completion_bounded_by_half_frame() {
+    fn walk_completion_reserve_is_one_priced_completion_bounded_by_quarter_frame() {
         let lp_pol = policy::LpBridgePolicy::default();
         let wu = clock::DetClock::work_units_to_sub_ticks;
         for &n in &[1_usize, 4, 32, 256] {
@@ -5977,8 +5978,8 @@ mod tests {
                 let cfg = super::WalkSatConfig::default().with_frame_budget(Some(total));
                 let reserve =
                     super::walk_completion_reserve_sub(&km, &lp_pol, cfg).expect("mixed model");
-                assert_eq!(reserve, one.min(total / 2).max(1), "n={n} total={total}");
-                assert!(reserve <= total.max(2) / 2 + 1);
+                assert_eq!(reserve, one.min(total / 4).max(1), "n={n} total={total}");
+                assert!(reserve <= total.max(4) / 4 + 1);
                 // A measured LP cost replaces the size estimate.
                 let hinted = cfg.with_lp_cost_hint(Some(wu(100)));
                 let hinted_one = super::walk_sat_completion_cap_sub(
@@ -5989,7 +5990,7 @@ mod tests {
                 );
                 assert_eq!(
                     super::walk_completion_reserve_sub(&km, &lp_pol, hinted),
-                    Some(hinted_one.min(total / 2).max(1))
+                    Some(hinted_one.min(total / 4).max(1))
                 );
             }
             assert_eq!(
