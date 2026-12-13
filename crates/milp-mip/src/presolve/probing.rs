@@ -233,7 +233,7 @@ fn probe_candidate_slice(
             roi_base,
             slice_probes,
             slice_yield_score,
-            adaptive_roi,
+            opts.probing_roi,
         ) {
             break;
         }
@@ -1215,85 +1215,6 @@ fn apply_probing_aggregation(
         terms: vec![(probe_col, delta)],
     };
 
-    let inc_rows = ws.row_inc.get(t_idx).cloned().unwrap_or_default();
-    let mut pending_rewrites = Vec::new();
-    for r_idx in inc_rows {
-        let Some(row) = ws.rows.get(r_idx) else {
-            continue;
-        };
-        if !row.live {
-            continue;
-        }
-        clock.record(
-            clock::CounterFamily::Detection,
-            u64::try_from(row.terms.len().div_ceil(8).max(1)).unwrap_or(1),
-        );
-        if row.guard == working::Guard::Protected || row.shadow_of_indicator.is_some() {
-            return false;
-        }
-        let Some(&(_, a_piv)) = row.terms.iter().find(|&&(s, _)| s == target_col) else {
-            continue;
-        };
-        let a_piv_i = i128::from(a_piv);
-        let mut acc: BTreeMap<u32, i128> = BTreeMap::new();
-        for &(s, c) in &row.terms {
-            if s != target_col {
-                acc.insert(s, i128::from(c));
-            }
-        }
-        let Some(probe_add) = i128::from(delta).checked_mul(a_piv_i) else {
-            return false;
-        };
-        let entry = acc.entry(probe_col).or_insert(0);
-        let Some(next_probe_coeff) = entry.checked_add(probe_add) else {
-            return false;
-        };
-        *entry = next_probe_coeff;
-
-        let mut new_terms = Vec::with_capacity(acc.len());
-        for (s, val) in acc {
-            if val == 0 {
-                continue;
-            }
-            let Ok(c64) = i64::try_from(val) else {
-                return false;
-            };
-            if !domain::Coefficient::admits(i128::from(c64)) {
-                return false;
-            }
-            new_terms.push((s, c64));
-        }
-
-        let Some(shift) = formula.rhs.checked_mul(a_piv_i) else {
-            return false;
-        };
-        let new_lo = match row.lower {
-            Some(l) => {
-                let Some(nl) = l.checked_sub(shift) else {
-                    return false;
-                };
-                if !math::side_fits(nl) {
-                    return false;
-                }
-                Some(nl)
-            }
-            None => None,
-        };
-        let new_hi = match row.upper {
-            Some(u) => {
-                let Some(nu) = u.checked_sub(shift) else {
-                    return false;
-                };
-                if !math::side_fits(nu) {
-                    return false;
-                }
-                Some(nu)
-            }
-            None => None,
-        };
-        pending_rewrites.push((r_idx, new_terms, new_lo, new_hi));
-    }
-
     let mut pending_obj_updates = Vec::new();
     for (o_idx, obj) in ws.objectives.iter().enumerate() {
         if let Some(&c_piv) = obj.terms.get(&target_col)
@@ -1316,12 +1237,8 @@ fn apply_probing_aggregation(
         }
     }
 
-    for (r_idx, new_terms, new_lo, new_hi) in pending_rewrites {
-        if let Some(row_mut) = ws.rows.get_mut(r_idx) {
-            row_mut.lower = new_lo;
-            row_mut.upper = new_hi;
-        }
-        ws.replace_row_terms(r_idx, new_terms);
+    if !ws.substitute_affine_column_in_rows(target_col, probe_col, at_zero, delta, true, clock) {
+        return false;
     }
     for (o_idx, probe_add, const_delta) in pending_obj_updates {
         if let Some(obj) = ws.objectives.get_mut(o_idx) {
@@ -1593,6 +1510,7 @@ fn cross_row_cancel_probed(
             continue;
         };
         if !row.live
+            || row.orig_id.is_none()
             || row.guard == working::Guard::Protected
             || row.shadow_of_indicator.is_some()
             || row.terms.len() < 2
@@ -1635,6 +1553,7 @@ fn cross_row_cancel_probed(
             continue;
         };
         if !r_other.live
+            || r_other.orig_id.is_none()
             || r_other.guard == working::Guard::Protected
             || r_other.shadow_of_indicator.is_some()
             || r_other.terms.len() < 3
@@ -1666,6 +1585,7 @@ fn cross_row_cancel_probed(
                 continue;
             };
             if !src_row.live
+                || src_row.orig_id.is_none()
                 || src_row.guard == working::Guard::Protected
                 || src_row.shadow_of_indicator.is_some()
                 || src_row.terms.len() < 2
@@ -1744,8 +1664,8 @@ fn cross_row_cancel_probed(
                 ws.record_contradiction(c.clone());
                 return Err(c);
             }
-            if is_empty {
-                ws.retire_row(r_other_idx);
+            if is_empty && ws.retire_row(r_other_idx) {
+                ws.counts.rows_removed = ws.counts.rows_removed.saturating_add(1);
             }
             progress = true;
         }

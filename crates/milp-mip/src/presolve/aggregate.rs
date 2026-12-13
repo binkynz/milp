@@ -117,6 +117,7 @@ pub fn substitute_equalities_min_fill(
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             return Ok(progress);
         }
+        clock.record(clock::CounterFamily::Scan, 1);
         let Some(cached_entry) = best_for_row.get_mut(key.row_idx).and_then(Option::take) else {
             continue;
         };
@@ -161,6 +162,7 @@ pub fn substitute_equalities_min_fill(
 
         let nnz_before = i128::try_from(ws.total_live_nnz()).unwrap_or(0);
         let mut rewritten_rows = Vec::new();
+        let mut doubleton_bound_q: Option<u32> = None;
         let applied = match entry.key.tier {
             AggregateTier::Implied => {
                 if entry.key.net_fill > 0
@@ -178,14 +180,20 @@ pub fn substitute_equalities_min_fill(
                     clock,
                 )?
             }
-            AggregateTier::Doubleton => apply_doubleton_substitution(
-                ws,
-                key.row_idx,
-                row.orig_id,
-                &entry.formula,
-                &mut rewritten_rows,
-                clock,
-            )?,
+            AggregateTier::Doubleton => {
+                let outcome = apply_doubleton_substitution(
+                    ws,
+                    key.row_idx,
+                    row.orig_id,
+                    &entry.formula,
+                    &mut rewritten_rows,
+                    clock,
+                )?;
+                if outcome.bound_updated {
+                    doubleton_bound_q = Some(outcome.q_slot);
+                }
+                outcome.applied
+            }
             AggregateTier::Singleton => {
                 let pivot = entry.formula.column;
                 let res = reduce::apply_singleton_bound_substitution(
@@ -208,6 +216,37 @@ pub fn substitute_equalities_min_fill(
         };
 
         if !applied {
+            if let Some(q_slot) = doubleton_bound_q {
+                progress = true;
+                if score_ctx.row_span_cache.len() < ws.rows.len() {
+                    score_ctx.row_span_cache.resize(ws.rows.len(), None);
+                }
+                if let Some(inc) = ws.row_inc.get(q_slot as usize).cloned() {
+                    for r_idx in inc {
+                        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+                            return Ok(progress);
+                        }
+                        if let Some(span_slot) = score_ctx.row_span_cache.get_mut(r_idx) {
+                            *span_slot = None;
+                        }
+                        if r_idx >= best_for_row.len() {
+                            best_for_row.resize(ws.rows.len(), None);
+                        }
+                        if let Some(old_entry) = best_for_row.get_mut(r_idx).and_then(Option::take)
+                        {
+                            let _ = heap.remove(&old_entry.key);
+                        }
+                        if let Some(new_entry) =
+                            score_equality_row(ws, r_idx, &mut score_ctx, cancel, clock)
+                        {
+                            heap.insert(new_entry.key);
+                            if let Some(slot) = best_for_row.get_mut(r_idx) {
+                                *slot = Some(new_entry);
+                            }
+                        }
+                    }
+                }
+            }
             continue;
         }
 
@@ -222,14 +261,16 @@ pub fn substitute_equalities_min_fill(
             .degrees
             .invalidate_col(entry.formula.column as usize);
         if matches!(entry.key.tier, AggregateTier::Singleton) {
-            for &(c_slot, _) in &entry.formula.terms {
-                if score_ctx
-                    .degrees
-                    .decrement_if_cached(c_slot as usize)
-                    .is_some_and(|d| d <= 2)
-                    && let Some(inc) = ws.row_inc.get(c_slot as usize)
-                {
-                    touched_rows.extend(inc.iter().copied());
+            if !ws.rows.get(key.row_idx).is_some_and(|r| r.live) {
+                for &(c_slot, _) in &entry.formula.terms {
+                    if score_ctx
+                        .degrees
+                        .decrement_if_cached(c_slot as usize)
+                        .is_some_and(|d| d <= 2)
+                        && let Some(inc) = ws.row_inc.get(c_slot as usize)
+                    {
+                        touched_rows.extend(inc.iter().copied());
+                    }
                 }
             }
         } else {
@@ -516,7 +557,11 @@ fn score_equality_row(
                     a_k,
                     lo,
                     rest_sp,
-                    is_int && rest_all_int,
+                    if is_int && rest_all_int {
+                        reduce::PivotRowIntegrality::AllInteger
+                    } else {
+                        reduce::PivotRowIntegrality::HasContinuous
+                    },
                 )
             });
 
@@ -661,6 +706,12 @@ fn doubleton_box_projection(
     Some((q_slot, q_lo, q_hi))
 }
 
+struct DoubletonOutcome {
+    applied: bool,
+    bound_updated: bool,
+    q_slot: u32,
+}
+
 fn apply_doubleton_substitution(
     ws: &mut working::Working,
     pivot_row_idx: usize,
@@ -668,53 +719,60 @@ fn apply_doubleton_substitution(
     formula: &working::Formula,
     rewritten_rows: &mut Vec<usize>,
     clock: &mut clock::DetClock,
-) -> Result<bool, record::Contradiction> {
+) -> Result<DoubletonOutcome, record::Contradiction> {
     let Some((q_slot, q_lo, q_hi)) = doubleton_box_projection(ws, formula) else {
-        return Ok(false);
+        return Ok(DoubletonOutcome {
+            applied: false,
+            bound_updated: false,
+            q_slot: 0,
+        });
     };
 
-    if let Some(lo_val) = q_lo
-        && matches!(
-            ws.tighten_bound(
-                q_slot,
-                domain::Side::Lower,
-                lo_val,
-                record::Fixing::Activity,
-                pivot_row_id,
-            ),
-            working::BoundUpdate::Infeasible
-        )
-    {
-        return Err(ws
-            .contradiction
-            .clone()
-            .unwrap_or(record::Contradiction::Column {
-                column: problem::column::Id::new(q_slot),
-                row: pivot_row_id,
-            }));
+    let mut bound_updated = false;
+    if let Some(lo_val) = q_lo {
+        match ws.tighten_bound(
+            q_slot,
+            domain::Side::Lower,
+            lo_val,
+            record::Fixing::Activity,
+            pivot_row_id,
+        ) {
+            working::BoundUpdate::Infeasible => {
+                return Err(ws
+                    .contradiction
+                    .clone()
+                    .unwrap_or(record::Contradiction::Column {
+                        column: problem::column::Id::new(q_slot),
+                        row: pivot_row_id,
+                    }));
+            }
+            working::BoundUpdate::Updated => bound_updated = true,
+            working::BoundUpdate::Unchanged => {}
+        }
     }
-    if let Some(hi_val) = q_hi
-        && matches!(
-            ws.tighten_bound(
-                q_slot,
-                domain::Side::Upper,
-                hi_val,
-                record::Fixing::Activity,
-                pivot_row_id,
-            ),
-            working::BoundUpdate::Infeasible
-        )
-    {
-        return Err(ws
-            .contradiction
-            .clone()
-            .unwrap_or(record::Contradiction::Column {
-                column: problem::column::Id::new(q_slot),
-                row: pivot_row_id,
-            }));
+    if let Some(hi_val) = q_hi {
+        match ws.tighten_bound(
+            q_slot,
+            domain::Side::Upper,
+            hi_val,
+            record::Fixing::Activity,
+            pivot_row_id,
+        ) {
+            working::BoundUpdate::Infeasible => {
+                return Err(ws
+                    .contradiction
+                    .clone()
+                    .unwrap_or(record::Contradiction::Column {
+                        column: problem::column::Id::new(q_slot),
+                        row: pivot_row_id,
+                    }));
+            }
+            working::BoundUpdate::Updated => bound_updated = true,
+            working::BoundUpdate::Unchanged => {}
+        }
     }
 
-    reduce::apply_formula_substitution_tracking(
+    let applied = reduce::apply_formula_substitution_tracking(
         ws,
         pivot_row_idx,
         pivot_row_id,
@@ -722,5 +780,11 @@ fn apply_doubleton_substitution(
         reduce::SubstitutionRecordKind::Equality,
         rewritten_rows,
         clock,
-    )
+    )?;
+
+    Ok(DoubletonOutcome {
+        applied,
+        bound_updated,
+        q_slot,
+    })
 }

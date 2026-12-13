@@ -287,7 +287,9 @@ fn absorb_parallel_row(
     k_row.lower = next_lo;
     k_row.upper = next_hi;
 
-    ws.retire_row(other_idx);
+    if ws.retire_row(other_idx) {
+        ws.counts.rows_removed = ws.counts.rows_removed.saturating_add(1);
+    }
     if let (Some(into), Some(absorbed)) = (keeper_id, other_id) {
         ws.records
             .push(record::Record::RowMerged { into, absorbed });
@@ -295,6 +297,51 @@ fn absorb_parallel_row(
     ws.mark_row_dirty(keeper_idx);
 
     Ok(true)
+}
+
+pub(super) fn replay_merge_parallel_rows(
+    ws: &mut working::Working,
+    keeper_idx: usize,
+    other_idx: usize,
+) -> Result<bool, record::Contradiction> {
+    let (Some(k_row), Some(o_row)) = (
+        ws.rows.get(keeper_idx).cloned(),
+        ws.rows.get(other_idx).cloned(),
+    ) else {
+        return Ok(false);
+    };
+    if !k_row.live || !o_row.live {
+        return Ok(false);
+    }
+    let (Some((k_sig, k_ent)), Some((o_sig, o_ent))) = (
+        normalized_row_signature(&k_row.terms, keeper_idx),
+        normalized_row_signature(&o_row.terms, other_idx),
+    ) else {
+        return Ok(false);
+    };
+    if k_sig != o_sig {
+        return Ok(false);
+    }
+    let same_sign = k_ent.flip_sign == o_ent.flip_sign;
+    let (o_lo, o_hi) = if same_sign {
+        (o_row.lower, o_row.upper)
+    } else {
+        (o_row.upper.map(|u| -u), o_row.lower.map(|l| -l))
+    };
+    let (scaled_lo, scaled_hi) = if o_ent.scale_abs != k_ent.scale_abs {
+        if o_lo.is_some_and(|v| (v.saturating_mul(k_ent.scale_abs)) % o_ent.scale_abs != 0)
+            || o_hi.is_some_and(|v| (v.saturating_mul(k_ent.scale_abs)) % o_ent.scale_abs != 0)
+        {
+            return Ok(false);
+        }
+        (
+            o_lo.and_then(|v| (v.checked_mul(k_ent.scale_abs))?.checked_div(o_ent.scale_abs)),
+            o_hi.and_then(|v| (v.checked_mul(k_ent.scale_abs))?.checked_div(o_ent.scale_abs)),
+        )
+    } else {
+        (o_lo, o_hi)
+    };
+    absorb_parallel_row(ws, keeper_idx, None, other_idx, None, scaled_lo, scaled_hi)
 }
 
 /// Eliminates implied-free equality pivots (`denom == 1` integer/continuous or
@@ -443,13 +490,19 @@ fn live_degree(ws: &working::Working, idx: usize, slot: u32) -> usize {
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PivotRowIntegrality {
+    AllInteger,
+    HasContinuous,
+}
+
 pub(super) fn pivot_implied_free_sides_from_rest_span(
     bounds: domain::Bounds,
     open: math::Open,
     a_k: i64,
     rhs_eq: i128,
     rest_span: math::Span,
-    all_int: bool,
+    row_integrality: PivotRowIntegrality,
 ) -> (bool, bool) {
     if open.lower_open && open.upper_open {
         return (true, true);
@@ -481,7 +534,7 @@ pub(super) fn pivot_implied_free_sides_from_rest_span(
         true
     } else if open_min {
         false
-    } else if all_int {
+    } else if matches!(row_integrality, PivotRowIntegrality::AllInteger) {
         math::RowMath::ceil_div(num_min, a)
             .is_some_and(|imp_lo| imp_lo >= i128::from(bounds.lower()))
     } else {
@@ -501,7 +554,7 @@ pub(super) fn pivot_implied_free_sides_from_rest_span(
         true
     } else if open_max {
         false
-    } else if all_int {
+    } else if matches!(row_integrality, PivotRowIntegrality::AllInteger) {
         math::RowMath::floor_div(num_max, a)
             .is_some_and(|imp_hi| imp_hi <= i128::from(bounds.upper()))
     } else {
@@ -697,7 +750,11 @@ pub(super) fn pivot_implied_free(
         a_k,
         rhs_eq,
         rest_span,
-        pivot_is_int && rest_all_int,
+        if pivot_is_int && rest_all_int {
+            PivotRowIntegrality::AllInteger
+        } else {
+            PivotRowIntegrality::HasContinuous
+        },
     );
     lo_ok && hi_ok
 }
@@ -1083,7 +1140,9 @@ pub(super) fn apply_formula_substitution_tracking(
 
     // Retire defining equality row & mark column eliminated cleanly.
     rewritten_rows.push(pivot_row_idx);
-    ws.retire_row(pivot_row_idx);
+    if ws.retire_row(pivot_row_idx) {
+        ws.counts.rows_removed = ws.counts.rows_removed.saturating_add(1);
+    }
     if let Some(elim) = ws.eliminated.get_mut(pivot as usize) {
         *elim = true;
         ws.counts.cols_removed = ws.counts.cols_removed.saturating_add(1);
@@ -1687,22 +1746,7 @@ pub fn merge_parallel_cols(
 
         for (absorbed, absorbed_lower, absorbed_upper, rep_lower) in absorbed_list {
             // Remove absorbed column from all live linear rows & objectives cleanly (`rep` represents sum!).
-            let inc = ws
-                .row_inc
-                .get(absorbed as usize)
-                .cloned()
-                .unwrap_or_default();
-            for r_idx in inc {
-                if let Some(next_terms) = ws.rows.get(r_idx).map(|row| {
-                    row.terms
-                        .iter()
-                        .copied()
-                        .filter(|&(s, _)| s != absorbed)
-                        .collect::<Vec<_>>()
-                }) {
-                    ws.replace_row_terms(r_idx, next_terms);
-                }
-            }
+            ws.remove_column_from_rows(absorbed);
             for obj in &mut ws.objectives {
                 obj.terms.remove(&absorbed);
             }
@@ -1874,7 +1918,7 @@ pub(crate) fn fix_dominated_cols_with_policy(
             pacing.effective_base_wu(),
             pacing.cols_checked,
             pacing.dom_fixed,
-            pacing.probing_roi.is_on(),
+            pacing.probing_roi,
         ) {
             return Ok(progress);
         }
@@ -1988,7 +2032,7 @@ fn try_dominate_direction(
                 pacing.effective_base_wu(),
                 pacing.cols_checked,
                 pacing.dom_fixed,
-                pacing.probing_roi.is_on(),
+                pacing.probing_roi,
             ) {
                 return Ok(DomStep::Stop);
             }
@@ -2313,11 +2357,16 @@ fn dominator_headroom_ok(
                 }
                 let ok = headroom_row_proves(
                     ws,
-                    shift,
-                    r_i,
-                    (col_i, a_i),
-                    (col_j, a_j),
-                    (both_int, target_sum),
+                    &HeadroomRowCtx {
+                        shift,
+                        r_idx: r_i,
+                        col_i,
+                        a_i,
+                        col_j,
+                        a_j,
+                        both_int,
+                        target_sum,
+                    },
                     row_span_cache,
                     clock,
                 );
@@ -2333,20 +2382,33 @@ fn dominator_headroom_ok(
     Some(false)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn headroom_row_proves(
-    ws: &working::Working,
+struct HeadroomRowCtx {
     shift: DominanceShift,
     r_idx: usize,
-    term_i: (u32, i64),
-    term_j: (u32, i64),
-    bound_ctx: (bool, i128),
+    col_i: u32,
+    a_i: i64,
+    col_j: u32,
+    a_j: i64,
+    both_int: bool,
+    target_sum: i128,
+}
+
+fn headroom_row_proves(
+    ws: &working::Working,
+    ctx: &HeadroomRowCtx,
     row_span_cache: &mut Vec<Option<Option<math::Span>>>,
     clock: &mut clock::DetClock,
 ) -> bool {
-    let (col_i, a_i) = term_i;
-    let (col_j, a_j) = term_j;
-    let (both_int, target_sum) = bound_ctx;
+    let HeadroomRowCtx {
+        shift,
+        r_idx,
+        col_i,
+        a_i,
+        col_j,
+        a_j,
+        both_int,
+        target_sum,
+    } = *ctx;
     let Some(row) = ws.rows.get(r_idx) else {
         return false;
     };

@@ -196,7 +196,7 @@ fn invert_merged_run_fixing(
     let (Some(rep_lo), Some(rep_hi)) = (rep_col.lower().finite(), rep_col.upper().finite()) else {
         return;
     };
-    if rep_lo > rep_hi {
+    if rep_lo > rep_hi || rep_lo != run.orig_rep_lower || rep_hi != run.orig_rep_upper {
         return;
     }
 
@@ -204,14 +204,14 @@ fn invert_merged_run_fixing(
     run_members.push((run.orig_rep, rep_lo, rep_hi));
     let mut total_lower = i128::from(rep_lo);
     let mut total_upper = i128::from(rep_hi);
-    for &(col_id, upper_hint) in &run.members {
+    for &(col_id, lower_hint, upper_hint) in &run.members {
         let Some(col) = parent.columns().get(col_id) else {
             return;
         };
         let (Some(lo), Some(hi)) = (col.lower().finite(), col.upper().finite()) else {
             return;
         };
-        if lo > hi || hi != upper_hint {
+        if lo > hi || lo != lower_hint || hi != upper_hint {
             return;
         }
         total_lower = match total_lower.checked_add(i128::from(lo)) {

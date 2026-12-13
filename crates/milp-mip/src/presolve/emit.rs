@@ -277,21 +277,104 @@ pub fn emit_reduced(
         }
     }
 
-    // Build merged runs map grouped by representative column.
-    let mut runs_map: BTreeMap<u32, Vec<(problem::column::Id, i64)>> = BTreeMap::new();
+    // Build flattened transitive merged runs grouped by surviving root representative column.
+    let mut direct_rep: Vec<Option<u32>> = vec![None; n];
+    let mut children_lo_sum = vec![0_i128; n];
+    let mut children_hi_sum = vec![0_i128; n];
+    let mut merge_entries: Vec<(u32, i64, i64)> = Vec::with_capacity(ws.merges.len());
+    let mut merge_bounds_valid = vec![true; n];
     for m in &ws.merges {
-        runs_map
-            .entry(m.rep)
-            .or_default()
-            .push((problem::column::Id::new(m.absorbed), m.absorbed_upper));
+        let abs_idx = m.absorbed as usize;
+        let rep_idx = m.rep as usize;
+        if let Some(slot) = direct_rep.get_mut(abs_idx) {
+            *slot = Some(m.rep);
+        }
+        let child_lo = children_lo_sum.get(abs_idx).copied().unwrap_or(0);
+        let child_hi = children_hi_sum.get(abs_idx).copied().unwrap_or(0);
+        let own_lo = i128::from(m.absorbed_lower).checked_sub(child_lo);
+        let own_hi = i128::from(m.absorbed_upper).checked_sub(child_hi);
+        if let (Some(lo_i), Some(hi_i)) = (own_lo, own_hi)
+            && let (Ok(lo64), Ok(hi64)) = (i64::try_from(lo_i), i64::try_from(hi_i))
+        {
+            merge_entries.push((m.absorbed, lo64, hi64));
+        } else if let Some(flag) = merge_bounds_valid.get_mut(rep_idx) {
+            *flag = false;
+        }
+        if let (Some(dst_lo), Some(dst_hi)) = (
+            children_lo_sum.get_mut(rep_idx),
+            children_hi_sum.get_mut(rep_idx),
+        ) {
+            match (
+                dst_lo.checked_add(i128::from(m.absorbed_lower)),
+                dst_hi.checked_add(i128::from(m.absorbed_upper)),
+            ) {
+                (Some(nl), Some(nh)) => {
+                    *dst_lo = nl;
+                    *dst_hi = nh;
+                }
+                _ => {
+                    if let Some(flag) = merge_bounds_valid.get_mut(rep_idx) {
+                        *flag = false;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut runs_map: BTreeMap<u32, Vec<(problem::column::Id, i64, i64)>> = BTreeMap::new();
+    for (absorbed, own_lo, own_hi) in merge_entries {
+        let mut root = absorbed;
+        let mut hops = 0_usize;
+        let mut chain_valid = merge_bounds_valid
+            .get(root as usize)
+            .copied()
+            .unwrap_or(false);
+        while let Some(next_rep) = direct_rep.get(root as usize).copied().flatten() {
+            root = next_rep;
+            chain_valid &= merge_bounds_valid
+                .get(root as usize)
+                .copied()
+                .unwrap_or(false);
+            hops = hops.saturating_add(1);
+            if hops > n {
+                chain_valid = false;
+                break;
+            }
+        }
+        if chain_valid {
+            runs_map.entry(root).or_default().push((
+                problem::column::Id::new(absorbed),
+                own_lo,
+                own_hi,
+            ));
+        }
     }
     let mut runs = Vec::new();
     for (rep_slot, mut members) in runs_map {
-        if let Some(red_rep) = orig_to_red.get(rep_slot as usize).copied().flatten() {
-            members.sort_unstable_by_key(|&(id, _)| id);
+        let rep_idx = rep_slot as usize;
+        if let Some(red_rep) = orig_to_red.get(rep_idx).copied().flatten()
+            && ws
+                .opens
+                .get(rep_idx)
+                .copied()
+                .is_some_and(math::Open::both_bounded)
+            && let Some(&rep_box) = ws.boxes.get(rep_idx)
+            && let (Some(c_lo), Some(c_hi)) =
+                (children_lo_sum.get(rep_idx), children_hi_sum.get(rep_idx))
+            && let (Some(rep_own_lo), Some(rep_own_hi)) = (
+                i128::from(rep_box.lower()).checked_sub(*c_lo),
+                i128::from(rep_box.upper()).checked_sub(*c_hi),
+            )
+            && let (Ok(rep_lo64), Ok(rep_hi64)) =
+                (i64::try_from(rep_own_lo), i64::try_from(rep_own_hi))
+            && rep_lo64 <= rep_hi64
+        {
+            members.sort_unstable_by_key(|&(id, _, _)| id);
             runs.push(postsolve::RunSplit {
                 reduced_rep: red_rep,
                 orig_rep: problem::column::Id::new(rep_slot),
+                orig_rep_lower: rep_lo64,
+                orig_rep_upper: rep_hi64,
                 members,
             });
         }

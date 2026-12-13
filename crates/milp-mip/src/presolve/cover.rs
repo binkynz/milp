@@ -961,7 +961,7 @@ pub(crate) fn run_cardinality_covering_refutations(
             cover_base_wu,
             switches_probed,
             yield_score,
-            probing_roi.is_on(),
+            probing_roi,
         ) {
             break;
         }

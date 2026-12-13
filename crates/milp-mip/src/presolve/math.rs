@@ -12,6 +12,8 @@ use std::collections::BTreeMap;
 
 use milp_core::{domain, problem};
 
+use crate::policy;
+
 /// Side boundedness tracking open lower/upper infinity counts on columns and spans.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Open {
@@ -1069,14 +1071,14 @@ pub(crate) fn roi_budget_allows(
     base_wu: u64,
     attempts: u64,
     yield_score: u128,
-    adaptive: bool,
+    probing_roi: policy::Switch,
 ) -> bool {
     const ROI_BASE_PM: u128 = 750;
     const ROI_MIN_PM: u128 = 500;
     const ROI_MAX_PM: u128 = 8_000;
     const ROI_SCALE_DIV: u128 = 10;
 
-    let roi_pm = if adaptive {
+    let roi_pm = if probing_roi.is_on() {
         let denom = u128::from(attempts.max(1)).saturating_mul(ROI_SCALE_DIV);
         let boost = yield_score.saturating_mul(1_000) / denom;
         ROI_BASE_PM

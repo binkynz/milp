@@ -39,14 +39,14 @@ pub enum Fate {
     Merged {
         /// Reduced representative column identifier.
         into: problem::column::Id,
-        /// Absorbed column's original upper bound (`lower == 0`).
+        /// Absorbed column's upper bound at merge time.
         upper: i64,
     },
     /// Column was absorbed into an eliminated parallel run whose representative was later eliminated.
     MergedEliminated {
         /// Original representative column slot whose aggregate sum contains this column.
         rep: problem::column::Id,
-        /// Absorbed column's original upper bound (`lower == 0`).
+        /// Absorbed column's upper bound at merge time.
         upper: i64,
     },
     /// Column was eliminated by an exact substitution formula at `Substitutions[idx]`.
@@ -80,8 +80,12 @@ pub struct RunSplit {
     pub reduced_rep: problem::column::Id,
     /// Original representative column slot receiving the remainder.
     pub orig_rep: problem::column::Id,
-    /// Absorbed original `(col, upper)` members sharing the run.
-    pub members: Vec<(problem::column::Id, i64)>,
+    /// Representative column's own pre-merge lower bound.
+    pub orig_rep_lower: i64,
+    /// Representative column's own pre-merge upper bound.
+    pub orig_rep_upper: i64,
+    /// Flattened absorbed original `(col, lower_hint, upper_hint)` members sharing the run.
+    pub members: Vec<(problem::column::Id, i64, i64)>,
 }
 
 /// Postsolve reconstruction error.

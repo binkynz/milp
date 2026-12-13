@@ -143,7 +143,7 @@ pub struct ParallelMerge {
 pub enum Transform {
     /// Affine elimination formula `denom * column = rhs + sum c_j x_j`.
     Substitute(Formula),
-    /// Parallel column run merge splitting `absorbed` (`[0, upper]`) out of `rep`.
+    /// Parallel column run merge splitting `absorbed` (`[absorbed_lower, absorbed_upper]`) out of `rep`.
     Merge(ParallelMerge),
 }
 
@@ -827,6 +827,147 @@ impl Working {
         }
         row.live = false;
         self.live_nnz = self.live_nnz.saturating_sub(row.terms.len());
+        true
+    }
+
+    /// Revives a retired linear row `r_idx` cleanly and restores `live_nnz`.
+    pub fn revive_row(&mut self, r_idx: usize) -> bool {
+        let Some(row) = self.rows.get_mut(r_idx) else {
+            return false;
+        };
+        if row.live {
+            return false;
+        }
+        row.live = true;
+        self.live_nnz = self.live_nnz.saturating_add(row.terms.len());
+        true
+    }
+
+    /// Removes `col_slot` from all live linear rows on its incidence list.
+    pub fn remove_column_from_rows(&mut self, col_slot: u32) {
+        let inc = self
+            .row_inc
+            .get(col_slot as usize)
+            .cloned()
+            .unwrap_or_default();
+        for r_idx in inc {
+            if let Some(next_terms) = self.rows.get(r_idx).filter(|r| r.live).map(|row| {
+                row.terms
+                    .iter()
+                    .copied()
+                    .filter(|&(s, _)| s != col_slot)
+                    .collect::<Vec<_>>()
+            }) {
+                self.replace_row_terms(r_idx, next_terms);
+            }
+        }
+    }
+
+    /// Substitutes `target_col = at_zero + delta * rep_col` across all live incident linear rows.
+    ///
+    /// When `enforce_open_guards` is true, protected or indicator-shadow rows abort cleanly
+    /// without mutating `self`.
+    pub fn substitute_affine_column_in_rows(
+        &mut self,
+        target_col: u32,
+        rep_col: u32,
+        at_zero: i64,
+        delta: i64,
+        enforce_open_guards: bool,
+        clock: &mut clock::DetClock,
+    ) -> bool {
+        let Ok(t_idx) = usize::try_from(target_col) else {
+            return false;
+        };
+        let inc_rows = self.row_inc.get(t_idx).cloned().unwrap_or_default();
+        let mut pending_rewrites = Vec::new();
+        for r_idx in inc_rows {
+            let Some(row) = self.rows.get(r_idx) else {
+                continue;
+            };
+            if !row.live {
+                continue;
+            }
+            clock.record(
+                clock::CounterFamily::Detection,
+                u64::try_from(row.terms.len().div_ceil(8).max(1)).unwrap_or(1),
+            );
+            if enforce_open_guards
+                && (row.guard == Guard::Protected || row.shadow_of_indicator.is_some())
+            {
+                return false;
+            }
+            let Some(&(_, a_piv)) = row.terms.iter().find(|&&(s, _)| s == target_col) else {
+                continue;
+            };
+            let a_piv_i = i128::from(a_piv);
+            let mut acc: BTreeMap<u32, i128> = BTreeMap::new();
+            for &(s, c) in &row.terms {
+                if s != target_col {
+                    acc.insert(s, i128::from(c));
+                }
+            }
+            if delta != 0 {
+                let Some(rep_add) = i128::from(delta).checked_mul(a_piv_i) else {
+                    return false;
+                };
+                let entry = acc.entry(rep_col).or_insert(0);
+                let Some(next_rep_coeff) = entry.checked_add(rep_add) else {
+                    return false;
+                };
+                *entry = next_rep_coeff;
+            }
+            let mut new_terms = Vec::with_capacity(acc.len());
+            for (s, val) in acc {
+                if val == 0 {
+                    continue;
+                }
+                let Ok(c64) = i64::try_from(val) else {
+                    return false;
+                };
+                if !domain::Coefficient::admits(i128::from(c64)) {
+                    return false;
+                }
+                new_terms.push((s, c64));
+            }
+            let Some(shift) = i128::from(at_zero).checked_mul(a_piv_i) else {
+                return false;
+            };
+            let new_lo = match row.lower {
+                Some(l) => {
+                    let Some(nl) = l.checked_sub(shift) else {
+                        return false;
+                    };
+                    if !math::side_fits(nl) {
+                        return false;
+                    }
+                    Some(nl)
+                }
+                None => None,
+            };
+            let new_hi = match row.upper {
+                Some(u) => {
+                    let Some(nu) = u.checked_sub(shift) else {
+                        return false;
+                    };
+                    if !math::side_fits(nu) {
+                        return false;
+                    }
+                    Some(nu)
+                }
+                None => None,
+            };
+            pending_rewrites.push((r_idx, new_terms, new_lo, new_hi));
+        }
+
+        for (r_idx, new_terms, new_lo, new_hi) in pending_rewrites {
+            if let Some(row_mut) = self.rows.get_mut(r_idx) {
+                row_mut.lower = new_lo;
+                row_mut.upper = new_hi;
+            }
+            self.replace_row_terms(r_idx, new_terms);
+        }
+
         true
     }
 

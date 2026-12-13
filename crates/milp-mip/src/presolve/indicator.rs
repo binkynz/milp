@@ -669,10 +669,10 @@ fn synchronize_big_m_shadows(
                     r.terms != spec.terms || r.lower != spec.lower || r.upper != spec.upper
                 });
                 if needs_update {
+                    ws.revive_row(existing_r);
                     if let Some(r) = ws.rows.get_mut(existing_r) {
                         r.lower = spec.lower;
                         r.upper = spec.upper;
-                        r.live = true;
                     }
                     ws.replace_row_terms(existing_r, spec.terms);
                     ws.counts.shadows_materialized =

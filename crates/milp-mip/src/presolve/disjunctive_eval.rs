@@ -257,17 +257,39 @@ pub(super) fn check_activated_indicator_against_rows(
         single_slice = list.as_slice();
         single_slice
     } else {
+        let mut scan_ops = 0_usize;
         for &(slot, coeff) in ind.terms {
             if coeff == 0 {
                 continue;
             }
             if let Some(list) = boxes.ws.row_inc.get(slot as usize) {
                 merged_rows.extend_from_slice(list);
+                scan_ops = scan_ops.saturating_add(list.len().max(1));
+                if scan_ops >= 32 {
+                    clock.record(
+                        clock::CounterFamily::Scan,
+                        u64::try_from(scan_ops.div_ceil(8)).unwrap_or(1),
+                    );
+                    scan_ops = 0;
+                    if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+                        return true;
+                    }
+                }
             }
+        }
+        if scan_ops > 0 {
+            clock.record(
+                clock::CounterFamily::Scan,
+                u64::try_from(scan_ops.div_ceil(8)).unwrap_or(1),
+            );
         }
         if merged_rows.is_empty() {
             return true;
         }
+        clock.record(
+            clock::CounterFamily::Scan,
+            u64::try_from(merged_rows.len().div_ceil(8).max(1)).unwrap_or(1),
+        );
         merged_rows.sort_unstable();
         merged_rows.dedup();
         merged_rows.as_slice()

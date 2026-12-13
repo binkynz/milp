@@ -1489,6 +1489,260 @@ fn aggregate_min_fill_dynamism_continuity() {
         spent_part_wu < 4_096,
         "expected targeted Singleton updates to finish in < 4_096 WU, spent {spent_part_wu}"
     );
+
+    // Part E: Bounded `AggregateTier::Singleton` leaves its defining row live as an inequality,
+    // so surviving degree-2 variables in that row must NOT have cached degrees falsely decremented.
+    let mut b_deg = problem::builder::Builder::new();
+    let c_shared = b_deg.add_continuous(0, 10).unwrap();
+    let z_other = b_deg.add_continuous(0, 10).unwrap();
+    let s_bounded = b_deg.add_continuous(0, 2).unwrap();
+    let w_bounded = b_deg.add_continuous(0, 5).unwrap();
+    let w2_bounded = b_deg.add_continuous(0, 5).unwrap();
+    // Row 0: c_shared + z_other + s_bounded == 5 -> s_bounded eliminated (Singleton), row stays live as [3, 5]!
+    b_deg
+        .add_linear_domain(
+            vec![(c_shared, 1), (z_other, 1), (s_bounded, 1)],
+            domain::Range::Equal(5),
+            model_origin(100),
+        )
+        .unwrap();
+    // Row 1: c_shared + w_bounded + w2_bounded == 3 -> c_shared still has deg == 2 (live in Row 0 and Row 1),
+    // so c_shared must NOT be eliminated as a Singleton!
+    b_deg
+        .add_linear_domain(
+            vec![(c_shared, 1), (w_bounded, 1), (w2_bounded, 1)],
+            domain::Range::Equal(3),
+            model_origin(101),
+        )
+        .unwrap();
+    b_deg
+        .objective(vec![(z_other, 1), (w_bounded, 2), (w2_bounded, 2)])
+        .unwrap();
+    let prob_deg = b_deg.build().unwrap();
+
+    let mut clk_deg = test_clock();
+    let mut ws_deg =
+        presolve::working::Working::from_problem(&prob_deg, None, &mut clk_deg).unwrap();
+    presolve::aggregate::substitute_equalities_min_fill(
+        &mut ws_deg,
+        space::Acceptance::Every,
+        policy::PerMille::const_clamped(0),
+        policy::PositiveU64::const_new(1_000_000),
+        None,
+        &mut clk_deg,
+    )
+    .unwrap();
+    assert!(
+        !ws_deg
+            .eliminated
+            .get(c_shared.slot())
+            .copied()
+            .unwrap_or(true),
+        "c_shared remains degree-2 because bounded Singleton Row 0 stays live"
+    );
+}
+
+#[test]
+fn replay_synchronizes_probing_aggregation_column_merges_and_empty_contradictions() {
+    // 1. ProbingAggregated introduces `y` into `r_other` and `r_eq`, then CrossRowSimplified cancels `y`.
+    let mut b1 = problem::builder::Builder::new();
+    let y = b1.add_binary().unwrap();
+    let x = b1.add_integer(0, 10).unwrap();
+    let z = b1.add_integer(0, 10).unwrap();
+    let w = b1.add_integer(0, 10).unwrap();
+    let r_eq = b1
+        .add_linear_domain(
+            vec![(y, 1), (z, 1), (w, 1)],
+            domain::Range::Equal(2),
+            model_origin(0),
+        )
+        .unwrap();
+    let r_other = b1
+        .add_linear_domain(
+            vec![(x, 1), (z, 1), (w, 1), (y, 0)],
+            domain::Range::AtLeast(5),
+            model_origin(1),
+        )
+        .unwrap();
+    b1.objective(vec![(y, 1), (z, 1), (w, 1)]).unwrap();
+    let prob1 = b1.build().unwrap();
+    let recs1 = vec![
+        presolve::record::Record::ProbingAggregated {
+            column: x,
+            binary: y,
+            at_zero: 0,
+            at_one: 1,
+        },
+        presolve::record::Record::CrossRowSimplified {
+            row: r_other,
+            source: r_eq,
+            column: y,
+        },
+    ];
+    let mut rclk1 = test_clock();
+    let rep1 = presolve::replay::verify_replay(&prob1, &recs1, None, &mut rclk1)
+        .expect("ProbingAggregated + CrossRowSimplified empty_infeasible with contradiction=None must verify");
+    assert_eq!(rep1.records_checked, 2);
+    assert!(!rep1.contradiction_confirmed);
+
+    let err1 = presolve::record::Contradiction::Row {
+        row: r_other,
+        least: 0,
+        most: 0,
+    };
+    let mut rclk1_err = test_clock();
+    let rep1_err = presolve::replay::verify_replay(&prob1, &recs1, Some(&err1), &mut rclk1_err)
+        .expect("ProbingAggregated + CrossRowSimplified with contradiction witness must confirm");
+    assert!(rep1_err.contradiction_confirmed);
+
+    // 2. ColumnsMerged removes `absorbed` from rows so Contradiction::Row does not double-count `absorbed`.
+    let mut b2 = problem::builder::Builder::new();
+    let c0 = b2.add_integer(0, 2).unwrap();
+    let c1 = b2.add_integer(0, 2).unwrap();
+    let r_cap = b2
+        .add_linear_domain(
+            vec![(c0, 1), (c1, 1)],
+            domain::Range::AtLeast(3),
+            model_origin(10),
+        )
+        .unwrap();
+    b2.objective(vec![(c0, 1), (c1, 1)]).unwrap();
+    let prob2 = b2.build().unwrap();
+    let recs2 = vec![
+        presolve::record::Record::BoundTightened {
+            column: c0,
+            lower: 0,
+            upper: 1,
+            fixing: presolve::record::Fixing::Probed,
+        },
+        presolve::record::Record::BoundTightened {
+            column: c1,
+            lower: 0,
+            upper: 1,
+            fixing: presolve::record::Fixing::Probed,
+        },
+        presolve::record::Record::ColumnsMerged {
+            into: c0,
+            absorbed: c1,
+        },
+    ];
+    let err2 = presolve::record::Contradiction::Row {
+        row: r_cap,
+        least: 0,
+        most: 2,
+    };
+    let mut rclk2 = test_clock();
+    let rep2 = presolve::replay::verify_replay(&prob2, &recs2, Some(&err2), &mut rclk2)
+        .expect("ColumnsMerged must strip absorbed from ws.rows before confirm_contradiction");
+    assert!(rep2.contradiction_confirmed);
+}
+
+#[test]
+fn transitive_shifted_box_merges_flatten_run_split_and_preserve_optimal_face_bounds() {
+    // x1 in [-4, 0], x0 in [0, 5], x2 in [0, 5]; x1 merges into x0 (x0 stays upper=5),
+    // then x0 ([-4, 5]) merges into x2 ([0, 5]). Lexicographic hold at level 0 must preserve
+    // all transitive members cleanly without dropping x1 or generating infeasible bounds.
+    let mut b = problem::builder::Builder::new();
+    let x0 = b.add_integer(0, 5).unwrap();
+    let x1 = b.add_integer(-4, 0).unwrap();
+    let x2 = b.add_integer(0, 5).unwrap();
+    let z = b.add_binary().unwrap();
+    b.add_linear_domain(
+        vec![(x0, 1), (x1, 1), (x2, 1), (z, 1)],
+        domain::Range::AtLeast(2),
+        model_origin(0),
+    )
+    .unwrap();
+    let o1 = b.objective(vec![(x0, 1), (x1, 1), (x2, 1)]).unwrap();
+    let o2 = b.objective(vec![(z, 1)]).unwrap();
+    b.level(problem::objective::Level::new(
+        o1,
+        0,
+        None,
+        problem::objective::HoldRule::Exact,
+        None,
+        problem::objective::Position::Earlier,
+    ))
+    .unwrap();
+    b.level(problem::objective::Level::new(
+        o2,
+        0,
+        None,
+        problem::objective::HoldRule::Exact,
+        None,
+        problem::objective::Position::Last,
+    ))
+    .unwrap();
+    let prob = b.build().unwrap();
+
+    let mut clk = test_clock();
+    let mut ws = presolve::working::Working::from_problem(&prob, None, &mut clk).unwrap();
+    // Simulate two-round transitive shifted merge: Round 0 merges x1 [-4, 0] -> x0 [0, 5];
+    // Round 1 merges x0 [-4, 5] -> x2 [0, 5].
+    let m1 = presolve::working::ParallelMerge {
+        absorbed: u32::try_from(x1.slot()).unwrap(),
+        rep: u32::try_from(x0.slot()).unwrap(),
+        absorbed_lower: -4,
+        absorbed_upper: 0,
+        rep_lower: 0,
+    };
+    let m2 = presolve::working::ParallelMerge {
+        absorbed: u32::try_from(x0.slot()).unwrap(),
+        rep: u32::try_from(x2.slot()).unwrap(),
+        absorbed_lower: -4,
+        absorbed_upper: 5,
+        rep_lower: 0,
+    };
+    if let Some(b_slot) = ws.boxes.get_mut(x0.slot()) {
+        *b_slot = domain::Bounds::new(-4, 5).unwrap();
+    }
+    ws.remove_column_from_rows(u32::try_from(x1.slot()).unwrap());
+    if let Some(e_slot) = ws.eliminated.get_mut(x1.slot()) {
+        *e_slot = true;
+    }
+    ws.merges.push(m1);
+    ws.transforms.push(presolve::working::Transform::Merge(m1));
+    if let Some(b_slot) = ws.boxes.get_mut(x2.slot()) {
+        *b_slot = domain::Bounds::new(-4, 10).unwrap();
+    }
+    ws.remove_column_from_rows(u32::try_from(x0.slot()).unwrap());
+    if let Some(e_slot) = ws.eliminated.get_mut(x0.slot()) {
+        *e_slot = true;
+    }
+    ws.merges.push(m2);
+    ws.transforms.push(presolve::working::Transform::Merge(m2));
+
+    let emitted = presolve::emit::emit_reduced(&ws, &prob, None, &mut clk).unwrap();
+    assert_eq!(emitted.postsolve.runs().len(), 1);
+    let run = emitted.postsolve.runs().first().unwrap();
+    assert_eq!(run.orig_rep, x2);
+    assert_eq!((run.orig_rep_lower, run.orig_rep_upper), (0, 5));
+    assert_eq!(
+        run.members,
+        vec![(x0, 0, 5), (x1, -4, 0)],
+        "transitive RunSplit must flatten both x0 and x1 with exact lower/upper hints"
+    );
+
+    // Also run end-to-end lexicographic MIP solver and verify optimality + feasibility.
+    let pol = policy::MipPolicy::default();
+    let mut drv = search::KernelSearchDriver::new();
+    let mut obs = search::NullObserver;
+    let res = drv
+        .solve(
+            search::SearchRequest::new(&prob, &pol, exec::Execution::Inline),
+            &mut obs,
+        )
+        .unwrap();
+    assert_eq!(res.status, search::SolveStatus::Optimal);
+    let inc = res.incumbent.unwrap();
+    check_feasible_point(
+        &prob,
+        &inc.point
+            .values
+            .iter()
+            .map(|v| i64::try_from(v.floor_bigint()).unwrap())
+            .collect::<Vec<_>>(),
+    );
 }
 
 #[test]
