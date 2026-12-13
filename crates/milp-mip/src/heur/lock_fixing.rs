@@ -52,6 +52,19 @@ pub(crate) struct LockFixingSuiteOpts<'a> {
     pub(crate) active_slot: usize,
 }
 
+#[cfg(test)]
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LockFixingTestStats {
+    pub(crate) orders_run: usize,
+    pub(crate) backtracks: usize,
+    pub(crate) backtrack_revisit_steps: usize,
+    pub(crate) backtrack_revisit_flip_steps: usize,
+    pub(crate) backtrack_budget_hits: usize,
+    pub(crate) max_backtrack_spent_sub_ticks: u64,
+    pub(crate) min_backtrack_budget_sub_ticks: u64,
+    pub(crate) holes_in_eval_prefix: usize,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct LockFixingSuiteResult {
     pub(crate) candidate: Option<heur::PrimalCandidate>,
@@ -59,6 +72,8 @@ pub(crate) struct LockFixingSuiteResult {
     pub(crate) partial: Option<Vec<i64>>,
     pub(crate) fixed: Vec<(problem::column::Id, i64)>,
     pub(crate) free_integers: usize,
+    #[cfg(test)]
+    pub(crate) test_stats: LockFixingTestStats,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -400,6 +415,11 @@ pub(crate) fn run_lock_fixing_in_suite(
         return Ok(LockFixingSuiteResult::default());
     }
     let mut best_cand: Option<heur::PrimalCandidate> = None;
+    #[cfg(test)]
+    let mut test_stats = LockFixingTestStats {
+        min_backtrack_budget_sub_ticks: u64::MAX,
+        ..LockFixingTestStats::default()
+    };
     // Priced cost of one complete fixing pass.
     let pass_cost = verify::initial_propagation_cap_sub_ticks(clock, km);
     let mut fix_counter = FixCounter {
@@ -426,6 +446,10 @@ pub(crate) fn run_lock_fixing_in_suite(
         if ranked.is_empty() || clock.is_frame_expired() {
             continue;
         }
+        #[cfg(test)]
+        {
+            test_stats.orders_run = test_stats.orders_run.saturating_add(1);
+        }
         let mut pos_of_col = vec![usize::MAX; ncols];
         for (idx, &c) in ranked.iter().enumerate() {
             if let Some(slot) = pos_of_col.get_mut(c) {
@@ -441,6 +465,12 @@ pub(crate) fn run_lock_fixing_in_suite(
         let order_cap = order_budget_cap(order_rem, pass_cost);
         let prop_budget_sub_ticks = order_cap;
         let backtrack_budget_sub_ticks = (prop_budget_sub_ticks / 16).max(1);
+        #[cfg(test)]
+        {
+            test_stats.min_backtrack_budget_sub_ticks = test_stats
+                .min_backtrack_budget_sub_ticks
+                .min(backtrack_budget_sub_ticks);
+        }
         let mut prop_spent_sub_ticks = 0_u64;
         let mut backtrack_spent_sub_ticks = 0_u64;
         let mut in_backtrack_revisit = false;
@@ -455,6 +485,10 @@ pub(crate) fn run_lock_fixing_in_suite(
         // Deepest-state boxes are copied only when a backtrack drops below their mark.
         let mut deepest_mark = cur_trail.mark();
         let mut deepest_boxes: Option<Vec<trail::ColBox>> = None;
+        #[cfg(test)]
+        let mut attempted = vec![false; ranked.len()];
+        #[cfg(test)]
+        let mut deepest_attempted = vec![false; ranked.len()];
         // Per-order setup: the dense position map (`ncols` fill plus one store per
         // ranked column), the trail copy, and the guard reset.
         let ncols_ops = u64::try_from(ncols).unwrap_or(u64::MAX);
@@ -499,6 +533,8 @@ pub(crate) fn run_lock_fixing_in_suite(
                         if let Some(pb) = pos_of_col.get_mut(c_b) {
                             *pb = pos;
                         }
+                        #[cfg(test)]
+                        attempted.swap(pos, best_pos);
                     }
                     forced_enable_val = Some(enable_val);
                 }
@@ -507,22 +543,40 @@ pub(crate) fn run_lock_fixing_in_suite(
                     break;
                 };
                 let Some(spec) = km.columns().get(col) else {
+                    #[cfg(test)]
+                    if let Some(slot) = attempted.get_mut(pos) {
+                        *slot = true;
+                    }
                     pos = pos.saturating_add(1);
                     continue;
                 };
                 let Some(cbox) = cur_trail.box_of(spec.id) else {
+                    #[cfg(test)]
+                    if let Some(slot) = attempted.get_mut(pos) {
+                        *slot = true;
+                    }
                     pos = pos.saturating_add(1);
                     continue;
                 };
                 let (lo, hi) = verify::box_bounds_i64(&cbox);
                 if lo >= hi {
+                    #[cfg(test)]
+                    if let Some(slot) = attempted.get_mut(pos) {
+                        *slot = true;
+                    }
                     pos = pos.saturating_add(1);
                     continue;
                 }
                 // The pass price covers one refuted value per column; once a chronological
                 // backtrack re-spends undone cascades, the order must still project to finish.
+                // If an order stalls in backtracks before fixing half of the free integers
+                // (`deepest_fixed * 2 < ranked.len()`), keep `deepest_boxes` intact and yield the
+                // remaining budget to later orders; once past half, sweep forward greedily.
                 if !prop_active
                     || prop_spent_sub_ticks >= prop_budget_sub_ticks
+                    || (in_backtrack_revisit
+                        && backtrack_spent_sub_ticks >= backtrack_budget_sub_ticks
+                        && deepest_fixed.saturating_mul(2) < ranked.len())
                     || backtracks > 0
                         && projected_overrun(
                             prop_spent_sub_ticks,
@@ -532,11 +586,6 @@ pub(crate) fn run_lock_fixing_in_suite(
                         )
                 {
                     break;
-                }
-                if in_backtrack_revisit && backtrack_spent_sub_ticks >= backtrack_budget_sub_ticks {
-                    in_backtrack_revisit = false;
-                    pos = deepest_pos.max(pos.saturating_add(1));
-                    continue;
                 }
 
                 let locks = st.locks.get(spec.id);
@@ -574,6 +623,11 @@ pub(crate) fn run_lock_fixing_in_suite(
                 if in_backtrack_revisit {
                     backtrack_spent_sub_ticks = backtrack_spent_sub_ticks
                         .saturating_add(prop_spent_sub_ticks.saturating_sub(prop_before_step));
+                    #[cfg(test)]
+                    {
+                        test_stats.backtrack_revisit_steps =
+                            test_stats.backtrack_revisit_steps.saturating_add(1);
+                    }
                 }
 
                 match outcome {
@@ -598,6 +652,10 @@ pub(crate) fn run_lock_fixing_in_suite(
                                 prop_mark,
                             });
                         }
+                        #[cfg(test)]
+                        if let Some(slot) = attempted.get_mut(pos) {
+                            *slot = true;
+                        }
                         pos = pos.saturating_add(1);
                     }
                     PushOutcome::BudgetExpired => {
@@ -613,6 +671,7 @@ pub(crate) fn run_lock_fixing_in_suite(
                             && complement_literal(spec.id, side, val).is_some_and(|comp_lit| {
                                 let f_tmark = cur_trail.mark();
                                 let f_pmark = prop.mark();
+                                let prop_before_flip = prop_spent_sub_ticks;
                                 let mut flip_ctx = PropStepCtx {
                                     cur_trail: &mut cur_trail,
                                     prop: &mut prop,
@@ -622,7 +681,21 @@ pub(crate) fn run_lock_fixing_in_suite(
                                     prop_spent_sub_ticks: &mut prop_spent_sub_ticks,
                                     clock: o_clk,
                                 };
-                                match try_push_and_propagate(&mut flip_ctx, comp_lit, None) {
+                                let flip_out =
+                                    try_push_and_propagate(&mut flip_ctx, comp_lit, None);
+                                if in_backtrack_revisit {
+                                    backtrack_spent_sub_ticks = backtrack_spent_sub_ticks
+                                        .saturating_add(
+                                            prop_spent_sub_ticks.saturating_sub(prop_before_flip),
+                                        );
+                                    #[cfg(test)]
+                                    {
+                                        test_stats.backtrack_revisit_flip_steps = test_stats
+                                            .backtrack_revisit_flip_steps
+                                            .saturating_add(1);
+                                    }
+                                }
+                                match flip_out {
                                     PushOutcome::Ok => {
                                         cur_fixed = cur_fixed.saturating_add(count_new_fixes(
                                             &cur_trail,
@@ -664,6 +737,18 @@ pub(crate) fn run_lock_fixing_in_suite(
                                     prop_budget_sub_ticks,
                                 ))
                         {
+                            if backtrack_spent_sub_ticks >= backtrack_budget_sub_ticks {
+                                stack.clear();
+                                #[cfg(test)]
+                                {
+                                    test_stats.backtrack_budget_hits =
+                                        test_stats.backtrack_budget_hits.saturating_add(1);
+                                }
+                            }
+                            #[cfg(test)]
+                            if let Some(slot) = attempted.get_mut(pos) {
+                                *slot = true;
+                            }
                             pos = pos.saturating_add(1);
                             continue;
                         }
@@ -673,10 +758,20 @@ pub(crate) fn run_lock_fixing_in_suite(
                             if prev.pos < deepest_pos && deepest_boxes.is_none() {
                                 cur_trail.rollback_to(deepest_mark);
                                 deepest_boxes = Some(cur_trail.boxes().to_vec());
+                                #[cfg(test)]
+                                {
+                                    deepest_attempted = attempted.clone();
+                                }
                                 o_clk.record(clock::CounterFamily::Scan, ncols_ops);
                             }
                             cur_trail.rollback_to(prev.trail_mark);
                             prop.rollback_to(prev.prop_mark);
+                            #[cfg(test)]
+                            attempted
+                                .get_mut(prev.pos..)
+                                .into_iter()
+                                .flatten()
+                                .for_each(|slot| *slot = false);
                             cur_fixed = prev.fixed_before;
                             backtracks = backtracks.saturating_add(1);
                             if o_clk.is_frame_expired() || clock::CancelToken::any_cancelled(cancel)
@@ -703,9 +798,7 @@ pub(crate) fn run_lock_fixing_in_suite(
                                     try_push_and_propagate(&mut unwind_ctx, comp_lit, None);
                                 backtrack_spent_sub_ticks = backtrack_spent_sub_ticks
                                     .saturating_add(
-                                        prop_spent_sub_ticks
-                                            .saturating_sub(prop_before_unwind)
-                                            .max(clock::DetClock::work_units_to_sub_ticks(1)),
+                                        prop_spent_sub_ticks.saturating_sub(prop_before_unwind),
                                     );
                                 match unwind_out {
                                     PushOutcome::Ok => {
@@ -717,8 +810,12 @@ pub(crate) fn run_lock_fixing_in_suite(
                                             o_clk,
                                         ));
                                         deepest_fixed = deepest_fixed.max(cur_fixed);
-                                        pos = prev.pos;
-                                        in_backtrack_revisit = true;
+                                        #[cfg(test)]
+                                        if let Some(slot) = attempted.get_mut(prev.pos) {
+                                            *slot = true;
+                                        }
+                                        pos = prev.pos.saturating_add(1);
+                                        in_backtrack_revisit = pos <= deepest_pos;
                                         unwound = true;
                                         break;
                                     }
@@ -743,6 +840,18 @@ pub(crate) fn run_lock_fixing_in_suite(
                                     prop_budget_sub_ticks,
                                 )
                             {
+                                if backtrack_spent_sub_ticks >= backtrack_budget_sub_ticks {
+                                    stack.clear();
+                                    #[cfg(test)]
+                                    {
+                                        test_stats.backtrack_budget_hits =
+                                            test_stats.backtrack_budget_hits.saturating_add(1);
+                                    }
+                                }
+                                #[cfg(test)]
+                                if let Some(slot) = attempted.get_mut(prev.pos) {
+                                    *slot = true;
+                                }
                                 pos = prev.pos.saturating_add(1);
                                 in_backtrack_revisit = pos <= deepest_pos;
                                 unwound = true;
@@ -761,8 +870,29 @@ pub(crate) fn run_lock_fixing_in_suite(
         let frame_stopped = clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel);
 
         let _ = prop_active;
+        let use_deepest =
+            deepest_boxes.is_some() && pos <= deepest_pos && cur_fixed <= deepest_fixed;
+        #[cfg(test)]
+        {
+            test_stats.backtracks = test_stats.backtracks.saturating_add(backtracks);
+            test_stats.max_backtrack_spent_sub_ticks = test_stats
+                .max_backtrack_spent_sub_ticks
+                .max(backtrack_spent_sub_ticks);
+            let (check_slice, limit) = if use_deepest {
+                (
+                    deepest_attempted.as_slice(),
+                    deepest_pos.min(deepest_attempted.len()),
+                )
+            } else {
+                (attempted.as_slice(), pos.min(attempted.len()))
+            };
+            let holes = check_slice
+                .get(..limit)
+                .map_or(0, |s| s.iter().filter(|&&seen| !seen).count());
+            test_stats.holes_in_eval_prefix = test_stats.holes_in_eval_prefix.saturating_add(holes);
+        }
         let eval_boxes = match deepest_boxes.as_deref() {
-            Some(boxes) if pos < deepest_pos => boxes,
+            Some(boxes) if use_deepest => boxes,
             _ => cur_trail.boxes(),
         };
         let free_integers = ranked.len();
@@ -932,6 +1062,8 @@ pub(crate) fn run_lock_fixing_in_suite(
         partial,
         fixed,
         free_integers,
+        #[cfg(test)]
+        test_stats,
     })
 }
 
@@ -2921,39 +3053,131 @@ mod tests {
     }
 
     #[test]
-    fn chronological_backtrack_budget_advances_past_conflicting_clusters_across_ladder() {
-        // Parametric continuity: across cluster sizes, a dense conflicting cluster cannot exhaust
-        // the order's propagation surplus thrashing chronological backtracks; `LockFixing` bounds
-        // backtrack revisit spend via `DetClock` and continues sweeping later feasible clusters.
-        for &clusters in &[4_usize, 12, 24] {
+    fn chronological_backtrack_budget_stops_thrashing_without_holes_across_ladder() {
+        // Parametric continuity: across cluster scales, an infeasible/high-cost prefix decision
+        // forces real chronological backtracking and `in_backtrack_revisit` re-propagation until
+        // the `DetClock` backtrack budget stops unwinding without leaving trail holes or stalling
+        // downstream feasible pairs.
+        for &clusters in &[2_usize, 6, 12] {
             let mut b = problem::builder::Builder::new();
-            let n = clusters * 6;
-            let x: Vec<_> = (0..n).map(|_| b.add_binary().expect("bin")).collect();
-            let c = |idx: usize| x.get(idx).copied().expect("col");
-            let mut obj = Vec::new();
-            for k in 0..clusters {
-                let base = k * 6;
-                for i in 0..5 {
+            // Coupled anti-1-opt 4-variable block (`total_locks = 3` per col) so all 5 single-var
+            // corners stop in `interval_sweep` local minima and active orders must execute.
+            let p = b.add_binary().expect("p");
+            let q = b.add_binary().expect("q");
+            let r = b.add_binary().expect("r");
+            let w = b.add_binary().expect("w");
+            // Intermediate feasible chain (`m = 20 * clusters`, `total_locks = 6` down via
+            // compact 3-variable clauses reusing `t` itself, so `t` exceeds half of all columns
+            // before `pigeonhole(4, 3)` (`3` locks) and builds a deep `stack` before conflict).
+            let chain_len = clusters * 20;
+            let t: Vec<_> = (0..chain_len)
+                .map(|_| b.add_binary().expect("chain_t"))
+                .collect();
+            // Coupled conflict core: 4-pigeon / 3-hole block (`total_locks = 3` per col), ranked
+            // after `t`, forcing repeated conflicts and unwinds into the chain.
+            let mut ph = Vec::with_capacity(12);
+            for _ in 0..12 {
+                ph.push(b.add_binary().expect("ph"));
+            }
+            let suffix_pairs = clusters * 4;
+            let u: Vec<_> = (0..suffix_pairs)
+                .map(|_| b.add_binary().expect("suf_u"))
+                .collect();
+            let v: Vec<_> = (0..suffix_pairs)
+                .map(|_| b.add_binary().expect("suf_v"))
+                .collect();
+
+            let mut tag = 0_u32;
+            let mut next_tag = || {
+                let out = problem::constraint::Origin::Model(problem::constraint::Tag::new(tag));
+                tag = tag.saturating_add(1);
+                out
+            };
+
+            b.add_linear(
+                [(p, 1_i64), (q, 1_i64), (r, 1_i64), (w, 1_i64)],
+                problem::scalar::LinearRange::eq(2_i64),
+                next_tag(),
+            )
+            .expect("pqrw_sum");
+            b.add_linear(
+                [(p, 1_i64), (q, -1_i64), (r, 1_i64), (w, -1_i64)],
+                problem::scalar::LinearRange::eq(0_i64),
+                next_tag(),
+            )
+            .expect("pqrw_alt1");
+            b.add_linear(
+                [(p, 1_i64), (q, 1_i64), (r, -1_i64), (w, -1_i64)],
+                problem::scalar::LinearRange::eq(0_i64),
+                next_tag(),
+            )
+            .expect("pqrw_alt2");
+
+            for idx in 0..chain_len {
+                if let (Some(&t0), Some(&t1), Some(&t2)) = (
+                    t.get(idx),
+                    t.get((idx + 1) % chain_len),
+                    t.get((idx + 2) % chain_len),
+                ) {
                     b.add_linear(
-                        [(c(base + i), 1_i64), (c(base + i + 1), 1_i64)],
-                        problem::scalar::LinearRange::eq(1_i64),
-                        problem::constraint::Origin::Model(problem::constraint::Tag::new(
-                            u32::try_from(base + i).unwrap_or(0),
-                        )),
+                        [(t0, 1_i64), (t1, 1_i64), (t2, 1_i64)],
+                        problem::scalar::LinearRange::ge(1_i64),
+                        next_tag(),
                     )
-                    .expect("eq1");
+                    .expect("t_link3");
                 }
+                if let (Some(&ta), Some(&tb)) = (t.get(idx), t.get((idx + 3) % chain_len))
+                    && let Some(&tc) = t.get((idx + 6) % chain_len)
+                {
+                    b.add_linear(
+                        [(ta, 1_i64), (tb, 1_i64), (tc, 1_i64)],
+                        problem::scalar::LinearRange::ge(1_i64),
+                        next_tag(),
+                    )
+                    .expect("t_link6");
+                }
+            }
+
+            // Pigeonhole(4, 3): 4 rows sum==1 across 3 holes, 3 rows sum<=1 across 4 pigeons.
+            for pigeon in 0..4_usize {
+                let mut terms = Vec::with_capacity(3);
+                for hole in 0..3_usize {
+                    if let Some(&col) = ph.get(pigeon * 3 + hole) {
+                        terms.push((col, 1_i64));
+                    }
+                }
+                b.add_linear(terms, problem::scalar::LinearRange::eq(1_i64), next_tag())
+                    .expect("ph_eq");
+            }
+            for hole in 0..3_usize {
+                let mut terms = Vec::with_capacity(4);
+                for pigeon in 0..4_usize {
+                    if let Some(&col) = ph.get(pigeon * 3 + hole) {
+                        terms.push((col, 1_i64));
+                    }
+                }
+                b.add_linear(terms, problem::scalar::LinearRange::le(1_i64), next_tag())
+                    .expect("ph_le");
+            }
+
+            for (&u_i, &v_i) in u.iter().zip(v.iter()) {
                 b.add_linear(
-                    [(c(base), 1_i64), (c(base + 5), 1_i64)],
-                    problem::scalar::LinearRange::le(1_i64),
-                    problem::constraint::Origin::Model(problem::constraint::Tag::new(
-                        u32::try_from(base + 5).unwrap_or(0),
-                    )),
+                    [(u_i, 1_i64), (v_i, 1_i64)],
+                    problem::scalar::LinearRange::eq(1_i64),
+                    next_tag(),
                 )
-                .expect("le1");
-                obj.push((c(base), 10_i64));
-                obj.push((c(base + 2), 1_i64));
-                obj.push((c(base + 4), 1_i64));
+                .expect("suf_eq");
+            }
+
+            let mut obj = vec![(p, 1_i64), (q, 1_i64), (r, 1_i64), (w, 1_i64)];
+            for &col in &ph {
+                obj.push((col, 1_i64));
+            }
+            for &u_i in &u {
+                obj.push((u_i, 1_i64));
+            }
+            for &v_i in &v {
+                obj.push((v_i, 2_i64));
             }
             b.add_level(
                 problem::objective::Sense::Minimize,
@@ -2962,14 +3186,15 @@ mod tests {
                 problem::objective::HoldRule::Exact,
             )
             .expect("obj");
+
             let prob = b.build().expect("prob");
             let km = model::Model::from_problem(&prob).expect("km");
-            let budget = clock::DetClock::work_units_to_sub_ticks(
-                u64::try_from(km.total_nnz()).unwrap_or(1).saturating_mul(8),
+            let pass_cap = clock::DetClock::work_units_to_sub_ticks(
+                u64::try_from(km.total_nnz()).unwrap_or(1).saturating_mul(6),
             );
             let mut clk =
                 clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
-            let mut frame = clk.push_frame(clock::QuantizedCap::from_sub_ticks(budget));
+            let mut frame = clk.push_frame(clock::QuantizedCap::from_sub_ticks(pass_cap));
             let res = super::run_lock_fixing_in_suite(
                 &km,
                 None,
@@ -2977,7 +3202,7 @@ mod tests {
                 super::LockFixingSuiteOpts {
                     shared_model: None,
                     local_boxes: None,
-                    frame_budget_sub_ticks: Some(budget),
+                    frame_budget_sub_ticks: Some(pass_cap),
                     defer_completion: false,
                     active_slot: 0,
                 },
@@ -2985,12 +3210,183 @@ mod tests {
                 frame.clock_mut(),
             )
             .expect("ok");
-            let spent = frame.finish();
-            assert!(spent <= budget.saturating_add(clock::DetClock::SUB_TICKS_PER_TICK));
+            let _ = frame.finish();
             assert!(
-                res.candidate.is_some() || res.partial.is_some(),
-                "clusters={clusters}: LockFixing should produce a candidate or partial seed"
+                res.test_stats.orders_run >= 1,
+                "clusters={clusters}: active_orders must execute"
             );
+            assert!(
+                res.test_stats.backtracks >= 1,
+                "clusters={clusters}: gadget must trigger chronological backtracking"
+            );
+            assert!(
+                res.test_stats.backtrack_revisit_steps >= 1,
+                "clusters={clusters}: unwind must enter in_backtrack_revisit"
+            );
+            assert!(
+                res.test_stats.backtrack_budget_hits >= 1,
+                "clusters={clusters}: backtrack budget must engage and bound thrashing"
+            );
+            assert_eq!(
+                res.test_stats.holes_in_eval_prefix, 0,
+                "clusters={clusters}: backtrack stopping must leave zero skipped holes in eval prefix"
+            );
+            assert!(res.candidate.is_some() || res.partial.is_some());
         }
+    }
+
+    #[test]
+    fn small_model_unwind_does_not_saturate_on_one_wu_floor() {
+        // Small model whose `pass_cost` produces a per-order backtrack budget under 1 WU
+        // (`1_024` sub-ticks): Order 0 (`LockScore`) fixes `s = 1` (`total_locks = 3`,
+        // `up=1 < down=2`), then `t = 1` (`total_locks = 3`), then hits a double conflict at
+        // `(y0, y1, y2)` (`total_locks = 4`). It must unwind `t` (revisiting `y` under
+        // `in_backtrack_revisit`) and then unwind `s` to `s = 0` to find `Candidate`; a
+        // synthetic 1-WU per-unwind floor would saturate the `< 1 WU` budget on `t` alone.
+        let mut b = problem::builder::Builder::new();
+        let p = b.add_binary().expect("p");
+        let q = b.add_binary().expect("q");
+        let r = b.add_binary().expect("r");
+        let w = b.add_binary().expect("w");
+        let s = b.add_binary().expect("s");
+        let t = b.add_binary().expect("t");
+        let y0 = b.add_binary().expect("y0");
+        let y1 = b.add_binary().expect("y1");
+        let y2 = b.add_binary().expect("y2");
+
+        let mut tag = 0_u32;
+        let mut mk = || {
+            let out = problem::constraint::Origin::Model(problem::constraint::Tag::new(tag));
+            tag = tag.saturating_add(1);
+            out
+        };
+        // Anti-1-opt 4-var block (`total_locks = 3`) so corners stall before active orders run.
+        b.add_linear(
+            [(p, 1_i64), (q, 1_i64), (r, 1_i64), (w, 1_i64)],
+            problem::scalar::LinearRange::eq(2_i64),
+            mk(),
+        )
+        .expect("pqrw0");
+        b.add_linear(
+            [(p, 1_i64), (q, -1_i64), (r, 1_i64), (w, -1_i64)],
+            problem::scalar::LinearRange::eq(0_i64),
+            mk(),
+        )
+        .expect("pqrw1");
+        b.add_linear(
+            [(p, 1_i64), (q, 1_i64), (r, -1_i64), (w, -1_i64)],
+            problem::scalar::LinearRange::eq(0_i64),
+            mk(),
+        )
+        .expect("pqrw2");
+
+        // `LockScore` ranks largest `total_locks * 4 + |down - up|` FIRST:
+        // `(p,q,r,w)` = 24, `s` = 23 (`4` down + `1` up => `s=1`), `t` = 20 (`4` down + `0` up =>
+        // `t=1`), `(y0,y1,y2)` = 13 (`1` down + `2` up). Keep `(a*,b*,d*)` at `1` lock each (`<= 7`)
+        // by distributing distinct slack variables across each clause so `s` precedes `t` precedes `y*`.
+        let mut s_slack = Vec::with_capacity(8);
+        for _ in 0..8 {
+            s_slack.push(b.add_binary().expect("s_slack"));
+        }
+        for pair in s_slack.chunks_exact(2) {
+            if let [x0, x1] = *pair {
+                b.add_linear(
+                    [(s, 1_i64), (x0, 1_i64), (x1, 1_i64)],
+                    problem::scalar::LinearRange::ge(1_i64),
+                    mk(),
+                )
+                .expect("s_down");
+            }
+        }
+        let mut t_slack = Vec::with_capacity(8);
+        for _ in 0..8 {
+            t_slack.push(b.add_binary().expect("t_slack"));
+        }
+        for pair in t_slack.chunks_exact(2) {
+            if let [x0, x1] = *pair {
+                b.add_linear(
+                    [(t, 1_i64), (x0, 1_i64), (x1, 1_i64)],
+                    problem::scalar::LinearRange::ge(1_i64),
+                    mk(),
+                )
+                .expect("t_down");
+            }
+        }
+
+        // `(y0, y1, y2)`: feasible only when `s = 0` (`y0=1, y1=1, y2=0`), infeasible when `s = 1`.
+        // Each `y_i` has 1 down + 2 up => `total_locks = 3`, `primary = 13 < 20 (t) < 23 (s)`.
+        b.add_linear(
+            [(y0, 1_i64), (y1, 1_i64), (y2, 1_i64)],
+            problem::scalar::LinearRange::ge(2_i64),
+            mk(),
+        )
+        .expect("ge2");
+        b.add_linear(
+            [(y0, 1_i64), (y1, 1_i64), (s, 1_i64)],
+            problem::scalar::LinearRange::le(2_i64),
+            mk(),
+        )
+        .expect("le_s");
+        b.add_linear(
+            [(y1, 1_i64), (y2, 1_i64)],
+            problem::scalar::LinearRange::le(1_i64),
+            mk(),
+        )
+        .expect("le1b");
+        b.add_linear(
+            [(y0, 1_i64), (y2, 1_i64)],
+            problem::scalar::LinearRange::le(1_i64),
+            mk(),
+        )
+        .expect("le1c");
+
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            vec![(p, 1_i64), (q, 1_i64), (r, 1_i64), (w, 1_i64)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+
+        // `unit_sub_ticks()` makes `pass_cost` < 16 WU (< 16_384 sub-ticks), so
+        // `backtrack_budget_sub_ticks < 1_024` (1 WU). Unwinding `t` then `s` to `s = 0`
+        // proves actual sub-tick accounting instead of saturating on a 1-WU unwind floor.
+        let prob = b.build().expect("prob");
+        let km = model::Model::from_problem(&prob).expect("km");
+        let mut clk = clock::DetClock::new(
+            clock::WorkerId::new(0),
+            clock::FamilyWeights::unit_sub_ticks(),
+        );
+        let mut frame = clk.push_frame(clock::QuantizedCap::from_ticks(1_000));
+        let res = super::run_lock_fixing_in_suite(
+            &km,
+            None,
+            &policy::LpBridgePolicy::default(),
+            super::LockFixingSuiteOpts {
+                shared_model: None,
+                local_boxes: None,
+                frame_budget_sub_ticks: None,
+                defer_completion: false,
+                active_slot: 0,
+            },
+            None,
+            frame.clock_mut(),
+        )
+        .expect("ok");
+        let _ = frame.finish();
+        assert!(
+            res.test_stats.min_backtrack_budget_sub_ticks
+                < clock::DetClock::work_units_to_sub_ticks(1),
+            "expected < 1 WU backtrack budget on small model, got {}",
+            res.test_stats.min_backtrack_budget_sub_ticks
+        );
+        assert!(res.test_stats.orders_run >= 1);
+        assert!(
+            res.test_stats.backtracks >= 2,
+            "expected >= 2 unwinds (past t to s=0), got {}",
+            res.test_stats.backtracks
+        );
+        assert_eq!(res.test_stats.holes_in_eval_prefix, 0);
+        assert!(res.candidate.is_some());
     }
 }

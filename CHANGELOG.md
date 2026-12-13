@@ -8,6 +8,10 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Changed
 
+- **Rebalanced pre-LP primal gate and bounded `LockFixing` backtrack revisit (`milp-mip`, breaking):**
+  - Rebalanced `BeforeLpGatePolicy::default()` to `total_work_cap: 13_312` ticks (`~13.63M` WU, down from `16_384`), `box_repair: PreLpStageLimit::new(2_048, 6, 2)`, `fix_propagate: PreLpStageLimit::new(16_384, 9, 4)`, `constructive: PreLpStageLimit::new(8_192, 6, 2)`, and `walk_repair: PreLpStageLimit::new(12_288, 36, 4)` (down from `40`).
+  - Scaled early pre-LP stages (`Propagation` capped at `1/8` of the early share alongside `BoxRepair`, `FixPropagate`, and `Constructive`) proportionally within `60%` of `BeforeLpGatePolicy::total_work_cap` in `BeforeLpGate::decide`, while reserving the remaining `40%` floor (plus unused early slack) for `WalkRepair` in `BeforeLpGate::execute`.
+  - Added a continuous `DetClock` chronological backtrack revisit budget (`prop_budget_sub_ticks / 16`) in `LockFixing` charging unwind and `in_backtrack_revisit` propagation sub-ticks cleanly without synthetic floors so local conflict clusters stop thrashing and advance forward cleanly.
 - **Unified heuristic scheduler and clean-slate config (`milp-mip`, `milp`, breaking):** Replaced
   the 49-slot `HeuristicLedger`/`LedgerDelta`, `DiveBandit`/`BanditWindowRing`, `HeurContext`,
   `LedgerPolicy`, `HeuristicSlot`/`HeuristicMask`, `GapStatus`/`DualStagnationState`, and redundant
@@ -255,7 +259,7 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 - **Idle-stopped walk passes (`milp-mip`, breaking):** walk passes end after
   `WalkSatConfig::idle_sweeps` sweeps without progress (replaces `step_multiplier`) with unspent
   budget rolling forward; points get a cheap full-row screen before exact certification, skeletons
-  are deduplicated per run, and guard escapes are near-linear (walk-repair limit 32 WU per nonzero).
+  are deduplicated per run, and guard escapes are near-linear (walk-repair limit 36 WU per nonzero).
 - **Cost-derived tree heuristic budgets (`milp-mip`):** Standard rules wait until the tree pool can
   pay their smallest useful call, failing rules get doubling budgets at lower frequency (served
   least-recently-run first), and per-call ceilings derive from LP share and dive planning horizon
