@@ -688,11 +688,13 @@ pub(crate) fn run_par_root(
 
         for wout in worker_outputs {
             add_metrics_delta(delta, &wout.metrics_delta);
-            // Never poison tree LNS cooldowns with misses from unsettled par_root steering rounds.
-            let unsettled_dive_lns_miss = !primary_already_settled
-                && wout.role == search::RootTaskRole::DiveWorker
-                && wout.heur_delta.has_lns_miss();
-            if !unsettled_dive_lns_miss {
+            // Never poison tree LNS cooldowns with misses from unsettled par_root steering rounds,
+            // while still preserving CutoffJump outcomes, LNS hits, and sub-MIP cost samples.
+            if wout.role == search::RootTaskRole::DiveWorker {
+                let filtered = wout.heur_delta.without_lns_misses();
+                heur_scheduler.merge_delta(&filtered);
+                heur_delta.merge(&filtered);
+            } else {
                 heur_scheduler.merge_delta(&wout.heur_delta);
                 heur_delta.merge(&wout.heur_delta);
             }
@@ -1176,7 +1178,6 @@ fn run_single_thread_steering_heuristics(
             relaxation: relaxed.as_ref(),
             structure: Some(st),
             regime: regime::SearchRegime::default(),
-            tree_nodes_explored: 0,
             metrics: &m_snap,
             stage_budget_sub_ticks: Some(base_cap),
             cancel,

@@ -669,7 +669,6 @@ fn run_pre_lp_job(req: JobRequest<'_>) -> Result<JobOutput, search::SearchError>
         relaxation: None,
         structure: Some(req.structure),
         regime: regime::SearchRegime::default(),
-        tree_nodes_explored: 0,
         metrics: &m_snap,
         stage_budget_sub_ticks: Some(req.spec.budget_sub_ticks),
         cancel: req.cancel,

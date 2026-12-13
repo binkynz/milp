@@ -90,9 +90,10 @@ order: `milp-exact`, `milp-core`, `milp-simplex`, `milp-format`, `milp-mip`, `mi
     `Gomory`, `Implied`, `Cglp`), smooth `CutLoopController` ROI scheduling, adaptive
     `TreeCutPolicy` bound-distance and regime gating, orthogonal `CutPool`, copy-on-write worker
     deltas, and derivation metadata.
-  - *`heur`, `branch`, `search`, & `cert`*: 49-slot `HeuristicLedger` across 25 rules (including
-    8-arm UCB diving, live-node diving, Feasibility Pump 2.0, WalkSAT jump, set cover, and LNS
-    sub-MIPs) steered by `HeurScheduler` and barrier `SearchRegime` weights, 1-UIP conflict
+  - *`heur`, `branch`, `search`, & `cert`*: 25 primal heuristic rule families (including
+    8-arm ROI diving, live-node diving, Feasibility Pump 2.0, WalkSAT jump, set cover, and LNS
+    sub-MIPs) steered by `HeurScheduler` (`SchedulerDelta` merges, cost-proportional cooldowns) and
+    barrier `SearchRegime` weights, 1-UIP conflict
     clauses over reversible `Trail`s, per-node `NodeProbeCache` strong-branching reuse with S/L
     ramp and forgetting pseudocosts, gap-scaled `FrontierQueue` / `RestartMonitor` clairvoyant
     restarts, and barrier-synchronized `LexLevelCoordinator`. Multi-level solves decompose

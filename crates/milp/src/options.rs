@@ -507,7 +507,7 @@ pub enum Heuristics {
     Off,
     /// Lightweight rounding and diving heuristics only.
     Light,
-    /// Balanced calibrated heuristic suite and ROI ledger (default).
+    /// Balanced calibrated heuristic suite and ROI scheduler (default).
     #[default]
     Standard,
     /// Aggressive heuristic intensification and polishing.

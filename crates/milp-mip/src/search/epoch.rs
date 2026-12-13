@@ -503,12 +503,9 @@ fn select_due_tree_rule(
     };
 
     let req = scheduler::TreeSelectionRequest {
-        epoch_index: input.epoch_index,
         class_filter,
         node_lp_sub_ticks: input.search_metrics.phase_sub_ticks(metrics::Phase::NodeLp),
         root_lp_sub_ticks: input.search_metrics.phase_sub_ticks(metrics::Phase::RootLp),
-        total_search_work_sub_ticks: input.search_metrics.search_phase_sub_ticks(),
-        tree_nodes_explored: input.search_metrics.nodes_processed(),
         frac_snapshot_freshness,
         regime: &search_regime,
         heur_policy: heur_pol,
@@ -2140,12 +2137,9 @@ mod tests {
             assert!(s.lns_pool_credit_sub_ticks() <= prev_lns);
             prev_lns = s.lns_pool_credit_sub_ticks();
             let picked = s.select_best_tree_rule(&scheduler::TreeSelectionRequest {
-                epoch_index: 2,
                 class_filter: Some(heur::LnsClass::Lns),
                 node_lp_sub_ticks: wu(32_768),
                 root_lp_sub_ticks: wu(32_768),
-                total_search_work_sub_ticks: wu(65_536),
-                tree_nodes_explored: 16,
                 frac_snapshot_freshness: scheduler::SnapshotFreshness::Fresh,
                 regime: &r,
                 heur_policy: &hp,

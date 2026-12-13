@@ -111,7 +111,7 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
   `heur`, `search`, `cert`), enforcing `#![deny(dead_code)]` on `policy::MipPolicy`, six-phase
   native indicator/disjunctive presolve (`Indicator` + `Cardinality` + `Postsolve`/`Replay`),
   tolerance-free bipartite symmetry breaking, nine exact cutting-plane families with smooth
-  `DetClock`-metered `CutLoopController`, 49-slot `HeuristicLedger` across 25 primal heuristic rules,
+  `DetClock`-metered `CutLoopController`, 25 primal heuristic rules steered by `HeurScheduler`,
   1-UIP conflict clause learning, epoch-synchronized `LexLevelCoordinator` with optimal-face tie
   collapse, and parallel VIPR 1.0 `ProofDag` fragment stitching (`vipr`).
 - **Unified `DetClock` & immutable `Problem` IR (`milp-core`):** Added fixed-point worker clocks
@@ -146,8 +146,7 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
   incumbent, and restarted reduced costs no longer drive next-level face fixings.
 - **Measured tree LNS sizing (`milp-mip`, breaking):** tree LNS is gated and sized by the measured
   cost of one useful sub-MIP call instead of 32k/131k WU floors and nnz clamps, and tree-measured
-  costs reach the shared ledger; `AllowanceRequest` gains `lns_useful_sub_ticks` and
-  `tree_lp_axis_sub_ticks`.
+  costs feed `SchedulerDelta` / `HeurScheduler` (`LnsCostPrior` and `tree_lp_axis_sub_ticks`).
 - **Measured sub-MIP pricing (`milp-mip`):** root LNS admission and grants come from each rule's
   measured entry and dive cost (no 32,768 WU floor); sub-MIP strong-branching probes are priced from
   measured warm-LP and probe cost with doubling; plunging uses a measured gap/work-share band.

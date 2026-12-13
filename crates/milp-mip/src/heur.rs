@@ -15,6 +15,8 @@
 //!   relaxation induced neighborhoods to improve MIP solutions. Mathematical
 //!   Programming 102(1):71-90.
 
+pub mod account;
+pub(crate) mod adapter;
 pub mod dep_graph;
 pub mod dive;
 pub mod interval_sweep;
@@ -424,8 +426,6 @@ pub struct HeurRunInput<'a> {
     pub policy: &'a policy::HeurPolicy,
     /// Deterministic sub-tick budget allocated for this invocation.
     pub budget: policy::DetBudget,
-    /// Current cumulative kernel metrics snapshot.
-    pub metrics: &'a kernel::metrics::Metrics,
 }
 
 /// Trait implemented by modular primal heuristic engines under `heur/`.

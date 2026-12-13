@@ -581,8 +581,12 @@ pub(crate) fn execute_worker_assignment(
                                     .saturating_sub(batch_start),
                             )
                         });
-                        let local_boxes = build_node_local_boxes(slot, view, &node);
-                        record_box_build(slot, view, &node);
+                        let local_boxes =
+                            assignment_needs_local_boxes(view, assignment).then(|| {
+                                let boxes = build_node_local_boxes(slot, view, &node);
+                                record_box_build(slot, view, &node);
+                                boxes
+                            });
                         let mut out = dispatch_worker_tree_heur(
                             slot,
                             view,
@@ -590,7 +594,7 @@ pub(crate) fn execute_worker_assignment(
                             TreeNodeHeurContext {
                                 node_primals: last_primals.as_deref(),
                                 node_lower_bound: node.bound.lower.as_ref(),
-                                local_boxes: Some(local_boxes.as_slice()),
+                                local_boxes: local_boxes.as_deref(),
                                 live_lp,
                                 stop_sub_ticks: live_stop_cap,
                             },
@@ -701,7 +705,9 @@ pub(crate) fn execute_worker_assignment(
                 slot.heur_suite.set_lp_cost_hint_sub_ticks(fallback_lp_hint);
             }
             let snap = view.frac_snapshot.as_deref();
-            let snap_boxes = snap.map(|s| s.local_boxes.build(&mut slot.state.runtime.clock));
+            let snap_boxes = assignment_needs_local_boxes(view, assignment)
+                .then(|| snap.map(|s| s.local_boxes.build(&mut slot.state.runtime.clock)))
+                .flatten();
             let mut out = dispatch_worker_tree_heur(
                 slot,
                 view,
@@ -759,7 +765,19 @@ fn global_dual_bound_for_live_dive(view: &EpochSharedView) -> Option<&number::Ra
         .and_then(|s| s.lower_bound.as_ref())
 }
 
-fn live_dive_regime(view: &EpochSharedView, slot: &WorkerSlot) -> regime::SearchRegime {
+fn assignment_needs_local_boxes(
+    view: &EpochSharedView,
+    assignment: &epoch::WorkerEpochAssignment,
+) -> bool {
+    view.mip_policy.heur.enabled.is_on()
+        && view.mip_policy.cert.mode != policy::CertifiedMode::Vipr
+        && (assignment.heur_mode == epoch::TreeHeurMode::DeferredRoot
+            || assignment
+                .tree_heur
+                .is_some_and(|r| r != heur::RuleFamily::Rens))
+}
+
+fn live_dive_regime(view: &EpochSharedView) -> regime::SearchRegime {
     let allow_tie_improvement = view.ctx.objective.position == objective::Position::Earlier
         || view.ctx.objective.active_slot.saturating_add(1)
             < view.ctx.problems.problem.objectives().levels().count();
@@ -771,7 +789,7 @@ fn live_dive_regime(view: &EpochSharedView, slot: &WorkerSlot) -> regime::Search
         None,
         None,
         &view.metrics,
-        slot.heur_suite.scheduler.global_consecutive_misses(),
+        view.heur_scheduler.global_consecutive_misses(),
         regime::RegimeConfig::default(),
     )
 }
@@ -789,7 +807,7 @@ fn build_worker_live_scheduler(
         delta.record_live_dive_work(extra);
         sched.merge_delta(&delta);
     }
-    let search_regime = live_dive_regime(view, slot);
+    let search_regime = live_dive_regime(view);
     sched.refresh_credits(
         &view.metrics,
         &search_regime,
@@ -820,7 +838,7 @@ fn maybe_run_live_node_dive(
     }
     let node_lp_sub = cumulative_node_lp_sub(slot, view);
     let dual_bound = global_dual_bound_for_live_dive(view);
-    let search_regime = live_dive_regime(view, slot);
+    let search_regime = live_dive_regime(view);
     let Some(grant) =
         live_sched.grant_live_dive_credit(node_lp_sub, &search_regime, &view.mip_policy.heur)
     else {
@@ -1232,14 +1250,7 @@ fn run_deferred_root_pass(
     let comp_headroom = tree_comp_headroom(view, &slot.heur_suite);
     let unclipped = budget_sub_ticks.saturating_add(comp_headroom);
     // The remaining work limit is a stop cap only; the rules plan against `unclipped`.
-    let level_rem = view.mip_policy.execution.work_limit.map(|lim| {
-        lim.sub_ticks()
-            .saturating_sub(view.level_sub_ticks_at_epoch_start)
-    });
-    let stop_cap = match (level_rem, node_ctx.stop_sub_ticks) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
-    };
+    let stop_cap = node_ctx.stop_sub_ticks;
     if unclipped == 0 || stop_cap == Some(0) {
         out.heur_delta.mark_deferred_root_fired();
         out.heur_delta.record_rule_outcome(
@@ -1273,7 +1284,6 @@ fn run_deferred_root_pass(
             view.heur_scheduler.global_consecutive_misses(),
             regime::RegimeConfig::default(),
         ),
-        tree_nodes_explored: view.nodes_explored,
         metrics: &view.metrics,
         stage_budget_sub_ticks: Some(budget_sub_ticks),
         cancel,
@@ -1522,7 +1532,6 @@ fn run_tree_heur_pass(
         relaxation: relaxed.as_ref(),
         structure: Some(&view.ctx.problems.structure),
         regime: reg,
-        tree_nodes_explored: view.nodes_explored,
         metrics: &view.metrics,
         stage_budget_sub_ticks: Some(budget_sub_ticks),
         cancel,

@@ -1615,7 +1615,6 @@ pub(crate) fn run_root_stage(
                         let lns_need = stage4_role_rules(
                             Stage4PassKind::LnsRens,
                             IncumbentPresence::of(best_incumbent.as_ref()),
-                            post_p0_scale,
                             suite_driver.pool.entries().len(),
                         )
                         .map_or(0, |rules| {
@@ -1639,7 +1638,6 @@ pub(crate) fn run_root_stage(
                                 incumbent: IncumbentPresence::of(best_incumbent.as_ref()),
                                 completed_mask,
                                 lns_cap,
-                                gap_scale: post_p0_scale,
                                 pool_len: suite_driver.pool.entries().len(),
                                 phase_cap: post_p0_phase_cap,
                                 rem_phase: rem_after_p0,
@@ -1745,12 +1743,9 @@ pub(crate) fn run_root_stage(
                 }
 
                 let incumbent_now = IncumbentPresence::of(best_incumbent.as_ref());
-                let Some(rules) = stage4_role_rules(
-                    pass_kind,
-                    incumbent_now,
-                    gap_scale,
-                    suite_driver.pool.entries().len(),
-                ) else {
+                let Some(rules) =
+                    stage4_role_rules(pass_kind, incumbent_now, suite_driver.pool.entries().len())
+                else {
                     completed_mask |= pass_kind.mask_bit();
                     continue;
                 };
@@ -2092,7 +2087,6 @@ fn run_root_heur_pass(
         relaxation: pass.relaxation,
         structure: Some(pass.st),
         regime: pass.search_regime,
-        tree_nodes_explored: 0,
         metrics: global_metrics,
         stage_budget_sub_ticks: Some(pass.pass_cap),
         cancel: pass.cancel,
@@ -2353,8 +2347,6 @@ const RENS_RINS_PROXIMITY_RULES: &[heur::RuleFamily] = &[
     heur::RuleFamily::Rins,
     heur::RuleFamily::Proximity,
 ];
-const RINS_PROXIMITY_RULES: &[heur::RuleFamily] =
-    &[heur::RuleFamily::Rins, heur::RuleFamily::Proximity];
 const CROSSOVER_DINS_RULES: &[heur::RuleFamily] =
     &[heur::RuleFamily::Crossover, heur::RuleFamily::Dins];
 const DINS_RULES: &[heur::RuleFamily] = &[heur::RuleFamily::Dins];
@@ -2364,7 +2356,6 @@ const DINS_RULES: &[heur::RuleFamily] = &[heur::RuleFamily::Dins];
 fn stage4_role_rules(
     kind: Stage4PassKind,
     incumbent: IncumbentPresence,
-    gap_scale: f64,
     pool_len: usize,
 ) -> Option<&'static [heur::RuleFamily]> {
     let has_incumbent = incumbent.is_present();
@@ -2374,12 +2365,10 @@ fn stage4_role_rules(
         } else {
             JUMP_RULES
         }),
-        Stage4PassKind::LnsRens => Some(if !has_incumbent {
-            RENS_RULES
-        } else if gap_scale >= 0.5 {
+        Stage4PassKind::LnsRens => Some(if has_incumbent {
             RENS_RINS_PROXIMITY_RULES
         } else {
-            RINS_PROXIMITY_RULES
+            RENS_RULES
         }),
         Stage4PassKind::DiveFractional => Some(DIVE_FRACTIONAL_RULES),
         Stage4PassKind::Pump => Some(PUMP_RULES),
@@ -2414,7 +2403,6 @@ struct Stage4ConcurrentRoleInput<'a> {
     incumbent: IncumbentPresence,
     completed_mask: u8,
     lns_cap: u64,
-    gap_scale: f64,
     pool_len: usize,
     phase_cap: u64,
     rem_phase: u64,
@@ -2456,9 +2444,7 @@ fn stage4_concurrent_roles(input: Stage4ConcurrentRoleInput<'_>) -> Vec<Stage4Wo
         if !role.kind.runs_concurrently() || (input.completed_mask & role.kind.mask_bit()) != 0 {
             continue;
         }
-        let Some(rules) =
-            stage4_role_rules(role.kind, input.incumbent, input.gap_scale, input.pool_len)
-        else {
+        let Some(rules) = stage4_role_rules(role.kind, input.incumbent, input.pool_len) else {
             continue;
         };
         let budget_sub_ticks = stage4_role_share(Stage4ShareInput {
@@ -2884,7 +2870,6 @@ fn run_parallel_stage4_workers(
                     relaxation: relaxed.as_ref(),
                     structure: Some(&ctx_arc.problems.structure),
                     regime: search_regime,
-                    tree_nodes_explored: 0,
                     metrics: &metrics_snap,
                     stage_budget_sub_ticks: Some(search_budget),
                     cancel: cancel_owned.as_ref(),
@@ -3525,10 +3510,9 @@ mod tests {
                 "setup grows with the model ({n} columns)"
             );
             prev_setup = setup;
-            for (incumbent, gap_scale, k) in [
-                (super::IncumbentPresence::Absent, 1.0, 1),
-                (super::IncumbentPresence::Present, 0.25, 2),
-                (super::IncumbentPresence::Present, 1.0, 3),
+            for (incumbent, k) in [
+                (super::IncumbentPresence::Absent, 1),
+                (super::IncumbentPresence::Present, 3),
             ] {
                 let order = super::stage4_role_order(incumbent);
                 let mut prev_admitted = 0_usize;
@@ -3552,7 +3536,6 @@ mod tests {
                         incumbent,
                         completed_mask: super::Stage4PassKind::Constructive.mask_bit(),
                         lns_cap: policy::SubMipPolicy::default().submip_work_cap.sub_ticks(),
-                        gap_scale,
                         pool_len: 2,
                         phase_cap,
                         rem_phase: phase_cap,
@@ -3568,9 +3551,7 @@ mod tests {
                     let mut rem = phase_cap;
                     let mut admitted = 0_usize;
                     for role in order.iter().filter(|r| r.kind.runs_concurrently()) {
-                        let Some(rules) =
-                            super::stage4_role_rules(role.kind, incumbent, gap_scale, 2)
-                        else {
+                        let Some(rules) = super::stage4_role_rules(role.kind, incumbent, 2) else {
                             continue;
                         };
                         let got = batch.iter().find(|b| b.kind == role.kind);
@@ -3660,7 +3641,6 @@ mod tests {
             incumbent,
             completed_mask: super::Stage4PassKind::Constructive.mask_bit(),
             lns_cap: policy::SubMipPolicy::default().submip_work_cap.sub_ticks(),
-            gap_scale: 1.0,
             pool_len: 1,
             phase_cap,
             rem_phase: phase_cap,
@@ -3799,7 +3779,6 @@ mod tests {
                     incumbent,
                     completed_mask: super::Stage4PassKind::Constructive.mask_bit(),
                     lns_cap: policy::SubMipPolicy::default().submip_work_cap.sub_ticks(),
-                    gap_scale: 1.0,
                     pool_len: 1,
                     phase_cap,
                     rem_phase,
@@ -4081,8 +4060,8 @@ mod tests {
 
         // L = 40,960 WU vs 2L = 81,920 WU must dispatch identically before L.
         let budget_l = wu(40_960);
-        let (out_l, work_l, heur_l, ledger_l) = run_with_limit(budget_l);
-        let (out_2l, work_2l, heur_2l, ledger_2l) = run_with_limit(budget_l.saturating_mul(2));
+        let (out_l, work_l, heur_l, sched_l) = run_with_limit(budget_l);
+        let (out_2l, work_2l, heur_2l, sched_2l) = run_with_limit(budget_l.saturating_mul(2));
 
         assert!(
             matches!(out_l, super::RootStageOutcome::ReadyForTree(_)),
@@ -4094,6 +4073,6 @@ mod tests {
         );
         assert_eq!(work_l, work_2l);
         assert_eq!(heur_l, heur_2l);
-        assert_eq!(ledger_l, ledger_2l);
+        assert_eq!(sched_l, sched_2l);
     }
 }

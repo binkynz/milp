@@ -260,7 +260,6 @@ fn run_dive_worker_task(
         relaxation: relaxed.as_ref(),
         structure: Some(&env.ctx.problems.structure),
         regime: reg,
-        tree_nodes_explored: 0,
         metrics: &m_snap,
         stage_budget_sub_ticks: Some(stage_cap),
         cancel,
