@@ -1957,11 +1957,11 @@ mod tests {
         let mut m = metrics::Metrics::new();
         m.record_phase(metrics::Phase::RootLp, wu(100_000));
         m.record_phase(metrics::Phase::NodeLp, wu(400_000));
-        // 50,000 WU spent with 400,000 WU NodeLp:
-        // Conservative (4% + 16,384 <= 36,384 across regime weights) -> denied;
-        // Aggressive (12.5% + 16,384 >= 53,884 across regime weights) -> allowed;
+        // 40,000 WU spent with 400,000 WU NodeLp and wide-gap regime weighting:
+        // Conservative (4% * ~0.68 + 16,384 ~= 27,200) -> denied;
+        // Aggressive (12.5% * ~0.68 + 16,384 ~= 50,300) -> allowed;
         // Conservative + custom work_cap_floor (256 ticks => 65,536 WU floor) -> allowed.
-        m.record_phase(metrics::Phase::TreeCuts, wu(50_000));
+        m.record_phase(metrics::Phase::TreeCuts, wu(40_000));
         let ledger = tree_ledger();
         let lb = number::Rational::from(100_i128);
         let inc = search::IncumbentRecord::for_test(

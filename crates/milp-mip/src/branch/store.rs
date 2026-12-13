@@ -805,8 +805,10 @@ impl FrontierQueue {
         let gap = self.gap_fraction();
         let stall = self.stall_factor();
         let pressure = self.queue_pressure();
-        let base_tol = 0.85 - 0.70 * gap;
-        let stall_tighten = 1.0 - 0.60 * stall * (0.25 + 0.75 * gap);
+        // Wide open gaps and absent incumbents explore deeply via plunging; narrowing gaps and
+        // sustained dual-bound stalls progressively tighten back toward best-bound selection.
+        let base_tol = 0.40 + 0.50 * gap;
+        let stall_tighten = 1.0 - 0.35 * stall * (1.0 - gap);
         let tightened = base_tol * stall_tighten;
         (tightened + (1.0 - tightened) * 0.85 * pressure).clamp(0.05, 0.98)
     }
@@ -827,10 +829,10 @@ impl FrontierQueue {
         let pressure_pm = ratio_pm.max(mem_pm);
 
         let mult_pm = (1_000_u64
-            .saturating_add((1_000_u64.saturating_sub(gap_pm)) / 2)
+            .saturating_add(gap_pm / 4)
             .saturating_add(pressure_pm / 2))
-        .saturating_sub(stall_pm.saturating_mul(gap_pm) / 2_000)
-        .clamp(500, 2_000);
+        .saturating_sub(stall_pm.saturating_mul(1_000_u64.saturating_sub(gap_pm)) / 2_500)
+        .clamp(600, 2_000);
         let base = u64::from(self.policy.pre_incumbent_plunge_limit.get().max(1));
         base.saturating_mul(mult_pm).div_ceil(1_000).max(1)
     }
@@ -952,7 +954,7 @@ impl FrontierQueue {
     }
 
     fn pick_best_open(&self, reason: OpenPickReason) -> Option<space_node::NodeId> {
-        if self.dip_count.is_multiple_of(4) {
+        if self.dip_count.saturating_add(1).is_multiple_of(4) {
             return self.by_lower.first().map(|k| k.id);
         }
 
@@ -1262,7 +1264,8 @@ mod tests {
         assert!((gap_absent - gap_huge).abs() < 1e-3);
         assert!((tol_absent - tol_huge).abs() < 1e-3);
 
-        // Narrowing gap monotonically relaxes plunge tolerance while dual stall monotonically tightens it.
+        // Narrowing gap monotonically tightens plunge tolerance while dual stall also tightens it
+        // once an incumbent exists.
         q.sync_selection_context(store::SelectionContext {
             incumbent_obj: Some(11.0),
             best_dual_bound: Some(10.0),
@@ -1270,7 +1273,7 @@ mod tests {
             dual_stall_epochs: 0,
         });
         let tol_narrow = q.plunge_bound_tolerance();
-        assert!(tol_narrow > tol_huge);
+        assert!(tol_narrow < tol_huge);
 
         q.sync_selection_context(store::SelectionContext {
             incumbent_obj: Some(100.0),
@@ -1279,6 +1282,7 @@ mod tests {
             dual_stall_epochs: 0,
         });
         let tol_wide_nostall = q.plunge_bound_tolerance();
+        assert!(tol_narrow < tol_wide_nostall);
         q.sync_selection_context(store::SelectionContext {
             incumbent_obj: Some(100.0),
             best_dual_bound: Some(10.0),
@@ -1295,8 +1299,7 @@ mod tests {
     }
 
     #[test]
-    fn gap_scaled_plunge_tolerance_backtracks_bad_children_and_relaxes_under_narrow_gap_or_pressure()
-     {
+    fn gap_scaled_plunge_tolerance_backtracks_bad_children_and_tightens_under_narrow_gap() {
         use milp_core::{domain, problem};
 
         use crate::branch::trail;
@@ -1328,7 +1331,8 @@ mod tests {
             )
         };
 
-        // Wide gap (best_lb = 10, inc = 110): child with lb = 70 violates tolerance -> backtracks to best_lb (id 2).
+        // Wide gap (best_lb = 10, inc = 110, span = 100): child with lb = 95 exceeds tolerance
+        // -> backtracks to best_lb (id 2), while lb = 70 stays within wide-gap tolerance.
         let mut q = store::FrontierQueue::new(pol);
         q.sync_selection_context(store::SelectionContext {
             incumbent_obj: Some(110.0),
@@ -1337,14 +1341,15 @@ mod tests {
             dual_stall_epochs: 4,
         });
         q.push(sample_node(1, 0, 10, 10));
-        q.push(sample_node(2, 0, 10, 11));
+        q.push(sample_node(2, 0, 11, 11));
         let root = q.pop_next().expect("root");
         assert_eq!(root.id.sequence(), 1);
-        q.push(mk_child(3, root.id, 1, 70));
-        q.push(mk_child(4, root.id, 1, 80));
+        q.push(mk_child(3, root.id, 1, 95));
+        q.push(mk_child(4, root.id, 1, 98));
         assert_eq!(q.pop_next().expect("backtrack to best_lb").id.sequence(), 2);
 
-        // Narrow gap (best_lb = 90, inc = 110 -> child lb = 100 within tol): plunges into child 3.
+        // Narrow gap (best_lb = 90, inc = 110, span = 20): tight tolerance rejects child at
+        // 102 (60% of span) while accepting 95 (25% of span).
         let mut q_narrow = store::FrontierQueue::new(pol);
         q_narrow.sync_selection_context(store::SelectionContext {
             incumbent_obj: Some(110.0),
@@ -1355,18 +1360,40 @@ mod tests {
         q_narrow.push(sample_node(1, 0, 90, 90));
         q_narrow.push(sample_node(2, 0, 91, 91));
         let root_n = q_narrow.pop_next().expect("root");
-        q_narrow.push(mk_child(3, root_n.id, 1, 100));
+        q_narrow.push(mk_child(3, root_n.id, 1, 102));
         q_narrow.push(mk_child(4, root_n.id, 1, 105));
         assert_eq!(
             q_narrow
                 .pop_next()
-                .expect("narrow gap plunges")
+                .expect("narrow gap tightens past 60% span")
+                .id
+                .sequence(),
+            2
+        );
+
+        let mut q_narrow_ok = store::FrontierQueue::new(pol);
+        q_narrow_ok.sync_selection_context(store::SelectionContext {
+            incumbent_obj: Some(110.0),
+            best_dual_bound: Some(90.0),
+            nodes_processed: 100,
+            dual_stall_epochs: 0,
+        });
+        q_narrow_ok.push(sample_node(1, 0, 90, 90));
+        q_narrow_ok.push(sample_node(2, 0, 91, 91));
+        let root_ok = q_narrow_ok.pop_next().expect("root_ok");
+        q_narrow_ok.push(mk_child(3, root_ok.id, 1, 95));
+        q_narrow_ok.push(mk_child(4, root_ok.id, 1, 96));
+        assert_eq!(
+            q_narrow_ok
+                .pop_next()
+                .expect("narrow gap plunges within tight tol")
                 .id
                 .sequence(),
             3
         );
 
-        // Wide gap + high open-queue pressure relative to processed count relaxes tolerance smoothly.
+        // Wide gap + high open-queue pressure relative to processed count relaxes tolerance smoothly
+        // enough to accept child lb = 95 (otherwise rejected at low pressure).
         let mut q_press = store::FrontierQueue::new(pol);
         q_press.sync_selection_context(store::SelectionContext {
             incumbent_obj: Some(110.0),
@@ -1379,7 +1406,7 @@ mod tests {
         }
         q_press.push(sample_node(1, 0, 10, 10));
         let root_p = q_press.pop_next().expect("root_p");
-        q_press.push(mk_child(3, root_p.id, 1, 70));
+        q_press.push(mk_child(3, root_p.id, 1, 95));
         assert_eq!(
             q_press
                 .pop_next()
@@ -1616,16 +1643,17 @@ mod tests {
             ..Default::default()
         };
         let mut q = store::FrontierQueue::new(pol);
-        // On initial pop (dip_count = 0), selects lowest bound `id 1` (lb=5).
+        // On initial dips (dip_count = 0, 1, 2), best-projection ranks `id 2` (24.25), then
+        // `id 3` (44.0), then `id 1` (85.75 < `id 4`'s 171.2), before the 4th dip (`dip_count = 3`)
+        // switches to best lower bound (`id 4`, lb = 8).
         q.push(sample_node(1, 1, 5, 100));
         q.push(sample_node(2, 1, 20, 25));
         q.push(sample_node(3, 4, 10, 50));
-        assert_eq!(q.pop_next().unwrap().id.sequence(), 1);
-
-        // On subsequent backtrack (`dip_count = 1`), best-projection prefers `id 2` (proj=25 < proj=50).
         assert_eq!(q.pop_next().unwrap().id.sequence(), 2);
-        q.push(sample_node(4, 1, 8, 200));
         assert_eq!(q.pop_next().unwrap().id.sequence(), 3);
+        q.push(sample_node(4, 1, 8, 200));
+        assert_eq!(q.pop_next().unwrap().id.sequence(), 1);
+        assert_eq!(q.pop_next().unwrap().id.sequence(), 4);
 
         // Tied projection scores break deterministically by deepest depth, then canonical NodeId.
         let mut q_tie = store::FrontierQueue::new(pol);

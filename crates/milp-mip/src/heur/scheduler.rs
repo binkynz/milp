@@ -22,14 +22,14 @@ use crate::heur::{self, ledger};
 use crate::kernel::{metrics, regime};
 use crate::policy;
 
-const DEFAULT_STD_LP_SHARE_MIN: f64 = 0.05;
-const DEFAULT_STD_LP_SHARE_MAX: f64 = 0.14;
+const DEFAULT_STD_LP_SHARE_MIN: f64 = 0.04;
+const DEFAULT_STD_LP_SHARE_MAX: f64 = 0.09;
 const DEFAULT_LNS_LP_SHARE_MIN: f64 = 0.08;
 const DEFAULT_LNS_LP_SHARE_MAX: f64 = 0.18;
 const DEFAULT_STD_INIT_WU: u64 = 16_384;
 const DEFAULT_LNS_INIT_WU: u64 = 262_144;
-const DEFAULT_LIVE_DIVE_LP_SHARE: f64 = 0.06;
-const DEFAULT_LIVE_DIVE_MIN_WU: u64 = 4_096;
+const DEFAULT_LIVE_DIVE_LP_SHARE: f64 = 0.03;
+const DEFAULT_LIVE_DIVE_MIN_WU: u64 = 3_072;
 const DEFAULT_LIVE_DIVE_MAX_WU: u64 = 32_768;
 const DEFAULT_LIVE_DIVE_WARMUP_NODE_LP_WU: u64 = 32_768;
 const DEFAULT_ROI_EMA_ALPHA: f64 = 0.30;

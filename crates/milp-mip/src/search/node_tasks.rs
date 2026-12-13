@@ -576,6 +576,15 @@ pub(crate) fn execute_worker_assignment(
                         } else {
                             LiveLpAccess::Detached
                         };
+                        let live_stop_cap = view.remaining_work_sub_ticks.map(|r| {
+                            r.saturating_sub(
+                                slot.state
+                                    .runtime
+                                    .clock
+                                    .spent_sub_ticks()
+                                    .saturating_sub(batch_start),
+                            )
+                        });
                         let local_boxes = build_node_local_boxes(slot, view, &node);
                         record_box_build(slot, view, &node);
                         let mut out = dispatch_worker_tree_heur(
@@ -587,6 +596,7 @@ pub(crate) fn execute_worker_assignment(
                                 node_lower_bound: node.bound.lower.as_ref(),
                                 local_boxes: Some(local_boxes.as_slice()),
                                 live_lp,
+                                stop_sub_ticks: live_stop_cap,
                             },
                             cancel,
                         )?;
@@ -664,6 +674,14 @@ pub(crate) fn execute_worker_assignment(
                             .spent_sub_ticks()
                             .saturating_sub(batch_start)
                             >= batch_work_cap
+                        || view.remaining_work_sub_ticks.is_some_and(|rem| {
+                            slot.state
+                                .runtime
+                                .clock
+                                .spent_sub_ticks()
+                                .saturating_sub(batch_start)
+                                >= rem
+                        })
                         || clock::CancelToken::any_cancelled(cancel)
                     {
                         break;
@@ -697,6 +715,7 @@ pub(crate) fn execute_worker_assignment(
                     node_lower_bound: snap.and_then(|s| s.lower_bound.as_ref()),
                     local_boxes: snap_boxes.as_deref(),
                     live_lp: LiveLpAccess::Detached,
+                    stop_sub_ticks: view.remaining_work_sub_ticks,
                 },
                 cancel,
             )?;
@@ -1062,6 +1081,7 @@ struct TreeNodeHeurContext<'a> {
     node_lower_bound: Option<&'a number::Rational>,
     local_boxes: Option<&'a [trail::ColBox]>,
     live_lp: LiveLpAccess,
+    stop_sub_ticks: Option<u64>,
 }
 
 fn build_node_local_boxes(
@@ -1262,10 +1282,14 @@ fn run_deferred_root_pass(
     let comp_headroom = tree_comp_headroom(view, &slot.heur_suite);
     let unclipped = budget_sub_ticks.saturating_add(comp_headroom);
     // The remaining work limit is a stop cap only; the rules plan against `unclipped`.
-    let stop_cap = view.mip_policy.execution.work_limit.map(|lim| {
+    let level_rem = view.mip_policy.execution.work_limit.map(|lim| {
         lim.sub_ticks()
             .saturating_sub(view.level_sub_ticks_at_epoch_start)
     });
+    let stop_cap = match (level_rem, node_ctx.stop_sub_ticks) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
     if unclipped == 0 || stop_cap == Some(0) {
         out.ledger.mark_deferred_root_fired();
         out.ledger.record(heur::LedgerDelta::new(
@@ -1467,7 +1491,7 @@ fn run_tree_heur_pass(
     let selected_slice = selected_rule.as_ref().map(std::slice::from_ref);
     let comp_headroom = tree_comp_headroom(view, &slot.heur_suite);
     let unclipped = budget_sub_ticks.saturating_add(comp_headroom);
-    if unclipped == 0 || view.remaining_work_sub_ticks == Some(0) {
+    if unclipped == 0 || node_ctx.stop_sub_ticks == Some(0) {
         return Ok(out);
     }
     let t0 = slot.state.runtime.clock.spent_sub_ticks();
@@ -1475,7 +1499,7 @@ fn run_tree_heur_pass(
         .state
         .runtime
         .clock
-        .push_bounded_frame_sub_ticks(unclipped, view.remaining_work_sub_ticks);
+        .push_bounded_frame_sub_ticks(unclipped, node_ctx.stop_sub_ticks);
     let req = suite::SuiteStageRequest {
         stage: heur::ExecutionStage::Tree,
         model: &view.ctx.problems.kernel_model,

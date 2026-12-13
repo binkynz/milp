@@ -25,10 +25,10 @@ const WORKER_HEADROOM_MIN_DEPTH: u32 = 2;
 const PPM_SCALE: u64 = 1_000_000;
 const MIN_SHARE_PPM: u64 = 250_000;
 const MIN_SB_SCALE_PPM: u64 = 250_000;
-const RAMP_RATIO_LO_PPM: u64 = 250_000;
-const RAMP_RATIO_HI_PPM: u64 = 1_000_000;
+const RAMP_RATIO_LO_PPM: u64 = 150_000;
+const RAMP_RATIO_HI_PPM: u64 = 600_000;
 const RAMP_SOFT_FLOOR_OBS: u32 = 1;
-const RAMP_WARMUP_CAP_MULT: u32 = 2;
+const RAMP_WARMUP_CAP_MULT: u32 = 1;
 const NEAR_BEST_ALPHA: f64 = 0.98;
 const NEAR_BEST_REL_EPS: f64 = 1e-6;
 const TIE_WEIGHT_INFER: f64 = 0.40;
@@ -3137,7 +3137,7 @@ mod tests {
                     clock::DetClock::work_units_to_sub_ticks(sb_wu),
                 );
                 let thr = sel.effective_reliability_threshold(&m, 4);
-                assert!((1..=8).contains(&thr));
+                assert!((1..=4).contains(&thr));
                 if let Some(prev) = prev_thr {
                     assert!(
                         thr <= prev && prev - thr <= 1,
@@ -3166,7 +3166,7 @@ mod tests {
         }
 
         let empty = crate::kernel::metrics::Metrics::new();
-        assert_eq!(sel.effective_reliability_threshold(&empty, 1), 2);
+        assert_eq!(sel.effective_reliability_threshold(&empty, 1), 1);
         assert_eq!(
             sel.effective_reliability_threshold(&empty, 32),
             pseudocost::EFFECTIVE_SAMPLE_CAP

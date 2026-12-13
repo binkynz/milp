@@ -782,7 +782,7 @@ impl TreeCutPolicy {
         search_regime: Option<&regime::SearchRegime>,
     ) -> u64 {
         let share_ppm = search_regime.map_or(self.work_share_ppm, |reg| {
-            let factor = (0.75 + 0.50 * reg.steering().dual_weight).clamp(0.75, 1.25);
+            let factor = (0.35 + 1.00 * reg.steering().dual_weight).clamp(0.35, 1.35);
             #[expect(
                 clippy::cast_possible_truncation,
                 reason = "clamped within [1, 2 * PPM_SCALE]"
@@ -811,7 +811,7 @@ impl TreeCutPolicy {
             DensityHeadroom::compute(snap, self)
         });
         let regime_scale = input.regime.as_ref().map_or(1.0, |reg| {
-            (0.75 + 0.50 * reg.steering().dual_weight).clamp(0.75, 1.25)
+            (0.35 + 1.00 * reg.steering().dual_weight).clamp(0.35, 1.35)
         });
         let mut eff = *self;
         eff.bound_distance_horizon *= regime_scale;
