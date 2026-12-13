@@ -2065,3 +2065,123 @@ fn forrest_tomlin_empty_leaving_row_fast_path_preserves_solves() {
         assert!((a - b).abs() <= 1e-12);
     }
 }
+
+#[test]
+fn amortised_verify_cost_scales_refactor_interval_smoothly_across_ladder() {
+    let lu_cost = 2_000_u64;
+    let growth = 20_usize;
+    let mut prev_rebuild = 0_u32;
+    for verify_mult in [0_u64, 1, 4, 16, 32] {
+        let verify_cost = lu_cost.saturating_mul(verify_mult);
+        let mut policy = factor_policy::Policy::new(policy::RefactorTrigger::Amortised, 4_800);
+        policy.begin(4_800);
+        policy.restart_with_verify(1_000, lu_cost, verify_cost);
+        let mut rebuilt_at = None;
+        for update in 1..=policy.limit() {
+            for _ in 0..4 {
+                policy.solved(1_000 + growth * (update as usize - 1));
+            }
+            if let Some(reason) = policy.updated(1.0, 1.0, 1_000 + growth * (update as usize)) {
+                rebuilt_at = Some((update, reason));
+                break;
+            }
+        }
+        let (update, _) = rebuilt_at.expect("expected rebuild within limit");
+        assert!(
+            update >= prev_rebuild,
+            "verify_mult={verify_mult} update={update} < prev={prev_rebuild}"
+        );
+        prev_rebuild = update;
+    }
+    assert!(prev_rebuild > policy::UPDATE_LIMIT_MIN);
+}
+
+#[test]
+fn hypersparsity_route_scaling_ladder_preserves_bit_identical_ftran_and_btran() {
+    for rows in [64_u32, 256, 1_024] {
+        // Sparse lower-triangular-like block + dense tail so fill crosses hyper-sparse & dense regimes.
+        let cols: Vec<Vec<(slot::Row, f64)>> = (0..rows)
+            .map(|c| {
+                let mut entries = vec![(slot::Row::from_slot(c), 8.0)];
+                if c + 1 < rows {
+                    entries.push((slot::Row::from_slot(c + 1), 0.25));
+                }
+                if c + 7 < rows && c % 16 == 0 {
+                    entries.push((slot::Row::from_slot(c + 7), -0.125));
+                }
+                entries
+            })
+            .collect();
+        let problem = Problem {
+            name: format!("ladder_{rows}"),
+            rows,
+            structurals: rows,
+            matrix: sparse::Lines::from_lines(cols),
+            largest: 8.0,
+        };
+        let mut basic_on: index::Vec<slot::Position, slot::Var> =
+            (0..rows).map(|c| problem.var(c)).collect();
+        let mut basic_off = basic_on.clone();
+        let mut f_on = factor::Factor::new(
+            rows,
+            rows,
+            policy::Hypersparsity::On,
+            policy::RefactorTrigger::default(),
+            policy::DenseBump::default(),
+        );
+        let mut f_off = factor::Factor::new(
+            rows,
+            rows,
+            policy::Hypersparsity::Off,
+            policy::RefactorTrigger::default(),
+            policy::DenseBump::default(),
+        );
+        assert_eq!(
+            f_on.factorise(&mut basic_on, &problem.matrix).unwrap(),
+            factor::Factorised::Complete
+        );
+        assert_eq!(
+            f_off.factorise(&mut basic_off, &problem.matrix).unwrap(),
+            factor::Factorised::Complete
+        );
+
+        // Exercise both sparse unit RHS and denser multi-entry RHS across BTRAN and FTRAN.
+        for rhs_count in [1_u32, (rows / 32).max(1), (rows / 5).max(2)] {
+            let mut rhs_pos = scattered::Scattered::new(rows);
+            let mut rhs_row = scattered::Scattered::new(rows);
+            for k in 0..rhs_count {
+                let slot = (k.wrapping_mul(17)) % rows;
+                rhs_pos
+                    .add(
+                        slot::Position::from_slot(slot),
+                        1.0,
+                        scattered::Mode::Sparse,
+                    )
+                    .unwrap();
+                rhs_row
+                    .add(slot::Row::from_slot(slot), 1.0, scattered::Mode::Sparse)
+                    .unwrap();
+            }
+            rhs_pos.tidy();
+            rhs_row.tidy();
+
+            let mut bout_on = scattered::Scattered::new(rows);
+            let mut bout_off = scattered::Scattered::new(rows);
+            f_on.btran(&rhs_pos, &mut bout_on, route::Purpose::Unit)
+                .unwrap();
+            f_off
+                .btran(&rhs_pos, &mut bout_off, route::Purpose::Unit)
+                .unwrap();
+            assert_eq!(bits(bout_on.values()), bits(bout_off.values()));
+
+            let mut fout_on = scattered::Scattered::new(rows);
+            let mut fout_off = scattered::Scattered::new(rows);
+            f_on.ftran(&rhs_row, &mut fout_on, route::Purpose::Entering)
+                .unwrap();
+            f_off
+                .ftran(&rhs_row, &mut fout_off, route::Purpose::Entering)
+                .unwrap();
+            assert_eq!(bits(fout_on.values()), bits(fout_off.values()));
+        }
+    }
+}

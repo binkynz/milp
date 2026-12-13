@@ -107,7 +107,9 @@ impl Channel {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Channels {
-    ftran: Channel,
+    ftran_entering: Channel,
+    ftran_edge: Channel,
+    ftran_moved: Channel,
     btran: Channel,
     recompute_ftran: Channel,
     recompute_btran: Channel,
@@ -116,7 +118,9 @@ struct Channels {
 impl Channels {
     fn of(&self, purpose: Purpose) -> &Channel {
         match purpose {
-            Purpose::Entering | Purpose::Edge | Purpose::Moved => &self.ftran,
+            Purpose::Entering => &self.ftran_entering,
+            Purpose::Edge => &self.ftran_edge,
+            Purpose::Moved => &self.ftran_moved,
             Purpose::Unit | Purpose::Tableau | Purpose::Sample => &self.btran,
             Purpose::Primal => &self.recompute_ftran,
             Purpose::Dual => &self.recompute_btran,
@@ -125,7 +129,9 @@ impl Channels {
 
     fn steering_mut(&mut self, purpose: Purpose) -> Option<&mut Channel> {
         match purpose {
-            Purpose::Entering | Purpose::Edge | Purpose::Moved => Some(&mut self.ftran),
+            Purpose::Entering => Some(&mut self.ftran_entering),
+            Purpose::Edge => Some(&mut self.ftran_edge),
+            Purpose::Moved => Some(&mut self.ftran_moved),
             Purpose::Unit => Some(&mut self.btran),
             Purpose::Primal => Some(&mut self.recompute_ftran),
             Purpose::Dual => Some(&mut self.recompute_btran),
@@ -166,7 +172,9 @@ impl Density {
             rows,
             hypersparsity,
             channels: Channels {
-                ftran: Channel::new(PIVOT_ROUTE_SPEC, RouteArm::Walk, FillDensity::Sparse),
+                ftran_entering: Channel::new(PIVOT_ROUTE_SPEC, RouteArm::Walk, FillDensity::Sparse),
+                ftran_edge: Channel::new(PIVOT_ROUTE_SPEC, RouteArm::Walk, FillDensity::Sparse),
+                ftran_moved: Channel::new(PIVOT_ROUTE_SPEC, RouteArm::Walk, FillDensity::Sparse),
                 btran: Channel::new(PIVOT_ROUTE_SPEC, RouteArm::Walk, FillDensity::Sparse),
                 recompute_ftran: Channel::new(
                     RECOMPUTE_ROUTE_SPEC,
@@ -221,12 +229,16 @@ impl Density {
         let rows_u128 = u128::from(rows);
         let rows_sq = rows_u128.saturating_mul(rows_u128);
         if nnz.saturating_mul(4) >= rows_sq {
-            self.channels.ftran.arm.reseed(RouteArm::Sweep);
+            self.channels.ftran_entering.arm.reseed(RouteArm::Sweep);
+            self.channels.ftran_edge.arm.reseed(RouteArm::Sweep);
+            self.channels.ftran_moved.arm.reseed(RouteArm::Sweep);
             self.channels.btran.arm.reseed(RouteArm::Sweep);
             self.channels.recompute_ftran.arm.reseed(RouteArm::Sweep);
             self.channels.recompute_btran.arm.reseed(RouteArm::Sweep);
         } else {
-            self.channels.ftran.arm.reseed(RouteArm::Walk);
+            self.channels.ftran_entering.arm.reseed(RouteArm::Walk);
+            self.channels.ftran_edge.arm.reseed(RouteArm::Walk);
+            self.channels.ftran_moved.arm.reseed(RouteArm::Walk);
             self.channels.btran.arm.reseed(RouteArm::Walk);
             if nnz < rows_u128.saturating_mul(8) {
                 self.channels.recompute_ftran.arm.reseed(RouteArm::Walk);
@@ -286,22 +298,15 @@ impl Density {
             RouteArm::Walk if input_index == scattered::Index::Lost => RouteArm::Sweep,
             active => active,
         };
-        // Link-chasing (`Walk`) and reach DFS (`Reach`) carry ~2x and ~3x per-entry
-        // overhead vs contiguous `Sweep`, so scale work to compare true solve cost.
-        let scaled_work = match executed {
-            RouteArm::Sweep => touched,
-            RouteArm::Walk => touched.saturating_mul(2),
-            RouteArm::Reach => touched.saturating_mul(3),
-        };
         let obs = crossover::Observation {
-            work: scaled_work,
+            work: touched,
             steps: 1,
         };
         let next = channel.arm.observe_arm(executed, obs);
         let count_u64 = u64::try_from(count).unwrap_or(u64::MAX);
         let rows_u64 = u64::from(rows.max(1));
         match next {
-            RouteArm::Reach if count_u64.saturating_mul(64) >= rows_u64 => {
+            RouteArm::Reach if count_u64.saturating_mul(8) >= rows_u64 => {
                 channel.arm.defer_probe();
             }
             RouteArm::Sweep if count_u64.saturating_mul(8) < rows_u64 => {
@@ -457,12 +462,50 @@ mod tests {
         );
         assert_eq!(density.route(route::Purpose::Unit), route::Route::Reach);
 
-        // `count * 64 >= rows` defers switching away from `Walk` to `Reach`.
+        // Hyper-sparse ~3.6% fill (`count * 8 < rows`) still allows switching to `Reach`,
+        // while denser vectors (`count * 8 >= rows`) defer switching away from `Walk` to `Reach`.
+        let mut reachable = route::Density::new(rows, policy::Hypersparsity::On);
+        for _ in 0..300 {
+            let btran_work = match reachable.route(route::Purpose::Unit) {
+                route::Route::Sweep(_) => 10_000,
+                route::Route::Walk => 400,
+                route::Route::Reach => 250,
+            };
+            reachable.solved(
+                route::Purpose::Unit,
+                360,
+                btran_work,
+                scattered::Index::Exact,
+            );
+        }
+        assert_eq!(reachable.route(route::Purpose::Unit), route::Route::Reach);
+
         let mut deferred = route::Density::new(rows, policy::Hypersparsity::On);
         for _ in 0..160 {
-            deferred.solved(route::Purpose::Unit, 500, 500, scattered::Index::Exact);
+            deferred.solved(route::Purpose::Unit, 1_500, 1_500, scattered::Index::Exact);
         }
         assert_ne!(deferred.route(route::Purpose::Unit), route::Route::Reach);
+
+        // `Purpose::Edge` and `Purpose::Entering` keep independent channels so dense `Edge`
+        // solves do not push sparse `Entering` solves into `Sweep`.
+        let mut split = route::Density::new(rows, policy::Hypersparsity::On);
+        for _ in 0..300 {
+            let edge_work = match split.route(route::Purpose::Edge) {
+                route::Route::Sweep(_) => 8_000,
+                route::Route::Walk | route::Route::Reach => 12_000,
+            };
+            split.solved(
+                route::Purpose::Edge,
+                6_000,
+                edge_work,
+                scattered::Index::Exact,
+            );
+        }
+        assert_eq!(
+            split.route(route::Purpose::Edge),
+            route::Route::Sweep(scattered::Mode::Dense)
+        );
+        assert_eq!(split.route(route::Purpose::Entering), route::Route::Walk);
 
         // `Hypersparsity::Off` always sweeps directly without using `Reach`/`Walk`.
         let off = route::Density::new(rows, policy::Hypersparsity::Off);

@@ -692,9 +692,10 @@ mod candidate {
                     work = work.saturating_add(keyed);
                 }
             } else {
-                work = self.restage(evaluate)?;
-                built = self.ranking.heapify()?;
-                work = work.saturating_add(built);
+                let restage_work = self.restage(evaluate)?;
+                let heapify_work = self.ranking.heapify()?;
+                built = restage_work.saturating_add(heapify_work);
+                work = built;
             }
 
             let slots = self.list.len() as u64;
@@ -1777,11 +1778,19 @@ mod regime {
             self.crossover = snapshot.crossover;
         }
 
-        pub(super) fn observe(&mut self, executed: ChuzrArm, listed: u64, work: u64) -> Transition {
+        pub(super) fn observe(
+            &mut self,
+            executed: ChuzrArm,
+            listed: u64,
+            step_work: u64,
+            built: u64,
+        ) -> Transition {
             if self.chuzr == policy::Chuzr::Ranked {
                 return Transition::Kept;
             }
             let was_heap = self.crossover.active() == ChuzrArm::CandidateHeap;
+            let steps_in_window = u64::from(CHUZR_SPEC.hold_steps.max(1));
+            let work = step_work.saturating_add(built.div_ceil(steps_in_window));
             let next = self
                 .crossover
                 .observe_arm(executed, crossover::Observation { work, steps: 1 });
@@ -1800,8 +1809,6 @@ mod regime {
 
 /// CHUZR by scan or heap under one deterministic order and choose between them by measured work with exponential backoff, so the method chosen never changes the row picked.
 mod selection {
-    use std::cmp::Ordering;
-
     use crate::counter::{self, diagnostics as counter_diag};
     use crate::dual::devex::weight;
     use crate::dual::iteration::pivot;
@@ -1820,6 +1827,41 @@ mod selection {
     };
     use crate::{policy, session};
 
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    struct ShortlistFloor {
+        score: f64,
+        // Smallest basic variable dropped at `score`; `None` requires strict `score > floor.score`.
+        var: Option<slot::Var>,
+    }
+
+    impl ShortlistFloor {
+        #[inline]
+        fn zero() -> ShortlistFloor {
+            ShortlistFloor {
+                score: 0.0,
+                var: None,
+            }
+        }
+
+        #[inline]
+        fn admits(self, score: f64, var: slot::Var) -> bool {
+            score > self.score || (score == self.score && self.var.is_some_and(|dv| var < dv))
+        }
+
+        #[inline]
+        fn raise(&mut self, score: f64, var: Option<slot::Var>) {
+            if score > self.score {
+                self.score = score;
+                self.var = var;
+            } else if score == self.score {
+                self.var = match (self.var, var) {
+                    (None, _) | (_, None) => None,
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                };
+            }
+        }
+    }
+
     #[derive(Clone, Debug)]
     struct Shortlist {
         entries: Vec<slot::Position>,
@@ -1829,8 +1871,8 @@ mod selection {
         kept: Vec<slot::Position>,
         work_entries: Vec<slot::Position>,
         work_dirty: Vec<slot::Position>,
-        top_k: Vec<(f64, slot::Position)>,
-        floor: Option<f64>,
+        top_k: Vec<(f64, slot::Var, slot::Position)>,
+        floor: Option<ShortlistFloor>,
     }
 
     impl PartialEq for Shortlist {
@@ -2095,19 +2137,22 @@ mod selection {
 
             let before = self.examined;
             let ranked = self.regime.is_ranked();
-            let chosen = if ranked {
+            let (chosen, built) = if ranked {
                 self.shortlist.clear();
                 self.ranked(state, weights, allowance, &excluded)?
             } else {
-                self.listed(state, weights, allowance, &excluded)?
+                (self.listed(state, weights, allowance, &excluded)?, 0)
             };
             let work = self.examined.saturating_sub(before);
+            let step_work = work.saturating_sub(built);
             let executed = if ranked && !self.candidates.is_unordered() {
                 regime::ChuzrArm::CandidateHeap
             } else {
                 regime::ChuzrArm::LinearScan
             };
-            if self.regime.observe(executed, listed, work) == regime::Transition::LeftHeap {
+            if self.regime.observe(executed, listed, step_work, built)
+                == regime::Transition::LeftHeap
+            {
                 self.candidates.rekey();
             }
 
@@ -2168,7 +2213,7 @@ mod selection {
                 }
                 let weight = rows.weight(position)?;
                 let score = Choice::score(infeasibility, weight);
-                if score > floor {
+                if floor.admits(score, var) {
                     if let Some(flag) = self.shortlist.in_entries.get_mut(position)
                         && !*flag
                     {
@@ -2194,7 +2239,7 @@ mod selection {
                     }
                     let weight = rows.weight(position)?;
                     let score = Choice::score(infeasibility, weight);
-                    if score > floor {
+                    if floor.admits(score, var) {
                         let mut fresh = true;
                         if let Some(flag) = self.shortlist.in_entries.get_mut(position) {
                             fresh = !*flag;
@@ -2230,7 +2275,7 @@ mod selection {
 
             self.shortlist.kept = std::mem::replace(&mut self.shortlist.entries, kept);
             match best {
-                Some(top) if top.score > floor => Ok(Some(top)),
+                Some(top) if floor.admits(top.score, top.leaving.var) => Ok(Some(top)),
                 _ => {
                     self.shortlist.clear();
                     Ok(None)
@@ -2260,10 +2305,11 @@ mod selection {
             let mut cross_best: Option<CrossBest> = None;
             let mut ordered = Order::Free;
             let collect_shortlist = examined >= Shortlist::MIN_LISTED;
+            let mut saw_excluded = false;
             let mut top_k = std::mem::take(&mut self.shortlist.top_k);
             top_k.clear();
-            let mut kth_floor = 0.0_f64;
-            let mut dropped_floor = 0.0_f64;
+            let mut kth_floor = (0.0_f64, slot::Var::from_slot(u32::MAX));
+            let mut dropped_floor = ShortlistFloor::zero();
 
             let retain_res = self.candidates.retain(|position| {
                 let (var, infeasibility) = rows.row_infeasibility(position)?;
@@ -2271,6 +2317,7 @@ mod selection {
                     return Ok(false);
                 }
                 if excluded(position) {
+                    saw_excluded = true;
                     return Ok(true);
                 }
                 if infeasibility.is_nan() {
@@ -2281,39 +2328,48 @@ mod selection {
 
                 if collect_shortlist {
                     let skip_bound = if top_k.len() == Shortlist::LIMIT
-                        && kth_floor.is_finite()
-                        && kth_floor >= Shortlist::SCORE_MIN
+                        && kth_floor.0.is_finite()
+                        && kth_floor.0 >= Shortlist::SCORE_MIN
                     {
-                        Shortlist::SKIP_FACTOR * kth_floor
+                        Shortlist::SKIP_FACTOR * kth_floor.0
                     } else {
                         0.0
                     };
                     if skip_bound > 0.0 && sq < skip_bound * weight {
-                        dropped_floor = dropped_floor.max(Shortlist::EVICT_SAFETY * kth_floor);
+                        dropped_floor.raise(Shortlist::EVICT_SAFETY * kth_floor.0, None);
                     } else {
                         let score = Choice::score(infeasibility, weight);
                         if score.is_finite() {
+                            let beats = |&(s, v, _): &(f64, slot::Var, slot::Position)| -> bool {
+                                s > score || (s == score && v < var)
+                            };
                             if top_k.len() < Shortlist::LIMIT {
-                                let at = top_k.partition_point(|&(s, _)| {
-                                    s.total_cmp(&score) == Ordering::Greater
-                                });
-                                top_k.insert(at, (score, position));
-                                if top_k.len() == Shortlist::LIMIT {
-                                    kth_floor = top_k.last().map_or(0.0, |&(s, _)| s);
+                                let at = top_k.partition_point(beats);
+                                top_k.insert(at, (score, var, position));
+                                if top_k.len() == Shortlist::LIMIT
+                                    && let Some(&(s, v, _)) = top_k.last()
+                                {
+                                    kth_floor = (s, v);
                                 }
-                            } else if score > kth_floor {
-                                let evicted = top_k.pop().map_or(0.0, |v| v.0);
-                                dropped_floor = dropped_floor.max(evicted);
-                                let at = top_k.partition_point(|&(s, _)| {
-                                    s.total_cmp(&score) == Ordering::Greater
-                                });
-                                top_k.insert(at, (score, position));
-                                kth_floor = top_k.last().map_or(0.0, |&(s, _)| s);
+                            } else if score > kth_floor.0
+                                || (score == kth_floor.0 && var < kth_floor.1)
+                            {
+                                if let Some((ev_score, ev_var, _)) = top_k.pop() {
+                                    dropped_floor.raise(ev_score, Some(ev_var));
+                                }
+                                let at = top_k.partition_point(beats);
+                                top_k.insert(at, (score, var, position));
+                                if let Some(&(s, v, _)) = top_k.last() {
+                                    kth_floor = (s, v);
+                                }
                             } else {
-                                dropped_floor = dropped_floor.max(score);
+                                dropped_floor.raise(score, Some(var));
                             }
                         } else {
-                            dropped_floor = f64::INFINITY;
+                            dropped_floor = ShortlistFloor {
+                                score: f64::INFINITY,
+                                var: None,
+                            };
                         }
                         best = Choice::better(best, position, var, (infeasibility, weight));
                     }
@@ -2341,10 +2397,17 @@ mod selection {
 
             let chosen = match ordered {
                 Order::Free => {
-                    if collect_shortlist && dropped_floor.is_finite() && !top_k.is_empty() {
+                    if collect_shortlist
+                        && !saw_excluded
+                        && dropped_floor.score.is_finite()
+                        && !top_k.is_empty()
+                    {
                         self.shortlist.ensure_allocated(self.candidates.rows());
-                        for &(score, pos) in &top_k {
-                            if score > dropped_floor
+                        for &(score, var, pos) in &top_k {
+                            if self.shortlist.entries.len() >= Shortlist::LIMIT {
+                                break;
+                            }
+                            if dropped_floor.admits(score, var)
                                 && let Some(flag) = self.shortlist.in_entries.get_mut(pos)
                                 && !*flag
                             {
@@ -2377,9 +2440,9 @@ mod selection {
             weights: &weight::Weights,
             allowance: domain::Allowance,
             excluded: impl Fn(slot::Position) -> bool,
-        ) -> Result<Option<pivot::Leaving>, session::InvariantError> {
+        ) -> Result<(Option<pivot::Leaving>, u64), session::InvariantError> {
             let rows = Rows::new(state, weights, allowance, "pricing::ranked");
-            let (work, _built) = self.candidates.rank(|position| {
+            let (work, built) = self.candidates.rank(|position| {
                 let (var, infeasibility) = rows.row_infeasibility(position)?;
                 if infeasibility == 0.0 {
                     return Ok(None);
@@ -2396,14 +2459,14 @@ mod selection {
             self.examined = self.examined.saturating_add(work);
             if self.candidates.is_unordered() {
                 self.candidates.rekey();
-                return self.listed(state, weights, allowance, excluded);
+                return Ok((self.listed(state, weights, allowance, excluded)?, built));
             }
 
             let (top, chosen) = self.candidates.top(excluded);
             self.examined = self.examined.saturating_add(chosen);
             self.tally
                 .chose(top.map_or(pivot::Tie::Alone, |(_, tie)| tie));
-            Ok(top.map(|(entry, _)| entry.leaving()))
+            Ok((top.map(|(entry, _)| entry.leaving()), built))
         }
 
         fn scan(
@@ -2856,21 +2919,26 @@ mod selection {
             // Small `listed <= 1024` defers probing `CandidateHeap` even past hold expiry.
             for _ in 0..140 {
                 assert_eq!(
-                    gauged.observe(regime::ChuzrArm::LinearScan, 512, 512),
+                    gauged.observe(regime::ChuzrArm::LinearScan, 512, 512, 0),
                     regime::Transition::Kept
                 );
                 assert!(!gauged.is_ranked());
             }
 
-            // Large `listed > 1024` with expensive scan lets `Probe(CandidateHeap)` run and win.
-            for _ in 0..270 {
+            // Large `listed > 1024` with expensive scan lets `Probe(CandidateHeap)` run and win
+            // even when the first heap probe pays a one-time restage+heapify `built` cost.
+            for step in 0..270 {
                 let arm = if gauged.is_ranked() {
                     regime::ChuzrArm::CandidateHeap
                 } else {
                     regime::ChuzrArm::LinearScan
                 };
-                let work = if gauged.is_ranked() { 100 } else { 4_000 };
-                let _ = gauged.observe(arm, 4_000, work);
+                let (work, built) = if gauged.is_ranked() {
+                    (100, if step % 64 == 0 { 12_000 } else { 0 })
+                } else {
+                    (4_000, 0)
+                };
+                let _ = gauged.observe(arm, 4_000, work, built);
             }
             assert!(gauged.is_ranked());
 
@@ -2884,7 +2952,7 @@ mod selection {
                     regime::ChuzrArm::LinearScan
                 };
                 let work = if gauged.is_ranked() { 5_000 } else { 50 };
-                if gauged.observe(arm, 4_000, work) == regime::Transition::LeftHeap {
+                if gauged.observe(arm, 4_000, work, 0) == regime::Transition::LeftHeap {
                     left_heap = true;
                     break;
                 }
@@ -2895,10 +2963,79 @@ mod selection {
             let mut ranked = regime::Regime::new(crate::policy::Chuzr::Ranked);
             assert!(ranked.is_ranked());
             assert_eq!(
-                ranked.observe(regime::ChuzrArm::CandidateHeap, 10, 10_000),
+                ranked.observe(regime::ChuzrArm::CandidateHeap, 10, 10_000, 0),
                 regime::Transition::Kept
             );
             assert!(ranked.is_ranked());
+        }
+
+        #[test]
+        fn shortlist_retains_tied_top_candidates_across_limit_and_matches_full_scan() {
+            use crate::dual::devex::weight;
+            use crate::dual::pricing;
+            use crate::model::{builder, fixture, row};
+            use crate::scale;
+            use crate::sparse::scattered;
+            use crate::state::{self, domain};
+
+            let total_rows = 512_u32;
+            for tied_count in [1_u32, 2, 16, 64, 128] {
+                let mut b = builder::Builder::new();
+                let mut obj = Vec::new();
+                for idx in 0..total_rows {
+                    let x = b.column(fixture::bounds(0, 10)).unwrap();
+                    obj.push((x, 1));
+                    let rhs = if idx < tied_count { 10 } else { 2 };
+                    b.row(fixture::terms([(x, 1)]), row::Range::AtLeast(rhs))
+                        .unwrap();
+                }
+                let (b, _) = b.objective(fixture::terms(obj)).unwrap();
+                let model = b.build();
+                let scaling = scale::Scaling::new(&model);
+                let mut st = state::State::slack(&model, &scaling);
+                let mut sel = selection::Selection::new(total_rows, crate::policy::Chuzr::Gauged);
+                let weights = weight::Weights::new((total_rows, total_rows), pricing::Mode::Dse);
+                let allowance = domain::Allowance::Loose(1e-7);
+
+                let first = sel
+                    .choose(&st, &weights, allowance, |_| false)
+                    .unwrap()
+                    .unwrap();
+                let expected_first = sel
+                    .best_choice(&st, &weights, allowance, |_| false)
+                    .unwrap()
+                    .map(selection::Choice::leaving)
+                    .unwrap();
+                assert_eq!(first, expected_first);
+
+                // Make the chosen basic row feasible (`x_B -= (-10.0)`) and mark it dirty so the
+                // shortlist checks it without a full 512-row scan.
+                let mut delta = scattered::Scattered::new(total_rows);
+                delta
+                    .add(first.position, -10.0, scattered::Mode::Sparse)
+                    .unwrap();
+                delta.tidy();
+                st.placement().follow(&delta).unwrap();
+                sel.mark(first.position).unwrap();
+
+                let _ = sel.take_examined();
+                let second = sel
+                    .choose(&st, &weights, allowance, |_| false)
+                    .unwrap()
+                    .unwrap();
+                let expected_second = sel
+                    .best_choice(&st, &weights, allowance, |_| false)
+                    .unwrap()
+                    .map(selection::Choice::leaving)
+                    .unwrap();
+                assert_eq!(second, expected_second, "tied_count={tied_count}");
+                if tied_count > 1 {
+                    assert!(
+                        sel.take_examined() < u64::from(total_rows),
+                        "expected shortlist hit for tied_count={tied_count}"
+                    );
+                }
+            }
         }
     }
 }

@@ -46,16 +46,29 @@ impl Status {
     }
 }
 
-// The basic list, every variable's status and the basic set's fingerprint, kept in step: a basic
-// status names the position that holds the variable.
-#[derive(Debug, PartialEq)]
+// The basic list, every variable's status, compact nonbasic structural list, and the basic set's
+// fingerprint, kept in step: a basic status names the position that holds the variable.
+#[derive(Debug)]
 pub(crate) struct Partition {
     status: index::Vec<slot::Var, Status>,
     side: index::Vec<slot::Var, i8>,
     basic: index::Vec<slot::Position, slot::Var>,
+    nonbasic_structurals: Vec<slot::Var>,
+    nonbasic_pos: index::Vec<slot::Var, u32>,
     structurals: u32,
     upper_structurals: u32,
     fingerprint: Fingerprint,
+}
+
+impl PartialEq for Partition {
+    fn eq(&self, other: &Partition) -> bool {
+        self.status == other.status
+            && self.side == other.side
+            && self.basic == other.basic
+            && self.structurals == other.structurals
+            && self.upper_structurals == other.upper_structurals
+            && self.fingerprint == other.fingerprint
+    }
 }
 
 // A hash of the basic set: the XOR of a SplitMix64 key per basic variable, so a basis change
@@ -75,10 +88,38 @@ pub(crate) struct Placement<'s> {
 }
 
 impl Partition {
+    const ABSENT: u32 = u32::MAX;
+
     // The entries a copy of the partition writes: each variable's status and side, each row's
-    // basic.
+    // basic, and the compact nonbasic structural tracking.
     pub(crate) fn footprint(&self) -> u64 {
-        counter::copied([self.status.len(), self.side.len(), self.basic.len()])
+        counter::copied([
+            self.status.len(),
+            self.side.len(),
+            self.basic.len(),
+            self.nonbasic_structurals.len(),
+            self.nonbasic_pos.len(),
+        ])
+    }
+
+    fn init_nonbasic_structurals(
+        structurals: u32,
+        status: &index::Vec<slot::Var, Status>,
+    ) -> (Vec<slot::Var>, index::Vec<slot::Var, u32>) {
+        let mut nonbasic_structurals = Vec::with_capacity(structurals as usize);
+        let mut nonbasic_pos = index::Vec::new();
+        nonbasic_pos.fill(structurals, Partition::ABSENT);
+        for slot in 0..structurals {
+            let var = slot::Var::from_slot(slot);
+            if !matches!(status.get(var), Some(Status::Basic(_))) {
+                let idx = u32::try_from(nonbasic_structurals.len()).unwrap_or(Partition::ABSENT);
+                nonbasic_structurals.push(var);
+                if let Some(pos) = nonbasic_pos.get_mut(var) {
+                    *pos = idx;
+                }
+            }
+        }
+        (nonbasic_structurals, nonbasic_pos)
     }
 
     pub(crate) fn slack(structurals: u32, rows: u32) -> Partition {
@@ -115,11 +156,15 @@ impl Partition {
             }
         }
         let fingerprint = Fingerprint::of(basic.values().iter().copied());
+        let (nonbasic_structurals, nonbasic_pos) =
+            Partition::init_nonbasic_structurals(structurals, &status);
 
         Partition {
             status,
             side,
             basic,
+            nonbasic_structurals,
+            nonbasic_pos,
             structurals,
             upper_structurals: 0,
             fingerprint,
@@ -161,10 +206,14 @@ impl Partition {
             return Err(missing);
         }
         let fingerprint = Fingerprint::of(basic.values().iter().copied());
+        let (nonbasic_structurals, nonbasic_pos) =
+            Partition::init_nonbasic_structurals(structurals, &status);
         Ok(Partition {
             status,
             side,
             basic,
+            nonbasic_structurals,
+            nonbasic_pos,
             structurals,
             upper_structurals,
             fingerprint,
@@ -194,6 +243,10 @@ impl Partition {
 
     pub(crate) fn side_slice(&self) -> &[i8] {
         self.side.values()
+    }
+
+    pub(crate) fn nonbasic_structurals_slice(&self) -> &[slot::Var] {
+        &self.nonbasic_structurals
     }
 
     pub(crate) fn structurals(&self) -> u32 {
@@ -296,6 +349,8 @@ impl Partition {
         *self.side.get_mut(entering).ok_or(missing)? = 0;
         self.adjust_upper(leaving, Status::Basic(position), side);
         self.adjust_upper(entering, entering_old, Status::Basic(position));
+        self.track_nonbasic(entering, false, true);
+        self.track_nonbasic(leaving, true, false);
         self.fingerprint = self.fingerprint.toggled(leaving).toggled(entering);
         Ok(leaving)
     }
@@ -330,8 +385,51 @@ impl Partition {
         *self.side.get_mut(displaced).ok_or(missing)? = side.side_tag();
         self.adjust_upper(logical, logical_old, Status::Basic(position));
         self.adjust_upper(displaced, displaced_old, side);
+        self.track_nonbasic(logical, matches!(logical_old, Status::Basic(_)), true);
+        self.track_nonbasic(displaced, matches!(displaced_old, Status::Basic(_)), false);
         self.fingerprint = self.fingerprint.toggled(displaced).toggled(logical);
         Ok(())
+    }
+
+    fn track_nonbasic(&mut self, var: slot::Var, was_basic: bool, is_basic: bool) {
+        if var.slot() >= self.structurals as usize || was_basic == is_basic {
+            return;
+        }
+        if !is_basic {
+            if self.nonbasic_pos.get(var).copied() == Some(Partition::ABSENT) {
+                let idx =
+                    u32::try_from(self.nonbasic_structurals.len()).unwrap_or(Partition::ABSENT);
+                self.nonbasic_structurals.push(var);
+                if let Some(pos) = self.nonbasic_pos.get_mut(var) {
+                    *pos = idx;
+                }
+            }
+            return;
+        }
+        let Some(&pos) = self.nonbasic_pos.get(var) else {
+            return;
+        };
+        if pos == Partition::ABSENT {
+            return;
+        }
+        let Some(last) = self.nonbasic_structurals.pop() else {
+            if let Some(slot) = self.nonbasic_pos.get_mut(var) {
+                *slot = Partition::ABSENT;
+            }
+            return;
+        };
+        let pos_usize = pos as usize;
+        if pos_usize < self.nonbasic_structurals.len()
+            && let Some(dst) = self.nonbasic_structurals.get_mut(pos_usize)
+        {
+            *dst = last;
+            if let Some(last_pos) = self.nonbasic_pos.get_mut(last) {
+                *last_pos = pos;
+            }
+        }
+        if let Some(slot) = self.nonbasic_pos.get_mut(var) {
+            *slot = Partition::ABSENT;
+        }
     }
 
     fn adjust_upper(&mut self, var: slot::Var, old: Status, new: Status) {
@@ -353,6 +451,8 @@ impl Clone for Partition {
             status: self.status.clone(),
             side: self.side.clone(),
             basic: self.basic.clone(),
+            nonbasic_structurals: self.nonbasic_structurals.clone(),
+            nonbasic_pos: self.nonbasic_pos.clone(),
             structurals: self.structurals,
             upper_structurals: self.upper_structurals,
             fingerprint: self.fingerprint,
@@ -363,6 +463,9 @@ impl Clone for Partition {
         self.status.clone_from(&source.status);
         self.side.clone_from(&source.side);
         self.basic.clone_from(&source.basic);
+        self.nonbasic_structurals
+            .clone_from(&source.nonbasic_structurals);
+        self.nonbasic_pos.clone_from(&source.nonbasic_pos);
         self.structurals = source.structurals;
         self.upper_structurals = source.upper_structurals;
         self.fingerprint = source.fingerprint;

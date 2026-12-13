@@ -3156,7 +3156,7 @@ mod tests {
     }
 
     /// Work one fixed-integer re-solve may spend before its first budget check: the start
-    /// refactorization of a loaded basis and one pivot.
+    /// refactorization of a loaded basis, its initial reprice/update pass, and one pivot.
     fn simplex_check_quantum_sub(
         live_lp: &mut crate::lp_bridge::session::LpSession,
         lp_pol: policy::LpBridgePolicy,
@@ -3174,7 +3174,10 @@ mod tests {
         let start = clk.spent_sub_ticks().saturating_sub(t0);
         live_lp.resume(&hold).expect("resume");
         live_lp.settle_owed(clk);
-        start.saturating_add(
+        // `start` only captures `refactor_start` (stopping before `reprice` / one pivot's
+        // linear + Forrest-Tomlin/DSE updates), so reserve a second `start` beside
+        // `SIMPLEX_PIVOT_OPS` for those non-fixed per-pivot operations.
+        start.saturating_mul(2).saturating_add(
             clk.weights()
                 .charge_for(clock::CounterFamily::Engine, clock::SIMPLEX_PIVOT_OPS),
         )

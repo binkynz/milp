@@ -38,10 +38,7 @@ impl Basis {
     pub(crate) fn new(scaling: &scale::Scaling, policy: policy::SimplexPolicy) -> Basis {
         Basis {
             inverse: inverse::Inverse::new(scaling, policy),
-            workspace: workspace::Workspace::with_wide_aspect_ratio(
-                scaling,
-                policy.pricing.wide_aspect_ratio,
-            ),
+            workspace: workspace::Workspace::new(scaling),
             pricing: pricing::Pricing::new(
                 (scaling.rows(), scaling.structurals()),
                 (policy.pricing.devex, policy.pricing.chuzr),
@@ -255,10 +252,7 @@ impl Basis {
     ) -> Result<iteration::Work, session::InvariantError> {
         let factored = self.inverse.status() == inverse::Status::Factored;
         self.inverse.grow(scaling);
-        self.workspace = workspace::Workspace::with_wide_aspect_ratio(
-            scaling,
-            self.tolerances.pricing.wide_aspect_ratio,
-        );
+        self.workspace = workspace::Workspace::new(scaling);
         self.recompute.grow(scaling.rows());
         #[cfg(any(test, debug_assertions))]
         {
@@ -292,10 +286,7 @@ impl Basis {
         };
         let factored = self.inverse.status() == inverse::Status::Factored;
         self.inverse.grow(scaling);
-        self.workspace = workspace::Workspace::with_wide_aspect_ratio(
-            scaling,
-            self.tolerances.pricing.wide_aspect_ratio,
-        );
+        self.workspace = workspace::Workspace::new(scaling);
         self.recompute.grow(scaling.rows());
         #[cfg(any(test, debug_assertions))]
         {
@@ -1279,6 +1270,16 @@ mod verification {
             if factorised == factor::Factorised::Cancelled {
                 return Ok(factor::Factorised::Cancelled);
             }
+            let verify_cost = match self.check {
+                trust::Check::Every => {
+                    let vars =
+                        u64::from(scaling.structurals()).saturating_add(u64::from(scaling.rows()));
+                    let nnz = u64::try_from(scaling.by_column().nonzeros()).unwrap_or(u64::MAX);
+                    vars.saturating_add(nnz).saturating_mul(2)
+                }
+                trust::Check::Guarded => 0,
+            };
+            self.inverse.set_verify_cost(verify_cost);
             counters.rebuilds.refactored(reason);
             if reason != Some(factor_policy::Reason::Cut) {
                 self.pricing.refactor_boundary();
@@ -1332,7 +1333,7 @@ mod verification {
                     });
                 }
 
-                let (health, flipped) = self.health(attempt, state, scaling)?;
+                let (health, flipped) = self.health(attempt, moved, state, scaling)?;
                 if flipped > 0 || matches!(attempt, Attempt::Refactored(_) | Attempt::Rechecked(_))
                 {
                     self.pricing.invalidate();
@@ -1372,13 +1373,25 @@ mod verification {
 
         // A carried attempt tests only the fresh factor and leaves the iterate as the pivots carried
         // it, under the drift guard; a dual-only attempt checks y and d without recomputing x when no
-        // nonbasic flips; every other attempt recomputes and checks x, y and d.
+        // nonbasic flips; clean routine refactors check `B x_B - rhs` directly and fall back to the
+        // full matrix residual if exceeded; every other attempt recomputes and checks x, y and d in full.
         fn health(
             &mut self,
             attempt: Attempt,
+            moved: basis::Moved,
             state: &mut state::State,
             scaling: &scale::Scaling,
         ) -> Result<(recompute::Health, u32), session::InvariantError> {
+            let clean_routine = moved == basis::Moved::Refactored
+                && matches!(
+                    attempt,
+                    Attempt::Refactored(
+                        factor_policy::Reason::UpdateLimit
+                            | factor_policy::Reason::Amortised
+                            | factor_policy::Reason::FillGrowth
+                    )
+                )
+                && state.costs().altered_count() == 0;
             let (health, flipped) = match attempt {
                 Attempt::Carried(_) => {
                     let solve = self.recompute.solve_error(
@@ -1393,6 +1406,11 @@ mod verification {
                     self.recompute
                         .check_duals(self.inverse, scaling, state, &self.tolerances)?
                 }
+                Attempt::Refactored(_) if clean_routine => (
+                    self.recompute
+                        .check_routine(self.inverse, scaling, state, &self.tolerances)?,
+                    0,
+                ),
                 Attempt::Current(_) | Attempt::Refactored(_) | Attempt::Rechecked(_) => (
                     self.recompute
                         .check(self.inverse, scaling, state, &self.tolerances)?,
@@ -1807,6 +1825,10 @@ pub(crate) mod inverse {
                 factor::Factorised::Cancelled => Status::Unfactored,
             };
             Ok(factorised)
+        }
+
+        pub(crate) fn set_verify_cost(&mut self, verify_cost: u64) {
+            self.factor.set_verify_cost(verify_cost);
         }
 
         pub(crate) fn update(
@@ -2299,6 +2321,89 @@ pub(crate) mod recompute {
                 residual,
                 tolerance * (1.0 + largest * scaling.largest()),
             ))
+        }
+
+        // Basic-column primal consistency `‖B x_B - rhs‖∞` using the `rhs = -N x_N` held in
+        // `self.rows` by the immediately preceding `recompute::primal`. Falls back to full
+        // `primal_residual` if exceeded.
+        fn basic_residual(
+            &mut self,
+            scaling: &scale::Scaling,
+            state: &state::State,
+            tolerance: f64,
+        ) -> Result<Residual, session::InvariantError> {
+            let missing = session::InvariantError {
+                at: "recompute::basic_residual",
+            };
+            self.rows.set_lost();
+            let values = state.primal().values();
+            let structurals = scaling.structurals() as usize;
+            let rows = scaling.rows() as usize;
+            let by_col = scaling.by_column();
+            let row_values = self.rows.values_mut();
+            if row_values.len() < rows {
+                return Err(missing);
+            }
+            let mut largest: f64 = 0.0;
+            let mut touched: u64 = 0;
+            for &var in state.partition().basic_slice() {
+                let slot = var.slot();
+                let value = *values.get(slot).ok_or(missing)?;
+                largest = Recompute::larger(largest, value);
+                if value != 0.0 {
+                    if slot < structurals {
+                        let line = u32::try_from(slot).map_err(|_| missing)?;
+                        let (col_rows, col_vals) = by_col.line_slices(line).ok_or(missing)?;
+                        touched = touched.saturating_add(col_rows.len() as u64);
+                        for (&row, &entry) in col_rows.iter().zip(col_vals) {
+                            *row_values.get_mut(row.slot()).ok_or(missing)? -= entry * value;
+                        }
+                    } else {
+                        let row_slot = slot.saturating_sub(structurals);
+                        touched = touched.saturating_add(1);
+                        *row_values.get_mut(row_slot).ok_or(missing)? += value;
+                    }
+                }
+            }
+
+            let residual = row_values
+                .iter()
+                .fold(0.0, |residual, &value| Recompute::larger(residual, value));
+            self.rows.clear();
+            self.charge(counter::Pass::over(
+                u64::from(scaling.rows()).saturating_add(touched),
+            ));
+            Ok(Residual::of(
+                residual,
+                tolerance * 0.5 * (1.0 + largest * scaling.largest()),
+            ))
+        }
+
+        // x, y and d from scratch on a clean routine refactor: checks basic consistency against the
+        // held `rhs = -N x_N` first and falls back to full `[A -I]x` only if needed.
+        pub(crate) fn check_routine(
+            &mut self,
+            inverse: &mut inverse::Inverse,
+            scaling: &scale::Scaling,
+            state: &mut state::State,
+            tolerances: &policy::SimplexPolicy,
+        ) -> Result<Health, session::InvariantError> {
+            self.primal(inverse, scaling, state)?;
+            let dual = self.duals(inverse, scaling, state, tolerances.acceptance.residual)?;
+            if self.flip_infeasible(state, tolerances)? > 0 {
+                self.primal(inverse, scaling, state)?;
+            }
+
+            let primal =
+                match self.basic_residual(scaling, state, tolerances.acceptance.residual)? {
+                    Residual::Within => Residual::Within,
+                    Residual::Beyond => {
+                        self.primal_residual(scaling, state, tolerances.acceptance.residual)?
+                    }
+                };
+            let solve =
+                self.solve_error(inverse, scaling, state, tolerances.acceptance.solve_error)?;
+            Ok(Health::of(primal.and(dual), solve))
         }
 
         // x, y and d from scratch, flipping what the fresh d left dual infeasible.

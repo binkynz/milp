@@ -3046,6 +3046,9 @@ mod dense {
                     filter,
                 )?;
                 row.finish_dense_only_tidy(count);
+                if count.saturating_mul(4) < n {
+                    row.rebuild_listed_from_tidy_dense();
+                }
                 return Ok(true);
             }
             let structurals = (state.partition().structurals() as usize).min(n);
@@ -3166,6 +3169,9 @@ mod dense {
                 }
             }
             row.finish_dense_only_tidy(count);
+            if count.saturating_mul(4) < n {
+                row.rebuild_listed_from_tidy_dense();
+            }
             Ok(true)
         }
 

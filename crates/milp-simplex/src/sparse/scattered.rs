@@ -267,12 +267,6 @@ impl<I: crate::index::Key + Ord> Scattered<I> {
         (&mut self.value, &mut self.index)
     }
 
-    pub(crate) fn finish_listed_tidy(&mut self) {
-        debug_assert!(self.index.windows(2).all(|w| w.first() < w.get(1)));
-        self.tracking = Index::Listed;
-        self.pattern = Pattern::Tidy;
-    }
-
     // Adds `delta` to `key` in sparse mode and returns whether `key` was newly marked.
     #[cfg(test)]
     pub(crate) fn add_marked(
@@ -298,6 +292,7 @@ impl<I: crate::index::Key + Ord> Scattered<I> {
 
     // Sets `key` to `value` in slot order without requiring a follow-up `tidy`. Callers must
     // supply distinct keys in strictly ascending slot order on a cleared, exact-tracked vector.
+    #[cfg(test)]
     pub(crate) fn push_ordered(
         &mut self,
         key: I,
@@ -561,6 +556,11 @@ impl<I: index::Key + Ord> Scattered<I> {
         self.pattern = Pattern::Tidy;
     }
 
+    pub(crate) fn promote_listed_to_exact(&mut self) {
+        self.restore_member();
+        self.tracking = Index::Exact;
+    }
+
     // Sorts an `Index::Listed` vector whose keys are already unique and above tolerance (with all
     // other slots zero), switching to a linear chunk scan when dense enough to beat `O(k log k)`.
     pub(crate) fn sort_listed(&mut self) {
@@ -718,6 +718,11 @@ impl<I: index::Key + Ord> Scattered<I> {
         if indexing {
             self.dense_count = 0;
             self.tracking = Index::Listed;
+        } else if count.saturating_mul(4) < self.value.len() {
+            // Post-cancellation sparsity is below 1/4 even when sampling saw dense entries;
+            // recover `Index::Listed` so downstream CHUZC and dual updates remain O(nnz).
+            self.rebuild_listed_from_tidy_dense();
+            return;
         } else {
             self.dense_count = count;
             self.tracking = Index::Lost;

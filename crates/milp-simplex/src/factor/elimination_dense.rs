@@ -75,6 +75,9 @@ impl DenseBump {
             *slot = u32::try_from(c_idx).map_err(|_| missing)?;
         }
 
+        let mut scanned = u64::try_from(k_sq)
+            .unwrap_or(u64::MAX)
+            .saturating_add(active.nonzeros());
         let load_res = self.load_from_active(k, active, missing);
         for &pos in &self.col_pos {
             if let Some(slot) = self.pos_to_col.get_mut(pos.slot()) {
@@ -83,12 +86,11 @@ impl DenseBump {
         }
         let initial_max = load_res?;
         if initial_max < policy::LU_PIVOT_ABSOLUTE {
-            return Ok((elimination::Completion::Stuck, 0));
+            return Ok((elimination::Completion::Stuck, scanned));
         }
 
         let growth_cap = initial_max * policy::DENSE_BUMP_GROWTH;
         let mut growth_escalated = false;
-        let mut scanned = 0_u64;
 
         for jb in (0..k).step_by(PANEL_TILE) {
             let pb = (jb + PANEL_TILE).min(k);
@@ -132,13 +134,17 @@ impl DenseBump {
                 if !self.eliminate_col(step, k, piv_row_id, piv_val, lower, missing)? {
                     return Ok((elimination::Completion::Stuck, scanned));
                 }
+                scanned = scanned.saturating_add((k - step) as u64);
                 active.retire_line(piv_row_id, piv_col_pos)?;
             }
 
-            if pb < k
-                && !self.apply_trailing_schur(bounds, growth_cap, &mut growth_escalated, missing)?
-            {
-                return Ok((elimination::Completion::Stuck, scanned));
+            if pb < k {
+                if !self.apply_trailing_schur(bounds, growth_cap, &mut growth_escalated, missing)? {
+                    return Ok((elimination::Completion::Stuck, scanned));
+                }
+                let panel_w = (pb - jb) as u64;
+                let rem = (k - pb) as u64;
+                scanned = scanned.saturating_add(rem.saturating_mul(rem).saturating_mul(panel_w));
             }
         }
 

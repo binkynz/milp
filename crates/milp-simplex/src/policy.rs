@@ -117,9 +117,6 @@ pub struct PricingPolicy {
     /// Factor discrepancy between a Devex weight and its framework value that triggers a
     /// framework reset.
     pub devex_reset: f64,
-    /// Structural-to-row aspect ratio above which dual pricing switches to wide-matrix
-    /// column/row selection thresholds.
-    pub wide_aspect_ratio: u32,
 }
 
 impl Default for PricingPolicy {
@@ -131,7 +128,6 @@ impl Default for PricingPolicy {
             weight_low: WEIGHT_LOW,
             weight_high: WEIGHT_HIGH,
             devex_reset: DEVEX_RESET,
-            wide_aspect_ratio: WIDE_ASPECT_RATIO,
         }
     }
 }
@@ -694,7 +690,6 @@ const WEIGHT_HIGH: f64 = 17.0;
 pub(crate) const WEIGHT_REPICK_RATIO: f64 = 0.25;
 pub(crate) const DSE_MAX_REPICKS: u32 = 2;
 const DEVEX_RESET: f64 = 16.0;
-pub(crate) const WIDE_ASPECT_RATIO: u32 = 4;
 pub(crate) const REWEIGH_FACTOR_NNZ_BUDGET: usize = 16_384;
 
 pub(crate) const SOLVE_ERROR_MIN_COUNT: u32 = 3;
@@ -718,7 +713,6 @@ pub(crate) const AMORTISED_COST: u64 = 8;
 pub(crate) const CYCLE_WINDOW: usize = 64;
 pub(crate) const FILL_GROWTH: f64 = 2.0;
 
-pub(crate) const PRICE_ROW_DENSITY: f64 = 0.10;
 pub(crate) const BFRT_PASSES_BEFORE_SORT: u32 = 8;
 
 pub(crate) const DSE_RECOMPUTE_CHARGE: u32 = 64;

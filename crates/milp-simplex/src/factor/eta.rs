@@ -560,8 +560,11 @@ impl Etas {
         let mut touched: u64 = 0;
 
         match mode {
-            scattered::Mode::Sparse
-                if x.tracking() != scattered::Index::Lost && x.count() < self.pivot.len() =>
+            scattered::Mode::Sparse | scattered::Mode::Dense
+                if x.tracking() != scattered::Index::Lost
+                    && x.count() < self.pivot.len()
+                    && (mode == scattered::Mode::Sparse
+                        || x.count().saturating_mul(8) < x.values().len()) =>
             {
                 if x.count() == 0 {
                     return Ok(0);
@@ -1014,7 +1017,8 @@ pub(crate) mod lower {
             Ok(touched + queue.close())
         }
 
-        // A walk through L reads in links at most 1/8 of what sweeping L reads before it falls back.
+        // A walk through L reads links incrementally against the full sweep budget before falling
+        // back smoothly to sweeping remaining etas.
         pub(crate) fn btran(
             &mut self,
             x: &mut scattered::Scattered<slot::Row>,
@@ -1024,7 +1028,7 @@ pub(crate) mod lower {
         ) -> Result<u64, session::InvariantError> {
             match route {
                 route::Route::Reach => {}
-                route::Route::Walk if x.tracking() == scattered::Index::Exact => {
+                route::Route::Walk if x.tracking() != scattered::Index::Lost => {
                     return self.btran_walked(x, queue, rows);
                 }
                 route::Route::Walk | route::Route::Sweep(_) => {
@@ -1063,48 +1067,49 @@ pub(crate) mod lower {
         // found through the links as the pattern grows. Every other eta's dot product is a sum of
         // zeros, +0.0, which the sweep skips, so the walk gives the sweep's bits. An eta writes only
         // to its pivot row, whose other etas are all older, so each lands beyond the last one taken.
-        // A pattern that meets most of L reads more links than the sweep reads entries. So the walk
-        // starts only where a row of the pattern, at L's mean of links per row, keeps the links within
-        // a share (1/8) of the sweep's reads, and once the links read pass that share the rest of L is
-        // swept, which again changes no bit: the sweep from any eta down gives what the walk would.
+        // Link accounting and enqueuing run in a single fused pass over `x.keys()`, falling back
+        // cleanly to partial/full column sweep whenever accumulated link work reaches the sweep
+        // work budget.
         fn btran_walked(
             &self,
             x: &mut scattered::Scattered<slot::Row>,
             queue: &mut reach::Queue,
             rows: u32,
         ) -> Result<u64, session::InvariantError> {
-            const LINK_VS_SWEEP_RATIO: u64 = 8;
-
-            if self.etas.count() == 0 {
+            let _ = rows;
+            if self.etas.count() == 0 || x.count() == 0 {
                 return Ok(0);
             }
             let swept = u64::from(self.etas.count()) + self.etas.nonzeros() as u64;
-            let expected = (x.count() as u64).saturating_mul(self.etas.nonzeros() as u64);
-            if (x.count() as u64).saturating_mul(LINK_VS_SWEEP_RATIO) > swept
-                || expected.saturating_mul(LINK_VS_SWEEP_RATIO)
-                    > swept.saturating_mul(u64::from(rows))
-            {
-                return self.etas.btran_column(x, scattered::Mode::Sparse);
-            }
-            let mut touched = x.count() as u64;
-            let mut links: u64 = 0;
-            for row in x.keys() {
-                links += self
-                    .links
-                    .containing(row)
-                    .map_or(0, <[(slot::Eta, slot::Row)]>::len) as u64;
-            }
-            if links.saturating_mul(LINK_VS_SWEEP_RATIO) > swept {
-                return Ok(touched + self.etas.btran_column(x, scattered::Mode::Sparse)?);
-            }
-
-            queue.open(self.etas.count(), reach::Direction::Backward);
-            for row in x.keys() {
-                Lower::enqueue(&self.links, row, queue)?;
-            }
             let missing = session::InvariantError {
                 at: "lower::btran_walked",
             };
+
+            queue.open(self.etas.count(), reach::Direction::Backward);
+            let mut touched = x.count() as u64;
+            let mut links: u64 = 0;
+            let mut overflow_init = false;
+            let init_budget = swept / 4;
+            for row in x.keys() {
+                let containing = self.links.containing(row).ok_or(missing)?;
+                let more = containing.len() as u64;
+                if links.saturating_add(more) > init_budget {
+                    overflow_init = true;
+                    break;
+                }
+                links = links.saturating_add(more);
+                for &(eta, _) in containing {
+                    let slot = u32::try_from(eta.slot()).map_err(|_| missing)?;
+                    queue.insert_backward(slot)?;
+                }
+            }
+            if overflow_init {
+                let closed = queue.close();
+                return Ok(touched
+                    + links
+                    + closed
+                    + self.etas.btran_column(x, scattered::Mode::Sparse)?);
+            }
             let mut overflow_slot = None;
             {
                 let (x_values, x_member, x_index) = x.sparse_parts_mut();
@@ -1132,16 +1137,17 @@ pub(crate) mod lower {
                     if !added {
                         continue;
                     }
-                    let more = self
-                        .links
-                        .containing(pivot)
-                        .map_or(0, <[(slot::Eta, slot::Row)]>::len)
-                        as u64;
-                    if (links + more).saturating_mul(LINK_VS_SWEEP_RATIO) > swept {
+                    let containing = self.links.containing(pivot).ok_or(missing)?;
+                    let more = containing.len() as u64;
+                    if links.saturating_add(more) > swept {
                         overflow_slot = Some(slot);
                         break;
                     }
-                    links += Lower::enqueue(&self.links, pivot, queue)?;
+                    links = links.saturating_add(more);
+                    for &(eta, _) in containing {
+                        let eta_slot = u32::try_from(eta.slot()).map_err(|_| missing)?;
+                        queue.insert_backward(eta_slot)?;
+                    }
                 }
             }
             if let Some(slot) = overflow_slot {
@@ -1152,25 +1158,6 @@ pub(crate) mod lower {
                 return Ok(touched + links + queue.close());
             }
             Ok(touched + links + queue.close())
-        }
-
-        // Queues every eta with an entry in the row; returns the links read.
-        fn enqueue(
-            links: &Links,
-            row: slot::Row,
-            queue: &mut reach::Queue,
-        ) -> Result<u64, session::InvariantError> {
-            let containing = links.containing(row).ok_or(session::InvariantError {
-                at: "lower::enqueue",
-            })?;
-
-            for &(eta, _) in containing {
-                let slot = u32::try_from(eta.slot()).map_err(|_| session::InvariantError {
-                    at: "lower::enqueue",
-                })?;
-                queue.insert_backward(slot)?;
-            }
-            Ok(containing.len() as u64)
         }
 
         // An eta's place in L's order is its slot; a row that pivots no eta has none, and the

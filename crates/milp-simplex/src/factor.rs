@@ -430,6 +430,10 @@ impl Factor {
         self.stats.last_touched = observed.last_touched;
     }
 
+    pub(crate) fn set_verify_cost(&mut self, verify_cost: u64) {
+        self.schedule.policy.set_verify_cost(verify_cost);
+    }
+
     pub(crate) fn update(
         &mut self,
         position: slot::Position,
@@ -775,6 +779,7 @@ pub(crate) mod policy {
                 },
                 amortised: AmortisedWork {
                     cost: 0,
+                    verify_cost: 0,
                     solves: 0,
                     previous: 0,
                 },
@@ -860,13 +865,28 @@ pub(crate) mod policy {
         // A factorisation begins, and its cost is summed over the attempts its repairs take.
         pub(crate) fn rebuilding(&mut self) {
             self.amortised.cost = 0;
+            self.amortised.verify_cost = 0;
+        }
+
+        pub(crate) fn set_verify_cost(&mut self, verify_cost: u64) {
+            self.amortised.verify_cost = verify_cost;
         }
 
         pub(crate) fn restart(&mut self, nonzeros: usize, work: u64) {
+            self.restart_with_verify(nonzeros, work, 0);
+        }
+
+        pub(crate) fn restart_with_verify(
+            &mut self,
+            nonzeros: usize,
+            lu_work: u64,
+            verify_work: u64,
+        ) {
             self.thresholds.factorisations = self.thresholds.factorisations.saturating_add(1);
             self.window.updates = 0;
             self.window.factorised = nonzeros;
-            self.amortised.cost = self.amortised.cost.saturating_add(work);
+            self.amortised.cost = self.amortised.cost.saturating_add(lu_work);
+            self.amortised.verify_cost = verify_work;
             self.amortised.solves = 0;
             self.amortised.previous = 0;
         }
@@ -967,7 +987,9 @@ pub(crate) mod policy {
             }
 
             let updates = u128::from(self.window.updates);
-            let cost = u128::from(self.amortised.cost) * u128::from(simplex_policy::AMORTISED_COST);
+            let cost = u128::from(self.amortised.cost)
+                .saturating_mul(u128::from(simplex_policy::AMORTISED_COST))
+                .saturating_add(u128::from(self.amortised.verify_cost));
             let (now, before) = (cost + u128::from(solves), cost + u128::from(previous));
             now * (updates - 1) >= before * updates
         }
@@ -991,11 +1013,14 @@ pub(crate) mod policy {
         trigger: simplex_policy::RefactorTrigger,
     }
 
-    // Factorisation and solve growth work tracked by the amortised refactorisation trigger.
+    // Factorisation, verification, and solve growth work tracked by the amortised refactorisation trigger.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     struct AmortisedWork {
         // What the latest factorisation built and its pivot searches read, over every repair.
         cost: u64,
+        // Deterministic from-scratch verification cost paid per routine refactor when `Check::Every`
+        // is active (`0` under `Check::Guarded`).
+        verify_cost: u64,
         // The factor's growth since it was factorised, summed over the pivots' solves since then,
         // and that sum at the latest update.
         solves: u64,

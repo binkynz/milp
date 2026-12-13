@@ -38,6 +38,7 @@ struct EqualityPivot<'a> {
     freedom: PivotFreedom,
     config: presolve::PresolveConfig,
     remaining_fill_budget: usize,
+    initial_max_abs: i128,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -78,6 +79,19 @@ impl working::Working {
         let initial_nnz: usize = self.col_deg.iter().map(|&deg| deg as usize).sum();
         let max_total_fill = initial_nnz / 4;
         let mut cumulative_added_nnz = 0_usize;
+        let mut initial_max_abs = 1_i128;
+        for row in &self.rows {
+            if !row.status.is_alive() {
+                continue;
+            }
+            clock.record(
+                clock::CounterFamily::Scan,
+                u64::try_from(row.entries.len()).unwrap_or(u64::MAX),
+            );
+            for &(_, coeff) in &row.entries {
+                initial_max_abs = initial_max_abs.max(i128::from(coeff).abs());
+            }
+        }
 
         for r_idx in 0..self.rows.len() {
             if working::cancel_state(cancel) == working::CancelState::Cancelled {
@@ -186,6 +200,7 @@ impl working::Working {
                     freedom: cand.freedom,
                     config,
                     remaining_fill_budget,
+                    initial_max_abs,
                 };
                 match self.substitute_equality_pivot(pivot) {
                     PivotOutcome::Eliminated {
@@ -288,6 +303,11 @@ impl working::Working {
             terms.push((column::Id::new(k_u32), coeff_k));
         }
 
+        let max_mult = i128::from(pivot.config.aggr_max_pivot_mult.max(1));
+        if pivot_max_abs > a_i128.abs().saturating_mul(max_mult) {
+            return PivotOutcome::Kept { scanned_ops: 0 };
+        }
+
         let mut doubleton_col_k: Option<(u32, working::ColState)> = None;
         if pivot.freedom == PivotFreedom::BoundedDoubleton {
             if row_terms.len() != 2 || !self.is_single_objective() {
@@ -355,7 +375,6 @@ impl working::Working {
             }
         }
 
-        let max_mult = i128::from(pivot.config.aggr_max_pivot_mult.max(1));
         let mut edits = Vec::with_capacity(other_rows.len());
         let mut net_fill = -(isize::try_from(row_terms.len()).unwrap_or(isize::MAX));
         let mut prop_ops = u64::try_from(row_terms.len()).unwrap_or(u64::MAX);
@@ -373,14 +392,16 @@ impl working::Working {
                 return PivotOutcome::Kept { scanned_ops };
             }
             let m_e = i128::from(a_e.unsigned_abs() / g);
-            if m_e > 1 && m_e > max_mult {
+            if m_e > max_mult {
                 return PivotOutcome::Kept { scanned_ops };
             }
             let m_2 = i128::from(coeff_e) / i128::from(g);
-            let s_e = i128::from(a_e.signum());
-            let Some(mult_r) = s_e.checked_mul(m_2) else {
+            let Some(mult_r) = i128::from(a_e.signum()).checked_mul(m_2) else {
                 return PivotOutcome::Kept { scanned_ops };
             };
+            if mult_r.abs() > max_mult {
+                return PivotOutcome::Kept { scanned_ops };
+            }
 
             let Some(merged) =
                 merge_row_entries(&r2.entries, row_terms, e_u32, m_e, mult_r, &self.cols)
@@ -465,11 +486,11 @@ impl working::Working {
                 new_max_abs = new_max_abs.max(norm.abs());
                 new_entries.push((c_u32, norm_i64));
             }
-            if m_e > 1 {
-                let ref_max = merged.old_max_abs.max(pivot_max_abs).max(1);
-                if new_max_abs > ref_max.saturating_mul(max_mult) {
-                    return PivotOutcome::Kept { scanned_ops };
-                }
+            let ref_max = merged.old_max_abs.max(pivot_max_abs).max(1);
+            if new_max_abs > ref_max.saturating_mul(max_mult)
+                || new_max_abs > pivot.initial_max_abs.saturating_mul(max_mult)
+            {
+                return PivotOutcome::Kept { scanned_ops };
             }
 
             let act = match doubleton_col_k {

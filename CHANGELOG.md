@@ -8,6 +8,21 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Added
 
+- **Hyper-sparse dual pricing, cost-aware refactor scheduling, and condition-bounded LP aggregation (`milp-simplex`, breaking):**
+  - Replaced `PricingPolicy::wide_aspect_ratio` with a unified work-cost comparison (`W_row <= W_col`)
+    across row-wise and column-wise dual `PRICE`, added compact `nonbasic_structurals` tracking in
+    `Partition`, preserved sparse `Index::Listed` tracking after post-cancellation dense
+    accumulation, retained canonical `(score, row)` ties across `Shortlist::LIMIT`, and amortized
+    heap restaging cost across `Regime::observe`.
+  - Included static verification scan cost in `RefactorTrigger::Amortised` (via
+    `Policy::restart_with_verify`) and checked clean routine refactors via basic-column
+    `B x_B - rhs` consistency before falling back to full-matrix residuals.
+  - Separated `ftran_entering`, `ftran_edge`, and `ftran_moved` density predictors, removed
+    artificial `Walk`/`Reach` scaling multipliers, relaxed `Reach` fill gating to `count * 8 < rows`,
+    guarded duplicate `Walk` queue lookups, preserved sparse output indexing across dense
+    `Upper::btran`, and fused `Lower::btran_walked` link accounting with early sweep fallback.
+  - Added coefficient expansion and cumulative growth bounds in LP presolve multi-term aggregation
+    to prevent ill-conditioned `SubstitutedScaledCol` chains.
 - **General LP aggregation, parallel-row merging, and delayed perturbation (`milp-simplex`, `milp`, breaking):**
   - Replaced `presolve::PresolveConfig::doubleton_hypersparse_density` with
     `aggr_max_pivot_mult` and `aggr_max_net_fill`, raised default `max_rounds` to `12`,

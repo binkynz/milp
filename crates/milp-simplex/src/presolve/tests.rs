@@ -1516,3 +1516,90 @@ fn aggregator_handles_coefficient_and_bound_limit_overflow_safely() {
         Some(std::cmp::Ordering::Equal)
     );
 }
+
+#[test]
+fn aggregator_condition_bound_rejects_chained_multiplier_blowup_across_ladder() {
+    for chain_len in [1_usize, 2, 4, 8] {
+        let mut b = builder::Builder::new();
+        let mut chain_vars = Vec::with_capacity(chain_len + 1);
+        for _ in 0..=chain_len {
+            chain_vars.push(
+                b.steered(fixture::bounds(-10_000, 10_000), column::Steering::BOTH)
+                    .unwrap(),
+            );
+        }
+        let aux = b.column(fixture::bounds(0, 100)).unwrap();
+        // Each step has `a_e = 1` (`m_e = 1`), yet `mult_r = 2_500 > aggr_max_pivot_mult (1_024)`
+        // and `pivot_max_abs / |a_e|` compounds exponentially (`2500^chain_len`) if unguarded.
+        for step in 0..chain_len {
+            let v_curr = *chain_vars.get(step).unwrap();
+            let v_next = *chain_vars.get(step + 1).unwrap();
+            b.row(
+                fixture::terms([(v_curr, 1), (v_next, -100), (aux, 20)]),
+                row::Range::Equal(10),
+            )
+            .unwrap();
+            b.row(
+                fixture::terms([(v_curr, 2_500), (aux, 1)]),
+                row::Range::AtLeast(1),
+            )
+            .unwrap();
+        }
+        let last = *chain_vars.get(chain_len).unwrap();
+        b.row(
+            fixture::terms([(last, 1), (aux, 1)]),
+            row::Range::AtMost(50),
+        )
+        .unwrap();
+        let obj_terms: Vec<_> = chain_vars
+            .iter()
+            .enumerate()
+            .map(|(idx, &v)| (v, i64::try_from(idx + 1).unwrap()))
+            .chain(std::iter::once((aux, 3)))
+            .collect();
+        let (b, _) = b.objective(fixture::terms(obj_terms)).unwrap();
+        let orig = Arc::new(b.build());
+
+        let presolve::Outcome::Presolved(presolved) = presolve::presolve(&orig) else {
+            panic!("expected presolved outcome");
+        };
+        for row in presolved.reduced_rows() {
+            for &(_, coeff) in &row.terms {
+                assert!(
+                    coeff.get().abs() <= 2_500 * 1_024,
+                    "chain_len={chain_len} coeff {} exceeded condition bound",
+                    coeff.get()
+                );
+            }
+        }
+
+        let req = solve::Request::new(solve::Budget::new(solve::Pivots::new(2_000)));
+        let mut direct_eng =
+            session::Session::new(Arc::clone(&orig), policy::SimplexPolicy::default());
+        let mut red_eng = session::Session::new(
+            Arc::new(presolved.model().clone()),
+            policy::SimplexPolicy::default(),
+        );
+        let solve::Outcome::Optimal(vo) = direct_eng.solve(req).unwrap() else {
+            panic!("expected direct optimal");
+        };
+        let solve::Outcome::Optimal(vr) = red_eng.solve(req).unwrap() else {
+            panic!("expected reduced optimal");
+        };
+        let restored = vr
+            .safe()
+            .unwrap()
+            .unwrap()
+            .value()
+            .checked_mul_i128(presolved.stack().objective_gcd())
+            .unwrap()
+            .checked_add(value::Value::from_i128(
+                presolved.stack().objective_offset(),
+            ))
+            .unwrap();
+        assert_eq!(
+            restored.compare(&vo.safe().unwrap().unwrap().value()),
+            Some(std::cmp::Ordering::Equal)
+        );
+    }
+}

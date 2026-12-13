@@ -247,8 +247,12 @@ impl Upper {
                     for (&above, &entry) in rows.iter().zip(values) {
                         let above_slot = above.slot();
                         if let Some(dst) = y_values.get_mut(above_slot) {
+                            let was_zero = *dst == 0.0;
                             *dst += entry * neg_solved;
-                            if let Some(&above_rank) = order_ranks.get(above_slot) {
+                            if was_zero
+                                && *dst != 0.0
+                                && let Some(&above_rank) = order_ranks.get(above_slot)
+                            {
                                 queue.insert_backward(above_rank)?;
                             }
                         }
@@ -340,10 +344,10 @@ impl Upper {
         match route {
             route::Route::Sweep(scattered::Mode::Dense) => {
                 self.order.ensure_dense();
-                z.set_lost();
+                let z_values = z.begin_dense_only_tidy();
                 w.set_lost();
                 let w_values = w.values_mut();
-                let z_values = z.values_mut();
+                let mut dense_count = 0_usize;
                 for &pivot in self.order.dense_slice() {
                     if pivot.is_hole() {
                         continue;
@@ -360,7 +364,10 @@ impl Upper {
                         continue;
                     }
                     let solved = value / pivot.diagonal;
-                    *z_values.get_mut(pivot.row.slot()).ok_or(missing)? = solved;
+                    if solved.to_bits() != 0 {
+                        *z_values.get_mut(pivot.row.slot()).ok_or(missing)? = solved;
+                        dense_count += 1;
+                    }
                     let neg_solved = -solved;
                     let (positions, values) = self.entries.row(pivot.row).ok_or(missing)?;
                     touched += 1 + positions.len() as u64;
@@ -369,6 +376,10 @@ impl Upper {
                             *dst += entry * neg_solved;
                         }
                     }
+                }
+                z.finish_dense_only_tidy(dense_count);
+                if dense_count.saturating_mul(8) < z.values().len() {
+                    z.rebuild_listed_from_tidy_dense();
                 }
                 if self.order.active() == w.values().len() {
                     w.mark_zeroed();
@@ -418,8 +429,12 @@ impl Upper {
                     for (&after, &entry) in positions.iter().zip(values) {
                         let after_slot = after.slot();
                         if let Some(dst) = w_values.get_mut(after_slot) {
+                            let was_zero = *dst == 0.0;
                             *dst += entry * neg_solved;
-                            if let Some(&(_, after_rank)) = by_pos.get(after_slot) {
+                            if was_zero
+                                && *dst != 0.0
+                                && let Some(&(_, after_rank)) = by_pos.get(after_slot)
+                            {
                                 queue.insert_forward(after_rank)?;
                             }
                         }

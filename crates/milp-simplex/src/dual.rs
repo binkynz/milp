@@ -1106,19 +1106,21 @@ pub(crate) mod session {
 
 /// Adaptive row-wise and column-wise dual PRICE.
 ///
-/// Switches between sparse row-wise (using `state::nonbasic::Nonbasic` for dense rows) and column-wise PRICE by density and entry count so both paths accumulate in row order and produce bit-identical results.
+/// Selects row-wise or column-wise accumulation via a uniform operation-cost model (`W_row <= W_col`),
+/// preserves sparse output indexing after cancellation, and accumulates in canonical sorted `rho` row
+/// order so both paths produce bit-identical results.
 ///
 /// # References
 ///
 /// - J. A. J. Hall, K. I. M. McKinnon (2005). Hyper-sparsity in the revised simplex method and how to exploit it. Computational Optimization and Applications 32(3):259-283.
+/// - Qi Huangfu, J. A. Julian Hall (2018). Parallelizing the dual revised simplex method. Mathematical Programming Computation 10(1):119-142.
 /// - Achim Koberstein (2005). The dual simplex method, techniques for a fast and stable implementation. Dissertation, Universität Paderborn.
 pub(crate) mod workspace {
     use crate::dual::basis::inverse;
     use crate::index::Key as _;
-    use crate::policy;
     use crate::sparse::scattered;
     use crate::state::{self, partition};
-    use crate::{factor, scale, slot};
+    use crate::{factor, policy, scale, slot};
 
     // The scattered vectors one iteration solves into, allocated once per engine.
     #[derive(Clone, Debug, PartialEq)]
@@ -1127,7 +1129,6 @@ pub(crate) mod workspace {
         basis: BasisVectors,
         rho_bits: Vec<u64>,
         priced: u64,
-        wide_aspect_ratio: u32,
     }
 
     #[derive(Clone, Debug, PartialEq)]
@@ -1147,13 +1148,6 @@ pub(crate) mod workspace {
 
     impl Workspace {
         pub(crate) fn new(scaling: &scale::Scaling) -> Workspace {
-            Workspace::with_wide_aspect_ratio(scaling, policy::WIDE_ASPECT_RATIO)
-        }
-
-        pub(crate) fn with_wide_aspect_ratio(
-            scaling: &scale::Scaling,
-            wide_aspect_ratio: u32,
-        ) -> Workspace {
             let rows = scaling.rows();
 
             Workspace {
@@ -1170,7 +1164,6 @@ pub(crate) mod workspace {
                 },
                 rho_bits: Vec::new(),
                 priced: 0,
-                wide_aspect_ratio,
             }
         }
 
@@ -1189,7 +1182,6 @@ pub(crate) mod workspace {
                 },
                 rho_bits: Vec::new(),
                 priced: 0,
-                wide_aspect_ratio: policy::WIDE_ASPECT_RATIO,
             }
         }
 
@@ -1308,41 +1300,51 @@ pub(crate) mod workspace {
             state: &state::State,
             finish: PriceFinish,
         ) -> Result<(), crate::session::InvariantError> {
-            let estimated_entries = || -> usize {
-                self.tableau
-                    .rho
-                    .keys()
-                    .map(|row| {
-                        if state.nonbasic().keeps(row) {
-                            state.nonbasic().row_len(row).unwrap_or(0)
-                        } else {
-                            let line = u32::try_from(row.slot()).unwrap_or(u32::MAX);
-                            scaling.by_row().length(line).unwrap_or(0)
-                        }
-                    })
-                    .sum()
+            let rho_count = self.tableau.rho.count();
+            let estimated_entries: usize = self
+                .tableau
+                .rho
+                .keys()
+                .map(|row| {
+                    if state.nonbasic().keeps(row) {
+                        state.nonbasic().row_len(row).unwrap_or(0)
+                    } else {
+                        let line = u32::try_from(row.slot()).unwrap_or(u32::MAX);
+                        scaling.by_row().length(line).unwrap_or(0)
+                    }
+                })
+                .sum();
+            let total_vars =
+                (scaling.structurals() as usize).saturating_add(scaling.rows() as usize);
+            let dense_rows = total_vars > 0 && estimated_entries.saturating_mul(2) >= total_vars;
+            let sparse_chuzc_step_cost = if dense_rows {
+                total_vars / 4
+            } else {
+                estimated_entries
             };
-            let density = self.tableau.rho.count() as f64 / f64::from(scaling.rows().max(1));
-            let aspect =
-                if scaling.structurals() > scaling.rows().saturating_mul(self.wide_aspect_ratio) {
-                    MatrixAspect::Wide
-                } else {
-                    MatrixAspect::Standard
-                };
-            let mut cached_entries: Option<usize> = None;
-            let by_rows = (aspect == MatrixAspect::Standard && density < policy::PRICE_ROW_DENSITY)
-                || {
-                    let entries = estimated_entries();
-                    cached_entries = Some(entries);
-                    let rows = entries.saturating_add(self.tableau.rho.count());
-                    let columns = scaling.structurals() as usize + scaling.by_column().nonzeros();
-                    rows <= columns
-                };
+            let w_row = rho_count
+                .saturating_add(estimated_entries)
+                .saturating_add(sparse_chuzc_step_cost);
+
+            let nb_struct = state.partition().nonbasic_structurals_slice().len();
+            let total_struct = scaling.structurals() as usize;
+            let nnz_active_cols = if total_struct == 0 {
+                0
+            } else {
+                usize::try_from(
+                    (scaling.by_column().nonzeros() as u128).saturating_mul(nb_struct as u128)
+                        / (total_struct as u128),
+                )
+                .unwrap_or(usize::MAX)
+            };
+            let w_col = nb_struct
+                .saturating_add(nnz_active_cols)
+                .saturating_add(rho_count);
+            let by_rows = w_row <= w_col;
 
             self.tableau.row.clear();
             if by_rows {
-                let entries = cached_entries.unwrap_or_else(estimated_entries);
-                self.price_rows(scaling, state, entries, aspect)?;
+                self.price_rows(scaling, state, dense_rows)?;
                 match finish {
                     PriceFinish::TidyExact => self.tableau.row.tidy(),
                     PriceFinish::TidyDense => self.tableau.row.tidy_dense(),
@@ -1453,22 +1455,22 @@ pub(crate) mod workspace {
             &mut self,
             scaling: &scale::Scaling,
             state: &state::State,
-            estimated_entries: usize,
-            aspect: MatrixAspect,
+            dense: bool,
         ) -> Result<(), crate::session::InvariantError> {
             let missing = crate::session::InvariantError {
                 at: "workspace::price_rows",
             };
+            debug_assert!(self.tableau.rho.pattern() == scattered::Pattern::Tidy);
+            debug_assert!(
+                self.tableau
+                    .rho
+                    .keys_slice()
+                    .windows(2)
+                    .all(|w| w.first() < w.get(1))
+            );
             let partition = state.partition();
             let total_vars =
                 (scaling.structurals() as usize).saturating_add(scaling.rows() as usize);
-            let dense = total_vars > 0
-                && match aspect {
-                    MatrixAspect::Standard => estimated_entries.saturating_mul(2) >= total_vars,
-                    MatrixAspect::Wide => {
-                        estimated_entries.saturating_mul(4) >= total_vars.saturating_mul(3)
-                    }
-                };
             let mut priced = 0_u64;
 
             if dense {
@@ -1509,7 +1511,9 @@ pub(crate) mod workspace {
                         *target -= rho;
                     }
                 }
-                for &basic in partition.basic_slice() {
+                let basics = partition.basic_slice();
+                priced += basics.len() as u64;
+                for &basic in basics {
                     if let Some(target) = row_values.get_mut(basic.slot()) {
                         *target = 0.0;
                     }
@@ -1575,111 +1579,79 @@ pub(crate) mod workspace {
                 return Err(missing);
             }
 
-            if matches!(output, ColumnOutput::Listed) {
-                let mut priced = 0_u64;
-                let use_rho_bits =
-                    self.tableau.rho.count().saturating_mul(4) <= scaling.rows() as usize;
-                if use_rho_bits {
-                    let words = (scaling.rows() as usize).div_ceil(64);
-                    self.rho_bits.resize(words, 0);
-                    self.rho_bits.fill(0);
-                    for (row, _) in self.tableau.rho.entries() {
-                        let slot = row.slot();
-                        if let Some(word) = self.rho_bits.get_mut(slot >> 6) {
-                            *word |= 1_u64 << (slot & 63);
-                        }
+            let mut priced = 0_u64;
+            let use_rho_bits =
+                self.tableau.rho.count().saturating_mul(4) <= scaling.rows() as usize;
+            if use_rho_bits {
+                let words = (scaling.rows() as usize).div_ceil(64);
+                self.rho_bits.resize(words, 0);
+                self.rho_bits.fill(0);
+                for (row, _) in self.tableau.rho.entries() {
+                    let slot = row.slot();
+                    if let Some(word) = self.rho_bits.get_mut(slot >> 6) {
+                        *word |= 1_u64 << (slot & 63);
                     }
                 }
-                let (row_values, row_index) = self.tableau.row.listed_parts_mut();
-                if row_values.len() < total_vars {
-                    return Err(missing);
-                }
-                let rho_bits = &self.rho_bits;
-                for (column, &side) in
-                    (0..scaling.structurals()).zip(sides.iter().take(structurals))
-                {
-                    priced += 1;
-                    if side == 0 {
-                        continue;
-                    }
-                    let (rows, values) = by_col.line_slices(column).ok_or(missing)?;
-                    priced += rows.len() as u64;
-                    let mut sum = 0.0;
-                    let mut hit = false;
-                    if use_rho_bits {
-                        for (&row, &value) in rows.iter().zip(values) {
-                            let slot = row.slot();
-                            let active = rho_bits
-                                .get(slot >> 6)
-                                .is_some_and(|&w| ((w >> (slot & 63)) & 1) != 0);
-                            if active
-                                && let Some(&rho) = rho_values.get(slot)
-                                && rho != 0.0
-                            {
-                                sum += rho * value;
-                                hit = true;
-                            }
-                        }
-                    } else {
-                        for (&row, &value) in rows.iter().zip(values) {
-                            if let Some(&rho) = rho_values.get(row.slot())
-                                && rho != 0.0
-                            {
-                                sum += rho * value;
-                                hit = true;
-                            }
-                        }
-                    }
-                    if hit && (sum.abs() >= policy::ZERO || sum.is_nan()) {
-                        *row_values.get_mut(column as usize).ok_or(missing)? = sum;
-                        row_index.push(slot::Var::from_slot(column));
-                    }
-                }
-
-                for (row, rho) in self.tableau.rho.entries() {
-                    priced += 1;
-                    let logical = scaling.logical_of(row).ok_or(missing)?;
-                    let slot = logical.slot();
-                    if sides.get(slot).copied().unwrap_or(0) != 0 {
-                        let val = -rho;
-                        if val.abs() >= policy::ZERO || val.is_nan() {
-                            *row_values.get_mut(slot).ok_or(missing)? = val;
-                            row_index.push(logical);
-                        }
-                    }
-                }
-                self.tableau.row.finish_listed_tidy();
-                self.priced += priced;
-                return Ok(());
             }
-
-            for column in 0..scaling.structurals() {
-                let var = slot::Var::from_slot(column);
-                self.priced += 1;
-                if partition.is_basic(var)? {
-                    continue;
-                }
-
-                let mut sum = None;
-                for (row, value) in by_col.line(column).ok_or(missing)? {
-                    self.priced += 1;
-                    let rho = *rho_values.get(row.slot()).ok_or(missing)?;
-                    if rho != 0.0 {
-                        sum = Some(sum.unwrap_or(0.0) + rho * value);
+            let (row_values, row_index) = self.tableau.row.listed_parts_mut();
+            if row_values.len() < total_vars {
+                return Err(missing);
+            }
+            let rho_bits = &self.rho_bits;
+            for &var in partition.nonbasic_structurals_slice() {
+                priced += 1;
+                let column = u32::try_from(var.slot()).map_err(|_| missing)?;
+                let (rows, values) = by_col.line_slices(column).ok_or(missing)?;
+                priced += rows.len() as u64;
+                let mut sum = 0.0;
+                let mut hit = false;
+                if use_rho_bits {
+                    for (&row, &value) in rows.iter().zip(values) {
+                        let slot = row.slot();
+                        let active = rho_bits
+                            .get(slot >> 6)
+                            .is_some_and(|&w| ((w >> (slot & 63)) & 1) != 0);
+                        if active
+                            && let Some(&rho) = rho_values.get(slot)
+                            && rho != 0.0
+                        {
+                            sum += rho * value;
+                            hit = true;
+                        }
+                    }
+                } else {
+                    for (&row, &value) in rows.iter().zip(values) {
+                        if let Some(&rho) = rho_values.get(row.slot())
+                            && rho != 0.0
+                        {
+                            sum += rho * value;
+                            hit = true;
+                        }
                     }
                 }
-                if let Some(sum) = sum {
-                    self.tableau.row.push_ordered(var, sum)?;
+                if hit && (sum.abs() >= policy::ZERO || sum.is_nan()) {
+                    *row_values.get_mut(var.slot()).ok_or(missing)? = sum;
+                    row_index.push(var);
                 }
             }
 
             for (row, rho) in self.tableau.rho.entries() {
-                self.priced += 1;
+                priced += 1;
                 let logical = scaling.logical_of(row).ok_or(missing)?;
-                if !partition.is_basic(logical)? {
-                    self.tableau.row.push_ordered(logical, -rho)?;
+                let slot = logical.slot();
+                if sides.get(slot).copied().unwrap_or(0) != 0 {
+                    let val = -rho;
+                    if val.abs() >= policy::ZERO || val.is_nan() {
+                        *row_values.get_mut(slot).ok_or(missing)? = val;
+                        row_index.push(logical);
+                    }
                 }
             }
+            self.tableau.row.sort_listed();
+            if matches!(output, ColumnOutput::Ordered) {
+                self.tableau.row.promote_listed_to_exact();
+            }
+            self.priced += priced;
             Ok(())
         }
     }
@@ -1697,10 +1669,103 @@ pub(crate) mod workspace {
         DeferDenseTidy,
     }
 
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum MatrixAspect {
-        Standard,
-        Wide,
+    #[cfg(test)]
+    mod tests {
+        use crate::dual::workspace;
+        use crate::index::Key as _;
+        use crate::model::{builder, fixture, row};
+        use crate::scale;
+        use crate::slot;
+        use crate::sparse::scattered;
+        use crate::state;
+
+        #[test]
+        fn price_rows_and_columns_match_bitwise_across_aspect_ratios_and_recover_sparse() {
+            for (rows, aspect) in [(8_u32, 1_u32), (40, 4), (200, 16), (40, 64)] {
+                let cols = rows * aspect;
+                let mut b = builder::Builder::new();
+                let vars: Vec<_> = (0..cols)
+                    .map(|_| b.column(fixture::bounds(0, 10)).unwrap())
+                    .collect();
+                for r in 0..rows {
+                    let c0 = *vars.get((r as usize) % (cols as usize)).unwrap();
+                    let c1 = *vars.get(((r as usize) * 3 + 1) % (cols as usize)).unwrap();
+                    let mut terms = vec![(c0, 3)];
+                    if c1 != c0 {
+                        terms.push((c1, -2));
+                    }
+                    // Add cancelling pair across rows 0 and 1 to test post-cancellation sparsity.
+                    if r == 0 || r == 1 {
+                        let sign = if r == 0 { 1 } else { -1 };
+                        for &v in vars.iter().take((cols as usize).min(rows as usize * 4)) {
+                            if v != c0 && v != c1 {
+                                terms.push((v, sign));
+                            }
+                        }
+                    }
+                    terms.sort_unstable_by_key(|&(v, _)| v);
+                    terms.dedup_by(|a, b| {
+                        if a.0 == b.0 {
+                            b.1 += a.1;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    terms.retain(|&(_, coeff)| coeff != 0);
+                    b.row(fixture::terms(terms), row::Range::AtMost(100))
+                        .unwrap();
+                }
+                let (b, _) = b
+                    .objective(fixture::terms([(*vars.first().unwrap(), 1)]))
+                    .unwrap();
+                let model = b.build();
+                let scaling = scale::Scaling::new(&model);
+                // Exercise `crash` so structural columns are placed in the basis and skipped by
+                // `nonbasic_structurals_slice`.
+                let st = state::State::crash(&model, &scaling);
+
+                let mut ws_row = workspace::Workspace::new(&scaling);
+                let mut ws_col = workspace::Workspace::new(&scaling);
+                // Populate rho with cancelling rows 0 and 1 (same weight 1.5).
+                ws_row
+                    .tableau
+                    .rho
+                    .add(slot::Row::from_slot(0), 1.5, scattered::Mode::Sparse)
+                    .unwrap();
+                ws_row
+                    .tableau
+                    .rho
+                    .add(slot::Row::from_slot(1), 1.5, scattered::Mode::Sparse)
+                    .unwrap();
+                ws_row.tableau.rho.tidy();
+                ws_col.tableau.rho = ws_row.tableau.rho.clone();
+
+                ws_row.price(&scaling, &st).unwrap();
+                ws_col
+                    .price_columns(&scaling, st.partition(), workspace::ColumnOutput::Listed)
+                    .unwrap();
+
+                let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                assert_eq!(
+                    bits(ws_row.row().values()),
+                    bits(ws_col.row().values()),
+                    "rows={rows} aspect={aspect}"
+                );
+                assert_eq!(
+                    ws_row.row().keys_slice(),
+                    ws_col.row().keys_slice(),
+                    "keys mismatch rows={rows} aspect={aspect}"
+                );
+                // After cancellation, sparse output tracking must remain intact (not Index::Lost).
+                assert_ne!(ws_row.row().tracking(), scattered::Index::Lost);
+                // Sparse row-wise pricing on wide matrices must still beat full-matrix column work.
+                assert!(
+                    ws_row.priced_total()
+                        <= (u64::from(cols) + scaling.by_column().nonzeros() as u64)
+                );
+            }
+        }
     }
 }
 
@@ -3279,6 +3344,80 @@ pub(crate) mod tests {
                 eng_l.counters().search.deferred_perturbations,
                 eng_2l.counters().search.deferred_perturbations
             );
+        }
+    }
+
+    #[test]
+    fn amortised_trajectory_is_invariant_to_hypersparsity_across_ladder() {
+        use std::sync::Arc;
+
+        use crate::solve;
+
+        for rows in [24_u32, 64] {
+            let cols = rows * 3;
+            let mut b = builder::Builder::new();
+            let vars: Vec<_> = (0..cols)
+                .map(|_| b.column(fixture::bounds(0, 10)).unwrap())
+                .collect();
+            for r in 0..rows {
+                let mut terms = Vec::new();
+                for offset in 0..3_u32 {
+                    let idx = (r.wrapping_mul(5).wrapping_add(offset)) % cols;
+                    if let Some(&v) = vars.get(idx as usize) {
+                        terms.push((v, i64::from(offset) + 1));
+                    }
+                }
+                terms.sort_unstable_by_key(|&(v, _)| v);
+                terms.dedup_by(|a, b| {
+                    if a.0 == b.0 {
+                        b.1 += a.1;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                b.row(fixture::terms(terms), row::Range::AtLeast(5))
+                    .unwrap();
+            }
+            let obj: Vec<_> = vars
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| (v, i64::try_from((i % 7) + 1).unwrap()))
+                .collect();
+            let (b, _) = b.objective(fixture::terms(obj)).unwrap();
+            let model = Arc::new(b.build());
+
+            let run_with = |hypersparsity: policy::Hypersparsity| {
+                let pol = policy::SimplexPolicy {
+                    hypersparsity,
+                    refactor: policy::RefactorPolicy {
+                        trigger: policy::RefactorTrigger::Amortised,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let mut sess = crate::session::Session::new(Arc::clone(&model), pol);
+                let out = sess
+                    .solve(solve::Request::new(solve::Budget::new(solve::Pivots::new(
+                        5_000,
+                    ))))
+                    .unwrap();
+                let solve::Outcome::Optimal(view) = out else {
+                    panic!("expected optimal for rows={rows}");
+                };
+                let val = view.safe().unwrap().unwrap().value();
+                (
+                    val,
+                    sess.counters().pivots,
+                    sess.counters().rebuilds.routine.amortised,
+                )
+            };
+
+            let (val_on, piv_on, amort_on) = run_with(policy::Hypersparsity::On);
+            let (val_off, piv_off, amort_off) = run_with(policy::Hypersparsity::Off);
+            assert_eq!(val_on, val_off);
+            assert_eq!(piv_on, piv_off);
+            assert_eq!(amort_on, amort_off);
         }
     }
 }
