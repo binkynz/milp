@@ -438,7 +438,12 @@ pub(crate) fn run_root_stage(
                                     if gate_out.proved_infeasible {
                                         return Ok(RootStageOutcome::Infeasible);
                                     }
-                                    if let Some(inc) = gate_out.best_candidate {
+                                    if let Some(inc) = gate_out.best_candidate
+                                        && matches!(
+                                            search::check_budget(mip_policy, global_clock, cancel),
+                                            clock::CheckOutcome::Continue
+                                        )
+                                    {
                                         record_verified_incumbent(
                                             &mut verified_incumbents,
                                             inc.clone(),
@@ -605,12 +610,13 @@ pub(crate) fn run_root_stage(
                                 let merged_inc =
                                     merge_best_incumbent_for_ctx(ctx, best_incumbent, incumbent);
                                 let merged_lb = merge_best_bound(resumed_lb, best_dual_bound);
-                                if reason != clock::StopReason::WorkLimit
-                                    || matches!(
-                                        search::check_budget(mip_policy, global_clock, cancel),
-                                        clock::CheckOutcome::Continue
-                                    )
-                                {
+                                if !matches!(
+                                    reason,
+                                    clock::StopReason::WorkLimit | clock::StopReason::Cancelled
+                                ) && matches!(
+                                    search::check_budget(mip_policy, global_clock, cancel),
+                                    clock::CheckOutcome::Continue
+                                ) {
                                     search::report_dual_bound(
                                         observer,
                                         active_level,
@@ -775,7 +781,10 @@ pub(crate) fn run_root_stage(
                             {
                                 let d = main_clk.take_delta();
                                 global_clock.merge_deltas([d]);
-                                if let Some(inc) = node_tasks::incumbent_from_eval_candidate(
+                                if matches!(
+                                    search::check_budget(mip_policy, global_clock, cancel),
+                                    clock::CheckOutcome::Continue
+                                ) && let Some(inc) = node_tasks::incumbent_from_eval_candidate(
                                     ctx,
                                     &incumbent.candidate,
                                     heur::CandidateSource::Rounding,
@@ -1710,25 +1719,26 @@ pub(crate) fn run_root_stage(
                             stage_used = stage_used.saturating_add(par_spend.total_spent_sub_ticks);
                             stage4_comp_used =
                                 stage4_comp_used.saturating_add(par_spend.comp_spent_sub_ticks);
-                            for role in &roles {
-                                completed_mask |= role.kind.mask_bit();
-                            }
-                            parallel_pass_done = true;
-                            if let clock::CheckOutcome::Stop(reason) =
-                                search::check_budget(mip_policy, global_clock, cancel)
+                            let stop_reason =
+                                match search::check_budget(mip_policy, global_clock, cancel) {
+                                    clock::CheckOutcome::Stop(reason) => Some(reason),
+                                    clock::CheckOutcome::Continue if par_spend.hit_global_stop => {
+                                        Some(clock::StopReason::WorkLimit)
+                                    }
+                                    clock::CheckOutcome::Continue | _ => None,
+                                };
+                            if !par_spend.hit_global_stop
+                                && !matches!(stop_reason, Some(clock::StopReason::Cancelled))
+                                && par_spend.ran_roles
                             {
+                                for role in &roles {
+                                    completed_mask |= role.kind.mask_bit();
+                                }
+                                parallel_pass_done = true;
+                            }
+                            if let Some(reason) = stop_reason {
                                 stage4_stop = Some((
                                     reason,
-                                    completed_mask,
-                                    stage_used,
-                                    stage4_comp_used,
-                                    parallel_pass_done,
-                                ));
-                                break;
-                            }
-                            if par_spend.hit_global_stop {
-                                stage4_stop = Some((
-                                    clock::StopReason::WorkLimit,
                                     completed_mask,
                                     stage_used,
                                     stage4_comp_used,
@@ -2189,26 +2199,30 @@ fn run_root_heur_pass(
         if eval_clk.sub_ticks() > 0 {
             global_clock.merge_deltas([eval_clk]);
         }
-        if let Some(rec) = evaluated {
+        let eval_budget_ok = matches!(
+            search::check_budget(pass.mip_policy, global_clock, pass.cancel),
+            clock::CheckOutcome::Continue
+        );
+        if let Some(rec) = evaluated
+            && eval_budget_ok
+        {
             record_verified_incumbent(verified_pool, rec.clone());
             if let Some(crushed) = super::commit::crush_incumbent_for_pool(pass.ctx, &rec) {
                 suite_driver.pool.insert(pass.km, crushed);
             }
             if is_better_incumbent(pass.ctx, &rec, best_incumbent.as_ref()) {
                 improved = true;
-                if matches!(
-                    search::check_budget(pass.mip_policy, global_clock, pass.cancel),
-                    clock::CheckOutcome::Continue
-                ) {
-                    commit::announce_incumbent(
-                        observer,
-                        pass.ctx.objective.active_level,
-                        &rec,
-                        global_clock.cumulative_sub_ticks(),
-                    );
-                }
+                commit::announce_incumbent(
+                    observer,
+                    pass.ctx.objective.active_level,
+                    &rec,
+                    global_clock.cumulative_sub_ticks(),
+                );
                 search::adopt_incumbent(best_incumbent, rec);
             }
+        }
+        if !eval_budget_ok {
+            break;
         }
     }
 
@@ -2857,6 +2871,7 @@ struct Stage4ParallelSpend {
     total_spent_sub_ticks: u64,
     comp_spent_sub_ticks: u64,
     hit_global_stop: bool,
+    ran_roles: bool,
 }
 
 fn run_parallel_stage4_workers(
@@ -3087,6 +3102,7 @@ fn run_parallel_stage4_workers(
         total_spent_sub_ticks: 0,
         comp_spent_sub_ticks: 0,
         hit_global_stop,
+        ran_roles: true,
     };
     for w in sorted {
         par_spend.total_spent_sub_ticks = par_spend
@@ -3104,23 +3120,23 @@ fn run_parallel_stage4_workers(
         }
         heur_scheduler.merge_delta(&w.heur_delta);
         heur_delta.merge(&w.heur_delta);
-        for rec in w.candidates {
-            record_verified_incumbent(verified_pool, rec.clone());
-            if let Some(crushed) = super::commit::crush_incumbent_for_pool(par.ctx, &rec) {
-                suite_driver
-                    .pool
-                    .insert(&par.ctx.problems.kernel_model, crushed);
-            }
-            if is_better_incumbent(par.ctx, &rec, best_incumbent.as_ref()) {
-                if batch_ok {
+        if batch_ok {
+            for rec in w.candidates {
+                record_verified_incumbent(verified_pool, rec.clone());
+                if let Some(crushed) = super::commit::crush_incumbent_for_pool(par.ctx, &rec) {
+                    suite_driver
+                        .pool
+                        .insert(&par.ctx.problems.kernel_model, crushed);
+                }
+                if is_better_incumbent(par.ctx, &rec, best_incumbent.as_ref()) {
                     commit::announce_incumbent(
                         observer,
                         par.ctx.objective.active_level,
                         &rec,
                         batch_end_sub_ticks,
                     );
+                    search::adopt_incumbent(best_incumbent, rec);
                 }
-                search::adopt_incumbent(best_incumbent, rec);
             }
         }
     }
@@ -4334,15 +4350,16 @@ mod tests {
             let mut heur_delta = heur::scheduler::SchedulerDelta::new();
 
             #[derive(Default)]
-            struct IncLog(Vec<u64>);
+            struct IncLog(Vec<(number::Rational, u64)>);
             impl search::SearchObserver for IncLog {
                 fn on_event(&mut self, ev: &search::SearchEvent) {
                     if let search::SearchEvent::IncumbentAccepted {
+                        objective,
                         cumulative_sub_ticks,
                         ..
                     } = ev
                     {
-                        self.0.push(*cumulative_sub_ticks);
+                        self.0.push((objective.clone(), *cumulative_sub_ticks));
                     }
                 }
             }
@@ -4406,16 +4423,37 @@ mod tests {
         let (out_l, spent_l, inc_l) = run_case(limit_l);
         let (_out_2l, _spent_2l, inc_2l) = run_case(limit_l * 2);
 
-        assert!(
-            matches!(
-                out_l,
-                super::RootStageOutcome::Stopped {
-                    reason: clock::StopReason::WorkLimit,
-                    ..
+        match out_l {
+            super::RootStageOutcome::Stopped {
+                reason: clock::StopReason::WorkLimit,
+                incumbent,
+                suspended: Some(susp),
+                ..
+            } => {
+                assert_eq!(
+                    inc_l.last().map(|(obj, _)| obj),
+                    incumbent.as_ref().map(|i| &i.point.objective),
+                    "adopted Stage 4 incumbent must match the last IncumbentAccepted event"
+                );
+                if spent_l < wu(limit_l) {
+                    let expected_mask = super::Stage4PassKind::Constructive.mask_bit();
+                    assert!(
+                        matches!(
+                            susp.point,
+                            super::RootResumePoint::Stage4 {
+                                stage4_completed_mask,
+                                parallel_pass_done: false,
+                                ..
+                            } if stage4_completed_mask == expected_mask
+                        ),
+                        "resumable Stage 4 stopped via worker_stop must preserve only completed Pass 0 and keep parallel roles incomplete"
+                    );
                 }
-            ),
-            "tight limit in 4-worker Stage 4 must stop with WorkLimit"
-        );
+            }
+            _ => {
+                panic!("tight limit in 4-worker Stage 4 must stop with WorkLimit")
+            }
+        }
         let max_allowed = wu(limit_l).saturating_add(wu(4_096));
         assert!(
             spent_l <= max_allowed,

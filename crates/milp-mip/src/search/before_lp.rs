@@ -461,19 +461,26 @@ fn run_stage(
     let stop_sub_ticks = search::remaining_work_sub_ticks(req.mip_policy, global_clock);
     let raw_res = race_exec.execute_epoch(exec::SolveId::new(1), req.cancel, move |wid| {
         let mut outs = Vec::new();
+        let mut worker_spent = 0_u64;
         for job_index in (wid.index()..job_count).step_by(workers) {
-            outs.push(run_pre_lp_job(JobRequest {
+            let job_stop = stop_sub_ticks.map(|rem| rem.saturating_sub(worker_spent));
+            if job_stop == Some(0) {
+                break;
+            }
+            let job_out = run_pre_lp_job(JobRequest {
                 job_index,
                 spec: job_spec,
                 frame_cap_sub_ticks: frame_cap,
-                stop_sub_ticks,
+                stop_sub_ticks: job_stop,
                 km: &km_arc,
                 structure: &struct_arc,
                 active_slot,
                 mip_policy: &policy_copy,
                 seed: seed_arc.as_deref(),
                 cancel: cancel_owned.as_ref(),
-            })?);
+            })?;
+            worker_spent = worker_spent.saturating_add(job_out.spent_sub_ticks);
+            outs.push(job_out);
         }
         Ok::<_, search::SearchError>(outs)
     });
@@ -612,6 +619,9 @@ fn verify_first(
         let d = eval_clk.take_delta();
         if d.sub_ticks() > 0 {
             global_clock.merge_deltas([d]);
+        }
+        if limit_reached(req, global_clock) {
+            return None;
         }
         if found.is_some() {
             return found;

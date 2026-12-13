@@ -1136,4 +1136,126 @@ fn strict_prefix_determinism_multiblock_and_parallel_root_budgets() {
         "parallel root prefix diverged between L and 2*L"
     );
     let _ = (out_p1, out_p2);
+
+    // Full 4-worker parallel ParRoot + PolishMode::Auto check across L, 2*L, and Unlimited:
+    // stopping via per-worker stop frames must never trigger post-stop Polish, emit bounds or
+    // incumbents past WorkLimit, or adopt an unannounced incumbent.
+    let pool4 = exec::ThreadPool::new(exec::ThreadPoolConfig::new(
+        exec::WorkerCount::new(4).unwrap(),
+    ))
+    .expect("pool4");
+    let par4_exec = exec::Execution::Pool {
+        pool: pool4,
+        workers: exec::WorkerCount::new(4).unwrap(),
+    };
+    let mut par4_base = base_pol;
+    par4_base.execution.workers = policy::WorkerCount::const_clamped(4);
+    par4_base.search.par_root.enabled = policy::Switch::On;
+    par4_base.search.par_root.initial_lp_before_spawn = policy::Switch::Off;
+    par4_base.search.epoch.polish_mode = policy::PolishMode::Auto;
+    par4_base.search.epoch.polish_after_work = Some(policy::DetBudget::from_ticks(1));
+
+    for work_limit_ticks in [8_u64, 16, 32] {
+        let mut pol_l = par4_base;
+        pol_l.execution.work_limit = Some(policy::DetBudget::from_ticks(work_limit_ticks));
+        let mut pol_2l = par4_base;
+        pol_2l.execution.work_limit = Some(policy::DetBudget::from_ticks(work_limit_ticks * 2));
+        let pol_u = par4_base;
+
+        let (out_l, ev_l) = solve_prob(&prob, &pol_l, par4_exec.clone(), &[], None);
+        let (out_2l, ev_2l) = solve_prob(&prob, &pol_2l, par4_exec.clone(), &[], None);
+        let (_out_u, ev_u) = solve_prob(&prob, &pol_u, par4_exec.clone(), &[], None);
+
+        assert!(
+            !ev_l.iter().any(|ev| matches!(
+                ev,
+                search::SearchEvent::StageEntered {
+                    stage: search::DriverStage::Polish,
+                    ..
+                }
+            )),
+            "stopped 4-worker solve must not enter Polish under WorkLimit (ticks={work_limit_ticks})"
+        );
+
+        let last_inc_event_obj = ev_l.iter().rev().find_map(|ev| match ev {
+            search::SearchEvent::IncumbentAccepted { objective, .. } => Some(objective.clone()),
+            _ => None,
+        });
+        assert_eq!(
+            last_inc_event_obj,
+            out_l.incumbent.as_ref().map(|i| i.point.objective.clone()),
+            "adopted incumbent must match last IncumbentAccepted event (ticks={work_limit_ticks})"
+        );
+        let last_inc_2l = ev_2l.iter().rev().find_map(|ev| match ev {
+            search::SearchEvent::IncumbentAccepted { objective, .. } => Some(objective.clone()),
+            _ => None,
+        });
+        assert_eq!(
+            last_inc_2l,
+            out_2l.incumbent.as_ref().map(|i| i.point.objective.clone()),
+            "adopted 2*L incumbent must match last IncumbentAccepted event"
+        );
+
+        let pre_limit_prefix =
+            |evs: &[search::SearchEvent], limit_sub: u64| -> Vec<search::SearchEvent> {
+                let cut = evs
+                    .iter()
+                    .position(|ev| match ev {
+                        search::SearchEvent::LexLevelSettled { .. } => true,
+                        search::SearchEvent::EpochCommitted {
+                            cumulative_sub_ticks,
+                            ..
+                        }
+                        | search::SearchEvent::IncumbentAccepted {
+                            cumulative_sub_ticks,
+                            ..
+                        }
+                        | search::SearchEvent::DualBoundImproved {
+                            cumulative_sub_ticks,
+                            ..
+                        } => *cumulative_sub_ticks >= limit_sub,
+                        _ => false,
+                    })
+                    .unwrap_or(evs.len());
+                evs.get(..cut).unwrap_or(evs).to_vec()
+            };
+        let lim_l_sub = policy::DetBudget::from_ticks(work_limit_ticks).sub_ticks();
+        let lim_2l_sub = policy::DetBudget::from_ticks(work_limit_ticks * 2).sub_ticks();
+        let strip_settled = |evs: &[search::SearchEvent]| -> Vec<search::SearchEvent> {
+            evs.iter()
+                .filter(|ev| !matches!(ev, search::SearchEvent::LexLevelSettled { .. }))
+                .cloned()
+                .collect()
+        };
+        let p_l = pre_limit_prefix(&strip_settled(&ev_l), lim_l_sub);
+        let p_2l_at_l = pre_limit_prefix(&strip_settled(&ev_2l), lim_2l_sub);
+        let p_u = strip_settled(&ev_u);
+        assert!(
+            !p_l.is_empty(),
+            "expected pre-limit events for ticks={work_limit_ticks}"
+        );
+        assert!(
+            p_2l_at_l.starts_with(&p_l),
+            "4-worker L events diverged from 2*L (ticks={work_limit_ticks}):\nL={p_l:?}\n2L={p_2l_at_l:?}"
+        );
+        assert!(
+            p_u.starts_with(&p_2l_at_l),
+            "4-worker 2*L events diverged from Unlimited (ticks={work_limit_ticks}):\n2L={p_2l_at_l:?}\nU={p_u:?}"
+        );
+        // Additionally, no IncumbentAccepted or DualBoundImproved event may ever appear >= limit.
+        assert!(
+            !ev_l.iter().any(|ev| match ev {
+                search::SearchEvent::IncumbentAccepted {
+                    cumulative_sub_ticks,
+                    ..
+                }
+                | search::SearchEvent::DualBoundImproved {
+                    cumulative_sub_ticks,
+                    ..
+                } => *cumulative_sub_ticks >= lim_l_sub,
+                _ => false,
+            }),
+            "no bound or incumbent event may fire at or past WorkLimit (ticks={work_limit_ticks})"
+        );
+    }
 }

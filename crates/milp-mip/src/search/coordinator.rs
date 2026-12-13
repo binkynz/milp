@@ -932,7 +932,11 @@ pub(crate) fn solve_single_level_with_control(
                     candidate_ray,
                 } => {
                     let merged_inc = commit::merge_inc(initial_incumbent, incumbent);
-                    let final_inc = if control.mode == SolvePhaseMode::Full {
+                    let final_inc = if control.mode == SolvePhaseMode::Full
+                        && !matches!(
+                            reason,
+                            clock::StopReason::WorkLimit | clock::StopReason::Cancelled
+                        ) {
                         let sol_count = u32::from(merged_inc.is_some());
                         commit::maybe_run_polish(commit::PolishCallContext {
                             ctx: &ctx_arc,
