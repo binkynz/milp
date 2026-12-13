@@ -2317,20 +2317,19 @@ fn replay_applies_column_dominated_and_implied_integer() {
     assert!(report.contradiction_confirmed);
     assert_eq!(report.records_checked, 2);
 
-    // 2. ImpliedInteger enables integer GCD rounding in subsequent RowScaled replay (`2x + 2y <= 3`
-    // scales to `x + y <= 1` when both are integers, refuting `x, y in [1, 3]` where `least = 2 > 1`;
-    // without ImpliedInteger, continuous scaling keeps `x + y <= 2`, which would not refute `[1, 3]^2`).
+    // 2. ImpliedInteger enables integer GCD rounding in subsequent RowScaled replay (`2*sy >= 1`
+    // and `2*sy <= 1` are feasible for continuous `sy = 0.5`, so without ImpliedInteger neither
+    // RowScaled scales nor `clean::run` refutes; once ImpliedInteger promotes `sy` to Integer,
+    // RowScaled rounds `sy >= 1` and `sy <= 0`, which `confirm_contradiction` refutes).
     let mut pb_scale = problem::builder::Builder::new();
-    let sx = pb_scale.add_integer(0, 3).unwrap();
     let sy = pb_scale.add_continuous(0, 3).unwrap();
-    let sc_ineq = pb_scale
-        .add_linear_domain(
-            vec![(sx, 2), (sy, 2)],
-            domain::Range::AtMost(3),
-            model_origin(0),
-        )
+    let sc_ge = pb_scale
+        .add_linear_domain(vec![(sy, 2)], domain::Range::AtLeast(1), model_origin(0))
         .unwrap();
-    let so_id = pb_scale.objective(vec![(sx, 1), (sy, 2)]).unwrap();
+    let sc_le = pb_scale
+        .add_linear_domain(vec![(sy, 2)], domain::Range::AtMost(1), model_origin(1))
+        .unwrap();
+    let so_id = pb_scale.objective(vec![(sy, 1)]).unwrap();
     pb_scale
         .level(problem::objective::Level::new(
             so_id,
@@ -2344,35 +2343,41 @@ fn replay_applies_column_dominated_and_implied_integer() {
     let prob_scale = pb_scale.build().unwrap();
     let recs_scale = vec![
         presolve::record::Record::ImpliedInteger { column: sy },
-        presolve::record::Record::RowScaled {
-            row: sc_ineq,
-            gcd: 2,
-        },
-        presolve::record::Record::BoundTightened {
-            column: sx,
-            lower: 1,
-            upper: 3,
-            fixing: presolve::record::Fixing::Activity,
-        },
-        presolve::record::Record::BoundTightened {
-            column: sy,
-            lower: 1,
-            upper: 3,
-            fixing: presolve::record::Fixing::Activity,
-        },
+        presolve::record::Record::RowScaled { row: sc_ge, gcd: 2 },
+        presolve::record::Record::RowScaled { row: sc_le, gcd: 2 },
     ];
     let mut clk2 = test_clock();
     let scale_rep = presolve::replay::verify_replay(
         &prob_scale,
         &recs_scale,
         Some(&presolve::record::Contradiction::Row {
-            row: sc_ineq,
-            least: 2,
-            most: 6,
+            row: sc_le,
+            least: 1,
+            most: 3,
         }),
         &mut clk2,
     )
     .expect("ImpliedInteger + RowScaled rounding must confirm contradiction");
     assert!(scale_rep.contradiction_confirmed);
-    assert_eq!(scale_rep.records_checked, 4);
+    assert_eq!(scale_rep.records_checked, 3);
+
+    let recs_without_implied = vec![
+        presolve::record::Record::RowScaled { row: sc_ge, gcd: 2 },
+        presolve::record::Record::RowScaled { row: sc_le, gcd: 2 },
+    ];
+    let mut clk3 = test_clock();
+    assert!(
+        presolve::replay::verify_replay(
+            &prob_scale,
+            &recs_without_implied,
+            Some(&presolve::record::Contradiction::Row {
+                row: sc_le,
+                least: 1,
+                most: 3,
+            }),
+            &mut clk3,
+        )
+        .is_err(),
+        "continuous sy = 0.5 must NOT be refuted without ImpliedInteger"
+    );
 }
