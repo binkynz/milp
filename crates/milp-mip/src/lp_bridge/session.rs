@@ -700,38 +700,25 @@ impl LpSession {
         })
     }
 
-    /// Certifies an exact safe dual lower bound from the current stopped or uncrushed basis on
-    /// `self.simplex`, falling back to multiplier shifting when free-column steering sides refuse
-    /// direct correction.
+    /// Certifies an exact safe dual lower bound from the current stopped iterate on `self.simplex`,
+    /// falling back to bounded multiplier shifting when free-column steering sides refuse direct
+    /// correction and remaining budget permits.
+    ///
+    /// Returns `Ok(None)` immediately when cancelled or when `self.simplex` has no stopped iterate
+    /// (`iterate().is_none()`), avoiding post-limit LU factorization.
     pub(crate) fn certify_stopped_bound(
         &mut self,
+        remaining_sub_ticks: Option<u64>,
         cancel: Option<&AtomicBool>,
         clock: &mut clock::DetClock,
     ) -> Result<Option<bound::Safe>, SessionError> {
-        if self.simplex.iterate().is_none() {
-            let req = solve::Request::new(solve::Budget::new(solve::Pivots::new(0)))
-                .with_bound(solve::Bound::Each);
-            let out = self
-                .simplex
-                .solve_with_clock(req, cancel, clock)
-                .map_err(direct::DirectError::from)?;
-            match out {
-                solve::Outcome::Optimal(view) => {
-                    let verified =
-                        verify::extract_safe_bounds(&view, policy::BoundEvalMode::Each, clock)
-                            .map_err(direct::DirectError::from)?;
-                    if let Some(sb) = verified.safe_bound {
-                        return Ok(Some(sb));
-                    }
-                }
-                solve::Outcome::Cutoff(sb) => return Ok(Some(sb)),
-                solve::Outcome::Unsolved(unsolved) => {
-                    if let Some(sb) = unsolved.bound {
-                        return Ok(Some(sb));
-                    }
-                }
-                _ => {}
-            }
+        if clock::CancelToken::flag_cancelled(cancel) || self.simplex.iterate().is_none() {
+            return Ok(None);
+        }
+
+        let captured = std::mem::take(&mut self.unrecorded_captures);
+        if captured > 0 {
+            clock.record(clock::CounterFamily::Scan, captured);
         }
 
         if let Some(sb) = self
@@ -742,10 +729,21 @@ impl LpSession {
             return Ok(Some(sb));
         }
 
-        self.simplex
-            .root_bound_with_clock(solve::Pivots::new(64), clock)
-            .map_err(direct::DirectError::from)
-            .map_err(Into::into)
+        if clock::CancelToken::flag_cancelled(cancel)
+            || clock.is_frame_expired()
+            || remaining_sub_ticks == Some(0)
+        {
+            return Ok(None);
+        }
+
+        let aux_cap = policy::DetBudget::from_ticks(256).sub_ticks().max(1);
+        let mut frame = clock.push_bounded_frame_sub_ticks(aux_cap, remaining_sub_ticks);
+        let shifted = self
+            .simplex
+            .root_bound_with_clock(solve::Pivots::new(64), frame.clock_mut())
+            .map_err(direct::DirectError::from)?;
+        let _ = frame.finish();
+        Ok(shifted)
     }
 
     /// Executes incremental dual simplex metered onto `clock`, honoring `request.bound_mode`.
@@ -3413,6 +3411,14 @@ mod tests {
             let mut lp = session::LpSession::from_problem(&prob, lp_pol).unwrap();
             let mut clk =
                 clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+            // Cold session with no iterate must return `Ok(None)` without factoring LU.
+            assert!(
+                lp.certify_stopped_bound(None, None, &mut clk)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(clk.spent_sub_ticks(), 0);
+
             let out = lp.presolve_warm_start(req, 0, None, &mut clk).unwrap();
             assert!(
                 !out.applied_warm,
@@ -3421,7 +3427,7 @@ mod tests {
             assert_eq!(out.red_pivots, 0);
 
             // Also verify `certify_stopped_bound` recovers an exact safe dual bound when `solve`
-            // stops short at a tight pivot cap under `Direct` mode.
+            // stops short at a tight pivot cap under `Direct` mode, and aborts cleanly on cancel.
             let tight_req = session::LpRequest {
                 pivots: policy::PositiveCount::const_new(1),
                 bound_mode: policy::BoundEvalMode::Direct,
@@ -3429,11 +3435,80 @@ mod tests {
             };
             let lp_out = lp.solve(tight_req, None, &mut clk).unwrap();
             assert!(matches!(lp_out, session::LpOutcome::Unsolved { .. }));
-            let certified = lp.certify_stopped_bound(None, &mut clk).unwrap();
+
+            let cancelled = std::sync::atomic::AtomicBool::new(true);
+            let before_cancel = clk.spent_sub_ticks();
+            assert!(
+                lp.certify_stopped_bound(None, Some(&cancelled), &mut clk)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(clk.spent_sub_ticks(), before_cancel);
+
+            let certified = lp.certify_stopped_bound(None, None, &mut clk).unwrap();
             assert!(
                 certified.is_some(),
                 "k={k}: certify_stopped_bound must yield an exact safe dual bound"
             );
+        }
+
+        // Verify `remaining_sub_ticks == Some(0)` prevents auxiliary `root_bound_with_clock`
+        // execution past exhausted budget when free-column steering refuses direct correction.
+        let mut fb = builder::Builder::new();
+        let f0 = fb
+            .add_column(
+                column::Column::sided(
+                    column::Side::Free,
+                    column::Side::Free,
+                    column::Integrality::Continuous,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let f1 = fb
+            .add_column(
+                column::Column::sided(
+                    column::Side::Free,
+                    column::Side::Free,
+                    column::Integrality::Continuous,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let b2 = fb
+            .add_column(column::Column::bounded(0, 5, column::Integrality::Continuous).unwrap())
+            .unwrap();
+        fb.add_linear_domain(
+            vec![(f0, 1), (f1, 1), (b2, 1)],
+            domain::Range::Equal(3),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .unwrap();
+        fb.add_level(
+            objective::Sense::Minimize,
+            vec![(f0, 1), (f1, 2), (b2, 3)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let fprob = fb.build().unwrap();
+        let flp_pol = policy::LpBridgePolicy::default();
+        let freq = session::LpRequest {
+            pivots: policy::PositiveCount::const_new(1),
+            bound_mode: policy::BoundEvalMode::Direct,
+            ..session::LpRequest::from_policy(&flp_pol)
+        };
+        let mut flp = session::LpSession::from_problem(&fprob, flp_pol).unwrap();
+        let mut fclk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let fout = flp.solve(freq, None, &mut fclk).unwrap();
+        if matches!(fout, session::LpOutcome::Unsolved { bound: None, .. }) {
+            let before = fclk.spent_sub_ticks();
+            assert!(
+                flp.certify_stopped_bound(Some(0), None, &mut fclk)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(fclk.spent_sub_ticks() >= before);
         }
     }
 }

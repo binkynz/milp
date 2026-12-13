@@ -171,7 +171,9 @@ impl working::Working {
             let Ok(c_u32) = u32::try_from(c_slot) else {
                 continue;
             };
-            let _ = self.try_fix_var(c_u32, col.lower, None);
+            if self.try_fix_var(c_u32, col.lower, None) == FixOutcome::Skipped {
+                self.pending_fixes = working::PendingFixes::Needed;
+            }
         }
         (working::WorkingStatus::Ready, scanned)
     }
@@ -183,6 +185,24 @@ impl working::Working {
         if !col.status.is_alive() {
             return FixOutcome::Skipped;
         }
+        let outcome = self.try_fix_var_inner(c_slot, col, val, partner);
+        if outcome == FixOutcome::Skipped
+            && !col.steering.lower.is_steering()
+            && !col.steering.upper.is_steering()
+            && col.lower == col.upper
+        {
+            self.pending_fixes = working::PendingFixes::Needed;
+        }
+        outcome
+    }
+
+    fn try_fix_var_inner(
+        &mut self,
+        c_slot: u32,
+        col: working::ColState,
+        val: i64,
+        partner: Option<u32>,
+    ) -> FixOutcome {
         if (!col.steering.lower.is_steering() && val < col.lower)
             || (!col.steering.upper.is_steering() && val > col.upper)
         {

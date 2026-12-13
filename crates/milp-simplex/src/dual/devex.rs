@@ -2,9 +2,10 @@
 //!
 //! Exact DSE weights are reinterpreted as Devex weights over the logicals framework when switching;
 //! a framework restart writes only variables that changed places (reset factor 16 by measurement).
-//! Adaptive switching uses empirical `tau` FTRAN cost share (`tau_work >= 60% * work` with
-//! `tau_nnz > rest_nnz`) alongside dense-fill qualification without matrix shape walls, and recalls
-//! exact DSE only when both Devex non-degenerate pivot rate and progress per work unit collapse.
+//! Adaptive switching uses empirical `tau` FTRAN cost share (`tau_work >= 75% * work` with
+//! `tau_nnz > rest_nnz` and `tau_work >= 2 * rows * pivots`) alongside dense-fill qualification
+//! without matrix shape walls, and recalls exact DSE only when both Devex non-degenerate pivot
+//! rate and progress per work unit collapse.
 //!
 //! # References
 //!
@@ -806,9 +807,10 @@ pub(crate) mod account {
             match (executed, next) {
                 (PricingArm::Dse, PricingArm::Devex) => {
                     // Entering Devex forfeits exact steepest-edge weights; probe Devex only after
-                    // >= 3 consecutive intervals where either `tau` FTRAN reaches >= 60% of total
-                    // pivot work with `tau_nnz > rest_nnz` or dense column/tau fill qualifies, so
-                    // hypersparse/wide-row solves remain in exact DSE without transient flips.
+                    // >= 3 consecutive intervals where either `tau` FTRAN reaches >= 75% of total
+                    // pivot work with `tau_nnz > rest_nnz` and `tau_work >= 2 * rows * pivots` or
+                    // dense column/tau fill qualifies, so hypersparse/wide-row solves remain in
+                    // exact DSE without transient flips.
                     if matches!(
                         self.crossover.phase(),
                         crossover::Phase::Probe {

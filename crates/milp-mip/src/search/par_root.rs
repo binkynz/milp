@@ -157,15 +157,6 @@ pub(crate) fn run_par_root(
         let warm_spent = det_clock.spent_sub_ticks().saturating_sub(t0);
         let red_lp_spent = warm_spent.saturating_sub(warm_out.presolve_sub_ticks);
         if global_rem.is_some_and(|rem| warm_spent >= rem) {
-            if warm_out.applied_warm
-                && best_safe_bound.is_none()
-                && let Some(sb) = primary_lp.certify_stopped_bound(cancel_atomic, det_clock)?
-            {
-                let r = ctx.objective.bound_from_safe(sb.value());
-                if best_safe_bound.as_ref().is_none_or(|old| r > *old) {
-                    best_safe_bound = Some(r);
-                }
-            }
             delta.add_phase_sub_ticks(metrics::Phase::Presolve, warm_out.presolve_sub_ticks);
             delta.add_phase_sub_ticks(metrics::Phase::RootLp, red_lp_spent);
             delta.node_lp_sub_ticks = delta.node_lp_sub_ticks.saturating_add(red_lp_spent);
@@ -307,9 +298,14 @@ pub(crate) fn run_par_root(
                 } else if cause != milp_simplex::solve::Cause::Cancelled
                     && best_safe_bound.is_none()
                 {
-                    let sb = primary_lp.certify_stopped_bound(cancel_atomic, det_clock)?;
+                    let cert_rem = search::remaining_work_sub_ticks(mip_policy, global_clock);
+                    let sb =
+                        primary_lp.certify_stopped_bound(cert_rem, cancel_atomic, det_clock)?;
                     let cert_clk = det_clock.take_delta();
-                    if cert_clk.sub_ticks() > 0 {
+                    let cert_sub = cert_clk.sub_ticks();
+                    if cert_sub > 0 {
+                        delta.add_phase_sub_ticks(metrics::Phase::RootLp, cert_sub);
+                        delta.node_lp_sub_ticks = delta.node_lp_sub_ticks.saturating_add(cert_sub);
                         global_clock.merge_deltas([cert_clk]);
                     }
                     sb
@@ -487,10 +483,19 @@ pub(crate) fn run_par_root(
                             } else if cause != milp_simplex::solve::Cause::Cancelled
                                 && best_safe_bound.is_none()
                             {
-                                let sb =
-                                    primary_lp.certify_stopped_bound(cancel_atomic, det_clock)?;
+                                let cert_rem =
+                                    search::remaining_work_sub_ticks(mip_policy, global_clock);
+                                let sb = primary_lp.certify_stopped_bound(
+                                    cert_rem,
+                                    cancel_atomic,
+                                    det_clock,
+                                )?;
                                 let cert_clk = det_clock.take_delta();
-                                if cert_clk.sub_ticks() > 0 {
+                                let cert_sub = cert_clk.sub_ticks();
+                                if cert_sub > 0 {
+                                    delta.add_phase_sub_ticks(metrics::Phase::RootLp, cert_sub);
+                                    delta.node_lp_sub_ticks =
+                                        delta.node_lp_sub_ticks.saturating_add(cert_sub);
                                     global_clock.merge_deltas([cert_clk]);
                                 }
                                 sb
@@ -501,6 +506,20 @@ pub(crate) fn run_par_root(
                                 let r = ctx.objective.bound_from_safe(sb.value());
                                 if best_safe_bound.as_ref().is_none_or(|old| r > *old) {
                                     best_safe_bound = Some(r);
+                                    if cause != milp_simplex::solve::Cause::Cancelled
+                                        && matches!(
+                                            search::check_budget(mip_policy, global_clock, cancel),
+                                            clock::CheckOutcome::Continue
+                                        )
+                                    {
+                                        search::report_dual_bound(
+                                            observer,
+                                            ctx.objective.active_level,
+                                            best_safe_bound.as_ref(),
+                                            best_incumbent.as_ref().map(|i| &i.point.objective),
+                                            global_clock.cumulative_sub_ticks(),
+                                        );
+                                    }
                                 }
                             }
                             if cause == milp_simplex::solve::Cause::Cancelled {
@@ -670,7 +689,7 @@ pub(crate) fn run_par_root(
             }
 
             for cand in wout.candidates {
-                if let Some(rec) = node_tasks::incumbent_from_heur_candidate(
+                let evaluated = node_tasks::incumbent_from_heur_candidate(
                     node_tasks::HeurEvalInput {
                         ctx,
                         mip_policy,
@@ -687,9 +706,14 @@ pub(crate) fn run_par_root(
                     },
                     cand,
                     det_clock,
-                ) {
-                    let eval_clk = det_clock.take_delta();
+                );
+                let eval_clk = det_clock.take_delta();
+                let eval_sub = eval_clk.sub_ticks();
+                if eval_sub > 0 {
+                    delta.add_phase_sub_ticks(metrics::Phase::RootHeuristics, eval_sub);
                     global_clock.merge_deltas([eval_clk]);
+                }
+                if let Some(rec) = evaluated {
                     let replace = best_incumbent
                         .as_ref()
                         .is_none_or(|prev| rec.point.objective < prev.point.objective);
@@ -1148,7 +1172,7 @@ fn run_single_thread_steering_heuristics(
         let h_clk = det_clock.take_delta();
         global_clock.merge_deltas([h_clk]);
         for cand in cands {
-            if let Some(rec) = node_tasks::incumbent_from_heur_candidate(
+            let evaluated = node_tasks::incumbent_from_heur_candidate(
                 node_tasks::HeurEvalInput {
                     ctx,
                     mip_policy,
@@ -1165,21 +1189,25 @@ fn run_single_thread_steering_heuristics(
                 },
                 cand,
                 det_clock,
-            ) {
-                let e_clk = det_clock.take_delta();
+            );
+            let e_clk = det_clock.take_delta();
+            let e_sub = e_clk.sub_ticks();
+            if e_sub > 0 {
+                delta.add_phase_sub_ticks(metrics::Phase::RootHeuristics, e_sub);
                 global_clock.merge_deltas([e_clk]);
-                if best_incumbent
+            }
+            if let Some(rec) = evaluated
+                && best_incumbent
                     .as_ref()
                     .is_none_or(|old| rec.point.objective < old.point.objective)
-                {
-                    commit::announce_incumbent(
-                        observer,
-                        ctx.objective.active_level,
-                        &rec,
-                        global_clock.cumulative_sub_ticks(),
-                    );
-                    search::adopt_incumbent(&mut best_incumbent, rec);
-                }
+            {
+                commit::announce_incumbent(
+                    observer,
+                    ctx.objective.active_level,
+                    &rec,
+                    global_clock.cumulative_sub_ticks(),
+                );
+                search::adopt_incumbent(&mut best_incumbent, rec);
             }
         }
         if matches!(
@@ -1837,13 +1865,16 @@ mod tests {
         use milp_core::space;
         use milp_exact::number;
 
-        for n in [8_usize, 16, 32] {
+        for n in [20_usize, 40, 80] {
             let mut mb = builder::Builder::new();
-            let mut vars = Vec::with_capacity(n);
-            for i in 0..n {
-                let v = if i % 4 == 0 {
+            let mut vars = Vec::with_capacity(n + 1);
+            for i in 0..=n {
+                // One fixed variable out of `n + 1` (< 5% reduction, 0 activity tightenings)
+                // exercises bounded `presolve_warm_start` skip + `primary_lp.solve` budget stop
+                // with `carried_incumbent.is_some()`.
+                let v = if i == 0 {
                     mb.add_column(
-                        column::Column::bounded(0, 10, column::Integrality::Continuous).expect("c"),
+                        column::Column::bounded(1, 1, column::Integrality::Continuous).expect("c"),
                     )
                     .expect("c")
                 } else {
@@ -1851,26 +1882,14 @@ mod tests {
                 };
                 vars.push(v);
             }
-            for chunk in vars.chunks(4) {
-                if let [c0, c1, c2, c3] = *chunk {
+            for win in vars.get(1..).unwrap_or(&[]).windows(2) {
+                if let [a, b] = *win {
                     mb.add_linear_domain(
-                        vec![(c0, 2)],
-                        domain::Range::AtMost(14),
-                        constraint::Origin::Model(constraint::Tag::new(0)),
-                    )
-                    .expect("s");
-                    mb.add_linear_domain(
-                        vec![(c0, 1), (c1, 1), (c2, 1)],
-                        domain::Range::AtLeast(1),
+                        vec![(a, 2), (b, 3)],
+                        domain::Range::AtLeast(2),
                         constraint::Origin::Model(constraint::Tag::new(1)),
                     )
-                    .expect("p1");
-                    mb.add_linear_domain(
-                        vec![(c1, 2), (c2, 2), (c3, 1)],
-                        domain::Range::AtLeast(1),
-                        constraint::Origin::Model(constraint::Tag::new(2)),
-                    )
-                    .expect("p2");
+                    .expect("r");
                 }
             }
             let obj: Vec<_> = vars
@@ -1892,7 +1911,7 @@ mod tests {
 
             let obj_val = number::Rational::from(obj_sum);
             let cand = heur::PrimalCandidate {
-                values: vec![number::Rational::from(1_i64); n],
+                values: vec![number::Rational::from(1_i64); n + 1],
                 objective: obj_val.clone(),
                 source: heur::CandidateSource::Rounding,
                 slot: policy::HeuristicSlot::new(0).expect("slot"),
@@ -1947,6 +1966,12 @@ mod tests {
                     },
                 )
                 .expect("par_root");
+                let total_phase_sub: u64 = delta.phase_sub_ticks.iter().copied().sum();
+                assert_eq!(
+                    global_clock.cumulative_sub_ticks(),
+                    total_phase_sub,
+                    "n={n}: global_clock must match metrics phase_sub_ticks"
+                );
                 (out, global_clock.cumulative_sub_ticks())
             };
 
@@ -1954,7 +1979,7 @@ mod tests {
             assert!(matches!(full_out, super::ParRootOutcome::ContinueToCuts(_)));
 
             // Tight budget stopping inside single-thread carried-incumbent root LP must certify
-            // a safe dual bound instead of returning `best_dual_bound: None`.
+            // a safe dual bound instead of returning `best_dual_bound: None` and keep delta balanced.
             let tight_sub = (full_ticks.saturating_mul(2) / 3).max(1);
             let (out, _) = run_carried(Some(policy::DetBudget::from_sub_ticks(tight_sub)));
 

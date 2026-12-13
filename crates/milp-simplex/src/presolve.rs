@@ -945,7 +945,15 @@ pub fn presolve_with_clock(
     }
 
     match working.into_presolved(model) {
-        Some(presolved) => Outcome::Presolved(Box::new(presolved)),
+        Some(presolved) => {
+            let emit_ops = presolved
+                .model()
+                .nonzeros()
+                .saturating_add(u64::from(presolved.model().rows()))
+                .saturating_add(u64::from(presolved.model().columns()));
+            clock.record(clock::CounterFamily::Scan, emit_ops);
+            Outcome::Presolved(Box::new(presolved))
+        }
         None => Outcome::Presolved(Box::new(unchanged(model))),
     }
 }
@@ -1087,6 +1095,12 @@ mod working {
         pub(super) entries: Vec<(u32, i64)>,
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(super) enum PendingFixes {
+        Needed,
+        Clear,
+    }
+
     pub(super) struct Working {
         pub(super) cols: Vec<ColState>,
         pub(super) rows: Vec<RowState>,
@@ -1098,6 +1112,7 @@ mod working {
         pub(super) extra_offsets: Vec<i128>,
         pub(super) extra_gcds: Vec<i128>,
         pub(super) stats: presolve::Stats,
+        pub(super) pending_fixes: PendingFixes,
     }
 
     impl Working {
@@ -1197,6 +1212,7 @@ mod working {
                 extra_offsets: vec![0_i128; extra_len],
                 extra_gcds: vec![1_i128; extra_len],
                 stats: presolve::Stats::default(),
+                pending_fixes: PendingFixes::Needed,
             }
         }
 
@@ -1298,7 +1314,8 @@ mod working {
                     break;
                 }
                 let before = self.stats;
-                if round == 0 {
+                if self.pending_fixes == PendingFixes::Needed {
+                    self.pending_fixes = PendingFixes::Clear;
                     let (fix_status, fix_scan) = self.fix_initially_fixed_vars();
                     if fix_scan > 0 {
                         clock.record(clock::CounterFamily::Scan, fix_scan);

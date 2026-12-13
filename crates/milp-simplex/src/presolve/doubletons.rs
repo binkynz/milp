@@ -844,6 +844,12 @@ impl working::Working {
         if let Some(slot_k) = self.cols.get_mut(k_u32 as usize) {
             *slot_k = new_col_k;
         }
+        if !new_col_k.steering.lower.is_steering()
+            && !new_col_k.steering.upper.is_steering()
+            && new_col_k.lower == new_col_k.upper
+        {
+            self.pending_fixes = working::PendingFixes::Needed;
+        }
         if let Some(slot_e) = self.cols.get_mut(e_u32 as usize) {
             slot_e.status = working::EntityStatus::Eliminated;
             slot_e.cost = 0;
