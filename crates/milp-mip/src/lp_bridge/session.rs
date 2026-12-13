@@ -721,23 +721,29 @@ impl LpSession {
             clock.record(clock::CounterFamily::Scan, captured);
         }
 
-        if let Some(sb) = self
-            .simplex
-            .bound_with_clock(clock)
-            .map_err(direct::DirectError::from)?
-        {
-            return Ok(Some(sb));
-        }
-
-        if clock::CancelToken::flag_cancelled(cancel)
-            || clock.is_frame_expired()
-            || remaining_sub_ticks == Some(0)
-        {
-            return Ok(None);
+        if remaining_sub_ticks == Some(0) || clock.is_frame_expired() {
+            return Ok(self
+                .simplex
+                .bound_direct_with_clock(clock)
+                .map_err(direct::DirectError::from)?);
         }
 
         let aux_cap = policy::DetBudget::from_ticks(256).sub_ticks().max(1);
         let mut frame = clock.push_bounded_frame_sub_ticks(aux_cap, remaining_sub_ticks);
+        if let Some(sb) = self
+            .simplex
+            .bound_with_clock(frame.clock_mut())
+            .map_err(direct::DirectError::from)?
+        {
+            let _ = frame.finish();
+            return Ok(Some(sb));
+        }
+
+        if clock::CancelToken::flag_cancelled(cancel) || frame.clock_mut().is_frame_expired() {
+            let _ = frame.finish();
+            return Ok(None);
+        }
+
         let shifted = self
             .simplex
             .root_bound_with_clock(solve::Pivots::new(64), frame.clock_mut())
@@ -3509,6 +3515,94 @@ mod tests {
                     .is_none()
             );
             assert!(fclk.spent_sub_ticks() >= before);
+        }
+    }
+
+    #[test]
+    fn certify_stopped_bound_enforces_aux_cap_and_prefix_invariance_across_ladder() {
+        for n in [8_usize, 16, 32] {
+            let mut fb = builder::Builder::new();
+            let mut free_vars = Vec::with_capacity(n);
+            for _ in 0..n {
+                free_vars.push(
+                    fb.add_column(
+                        column::Column::sided(
+                            column::Side::Free,
+                            column::Side::Free,
+                            column::Integrality::Continuous,
+                        )
+                        .unwrap(),
+                    )
+                    .unwrap(),
+                );
+            }
+            let b = fb
+                .add_column(
+                    column::Column::bounded(0, 10, column::Integrality::Continuous).unwrap(),
+                )
+                .unwrap();
+            for i in 0..n {
+                let v0 = *free_vars.get(i).unwrap();
+                let v1 = *free_vars.get((i + 1) % n).unwrap();
+                fb.add_linear_domain(
+                    vec![(v0, 3), (v1, 2), (b, 1)],
+                    domain::Range::Equal(i64::try_from(i + 2).unwrap()),
+                    constraint::Origin::Model(constraint::Tag::new(u32::try_from(i).unwrap())),
+                )
+                .unwrap();
+            }
+            let mut obj: Vec<_> = free_vars
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| (v, i64::try_from((i % 5) + 1).unwrap()))
+                .collect();
+            obj.push((b, 2));
+            fb.add_level(
+                objective::Sense::Minimize,
+                obj,
+                0_i64,
+                objective::HoldRule::exact(),
+            )
+            .unwrap();
+            let prob = fb.build().unwrap();
+            let lp_pol = policy::LpBridgePolicy::default();
+            let req = session::LpRequest {
+                pivots: policy::PositiveCount::const_new(1),
+                bound_mode: policy::BoundEvalMode::Direct,
+                ..session::LpRequest::from_policy(&lp_pol)
+            };
+
+            let run_once = |rem: Option<u64>| {
+                let mut lp = session::LpSession::from_problem(&prob, lp_pol).unwrap();
+                let mut clk =
+                    clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+                let out = lp.solve(req, None, &mut clk).unwrap();
+                assert!(matches!(
+                    out,
+                    session::LpOutcome::Unsolved { bound: None, .. }
+                ));
+                let before = clk.spent_sub_ticks();
+                let certified = lp.certify_stopped_bound(rem, None, &mut clk).unwrap();
+                let spent = clk.spent_sub_ticks().saturating_sub(before);
+                (certified.map(|s| s.value()), spent)
+            };
+
+            let large_1 = Some(policy::DetBudget::from_ticks(1_024).sub_ticks());
+            let large_2 = Some(policy::DetBudget::from_ticks(4_096).sub_ticks());
+            let (val_1, spent_1) = run_once(large_1);
+            let (val_2, spent_2) = run_once(large_2);
+            let (val_unlim, spent_unlim) = run_once(None);
+
+            assert_eq!(val_1, val_2, "n={n}: L vs 4L bound mismatch");
+            assert_eq!(val_1, val_unlim, "n={n}: L vs Unlimited bound mismatch");
+            assert_eq!(spent_1, spent_2, "n={n}: L vs 4L work mismatch");
+            assert_eq!(spent_1, spent_unlim, "n={n}: L vs Unlimited work mismatch");
+
+            let aux_cap = policy::DetBudget::from_ticks(256).sub_ticks();
+            assert!(
+                spent_1 <= aux_cap.saturating_mul(2),
+                "n={n}: certify_stopped_bound spent {spent_1} far above 256-tick cap {aux_cap}"
+            );
         }
     }
 }

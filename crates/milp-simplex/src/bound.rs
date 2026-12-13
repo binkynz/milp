@@ -381,9 +381,69 @@ pub mod deferred {
 
 /// Count what a bound's correction did by kind of operation and by width alongside its last refusal cause, because a refused correction does as much work as one that holds, its operations differ by orders of magnitude, and a caller's shift runs only for specific refusal causes.
 pub(crate) mod effort {
+    use milp_core::clock;
     use milp_exact::integer;
 
     use crate::counter;
+
+    pub(crate) const C384_INT_WEIGHT: u64 = 3;
+    pub(crate) const C384_KERNEL_WEIGHT: u64 = 12;
+    pub(crate) const C384_FRAC_WEIGHT: u64 = 84;
+    pub(crate) const CWIDE_INT_WEIGHT: u64 = 14;
+    pub(crate) const CWIDE_KERNEL_WEIGHT: u64 = 38;
+    pub(crate) const CWIDE_FRAC_WEIGHT: u64 = 58;
+
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct Budget {
+        max_sub_ticks: u64,
+        weights: clock::FamilyWeights,
+    }
+
+    impl Budget {
+        pub(crate) fn from_clock(clock: &clock::DetClock) -> Option<Budget> {
+            clock
+                .frame_budget_remaining_sub_ticks()
+                .map(|max_sub_ticks| Budget {
+                    max_sub_ticks,
+                    weights: clock.weights(),
+                })
+        }
+
+        pub(crate) fn remaining_sub_ticks(self, model_pass: counter::Pass, effort: &Effort) -> u64 {
+            let (engine_ops, ops_384, ops_wide) = effort.clock_ops(model_pass);
+            let spent = self
+                .weights
+                .charge_for(clock::CounterFamily::Engine, engine_ops)
+                .saturating_add(
+                    self.weights
+                        .charge_for(clock::CounterFamily::Correction384, ops_384),
+                )
+                .saturating_add(
+                    self.weights
+                        .charge_for(clock::CounterFamily::CorrectionWide, ops_wide),
+                );
+            self.max_sub_ticks.saturating_sub(spent)
+        }
+
+        pub(crate) fn exceeded(self, model_pass: counter::Pass, effort: &Effort) -> bool {
+            self.remaining_sub_ticks(model_pass, effort) == 0
+        }
+
+        pub(crate) fn kernel_allowance<I: integer::Integer>(
+            self,
+            model_pass: counter::Pass,
+            effort: &Effort,
+        ) -> u64 {
+            let rem = self.remaining_sub_ticks(model_pass, effort);
+            let (family, weight) = if I::CORRECTION_ONLY {
+                (clock::CounterFamily::CorrectionWide, CWIDE_KERNEL_WEIGHT)
+            } else {
+                (clock::CounterFamily::Correction384, C384_KERNEL_WEIGHT)
+            };
+            let per_op = weight.saturating_mul(u64::from(self.weights.rate(family)).max(1));
+            rem / per_op.max(1)
+        }
+    }
 
     // The correction's work in one evaluation. Width-free: the plain passes over the columns and
     // their nonzeros that recompute the reduced costs, priced as the bound's own pass, and the entries
@@ -518,6 +578,34 @@ pub(crate) mod effort {
         // A length as a count.
         pub(crate) fn count(length: usize) -> u64 {
             u64::try_from(length).unwrap_or(u64::MAX)
+        }
+
+        // Unweighted `Engine`, `Correction384`, and `CorrectionWide` operation counts for this
+        // evaluation's pass and correction effort.
+        pub(crate) fn clock_ops(&self, model_pass: counter::Pass) -> (u64, u64, u64) {
+            let engine_ops = model_pass
+                .count()
+                .saturating_add(self.pass().count())
+                .saturating_mul(2)
+                .saturating_add(self.scan().count());
+            let (ops_384, ops_wide) = self.correction_ops();
+            (engine_ops, ops_384, ops_wide)
+        }
+
+        pub(crate) fn correction_ops(&self) -> (u64, u64) {
+            let ops_384 = self
+                .narrow
+                .integer
+                .saturating_mul(C384_INT_WEIGHT)
+                .saturating_add(self.narrow.kernel.saturating_mul(C384_KERNEL_WEIGHT))
+                .saturating_add(self.narrow.fraction.saturating_mul(C384_FRAC_WEIGHT));
+            let ops_wide = self
+                .wide
+                .integer
+                .saturating_mul(CWIDE_INT_WEIGHT)
+                .saturating_add(self.wide.kernel.saturating_mul(CWIDE_KERNEL_WEIGHT))
+                .saturating_add(self.wide.fraction.saturating_mul(CWIDE_FRAC_WEIGHT));
+            (ops_384, ops_wide)
         }
     }
 
@@ -679,6 +767,27 @@ pub(crate) mod evaluation {
             objective: &[(slot::Var, i64)],
             correction: CorrectionPolicy,
         ) -> Reading {
+            self.evaluate_bound_with_budget(
+                multipliers,
+                model,
+                (boxes, rows),
+                objective,
+                correction,
+                None,
+            )
+        }
+
+        // `evaluate_bound_with` bounded deterministically by an optional prefix-invariant planning
+        // budget on correction work.
+        pub(crate) fn evaluate_bound_with_budget(
+            &mut self,
+            multipliers: &multiplier::Multipliers,
+            model: &model::Model,
+            (boxes, rows): (&index::Vec<slot::Var, column::Bounds>, &state::domain::Rows),
+            objective: &[(slot::Var, i64)],
+            correction: CorrectionPolicy,
+            budget: Option<effort::Budget>,
+        ) -> Reading {
             self.correction = None;
             let reading = self.evaluate(multipliers, model, boxes, objective);
             if reading != Reading::Unbounded
@@ -690,7 +799,8 @@ pub(crate) mod evaluation {
 
             let mut effort = effort::Effort::default();
             let steering = model.column_steering_in_force(boxes);
-            let reading = self.corrected(model, (boxes, rows), &steering, &mut effort);
+            let reading =
+                self.corrected_with_budget(model, (boxes, rows), &steering, &mut effort, budget);
             self.effort = effort;
             reading
         }
@@ -784,19 +894,29 @@ pub(crate) mod evaluation {
 
         // The bound after the correction, or none; `steering` holds the column sides that steer in
         // force over `boxes`.
-        fn corrected(
+        fn corrected_with_budget(
             &mut self,
             model: &model::Model,
             (boxes, rows): (&index::Vec<slot::Var, column::Bounds>, &state::domain::Rows),
             steering: &index::Vec<slot::Var, column::Steering>,
             effort: &mut effort::Effort,
+            budget: Option<effort::Budget>,
         ) -> Reading {
+            if budget.is_some_and(|b| b.exceeded(model.pass(), effort)) {
+                effort.refuse(effort::Refusal::Allowance);
+                return Reading::Refused;
+            }
             if self.reduce(model, effort).is_none() {
                 effort.refuse(effort::Refusal::Width);
                 return Reading::Refused;
             }
+            if budget.is_some_and(|b| b.exceeded(model.pass(), effort)) {
+                effort.refuse(effort::Refusal::Allowance);
+                return Reading::Refused;
+            }
 
-            match correction::Corrector::bound(self, model, (boxes, rows), steering, effort) {
+            match correction::Corrector::bound(self, model, (boxes, rows), steering, effort, budget)
+            {
                 Some((value, correction, widened)) => {
                     self.correction = correction;
                     self.widened = widened;

@@ -1641,3 +1641,131 @@ fn aggregator_rejection_prices_pivot_scan_and_dead_rows() {
         "expected DetClock Scan ops ({scan_ops}) to bill rejection and dead rows"
     );
 }
+
+#[test]
+fn aggregator_allows_unit_pivots_across_heterogeneous_scales_and_solves_exactly() {
+    for (chain_count, scale_mult) in [(2_usize, 2_048_i64), (4, 16_384), (6, 65_536)] {
+        let mut b = builder::Builder::new();
+        let mut free_e = Vec::with_capacity(chain_count);
+        let mut free_f = Vec::with_capacity(chain_count);
+        let mut x_vars = Vec::with_capacity(chain_count);
+        let mut y_vars = Vec::with_capacity(chain_count);
+        let mut z_vars = Vec::with_capacity(chain_count);
+        let mut w_vars = Vec::with_capacity(chain_count);
+        for _ in 0..chain_count {
+            free_e.push(
+                b.steered(fixture::bounds(-10_000, 10_000), column::Steering::BOTH)
+                    .unwrap(),
+            );
+            free_f.push(
+                b.steered(fixture::bounds(-10_000, 10_000), column::Steering::BOTH)
+                    .unwrap(),
+            );
+            x_vars.push(b.column(fixture::bounds(0, 100)).unwrap());
+            y_vars.push(b.column(fixture::bounds(0, 100)).unwrap());
+            z_vars.push(b.column(fixture::bounds(0, 100)).unwrap());
+            w_vars.push(b.column(fixture::bounds(0, 100)).unwrap());
+        }
+        let shared = b.column(fixture::bounds(0, 50)).unwrap();
+
+        let mut obj = vec![(shared, 5)];
+        for i in 0..chain_count {
+            let e = *free_e.get(i).unwrap();
+            let f = *free_f.get(i).unwrap();
+            let x = *x_vars.get(i).unwrap();
+            let y = *y_vars.get(i).unwrap();
+            let z = *z_vars.get(i).unwrap();
+            let w = *w_vars.get(i).unwrap();
+            // Unit pivot with |a_e| == pivot_max_abs == 1 into a large-scale row where
+            // |coeff_e| == scale_mult > aggr_max_pivot_mult (1_024) does not amplify row scale.
+            b.row(
+                fixture::terms([(e, -1), (x, 1), (y, 1)]),
+                row::Range::Equal(0),
+            )
+            .unwrap();
+            b.row(
+                fixture::terms([(e, -scale_mult), (x, scale_mult), (shared, 1)]),
+                row::Range::AtLeast(10),
+            )
+            .unwrap();
+            b.row(
+                fixture::terms([(e, 1), (z, 1), (y, 1)]),
+                row::Range::AtLeast(2),
+            )
+            .unwrap();
+            // Unit pivot with pivot_max_abs = scale_mult > aggr_max_pivot_mult into a unit row
+            // (`coeff_f = 1`) keeps the substitution bounded cleanly.
+            b.row(
+                fixture::terms([(f, 1), (z, scale_mult), (w, 1)]),
+                row::Range::Equal(10),
+            )
+            .unwrap();
+            b.row(
+                fixture::terms([(f, 1), (x, 1), (w, 1)]),
+                row::Range::AtLeast(1),
+            )
+            .unwrap();
+            b.row(
+                fixture::terms([(f, 1), (y, 1), (shared, 1)]),
+                row::Range::AtMost(100),
+            )
+            .unwrap();
+
+            obj.push((e, 2));
+            obj.push((f, 1));
+            obj.push((x, 3));
+            obj.push((y, 4));
+            obj.push((z, scale_mult * 10));
+            obj.push((w, 2));
+        }
+        let (b, _) = b.objective(fixture::terms(obj)).unwrap();
+        let orig = Arc::new(b.build());
+
+        let presolve::Outcome::Presolved(presolved) = presolve::presolve(&orig) else {
+            panic!("expected presolved");
+        };
+        let expected_aggr = u32::try_from(chain_count * 2).unwrap();
+        assert!(
+            presolved.stats().columns.aggregations >= expected_aggr,
+            "chain_count={chain_count} scale_mult={scale_mult}: expected all {expected_aggr} unit pivots aggregated, got {}",
+            presolved.stats().columns.aggregations,
+        );
+
+        let req = solve::Request::new(solve::Budget::new(solve::Pivots::new(2_000)));
+        let mut direct_eng =
+            session::Session::new(Arc::clone(&orig), policy::SimplexPolicy::default());
+        let mut red_eng = session::Session::new(
+            Arc::new(presolved.model().clone()),
+            policy::SimplexPolicy::default(),
+        );
+        let solve::Outcome::Optimal(vo) = direct_eng.solve(req).unwrap() else {
+            panic!("expected direct optimal");
+        };
+        let solve::Outcome::Optimal(vr) = red_eng.solve(req).unwrap() else {
+            panic!("expected reduced optimal");
+        };
+        let restored = vr
+            .safe()
+            .unwrap()
+            .unwrap()
+            .value()
+            .checked_mul_i128(presolved.stack().objective_gcd())
+            .unwrap()
+            .checked_add(value::Value::from_i128(
+                presolved.stack().objective_offset(),
+            ))
+            .unwrap();
+        let expected_opt = 50 + 20 * i128::try_from(chain_count).unwrap();
+        assert_eq!(
+            restored.compare(&value::Value::from_i128(expected_opt)),
+            Some(std::cmp::Ordering::Equal),
+            "chain_count={chain_count} scale_mult={scale_mult}: expected exact opt {expected_opt}, got {restored:?}"
+        );
+        assert_eq!(
+            restored.compare(&vo.safe().unwrap().unwrap().value()),
+            Some(std::cmp::Ordering::Equal),
+            "chain_count={chain_count} scale_mult={scale_mult}: restored {restored:?} != direct {:?}",
+            vo.safe().unwrap().unwrap().value()
+        );
+    }
+}

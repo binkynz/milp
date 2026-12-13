@@ -303,41 +303,13 @@ impl Proof {
         effort: &effort::Effort,
         clock: &mut clock::DetClock,
     ) {
-        let engine_ops = model_pass
-            .count()
-            .saturating_add(effort.pass().count())
-            .saturating_mul(2)
-            .saturating_add(effort.scan().count());
+        let (engine_ops, ops_384, ops_wide) = effort.clock_ops(model_pass);
         if engine_ops > 0 {
             clock.record(clock::CounterFamily::Engine, engine_ops);
         }
-        Proof::record_correction_clock(effort, clock);
-    }
-
-    // Records non-dummy exact correction effort onto `DetClock` when metered inside a solve.
-    pub(crate) fn record_correction_clock(effort: &effort::Effort, clock: &mut clock::DetClock) {
-        const C384_INT_WEIGHT: u64 = 3;
-        const C384_KERNEL_WEIGHT: u64 = 12;
-        const C384_FRAC_WEIGHT: u64 = 84;
-        const CWIDE_INT_WEIGHT: u64 = 14;
-        const CWIDE_KERNEL_WEIGHT: u64 = 38;
-        const CWIDE_FRAC_WEIGHT: u64 = 58;
-
-        let narrow = effort.narrow();
-        let ops_384 = narrow
-            .integer
-            .saturating_mul(C384_INT_WEIGHT)
-            .saturating_add(narrow.kernel.saturating_mul(C384_KERNEL_WEIGHT))
-            .saturating_add(narrow.fraction.saturating_mul(C384_FRAC_WEIGHT));
         if ops_384 > 0 {
             clock.record(clock::CounterFamily::Correction384, ops_384);
         }
-        let wide = effort.wide();
-        let ops_wide = wide
-            .integer
-            .saturating_mul(CWIDE_INT_WEIGHT)
-            .saturating_add(wide.kernel.saturating_mul(CWIDE_KERNEL_WEIGHT))
-            .saturating_add(wide.fraction.saturating_mul(CWIDE_FRAC_WEIGHT));
         if ops_wide > 0 {
             clock.record(clock::CounterFamily::CorrectionWide, ops_wide);
         }
@@ -387,10 +359,11 @@ impl Proof {
         correction: evaluation::CorrectionPolicy,
         clock: &mut clock::DetClock,
     ) -> Result<Option<value::Value>, session::InvariantError> {
+        let budget = effort::Budget::from_clock(clock);
         let scratch = self
             .scratch
             .get_or_insert_with(|| Evaluated::new(model.rows(), model.columns()));
-        let reading = scratch.evaluate_with(model, scaling, state, correction)?;
+        let reading = scratch.evaluate_with_budget(model, scaling, state, correction, budget)?;
         self.current = Some(binding);
         let effort = scratch.effort();
         counters.passed_bound(model.pass());
@@ -602,13 +575,23 @@ impl Evaluated {
         state: &state::State,
         correction: evaluation::CorrectionPolicy,
     ) -> Result<evaluation::Reading, session::InvariantError> {
+        self.evaluate_with_budget(model, scaling, state, correction, None)
+    }
+
+    pub(crate) fn evaluate_with_budget(
+        &mut self,
+        model: &model::Model,
+        scaling: &scale::Scaling,
+        state: &state::State,
+        correction: evaluation::CorrectionPolicy,
+        budget: Option<effort::Budget>,
+    ) -> Result<evaluation::Reading, session::InvariantError> {
         let objective = model
             .objective(state.costs().objective())
             .unwrap_or_default();
 
-        self.evaluate_at_with(
-            model,
-            scaling,
+        self.evaluate_at_with_budget(
+            (model, scaling),
             (
                 state.costs().exponent(),
                 state
@@ -617,7 +600,7 @@ impl Evaluated {
             ),
             (state.domain().boxes(), state.rows()),
             objective,
-            correction,
+            (correction, budget),
         )
     }
 
@@ -633,35 +616,34 @@ impl Evaluated {
         (boxes, rows): (&index::Vec<slot::Var, column::Bounds>, &state::domain::Rows),
         objective: &[(slot::Var, i64)],
     ) -> Result<evaluation::Reading, session::InvariantError> {
-        self.evaluate_at_with(
-            model,
-            scaling,
+        self.evaluate_at_with_budget(
+            (model, scaling),
             (exponent, duals),
             (boxes, rows),
             objective,
-            evaluation::CorrectionPolicy::Allow,
+            (evaluation::CorrectionPolicy::Allow, None),
         )
     }
 
-    fn evaluate_at_with(
+    fn evaluate_at_with_budget(
         &mut self,
-        model: &model::Model,
-        scaling: &scale::Scaling,
+        (model, scaling): (&model::Model, &scale::Scaling),
         (exponent, duals): (i32, impl Iterator<Item = f64> + Clone),
         (boxes, rows): (&index::Vec<slot::Var, column::Bounds>, &state::domain::Rows),
         objective: &[(slot::Var, i64)],
-        correction: evaluation::CorrectionPolicy,
+        (correction, budget): (evaluation::CorrectionPolicy, Option<effort::Budget>),
     ) -> Result<evaluation::Reading, session::InvariantError> {
         self.reading = None;
         self.multipliers.round(scaling, exponent, duals)?;
         self.multipliers.clamp(model)?;
 
-        let reading = self.evaluation.evaluate_bound_with(
+        let reading = self.evaluation.evaluate_bound_with_budget(
             &self.multipliers,
             model,
             (boxes, rows),
             objective,
             correction,
+            budget,
         );
         self.reading = Some(reading);
         Ok(reading)
@@ -1080,11 +1062,28 @@ pub(crate) mod shift {
         // implied equalities where the check fails and the auxiliary LP left some margin at zero,
         // which says no point holds every sign strictly. `effort` gains the evaluation's pass and
         // checks, `projected` the projection's steps.
+        #[cfg(test)]
         pub(crate) fn verify(
             (model, scaling, state): (&model::Model, &scale::Scaling, &state::State),
             (duals, strict): (&[f64], bool),
             objective: &[(slot::Var, i64)],
             (effort, projected): (&mut effort::Effort, &mut effort::Effort),
+        ) -> Result<Result<Interior, Declined>, session::InvariantError> {
+            Interior::verify_with_budget(
+                (model, scaling, state),
+                (duals, strict),
+                objective,
+                (effort, projected),
+                None,
+            )
+        }
+
+        pub(crate) fn verify_with_budget(
+            (model, scaling, state): (&model::Model, &scale::Scaling, &state::State),
+            (duals, strict): (&[f64], bool),
+            objective: &[(slot::Var, i64)],
+            (effort, projected): (&mut effort::Effort, &mut effort::Effort),
+            budget: Option<effort::Budget>,
         ) -> Result<Result<Interior, Declined>, session::InvariantError> {
             let failed = if strict {
                 Declined::Unverified
@@ -1132,7 +1131,7 @@ pub(crate) mod shift {
                 .map(|(column, _)| column)
                 .collect();
             let Some(point) =
-                Projection::project(model, (scaled, reduced), &free, &barred, projected)
+                Projection::project(model, (scaled, reduced), &free, &barred, projected, budget)
             else {
                 return Ok(Err(failed));
             };
@@ -1249,20 +1248,28 @@ pub(crate) mod shift {
             free: &[u32],
             barred: &[bool],
             effort: &mut effort::Effort,
+            budget: Option<effort::Budget>,
         ) -> Option<correction::Corrected<vast::Vast>> {
+            let model_pass = model.pass();
             let deltas = if free.is_empty() {
                 Vec::new()
             } else {
-                let mut allowance = kernel::LARGEST;
+                let mut allowance = budget.map_or(kernel::LARGEST, |b| {
+                    kernel::LARGEST.min(b.kernel_allowance::<vast::Vast>(model_pass, effort))
+                });
                 let (deltas, _) = peeling::Peeling::<vast::Vast>::new(
                     model,
                     free,
                     barred,
                     (reduced, &mut *effort),
                 )?
-                .solve((&mut allowance, &mut *effort))?;
+                .solve_with_budget((&mut allowance, &mut *effort), (model_pass, budget))?;
                 deltas
             };
+            if budget.is_some_and(|b| b.exceeded(model_pass, effort)) {
+                effort.refuse(effort::Refusal::Allowance);
+                return None;
+            }
             let projected = correction::Corrected::new(model, scaled, reduced, &deltas, effort)?;
 
             effort.scanned(effort::Effort::count(free.len()));
@@ -1660,5 +1667,71 @@ mod tests {
             clk.family_count(clock::CounterFamily::CorrectionWide),
             after_wide
         );
+    }
+
+    #[test]
+    fn bound_with_clock_respects_frame_budget_on_free_column_correction_across_ladder() {
+        for n in [6_usize, 12, 24] {
+            let mut b = builder::Builder::new();
+            let mut free_vars = Vec::with_capacity(n);
+            for _ in 0..n {
+                free_vars.push(
+                    b.steered(
+                        column::Bounds::new(-(1 << 20), 1 << 20).unwrap(),
+                        column::Steering::BOTH,
+                    )
+                    .unwrap(),
+                );
+            }
+            let slack_x = b.column(column::Bounds::new(0, 100).unwrap()).unwrap();
+            for i in 0..n {
+                let v0 = *free_vars.get(i).unwrap();
+                let v1 = *free_vars.get((i + 1) % n).unwrap();
+                b.row(
+                    term::Terms::from_values([(v0, 3), (v1, 2), (slack_x, 1)]).unwrap(),
+                    row::Range::Equal(i64::try_from(i + 1).unwrap()),
+                )
+                .unwrap();
+            }
+            let mut obj = vec![(slack_x, 1)];
+            for (i, &v) in free_vars.iter().enumerate() {
+                obj.push((v, i64::try_from((i % 5) + 1).unwrap()));
+            }
+            let (b, _) = b.objective(term::Terms::from_values(obj).unwrap()).unwrap();
+            let model = Arc::new(b.build());
+
+            let run_with_cap = |cap_sub_ticks: u64| {
+                let mut sess =
+                    session::Session::new(Arc::clone(&model), policy::SimplexPolicy::default());
+                let mut clk =
+                    clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+                let solve_req = solve::Request::new(solve::Budget::new(solve::Pivots::new(1)))
+                    .with_bound(policy::BoundEvaluationPolicy::Direct);
+                let out = sess.solve_with_clock(solve_req, None, &mut clk).unwrap();
+                assert!(matches!(out, solve::Outcome::Unsolved(_)));
+
+                let before = clk.spent_sub_ticks();
+                let mut frame = clk.push_frame_sub_ticks(cap_sub_ticks);
+                let bound = sess.bound_with_clock(frame.clock_mut()).unwrap();
+                let _ = frame.finish();
+                let delta = clk.spent_sub_ticks().saturating_sub(before);
+                let c384 = clk.family_count(clock::CounterFamily::Correction384);
+                let cwide = clk.family_count(clock::CounterFamily::CorrectionWide);
+                (bound, delta, c384, cwide)
+            };
+
+            let (zero_bound, _, zero_384, zero_wide) = run_with_cap(0);
+            assert_eq!(zero_bound, None);
+            assert_eq!(zero_384, 0, "n={n}: zero budget must skip 384-bit kernel");
+            assert_eq!(zero_wide, 0, "n={n}: zero budget must skip wide kernel");
+
+            let cap_wu = clock::DetClock::work_units_to_sub_ticks(256);
+            let (_, bounded_delta, _, _) = run_with_cap(cap_wu);
+            let pass_slack = clock::DetClock::work_units_to_sub_ticks(512);
+            assert!(
+                bounded_delta <= cap_wu.saturating_add(pass_slack),
+                "n={n}: bounded correction delta {bounded_delta} far exceeded cap {cap_wu}"
+            );
+        }
     }
 }

@@ -275,11 +275,6 @@ impl working::Working {
             pivot_max_abs = pivot_max_abs.max(i128::from(a_k).abs());
             terms.push((k_u32, coeff_k));
         }
-        if pivot_max_abs > a_i128.abs().saturating_mul(max_mult) {
-            return PivotOutcome::Kept {
-                scanned_ops: pre_scanned,
-            };
-        }
 
         let num_objs = self.num_objectives();
         let mut obj_scales = Vec::with_capacity(num_objs);
@@ -451,7 +446,7 @@ impl working::Working {
             let Some(mult_r) = i128::from(a_e.signum()).checked_mul(m_2) else {
                 return PivotOutcome::Kept { scanned_ops };
             };
-            if mult_r.abs() > max_mult {
+            if mult_r.abs() > max_mult && (m_e > 1 || pivot_max_abs > a_i128.abs()) {
                 return PivotOutcome::Kept { scanned_ops };
             }
 

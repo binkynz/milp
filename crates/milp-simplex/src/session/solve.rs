@@ -295,6 +295,23 @@ impl super::Session {
         &mut self,
         clock: &mut clock::DetClock,
     ) -> Result<Option<bound::Safe>, solve::Error> {
+        self.bound_with_policy(evaluation::CorrectionPolicy::Allow, clock)
+    }
+
+    /// Evaluates the exact safe dual lower bound at the stopped iterate directly from the rounded
+    /// dyadic multipliers without running free-column correction, recording its pass onto `clock`.
+    pub fn bound_direct_with_clock(
+        &mut self,
+        clock: &mut clock::DetClock,
+    ) -> Result<Option<bound::Safe>, solve::Error> {
+        self.bound_with_policy(evaluation::CorrectionPolicy::Skip, clock)
+    }
+
+    fn bound_with_policy(
+        &mut self,
+        correction: evaluation::CorrectionPolicy,
+        clock: &mut clock::DetClock,
+    ) -> Result<Option<bound::Safe>, solve::Error> {
         if !matches!(
             self.dual.optimum(),
             dual::Optimum::Stopped | dual::Optimum::Troubled
@@ -308,7 +325,7 @@ impl super::Session {
             &self.state,
             binding,
             &mut self.stats.counters,
-            evaluation::CorrectionPolicy::Allow,
+            correction,
             clock,
         )?;
         let (value, held) = dual::acceptance::retry::Held::better(current, self.dual.held(binding));
@@ -916,6 +933,7 @@ pub(in crate::session) mod root {
             let (scaled, reduced, common) = evaluated.evaluation().parts();
             let barred = shift::Interior::barred(model, state);
 
+            let budget = crate::bound::effort::Budget::from_clock(clock);
             let current = matches!(&self.found, Some(cached) if cached.objective == id);
             if !current {
                 let largest = scaled
@@ -931,12 +949,16 @@ pub(in crate::session) mod root {
                     (&mut *counters, &mut *verified),
                     clock,
                 ) {
-                    Some(point) => shift::Interior::verify(
-                        (model, scaling, state),
-                        (&point.duals, point.margins == Margins::Open),
-                        objective,
-                        (&mut *verified, &mut *projected),
-                    )?,
+                    Some(point) => {
+                        let verify_budget = crate::bound::effort::Budget::from_clock(clock);
+                        shift::Interior::verify_with_budget(
+                            (model, scaling, state),
+                            (&point.duals, point.margins == Margins::Open),
+                            objective,
+                            (&mut *verified, &mut *projected),
+                            verify_budget,
+                        )?
+                    }
                     None => Err(shift::Declined::Unverified),
                 };
                 self.found = Some(CachedInterior {
@@ -945,6 +967,7 @@ pub(in crate::session) mod root {
                 });
             }
 
+            let project_budget = crate::bound::effort::Budget::from_clock(clock).or(budget);
             let outcome = match self.found.as_ref().map(|cached| &cached.result) {
                 Some(Ok(point)) => {
                     let boxes = state.domain().boxes();
@@ -962,6 +985,7 @@ pub(in crate::session) mod root {
                         &free,
                         &barred,
                         projected,
+                        project_budget,
                     ) {
                         Some(reading) => shift::Shift::bound(
                             model,

@@ -90,13 +90,15 @@ impl Corrector {
         (boxes, rows): (&index::Vec<slot::Var, column::Bounds>, &state::domain::Rows),
         steering: &index::Vec<slot::Var, column::Steering>,
         effort: &mut effort::Effort,
+        budget: Option<effort::Budget>,
     ) -> Option<(value::Value, Option<Correction>, Option<listing::Widened>)> {
         let (scaled, reduced, common) = evaluation.parts();
-        let held = match Corrector::correct::<wide::Wide>(
+        let held = match Corrector::correct_with_budget::<wide::Wide>(
             model,
             (rows, steering),
             (scaled, reduced),
             effort,
+            budget,
         ) {
             Attempt::Held(corrected) => corrected
                 .bound(model, boxes, common, effort)
@@ -104,13 +106,20 @@ impl Corrector {
             Attempt::Steering => return None,
             Attempt::Refused => None,
         };
-        held.or_else(|| Widening::bound(evaluation, model, (boxes, rows), steering, effort))
+        if held.is_some() {
+            return held;
+        }
+        if budget.is_some_and(|b| b.exceeded(model.pass(), effort)) {
+            effort.refuse(effort::Refusal::Allowance);
+            return None;
+        }
+        Widening::bound_with_budget(evaluation, model, (boxes, rows), steering, effort, budget)
     }
 
     // `scaled` and `reduced` are Y and R over 2^common; deactivated rows never move, since their
     // boxes come from the column boxes and may rest on a steering side the range does not mark.
     // `steering` holds each column's sides that steer in force over the reading's boxes.
-    fn correct<I: integer::Integer>(
+    fn correct_with_budget<I: integer::Integer>(
         model: &model::Model,
         (rows, steering): (
             &state::domain::Rows,
@@ -121,8 +130,9 @@ impl Corrector {
             &index::Vec<slot::Var, wide::Wide>,
         ),
         effort: &mut effort::Effort,
+        budget: Option<effort::Budget>,
     ) -> Attempt<I> {
-        Corrector::rounds(model, (rows, steering), (scaled, reduced), effort)
+        Corrector::rounds(model, (rows, steering), (scaled, reduced), effort, budget)
             .unwrap_or(Attempt::Refused)
     }
 
@@ -137,7 +147,13 @@ impl Corrector {
             &index::Vec<slot::Var, wide::Wide>,
         ),
         effort: &mut effort::Effort,
+        budget: Option<effort::Budget>,
     ) -> Option<Attempt<I>> {
+        let model_pass = model.pass();
+        if budget.is_some_and(|b| b.exceeded(model_pass, effort)) {
+            effort.refuse(effort::Refusal::Allowance);
+            return None;
+        }
         effort.scanned(u64::from(model.columns()).saturating_add(u64::from(model.rows())));
         let mut equations: Vec<bool> = reduced
             .values()
@@ -164,15 +180,28 @@ impl Corrector {
         // width.
         let mut unread = false;
         for _ in 0..Corrector::ROUNDS {
+            if budget.is_some_and(|b| b.exceeded(model_pass, effort)) {
+                effort.refuse(effort::Refusal::Allowance);
+                return None;
+            }
             effort.scanned(u64::from(model.columns()));
             let listed: Vec<u32> = (0_u32..)
                 .zip(&equations)
                 .filter(|(_, listed)| **listed)
                 .map(|(column, _)| column)
                 .collect();
+            let round_start_cap = budget.map_or(allowance, |b| {
+                allowance.min(b.kernel_allowance::<I>(model_pass, effort))
+            });
+            let mut round_cap = round_start_cap;
             let (deltas, torn) =
                 peeling::Peeling::<I>::new(model, &listed, &barred, (reduced, &mut *effort))?
-                    .solve((&mut allowance, &mut *effort))?;
+                    .solve_with_budget((&mut round_cap, &mut *effort), (model_pass, budget))?;
+            allowance = allowance.saturating_sub(round_start_cap.saturating_sub(round_cap));
+            if budget.is_some_and(|b| b.exceeded(model_pass, effort)) {
+                effort.refuse(effort::Refusal::Allowance);
+                return None;
+            }
             unread |= torn == peeling::Torn::Unread;
             let candidate = Corrected::new(model, scaled, reduced, &deltas, effort)?;
 
@@ -422,20 +451,27 @@ impl Widening {
     // The coarser grids tried, in halvings of Y's grid.
     const COARSER: [u16; 2] = [8, 16];
 
-    fn bound(
+    fn bound_with_budget(
         evaluation: &evaluation::Evaluation,
         model: &model::Model,
         (boxes, rows): (&index::Vec<slot::Var, column::Bounds>, &state::domain::Rows),
         steering: &index::Vec<slot::Var, column::Steering>,
         effort: &mut effort::Effort,
+        budget: Option<effort::Budget>,
     ) -> Option<(value::Value, Option<Correction>, Option<listing::Widened>)> {
+        let model_pass = model.pass();
+        if budget.is_some_and(|b| b.exceeded(model_pass, effort)) {
+            effort.refuse(effort::Refusal::Allowance);
+            return None;
+        }
         let (scaled, reduced, common) = evaluation.parts();
         effort.unrefused();
-        let corrected = match Corrector::correct::<vast::Vast>(
+        let corrected = match Corrector::correct_with_budget::<vast::Vast>(
             model,
             (rows, steering),
             (scaled, reduced),
             effort,
+            budget,
         ) {
             Attempt::Held(corrected) => corrected,
             Attempt::Steering => return None,
@@ -457,14 +493,19 @@ impl Widening {
         }
 
         for shift in Widening::COARSER {
+            if budget.is_some_and(|b| b.exceeded(model_pass, effort)) {
+                effort.refuse(effort::Refusal::Allowance);
+                return None;
+            }
             let Some(grid) = evaluation.coarser(model, shift, effort) else {
                 continue;
             };
-            let Attempt::Held(corrected) = Corrector::correct::<wide::Wide>(
+            let Attempt::Held(corrected) = Corrector::correct_with_budget::<wide::Wide>(
                 model,
                 (rows, steering),
                 (&grid.scaled, &grid.reduced),
                 effort,
+                budget,
             ) else {
                 continue;
             };
@@ -670,7 +711,7 @@ pub(super) mod peeling {
     use crate::bound::correction::peeling_system as system;
     use crate::bound::{effort, kernel};
     use crate::index::{self, Key as _};
-    use crate::{model, slot};
+    use crate::{counter, model, slot};
 
     // One equation Σ_i a_ij δ_i = R_j per column j of the system, in the unknowns δ_i of the rows
     // those columns meet that may move. An equation left with one live unknown fixes it from the
@@ -769,13 +810,32 @@ pub(super) mod peeling {
         // unknown of which another step fixed is not checked on that second path: the caller
         // recomputes every reduced cost. `allowance` bounds the entry updates of both paths' kernels
         // together (`kernel::solve`).
+        #[cfg(test)]
         pub(crate) fn solve(
             self,
             (allowance, effort): (&mut u64, &mut effort::Effort),
         ) -> Option<(Deltas<I>, Torn)> {
-            let torn = self
-                .copied(effort)
-                .values(Tearing::On, (allowance, &mut *effort));
+            self.solve_with_budget((allowance, effort), (counter::Pass::over(0), None))
+        }
+
+        pub(crate) fn solve_with_budget(
+            self,
+            (allowance, effort): (&mut u64, &mut effort::Effort),
+            (model_pass, budget): (counter::Pass, Option<effort::Budget>),
+        ) -> Option<(Deltas<I>, Torn)> {
+            if budget.is_some_and(|b| b.exceeded(model_pass, effort)) {
+                effort.refuse(effort::Refusal::Allowance);
+                return None;
+            }
+            let torn = self.copied(effort).values(
+                Tearing::On,
+                (allowance, &mut *effort),
+                (model_pass, budget),
+            );
+            if budget.is_some_and(|b| b.exceeded(model_pass, effort)) {
+                effort.refuse(effort::Refusal::Allowance);
+                return None;
+            }
             let ended = match torn
                 .as_ref()
                 .map(|values| self.equations.satisfied(values, effort))
@@ -786,9 +846,17 @@ pub(super) mod peeling {
             };
             let values = match torn {
                 Some(values) if ended == Torn::Kept => values,
-                _ => self
-                    .copied(effort)
-                    .values(Tearing::Off, (allowance, effort))?,
+                _ => {
+                    if budget.is_some_and(|b| b.exceeded(model_pass, effort)) {
+                        effort.refuse(effort::Refusal::Allowance);
+                        return None;
+                    }
+                    self.copied(effort).values(
+                        Tearing::Off,
+                        (allowance, effort),
+                        (model_pass, budget),
+                    )?
+                }
             };
 
             Some((
@@ -822,13 +890,18 @@ pub(super) mod peeling {
             mut self,
             tearing: Tearing,
             (allowance, effort): (&mut u64, &mut effort::Effort),
+            (model_pass, budget): (counter::Pass, Option<effort::Budget>),
         ) -> Option<index::Vec<system::UnknownId, integer::Fraction<I>>> {
-            let (forward, backward) = self.peel(tearing, effort)?;
+            let (forward, backward) = self.peel(tearing, effort, (model_pass, budget))?;
             let mut values = index::Vec::new();
             values.fill(self.unknowns.count(), integer::Fraction::ZERO);
 
             for &step in &forward {
                 *values.get_mut(step.unknown)? = self.equations.fixed(step, &values, effort)?;
+            }
+            if budget.is_some_and(|b| b.exceeded(model_pass, effort)) {
+                effort.refuse(effort::Refusal::Allowance);
+                return None;
             }
             self.kernel(&mut values, (allowance, effort))?;
             for &step in backward.iter().rev() {
@@ -846,6 +919,7 @@ pub(super) mod peeling {
             &mut self,
             tearing: Tearing,
             effort: &mut effort::Effort,
+            (model_pass, budget): (counter::Pass, Option<effort::Budget>),
         ) -> Option<(Vec<system::Step>, Vec<system::Step>)> {
             effort.scanned(self.lists());
             let mut forward = Vec::new();
@@ -865,7 +939,13 @@ pub(super) mod peeling {
                 .collect();
             unknowns.reverse();
 
+            let mut steps = 0_u32;
             loop {
+                if (steps & 63) == 0 && budget.is_some_and(|b| b.exceeded(model_pass, effort)) {
+                    effort.refuse(effort::Refusal::Allowance);
+                    return None;
+                }
+                steps = steps.wrapping_add(1);
                 effort.scanned(1);
                 if let Some(equation) = equations.pop() {
                     let state = self.equation_states.get(equation)?;
@@ -887,6 +967,10 @@ pub(super) mod peeling {
                     self.remove_equation(equation, &mut unknowns, effort)?;
                     backward.push(system::Step { equation, unknown });
                 } else if let (Tearing::On, Some(unknown)) = (tearing, self.tear(effort)?) {
+                    if budget.is_some_and(|b| b.exceeded(model_pass, effort)) {
+                        effort.refuse(effort::Refusal::Allowance);
+                        return None;
+                    }
                     self.remove_unknown(unknown, &mut equations, effort)?;
                 } else {
                     return Some((forward, backward));
