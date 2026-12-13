@@ -342,16 +342,16 @@ pub struct TreeCutSettings {
 impl Default for TreeCutSettings {
     fn default() -> Self {
         Self {
-            bound_distance_horizon_ppm: 500_000,
+            bound_distance_horizon_ppm: 50_000,
             min_activation_weight_ppm: 50_000,
             backoff_scale: PositiveCount::new(2),
             max_backoff_stride: PositiveCount::new(64),
             ema_alpha_ppm: 250_000,
             min_ema_efficacy_ppm: 100,
-            work_share_ppm: 125_000,
+            work_share_ppm: 62_500,
             work_share_floor_sub_ticks: clock::DetClock::work_units_to_sub_ticks(16_384),
-            max_row_growth_milli: PositiveCount::new(2_000),
-            max_nnz_growth_milli: PositiveCount::new(2_500),
+            max_row_growth_milli: PositiveCount::new(1_400),
+            max_nnz_growth_milli: PositiveCount::new(1_600),
             dense_row_nnz_pivot: PositiveCount::new(64),
         }
     }
@@ -416,18 +416,18 @@ impl CutSettings {
                 settings.gomory.candidates = PositiveCount::new(24);
                 settings.cglp.max_disjunctions = PositiveCount::new(2);
                 settings.knapsack.max_dp_cover = PositiveCount::new(16);
-                tree.bound_distance_horizon_ppm = 350_000;
+                tree.bound_distance_horizon_ppm = 25_000;
                 tree.backoff_scale = PositiveCount::new(1);
-                tree.work_share_ppm = 100_000;
+                tree.work_share_ppm = 40_000;
             }
             policy::CutStrategy::Balanced => {}
             policy::CutStrategy::Aggressive => {
                 settings.gomory.candidates = PositiveCount::new(128);
                 settings.cglp.max_disjunctions = PositiveCount::new(16);
                 settings.knapsack.max_dp_cover = PositiveCount::new(384);
-                tree.bound_distance_horizon_ppm = 750_000;
+                tree.bound_distance_horizon_ppm = 100_000;
                 tree.backoff_scale = PositiveCount::new(3);
-                tree.work_share_ppm = 200_000;
+                tree.work_share_ppm = 125_000;
             }
         }
         settings.tree = tree;

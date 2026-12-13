@@ -48,8 +48,6 @@ use crate::policy;
 use crate::search;
 use crate::search::node_tasks;
 
-const PRE_LP_SUBLINEAR_PIVOT_WU: u64 = 32_768;
-
 /// Canonical pre-LP primal stages, executed in declaration order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum PreLpStage {
@@ -199,18 +197,14 @@ impl BeforeLpGate {
         let nnz = u64::try_from(km.total_nnz()).unwrap_or(u64::MAX);
         let stages = PreLpStage::CANONICAL.map(|stage| PreLpStagePlan {
             stage,
-            limit_sub_ticks: smooth_sublinear_stage_sub_ticks(
-                stage.limit(gate_policy).sub_ticks(nnz, integers),
-            ),
+            limit_sub_ticks: stage.limit(gate_policy).sub_ticks(nnz, integers).max(1),
         });
         let race_workers = available_workers
             .min(usize::from(gate_policy.max_race_workers.get()))
             .max(1);
 
         GateDecision::Run(PreLpPlan {
-            propagation_sub_ticks: smooth_sublinear_stage_sub_ticks(
-                gate_policy.propagation.sub_ticks(nnz, integers),
-            ),
+            propagation_sub_ticks: gate_policy.propagation.sub_ticks(nnz, integers).max(1),
             stages,
             race_workers,
         })
@@ -332,25 +326,6 @@ impl BeforeLpGate {
 
         Ok(BeforeLpOutcome::empty(ledger, delta, implied_fixings))
     }
-}
-
-/// Concave strictly continuous sub-tick damping above `PRE_LP_SUBLINEAR_PIVOT_WU`:
-/// identity (`f(x) = x`) up to `pivot`, then `pivot + sqrt(pivot^2 + 2*pivot*(x - pivot)) - pivot`,
-/// which is `C^1`-continuous (`f'(pivot) = 1`, zero jump at `pivot + 1`), bounded by `<= raw`,
-/// and asymptotically `O(sqrt(raw))` for large `nnz` models.
-fn smooth_sublinear_stage_sub_ticks(raw_sub_ticks: u64) -> u64 {
-    let pivot =
-        u128::from(clock::DetClock::work_units_to_sub_ticks(PRE_LP_SUBLINEAR_PIVOT_WU).max(1));
-    let raw = u128::from(raw_sub_ticks.max(1));
-    if raw <= pivot {
-        return raw as u64;
-    }
-    let excess = raw.saturating_sub(pivot);
-    let radicand = pivot
-        .saturating_mul(pivot)
-        .saturating_add(pivot.saturating_mul(excess).saturating_mul(2));
-    let damped = radicand.isqrt().saturating_sub(pivot);
-    u64::try_from(pivot.saturating_add(damped)).unwrap_or(u64::MAX)
 }
 
 /// Remaining outer (root stage) cap after `pipeline_spent`. The root stage cap is a policy
@@ -1331,37 +1306,7 @@ mod tests {
     }
 
     #[test]
-    fn large_nnz_damping_is_continuous_sublinear_and_seeds_search_regime() {
-        let pivot = clock::DetClock::work_units_to_sub_ticks(super::PRE_LP_SUBLINEAR_PIVOT_WU);
-        // Zero discontinuity at pivot + 1 and never inflates above raw.
-        let at_pivot = super::smooth_sublinear_stage_sub_ticks(pivot);
-        let at_pivot_plus_one = super::smooth_sublinear_stage_sub_ticks(pivot.saturating_add(1));
-        assert_eq!(at_pivot, pivot);
-        assert!(at_pivot_plus_one.saturating_sub(at_pivot) <= 1);
-        let mut prev_damped = 0_u64;
-        for raw in [
-            1_u64,
-            pivot / 2,
-            pivot.saturating_sub(1),
-            pivot,
-            pivot.saturating_add(1),
-            pivot.saturating_mul(5) / 4,
-            pivot.saturating_mul(2),
-            pivot.saturating_mul(8),
-            pivot.saturating_mul(64),
-            pivot.saturating_mul(512),
-        ] {
-            let damped = super::smooth_sublinear_stage_sub_ticks(raw);
-            assert!(damped <= raw, "raw={raw}: damping must never exceed raw");
-            assert!(damped >= prev_damped, "raw={raw}: damping must be monotone");
-            prev_damped = damped;
-        }
-        assert!(
-            super::smooth_sublinear_stage_sub_ticks(pivot.saturating_mul(64))
-                < pivot.saturating_mul(16),
-            "large inputs must remain strictly sublinear"
-        );
-
+    fn before_lp_plan_scales_monotonically_with_nnz_and_seeds_search_regime() {
         let mut prev_walk = 0_u64;
         for scale in [16_usize, 64, 256, 1_024, 4_096] {
             let km = model::Model::from_problem(&cover_model(

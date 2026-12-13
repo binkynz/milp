@@ -927,7 +927,7 @@ mod tests {
         );
 
         let (ti, tn) = (
-            number::Rational::new(1_000_000_000_005_i128, 10_000_000_000_i128).expect("i"),
+            number::Rational::new(1_000_000_000_050_i128, 10_000_000_000_i128).expect("i"),
             number::Rational::new(1_000_000_000_001_i128, 10_000_000_000_i128).expect("n"),
         );
         assert!(

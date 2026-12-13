@@ -393,6 +393,11 @@ impl BarrierRunner {
             heur_ledger_rev: input.coord.heur_ledger_rev,
             search_regime: input.search_regime,
             topology,
+            num_workers: self.num_workers(),
+            remaining_work_sub_ticks: search::remaining_work_sub_ticks(
+                input.mip_policy,
+                input.global_clock,
+            ),
             root_primals: input.coord.last_primals.clone(),
             frac_snapshot: input.coord.last_frac_snapshot.clone(),
             nodes_explored: input.metrics.nodes_processed(),

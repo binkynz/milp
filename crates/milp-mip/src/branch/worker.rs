@@ -366,6 +366,8 @@ pub struct LiveNodeDiveRequest<'a> {
     pub arm: ledger::DiveArm,
     /// Deterministic `DetClock` sub-tick budget granted by [`crate::heur::scheduler::HeurScheduler`].
     pub budget_sub_ticks: u64,
+    /// Optional remaining global work budget stop cap (`DetClock::push_bounded_frame_sub_ticks`).
+    pub stop_sub_ticks: Option<u64>,
     /// Cooperative cancellation flag.
     pub cancel: Option<&'a AtomicBool>,
 }
@@ -700,7 +702,7 @@ impl WorkerState {
         let mut frame = self
             .runtime
             .clock
-            .push_frame_sub_ticks(req.budget_sub_ticks);
+            .push_bounded_frame_sub_ticks(req.budget_sub_ticks, req.stop_sub_ticks);
         let mut local_synced_len = self.active_path.lp_trail_synced_len;
         if replay_mode == NodeReplayMode::ReplayFromRoot {
             let start_delta = self
@@ -3198,6 +3200,7 @@ mod tests {
                 incumbent_f64: None,
                 arm: crate::heur::ledger::DiveArm::Fractional,
                 budget_sub_ticks: clock::DetClock::work_units_to_sub_ticks(65_536),
+                stop_sub_ticks: None,
                 cancel: None,
             })
             .expect("live dive ok");
@@ -3292,6 +3295,7 @@ mod tests {
                 incumbent_f64: None,
                 arm: crate::heur::ledger::DiveArm::Fractional,
                 budget_sub_ticks: clock::DetClock::work_units_to_sub_ticks(65_536),
+                stop_sub_ticks: None,
                 cancel: None,
             })
             .expect("mixed-integer live dive ok");
@@ -3388,6 +3392,7 @@ mod tests {
                 incumbent_f64: None,
                 arm: crate::heur::ledger::DiveArm::Fractional,
                 budget_sub_ticks: clock::DetClock::work_units_to_sub_ticks(65_536),
+                stop_sub_ticks: None,
                 cancel: None,
             })
             .expect("replay live dive ok");
@@ -3471,6 +3476,7 @@ mod tests {
                 incumbent_f64: None,
                 arm: crate::heur::ledger::DiveArm::Fractional,
                 budget_sub_ticks: wu(budget_wu),
+                stop_sub_ticks: None,
                 cancel: None,
             })
             .expect("dive ok")

@@ -22,15 +22,16 @@ use crate::heur::{self, ledger};
 use crate::kernel::{metrics, regime};
 use crate::policy;
 
-const DEFAULT_STD_LP_SHARE_MIN: f64 = 0.0625;
-const DEFAULT_STD_LP_SHARE_MAX: f64 = 0.22;
-const DEFAULT_LNS_LP_SHARE_MIN: f64 = 0.12;
-const DEFAULT_LNS_LP_SHARE_MAX: f64 = 0.25;
+const DEFAULT_STD_LP_SHARE_MIN: f64 = 0.05;
+const DEFAULT_STD_LP_SHARE_MAX: f64 = 0.14;
+const DEFAULT_LNS_LP_SHARE_MIN: f64 = 0.08;
+const DEFAULT_LNS_LP_SHARE_MAX: f64 = 0.18;
 const DEFAULT_STD_INIT_WU: u64 = 16_384;
 const DEFAULT_LNS_INIT_WU: u64 = 262_144;
-const DEFAULT_LIVE_DIVE_LP_SHARE: f64 = 0.125;
-const DEFAULT_LIVE_DIVE_MIN_WU: u64 = 2_048;
-const DEFAULT_LIVE_DIVE_MAX_WU: u64 = 65_536;
+const DEFAULT_LIVE_DIVE_LP_SHARE: f64 = 0.06;
+const DEFAULT_LIVE_DIVE_MIN_WU: u64 = 4_096;
+const DEFAULT_LIVE_DIVE_MAX_WU: u64 = 32_768;
+const DEFAULT_LIVE_DIVE_WARMUP_NODE_LP_WU: u64 = 32_768;
 const DEFAULT_ROI_EMA_ALPHA: f64 = 0.30;
 const DEFAULT_GAP_DECAY_RATE: f64 = 1.50;
 const DEFAULT_ROI_PRIOR: f64 = 0.20;
@@ -583,7 +584,18 @@ impl HeurScheduler {
 
         let role_weight = match elig {
             RuleEligibility::Constructive => {
-                0.45 + 0.35 * w.primal_urgency + 0.25 * w.primal_weight
+                let fast_prior = if acc.calls == 0
+                    && matches!(
+                        rule,
+                        ledger::RuleFamily::DepGraph
+                            | ledger::RuleFamily::IntervalSweep
+                            | ledger::RuleFamily::SetCover
+                    ) {
+                    0.60
+                } else {
+                    1.0
+                };
+                fast_prior * (0.55 + 0.45 * w.primal_urgency + 0.30 * w.primal_weight)
             }
             RuleEligibility::Discovery => {
                 let gap_decay = if regime.incumbent_state().is_absent() {
@@ -591,7 +603,7 @@ impl HeurScheduler {
                 } else {
                     (-self.config.gap_decay_rate * (1.0 - w.normalized_gap)).exp()
                 };
-                (0.55 + 0.55 * w.primal_urgency + 0.30 * w.primal_weight) * gap_decay
+                (0.45 + 0.40 * w.primal_urgency + 0.25 * w.primal_weight) * gap_decay
             }
             RuleEligibility::Improvement => {
                 if regime.incumbent_state().is_absent() {
@@ -610,7 +622,7 @@ impl HeurScheduler {
             ((acc.successes.saturating_add(1)) as f64) / ((acc.calls.saturating_add(2)) as f64);
         let cost_wu = clock::DetClock::sub_ticks_to_work_units(ctx.expected_cost_sub_ticks.max(1))
             .max(1) as f64;
-        let cost_norm = 1.0 / (1.0 + 0.05 * cost_wu.log2().max(1.0));
+        let cost_norm = 1.0 / (1.0 + 0.18 * (cost_wu / 1024.0).max(1.0).log2());
         let base_roi = (0.65 * acc.ema_roi + 0.35 * laplace_rate + explore_bonus) * cost_norm;
 
         let max_shift = match rule.lns_class() {
@@ -761,7 +773,11 @@ impl HeurScheduler {
         regime: &regime::SearchRegime,
         heur_policy: &policy::HeurPolicy,
     ) -> Option<LiveDiveGrant> {
-        if heur_policy.enabled.is_off() || regime.is_gap_closed() {
+        if heur_policy.enabled.is_off()
+            || regime.is_gap_closed()
+            || node_lp_sub_ticks
+                < clock::DetClock::work_units_to_sub_ticks(DEFAULT_LIVE_DIVE_WARMUP_NODE_LP_WU)
+        {
             return None;
         }
         let w = regime.steering();
@@ -808,7 +824,7 @@ impl HeurScheduler {
         }
         let (arm, _) = best_arm?;
         let slot = ledger::RuleFamily::Dive(arm).slot();
-        let miss_shift = self.live_dive_account(arm).consecutive_misses.min(3);
+        let miss_shift = self.live_dive_account(arm).consecutive_misses.min(4);
         let min_cost = self
             .config
             .live_dive_min_sub_ticks

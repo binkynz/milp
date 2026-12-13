@@ -281,6 +281,8 @@ pub(crate) struct EpochSharedView {
     pub(crate) heur_ledger_rev: u64,
     pub(crate) search_regime: regime::SearchRegime,
     pub(crate) topology: worker::ExecutionTopology,
+    pub(crate) num_workers: usize,
+    pub(crate) remaining_work_sub_ticks: Option<u64>,
     pub(crate) root_primals: Option<Arc<Vec<f64>>>,
     pub(crate) frac_snapshot: Option<Arc<FractionalNodeSnapshot>>,
     pub(crate) nodes_explored: u64,
@@ -603,13 +605,22 @@ pub(crate) fn execute_worker_assignment(
                         && view.mip_policy.cert.mode != policy::CertifiedMode::Vipr
                         && let Some(ref node_primals) = last_primals
                     {
+                        let live_stop_cap = view.remaining_work_sub_ticks.map(|r| {
+                            r.saturating_sub(
+                                slot.state
+                                    .runtime
+                                    .clock
+                                    .spent_sub_ticks()
+                                    .saturating_sub(batch_start),
+                            )
+                        });
                         let live_out = maybe_run_live_node_dive(
                             slot,
                             view,
                             &spec,
-                            &node,
-                            node_primals,
+                            (&node, node_primals),
                             &mut live_sched,
+                            live_stop_cap,
                             cancel,
                         )?;
                         heur_ledger.merge_barrier_delta(&live_out.ledger);
@@ -755,7 +766,7 @@ fn build_worker_live_scheduler(
     view: &EpochSharedView,
 ) -> scheduler::HeurScheduler {
     let search_regime = live_dive_regime(view, slot);
-    let num_workers = usize::from(view.mip_policy.execution.workers.get()).max(1);
+    let num_workers = view.num_workers.max(1);
 
     scheduler::HeurScheduler::from_ledger_and_metrics(
         scheduler::SchedulerSeed {
@@ -776,15 +787,19 @@ fn maybe_run_live_node_dive(
     slot: &mut WorkerSlot,
     view: &EpochSharedView,
     spec: &worker::NodeRunSpec<'_>,
-    node: &store::StoredNode,
-    node_primals: &[f64],
+    node_state: (&store::StoredNode, &[f64]),
     live_sched: &mut scheduler::HeurScheduler,
+    stop_sub_ticks: Option<u64>,
     cancel: Option<&clock::CancelToken>,
 ) -> Result<TreeHeurOutput, search::SearchError> {
+    let (node, node_primals) = node_state;
     let mut out = TreeHeurOutput {
         ledger: heur::HeuristicLedger::new(),
         candidates: Vec::new(),
     };
+    if stop_sub_ticks == Some(0) {
+        return Ok(out);
+    }
     let node_lp_sub = cumulative_node_lp_sub(slot, view);
     let dual_bound = global_dual_bound_for_live_dive(view);
     let search_regime = live_dive_regime(view, slot);
@@ -815,6 +830,7 @@ fn maybe_run_live_node_dive(
         incumbent_f64: inc_f64.as_deref(),
         arm: grant.arm,
         budget_sub_ticks: grant.budget_sub_ticks,
+        stop_sub_ticks,
         cancel: cancel.map(clock::CancelToken::as_atomic),
     })?;
 
@@ -1450,12 +1466,16 @@ fn run_tree_heur_pass(
     let selected_rule = ledger::rule_for_slot(heur_slot);
     let selected_slice = selected_rule.as_ref().map(std::slice::from_ref);
     let comp_headroom = tree_comp_headroom(view, &slot.heur_suite);
+    let unclipped = budget_sub_ticks.saturating_add(comp_headroom);
+    if unclipped == 0 || view.remaining_work_sub_ticks == Some(0) {
+        return Ok(out);
+    }
     let t0 = slot.state.runtime.clock.spent_sub_ticks();
     let mut h_frame = slot
         .state
         .runtime
         .clock
-        .push_frame_sub_ticks(budget_sub_ticks.saturating_add(comp_headroom));
+        .push_bounded_frame_sub_ticks(unclipped, view.remaining_work_sub_ticks);
     let req = suite::SuiteStageRequest {
         stage: heur::ExecutionStage::Tree,
         model: &view.ctx.problems.kernel_model,
@@ -2069,6 +2089,8 @@ mod tests {
             heur_ledger_rev: 1,
             search_regime: crate::kernel::regime::SearchRegime::default(),
             topology: worker::ExecutionTopology::SingleWorker,
+            num_workers: 1,
+            remaining_work_sub_ticks: None,
             root_primals: None,
             frac_snapshot: None,
             nodes_explored: 0,
@@ -2172,6 +2194,8 @@ mod tests {
             heur_ledger_rev: 1,
             search_regime: crate::kernel::regime::SearchRegime::default(),
             topology: worker::ExecutionTopology::SingleWorker,
+            num_workers: 1,
+            remaining_work_sub_ticks: None,
             root_primals: None,
             frac_snapshot: None,
             nodes_explored: 1,
@@ -2322,6 +2346,8 @@ mod tests {
             heur_ledger_rev: 1,
             search_regime: crate::kernel::regime::SearchRegime::default(),
             topology: worker::ExecutionTopology::SingleWorker,
+            num_workers: 1,
+            remaining_work_sub_ticks: None,
             root_primals: None,
             frac_snapshot: None,
             nodes_explored: 0,
@@ -2462,6 +2488,8 @@ mod tests {
             heur_ledger_rev: 1,
             search_regime: crate::kernel::regime::SearchRegime::default(),
             topology: worker::ExecutionTopology::SingleWorker,
+            num_workers: 1,
+            remaining_work_sub_ticks: None,
             root_primals: None,
             frac_snapshot: None,
             nodes_explored: 0,
@@ -2561,6 +2589,8 @@ mod tests {
             heur_ledger_rev: 1,
             search_regime: crate::kernel::regime::SearchRegime::default(),
             topology: worker::ExecutionTopology::SingleWorker,
+            num_workers: 1,
+            remaining_work_sub_ticks: None,
             root_primals: None,
             frac_snapshot: None,
             nodes_explored: 0,
@@ -2629,6 +2659,8 @@ mod tests {
             heur_ledger_rev: 1,
             search_regime: crate::kernel::regime::SearchRegime::default(),
             topology: worker::ExecutionTopology::SingleWorker,
+            num_workers: 1,
+            remaining_work_sub_ticks: None,
             root_primals: None,
             frac_snapshot: None,
             nodes_explored: 16,
@@ -2765,6 +2797,8 @@ mod tests {
             heur_ledger_rev: 1,
             search_regime: crate::kernel::regime::SearchRegime::default(),
             topology: worker::ExecutionTopology::SingleWorker,
+            num_workers: 1,
+            remaining_work_sub_ticks: None,
             root_primals: None,
             frac_snapshot: None,
             nodes_explored: 4,
@@ -2904,6 +2938,8 @@ mod tests {
             heur_ledger_rev: 1,
             search_regime: crate::kernel::regime::SearchRegime::default(),
             topology: worker::ExecutionTopology::SingleWorker,
+            num_workers: 1,
+            remaining_work_sub_ticks: None,
             root_primals: None,
             frac_snapshot: Some(Arc::new(super::FractionalNodeSnapshot {
                 depth: 0,
@@ -3000,6 +3036,8 @@ mod tests {
             heur_ledger_rev: 1,
             search_regime: crate::kernel::regime::SearchRegime::default(),
             topology: worker::ExecutionTopology::Parallel,
+            num_workers: 2,
+            remaining_work_sub_ticks: None,
             root_primals: None,
             frac_snapshot: None,
             nodes_explored: 4,
@@ -3106,6 +3144,8 @@ mod tests {
                 heur_ledger_rev: 2,
                 search_regime: crate::kernel::regime::SearchRegime::default(),
                 topology: topo,
+                num_workers: usize::from(workers_u16),
+                remaining_work_sub_ticks: None,
                 root_primals: None,
                 frac_snapshot: None,
                 nodes_explored: 50,
