@@ -13,12 +13,11 @@
 
 use std::sync::atomic::AtomicBool;
 
-use num_bigint::BigInt;
 use num_rational::BigRational;
-use num_traits::{Signed as _, ToPrimitive as _, Zero as _};
+use num_traits::Signed as _;
 
-use milp_core::{clock, domain};
-use milp_exact::{integer, rational};
+use milp_core::clock;
+use milp_exact::rational;
 use milp_simplex::{policy as simplex_policy, solve as simplex_solve};
 
 use crate::lp;
@@ -48,7 +47,7 @@ pub(crate) fn ray(
         .iter()
         .map(|row| lp::session::MirrorRow {
             terms: row.terms.clone(),
-            range: row.range.map(cone_range),
+            range: row.range.map(milp_core::domain::Range::recession),
             scale: row.scale.clone(),
         })
         .collect();
@@ -111,33 +110,8 @@ pub(crate) fn ray(
         return None;
     }
 
-    lp::session::validate_steps_mirror(mirror, integral(&values)?)
-}
-
-// The cone's side of a row range: each finite side at zero, an open side left open.
-fn cone_range(range: domain::Range) -> domain::Range {
-    match range {
-        domain::Range::Equal(_) | domain::Range::Between(_) => domain::Range::Equal(0),
-        domain::Range::AtLeast(_) => domain::Range::AtLeast(0),
-        domain::Range::AtMost(_) => domain::Range::AtMost(0),
-    }
-}
-
-// The smallest integral multiple of `values`; `None` if it is zero or an entry leaves `i128`.
-fn integral(values: &[BigRational]) -> Option<Vec<i128>> {
-    let common = rational::Rational::common_denom(values.iter());
-    let scaled: Vec<BigInt> = values
-        .iter()
-        .map(|value| rational::Rational::scale_to(value, &common))
-        .collect();
-    let divisor = scaled.iter().fold(BigInt::zero(), |acc, value| {
-        integer::gcd_bigint(&acc, value)
-    });
-    if divisor.is_zero() {
-        return None;
-    }
-    scaled
-        .iter()
-        .map(|value| (value / &divisor).to_i128())
-        .collect()
+    lp::session::validate_steps_mirror(
+        mirror,
+        rational::Rational::scale_to_primitive_i128(&values)?,
+    )
 }

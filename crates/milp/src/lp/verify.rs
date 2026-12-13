@@ -456,20 +456,24 @@ pub(crate) fn verify_or_polish_optimal(
         .with_bound(simplex_policy::BoundEvaluationPolicy::Asked);
         let outcome = polish_sess.solve_with_clock(req, cancel, work_clock);
         if let Ok(simplex_solve::Outcome::Optimal(view)) = outcome {
-            if has_free_side
+            let confirmed_free_ray = if has_free_side
+                && view.vertex_confirmation()
+                    == simplex_solve::solution::VertexConfirmation::Confirmed
                 && let Some(mirror) = ctx.mirror
-                && let Some(ray) = lp::session::extract_unbounded_ray_mirror(mirror, &view)
             {
-                let _ = view;
-                extra_pivots = extra_pivots.saturating_add(polish_sess.counters().pivots);
-                return Ok(VerifiedBasis::Unbounded { ray, extra_pivots });
-            }
+                lp::session::extract_unbounded_ray_mirror(mirror, &view)
+            } else {
+                None
+            };
             let _ = view;
             extra_pivots = extra_pivots.saturating_add(polish_sess.counters().pivots);
             let keep_snap = polish_sess.basis(simplex_session::basis::Weights::Keep);
             if let Some(reconstructed) =
                 reconstruct_basis_exact(&ctx.target, &polish_sess, &keep_snap, cancel)
             {
+                if let Some(ray) = confirmed_free_ray {
+                    return Ok(VerifiedBasis::Unbounded { ray, extra_pivots });
+                }
                 let _ = sess.load(&keep_snap);
                 return Ok(VerifiedBasis::Optimal {
                     reconstructed: Box::new(reconstructed),
