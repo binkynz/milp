@@ -5898,7 +5898,6 @@ pub(super) mod whole_weights {
         let mut fresh = pricing::Pricing::new(
             (scaling.rows(), scaling.structurals()),
             (policy::Devex::Off, policy::Chuzr::Gauged),
-            policy::WIDE_ASPECT_RATIO,
         );
         assert_eq!(fresh.load(kept.weights()), pricing::Coverage::None);
 
@@ -5976,7 +5975,6 @@ pub(super) mod whole_weights {
         let mut pricing = pricing::Pricing::new(
             (scaling.rows(), scaling.structurals()),
             (policy::Devex::Off, policy::Chuzr::Ranked),
-            tolerances.wide_aspect_ratio,
         );
         // Start with drifted weights: row 0 has artificially tiny weight (score 4/0.1 = 40), row 1 has
         // weight 1 (score 4), row 2 has artificially huge weight (score 4/100 = 0.04).

@@ -45,7 +45,6 @@ impl Basis {
             pricing: pricing::Pricing::new(
                 (scaling.rows(), scaling.structurals()),
                 (policy.pricing.devex, policy.pricing.chuzr),
-                policy.pricing.wide_aspect_ratio,
             ),
             recompute: recompute::Recompute::new(scaling.rows()),
             fallback: fallback::Fallback::Empty,

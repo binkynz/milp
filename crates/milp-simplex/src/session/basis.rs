@@ -861,6 +861,14 @@ pub mod crossover {
             self.phase = Phase::Seed(arm);
         }
 
+        /// Recalls `incumbent` and backs off the hold countdown before the next candidate probe.
+        pub(crate) fn recall_with_backoff(&mut self, incumbent: A) {
+            self.state.incumbent = incumbent;
+            let next_shifts = self.state.hold_shifts.saturating_add(1).min(16);
+            self.state.hold_shifts = next_shifts;
+            self.enter_hold_or_probe(incumbent, next_shifts);
+        }
+
         /// Cancels a pending probe before execution and backs off the incumbent hold countdown.
         pub(crate) fn defer_probe(&mut self) {
             if matches!(self.phase, Phase::Probe { .. }) {

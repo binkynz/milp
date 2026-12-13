@@ -117,8 +117,8 @@ pub struct PricingPolicy {
     /// Factor discrepancy between a Devex weight and its framework value that triggers a
     /// framework reset.
     pub devex_reset: f64,
-    /// Structural-to-row aspect ratio above which adaptive Devex crossover locks exact DSE instead
-    /// of switching to Devex on wide matrices.
+    /// Structural-to-row aspect ratio above which dual pricing switches to wide-matrix
+    /// column/row selection thresholds.
     pub wide_aspect_ratio: u32,
 }
 
