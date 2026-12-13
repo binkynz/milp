@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use num_bigint::BigInt;
 use num_rational::BigRational;
-use num_traits::{One as _, ToPrimitive as _, Zero as _};
+use num_traits::{One as _, Signed as _, ToPrimitive as _, Zero as _};
 
 use milp_core::{clock, domain, scale};
 use milp_exact::{integer, number, rational as exact_rational};
@@ -250,26 +250,15 @@ impl LpSolver {
             }
         }
 
-        let mut budget = match opts.pivot_limit {
-            Some(p) => simplex_solve::Budget::new(simplex_solve::Pivots::new(p)),
-            None => simplex_solve::Budget::new(simplex_solve::Pivots::new(u32::MAX)),
+        let mut call_budget = CallBudget::from_options(opts);
+        let Some(budget) = call_budget.remaining_budget() else {
+            return Ok(lp::LpSolution::unsolved_with_stop(
+                outcome::StopReason::WorkLimit,
+                None,
+                self.pivots(),
+                self.work_units(),
+            ));
         };
-        if let Some(work_units) = opts.work_limit {
-            let total_cap = clock::DetClock::work_units_to_sub_ticks(work_units.get());
-            let remaining = total_cap.saturating_sub(work_clock.spent_sub_ticks());
-            if remaining == 0 {
-                self.work_sub_ticks = self
-                    .work_sub_ticks
-                    .saturating_add(work_clock.spent_sub_ticks());
-                return Ok(lp::LpSolution::unsolved_with_stop(
-                    outcome::StopReason::WorkLimit,
-                    None,
-                    self.pivots(),
-                    self.work_units(),
-                ));
-            }
-            budget = budget.with_work(clock::QuantizedCap::from_sub_ticks(remaining));
-        }
 
         let mut req = simplex_solve::Request::new(budget)
             .with_bound(simplex_policy::BoundEvaluationPolicy::Direct);
@@ -279,29 +268,38 @@ impl LpSolver {
             req = req.with_cutoff(cutoff_i64);
         }
 
+        let pivots_before = self.session.counters().pivots;
         let outcome_raw = self
             .session
             .solve_with_clock(req, cancel_atomic, &mut work_clock)
             .map_err(lp::map_simplex_solve_err)?;
-        self.work_sub_ticks = self
-            .work_sub_ticks
-            .saturating_add(work_clock.spent_sub_ticks());
+        let solve_sub = work_clock.spent_sub_ticks();
+        call_budget.record_work(solve_sub);
+        self.work_sub_ticks = self.work_sub_ticks.saturating_add(solve_sub);
         let work_units = clock::DetClock::sub_ticks_to_work_units(self.work_sub_ticks);
-        // A recession LP, if one runs, gets what the work limit leaves.
-        let ray_budget = opts.work_limit.map_or(Some(budget), |work_units| {
-            let left = clock::DetClock::work_units_to_sub_ticks(work_units.get())
-                .saturating_sub(work_clock.spent_sub_ticks());
-            (left > 0).then(|| budget.with_work(clock::QuantizedCap::from_sub_ticks(left)))
-        });
 
-        match outcome_raw {
+        enum PostOptimal {
+            Unbounded(lp::LpRay),
+            Surrogate(lp::LpRay),
+            Finish(Option<exact::Rational>),
+        }
+
+        let post = match outcome_raw {
             simplex_solve::Outcome::Optimal(view) => {
                 let vertex_confirmation = view.vertex_confirmation();
-                let has_free_side = self
+                let safe_dual_bound = view.safe().ok().flatten().map(|s| {
+                    exact::Rational::from_number(
+                        self.objective
+                            .rescale
+                            .unscale(&number::Rational::from_value(s.value())),
+                    )
+                });
+                let has_steered_side = self
                     .prime_bounds
                     .iter()
-                    .any(|&(lo, hi)| lo.is_none() || hi.is_none());
-                let candidate_ray = if has_free_side {
+                    .any(|&(lo, hi)| lo.is_none() || hi.is_none())
+                    || view.row_ray_candidates().next().is_some();
+                let candidate_ray = if has_steered_side {
                     let mirror = MirrorView {
                         prime_bounds: &self.prime_bounds,
                         rows: &self.rows,
@@ -316,26 +314,29 @@ impl LpSolver {
                         clock::FamilyWeights::default(),
                     );
                     let ray = extract_unbounded_ray_mirror(&mirror, &view).or_else(|| {
-                        ray_budget
+                        call_budget
+                            .remaining_budget()
                             .filter(|_| lp::recession::rests_outward(&view))
-                            .and_then(|budget| {
+                            .and_then(|ray_b| {
                                 lp::recession::ray(
                                     &mirror,
                                     self.policy,
-                                    budget,
+                                    ray_b,
                                     cancel_atomic,
                                     &mut ray_clock,
                                 )
                             })
                     });
-                    self.work_sub_ticks = self
-                        .work_sub_ticks
-                        .saturating_add(ray_clock.spent_sub_ticks());
+                    let ray_sub = ray_clock.spent_sub_ticks();
+                    call_budget.record_work(ray_sub);
+                    self.work_sub_ticks = self.work_sub_ticks.saturating_add(ray_sub);
                     ray
                 } else {
                     None
                 };
                 let _ = view;
+                let solve_pivots = self.session.counters().pivots.saturating_sub(pivots_before);
+                call_budget.record_pivots(solve_pivots);
                 if let Some(ray) = candidate_ray {
                     let costs_min = self.costs_min_vec();
                     let target = lp::verify::VerifyTarget {
@@ -357,25 +358,16 @@ impl LpSolver {
                         )
                         .is_some();
                     if confirmed_primal {
-                        return Ok(self.unbounded_solution(ray));
+                        PostOptimal::Unbounded(ray)
+                    } else {
+                        PostOptimal::Surrogate(ray)
                     }
-                    let feas_budget = opts.work_limit.map_or(Some(budget), |limit| {
-                        let total = clock::DetClock::work_units_to_sub_ticks(limit.get());
-                        let spent_extra = self.work_sub_ticks.saturating_sub(
-                            self.work_sub_ticks
-                                .saturating_sub(work_clock.spent_sub_ticks()),
-                        );
-                        let _ = spent_extra;
-                        let left = total.saturating_sub(self.work_sub_ticks);
-                        (left > 0)
-                            .then(|| budget.with_work(clock::QuantizedCap::from_sub_ticks(left)))
-                    });
-                    return self.settle_surrogate_ray(ray, feas_budget, cancel_atomic);
+                } else {
+                    PostOptimal::Finish(safe_dual_bound)
                 }
-                self.finish_optimal(cancel_atomic)
             }
             simplex_solve::Outcome::Infeasible(farkas) => {
-                Ok(self.infeasible_solution(farkas, work_units))
+                return Ok(self.infeasible_solution(farkas, work_units));
             }
             simplex_solve::Outcome::Cutoff(safe) => {
                 let bound = exact::Rational::from_number(
@@ -383,7 +375,7 @@ impl LpSolver {
                         .rescale
                         .unscale(&number::Rational::from_value(safe.value())),
                 );
-                Ok(lp::LpSolution {
+                return Ok(lp::LpSolution {
                     status: lp::Status::Cutoff,
                     stop_reason: Some(outcome::StopReason::Completed),
                     objective: None,
@@ -396,7 +388,7 @@ impl LpSolver {
                     ray: None,
                     pivots: self.pivots(),
                     work_units,
-                })
+                });
             }
             simplex_solve::Outcome::Unsolved(unsolved) => {
                 let stop_reason = match unsolved.cause {
@@ -404,6 +396,38 @@ impl LpSolver {
                     simplex_solve::Cause::Cancelled => outcome::StopReason::Cancelled,
                     _ => outcome::StopReason::Aborted,
                 };
+                if stop_reason == outcome::StopReason::Aborted
+                    && self
+                        .prime_bounds
+                        .iter()
+                        .any(|&(lo, hi)| lo.is_none() || hi.is_none())
+                    && let Some(ray_b) = call_budget.remaining_budget()
+                {
+                    let mirror = MirrorView {
+                        prime_bounds: &self.prime_bounds,
+                        rows: &self.rows,
+                        objective: &self.objective,
+                        col_scales: &self.col_scales,
+                        col_ids: &self.col_ids,
+                    };
+                    let mut ray_clock = clock::DetClock::new(
+                        clock::WorkerId::MAIN,
+                        clock::FamilyWeights::default(),
+                    );
+                    let ray = lp::recession::ray(
+                        &mirror,
+                        self.policy,
+                        ray_b,
+                        cancel_atomic,
+                        &mut ray_clock,
+                    );
+                    let ray_sub = ray_clock.spent_sub_ticks();
+                    call_budget.record_work(ray_sub);
+                    self.work_sub_ticks = self.work_sub_ticks.saturating_add(ray_sub);
+                    if let Some(ray) = ray {
+                        return self.settle_surrogate_ray(ray, call_budget, cancel_atomic);
+                    }
+                }
                 let bound = unsolved.bound.map(|s| {
                     exact::Rational::from_number(
                         self.objective
@@ -411,7 +435,7 @@ impl LpSolver {
                             .unscale(&number::Rational::from_value(s.value())),
                     )
                 });
-                Ok(lp::LpSolution {
+                return Ok(lp::LpSolution {
                     status: lp::Status::Unsolved,
                     stop_reason: Some(stop_reason),
                     objective: None,
@@ -424,22 +448,34 @@ impl LpSolver {
                     ray: None,
                     pivots: self.pivots(),
                     work_units,
-                })
+                });
             }
-            _ => Ok(lp::LpSolution {
-                status: lp::Status::Unsolved,
-                stop_reason: Some(outcome::StopReason::Aborted),
-                objective: None,
-                safe_dual_bound: None,
-                primals: Vec::new(),
-                duals: Vec::new(),
-                reduced_costs: Vec::new(),
-                basis: Vec::new(),
-                farkas: None,
-                ray: None,
-                pivots: self.pivots(),
-                work_units,
-            }),
+            _ => {
+                return Ok(lp::LpSolution {
+                    status: lp::Status::Unsolved,
+                    stop_reason: Some(outcome::StopReason::Aborted),
+                    objective: None,
+                    safe_dual_bound: None,
+                    primals: Vec::new(),
+                    duals: Vec::new(),
+                    reduced_costs: Vec::new(),
+                    basis: Vec::new(),
+                    farkas: None,
+                    ray: None,
+                    pivots: self.pivots(),
+                    work_units,
+                });
+            }
+        };
+
+        match post {
+            PostOptimal::Unbounded(ray) => Ok(self.unbounded_solution(ray)),
+            PostOptimal::Surrogate(ray) => {
+                self.settle_surrogate_ray(ray, call_budget, cancel_atomic)
+            }
+            PostOptimal::Finish(safe_dual_bound) => {
+                self.finish_optimal(call_budget, safe_dual_bound, cancel_atomic)
+            }
         }
     }
 
@@ -892,6 +928,8 @@ impl LpSolver {
 
     fn finish_optimal(
         &mut self,
+        call_budget: CallBudget,
+        fallback_safe_bound: Option<exact::Rational>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<lp::LpSolution, lp::LpError> {
         let mut polish_clock =
@@ -915,6 +953,7 @@ impl LpSolver {
             },
             mirror: Some(&mirror),
             base_policy: self.policy,
+            budget: call_budget.remaining_budget(),
         };
         let verified = lp::verify::verify_or_polish_optimal(
             &polish_ctx,
@@ -943,6 +982,18 @@ impl LpSolver {
                     pivots: self.pivots(),
                     work_units: self.work_units(),
                 });
+            }
+            lp::verify::VerifiedBasis::Unsolved {
+                reason,
+                extra_pivots,
+            } => {
+                self.pivots_offset = self.pivots_offset.saturating_add(extra_pivots);
+                return Ok(lp::LpSolution::unsolved_with_stop(
+                    reason,
+                    fallback_safe_bound,
+                    self.pivots(),
+                    self.work_units(),
+                ));
             }
             lp::verify::VerifiedBasis::Optimal {
                 reconstructed,
@@ -1077,16 +1128,15 @@ impl LpSolver {
         let (raw_mults, margin) = lp::multiplier_to_rational(farkas);
         let mut unscaled_mults = Vec::with_capacity(raw_mults.len());
         for (srow, mult) in raw_mults {
-            if let Some(row_slot) = self.find_user_row(srow) {
+            if let Some(row_slot) = self.find_user_row(srow)
+                && let Ok(row_u32) = u32::try_from(row_slot)
+            {
                 let rs = self
                     .rows
                     .get(row_slot)
                     .map(|r| exact::Rational::from_number(r.scale.clone()))
                     .unwrap_or(exact::Rational::ONE);
-                unscaled_mults.push((
-                    lp::Row::from_slot(u32::try_from(row_slot).unwrap_or(u32::MAX)),
-                    mult * rs,
-                ));
+                unscaled_mults.push((lp::Row::from_slot(row_u32), mult * rs));
             }
         }
         lp::LpSolution {
@@ -1111,10 +1161,10 @@ impl LpSolver {
     fn settle_surrogate_ray(
         &mut self,
         ray: lp::LpRay,
-        feas_budget: Option<simplex_solve::Budget>,
+        mut call_budget: CallBudget,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<lp::LpSolution, lp::LpError> {
-        let Some(budget) = feas_budget else {
+        let Some(budget) = call_budget.remaining_budget() else {
             return Ok(lp::LpSolution::unsolved_with_stop(
                 outcome::StopReason::WorkLimit,
                 None,
@@ -1144,9 +1194,9 @@ impl LpSolver {
         let feas_out = feas_sess
             .solve_with_clock(req, cancel, &mut feas_clock)
             .map_err(lp::map_simplex_solve_err)?;
-        self.work_sub_ticks = self
-            .work_sub_ticks
-            .saturating_add(feas_clock.spent_sub_ticks());
+        let spent = feas_clock.spent_sub_ticks();
+        call_budget.record_work(spent);
+        self.work_sub_ticks = self.work_sub_ticks.saturating_add(spent);
 
         enum FeasPhase {
             ConfirmedOptimal,
@@ -1175,7 +1225,9 @@ impl LpSolver {
             }
             _ => FeasPhase::Stopped(outcome::StopReason::Aborted),
         };
-        let mut feas_pivots = feas_sess.counters().pivots;
+        let initial_feas_pivots = feas_sess.counters().pivots;
+        call_budget.record_pivots(initial_feas_pivots);
+        let mut feas_pivots = initial_feas_pivots;
 
         if matches!(
             phase,
@@ -1200,8 +1252,13 @@ impl LpSolver {
                 let feas_model = std::sync::Arc::new(feas_sess.model().clone());
                 for pass in simplex_policy::Polish::LADDER {
                     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        phase = FeasPhase::Stopped(outcome::StopReason::Cancelled);
                         break;
                     }
+                    let Some(pass_budget) = call_budget.remaining_budget() else {
+                        phase = FeasPhase::Stopped(outcome::StopReason::WorkLimit);
+                        break;
+                    };
                     let mut p_sess = simplex_session::Session::new(
                         std::sync::Arc::clone(&feas_model),
                         pass.apply(self.policy),
@@ -1211,14 +1268,18 @@ impl LpSolver {
                     {
                         continue;
                     }
+                    let pass_req = simplex_solve::Request::new(pass_budget)
+                        .with_bound(simplex_policy::BoundEvaluationPolicy::Direct);
                     let mut p_clk = clock::DetClock::new(
                         clock::WorkerId::MAIN,
                         clock::FamilyWeights::default(),
                     );
-                    let p_out = p_sess.solve_with_clock(req, cancel, &mut p_clk);
-                    self.work_sub_ticks =
-                        self.work_sub_ticks.saturating_add(p_clk.spent_sub_ticks());
+                    let p_out = p_sess.solve_with_clock(pass_req, cancel, &mut p_clk);
+                    let p_spent = p_clk.spent_sub_ticks();
+                    call_budget.record_work(p_spent);
+                    self.work_sub_ticks = self.work_sub_ticks.saturating_add(p_spent);
                     let mut done = false;
+                    let mut updated_optimal = false;
                     match p_out {
                         Ok(simplex_solve::Outcome::Infeasible(farkas)) => {
                             phase = FeasPhase::Infeasible(Box::new(
@@ -1240,17 +1301,31 @@ impl LpSolver {
                                 )
                                 .is_some()
                                 {
-                                    feas_pivots =
-                                        feas_pivots.saturating_add(p_sess.counters().pivots);
-                                    feas_sess = p_sess;
-                                    phase = FeasPhase::ConfirmedOptimal;
-                                    break;
+                                    updated_optimal = true;
                                 }
                             }
                         }
+                        Ok(simplex_solve::Outcome::Unsolved(unsolved)) => match unsolved.cause {
+                            simplex_solve::Cause::Cancelled => {
+                                phase = FeasPhase::Stopped(outcome::StopReason::Cancelled);
+                                done = true;
+                            }
+                            simplex_solve::Cause::Budget => {
+                                phase = FeasPhase::Stopped(outcome::StopReason::WorkLimit);
+                                done = true;
+                            }
+                            _ => {}
+                        },
                         _ => {}
                     }
-                    feas_pivots = feas_pivots.saturating_add(p_sess.counters().pivots);
+                    let p_pivots = p_sess.counters().pivots;
+                    call_budget.record_pivots(p_pivots);
+                    feas_pivots = feas_pivots.saturating_add(p_pivots);
+                    if updated_optimal {
+                        feas_sess = p_sess;
+                        phase = FeasPhase::ConfirmedOptimal;
+                        break;
+                    }
                     if done {
                         break;
                     }
@@ -1262,6 +1337,20 @@ impl LpSolver {
             FeasPhase::Infeasible(sol) => {
                 self.pivots_offset = self.pivots_offset.saturating_add(feas_pivots);
                 Ok(*sol)
+            }
+            FeasPhase::Stopped(outcome::StopReason::Aborted) => {
+                self.pivots_offset = self.pivots_offset.saturating_add(feas_pivots);
+                if let Some(shifted) =
+                    self.prove_lp_feasibility_along_ray(&ray, &mut call_budget, cancel)?
+                {
+                    return Ok(shifted);
+                }
+                Ok(lp::LpSolution::unsolved_with_stop(
+                    outcome::StopReason::Aborted,
+                    None,
+                    self.pivots(),
+                    self.work_units(),
+                ))
             }
             FeasPhase::Stopped(reason) => {
                 self.pivots_offset = self.pivots_offset.saturating_add(feas_pivots);
@@ -1285,6 +1374,7 @@ impl LpSolver {
                     },
                     mirror: None,
                     base_policy: self.policy,
+                    budget: call_budget.remaining_budget(),
                 };
                 let mut verify_clock =
                     clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
@@ -1294,15 +1384,25 @@ impl LpSolver {
                     cancel,
                     &mut verify_clock,
                 );
-                self.work_sub_ticks = self
-                    .work_sub_ticks
-                    .saturating_add(verify_clock.spent_sub_ticks());
-                self.pivots_offset = self
-                    .pivots_offset
-                    .saturating_add(feas_sess.counters().pivots);
+                let v_spent = verify_clock.spent_sub_ticks();
+                self.work_sub_ticks = self.work_sub_ticks.saturating_add(v_spent);
+                self.pivots_offset = self.pivots_offset.saturating_add(feas_pivots);
                 match verified {
-                    Ok(lp::verify::VerifiedBasis::Optimal { .. }) => {
+                    Ok(lp::verify::VerifiedBasis::Optimal { extra_pivots, .. }) => {
+                        self.pivots_offset = self.pivots_offset.saturating_add(extra_pivots);
                         Ok(self.unbounded_solution(ray))
+                    }
+                    Ok(lp::verify::VerifiedBasis::Unsolved {
+                        reason,
+                        extra_pivots,
+                    }) => {
+                        self.pivots_offset = self.pivots_offset.saturating_add(extra_pivots);
+                        Ok(lp::LpSolution::unsolved_with_stop(
+                            reason,
+                            None,
+                            self.pivots(),
+                            self.work_units(),
+                        ))
                     }
                     _ => Ok(lp::LpSolution::unsolved_with_stop(
                         outcome::StopReason::Aborted,
@@ -1312,6 +1412,155 @@ impl LpSolver {
                     )),
                 }
             }
+        }
+    }
+
+    fn prove_lp_feasibility_along_ray(
+        &mut self,
+        ray: &lp::LpRay,
+        call_budget: &mut CallBudget,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<Option<lp::LpSolution>, lp::LpError> {
+        let Some(budget) = call_budget.remaining_budget() else {
+            return Ok(None);
+        };
+        let n = self.prime_bounds.len();
+        let mut ray_scaled = Vec::with_capacity(n);
+        for (slot, cs) in self.col_scales.iter().enumerate() {
+            let step = u32::try_from(slot)
+                .ok()
+                .map_or(0_i128, |idx| ray.step(lp::Var::from_slot(idx)));
+            let val = number::Rational::from(step).to_big_rational() * cs.to_big_rational();
+            ray_scaled.push(val);
+        }
+
+        let rel_bounds: Vec<(Option<i64>, Option<i64>)> = self
+            .prime_bounds
+            .iter()
+            .zip(&ray_scaled)
+            .map(|(&(lo, hi), dr)| if dr.is_zero() { (lo, hi) } else { (None, None) })
+            .collect();
+        let mut rel_rows = Vec::with_capacity(self.rows.len());
+        for row in &self.rows {
+            let Some(range) = row.range else {
+                rel_rows.push(row.clone());
+                continue;
+            };
+            let mut act_r = BigRational::zero();
+            for &(slot, coeff) in &row.terms {
+                if coeff == 0 {
+                    continue;
+                }
+                if let Some(dr) = ray_scaled.get(slot) {
+                    act_r += dr * BigInt::from(coeff);
+                }
+            }
+            let (r_lo, r_hi) = range.bounds();
+            let next_range = if act_r.is_zero() {
+                Some(range)
+            } else if act_r.is_positive() {
+                r_hi.map(domain::Range::AtMost)
+            } else {
+                r_lo.map(domain::Range::AtLeast)
+            };
+            rel_rows.push(MirrorRow {
+                terms: row.terms.clone(),
+                range: next_range,
+                scale: row.scale.clone(),
+            });
+        }
+
+        let zero_obj = MirrorObjective {
+            sense: model::Sense::Minimize,
+            terms: Vec::new(),
+            rescale: scale::ObjectiveRescale::new(
+                self.objective.rescale.sense(),
+                number::Rational::one(),
+                number::Rational::zero(),
+            ),
+        };
+        let (rel_sess, rel_col_ids, rel_row_ids) =
+            lp::build::rebuild_simplex_session(&rel_bounds, &rel_rows, &zero_obj, self.policy)?;
+        let req = simplex_solve::Request::new(budget)
+            .with_bound(simplex_policy::BoundEvaluationPolicy::Direct);
+        let mut rel_clock =
+            clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let mut rel_sess = rel_sess;
+        let out = rel_sess
+            .solve_with_clock(req, cancel, &mut rel_clock)
+            .map_err(lp::map_simplex_solve_err)?;
+        let spent = rel_clock.spent_sub_ticks();
+        call_budget.record_work(spent);
+        self.work_sub_ticks = self.work_sub_ticks.saturating_add(spent);
+
+        enum RelOutcome {
+            Infeasible(milp_simplex::cert::Farkas),
+            ConfirmedOptimal,
+            Other,
+        }
+        let rel_res = match out {
+            simplex_solve::Outcome::Infeasible(farkas) => RelOutcome::Infeasible(farkas),
+            simplex_solve::Outcome::Optimal(view) => {
+                if view.vertex_confirmation()
+                    == simplex_solve::solution::VertexConfirmation::Confirmed
+                {
+                    RelOutcome::ConfirmedOptimal
+                } else {
+                    RelOutcome::Other
+                }
+            }
+            _ => RelOutcome::Other,
+        };
+        let rel_pivots = rel_sess.counters().pivots;
+        call_budget.record_pivots(rel_pivots);
+        self.pivots_offset = self.pivots_offset.saturating_add(rel_pivots);
+
+        match rel_res {
+            RelOutcome::Infeasible(farkas) => {
+                Ok(Some(self.infeasible_solution(farkas, self.work_units())))
+            }
+            RelOutcome::ConfirmedOptimal => {
+                let costs_min = vec![0_i64; n];
+                let target = lp::verify::VerifyTarget {
+                    prime_bounds: &rel_bounds,
+                    rows: &rel_rows,
+                    col_ids: &rel_col_ids,
+                    row_ids: &rel_row_ids,
+                    costs_min: &costs_min,
+                    need_duals: ve::NeedDuals::ScaledOnly,
+                };
+                let snap = rel_sess.basis(simplex_session::basis::Weights::Drop);
+                let Some(recon) =
+                    lp::verify::reconstruct_basis_exact(&target, &rel_sess, &snap, cancel)
+                else {
+                    return Ok(None);
+                };
+                let base_vals: Vec<BigRational> = match recon.primal {
+                    ve::PrimalCheck::Exact { scaled_primals, .. } => scaled_primals
+                        .into_iter()
+                        .map(|r| r.to_big_rational())
+                        .collect(),
+                    ve::PrimalCheck::Scaled {
+                        primal_nums,
+                        common_den,
+                        ..
+                    } => primal_nums
+                        .into_iter()
+                        .map(|num| BigRational::new(num, common_den.clone()))
+                        .collect(),
+                };
+                if lp_shifted_point_feasible(
+                    &self.prime_bounds,
+                    &self.rows,
+                    &base_vals,
+                    &ray_scaled,
+                ) {
+                    Ok(Some(self.unbounded_solution(ray.clone())))
+                } else {
+                    Ok(None)
+                }
+            }
+            _ => Ok(None),
         }
     }
 
@@ -1529,6 +1778,168 @@ fn rescale_mirror_obj_for_col(
         terms: next_terms,
         rescale: next_rescale,
     })
+}
+
+#[derive(Clone, Copy)]
+struct CallBudget {
+    work_cap_sub: Option<u64>,
+    pivot_cap: Option<u64>,
+    work_used_sub: u64,
+    pivots_used: u64,
+}
+
+impl CallBudget {
+    fn from_options(opts: &lp::LpOptions) -> Self {
+        Self {
+            work_cap_sub: opts
+                .work_limit
+                .map(|wu| clock::DetClock::work_units_to_sub_ticks(wu.get())),
+            pivot_cap: opts.pivot_limit.map(u64::from),
+            work_used_sub: 0,
+            pivots_used: 0,
+        }
+    }
+
+    fn record_work(&mut self, sub_ticks: u64) {
+        self.work_used_sub = self.work_used_sub.saturating_add(sub_ticks);
+    }
+
+    fn record_pivots(&mut self, pivots: u64) {
+        self.pivots_used = self.pivots_used.saturating_add(pivots);
+    }
+
+    fn remaining_budget(&self) -> Option<simplex_solve::Budget> {
+        let pivots = match self.pivot_cap {
+            Some(cap) => {
+                let left = cap.saturating_sub(self.pivots_used);
+                if left == 0 {
+                    return None;
+                }
+                u32::try_from(left).unwrap_or(u32::MAX)
+            }
+            None => u32::MAX,
+        };
+        let mut budget = simplex_solve::Budget::new(simplex_solve::Pivots::new(pivots));
+        if let Some(cap) = self.work_cap_sub {
+            let left = cap.saturating_sub(self.work_used_sub);
+            if left == 0 {
+                return None;
+            }
+            budget = budget.with_work(clock::QuantizedCap::from_sub_ticks(left));
+        }
+
+        Some(budget)
+    }
+}
+
+fn lp_shifted_point_feasible(
+    prime_bounds: &[(Option<i64>, Option<i64>)],
+    rows: &[MirrorRow],
+    base_vals: &[BigRational],
+    ray_scaled: &[BigRational],
+) -> bool {
+    if base_vals.len() != prime_bounds.len() || ray_scaled.len() != prime_bounds.len() {
+        return false;
+    }
+    let mut min_t = BigRational::zero();
+    for ((&(lo_opt, hi_opt), x0), dr) in prime_bounds.iter().zip(base_vals).zip(ray_scaled) {
+        if dr.is_positive() {
+            if hi_opt.is_some() {
+                return false;
+            }
+            if let Some(lo) = lo_opt {
+                let lo_r = BigRational::from_integer(BigInt::from(lo));
+                if *x0 < lo_r {
+                    let req = (&lo_r - x0) / dr;
+                    if req > min_t {
+                        min_t = req;
+                    }
+                }
+            }
+        } else if dr.is_negative() {
+            if lo_opt.is_some() {
+                return false;
+            }
+            if let Some(hi) = hi_opt {
+                let hi_r = BigRational::from_integer(BigInt::from(hi));
+                if *x0 > hi_r {
+                    let req = (x0 - &hi_r) / (-dr);
+                    if req > min_t {
+                        min_t = req;
+                    }
+                }
+            }
+        } else {
+            if let Some(lo) = lo_opt
+                && *x0 < BigRational::from_integer(BigInt::from(lo))
+            {
+                return false;
+            }
+            if let Some(hi) = hi_opt
+                && *x0 > BigRational::from_integer(BigInt::from(hi))
+            {
+                return false;
+            }
+        }
+    }
+    for row in rows {
+        let Some(range) = row.range else {
+            continue;
+        };
+        let mut act0 = BigRational::zero();
+        let mut act_r = BigRational::zero();
+        for &(slot, coeff) in &row.terms {
+            if coeff == 0 {
+                continue;
+            }
+            let (Some(x0), Some(dr)) = (base_vals.get(slot), ray_scaled.get(slot)) else {
+                return false;
+            };
+            let c_big = BigInt::from(coeff);
+            act0 += x0 * &c_big;
+            act_r += dr * c_big;
+        }
+        let (lo_opt, hi_opt) = range.bounds();
+        if act_r.is_positive() {
+            if hi_opt.is_some() {
+                return false;
+            }
+            if let Some(lo) = lo_opt {
+                let lo_r = BigRational::from_integer(BigInt::from(lo));
+                if act0 < lo_r {
+                    let req = (&lo_r - &act0) / &act_r;
+                    if req > min_t {
+                        min_t = req;
+                    }
+                }
+            }
+        } else if act_r.is_negative() {
+            if lo_opt.is_some() {
+                return false;
+            }
+            if let Some(hi) = hi_opt {
+                let hi_r = BigRational::from_integer(BigInt::from(hi));
+                if act0 > hi_r {
+                    let req = (&act0 - &hi_r) / (-&act_r);
+                    if req > min_t {
+                        min_t = req;
+                    }
+                }
+            }
+        } else {
+            if let Some(lo) = lo_opt
+                && act0 < BigRational::from_integer(BigInt::from(lo))
+            {
+                return false;
+            }
+            if let Some(hi) = hi_opt
+                && act0 > BigRational::from_integer(BigInt::from(hi))
+            {
+                return false;
+            }
+        }
+    }
+    !min_t.is_negative()
 }
 
 #[cfg(test)]

@@ -218,6 +218,15 @@ pub fn check_ray(
     base: Option<&outcome::Solution>,
     ray: &outcome::Ray,
 ) -> Result<(), Violation> {
+    check_ray_with_held_levels(built, base, ray, proof::HeldLevels::AllEarlier)
+}
+
+fn check_ray_with_held_levels(
+    built: &model::BuiltModel,
+    base: Option<&outcome::Solution>,
+    ray: &outcome::Ray,
+    held_levels: proof::HeldLevels<'_>,
+) -> Result<(), Violation> {
     let prob = built.core_problem();
     let num_vars = built.num_vars();
     let lvl = ray.level().to_core();
@@ -273,7 +282,7 @@ pub fn check_ray(
         {
             let pt = space::Point::new(ints);
             core_ray
-                .check_at(prob, &pt, lvl, &[], &[])
+                .check_at_with_held_levels(prob, &pt, lvl, &[], &[], held_levels)
                 .map_err(|e| Violation::InvalidRay {
                     detail: format!("{e:?}"),
                 })?;
@@ -282,7 +291,7 @@ pub fn check_ray(
     }
 
     core_ray
-        .check(prob, lvl, &[], &[])
+        .check_with_held_levels(prob, lvl, &[], &[], held_levels)
         .map_err(|e| Violation::InvalidRay {
             detail: format!("{e:?}"),
         })?;
@@ -307,7 +316,23 @@ pub fn check_outcome(built: &model::BuiltModel, out: &outcome::Outcome) -> Resul
                 let _ = check_model(built, base)?;
             }
             if let Some(ray) = unb.ray() {
-                check_ray(built, unb.base_solution(), ray)?;
+                let target_lvl = ray.level().to_core();
+                let enforced_holds: Vec<problem::objective::LevelId> = unb
+                    .levels()
+                    .iter()
+                    .filter(|info| {
+                        let lvl = info.level.to_core();
+                        lvl < target_lvl
+                            && !matches!(info.hold, outcome::LevelHold::DroppedUnsettled)
+                    })
+                    .map(|info| info.level.to_core())
+                    .collect();
+                let held_levels = if unb.levels().is_empty() {
+                    proof::HeldLevels::AllEarlier
+                } else {
+                    proof::HeldLevels::Only(&enforced_holds)
+                };
+                check_ray_with_held_levels(built, unb.base_solution(), ray, held_levels)?;
             }
             Ok(())
         }
@@ -440,5 +465,33 @@ mod tests {
             exact::Rational::from_i64(0),
         ]);
         assert!(check::check_model(&built, &bad).is_err());
+    }
+
+    #[test]
+    fn check_ray_rejects_inactive_only_if_and_iff_rays_at_base_solution() {
+        for use_iff in [false, true] {
+            let mut m = model::Model::new();
+            let u1 = m.bin_var().expect("u1");
+            let u2 = m.bin_var().expect("u2");
+            let x = m.int_var(0..).expect("x");
+            m.constrain((u1 + u2).le(1)).expect("mutex");
+            if use_iff {
+                m.constrain(u1.is_one().iff(x.ge(10))).expect("c1");
+                m.constrain(u2.is_one().iff(x.ge(10))).expect("c2");
+            } else {
+                m.constrain(u1.is_one().only_if(x.ge(10))).expect("c1");
+                m.constrain(u2.is_one().only_if(x.ge(10))).expect("c2");
+            }
+            m.minimize(-x).expect("obj");
+            let built = m.build().expect("builds");
+
+            let fake_ray = outcome::Ray::new(model::LevelId::from_slot(0), vec![(x, 1)]);
+            let base_zero = outcome::Solution::new(vec![
+                exact::Rational::ZERO,
+                exact::Rational::ZERO,
+                exact::Rational::ZERO,
+            ]);
+            assert!(check::check_ray(&built, Some(&base_zero), &fake_ray).is_err());
+        }
     }
 }

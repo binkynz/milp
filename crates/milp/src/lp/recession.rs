@@ -77,6 +77,7 @@ pub(crate) fn ray(
         },
         mirror: None,
         base_policy: policy,
+        budget: Some(budget),
     };
     let lp::verify::VerifiedBasis::Optimal { reconstructed, .. } =
         lp::verify::verify_or_polish_optimal(&ctx, &mut sess, cancel, work_clock).ok()?

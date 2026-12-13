@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use milp_exact::number;
 
+use crate::domain;
 use crate::problem::{self, builder, column, constraint, objective, scalar, value};
 use crate::proof::{self, farkas, vipr};
 use crate::space::{self, hold, lazy};
@@ -491,5 +492,153 @@ fn vipr_dag_verifies_chvatal_rounding_and_complementary_unsplit_discharge() {
             root: sid(5),
             assumption: sid(4),
         })
+    );
+}
+
+#[test]
+fn ray_checks_only_if_inactive_iff_and_held_levels() {
+    let tag = |i| constraint::Origin::Model(constraint::Tag::new(i));
+
+    // Unfixed `OnlyIf`: ray `(x: 1)` on `y in {0, 1}, x >= 0, y == 1 <- x >= 10` is INVALID
+    // when anchored at `(y=0, x=0)` (`Ray::check_at`), while anchored at `(y=1, x=0)` (`y == 1`
+    // satisfies `OnlyIf`) it is VALID.
+    let mut b = builder::Builder::new();
+    let y = b.add_binary().unwrap();
+    let x = b
+        .add_column(
+            column::Column::sided(
+                column::Side::Finite(0),
+                column::Side::Free,
+                column::Integrality::Integer,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    b.add_indicator_domain(
+        y,
+        constraint::ActiveOn::One,
+        constraint::IndicatorMode::OnlyIf,
+        vec![(x, 1)],
+        domain::Range::AtLeast(10),
+        tag(0),
+    )
+    .unwrap();
+    b.add_level(
+        objective::Sense::Minimize,
+        vec![(x, -1)],
+        0,
+        objective::HoldRule::exact(),
+    )
+    .unwrap();
+    let prob_only_if = b.build().unwrap();
+    let ray_x = proof::Ray::new(vec![(x, 1)]);
+    let base_zero = space::Point::new(vec![0, 0]);
+    assert!(
+        ray_x
+            .check_at(&prob_only_if, &base_zero, first_level(), &[], &[])
+            .is_err()
+    );
+    // When `y = 1` at base point `(y=1, x=0)`, `OnlyIf` is already satisfied for all `x`: valid!
+    let base_one = space::Point::new(vec![1, 0]);
+    assert!(
+        ray_x
+            .check_at(&prob_only_if, &base_one, first_level(), &[], &[])
+            .is_ok()
+    );
+
+    // Fixed inactive `Iff` (`y in 0..=0`, `y == 1 <=> x >= 10`) rejects `r = (x: 1)` both in
+    // `check` and `check_at`.
+    let mut bi = builder::Builder::new();
+    let yi = bi.add_integer(0, 0).unwrap();
+    let xi = bi
+        .add_column(
+            column::Column::sided(
+                column::Side::Finite(0),
+                column::Side::Free,
+                column::Integrality::Integer,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    bi.add_indicator_domain(
+        yi,
+        constraint::ActiveOn::One,
+        constraint::IndicatorMode::Iff,
+        vec![(xi, 1)],
+        domain::Range::AtLeast(10),
+        tag(0),
+    )
+    .unwrap();
+    bi.add_level(
+        objective::Sense::Minimize,
+        vec![(xi, -1)],
+        0,
+        objective::HoldRule::exact(),
+    )
+    .unwrap();
+    let prob_fixed_iff = bi.build().unwrap();
+    let ray_xi = proof::Ray::new(vec![(xi, 1)]);
+    assert!(
+        ray_xi
+            .check(&prob_fixed_iff, first_level(), &[], &[])
+            .is_err()
+    );
+    assert!(
+        ray_xi
+            .check_at(&prob_fixed_iff, &base_zero, first_level(), &[], &[])
+            .is_err()
+    );
+
+    // Held-level filtering (`HeldLevels::AllEarlier` vs `HeldLevels::Only(&[])` for DropHold):
+    // Level 0: `min y`; Level 1: `min -x` with `x - y <= 0, x >= 0, y >= 0`.
+    let mut bl = builder::Builder::new();
+    let x_l = bl
+        .add_column(
+            column::Column::sided(
+                column::Side::Finite(0),
+                column::Side::Free,
+                column::Integrality::Continuous,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let y_l = bl
+        .add_column(
+            column::Column::sided(
+                column::Side::Finite(0),
+                column::Side::Free,
+                column::Integrality::Continuous,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    bl.add_linear_domain(vec![(x_l, 1), (y_l, -1)], domain::Range::AtMost(0), tag(0))
+        .unwrap();
+    bl.add_level(
+        objective::Sense::Minimize,
+        vec![(y_l, 1)],
+        0,
+        objective::HoldRule::exact(),
+    )
+    .unwrap();
+    bl.add_level(
+        objective::Sense::Minimize,
+        vec![(x_l, -1)],
+        0,
+        objective::HoldRule::exact(),
+    )
+    .unwrap();
+    let prob_lex = bl.build().unwrap();
+    let level1 = objective::LevelId::new(1);
+    let ray_xy = proof::Ray::new(vec![(x_l, 1), (y_l, 1)]);
+    assert!(
+        ray_xy
+            .check_with_held_levels(&prob_lex, level1, &[], &[], proof::HeldLevels::AllEarlier)
+            .is_err()
+    );
+    assert!(
+        ray_xy
+            .check_with_held_levels(&prob_lex, level1, &[], &[], proof::HeldLevels::Only(&[]))
+            .is_ok()
     );
 }

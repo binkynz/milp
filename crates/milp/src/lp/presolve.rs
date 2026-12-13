@@ -288,6 +288,7 @@ pub(crate) fn try_solve_presolved(
                 },
                 mirror: None,
                 base_policy: red_policy,
+                budget: None,
             };
             let (red_primal_nums, red_obj_num, common_den) =
                 match lp::verify::verify_or_polish_optimal(

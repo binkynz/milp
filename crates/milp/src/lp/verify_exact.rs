@@ -114,8 +114,8 @@ pub(crate) fn make_row_info<'a>(
         let col = cols.get(c_idx)?;
         let at_lo = i128::from(coeff).checked_mul(i128::from(col.lower))?;
         let at_hi = i128::from(coeff).checked_mul(i128::from(col.upper))?;
-        low = low.checked_add(at_lo.min(at_hi))?;
-        high = high.checked_add(at_lo.max(at_hi))?;
+        low = low.saturating_add(at_lo.min(at_hi));
+        high = high.saturating_add(at_lo.max(at_hi));
         let (to_lo, to_hi) = if coeff < 0 {
             (col.free_upper, col.free_lower)
         } else {
@@ -125,6 +125,9 @@ pub(crate) fn make_row_info<'a>(
         st_hi |= to_hi;
     }
 
+    let limit = i128::from(domain::BOUND_LIMIT);
+    let sides_lo = st_lo || low < -limit;
+    let sides_hi = st_hi || high > limit;
     let (own_lo, own_hi) = range.bounds();
     let req_lo = own_lo.map_or(low, i128::from);
     let req_hi = own_hi.map_or(high, i128::from);
@@ -135,9 +138,8 @@ pub(crate) fn make_row_info<'a>(
     } else if lower > upper && req_hi < low && st_lo {
         lower = upper;
     }
-    let free_lower = st_lo && own_lo.is_none_or(|own| i128::from(own) < low);
-    let free_upper = st_hi && own_hi.is_none_or(|own| i128::from(own) > high);
-    let limit = i128::from(domain::BOUND_LIMIT);
+    let free_lower = sides_lo && own_lo.is_none_or(|own| i128::from(own) < low);
+    let free_upper = sides_hi && own_hi.is_none_or(|own| i128::from(own) > high);
     let sat = |side: i128, is_free: bool| -> Option<i64> {
         let clamped = if is_free {
             side.clamp(-limit, limit)

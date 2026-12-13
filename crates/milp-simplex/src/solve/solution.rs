@@ -277,12 +277,24 @@ impl<'e> View<'e> {
     }
 
     /// Assembles a [`cert::PrimalDual`] optimality certificate bundling the verified safe dual
-    /// lower bound (when representable), dyadic multipliers, exact reduced costs, and primal values
-    /// anchored at [`cert::Binding`].
+    /// lower bound, dyadic multipliers, exact reduced costs, and primal values anchored at
+    /// [`cert::Binding`].
+    ///
+    /// Returns `Ok(None)` if exact vertex confirmation failed (`SteeredSurrogate`), if no finite
+    /// safe dual bound exists, or if any nonbasic variable or row logical rests on an outward
+    /// steering stand-in.
     pub fn primal_dual(&self) -> Result<Option<cert::PrimalDual>, session::InvariantError> {
+        if self.vertex_confirmation() != VertexConfirmation::Confirmed {
+            return Ok(None);
+        }
+        let Some(safe_bound) = self.safe()? else {
+            return Ok(None);
+        };
+        if self.ray_candidates().next().is_some() || self.row_ray_candidates().next().is_some() {
+            return Ok(None);
+        }
         let model = self.engine.model();
         let binding = self.engine.binding();
-        let safe_bound = self.safe()?;
         let multipliers = self
             .safe_multipliers()?
             .map(|(_, slice)| slice.to_vec())
@@ -296,7 +308,7 @@ impl<'e> View<'e> {
         }
         let primal_values = self.values().collect();
         Ok(Some(cert::PrimalDual::new(
-            safe_bound,
+            Some(safe_bound),
             multipliers,
             reduced_costs,
             primal_values,

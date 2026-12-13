@@ -211,6 +211,24 @@ pub enum Proven {
     },
 }
 
+/// Policy specifying which earlier lexicographic levels restrict a candidate recession [`Ray`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeldLevels<'a> {
+    /// Enforce non-increase on every objective level strictly before the active level.
+    AllEarlier,
+    /// Enforce non-increase only on the listed held objective levels (skipping dropped levels).
+    Only(&'a [objective::LevelId]),
+}
+
+impl HeldLevels<'_> {
+    fn includes(self, earlier: objective::LevelId) -> bool {
+        match self {
+            HeldLevels::AllEarlier => true,
+            HeldLevels::Only(held) => held.iter().any(|id| id.slot() == earlier.slot()),
+        }
+    }
+}
+
 /// Exact integer recession direction `d` stored in strictly increasing [`column::Id`] order
 /// with non-zero `i128` step sizes.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -235,9 +253,9 @@ impl Ray {
     /// `level` under held `effects` and lazy `families`.
     ///
     /// Checks strict ordering, non-zero steps, column side compatibility, linear constraints,
-    /// cardinality binary invariance, fixed-active indicator constraints, held boxes/constraints,
-    /// lazy family locks, earlier held-level non-increase, and strict objective improvement at
-    /// `level`.
+    /// cardinality binary invariance, fixed-active `If`/`Iff` and fixed-inactive `OnlyIf`/`Iff`
+    /// indicator constraints, held boxes/constraints, lazy family locks, earlier held-level
+    /// non-increase, and strict objective improvement at `level`.
     pub fn check(
         &self,
         problem: &problem::Problem,
@@ -245,20 +263,35 @@ impl Ray {
         effects: &[hold::Effect],
         families: &[&dyn lazy::LazyFamily],
     ) -> Result<(), Refusal> {
-        self.check_common(problem, level, effects, families)?;
+        self.check_with_held_levels(problem, level, effects, families, HeldLevels::AllEarlier)
+    }
+
+    /// Verifies [`Ray::check`] while restricting earlier-level objective non-increase checks to
+    /// `held_levels`.
+    pub fn check_with_held_levels(
+        &self,
+        problem: &problem::Problem,
+        level: objective::LevelId,
+        effects: &[hold::Effect],
+        families: &[&dyn lazy::LazyFamily],
+        held_levels: HeldLevels<'_>,
+    ) -> Result<(), Refusal> {
+        self.check_common(problem, level, effects, families, held_levels)?;
 
         for (cid, item) in problem.constraints().iter() {
             if let constraint::ConstraintKind::Indicator(ind) = item.kind()
                 && let Some(lit) = problem.columns().get(ind.literal())
-                && is_fixed_active(lit, ind.active_on())
-                && matches!(
-                    ind.mode(),
-                    constraint::IndicatorMode::If | constraint::IndicatorMode::Iff
-                )
             {
-                let activity = dot_with_entries(ind.terms(), &self.entries)?;
-                if !recedes_inside_range(activity, ind.range()) {
-                    return Err(Refusal::Indicator(cid));
+                if ind.mode().includes_if() && is_fixed_active(lit, ind.active_on()) {
+                    let activity = dot_with_entries(ind.terms(), &self.entries)?;
+                    if !recedes_inside_range(activity, ind.range()) {
+                        return Err(Refusal::Indicator(cid));
+                    }
+                } else if ind.mode().includes_only_if() && is_fixed_inactive(lit, ind.active_on()) {
+                    let activity = dot_with_entries(ind.terms(), &self.entries)?;
+                    if !recedes_outside_range_unanchored(activity, ind.range()) {
+                        return Err(Refusal::Indicator(cid));
+                    }
                 }
             }
         }
@@ -266,10 +299,8 @@ impl Ray {
         Ok(())
     }
 
-    /// Verifies both [`Ray::check`] and base-point indicator activation compatibility at `point`.
-    ///
-    /// Whenever an `If` or `Iff` indicator literal is active at `point`, stepping along `self`
-    /// keeps the literal fixed and must preserve the indicator's linear payload constraint.
+    /// Verifies both global recession compatibility and base-point indicator activation
+    /// compatibility at `point` across all `If`, `OnlyIf`, and `Iff` indicators.
     pub fn check_at(
         &self,
         problem: &problem::Problem,
@@ -278,21 +309,53 @@ impl Ray {
         effects: &[hold::Effect],
         families: &[&dyn lazy::LazyFamily],
     ) -> Result<(), Refusal> {
+        self.check_at_with_held_levels(
+            problem,
+            point,
+            level,
+            effects,
+            families,
+            HeldLevels::AllEarlier,
+        )
+    }
+
+    /// Verifies [`Ray::check_at`] while restricting earlier-level objective non-increase checks to
+    /// `held_levels`.
+    pub fn check_at_with_held_levels(
+        &self,
+        problem: &problem::Problem,
+        point: &space::Point,
+        level: objective::LevelId,
+        effects: &[hold::Effect],
+        families: &[&dyn lazy::LazyFamily],
+        held_levels: HeldLevels<'_>,
+    ) -> Result<(), Refusal> {
         if point.values().len() != problem.columns().len() {
             return Err(Refusal::PointMismatch);
         }
-        self.check(problem, level, effects, families)?;
+        self.check_common(problem, level, effects, families, held_levels)?;
 
         for (cid, item) in problem.constraints().iter() {
-            if let constraint::ConstraintKind::Indicator(ind) = item.kind()
-                && matches!(
-                    ind.mode(),
-                    constraint::IndicatorMode::If | constraint::IndicatorMode::Iff
-                )
-                && point.value(ind.literal()) == Some(ind.active_on().value())
-            {
-                let activity = dot_with_entries(ind.terms(), &self.entries)?;
-                if !recedes_inside_range(activity, ind.range()) {
+            if let constraint::ConstraintKind::Indicator(ind) = item.kind() {
+                let Some(lit_val) = point.value(ind.literal()) else {
+                    return Err(Refusal::Indicator(cid));
+                };
+                if lit_val == ind.active_on().value() {
+                    if ind.mode().includes_if() {
+                        let activity = dot_with_entries(ind.terms(), &self.entries)?;
+                        if !recedes_inside_range(activity, ind.range()) {
+                            return Err(Refusal::Indicator(cid));
+                        }
+                    }
+                } else if lit_val == ind.active_on().other().value() {
+                    if ind.mode().includes_only_if() {
+                        let activity = dot_with_entries(ind.terms(), &self.entries)?;
+                        let base_activity = dot_with_slice(ind.terms(), point.values())?;
+                        if !recedes_outside_range(activity, base_activity, ind.range()) {
+                            return Err(Refusal::Indicator(cid));
+                        }
+                    }
+                } else {
                     return Err(Refusal::Indicator(cid));
                 }
             }
@@ -307,6 +370,7 @@ impl Ray {
         level: objective::LevelId,
         effects: &[hold::Effect],
         families: &[&dyn lazy::LazyFamily],
+        held_levels: HeldLevels<'_>,
     ) -> Result<(), Refusal> {
         if self.entries.is_empty() {
             return Err(Refusal::Empty);
@@ -398,6 +462,9 @@ impl Ray {
             if earlier_id >= level {
                 break;
             }
+            if !held_levels.includes(earlier_id) {
+                continue;
+            }
             let Some(obj) = problem.objectives().objective(earlier_lvl.objective()) else {
                 return Err(Refusal::Level(earlier_id));
             };
@@ -488,6 +555,22 @@ fn dot_with_entries(
     Ok(total)
 }
 
+fn dot_with_slice(terms: &[(column::Id, i64)], values: &[i64]) -> Result<i128, Refusal> {
+    let mut total = 0_i128;
+    for &(col, coeff) in terms {
+        if coeff == 0 {
+            continue;
+        }
+        let val = *values.get(col.slot()).ok_or(Refusal::Unknown(col))?;
+        let term = i128::from(coeff)
+            .checked_mul(i128::from(val))
+            .ok_or(Refusal::Overflow)?;
+        total = total.checked_add(term).ok_or(Refusal::Overflow)?;
+    }
+
+    Ok(total)
+}
+
 fn recedes_inside_range(activity: i128, range: crate::domain::Range) -> bool {
     let (lower, upper) = range.bounds();
     if lower.is_some() && activity < 0 {
@@ -500,8 +583,53 @@ fn recedes_inside_range(activity: i128, range: crate::domain::Range) -> bool {
     true
 }
 
+fn recedes_outside_range_unanchored(activity: i128, range: crate::domain::Range) -> bool {
+    if activity == 0 {
+        return true;
+    }
+    match range {
+        crate::domain::Range::AtLeast(_) => activity <= 0,
+        crate::domain::Range::AtMost(_) => activity >= 0,
+        crate::domain::Range::Equal(_) | crate::domain::Range::Between(_) => false,
+    }
+}
+
+fn recedes_outside_range(activity: i128, base_activity: i128, range: crate::domain::Range) -> bool {
+    if range.contains(base_activity) {
+        return false;
+    }
+    if activity == 0 {
+        return true;
+    }
+    match range {
+        crate::domain::Range::AtLeast(_) => activity <= 0,
+        crate::domain::Range::AtMost(_) => activity >= 0,
+        crate::domain::Range::Equal(target) => {
+            if base_activity < i128::from(target) {
+                activity <= 0
+            } else {
+                activity >= 0
+            }
+        }
+        crate::domain::Range::Between(_) => {
+            if let (Some(lo), _) = range.bounds()
+                && base_activity < i128::from(lo)
+            {
+                activity <= 0
+            } else {
+                activity >= 0
+            }
+        }
+    }
+}
+
 fn is_fixed_active(lit: &column::Column, active_on: constraint::ActiveOn) -> bool {
     let target = active_on.value();
+    lit.lower() == column::Side::Finite(target) && lit.upper() == column::Side::Finite(target)
+}
+
+fn is_fixed_inactive(lit: &column::Column, active_on: constraint::ActiveOn) -> bool {
+    let target = active_on.other().value();
     lit.lower() == column::Side::Finite(target) && lit.upper() == column::Side::Finite(target)
 }
 

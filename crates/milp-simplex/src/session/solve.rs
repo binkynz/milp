@@ -75,6 +75,11 @@ impl super::Session {
         clock: &mut clock::DetClock,
     ) -> Result<bool, cert::ConfirmationError> {
         self.confirm(cert.binding())?;
+        if self.dual().vertex_confirmation() != solve::solution::VertexConfirmation::Confirmed
+            || cert.safe_bound().is_none()
+        {
+            return Ok(false);
+        }
 
         cert.verify_with_clock(clock, cert.binding()).map(|()| true)
     }

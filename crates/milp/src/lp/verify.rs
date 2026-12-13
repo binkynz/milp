@@ -20,8 +20,8 @@ use milp_simplex::{
     session as simplex_session, solve as simplex_solve,
 };
 
-use crate::lp;
 use crate::lp::verify_exact as ve;
+use crate::{lp, outcome};
 
 const POLISH_PIVOTS: u32 = 20_000;
 
@@ -40,6 +40,7 @@ pub(crate) struct PolishContext<'a> {
     pub(crate) target: VerifyTarget<'a>,
     pub(crate) mirror: Option<&'a lp::session::MirrorView<'a>>,
     pub(crate) base_policy: simplex_policy::SimplexPolicy,
+    pub(crate) budget: Option<simplex_solve::Budget>,
 }
 
 /// Reconstructed exact primal-dual basis payload returned on verification success.
@@ -58,6 +59,10 @@ pub(crate) enum VerifiedBasis {
     Optimal {
         reconstructed: Box<ReconstructedBasis>,
         basis_snap: simplex_session::basis::Snapshot,
+        extra_pivots: u64,
+    },
+    Unsolved {
+        reason: outcome::StopReason,
         extra_pivots: u64,
     },
 }
@@ -107,9 +112,17 @@ pub(crate) fn reconstruct_basis_exact(
         let mut info = ve::make_row_info(row, &cols)?;
         let st = match opt_rid {
             Some(rid) => {
+                if let Some(steering) = sess.model().steering(simplex_bound::Target::Row(*rid)) {
+                    info.free_lower |= steering.lower.is_steering();
+                    info.free_upper |= steering.upper.is_steering();
+                }
                 let rb = sess.bounds(simplex_bound::Target::Row(*rid))?;
-                info.box_lower = rb.lower();
-                info.box_upper = rb.upper();
+                if !info.free_lower {
+                    info.box_lower = rb.lower();
+                }
+                if !info.free_upper {
+                    info.box_upper = rb.upper();
+                }
                 basis_snap.row_status_at(rid.get())?
             }
             None => simplex_session::basis::Status::Basic,
@@ -438,10 +451,41 @@ pub(crate) fn verify_or_polish_optimal(
         .any(|&(lo, hi)| lo.is_none() || hi.is_none());
 
     let mut extra_pivots = 0_u64;
+    let start_sub = work_clock.spent_sub_ticks();
     for pass in simplex_policy::Polish::LADDER {
         if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
-            break;
+            return Ok(VerifiedBasis::Unsolved {
+                reason: outcome::StopReason::Cancelled,
+                extra_pivots,
+            });
         }
+        let pass_budget = if let Some(b) = ctx.budget {
+            let max_pivots = b.pivots.get();
+            let rem_pivots = u64::from(max_pivots)
+                .saturating_sub(extra_pivots)
+                .min(u64::from(POLISH_PIVOTS));
+            let Some(piv_u32) = u32::try_from(rem_pivots).ok().filter(|&p| p > 0) else {
+                return Ok(VerifiedBasis::Unsolved {
+                    reason: outcome::StopReason::WorkLimit,
+                    extra_pivots,
+                });
+            };
+            let mut next = simplex_solve::Budget::new(simplex_solve::Pivots::new(piv_u32));
+            if b.work != clock::QuantizedCap::UNBOUNDED {
+                let used = work_clock.spent_sub_ticks().saturating_sub(start_sub);
+                let rem_sub = b.work.sub_ticks().saturating_sub(used);
+                if rem_sub == 0 {
+                    return Ok(VerifiedBasis::Unsolved {
+                        reason: outcome::StopReason::WorkLimit,
+                        extra_pivots,
+                    });
+                }
+                next = next.with_work(clock::QuantizedCap::from_sub_ticks(rem_sub));
+            }
+            next
+        } else {
+            simplex_solve::Budget::new(simplex_solve::Pivots::new(POLISH_PIVOTS))
+        };
         let tight = pass.apply(ctx.base_policy);
 
         let mut polish_sess = simplex_session::Session::new(Arc::clone(&model), tight);
@@ -450,28 +494,52 @@ pub(crate) fn verify_or_polish_optimal(
         {
             continue;
         }
-        let req = simplex_solve::Request::new(simplex_solve::Budget::new(
-            simplex_solve::Pivots::new(POLISH_PIVOTS),
-        ))
-        .with_bound(simplex_policy::BoundEvaluationPolicy::Asked);
+        let req = simplex_solve::Request::new(pass_budget)
+            .with_bound(simplex_policy::BoundEvaluationPolicy::Asked);
         let outcome = polish_sess.solve_with_clock(req, cancel, work_clock);
-        if let Ok(simplex_solve::Outcome::Optimal(view)) = outcome {
-            let confirmed_free_ray = if has_free_side
-                && view.vertex_confirmation()
-                    == simplex_solve::solution::VertexConfirmation::Confirmed
-                && let Some(mirror) = ctx.mirror
-            {
-                lp::session::extract_unbounded_ray_mirror(mirror, &view)
-            } else {
-                None
-            };
-            let _ = view;
-            extra_pivots = extra_pivots.saturating_add(polish_sess.counters().pivots);
+        let mut keep_optimal = false;
+        let mut unbounded_ray = None;
+        let mut stop_reason = None;
+        match outcome {
+            Ok(simplex_solve::Outcome::Optimal(view)) => {
+                let check_ray = has_free_side || view.row_ray_candidates().next().is_some();
+                let confirmed_free_ray = if check_ray
+                    && view.vertex_confirmation()
+                        == simplex_solve::solution::VertexConfirmation::Confirmed
+                    && let Some(mirror) = ctx.mirror
+                {
+                    lp::session::extract_unbounded_ray_mirror(mirror, &view)
+                } else {
+                    None
+                };
+                let _ = view;
+                unbounded_ray = confirmed_free_ray;
+                keep_optimal = true;
+            }
+            Ok(simplex_solve::Outcome::Unsolved(unsolved)) => match unsolved.cause {
+                simplex_solve::Cause::Cancelled => {
+                    stop_reason = Some(outcome::StopReason::Cancelled);
+                }
+                simplex_solve::Cause::Budget => {
+                    stop_reason = Some(outcome::StopReason::WorkLimit);
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        extra_pivots = extra_pivots.saturating_add(polish_sess.counters().pivots);
+        if let Some(reason) = stop_reason {
+            return Ok(VerifiedBasis::Unsolved {
+                reason,
+                extra_pivots,
+            });
+        }
+        if keep_optimal {
             let keep_snap = polish_sess.basis(simplex_session::basis::Weights::Keep);
             if let Some(reconstructed) =
                 reconstruct_basis_exact(&ctx.target, &polish_sess, &keep_snap, cancel)
             {
-                if let Some(ray) = confirmed_free_ray {
+                if let Some(ray) = unbounded_ray {
                     return Ok(VerifiedBasis::Unbounded { ray, extra_pivots });
                 }
                 let _ = sess.load(&keep_snap);
@@ -481,12 +549,11 @@ pub(crate) fn verify_or_polish_optimal(
                     extra_pivots,
                 });
             }
-        } else {
-            extra_pivots = extra_pivots.saturating_add(polish_sess.counters().pivots);
         }
     }
 
-    Err(lp::LpError::Simplex {
-        detail: String::from("exact basis rational reconstruction failed verification"),
+    Ok(VerifiedBasis::Unsolved {
+        reason: outcome::StopReason::Aborted,
+        extra_pivots,
     })
 }
