@@ -356,9 +356,9 @@ impl Dual {
                     .apply(state, scaling, tolerances.perturbation)?;
                 if pass.count() > 0 {
                     clock.record(clock::CounterFamily::Engine, pass.count());
+                    state.lose_moved();
                 }
                 counters.passed(pass);
-                state.lose_moved();
                 let _ = self.step.budget.poll_clock(clock);
                 if clock.is_frame_expired() {
                     self.basis.distrust();
@@ -1749,6 +1749,10 @@ pub(crate) mod trace {
             }
         }
 
+        pub(crate) fn reference_abs(&self) -> f64 {
+            self.reference.map_or(0.0, f64::abs)
+        }
+
         // A new solve, or new working costs: the next pivot anchors again.
         pub(crate) fn rebase(&mut self) {
             self.reference = None;
@@ -2813,9 +2817,10 @@ pub(crate) mod tests {
                     &scaling,
                     counters,
                     all,
-                    0.0,
+                    false,
                 )
                 .unwrap()
+                .0
         };
 
         for _ in 0..tolerances.deferred_stall_pivots {
@@ -3104,6 +3109,176 @@ pub(crate) mod tests {
             if var.slot() < 5 {
                 assert_eq!(d, working, "{var:?}");
             }
+        }
+    }
+
+    #[test]
+    fn perturbation_auto_stays_unperturbed_on_clean_and_warm_lps_across_ladder() {
+        use std::sync::Arc;
+
+        use crate::solve;
+
+        for k in [2_usize, 4, 8] {
+            let mut b = builder::Builder::new();
+            let mut obj_terms = Vec::new();
+            for idx in 0..k {
+                let x = b.column(fixture::bounds(0, 10)).unwrap();
+                let y = b.column(fixture::bounds(0, 10)).unwrap();
+                // Non-degenerate LP with distinct costs.
+                b.row(fixture::terms([(x, 1), (y, 1)]), row::Range::AtLeast(3))
+                    .unwrap();
+                b.row(fixture::terms([(x, 2), (y, 1)]), row::Range::AtLeast(4))
+                    .unwrap();
+                let w = i64::try_from(idx + 1).unwrap();
+                obj_terms.extend([(x, 3 + w), (y, 7 + w)]);
+            }
+            let (b, _) = b.objective(fixture::terms(obj_terms)).unwrap();
+            let model = Arc::new(b.build());
+            let req = solve::Request::new(solve::Budget::new(solve::Pivots::new(2_000)));
+
+            let mut auto_eng =
+                crate::session::Session::new(Arc::clone(&model), policy::SimplexPolicy::default());
+            let auto_safe = {
+                let solve::Outcome::Optimal(auto_view) = auto_eng.solve(req).unwrap() else {
+                    panic!("expected auto optimal for k={k}");
+                };
+                auto_view.safe().unwrap().unwrap().value()
+            };
+            assert_eq!(auto_eng.counters().search.deferred_perturbations, 0);
+            assert!(!auto_eng.state().costs().altered());
+
+            let on_pol = policy::SimplexPolicy {
+                perturbation: policy::PerturbationPolicy {
+                    mode: policy::Perturbation::On,
+                    ..policy::PerturbationPolicy::default()
+                },
+                ..policy::SimplexPolicy::default()
+            };
+            let mut on_eng = crate::session::Session::new(Arc::clone(&model), on_pol);
+            let solve::Outcome::Optimal(on_view) = on_eng.solve(req).unwrap() else {
+                panic!("expected on optimal for k={k}");
+            };
+            assert_eq!(auto_safe, on_view.safe().unwrap().unwrap().value());
+        }
+    }
+
+    #[test]
+    fn perturbation_auto_triggers_on_stalled_degenerate_lp_and_preserves_l_vs_2l_prefix() {
+        use std::sync::Arc;
+
+        use crate::solve;
+
+        for k in [2_usize, 4, 8] {
+            let mut b = builder::Builder::new();
+            let mut obj_terms = Vec::new();
+            for _ in 0..k {
+                // Degenerate staircase block: Row 0 sets d_{x1..x4} = 0, then Rows 1..4 pivot
+                // x1..x4 with step = 0 consecutively (`>= 3` zero-step pivots).
+                let x0 = b.column(fixture::bounds(0, 20)).unwrap();
+                let xs: [column::Id; 4] =
+                    std::array::from_fn(|_| b.column(fixture::bounds(0, 20)).unwrap());
+                let zs: [column::Id; 4] =
+                    std::array::from_fn(|_| b.column(fixture::bounds(0, 20)).unwrap());
+                let mut row0_terms = vec![(x0, 1)];
+                row0_terms.extend(xs.iter().map(|&x| (x, 1)));
+                b.row(fixture::terms(row0_terms), row::Range::AtLeast(10))
+                    .unwrap();
+                for (&x, &z) in xs.iter().zip(&zs) {
+                    b.row(fixture::terms([(x, 1), (z, 1)]), row::Range::AtLeast(2))
+                        .unwrap();
+                    obj_terms.push((x, 1));
+                    obj_terms.push((z, 1));
+                }
+                obj_terms.push((x0, 1));
+            }
+            let (b, _) = b.objective(fixture::terms(obj_terms)).unwrap();
+            let model = Arc::new(b.build());
+
+            // Verify iteration-0 start is unperturbed under Perturbation::Auto.
+            let mut eng_check =
+                crate::session::Session::new(Arc::clone(&model), policy::SimplexPolicy::default());
+            let stop0 = eng_check
+                .solve(solve::Request::new(solve::Budget::new(solve::Pivots::new(
+                    0,
+                ))))
+                .unwrap();
+            assert!(matches!(stop0, solve::Outcome::Unsolved(_)));
+            assert!(!eng_check.state().costs().altered());
+
+            // Verify full solve triggers deferred perturbation once and cleans up before acceptance.
+            let mut full_eng =
+                crate::session::Session::new(Arc::clone(&model), policy::SimplexPolicy::default());
+            let expected_safe = {
+                let solve::Outcome::Optimal(full_view) = full_eng
+                    .solve(solve::Request::new(solve::Budget::new(solve::Pivots::new(
+                        2_000,
+                    ))))
+                    .unwrap()
+                else {
+                    panic!("expected optimal for k={k}");
+                };
+                full_view.safe().unwrap().unwrap().value()
+            };
+            assert!(
+                full_eng.counters().search.deferred_perturbations >= 1,
+                "k={k} expected deferred perturbation to trigger"
+            );
+            assert!(!full_eng.state().costs().altered());
+
+            // Verify L vs 2L Cause::Budget chunked prefix determinism.
+            let mut eng_l =
+                crate::session::Session::new(Arc::clone(&model), policy::SimplexPolicy::default());
+            let mut clk_l =
+                clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+            let mut out_l = eng_l
+                .solve_with_clock(
+                    solve::Request::new(solve::Budget::new(solve::Pivots::new(2))),
+                    None,
+                    &mut clk_l,
+                )
+                .unwrap();
+            while matches!(out_l, solve::Outcome::Unsolved(_)) {
+                out_l = eng_l
+                    .solve_with_clock(
+                        solve::Request::new(solve::Budget::new(solve::Pivots::new(2))),
+                        None,
+                        &mut clk_l,
+                    )
+                    .unwrap();
+            }
+
+            let mut eng_2l =
+                crate::session::Session::new(Arc::clone(&model), policy::SimplexPolicy::default());
+            let mut clk_2l =
+                clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+            let mut out_2l = eng_2l
+                .solve_with_clock(
+                    solve::Request::new(solve::Budget::new(solve::Pivots::new(4))),
+                    None,
+                    &mut clk_2l,
+                )
+                .unwrap();
+            while matches!(out_2l, solve::Outcome::Unsolved(_)) {
+                out_2l = eng_2l
+                    .solve_with_clock(
+                        solve::Request::new(solve::Budget::new(solve::Pivots::new(4))),
+                        None,
+                        &mut clk_2l,
+                    )
+                    .unwrap();
+            }
+
+            let (solve::Outcome::Optimal(vl), solve::Outcome::Optimal(v2l)) = (out_l, out_2l)
+            else {
+                panic!("expected optimal under chunked solves for k={k}");
+            };
+            assert_eq!(vl.safe().unwrap().unwrap().value(), expected_safe);
+            assert_eq!(v2l.safe().unwrap().unwrap().value(), expected_safe);
+            assert_eq!(eng_l.counters().pivots, eng_2l.counters().pivots);
+            assert_eq!(
+                eng_l.counters().search.deferred_perturbations,
+                eng_2l.counters().search.deferred_perturbations
+            );
         }
     }
 }

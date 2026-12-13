@@ -475,8 +475,11 @@ impl Default for PerturbationPolicy {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Perturbation {
     /// Perturb working costs to break dual degeneracy (true costs are restored before acceptance).
-    #[default]
     On,
+    /// Start unperturbed and activate anti-degeneracy perturbation only after consecutive
+    /// degenerate pivots (`deferred_stall_pivots`).
+    #[default]
+    Auto,
     /// Keep true working costs throughout the solve.
     Off,
 }
@@ -812,6 +815,14 @@ mod tests {
         );
         assert_ne!(
             hash_of(&policy::Perturbation::On),
+            hash_of(&policy::Perturbation::Off)
+        );
+        assert_ne!(
+            hash_of(&policy::Perturbation::On),
+            hash_of(&policy::Perturbation::Auto)
+        );
+        assert_ne!(
+            hash_of(&policy::Perturbation::Auto),
             hash_of(&policy::Perturbation::Off)
         );
         assert_ne!(

@@ -232,14 +232,22 @@ impl<'d> Iteration<'d> {
             counters.search.deferred_perturbations,
             counters.search.perturbation_raises,
         );
-        let watched = self.step.progress.watch(
+        let gain = self.step.ratio.gain();
+        let ref_abs = self.telemetry.trace.reference_abs();
+        let is_harris_degenerate = gain <= policy::DEGENERATE_GAIN * (1.0 + ref_abs)
+            && pivot.step() <= tolerances.numerical.feasibility.primal;
+        let step_progressed = pivot.step() > policy::ZERO && !is_harris_degenerate;
+        let (watched, engine_ops) = self.step.progress.watch(
             (&mut self.step.perturbation, &mut self.telemetry.tally),
             state,
             scaling,
             counters,
             tolerances,
-            pivot.step(),
-        );
+            step_progressed,
+        )?;
+        if engine_ops > 0 {
+            self.step.budget.charge_engine_ops(engine_ops);
+        }
         if (
             counters.search.deferred_perturbations,
             counters.search.perturbation_raises,
@@ -247,7 +255,7 @@ impl<'d> Iteration<'d> {
         {
             self.telemetry.trace.rebase();
         }
-        watched
+        Ok(watched)
     }
 
     // Only entries too small to enter could absorb the row's slope. A refactorisation drops the
@@ -319,6 +327,7 @@ pub(crate) struct Progress {
     since_check: u32,
     best: f64,
     stalled: u32,
+    deferred_degenerate: u32,
 }
 
 impl Progress {
@@ -328,6 +337,7 @@ impl Progress {
             since_check: 0,
             best: f64::NEG_INFINITY,
             stalled: 0,
+            deferred_degenerate: 0,
         }
     }
 
@@ -393,17 +403,21 @@ impl Progress {
         scaling: &scale::Scaling,
         counters: &mut counter::Counters,
         tolerances: policy::SimplexPolicy,
-        step: f64,
-    ) -> Result<Option<Exit>, session::InvariantError> {
+        step_progressed: bool,
+    ) -> Result<(Option<Exit>, u64), session::InvariantError> {
         let spread = tolerances.perturbation;
         let stalled = match perturbation.stall(spread) {
-            perturbation::Stall::Steps(limit) => self.degenerate(step > 0.0, limit),
+            perturbation::Stall::Deferred(limit) => {
+                self.degenerate_deferred(step_progressed, limit)
+            }
+            perturbation::Stall::Steps(limit) => self.degenerate(step_progressed, limit),
             perturbation::Stall::Objective(limit) => {
                 self.stalled(Progress::objective(state, counters)?, limit)
             }
             perturbation::Stall::Never => false,
         };
 
+        let mut engine_ops = 0_u64;
         if stalled {
             let pass = match perturbation.respond(state, scaling, spread)? {
                 perturbation::Response::Applied(pass) => {
@@ -420,19 +434,32 @@ impl Progress {
                 counters.passed(pass);
                 tally.check(state, tolerances.numerical.feasibility.dual)?;
                 self.rebase(Progress::objective(state, counters)?);
+                engine_ops = pass.count();
             }
         }
 
         if self.cutoff_due(|| Progress::objective(state, counters))? {
             counters.checked_cutoff();
-            return Ok(Some(Exit::Cutoff));
+            return Ok((Some(Exit::Cutoff), engine_ops));
         }
-        Ok(None)
+        Ok((None, engine_ops))
     }
 
     pub(crate) fn rebase(&mut self, objective: f64) {
         self.best = objective;
         self.stalled = 0;
+        self.deferred_degenerate = 0;
+    }
+
+    fn degenerate_deferred(&mut self, progressed: bool, limit: u32) -> bool {
+        if progressed {
+            self.stalled = 0;
+            return false;
+        }
+
+        self.stalled += 1;
+        self.deferred_degenerate = self.deferred_degenerate.saturating_add(1);
+        self.stalled >= limit || self.deferred_degenerate >= limit.saturating_mul(4)
     }
 
     // True once `limit` pivots in a row made no dual step.
@@ -530,6 +557,10 @@ impl Budget {
     pub(crate) fn charge(&mut self, work: Work) {
         self.spent = self.spent.plus(work);
         self.pending = self.pending.plus(work.ops);
+    }
+
+    pub(crate) fn charge_engine_ops(&mut self, ops: u64) {
+        self.pending.engine = self.pending.engine.saturating_add(ops);
     }
 
     #[cfg(test)]

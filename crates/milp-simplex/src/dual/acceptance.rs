@@ -1205,7 +1205,7 @@ pub(crate) mod perturbation {
             scaling: &scale::Scaling,
             tolerances: policy::PerturbationPolicy,
         ) -> Result<counter::Pass, session::InvariantError> {
-            if self.mode == Mode::Stopped {
+            if self.mode != Mode::Active {
                 return Ok(counter::Pass::NONE);
             }
 
@@ -1245,7 +1245,7 @@ pub(crate) mod perturbation {
         // as many degenerate pivots in a row.
         pub(crate) fn stall(&self, tolerances: policy::PerturbationPolicy) -> Stall {
             match (self.mode, self.rule) {
-                (Mode::Deferred, _) => Stall::Steps(tolerances.deferred_stall_pivots),
+                (Mode::Deferred, _) => Stall::Deferred(tolerances.deferred_stall_pivots),
                 (Mode::Active, policy::Raise::Objective) if !self.raise.spent() => {
                     Stall::Objective(tolerances.stall_pivots)
                 }
@@ -1346,6 +1346,7 @@ pub(crate) mod perturbation {
     // objective rule), and not at all once it can no longer change.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) enum Stall {
+        Deferred(u32),
         Steps(u32),
         Objective(u32),
         Never,
@@ -1365,6 +1366,7 @@ pub(crate) mod perturbation {
         fn from(setting: policy::Perturbation) -> Mode {
             match setting {
                 policy::Perturbation::On => Mode::Active,
+                policy::Perturbation::Auto => Mode::Deferred,
                 policy::Perturbation::Off => Mode::Stopped,
             }
         }
@@ -2730,9 +2732,10 @@ mod tests_remedies {
                     &scaling,
                     counters,
                     tolerances,
-                    step,
+                    step > policy::ZERO,
                 )
                 .unwrap()
+                .0
         };
 
         for _ in 0..limit {
@@ -2780,9 +2783,10 @@ mod tests_remedies {
                     &scaling,
                     counters,
                     tolerances,
-                    1.0,
+                    true,
                 )
                 .unwrap()
+                .0
         };
 
         // First watch establishes the initial best objective; the next `limit - 1` pivots fail to
@@ -2835,14 +2839,16 @@ mod tests_remedies {
 
         let mut watched = Ok(None);
         for _ in 0..tolerances.perturbation.deferred_stall_pivots {
-            watched = progress.watch(
-                (&mut perturbation, &mut tally),
-                &mut state,
-                &scaling,
-                &mut counters,
-                tolerances,
-                0.0,
-            );
+            watched = progress
+                .watch(
+                    (&mut perturbation, &mut tally),
+                    &mut state,
+                    &scaling,
+                    &mut counters,
+                    tolerances,
+                    false,
+                )
+                .map(|(exit, _)| exit);
         }
 
         assert_eq!(watched.unwrap_err().at, "price::ensure_feasible");
