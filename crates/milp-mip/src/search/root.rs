@@ -746,19 +746,33 @@ pub(crate) fn run_root_stage(
                                 objective_approx: 0.0,
                                 cancel: cancel_atomic,
                             };
-                            if let eval::IntegralNodeDisposition::Accepted {
+                            let eval_rem =
+                                search::remaining_work_sub_ticks(mip_policy, global_clock);
+                            let eval_disp = if eval_rem == Some(0) {
+                                None
+                            } else {
+                                Some(search::with_optional_stop_frame(
+                                    &mut main_clk,
+                                    eval_rem,
+                                    |active_clk| {
+                                        eval::evaluate_integral_node(
+                                            int_req,
+                                            prims,
+                                            &root_trail,
+                                            &mut primary_lp,
+                                            Some(cut_pool),
+                                            &mut node_allocator,
+                                            active_clk,
+                                        )
+                                    },
+                                )?)
+                            };
+                            if let Some(eval::IntegralNodeDisposition::Accepted {
                                 incumbent,
                                 closure_proof,
                                 ..
-                            } = eval::evaluate_integral_node(
-                                int_req,
-                                prims,
-                                &root_trail,
-                                &mut primary_lp,
-                                Some(cut_pool),
-                                &mut node_allocator,
-                                &mut main_clk,
-                            )? {
+                            }) = eval_disp
+                            {
                                 let d = main_clk.take_delta();
                                 global_clock.merge_deltas([d]);
                                 if let Some(inc) = node_tasks::incumbent_from_eval_candidate(
@@ -1712,6 +1726,16 @@ pub(crate) fn run_root_stage(
                                 ));
                                 break;
                             }
+                            if par_spend.hit_global_stop {
+                                stage4_stop = Some((
+                                    clock::StopReason::WorkLimit,
+                                    completed_mask,
+                                    stage_used,
+                                    stage4_comp_used,
+                                    parallel_pass_done,
+                                ));
+                                break;
+                            }
                             if let Some(ref inc) = best_incumbent
                                 && let Some(ref ray) = candidate_ray
                                 && let Some(orig_ray) = try_certify_unbounded_at_incumbent(
@@ -1979,16 +2003,22 @@ fn try_certify_unbounded_at_incumbent(
     clocks: (&mut clock::DetClock, &mut clock::GlobalClock),
 ) -> Option<proof::Ray> {
     let (main_clk, global_clock) = clocks;
-    let res = pure_lp::original_ray_at_with_held_levels(
-        ray.cloned(),
-        &ctx.problems.original_problem,
-        active_level,
-        held_levels,
-        Some(incumbent.point.values.as_slice()),
-        opts,
-        main_clk,
-    )
-    .ok();
+    let rem = search::remaining_work_sub_ticks(opts.0, global_clock);
+    if rem == Some(0) {
+        return None;
+    }
+    let res = search::with_optional_stop_frame(main_clk, rem, |active_clk| {
+        pure_lp::original_ray_at_with_held_levels(
+            ray.cloned(),
+            &ctx.problems.original_problem,
+            active_level,
+            held_levels,
+            Some(incumbent.point.values.as_slice()),
+            opts,
+            active_clk,
+        )
+        .ok()
+    });
     let d = main_clk.take_delta();
     if d.sub_ticks() > 0 {
         global_clock.merge_deltas([d]);
@@ -2131,38 +2161,52 @@ fn run_root_heur_pass(
 
     let mut improved = false;
     for cand in cands {
-        if let Some(rec) = node_tasks::incumbent_from_heur_candidate(
-            node_tasks::HeurEvalInput {
-                ctx: pass.ctx,
-                mip_policy: pass.mip_policy,
-                incumbent_bound: best_incumbent.as_ref().map(|b| &b.point.objective),
-                held_limits: pass.exact_held,
-                found_at_node: 0,
-                found_work_sub_ticks: global_clock.level_sub_ticks(),
-                discovery: search::Discovery::new(
-                    heur::ExecutionStage::Root,
-                    metrics::Phase::RootHeuristics,
-                    global_clock.cumulative_sub_ticks(),
-                ),
-                cancel: pass.cancel,
-            },
-            cand,
-            main_clk,
-        ) {
-            let eval_clk = main_clk.take_delta();
+        let cand_rem = search::remaining_work_sub_ticks(pass.mip_policy, global_clock);
+        if cand_rem == Some(0) || clock::CancelToken::any_cancelled(pass.cancel) {
+            break;
+        }
+        let evaluated = search::with_optional_stop_frame(main_clk, cand_rem, |active_clk| {
+            node_tasks::incumbent_from_heur_candidate(
+                node_tasks::HeurEvalInput {
+                    ctx: pass.ctx,
+                    mip_policy: pass.mip_policy,
+                    incumbent_bound: best_incumbent.as_ref().map(|b| &b.point.objective),
+                    held_limits: pass.exact_held,
+                    found_at_node: 0,
+                    found_work_sub_ticks: global_clock.level_sub_ticks(),
+                    discovery: search::Discovery::new(
+                        heur::ExecutionStage::Root,
+                        metrics::Phase::RootHeuristics,
+                        global_clock.cumulative_sub_ticks(),
+                    ),
+                    cancel: pass.cancel,
+                },
+                cand,
+                active_clk,
+            )
+        });
+        let eval_clk = main_clk.take_delta();
+        if eval_clk.sub_ticks() > 0 {
             global_clock.merge_deltas([eval_clk]);
+        }
+        if let Some(rec) = evaluated {
             record_verified_incumbent(verified_pool, rec.clone());
             if let Some(crushed) = super::commit::crush_incumbent_for_pool(pass.ctx, &rec) {
                 suite_driver.pool.insert(pass.km, crushed);
             }
             if is_better_incumbent(pass.ctx, &rec, best_incumbent.as_ref()) {
                 improved = true;
-                commit::announce_incumbent(
-                    observer,
-                    pass.ctx.objective.active_level,
-                    &rec,
-                    global_clock.cumulative_sub_ticks(),
-                );
+                if matches!(
+                    search::check_budget(pass.mip_policy, global_clock, pass.cancel),
+                    clock::CheckOutcome::Continue
+                ) {
+                    commit::announce_incumbent(
+                        observer,
+                        pass.ctx.objective.active_level,
+                        &rec,
+                        global_clock.cumulative_sub_ticks(),
+                    );
+                }
                 search::adopt_incumbent(best_incumbent, rec);
             }
         }
@@ -2812,6 +2856,7 @@ struct Stage4WorkerOutput {
 struct Stage4ParallelSpend {
     total_spent_sub_ticks: u64,
     comp_spent_sub_ticks: u64,
+    hit_global_stop: bool,
 }
 
 fn run_parallel_stage4_workers(
@@ -2875,6 +2920,10 @@ fn run_parallel_stage4_workers(
     let base_scheduler = heur_scheduler.clone();
     let roles: Arc<[Stage4WorkerRole]> = Arc::from(par.roles);
     let workers = num_workers.min(roles.len()).max(1);
+    let worker_stop = global_rem.map(|rem| {
+        rem.div_ceil(u64::try_from(workers.max(1)).unwrap_or(1))
+            .max(1)
+    });
     let w_ref = par.w_ref;
     let no_root_stage_cap = par.remaining_root_cap.is_none();
     let found_work_sub_ticks = global_clock.level_sub_ticks();
@@ -2929,8 +2978,8 @@ fn run_parallel_stage4_workers(
                     0
                 };
                 let unclipped_frame_cap = search_budget.saturating_add(worker_comp);
-                // Remaining global work is a stop frame only, never the role's budget.
-                let stop_cap = global_rem.map(|rem| rem.saturating_sub(spent));
+                // Per-worker stop frame derived from remaining global work, never a role budget.
+                let stop_cap = worker_stop.map(|ws| ws.saturating_sub(spent));
                 if unclipped_frame_cap == 0
                     || stop_cap == Some(0)
                     || clock::CancelToken::any_cancelled(cancel_owned.as_ref())
@@ -2968,20 +3017,30 @@ fn run_parallel_stage4_workers(
             let mut verified = Vec::new();
             let mut local_bound = inc_bound.clone();
             for cand in cands {
-                if let Some(rec) = node_tasks::incumbent_from_heur_candidate(
-                    node_tasks::HeurEvalInput {
-                        ctx: &ctx_arc,
-                        mip_policy: &mip_policy,
-                        incumbent_bound: local_bound.as_ref(),
-                        held_limits: &exact_held,
-                        found_at_node: 0,
-                        found_work_sub_ticks,
-                        discovery,
-                        cancel: cancel_owned.as_ref(),
-                    },
-                    cand,
-                    &mut clk,
-                ) {
+                let verify_stop = worker_stop.map(|ws| ws.saturating_sub(clk.spent_sub_ticks()));
+                if verify_stop == Some(0)
+                    || clock::CancelToken::any_cancelled(cancel_owned.as_ref())
+                {
+                    break;
+                }
+                let evaluated =
+                    search::with_optional_stop_frame(&mut clk, verify_stop, |active_clk| {
+                        node_tasks::incumbent_from_heur_candidate(
+                            node_tasks::HeurEvalInput {
+                                ctx: &ctx_arc,
+                                mip_policy: &mip_policy,
+                                incumbent_bound: local_bound.as_ref(),
+                                held_limits: &exact_held,
+                                found_at_node: 0,
+                                found_work_sub_ticks,
+                                discovery,
+                                cancel: cancel_owned.as_ref(),
+                            },
+                            cand,
+                            active_clk,
+                        )
+                    });
+                if let Some(rec) = evaluated {
                     if local_bound
                         .as_ref()
                         .is_none_or(|b| rec.point.objective < *b)
@@ -3013,15 +3072,23 @@ fn run_parallel_stage4_workers(
     };
     sorted.sort_by_key(|w| w.worker);
 
-    // Incumbents found by the batch are stamped with the work that produced them.
-    let batch_end_sub_ticks = sorted
-        .iter()
-        .map(|w| w.clock_delta.sub_ticks())
-        .fold(global_clock.cumulative_sub_ticks(), u64::saturating_add);
-    let mut par_spend = Stage4ParallelSpend::default();
-    let mut clk_deltas = Vec::with_capacity(sorted.len());
+    let hit_global_stop =
+        worker_stop.is_some_and(|ws| sorted.iter().any(|w| w.clock_delta.sub_ticks() >= ws));
+    let clk_deltas: Vec<clock::ClockDelta> = sorted.iter().map(|w| w.clock_delta).collect();
+    global_clock.merge_deltas(clk_deltas);
+    let batch_end_sub_ticks = global_clock.cumulative_sub_ticks();
+    let batch_ok = !hit_global_stop
+        && matches!(
+            search::check_budget(par.mip_policy, global_clock, par.cancel),
+            clock::CheckOutcome::Continue
+        );
+
+    let mut par_spend = Stage4ParallelSpend {
+        total_spent_sub_ticks: 0,
+        comp_spent_sub_ticks: 0,
+        hit_global_stop,
+    };
     for w in sorted {
-        clk_deltas.push(w.clock_delta);
         par_spend.total_spent_sub_ticks = par_spend
             .total_spent_sub_ticks
             .saturating_add(w.total_spent_sub_ticks);
@@ -3045,18 +3112,19 @@ fn run_parallel_stage4_workers(
                     .insert(&par.ctx.problems.kernel_model, crushed);
             }
             if is_better_incumbent(par.ctx, &rec, best_incumbent.as_ref()) {
-                commit::announce_incumbent(
-                    observer,
-                    par.ctx.objective.active_level,
-                    &rec,
-                    batch_end_sub_ticks,
-                );
+                if batch_ok {
+                    commit::announce_incumbent(
+                        observer,
+                        par.ctx.objective.active_level,
+                        &rec,
+                        batch_end_sub_ticks,
+                    );
+                }
                 search::adopt_incumbent(best_incumbent, rec);
             }
         }
     }
     suite_driver.scheduler = heur_scheduler.clone();
-    global_clock.merge_deltas(clk_deltas);
 
     Ok(par_spend)
 }
@@ -4209,5 +4277,153 @@ mod tests {
         assert_eq!(work_l, work_2l);
         assert_eq!(heur_l, heur_2l);
         assert_eq!(sched_l, sched_2l);
+    }
+
+    #[test]
+    fn parallel_stage4_four_workers_respect_per_worker_stop_frames_without_overrun() {
+        let mut mb = builder::Builder::new();
+        let origin = milp_core::problem::constraint::Origin::Model(
+            milp_core::problem::constraint::Tag::new(0),
+        );
+        let vars: Vec<_> = (0..160).map(|_| mb.add_binary().expect("bin")).collect();
+        for g in 0..20_usize {
+            let terms: Vec<_> = (0..8)
+                .filter_map(|j| vars.get(g * 8 + j).copied().map(|v| (v, 1_i64)))
+                .collect();
+            mb.add_linear_domain(terms, domain::Range::Equal(1), origin)
+                .expect("assign");
+        }
+        mb.add_level(
+            objective::Sense::Minimize,
+            vars.iter()
+                .enumerate()
+                .map(|(i, &v)| (v, i64::try_from(1 + (i % 7)).unwrap_or(1))),
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj");
+        let prob = std::sync::Arc::new(mb.build().expect("prob"));
+        let bundle = crate::branch::state::ProblemBundle::unreduced(std::sync::Arc::clone(&prob))
+            .expect("b");
+        let ctx = std::sync::Arc::new(crate::branch::state::LevelContext::new(bundle, 0, None));
+        let lowered = std::sync::Arc::new(
+            crate::lp_bridge::direct::lower_kernel_model(&ctx.problems.kernel_model).expect("low"),
+        );
+        let wcount = exec::WorkerCount::new(4).expect("4 workers");
+        let pool = exec::ThreadPool::new(exec::ThreadPoolConfig::new(wcount)).expect("pool");
+        let execution = exec::Execution::Pool {
+            pool,
+            workers: wcount,
+        };
+
+        let wu = clock::DetClock::work_units_to_sub_ticks;
+        let run_case = |limit_wu: u64| {
+            let mut mip_policy = policy::MipPolicy::default();
+            mip_policy.cuts.enabled = policy::Switch::Off;
+            mip_policy.search.par_root.enabled = policy::Switch::Off;
+            mip_policy.search.before_lp_gate.enabled = policy::Switch::Off;
+            mip_policy.execution.workers = policy::WorkerCount::const_clamped(4);
+            mip_policy.execution.work_limit = Some(policy::DetBudget::from_sub_ticks(wu(limit_wu)));
+
+            let mut cut_pool = crate::cuts::pool::CutPool::with_capacity(16);
+            let mut fixings = crate::branch::reduced_costs::GlobalFixingTable::new();
+            let mut global_clock = clock::GlobalClock::new(mip_policy.execution.family_weights());
+            let mut global_metrics = crate::kernel::metrics::Metrics::new();
+            let mut heur_scheduler =
+                heur::scheduler::HeurScheduler::from_heur_policy(&mip_policy.heur);
+            let mut heur_delta = heur::scheduler::SchedulerDelta::new();
+
+            #[derive(Default)]
+            struct IncLog(Vec<u64>);
+            impl search::SearchObserver for IncLog {
+                fn on_event(&mut self, ev: &search::SearchEvent) {
+                    if let search::SearchEvent::IncumbentAccepted {
+                        cumulative_sub_ticks,
+                        ..
+                    } = ev
+                    {
+                        self.0.push(*cumulative_sub_ticks);
+                    }
+                }
+            }
+            let mut obs = IncLog::default();
+            let root_node = crate::branch::store::StoredNode::root(
+                milp_core::space::node::NodeId::new(0, 0),
+                0,
+            );
+            let susp_in = Box::new(super::SuspendedRootStage {
+                point: super::RootResumePoint::Stage4 {
+                    before_lp_fixings: Vec::new(),
+                    lowered: std::sync::Arc::clone(&lowered),
+                    final_root_node: Box::new(root_node),
+                    final_primals: Some(vec![0.125; 160]),
+                    root_basis: None,
+                    root_lb: Some(number::Rational::new(20, 1).expect("rat")),
+                    root_rc_raw: None,
+                    zero_root_flags: false,
+                    root_heur_spent: 0,
+                    stage4_completed_mask: 0,
+                    stage_used: 0,
+                    stage4_comp_used: 0,
+                    parallel_pass_done: false,
+                    primary_lp: None,
+                },
+                incumbent: None,
+                completion: crate::heur::verify::CompletionAccount::default(),
+                candidate_ray: None,
+            });
+            let out = super::run_root_stage(
+                super::RootStageRequest {
+                    ctx: &ctx,
+                    mip_policy: &mip_policy,
+                    execution: &execution,
+                    carried_incumbent: None,
+                    exact_held: &[],
+                    held_levels: milp_core::proof::HeldLevels::AllEarlier,
+                    warm_basis: None,
+                    cancel: None,
+                    resume: Some(susp_in),
+                    prior_root_lp_sub_ticks: wu(40_000),
+                    prior_lp_cost: crate::kernel::lp_cost::LpCostRecord::default(),
+                    cut_schedule: super::RootCutSchedule::RunInStage3Resumable,
+                    pre_lp_cap: mip_policy.search.budgets.root_stage_cap,
+                },
+                super::RootStageTargets {
+                    cut_pool: &mut cut_pool,
+                    fixings: &mut fixings,
+                    global_clock: &mut global_clock,
+                    global_metrics: &mut global_metrics,
+                    heur_scheduler: &mut heur_scheduler,
+                    heur_delta: &mut heur_delta,
+                    observer: &mut obs,
+                },
+            )
+            .expect("stage4 run");
+            (out, global_clock.cumulative_sub_ticks(), obs.0)
+        };
+
+        let limit_l = 4_096_u64;
+        let (out_l, spent_l, inc_l) = run_case(limit_l);
+        let (_out_2l, _spent_2l, inc_2l) = run_case(limit_l * 2);
+
+        assert!(
+            matches!(
+                out_l,
+                super::RootStageOutcome::Stopped {
+                    reason: clock::StopReason::WorkLimit,
+                    ..
+                }
+            ),
+            "tight limit in 4-worker Stage 4 must stop with WorkLimit"
+        );
+        let max_allowed = wu(limit_l).saturating_add(wu(4_096));
+        assert!(
+            spent_l <= max_allowed,
+            "4-worker Stage 4 overran budget: spent {spent_l} > {max_allowed}"
+        );
+        assert!(
+            inc_2l.starts_with(&inc_l),
+            "Stage 4 L incumbent timestamps must be an exact prefix of 2*L"
+        );
     }
 }

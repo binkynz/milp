@@ -584,29 +584,41 @@ fn verify_first(
         clock::WorkerId::MAIN,
         req.mip_policy.execution.family_weights(),
     );
-    let found = candidates.into_iter().find_map(|cand| {
-        node_tasks::incumbent_from_heur_candidate(
-            node_tasks::HeurEvalInput {
-                ctx: req.ctx,
-                mip_policy: req.mip_policy,
-                incumbent_bound: None,
-                held_limits: req.exact_held,
-                found_at_node: 0,
-                found_work_sub_ticks: global_clock.level_sub_ticks(),
-                discovery: search::Discovery::new(
-                    heur::ExecutionStage::PreLp,
-                    metrics::Phase::RootHeuristics,
-                    global_clock.cumulative_sub_ticks(),
-                ),
-                cancel: req.cancel,
-            },
-            cand,
-            &mut eval_clk,
-        )
-    });
-    global_clock.merge_deltas([eval_clk.take_delta()]);
+    for cand in candidates {
+        let rem = search::remaining_work_sub_ticks(req.mip_policy, global_clock);
+        if rem == Some(0) || clock::CancelToken::any_cancelled(req.cancel) {
+            break;
+        }
+        let found = search::with_optional_stop_frame(&mut eval_clk, rem, |active_clk| {
+            node_tasks::incumbent_from_heur_candidate(
+                node_tasks::HeurEvalInput {
+                    ctx: req.ctx,
+                    mip_policy: req.mip_policy,
+                    incumbent_bound: None,
+                    held_limits: req.exact_held,
+                    found_at_node: 0,
+                    found_work_sub_ticks: global_clock.level_sub_ticks(),
+                    discovery: search::Discovery::new(
+                        heur::ExecutionStage::PreLp,
+                        metrics::Phase::RootHeuristics,
+                        global_clock.cumulative_sub_ticks(),
+                    ),
+                    cancel: req.cancel,
+                },
+                cand,
+                active_clk,
+            )
+        });
+        let d = eval_clk.take_delta();
+        if d.sub_ticks() > 0 {
+            global_clock.merge_deltas([d]);
+        }
+        if found.is_some() {
+            return found;
+        }
+    }
 
-    found
+    None
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1427,5 +1439,178 @@ mod tests {
             before_lp::BeforeLpGate::decide(&gate_off, &heur_on, &km, false, 1),
             before_lp::GateDecision::Skip
         ));
+    }
+
+    #[test]
+    fn calibrated_before_lp_stages_cover_metered_passes_across_sizes() {
+        // Parametric continuity check: calibrated `BeforeLpGatePolicy::default()` job budgets must
+        // cover metered core pre-LP passes (`Rounding`, `LockFixing`, `DepGraph`, `RapidClique`,
+        // `FeasibilityJump`) across pure-integer and mixed-integer scaling ladders.
+        let mut mip_policy = policy::MipPolicy::default();
+        mip_policy.presolve.enabled = policy::Switch::Off;
+
+        let make_mixed_assign = |groups: usize, width: usize| -> problem::Problem {
+            let mut mb = problem::builder::Builder::new();
+            let origin = problem::constraint::Origin::Model(problem::constraint::Tag::new(0));
+            let mut bins = Vec::with_capacity(groups.saturating_mul(width));
+            for _ in 0..groups.saturating_mul(width) {
+                bins.push(mb.add_binary().expect("bin"));
+            }
+            for g in 0..groups {
+                let row: Vec<_> = (0..width)
+                    .filter_map(|j| bins.get(g * width + j).copied().map(|c| (c, 1_i64)))
+                    .collect();
+                mb.add_linear_domain(row, domain::Range::Equal(1), origin)
+                    .expect("assign");
+            }
+            for j in 0..width {
+                let row: Vec<_> = (0..groups)
+                    .filter_map(|g| bins.get(g * width + j).copied().map(|c| (c, 1_i64)))
+                    .collect();
+                let rhs = i64::try_from((groups / width).max(1)).unwrap_or(1);
+                mb.add_linear_domain(row, domain::Range::AtLeast(rhs), origin)
+                    .expect("cov");
+            }
+            let mut obj = Vec::new();
+            for (idx, &x) in bins.iter().enumerate() {
+                let y = mb.add_continuous(0, 10).expect("cont");
+                mb.add_linear_domain(vec![(y, 1), (x, -3)], domain::Range::AtLeast(1), origin)
+                    .expect("link");
+                obj.push((x, i64::try_from(1 + (idx % 7)).unwrap_or(1)));
+                obj.push((y, 2));
+            }
+            mb.add_level(
+                problem::objective::Sense::Minimize,
+                obj,
+                0_i64,
+                problem::objective::HoldRule::exact(),
+            )
+            .expect("obj");
+            mb.build().expect("prob")
+        };
+
+        let make_pure_assign = |groups: usize, width: usize| -> problem::Problem {
+            let mut mb = problem::builder::Builder::new();
+            let origin = problem::constraint::Origin::Model(problem::constraint::Tag::new(0));
+            let mut bins = Vec::with_capacity(groups.saturating_mul(width));
+            for _ in 0..groups.saturating_mul(width) {
+                bins.push(mb.add_binary().expect("bin"));
+            }
+            for g in 0..groups {
+                let row: Vec<_> = (0..width)
+                    .filter_map(|j| bins.get(g * width + j).copied().map(|c| (c, 1_i64)))
+                    .collect();
+                mb.add_linear_domain(row, domain::Range::Equal(1), origin)
+                    .expect("assign");
+            }
+            for j in 0..width {
+                let row: Vec<_> = (0..groups)
+                    .filter_map(|g| bins.get(g * width + j).copied().map(|c| (c, 1_i64)))
+                    .collect();
+                let rhs = i64::try_from((groups / width).max(1)).unwrap_or(1);
+                mb.add_linear_domain(row, domain::Range::AtMost(rhs + 1), origin)
+                    .expect("cap");
+            }
+            let obj: Vec<_> = bins
+                .iter()
+                .enumerate()
+                .map(|(i, &x)| (x, i64::try_from(1 + ((i * 5) % 11)).unwrap_or(1)))
+                .collect();
+            mb.add_level(
+                problem::objective::Sense::Minimize,
+                obj,
+                0_i64,
+                problem::objective::HoldRule::exact(),
+            )
+            .expect("obj");
+            mb.build().expect("prob")
+        };
+
+        for (label, prob, is_mixed) in [
+            ("pure_assign_64x16", make_pure_assign(64, 16), false),
+            ("pure_assign_256x16", make_pure_assign(256, 16), false),
+            ("mixed_assign_40x8", make_mixed_assign(40, 8), true),
+            ("mixed_assign_120x8", make_mixed_assign(120, 8), true),
+        ] {
+            let ctx = level_ctx(prob, &mip_policy);
+            let km = &ctx.problems.kernel_model;
+            let st = &ctx.problems.structure;
+            let before_lp::GateDecision::Run(plan) = before_lp::BeforeLpGate::decide(
+                &mip_policy.search.before_lp_gate,
+                &mip_policy.heur,
+                km,
+                false,
+                1,
+            ) else {
+                panic!("{label}: gate must run");
+            };
+
+            let run_job = |stage: before_lp::PreLpStage, job_index: usize| {
+                let stage_plan = plan
+                    .stages
+                    .iter()
+                    .find(|s| s.stage == stage)
+                    .expect("stage plan");
+                let cap = stage_plan.job_budget_sub_ticks();
+                let spec = super::JobSpec {
+                    stage,
+                    budget_sub_ticks: cap,
+                    frame_sub_ticks: cap,
+                };
+                super::run_pre_lp_job(super::JobRequest {
+                    job_index,
+                    spec,
+                    frame_cap_sub_ticks: cap,
+                    stop_sub_ticks: None,
+                    km,
+                    structure: st,
+                    active_slot: 0,
+                    mip_policy: &mip_policy,
+                    seed: None,
+                    cancel: None,
+                })
+                .expect("job")
+            };
+
+            // BoxRepair / Rounding, FixPropagate / LockFixing + DepGraph, Constructive /
+            // RapidClique, WalkRepair / FeasibilityJump.
+            let round_out = run_job(before_lp::PreLpStage::BoxRepair, 0);
+            let lock_out = run_job(before_lp::PreLpStage::FixPropagate, 0);
+            let clique_out = run_job(before_lp::PreLpStage::Constructive, 0);
+            let walk_out = run_job(before_lp::PreLpStage::WalkRepair, 0);
+
+            assert!(
+                !clique_out.candidates.is_empty(),
+                "{label}: RapidClique must yield candidate within calibrated Constructive budget"
+            );
+            assert!(
+                !walk_out.candidates.is_empty(),
+                "{label}: WalkRepair must yield candidate within calibrated WalkRepair budget"
+            );
+            if !is_mixed {
+                let dep_out = run_job(before_lp::PreLpStage::FixPropagate, 1);
+                assert!(
+                    !lock_out.candidates.is_empty(),
+                    "{label}: LockFixing must yield candidate within calibrated FixPropagate budget"
+                );
+                assert!(
+                    !round_out.candidates.is_empty(),
+                    "{label}: Rounding must yield candidate within calibrated BoxRepair budget"
+                );
+                assert!(
+                    !dep_out.candidates.is_empty(),
+                    "{label}: DepGraph must yield candidate within calibrated FixPropagate budget"
+                );
+            } else {
+                // On mixed models without direct rounding solutions, verify LockFixing completes
+                // its metered scan/order pass (`spent > 0`) and yields a full pipeline incumbent.
+                assert!(lock_out.spent_sub_ticks > 0);
+                let gate_out = execute_gate(&ctx, &mip_policy, 4, false).expect("gate runs");
+                assert!(
+                    gate_out.best_candidate.is_some(),
+                    "{label}: 4-worker pre-LP pipeline must find feasible incumbent"
+                );
+            }
+        }
     }
 }

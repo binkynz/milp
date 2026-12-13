@@ -1542,43 +1542,43 @@ pub struct BeforeLpGatePolicy {
     pub propagation: PreLpStageLimit,
     /// Limit of the box/lock rounding and one-opt repair stage.
     ///
-    /// The default grants `6` work units per nonzero for two jobs (`3` each). Lock rounding
-    /// caps its own initial root sweep at a quarter of its frame, so the sweep (`0.75` work
-    /// units per nonzero) completes only in a frame of at least `3` per nonzero; the rest of
-    /// its pass (setup `0.22`, one rounding mode whose propagation it limits to about one work
-    /// unit per nonzero, repair `0.35`) fits in the remaining three quarters. Interval sweep
-    /// repair (setup, root sweep, repair: `1.3` per nonzero) fits inside the same share. The
-    /// per-integer term (`1` per job) pays for ranking the integer columns (a sort costing
-    /// about `log2(integers)` Scan operations each) and one rounding decision per column.
+    /// The default grants `12` work units per nonzero for two jobs (`6` each) plus `2` per integer
+    /// column (`4` total) and a `4_096` base (`2_048` each). After honest metering of trail/propagator
+    /// setup (`0.22`), initial root sweep (`0.75`, which fits the quarter-frame cap whenever a job
+    /// gets at least `3` per nonzero), three rounding modes (`~2.5-4.5` including interval-sweep
+    /// `Scan` and indicator/cardinality `Polish` touches), and skeleton completion headroom on
+    /// mixed models, one full pass measures `~5.4-5.7` work units per nonzero on pure models and up
+    /// to `~6` search + completion on mixed models. The per-integer term pays for sorting and
+    /// ranking integer columns (`Scan` proportional to `integers * log2(integers)`).
     pub box_repair: PreLpStageLimit,
     /// Limit of the fix-and-propagate stage (including its partial-fixing sub-MIP).
     ///
-    /// `9` work units per nonzero: each of the two jobs needs about `4.3` (setup `0.22`, root
-    /// sweep `0.75`, corners `0.35`, one priced fixing pass `2.63`, tail repair `0.35`). The
-    /// per-integer term pays for order ranking and per-decision bookkeeping.
+    /// `16` work units per nonzero across two jobs (`8` each), `3` per integer (`6` total), and a
+    /// `24_576` base (`12_288` each): each lock-fixing pass pays for order metric scans (`~0.28`),
+    /// setup (`0.22`), initial root propagation (`0.75`), corners plus interval sweep (`<= frame / 4`,
+    /// up to `2.0`), guard/clause cover setup and trail-sync `Scan` operations (`~0.55`), one priced
+    /// fixing order (`2.63`), and tail repair (`~0.4`), plus skeleton ranking/completion or
+    /// partial-fixing sub-MIP headroom, while the sibling implication-graph pass measures `~5.1-5.4`
+    /// work units per nonzero. The per-integer term pays for order ranking and per-decision
+    /// bookkeeping.
     pub fix_propagate: PreLpStageLimit,
     /// Limit of the rapid constructive search stage.
     ///
-    /// The default grants `4` work units per nonzero for three jobs (rapid clique search,
-    /// set-cover construction, shift-and-propagate), so `1.33` each. None of them refutes
-    /// values in its main pass: each column is fixed once, by a decision or by propagation,
-    /// so the initial root sweep and the descent together update each nonzero's row activity
-    /// once and requeue, dequeue, and rescan its row about once (`4` Propagation operations,
-    /// `0.75` work units). Adding the repair or verification of the final point (`0.35`) and,
-    /// for rapid clique search, its clause bookkeeping (one degree update per assigned clause
-    /// literal plus heap pops, a few Polish operations, about `0.2` work units) gives about
-    /// `1.3` work units per nonzero per pass after setup, which the fixed base and the
-    /// per-integer term cover. One rapid clique pass measured `0.6` to `1.33` work units per
-    /// nonzero on set-partitioning and coloring models, so each job's `1.33` share holds one
-    /// full pass. The per-integer term pays for the per-column branching choice of each job.
+    /// The default grants `12` work units per nonzero for three jobs (`4` each: rapid clique
+    /// search, set-cover construction, shift-and-propagate), `2` per integer (`6` total), and a
+    /// `12_288` base (`4_096` each). With honest `Detection` and `Scan` metering for clause/cover
+    /// extraction, trail synchronization, root propagation (`0.75`), interval sweep repair (`1.0`),
+    /// and mixed-integer skeleton completion, rapid clique search measures `1.65-3.33` work units per
+    /// nonzero across pure and mixed models, and set-cover and shift cover extraction plus one full
+    /// constructive pass inside the same `4` work-unit per-nonzero job share.
     pub constructive: PreLpStageLimit,
     /// Limit of the jump/walk repair stage.
     ///
     /// A walk step costs about twice the length of its column's rows, so a sweep (one step per
     /// movable column, or per row when rows are fewer) is not a fixed cost per nonzero. The
-    /// walk's idle rule ends a pass after a few sweeps without progress; this limit bounds the
-    /// work spent while it keeps progressing. The per-integer term pays for seed and box
-    /// bookkeeping.
+    /// walk's idle rule ends a pass after a few sweeps without progress; `40` work units per nonzero,
+    /// `4` per integer, and a `12_288` base cover model-scaled seed/polish/gather `Scan` and
+    /// indicator/cardinality verification metering while bounding progressing walks.
     pub walk_repair: PreLpStageLimit,
 }
 
@@ -1624,10 +1624,10 @@ impl Default for BeforeLpGatePolicy {
             skip_when_incumbent_present: Switch::On,
             max_race_workers: WorkerCount::const_clamped(4),
             propagation: PreLpStageLimit::new(1_024, 1, 0),
-            box_repair: PreLpStageLimit::new(2_048, 6, 2),
-            fix_propagate: PreLpStageLimit::new(16_384, 9, 4),
-            constructive: PreLpStageLimit::new(8_192, 4, 2),
-            walk_repair: PreLpStageLimit::new(8_192, 32, 2),
+            box_repair: PreLpStageLimit::new(4_096, 12, 4),
+            fix_propagate: PreLpStageLimit::new(24_576, 16, 6),
+            constructive: PreLpStageLimit::new(12_288, 12, 6),
+            walk_repair: PreLpStageLimit::new(12_288, 40, 4),
         }
     }
 }

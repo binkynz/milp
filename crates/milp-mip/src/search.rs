@@ -843,6 +843,24 @@ pub(crate) fn remaining_work_sub_ticks(
         .map(|limit| limit.saturating_sub(global_clock.cumulative_sub_ticks()))
 }
 
+/// Runs `op` under an outer stop frame when `stop_sub_ticks` is `Some`, guaranteeing the frame
+/// expires at the remaining budget without altering inner heuristic planning.
+pub(crate) fn with_optional_stop_frame<T>(
+    clk: &mut clock::DetClock,
+    stop_sub_ticks: Option<u64>,
+    op: impl FnOnce(&mut clock::DetClock) -> T,
+) -> T {
+    match stop_sub_ticks {
+        Some(limit) => {
+            let mut frame = clk.push_stop_frame_sub_ticks(limit.max(1));
+            let res = op(frame.clock_mut());
+            let _ = frame.finish();
+            res
+        }
+        None => op(clk),
+    }
+}
+
 /// Evaluates stop conditions on `global_clock` against both `execution.work_limit` and
 /// `search.budgets.level_work_limit` plus cooperative `cancel`.
 pub(crate) fn check_budget(

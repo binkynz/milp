@@ -41,16 +41,17 @@ pub(crate) struct ParRootEnv {
     pub(crate) incumbent_bound: Option<number::Rational>,
     pub(crate) round_index: u32,
     pub(crate) worker_stage_budget_sub_ticks: u64,
-    pub(crate) global_rem_sub_ticks: Option<u64>,
+    pub(crate) worker_stop_sub_ticks: Option<u64>,
     pub(crate) root_lp_sub_ticks: u64,
     pub(crate) heur_scheduler: Box<scheduler::HeurScheduler>,
 }
 
 impl ParRootEnv {
-    /// Remaining global work as a stop cap: it ends a task's frame at the limit without
-    /// entering the budget the task plans against.
+    /// Per-worker outer stop cap derived from remaining global work: ends each task's frame
+    /// cleanly so the merged round sum stays within global remaining work, without entering
+    /// the budget the task plans against.
     fn stop_cap(&self) -> Option<u64> {
-        self.global_rem_sub_ticks.map(|rem| rem.max(1))
+        self.worker_stop_sub_ticks.map(|rem| rem.max(1))
     }
 }
 
