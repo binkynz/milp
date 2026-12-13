@@ -1105,7 +1105,12 @@ const fn single_thread_steering_pass_cap(
     has_incumbent: bool,
     max_ticks: u64,
 ) -> u64 {
-    if share.weight_per_mille.get() == 0 {
+    let role_cap = if has_incumbent {
+        share.cap_with_incumbent.sub_ticks()
+    } else {
+        share.cap_without_incumbent.sub_ticks()
+    };
+    if share.weight_per_mille.get() == 0 || role_cap == 0 {
         return 0;
     }
     let burst_ref = policy::DetBudget::from_ticks(SINGLE_THREAD_LP_BURST_TICKS).sub_ticks();
@@ -2120,6 +2125,21 @@ mod tests {
         assert_eq!(jump_cap, 0);
         assert_eq!(cons_cap, 0);
         assert_eq!(dive_cap, 0);
+
+        let mut zero_cap = default_roles;
+        zero_cap.jump = policy::RootRoleShare::new(140, 0, 1_000);
+        zero_cap.constructive = policy::RootRoleShare::new(120, 0, 0);
+        zero_cap.dive_secondary = policy::RootRoleShare::new(60, 1_000, 0);
+        let [(z_jump, _), (z_cons, _), (z_dive, _)] =
+            super::single_thread_steering_passes(&zero_cap, false);
+        assert_eq!(z_jump, 0);
+        assert_eq!(z_cons, 0);
+        assert!(z_dive > 0);
+        let [(zi_jump, _), (zi_cons, _), (zi_dive, _)] =
+            super::single_thread_steering_passes(&zero_cap, true);
+        assert!(zi_jump > 0);
+        assert_eq!(zi_cons, 0);
+        assert_eq!(zi_dive, 0);
     }
     }
 }

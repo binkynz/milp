@@ -217,7 +217,8 @@ fn run_dive_worker_task(
             lp_session: None,
         });
     }
-    let stage_cap = env.worker_stage_budget_sub_ticks.min(dive_budget).max(1);
+    let stage_cap =
+        dive_worker_stage_cap(dive_budget, env.mip_policy.search.budgets.root_stage_cap);
     let mut frame = clk.push_bounded_frame_sub_ticks(stage_cap, env.stop_cap());
     let mut suite_driver = Box::new(suite::HeurSuite::new(
         env.mip_policy.heur,
@@ -434,13 +435,34 @@ fn dive_worker_budget_sub_ticks(
     has_incumbent: bool,
     setup_sub: u64,
 ) -> u64 {
-    if dive_share.weight_per_mille.get() == 0 {
+    let role_cap = if has_incumbent {
+        dive_share.cap_with_incumbent.sub_ticks()
+    } else {
+        dive_share.cap_without_incumbent.sub_ticks()
+    };
+    if dive_share.weight_per_mille.get() == 0 || role_cap == 0 {
         return 0;
     }
     let shift = if round_index > 2 { 2 } else { round_index };
     let role_share = dive_share.share_sub_ticks(anchor_sub_ticks, has_incumbent);
     let base = (role_share >> shift).max(1);
     base.saturating_add(setup_sub)
+}
+
+const fn dive_worker_stage_cap(dive_budget: u64, root_stage_cap: Option<policy::DetBudget>) -> u64 {
+    let capped = match root_stage_cap {
+        Some(cap) => {
+            let c = cap.sub_ticks();
+            let c_nz = if c == 0 { 1 } else { c };
+            if dive_budget < c_nz {
+                dive_budget
+            } else {
+                c_nz
+            }
+        }
+        None => dive_budget,
+    };
+    if capped == 0 { 1 } else { capped }
 }
 
 fn dive_worker_budget_for_env(env: &ParRootEnv, setup_sub: u64) -> u64 {
@@ -481,6 +503,12 @@ mod tests {
             0
         );
 
+        let zero_cap_share = policy::RootRoleShare::new(180, 0, 0);
+        assert_eq!(
+            super::dive_worker_budget_sub_ticks(large_anchor, 0, zero_cap_share, false, wu(100)),
+            0
+        );
+
         let huge_anchor = policy::DetBudget::from_ticks(100_000).sub_ticks();
         let cap = roles.dive_fractional.cap_without_incumbent.sub_ticks();
         for round in 0..=4_u32 {
@@ -496,6 +524,27 @@ mod tests {
                 cap >> shift
             );
         }
+
+        // Round-0 DiveWorker preserves full role share + O(nnz) setup above the 512-tick LP round
+        // cap while honoring explicit `root_stage_cap` limits.
+        let setup_sub = wu(300_000);
+        let r0_with_setup = super::dive_worker_budget_sub_ticks(
+            huge_anchor,
+            0,
+            roles.dive_fractional,
+            false,
+            setup_sub,
+        );
+        assert!(r0_with_setup > policy::DetBudget::from_ticks(512).sub_ticks());
+        assert_eq!(
+            super::dive_worker_stage_cap(r0_with_setup, None),
+            r0_with_setup
+        );
+        let explicit_cap = policy::DetBudget::from_ticks(640);
+        assert_eq!(
+            super::dive_worker_stage_cap(r0_with_setup, Some(explicit_cap)),
+            explicit_cap.sub_ticks()
+        );
     }
 
     #[test]

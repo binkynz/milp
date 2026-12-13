@@ -877,13 +877,13 @@ pub(crate) fn run_root_stage(
                             root_stage_cap_sub,
                         );
                         let fast_rules: &[heur::RuleFamily] = &[heur::RuleFamily::Rounding];
-                        // One measured completion attempt for rounded skeletons, bounded by the root
-                        // sub-MIP cap so giant root LPs never burn an entire budget on one pre-cut
-                        // completion.
+                        // One measured completion attempt for rounded skeletons, bounded by the
+                        // LP-bridge completion ceiling so giant root LPs never burn an entire budget
+                        // on one pre-cut completion (independent of `heur.submip`).
                         let pre_cut_comp_cap = if root_stage_cap_sub.is_none() {
                             suite_driver
                                 .completion_attempt_cap_sub(km, global_metrics)
-                                .min(mip_policy.heur.submip.submip_work_cap.sub_ticks())
+                                .min(root_completion_cap_sub(&mip_policy.lp_bridge))
                         } else {
                             0
                         };
@@ -1338,6 +1338,7 @@ pub(crate) fn run_root_stage(
             };
 
             let lns_cap = mip_policy.heur.submip.submip_work_cap.sub_ticks();
+            let lp_comp_cap = root_completion_cap_sub(&mip_policy.lp_bridge);
             // Pass-0 search shares are bounded by priced sweeps: rounding sweeps once per
             // polarity mode, each constructive rule once, and one sweep call is the least useful
             // share. Completion work comes from the phase pool instead.
@@ -1420,9 +1421,9 @@ pub(crate) fn run_root_stage(
                 let unclipped_phase_cap = raw_phase_cap.saturating_sub(root_heur_spent);
                 let phase_cap =
                     remaining_root_cap.map_or(unclipped_phase_cap, |c| unclipped_phase_cap.min(c));
-                // Completion work shares half of the phase, bounded by `lns_cap` so giant root
+                // Completion work shares half of the phase, bounded by `lp_comp_cap` so giant root
                 // LPs cannot let completion LP solves starve tree search or node-1 dual bounds.
-                let max_stage4_comp = stage4_completion_cap_sub(phase_cap, lns_cap);
+                let max_stage4_comp = stage4_completion_cap_sub(phase_cap, lp_comp_cap);
                 let pass_comp_cap = max_stage4_comp.saturating_sub(stage4_comp_used);
 
                 if pass_kind == Stage4PassKind::Constructive {
@@ -1661,7 +1662,10 @@ pub(crate) fn run_root_stage(
                                 .collect();
                             let warm_b = warm_heur_basis.clone().or_else(|| root_basis.clone());
                             let best_inc_snap = best_incumbent.clone();
-                            let spent_p0 = run_parallel_stage4_workers(
+                            let post_p0_max_comp =
+                                stage4_completion_cap_sub(post_p0_phase_cap, lp_comp_cap);
+                            let rem_stage4_comp = post_p0_max_comp.saturating_sub(stage4_comp_used);
+                            let par_spend = run_parallel_stage4_workers(
                                 Stage4ParallelContext {
                                     ctx,
                                     mip_policy,
@@ -1675,6 +1679,7 @@ pub(crate) fn run_root_stage(
                                     pool_entries: &pool_snapshot,
                                     roles: &roles,
                                     w_ref: post_p0_budgets.w_ref,
+                                    rem_stage4_comp,
                                     remaining_root_cap,
                                     cancel,
                                 },
@@ -1688,7 +1693,9 @@ pub(crate) fn run_root_stage(
                                 },
                                 (global_clock, global_metrics),
                             )?;
-                            stage_used = stage_used.saturating_add(spent_p0);
+                            stage_used = stage_used.saturating_add(par_spend.total_spent_sub_ticks);
+                            stage4_comp_used =
+                                stage4_comp_used.saturating_add(par_spend.comp_spent_sub_ticks);
                             for role in &roles {
                                 completed_mask |= role.kind.mask_bit();
                             }
@@ -2202,6 +2209,10 @@ impl Stage4PassKind {
     const fn is_lns(self) -> bool {
         matches!(self, Self::LnsRens | Self::CrossoverDins)
     }
+
+    const fn uses_completion_headroom(self) -> bool {
+        !self.is_lns() && !matches!(self, Self::Pump)
+    }
 }
 
 /// Whether a primal incumbent is known, selecting the rule set of each root role.
@@ -2633,10 +2644,46 @@ fn compute_stage4_budgets(root_lp_sub: u64, remaining_root_cap: Option<u64>) -> 
     }
 }
 
-/// Stage-4 completion headroom cap: half the phase budget, capped at one sub-MIP work cap.
-const fn stage4_completion_cap_sub(phase_cap: u64, lns_cap: u64) -> u64 {
+/// Root skeleton-completion headroom ceiling derived from [`policy::LpBridgePolicy`]
+/// (independent of `heur.submip` so disabling sub-MIPs never disables LP completions).
+const fn root_completion_cap_sub(lp_bridge: &policy::LpBridgePolicy) -> u64 {
+    let half = lp_bridge.node_work_cap.sub_ticks() / 2;
+    if half == 0 { 1 } else { half }
+}
+
+/// Stage-4 completion headroom cap: half the phase budget, capped at the LP-bridge completion ceiling.
+const fn stage4_completion_cap_sub(phase_cap: u64, lp_comp_cap: u64) -> u64 {
     let half = phase_cap / 2;
-    if half < lns_cap { half } else { lns_cap }
+    if half < lp_comp_cap {
+        half
+    } else {
+        lp_comp_cap
+    }
+}
+
+/// Per-role completion headroom for concurrent Stage-4 roles, split evenly across completion-using
+/// roles so the parallel batch cannot exceed `rem_stage4_comp` regardless of worker count.
+fn parallel_stage4_per_role_comp(
+    roles: &[Stage4WorkerRole],
+    sibling_cap: u64,
+    rem_stage4_comp: u64,
+    has_continuous: bool,
+    unbounded_root: bool,
+) -> u64 {
+    if !unbounded_root || !has_continuous {
+        return 0;
+    }
+    let comp_roles = roles
+        .iter()
+        .filter(|r| r.kind.uses_completion_headroom())
+        .count();
+    let Ok(comp_roles_u64) = u64::try_from(comp_roles) else {
+        return 0;
+    };
+    if comp_roles_u64 == 0 {
+        return 0;
+    }
+    sibling_cap.min(rem_stage4_comp / comp_roles_u64)
 }
 
 fn apply_before_lp_fixings_to_trail(
@@ -2744,6 +2791,7 @@ struct Stage4ParallelContext<'a> {
     pool_entries: &'a [heur::PrimalCandidate],
     roles: &'a [Stage4WorkerRole],
     w_ref: u64,
+    rem_stage4_comp: u64,
     remaining_root_cap: Option<u64>,
     cancel: Option<&'a clock::CancelToken>,
 }
@@ -2752,18 +2800,25 @@ struct Stage4WorkerOutput {
     worker: clock::WorkerId,
     candidates: Vec<search::IncumbentRecord>,
     heur_delta: scheduler::SchedulerDelta,
-    search_spent_sub_ticks: u64,
+    total_spent_sub_ticks: u64,
+    comp_spent_sub_ticks: u64,
     root_heur_sub_ticks: u64,
     sub_mip_sub_ticks: u64,
     heur_lp_sub_ticks: u64,
     clock_delta: clock::ClockDelta,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Stage4ParallelSpend {
+    total_spent_sub_ticks: u64,
+    comp_spent_sub_ticks: u64,
+}
+
 fn run_parallel_stage4_workers(
     par: Stage4ParallelContext<'_>,
     targets: RootIncumbentTargets<'_>,
     (global_clock, global_metrics): (&mut clock::GlobalClock, &mut metrics::Metrics),
-) -> Result<u64, search::SearchError> {
+) -> Result<Stage4ParallelSpend, search::SearchError> {
     let RootIncumbentTargets {
         suite: suite_driver,
         heur_scheduler,
@@ -2774,16 +2829,15 @@ fn run_parallel_stage4_workers(
     } = targets;
     let num_workers = usize::from(par.execution.workers().get()).max(1);
     if par.roles.is_empty() || clock::CancelToken::any_cancelled(par.cancel) {
-        return Ok(0);
+        return Ok(Stage4ParallelSpend::default());
     }
     let global_rem = search::remaining_work_sub_ticks(par.mip_policy, global_clock);
     if global_rem == Some(0) {
-        return Ok(0);
+        return Ok(Stage4ParallelSpend::default());
     }
 
-    let comp_headroom = if par.remaining_root_cap.is_none()
-        && heur::verify::has_continuous_columns(&par.ctx.problems.kernel_model)
-    {
+    let has_continuous = heur::verify::has_continuous_columns(&par.ctx.problems.kernel_model);
+    let sibling_cap = if par.remaining_root_cap.is_none() && has_continuous {
         suite::sibling_completion_cap_for_policy(
             &par.ctx.problems.kernel_model,
             global_metrics,
@@ -2793,6 +2847,13 @@ fn run_parallel_stage4_workers(
     } else {
         0
     };
+    let comp_headroom = parallel_stage4_per_role_comp(
+        par.roles,
+        sibling_cap,
+        par.rem_stage4_comp,
+        has_continuous,
+        par.remaining_root_cap.is_none(),
+    );
 
     let ctx_arc = Arc::clone(par.ctx);
     let lowered_arc = Arc::clone(par.lowered);
@@ -2854,7 +2915,7 @@ fn run_parallel_stage4_workers(
             let mut cands = Vec::new();
             let mut worker_delta = scheduler::SchedulerDelta::new();
             let mut spent = 0_u64;
-            let mut search_spent_sub_ticks = 0_u64;
+            let mut comp_spent_sub_ticks = 0_u64;
             let mut sub_mip_sub_ticks = 0_u64;
             let mut heur_lp_sub_ticks = 0_u64;
             for role_idx in stage4_worker_role_indices(wid, workers, roles.len()) {
@@ -2862,7 +2923,11 @@ fn run_parallel_stage4_workers(
                     continue;
                 };
                 let search_budget = role.budget_sub_ticks.max(1);
-                let worker_comp = if no_root_stage_cap { comp_headroom } else { 0 };
+                let worker_comp = if no_root_stage_cap && role.kind.uses_completion_headroom() {
+                    comp_headroom
+                } else {
+                    0
+                };
                 let unclipped_frame_cap = search_budget.saturating_add(worker_comp);
                 // Remaining global work is a stop frame only, never the role's budget.
                 let stop_cap = global_rem.map(|rem| rem.saturating_sub(spent));
@@ -2892,8 +2957,8 @@ fn run_parallel_stage4_workers(
                 let role_spent = clk.spent_sub_ticks().saturating_sub(t0);
                 let sw = worker_suite.last_stage_work();
                 spent = spent.saturating_add(role_spent);
-                search_spent_sub_ticks =
-                    search_spent_sub_ticks.saturating_add(role_spent.min(search_budget));
+                comp_spent_sub_ticks =
+                    comp_spent_sub_ticks.saturating_add(role_spent.saturating_sub(search_budget));
                 sub_mip_sub_ticks =
                     sub_mip_sub_ticks.saturating_add(sw.sub_mip_sub_ticks.min(role_spent));
                 heur_lp_sub_ticks = heur_lp_sub_ticks.saturating_add(sw.heur_lp_sub_ticks);
@@ -2931,7 +2996,8 @@ fn run_parallel_stage4_workers(
                 worker: wid,
                 candidates: verified,
                 heur_delta: worker_delta,
-                search_spent_sub_ticks,
+                total_spent_sub_ticks: spent,
+                comp_spent_sub_ticks,
                 root_heur_sub_ticks,
                 sub_mip_sub_ticks,
                 heur_lp_sub_ticks,
@@ -2952,11 +3018,16 @@ fn run_parallel_stage4_workers(
         .iter()
         .map(|w| w.clock_delta.sub_ticks())
         .fold(global_clock.cumulative_sub_ticks(), u64::saturating_add);
-    let mut total_search_spent = 0_u64;
+    let mut par_spend = Stage4ParallelSpend::default();
     let mut clk_deltas = Vec::with_capacity(sorted.len());
     for w in sorted {
         clk_deltas.push(w.clock_delta);
-        total_search_spent = total_search_spent.saturating_add(w.search_spent_sub_ticks);
+        par_spend.total_spent_sub_ticks = par_spend
+            .total_spent_sub_ticks
+            .saturating_add(w.total_spent_sub_ticks);
+        par_spend.comp_spent_sub_ticks = par_spend
+            .comp_spent_sub_ticks
+            .saturating_add(w.comp_spent_sub_ticks);
         global_metrics.record_phase(metrics::Phase::RootHeuristics, w.root_heur_sub_ticks);
         if w.sub_mip_sub_ticks > 0 {
             global_metrics.record_phase(metrics::Phase::SubMip, w.sub_mip_sub_ticks);
@@ -2987,7 +3058,7 @@ fn run_parallel_stage4_workers(
     suite_driver.scheduler = heur_scheduler.clone();
     global_clock.merge_deltas(clk_deltas);
 
-    Ok(total_search_spent)
+    Ok(par_spend)
 }
 
 fn delta_root_heur_spent(delta: &metrics::MetricsDelta) -> u64 {
@@ -3833,17 +3904,58 @@ mod tests {
                 < roles.pump.cap_without_incumbent.sub_ticks()
         );
 
-        let lns_cap = policy::SubMipPolicy::default().submip_work_cap.sub_ticks();
+        let lp_comp_cap = super::root_completion_cap_sub(&policy::LpBridgePolicy::default());
         let mut prev_comp = 0_u64;
         for phase_ticks in [0_u64, 512, 2_048, 8_192, 65_536] {
             let comp = super::stage4_completion_cap_sub(
                 policy::DetBudget::from_ticks(phase_ticks).sub_ticks(),
-                lns_cap,
+                lp_comp_cap,
             );
             assert!(comp >= prev_comp);
-            assert!(comp <= lns_cap);
+            assert!(comp <= lp_comp_cap);
             prev_comp = comp;
         }
+
+        // Disabling `heur.submip` with `submip_work_cap == 0` must not collapse LP completion
+        // headroom (governed by `lp_bridge`, not `submip`).
+        let mut mip_no_submip = policy::MipPolicy::default();
+        mip_no_submip.heur.submip.enabled = policy::Switch::Off;
+        mip_no_submip.heur.submip.submip_work_cap = policy::DetBudget::ZERO;
+        assert_eq!(mip_no_submip.validate(), Ok(()));
+        assert_eq!(
+            super::root_completion_cap_sub(&mip_no_submip.lp_bridge),
+            lp_comp_cap
+        );
+        assert!(lp_comp_cap > 0);
+
+        // Concurrent Stage-4 per-role completion headroom never exceeds `rem_stage4_comp` in
+        // aggregate across completion-eligible roles and drops to 0 when `rem_stage4_comp == 0`.
+        let phase_cap = wu(8_388_608);
+        let concurrent =
+            concurrent_roles(super::IncumbentPresence::Present, phase_cap, wu(2_097_152));
+        let comp_eligible = u64::try_from(
+            concurrent
+                .iter()
+                .filter(|r| r.kind.uses_completion_headroom())
+                .count(),
+        )
+        .unwrap_or(0);
+        assert!(comp_eligible > 0);
+        let sibling_cap = policy::LpBridgePolicy::default().node_work_cap.sub_ticks();
+        for rem_comp in [0_u64, lp_comp_cap / 4, lp_comp_cap] {
+            let per_role = super::parallel_stage4_per_role_comp(
+                &concurrent,
+                sibling_cap,
+                rem_comp,
+                true,
+                true,
+            );
+            assert!(per_role.saturating_mul(comp_eligible) <= rem_comp);
+        }
+        assert_eq!(
+            super::parallel_stage4_per_role_comp(&concurrent, sibling_cap, 0, true, true),
+            0
+        );
     }
 
     #[test]
