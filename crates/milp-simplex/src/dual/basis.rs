@@ -12,8 +12,7 @@ use crate::factor::policy as factor_policy;
 use crate::policy;
 use crate::session::{self, basis, rowset::cut};
 use crate::state::{
-    self,
-    {domain, partition::primal},
+    self, {domain, primal},
 };
 use crate::{scale, slot, solve};
 

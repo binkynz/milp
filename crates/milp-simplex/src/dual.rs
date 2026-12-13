@@ -1331,11 +1331,12 @@ pub(crate) mod workspace {
             let nnz_active_cols = if total_struct == 0 {
                 0
             } else {
-                usize::try_from(
-                    (scaling.by_column().nonzeros() as u128).saturating_mul(nb_struct as u128)
-                        / (total_struct as u128),
-                )
-                .unwrap_or(usize::MAX)
+                let total_nnz =
+                    u128::from(u64::try_from(scaling.by_column().nonzeros()).unwrap_or(u64::MAX));
+                let nb_u128 = u128::from(u64::try_from(nb_struct).unwrap_or(u64::MAX));
+                let struct_u128 = u128::from(u64::try_from(total_struct).unwrap_or(u64::MAX));
+                usize::try_from(total_nnz.saturating_mul(nb_u128) / struct_u128)
+                    .unwrap_or(usize::MAX)
             };
             let w_col = nb_struct
                 .saturating_add(nnz_active_cols)

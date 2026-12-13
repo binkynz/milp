@@ -1603,3 +1603,41 @@ fn aggregator_condition_bound_rejects_chained_multiplier_blowup_across_ladder() 
         );
     }
 }
+
+#[test]
+fn aggregator_rejection_prices_pivot_scan_and_dead_rows() {
+    let mut b = builder::Builder::new();
+    let e = b
+        .steered(fixture::bounds(-10_000, 10_000), column::Steering::BOTH)
+        .unwrap();
+    let y = b.column(fixture::bounds(0, 10)).unwrap();
+    let z = b.column(fixture::bounds(0, 10)).unwrap();
+    // Large ratio `2_500 > aggr_max_pivot_mult (2)` rejects pivot after scanning row_terms.
+    b.row(
+        fixture::terms([(e, 1), (y, 2_500), (z, 2_500)]),
+        row::Range::Equal(10),
+    )
+    .unwrap();
+    // Singleton bounds-redundant row cleaned before aggregation creates a dead row in working.
+    b.row(fixture::terms([(z, 1)]), row::Range::AtMost(100))
+        .unwrap();
+    b.row(fixture::terms([(e, 1), (y, 1)]), row::Range::AtLeast(1))
+        .unwrap();
+    let (b, _) = b
+        .objective(fixture::terms([(e, 1), (y, 3), (z, 2)]))
+        .unwrap();
+    let orig = Arc::new(b.build());
+
+    let cfg = presolve::PresolveConfig {
+        aggr_max_pivot_mult: 2,
+        ..Default::default()
+    };
+    let mut clk = clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+    let out = presolve::presolve_with_clock(&orig, cfg, None, &mut clk);
+    assert!(matches!(out, presolve::Outcome::Presolved(_)));
+    let scan_ops = clk.stats().get(clock::CounterFamily::Scan);
+    assert!(
+        scan_ops >= u64::from(orig.rows()),
+        "expected DetClock Scan ops ({scan_ops}) to bill rejection and dead rows"
+    );
+}

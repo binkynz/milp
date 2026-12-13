@@ -1819,11 +1819,7 @@ mod selection {
     use crate::slot;
     use crate::sparse::scattered;
     use crate::state::{
-        self,
-        {
-            domain,
-            partition::{self, primal},
-        },
+        self, {domain, partition, primal},
     };
     use crate::{policy, session};
 

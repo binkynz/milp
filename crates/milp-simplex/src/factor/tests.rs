@@ -2185,3 +2185,65 @@ fn hypersparsity_route_scaling_ladder_preserves_bit_identical_ftran_and_btran() 
         }
     }
 }
+
+#[test]
+fn upper_btran_dense_drops_subtolerance_and_negative_zero_consistently() {
+    let rows = 16_u32;
+    let cols: Vec<Vec<(slot::Row, f64)>> = (0..rows)
+        .map(|i| {
+            // Giant negative diagonal on row 0 drives `value / diag` to tiny negative (< ZERO).
+            let coeff = if i == 0 { -(1_i64 << 45) as f64 } else { 1.0 };
+            vec![(slot::Row::from_slot(i), coeff)]
+        })
+        .collect();
+    let problem = Problem {
+        name: "upper_dense_zero_filter".to_owned(),
+        rows,
+        structurals: rows,
+        matrix: sparse::Lines::from_lines(cols),
+        largest: (1_i64 << 45) as f64,
+    };
+
+    let make = |hypersparsity: policy::Hypersparsity| {
+        let mut f = factor::Factor::new(
+            rows,
+            rows,
+            hypersparsity,
+            policy::RefactorTrigger::default(),
+            policy::DenseBump::default(),
+        );
+        let mut basic: index::Vec<slot::Position, slot::Var> =
+            (0..rows).map(|c| problem.var(c)).collect();
+        assert_eq!(
+            f.factorise(&mut basic, &problem.matrix).unwrap(),
+            factor::Factorised::Complete
+        );
+        f
+    };
+
+    let mut f_dense = make(policy::Hypersparsity::Off);
+    let mut f_sparse = make(policy::Hypersparsity::On);
+    let mut rhs = scattered::Scattered::new(rows);
+    rhs.add(slot::Position::from_slot(0), 1e-2, scattered::Mode::Sparse)
+        .unwrap();
+    rhs.add(slot::Position::from_slot(1), 1.0, scattered::Mode::Sparse)
+        .unwrap();
+    rhs.tidy();
+
+    let mut out_dense = scattered::Scattered::new(rows);
+    let mut out_sparse = scattered::Scattered::new(rows);
+    f_dense
+        .btran(&rhs, &mut out_dense, route::Purpose::Unit)
+        .unwrap();
+    f_sparse
+        .btran(&rhs, &mut out_sparse, route::Purpose::Unit)
+        .unwrap();
+
+    assert_eq!(out_dense.keys_slice(), &[slot::Row::from_slot(1)]);
+    assert_eq!(out_dense.keys_slice(), out_sparse.keys_slice());
+    assert_ne!(out_dense.tracking(), scattered::Index::Lost);
+    assert_eq!(
+        out_dense.value(slot::Row::from_slot(0)).unwrap().to_bits(),
+        0.0_f64.to_bits()
+    );
+}

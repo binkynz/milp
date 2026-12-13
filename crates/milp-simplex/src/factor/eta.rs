@@ -1024,12 +1024,11 @@ pub(crate) mod lower {
             x: &mut scattered::Scattered<slot::Row>,
             route: route::Route,
             queue: &mut reach::Queue,
-            rows: u32,
         ) -> Result<u64, session::InvariantError> {
             match route {
                 route::Route::Reach => {}
                 route::Route::Walk if x.tracking() != scattered::Index::Lost => {
-                    return self.btran_walked(x, queue, rows);
+                    return self.btran_walked(x, queue);
                 }
                 route::Route::Walk | route::Route::Sweep(_) => {
                     return self.etas.btran_column(x, route.mode());
@@ -1074,9 +1073,7 @@ pub(crate) mod lower {
             &self,
             x: &mut scattered::Scattered<slot::Row>,
             queue: &mut reach::Queue,
-            rows: u32,
         ) -> Result<u64, session::InvariantError> {
-            let _ = rows;
             if self.etas.count() == 0 || x.count() == 0 {
                 return Ok(0);
             }
@@ -1346,7 +1343,7 @@ pub(crate) mod lower {
                     .unwrap();
             }
             let mut queue = route::Queue::new();
-            let touched = lower.btran(&mut x, route, &mut queue, rows).unwrap();
+            let touched = lower.btran(&mut x, route, &mut queue).unwrap();
             assert_eq!(queue, route::Queue::new());
 
             let values = (0..rows)

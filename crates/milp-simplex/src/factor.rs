@@ -280,22 +280,29 @@ impl Factor {
             result,
             route,
             &mut self.workspace.queue,
+            rows,
         )?;
         self.workspace.scratch.positions().clear();
-        // Rows past the leading ones hold zero in every solve, so only a sweep reads them, one
-        // each, and a walk's queue has words for them.
+        // Rows past the leading ones hold zero in every solve, so only a sweep (plus an
+        // optional dense sparse-recovery scan) reads them, and a walk's queue has words for them.
+        let padding = u64::from(all - rows);
         touched = touched.saturating_sub(match route {
             route::Route::Reach => 0,
             route::Route::Walk if walked => {
                 reach::Queue::words(all).saturating_sub(reach::Queue::words(rows))
             }
-            route::Route::Walk | route::Route::Sweep(_) => u64::from(all - rows),
+            route::Route::Sweep(scattered::Mode::Dense)
+                if result.tracking() != scattered::Index::Lost =>
+            {
+                padding.saturating_mul(2)
+            }
+            route::Route::Walk | route::Route::Sweep(_) => padding,
         });
         touched += self.factors.update.btran_row(result, route.mode())?;
         touched += self
             .factors
             .lower
-            .btran(result, route, &mut self.workspace.queue, rows)?;
+            .btran(result, route, &mut self.workspace.queue)?;
         if result.tracking() == scattered::Index::Lost {
             result.tidy_listed_from_dense();
         } else {

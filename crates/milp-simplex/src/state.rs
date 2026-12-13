@@ -4,6 +4,7 @@ pub(crate) mod crash;
 pub(crate) mod domain;
 pub(crate) mod partition;
 pub(crate) mod price;
+pub(crate) mod primal;
 #[cfg(test)]
 mod tests;
 
@@ -12,7 +13,6 @@ use crate::model::{self, column, objective, row};
 use crate::session::{self, rowset::cut};
 use crate::sparse::{self, scattered};
 use crate::state::domain::nonbasic;
-use crate::state::partition::primal;
 use crate::state::price::cost;
 use crate::{bound, counter, factor, scale, slot};
 

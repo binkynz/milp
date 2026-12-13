@@ -4107,7 +4107,7 @@ pub(super) mod warm {
     };
     use crate::policy;
     use crate::session::{self, basis, basis::hold, trail};
-    use crate::state::partition::{self, primal};
+    use crate::state::{partition, primal};
     use crate::{bound, slot, solve};
 
     // x0 + x1 + x2 ≥ 1 over unit boxes at costs 2, 1 and 3: the optimum takes x1, with y = 1.

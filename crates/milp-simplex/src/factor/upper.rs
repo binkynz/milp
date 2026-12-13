@@ -336,6 +336,7 @@ impl Upper {
         z: &mut scattered::Scattered<slot::Row>,
         route: route::Route,
         queue: &mut reach::Queue,
+        rows: u32,
     ) -> Result<u64, session::InvariantError> {
         let missing = session::InvariantError { at: "upper::btran" };
         let mut touched: u64 = 0;
@@ -364,7 +365,7 @@ impl Upper {
                         continue;
                     }
                     let solved = value / pivot.diagonal;
-                    if solved.to_bits() != 0 {
+                    if solved.abs() >= policy::ZERO || solved.is_nan() {
                         *z_values.get_mut(pivot.row.slot()).ok_or(missing)? = solved;
                         dense_count += 1;
                     }
@@ -378,7 +379,10 @@ impl Upper {
                     }
                 }
                 z.finish_dense_only_tidy(dense_count);
-                if dense_count.saturating_mul(8) < z.values().len() {
+                let z_len = z.values().len();
+                let leading = usize::try_from(rows).unwrap_or(z_len).min(z_len);
+                if dense_count.saturating_mul(8) < leading {
+                    touched += u64::try_from(z_len).unwrap_or(u64::MAX);
                     z.rebuild_listed_from_tidy_dense();
                 }
                 if self.order.active() == w.values().len() {

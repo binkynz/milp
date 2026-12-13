@@ -79,6 +79,10 @@ impl working::Working {
         let initial_nnz: usize = self.col_deg.iter().map(|&deg| deg as usize).sum();
         let max_total_fill = initial_nnz / 4;
         let mut cumulative_added_nnz = 0_usize;
+        clock.record(
+            clock::CounterFamily::Scan,
+            u64::try_from(self.rows.len()).unwrap_or(u64::MAX),
+        );
         let mut initial_max_abs = 1_i128;
         for row in &self.rows {
             if !row.status.is_alive() {
@@ -244,13 +248,49 @@ impl working::Working {
 
         let coeff_limit = i128::from(term::Coefficient::LIMIT);
         let a_i128 = i128::from(a_e);
+        let max_mult = i128::from(pivot.config.aggr_max_pivot_mult.max(1));
+        let mut pre_scanned = 0_u64;
+        let mut terms = Vec::with_capacity(row_terms.len().saturating_sub(1));
+        let mut pivot_max_abs = a_i128.abs();
+        for &(k_u32, a_k) in row_terms {
+            if k_u32 == e_u32 {
+                continue;
+            }
+            pre_scanned = pre_scanned.saturating_add(1);
+            let Some(k_col) = self.cols.get(k_u32 as usize) else {
+                return PivotOutcome::Kept {
+                    scanned_ops: pre_scanned,
+                };
+            };
+            if !k_col.status.is_alive() {
+                return PivotOutcome::Kept {
+                    scanned_ops: pre_scanned,
+                };
+            }
+            let Ok(coeff_k) = term::Coefficient::try_from(a_k) else {
+                return PivotOutcome::Kept {
+                    scanned_ops: pre_scanned,
+                };
+            };
+            pivot_max_abs = pivot_max_abs.max(i128::from(a_k).abs());
+            terms.push((k_u32, coeff_k));
+        }
+        if pivot_max_abs > a_i128.abs().saturating_mul(max_mult) {
+            return PivotOutcome::Kept {
+                scanned_ops: pre_scanned,
+            };
+        }
+
         let num_objs = self.num_objectives();
         let mut obj_scales = Vec::with_capacity(num_objs);
         let mut obj_new_offsets = Vec::with_capacity(num_objs);
         for obj_idx in 0..num_objs {
+            pre_scanned = pre_scanned.saturating_add(1);
             let col_cost = self.col_cost(obj_idx, e_u32 as usize);
             if col_cost % a_i128 != 0 {
-                return PivotOutcome::Kept { scanned_ops: 0 };
+                return PivotOutcome::Kept {
+                    scanned_ops: pre_scanned,
+                };
             }
             let scale = col_cost / a_i128;
             let cur_offset = if obj_idx == 0 {
@@ -262,76 +302,81 @@ impl working::Working {
                 .checked_mul(i128::from(rhs))
                 .and_then(|term| cur_offset.checked_add(term))
             else {
-                return PivotOutcome::Kept { scanned_ops: 0 };
+                return PivotOutcome::Kept {
+                    scanned_ops: pre_scanned,
+                };
             };
             obj_scales.push(scale);
             obj_new_offsets.push(new_offset);
         }
 
         let mut cost_updates: Vec<(usize, usize, i128)> = Vec::new();
-        let mut terms = Vec::with_capacity(row_terms.len().saturating_sub(1));
-        let mut pivot_max_abs = a_i128.abs();
-        for &(k_u32, a_k) in row_terms {
-            if k_u32 == e_u32 {
-                continue;
-            }
-            let Some(k_col) = self.cols.get(k_u32 as usize) else {
-                return PivotOutcome::Kept { scanned_ops: 0 };
-            };
-            if !k_col.status.is_alive() {
-                return PivotOutcome::Kept { scanned_ops: 0 };
-            }
-            let Ok(coeff_k) = term::Coefficient::try_from(a_k) else {
-                return PivotOutcome::Kept { scanned_ops: 0 };
-            };
-            pivot_max_abs = pivot_max_abs.max(i128::from(a_k).abs());
+        for &(k_u32, coeff_k) in &terms {
+            let a_k = coeff_k.get();
             for (obj_idx, &scale) in obj_scales.iter().enumerate() {
+                pre_scanned = pre_scanned.saturating_add(1);
                 let k_cost = self.col_cost(obj_idx, k_u32 as usize);
                 let Some(new_c) = scale
                     .checked_mul(i128::from(a_k))
                     .and_then(|sub| k_cost.checked_sub(sub))
                 else {
-                    return PivotOutcome::Kept { scanned_ops: 0 };
+                    return PivotOutcome::Kept {
+                        scanned_ops: pre_scanned,
+                    };
                 };
                 if new_c.abs() > coeff_limit {
-                    return PivotOutcome::Kept { scanned_ops: 0 };
+                    return PivotOutcome::Kept {
+                        scanned_ops: pre_scanned,
+                    };
                 }
                 if new_c != k_cost {
                     cost_updates.push((obj_idx, k_u32 as usize, new_c));
                 }
             }
-            terms.push((column::Id::new(k_u32), coeff_k));
         }
-
-        let max_mult = i128::from(pivot.config.aggr_max_pivot_mult.max(1));
-        if pivot_max_abs > a_i128.abs().saturating_mul(max_mult) {
-            return PivotOutcome::Kept { scanned_ops: 0 };
-        }
+        let terms: Vec<(column::Id, term::Coefficient)> = terms
+            .into_iter()
+            .map(|(k_u32, coeff_k)| (column::Id::new(k_u32), coeff_k))
+            .collect();
 
         let mut doubleton_col_k: Option<(u32, working::ColState)> = None;
         if pivot.freedom == PivotFreedom::BoundedDoubleton {
             if row_terms.len() != 2 || !self.is_single_objective() {
-                return PivotOutcome::Kept { scanned_ops: 0 };
+                return PivotOutcome::Kept {
+                    scanned_ops: pre_scanned,
+                };
             }
             let Some(&(k_u32, a_k)) = row_terms.iter().find(|&&(c, _)| c != e_u32) else {
-                return PivotOutcome::Kept { scanned_ops: 0 };
+                return PivotOutcome::Kept {
+                    scanned_ops: pre_scanned,
+                };
             };
             let Some(col_k) = self.cols.get(k_u32 as usize).copied() else {
-                return PivotOutcome::Kept { scanned_ops: 0 };
+                return PivotOutcome::Kept {
+                    scanned_ops: pre_scanned,
+                };
             };
             if !col_k.status.is_alive() || k_u32 == e_u32 {
-                return PivotOutcome::Kept { scanned_ops: 0 };
+                return PivotOutcome::Kept {
+                    scanned_ops: pre_scanned,
+                };
             }
             let s_e = i128::from(a_e.signum());
             let abs_e = i128::from(a_e.unsigned_abs());
             let Some(d) = s_e.checked_mul(i128::from(rhs)) else {
-                return PivotOutcome::Kept { scanned_ops: 0 };
+                return PivotOutcome::Kept {
+                    scanned_ops: pre_scanned,
+                };
             };
             let Some(c) = s_e.checked_mul(i128::from(a_k)).and_then(i128::checked_neg) else {
-                return PivotOutcome::Kept { scanned_ops: 0 };
+                return PivotOutcome::Kept {
+                    scanned_ops: pre_scanned,
+                };
             };
             if c == 0 {
-                return PivotOutcome::Kept { scanned_ops: 0 };
+                return PivotOutcome::Kept {
+                    scanned_ops: pre_scanned,
+                };
             }
             let new_k_cost = cost_updates
                 .iter()
@@ -340,7 +385,9 @@ impl working::Working {
             let Some(new_col_k) =
                 transfer_doubleton_bounds_scaled(col_e, col_k, abs_e, c, d, new_k_cost)
             else {
-                return PivotOutcome::Kept { scanned_ops: 0 };
+                return PivotOutcome::Kept {
+                    scanned_ops: pre_scanned,
+                };
             };
             if !new_col_k.steering.lower.is_steering()
                 && !new_col_k.steering.upper.is_steering()
@@ -351,16 +398,21 @@ impl working::Working {
             if !column::Bounds::admits(i128::from(new_col_k.lower))
                 || !column::Bounds::admits(i128::from(new_col_k.upper))
             {
-                return PivotOutcome::Kept { scanned_ops: 0 };
+                return PivotOutcome::Kept {
+                    scanned_ops: pre_scanned,
+                };
             }
             doubleton_col_k = Some((k_u32, new_col_k));
         }
 
         let Some(e_rows) = self.col_rows.get(e_u32 as usize) else {
-            return PivotOutcome::Kept { scanned_ops: 0 };
+            return PivotOutcome::Kept {
+                scanned_ops: pre_scanned,
+            };
         };
         let mut other_rows = Vec::new();
-        let mut scanned_ops = u64::try_from(e_rows.len()).unwrap_or(u64::MAX);
+        let mut scanned_ops =
+            pre_scanned.saturating_add(u64::try_from(e_rows.len()).unwrap_or(u64::MAX));
         for &r2_u32 in e_rows {
             if r2_u32 == r_u32 {
                 continue;
