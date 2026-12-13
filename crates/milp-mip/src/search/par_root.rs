@@ -1951,7 +1951,8 @@ mod tests {
                     mip_policy.execution.family_weights(),
                 );
                 let mut delta = metrics::MetricsDelta::new();
-                let mut heur_scheduler = scheduler::HeurScheduler::from_heur_policy(&mip_policy.heur);
+                let mut heur_scheduler =
+                    scheduler::HeurScheduler::from_heur_policy(&mip_policy.heur);
                 let mut heur_delta = scheduler::SchedulerDelta::new();
                 let mut rec = Recorder::default();
                 let execution =
@@ -2121,7 +2122,8 @@ mod tests {
                     mip_policy.execution.family_weights(),
                 );
                 let mut delta = metrics::MetricsDelta::new();
-                let mut heur_scheduler = scheduler::HeurScheduler::from_heur_policy(&mip_policy.heur);
+                let mut heur_scheduler =
+                    scheduler::HeurScheduler::from_heur_policy(&mip_policy.heur);
                 let mut heur_delta = scheduler::SchedulerDelta::new();
                 let execution = exec::Execution::Dedicated(exec::WorkerCount::new(1).expect("1"));
 
@@ -2392,6 +2394,5 @@ mod tests {
                 && rec_u.incumbents.starts_with(&rec_2l.incumbents),
             "2*L events must be an exact prefix of unlimited events"
         );
-    }
     }
 }
