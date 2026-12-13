@@ -721,12 +721,6 @@ impl TreeCutPolicy {
     /// further from `global_dual_bound` decay smoothly via a cubic Hermite taper over
     /// `bound_distance_horizon` normalized by `incumbent - best_bound` (when an incumbent exists)
     /// or `max(|best_bound|, 1.0)` (before an incumbent exists).
-    /// Computes continuous bound-distance proximity weight in `[0.0, 1.0]`.
-    ///
-    /// Nodes defining or sitting at `global_dual_bound` receive `1.0` at **any** depth. Nodes
-    /// further from `global_dual_bound` decay smoothly via a cubic Hermite taper over
-    /// `bound_distance_horizon` normalized by `incumbent - best_bound` (when an incumbent exists)
-    /// or `max(|best_bound|, 1.0)` (before an incumbent exists).
     #[must_use]
     pub fn bound_proximity_weight(
         &self,
