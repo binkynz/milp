@@ -15,7 +15,7 @@ use milp_exact::{dixon, linear, number, value};
 use milp_simplex::session::basis as simplex_basis;
 use milp_simplex::{
     bound, cert, counter, model as simplex_model, policy as simplex_policy,
-    session as simplex_session, solve,
+    presolve as simplex_presolve, session as simplex_session, solve,
 };
 
 use crate::kernel::model;
@@ -296,6 +296,8 @@ pub struct LpSession {
     base_row_origins: Option<Vec<Option<BaseRowOrigin>>>,
     restricted_base_rows: bool,
     last_vertex_confirmation: solve::solution::VertexConfirmation,
+    /// Dual simplex pivots executed during the latest [`Self::solve`] call.
+    last_solve_pivots: u64,
     /// Entries basis captures and engine rebuilds touched since the last solve, recorded on that
     /// solve's clock.
     unrecorded_captures: u64,
@@ -325,6 +327,7 @@ impl LpSession {
             base_row_origins: None,
             restricted_base_rows: false,
             last_vertex_confirmation: solve::solution::VertexConfirmation::Confirmed,
+            last_solve_pivots: 0,
             unrecorded_captures: 0,
         }
     }
@@ -478,6 +481,154 @@ impl LpSession {
         self.last_vertex_confirmation
     }
 
+    /// Dual simplex pivots executed during the latest [`Self::solve`].
+    #[must_use]
+    pub const fn last_solve_pivots(&self) -> u64 {
+        self.last_solve_pivots
+    }
+
+    /// Runs bounded exact `i128` LP presolve on a cold Node-0 session, solves the reduced model
+    /// with steering bounds, and uncrushes its basis onto `self.simplex` so the subsequent
+    /// [`Self::solve`] certifies exact bounds, reduced costs, and live tableau in minimal polish
+    /// pivots.
+    ///
+    /// Returns `(applied_warm_basis, reduced_pivots)`.
+    pub(crate) fn presolve_warm_start(
+        &mut self,
+        request: LpRequest,
+        active_obj_slot: usize,
+        cancel: Option<&AtomicBool>,
+        clock: &mut clock::DetClock,
+    ) -> Result<(bool, u64), SessionError> {
+        if self.loaded_basis.is_some()
+            || !self.dynamic_cuts.is_empty()
+            || self.restricted_base_rows
+            || self.simplex.is_optimal()
+            || self.simplex.counters().pivots > 0
+        {
+            return Ok((false, 0));
+        }
+
+        let orig_model = self.lowered.simplex_model.as_ref();
+        let t_pre = clock.spent_sub_ticks();
+        let presolved = match simplex_presolve::presolve_with_clock(
+            orig_model,
+            simplex_presolve::PresolveConfig::default(),
+            cancel,
+            clock,
+        ) {
+            simplex_presolve::Outcome::Presolved(p) => p,
+            _ => return Ok((false, 0)),
+        };
+        if !presolved.stats().reduced()
+            || (presolved.model().rows() >= orig_model.rows()
+                && presolved.model().columns() >= orig_model.columns())
+        {
+            return Ok((false, 0));
+        }
+
+        let pre_spent = clock.spent_sub_ticks().saturating_sub(t_pre);
+        let red_model = presolved.model();
+        let (red_snap, red_primals, red_pivots) = if red_model.columns() == 0
+            && red_model.rows() == 0
+        {
+            let Ok(snap) = simplex_basis::Snapshot::from_statuses(red_model, &[]) else {
+                return Ok((false, 0));
+            };
+            (snap, Some(Vec::new()), 0_u64)
+        } else {
+            // Reserve 25% of the request work budget so `primary_lp.solve` can always certify
+            // exact `Safe` bounds (or emit a partial safe bound if the reduced LP hits budget).
+            let avail_sub = request.work.sub_ticks().saturating_sub(pre_spent);
+            let rem_sub = (avail_sub.saturating_mul(3) / 4).max(1);
+            let rem_cap = clock::QuantizedCap::from_sub_ticks(rem_sub);
+            let mut red_sess = simplex_session::Session::new(
+                Arc::new(red_model.clone()),
+                self.policy.to_simplex_policy(),
+            );
+            if active_obj_slot > 0 {
+                let oid = self
+                    .lowered
+                    .objective_ids
+                    .get(active_obj_slot)
+                    .copied()
+                    .ok_or(SessionError::InvalidObjective {
+                        slot: active_obj_slot,
+                    })?;
+                red_sess
+                    .activate(oid)
+                    .map_err(|_| SessionError::InvalidObjective {
+                        slot: active_obj_slot,
+                    })?;
+            }
+            let red_req = solve::Request::new(
+                solve::Budget::new(solve::Pivots::new(request.pivots.get())).with_work(rem_cap),
+            )
+            .with_bound(solve::Bound::SteeringOnly);
+
+            let red_outcome = match red_sess.solve_with_clock(red_req, cancel, clock) {
+                Ok(out) => out,
+                Err(_) => return Ok((false, red_sess.counters().pivots)),
+            };
+            let (primals, usable) = match red_outcome {
+                solve::Outcome::Optimal(view) => {
+                    let vals: Vec<f64> = (0..red_model.columns())
+                        .map(|c| {
+                            red_model
+                                .column_id(c)
+                                .and_then(|cid| view.value(cid))
+                                .unwrap_or(0.0)
+                        })
+                        .collect();
+                    (Some(vals), true)
+                }
+                solve::Outcome::Unsolved(unsolved) if unsolved.cause == solve::Cause::Budget => {
+                    let pivots_done = red_sess.counters().pivots;
+                    let vals = red_sess.iterate().map(|it| {
+                        (0..red_model.columns())
+                            .map(|c| {
+                                red_model
+                                    .column_id(c)
+                                    .and_then(|cid| it.value(cid))
+                                    .unwrap_or(0.0)
+                            })
+                            .collect()
+                    });
+                    (vals, pivots_done > 0)
+                }
+                _ => (None, false),
+            };
+            let red_pivots = red_sess.counters().pivots;
+            if !usable {
+                return Ok((false, red_pivots));
+            }
+            let snap = red_sess.basis(simplex_basis::Weights::Drop);
+            (snap, primals, red_pivots)
+        };
+
+        let Ok(uncrushed) = presolved.stack().restore_basis(
+            self.lowered.simplex_model.as_ref(),
+            &red_snap,
+            red_primals.as_deref(),
+        ) else {
+            return Ok((false, red_pivots));
+        };
+        if self.simplex.load(&uncrushed).is_err() {
+            return Ok((false, red_pivots));
+        }
+
+        let (statuses_fp, weights_fp) = uncrushed.footprint();
+        self.unrecorded_captures = self
+            .unrecorded_captures
+            .saturating_add(u64::from(statuses_fp).saturating_add(u64::from(weights_fp)));
+        self.loaded_basis = None;
+        self.last_reduced_costs = None;
+        self.last_farkas_ray = None;
+        self.last_vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
+
+        Ok((true, red_pivots))
+    }
+
     /// Executes incremental dual simplex metered onto `clock`, honoring `request.bound_mode`.
     pub fn solve(
         &mut self,
@@ -487,6 +638,7 @@ impl LpSession {
     ) -> Result<LpOutcome, SessionError> {
         self.last_farkas_ray = None;
         self.last_vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
+        self.last_solve_pivots = 0;
         let captured = std::mem::take(&mut self.unrecorded_captures);
         if captured > 0 {
             clock.record(clock::CounterFamily::Scan, captured);
@@ -513,11 +665,19 @@ impl LpSession {
         ) {
             Ok(res) => res,
             Err(err) => {
+                self.last_solve_pivots = self
+                    .simplex
+                    .counters()
+                    .pivots
+                    .saturating_sub(before_counters.pivots);
                 self.loaded_basis = None;
                 self.last_reduced_costs = None;
                 return Err(err.into());
             }
         };
+
+        let after_counters = self.simplex.counters();
+        self.last_solve_pivots = after_counters.pivots.saturating_sub(before_counters.pivots);
 
         match detailed.outcome {
             direct::DirectOutcome::Optimal {
@@ -530,7 +690,6 @@ impl LpSession {
                     .vertex_confirmation
                     .unwrap_or(solve::solution::VertexConfirmation::Confirmed);
                 self.last_reduced_costs = detailed.reduced_costs;
-                let after_counters = self.simplex.counters();
                 if after_counters.pivots != before_counters.pivots
                     || after_counters.search.flips != before_counters.search.flips
                 {
@@ -2747,5 +2906,134 @@ mod tests {
         let d1 = duals.get(1).copied().unwrap_or(0.0);
         assert!((d0.abs() - 2.0).abs() < 1e-6, "unexpected row 0 dual: {d0}");
         assert!(d1.abs() < 1e-6, "unexpected row 1 dual: {d1}");
+    }
+
+    #[test]
+    fn presolve_warm_start_uncrushes_and_certifies_exact_safe_bound_across_ladder() {
+        for blocks in [1_usize, 2, 4] {
+            let mut mb = builder::Builder::new();
+            let mut obj_terms = Vec::new();
+            let mut cross_terms = Vec::new();
+
+            for b_idx in 0..blocks {
+                let x = mb
+                    .add_column(
+                        column::Column::bounded(0, 10, column::Integrality::Continuous).unwrap(),
+                    )
+                    .unwrap();
+                let y = mb
+                    .add_column(
+                        column::Column::bounded(0, 10, column::Integrality::Continuous).unwrap(),
+                    )
+                    .unwrap();
+                let p1 = mb
+                    .add_column(
+                        column::Column::bounded(0, 4, column::Integrality::Continuous).unwrap(),
+                    )
+                    .unwrap();
+                let p2 = mb
+                    .add_column(
+                        column::Column::bounded(0, 4, column::Integrality::Continuous).unwrap(),
+                    )
+                    .unwrap();
+                let s_dual = mb
+                    .add_column(
+                        column::Column::bounded(0, 100, column::Integrality::Continuous).unwrap(),
+                    )
+                    .unwrap();
+
+                // Singleton row: 2*x <= 12
+                mb.add_linear_domain(
+                    vec![(x, 2)],
+                    domain::Range::AtMost(12),
+                    constraint::Origin::Model(constraint::Tag::new(0)),
+                )
+                .unwrap();
+                // Parallel pair + dual singleton + core rows.
+                mb.add_linear_domain(
+                    vec![(x, 1), (p1, 1), (p2, 1)],
+                    domain::Range::AtLeast(5),
+                    constraint::Origin::Model(constraint::Tag::new(1)),
+                )
+                .unwrap();
+                mb.add_linear_domain(
+                    vec![(y, 1), (p1, 2), (p2, 2)],
+                    domain::Range::AtLeast(6),
+                    constraint::Origin::Model(constraint::Tag::new(2)),
+                )
+                .unwrap();
+                mb.add_linear_domain(
+                    vec![(s_dual, 1), (y, 1)],
+                    domain::Range::AtLeast(8),
+                    constraint::Origin::Model(constraint::Tag::new(3)),
+                )
+                .unwrap();
+
+                let w = i64::try_from(b_idx + 1).unwrap();
+                obj_terms.extend([(x, 3 + w), (y, 5), (p1, 2), (p2, 2), (s_dual, 4)]);
+                cross_terms.push((x, 1));
+                cross_terms.push((y, 1));
+            }
+            if blocks > 1 {
+                mb.add_linear_domain(
+                    cross_terms,
+                    domain::Range::AtLeast(i64::try_from(blocks * 3).unwrap()),
+                    constraint::Origin::Model(constraint::Tag::new(99)),
+                )
+                .unwrap();
+            }
+            mb.add_level(
+                objective::Sense::Minimize,
+                obj_terms,
+                0_i64,
+                objective::HoldRule::exact(),
+            )
+            .unwrap();
+            let prob = mb.build().unwrap();
+
+            let lp_pol = policy::LpBridgePolicy::default();
+            let req = session::LpRequest::from_policy(&lp_pol);
+
+            let mut direct_lp = session::LpSession::from_problem(&prob, lp_pol).unwrap();
+            let mut direct_clk =
+                clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+            let session::LpOutcome::Optimal {
+                safe_bound: direct_safe,
+                ..
+            } = direct_lp.solve(req, None, &mut direct_clk).unwrap()
+            else {
+                panic!("expected direct Optimal");
+            };
+            assert!(direct_lp.last_solve_pivots() > 0);
+
+            let mut warm_lp = session::LpSession::from_problem(&prob, lp_pol).unwrap();
+            let mut warm_clk =
+                clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+            let (applied, red_pivots) = warm_lp
+                .presolve_warm_start(req, 0, None, &mut warm_clk)
+                .unwrap();
+            assert!(applied, "expected presolve_warm_start for blocks={blocks}");
+            assert!(red_pivots > 0 || blocks == 1);
+
+            let session::LpOutcome::Optimal {
+                safe_bound: warm_safe,
+                ..
+            } = warm_lp.solve(req, None, &mut warm_clk).unwrap()
+            else {
+                panic!("expected warm Optimal");
+            };
+            assert_eq!(warm_safe.unwrap().value(), direct_safe.unwrap().value());
+            assert!(
+                warm_lp.last_solve_pivots() <= 2,
+                "blocks={blocks} polish pivots = {}",
+                warm_lp.last_solve_pivots()
+            );
+
+            // Second call after solve must be a no-op (session already ran pivots).
+            let (reapplied, _) = warm_lp
+                .presolve_warm_start(req, 0, None, &mut warm_clk)
+                .unwrap();
+            assert!(!reapplied);
+        }
     }
 }

@@ -1141,6 +1141,10 @@ fn run_node_cut_round_with_controller(
                 .map_err(branch::BranchError::Session)?
         };
         let lp_delta = clock.spent_sub_ticks().saturating_sub(lp_before);
+        metrics_delta.lp_solves = metrics_delta.lp_solves.saturating_add(1);
+        metrics_delta.simplex_pivots = metrics_delta
+            .simplex_pivots
+            .saturating_add(lp.last_solve_pivots());
         metrics_delta.add_phase_sub_ticks(metrics::Phase::NodeLp, lp_delta);
         metrics_delta.node_lp_sub_ticks = metrics_delta.node_lp_sub_ticks.saturating_add(lp_delta);
         stats.lp_resolve_work = lp_delta;
@@ -1709,6 +1713,10 @@ pub(crate) fn solve_relaxation_with_tree_cuts_and_basis(
     let mut lp_outcome = lp
         .solve(lp_req, req.cancel, clock)
         .map_err(branch::BranchError::Session)?;
+    targets.metrics.simplex_pivots = targets
+        .metrics
+        .simplex_pivots
+        .saturating_add(lp.last_solve_pivots());
     let lp_delta = clock.spent_sub_ticks().saturating_sub(lp_before);
     targets
         .metrics

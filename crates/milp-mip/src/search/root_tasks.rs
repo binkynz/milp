@@ -96,6 +96,8 @@ pub(crate) fn run_root_worker_task(
             );
             let out = lp.solve(req, cancel_atomic, frame.clock_mut())?;
             let _ = frame.finish();
+            delta.lp_solves = delta.lp_solves.saturating_add(1);
+            delta.simplex_pivots = delta.simplex_pivots.saturating_add(lp.last_solve_pivots());
             let lp_delta = clk.spent_sub_ticks().saturating_sub(t_lp);
             delta.add_phase_sub_ticks(metrics::Phase::RootLp, lp_delta);
             delta.node_lp_sub_ticks = delta.node_lp_sub_ticks.saturating_add(lp_delta);
@@ -150,6 +152,8 @@ pub(crate) fn run_root_worker_task(
             req.work = policy::DetBudget::from_sub_ticks(cap.sub_ticks().max(1));
             let out = aux.solve(req, cancel_atomic, frame.clock_mut())?;
             let _ = frame.finish();
+            delta.lp_solves = delta.lp_solves.saturating_add(1);
+            delta.simplex_pivots = delta.simplex_pivots.saturating_add(aux.last_solve_pivots());
             let total_spent = clk.spent_sub_ticks();
             let aux_rc = aux.take_reduced_costs();
             let settlement = aux.build_aux_settlement(&out, total_spent);

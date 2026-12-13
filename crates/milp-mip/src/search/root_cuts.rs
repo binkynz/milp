@@ -302,6 +302,8 @@ pub(crate) fn run_root_cut_loop(
                 search::remaining_work_sub_ticks(mip_policy, global_clock).map(|r| r.max(1));
             let req = root_lp_request(mip_policy, prob.constraints().len(), rem_init);
             let out = lp.solve(req, cancel_atomic, det_clock)?;
+            delta.lp_solves = delta.lp_solves.saturating_add(1);
+            delta.simplex_pivots = delta.simplex_pivots.saturating_add(lp.last_solve_pivots());
             let lp_delta = det_clock.spent_sub_ticks().saturating_sub(t_init);
             delta.add_phase_sub_ticks(metrics::Phase::RootLp, lp_delta);
             delta.node_lp_sub_ticks = delta.node_lp_sub_ticks.saturating_add(lp_delta);
@@ -706,6 +708,8 @@ pub(crate) fn run_root_cut_loop(
             search::remaining_work_sub_ticks(mip_policy, global_clock).map(|r| r.max(1));
         let lp_req = root_lp_request(mip_policy, prob.constraints().len(), rem_reopt);
         let lp_res = lp.solve(lp_req, cancel_atomic, det_clock)?;
+        delta.lp_solves = delta.lp_solves.saturating_add(1);
+        delta.simplex_pivots = delta.simplex_pivots.saturating_add(lp.last_solve_pivots());
         let lp_work = det_clock.spent_sub_ticks().saturating_sub(t_lp);
         delta.add_phase_sub_ticks(metrics::Phase::RootLp, lp_work);
         delta.node_lp_sub_ticks = delta.node_lp_sub_ticks.saturating_add(lp_work);
@@ -1236,6 +1240,8 @@ fn resolve_after_purge(
         search::remaining_work_sub_ticks(mip_policy, global_clock),
     );
     let outcome = lp.solve(req, cancel_atomic, det_clock)?;
+    delta.lp_solves = delta.lp_solves.saturating_add(1);
+    delta.simplex_pivots = delta.simplex_pivots.saturating_add(lp.last_solve_pivots());
     let lp_delta = det_clock.spent_sub_ticks().saturating_sub(t_before);
     delta.add_phase_sub_ticks(metrics::Phase::RootLp, lp_delta);
     delta.node_lp_sub_ticks = delta.node_lp_sub_ticks.saturating_add(lp_delta);
