@@ -1,4 +1,4 @@
-//! Free, dual, and inequality column singleton and general multi-term equality aggregation.
+//! General multi-term LP equality aggregation (`k >= 2`).
 //!
 //! # References
 //!
@@ -10,8 +10,14 @@ use std::sync::atomic::AtomicBool;
 
 use milp_core::clock;
 
-use crate::model::{column, row, term};
-use crate::presolve::{self, working};
+use crate::model::{column, term};
+use crate::presolve::{self, singletons, working};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PivotFreedom {
+    ImpliedFree,
+    BoundedDoubleton,
+}
 
 #[derive(Clone, Copy)]
 struct PivotCandidate {
@@ -21,7 +27,17 @@ struct PivotCandidate {
     abs_coeff: u64,
     col: u32,
     coeff: i64,
-    is_implied_free: bool,
+    freedom: PivotFreedom,
+}
+
+struct EqualityPivot<'a> {
+    row_idx: usize,
+    rhs: i64,
+    row_terms: &'a [(u32, i64)],
+    elim: (u32, i64),
+    freedom: PivotFreedom,
+    config: presolve::PresolveConfig,
+    remaining_fill_budget: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -49,457 +65,17 @@ struct MergeResult {
 }
 
 impl working::Working {
-    pub(super) fn eliminate_free_col_singletons(&mut self) -> u64 {
-        let mut scanned = 0_u64;
-        let coeff_limit = i128::from(term::Coefficient::LIMIT);
-        for c_idx in 0..self.cols.len() {
-            scanned = scanned.saturating_add(1);
-            if self.col_deg.get(c_idx).copied().unwrap_or(0) != 1 {
-                continue;
-            }
-            let Some(col) = self.cols.get(c_idx).copied() else {
-                continue;
-            };
-            if !col.status.is_alive() {
-                continue;
-            }
-            let Some(row_list) = self.col_rows.get(c_idx) else {
-                continue;
-            };
-            let mut only_row: Option<u32> = None;
-            let mut multiple = false;
-            for &r_u32 in row_list {
-                scanned = scanned.saturating_add(1);
-                if self
-                    .rows
-                    .get(r_u32 as usize)
-                    .is_some_and(|r| r.status.is_alive())
-                {
-                    if only_row.is_some() {
-                        multiple = true;
-                        break;
-                    }
-                    only_row = Some(r_u32);
-                }
-            }
-            if multiple {
-                continue;
-            }
-            let Some(r_u32) = only_row else {
-                continue;
-            };
-            let Ok(c_u32) = u32::try_from(c_idx) else {
-                continue;
-            };
-            let Some(row) = self.rows.get(r_u32 as usize).cloned() else {
-                continue;
-            };
-            let (Some(rhs), Some(rhs_hi)) = (row.lower, row.upper) else {
-                continue;
-            };
-            if !row.status.is_alive() || rhs != rhs_hi {
-                continue;
-            }
-            let Some(&(_, a_col)) = row.entries.iter().find(|&&(c, _)| c == c_u32) else {
-                continue;
-            };
-            if a_col == 0 {
-                continue;
-            }
-            if !self.is_col_implied_free_in_eq(col, &row.entries, c_u32, rhs, a_col) {
-                continue;
-            }
-
-            if !self.substitute_col_singleton_across_objectives(
-                c_u32,
-                r_u32,
-                a_col,
-                rhs,
-                presolve::RowRestSide::Lower,
-                coeff_limit,
-            ) {
-                continue;
-            }
-            self.stats.columns.free_col_singletons =
-                self.stats.columns.free_col_singletons.saturating_add(1);
-        }
-        scanned
-    }
-
-    pub(super) fn eliminate_inequality_col_singletons(&mut self) -> u64 {
-        if !self.is_single_objective() {
-            return 0;
-        }
-        let mut scanned = 0_u64;
-        let coeff_limit = i128::from(term::Coefficient::LIMIT);
-        for c_idx in 0..self.cols.len() {
-            scanned = scanned.saturating_add(1);
-            if self.col_deg.get(c_idx).copied().unwrap_or(0) != 1 {
-                continue;
-            }
-            let Some(col) = self.cols.get(c_idx).copied() else {
-                continue;
-            };
-            if !col.status.is_alive() {
-                continue;
-            }
-            let Some(row_list) = self.col_rows.get(c_idx) else {
-                continue;
-            };
-            let mut only_row: Option<u32> = None;
-            let mut multiple = false;
-            for &r_u32 in row_list {
-                scanned = scanned.saturating_add(1);
-                if self
-                    .rows
-                    .get(r_u32 as usize)
-                    .is_some_and(|r| r.status.is_alive())
-                {
-                    if only_row.is_some() {
-                        multiple = true;
-                        break;
-                    }
-                    only_row = Some(r_u32);
-                }
-            }
-            if multiple {
-                continue;
-            }
-            let Some(r_u32) = only_row else {
-                continue;
-            };
-            let Ok(c_u32) = u32::try_from(c_idx) else {
-                continue;
-            };
-            let Some(row) = self.rows.get(r_u32 as usize).cloned() else {
-                continue;
-            };
-            if !row.status.is_alive() || row.lower == row.upper {
-                continue;
-            }
-            let Some(&(_, a_col)) = row.entries.iter().find(|&&(c, _)| c == c_u32) else {
-                continue;
-            };
-            if a_col == 0 {
-                continue;
-            }
-            let Some((rest_min, rest_max, rest_lo_freedom, rest_hi_freedom)) =
-                self.singleton_rest_activity(&row.entries, c_u32)
-            else {
-                continue;
-            };
-            let a_i128 = i128::from(a_col);
-
-            let mut applied = false;
-            if col.cost >= 0 {
-                let (target_rhs, row_side) = if a_col > 0 {
-                    (
-                        row.lower.filter(|&rhs| {
-                            let lo_implied = col.steering.lower.is_steering()
-                                || (rest_hi_freedom.is_bounded()
-                                    && i128::from(rhs)
-                                        .checked_sub(rest_max)
-                                        .zip(a_i128.checked_mul(i128::from(col.lower)))
-                                        .is_some_and(|(lb, b)| lb >= b));
-                            let hi_implied = col.steering.upper.is_steering()
-                                || (rest_lo_freedom.is_bounded()
-                                    && i128::from(rhs)
-                                        .checked_sub(rest_min)
-                                        .zip(a_i128.checked_mul(i128::from(col.upper)))
-                                        .is_some_and(|(ub, b)| ub <= b));
-                            lo_implied && hi_implied
-                        }),
-                        presolve::RowRestSide::Lower,
-                    )
-                } else {
-                    (
-                        row.upper.filter(|&rhs| {
-                            let lo_implied = col.steering.lower.is_steering()
-                                || (rest_lo_freedom.is_bounded()
-                                    && i128::from(rhs)
-                                        .checked_sub(rest_min)
-                                        .zip(a_i128.checked_mul(i128::from(col.lower)))
-                                        .is_some_and(|(rem, b)| rem <= b));
-                            let hi_implied = col.steering.upper.is_steering()
-                                || (rest_hi_freedom.is_bounded()
-                                    && i128::from(rhs)
-                                        .checked_sub(rest_max)
-                                        .zip(a_i128.checked_mul(i128::from(col.upper)))
-                                        .is_some_and(|(rem, b)| rem >= b));
-                            lo_implied && hi_implied
-                        }),
-                        presolve::RowRestSide::Upper,
-                    )
-                };
-                if let Some(rhs) = target_rhs
-                    && self.substitute_col_singleton_across_objectives(
-                        c_u32,
-                        r_u32,
-                        a_col,
-                        rhs,
-                        row_side,
-                        coeff_limit,
-                    )
-                {
-                    self.stats.columns.dual_col_singletons =
-                        self.stats.columns.dual_col_singletons.saturating_add(1);
-                    applied = true;
-                }
-            }
-            if !applied && col.cost <= 0 {
-                let (target_rhs, row_side) = if a_col > 0 {
-                    (
-                        row.upper.filter(|&rhs| {
-                            let hi_implied = col.steering.upper.is_steering()
-                                || (rest_lo_freedom.is_bounded()
-                                    && i128::from(rhs)
-                                        .checked_sub(rest_min)
-                                        .zip(a_i128.checked_mul(i128::from(col.upper)))
-                                        .is_some_and(|(ub, b)| ub <= b));
-                            let lo_implied = col.steering.lower.is_steering()
-                                || (rest_hi_freedom.is_bounded()
-                                    && i128::from(rhs)
-                                        .checked_sub(rest_max)
-                                        .zip(a_i128.checked_mul(i128::from(col.lower)))
-                                        .is_some_and(|(lb, b)| lb >= b));
-                            hi_implied && lo_implied
-                        }),
-                        presolve::RowRestSide::Upper,
-                    )
-                } else {
-                    (
-                        row.lower.filter(|&rhs| {
-                            let hi_implied = col.steering.upper.is_steering()
-                                || (rest_hi_freedom.is_bounded()
-                                    && i128::from(rhs)
-                                        .checked_sub(rest_max)
-                                        .zip(a_i128.checked_mul(i128::from(col.upper)))
-                                        .is_some_and(|(rem, b)| rem >= b));
-                            let lo_implied = col.steering.lower.is_steering()
-                                || (rest_lo_freedom.is_bounded()
-                                    && i128::from(rhs)
-                                        .checked_sub(rest_min)
-                                        .zip(a_i128.checked_mul(i128::from(col.lower)))
-                                        .is_some_and(|(rem, b)| rem <= b));
-                            hi_implied && lo_implied
-                        }),
-                        presolve::RowRestSide::Lower,
-                    )
-                };
-                if let Some(rhs) = target_rhs
-                    && self.substitute_col_singleton_across_objectives(
-                        c_u32,
-                        r_u32,
-                        a_col,
-                        rhs,
-                        row_side,
-                        coeff_limit,
-                    )
-                {
-                    self.stats.columns.dual_col_singletons =
-                        self.stats.columns.dual_col_singletons.saturating_add(1);
-                }
-            }
-        }
-        scanned
-    }
-
-    fn is_col_implied_free_in_eq(
-        &self,
-        col: working::ColState,
-        entries: &[(u32, i64)],
-        c_u32: u32,
-        rhs: i64,
-        a_col: i64,
-    ) -> bool {
-        if col.steering.lower.is_steering() && col.steering.upper.is_steering() {
-            return true;
-        }
-        let Some((rest_min, rest_max, rest_lo_freedom, rest_hi_freedom)) =
-            self.singleton_rest_activity(entries, c_u32)
-        else {
-            return false;
-        };
-        let rhs_i128 = i128::from(rhs);
-        let a_i128 = i128::from(a_col);
-        let (implied_lo, implied_hi) = if a_col > 0 {
-            (
-                rest_hi_freedom.is_bounded()
-                    && rhs_i128.checked_sub(rest_max).is_some_and(|lb| {
-                        a_i128
-                            .checked_mul(i128::from(col.lower))
-                            .is_some_and(|bound| lb >= bound)
-                    }),
-                rest_lo_freedom.is_bounded()
-                    && rhs_i128.checked_sub(rest_min).is_some_and(|ub| {
-                        a_i128
-                            .checked_mul(i128::from(col.upper))
-                            .is_some_and(|bound| ub <= bound)
-                    }),
-            )
-        } else {
-            (
-                rest_lo_freedom.is_bounded()
-                    && rhs_i128.checked_sub(rest_min).is_some_and(|rem| {
-                        a_i128
-                            .checked_mul(i128::from(col.lower))
-                            .is_some_and(|bound| rem <= bound)
-                    }),
-                rest_hi_freedom.is_bounded()
-                    && rhs_i128.checked_sub(rest_max).is_some_and(|rem| {
-                        a_i128
-                            .checked_mul(i128::from(col.upper))
-                            .is_some_and(|bound| rem >= bound)
-                    }),
-            )
-        };
-        (col.steering.lower.is_steering() || implied_lo)
-            && (col.steering.upper.is_steering() || implied_hi)
-    }
-
-    fn singleton_rest_activity(
-        &self,
-        entries: &[(u32, i64)],
-        skip_col: u32,
-    ) -> Option<(i128, i128, working::SideFreedom, working::SideFreedom)> {
-        let mut rest_min = 0_i128;
-        let mut rest_max = 0_i128;
-        let mut rest_lo_freedom = working::SideFreedom::Bounded;
-        let mut rest_hi_freedom = working::SideFreedom::Bounded;
-        for &(k, a_k) in entries {
-            if k == skip_col {
-                continue;
-            }
-            let k_col = self.cols.get(k as usize)?;
-            if !k_col.status.is_alive() {
-                continue;
-            }
-            if a_k > 0 {
-                rest_lo_freedom = rest_lo_freedom.join(k_col.steering.lower);
-                rest_hi_freedom = rest_hi_freedom.join(k_col.steering.upper);
-                let lo_t = i128::from(a_k).checked_mul(i128::from(k_col.lower))?;
-                let hi_t = i128::from(a_k).checked_mul(i128::from(k_col.upper))?;
-                rest_min = rest_min.checked_add(lo_t)?;
-                rest_max = rest_max.checked_add(hi_t)?;
-            } else if a_k < 0 {
-                rest_lo_freedom = rest_lo_freedom.join(k_col.steering.upper);
-                rest_hi_freedom = rest_hi_freedom.join(k_col.steering.lower);
-                let lo_t = i128::from(a_k).checked_mul(i128::from(k_col.upper))?;
-                let hi_t = i128::from(a_k).checked_mul(i128::from(k_col.lower))?;
-                rest_min = rest_min.checked_add(lo_t)?;
-                rest_max = rest_max.checked_add(hi_t)?;
-            }
-        }
-        Some((rest_min, rest_max, rest_lo_freedom, rest_hi_freedom))
-    }
-
-    fn substitute_col_singleton_across_objectives(
-        &mut self,
-        c_u32: u32,
-        r_u32: u32,
-        a_col: i64,
-        rhs: i64,
-        row_side: presolve::RowRestSide,
-        coeff_limit: i128,
-    ) -> bool {
-        let Some(row) = self.rows.get(r_u32 as usize).cloned() else {
-            return false;
-        };
-        let a_i128 = i128::from(a_col);
-        let num_objs = self.num_objectives();
-        let mut obj_scales = Vec::with_capacity(num_objs);
-        let mut obj_new_offsets = Vec::with_capacity(num_objs);
-        for obj_idx in 0..num_objs {
-            let col_cost = self.col_cost(obj_idx, c_u32 as usize);
-            if col_cost % a_i128 != 0 {
-                return false;
-            }
-            let scale = col_cost / a_i128;
-            let cur_offset = if obj_idx == 0 {
-                self.obj_offset
-            } else {
-                self.extra_offsets.get(obj_idx - 1).copied().unwrap_or(0)
-            };
-            let Some(new_offset) = scale
-                .checked_mul(i128::from(rhs))
-                .and_then(|term| cur_offset.checked_add(term))
-            else {
-                return false;
-            };
-            obj_scales.push(scale);
-            obj_new_offsets.push(new_offset);
-        }
-
-        let mut cost_updates: Vec<(usize, usize, i128)> = Vec::new();
-        let mut terms = Vec::with_capacity(row.entries.len().saturating_sub(1));
-        for &(k, a_k) in &row.entries {
-            if k == c_u32 {
-                continue;
-            }
-            let Some(k_col) = self.cols.get(k as usize) else {
-                return false;
-            };
-            if !k_col.status.is_alive() {
-                continue;
-            }
-            let Ok(coeff_k) = term::Coefficient::try_from(a_k) else {
-                return false;
-            };
-            for (obj_idx, &scale) in obj_scales.iter().enumerate() {
-                let k_cost = self.col_cost(obj_idx, k as usize);
-                let Some(new_c) = scale
-                    .checked_mul(i128::from(a_k))
-                    .and_then(|sub| k_cost.checked_sub(sub))
-                else {
-                    return false;
-                };
-                if new_c.abs() > coeff_limit {
-                    return false;
-                }
-                if new_c != k_cost {
-                    cost_updates.push((obj_idx, k as usize, new_c));
-                }
-            }
-            terms.push((column::Id::new(k), coeff_k));
-        }
-
-        for (obj_idx, k_idx, new_c) in cost_updates {
-            self.set_col_cost(obj_idx, k_idx, new_c);
-        }
-        self.zero_col_all_costs(c_u32 as usize);
-        self.eliminate_row(r_u32 as usize);
-        if let Some(slot) = self.cols.get_mut(c_u32 as usize) {
-            slot.status = working::EntityStatus::Eliminated;
-        }
-        if let Some(deg) = self.col_deg.get_mut(c_u32 as usize) {
-            *deg = 0;
-        }
-        if let Some(&first_off) = obj_new_offsets.first() {
-            self.obj_offset = first_off;
-        }
-        for (extra_idx, dst) in self.extra_offsets.iter_mut().enumerate() {
-            if let Some(&off) = obj_new_offsets.get(extra_idx + 1) {
-                *dst = off;
-            }
-        }
-        self.steps.push(build_substitution_reduction(
-            c_u32, r_u32, row_side, a_col, rhs, terms,
-        ));
-        true
-    }
-
     pub(super) fn aggregate_equalities(
         &mut self,
         config: presolve::PresolveConfig,
         cancel: Option<&AtomicBool>,
         clock: &mut clock::DetClock,
     ) -> working::WorkingStatus {
-        let initial_nnz: usize = self
-            .rows
-            .iter()
-            .filter(|r| r.status.is_alive())
-            .map(|r| r.entries.len())
-            .sum();
+        clock.record(
+            clock::CounterFamily::Scan,
+            u64::try_from(self.col_deg.len()).unwrap_or(u64::MAX),
+        );
+        let initial_nnz: usize = self.col_deg.iter().map(|&deg| deg as usize).sum();
         let max_total_fill = initial_nnz / 4;
         let mut cumulative_added_nnz = 0_usize;
 
@@ -507,38 +83,41 @@ impl working::Working {
             if working::cancel_state(cancel) == working::CancelState::Cancelled {
                 return working::WorkingStatus::Cancelled;
             }
+            clock.record(clock::CounterFamily::Scan, 1);
             if clock.is_frame_expired() {
                 break;
             }
-            let Some(row) = self.rows.get(r_idx).cloned() else {
-                continue;
+            let (rhs, mut row_terms) = {
+                let Some(row) = self.rows.get(r_idx) else {
+                    continue;
+                };
+                if !row.status.is_alive() {
+                    continue;
+                }
+                let (Some(rhs), Some(rhs_hi)) = (row.lower, row.upper) else {
+                    continue;
+                };
+                if rhs != rhs_hi || row.entries.len() < 2 {
+                    continue;
+                }
+                clock.record(
+                    clock::CounterFamily::Scan,
+                    u64::try_from(row.entries.len()).unwrap_or(u64::MAX),
+                );
+                let terms: Vec<(u32, i64)> = row
+                    .entries
+                    .iter()
+                    .copied()
+                    .filter(|&(c, a)| {
+                        a != 0
+                            && self
+                                .cols
+                                .get(c as usize)
+                                .is_some_and(|col| col.status.is_alive())
+                    })
+                    .collect();
+                (rhs, terms)
             };
-            if !row.status.is_alive() {
-                continue;
-            }
-            let (Some(rhs), Some(rhs_hi)) = (row.lower, row.upper) else {
-                continue;
-            };
-            if rhs != rhs_hi {
-                continue;
-            }
-            clock.record(
-                clock::CounterFamily::Scan,
-                u64::try_from(row.entries.len()).unwrap_or(u64::MAX),
-            );
-
-            let mut row_terms: Vec<(u32, i64)> = row
-                .entries
-                .iter()
-                .copied()
-                .filter(|&(c, a)| {
-                    a != 0
-                        && self
-                            .cols
-                            .get(c as usize)
-                            .is_some_and(|col| col.status.is_alive())
-                })
-                .collect();
             if row_terms.len() < 2 {
                 continue;
             }
@@ -546,6 +125,7 @@ impl working::Working {
                 row_terms.sort_unstable_by_key(|&(c, _)| c);
             }
 
+            let activity_summary = singletons::RowActivitySummary::of(&row_terms, &self.cols);
             let num_objs = self.num_objectives();
             let mut candidates = Vec::with_capacity(row_terms.len());
             for &(e_u32, a_e) in &row_terms {
@@ -564,11 +144,16 @@ impl working::Working {
                 let is_doubly_free =
                     col_e.steering.lower.is_steering() && col_e.steering.upper.is_steering();
                 let is_implied_free = is_doubly_free
-                    || self.is_col_implied_free_in_eq(col_e, &row_terms, e_u32, rhs, a_e);
-                let is_doubleton = row_terms.len() == 2 && self.is_single_objective();
-                if !is_implied_free && !is_doubleton {
+                    || activity_summary
+                        .as_ref()
+                        .is_some_and(|sum| sum.is_col_implied_free_in_eq(col_e, a_e, rhs));
+                let freedom = if is_implied_free {
+                    PivotFreedom::ImpliedFree
+                } else if row_terms.len() == 2 && self.is_single_objective() {
+                    PivotFreedom::BoundedDoubleton
+                } else {
                     continue;
-                }
+                };
                 let c_deg = self.col_deg.get(e_u32 as usize).copied().unwrap_or(0) as usize;
                 let worst_fill = (row_terms.len() - 1).saturating_mul(c_deg.saturating_sub(1));
                 candidates.push(PivotCandidate {
@@ -578,7 +163,7 @@ impl working::Working {
                     abs_coeff: a_e.unsigned_abs(),
                     col: e_u32,
                     coeff: a_e,
-                    is_implied_free,
+                    freedom,
                 });
             }
             candidates.sort_unstable_by_key(|cand| {
@@ -593,17 +178,16 @@ impl working::Working {
 
             let remaining_fill_budget = max_total_fill.saturating_sub(cumulative_added_nnz);
             for cand in candidates {
-                match self.substitute_equality_pivot(
-                    r_idx,
+                let pivot = EqualityPivot {
+                    row_idx: r_idx,
                     rhs,
-                    &row_terms,
-                    (cand.col, cand.coeff),
-                    cand.is_implied_free,
+                    row_terms: &row_terms,
+                    elim: (cand.col, cand.coeff),
+                    freedom: cand.freedom,
                     config,
                     remaining_fill_budget,
-                    None,
-                    false,
-                ) {
+                };
+                match self.substitute_equality_pivot(pivot) {
                     PivotOutcome::Eliminated {
                         added_nnz,
                         prop_ops,
@@ -628,50 +212,11 @@ impl working::Working {
         working::WorkingStatus::Ready
     }
 
-    #[cfg(test)]
-    pub(super) fn try_substitute_doubleton(
-        &mut self,
-        r_idx: usize,
-        rhs: i64,
-        elim: (u32, i64),
-        keep: (u32, i64),
-        max_other_degree: usize,
-    ) -> working::SingletonOutcome {
-        let mut row_terms = [elim, keep];
-        if row_terms[0].0 > row_terms[1].0 {
-            row_terms.swap(0, 1);
-        }
-        match self.substitute_equality_pivot(
-            r_idx,
-            rhs,
-            &row_terms,
-            elim,
-            false,
-            presolve::PresolveConfig::default(),
-            usize::MAX,
-            Some(max_other_degree),
-            true,
-        ) {
-            PivotOutcome::Eliminated { .. } => working::SingletonOutcome::Eliminated,
-            PivotOutcome::Kept { .. } => working::SingletonOutcome::Kept,
-            PivotOutcome::Infeasible => working::SingletonOutcome::Infeasible,
-        }
-    }
-
-    #[expect(clippy::too_many_arguments)]
-    fn substitute_equality_pivot(
-        &mut self,
-        r_idx: usize,
-        rhs: i64,
-        row_terms: &[(u32, i64)],
-        elim: (u32, i64),
-        is_implied_free: bool,
-        config: presolve::PresolveConfig,
-        remaining_fill_budget: usize,
-        max_other_degree: Option<usize>,
-        check_partner_deg: bool,
-    ) -> PivotOutcome {
-        let (e_u32, a_e) = elim;
+    fn substitute_equality_pivot(&mut self, pivot: EqualityPivot<'_>) -> PivotOutcome {
+        let r_idx = pivot.row_idx;
+        let rhs = pivot.rhs;
+        let row_terms = pivot.row_terms;
+        let (e_u32, a_e) = pivot.elim;
         let Ok(r_u32) = u32::try_from(r_idx) else {
             return PivotOutcome::Kept { scanned_ops: 0 };
         };
@@ -744,8 +289,8 @@ impl working::Working {
         }
 
         let mut doubleton_col_k: Option<(u32, working::ColState)> = None;
-        if row_terms.len() == 2 && !is_implied_free {
-            if !self.is_single_objective() {
+        if pivot.freedom == PivotFreedom::BoundedDoubleton {
+            if row_terms.len() != 2 || !self.is_single_objective() {
                 return PivotOutcome::Kept { scanned_ops: 0 };
             }
             let Some(&(k_u32, a_k)) = row_terms.iter().find(|&&(c, _)| c != e_u32) else {
@@ -755,16 +300,6 @@ impl working::Working {
                 return PivotOutcome::Kept { scanned_ops: 0 };
             };
             if !col_k.status.is_alive() || k_u32 == e_u32 {
-                return PivotOutcome::Kept { scanned_ops: 0 };
-            }
-            if check_partner_deg
-                && self
-                    .col_deg
-                    .get(k_u32 as usize)
-                    .copied()
-                    .unwrap_or(u32::MAX)
-                    > 4
-            {
                 return PivotOutcome::Kept { scanned_ops: 0 };
             }
             let s_e = i128::from(a_e.signum());
@@ -816,23 +351,11 @@ impl working::Working {
                 && let Some(&(_, coeff_e)) = r2.entries.get(pos)
                 && coeff_e != 0
             {
-                if max_other_degree.is_some_and(|max_deg| other_rows.len() >= max_deg) {
-                    return PivotOutcome::Kept { scanned_ops };
-                }
                 other_rows.push((r2_u32, coeff_e));
             }
         }
-        if !other_rows.is_empty() && max_other_degree.is_some() {
-            // Legacy doubleton test guard: skip degree > 0 when partner coeff != +-1.
-            if let Some((_, _)) = doubleton_col_k
-                && let Some(&(_, a_k)) = row_terms.iter().find(|&&(c, _)| c != e_u32)
-                && a_k.abs() != 1
-            {
-                return PivotOutcome::Kept { scanned_ops };
-            }
-        }
 
-        let max_mult = i128::from(config.aggr_max_pivot_mult.max(1));
+        let max_mult = i128::from(pivot.config.aggr_max_pivot_mult.max(1));
         let mut edits = Vec::with_capacity(other_rows.len());
         let mut net_fill = -(isize::try_from(row_terms.len()).unwrap_or(isize::MAX));
         let mut prop_ops = u64::try_from(row_terms.len()).unwrap_or(u64::MAX);
@@ -987,11 +510,11 @@ impl working::Working {
             });
         }
 
-        if net_fill > config.aggr_max_net_fill {
+        if net_fill > pivot.config.aggr_max_net_fill {
             return PivotOutcome::Kept { scanned_ops };
         }
         let added_nnz = usize::try_from(net_fill.max(0)).unwrap_or(usize::MAX);
-        if added_nnz > remaining_fill_budget {
+        if added_nnz > pivot.remaining_fill_budget {
             return PivotOutcome::Kept { scanned_ops };
         }
 
@@ -1001,6 +524,7 @@ impl working::Working {
                 row_mut.upper = edit.upper;
                 row_mut.entries = edit.entries;
             }
+            let r2_u32_opt = u32::try_from(edit.r2_idx).ok();
             for (c_u32, delta) in edit.deg_deltas {
                 if let Some(deg) = self.col_deg.get_mut(c_u32 as usize) {
                     if delta > 0 {
@@ -1009,8 +533,14 @@ impl working::Working {
                         *deg = deg.saturating_sub(1);
                     }
                 }
+                if delta < 0
+                    && let Some(r2_u32) = r2_u32_opt
+                    && let Some(list) = self.col_rows.get_mut(c_u32 as usize)
+                {
+                    list.retain(|&r| r != r2_u32);
+                }
             }
-            if let Ok(r2_u32) = u32::try_from(edit.r2_idx) {
+            if let Some(r2_u32) = r2_u32_opt {
                 for c_u32 in edit.inserted_cols {
                     if let Some(list) = self.col_rows.get_mut(c_u32 as usize)
                         && !list.contains(&r2_u32)
@@ -1050,7 +580,7 @@ impl working::Working {
                 *dst = off;
             }
         }
-        self.steps.push(build_substitution_reduction(
+        self.steps.push(singletons::build_substitution_reduction(
             e_u32,
             r_u32,
             presolve::RowRestSide::Lower,
@@ -1067,44 +597,6 @@ impl working::Working {
             added_nnz,
             prop_ops,
         }
-    }
-}
-
-fn build_substitution_reduction(
-    col_u32: u32,
-    row_u32: u32,
-    row_side: presolve::RowRestSide,
-    coeff: i64,
-    rhs: i64,
-    terms: Vec<(column::Id, term::Coefficient)>,
-) -> presolve::Reduction {
-    let col = column::Id::new(col_u32);
-    let row = row::Id::new(row_u32);
-    match coeff {
-        1 => presolve::Reduction::SubstitutedCol {
-            col,
-            row,
-            row_side,
-            coeff: presolve::UnitSign::Plus,
-            rhs,
-            terms,
-        },
-        -1 => presolve::Reduction::SubstitutedCol {
-            col,
-            row,
-            row_side,
-            coeff: presolve::UnitSign::Minus,
-            rhs,
-            terms,
-        },
-        other => presolve::Reduction::SubstitutedScaledCol {
-            col,
-            row,
-            row_side,
-            coeff: other,
-            rhs,
-            terms,
-        },
     }
 }
 
