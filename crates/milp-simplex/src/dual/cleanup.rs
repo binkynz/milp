@@ -1,0 +1,786 @@
+//! Bounded Phase-II primal simplex fallback for unperturbed dual cleanup.
+//!
+//! When unperturbed dual-cleanup rounds exhaust, stepping dual-infeasible nonbasics while
+//! preserving primal feasibility avoids repeated dual-cleanup flips.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use milp_core::clock;
+
+use crate::basis::{self, inverse, maintenance};
+use crate::dual::basis as dual_basis;
+use crate::dual::iteration;
+use crate::factor::policy as factor_policy;
+use crate::index::Key as _;
+use crate::primal::ratio as primal_ratio;
+use crate::state::{self, domain, partition};
+use crate::{counter, scale, slot};
+use crate::{policy, session};
+
+// Deterministic pivot budget per cleanup attempt (`rows.clamp(MIN_PIVOTS, MAX_PIVOTS)`), plus
+// the consecutive-degenerate-pivot threshold after which Bland's rule breaks cycles.
+const MIN_PIVOTS: u32 = 64;
+const MAX_PIVOTS: u32 = 4_096;
+const BLAND_STREAK: u32 = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    Optimal,
+    Budget,
+    Cancelled,
+    Trouble,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Progress {
+    active: bool,
+    remaining: u32,
+    degenerate_streak: u32,
+}
+
+impl Progress {
+    pub(crate) fn is_active(self) -> bool {
+        self.active
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Entering {
+    var: slot::Var,
+    side: partition::Status,
+    reduced: f64,
+    direction: f64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Leaving {
+    position: slot::Position,
+    var: slot::Var,
+    side: partition::Status,
+    alpha: f64,
+    step: f64,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum StepChoice {
+    Flip(f64),
+    Pivot(Leaving),
+    Unbounded,
+}
+
+#[inline]
+fn cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+}
+
+pub(crate) fn solve(
+    basis: &mut dual_basis::DualBasis<'_>,
+    step: &mut iteration::StepState,
+    (state, scaling, counters): (&mut state::State, &scale::Scaling, &mut counter::Counters),
+    progress: &mut Progress,
+    allowance: domain::Allowance,
+    cancel: Option<&AtomicBool>,
+    clock: &mut clock::DetClock,
+) -> Result<Outcome, session::InvariantError> {
+    if !progress.active {
+        if basis.recompute_duals(state, scaling)? != maintenance::Residual::Within {
+            return Ok(Outcome::Trouble);
+        }
+        *progress = Progress {
+            active: true,
+            remaining: scaling.rows().clamp(MIN_PIVOTS, MAX_PIVOTS),
+            degenerate_streak: 0,
+        };
+    }
+    let tolerances = basis.tolerances();
+    let dual_tol = tolerances.numerical.feasibility.dual;
+    let primal_tol = tolerances.numerical.feasibility.primal;
+
+    while progress.remaining > 0 {
+        if cancelled(cancel) {
+            *progress = Progress::default();
+            return Ok(Outcome::Cancelled);
+        }
+        if step.budget.poll_clock(clock) {
+            return Ok(Outcome::Budget);
+        }
+        progress.remaining = progress.remaining.saturating_sub(1);
+        let bland = progress.degenerate_streak >= BLAND_STREAK;
+        let Some(entering) = find_entering(state, dual_tol, bland)? else {
+            *progress = Progress::default();
+            return finish_verified(basis, (state, scaling, counters), (step, allowance, cancel));
+        };
+
+        basis.pivoting().ftran_column(scaling, entering.var)?;
+        let pivot_tol = basis.inverse().pivot_tolerance();
+        let choice = choose_leaving(
+            basis.shared,
+            state,
+            entering,
+            (primal_tol, pivot_tol, bland),
+        )?;
+
+        match choice {
+            StepChoice::Unbounded => {
+                *progress = Progress::default();
+                return Ok(Outcome::Trouble);
+            }
+            StepChoice::Flip(box_step) => {
+                basis.pivoting().ftran_flip(scaling, state, entering.var)?;
+                let flipped = state
+                    .placement()
+                    .flip(&[entering.var], basis.workspace().flip())?;
+                counters.flipped(flipped);
+                counters.pivoted();
+                step.budget.charge(iteration::Work::PIVOT);
+                progress.degenerate_streak = if box_step <= primal_tol {
+                    progress.degenerate_streak.saturating_add(1)
+                } else {
+                    0
+                };
+            }
+            StepChoice::Pivot(leaving) => {
+                let outcome = apply_pivot(
+                    basis,
+                    step,
+                    (state, scaling, counters),
+                    entering,
+                    leaving,
+                    cancel,
+                )?;
+                match outcome {
+                    PivotOutcome::Applied => {
+                        progress.degenerate_streak = if leaving.step <= primal_tol {
+                            progress.degenerate_streak.saturating_add(1)
+                        } else {
+                            0
+                        };
+                    }
+                    PivotOutcome::Refactored => {
+                        if basis.recompute_duals(state, scaling)? != maintenance::Residual::Within
+                            || !basis.feasible(state, allowance)?
+                        {
+                            return Ok(Outcome::Trouble);
+                        }
+                        progress.degenerate_streak = 0;
+                    }
+                    PivotOutcome::Cancelled => return Ok(Outcome::Cancelled),
+                    PivotOutcome::Trouble => return Ok(Outcome::Trouble),
+                }
+            }
+        }
+    }
+
+    if find_entering(state, dual_tol, true)?.is_none() {
+        *progress = Progress::default();
+        return finish_verified(basis, (state, scaling, counters), (step, allowance, cancel));
+    }
+    if step.budget.poll_clock(clock) {
+        return Ok(Outcome::Budget);
+    }
+    *progress = Progress::default();
+    Ok(Outcome::Trouble)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PivotOutcome {
+    Applied,
+    Refactored,
+    Cancelled,
+    Trouble,
+}
+
+fn finish_verified(
+    basis: &mut dual_basis::DualBasis<'_>,
+    (state, scaling, counters): (&mut state::State, &scale::Scaling, &mut counter::Counters),
+    (step, allowance, cancel): (
+        &mut iteration::StepState,
+        domain::Allowance,
+        Option<&AtomicBool>,
+    ),
+) -> Result<Outcome, session::InvariantError> {
+    if !basis.feasible(state, allowance)? {
+        return Ok(Outcome::Trouble);
+    }
+    if basis.inverse().status() != inverse::Status::Factored {
+        let Some(work) = basis.refactor(state, scaling, counters, None, cancel)? else {
+            return Ok(Outcome::Cancelled);
+        };
+        step.budget.charge(work);
+    }
+    basis.primal(state, scaling)?;
+    if basis.recompute_duals(state, scaling)? != maintenance::Residual::Within {
+        return Ok(Outcome::Trouble);
+    }
+    if !basis.feasible(state, allowance)? {
+        return Ok(Outcome::Trouble);
+    }
+    let dual_tol = basis.tolerances().numerical.feasibility.dual;
+    if find_entering(state, dual_tol, true)?.is_some() {
+        return Ok(Outcome::Trouble);
+    }
+    basis.distrust();
+    basis.mark_unweighed();
+    basis.recovery_mut().begin(state.partition());
+    Ok(Outcome::Optimal)
+}
+
+fn apply_pivot(
+    basis: &mut dual_basis::DualBasis<'_>,
+    step: &mut iteration::StepState,
+    (state, scaling, counters): (&mut state::State, &scale::Scaling, &mut counter::Counters),
+    entering: Entering,
+    leaving: Leaving,
+    cancel: Option<&AtomicBool>,
+) -> Result<PivotOutcome, session::InvariantError> {
+    basis
+        .pivoting()
+        .pivot_row(scaling, state, leaving.position)?;
+    let priced = basis
+        .workspace()
+        .row()
+        .value(entering.var)
+        .ok_or(session::InvariantError {
+            at: "cleanup::apply_pivot",
+        })?;
+    let agreement = basis.inverse().agreement(priced, leaving.alpha);
+    if agreement == policy::Agreement::Reject {
+        let Some(work) = basis.refactor(
+            state,
+            scaling,
+            counters,
+            Some(factor_policy::Reason::PivotMismatch),
+            cancel,
+        )?
+        else {
+            return Ok(PivotOutcome::Cancelled);
+        };
+        step.budget.charge(work);
+        basis.primal(state, scaling)?;
+        return Ok(PivotOutcome::Refactored);
+    }
+
+    state.placement().pivot(
+        leaving.position,
+        entering.var,
+        basis.workspace().column(),
+        leaving.side,
+    )?;
+    let theta = entering.reduced / leaving.alpha;
+    if !theta.is_finite() {
+        return Ok(PivotOutcome::Trouble);
+    }
+    let dual_tol = basis.tolerances().numerical.feasibility.dual;
+    {
+        let workspace = basis.workspace();
+        state.step_duals(
+            theta,
+            workspace.rho(),
+            workspace.row(),
+            (leaving.var, dual_tol),
+        )?;
+    }
+
+    let refactor_reason =
+        basis
+            .pivoting()
+            .primal_exchange(leaving.position, leaving.var, entering.var)?;
+    counters.pivoted();
+    step.budget.charge(iteration::Work::PIVOT);
+
+    if agreement == policy::Agreement::Drifting || refactor_reason.is_some() {
+        let reason = refactor_reason.or(Some(factor_policy::Reason::PivotMismatch));
+        let Some(work) = basis.refactor(state, scaling, counters, reason, cancel)? else {
+            return Ok(PivotOutcome::Cancelled);
+        };
+        step.budget.charge(work);
+        basis.primal(state, scaling)?;
+        return Ok(PivotOutcome::Refactored);
+    }
+
+    Ok(PivotOutcome::Applied)
+}
+
+fn find_entering(
+    state: &state::State,
+    dual_tol: f64,
+    bland: bool,
+) -> Result<Option<Entering>, session::InvariantError> {
+    let missing = session::InvariantError {
+        at: "cleanup::find_entering",
+    };
+    let partition = state.partition();
+    let sides = partition.side_slice();
+    let reduced = state.price().reduced_slice();
+    let (fixed, fixed_count) = state.domain().fixed_bitmap();
+    let total = partition.vars();
+
+    let mut best: Option<(Entering, f64)> = None;
+    for slot in 0..total {
+        let side = *sides.get(slot as usize).ok_or(missing)?;
+        if side == 0 {
+            continue;
+        }
+        if fixed_count > 0 && fixed.contains(slot) {
+            continue;
+        }
+        let d = *reduced.get(slot as usize).ok_or(missing)?;
+        if !d.is_finite() {
+            return Err(missing);
+        }
+        let var = slot::Var::from_slot(slot);
+        let status = partition.status(var)?;
+        let Some(rest) = state.domain().rest(var, status)? else {
+            return Err(missing);
+        };
+        if !rest.is_finite() {
+            continue;
+        }
+        let direction = f64::from(side);
+        let violation = -direction * d;
+        if violation <= dual_tol {
+            continue;
+        }
+
+        let cand = Entering {
+            var,
+            side: status,
+            reduced: d,
+            direction,
+        };
+        if bland {
+            return Ok(Some(cand));
+        }
+        let replace = match best {
+            None => true,
+            Some((prev, prev_viol)) => violation
+                .total_cmp(&prev_viol)
+                .then_with(|| prev.var.cmp(&cand.var))
+                .is_gt(),
+        };
+        if replace {
+            best = Some((cand, violation));
+        }
+    }
+
+    Ok(best.map(|(cand, _)| cand))
+}
+
+fn choose_leaving(
+    basis: &basis::Basis,
+    state: &state::State,
+    entering: Entering,
+    (primal_tol, pivot_tol, bland): (f64, f64, bool),
+) -> Result<StepChoice, session::InvariantError> {
+    let sign = if entering.direction >= 0.0 {
+        primal_ratio::MovementSign::Increase
+    } else {
+        primal_ratio::MovementSign::Decrease
+    };
+    let (outcome, _) = primal_ratio::choose_phase2_unmodeled(
+        basis,
+        state,
+        primal_ratio::EnteringInfo {
+            var: entering.var,
+            side: entering.side,
+            sign,
+            reduced: entering.reduced,
+        },
+        primal_ratio::RatioParams {
+            primal_tol,
+            dual_tol: primal_tol,
+            pivot_tol,
+            pivot_rel: 0.0,
+            expand_delta: primal_tol,
+            polish: if bland {
+                primal_ratio::PolishMode::BlandStrict
+            } else {
+                primal_ratio::PolishMode::Standard
+            },
+        },
+    )?;
+    Ok(match outcome {
+        primal_ratio::StepOutcome::FlipEntering { step, .. } => StepChoice::Flip(step),
+        primal_ratio::StepOutcome::Pivot(leaving) => StepChoice::Pivot(Leaving {
+            position: leaving.position,
+            var: leaving.var,
+            side: leaving.side,
+            alpha: leaving.alpha,
+            step: leaving.step,
+        }),
+        primal_ratio::StepOutcome::SteeredUnbounded
+        | primal_ratio::StepOutcome::TabuBlocked
+        | primal_ratio::StepOutcome::RefactorNeeded => StepChoice::Unbounded,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use milp_core::clock;
+
+    use crate::basis;
+    use crate::dual::basis as dual_basis;
+    use crate::dual::cleanup;
+    use crate::dual::iteration;
+    use crate::dual::pricing;
+    use crate::dual::ratio;
+    use crate::dual::{acceptance, perturbation};
+    use crate::index::Key as _;
+    use crate::model::{builder, fixture, row};
+    use crate::policy;
+    use crate::{counter, scale, slot, solve, state};
+
+    #[test]
+    fn primal_cleanup_recovers_optimal_when_altered_costs_exhaust_cleanup_rounds() {
+        // Minimize -2x_0 + x_1 s.t. x_0 + x_1 <= 4, x_0 <= 2, x >= 0.
+        // True optimum is at x = (2, 0), obj = -4. Start from primal-feasible slack/alt-perturbed
+        // basis at (0, 0) where reduced costs under restored true costs are negative (-2), after
+        // exhausting `cleanup_rounds` so Acceptance runs primal Phase-II cleanup instead of failing.
+        let mut build = builder::Builder::new();
+        let x0 = build.column(fixture::bounds(0, 10)).unwrap();
+        let x1 = build.column(fixture::bounds(0, 10)).unwrap();
+        build
+            .row(fixture::terms([(x0, 1), (x1, 1)]), row::Range::AtMost(4))
+            .unwrap();
+        build
+            .row(fixture::terms([(x0, 1)]), row::Range::AtMost(2))
+            .unwrap();
+        let (build, _) = build
+            .objective(fixture::terms([(x0, -2), (x1, 1)]))
+            .unwrap();
+        let model = Arc::new(build.build());
+        let scaling = scale::Scaling::new(&model);
+        let mut st = state::State::slack(&model, &scaling);
+        let defaults = policy::SimplexPolicy::default();
+        let test_policy = policy::SimplexPolicy {
+            pricing: policy::PricingPolicy {
+                devex: policy::Devex::Off,
+                chuzr: policy::Chuzr::Gauged,
+                ..policy::PricingPolicy::default()
+            },
+            ..policy::SimplexPolicy::default()
+        };
+        let mut shared = basis::Basis::new(&scaling, test_policy);
+        let mut pricing = pricing::Pricing::new(
+            (scaling.rows(), scaling.structurals()),
+            (test_policy.pricing.devex, test_policy.pricing.chuzr),
+        );
+        let mut counters = counter::Counters::default();
+        let mut step = iteration::StepState {
+            ratio: ratio::Ratio::default(),
+            perturbation: perturbation::Perturbation::new(
+                defaults.perturbation.mode,
+                defaults.perturbation.raise,
+            ),
+            budget: iteration::Budget::new(solve::Pivots::new(1_000), iteration::Work::NONE),
+            progress: iteration::Progress::new(),
+        };
+
+        assert!(
+            dual_basis::DualBasis::new(&mut shared, &mut pricing)
+                .refactor(&mut st, &scaling, &mut counters, None, None)
+                .unwrap()
+                .is_some()
+        );
+        dual_basis::DualBasis::new(&mut shared, &mut pricing)
+            .primal(&mut st, &scaling)
+            .unwrap();
+
+        // Alter costs (`x0` shifted positively) so the slack point x=(0,0) looks optimal under
+        // altered costs while `cleanup_rounds` has hit its limit (`rounds == 0`).
+        st.perturb(x0.into(), 10.0).unwrap();
+        let mut acc = acceptance::Acceptance::new(0);
+        let allowance = state::domain::Allowance::Loose(policy::Feasibility::default().primal);
+
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let verdict = acc
+            .accept(
+                dual_basis::DualBasis::new(&mut shared, &mut pricing),
+                &mut step,
+                (&mut st, &scaling, &mut counters),
+                allowance,
+                None,
+                &mut clk,
+            )
+            .unwrap();
+        assert_eq!(verdict, acceptance::Verdict::Optimal);
+        assert!(
+            dual_basis::DualBasis::new(&mut shared, &mut pricing)
+                .feasible(&st, allowance)
+                .unwrap()
+        );
+        assert!((st.primal().value(x0.into()).unwrap() - 2.0).abs() <= 1e-9);
+    }
+
+    #[test]
+    fn find_entering_prefers_largest_violation_then_lowest_var() {
+        let mut build = builder::Builder::new();
+        let x0 = build.column(fixture::bounds(0, 10)).unwrap();
+        let x1 = build.column(fixture::bounds(0, 10)).unwrap();
+        let x2 = build.column(fixture::bounds(0, 10)).unwrap();
+        build
+            .row(fixture::terms([(x0, 1)]), row::Range::AtMost(5))
+            .unwrap();
+        let (build, _) = build
+            .objective(fixture::terms([(x0, -1), (x1, -4), (x2, -4)]))
+            .unwrap();
+        let model = Arc::new(build.build());
+        let scaling = scale::Scaling::new(&model);
+        let mut st = state::State::slack(&model, &scaling);
+        let _defaults = policy::SimplexPolicy::default();
+        let test_policy = policy::SimplexPolicy {
+            pricing: policy::PricingPolicy {
+                devex: policy::Devex::Off,
+                chuzr: policy::Chuzr::Gauged,
+                ..policy::PricingPolicy::default()
+            },
+            ..policy::SimplexPolicy::default()
+        };
+        let mut shared = basis::Basis::new(&scaling, test_policy);
+        let mut pricing = pricing::Pricing::new(
+            (scaling.rows(), scaling.structurals()),
+            (test_policy.pricing.devex, test_policy.pricing.chuzr),
+        );
+        let mut counters = counter::Counters::default();
+        assert!(
+            dual_basis::DualBasis::new(&mut shared, &mut pricing)
+                .refactor(&mut st, &scaling, &mut counters, None, None)
+                .unwrap()
+                .is_some()
+        );
+        shared.recompute_duals(&mut st, &scaling).unwrap();
+
+        // Violation magnitudes: x0 = 1.0, x1 = 4.0, x2 = 4.0 -> x1 wins largest violation,
+        // and ties between x1 and x2 break in favor of lower canonical var index x1.
+        let picked = cleanup::find_entering(&st, 1e-7, false).unwrap().unwrap();
+        assert_eq!(picked.var, slot::Var::from(x1));
+        assert!((picked.reduced - (-4.0)).abs() <= 1e-12);
+
+        st.perturb(x1.into(), 4.0).unwrap();
+        let next = cleanup::find_entering(&st, 1e-7, false).unwrap().unwrap();
+        assert_eq!(next.var, slot::Var::from(x2));
+    }
+
+    #[test]
+    fn choose_leaving_prefers_largest_pivot_within_harris_cap() {
+        // Two rows give identical step ratios (s0/1.0 = 1.0, s1/3.0 = 1.0) on x0 entering (+1):
+        // x0 + s0 <= 1 vs 3*x0 + s1 <= 3 (power-of-two scaling preserves distinct |alpha| mantissas).
+        let mut build = builder::Builder::new();
+        let x0 = build.column(fixture::bounds(0, 10)).unwrap();
+        build
+            .row(fixture::terms([(x0, 1)]), row::Range::AtMost(1))
+            .unwrap();
+        build
+            .row(fixture::terms([(x0, 3)]), row::Range::AtMost(3))
+            .unwrap();
+        let (build, _) = build.objective(fixture::terms([(x0, -1)])).unwrap();
+        let model = Arc::new(build.build());
+        let scaling = scale::Scaling::new(&model);
+        let mut st = state::State::slack(&model, &scaling);
+        let _defaults = policy::SimplexPolicy::default();
+        let test_policy = policy::SimplexPolicy {
+            pricing: policy::PricingPolicy {
+                devex: policy::Devex::Off,
+                chuzr: policy::Chuzr::Gauged,
+                ..policy::PricingPolicy::default()
+            },
+            ..policy::SimplexPolicy::default()
+        };
+        let mut shared = basis::Basis::new(&scaling, test_policy);
+        let mut pricing = pricing::Pricing::new(
+            (scaling.rows(), scaling.structurals()),
+            (test_policy.pricing.devex, test_policy.pricing.chuzr),
+        );
+        let mut counters = counter::Counters::default();
+        assert!(
+            dual_basis::DualBasis::new(&mut shared, &mut pricing)
+                .refactor(&mut st, &scaling, &mut counters, None, None)
+                .unwrap()
+                .is_some()
+        );
+        dual_basis::DualBasis::new(&mut shared, &mut pricing)
+            .primal(&mut st, &scaling)
+            .unwrap();
+        shared.recompute_duals(&mut st, &scaling).unwrap();
+
+        let entering = cleanup::find_entering(&st, 1e-7, false).unwrap().unwrap();
+        assert_eq!(entering.var, slot::Var::from(x0));
+        dual_basis::DualBasis::new(&mut shared, &mut pricing)
+            .pivoting()
+            .ftran_column(&scaling, entering.var)
+            .unwrap();
+
+        let pos0 = slot::Position::from_slot(0);
+        let pos1 = slot::Position::from_slot(1);
+        let alpha0 = shared
+            .workspace()
+            .column()
+            .entries()
+            .find(|&(pos, _)| pos == pos0)
+            .map(|(_, a)| a.abs())
+            .unwrap();
+        let alpha1 = shared
+            .workspace()
+            .column()
+            .entries()
+            .find(|&(pos, _)| pos == pos1)
+            .map(|(_, a)| a.abs())
+            .unwrap();
+        assert!(alpha1 > alpha0);
+
+        let choice = cleanup::choose_leaving(&shared, &st, entering, (1e-7, 1e-9, false)).unwrap();
+        let cleanup::StepChoice::Pivot(leaving) = choice else {
+            panic!("expected Pivot choice");
+        };
+        assert_eq!(leaving.position, pos1);
+        assert!((leaving.alpha.abs() - alpha1).abs() <= 1e-12);
+    }
+
+    #[test]
+    fn cleanup_polls_budget_and_matches_unchunked_solve() {
+        let build_problem = || {
+            let mut build = builder::Builder::new();
+            let x0 = build.column(fixture::bounds(0, 10)).unwrap();
+            let x1 = build.column(fixture::bounds(0, 10)).unwrap();
+            let x2 = build.column(fixture::bounds(0, 10)).unwrap();
+            build
+                .row(
+                    fixture::terms([(x0, 1), (x1, 1), (x2, 1)]),
+                    row::Range::AtMost(6),
+                )
+                .unwrap();
+            build
+                .row(fixture::terms([(x0, 1)]), row::Range::AtMost(2))
+                .unwrap();
+            build
+                .row(fixture::terms([(x1, 1)]), row::Range::AtMost(2))
+                .unwrap();
+            let (build, _) = build
+                .objective(fixture::terms([(x0, -3), (x1, -2), (x2, -1)]))
+                .unwrap();
+            let model = Arc::new(build.build());
+            let scaling = scale::Scaling::new(&model);
+            let mut st = state::State::slack(&model, &scaling);
+            let test_policy = policy::SimplexPolicy {
+                pricing: policy::PricingPolicy {
+                    devex: policy::Devex::Off,
+                    chuzr: policy::Chuzr::Gauged,
+                    ..policy::PricingPolicy::default()
+                },
+                ..policy::SimplexPolicy::default()
+            };
+            let mut shared = basis::Basis::new(&scaling, test_policy);
+            let mut pricing = pricing::Pricing::new(
+                (scaling.rows(), scaling.structurals()),
+                (test_policy.pricing.devex, test_policy.pricing.chuzr),
+            );
+            let mut counters = counter::Counters::default();
+            assert!(
+                dual_basis::DualBasis::new(&mut shared, &mut pricing)
+                    .refactor(&mut st, &scaling, &mut counters, None, None)
+                    .unwrap()
+                    .is_some()
+            );
+            dual_basis::DualBasis::new(&mut shared, &mut pricing)
+                .primal(&mut st, &scaling)
+                .unwrap();
+            (scaling, st, shared, pricing, counters, (x0, x1, x2))
+        };
+
+        let defaults = policy::SimplexPolicy::default();
+        let allowance = state::domain::Allowance::Loose(policy::Feasibility::default().primal);
+
+        let (
+            scaling_full,
+            mut st_full,
+            mut shared_full,
+            mut pricing_full,
+            mut counters_full,
+            vars_full,
+        ) = build_problem();
+        let mut step_full = iteration::StepState {
+            ratio: ratio::Ratio::default(),
+            perturbation: perturbation::Perturbation::new(
+                defaults.perturbation.mode,
+                defaults.perturbation.raise,
+            ),
+            budget: iteration::Budget::new(solve::Pivots::new(1_000), iteration::Work::NONE),
+            progress: iteration::Progress::new(),
+        };
+        let mut progress_full = cleanup::Progress::default();
+        let mut clk_full =
+            clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        assert_eq!(
+            cleanup::solve(
+                &mut dual_basis::DualBasis::new(&mut shared_full, &mut pricing_full),
+                &mut step_full,
+                (&mut st_full, &scaling_full, &mut counters_full),
+                &mut progress_full,
+                allowance,
+                None,
+                &mut clk_full,
+            )
+            .unwrap(),
+            cleanup::Outcome::Optimal
+        );
+
+        let (
+            scaling_chunk,
+            mut st_chunk,
+            mut shared_chunk,
+            mut pricing_chunk,
+            mut counters_chunk,
+            vars_chunk,
+        ) = build_problem();
+        let mut step_chunk = iteration::StepState {
+            ratio: ratio::Ratio::default(),
+            perturbation: perturbation::Perturbation::new(
+                defaults.perturbation.mode,
+                defaults.perturbation.raise,
+            ),
+            budget: iteration::Budget::new(solve::Pivots::new(1), iteration::Work::NONE),
+            progress: iteration::Progress::new(),
+        };
+        let mut progress_chunk = cleanup::Progress::default();
+        let mut clk_chunk =
+            clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let mut budget_stops = 0_u32;
+        loop {
+            match cleanup::solve(
+                &mut dual_basis::DualBasis::new(&mut shared_chunk, &mut pricing_chunk),
+                &mut step_chunk,
+                (&mut st_chunk, &scaling_chunk, &mut counters_chunk),
+                &mut progress_chunk,
+                allowance,
+                None,
+                &mut clk_chunk,
+            )
+            .unwrap()
+            {
+                cleanup::Outcome::Budget => {
+                    assert!(progress_chunk.is_active());
+                    budget_stops += 1;
+                    step_chunk.budget =
+                        iteration::Budget::new(solve::Pivots::new(1), iteration::Work::NONE);
+                }
+                cleanup::Outcome::Optimal => break,
+                other => panic!("unexpected cleanup outcome: {other:?}"),
+            }
+        }
+        assert!(budget_stops >= 1);
+        assert_eq!(
+            [vars_chunk.0, vars_chunk.1, vars_chunk.2].map(|v| st_chunk
+                .primal()
+                .value(v.into())
+                .unwrap()
+                .to_bits()),
+            [vars_full.0, vars_full.1, vars_full.2].map(|v| st_full
+                .primal()
+                .value(v.into())
+                .unwrap()
+                .to_bits())
+        );
+    }
+}

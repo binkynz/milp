@@ -8,7 +8,7 @@ use milp_core::clock;
 
 use crate::index::Key as _;
 use crate::primal::phase as primal_phase;
-use crate::session::solve::run as solve_run;
+use crate::session::driver;
 use crate::sifting::working_set;
 use crate::{basis as shared_basis, model, policy, session, slot, state};
 
@@ -28,7 +28,7 @@ pub(in crate::session) fn select_engine(
     basis: &shared_basis::Basis,
     settings: &policy::SimplexPolicy,
     (continuation, last_engine, terminal_engine, warmth): (
-        solve_run::Continuation,
+        driver::Continuation,
         session::ActiveEngine,
         session::ActiveEngine,
         BasisWarmth,
@@ -40,7 +40,7 @@ pub(in crate::session) fn select_engine(
         policy::Method::Primal => Ok(session::ActiveEngine::Primal),
         policy::Method::Sifting => Ok(session::ActiveEngine::Sifting),
         policy::Method::Auto => {
-            if continuation == solve_run::Continuation::Continuing {
+            if continuation == driver::Continuation::Continuing {
                 return Ok(last_engine);
             }
             if settings.warm_method == policy::WarmMethod::PreferDualOnWarm

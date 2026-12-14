@@ -3,7 +3,7 @@
 //! Store 2-bit basis statuses with optional DSE weights, single-slot hot-start saves,
 //! prefix-deterministic multi-arm empirical crossover selectors, and partial-pivot basis rebuilds.
 
-use crate::dual::devex::weight;
+use crate::dual::devex_weight as weight;
 use crate::dual::pricing;
 use crate::model::{self, column, row};
 use crate::session;
@@ -539,15 +539,15 @@ pub mod hold {
         dual: dual::Dual,
         primal: primal::Primal,
         last_engine: session::ActiveEngine,
+        optimum: shared_basis::Optimum,
     }
 
     impl Saved {
         pub(crate) fn new(
             state: state::State,
             basis: shared_basis::Basis,
-            dual: dual::Dual,
-            primal: primal::Primal,
-            last_engine: session::ActiveEngine,
+            (dual, primal): (dual::Dual, primal::Primal),
+            (last_engine, optimum): (session::ActiveEngine, shared_basis::Optimum),
         ) -> Saved {
             Saved {
                 state,
@@ -555,6 +555,7 @@ pub mod hold {
                 dual,
                 primal,
                 last_engine,
+                optimum,
             }
         }
 
@@ -576,6 +577,10 @@ pub mod hold {
 
         pub(crate) fn last_engine(&self) -> session::ActiveEngine {
             self.last_engine
+        }
+
+        pub(crate) fn optimum(&self) -> shared_basis::Optimum {
+            self.optimum
         }
     }
 
@@ -612,17 +617,15 @@ pub mod hold {
             mark: trail::Mark,
             state: &state::State,
             basis: &shared_basis::Basis,
-            dual: &dual::Dual,
-            primal: &primal::Primal,
-            last_engine: session::ActiveEngine,
+            (dual, primal): (&dual::Dual, &primal::Primal),
+            (last_engine, optimum): (session::ActiveEngine, shared_basis::Optimum),
         ) -> Hold {
             self.sequence = self.sequence.following();
             self.saved = Some(Saved::new(
                 state.clone(),
                 basis.clone(),
-                dual.clone(),
-                primal.clone(),
-                last_engine,
+                (dual.clone(), primal.clone()),
+                (last_engine, optimum),
             ));
 
             Hold::new(mark, self.sequence)
@@ -1235,7 +1238,7 @@ pub mod rebuilt {
     use std::sync::Arc;
 
     use crate::basis::{inverse, workspace};
-    use crate::dual::devex::weight;
+    use crate::dual::devex_weight as weight;
     use crate::index::Key as _;
     use crate::model::row;
     use crate::session::{self, basis};
@@ -1336,6 +1339,7 @@ pub mod rebuilt {
                     (old.spec.settings, old.last_engine),
                 );
                 engine.history.continuation = old.history.continuation;
+                engine.history.optimum = old.history.optimum;
                 return Ok(Rebuilt {
                     engine,
                     renumbering,

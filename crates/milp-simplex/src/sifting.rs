@@ -177,10 +177,8 @@ impl Sifting {
         self.sub_weighted_cols = 0;
     }
 
-    pub(crate) fn clear_copied(&mut self) {}
-
     /// Indicates whether the current/completed sifting solve should terminate through `Primal` or
-    /// `Dual` verification and bound confirmation in `Run::step`.
+    /// `Dual` verification and bound confirmation in `SolveDriver`.
     pub(crate) fn terminal_family(&self) -> session::ActiveEngine {
         self.terminal
     }
@@ -260,14 +258,11 @@ impl Sifting {
         model: &model::Model,
         state: &mut state::State,
         basis: &mut basis::Basis,
-        (dual, primal): (&mut dual::Dual, &mut primal::Primal),
+        (_dual, primal): (&mut dual::Dual, &mut primal::Primal),
         cancel: Option<&AtomicBool>,
         clock: &mut clock::DetClock,
     ) -> dual::StartOutcome {
-        let copied = primal.take_copied().max(dual.take_copied());
-        if copied > 0 {
-            clock.record(clock::CounterFamily::Engine, copied);
-        }
+        basis.settle_copied(clock);
         primal.flush_touched_to_clock(basis, clock);
         if primal::cancelled(cancel) {
             return dual::StartOutcome::Cancelled;

@@ -4,6 +4,7 @@
 
 pub(crate) mod auto;
 pub mod basis;
+pub(crate) mod driver;
 pub mod solve;
 #[cfg(test)]
 #[path = "session/tests.rs"]
@@ -20,7 +21,7 @@ use crate::counter::{self, diagnostics as counter_diag};
 use crate::model::{self, row};
 use crate::session::basis::{crossover, hold};
 use crate::session::rowset::cut;
-use crate::session::solve::{root, run};
+use crate::session::solve::root;
 use crate::{dual, policy, primal, scale, sifting, slot, state};
 
 /// Which simplex engine (`Dual`, `Primal`, or `Sifting`) executes or most recently executed a solve.
@@ -138,7 +139,7 @@ impl Session {
     /// Returns `true` when the engine is standing at a verified optimal basis and no state
     /// mutation has occurred since.
     pub fn is_optimal(&self) -> bool {
-        self.last_optimum() == dual::Optimum::Factored
+        self.last_optimum() == shared_basis::Optimum::Factored
     }
 
     /// Updates the configured simplex algorithm [`policy::Method`] for subsequent solves on this
@@ -148,14 +149,10 @@ impl Session {
     /// to [`policy::Method::Primal`], repositions non-steered finite nonbasic variables closer to
     /// `0` for an efficient Phase I start.
     pub fn set_method(&mut self, method: policy::Method) {
-        let owed = self.dual.take_copied().max(self.primal.take_copied());
         self.spec.settings.method = method;
-        if owed > 0 {
-            self.owe_copied_for_method(owed);
-        }
         if matches!(method, policy::Method::Primal | policy::Method::Sifting)
             && self.stats.counters.solves == 0
-            && self.history.continuation == run::Continuation::Fresh
+            && self.history.continuation == driver::Continuation::Fresh
             && self.basis.inverse().status() == shared_basis::inverse::Status::Unfactored
         {
             self.state
@@ -203,10 +200,7 @@ impl Session {
     /// Records on `clock` the copies a hold, resume, load or renewal owes, which the next solve
     /// would otherwise pay.
     pub fn settle_copies(&mut self, clock: &mut clock::DetClock) {
-        let owed = self.dual.take_copied().max(self.primal.take_copied());
-        if owed > 0 {
-            clock.record(clock::CounterFamily::Engine, owed);
-        }
+        self.basis.settle_copied(clock);
     }
 
     /// Captures an opaque [`crossover::CrossoverSnapshot`] of the engine's adaptive crossover
@@ -258,11 +252,8 @@ impl Session {
         }
     }
 
-    pub(crate) fn last_optimum(&self) -> dual::Optimum {
-        match self.effective_last_engine() {
-            ActiveEngine::Dual => self.dual.optimum(),
-            ActiveEngine::Primal | ActiveEngine::Sifting => self.primal.optimum(),
-        }
+    pub(crate) fn last_optimum(&self) -> shared_basis::Optimum {
+        self.history.optimum
     }
 
     pub(crate) fn last_vertex_confirmation(&self) -> crate::solve::solution::VertexConfirmation {
@@ -282,11 +273,19 @@ impl Session {
         }
     }
 
-    pub(crate) fn conclude_all(&mut self, optimum: dual::Optimum) {
-        self.dual.conclude(optimum);
-        self.primal.conclude(optimum);
-        if optimum == dual::Optimum::Lost {
+    pub(crate) fn conclude(&mut self, optimum: shared_basis::Optimum) {
+        self.history.optimum = optimum;
+        if optimum == shared_basis::Optimum::Lost {
             self.sifting.invalidate_stage();
+        }
+    }
+
+    pub(crate) fn flush_effective_touched(&mut self, clock: &mut clock::DetClock) {
+        match self.effective_last_engine() {
+            ActiveEngine::Dual => self.dual.flush_touched_to_clock(&mut self.basis, clock),
+            ActiveEngine::Primal | ActiveEngine::Sifting => {
+                self.primal.flush_touched_to_clock(&mut self.basis, clock)
+            }
         }
     }
 
@@ -381,13 +380,12 @@ impl Session {
         if settings.method == policy::Method::Primal {
             state.reposition_for_primal_cold(model);
         }
-        let basis = shared_basis::Basis::new(scaling, settings);
+        let mut basis = shared_basis::Basis::new(scaling, settings);
         let mut dual = dual::Dual::new(scaling, settings);
-        let mut primal = primal::Primal::new(scaling, settings);
+        let primal = primal::Primal::new(scaling, settings);
         if state.partition().has_structurals(model.columns()) {
             dual.mark_unweighed();
-            dual.mark_crashed();
-            primal.mark_crashed();
+            basis.mark_crashed();
         }
 
         Session::assembled(
@@ -448,7 +446,8 @@ impl Session {
             history: History {
                 trail: trail::Trail::new(identity),
                 hot: hold::Slot::new(),
-                continuation: run::Continuation::Fresh,
+                continuation: driver::Continuation::Fresh,
+                optimum: shared_basis::Optimum::Lost,
                 warm_loaded: false,
                 version: row::Version::new(identity),
             },
@@ -487,7 +486,7 @@ impl Session {
     }
 
     #[cfg(test)]
-    fn continuation(&self) -> run::Continuation {
+    fn continuation(&self) -> driver::Continuation {
         self.history.continuation
     }
 }
@@ -507,12 +506,13 @@ struct Proofs {
     root: root::Root,
 }
 
-// Undo trail, hot-start slot, chunked continuation, and row-set version.
+// Undo trail, hot-start slot, chunked continuation, ending status, and row-set version.
 #[derive(Debug)]
 struct History {
     trail: trail::Trail,
     hot: hold::Slot,
-    continuation: run::Continuation,
+    continuation: driver::Continuation,
+    optimum: shared_basis::Optimum,
     warm_loaded: bool,
     version: row::Version,
 }
@@ -611,8 +611,8 @@ impl Problem {
 pub mod rowset {
     use crate::bound::proof;
     use crate::model::{column, row, term};
-    use crate::session::{self, basis, basis::rebuilt, solve::run};
-    use crate::{dual, slot};
+    use crate::session::{self, basis, basis::rebuilt, driver};
+    use crate::{basis as shared_basis, slot};
 
     impl super::Session {
         /// Appends one global cut row (`terms ∈ range`) valid across the entire search, advancing the
@@ -657,8 +657,8 @@ pub mod rowset {
             let count = u32::try_from(accepted.len()).map_err(|_| session::InvariantError {
                 at: "engine::append_rows",
             })?;
-            self.history.continuation = run::Continuation::Fresh;
-            self.conclude_all(dual::Optimum::Lost);
+            self.history.continuation = driver::Continuation::Fresh;
+            self.conclude(shared_basis::Optimum::Lost);
             let ids = self.spec.problem.extend(accepted);
             let (model, scaling) = (self.spec.problem.model(), self.spec.problem.scaling());
 
@@ -754,8 +754,8 @@ pub mod rowset {
             checked: cut::Checked,
         ) -> Result<row::Id, session::InvariantError> {
             let bounds = checked.bounds();
-            self.history.continuation = run::Continuation::Fresh;
-            self.conclude_all(dual::Optimum::Lost);
+            self.history.continuation = driver::Continuation::Fresh;
+            self.conclude(shared_basis::Optimum::Lost);
             let row = self.spec.problem.append(checked);
             let (model, scaling) = (self.spec.problem.model(), self.spec.problem.scaling());
 
@@ -786,8 +786,8 @@ pub mod rowset {
         // After rows were deactivated or reactivated: the boxes changed under any continuation,
         // tableau, held start or settled optimum, and the row set has a new version.
         fn reshaped(&mut self) {
-            self.history.continuation = run::Continuation::Fresh;
-            self.conclude_all(dual::Optimum::Lost);
+            self.history.continuation = driver::Continuation::Fresh;
+            self.conclude(shared_basis::Optimum::Lost);
             self.proofs.proof.forget(&mut self.stats.counters);
             self.proofs.proof.unbind();
             self.history.hot.forget();
@@ -1079,8 +1079,7 @@ mod checkpoint {
     use crate::basis as shared_basis;
     use crate::bound::proof;
     use crate::session::basis::{self, hold};
-    use crate::session::solve::run;
-    use crate::session::{self, trail};
+    use crate::session::{self, driver, trail};
     use crate::{dual, state};
 
     impl session::Session {
@@ -1107,8 +1106,8 @@ mod checkpoint {
         pub fn load(&mut self, snapshot: &basis::Snapshot) -> Result<(), basis::Error> {
             let partition = snapshot.partition(self.spec.problem.model())?;
 
-            self.history.continuation = run::Continuation::Fresh;
-            self.conclude_all(dual::Optimum::Lost);
+            self.history.continuation = driver::Continuation::Fresh;
+            self.conclude(shared_basis::Optimum::Lost);
             self.state.placement().restore(partition)?;
             self.dual.load(
                 &mut self.basis,
@@ -1149,7 +1148,7 @@ mod checkpoint {
                     }
                 }
             };
-            self.owe_copied_for_method(restored);
+            self.basis.owe_copied(restored);
             self.tally();
             Ok(())
         }
@@ -1182,7 +1181,8 @@ mod checkpoint {
             self.last_engine = super::ActiveEngine::default();
             self.proofs.proof = proof::Proof::new(model.rows(), model.columns());
             self.history.hot.forget();
-            self.history.continuation = run::Continuation::Fresh;
+            self.history.continuation = driver::Continuation::Fresh;
+            self.history.optimum = shared_basis::Optimum::Lost;
             self.history.warm_loaded = false;
             // The renewed iterate and the fresh basis were built entry by entry, owed with the
             // load's own restore to the next solve.
@@ -1207,21 +1207,10 @@ mod checkpoint {
                     }
                 }
             };
-            self.owe_copied_for_method(built);
+            self.basis.owe_copied(built);
             self.undo(mark)?;
             self.load(snapshot)?;
             Ok(())
-        }
-
-        pub(in crate::session) fn owe_copied_for_method(&mut self, copied: u64) {
-            match self.spec.settings.method {
-                crate::policy::Method::Dual => self.dual.owe_copied(copied),
-                crate::policy::Method::Primal => self.primal.owe_copied(copied),
-                crate::policy::Method::Sifting | crate::policy::Method::Auto => {
-                    self.dual.owe_copied(copied);
-                    self.primal.owe_copied(copied);
-                }
-            }
         }
 
         /// Entries a [`Self::hold`] of the current state copies.
@@ -1284,11 +1273,10 @@ mod checkpoint {
                 self.history.trail.mark(),
                 &self.state,
                 &self.basis,
-                &self.dual,
-                &self.primal,
-                self.effective_last_engine(),
+                (&self.dual, &self.primal),
+                (self.effective_last_engine(), self.history.optimum),
             );
-            self.owe_copied_for_method(copied);
+            self.basis.owe_copied(copied);
             hold
         }
 
@@ -1301,7 +1289,7 @@ mod checkpoint {
         pub fn resume(&mut self, hold: &hold::Hold) -> Result<(), hold::Error> {
             let saved = self.history.hot.resume(*hold, &self.history.trail)?;
 
-            self.history.continuation = run::Continuation::Fresh;
+            self.history.continuation = driver::Continuation::Fresh;
             let common = self
                 .state
                 .resumed_footprint(saved.state())
@@ -1329,8 +1317,9 @@ mod checkpoint {
             self.primal.resume(saved.primal());
             self.sifting.invalidate(self.spec.problem.scaling());
             self.history.warm_loaded = true;
+            self.history.optimum = saved.optimum();
             self.last_engine = saved.last_engine();
-            self.owe_copied_for_method(copied);
+            self.basis.owe_copied(copied);
             Ok(())
         }
     }
@@ -1343,11 +1332,11 @@ mod checkpoint {
 /// - Achim Koberstein (2005). The dual simplex method, techniques for a fast and stable implementation. Dissertation, Universität Paderborn.
 /// - Christian Schulte (1999). Comparing trailing and copying for constraint programming. In Proc. ICLP '99, MIT Press, pp. 275-289.
 mod modify {
-    use crate::basis::inverse;
+    use crate::basis as shared_basis;
     use crate::model::{self, column, objective, row, term};
     use crate::policy;
-    use crate::session::{self, solve::run, trail};
-    use crate::{bound, dual, slot};
+    use crate::session::{self, driver, trail};
+    use crate::{bound, slot};
 
     impl session::Session {
         /// Returns the currently active finite [`column::Bounds`] of `target`, or `None` if `target`
@@ -1467,8 +1456,8 @@ mod modify {
             let entries = model::Entries::new(entries);
 
             let was_optimal = self.is_optimal();
-            self.history.continuation = run::Continuation::Fresh;
-            self.conclude_all(dual::Optimum::Lost);
+            self.history.continuation = driver::Continuation::Fresh;
+            self.conclude(shared_basis::Optimum::Lost);
             self.history.hot.forget();
             self.proofs.proof.forget(&mut self.stats.counters);
             self.history.version = self.history.version.following();
@@ -1490,7 +1479,7 @@ mod modify {
                 && was_optimal);
             if keep_primal_feasibility {
                 self.basis.distrust();
-                if self.basis.inverse().status() == inverse::Status::Factored {
+                if self.basis.inverse().status() == shared_basis::inverse::Status::Factored {
                     let _ = self
                         .basis
                         .recompute_duals(&mut self.state, self.spec.problem.scaling())?;
@@ -1513,9 +1502,9 @@ mod modify {
         ///
         /// Fails with [`trail::Error::Stale`] or [`trail::Error::Foreign`] if `mark` is invalid.
         pub fn undo(&mut self, mark: trail::Mark) -> Result<(), trail::Error> {
-            self.conclude_all(dual::Optimum::Lost);
+            self.conclude(shared_basis::Optimum::Lost);
             if !self.history.trail.at(mark) {
-                self.history.continuation = run::Continuation::Fresh;
+                self.history.continuation = driver::Continuation::Fresh;
             }
             let method = self.spec.settings.method;
             let (problem, state, basis, dual, primal) = (
@@ -1538,7 +1527,7 @@ mod modify {
                     }
                     if matches!(method, policy::Method::Primal | policy::Method::Sifting) {
                         basis.distrust();
-                        if basis.inverse().status() == inverse::Status::Factored {
+                        if basis.inverse().status() == shared_basis::inverse::Status::Factored {
                             let _ = basis.recompute_duals(state, problem.scaling())?;
                         }
                         Ok(())
@@ -1571,7 +1560,7 @@ mod modify {
             };
             self.dual.set_raise(raise);
             self.primal.set_raise(raise);
-            self.history.continuation = run::Continuation::Fresh;
+            self.history.continuation = driver::Continuation::Fresh;
         }
 
         fn var(&self, target: bound::Target) -> Result<slot::Var, bound::Error> {
@@ -1615,8 +1604,8 @@ mod modify {
             previous: column::Bounds,
             next: column::Bounds,
         ) -> Result<(), bound::Error> {
-            self.history.continuation = run::Continuation::Fresh;
-            self.conclude_all(dual::Optimum::Lost);
+            self.history.continuation = driver::Continuation::Fresh;
+            self.conclude(shared_basis::Optimum::Lost);
             self.state
                 .placement()
                 .reshape(var, next, self.spec.problem.scaling())?;
@@ -1628,8 +1617,8 @@ mod modify {
         // its d_j selects (unless keeping primal feasibility for Primal / Auto).
         fn adopt(&mut self, objective: objective::Id) -> Result<(), objective::Error> {
             let was_optimal = self.is_optimal();
-            self.history.continuation = run::Continuation::Fresh;
-            self.conclude_all(dual::Optimum::Lost);
+            self.history.continuation = driver::Continuation::Fresh;
+            self.conclude(shared_basis::Optimum::Lost);
             if !self.state.activate(
                 self.spec.problem.model(),
                 self.spec.problem.scaling(),
@@ -1646,7 +1635,7 @@ mod modify {
                 && was_optimal);
             if keep_primal_feasibility {
                 self.basis.distrust();
-                if self.basis.inverse().status() == inverse::Status::Factored {
+                if self.basis.inverse().status() == shared_basis::inverse::Status::Factored {
                     let _ = self
                         .basis
                         .recompute_duals(&mut self.state, self.spec.problem.scaling())?;

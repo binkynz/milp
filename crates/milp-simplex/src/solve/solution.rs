@@ -3,7 +3,7 @@
 use milp_core::clock;
 
 use crate::bound::{self, correction, deferred, proof};
-use crate::dual::devex::weight;
+use crate::dual::devex_weight as weight;
 use crate::model::{column, row};
 use crate::session::{self, basis, trail};
 use crate::{cert, scale, slot};

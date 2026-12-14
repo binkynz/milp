@@ -90,12 +90,9 @@ pub(crate) struct Primal {
     unscaled: verification::Unscaled,
     pending_diagnostics: counter_diag::Diagnostics,
     held: Option<verification::Held>,
-    optimum: dual::Optimum,
     pub(super) bland_remaining: u32,
     pub(super) previous_basis_fingerprint: state::partition::Fingerprint,
     pub(super) rebuilds_since_polish: u32,
-    copied: u64,
-    start_basis: dual::session::StartBasis,
     clocked_touched: counter::Touched,
     clocked_work: counter::ClockWorkDeltas,
     pub(super) pivot_rejects: u32,
@@ -125,12 +122,9 @@ impl Primal {
             unscaled: verification::Unscaled::default(),
             pending_diagnostics: counter_diag::Diagnostics::default(),
             held: None,
-            optimum: dual::Optimum::Lost,
             bland_remaining: 0,
             previous_basis_fingerprint: state::partition::Fingerprint::default(),
             rebuilds_since_polish: 0,
-            copied: 0,
-            start_basis: dual::session::StartBasis::Slack,
             clocked_touched: counter::Touched::default(),
             clocked_work: counter::ClockWorkDeltas::default(),
             pivot_rejects: 0,
@@ -151,7 +145,6 @@ impl Primal {
 
     pub(crate) fn invalidate_after_mutation(&mut self, scaling: &scale::Scaling) {
         self.grow(scaling);
-        self.optimum = dual::Optimum::Lost;
         self.phase.set_phase_ii();
         let vars = scaling.structurals().saturating_add(scaling.rows());
         self.pricing.invalidate_shortlist(vars);
@@ -163,39 +156,8 @@ impl Primal {
         self.populate_stage = PopulateStage::SeedWeights { next_idx: 0 };
     }
 
-    pub(crate) fn mark_crashed(&mut self) {
-        self.start_basis = dual::session::StartBasis::Crashed;
-    }
-
-    pub(crate) fn clear_start_basis(&mut self) {
-        self.start_basis = dual::session::StartBasis::Slack;
-    }
-
-    pub(crate) fn start_basis(&self) -> dual::session::StartBasis {
-        self.start_basis
-    }
-
     pub(crate) fn footprint(&self) -> u64 {
         self.pricing.footprint()
-    }
-
-    pub(crate) fn owe_copied(&mut self, entries: u64) {
-        self.copied = self.copied.saturating_add(entries);
-    }
-
-    pub(crate) fn clear_copied(&mut self) {
-        self.copied = 0;
-    }
-
-    pub(crate) fn take_copied(&mut self) -> u64 {
-        std::mem::take(&mut self.copied)
-    }
-
-    pub(crate) fn settle_copied(&mut self, clock: &mut clock::DetClock) {
-        let copied = std::mem::take(&mut self.copied);
-        if copied > 0 {
-            clock.record(clock::CounterFamily::Engine, copied);
-        }
     }
 
     pub(crate) fn resume(&mut self, held: &Primal) {
@@ -211,7 +173,6 @@ impl Primal {
         self.unscaled = held.unscaled;
         self.pending_diagnostics = held.pending_diagnostics;
         self.held = held.held;
-        self.optimum = held.optimum;
         self.bland_remaining = held.bland_remaining;
         self.phase1_dual_scale = held.phase1_dual_scale;
         self.degen_unperturbed_streak = held.degen_unperturbed_streak;
@@ -225,14 +186,6 @@ impl Primal {
     }
 
     pub(crate) fn set_raise(&mut self, _rule: policy::Raise) {}
-
-    pub(crate) fn conclude(&mut self, optimum: dual::Optimum) {
-        self.optimum = optimum;
-    }
-
-    pub(crate) fn optimum(&self) -> dual::Optimum {
-        self.optimum
-    }
 
     pub(crate) fn vertex_confirmation(&self) -> solve::solution::VertexConfirmation {
         self.vertex_confirmation
@@ -328,7 +281,7 @@ impl Primal {
         env: &mut RunEnv<'_>,
         clock: &mut clock::DetClock,
     ) -> Result<dual::StartOutcome, session::InvariantError> {
-        self.settle_copied(clock);
+        basis.settle_copied(clock);
         if cancelled(env.cancel) {
             return Ok(dual::StartOutcome::Cancelled);
         }
@@ -571,7 +524,7 @@ impl Primal {
         basis: &mut basis::Basis,
         state: &mut state::State,
         counters: &mut counter::Counters,
-        ending: Option<counter_diag::Ending>,
+        _ending: Option<counter_diag::Ending>,
         clock: &mut clock::DetClock,
     ) {
         self.flush_touched_to_clock(basis, clock);
@@ -579,17 +532,6 @@ impl Primal {
         self.retry.leave(state, counters);
         let diagnostics = self.drain_diagnostics(basis);
         self.pending_diagnostics.absorb(&diagnostics);
-        self.optimum = match ending {
-            Some(counter_diag::Ending::Optimal)
-                if basis.inverse().status() == inverse::Status::Factored =>
-            {
-                dual::Optimum::Factored
-            }
-            Some(counter_diag::Ending::Optimal | counter_diag::Ending::Troubled)
-            | Some(counter_diag::Ending::Vertex) => dual::Optimum::Troubled,
-            None => dual::Optimum::Stopped,
-            _ => dual::Optimum::Lost,
-        };
     }
 
     pub(crate) fn take_diagnostics(
@@ -887,7 +829,7 @@ impl Primal {
         basis: &mut basis::Basis,
         clock: &mut clock::DetClock,
     ) {
-        self.settle_copied(clock);
+        basis.settle_copied(clock);
         let mut raw = basis.take_touched();
         let ops = self.pricing.take_work_ops();
         let phase_scan = self.phase.take_scan_work();

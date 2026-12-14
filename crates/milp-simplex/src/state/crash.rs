@@ -583,7 +583,7 @@ mod tests {
         assert_eq!(tri_engine.counters().touched.linear.price, 0);
         assert_eq!(
             tri_engine.dual().pricing().weights().provenance(),
-            crate::dual::devex::weight::Provenance::Unweighed
+            crate::dual::devex_weight::Provenance::Unweighed
         );
 
         let request = solve::Request {
@@ -605,7 +605,7 @@ mod tests {
         }
         assert_eq!(
             tri_engine.dual().pricing().weights().provenance(),
-            crate::dual::devex::weight::Provenance::Exact
+            crate::dual::devex_weight::Provenance::Exact
         );
         // After solving on small LP, tableau edge weights are weighed exact norms (not stale 1.0).
         let tableau = tri_engine.tableau().unwrap();
@@ -645,7 +645,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             engine.dual().pricing().weights().provenance(),
-            crate::dual::devex::weight::Provenance::Unweighed
+            crate::dual::devex_weight::Provenance::Unweighed
         );
 
         let out = engine
@@ -658,7 +658,7 @@ mod tests {
         assert!(matches!(out, solve::Outcome::Optimal(_)));
         assert_eq!(
             engine.dual().pricing().weights().provenance(),
-            crate::dual::devex::weight::Provenance::Exact
+            crate::dual::devex_weight::Provenance::Exact
         );
     }
 

@@ -12,9 +12,9 @@ use std::sync::atomic::AtomicBool;
 
 use crate::basis::{self, inverse, recovery, verification};
 use crate::counter::{self, diagnostics as counter_diag};
-use crate::dual::acceptance::perturbation;
 use crate::dual::basis as dual_basis;
-use crate::dual::devex::weight;
+use crate::dual::devex_weight as weight;
+use crate::dual::perturbation;
 use crate::dual::ratio;
 use crate::dual::trace;
 use crate::factor::policy as factor_policy;

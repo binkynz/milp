@@ -12,6 +12,8 @@
 
 use std::sync::atomic::AtomicBool;
 
+use milp_core::clock;
+
 use crate::counter::{self, diagnostics as counter_diag};
 use crate::factor::{self, policy as factor_policy, route};
 use crate::sparse::scattered;
@@ -45,6 +47,25 @@ pub(crate) trait BasisPricing {
     fn reset_position(&mut self, position: slot::Position) -> Result<(), session::InvariantError>;
 }
 
+/// Provenance of an unfactored initial basis held by [`Basis`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum StartBasis {
+    #[default]
+    Slack,
+    Crashed,
+}
+
+/// Whether the last solve's ending still describes the session iterate (`Factored`, `Stopped`,
+/// `Troubled`, or `Lost`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Optimum {
+    Factored,
+    Stopped,
+    Troubled,
+    #[default]
+    Lost,
+}
+
 /// Shared basis machinery owned by [`crate::session::Session`] and loaned to active simplex
 /// engines.
 #[derive(Clone, Debug, PartialEq)]
@@ -54,6 +75,8 @@ pub(crate) struct Basis {
     pub(crate) maintenance: maintenance::Maintenance,
     pub(crate) recovery: recovery::Recovery,
     tolerances: policy::SimplexPolicy,
+    copied: u64,
+    start_basis: StartBasis,
     #[cfg(any(test, debug_assertions))]
     audit: Audit,
 }
@@ -66,6 +89,8 @@ impl Basis {
             maintenance: maintenance::Maintenance::new(scaling.rows(), policy.acceptance.drift),
             recovery: recovery::Recovery::new(policy.refactor.cycle),
             tolerances: policy,
+            copied: 0,
+            start_basis: StartBasis::Slack,
             #[cfg(any(test, debug_assertions))]
             audit: Audit::new(scaling.rows()),
         }
@@ -75,10 +100,41 @@ impl Basis {
         self.inverse.footprint()
     }
 
+    /// Records copied-entry work from holds, resumes, loads, or renewals owed to the next solve.
+    pub(crate) fn owe_copied(&mut self, entries: u64) {
+        self.copied = self.copied.saturating_add(entries);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_copied(&mut self) -> u64 {
+        std::mem::take(&mut self.copied)
+    }
+
+    /// Flushes any pending copied-entry debt onto `clock` once as `CounterFamily::Engine`.
+    pub(crate) fn settle_copied(&mut self, clock: &mut clock::DetClock) {
+        let copied = std::mem::take(&mut self.copied);
+        if copied > 0 {
+            clock.record(clock::CounterFamily::Engine, copied);
+        }
+    }
+
+    pub(crate) fn mark_crashed(&mut self) {
+        self.start_basis = StartBasis::Crashed;
+    }
+
+    pub(crate) fn clear_start_basis(&mut self) {
+        self.start_basis = StartBasis::Slack;
+    }
+
+    pub(crate) fn start_basis(&self) -> StartBasis {
+        self.start_basis
+    }
+
     pub(crate) fn resume(&mut self, held: &Basis) {
         self.inverse.resume(&held.inverse);
         self.maintenance.resume(&held.maintenance);
         self.tolerances = held.tolerances;
+        self.start_basis = StartBasis::Slack;
     }
 
     pub(crate) fn carry(&mut self, old: &Basis) {

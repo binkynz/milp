@@ -14,7 +14,7 @@
 use std::sync::atomic::AtomicBool;
 
 use crate::basis::{self, inverse, maintenance, recovery, workspace};
-use crate::dual::devex::weight as pricing_weight;
+use crate::dual::devex_weight as pricing_weight;
 use crate::dual::iteration::{self, pivot};
 use crate::dual::pricing;
 use crate::dual::trace;
