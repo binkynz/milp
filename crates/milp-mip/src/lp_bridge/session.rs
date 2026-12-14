@@ -1104,10 +1104,10 @@ impl LpSession {
                 prepared
                     .iter()
                     .map(|(_, terms, range)| (terms.clone(), *range)),
-                simplex_session::rowset::cut::Charge::Batch,
+                simplex_session::rowset::Charge::Batch,
             ) {
                 Ok(ids) => break ids,
-                Err(simplex_session::rowset::cut::BatchError::Refused { at, .. }) => {
+                Err(simplex_session::rowset::BatchError::Refused { at, .. }) => {
                     if at < prepared.len() {
                         let _ = prepared.remove(at);
                     } else {

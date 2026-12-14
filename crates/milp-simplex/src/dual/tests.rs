@@ -3,11 +3,7 @@
 use milp_core::clock;
 
 use crate::basis::{self, recovery};
-use crate::dual;
-use crate::dual::iteration;
-use crate::dual::iteration::pivot;
-use crate::dual::perturbation;
-use crate::dual::ratio;
+use crate::dual::{self, iteration, perturbation, pivot, ratio};
 use crate::index::Key as _;
 use crate::model::{
     column, row, {builder, fixture},

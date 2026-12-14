@@ -98,6 +98,7 @@ impl Perturbation {
         self.phase = PerturbPhase::Off;
         self.rhs_shift = RhsShift::None;
         self.row_rhs_shift.clear();
+        self.epoch = 0;
         self.scale_factor = 1.0;
         self.degen_ewma = 0.0;
         self.degen_streak = 0;

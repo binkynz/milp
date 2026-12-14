@@ -10,7 +10,7 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 - **Session module decomposition and `session::basis` promotion (`milp-simplex`, `milp-mip`, `milp`, breaking):**
   - Moved the generic multi-arm empirical selector (`Crossover`, `Arm`, `Spec`, `Observation`) down to internal `milp_simplex::crossover`.
-  - Extracted `session::{rowset, checkpoint, modify, trail, root}` into flat 2-level sibling modules under `milp_simplex::session`.
+  - Extracted public `session::{rowset, solve, trail}` and internal `session::{auto, checkpoint, driver, engine, modify, root}` into flat 2-level sibling modules under `milp_simplex::session`, flattening `rowset::cut` into `session::rowset` (`Charge`, `Error`, `BatchError`) and `bound::correction::listing` into `bound::listing`, and eliminating remaining 3rd-level and inline non-test modules across `milp-simplex`.
   - Replaced `milp_simplex::session::basis` with flat sibling modules `milp_simplex::session::{snapshot, hold, crossover, rebuilt}` (`Snapshot`, `Weights`, `Status`, `Error` in `session::snapshot`; `Hold`, `Error` in `session::hold`; `CrossoverSnapshot` in `session::crossover`; `Rebuilt`, `Start` in `session::rebuilt`).
 - **Work-budgeted exact DSE initialization & smooth Devex fallback (`milp-simplex`):**
   - Replaced the binary `REWEIGH_FACTOR_NNZ_BUDGET` cliff in `milp-simplex::dual::{devex,pricing,basis}` with continuous `DetClock`-aligned BTRAN work budgeting (`DSE_INIT_WORK_BUDGET = 64_000`, `estimated_dse_init_work`) via `Weights::reweigh_within_budget`, retaining already-computed exact prefix norms and transitioning `Devex::{Account,Rows}` smoothly to Devex upon exhaustion while preserving strict prefix determinism.

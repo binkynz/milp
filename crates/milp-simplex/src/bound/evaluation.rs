@@ -9,8 +9,7 @@
 
 use milp_exact::{value, wide};
 
-use crate::bound::correction::{self, listing};
-use crate::bound::{effort, multiplier};
+use crate::bound::{correction, effort, listing, multiplier};
 use crate::index::{self, Key as _};
 use crate::model::{self, column};
 use crate::{counter, slot, state};

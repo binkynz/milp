@@ -49,7 +49,7 @@ impl super::Session {
     /// If the previous call stopped with [`solve::Cause::Budget`] and no state-mutating method
     /// ran in between, the solve continues from where it stopped. Numerical difficulty returns
     /// `Ok(solve::Outcome::Unsolved(_))`; `Err(solve::Error)` indicates an internal invariant
-    /// violation, after which only [`Engine::renew`](crate::session::Session::renew) restores a sound
+    /// violation, after which only [`Session::renew`](crate::session::Session::renew) restores a sound
     /// iterate.
     pub fn solve(&mut self, request: solve::Request) -> Result<solve::Outcome<'_>, solve::Error> {
         self.solve_with_cancel(request, None)
@@ -109,7 +109,7 @@ impl super::Session {
     /// or pivoting, the solve stops promptly with [`solve::Outcome::Unsolved`] carrying
     /// [`solve::Cause::Cancelled`] and `bound: None`. Any partial LU factorization is marked
     /// unfactored and continuation is reset to fresh so a subsequent uncancelled
-    /// [`Engine::solve`](crate::session::Session::solve) refactorizes from the current basis and converges
+    /// [`Session::solve`](crate::session::Session::solve) refactorizes from the current basis and converges
     /// cleanly.
     pub fn solve_with_cancel(
         &mut self,
@@ -223,8 +223,8 @@ impl super::Session {
     ///
     /// Returns `Ok(None)` if no eligible refused reading stands on the engine, if state changed, or
     /// if no valid shift exists. Auxiliary LP work and exact verification/projection/shift
-    /// operations are counted in [`Engine::counters`](crate::session::Session::counters). Resets any
-    /// previously stored [`Engine::root_multipliers`](crate::session::Session::root_multipliers) at the
+    /// operations are counted in [`Session::counters`](crate::session::Session::counters). Resets any
+    /// previously stored [`Session::root_multipliers`](crate::session::Session::root_multipliers) at the
     /// start of each call.
     pub fn root_bound(&mut self, cap: solve::Pivots) -> Result<Option<bound::Safe>, solve::Error> {
         let mut clock =
@@ -271,11 +271,11 @@ impl super::Session {
     }
 
     /// Returns the exact non-dyadic row multipliers behind the bound returned by the last
-    /// [`Engine::root_bound`](crate::session::Session::root_bound) call, paired with its
+    /// [`Session::root_bound`](crate::session::Session::root_bound) call, paired with its
     /// [`cert::Binding`].
     ///
     /// Built lazily on demand without adding to engine counters. Returns `None` if the last
-    /// [`Engine::root_bound`](crate::session::Session::root_bound) returned no bound, if engine state
+    /// [`Session::root_bound`](crate::session::Session::root_bound) returned no bound, if engine state
     /// changed since, or if any multiplier exceeds 384-bit [`milp_exact::value::Value`] limits.
     pub fn root_multipliers(&self) -> Option<(cert::Binding, correction::Correction)> {
         self.proofs.root.multipliers(self.binding())
@@ -284,7 +284,7 @@ impl super::Session {
     /// Captures the exact bound inputs of the most recent
     /// [`solve::Outcome::Unsolved`] iterate relative to
     /// anchor mark `since` for later evaluation by
-    /// [`Engine::evaluate_deferred`](crate::session::Session::evaluate_deferred).
+    /// [`Session::evaluate_deferred`](crate::session::Session::evaluate_deferred).
     ///
     /// Counts the bound pass immediately while deferring exact arithmetic (and overflow counting)
     /// until evaluation. Returns `Ok(None)` if the last solve did not stop short of an optimum.
@@ -308,7 +308,7 @@ impl super::Session {
 
     /// Evaluates a [`bound::deferred::Deferred`] bound captured by
     /// [`solution::View::defer`](crate::solve::solution::View::defer) or
-    /// [`Engine::defer_bound`](crate::session::Session::defer_bound), reproducing eager exact evaluation
+    /// [`Session::defer_bound`](crate::session::Session::defer_bound), reproducing eager exact evaluation
     /// bit for bit.
     ///
     /// Requires the engine to stand at the capture's anchor mark with the same row-set version and
@@ -332,7 +332,7 @@ impl super::Session {
     }
 
     /// Returns the non-zero dyadic row multipliers behind the most recent stopped-solve bound,
-    /// [`Engine::bound`](crate::session::Session::bound), or cutoff bound, paired with its
+    /// [`Session::bound`](crate::session::Session::bound), or cutoff bound, paired with its
     /// [`cert::Binding`].
     ///
     /// Returns `None` if no such uncorrected dyadic bound is current (for example, if a correction
@@ -342,22 +342,22 @@ impl super::Session {
     }
 
     /// Returns the 384-bit corrected multipliers behind the most recent stopped-solve bound,
-    /// [`Engine::bound`](crate::session::Session::bound), or cutoff bound, paired with its
+    /// [`Session::bound`](crate::session::Session::bound), or cutoff bound, paired with its
     /// [`cert::Binding`].
     ///
     /// Returns `None` for uncorrected dyadic bounds (use
-    /// [`Engine::multipliers`](crate::session::Session::multipliers)) or wide-pass bounds whose parts
-    /// exceeded 384 bits (use [`Engine::wide_correction`](crate::session::Session::wide_correction)).
+    /// [`Session::multipliers`](crate::session::Session::multipliers)) or wide-pass bounds whose parts
+    /// exceeded 384 bits (use [`Session::wide_correction`](crate::session::Session::wide_correction)).
     pub fn correction(&self) -> Option<(cert::Binding, &correction::Correction)> {
         self.proofs.proof.current_correction()
     }
 
     /// Returns the multi-limb exact multipliers behind the most recent stopped-solve bound,
-    /// [`Engine::bound`](crate::session::Session::bound), or cutoff bound when the wide correction pass
-    /// succeeded and [`Engine::correction`](crate::session::Session::correction) is `None`.
+    /// [`Session::bound`](crate::session::Session::bound), or cutoff bound when the wide correction pass
+    /// succeeded and [`Session::correction`](crate::session::Session::correction) is `None`.
     ///
     /// Built lazily on demand without adding to engine counters.
-    pub fn wide_correction(&self) -> Option<(cert::Binding, bound::correction::listing::Listing)> {
+    pub fn wide_correction(&self) -> Option<(cert::Binding, bound::listing::Listing)> {
         let (binding, widened) = self.proofs.proof.current_widened()?;
         Some((binding, widened.listing()?))
     }
@@ -367,7 +367,7 @@ impl super::Session {
     ///
     /// Returns `None` if exact evaluation overflows or relies on a steering side without a valid
     /// correction. Any free-column correction work performed is recorded in
-    /// [`Engine::counters`](crate::session::Session::counters).
+    /// [`Session::counters`](crate::session::Session::counters).
     pub fn safe_bound(
         &mut self,
         duals: impl IntoIterator<Item = (row::Id, f64)>,
@@ -375,7 +375,7 @@ impl super::Session {
         self.safe_bound_corrected(duals).map(|(safe, _)| safe)
     }
 
-    /// Like [`Engine::safe_bound`](crate::session::Session::safe_bound), also returning the
+    /// Like [`Session::safe_bound`](crate::session::Session::safe_bound), also returning the
     /// [`correction::Correction`] multipliers whenever a free-column correction yields multipliers
     /// representable as 384-bit [`milp_exact::value::Value`]s (`None` for uncorrected bounds,
     /// wide-floored bounds, or wide-pass bounds whose multipliers exceed 384 bits).

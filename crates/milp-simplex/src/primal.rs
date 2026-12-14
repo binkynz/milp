@@ -176,8 +176,9 @@ impl Primal {
         self.grow(scaling);
         self.phase.set_phase_ii();
         let vars = scaling.structurals().saturating_add(scaling.rows());
-        self.pricing.invalidate_shortlist(vars);
-        self.pricing.mark_weights_for_reset();
+        self.pricing.reset_after_mutation(vars);
+        self.perturbation.begin();
+        self.previous_basis_fingerprint = state::partition::Fingerprint::default();
         self.populate_stage = PopulateStage::SeedWeights { next_idx: 0 };
     }
 
@@ -295,6 +296,7 @@ impl Primal {
         self.retry = verification::Retry::default();
         self.held = None;
         self.bland_remaining = 0;
+        self.previous_basis_fingerprint = state::partition::Fingerprint::default();
         self.rebuilds_since_polish = 0;
         self.pivot_rejects = 0;
         self.col_tabu_retried = ColTabuRetry::Idle;

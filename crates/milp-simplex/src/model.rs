@@ -3,6 +3,7 @@
 //! Hold the immutable integer model by row and column beside its shared cut lineage, so bases
 //! taken between appends share one lineage buffer and only load onto extending models.
 
+pub(crate) mod activity;
 pub mod builder;
 pub mod column;
 #[cfg(test)]
@@ -506,7 +507,7 @@ mod tests {
 use std::{fmt, sync};
 
 use crate::index::{self, Key as _};
-use crate::session::rowset::cut;
+use crate::session::rowset;
 use crate::{bound, counter, slot, sparse};
 
 /// An immutable, validated integer-data linear program shared across sessions via `Arc`.
@@ -774,7 +775,7 @@ impl Model {
     }
 
     // A row that passed the builder's checks against this model goes after its last row.
-    pub(crate) fn append(&mut self, cut: cut::Checked) -> row::Id {
+    pub(crate) fn append(&mut self, cut: rowset::Checked) -> row::Id {
         let row = row::Id::new(self.rows());
         let (range, entries) = cut.into_parts();
 
@@ -807,7 +808,7 @@ impl Model {
 
     // Rows that passed the batch's checks against this model, in order after its last row: the
     // model k appends would leave, with the matrix transposed once.
-    pub(crate) fn extend(&mut self, cuts: Vec<cut::Checked>) -> Vec<row::Id> {
+    pub(crate) fn extend(&mut self, cuts: Vec<rowset::Checked>) -> Vec<row::Id> {
         let mut ids = Vec::with_capacity(cuts.len());
         for cut in cuts {
             ids.push(row::Id::new(self.rows()));

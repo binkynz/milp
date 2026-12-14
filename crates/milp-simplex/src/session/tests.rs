@@ -151,7 +151,7 @@ pub(super) mod asked_batch {
         builder, column, objective, row, term, {fixture, generator},
     };
     use crate::policy;
-    use crate::session::{self, rowset::cut, snapshot};
+    use crate::session::{self, rowset, snapshot};
     use crate::{bound, solve};
 
     fn engine() -> session::Session {
@@ -564,7 +564,7 @@ pub(super) mod asked_batch {
                 let ids = batch
                     .append_rows(
                         packing(&batch, count),
-                        crate::session::rowset::cut::Charge::Batch,
+                        crate::session::rowset::Charge::Batch,
                     )
                     .unwrap();
                 let singles: Vec<row::Id> = packing(&single, count)
@@ -634,14 +634,14 @@ pub(super) mod asked_batch {
                 ),
                 (fixture::terms([(first, 1)]), row::Range::AtLeast(2)),
             ],
-            crate::session::rowset::cut::Charge::Batch,
+            crate::session::rowset::Charge::Batch,
         );
 
         assert_eq!(
             refused,
-            Err(cut::BatchError::Refused {
+            Err(rowset::BatchError::Refused {
                 at: 2,
-                error: cut::Error::UnknownColumn(column::Id::new(5)),
+                error: rowset::Error::UnknownColumn(column::Id::new(5)),
             })
         );
         assert_eq!(engine.model().rows(), 1);
@@ -676,7 +676,7 @@ pub(super) mod asked_batch {
         let version = engine.version();
 
         assert_eq!(
-            engine.append_rows([], crate::session::rowset::cut::Charge::Batch),
+            engine.append_rows([], crate::session::rowset::Charge::Batch),
             Ok(Vec::new())
         );
 
@@ -703,7 +703,7 @@ pub(super) mod asked_batch {
                         row::Range::AtMost(1),
                     ),
                 ],
-                crate::session::rowset::cut::Charge::Batch,
+                crate::session::rowset::Charge::Batch,
             )
             .unwrap();
 
@@ -789,10 +789,7 @@ pub(super) mod asked_batch {
             values
         );
         let _ = engine
-            .append_rows(
-                packing(&engine, 2),
-                crate::session::rowset::cut::Charge::Batch,
-            )
+            .append_rows(packing(&engine, 2), crate::session::rowset::Charge::Batch)
             .unwrap();
         assert!(engine.iterate().is_none());
     }
@@ -1671,7 +1668,7 @@ pub(super) mod cut {
         column, objective, row, {builder, fixture, generator},
     };
     use crate::policy;
-    use crate::session::{self, driver, hold, rowset::cut, snapshot};
+    use crate::session::{self, driver, hold, rowset, snapshot};
     use crate::{bound, counter, factor, slot, solve};
 
     fn objective(engine: &mut session::Session) -> f64 {
@@ -1705,11 +1702,11 @@ pub(super) mod cut {
                 fixture::terms([(column::Id::new(5), 1)]),
                 row::Range::AtMost(0)
             ),
-            Err(cut::Error::UnknownColumn(column::Id::new(5)))
+            Err(rowset::Error::UnknownColumn(column::Id::new(5)))
         );
         assert_eq!(
             engine.append_row(fixture::terms([(first, 1)]), row::Range::AtLeast(2)),
-            Err(cut::Error::UnreachableRange {
+            Err(rowset::Error::UnreachableRange {
                 range: row::Range::AtLeast(2),
                 activity_lower: 0,
                 activity_upper: 1,
@@ -1726,7 +1723,7 @@ pub(super) mod cut {
         let past = column::Bounds::LIMIT + 1;
         assert_eq!(
             wide_engine.append_row(fixture::terms([(wide, 2)]), row::Range::AtLeast(past)),
-            Err(cut::Error::RowNotRepresentable {
+            Err(rowset::Error::RowNotRepresentable {
                 range: row::Range::AtLeast(past),
                 activity_lower: 0,
                 activity_upper: 2 * i128::from(column::Bounds::LIMIT),
@@ -2503,7 +2500,7 @@ pub(super) mod cut {
             })
             .expect("catalogue contains an instance requiring >= 80 dual pivots");
 
-        // 1. Mid-solve cancellation inside `Dual::iterate` via `Engine::solve_with_cancel`.
+        // 1. Mid-solve cancellation inside `Dual::iterate` via `Session::solve_with_cancel`.
         let mut engine =
             session::Session::new(Arc::clone(&model), policy::SimplexPolicy::default());
         let flag = AtomicBool::new(false);
@@ -2583,7 +2580,7 @@ pub(super) mod faults {
         self, column, row, term, {builder, fixture, generator},
     };
     use crate::policy;
-    use crate::session::{self, rowset::cut};
+    use crate::session::{self, rowset};
     use crate::{bound, counter, solve};
 
     const BUDGET: solve::Budget = solve::Budget::new(solve::Pivots::new(100_000));
@@ -3145,7 +3142,7 @@ pub(super) mod faults {
                         solve_alike(&mut single, &mut batch, &case);
                         let cuts = rows(&batch, count, salt);
                         let (ours, theirs) = (batch.version(), single.version());
-                        let Ok(ids) = batch.append_rows(cuts.clone(), cut::Charge::Rows) else {
+                        let Ok(ids) = batch.append_rows(cuts.clone(), rowset::Charge::Rows) else {
                             break;
                         };
                         let singles: Vec<row::Id> = cuts
@@ -3212,7 +3209,9 @@ pub(super) mod faults {
             })
             .collect();
 
-        let ids = batch.append_rows(cuts.clone(), cut::Charge::Rows).unwrap();
+        let ids = batch
+            .append_rows(cuts.clone(), rowset::Charge::Rows)
+            .unwrap();
         for (terms, range) in cuts {
             let _ = single.append_row(terms, range).unwrap();
         }
@@ -3249,7 +3248,7 @@ pub(super) mod faults {
                         row::Range::AtMost(1),
                     ),
                 ],
-                session::rowset::cut::Charge::Rows,
+                session::rowset::Charge::Rows,
             )
             .unwrap();
 
@@ -3280,7 +3279,7 @@ pub(super) mod faults {
                             ..inverse::Fault::default()
                         });
                 }
-                let Ok(_) = batch.append_rows(cuts.clone(), cut::Charge::Rows) else {
+                let Ok(_) = batch.append_rows(cuts.clone(), rowset::Charge::Rows) else {
                     continue;
                 };
                 for (terms, range) in cuts {
@@ -6536,7 +6535,7 @@ fn lazy_engine_bank_never_allocates_primal_or_sifting_on_dual_and_warm_mip_solve
                     fixture::terms([(col0, 1), (column::Id::new(1), 1)]),
                     row::Range::AtLeast(0),
                 )],
-                session::rowset::cut::Charge::Rows,
+                session::rowset::Charge::Rows,
             )
             .unwrap();
         assert!(sess.engines.primal().is_none());
@@ -6847,4 +6846,100 @@ fn warm_dual_fast_path_and_inplace_hold_reuse_match_fresh_solve_bit_exact() {
     sess.resume(&h_clean_again).unwrap();
     assert!(!sess.state().costs().altered());
     let _ = (h_clean, h_pert_1);
+}
+
+#[test]
+fn resume_before_primal_allocation_drops_primal_footprint_and_matches_fresh_determinism() {
+    let model = auto_sifting_white_box::build_wide_sifting_lp(12, 36, false, false, 0xA110_CA7E);
+    let primal_pol = policy::SimplexPolicy {
+        method: policy::Method::Primal,
+        perturbation: policy::PerturbationPolicy {
+            mode: policy::Perturbation::On,
+            ..policy::PerturbationPolicy::default()
+        },
+        ..policy::SimplexPolicy::default()
+    };
+    let req = solve::Request::new(solve::Budget::new(solve::Pivots::new(5_000)));
+
+    let mut sess = session::Session::new(Arc::clone(&model), primal_pol);
+    assert!(sess.engines.primal().is_none());
+    assert!(sess.engines.sifting().is_none());
+    assert_eq!(sess.engines.primal_footprint(), 0);
+    let pre_hold_fp = sess.hold_footprint();
+    let pre_resume_fp = sess.resume_footprint();
+
+    // Capture a hold before Primal (or Sifting) is ever allocated.
+    let hold_before_primal = sess.hold();
+    assert!(sess.engines.capture_primal_hold().is_none());
+
+    // Allocate and mutate Primal state via a Primal solve, then resume to the pre-Primal hold.
+    assert!(matches!(
+        sess.solve(req).unwrap(),
+        solve::Outcome::Optimal(_)
+    ));
+    assert!(sess.engines.primal().is_some());
+    assert!(sess.engines.primal_footprint() > 0);
+    assert!(sess.hold_footprint() > pre_hold_fp);
+
+    sess.resume(&hold_before_primal).unwrap();
+    assert!(sess.engines.primal().is_none());
+    assert!(sess.engines.sifting().is_none());
+    assert_eq!(sess.engines.primal_footprint(), 0);
+    assert_eq!(sess.hold_footprint(), pre_hold_fp);
+    assert_eq!(sess.resume_footprint(), pre_resume_fp);
+    assert!(sess.engines.capture_primal_hold().is_none());
+
+    // Subsequent hold() must still capture None for Primal.
+    let hold_after_resume = sess.hold();
+    assert!(sess.engines.capture_primal_hold().is_none());
+    sess.resume(&hold_after_resume).unwrap();
+    assert!(sess.engines.primal().is_none());
+
+    // Also verify Sifting allocation before resuming a pre-allocation hold drops both engines.
+    sess.set_method(policy::Method::Sifting);
+    assert!(matches!(
+        sess.solve(req).unwrap(),
+        solve::Outcome::Optimal(_)
+    ));
+    assert!(sess.engines.primal().is_some());
+    assert!(sess.engines.sifting().is_some());
+    sess.set_method(policy::Method::Primal);
+    sess.resume(&hold_after_resume).unwrap();
+    assert!(sess.engines.primal().is_none());
+    assert!(sess.engines.sifting().is_none());
+    assert_eq!(sess.engines.primal_footprint(), 0);
+
+    // Drain accumulated hold/resume copy debt and compare a resumed Primal solve bit-for-bit
+    // against a fresh session from the same initial state.
+    let mut drain_clk =
+        clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+    sess.settle_copies(&mut drain_clk);
+
+    let mut fresh = session::Session::new(Arc::clone(&model), primal_pol);
+    let mut sess_clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+    let mut fresh_clk =
+        clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+
+    let pivots_before = sess.counters().pivots;
+    let sess_out = sess.solve_with_clock(req, None, &mut sess_clk).unwrap();
+    let fresh_out = fresh.solve_with_clock(req, None, &mut fresh_clk).unwrap();
+    match (sess_out, fresh_out) {
+        (solve::Outcome::Optimal(s_view), solve::Outcome::Optimal(f_view)) => {
+            assert_eq!(s_view.objective().to_bits(), f_view.objective().to_bits());
+            assert_eq!(s_view.safe().unwrap(), f_view.safe().unwrap());
+        }
+        (s_other, f_other) => panic!("expected optimal solves, got {s_other:?} vs {f_other:?}"),
+    }
+    assert_eq!(
+        sess.counters().pivots - pivots_before,
+        fresh.counters().pivots
+    );
+    assert_eq!(
+        sess_clk.view().spent_sub_ticks(),
+        fresh_clk.view().spent_sub_ticks()
+    );
+    assert_eq!(
+        sess.diagnostics().trace.path,
+        fresh.diagnostics().trace.path
+    );
 }

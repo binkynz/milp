@@ -1,0 +1,259 @@
+//! Manage per-solve session state, strict-tolerance fallback, and objective-exponent retries
+//! separately, because isolating session lifecycle keeps the core dual simplex iteration loop
+//! focused.
+//!
+//! # References
+//!
+//! - István Maros (2003). Computational Techniques of the Simplex Method. International Series in Operations Research & Management Science 61. Kluwer, Boston.
+
+use std::sync::atomic::AtomicBool;
+
+use milp_core::clock;
+use milp_exact::value;
+
+use crate::basis::{self as shared_basis, inverse, recovery, verification};
+use crate::bound::vertex;
+use crate::cert as certificate;
+use crate::counter::{self, diagnostics as counter_diag};
+use crate::dual::{self, acceptance, basis as dual_basis, iteration};
+use crate::factor::policy as factor_policy;
+use crate::{model, scale, slot, solve, state};
+
+pub(crate) use crate::basis::verification::Settlement;
+
+// Per-solve session status, acceptance state, debt, and retry state carried across resumes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::dual) struct Session {
+    pub(in crate::dual) debt: iteration::Debt,
+    pub(in crate::dual) acceptance: acceptance::Acceptance,
+    pub(in crate::dual) strictness: verification::Strictness,
+    pub(in crate::dual) vertex_confirmation: solve::solution::VertexConfirmation,
+    pub(in crate::dual) retry: verification::Retry,
+    // The exact bound of the optimum the retry first rejected, while the solve that rejected it
+    // stands.
+    pub(in crate::dual) held: Option<verification::Held>,
+}
+
+impl dual::Dual {
+    pub(crate) fn check(
+        &mut self,
+        basis: &mut shared_basis::Basis,
+        state: &state::State,
+        scaling: &scale::Scaling,
+    ) -> Result<verification::Ruling, crate::session::InvariantError> {
+        let tolerance = basis.tolerances().numerical.feasibility.dual;
+        let retry_pass = if self.session.retry.exponent().is_some() {
+            verification::RetryPass::Retrying
+        } else {
+            verification::RetryPass::Initial
+        };
+        let origin = if self.session.acceptance.branch() == acceptance::Branch::Carried {
+            verification::CarryOrigin::Carried
+        } else {
+            verification::CarryOrigin::Full
+        };
+
+        let ruling = self
+            .telemetry
+            .unscaled
+            .check(state, scaling, tolerance, origin, retry_pass)?;
+        if ruling == verification::Ruling::Recheck {
+            self.telemetry.retried.rechecked();
+            basis.distrust();
+        }
+        Ok(ruling)
+    }
+
+    pub(crate) fn scope(&self) -> vertex::Scope {
+        match self.session.retry {
+            verification::Retry::Idle { .. } => vertex::Scope::ByWidth,
+            verification::Retry::Active { .. } => vertex::Scope::Always,
+        }
+    }
+
+    pub(crate) fn retry(
+        &mut self,
+        basis: &mut shared_basis::Basis,
+        (state, scaling, counters): (&mut state::State, &scale::Scaling, &mut counter::Counters),
+        exponent: i32,
+        cutoff: Option<i64>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<dual::StartOutcome, crate::session::InvariantError> {
+        let factor = scale::Scaling::power(state.costs().exponent().saturating_sub(exponent));
+        let round = if self.session.retry.exponent().is_none() {
+            counter_diag::RetryRound::First
+        } else {
+            counter_diag::RetryRound::Subsequent
+        };
+        self.telemetry.retried.round(round);
+        self.session.retry = self.session.retry.round(exponent);
+        self.session.vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
+        verification::Retry::rescale(state, counters, exponent, verification::Prices::Recomputed);
+        self.step.progress.rescale(factor);
+
+        basis.distrust();
+        if basis.inverse().status() == inverse::Status::Unfactored {
+            let Some(work) = self
+                .dual_basis(basis)
+                .refactor(state, scaling, counters, None, cancel)?
+            else {
+                return Ok(dual::StartOutcome::Cancelled);
+            };
+            self.step.budget.charge(work);
+        }
+        basis.reprice(state, scaling)?;
+        state.lose_moved();
+        self.dual_basis(basis).primal(state, scaling)?;
+        self.telemetry.trace.rebase();
+        self.step
+            .progress
+            .retarget(verification::Retry::scaled_cutoff(state, cutoff));
+        Ok(dual::StartOutcome::Started)
+    }
+
+    pub(crate) fn leave(
+        &mut self,
+        basis: &mut shared_basis::Basis,
+        state: &mut state::State,
+        counters: &mut counter::Counters,
+        ending: Option<counter_diag::Ending>,
+        clock: &mut clock::DetClock,
+    ) {
+        self.flush_touched_to_clock(basis, clock);
+        let _ = self.step.budget.poll_clock(clock);
+        if let (Some(ending), Some(_)) = (ending, self.session.retry.exponent()) {
+            let budget = if self.session.retry.capped(0) {
+                counter_diag::RetryBudget::Exhausted
+            } else {
+                counter_diag::RetryBudget::WithinCap
+            };
+            let ending = ending.capped(budget);
+            self.telemetry
+                .retried
+                .ended(ending, self.session.retry.used(0));
+        }
+        self.session.retry.leave(state, counters);
+    }
+
+    pub(crate) fn uncertified(
+        &mut self,
+        basis: &mut shared_basis::Basis,
+        position: slot::Position,
+        env: shared_basis::VerifyEnv<'_>,
+    ) -> Result<Option<solve::Cause>, crate::session::InvariantError> {
+        let reason = factor_policy::Reason::PossiblyInfeasible;
+        env.counters.uncertified();
+
+        match basis.recovery_mut().uncertified(position) {
+            recovery::Uncertified::Forbid => Ok(None),
+            recovery::Uncertified::Retry => {
+                let partition = env.state.partition().clone();
+                let verified = dual_basis::DualBasis::new(basis, &mut self.pricing).rebuild(
+                    env,
+                    &mut self.step.budget,
+                    reason,
+                )?;
+                Ok(basis
+                    .recovery_mut()
+                    .rebuilt(verified, &partition)
+                    .map(|stop| match stop {
+                        recovery::RebuildStop::Trouble(trouble) => solve::Cause::Numerical(trouble),
+                        recovery::RebuildStop::Cancelled => solve::Cause::Cancelled,
+                    }))
+            }
+        }
+    }
+
+    pub(crate) fn unconfirmed(
+        &mut self,
+        basis: &mut shared_basis::Basis,
+        model: &model::Model,
+        state: &mut state::State,
+        scaling: &scale::Scaling,
+        counters: &mut counter::Counters,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Settlement, crate::session::InvariantError> {
+        match self.session.strictness {
+            verification::Strictness::Loose => {
+                self.session.strictness = verification::Strictness::Strict;
+                self.pricing.recall_for_recovery();
+                self.pricing.invalidate();
+                basis.distrust();
+                if basis.inverse().status() == inverse::Status::Unfactored
+                    || basis.inverse().stale()
+                {
+                    let Some(work) = self
+                        .dual_basis(basis)
+                        .refactor(state, scaling, counters, None, cancel)?
+                    else {
+                        return Ok(Settlement::Stop(solve::Cause::Cancelled));
+                    };
+                    self.step.budget.charge(work);
+                }
+                state.lose_moved();
+                self.dual_basis(basis).primal(state, scaling)?;
+                Ok(Settlement::Continue)
+            }
+            verification::Strictness::Strict => {
+                let tolerance = basis.tolerances().numerical.feasibility.dual;
+                let retreated = verification::retreat_steering(model, state, tolerance)?;
+                if retreated == 0 {
+                    let settlement = verification::settle_steered(model, state, tolerance)?;
+                    if settlement == Settlement::Settled {
+                        self.session.vertex_confirmation =
+                            solve::solution::VertexConfirmation::SteeredSurrogate;
+                    }
+                    return Ok(settlement);
+                }
+
+                self.session.strictness = verification::Strictness::Retreated;
+                self.pricing.recall_for_recovery();
+                self.pricing.invalidate();
+                basis.distrust();
+                if basis.inverse().status() == inverse::Status::Unfactored {
+                    let Some(work) = self
+                        .dual_basis(basis)
+                        .refactor(state, scaling, counters, None, cancel)?
+                    else {
+                        return Ok(Settlement::Stop(solve::Cause::Cancelled));
+                    };
+                    self.step.budget.charge(work);
+                }
+                state.lose_moved();
+                self.dual_basis(basis).primal(state, scaling)?;
+                Ok(Settlement::Continue)
+            }
+            verification::Strictness::Retreated => {
+                let tolerance = basis.tolerances().numerical.feasibility.dual;
+                let settlement = verification::settle_steered(model, state, tolerance)?;
+                if settlement == Settlement::Settled {
+                    self.session.vertex_confirmation =
+                        solve::solution::VertexConfirmation::SteeredSurrogate;
+                }
+                Ok(settlement)
+            }
+        }
+    }
+
+    pub(crate) fn retrying(&self) -> bool {
+        self.session.retry.exponent().is_some()
+    }
+
+    pub(crate) fn hold(&mut self, held: Option<verification::Held>) {
+        self.session.held = held;
+    }
+
+    pub(crate) fn held(&self, binding: certificate::Binding) -> Option<value::Value> {
+        self.session.held.and_then(|held| held.value(binding))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn spend_retry(&mut self) {
+        self.session.retry = self.session.retry.spent();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn debt(&self) -> iteration::Debt {
+        self.session.debt
+    }
+}

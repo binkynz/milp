@@ -14,14 +14,11 @@
 use std::sync::atomic::AtomicBool;
 
 use crate::basis::{self, inverse, maintenance, recovery, workspace};
-use crate::dual::devex_weight as pricing_weight;
-use crate::dual::iteration::{self, pivot};
-use crate::dual::pricing;
-use crate::dual::trace;
+use crate::dual::{devex_weight as pricing_weight, iteration, pivot, pricing, trace};
 use crate::factor::{self, policy as factor_policy, route};
 use crate::index::Key as _;
 use crate::policy;
-use crate::session::{self, rowset::cut, snapshot};
+use crate::session::{self, rowset, snapshot};
 use crate::state::domain;
 use crate::{counter, scale, slot, state};
 
@@ -307,11 +304,11 @@ impl<'b> DualBasis<'b> {
         scaling: &scale::Scaling,
         counters: &mut counter::Counters,
         (count, nonzeros): (u32, u64),
-        charge: cut::Charge,
+        charge: rowset::Charge,
     ) -> Result<iteration::Work, session::InvariantError> {
         let passes = match charge {
-            cut::Charge::Batch => iteration::Work::entries(nonzeros),
-            cut::Charge::Rows => iteration::Work::NONE,
+            rowset::Charge::Batch => iteration::Work::entries(nonzeros),
+            rowset::Charge::Rows => iteration::Work::NONE,
         };
         let factored = self.shared.inverse.status() == inverse::Status::Factored;
         self.shared.grow(scaling);
@@ -322,8 +319,8 @@ impl<'b> DualBasis<'b> {
 
         self.shared.distrust();
         let owed = match charge {
-            cut::Charge::Batch => self.cuts_batch(state, scaling, counters, first, count)?,
-            cut::Charge::Rows => self.cuts_as_rows(state, scaling, counters, first, count)?,
+            rowset::Charge::Batch => self.cuts_batch(state, scaling, counters, first, count)?,
+            rowset::Charge::Rows => self.cuts_as_rows(state, scaling, counters, first, count)?,
         };
         Ok(owed.plus(passes))
     }

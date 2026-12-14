@@ -12,7 +12,7 @@ mod tests;
 
 use crate::index::Key as _;
 use crate::model::{self, column, objective, row};
-use crate::session::{self, rowset::cut};
+use crate::session::{self, rowset};
 use crate::sparse::{self, scattered};
 use crate::{bound, counter, factor, scale, slot};
 
@@ -421,7 +421,7 @@ impl State {
         &mut self,
         logicals: &[(column::Bounds, f64, f64)],
         scaling: &scale::Scaling,
-        charge: cut::Charge,
+        charge: rowset::Charge,
     ) -> Result<(), session::InvariantError> {
         let first = self.partition.rows() as usize;
         for &(bounds, factor, strict) in logicals {
@@ -435,7 +435,7 @@ impl State {
         self.moved.grow(self.partition.rows());
         self.nonbasic = nonbasic::Nonbasic::new(scaling.by_row(), scaling.structurals());
         self.nonbasic.refill(&self.partition)?;
-        if charge == cut::Charge::Rows {
+        if charge == rowset::Charge::Rows {
             self.nonbasic.refilled_to(first.saturating_add(1));
         }
         Ok(())

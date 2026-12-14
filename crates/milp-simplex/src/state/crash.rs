@@ -664,7 +664,7 @@ mod tests {
     #[test]
     fn crash_pivot_zero_fallback_preserves_tightened_bounds_and_objective() {
         // Inject an initial Residual fault at pivot 0 on a crashed structural basis and verify
-        // Engine::solve falls back to slack cleanly while preserving caller tightenings, active
+        // Session::solve falls back to slack cleanly while preserving caller tightenings, active
         // objective, work/diagnostic parity, and resetting proof multipliers.
         let mut builder = builder::Builder::new();
         let x0 = builder.column(fixture::bounds(0, 100)).unwrap();

@@ -7,10 +7,9 @@
 
 use crate::counter::{self, diagnostics as counter_diag};
 use crate::crossover;
-use crate::dual::devex_weight as weight;
-use crate::dual::iteration::pivot;
-use crate::dual::pricing_candidates as candidate;
-use crate::dual::pricing_ranking as ranking;
+use crate::dual::{
+    devex_weight as weight, pivot, pricing_candidates as candidate, pricing_ranking as ranking,
+};
 use crate::index::{self, Key as _};
 use crate::policy;
 use crate::session;
@@ -1086,8 +1085,7 @@ impl Tally {
 
 #[cfg(test)]
 mod tests {
-    use crate::dual::iteration::pivot;
-    use crate::dual::pricing_selection as selection;
+    use crate::dual::{pivot, pricing_selection as selection};
     use crate::index::Key as _;
     use crate::slot;
 

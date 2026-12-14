@@ -704,15 +704,16 @@ impl EngineBank {
     ) {
         self.dual.resume_hold(dual_held);
         match primal_held {
-            Some(held) => self.primal_mut(scaling, settings).resume_hold(held),
-            None => {
-                if let Some(primal) = &mut self.primal {
-                    primal.invalidate_after_mutation(scaling);
+            Some(held) => {
+                self.primal_mut(scaling, settings).resume_hold(held);
+                if let Some(sifting) = &mut self.sifting {
+                    sifting.invalidate(scaling);
                 }
             }
-        }
-        if let Some(sifting) = &mut self.sifting {
-            sifting.invalidate(scaling);
+            None => {
+                self.primal = None;
+                self.sifting = None;
+            }
         }
     }
 

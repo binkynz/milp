@@ -1,6 +1,6 @@
-//! Stateful dual simplex [`Session`], settings, basis/trail state, cuts, tolerances, and crossover.
+//! Stateful simplex [`Session`], settings, basis/trail state, cuts, tolerances, and crossover.
 //!
-//! Assemble the stateful dual simplex Engine around its model, scaling, iterate, dual solver, proofs, history, and deterministic counters, because keeping lifecycle state and cross-cutting accessors in one root module lets private submodules share invariants cleanly.
+//! Assemble the stateful simplex [`Session`] around its model, scaling, iterate, solver engines, proofs, history, and deterministic counters, because keeping lifecycle state and cross-cutting accessors in one root module lets private submodules share invariants cleanly.
 
 pub(crate) mod auto;
 mod checkpoint;
@@ -10,6 +10,8 @@ pub(in crate::session) mod engine;
 pub mod hold;
 mod modify;
 pub mod rebuilt;
+#[cfg(test)]
+mod rebuilt_tests;
 pub(in crate::session) mod root;
 pub mod rowset;
 pub mod snapshot;
@@ -28,7 +30,6 @@ use crate::bound::proof;
 use crate::cert as certificate;
 use crate::counter::{self, diagnostics as counter_diag};
 use crate::model::{self, row};
-use crate::session::rowset::cut;
 use crate::{dual, policy, primal, scale, slot, state};
 
 /// Which simplex engine (`Dual`, `Primal`, or `Sifting`) executes or most recently executed a solve.
@@ -541,7 +542,7 @@ impl Problem {
 
     // The scaling grows with the row rather than being built again: it is the scaling `new`
     // would build over the grown model.
-    fn append(&mut self, checked: cut::Checked) -> row::Id {
+    fn append(&mut self, checked: rowset::Checked) -> row::Id {
         let row = Arc::make_mut(&mut self.model).append(checked);
         self.scaling.append(&self.model);
         debug_assert!(
@@ -554,7 +555,7 @@ impl Problem {
     // A batch's rows, the scaling grown by them at once: each row's exponent reads only its own
     // coefficients and the column exponents, which only the column boxes set, so it is the
     // scaling the rows appended one by one would end at.
-    fn extend(&mut self, accepted: cut::Accepted) -> Vec<row::Id> {
+    fn extend(&mut self, accepted: rowset::Accepted) -> Vec<row::Id> {
         let rows = Arc::make_mut(&mut self.model).extend(accepted.into_rows());
         self.scaling.append(&self.model);
         debug_assert!(

@@ -191,6 +191,13 @@ impl Pricing {
         self.weights.mark_weights_for_reset();
     }
 
+    pub(crate) fn reset_after_mutation(&mut self, vars: u32) {
+        self.clear_tabu_cols();
+        self.cursor = 0;
+        self.invalidate_shortlist(vars);
+        self.mark_weights_for_reset();
+    }
+
     /// Records an external variable or row scan onto `DetClock` (`Engine` + `Scan`) and
     /// `Touched.linear.chuzr`.
     #[inline]

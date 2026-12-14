@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use milp_core::clock;
 use milp_simplex::model::{builder, column, row, term};
-use milp_simplex::session::{rowset::cut, snapshot};
+use milp_simplex::session::{rowset, snapshot};
 use milp_simplex::{bound, policy, session, solve};
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -82,7 +82,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     sess.activate(price_level)?;
     sess.load(&saved_basis)?;
     let _ = saved_hold;
-    let _ = cut::Charge::Batch;
+    let _ = rowset::Charge::Batch;
     println!(
         "total pivots: {}, clock ticks: {:.2}",
         sess.counters().pivots,

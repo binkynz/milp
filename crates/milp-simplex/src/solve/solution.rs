@@ -2,7 +2,7 @@
 
 use milp_core::clock;
 
-use crate::bound::{self, correction, deferred, proof};
+use crate::bound::{self, correction, deferred, listing, proof};
 use crate::dual::devex_weight as weight;
 use crate::model::{column, row};
 use crate::session::{self, snapshot, trail};
@@ -172,8 +172,7 @@ impl<'e> View<'e> {
     /// bound, the returned listing proves the exact value lying at or above the floored bound.
     pub fn safe_wide_correction(
         &self,
-    ) -> Result<Option<(cert::Binding, correction::listing::Listing)>, session::InvariantError>
-    {
+    ) -> Result<Option<(cert::Binding, listing::Listing)>, session::InvariantError> {
         let binding = self.engine.binding();
 
         Ok(self

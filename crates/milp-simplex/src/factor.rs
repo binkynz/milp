@@ -17,6 +17,7 @@ pub(crate) mod policy;
 pub(crate) mod route;
 pub(in crate::factor) mod submatrix;
 mod upper;
+pub(in crate::factor) mod upper_table;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 

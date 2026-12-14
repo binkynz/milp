@@ -978,7 +978,7 @@ mod tests {
             engine
                 .append_rows(
                     (0..count).map(|seed| (row(seed + 7), row::Range::AtMost(1 << 30))),
-                    crate::session::rowset::cut::Charge::Batch,
+                    crate::session::rowset::Charge::Batch,
                 )
                 .unwrap();
             same(&engine);

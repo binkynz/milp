@@ -11,10 +11,13 @@ pub mod deferred;
 pub(crate) mod effort;
 pub(crate) mod evaluation;
 pub(crate) mod kernel;
+pub mod listing;
 pub(crate) mod multiplier;
 pub(in crate::bound) mod peeling;
 mod peeling_system;
 pub(crate) mod proof;
+#[cfg(test)]
+mod proof_tests;
 pub(crate) mod screen;
 pub(crate) mod shift;
 pub(crate) mod vertex;

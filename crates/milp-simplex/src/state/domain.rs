@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use crate::index::{self, Key as _};
-use crate::model::{self, builder, column, row};
+use crate::model::{self, activity, column, row};
 use crate::sparse::bitmap;
 use crate::state::partition;
 use crate::{counter, scale, session, slot};
@@ -434,7 +434,7 @@ impl Rows {
             .ok_or(session::InvariantError {
                 at: "rows::activity",
             })?;
-        let activity = builder::activity::Activity::of(terms);
+        let activity = activity::Activity::of(terms);
         if !activity.representable() {
             return Err(unrepresentable);
         }

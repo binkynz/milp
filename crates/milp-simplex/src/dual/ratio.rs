@@ -12,8 +12,7 @@ use std::ops::Range;
 
 use crate::basis::recovery;
 use crate::counter::{self, diagnostics as counter_diag};
-use crate::dual::iteration::pivot;
-use crate::dual::ratio_breakpoints as breakpoint;
+use crate::dual::{pivot, ratio_breakpoints as breakpoint};
 use crate::sparse::scattered;
 use crate::{policy, session};
 use crate::{scale, slot, state};

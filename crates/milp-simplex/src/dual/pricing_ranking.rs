@@ -8,7 +8,7 @@
 
 use std::cmp::Ordering;
 
-use crate::dual::iteration::pivot;
+use crate::dual::pivot;
 use crate::{index, session, slot};
 
 // The listed rows in a heap by score, for CHUZR on a large basis: the positions whose δ or
@@ -506,8 +506,7 @@ enum Upkeep {
 mod tests {
     use std::cmp::Ordering;
 
-    use crate::dual::iteration::pivot;
-    use crate::dual::pricing_ranking as ranking;
+    use crate::dual::{pivot, pricing_ranking as ranking};
     use crate::index::Key as _;
     use crate::slot;
     use crate::state::partition;
