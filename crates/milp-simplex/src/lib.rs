@@ -105,6 +105,7 @@ pub(crate) mod dual;
 pub(crate) mod factor;
 pub(crate) mod primal;
 pub(crate) mod scale;
+pub(crate) mod sifting;
 /// Internal dense slot and opaque identity keys (`Var`, `Row`, `Position`, `Eta`, `Identity`).
 pub(crate) mod slot {
     use std::sync::atomic::{AtomicU64, Ordering};

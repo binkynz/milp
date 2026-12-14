@@ -184,6 +184,45 @@ impl Workspace {
         )
     }
 
+    /// Prices `alpha_r = rho_r^T [A -I]` for `scope` with its sparse index materialized, for callers
+    /// iterating `row().entries()`.
+    pub(crate) fn price_indexed(
+        &mut self,
+        scaling: &scale::Scaling,
+        state: &state::State,
+    ) -> Result<(), session::InvariantError> {
+        self.price_indexed_scoped(scaling, state, partition::ColumnScope::All)
+    }
+
+    /// Restricted variant of [`Workspace::price_indexed`] confining priced entries to `scope`.
+    pub(crate) fn price_indexed_scoped(
+        &mut self,
+        scaling: &scale::Scaling,
+        state: &state::State,
+        scope: partition::ColumnScope<'_>,
+    ) -> Result<(), session::InvariantError> {
+        self.price_inner(scaling, state, PriceFinish::TidyExact, scope)
+    }
+
+    /// Prices `u_N = A_N^T tau_p` into `self.row()` while keeping `self.rho()` untouched, confining
+    /// `u_N` to `scope`.
+    pub(crate) fn price_tau_for_pse_scoped(
+        &mut self,
+        scaling: &scale::Scaling,
+        state: &state::State,
+        scope: partition::ColumnScope<'_>,
+    ) -> Result<(), session::InvariantError> {
+        std::mem::swap(&mut self.tableau.rho, &mut self.tableau.pse_tau);
+        let finish = if scope.is_restricted() {
+            PriceFinish::TidyExact
+        } else {
+            PriceFinish::TidyDense
+        };
+        let result = self.price_inner(scaling, state, finish, scope);
+        std::mem::swap(&mut self.tableau.rho, &mut self.tableau.pse_tau);
+        result
+    }
+
     /// α_rj for the nonbasic j, the only entries the ratio test and the dual step read. A sparse ρ_r
     /// is priced through its rows, the long ones through their nonbasic entries alone; a dense one
     /// whose rows hold more entries than the whole matrix through the nonbasic columns instead.
@@ -194,7 +233,12 @@ impl Workspace {
         scaling: &scale::Scaling,
         state: &state::State,
     ) -> Result<(), session::InvariantError> {
-        self.price_inner(scaling, state, PriceFinish::TidyDense)
+        self.price_inner(
+            scaling,
+            state,
+            PriceFinish::TidyDense,
+            partition::ColumnScope::All,
+        )
     }
 
     /// Same priced row leaving dense row-wise output untidy so the ratio test can fuse tidying with
@@ -204,28 +248,12 @@ impl Workspace {
         scaling: &scale::Scaling,
         state: &state::State,
     ) -> Result<(), session::InvariantError> {
-        self.price_inner(scaling, state, PriceFinish::DeferDenseTidy)
-    }
-
-    /// Same priced row with its sparse index materialized, for callers iterating `row().entries()`.
-    pub(crate) fn price_indexed(
-        &mut self,
-        scaling: &scale::Scaling,
-        state: &state::State,
-    ) -> Result<(), session::InvariantError> {
-        self.price_inner(scaling, state, PriceFinish::TidyExact)
-    }
-
-    /// Prices `u_N = A_N^T tau_p` into `self.row()` while keeping `self.rho()` untouched.
-    pub(crate) fn price_tau_for_pse(
-        &mut self,
-        scaling: &scale::Scaling,
-        state: &state::State,
-    ) -> Result<(), session::InvariantError> {
-        std::mem::swap(&mut self.tableau.rho, &mut self.tableau.pse_tau);
-        let result = self.price_inner(scaling, state, PriceFinish::TidyDense);
-        std::mem::swap(&mut self.tableau.rho, &mut self.tableau.pse_tau);
-        result
+        self.price_inner(
+            scaling,
+            state,
+            PriceFinish::DeferDenseTidy,
+            partition::ColumnScope::All,
+        )
     }
 
     fn price_inner(
@@ -233,6 +261,7 @@ impl Workspace {
         scaling: &scale::Scaling,
         state: &state::State,
         finish: PriceFinish,
+        scope: partition::ColumnScope<'_>,
     ) -> Result<(), session::InvariantError> {
         let rho_count = self.tableau.rho.count();
         let estimated_entries: usize = self
@@ -249,11 +278,15 @@ impl Workspace {
             })
             .sum();
         let total_vars = (scaling.structurals() as usize).saturating_add(scaling.rows() as usize);
-        let row_density = if total_vars > 0 && estimated_entries.saturating_mul(2) >= total_vars {
+        let mut row_density = if total_vars > 0 && estimated_entries.saturating_mul(2) >= total_vars
+        {
             PriceDensity::Dense
         } else {
             PriceDensity::Sparse
         };
+        if scope.is_restricted() && row_density == PriceDensity::Dense {
+            row_density = PriceDensity::Sparse;
+        }
         let sparse_chuzc_step_cost = match row_density {
             PriceDensity::Dense => total_vars / 4,
             PriceDensity::Sparse => estimated_entries,
@@ -262,7 +295,10 @@ impl Workspace {
             .saturating_add(estimated_entries)
             .saturating_add(sparse_chuzc_step_cost);
 
-        let nb_struct = state.partition().nonbasic_structurals_slice().len();
+        let nb_struct = scope.active_structurals().map_or_else(
+            || state.partition().nonbasic_structurals_slice().len(),
+            |s| s.len(),
+        );
         let total_struct = scaling.structurals() as usize;
         let nnz_active_cols = if total_struct == 0 {
             0
@@ -276,11 +312,13 @@ impl Workspace {
         let w_col = nb_struct
             .saturating_add(nnz_active_cols)
             .saturating_add(rho_count);
-        let by_rows = w_row <= w_col;
+        let dense_ineligible =
+            scope.is_restricted() && estimated_entries.saturating_mul(2) >= total_vars;
+        let by_rows = !dense_ineligible && w_row <= w_col;
 
         self.tableau.row.clear();
         if by_rows {
-            self.price_rows(scaling, state, row_density)?;
+            self.price_rows(scaling, state, row_density, scope)?;
             match finish {
                 PriceFinish::TidyExact => self.tableau.row.tidy(),
                 PriceFinish::TidyDense => self.tableau.row.tidy_dense(),
@@ -294,7 +332,7 @@ impl Workspace {
                 PriceFinish::TidyExact => ColumnOutput::Ordered,
                 PriceFinish::TidyDense | PriceFinish::DeferDenseTidy => ColumnOutput::Listed,
             };
-            self.price_columns(scaling, state.partition(), output)?;
+            self.price_columns(scaling, state.partition(), output, scope)?;
         }
         Ok(())
     }
@@ -392,6 +430,7 @@ impl Workspace {
         scaling: &scale::Scaling,
         state: &state::State,
         density: PriceDensity,
+        scope: partition::ColumnScope<'_>,
     ) -> Result<(), session::InvariantError> {
         let missing = session::InvariantError {
             at: "workspace::price_rows",
@@ -406,6 +445,7 @@ impl Workspace {
         );
         let partition = state.partition();
         let total_vars = (scaling.structurals() as usize).saturating_add(scaling.rows() as usize);
+        let structurals_u32 = scaling.structurals();
         let mut priced = 0_u64;
 
         if density == PriceDensity::Dense {
@@ -465,7 +505,24 @@ impl Workspace {
                     }
                     let (vars, values) = state.nonbasic().row_slices(row).ok_or(missing)?;
                     priced += vars.len() as u64;
-                    self.tableau.row.add_scaled_slice(vars, values, rho)?;
+                    if !scope.is_restricted() {
+                        self.tableau.row.add_scaled_slice(vars, values, rho)?;
+                    } else {
+                        let (row_values, row_member, row_index) =
+                            self.tableau.row.sparse_parts_mut();
+                        for (&var, &value) in vars.iter().zip(values) {
+                            if !scope.allows(var, structurals_u32) {
+                                continue;
+                            }
+                            let slot = var.slot();
+                            let target = row_values.get_mut(slot).ok_or(missing)?;
+                            let bit = u32::try_from(slot).unwrap_or(u32::MAX);
+                            if row_member.insert(bit) {
+                                row_index.push(var);
+                            }
+                            *target += rho * value;
+                        }
+                    }
                 } else {
                     let line = u32::try_from(row.slot()).map_err(|_| missing)?;
                     let (vars, values) = scaling.by_row().line_slices(line).ok_or(missing)?;
@@ -473,7 +530,9 @@ impl Workspace {
                     let (row_values, row_member, row_index) = self.tableau.row.sparse_parts_mut();
                     for (&var, &value) in vars.iter().zip(values) {
                         let slot = var.slot();
-                        if *sides.get(slot).ok_or(missing)? != 0 {
+                        if *sides.get(slot).ok_or(missing)? != 0
+                            && scope.allows(var, structurals_u32)
+                        {
                             let target = row_values.get_mut(slot).ok_or(missing)?;
                             let bit = u32::try_from(slot).unwrap_or(u32::MAX);
                             if row_member.insert(bit) {
@@ -486,7 +545,9 @@ impl Workspace {
 
                 priced += 1;
                 let logical = scaling.logical_of(row).ok_or(missing)?;
-                if *sides.get(logical.slot()).ok_or(missing)? != 0 {
+                if *sides.get(logical.slot()).ok_or(missing)? != 0
+                    && scope.allows(logical, structurals_u32)
+                {
                     self.tableau.row.add_sparse(logical, -rho)?;
                 }
             }
@@ -500,11 +561,13 @@ impl Workspace {
         scaling: &scale::Scaling,
         partition: &partition::Partition,
         output: ColumnOutput,
+        scope: partition::ColumnScope<'_>,
     ) -> Result<(), session::InvariantError> {
         let missing = session::InvariantError {
             at: "workspace::price_columns",
         };
-        let structurals = scaling.structurals() as usize;
+        let structurals_u32 = scaling.structurals();
+        let structurals = structurals_u32 as usize;
         let total_vars = structurals.saturating_add(scaling.rows() as usize);
         let rho_values = self.tableau.rho.values();
         let sides = partition.side_slice();
@@ -531,21 +594,35 @@ impl Workspace {
             return Err(missing);
         }
         let rho_bits = &self.rho_bits;
-        for &var in partition.nonbasic_structurals_slice() {
+        let candidate_cols = scope
+            .active_structurals()
+            .unwrap_or_else(|| partition.nonbasic_structurals_slice());
+        let check_side = scope.active_structurals().is_some();
+        for &var in candidate_cols {
+            let slot = var.slot();
+            if slot >= structurals {
+                continue;
+            }
+            if (check_side && *sides.get(slot).ok_or(missing)? == 0)
+                || (matches!(scope, partition::ColumnScope::Mask(_))
+                    && !scope.allows(var, structurals_u32))
+            {
+                continue;
+            }
             priced += 1;
-            let column = u32::try_from(var.slot()).map_err(|_| missing)?;
+            let column = u32::try_from(slot).map_err(|_| missing)?;
             let (rows, values) = by_col.line_slices(column).ok_or(missing)?;
             priced += rows.len() as u64;
             let mut sum = 0.0;
             let mut hit = false;
             if use_rho_bits {
                 for (&row, &value) in rows.iter().zip(values) {
-                    let slot = row.slot();
+                    let row_slot = row.slot();
                     let active = rho_bits
-                        .get(slot >> 6)
-                        .is_some_and(|&w| ((w >> (slot & 63)) & 1) != 0);
+                        .get(row_slot >> 6)
+                        .is_some_and(|&w| ((w >> (row_slot & 63)) & 1) != 0);
                     if active
-                        && let Some(&rho) = rho_values.get(slot)
+                        && let Some(&rho) = rho_values.get(row_slot)
                         && rho != 0.0
                     {
                         sum += rho * value;
@@ -563,7 +640,7 @@ impl Workspace {
                 }
             }
             if hit && (sum.abs() >= policy::ZERO || sum.is_nan()) {
-                *row_values.get_mut(var.slot()).ok_or(missing)? = sum;
+                *row_values.get_mut(slot).ok_or(missing)? = sum;
                 row_index.push(var);
             }
         }
@@ -572,7 +649,8 @@ impl Workspace {
             priced += 1;
             let logical = scaling.logical_of(row).ok_or(missing)?;
             let slot = logical.slot();
-            if sides.get(slot).copied().unwrap_or(0) != 0 {
+            if sides.get(slot).copied().unwrap_or(0) != 0 && scope.allows(logical, structurals_u32)
+            {
                 let val = -rho;
                 if val.abs() >= policy::ZERO || val.is_nan() {
                     *row_values.get_mut(slot).ok_or(missing)? = val;
@@ -616,7 +694,7 @@ mod tests {
     use crate::scale;
     use crate::slot;
     use crate::sparse::scattered;
-    use crate::state;
+    use crate::state::{self, partition};
 
     #[test]
     fn price_rows_and_columns_match_bitwise_across_aspect_ratios_and_recover_sparse() {
@@ -678,7 +756,12 @@ mod tests {
 
             ws_row.price(&scaling, &st).unwrap();
             ws_col
-                .price_columns(&scaling, st.partition(), workspace::ColumnOutput::Listed)
+                .price_columns(
+                    &scaling,
+                    st.partition(),
+                    workspace::ColumnOutput::Listed,
+                    partition::ColumnScope::All,
+                )
                 .unwrap();
 
             let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();

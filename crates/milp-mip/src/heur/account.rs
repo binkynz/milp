@@ -470,7 +470,7 @@ impl LnsCostPrior {
     pub fn for_tree(setup_sub_ticks: u64, nnz: usize, search_metrics: &metrics::Metrics) -> Self {
         let lp_sub_ticks = search_metrics
             .lp_cost()
-            .cold_root_sub_ticks(nnz)
+            .effective_resolve_sub_ticks(nnz)
             .unwrap_or_else(|| search_metrics.phase_sub_ticks(metrics::Phase::RootLp));
         let dive_sub_ticks = search_metrics
             .phase_sub_ticks(metrics::Phase::NodeLp)

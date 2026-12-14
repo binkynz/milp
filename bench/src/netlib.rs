@@ -183,6 +183,7 @@ pub fn run_instance(
     let lp_method = match method_mode {
         crate::MethodMode::Dual => lp::LpMethod::Dual,
         crate::MethodMode::Primal => lp::LpMethod::Primal,
+        crate::MethodMode::Sifting => lp::LpMethod::Sifting,
         crate::MethodMode::Auto => lp::LpMethod::Auto,
     };
     let lp_opts = lp::LpOptions::new()

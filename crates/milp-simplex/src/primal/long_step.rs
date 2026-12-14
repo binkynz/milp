@@ -595,7 +595,13 @@ mod tests {
             ph.rebuild_from_primal(&model, &st, domain::Allowance::Loose(1e-7))
                 .unwrap()
         );
-        ph.price_phase1(&mut bs, &scaling, &mut st).unwrap();
+        ph.price_phase1(
+            &mut bs,
+            &scaling,
+            &mut st,
+            crate::state::partition::ColumnScope::All,
+        )
+        .unwrap();
 
         let x0_var: slot::Var = x0.into();
         bs.ftran_column(&scaling, x0_var).unwrap();

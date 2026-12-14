@@ -103,7 +103,9 @@ pub enum MethodMode {
     Dual,
     /// Primal simplex solver.
     Primal,
-    /// Automatic Dual/Primal selection.
+    /// Column sifting engine.
+    Sifting,
+    /// Automatic Dual/Primal/Sifting selection.
     Auto,
 }
 
@@ -177,7 +179,7 @@ pub struct RunExecArgs {
     /// LP matrix scaling mode for Netlib (`equilibrated` or `none`).
     #[arg(long, value_enum, default_value_t = ScaleMode::Equilibrated)]
     pub scale: ScaleMode,
-    /// LP simplex algorithm selector for Netlib (`dual`, `primal`, or `auto`).
+    /// LP simplex algorithm selector for Netlib (`dual`, `primal`, `sifting`, or `auto`).
     #[arg(long, value_enum, default_value_t = MethodMode::Dual)]
     pub method: MethodMode,
     /// Optional JSON settings file configuring solver options.

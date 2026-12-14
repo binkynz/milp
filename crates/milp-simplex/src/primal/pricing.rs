@@ -2,7 +2,7 @@
 //!
 //! Coordinates cyclic column selection with an O(1) bitmap tabu filter, bounded candidate
 //! shortlist cache, Bland anti-cycling fallback, optional column active-set masking
-//! (`ColumnFilter`), and delegation to [`weights::EdgeWeights`] for Steepest Edge / Devex scaling.
+//! (`partition::ColumnScope`), and delegation to [`weights::EdgeWeights`] for Steepest Edge / Devex scaling.
 //!
 //! # References
 //!
@@ -31,41 +31,6 @@ const MIN_SLICE_LEN: u32 = 256;
 
 /// Target number of segments (`n / 16`) per cyclic step on large models.
 const SLICE_DIVISOR: u32 = 16;
-
-/// Optional column subset restriction applied during primal pricing (supporting outer column sifting).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum ColumnFilter<'a> {
-    /// Price every eligible nonbasic structural column and row logical variable.
-    #[default]
-    All,
-    /// Price only variables allowed by `mask` (`slot >= structurals` logicals stay eligible when `mask`
-    /// has length equal to structural column count).
-    Active(&'a [bool]),
-}
-
-impl<'a> ColumnFilter<'a> {
-    #[inline]
-    pub(crate) fn from_slice(mask: Option<&'a [bool]>) -> ColumnFilter<'a> {
-        match mask {
-            Some(slice) => ColumnFilter::Active(slice),
-            None => ColumnFilter::All,
-        }
-    }
-
-    #[inline]
-    pub(crate) fn allows(self, var: slot::Var, structurals: u32) -> bool {
-        match self {
-            ColumnFilter::All => true,
-            ColumnFilter::Active(mask) => {
-                let slot = var.slot();
-                match mask.get(slot).copied() {
-                    Some(allowed) => allowed,
-                    None => slot >= structurals as usize,
-                }
-            }
-        }
-    }
-}
 
 /// Selected entering nonbasic variable with directional sign.
 #[derive(Clone, Copy, Debug)]
@@ -244,21 +209,26 @@ impl Pricing {
         }
     }
 
-    /// Seeds initial column edge weights from scaling column norms (for slack/cold starts) or
-    /// unit Devex reference weights when Devex is active.
-    pub(crate) fn seed_weights(
+    /// Seeds initial column edge weights from scaling column norms or unit Devex reference weights
+    /// restricted to `scope`.
+    pub(crate) fn seed_weights_scoped(
         &mut self,
         scaling: &scale::Scaling,
         state: &state::State,
+        scope: partition::ColumnScope<'_>,
     ) -> Result<(), session::InvariantError> {
         let vars = state.partition().vars();
         self.shortlist.clear();
         self.shortlist_age = 0;
         self.clear_tabu_cols();
         self.reset_sweep(vars);
-        let ops = self.weights.seed_weights(scaling, state)?;
+        let ops = self.weights.seed_weights_scoped(scaling, state, scope)?;
         self.scans.record(ops);
         Ok(())
+    }
+
+    pub(crate) fn admit_column(&mut self, var: slot::Var, norm_sq: f64) {
+        self.weights.admit_column(var, norm_sq);
     }
 
     /// Selects an improving entering nonbasic candidate using deterministic segmented cyclic
@@ -267,7 +237,7 @@ impl Pricing {
     pub(crate) fn pick_entering(
         &mut self,
         env: PickEnv<'_>,
-        filter: ColumnFilter<'_>,
+        scope: partition::ColumnScope<'_>,
         clock: &mut clock::DetClock,
         mut poll_budget: impl FnMut(&mut clock::DetClock) -> bool,
     ) -> Result<PickOutcome, session::InvariantError> {
@@ -275,12 +245,13 @@ impl Pricing {
             at: "primal_pricing::pick_entering",
         };
         let total_vars = env.state.partition().vars();
-        if total_vars == 0 {
+        let scope_len = scope.candidate_len(total_vars, env.structurals);
+        if total_vars == 0 || scope_len == 0 {
             return Ok(PickOutcome::Optimal);
         }
 
         if env.polish == ratio::PolishMode::BlandStrict {
-            return self.pick_bland(env, filter, clock, &mut poll_budget);
+            return self.pick_bland(env, scope, clock, &mut poll_budget);
         }
 
         let domain = env.state.domain();
@@ -309,7 +280,7 @@ impl Pricing {
 
         for &var in &self.shortlist {
             self.scans.record(1);
-            if !filter.allows(var, env.structurals) || self.is_tabu_col(var) {
+            if !scope.allows(var, env.structurals) || self.is_tabu_col(var) {
                 continue;
             }
             if let Some((cand, score)) = score_candidate(var, &table, env.dual_tol)? {
@@ -334,20 +305,27 @@ impl Pricing {
         }
         self.shortlist_age = 0;
 
-        let slice_len = ((total_vars.saturating_add(SLICE_DIVISOR - 1)) / SLICE_DIVISOR)
+        if self.sweep_remaining > scope_len {
+            self.sweep_remaining = scope_len;
+        }
+        if self.cursor >= scope_len {
+            self.cursor %= scope_len;
+        }
+
+        let slice_len = ((scope_len.saturating_add(SLICE_DIVISOR - 1)) / SLICE_DIVISOR)
             .max(MIN_SLICE_LEN)
-            .min(total_vars);
+            .min(scope_len);
 
         while self.sweep_remaining > 0 {
             let chunk = self.sweep_remaining.min(slice_len);
             for _ in 0..chunk {
                 let slot = self.cursor;
-                self.cursor = if slot + 1 >= total_vars { 0 } else { slot + 1 };
+                self.cursor = if slot + 1 >= scope_len { 0 } else { slot + 1 };
                 self.sweep_remaining = self.sweep_remaining.saturating_sub(1);
                 self.scans.record(1);
 
-                let var = slot::Var::from_slot(slot);
-                if !filter.allows(var, env.structurals) || self.is_tabu_col(var) {
+                let var = scope.candidate_var(slot, env.structurals).ok_or(missing)?;
+                if !scope.allows(var, env.structurals) || self.is_tabu_col(var) {
                     continue;
                 }
                 if let Some((cand, score)) = score_candidate(var, &table, env.dual_tol)? {
@@ -363,7 +341,7 @@ impl Pricing {
             }
 
             // Record completed slice scans onto DetClock before checking budget so QuantizedCap
-            // triggers mid-sweep rather than after scanning all `0..total_vars`.
+            // triggers mid-sweep rather than after scanning all `0..scope_len`.
             self.scans.flush_to_clock(clock);
             if let Some((winner, _)) = best {
                 self.sync_shortlist(&refreshed, refreshed_len);
@@ -386,7 +364,7 @@ impl Pricing {
     fn pick_bland(
         &mut self,
         env: PickEnv<'_>,
-        filter: ColumnFilter<'_>,
+        scope: partition::ColumnScope<'_>,
         clock: &mut clock::DetClock,
         poll_budget: &mut impl FnMut(&mut clock::DetClock) -> bool,
     ) -> Result<PickOutcome, session::InvariantError> {
@@ -394,6 +372,7 @@ impl Pricing {
             at: "primal_pricing::pick_bland",
         };
         let total_vars = env.state.partition().vars();
+        let scope_len = scope.candidate_len(total_vars, env.structurals);
         let domain = env.state.domain();
         let table = ScoreTable {
             state: env.state,
@@ -413,11 +392,11 @@ impl Pricing {
         }
 
         let mut scanned_slice = 0_u32;
-        for slot in 0..total_vars {
+        for pos in 0..scope_len {
             self.scans.record(1);
             scanned_slice = scanned_slice.saturating_add(1);
-            let var = slot::Var::from_slot(slot);
-            if !filter.allows(var, env.structurals) || self.is_tabu_col(var) {
+            let var = scope.candidate_var(pos, env.structurals).ok_or(missing)?;
+            if !scope.allows(var, env.structurals) || self.is_tabu_col(var) {
                 if scanned_slice >= MIN_SLICE_LEN {
                     scanned_slice = 0;
                     self.scans.flush_to_clock(clock);
@@ -444,34 +423,38 @@ impl Pricing {
     }
 
     /// Updates PSE or Devex column weights immediately BEFORE LU eta update while `basis`
-    /// still holds `B_old` (`workspace.column()` = `alpha`, `workspace.row()` = `v_N`).
-    pub(crate) fn update_after_pivot(
+    /// still holds `B_old` (`workspace.column()` = `alpha`, `workspace.row()` = `v_N`), confined
+    /// to `scope`.
+    pub(crate) fn update_after_pivot_scoped(
         &mut self,
         basis: &mut basis::Basis,
         scaling: &scale::Scaling,
         state: &state::State,
         entering: slot::Var,
         leaving: (slot::Position, slot::Var, f64),
+        scope: partition::ColumnScope<'_>,
     ) -> Result<(), session::InvariantError> {
         let scans = self
             .weights
-            .update_after_pivot(basis, scaling, state, entering, leaving)?;
+            .update_after_pivot_scoped(basis, scaling, state, entering, leaving, scope)?;
         self.scans.record(scans);
         self.reset_sweep(state.partition().vars());
         Ok(())
     }
 
-    /// Evaluates adaptive crossover switching between Steepest Edge and Devex across interval boundaries.
-    pub(crate) fn observe_crossover_step(
+    /// Evaluates adaptive crossover switching between Steepest Edge and Devex across interval
+    /// boundaries, keeping Devex resets restricted to `scope`.
+    pub(crate) fn observe_crossover_step_scoped(
         &mut self,
         scaling: &scale::Scaling,
         state: &state::State,
         step_class: ratio::StepClass,
         boundary: StepBoundary,
+        scope: partition::ColumnScope<'_>,
     ) -> Result<(), session::InvariantError> {
         let scans = self
             .weights
-            .observe_crossover_step(scaling, state, step_class, boundary)?;
+            .observe_crossover_step_scoped(scaling, state, step_class, boundary, scope)?;
         self.scans.record(scans);
         Ok(())
     }
@@ -673,7 +656,8 @@ mod tests {
         bs.recompute_primals(&scaling, &mut st).unwrap();
         let _ = bs.recompute_duals(&mut st, &scaling).unwrap();
 
-        pr.seed_weights(&scaling, &st).unwrap();
+        pr.seed_weights_scoped(&scaling, &st, partition::ColumnScope::All)
+            .unwrap();
         let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
 
         // Mask out x2 so only x0 or x1 can be chosen.
@@ -687,7 +671,7 @@ mod tests {
                     polish: ratio::PolishMode::Standard,
                     retry_guard: None,
                 },
-                pricing::ColumnFilter::Active(&mask),
+                partition::ColumnScope::Mask(&mask),
                 &mut clk,
                 |_| false,
             )
@@ -717,12 +701,13 @@ mod tests {
             st.step_duals_primal(theta_d, ws.rho(), ws.row(), (entering.var, leaving))
                 .unwrap();
         }
-        pr.update_after_pivot(
+        pr.update_after_pivot_scoped(
             &mut bs,
             &scaling,
             &st,
             entering.var,
             (pos0, leaving, alpha_p),
+            partition::ColumnScope::All,
         )
         .unwrap();
         let _ = bs.primal_exchange(pos0, entering.var).unwrap();
@@ -793,7 +778,7 @@ mod tests {
                     polish: ratio::PolishMode::Standard,
                     retry_guard: None,
                 },
-                pricing::ColumnFilter::All,
+                partition::ColumnScope::All,
                 frame.clock_mut(),
                 |c| c.is_frame_expired(),
             )
@@ -833,7 +818,7 @@ mod tests {
                     polish: ratio::PolishMode::Standard,
                     retry_guard: None,
                 },
-                pricing::ColumnFilter::All,
+                partition::ColumnScope::All,
                 &mut clk,
                 |_| false,
             )
@@ -855,7 +840,7 @@ mod tests {
                     polish: ratio::PolishMode::Standard,
                     retry_guard: None,
                 },
-                pricing::ColumnFilter::All,
+                partition::ColumnScope::All,
                 &mut clk,
                 |_| false,
             )

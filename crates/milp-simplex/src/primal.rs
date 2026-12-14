@@ -5,7 +5,7 @@
 //! optimization with Steepest-Edge / Devex pricing (`pricing`, `ratio`), deterministic
 //! anti-degeneracy perturbation (`perturbation`), Zobrist cycle guard with bounded Bland bursts,
 //! unperturbed polish (`acceptance`), chunked `DetClock` resumption, and optional active-column
-//! masking (`ColumnFilter`).
+//! column subset masking (`partition::ColumnScope`) for outer sifting.
 //!
 //! # References
 //!
@@ -33,7 +33,7 @@ use crate::counter::{self, diagnostics as counter_diag};
 use crate::dual::{self, iteration as dual_iter};
 use crate::factor::policy as factor_policy;
 use crate::model;
-use crate::state::{self, domain};
+use crate::state::{self, domain, partition};
 use crate::{policy, scale, session, slot, solve};
 
 pub(super) const BLAND_BURST_LEN: u32 = 32;
@@ -170,6 +170,10 @@ impl Primal {
         self.copied = 0;
     }
 
+    pub(crate) fn take_copied(&mut self) -> u64 {
+        std::mem::take(&mut self.copied)
+    }
+
     pub(crate) fn settle_copied(&mut self, clock: &mut clock::DetClock) {
         let copied = std::mem::take(&mut self.copied);
         if copied > 0 {
@@ -278,6 +282,34 @@ impl Primal {
         env: RunEnv<'_>,
         clock: &mut clock::DetClock,
     ) -> Result<dual::StartOutcome, session::InvariantError> {
+        self.start_scoped(basis, state, env, partition::ColumnScope::All, clock)
+    }
+
+    /// Initializes primal basis, weights, primal iterate, and initial Phase I/II duals restricted
+    /// to `scope` so working-set sifting startup avoids scanning inactive columns.
+    pub(crate) fn start_scoped(
+        &mut self,
+        basis: &mut basis::Basis,
+        state: &mut state::State,
+        mut env: RunEnv<'_>,
+        scope: partition::ColumnScope<'_>,
+        clock: &mut clock::DetClock,
+    ) -> Result<dual::StartOutcome, session::InvariantError> {
+        let factor_out = self.start_factor_only(basis, state, &mut env, clock)?;
+        if factor_out != dual::StartOutcome::Started {
+            return Ok(factor_out);
+        }
+        self.start_populate_scoped(basis, state, env, scope, clock)
+    }
+
+    /// Runs initial LU basis factorization for primal start before seeding edge weights and duals.
+    pub(crate) fn start_factor_only(
+        &mut self,
+        basis: &mut basis::Basis,
+        state: &mut state::State,
+        env: &mut RunEnv<'_>,
+        clock: &mut clock::DetClock,
+    ) -> Result<dual::StartOutcome, session::InvariantError> {
         self.settle_copied(clock);
         if cancelled(env.cancel) {
             return Ok(dual::StartOutcome::Cancelled);
@@ -310,13 +342,38 @@ impl Primal {
                 return Ok(dual::StartOutcome::Budget);
             }
         }
+        Ok(dual::StartOutcome::Started)
+    }
 
+    /// Populates edge weights, primal iterate, and initial Phase I/II duals restricted to `scope`
+    /// once `basis` is factored.
+    pub(crate) fn start_populate_scoped(
+        &mut self,
+        basis: &mut basis::Basis,
+        state: &mut state::State,
+        env: RunEnv<'_>,
+        scope: partition::ColumnScope<'_>,
+        clock: &mut clock::DetClock,
+    ) -> Result<dual::StartOutcome, session::InvariantError> {
         basis.recovery_mut().begin(state.partition());
-        self.pricing.seed_weights(env.scaling, state)?;
+        self.pricing
+            .seed_weights_scoped(env.scaling, state, scope)?;
+        self.flush_touched_to_clock(basis, clock);
+        let _ = self.budget.poll_clock(clock);
+        if clock.is_frame_expired() {
+            basis.distrust();
+            return Ok(dual::StartOutcome::Budget);
+        }
         state.restore_costs();
         basis.recompute_primals(env.scaling, state)?;
         if basis.tolerances().numerical.feasibility.primal <= 1e-10 {
             basis.refine_primals(env.scaling, state)?;
+        }
+        self.flush_touched_to_clock(basis, clock);
+        let _ = self.budget.poll_clock(clock);
+        if clock.is_frame_expired() {
+            basis.distrust();
+            return Ok(dual::StartOutcome::Budget);
         }
 
         let allowance = self
@@ -326,9 +383,15 @@ impl Primal {
             .phase
             .rebuild_from_primal(env.model, state, allowance)?;
         if in_phase1 {
-            self.phase.price_phase1(basis, env.scaling, state)?;
+            self.phase.price_phase1(basis, env.scaling, state, scope)?;
         } else {
-            let _ = basis.recompute_duals(state, env.scaling)?;
+            let _ = basis.recompute_duals_scoped(state, env.scaling, scope)?;
+            self.flush_touched_to_clock(basis, clock);
+            let _ = self.budget.poll_clock(clock);
+            if clock.is_frame_expired() {
+                basis.distrust();
+                return Ok(dual::StartOutcome::Budget);
+            }
             let primal_tol = basis.tolerances().numerical.feasibility.primal;
             if self
                 .perturbation
@@ -358,20 +421,18 @@ impl Primal {
         self.iterate_filtered(basis, state, env, None, clock)
     }
 
-    /// Runs primal simplex iterations optionally restricted to active structural columns in
-    /// `active_mask` (supports outer column sifting without duplicating pricing or ratio logic).
-    pub(crate) fn iterate_filtered(
+    /// Runs primal simplex iterations restricted to an explicit [`partition::ColumnScope`].
+    pub(crate) fn iterate_scoped(
         &mut self,
         basis: &mut basis::Basis,
         state: &mut state::State,
         env: RunEnv<'_>,
-        active_mask: Option<&[bool]>,
+        scope: partition::ColumnScope<'_>,
         clock: &mut clock::DetClock,
     ) -> Result<dual_iter::Exit, session::InvariantError> {
-        let filter = pricing::ColumnFilter::from_slice(active_mask);
         let before = env.counters.pivots;
         let mut env = env;
-        let exit = self.pivots(basis, state, &mut env, filter, clock)?;
+        let exit = self.pivots(basis, state, &mut env, scope, clock)?;
         self.retry = self
             .retry
             .pivoted(env.counters.pivots.saturating_sub(before));
@@ -383,6 +444,74 @@ impl Primal {
             basis.distrust();
         }
         Ok(exit)
+    }
+
+    /// Runs primal simplex iterations optionally restricted to active structural columns in
+    /// `active_mask` (supports outer column sifting without duplicating pricing or ratio logic).
+    pub(crate) fn iterate_filtered(
+        &mut self,
+        basis: &mut basis::Basis,
+        state: &mut state::State,
+        env: RunEnv<'_>,
+        active_mask: Option<&[bool]>,
+        clock: &mut clock::DetClock,
+    ) -> Result<dual_iter::Exit, session::InvariantError> {
+        let scope = partition::ColumnScope::from_mask(active_mask);
+        self.iterate_scoped(basis, state, env, scope, clock)
+    }
+
+    /// Registers a newly admitted sifting column's edge weight cleanly without resetting existing
+    /// working-set weights.
+    pub(crate) fn admit_sifted_column(&mut self, var: slot::Var, norm_sq: f64) {
+        self.pricing.admit_column(var, norm_sq);
+    }
+
+    /// Invalidates cached primal shortlist candidates and resets cyclic pricing sweep for `vars`.
+    pub(crate) fn reset_sifting_pricing(&mut self, vars: u32) {
+        self.pricing.invalidate_shortlist(vars);
+    }
+
+    /// Returns current primal simplex phase (`PhaseI` or `PhaseII`).
+    pub(crate) fn phase_mode(&self) -> phase::PhaseMode {
+        self.phase.mode()
+    }
+
+    /// Forces localized Phase II cost/RHS perturbation onto primal state and recomputes duals for
+    /// `scope` when an outer sifting round stagnates degenerately.
+    pub(crate) fn force_localized_perturbation(
+        &mut self,
+        basis: &mut basis::Basis,
+        state: &mut state::State,
+        env: RunEnv<'_>,
+        scope: partition::ColumnScope<'_>,
+        clock: &mut clock::DetClock,
+    ) -> Result<(), session::InvariantError> {
+        if self.phase.mode() == phase::PhaseMode::PhaseII && !self.perturbation.is_active() {
+            self.perturbation
+                .apply_phase2(env.model, env.scaling, state, basis, clock)?;
+            let _ = basis.recompute_duals_scoped(state, env.scaling, scope)?;
+        }
+        Ok(())
+    }
+
+    /// Records external scan work from outer sifting onto [`DetClock`] and checks budget expiry.
+    pub(crate) fn record_external_scan_poll(
+        &mut self,
+        basis: &mut basis::Basis,
+        ops: u64,
+        clock: &mut clock::DetClock,
+    ) -> bool {
+        self.pricing.record_external_scans(ops, clock);
+        self.flush_touched_to_clock(basis, clock);
+        self.budget.poll_clock(clock)
+    }
+
+    /// Re-computes `B^{-T} w_B` into `basis.workspace().rho()` for Farkas ray certification.
+    pub(crate) fn prepare_farkas_ray(
+        &mut self,
+        basis: &mut basis::Basis,
+    ) -> Result<bool, session::InvariantError> {
+        self.phase.prepare_farkas_ray(basis)
     }
 
     pub(crate) fn leave(
@@ -480,7 +609,12 @@ impl Primal {
                     .phase
                     .rebuild_from_primal(env.model, state, allowance)?
                 {
-                    self.phase.price_phase1(basis, env.scaling, state)?;
+                    self.phase.price_phase1(
+                        basis,
+                        env.scaling,
+                        state,
+                        partition::ColumnScope::All,
+                    )?;
                     self.pricing.invalidate_shortlist(vars);
                     self.bland_remaining = BLAND_BURST_LEN;
                     return Ok(verification::Settlement::Continue);
@@ -596,7 +730,8 @@ impl Primal {
             .phase
             .rebuild_from_primal(env.model, state, allowance)?
         {
-            self.phase.price_phase1(basis, env.scaling, state)?;
+            self.phase
+                .price_phase1(basis, env.scaling, state, partition::ColumnScope::All)?;
             self.bland_remaining = BLAND_BURST_LEN;
         }
         self.pricing.invalidate_shortlist(vars);
@@ -651,9 +786,15 @@ impl Primal {
                         counters,
                         cancel,
                     };
-                    self.handoff_to_phase2(basis, state, &run_env, clock)?;
+                    self.handoff_to_phase2(
+                        basis,
+                        state,
+                        (&run_env, partition::ColumnScope::All),
+                        clock,
+                    )?;
                 } else {
-                    self.phase.price_phase1(basis, scaling, state)?;
+                    self.phase
+                        .price_phase1(basis, scaling, state, partition::ColumnScope::All)?;
                 }
                 self.pricing.invalidate_shortlist(vars);
                 self.bland_remaining = BLAND_BURST_LEN;

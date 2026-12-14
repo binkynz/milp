@@ -17,7 +17,7 @@ use crate::factor::route;
 use crate::index::{self, Key as _};
 use crate::model::{self, column};
 use crate::sparse::scattered;
-use crate::state::{self, domain};
+use crate::state::{self, domain, partition};
 use crate::{scale, session, slot};
 
 const ABSENT: u32 = u32::MAX;
@@ -227,12 +227,14 @@ impl PhaseState {
         Ok(has_infeasible)
     }
 
-    /// Computes exact Phase I dual vector `y^I = B^{-T} w_B` and nonbasic reduced costs `d_N^I`.
+    /// Computes exact Phase I dual vector `y^I = B^{-T} w_B` and nonbasic reduced costs `d_N^I`
+    /// over `scope`.
     pub(crate) fn price_phase1(
         &mut self,
         basis: &mut basis::Basis,
         scaling: &scale::Scaling,
         state: &mut state::State,
+        scope: partition::ColumnScope<'_>,
     ) -> Result<f64, session::InvariantError> {
         if self.infeasible.is_empty() {
             self.mode = PhaseMode::PhaseII;
@@ -240,20 +242,25 @@ impl PhaseState {
         }
         self.sync_w_rhs()?;
         basis.btran_rhs(&self.w_rhs, route::Purpose::Dual)?;
-        let (residual, scan_ops) =
-            state.load_phase1_duals(basis.workspace().rho(), scaling, self.weights.values())?;
+        let (residual, scan_ops) = state.load_phase1_duals_scoped(
+            basis.workspace().rho(),
+            scaling,
+            self.weights.values(),
+            scope,
+        )?;
         self.scan_work = self.scan_work.saturating_add(scan_ops);
         Ok(residual)
     }
 
     /// Updates affected basic `ViolateState` entries after a pivot or bound flip and shifts
-    /// `y^I, d_N^I` incrementally via hypersparse `B^{-T} dw_B` without rescanning all columns.
-    /// Returns `true` when zero infeasibilities remain and Phase I completes.
+    /// `y^I, d_N^I` incrementally via hypersparse `B^{-T} dw_B` within `scope` without rescanning
+    /// inactive columns. Returns `true` when zero infeasibilities remain and Phase I completes.
     pub(crate) fn update_after_step(
         &mut self,
         basis: &mut basis::Basis,
         state: &mut state::State,
         update: StepUpdate<'_>,
+        scope: partition::ColumnScope<'_>,
     ) -> Result<bool, session::InvariantError> {
         let missing = session::InvariantError {
             at: "primal_phase::update_after_step",
@@ -305,7 +312,7 @@ impl PhaseState {
         self.dw_rhs.tidy();
         if !self.dw_rhs.keys_slice().is_empty() {
             basis.btran_rhs(&self.dw_rhs, route::Purpose::Dual)?;
-            basis.price_indexed(update.scaling, state)?;
+            basis.price_indexed_scoped(update.scaling, state, scope)?;
             let ws = basis.workspace();
             state.shift_duals_primal(ws.rho(), ws.row())?;
             self.dw_rhs.clear();
@@ -415,7 +422,7 @@ mod tests {
     use crate::index::Key as _;
     use crate::model::{builder, column, fixture, row};
     use crate::primal::{acceptance, phase, pricing};
-    use crate::state::domain;
+    use crate::state::{domain, partition};
     use crate::{basis, counter, policy, scale, slot, state};
 
     #[test]
@@ -460,7 +467,8 @@ mod tests {
         assert_eq!(ph.state_at(pos0), Some(phase::ViolateState::BelowLower));
         assert_eq!(ph.state_at(pos1), Some(phase::ViolateState::Feasible));
 
-        ph.price_phase1(&mut bs, &scaling, &mut st).unwrap();
+        ph.price_phase1(&mut bs, &scaling, &mut st, partition::ColumnScope::All)
+            .unwrap();
         let s0_var = st.partition().basic_at(pos0).unwrap();
         let (s0_low, _) = st.domain().get(s0_var).unwrap();
         let expected_gap = (s0_low - st.primal().value(s0_var).unwrap()).max(0.0);
@@ -507,6 +515,7 @@ mod tests {
                     touched: &[],
                     exchanged: Some((pos1, s1_var, x0_var, 0.0, 1.0)),
                 },
+                partition::ColumnScope::All,
             )
             .unwrap()
         );

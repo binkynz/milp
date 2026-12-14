@@ -523,32 +523,44 @@ impl State {
     }
 
     // Returns the dual residual.
+    #[cfg(test)]
     pub(crate) fn load_duals(
         &mut self,
         solved: &scattered::Scattered<slot::Row>,
         scaling: &scale::Scaling,
     ) -> Result<f64, session::InvariantError> {
-        self.price
-            .load(solved, scaling, &self.costs, &self.partition)
+        self.load_duals_scoped(solved, scaling, partition::ColumnScope::All)
     }
 
-    pub(crate) fn load_duals_compensated(
+    pub(crate) fn load_duals_scoped(
         &mut self,
         solved: &scattered::Scattered<slot::Row>,
         scaling: &scale::Scaling,
-    ) -> Result<(f64, f64), session::InvariantError> {
+        scope: partition::ColumnScope<'_>,
+    ) -> Result<f64, session::InvariantError> {
         self.price
-            .load_compensated(solved, scaling, &self.costs, &self.partition)
+            .load_scoped(solved, scaling, &self.costs, &self.partition, scope)
     }
 
-    pub(crate) fn load_phase1_duals(
+    pub(crate) fn load_duals_compensated_scoped(
+        &mut self,
+        solved: &scattered::Scattered<slot::Row>,
+        scaling: &scale::Scaling,
+        scope: partition::ColumnScope<'_>,
+    ) -> Result<(f64, f64), session::InvariantError> {
+        self.price
+            .load_compensated_scoped(solved, scaling, &self.costs, &self.partition, scope)
+    }
+
+    pub(crate) fn load_phase1_duals_scoped(
         &mut self,
         solved: &scattered::Scattered<slot::Row>,
         scaling: &scale::Scaling,
         w_basic: &[f64],
+        scope: partition::ColumnScope<'_>,
     ) -> Result<(f64, u64), session::InvariantError> {
         self.price
-            .load_phase1(solved, scaling, w_basic, &self.partition)
+            .load_phase1_scoped(solved, scaling, w_basic, &self.partition, scope)
     }
 
     pub(crate) fn set_reduced(
@@ -565,6 +577,13 @@ impl State {
         delta: f64,
     ) -> Result<(), session::InvariantError> {
         self.price.add_dual(row, delta)
+    }
+
+    pub(crate) fn copy_duals_from_slice(
+        &mut self,
+        values: &[f64],
+    ) -> Result<(), session::InvariantError> {
+        self.price.copy_duals_from_slice(values)
     }
 
     pub(crate) fn perturb(

@@ -2,6 +2,7 @@
 //!
 //! Assemble the stateful dual simplex Engine around its model, scaling, iterate, dual solver, proofs, history, and deterministic counters, because keeping lifecycle state and cross-cutting accessors in one root module lets private submodules share invariants cleanly.
 
+mod auto;
 pub mod basis;
 pub mod solve;
 #[cfg(test)]
@@ -16,21 +17,19 @@ use crate::basis::{self as shared_basis, workspace};
 use crate::bound::proof;
 use crate::cert as certificate;
 use crate::counter::{self, diagnostics as counter_diag};
-use crate::dual;
-use crate::index::Key as _;
 use crate::model::{self, row};
-use crate::primal::{self, phase as primal_phase};
 use crate::session::basis::{crossover, hold};
 use crate::session::rowset::cut;
 use crate::session::solve::{root, run};
-use crate::{policy, scale, slot, state};
+use crate::{dual, policy, primal, scale, sifting, slot, state};
 
-/// Which simplex engine (`Dual` or `Primal`) executes or most recently executed a solve.
+/// Which simplex engine (`Dual`, `Primal`, or `Sifting`) executes or most recently executed a solve.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum ActiveEngine {
     #[default]
     Dual,
     Primal,
+    Sifting,
 }
 
 impl ActiveEngine {
@@ -38,7 +37,7 @@ impl ActiveEngine {
     pub(crate) const fn other(self) -> ActiveEngine {
         match self {
             ActiveEngine::Dual => ActiveEngine::Primal,
-            ActiveEngine::Primal => ActiveEngine::Dual,
+            ActiveEngine::Primal | ActiveEngine::Sifting => ActiveEngine::Dual,
         }
     }
 }
@@ -76,6 +75,7 @@ pub struct Session {
     basis: shared_basis::Basis,
     dual: dual::Dual,
     primal: primal::Primal,
+    sifting: sifting::Sifting,
     last_engine: ActiveEngine,
     proofs: Proofs,
     history: History,
@@ -148,14 +148,29 @@ impl Session {
     /// to [`policy::Method::Primal`], repositions non-steered finite nonbasic variables closer to
     /// `0` for an efficient Phase I start.
     pub fn set_method(&mut self, method: policy::Method) {
+        let owed = self.dual.take_copied().max(self.primal.take_copied());
         self.spec.settings.method = method;
-        if method == policy::Method::Primal
+        if owed > 0 {
+            self.owe_copied_for_method(owed);
+        }
+        if matches!(method, policy::Method::Primal | policy::Method::Sifting)
             && self.stats.counters.solves == 0
             && self.history.continuation == run::Continuation::Fresh
             && self.basis.inverse().status() == shared_basis::inverse::Status::Unfactored
         {
             self.state
                 .reposition_for_primal_cold(self.spec.problem.model());
+        }
+    }
+
+    /// Returns the deterministic pricing-baseline multiplier (`>= 1.0`) projecting a sifted
+    /// solve's reduced work onto an equivalent full-matrix resolve cost baseline (`1.0` when direct).
+    #[must_use]
+    pub fn last_solve_baseline_scale(&self) -> f64 {
+        if self.last_engine == ActiveEngine::Sifting {
+            self.sifting.baseline_scale()
+        } else {
+            1.0
         }
     }
 
@@ -188,8 +203,10 @@ impl Session {
     /// Records on `clock` the copies a hold, resume, load or renewal owes, which the next solve
     /// would otherwise pay.
     pub fn settle_copies(&mut self, clock: &mut clock::DetClock) {
-        self.dual.settle_copied(clock);
-        self.primal.settle_copied(clock);
+        let owed = self.dual.take_copied().max(self.primal.take_copied());
+        if owed > 0 {
+            clock.record(clock::CounterFamily::Engine, owed);
+        }
     }
 
     /// Captures an opaque [`crossover::CrossoverSnapshot`] of the engine's adaptive crossover
@@ -233,17 +250,25 @@ impl Session {
         self.last_engine
     }
 
-    pub(crate) fn last_optimum(&self) -> dual::Optimum {
+    pub(crate) fn effective_last_engine(&self) -> ActiveEngine {
         match self.last_engine {
+            ActiveEngine::Dual => ActiveEngine::Dual,
+            ActiveEngine::Primal => ActiveEngine::Primal,
+            ActiveEngine::Sifting => self.sifting.terminal_family(),
+        }
+    }
+
+    pub(crate) fn last_optimum(&self) -> dual::Optimum {
+        match self.effective_last_engine() {
             ActiveEngine::Dual => self.dual.optimum(),
-            ActiveEngine::Primal => self.primal.optimum(),
+            ActiveEngine::Primal | ActiveEngine::Sifting => self.primal.optimum(),
         }
     }
 
     pub(crate) fn last_vertex_confirmation(&self) -> crate::solve::solution::VertexConfirmation {
-        match self.last_engine {
+        match self.effective_last_engine() {
             ActiveEngine::Dual => self.dual.vertex_confirmation(),
-            ActiveEngine::Primal => self.primal.vertex_confirmation(),
+            ActiveEngine::Primal | ActiveEngine::Sifting => self.primal.vertex_confirmation(),
         }
     }
 
@@ -251,15 +276,18 @@ impl Session {
         &self,
         binding: certificate::Binding,
     ) -> Option<milp_exact::value::Value> {
-        match self.last_engine {
+        match self.effective_last_engine() {
             ActiveEngine::Dual => self.dual.held(binding),
-            ActiveEngine::Primal => self.primal.held(binding),
+            ActiveEngine::Primal | ActiveEngine::Sifting => self.primal.held(binding),
         }
     }
 
     pub(crate) fn conclude_all(&mut self, optimum: dual::Optimum) {
         self.dual.conclude(optimum);
         self.primal.conclude(optimum);
+        if optimum == dual::Optimum::Lost {
+            self.sifting.invalidate_stage();
+        }
     }
 
     #[cfg(test)]
@@ -271,145 +299,19 @@ impl Session {
         &self,
         clock: &mut clock::DetClock,
     ) -> Result<ActiveEngine, InvariantError> {
-        match self.spec.settings.method {
-            policy::Method::Dual => Ok(ActiveEngine::Dual),
-            policy::Method::Primal => Ok(ActiveEngine::Primal),
-            policy::Method::Auto => {
-                if self.history.continuation == run::Continuation::Continuing {
-                    return Ok(self.last_engine);
-                }
-                let model = self.spec.problem.model();
-                let rows = model.rows();
-                let cols = model.columns();
-                let vars = self.state.partition().vars();
-                let tolerances = self.basis.tolerances();
-                let primal_tol = tolerances.numerical.feasibility.primal;
-                let dual_tol = tolerances.numerical.feasibility.dual;
-
-                if self.basis.inverse().status() == shared_basis::inverse::Status::Factored {
-                    let allowance = crate::state::domain::Allowance::Loose(primal_tol);
-                    let mut primal_infeas: u64 = u64::from(self.state.moved().has_nonbasics());
-                    for r_slot in 0..rows {
-                        let pos = crate::index::Key::from_slot(r_slot);
-                        let basic = self.state.partition().basic_at(pos)?;
-                        if primal_phase::classify_variable(model, &self.state, basic, allowance)?
-                            != primal_phase::ViolateState::Feasible
-                        {
-                            primal_infeas = primal_infeas.saturating_add(1);
-                        }
-                    }
-                    let mut dual_infeas: u64 = 0;
-                    let sides = self.state.partition().side_slice();
-                    let reduced = self.state.price().reduced_slice();
-                    let domain = self.state.domain();
-                    let (fixed, fixed_count) = domain.fixed_bitmap();
-                    let primals = self.state.primal().values();
-                    for v_slot in 0..vars {
-                        let side = sides.get(v_slot as usize).copied().unwrap_or(0);
-                        if side == 0 {
-                            continue;
-                        }
-                        if fixed_count > 0 && fixed.contains(v_slot) {
-                            continue;
-                        }
-                        let var = slot::Var::from_slot(v_slot);
-                        let d = reduced.get(v_slot as usize).copied().unwrap_or(0.0);
-                        let x = primals.get(v_slot as usize).copied().unwrap_or(0.0);
-                        let viol = if domain.is_free_interior(var, x) {
-                            d.abs()
-                        } else {
-                            -f64::from(side) * d
-                        };
-                        if !d.is_finite() || viol > dual_tol {
-                            dual_infeas = dual_infeas.saturating_add(1);
-                        }
-                    }
-                    clock.record(
-                        clock::CounterFamily::Scan,
-                        u64::from(rows).saturating_add(u64::from(vars)),
-                    );
-
-                    if primal_infeas == 0 && dual_infeas > 0 {
-                        return Ok(ActiveEngine::Primal);
-                    }
-                    if dual_infeas == 0 && primal_infeas > 0 {
-                        return Ok(ActiveEngine::Dual);
-                    }
-                    if primal_infeas == 0 && dual_infeas == 0 {
-                        return Ok(self.last_engine);
-                    }
-                    if self.spec.settings.warm_method == policy::WarmMethod::PreferDualOnWarm
-                        && self.stats.counters.solves > 0
-                    {
-                        return Ok(ActiveEngine::Dual);
-                    }
-                    let rows_f = f64::from(rows) + 1.0;
-                    let cols_f = f64::from(cols) + 1.0;
-                    let s_dual = (1.0 + dual_infeas as f64) * (1.0 + rows_f / cols_f);
-                    let s_primal = (1.0 + primal_infeas as f64) * (1.0 + cols_f / rows_f);
-                    return Ok(if s_primal < s_dual {
-                        ActiveEngine::Primal
-                    } else {
-                        ActiveEngine::Dual
-                    });
-                }
-
-                // Cold or freshly loaded unfactored basis: evaluate continuous structural + initial score.
-                let mut init_primal: u64 = 0;
-                for r_slot in 0..rows {
-                    let row_id = crate::index::Key::from_slot(r_slot);
-                    let var = slot::Var::from_slot(cols.saturating_add(r_slot));
-                    if self.state.partition().is_basic(var).unwrap_or(false)
-                        && let Some(range) = model.ranges().get(row_id)
-                    {
-                        let bounds = range.bounds();
-                        let st = range.steering();
-                        if (!st.lower.is_steering() && bounds.lower() > 0)
-                            || (!st.upper.is_steering() && bounds.upper() < 0)
-                        {
-                            init_primal = init_primal.saturating_add(1);
-                        }
-                    }
-                }
-                let mut init_dual: u64 = 0;
-                let sides = self.state.partition().side_slice();
-                for c_slot in 0..cols {
-                    let side = sides.get(c_slot as usize).copied().unwrap_or(1);
-                    if side == 0 {
-                        continue;
-                    }
-                    let var = slot::Var::from_slot(c_slot);
-                    let cost = self.state.costs().working(var).unwrap_or(0.0);
-                    let steering = model.steering_of(var);
-                    let viol = if steering.lower.is_steering() && steering.upper.is_steering() {
-                        cost.abs()
-                    } else {
-                        -f64::from(side) * cost
-                    };
-                    if viol > dual_tol {
-                        init_dual = init_dual.saturating_add(1);
-                    }
-                }
-                clock.record(
-                    clock::CounterFamily::Scan,
-                    u64::from(rows).saturating_add(u64::from(cols)),
-                );
-                if self.spec.settings.warm_method == policy::WarmMethod::PreferDualOnWarm
-                    && self.stats.counters.solves > 0
-                {
-                    return Ok(ActiveEngine::Dual);
-                }
-                let rows_f = f64::from(rows) + 1.0;
-                let cols_f = f64::from(cols) + 1.0;
-                let s_dual = (1.0 + init_dual as f64) * (1.0 + rows_f / cols_f);
-                let s_primal = (1.0 + init_primal as f64) * (1.0 + cols_f / rows_f);
-                Ok(if s_primal < s_dual {
-                    ActiveEngine::Primal
-                } else {
-                    ActiveEngine::Dual
-                })
-            }
-        }
+        auto::select_engine(
+            self.spec.problem.model(),
+            &self.state,
+            &self.basis,
+            &self.spec.settings,
+            (
+                self.history.continuation,
+                self.last_engine,
+                self.effective_last_engine(),
+                self.stats.counters.solves > 0 || self.history.warm_loaded,
+            ),
+            clock,
+        )
     }
 
     pub(crate) fn scaling(&self) -> &scale::Scaling {
@@ -471,7 +373,10 @@ impl Session {
             policy::Crash::Triangular => state::State::crash(model, scaling),
             policy::Crash::Auto => state::State::crash_auto(model, scaling),
         };
-        if settings.method == policy::Method::Primal {
+        if matches!(
+            settings.method,
+            policy::Method::Primal | policy::Method::Sifting
+        ) {
             state.reposition_for_primal_cold(model);
         }
         let basis = shared_basis::Basis::new(scaling, settings);
@@ -496,7 +401,10 @@ impl Session {
     fn from_slack(problem: Problem, settings: policy::SimplexPolicy) -> Session {
         let (model, scaling) = (problem.model(), problem.scaling());
         let mut state = state::State::slack(model, scaling);
-        if settings.method == policy::Method::Primal {
+        if matches!(
+            settings.method,
+            policy::Method::Primal | policy::Method::Sifting
+        ) {
             state.reposition_for_primal_cold(model);
         }
         let basis = shared_basis::Basis::new(scaling, settings);
@@ -522,7 +430,9 @@ impl Session {
         (settings, last_engine): (policy::SimplexPolicy, ActiveEngine),
     ) -> Session {
         let model = problem.model();
+        let scaling = problem.scaling();
         let identity = slot::Identity::fresh();
+        let sifting = sifting::Sifting::new(scaling, settings);
 
         Session {
             proofs: Proofs {
@@ -534,11 +444,13 @@ impl Session {
             basis,
             dual,
             primal,
+            sifting,
             last_engine,
             history: History {
                 trail: trail::Trail::new(identity),
                 hot: hold::Slot::new(),
                 continuation: run::Continuation::Fresh,
+                warm_loaded: false,
                 version: row::Version::new(identity),
             },
             stats: Stats::default(),
@@ -602,6 +514,7 @@ struct History {
     trail: trail::Trail,
     hot: hold::Slot,
     continuation: run::Continuation,
+    warm_loaded: bool,
     version: row::Version,
 }
 
@@ -1175,9 +1088,9 @@ mod checkpoint {
         /// Captures a 2-bit-per-variable [`basis::Snapshot`] of the current basis, optionally
         /// keeping dual steepest-edge weights according to `weights`.
         pub fn basis(&self, weights: basis::Weights) -> basis::Snapshot {
-            let weights = match self.last_engine {
+            let weights = match self.effective_last_engine() {
                 super::ActiveEngine::Dual => weights,
-                super::ActiveEngine::Primal => basis::Weights::Drop,
+                super::ActiveEngine::Primal | super::ActiveEngine::Sifting => basis::Weights::Drop,
             };
             basis::Snapshot::capture(
                 self.model(),
@@ -1207,6 +1120,8 @@ mod checkpoint {
             )?;
             self.primal
                 .invalidate_after_mutation(self.spec.problem.scaling());
+            self.sifting.invalidate(self.spec.problem.scaling());
+            self.history.warm_loaded = true;
             // The restore rewrote the partition, the nonbasic values and activity, and x; the load
             // reset the pricing's weights.
             let common = [
@@ -1221,9 +1136,19 @@ mod checkpoint {
                     common.saturating_add(self.dual.pricing().footprint())
                 }
                 crate::policy::Method::Primal => common.saturating_add(self.primal.footprint()),
-                crate::policy::Method::Auto => common
+                crate::policy::Method::Sifting => common
                     .saturating_add(self.dual.pricing().footprint())
                     .saturating_add(self.primal.footprint()),
+                crate::policy::Method::Auto => {
+                    if self.spec.settings.warm_method == crate::policy::WarmMethod::PreferDualOnWarm
+                    {
+                        common.saturating_add(self.dual.pricing().footprint())
+                    } else {
+                        common
+                            .saturating_add(self.dual.pricing().footprint())
+                            .saturating_add(self.primal.footprint())
+                    }
+                }
             };
             self.owe_copied_for_method(restored);
             self.tally();
@@ -1254,10 +1179,12 @@ mod checkpoint {
             self.basis = shared_basis::Basis::new(scaling, self.spec.settings);
             self.dual = dual::Dual::new(scaling, self.spec.settings);
             self.primal = crate::primal::Primal::new(scaling, self.spec.settings);
+            self.sifting = crate::sifting::Sifting::new(scaling, self.spec.settings);
             self.last_engine = super::ActiveEngine::default();
             self.proofs.proof = proof::Proof::new(model.rows(), model.columns());
             self.history.hot.forget();
             self.history.continuation = run::Continuation::Fresh;
+            self.history.warm_loaded = false;
             // The renewed iterate and the fresh basis were built entry by entry, owed with the
             // load's own restore to the next solve.
             let common = self
@@ -1267,9 +1194,19 @@ mod checkpoint {
             let built = match self.spec.settings.method {
                 crate::policy::Method::Dual => common.saturating_add(self.dual.footprint()),
                 crate::policy::Method::Primal => common.saturating_add(self.primal.footprint()),
-                crate::policy::Method::Auto => common
+                crate::policy::Method::Sifting => common
                     .saturating_add(self.dual.footprint())
                     .saturating_add(self.primal.footprint()),
+                crate::policy::Method::Auto => {
+                    if self.spec.settings.warm_method == crate::policy::WarmMethod::PreferDualOnWarm
+                    {
+                        common.saturating_add(self.dual.footprint())
+                    } else {
+                        common
+                            .saturating_add(self.dual.footprint())
+                            .saturating_add(self.primal.footprint())
+                    }
+                }
             };
             self.owe_copied_for_method(built);
             self.undo(mark)?;
@@ -1277,13 +1214,22 @@ mod checkpoint {
             Ok(())
         }
 
-        fn owe_copied_for_method(&mut self, copied: u64) {
+        pub(in crate::session) fn owe_copied_for_method(&mut self, copied: u64) {
             match self.spec.settings.method {
                 crate::policy::Method::Dual => self.dual.owe_copied(copied),
                 crate::policy::Method::Primal => self.primal.owe_copied(copied),
-                crate::policy::Method::Auto => {
+                crate::policy::Method::Sifting => {
                     self.dual.owe_copied(copied);
                     self.primal.owe_copied(copied);
+                }
+                crate::policy::Method::Auto => {
+                    if self.spec.settings.warm_method == crate::policy::WarmMethod::PreferDualOnWarm
+                    {
+                        self.dual.owe_copied(copied);
+                    } else {
+                        self.dual.owe_copied(copied);
+                        self.primal.owe_copied(copied);
+                    }
                 }
             }
         }
@@ -1297,9 +1243,19 @@ mod checkpoint {
             match self.spec.settings.method {
                 crate::policy::Method::Dual => common.saturating_add(self.dual.footprint()),
                 crate::policy::Method::Primal => common.saturating_add(self.primal.footprint()),
-                crate::policy::Method::Auto => common
+                crate::policy::Method::Sifting => common
                     .saturating_add(self.dual.footprint())
                     .saturating_add(self.primal.footprint()),
+                crate::policy::Method::Auto => {
+                    if self.spec.settings.warm_method == crate::policy::WarmMethod::PreferDualOnWarm
+                    {
+                        common.saturating_add(self.dual.footprint())
+                    } else {
+                        common
+                            .saturating_add(self.dual.footprint())
+                            .saturating_add(self.primal.footprint())
+                    }
+                }
             }
         }
 
@@ -1312,9 +1268,19 @@ mod checkpoint {
             match self.spec.settings.method {
                 crate::policy::Method::Dual => common.saturating_add(self.dual.footprint()),
                 crate::policy::Method::Primal => common.saturating_add(self.primal.footprint()),
-                crate::policy::Method::Auto => common
+                crate::policy::Method::Sifting => common
                     .saturating_add(self.dual.footprint())
                     .saturating_add(self.primal.footprint()),
+                crate::policy::Method::Auto => {
+                    if self.spec.settings.warm_method == crate::policy::WarmMethod::PreferDualOnWarm
+                    {
+                        common.saturating_add(self.dual.footprint())
+                    } else {
+                        common
+                            .saturating_add(self.dual.footprint())
+                            .saturating_add(self.primal.footprint())
+                    }
+                }
             }
         }
 
@@ -1330,7 +1296,7 @@ mod checkpoint {
                 &self.basis,
                 &self.dual,
                 &self.primal,
-                self.last_engine,
+                self.effective_last_engine(),
             );
             self.owe_copied_for_method(copied);
             hold
@@ -1353,14 +1319,26 @@ mod checkpoint {
             let copied = match self.spec.settings.method {
                 crate::policy::Method::Dual => common.saturating_add(saved.dual().footprint()),
                 crate::policy::Method::Primal => common.saturating_add(saved.primal().footprint()),
-                crate::policy::Method::Auto => common
+                crate::policy::Method::Sifting => common
                     .saturating_add(saved.dual().footprint())
                     .saturating_add(saved.primal().footprint()),
+                crate::policy::Method::Auto => {
+                    if self.spec.settings.warm_method == crate::policy::WarmMethod::PreferDualOnWarm
+                    {
+                        common.saturating_add(saved.dual().footprint())
+                    } else {
+                        common
+                            .saturating_add(saved.dual().footprint())
+                            .saturating_add(saved.primal().footprint())
+                    }
+                }
             };
             self.state.resume(saved.state())?;
             self.basis.resume(saved.basis());
             self.dual.resume(saved.dual());
             self.primal.resume(saved.primal());
+            self.sifting.invalidate(self.spec.problem.scaling());
+            self.history.warm_loaded = true;
             self.last_engine = saved.last_engine();
             self.owe_copied_for_method(copied);
             Ok(())
@@ -1514,8 +1492,12 @@ mod modify {
             {
                 return Err(objective::Error::Unknown(obj_id));
             }
-            let keep_primal_feasibility = self.spec.settings.method == policy::Method::Primal
-                || (self.spec.settings.method == policy::Method::Auto && was_optimal);
+            let keep_primal_feasibility = matches!(
+                self.spec.settings.method,
+                policy::Method::Primal | policy::Method::Sifting
+            ) || (self.spec.settings.method == policy::Method::Auto
+                && self.spec.settings.warm_method == policy::WarmMethod::Strict
+                && was_optimal);
             if keep_primal_feasibility {
                 self.basis.distrust();
                 if self.basis.inverse().status() == inverse::Status::Factored {
@@ -1564,7 +1546,7 @@ mod modify {
                             at: "engine::undo objective",
                         });
                     }
-                    if method == policy::Method::Primal {
+                    if matches!(method, policy::Method::Primal | policy::Method::Sifting) {
                         basis.distrust();
                         if basis.inverse().status() == inverse::Status::Factored {
                             let _ = basis.recompute_duals(state, problem.scaling())?;
@@ -1666,8 +1648,12 @@ mod modify {
                 return Err(objective::Error::Unknown(objective));
             }
 
-            let keep_primal_feasibility = self.spec.settings.method == policy::Method::Primal
-                || (self.spec.settings.method == policy::Method::Auto && was_optimal);
+            let keep_primal_feasibility = matches!(
+                self.spec.settings.method,
+                policy::Method::Primal | policy::Method::Sifting
+            ) || (self.spec.settings.method == policy::Method::Auto
+                && self.spec.settings.warm_method == policy::WarmMethod::Strict
+                && was_optimal);
             if keep_primal_feasibility {
                 self.basis.distrust();
                 if self.basis.inverse().status() == inverse::Status::Factored {

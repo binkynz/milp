@@ -345,9 +345,15 @@ fn clairvoyant_stall_restart_decision(
         return RestartDecision::None;
     };
 
+    let effective_root_lp = global_metrics.phase_sub_ticks(metrics::Phase::RootLp).max(
+        global_metrics
+            .lp_cost()
+            .effective_resolve_sub_ticks(ctx.problems.kernel_model.total_nnz())
+            .unwrap_or(0),
+    );
     let root_cost_sub = global_metrics
         .phase_sub_ticks(metrics::Phase::Presolve)
-        .saturating_add(global_metrics.phase_sub_ticks(metrics::Phase::RootLp))
+        .saturating_add(effective_root_lp)
         .saturating_add(global_metrics.phase_sub_ticks(metrics::Phase::RootCuts));
     let per_restart_root = root_cost_sub / u64::from(restarts_done.saturating_add(1));
     let effective_root_cost = per_restart_root.max(base_min_work_sub);

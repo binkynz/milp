@@ -218,7 +218,11 @@ fn perturbation_off_degeneracy_triggers_bland_and_stall_exits_trouble_dual() {
                 cancel: None,
             },
             crate::primal::ratio::StepClass::Degenerate,
-            (allowance, primal::pricing::StepBoundary::InPlace),
+            (
+                allowance,
+                primal::pricing::StepBoundary::InPlace,
+                crate::state::partition::ColumnScope::All,
+            ),
             &mut clk,
         )
         .unwrap();
@@ -286,12 +290,15 @@ fn flush_touched_to_clock_absorbs_chuzr_and_phase1_finish_preserves_perturbation
     pr.handoff_to_phase2(
         &mut bs,
         &mut st,
-        &primal::RunEnv {
-            model: &model,
-            scaling: &scaling,
-            counters: &mut cnt,
-            cancel: None,
-        },
+        (
+            &primal::RunEnv {
+                model: &model,
+                scaling: &scaling,
+                counters: &mut cnt,
+                cancel: None,
+            },
+            crate::state::partition::ColumnScope::All,
+        ),
         &mut clk,
     )
     .unwrap();

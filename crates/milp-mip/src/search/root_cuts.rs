@@ -308,10 +308,11 @@ pub(crate) fn run_root_cut_loop(
             delta.add_phase_sub_ticks(metrics::Phase::RootLp, lp_delta);
             delta.node_lp_sub_ticks = delta.node_lp_sub_ticks.saturating_add(lp_delta);
             if state.need_initial_lp_reseed && lp_delta > 0 {
+                let anchor_lp = lp.last_solve_anchor_sub_ticks(lp_delta);
                 state
                     .controller
-                    .seed_root_lp_work(lp_delta.min(max_lp_seed).max(1));
-                state.controller.anchor_total_work(lp_delta);
+                    .seed_root_lp_work(anchor_lp.min(max_lp_seed).max(1));
+                state.controller.anchor_total_work(anchor_lp);
                 state.need_initial_lp_reseed = false;
             }
             let check = flush_clock_and_check(det_clock, global_clock, mip_policy, cancel);

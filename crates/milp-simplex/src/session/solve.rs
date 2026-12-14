@@ -8,7 +8,7 @@ use crate::basis as shared_basis;
 use crate::bound::{self, correction, evaluation, proof};
 use crate::model::row;
 use crate::solve::{self, solution, tableau};
-use crate::{cert, dual, state};
+use crate::{cert, dual, sifting, state};
 
 impl super::Session {
     /// Confirms that `binding` matches this engine's current trail position and row-set version.
@@ -146,14 +146,17 @@ impl super::Session {
         self.last_engine = active;
         let start_basis = match active {
             super::ActiveEngine::Dual => self.dual.start_basis(),
-            super::ActiveEngine::Primal => self.primal.start_basis(),
+            super::ActiveEngine::Primal | super::ActiveEngine::Sifting => self.primal.start_basis(),
         };
         let before_pivots = self.stats.counters.pivots;
         let fresh = self.history.continuation == run::Continuation::Fresh;
-        if active == super::ActiveEngine::Primal
-            && self.spec.settings.method == crate::policy::Method::Auto
+        if matches!(
+            active,
+            super::ActiveEngine::Primal | super::ActiveEngine::Sifting
+        ) && self.spec.settings.method == crate::policy::Method::Auto
             && fresh
             && self.stats.counters.solves == 0
+            && !self.history.warm_loaded
             && self.basis.inverse().status() == shared_basis::inverse::Status::Unfactored
             && start_basis == dual::session::StartBasis::Slack
         {
@@ -190,18 +193,21 @@ impl super::Session {
                 }))
             )
         {
-            match active {
+            match self.effective_last_engine() {
                 super::ActiveEngine::Dual => self
                     .dual
                     .flush_touched_to_clock(&mut self.basis, frame.clock_mut()),
-                super::ActiveEngine::Primal => self
+                super::ActiveEngine::Primal | super::ActiveEngine::Sifting => self
                     .primal
                     .flush_touched_to_clock(&mut self.basis, frame.clock_mut()),
             }
             self.tally();
             let (model, scaling) = (self.spec.problem.model(), self.spec.problem.scaling());
             let mut renewed = state::State::renewed(model, scaling, &self.state)?;
-            if active == super::ActiveEngine::Primal {
+            if matches!(
+                active,
+                super::ActiveEngine::Primal | super::ActiveEngine::Sifting
+            ) {
                 renewed.reposition_for_primal_cold(model);
             }
             self.proofs.proof.forget(&mut self.stats.counters);
@@ -212,6 +218,7 @@ impl super::Session {
             self.basis = shared_basis::Basis::new(scaling, self.spec.settings);
             self.dual = dual::Dual::new(scaling, self.spec.settings);
             self.primal = crate::primal::Primal::new(scaling, self.spec.settings);
+            self.sifting = sifting::Sifting::new(scaling, self.spec.settings);
             self.proofs.proof = proof::Proof::new(model.rows(), model.columns());
             self.history.hot.forget();
             self.history.continuation = run::Continuation::Fresh;
@@ -230,15 +237,16 @@ impl super::Session {
             )
             && !frame.clock_mut().is_frame_expired()
         {
-            match active {
+            match self.effective_last_engine() {
                 super::ActiveEngine::Dual => self
                     .dual
                     .flush_touched_to_clock(&mut self.basis, frame.clock_mut()),
-                super::ActiveEngine::Primal => self
+                super::ActiveEngine::Primal | super::ActiveEngine::Sifting => self
                     .primal
                     .flush_touched_to_clock(&mut self.basis, frame.clock_mut()),
             }
             let complement = active.other();
+            self.sifting.invalidate_stage();
             self.last_engine = complement;
             self.history.continuation = run::Continuation::Fresh;
             self.basis.distrust();
@@ -262,14 +270,14 @@ impl super::Session {
             Ok(run::Ended::StartBudget) => dual::Optimum::Lost,
             _ => dual::Optimum::Lost,
         };
-        match self.last_engine {
+        match self.effective_last_engine() {
             super::ActiveEngine::Dual => {
                 self.dual.conclude(optimum);
                 self.primal.conclude(dual::Optimum::Lost);
                 self.dual
                     .flush_touched_to_clock(&mut self.basis, frame.clock_mut());
             }
-            super::ActiveEngine::Primal => {
+            super::ActiveEngine::Primal | super::ActiveEngine::Sifting => {
                 self.primal.conclude(optimum);
                 self.dual.conclude(dual::Optimum::Lost);
                 self.primal
@@ -316,7 +324,7 @@ impl super::Session {
             &self.spec.problem,
             &mut self.state,
             &mut self.basis,
-            (&mut self.dual, &mut self.primal, active),
+            (&mut self.dual, &mut self.primal, &mut self.sifting, active),
             &mut self.proofs.proof,
             &mut self.stats.counters,
             cert::Binding::new(self.history.trail.mark(), self.history.version),
@@ -324,8 +332,21 @@ impl super::Session {
 
         let out = run.solve(request, self.history.continuation, cancel, clock);
         match active {
-            super::ActiveEngine::Dual => self.primal.clear_copied(),
-            super::ActiveEngine::Primal => self.dual.clear_copied(),
+            super::ActiveEngine::Dual => {
+                self.primal.clear_copied();
+                self.sifting.clear_copied();
+            }
+            super::ActiveEngine::Primal => {
+                self.dual.clear_copied();
+                self.sifting.clear_copied();
+            }
+            super::ActiveEngine::Sifting => {
+                if self.sifting.terminal_family() == super::ActiveEngine::Dual {
+                    self.primal.clear_copied();
+                } else {
+                    self.dual.clear_copied();
+                }
+            }
         }
         out
     }
@@ -618,7 +639,7 @@ pub(in crate::session) mod run {
     use crate::basis::{self as shared_basis, verification};
     use crate::bound::{self, evaluation, kernel::vertex, proof};
     use crate::dual::{self, iteration};
-    use crate::{cert, counter, primal, solve, state};
+    use crate::{cert, counter, primal, sifting, solve, state};
 
     // Whether the next solve picks up the iterations where the last one stopped. Only a solve that
     // ran out of its budget leaves them to pick up, and only until a box, row, objective or basis
@@ -648,6 +669,7 @@ pub(in crate::session) mod run {
         basis: &'e mut shared_basis::Basis,
         dual: &'e mut dual::Dual,
         primal: &'e mut primal::Primal,
+        sifting: &'e mut sifting::Sifting,
         active: super::super::ActiveEngine,
         proof: &'e mut proof::Proof,
         counters: &'e mut counter::Counters,
@@ -675,9 +697,10 @@ pub(in crate::session) mod run {
             problem: &'e super::super::Problem,
             state: &'e mut state::State,
             basis: &'e mut shared_basis::Basis,
-            (dual, primal, active): (
+            (dual, primal, sifting, active): (
                 &'e mut dual::Dual,
                 &'e mut primal::Primal,
+                &'e mut sifting::Sifting,
                 super::super::ActiveEngine,
             ),
             proof: &'e mut proof::Proof,
@@ -690,10 +713,19 @@ pub(in crate::session) mod run {
                 basis,
                 dual,
                 primal,
+                sifting,
                 active,
                 proof,
                 counters,
                 binding,
+            }
+        }
+
+        fn effective_engine(&self) -> super::super::ActiveEngine {
+            match self.active {
+                super::super::ActiveEngine::Dual => super::super::ActiveEngine::Dual,
+                super::super::ActiveEngine::Primal => super::super::ActiveEngine::Primal,
+                super::super::ActiveEngine::Sifting => self.sifting.terminal_family(),
             }
         }
 
@@ -721,6 +753,13 @@ pub(in crate::session) mod run {
                         self.primal
                             .proceed(self.state, self.counters, request.budget.pivots)
                     }
+                    super::super::ActiveEngine::Sifting => self.sifting.proceed(
+                        (&mut *self.dual, &mut *self.primal),
+                        self.state,
+                        self.counters,
+                        request.budget.pivots,
+                        request.cutoff,
+                    ),
                 },
                 Continuation::Fresh => {
                     let start = match self.active {
@@ -751,6 +790,18 @@ pub(in crate::session) mod run {
                                 clock,
                             )?
                         }
+                        super::super::ActiveEngine::Sifting => {
+                            self.sifting
+                                .begin(self.basis, self.primal, request.budget.pivots);
+                            self.sifting.start(
+                                model,
+                                self.state,
+                                self.basis,
+                                self.primal,
+                                cancel,
+                                clock,
+                            )
+                        }
                     };
                     match start {
                         dual::StartOutcome::Started => {}
@@ -774,6 +825,7 @@ pub(in crate::session) mod run {
             // Every return leaves the active objective at the model's exponent, before the proof
             // reads the iterate.
             let cause = loop {
+                let scaled_cutoff = verification::Retry::scaled_cutoff(self.state, request.cutoff);
                 let exit = match self.active {
                     super::super::ActiveEngine::Dual => self.dual.iterate(
                         self.basis,
@@ -792,6 +844,20 @@ pub(in crate::session) mod run {
                             counters: self.counters,
                             cancel,
                         },
+                        clock,
+                    )?,
+                    super::super::ActiveEngine::Sifting => self.sifting.iterate(
+                        self.basis,
+                        self.state,
+                        (self.dual, self.primal),
+                        sifting::SiftEnv {
+                            model,
+                            scaling,
+                            counters: self.counters,
+                            cutoff: scaled_cutoff,
+                            cancel,
+                        },
+                        request.budget.pivots,
                         clock,
                     )?,
                 };
@@ -845,9 +911,10 @@ pub(in crate::session) mod run {
                         policy,
                         clock,
                     )?;
-                    let engine_held = match self.active {
+                    let engine_held = match self.effective_engine() {
                         super::super::ActiveEngine::Dual => self.dual.held(self.binding),
-                        super::super::ActiveEngine::Primal => self.primal.held(self.binding),
+                        super::super::ActiveEngine::Primal
+                        | super::super::ActiveEngine::Sifting => self.primal.held(self.binding),
                     };
                     let (value, held) = verification::Held::better(current, engine_held);
                     if held {
@@ -868,12 +935,12 @@ pub(in crate::session) mod run {
             ending: Option<counter::diagnostics::Ending>,
             clock: &mut clock::DetClock,
         ) {
-            match self.active {
+            match self.effective_engine() {
                 super::super::ActiveEngine::Dual => {
                     self.dual
                         .leave(self.basis, self.state, self.counters, ending, clock);
                 }
-                super::super::ActiveEngine::Primal => {
+                super::super::ActiveEngine::Primal | super::super::ActiveEngine::Sifting => {
                     self.primal
                         .leave(self.basis, self.state, self.counters, ending, clock);
                 }
@@ -893,16 +960,18 @@ pub(in crate::session) mod run {
 
             Ok(match exit {
                 iteration::Exit::Optimal => {
-                    let scope = match self.active {
+                    let eff = self.effective_engine();
+                    let scope = match eff {
                         super::super::ActiveEngine::Dual => self.dual.scope(),
-                        super::super::ActiveEngine::Primal => self.primal.scope(),
+                        super::super::ActiveEngine::Primal
+                        | super::super::ActiveEngine::Sifting => self.primal.scope(),
                     };
                     let fit =
                         self.proof
                             .confirm(model, scaling, self.state, self.counters, scope)?;
                     let settled = match fit {
                         vertex::Fit::Within => dual::session::Settlement::Settled,
-                        vertex::Fit::Outside => match self.active {
+                        vertex::Fit::Outside => match eff {
                             super::super::ActiveEngine::Dual => self.dual.unconfirmed(
                                 self.basis,
                                 model,
@@ -911,7 +980,8 @@ pub(in crate::session) mod run {
                                 self.counters,
                                 cancel,
                             )?,
-                            super::super::ActiveEngine::Primal => self.primal.unconfirmed(
+                            super::super::ActiveEngine::Primal
+                            | super::super::ActiveEngine::Sifting => self.primal.unconfirmed(
                                 self.basis,
                                 self.state,
                                 primal::RunEnv {
@@ -925,11 +995,12 @@ pub(in crate::session) mod run {
                     };
                     match settled {
                         dual::session::Settlement::Settled => {
-                            let ruling = match self.active {
+                            let ruling = match eff {
                                 super::super::ActiveEngine::Dual => {
                                     self.dual.check(self.basis, self.state, scaling)?
                                 }
-                                super::super::ActiveEngine::Primal => {
+                                super::super::ActiveEngine::Primal
+                                | super::super::ActiveEngine::Sifting => {
                                     self.primal.check(self.basis, self.state, scaling)?
                                 }
                             };
@@ -937,9 +1008,10 @@ pub(in crate::session) mod run {
                                 verification::Ruling::Optimal => Step::Optimal,
                                 verification::Ruling::Recheck => Step::Continue,
                                 verification::Ruling::Retry(exponent) => {
-                                    let already_retrying = match self.active {
+                                    let already_retrying = match eff {
                                         super::super::ActiveEngine::Dual => self.dual.retrying(),
-                                        super::super::ActiveEngine::Primal => {
+                                        super::super::ActiveEngine::Primal
+                                        | super::super::ActiveEngine::Sifting => {
                                             self.primal.retrying()
                                         }
                                     };
@@ -953,16 +1025,17 @@ pub(in crate::session) mod run {
                                         let held = value.map(|value| {
                                             verification::Held::new(value, self.binding)
                                         });
-                                        match self.active {
+                                        match eff {
                                             super::super::ActiveEngine::Dual => {
                                                 self.dual.hold(held);
                                             }
-                                            super::super::ActiveEngine::Primal => {
+                                            super::super::ActiveEngine::Primal
+                                            | super::super::ActiveEngine::Sifting => {
                                                 self.primal.hold(held);
                                             }
                                         }
                                     }
-                                    let outcome = match self.active {
+                                    let outcome = match eff {
                                         super::super::ActiveEngine::Dual => self.dual.retry(
                                             self.basis,
                                             (self.state, scaling, self.counters),
@@ -970,18 +1043,21 @@ pub(in crate::session) mod run {
                                             cutoff,
                                             cancel,
                                         )?,
-                                        super::super::ActiveEngine::Primal => self.primal.retry(
-                                            self.basis,
-                                            self.state,
-                                            primal::RunEnv {
-                                                model,
-                                                scaling,
-                                                counters: self.counters,
-                                                cancel,
-                                            },
-                                            exponent,
-                                            clock,
-                                        )?,
+                                        super::super::ActiveEngine::Primal
+                                        | super::super::ActiveEngine::Sifting => {
+                                            self.primal.retry(
+                                                self.basis,
+                                                self.state,
+                                                primal::RunEnv {
+                                                    model,
+                                                    scaling,
+                                                    counters: self.counters,
+                                                    cancel,
+                                                },
+                                                exponent,
+                                                clock,
+                                            )?
+                                        }
                                     };
                                     match outcome {
                                         dual::StartOutcome::Started => Step::Continue,
@@ -1042,17 +1118,19 @@ pub(in crate::session) mod run {
                     }
 
                     // A failed certificate sends the row back through the recovery ladder.
+                    let eff = self.effective_engine();
                     let env = shared_basis::VerifyEnv {
                         state: self.state,
                         scaling,
                         counters: self.counters,
                         cancel,
                     };
-                    let stop = match self.active {
+                    let stop = match eff {
                         super::super::ActiveEngine::Dual => {
                             self.dual.uncertified(self.basis, position, env)?
                         }
-                        super::super::ActiveEngine::Primal => self
+                        super::super::ActiveEngine::Primal
+                        | super::super::ActiveEngine::Sifting => self
                             .primal
                             .uncertified(self.basis, position, model, env, clock)?,
                     };

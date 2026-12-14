@@ -39,6 +39,7 @@ struct ExchangePost<'a> {
     agreement: policy::Agreement,
     refactor_reason: Option<factor_policy::Reason>,
     allowance: domain::Allowance,
+    scope: partition::ColumnScope<'a>,
 }
 
 impl primal::Primal {
@@ -47,7 +48,7 @@ impl primal::Primal {
         basis: &mut basis::Basis,
         state: &mut state::State,
         env: &mut primal::RunEnv<'_>,
-        filter: pricing::ColumnFilter<'_>,
+        scope: partition::ColumnScope<'_>,
         clock: &mut clock::DetClock,
     ) -> Result<dual_iter::Exit, session::InvariantError> {
         let tolerances = basis.tolerances();
@@ -75,12 +76,12 @@ impl primal::Primal {
             let allowance = self.strictness.allowance(primal_tol);
             let polish = self.active_polish_mode(primal_tol);
             let pick =
-                self.pick_next_entering(state, (env.scaling, dual_tol, polish, filter), clock)?;
+                self.pick_next_entering(state, (env.scaling, dual_tol, polish, scope), clock)?;
             let entering = match pick {
                 pricing::PickOutcome::Budget => return Ok(dual_iter::Exit::Budget),
                 pricing::PickOutcome::Found(cand) => cand,
                 pricing::PickOutcome::Optimal => {
-                    match self.handle_optimal_pick(basis, state, env, (allowance, filter), clock)? {
+                    match self.handle_optimal_pick(basis, state, env, (allowance, scope), clock)? {
                         OptimalAction::Continue => continue,
                         OptimalAction::Return(exit) => return Ok(exit),
                     }
@@ -103,7 +104,7 @@ impl primal::Primal {
                         basis,
                         state,
                         env,
-                        (entering.var, vars, allowance),
+                        (entering.var, vars, allowance, scope),
                         clock,
                     )? {
                         return Ok(exit);
@@ -118,11 +119,11 @@ impl primal::Primal {
                         basis,
                         state,
                         env,
-                        factor_policy::Reason::UpdateLimit,
+                        (factor_policy::Reason::UpdateLimit, scope),
                     )? {
                         return Ok(exit);
                     }
-                    self.refresh_phase_duals(basis, state, env, allowance, clock)?;
+                    self.refresh_phase_duals(basis, state, env, (allowance, scope), clock)?;
                     self.pricing.invalidate_shortlist(vars);
                 }
                 ratio::StepOutcome::FlipEntering { step, class } => {
@@ -130,7 +131,7 @@ impl primal::Primal {
                         basis,
                         state,
                         env,
-                        (entering, step, class, allowance),
+                        (entering, step, class, allowance, scope),
                         clock,
                     )?;
                 }
@@ -139,7 +140,7 @@ impl primal::Primal {
                         basis,
                         state,
                         env,
-                        (entering, leaving, allowance),
+                        (entering, leaving, allowance, scope),
                         clock,
                     )? {
                         return Ok(exit);
@@ -163,11 +164,11 @@ impl primal::Primal {
     fn pick_next_entering(
         &mut self,
         state: &state::State,
-        (scaling, dual_tol, polish, filter): (
+        (scaling, dual_tol, polish, scope): (
             &scale::Scaling,
             f64,
             ratio::PolishMode,
-            pricing::ColumnFilter<'_>,
+            partition::ColumnScope<'_>,
         ),
         clock: &mut clock::DetClock,
     ) -> Result<pricing::PickOutcome, session::InvariantError> {
@@ -187,7 +188,7 @@ impl primal::Primal {
                 polish,
                 retry_guard,
             },
-            filter,
+            scope,
             clock,
             |clk| self.budget.poll_clock(clk),
         )
@@ -241,7 +242,7 @@ impl primal::Primal {
         basis: &mut basis::Basis,
         state: &mut state::State,
         env: &mut primal::RunEnv<'_>,
-        (allowance, filter): (domain::Allowance, pricing::ColumnFilter<'_>),
+        (allowance, scope): (domain::Allowance, partition::ColumnScope<'_>),
         clock: &mut clock::DetClock,
     ) -> Result<OptimalAction, session::InvariantError> {
         let vars = state.partition().vars();
@@ -253,11 +254,11 @@ impl primal::Primal {
                     basis,
                     state,
                     env,
-                    factor_policy::Reason::UpdateLimit,
+                    (factor_policy::Reason::UpdateLimit, scope),
                 )? {
                     return Ok(OptimalAction::Return(exit));
                 }
-                self.refresh_phase_duals(basis, state, env, allowance, clock)?;
+                self.refresh_phase_duals(basis, state, env, (allowance, scope), clock)?;
                 self.pricing.invalidate_shortlist(vars);
                 return Ok(OptimalAction::Continue);
             }
@@ -281,7 +282,7 @@ impl primal::Primal {
         }
 
         if self.phase.mode() == phase::PhaseMode::PhaseI {
-            return match self.finish_phase1(basis, state, env, (allowance, filter), clock)? {
+            return match self.finish_phase1(basis, state, env, (allowance, scope), clock)? {
                 Phase1Finish::Continue => Ok(OptimalAction::Continue),
                 Phase1Finish::Exit(exit) => Ok(OptimalAction::Return(exit)),
             };
@@ -298,7 +299,7 @@ impl primal::Primal {
             counters: env.counters,
             budget: &mut self.budget,
             allowance,
-            filter,
+            scope,
             dual_scope,
             cancel: env.cancel,
         };
@@ -331,7 +332,12 @@ impl primal::Primal {
         basis: &mut basis::Basis,
         state: &mut state::State,
         env: &mut primal::RunEnv<'_>,
-        (entering_var, vars, allowance): (slot::Var, u32, domain::Allowance),
+        (entering_var, vars, allowance, scope): (
+            slot::Var,
+            u32,
+            domain::Allowance,
+            partition::ColumnScope<'_>,
+        ),
         clock: &mut clock::DetClock,
     ) -> Result<Option<dual_iter::Exit>, session::InvariantError> {
         if basis.inverse().updates() > 0 || self.perturbation.is_active() {
@@ -342,11 +348,11 @@ impl primal::Primal {
                 basis,
                 state,
                 env,
-                factor_policy::Reason::UpdateLimit,
+                (factor_policy::Reason::UpdateLimit, scope),
             )? {
                 return Ok(Some(exit));
             }
-            self.refresh_phase_duals(basis, state, env, allowance, clock)?;
+            self.refresh_phase_duals(basis, state, env, (allowance, scope), clock)?;
             self.pricing.invalidate_shortlist(vars);
             return Ok(None);
         }
@@ -363,11 +369,12 @@ impl primal::Primal {
         basis: &mut basis::Basis,
         state: &mut state::State,
         env: &mut primal::RunEnv<'_>,
-        (entering, step, class, allowance): (
+        (entering, step, class, allowance, scope): (
             pricing::Entering,
             f64,
             ratio::StepClass,
             domain::Allowance,
+            partition::ColumnScope<'_>,
         ),
         clock: &mut clock::DetClock,
     ) -> Result<(), session::InvariantError> {
@@ -400,9 +407,10 @@ impl primal::Primal {
                     touched: &touched,
                     exchanged: None,
                 },
+                scope,
             )?;
             if done_p1 {
-                self.handoff_to_phase2(basis, state, env, clock)?;
+                self.handoff_to_phase2(basis, state, (env, scope), clock)?;
             }
         }
 
@@ -411,7 +419,7 @@ impl primal::Primal {
             state,
             env,
             class,
-            (allowance, pricing::StepBoundary::InPlace),
+            (allowance, pricing::StepBoundary::InPlace, scope),
             clock,
         )
     }
@@ -421,12 +429,17 @@ impl primal::Primal {
         basis: &mut basis::Basis,
         state: &mut state::State,
         env: &mut primal::RunEnv<'_>,
-        (entering, leaving, allowance): (pricing::Entering, ratio::Leaving, domain::Allowance),
+        (entering, leaving, allowance, scope): (
+            pricing::Entering,
+            ratio::Leaving,
+            domain::Allowance,
+            partition::ColumnScope<'_>,
+        ),
         clock: &mut clock::DetClock,
     ) -> Result<Option<dual_iter::Exit>, session::InvariantError> {
         let vars = state.partition().vars();
         basis.btran_unit(leaving.position)?;
-        basis.price_indexed(env.scaling, state)?;
+        basis.price_indexed_scoped(env.scaling, state, scope)?;
 
         let priced =
             basis
@@ -456,11 +469,11 @@ impl primal::Primal {
                 basis,
                 state,
                 env,
-                factor_policy::Reason::PivotMismatch,
+                (factor_policy::Reason::PivotMismatch, scope),
             )? {
                 return Ok(Some(exit));
             }
-            self.refresh_phase_duals(basis, state, env, allowance, clock)?;
+            self.refresh_phase_duals(basis, state, env, (allowance, scope), clock)?;
             self.pricing.invalidate_shortlist(vars);
             return Ok(None);
         }
@@ -509,12 +522,13 @@ impl primal::Primal {
             }
         }
 
-        self.pricing.update_after_pivot(
+        self.pricing.update_after_pivot_scoped(
             basis,
             env.scaling,
             state,
             entering.var,
             (leaving.position, leaving.var, leaving.alpha),
+            scope,
         )?;
 
         let refactor_reason = basis.primal_exchange(leaving.position, entering.var)?;
@@ -544,6 +558,7 @@ impl primal::Primal {
                 agreement,
                 refactor_reason,
                 allowance,
+                scope,
             },
             clock,
         )
@@ -563,11 +578,11 @@ impl primal::Primal {
                 basis,
                 state,
                 env,
-                factor_policy::Reason::PivotMismatch,
+                (factor_policy::Reason::PivotMismatch, post.scope),
             )? {
                 return Ok(Some(exit));
             }
-            self.refresh_phase_duals(basis, state, env, post.allowance, clock)?;
+            self.refresh_phase_duals(basis, state, env, (post.allowance, post.scope), clock)?;
             pricing::StepBoundary::Refactored
         } else if let Some(reason) = post.refactor_reason {
             let mut adapter = acceptance::PricingAdapter::new(&mut self.pricing, vars);
@@ -589,7 +604,7 @@ impl primal::Primal {
                 basis.recompute_primals(env.scaling, state)?;
                 basis.refine_primals(env.scaling, state)?;
             }
-            self.refresh_phase_duals(basis, state, env, post.allowance, clock)?;
+            self.refresh_phase_duals(basis, state, env, (post.allowance, post.scope), clock)?;
             pricing::StepBoundary::Refactored
         } else {
             if post.phase_mode == phase::PhaseMode::PhaseI {
@@ -609,9 +624,10 @@ impl primal::Primal {
                             post.leaving.alpha,
                         )),
                     },
+                    post.scope,
                 )?;
                 if done_p1 {
-                    self.handoff_to_phase2(basis, state, env, clock)?;
+                    self.handoff_to_phase2(basis, state, (env, post.scope), clock)?;
                 }
             }
             pricing::StepBoundary::InPlace
@@ -622,7 +638,7 @@ impl primal::Primal {
             state,
             env,
             post.leaving.class,
-            (post.allowance, boundary),
+            (post.allowance, boundary, post.scope),
             clock,
         )?;
         Ok(None)
@@ -634,7 +650,11 @@ impl primal::Primal {
         state: &mut state::State,
         env: &primal::RunEnv<'_>,
         class: ratio::StepClass,
-        (allowance, boundary): (domain::Allowance, pricing::StepBoundary),
+        (allowance, boundary, scope): (
+            domain::Allowance,
+            pricing::StepBoundary,
+            partition::ColumnScope<'_>,
+        ),
         clock: &mut clock::DetClock,
     ) -> Result<(), session::InvariantError> {
         if self.bland_remaining > 0 {
@@ -642,7 +662,7 @@ impl primal::Primal {
         }
         self.perturbation.record_step(class);
         self.pricing
-            .observe_crossover_step(env.scaling, state, class, boundary)?;
+            .observe_crossover_step_scoped(env.scaling, state, class, boundary, scope)?;
 
         if self.perturbation.is_active() {
             self.degen_unperturbed_streak = 0;
@@ -694,9 +714,9 @@ impl primal::Primal {
                     .phase
                     .rebuild_from_primal(env.model, state, allowance)?
                 {
-                    self.handoff_to_phase2(basis, state, env, clock)?;
+                    self.handoff_to_phase2(basis, state, (env, scope), clock)?;
                 } else {
-                    self.phase.price_phase1(basis, env.scaling, state)?;
+                    self.phase.price_phase1(basis, env.scaling, state, scope)?;
                 }
             }
         }
@@ -719,7 +739,7 @@ impl primal::Primal {
         basis: &mut basis::Basis,
         state: &mut state::State,
         env: &primal::RunEnv<'_>,
-        allowance: domain::Allowance,
+        (allowance, scope): (domain::Allowance, partition::ColumnScope<'_>),
         clock: &mut clock::DetClock,
     ) -> Result<(), session::InvariantError> {
         if self.phase.mode() == phase::PhaseMode::PhaseI {
@@ -727,10 +747,10 @@ impl primal::Primal {
                 .phase
                 .rebuild_from_primal(env.model, state, allowance)?
             {
-                self.phase.price_phase1(basis, env.scaling, state)?;
+                self.phase.price_phase1(basis, env.scaling, state, scope)?;
                 return Ok(());
             }
-            self.handoff_to_phase2(basis, state, env, clock)?;
+            self.handoff_to_phase2(basis, state, (env, scope), clock)?;
             return Ok(());
         }
         let primal_tol = basis.tolerances().numerical.feasibility.primal;
@@ -747,12 +767,12 @@ impl primal::Primal {
                     .phase
                     .rebuild_from_primal(env.model, state, allowance)?
             {
-                self.phase.price_phase1(basis, env.scaling, state)?;
+                self.phase.price_phase1(basis, env.scaling, state, scope)?;
                 self.pricing.invalidate_shortlist(state.partition().vars());
                 return Ok(());
             }
         }
-        basis.recompute_duals(state, env.scaling)?;
+        basis.recompute_duals_scoped(state, env.scaling, scope)?;
         Ok(())
     }
 
@@ -760,7 +780,7 @@ impl primal::Primal {
         &mut self,
         basis: &mut basis::Basis,
         state: &mut state::State,
-        env: &primal::RunEnv<'_>,
+        (env, scope): (&primal::RunEnv<'_>, partition::ColumnScope<'_>),
         clock: &mut clock::DetClock,
     ) -> Result<(), session::InvariantError> {
         let primal_tol = basis.tolerances().numerical.feasibility.primal;
@@ -770,7 +790,7 @@ impl primal::Primal {
             .phase
             .rebuild_from_primal(env.model, state, allowance)?
         {
-            self.phase.price_phase1(basis, env.scaling, state)?;
+            self.phase.price_phase1(basis, env.scaling, state, scope)?;
             self.pricing.invalidate_shortlist(state.partition().vars());
             return Ok(());
         }
@@ -780,7 +800,7 @@ impl primal::Primal {
         self.unperturbed_stall_pivots = 0;
         self.unperturbed_best_obj = f64::INFINITY;
         self.expand.reset(primal_tol);
-        let _ = basis.recompute_duals(state, env.scaling)?;
+        let _ = basis.recompute_duals_scoped(state, env.scaling, scope)?;
         self.pricing.invalidate_shortlist(state.partition().vars());
         if self
             .perturbation
@@ -797,7 +817,7 @@ impl primal::Primal {
         basis: &mut basis::Basis,
         state: &mut state::State,
         env: &mut primal::RunEnv<'_>,
-        (allowance, filter): (domain::Allowance, pricing::ColumnFilter<'_>),
+        (allowance, scope): (domain::Allowance, partition::ColumnScope<'_>),
         clock: &mut clock::DetClock,
     ) -> Result<Phase1Finish, session::InvariantError> {
         let vars = state.partition().vars();
@@ -815,7 +835,7 @@ impl primal::Primal {
                 basis,
                 state,
                 env,
-                factor_policy::Reason::PossiblyInfeasible,
+                (factor_policy::Reason::PossiblyInfeasible, scope),
             )? {
                 return Ok(Phase1Finish::Exit(exit));
             }
@@ -825,14 +845,14 @@ impl primal::Primal {
             .phase
             .rebuild_from_primal(env.model, state, allowance)?
         {
-            self.handoff_to_phase2(basis, state, env, clock)?;
+            self.handoff_to_phase2(basis, state, (env, scope), clock)?;
             return Ok(Phase1Finish::Continue);
         }
-        self.phase.price_phase1(basis, env.scaling, state)?;
+        self.phase.price_phase1(basis, env.scaling, state, scope)?;
         let phase1_tol = (dual_tol_base(basis) * self.phase1_dual_scale).max(1e-13);
         let (improving, scan_ops) = acceptance::has_improving_dual(
             state,
-            (filter, env.scaling.structurals()),
+            (scope, env.scaling.structurals()),
             phase1_tol,
             None,
         )?;
@@ -848,7 +868,7 @@ impl primal::Primal {
             let next_tol = (dual_tol_base(basis) * self.phase1_dual_scale).max(1e-13);
             let (improving, scan_ops) = acceptance::has_improving_dual(
                 state,
-                (filter, env.scaling.structurals()),
+                (scope, env.scaling.structurals()),
                 next_tol,
                 None,
             )?;
@@ -868,7 +888,7 @@ impl primal::Primal {
             }));
         }
 
-        self.handoff_to_phase2(basis, state, env, clock)?;
+        self.handoff_to_phase2(basis, state, (env, scope), clock)?;
         Ok(Phase1Finish::Continue)
     }
 
@@ -877,7 +897,7 @@ impl primal::Primal {
         basis: &mut basis::Basis,
         state: &mut state::State,
         env: &mut primal::RunEnv<'_>,
-        reason: factor_policy::Reason,
+        (reason, scope): (factor_policy::Reason, partition::ColumnScope<'_>),
     ) -> Result<Option<dual_iter::Exit>, session::InvariantError> {
         let vars = state.partition().vars();
         let partition = state.partition().clone();
@@ -888,7 +908,13 @@ impl primal::Primal {
             counters: env.counters,
             cancel: env.cancel,
         };
-        let verified = basis.verify_primal(verify_env, &mut adapter, &mut self.budget, reason)?;
+        let verified = basis.verify_primal_scoped(
+            verify_env,
+            &mut adapter,
+            &mut self.budget,
+            reason,
+            scope,
+        )?;
         if let Some(stop) = basis.recovery_mut().rebuilt(verified, &partition) {
             return Ok(Some(match stop {
                 recovery::RebuildStop::Trouble(trouble) => dual_iter::Exit::Trouble(trouble),

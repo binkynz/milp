@@ -6538,3 +6538,404 @@ mod primal_continuity {
         pr_sess.resume(&held).unwrap();
     }
 }
+
+mod sifting_continuity {
+    use std::sync::Arc;
+
+    use milp_core::clock;
+
+    use crate::model::{builder, column, fixture, row};
+    use crate::{policy, session, solve};
+
+    fn splitmix64(mut x: u64) -> u64 {
+        x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        x ^ (x >> 31)
+    }
+
+    fn build_wide_sifting_lp(
+        rows: u32,
+        cols: u32,
+        include_unbounded_mix: bool,
+        dense_rows: bool,
+        seed: u64,
+    ) -> Arc<crate::model::Model> {
+        let mut b = builder::Builder::new();
+        let mut col_ids = Vec::with_capacity(cols as usize);
+        let mut x_ref = Vec::with_capacity(cols as usize);
+        for j in 0..cols {
+            let cid = if include_unbounded_mix && j % 7 == 0 {
+                b.steered(fixture::bounds(-10_000, 10_000), column::Steering::BOTH)
+                    .unwrap()
+            } else if include_unbounded_mix && j % 5 == 0 {
+                b.steered(
+                    fixture::bounds(0, 10_000),
+                    column::Steering::of(column::SideRole::Owned, column::SideRole::Steering),
+                )
+                .unwrap()
+            } else {
+                b.column(fixture::bounds(0, 10)).unwrap()
+            };
+            col_ids.push(cid);
+            let h = splitmix64(seed ^ u64::from(j));
+            x_ref.push(if j < rows.saturating_mul(2) {
+                i64::try_from(h % 4).unwrap_or(1)
+            } else {
+                0
+            });
+        }
+
+        let nnz_per_row = if dense_rows {
+            (cols / 4).clamp(6, 512)
+        } else {
+            4.min(cols)
+        };
+        for i in 0..rows {
+            let mut terms_map = std::collections::BTreeMap::new();
+            let step = (cols / nnz_per_row.max(1)).max(1);
+            for t in 0..nnz_per_row {
+                let col_idx = (i.saturating_mul(5) + t.saturating_mul(step) + t) % cols;
+                let h = splitmix64(seed ^ (u64::from(i) << 16) ^ u64::from(col_idx));
+                let mag = 1 + i64::try_from(h % 3).unwrap_or(1);
+                let coeff = if (h >> 8) & 1 == 0 { mag } else { -mag };
+                if let Some(&cid) = col_ids.get(col_idx as usize) {
+                    terms_map.entry(cid).or_insert(coeff);
+                }
+            }
+            if terms_map.is_empty()
+                && let Some(&cid) = col_ids.first()
+            {
+                terms_map.insert(cid, 1);
+            }
+            let rhs: i64 = terms_map
+                .iter()
+                .map(|(cid, &c)| {
+                    let s = usize::try_from(cid.get()).unwrap_or(0);
+                    c * x_ref.get(s).copied().unwrap_or(0)
+                })
+                .sum();
+            let range = match i % 3 {
+                0 => row::Range::AtLeast(rhs),
+                1 => row::Range::AtMost(rhs),
+                _ => row::Range::Equal(rhs),
+            };
+            b.row(fixture::terms(terms_map), range).unwrap();
+        }
+
+        if include_unbounded_mix {
+            for (j, &cid) in col_ids.iter().enumerate() {
+                if j % 7 == 0 {
+                    let mut p = (j + 1) % col_ids.len();
+                    while (p % 7 == 0 || p % 5 == 0) && p != j {
+                        p = (p + 1) % col_ids.len();
+                    }
+                    if let Some(&partner) = col_ids.get(p) {
+                        let rhs = 2 * x_ref.get(j).copied().unwrap_or(0)
+                            + x_ref.get(p).copied().unwrap_or(0);
+                        let mut m = std::collections::BTreeMap::new();
+                        m.insert(cid, 2_i64);
+                        if partner != cid {
+                            m.insert(partner, 1_i64);
+                        }
+                        b.row(fixture::terms(m), row::Range::Equal(rhs)).unwrap();
+                    }
+                }
+            }
+        }
+
+        let mut obj = Vec::with_capacity(cols as usize);
+        for (j, &cid) in col_ids.iter().enumerate() {
+            let h = splitmix64(seed ^ 0xA1B2_C3D4 ^ u64::from(j as u32));
+            let mag = 1 + i64::try_from(h % 9).unwrap_or(1);
+            let cost = if include_unbounded_mix && j % 5 == 0 && j % 7 != 0 {
+                mag
+            } else if j % 4 == 0 {
+                -mag
+            } else {
+                mag
+            };
+            obj.push((cid, cost));
+        }
+        let (b, _) = b.objective(fixture::terms(obj)).unwrap();
+        Arc::new(b.build())
+    }
+
+    fn sifting_policy(strategy: policy::SiftingStrategy) -> policy::SimplexPolicy {
+        let mut pol = policy::SimplexPolicy {
+            method: policy::Method::Sifting,
+            ..policy::SimplexPolicy::default()
+        };
+        pol.sifting.strategy = strategy;
+        pol
+    }
+
+    #[test]
+    fn sifting_scaling_ladder_matches_dual_across_aspect_ratios_and_strategies() {
+        for &(rows, cols) in &[(12_u32, 12_u32), (10, 40), (8, 128), (6, 384)] {
+            for &unbounded_mix in &[false, true] {
+                let model = build_wide_sifting_lp(
+                    rows,
+                    cols,
+                    unbounded_mix,
+                    cols >= 64,
+                    0x51F7_0000 ^ (u64::from(rows) << 16) ^ u64::from(cols),
+                );
+                let mut ref_sess =
+                    session::Session::new(Arc::clone(&model), policy::SimplexPolicy::default());
+                let ref_val = match ref_sess.solve(super::request(None)).unwrap() {
+                    solve::Outcome::Optimal(v) => v.safe().unwrap().unwrap().value(),
+                    other => panic!("dual reference ({rows}x{cols}) failed: {other:?}"),
+                };
+
+                for &strategy in &[
+                    policy::SiftingStrategy::Auto,
+                    policy::SiftingStrategy::Primal,
+                    policy::SiftingStrategy::Dual,
+                ] {
+                    let mut s_sess =
+                        session::Session::new(Arc::clone(&model), sifting_policy(strategy));
+                    let (s_app, pd) = match s_sess.solve(super::request(None)).unwrap() {
+                        solve::Outcome::Optimal(v) => {
+                            let app = v.safe().unwrap().unwrap().value().approximate();
+                            let pd = v.primal_dual().unwrap().unwrap();
+                            (app, pd)
+                        }
+                        other => panic!(
+                            "sifting ({rows}x{cols}, mix={unbounded_mix}, {strategy:?}) failed: {other:?}"
+                        ),
+                    };
+                    assert!(s_sess.verify_primal_dual(&pd).unwrap());
+                    assert!(s_sess.last_solve_baseline_scale() >= 1.0);
+                    let ref_app = ref_val.approximate();
+                    assert!(
+                        (s_app - ref_app).abs() <= 1e-8 * (1.0 + ref_app.abs()),
+                        "objective mismatch ({rows}x{cols}, mix={unbounded_mix}, {strategy:?}): s={s_app} ref={ref_app}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sifting_infeasible_phase1_produces_verified_farkas_certificate() {
+        for &cols in &[24_u32, 96, 256] {
+            let mut b = builder::Builder::new();
+            let xs: Vec<_> = (0..cols)
+                .map(|j| {
+                    if j % 9 == 0 {
+                        b.steered(
+                            fixture::bounds(0, 5),
+                            column::Steering::of(
+                                column::SideRole::Owned,
+                                column::SideRole::Steering,
+                            ),
+                        )
+                        .unwrap()
+                    } else {
+                        b.column(fixture::bounds(0, 3)).unwrap()
+                    }
+                })
+                .collect();
+            let r0: Vec<_> = xs
+                .iter()
+                .enumerate()
+                .map(|(i, &c)| (c, 1 + ((i as i64) % 2)))
+                .collect();
+            b.row(fixture::terms(r0), row::Range::AtMost(4)).unwrap();
+            let r1: Vec<_> = xs.iter().map(|&c| (c, 1_i64)).collect();
+            b.row(
+                fixture::terms(r1),
+                row::Range::AtLeast(i64::from(cols) * 10),
+            )
+            .unwrap();
+            let obj: Vec<_> = xs.iter().map(|&c| (c, 1_i64)).collect();
+            let (b, _) = b.objective(fixture::terms(obj)).unwrap();
+            let model = Arc::new(b.build());
+
+            for &strategy in &[
+                policy::SiftingStrategy::Primal,
+                policy::SiftingStrategy::Dual,
+                policy::SiftingStrategy::Auto,
+            ] {
+                let mut sess = session::Session::new(Arc::clone(&model), sifting_policy(strategy));
+                let out = sess.solve(super::request(None)).unwrap();
+                let farkas = match out {
+                    solve::Outcome::Infeasible(f) => f,
+                    other => panic!("expected Infeasible for cols={cols}, {strategy:?}: {other:?}"),
+                };
+                assert!(sess.verify(&farkas).unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn sifting_one_tick_chunk_determinism_matches_single_shot_bit_for_bit() {
+        for &strategy in &[
+            policy::SiftingStrategy::Primal,
+            policy::SiftingStrategy::Auto,
+            policy::SiftingStrategy::Dual,
+        ] {
+            let model = build_wide_sifting_lp(8, 160, false, true, 0xD37E_551F);
+            let single_req = solve::Request::new(solve::Budget::new(solve::Pivots::new(u32::MAX)))
+                .with_bound(solve::Bound::Asked);
+            let mut single = session::Session::new(Arc::clone(&model), sifting_policy(strategy));
+            let single_val = match single.solve(single_req).unwrap() {
+                solve::Outcome::Optimal(v) => v.objective(),
+                other => panic!("single-shot sifting failed ({strategy:?}): {other:?}"),
+            };
+            let single_counters = single.counters();
+            let single_primals: Vec<f64> = (0..model.columns())
+                .map(|c| {
+                    single
+                        .iterate()
+                        .and_then(|it| it.value(column::Id::new(c)))
+                        .unwrap_or(0.0)
+                })
+                .collect();
+
+            let mut chunked = session::Session::new(Arc::clone(&model), sifting_policy(strategy));
+            let mut rounds = 0_u32;
+            let chunk_val = loop {
+                rounds = rounds.saturating_add(1);
+                assert!(rounds < 50_000, "1-tick chunk loop stalled ({strategy:?})");
+                let req = solve::Request::new(
+                    solve::Budget::new(solve::Pivots::new(u32::MAX))
+                        .with_work(clock::QuantizedCap::from_ticks(1)),
+                )
+                .with_bound(solve::Bound::Asked);
+                match chunked.solve(req).unwrap() {
+                    solve::Outcome::Optimal(v) => break v.objective(),
+                    solve::Outcome::Unsolved(u) if u.cause == solve::Cause::Budget => continue,
+                    other => panic!("1-tick chunk sifting exited unexpectedly: {other:?}"),
+                }
+            };
+            assert!(rounds > 2, "expected multiple 1-tick resumes ({rounds})");
+            let chunk_counters = chunked.counters();
+            let chunk_primals: Vec<f64> = (0..model.columns())
+                .map(|c| {
+                    chunked
+                        .iterate()
+                        .and_then(|it| it.value(column::Id::new(c)))
+                        .unwrap_or(0.0)
+                })
+                .collect();
+
+            assert_eq!(chunk_val.to_bits(), single_val.to_bits());
+            assert_eq!(chunk_counters.pivots, single_counters.pivots);
+            assert_eq!(chunk_counters.search.flips, single_counters.search.flips);
+            assert_eq!(chunk_counters.touched, single_counters.touched);
+            for (c, (&a, &b)) in single_primals.iter().zip(chunk_primals.iter()).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "primal col {c} bit mismatch under 1-tick chunks ({strategy:?})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sifting_policy_knobs_are_live_and_continuous_auto_dispatch_routes_cleanly() {
+        // 1. Wide dense-row pricing pressure LP selects Sifting under Method::Auto.
+        let wide = build_wide_sifting_lp(200, 12_000, false, true, 0xAAAA_5555);
+        let wide_req = solve::Request {
+            budget: solve::Budget::new(solve::Pivots::new(20_000)),
+            cutoff: None,
+            bound: solve::Bound::Each,
+        };
+        let auto_pol = policy::SimplexPolicy {
+            method: policy::Method::Auto,
+            ..policy::SimplexPolicy::default()
+        };
+        let mut wide_sess = session::Session::new(Arc::clone(&wide), auto_pol);
+        let wide_out = wide_sess.solve(wide_req).unwrap();
+        assert!(matches!(wide_out, solve::Outcome::Optimal(_)));
+        assert_eq!(wide_sess.last_engine(), session::ActiveEngine::Sifting);
+        assert!(wide_sess.last_solve_baseline_scale() > 1.0);
+
+        // Warm re-solve under PreferDualOnWarm stays strictly Dual.
+        let col0 = column::Id::new(0);
+        let cur = wide_sess
+            .bounds(crate::bound::Target::Column(col0))
+            .unwrap();
+        if cur.upper() > cur.lower() {
+            let _ = wide_sess
+                .tighten(col0, crate::bound::Side::Upper, cur.upper() - 1)
+                .unwrap();
+            let warm_out = wide_sess.solve(wide_req).unwrap();
+            assert!(matches!(warm_out, solve::Outcome::Optimal(_)));
+            assert_eq!(wide_sess.last_engine(), session::ActiveEngine::Dual);
+        }
+
+        // Raising break_even_ratio / setup_overhead smoothly disables cold Sifting selection.
+        let mut strict_pol = auto_pol;
+        strict_pol.sifting.break_even_ratio = 100.0;
+        strict_pol.sifting.setup_overhead = 50.0;
+        let mut non_sift = session::Session::new(Arc::clone(&wide), strict_pol);
+        assert!(matches!(
+            non_sift.solve(wide_req).unwrap(),
+            solve::Outcome::Optimal(_)
+        ));
+        assert_ne!(non_sift.last_engine(), session::ActiveEngine::Sifting);
+
+        // Exercise non-default working-set knobs cleanly (`seed_multiplier`, `purge_tenure`, `rematerialize_fraction`).
+        let mut tuned_sift = sifting_policy(policy::SiftingStrategy::Primal);
+        tuned_sift.sifting.seed_multiplier = 2;
+        tuned_sift.sifting.purge_tenure = 2;
+        tuned_sift.sifting.rematerialize_fraction = 0.20;
+        let mut tuned_sess = session::Session::new(Arc::clone(&wide), tuned_sift);
+        let tuned_val = match tuned_sess.solve(wide_req).unwrap() {
+            solve::Outcome::Optimal(v) => v.safe().unwrap().unwrap().value().approximate(),
+            other => panic!("tuned sifting failed: {other:?}"),
+        };
+        let dual_val = match session::Session::new(wide, policy::SimplexPolicy::default())
+            .solve(wide_req)
+            .unwrap()
+        {
+            solve::Outcome::Optimal(v) => v.safe().unwrap().unwrap().value().approximate(),
+            other => panic!("dual check failed: {other:?}"),
+        };
+        assert!((tuned_val - dual_val).abs() <= 1e-8 * (1.0 + dual_val.abs()));
+
+        // 2. Sparse network-like square-ish matrix stays on Dual under Method::Auto.
+        let net_like = build_wide_sifting_lp(120, 180, false, false, 0x1234_5678);
+        let mut net_sess = session::Session::new(net_like, auto_pol);
+        assert!(matches!(
+            net_sess.solve(super::request(None)).unwrap(),
+            solve::Outcome::Optimal(_)
+        ));
+        assert_eq!(net_sess.last_engine(), session::ActiveEngine::Dual);
+
+        // 3. Tall primal-feasible matrix selects Primal under Method::Auto.
+        let mut tall_b = builder::Builder::new();
+        let t_cols: Vec<_> = (0..16_u32)
+            .map(|_| tall_b.column(fixture::bounds(0, 10)).unwrap())
+            .collect();
+        for r in 0..48_u32 {
+            let mut terms_map = std::collections::BTreeMap::new();
+            for t in 0..4_u32 {
+                let c = usize::try_from((r * 3 + t) % 16).unwrap_or(0);
+                if let Some(&cid) = t_cols.get(c) {
+                    terms_map.insert(cid, 1 + i64::from(t % 3));
+                }
+            }
+            tall_b
+                .row(fixture::terms(terms_map), row::Range::AtMost(12))
+                .unwrap();
+        }
+        let t_obj: Vec<_> = t_cols
+            .iter()
+            .enumerate()
+            .map(|(j, &cid)| (cid, if j % 2 == 0 { -3_i64 } else { 2 }))
+            .collect();
+        let (tall_b, _) = tall_b.objective(fixture::terms(t_obj)).unwrap();
+        let tall = Arc::new(tall_b.build());
+        let mut tall_sess = session::Session::new(tall, auto_pol);
+        assert!(matches!(
+            tall_sess.solve(super::request(None)).unwrap(),
+            solve::Outcome::Optimal(_)
+        ));
+        assert_eq!(tall_sess.last_engine(), session::ActiveEngine::Primal);
+    }
+}

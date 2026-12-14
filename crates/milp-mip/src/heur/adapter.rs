@@ -137,7 +137,11 @@ pub(crate) fn sibling_completion_cap_sub(
     );
 
     warm_resolve_cost_sub(metrics)
-        .or_else(|| metrics.lp_cost().cold_root_sub_ticks(km.total_nnz()))
+        .or_else(|| {
+            metrics
+                .lp_cost()
+                .effective_resolve_sub_ticks(km.total_nnz())
+        })
         .or(lp_cost_hint_sub_ticks.filter(|&h| h > 0))
         .unwrap_or(cold_seed)
         .max(1)
@@ -153,7 +157,11 @@ pub(crate) fn sibling_completion_cap_for_policy(
 ) -> u64 {
     let policy_cap = lp_policy.node_work_cap.sub_ticks().max(1);
     let measured = warm_resolve_cost_sub(metrics)
-        .or_else(|| metrics.lp_cost().cold_root_sub_ticks(km.total_nnz()))
+        .or_else(|| {
+            metrics
+                .lp_cost()
+                .effective_resolve_sub_ticks(km.total_nnz())
+        })
         .or(lp_cost_hint_sub_ticks.filter(|&h| h > 0));
     if let Some(m) = measured {
         m.min(policy_cap).max(1)

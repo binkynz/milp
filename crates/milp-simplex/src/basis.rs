@@ -15,7 +15,7 @@ use std::sync::atomic::AtomicBool;
 use crate::counter::{self, diagnostics as counter_diag};
 use crate::factor::{self, policy as factor_policy, route};
 use crate::sparse::scattered;
-use crate::state::primal;
+use crate::state::{partition, primal};
 use crate::{policy, scale, session, slot, solve, state};
 
 pub(crate) mod inverse;
@@ -294,11 +294,21 @@ impl Basis {
         state: &mut state::State,
         scaling: &scale::Scaling,
     ) -> Result<maintenance::Residual, session::InvariantError> {
-        self.maintenance.recompute.duals(
+        self.recompute_duals_scoped(state, scaling, partition::ColumnScope::All)
+    }
+
+    pub(crate) fn recompute_duals_scoped(
+        &mut self,
+        state: &mut state::State,
+        scaling: &scale::Scaling,
+        scope: partition::ColumnScope<'_>,
+    ) -> Result<maintenance::Residual, session::InvariantError> {
+        self.maintenance.recompute.duals_scoped(
             &mut self.inverse,
             scaling,
             state,
             self.tolerances.numerical.feasibility.dual,
+            scope,
         )
     }
 
@@ -366,6 +376,7 @@ impl Basis {
             pricing,
             budget,
             maintenance::NonbasicAdjust::FlipDualInfeasible,
+            partition::ColumnScope::All,
         )?;
         if verified != Verified::Carried {
             pricing.invalidate();
@@ -383,12 +394,25 @@ impl Basis {
         budget: &mut Budget,
         reason: factor_policy::Reason,
     ) -> Result<Verified, session::InvariantError> {
+        self.verify_primal_scoped(env, pricing, budget, reason, partition::ColumnScope::All)
+    }
+
+    /// Restricted variant of [`Basis::verify_primal`] confining dual recomputation to `scope`.
+    pub(crate) fn verify_primal_scoped(
+        &mut self,
+        env: VerifyEnv<'_>,
+        pricing: &mut impl BasisPricing,
+        budget: &mut Budget,
+        reason: factor_policy::Reason,
+        scope: partition::ColumnScope<'_>,
+    ) -> Result<Verified, session::InvariantError> {
         let verified = self.run_verification(
             Attempt::first(reason, self.maintenance.trust.check()),
             env,
             pricing,
             budget,
             maintenance::NonbasicAdjust::Preserve,
+            scope,
         )?;
         if verified != Verified::Carried {
             pricing.invalidate();
@@ -410,6 +434,7 @@ impl Basis {
             pricing,
             budget,
             maintenance::NonbasicAdjust::FlipDualInfeasible,
+            partition::ColumnScope::All,
         )?;
         self.maintenance.trust.verified(verified);
         Ok(verified)
@@ -422,6 +447,7 @@ impl Basis {
         pricing: &mut impl BasisPricing,
         budget: &mut Budget,
         adjust: maintenance::NonbasicAdjust,
+        scope: partition::ColumnScope<'_>,
     ) -> Result<Verified, session::InvariantError> {
         let mut moved = Moved::Kept;
         self.inverse.settle();
@@ -463,7 +489,8 @@ impl Basis {
                 });
             }
 
-            let (health, flipped) = self.health(attempt, moved, env.state, env.scaling, adjust)?;
+            let (health, flipped) =
+                self.health(attempt, moved, env.state, env.scaling, adjust, scope)?;
             if flipped > 0 || matches!(attempt, Attempt::Refactored(_) | Attempt::Rechecked(_)) {
                 pricing.invalidate();
             }
@@ -498,11 +525,12 @@ impl Basis {
                                 env.state,
                                 self.tolerances.acceptance.residual,
                             )?;
-                            let dual = self.maintenance.recompute.refine_duals(
+                            let dual = self.maintenance.recompute.refine_duals_scoped(
                                 &mut self.inverse,
                                 env.scaling,
                                 env.state,
                                 self.tolerances.acceptance.residual,
+                                scope,
                             )?;
                             let solve = self.maintenance.recompute.solve_error(
                                 &mut self.inverse,
@@ -539,6 +567,7 @@ impl Basis {
         state: &mut state::State,
         scaling: &scale::Scaling,
         adjust: maintenance::NonbasicAdjust,
+        scope: partition::ColumnScope<'_>,
     ) -> Result<(maintenance::Health, u32), session::InvariantError> {
         let clean_routine = moved == Moved::Refactored
             && matches!(
@@ -580,12 +609,14 @@ impl Basis {
                     maintenance::NonbasicAdjust::FlipDualInfeasible => {
                         recompute.check(&mut self.inverse, scaling, state, &self.tolerances)?
                     }
-                    maintenance::NonbasicAdjust::Preserve => recompute.check_preserving_bounds(
-                        &mut self.inverse,
-                        scaling,
-                        state,
-                        &self.tolerances,
-                    )?,
+                    maintenance::NonbasicAdjust::Preserve => recompute
+                        .check_preserving_bounds_scoped(
+                            &mut self.inverse,
+                            scaling,
+                            state,
+                            &self.tolerances,
+                            scope,
+                        )?,
                 },
                 0,
             ),
@@ -644,12 +675,22 @@ impl Basis {
         self.workspace.btran_rhs(&mut self.inverse, rhs, purpose)
     }
 
+    #[cfg(test)]
     pub(crate) fn price_indexed(
         &mut self,
         scaling: &scale::Scaling,
         state: &state::State,
     ) -> Result<(), session::InvariantError> {
         self.workspace.price_indexed(scaling, state)
+    }
+
+    pub(crate) fn price_indexed_scoped(
+        &mut self,
+        scaling: &scale::Scaling,
+        state: &state::State,
+        scope: partition::ColumnScope<'_>,
+    ) -> Result<(), session::InvariantError> {
+        self.workspace.price_indexed_scoped(scaling, state, scope)
     }
 
     pub(crate) fn ftran_column(
@@ -676,12 +717,14 @@ impl Basis {
         self.workspace.btran_tau_for_pse(&mut self.inverse)
     }
 
-    pub(crate) fn price_tau_for_pse(
+    pub(crate) fn price_tau_for_pse_scoped(
         &mut self,
         scaling: &scale::Scaling,
         state: &state::State,
+        scope: partition::ColumnScope<'_>,
     ) -> Result<(), session::InvariantError> {
-        self.workspace.price_tau_for_pse(scaling, state)
+        self.workspace
+            .price_tau_for_pse_scoped(scaling, state, scope)
     }
 
     pub(crate) fn primal_exchange(

@@ -17,8 +17,8 @@ use crate::basis::{self, inverse, verification};
 use crate::factor::policy as factor_policy;
 use crate::index::Key as _;
 use crate::primal::{perturbation, phase, pricing};
-use crate::state::domain;
-use crate::{counter, model, scale, session, slot, solve, state};
+use crate::state::{domain, partition};
+use crate::{counter, model, scale, session, solve, state};
 
 /// Adapter exposing primal pricing state to [`basis::BasisPricing`] during factorisation/verify.
 pub(crate) struct PricingAdapter<'p> {
@@ -91,7 +91,7 @@ pub(crate) struct VerifyContext<'a> {
     pub(crate) counters: &'a mut counter::Counters,
     pub(crate) budget: &'a mut basis::Budget,
     pub(crate) allowance: domain::Allowance,
-    pub(crate) filter: pricing::ColumnFilter<'a>,
+    pub(crate) scope: partition::ColumnScope<'a>,
     pub(crate) dual_scope: DualCheckScope,
     pub(crate) cancel: Option<&'a AtomicBool>,
 }
@@ -122,11 +122,12 @@ pub(crate) fn verify_phase2_optimum(
             counters: ctx.counters,
             cancel: ctx.cancel,
         };
-        let verified = basis.verify_primal(
+        let verified = basis.verify_primal_scoped(
             env,
             &mut adapter,
             ctx.budget,
             factor_policy::Reason::PossiblyOptimal,
+            ctx.scope,
         )?;
         match verified {
             basis::Verified::Cancelled => return Ok(PhaseTwoVerdict::Cancelled),
@@ -141,10 +142,10 @@ pub(crate) fn verify_phase2_optimum(
 
         if restored {
             basis.refine_primals(ctx.scaling, state)?;
-            basis.recompute_duals(state, ctx.scaling)?;
+            basis.recompute_duals_scoped(state, ctx.scaling, ctx.scope)?;
         }
         if phase.rebuild_from_primal(ctx.model, state, ctx.allowance)? {
-            phase.price_phase1(basis, ctx.scaling, state)?;
+            phase.price_phase1(basis, ctx.scaling, state, ctx.scope)?;
             pricing.invalidate_shortlist(vars);
             return Ok(PhaseTwoVerdict::Continue);
         }
@@ -153,7 +154,7 @@ pub(crate) fn verify_phase2_optimum(
         let retry_guard = (ctx.dual_scope == DualCheckScope::RetryUnscaled)
             .then(|| verification::RetryDualGuard::new(state, ctx.scaling));
         let (improving, scan_ops) =
-            has_improving_dual(state, (ctx.filter, structurals), dual_tol, retry_guard)?;
+            has_improving_dual(state, (ctx.scope, structurals), dual_tol, retry_guard)?;
         pricing.record_external_scans(scan_ops, clock);
         if improving {
             pricing.invalidate_shortlist(vars);
@@ -169,7 +170,7 @@ pub(crate) fn verify_phase2_optimum(
 /// returning `(improving, vars_scanned)`.
 pub(crate) fn has_improving_dual(
     state: &state::State,
-    (filter, structurals): (pricing::ColumnFilter<'_>, u32),
+    (scope, structurals): (partition::ColumnScope<'_>, u32),
     dual_tol: f64,
     retry_guard: Option<verification::RetryDualGuard<'_>>,
 ) -> Result<(bool, u64), session::InvariantError> {
@@ -186,21 +187,23 @@ pub(crate) fn has_improving_dual(
     {
         return Err(missing);
     }
+    let scope_len = scope.candidate_len(vars, structurals);
     let mut scanned = 0_u64;
-    for slot in 0..vars {
+    for pos in 0..scope_len {
         scanned = scanned.saturating_add(1);
-        let var = slot::Var::from_slot(slot);
-        if !filter.allows(var, structurals) {
+        let var = scope.candidate_var(pos, structurals).ok_or(missing)?;
+        if !scope.allows(var, structurals) {
             continue;
         }
-        let side = *sides.get(slot as usize).ok_or(missing)?;
+        let slot = u32::try_from(var.slot()).map_err(|_| missing)?;
+        let side = *sides.get(var.slot()).ok_or(missing)?;
         if side == 0 {
             continue;
         }
         if fixed_count > 0 && fixed.contains(slot) {
             continue;
         }
-        let d = *reduced.get(slot as usize).ok_or(missing)?;
+        let d = *reduced.get(var.slot()).ok_or(missing)?;
         if !d.is_finite() {
             return Err(missing);
         }

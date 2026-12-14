@@ -206,7 +206,9 @@ pub enum LpMethod {
     Dual,
     /// Primal simplex engine (piecewise-linear Phase I and edge-weighted Phase II).
     Primal,
-    /// Automatic feasibility- and structure-aware switching between Dual and Primal.
+    /// Column sifting engine combining in-place Primal Sifting with optional Dual subproblems.
+    Sifting,
+    /// Automatic feasibility- and cost-model-aware switching between Dual, Primal, and Sifting.
     Auto,
 }
 
@@ -272,8 +274,8 @@ impl LpOptions {
         self
     }
 
-    /// Selects the simplex algorithm family ([`LpMethod::Dual`], [`LpMethod::Primal`], or
-    /// [`LpMethod::Auto`]).
+    /// Selects the simplex algorithm family ([`LpMethod::Dual`], [`LpMethod::Primal`],
+    /// [`LpMethod::Sifting`], or [`LpMethod::Auto`]).
     #[must_use]
     pub const fn with_method(mut self, method: LpMethod) -> Self {
         self.method = method;

@@ -1787,6 +1787,12 @@ fn run_tree_search_loop(
         );
         let ref_work_sub = post_commit_metrics
             .phase_sub_ticks(metrics::Phase::RootLp)
+            .max(
+                post_commit_metrics
+                    .lp_cost()
+                    .effective_resolve_sub_ticks(tree.ctx_arc.problems.kernel_model.total_nnz())
+                    .unwrap_or(0),
+            )
             .max(mip_policy.search.epoch.epoch_work_budget.sub_ticks());
         tree.restart_monitor.sync_regime(post_commit_regime);
         tree.restart_monitor.record_epoch(

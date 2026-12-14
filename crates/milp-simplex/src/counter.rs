@@ -277,6 +277,26 @@ impl Counters {
         self.touched.absorb(other.touched);
     }
 
+    pub(crate) fn absorb_sub_progress(&mut self, prev: &Counters, next: &Counters) {
+        self.pivots = self
+            .pivots
+            .saturating_add(next.pivots.saturating_sub(prev.pivots));
+        self.search.flips = self
+            .search
+            .flips
+            .saturating_add(next.search.flips.saturating_sub(prev.search.flips));
+        self.search.rejected_pivots = self.search.rejected_pivots.saturating_add(
+            next.search
+                .rejected_pivots
+                .saturating_sub(prev.search.rejected_pivots),
+        );
+        self.rebuilds.refactors = self.rebuilds.refactors.saturating_add(
+            next.rebuilds
+                .refactors
+                .saturating_sub(prev.rebuilds.refactors),
+        );
+    }
+
     // An exact bound's evaluation: an overflow or a steering side is counted, a value is not,
     // corrected or not; a correction refused leaves the steering side's −∞ and counts as one.
     pub(crate) fn read(&mut self, reading: evaluation::Reading) {

@@ -211,6 +211,7 @@ impl LpSolver {
         let simplex_method = match opts.method {
             lp::LpMethod::Dual => simplex_policy::Method::Dual,
             lp::LpMethod::Primal => simplex_policy::Method::Primal,
+            lp::LpMethod::Sifting => simplex_policy::Method::Sifting,
             lp::LpMethod::Auto => simplex_policy::Method::Auto,
         };
         self.policy.method = simplex_method;

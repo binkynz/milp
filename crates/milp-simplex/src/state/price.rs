@@ -90,7 +90,6 @@ impl Price {
         Ok(())
     }
 
-    // A dual set apart from the factor, for a test that needs an iterate of a given bound.
     #[cfg(test)]
     pub(crate) fn set_dual(
         &mut self,
@@ -100,6 +99,23 @@ impl Price {
         *self.y.get_mut(row).ok_or(session::InvariantError {
             at: "price::set_dual",
         })? = value;
+        Ok(())
+    }
+
+    pub(crate) fn copy_duals_from_slice(
+        &mut self,
+        values: &[f64],
+    ) -> Result<(), session::InvariantError> {
+        let missing = session::InvariantError {
+            at: "price::copy_duals_from_slice",
+        };
+        let dst = self.y.values_mut();
+        if values.len() < dst.len() {
+            return Err(missing);
+        }
+        if let Some(src) = values.get(..dst.len()) {
+            dst.copy_from_slice(src);
+        }
         Ok(())
     }
 
@@ -125,15 +141,14 @@ impl Price {
         Ok(())
     }
 
-    // Takes y = B⁻ᵀc_B and recomputes every d_j from it; returns the largest |d_j| over the
-    // basics, which is the dual residual since their reduced costs are zero in exact arithmetic.
-    // A NaN residual stays NaN, so the check it feeds fails.
-    pub(crate) fn load(
+    // Takes y = B⁻ᵀc_B and recomputes reduced costs for columns matching `scope`.
+    pub(crate) fn load_scoped(
         &mut self,
         solved: &scattered::Scattered<slot::Row>,
         scaling: &scale::Scaling,
         costs: &cost::Costs,
         partition: &partition::Partition,
+        scope: partition::ColumnScope<'_>,
     ) -> Result<f64, session::InvariantError> {
         let (residual, _, _) = self.load_with_costs(
             solved,
@@ -141,16 +156,18 @@ impl Price {
             CostSource::Working(costs.working_slice()),
             partition,
             DotMode::Plain,
+            scope,
         )?;
         Ok(residual)
     }
 
-    pub(crate) fn load_compensated(
+    pub(crate) fn load_compensated_scoped(
         &mut self,
         solved: &scattered::Scattered<slot::Row>,
         scaling: &scale::Scaling,
         costs: &cost::Costs,
         partition: &partition::Partition,
+        scope: partition::ColumnScope<'_>,
     ) -> Result<(f64, f64), session::InvariantError> {
         let (residual, _, max_basic_abs) = self.load_with_costs(
             solved,
@@ -158,16 +175,18 @@ impl Price {
             CostSource::Working(costs.working_slice()),
             partition,
             DotMode::Compensated,
+            scope,
         )?;
         Ok((residual, max_basic_abs))
     }
 
-    pub(crate) fn load_phase1(
+    pub(crate) fn load_phase1_scoped(
         &mut self,
         solved: &scattered::Scattered<slot::Row>,
         scaling: &scale::Scaling,
         w_basic: &[f64],
         partition: &partition::Partition,
+        scope: partition::ColumnScope<'_>,
     ) -> Result<(f64, u64), session::InvariantError> {
         let (residual, scanned, _) = self.load_with_costs(
             solved,
@@ -175,8 +194,45 @@ impl Price {
             CostSource::PhaseI(w_basic),
             partition,
             DotMode::Plain,
+            scope,
         )?;
         Ok((residual, scanned))
+    }
+
+    fn dot_structural_col(
+        by_col: &crate::sparse::Lines<slot::Row, f64>,
+        col: usize,
+        y_values: &[f64],
+        mode: DotMode,
+        missing: session::InvariantError,
+    ) -> Result<(f64, f64, usize), session::InvariantError> {
+        let line = u32::try_from(col).map_err(|_| missing)?;
+        let (col_rows, col_values) = by_col.line_slices(line).ok_or(missing)?;
+        let (dot, abs_dot) = match mode {
+            DotMode::Plain => {
+                let mut dot = 0.0;
+                for (&row, &value) in col_rows.iter().zip(col_values) {
+                    if let Some(&y) = y_values.get(row.slot()) {
+                        dot += value * y;
+                    }
+                }
+                (dot, 0.0)
+            }
+            DotMode::Compensated => {
+                let mut sum = 0.0;
+                let mut comp = 0.0;
+                let mut abs_sum = 0.0;
+                for (&row, &value) in col_rows.iter().zip(col_values) {
+                    if let Some(&y) = y_values.get(row.slot()) {
+                        let prod = value * y;
+                        neumaier_step(&mut sum, &mut comp, prod);
+                        abs_sum += prod.abs();
+                    }
+                }
+                (sum + comp, abs_sum)
+            }
+        };
+        Ok((dot, abs_dot, col_rows.len()))
     }
 
     fn load_with_costs(
@@ -186,6 +242,7 @@ impl Price {
         costs: CostSource<'_>,
         partition: &partition::Partition,
         mode: DotMode,
+        scope: partition::ColumnScope<'_>,
     ) -> Result<(f64, u64, f64), session::InvariantError> {
         let missing = session::InvariantError { at: "price::load" };
         self.crossed.clear();
@@ -203,6 +260,7 @@ impl Price {
         let sides = partition.side_slice();
         let d_values = self.d.values_mut();
         let structurals = scaling.structurals() as usize;
+        let structurals_u32 = scaling.structurals();
         let rows = scaling.rows() as usize;
         let total_vars = structurals.saturating_add(rows);
         if y_values.len() < rows || sides.len() < total_vars || d_values.len() < total_vars {
@@ -217,51 +275,78 @@ impl Price {
         let by_col = scaling.by_column();
         let mut residual: f64 = 0.0;
         let mut max_basic_abs: f64 = 0.0;
-        for col in 0..structurals {
-            let line = u32::try_from(col).map_err(|_| missing)?;
-            let (col_rows, col_values) = by_col.line_slices(line).ok_or(missing)?;
-            let (dot, abs_dot) = match mode {
-                DotMode::Plain => {
-                    let mut dot = 0.0;
-                    for (&row, &value) in col_rows.iter().zip(col_values) {
-                        if let Some(&y) = y_values.get(row.slot()) {
-                            dot += value * y;
-                        }
+        let mut scanned = rows as u64;
+
+        match scope {
+            partition::ColumnScope::WorkingSet {
+                structurals: active_struct,
+                ..
+            } => {
+                for &basic in partition.basic_slice() {
+                    let col = basic.slot();
+                    if col >= structurals {
+                        continue;
                     }
-                    (dot, 0.0)
-                }
-                DotMode::Compensated => {
-                    let mut sum = 0.0;
-                    let mut comp = 0.0;
-                    let mut abs_sum = 0.0;
-                    for (&row, &value) in col_rows.iter().zip(col_values) {
-                        if let Some(&y) = y_values.get(row.slot()) {
-                            let prod = value * y;
-                            neumaier_step(&mut sum, &mut comp, prod);
-                            abs_sum += prod.abs();
-                        }
+                    let (dot, abs_dot, nnz) =
+                        Self::dot_structural_col(by_col, col, y_values, mode, missing)?;
+                    scanned = scanned.saturating_add(nnz as u64 + 1);
+                    let cost = costs.cost_of(basic, 0, partition)?;
+                    let d = cost - dot;
+                    let col_scale = cost.abs() + abs_dot;
+                    if col_scale.is_nan() || col_scale > max_basic_abs {
+                        max_basic_abs = col_scale;
                     }
-                    (sum + comp, abs_sum)
+                    if d.is_nan() || d.abs() > residual {
+                        residual = d.abs();
+                    }
+                    *d_values.get_mut(col).ok_or(missing)? = 0.0;
                 }
-            };
-            let slot_col = u32::try_from(col).map_err(|_| missing)?;
-            let side = *sides.get(col).ok_or(missing)?;
-            let cost = costs.cost_of(slot::Var::from_slot(slot_col), side, partition)?;
-            let d = cost - dot;
-            let reduced = d_values.get_mut(col).ok_or(missing)?;
-            if side == 0 {
-                let col_scale = cost.abs() + abs_dot;
-                if col_scale.is_nan() || col_scale > max_basic_abs {
-                    max_basic_abs = col_scale;
+                for &var in active_struct {
+                    let col = var.slot();
+                    if col >= structurals {
+                        continue;
+                    }
+                    let side = *sides.get(col).ok_or(missing)?;
+                    if side == 0 {
+                        continue;
+                    }
+                    let (dot, _, nnz) =
+                        Self::dot_structural_col(by_col, col, y_values, mode, missing)?;
+                    scanned = scanned.saturating_add(nnz as u64 + 1);
+                    let cost = costs.cost_of(var, side, partition)?;
+                    *d_values.get_mut(col).ok_or(missing)? = cost - dot;
                 }
-                if d.is_nan() || d.abs() > residual {
-                    residual = d.abs();
+            }
+            partition::ColumnScope::All | partition::ColumnScope::Mask(_) => {
+                for col in 0..structurals {
+                    let side = *sides.get(col).ok_or(missing)?;
+                    let slot_col = u32::try_from(col).map_err(|_| missing)?;
+                    let var = slot::Var::from_slot(slot_col);
+                    if side != 0 && !scope.allows(var, structurals_u32) {
+                        continue;
+                    }
+                    let (dot, abs_dot, nnz) =
+                        Self::dot_structural_col(by_col, col, y_values, mode, missing)?;
+                    scanned = scanned.saturating_add(nnz as u64 + 1);
+                    let cost = costs.cost_of(var, side, partition)?;
+                    let d = cost - dot;
+                    let reduced = d_values.get_mut(col).ok_or(missing)?;
+                    if side == 0 {
+                        let col_scale = cost.abs() + abs_dot;
+                        if col_scale.is_nan() || col_scale > max_basic_abs {
+                            max_basic_abs = col_scale;
+                        }
+                        if d.is_nan() || d.abs() > residual {
+                            residual = d.abs();
+                        }
+                        *reduced = 0.0;
+                    } else {
+                        *reduced = d;
+                    }
                 }
-                *reduced = 0.0;
-            } else {
-                *reduced = d;
             }
         }
+
         for row in 0..rows {
             let slot = structurals.saturating_add(row);
             let slot_var = u32::try_from(slot).map_err(|_| missing)?;
@@ -284,8 +369,6 @@ impl Price {
                 *reduced = d;
             }
         }
-        let scanned =
-            u64::try_from(total_vars.saturating_add(by_col.nonzeros())).unwrap_or(u64::MAX);
         Ok((residual, scanned, max_basic_abs))
     }
 

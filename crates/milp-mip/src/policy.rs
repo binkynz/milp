@@ -175,12 +175,14 @@ pub enum ScalingMode {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum SimplexMethodMode {
-    /// Dual simplex solver (default).
-    #[default]
+    /// Dual simplex solver.
     Dual,
     /// Primal simplex solver.
     Primal,
-    /// Automatic feasibility- and structure-aware Dual/Primal selection.
+    /// Column sifting engine for wide LPs (in-place Primal or optional Dual subproblem).
+    Sifting,
+    /// Automatic feasibility- and cost-model-aware Dual/Primal/Sifting selection.
+    #[default]
     Auto,
 }
 
@@ -1063,6 +1065,7 @@ impl LpBridgePolicy {
         simplex.method = match self.method {
             SimplexMethodMode::Dual => simplex_policy::Method::Dual,
             SimplexMethodMode::Primal => simplex_policy::Method::Primal,
+            SimplexMethodMode::Sifting => simplex_policy::Method::Sifting,
             SimplexMethodMode::Auto => simplex_policy::Method::Auto,
         };
         simplex.crash = match self.crash {
@@ -1106,7 +1109,7 @@ impl Default for LpBridgePolicy {
     fn default() -> Self {
         Self {
             scaling: ScalingMode::Equilibrated,
-            method: SimplexMethodMode::Dual,
+            method: SimplexMethodMode::Auto,
             crash: CrashMode::Off,
             refactor: RefactorMode::Amortised,
             hypersparsity: Switch::On,
@@ -2130,7 +2133,7 @@ mod tests {
         );
         assert_eq!(simplex.bound, simplex_policy::BoundEvaluationPolicy::Direct);
         assert_eq!(simplex.scaling.mode, simplex_policy::Scaling::Equilibrated);
-        assert_eq!(simplex.method, simplex_policy::Method::Dual);
+        assert_eq!(simplex.method, simplex_policy::Method::Auto);
     }
 
     #[test]

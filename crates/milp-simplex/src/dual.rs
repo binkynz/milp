@@ -136,6 +136,10 @@ impl Dual {
         self.copied = 0;
     }
 
+    pub(crate) fn take_copied(&mut self) -> u64 {
+        std::mem::take(&mut self.copied)
+    }
+
     // What the copies since the last solve owe, recorded as the engine's work: each entry copied
     // is a step of a linear pass over an array, as a from-scratch pass's entries are.
     pub(crate) fn settle_copied(&mut self, clock: &mut clock::DetClock) {

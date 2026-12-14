@@ -8,7 +8,8 @@ use crate::basis::{self, inverse, maintenance};
 use crate::factor::route;
 use crate::index::Key as _;
 use crate::sparse::scattered;
-use crate::{counter, policy, scale, session, slot, state};
+use crate::state::{self, partition};
+use crate::{counter, policy, scale, session, slot};
 
 /// Neumaier pairwise-compensated accumulation step so wide `±2^53` nonbasic terms never mask small
 /// unit-scale entries on the same row.
@@ -280,7 +281,25 @@ impl Recompute {
         state: &mut state::State,
         tolerance: f64,
     ) -> Result<maintenance::Residual, session::InvariantError> {
-        self.pass_over(scaling, state);
+        self.duals_scoped(
+            inverse,
+            scaling,
+            state,
+            tolerance,
+            partition::ColumnScope::All,
+        )
+    }
+
+    /// Restricted variant of [`Recompute::duals`] updating reduced costs only inside `scope`.
+    pub(crate) fn duals_scoped(
+        &mut self,
+        inverse: &mut inverse::Inverse,
+        scaling: &scale::Scaling,
+        state: &mut state::State,
+        tolerance: f64,
+        scope: partition::ColumnScope<'_>,
+    ) -> Result<maintenance::Residual, session::InvariantError> {
+        self.pass_over_scoped(scaling, state, scope);
         self.positions.clear();
         let mut largest: f64 = 0.0;
         for (position, var) in state.partition().positions() {
@@ -295,7 +314,7 @@ impl Recompute {
         self.positions.tidy();
         inverse.btran(&self.positions, &mut self.duals, route::Purpose::Dual)?;
 
-        let residual = state.load_duals(&self.duals, scaling)?;
+        let residual = state.load_duals_scoped(&self.duals, scaling, scope)?;
         Ok(maintenance::Residual::of(
             residual,
             tolerance * (1.0 + largest),
@@ -420,12 +439,31 @@ impl Recompute {
     /// Applies bounded power-of-two scaled iterative refinement (`r_d = c_B - B^T y`,
     /// `dy = B^-T r_d`, `y += dy`) on the current clean factor and refreshes `(y, d)` so
     /// borderline-conditioned bases satisfy dual residual thresholds.
+    #[cfg(test)]
     pub(crate) fn refine_duals(
         &mut self,
         inverse: &mut inverse::Inverse,
         scaling: &scale::Scaling,
         state: &mut state::State,
         tolerance: f64,
+    ) -> Result<maintenance::Residual, session::InvariantError> {
+        self.refine_duals_scoped(
+            inverse,
+            scaling,
+            state,
+            tolerance,
+            partition::ColumnScope::All,
+        )
+    }
+
+    /// Recomputes `x`, iterative refinement `y = B^{-T} c_B`, and reduced costs `d` confined to `scope`.
+    pub(crate) fn refine_duals_scoped(
+        &mut self,
+        inverse: &mut inverse::Inverse,
+        scaling: &scale::Scaling,
+        state: &mut state::State,
+        tolerance: f64,
+        scope: partition::ColumnScope<'_>,
     ) -> Result<maintenance::Residual, session::InvariantError> {
         let missing = session::InvariantError {
             at: "recompute::refine_duals",
@@ -520,7 +558,7 @@ impl Recompute {
             }
         }
         self.positions.clear();
-        self.pass_over(scaling, state);
+        self.pass_over_scoped(scaling, state, scope);
         self.duals.clear();
         self.duals.set_lost();
         let dual_vals = self
@@ -530,7 +568,8 @@ impl Recompute {
             .ok_or(missing)?;
         let src_y = state.price().y().values().get(..row_count).ok_or(missing)?;
         dual_vals.copy_from_slice(src_y);
-        let (residual, max_abs_dot) = state.load_duals_compensated(&self.duals, scaling)?;
+        let (residual, max_abs_dot) =
+            state.load_duals_compensated_scoped(&self.duals, scaling, scope)?;
         self.duals.clear();
         let mut largest = 0.0_f64;
         for (_, var) in state.partition().positions() {
@@ -734,16 +773,19 @@ impl Recompute {
             state,
             tolerances,
             maintenance::NonbasicAdjust::FlipDualInfeasible,
+            partition::ColumnScope::All,
         )
     }
 
-    /// `x`, `y` and `d` from scratch without flipping any nonbasic bound assignment (for primal simplex).
-    pub(crate) fn check_preserving_bounds(
+    /// Recomputes `x`, `y` and `d` from scratch without flipping any nonbasic bound assignment,
+    /// confining nonbasic dual checks to `scope` (for primal simplex and working-set sifting).
+    pub(crate) fn check_preserving_bounds_scoped(
         &mut self,
         inverse: &mut inverse::Inverse,
         scaling: &scale::Scaling,
         state: &mut state::State,
         tolerances: &policy::SimplexPolicy,
+        scope: partition::ColumnScope<'_>,
     ) -> Result<maintenance::Health, session::InvariantError> {
         self.check_inner(
             inverse,
@@ -751,6 +793,7 @@ impl Recompute {
             state,
             tolerances,
             maintenance::NonbasicAdjust::Preserve,
+            scope,
         )
     }
 
@@ -761,13 +804,20 @@ impl Recompute {
         state: &mut state::State,
         tolerances: &policy::SimplexPolicy,
         adjust: maintenance::NonbasicAdjust,
+        scope: partition::ColumnScope<'_>,
     ) -> Result<maintenance::Health, session::InvariantError> {
         let settle = match adjust {
             maintenance::NonbasicAdjust::FlipDualInfeasible => SettleKind::Standard,
             maintenance::NonbasicAdjust::Preserve => SettleKind::PreserveFree,
         };
         self.primal_with_settle(inverse, scaling, state, settle, None)?;
-        let dual = self.duals(inverse, scaling, state, tolerances.acceptance.residual)?;
+        let dual = self.duals_scoped(
+            inverse,
+            scaling,
+            state,
+            tolerances.acceptance.residual,
+            scope,
+        )?;
         if adjust == maintenance::NonbasicAdjust::FlipDualInfeasible
             && self.flip_infeasible(state, tolerances)? > 0
         {
@@ -872,6 +922,30 @@ impl Recompute {
         self.charge(counter::Pass::over(
             u64::from(state.partition().vars()).saturating_add(nonzeros),
         ));
+    }
+
+    fn pass_over_scoped(
+        &mut self,
+        scaling: &scale::Scaling,
+        state: &state::State,
+        scope: partition::ColumnScope<'_>,
+    ) {
+        match scope.active_structurals() {
+            Some(active) => {
+                let structurals = scaling.structurals().max(1);
+                let total_nnz = scaling.by_column().nonzeros() as u64;
+                let active_count = u64::try_from(active.len()).unwrap_or(u64::MAX);
+                let active_nnz = total_nnz
+                    .saturating_mul(active_count)
+                    .checked_div(u64::from(structurals))
+                    .unwrap_or(0);
+                let touched = active_count
+                    .saturating_add(u64::from(scaling.rows()))
+                    .saturating_add(active_nnz);
+                self.charge(counter::Pass::over(touched));
+            }
+            None => self.pass_over(scaling, state),
+        }
     }
 
     /// Moves every nonbasic the current `d` leaves dual infeasible to the bound its sign selects;

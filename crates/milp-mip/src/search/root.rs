@@ -692,9 +692,12 @@ pub(crate) fn run_root_stage(
                         };
 
                     // This slice's root solve; a cheaper warm re-solve never lowers a carried
-                    // cold measurement.
-                    global_metrics.merge_lp_cost(lp_cost::LpCostRecord::measured(
-                        global_metrics.phase_sub_ticks(metrics::Phase::RootLp),
+                    // cold measurement, while fast sifted cold roots preserve an un-starved anchor.
+                    let measured_root_lp = global_metrics.phase_sub_ticks(metrics::Phase::RootLp);
+                    let anchor_root_lp = primary_lp.last_solve_anchor_sub_ticks(measured_root_lp);
+                    global_metrics.merge_lp_cost(lp_cost::LpCostRecord::measured_anchored(
+                        measured_root_lp,
+                        anchor_root_lp,
                         km.total_nnz(),
                     ));
                     let empty_f64: BTreeMap<problem::column::Id, f64> = BTreeMap::new();
@@ -1042,8 +1045,12 @@ pub(crate) fn run_root_stage(
             };
             let use_resumable_cuts =
                 resumed_into_cuts || req_in.cut_schedule == RootCutSchedule::RunInStage3Resumable;
-            let total_root_lp_sub_ticks = prior_root_lp_sub_ticks
+            let epoch_root_lp = prior_root_lp_sub_ticks
                 .saturating_add(global_metrics.phase_sub_ticks(metrics::Phase::RootLp));
+            let total_root_lp_sub_ticks = global_metrics
+                .lp_cost()
+                .effective_resolve_sub_ticks(km.total_nnz())
+                .map_or(epoch_root_lp, |eff| eff.max(epoch_root_lp));
             let cuts_out = root_cuts::run_root_cut_loop(
                 root_cuts::RootCutLoopRequest {
                     ctx,
@@ -2660,7 +2667,7 @@ fn root_lp_reference_sub(
 
     metrics
         .lp_cost()
-        .cold_root_sub_ticks(km.total_nnz())
+        .effective_resolve_sub_ticks(km.total_nnz())
         .map_or(epoch_root_lp, |cold| cold.max(epoch_root_lp))
 }
 

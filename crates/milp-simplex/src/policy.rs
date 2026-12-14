@@ -25,12 +25,14 @@ pub struct SimplexPolicy {
     pub scaling: ScalingPolicy,
     /// Dual pricing weights, ranker selection, and adaptive Devex switches.
     pub pricing: PricingPolicy,
-    /// Simplex algorithm family selector (`Dual`, `Primal`, or `Auto`).
+    /// Simplex algorithm family selector (`Dual`, `Primal`, `Sifting`, or `Auto`).
     pub method: Method,
     /// Warm-start preference when both primal and dual bounds are violated under [`Method::Auto`].
     pub warm_method: WarmMethod,
     /// Primal simplex edge-weight maintenance strategy (`Auto` crossover, exact PSE, or Devex).
     pub primal_pricing: PrimalPricing,
+    /// Column sifting working-set seeding, purging, strategy, and diversion settings.
+    pub sifting: SiftingPolicy,
     /// Routine basis refactorization trigger, cycle-guard window, and dense-bump gate.
     pub refactor: RefactorPolicy,
     /// Scaled-space primal/dual feasibility, pivot tolerance, and mismatch thresholds.
@@ -57,8 +59,54 @@ pub enum Method {
     Dual,
     /// Primal simplex solver (piecewise-linear Phase I and edge-weighted Phase II).
     Primal,
-    /// Feasibility- and structure-aware selector between [`Method::Dual`] and [`Method::Primal`].
+    /// Column sifting over an adaptively maintained active working set (`Bixby 2002`).
+    Sifting,
+    /// Continuous cost-ratio and feasibility-aware selector across `Dual`, `Primal`, and `Sifting`.
     Auto,
+}
+
+/// Working-set formulation strategy used during column sifting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SiftingStrategy {
+    /// Prefer in-place Primal Sifting whenever nonbasics start dual-infeasible or open/free, and
+    /// Dual subproblem sifting only when dual-feasible, all finite-boxed, and flip-free.
+    #[default]
+    Auto,
+    /// Force in-place Primal Sifting directly over the shared parent basis and primal iterate.
+    Primal,
+    /// Use bounded Dual subproblem sifting when finite boxes permit (falling back smoothly to
+    /// in-place Primal Sifting before bound-flip explosions occur).
+    Dual,
+}
+
+/// Parameters controlling column sifting working-set size, purging tenure, diversion, and auto gates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SiftingPolicy {
+    /// Working-set formulation strategy (`Auto`, `Primal`, or `Dual`).
+    pub strategy: SiftingStrategy,
+    /// Initial working-set column target multiplier relative to active row count `m`.
+    pub seed_multiplier: u32,
+    /// Consecutive inactive outer rounds a nonbasic remains unpivoted before purging.
+    pub purge_tenure: u32,
+    /// Active structural fraction (`|W_k| / n`) above which sifting diverts to direct simplex.
+    pub rematerialize_fraction: f64,
+    /// Minimum direct-vs-sifting work estimate ratio required for [`Method::Auto`] to sift.
+    pub break_even_ratio: f64,
+    /// Normalized sifting setup and outer-scan fixed cost overhead used by [`Method::Auto`].
+    pub setup_overhead: f64,
+}
+
+impl Default for SiftingPolicy {
+    fn default() -> SiftingPolicy {
+        SiftingPolicy {
+            strategy: SiftingStrategy::Auto,
+            seed_multiplier: 3,
+            purge_tenure: 2,
+            rematerialize_fraction: 0.55,
+            break_even_ratio: 1.35,
+            setup_overhead: 2.0,
+        }
+    }
 }
 
 /// Warm-start resolution policy when both primal and dual violations exist under [`Method::Auto`].
@@ -890,12 +938,38 @@ mod tests {
         );
         assert_ne!(
             hash_of(&policy::Method::Dual),
+            hash_of(&policy::Method::Sifting)
+        );
+        assert_ne!(
+            hash_of(&policy::Method::Dual),
             hash_of(&policy::Method::Auto)
+        );
+        assert_ne!(
+            hash_of(&policy::Method::Primal),
+            hash_of(&policy::Method::Sifting)
         );
         assert_ne!(
             hash_of(&policy::Method::Primal),
             hash_of(&policy::Method::Auto)
         );
+        assert_ne!(
+            hash_of(&policy::Method::Sifting),
+            hash_of(&policy::Method::Auto)
+        );
+        assert_ne!(
+            hash_of(&policy::SiftingStrategy::Auto),
+            hash_of(&policy::SiftingStrategy::Primal)
+        );
+        assert_ne!(
+            hash_of(&policy::SiftingStrategy::Auto),
+            hash_of(&policy::SiftingStrategy::Dual)
+        );
+        assert_ne!(
+            hash_of(&policy::SiftingStrategy::Primal),
+            hash_of(&policy::SiftingStrategy::Dual)
+        );
+        assert_eq!(policy::SiftingPolicy::default().seed_multiplier, 3);
+        assert_eq!(policy::SiftingPolicy::default().purge_tenure, 2);
         assert_ne!(
             hash_of(&policy::WarmMethod::PreferDualOnWarm),
             hash_of(&policy::WarmMethod::Strict)

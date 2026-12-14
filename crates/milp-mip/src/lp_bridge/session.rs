@@ -298,6 +298,10 @@ pub struct LpSession {
     last_vertex_confirmation: solve::solution::VertexConfirmation,
     /// Dual simplex pivots executed during the latest [`Self::solve`] call.
     last_solve_pivots: u64,
+    /// Presolved LP sifting baseline multiplier captured for the next primary polish solve.
+    last_presolve_baseline_scale: f64,
+    /// Full-matrix resolve baseline multiplier (`>= 1.0`) projecting a fast sifted solve.
+    last_solve_baseline_scale: f64,
     /// Entries basis captures and engine rebuilds touched since the last solve, recorded on that
     /// solve's clock.
     unrecorded_captures: u64,
@@ -339,6 +343,8 @@ impl LpSession {
             restricted_base_rows: false,
             last_vertex_confirmation: solve::solution::VertexConfirmation::Confirmed,
             last_solve_pivots: 0,
+            last_presolve_baseline_scale: 1.0,
+            last_solve_baseline_scale: 1.0,
             unrecorded_captures: 0,
         }
     }
@@ -462,6 +468,8 @@ impl LpSession {
         self.last_reduced_costs = None;
         self.last_farkas_ray = None;
         self.last_vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
+        self.last_presolve_baseline_scale = 1.0;
+        self.last_solve_baseline_scale = 1.0;
 
         Ok(true)
     }
@@ -496,6 +504,21 @@ impl LpSession {
     #[must_use]
     pub const fn last_solve_pivots(&self) -> u64 {
         self.last_solve_pivots
+    }
+
+    /// Projects `actual_sub_ticks` from the latest solve onto an un-starved full-matrix baseline.
+    #[must_use]
+    pub(crate) fn last_solve_anchor_sub_ticks(&self, actual_sub_ticks: u64) -> u64 {
+        if self.last_solve_baseline_scale > 1.0 && actual_sub_ticks > 0 {
+            let scaled = (actual_sub_ticks as f64) * self.last_solve_baseline_scale;
+            if scaled.is_finite() {
+                (scaled.round() as u64).max(actual_sub_ticks)
+            } else {
+                actual_sub_ticks
+            }
+        } else {
+            actual_sub_ticks
+        }
     }
 
     /// Runs bounded exact `i128` LP presolve on a cold Node-0 session, solves the reduced model
@@ -566,7 +589,7 @@ impl LpSession {
         }
 
         let red_model = presolved.model();
-        let (red_snap, red_primals, red_pivots) = if red_model.columns() == 0
+        let (red_snap, red_primals, red_pivots, red_baseline_scale) = if red_model.columns() == 0
             && red_model.rows() == 0
         {
             let Ok(snap) = simplex_basis::Snapshot::from_statuses(red_model, &[]) else {
@@ -576,7 +599,7 @@ impl LpSession {
                     presolve_sub_ticks: pre_spent,
                 });
             };
-            (snap, Some(Vec::new()), 0_u64)
+            (snap, Some(Vec::new()), 0_u64, 1.0_f64)
         } else {
             // Reserve 25% of the remaining prefix-invariant warm-start budget so `primary_lp.solve`
             // can certify exact `Safe` bounds (or emit a partial safe bound if reduced LP hits budget).
@@ -654,6 +677,7 @@ impl LpSession {
                 _ => (None, false),
             };
             let red_pivots = red_sess.counters().pivots;
+            let red_baseline_scale = red_sess.last_solve_baseline_scale();
             if !usable {
                 return Ok(PresolveWarmOutcome {
                     applied_warm: false,
@@ -662,7 +686,7 @@ impl LpSession {
                 });
             }
             let snap = red_sess.basis(simplex_basis::Weights::Drop);
-            (snap, primals, red_pivots)
+            (snap, primals, red_pivots, red_baseline_scale)
         };
 
         let Ok(uncrushed) = presolved.stack().restore_basis(
@@ -692,6 +716,7 @@ impl LpSession {
         self.last_reduced_costs = None;
         self.last_farkas_ray = None;
         self.last_vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
+        self.last_presolve_baseline_scale = red_baseline_scale;
 
         Ok(PresolveWarmOutcome {
             applied_warm: true,
@@ -767,6 +792,8 @@ impl LpSession {
             clock.record(clock::CounterFamily::Scan, captured);
         }
         let before_counters = self.simplex.counters();
+        let presolve_scale = std::mem::replace(&mut self.last_presolve_baseline_scale, 1.0);
+        self.last_solve_baseline_scale = 1.0;
         let simplex_req = solve::Request::new(
             solve::Budget::new(solve::Pivots::new(request.pivots.get()))
                 .with_work(request.work.as_cap()),
@@ -793,6 +820,8 @@ impl LpSession {
                     .counters()
                     .pivots
                     .saturating_sub(before_counters.pivots);
+                self.last_solve_baseline_scale =
+                    self.simplex.last_solve_baseline_scale().max(presolve_scale);
                 self.loaded_basis = None;
                 self.last_reduced_costs = None;
                 return Err(err.into());
@@ -801,6 +830,8 @@ impl LpSession {
 
         let after_counters = self.simplex.counters();
         self.last_solve_pivots = after_counters.pivots.saturating_sub(before_counters.pivots);
+        self.last_solve_baseline_scale =
+            self.simplex.last_solve_baseline_scale().max(presolve_scale);
 
         match detailed.outcome {
             direct::DirectOutcome::Optimal {
