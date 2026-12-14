@@ -16,10 +16,10 @@ pub(crate) mod multiplier;
 pub(in crate::bound) mod peeling;
 mod peeling_system;
 pub(crate) mod proof;
-#[cfg(test)]
-mod proof_tests;
 pub(crate) mod screen;
 pub(crate) mod shift;
+#[cfg(test)]
+mod tests;
 pub(crate) mod vertex;
 
 use std::fmt;

@@ -10,8 +10,6 @@ pub(in crate::session) mod engine;
 pub mod hold;
 mod modify;
 pub mod rebuilt;
-#[cfg(test)]
-mod rebuilt_tests;
 pub(in crate::session) mod root;
 pub mod rowset;
 pub mod snapshot;
