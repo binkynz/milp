@@ -199,8 +199,9 @@ pub(crate) fn choose_phase2(
     )
 }
 
-/// Bounded Phase II Harris/Bland ratio test using live [`domain::Domain`] finiteness directly
-/// without requiring a [`model::Model`] steering map (shared by dual primal-cleanup).
+/// Bounded Phase II Harris/Bland ratio test using live [`crate::state::domain::Domain`]
+/// finiteness directly without requiring a [`model::Model`] steering map (shared by dual
+/// primal-cleanup).
 pub(crate) fn choose_phase2_unmodeled(
     basis: &basis::Basis,
     state: &state::State,

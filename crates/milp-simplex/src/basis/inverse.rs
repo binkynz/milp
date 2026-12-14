@@ -212,7 +212,7 @@ impl Inverse {
         self.factor.halve_limit()
     }
 
-    /// How well alpha_rq from the pivot row and alpha_q[r] from the column solve agree.
+    /// How well `alpha_rq` from the pivot row and `alpha_q[r]` from the column solve agree.
     pub(crate) fn agreement(&self, priced: f64, solved: f64) -> policy::Agreement {
         let agreement = self.mismatch.agreement(priced, solved);
 
