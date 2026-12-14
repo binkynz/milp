@@ -10,7 +10,7 @@ use thiserror::Error;
 
 use milp_core::{clock, domain, problem};
 use milp_exact::{number, value};
-use milp_simplex::session::basis as simplex_basis;
+use milp_simplex::session::snapshot as simplex_snapshot;
 use milp_simplex::{bound, cert, model as simplex_model, policy as simplex_policy, session, solve};
 
 use crate::kernel::model;
@@ -826,7 +826,7 @@ pub fn solve_leaf_lp(
     match raw {
         RawLeaf::Infeasible(mults) => Ok(LeafSolveOutcome::Infeasible(mults)),
         RawLeaf::Optimal(duals) => {
-            let snap = sess.basis(simplex_basis::Weights::Drop);
+            let snap = sess.basis(simplex_snapshot::Weights::Drop);
             Ok(LeafSolveOutcome::Optimal {
                 duals,
                 basis_state: Box::new(basis::BasisState::from_snapshot_only(snap)),

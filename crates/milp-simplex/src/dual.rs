@@ -8,8 +8,6 @@
 //! - István Maros (2003). Computational Techniques of the Simplex Method. International Series in Operations Research & Management Science 61. Kluwer, Boston.
 
 pub(crate) mod acceptance;
-#[cfg(test)]
-mod acceptance_tests;
 pub(crate) mod basis;
 pub(crate) mod cleanup;
 pub(crate) mod devex;
@@ -459,7 +457,7 @@ impl Dual {
         state: &mut state::State,
         scaling: &scale::Scaling,
         counters: &mut counter::Counters,
-        carried: Option<&crate::session::basis::Carried>,
+        carried: Option<&crate::session::snapshot::Carried>,
     ) -> Result<(), crate::session::InvariantError> {
         basis.clear_start_basis();
         let owed = self

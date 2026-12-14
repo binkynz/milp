@@ -355,7 +355,7 @@ impl LpSolver {
                         costs_min: &costs_min,
                         need_duals: ve::NeedDuals::ScaledOnly,
                     };
-                    let init_snap = self.session.basis(simplex_session::basis::Weights::Drop);
+                    let init_snap = self.session.basis(simplex_session::snapshot::Weights::Drop);
                     let confirmed_primal = vertex_confirmation
                         == simplex_solve::solution::VertexConfirmation::Confirmed
                         && lp::verify::reconstruct_basis_exact(
@@ -524,7 +524,7 @@ impl LpSolver {
             return Ok(());
         }
 
-        let snap = self.session.basis(simplex_session::basis::Weights::Keep);
+        let snap = self.session.basis(simplex_session::snapshot::Weights::Keep);
         while self.trail.len() > target_len {
             let Some(entry) = self.trail.pop() else {
                 break;
@@ -717,7 +717,7 @@ impl LpSolver {
             *cs = new_scale.clone();
         }
 
-        let snap = self.session.basis(simplex_session::basis::Weights::Keep);
+        let snap = self.session.basis(simplex_session::snapshot::Weights::Keep);
         let next_rows = rescale_mirror_rows_for_col(&self.rows, idx, &mult_rat)?;
         let next_obj = rescale_mirror_obj_for_col(&self.objective, idx, &mult_rat)?;
         let (mut rebuilt, col_ids, row_ids) =
@@ -1251,12 +1251,12 @@ impl LpSolver {
                 need_duals: ve::NeedDuals::ScaledOnly,
             };
             let needs_polish = !matches!(phase, FeasPhase::ConfirmedOptimal) || {
-                let snap = feas_sess.basis(simplex_session::basis::Weights::Drop);
+                let snap = feas_sess.basis(simplex_session::snapshot::Weights::Drop);
                 lp::verify::reconstruct_basis_exact(&verify_target, &feas_sess, &snap, cancel)
                     .is_none()
             };
             if needs_polish {
-                let feas_snap = feas_sess.basis(simplex_session::basis::Weights::Keep);
+                let feas_snap = feas_sess.basis(simplex_session::snapshot::Weights::Keep);
                 let feas_model = std::sync::Arc::new(feas_sess.model().clone());
                 for pass in simplex_policy::Polish::LADDER {
                     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
@@ -1300,7 +1300,7 @@ impl LpSolver {
                                 == simplex_solve::solution::VertexConfirmation::Confirmed;
                             let _ = pv;
                             if ok {
-                                let p_snap = p_sess.basis(simplex_session::basis::Weights::Drop);
+                                let p_snap = p_sess.basis(simplex_session::snapshot::Weights::Drop);
                                 if lp::verify::reconstruct_basis_exact(
                                     &verify_target,
                                     &p_sess,
@@ -1537,7 +1537,7 @@ impl LpSolver {
                     costs_min: &costs_min,
                     need_duals: ve::NeedDuals::ScaledOnly,
                 };
-                let snap = rel_sess.basis(simplex_session::basis::Weights::Drop);
+                let snap = rel_sess.basis(simplex_session::snapshot::Weights::Drop);
                 let Some(recon) =
                     lp::verify::reconstruct_basis_exact(&target, &rel_sess, &snap, cancel)
                 else {

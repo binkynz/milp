@@ -1289,7 +1289,7 @@ pub mod row {
 
     /// Maps each row identifier from a source engine to its identifier in a rebuilt engine.
     ///
-    /// Returned inside [`crate::session::basis::rebuilt::Rebuilt`] by [`crate::session::Session::rebuild`].
+    /// Returned inside [`crate::session::rebuilt::Rebuilt`] by [`crate::session::Session::rebuild`].
     #[must_use]
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct Renumbering {

@@ -1,14 +1,14 @@
 //! Empirical DSE vs. Devex crossover controller evaluated at refactorisation boundaries.
 //!
 //! Accumulates deterministic `(btran_rho + ftran_work + price_scan + chuzr_scan +
-//! btran_tau_work + weight_resets)` work and non-degenerate dual progress per refactorisation interval, feeds [`crate::session::basis::crossover::Crossover`]
+//! btran_tau_work + weight_resets)` work and non-degenerate dual progress per refactorisation interval, feeds [`crate::crossover::Crossover`]
 //! at refactorisation boundaries when at least one pivot occurred, and triggers exact DSE
 //! weight recomputation from the drift-vs-FTRAN cost ratio.
 
+use crate::crossover;
 use crate::dual::devex_weight as pricing_weight;
 use crate::dual::pricing;
 use crate::policy;
-use crate::session::basis::crossover;
 
 const PRICING_SPEC: crossover::Spec = crossover::Spec {
     probe_steps: 2,

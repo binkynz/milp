@@ -21,7 +21,7 @@ use num_traits::Zero as _;
 use milp_core::{clock, domain, problem, space};
 use milp_exact::number;
 use milp_simplex::model as simplex_model;
-use milp_simplex::session::basis as simplex_basis;
+use milp_simplex::session::snapshot as simplex_snapshot;
 use milp_simplex::solve as simplex_solve;
 
 use crate::heur::{interval_sweep, row_eval, verify};
@@ -1765,8 +1765,8 @@ fn adapt_warm_basis_onto_sub_lp(
     }
 
     let total = ncols.saturating_add(nrows);
-    let mut statuses = vec![simplex_basis::Status::Basic; total];
-    let mut default_col = vec![simplex_basis::Status::Lower; ncols];
+    let mut statuses = vec![simplex_snapshot::Status::Basic; total];
+    let mut default_col = vec![simplex_snapshot::Status::Lower; ncols];
     let mut fixed_col = vec![false; ncols];
     // Three dense status tables.
     frame.record(
@@ -1795,9 +1795,9 @@ fn adapt_warm_basis_onto_sub_lp(
             *f = matches!((col_spec.lower.finite(), col_spec.upper.finite()), (Some(l), Some(h)) if l == h);
         }
         let def_st = if col_spec.lower.finite().is_some() || col_spec.upper.finite().is_none() {
-            simplex_basis::Status::Lower
+            simplex_snapshot::Status::Lower
         } else {
-            simplex_basis::Status::Upper
+            simplex_snapshot::Status::Upper
         };
         if let Some(d) = default_col.get_mut(lp_slot) {
             *d = def_st;
@@ -1813,9 +1813,9 @@ fn adapt_warm_basis_onto_sub_lp(
                     warm.basis
                         .column_basis_status(pl, orig_id)
                         .map(|bs| match bs {
-                            basis::BasisStatus::Basic => simplex_basis::Status::Basic,
-                            basis::BasisStatus::Lower => simplex_basis::Status::Lower,
-                            basis::BasisStatus::Upper => simplex_basis::Status::Upper,
+                            basis::BasisStatus::Basic => simplex_snapshot::Status::Basic,
+                            basis::BasisStatus::Lower => simplex_snapshot::Status::Lower,
+                            basis::BasisStatus::Upper => simplex_snapshot::Status::Upper,
                         })
                 } else {
                     warm.basis.snapshot.column_status_at(orig_u32)
@@ -1838,7 +1838,7 @@ fn adapt_warm_basis_onto_sub_lp(
     let mut polish_ops = 0_u64;
     let basic_count = statuses
         .iter()
-        .filter(|&&st| st == simplex_basis::Status::Basic)
+        .filter(|&&st| st == simplex_snapshot::Status::Basic)
         .count();
 
     if basic_count > nrows {
@@ -1857,12 +1857,12 @@ fn adapt_warm_basis_onto_sub_lp(
             }
             if fixed_col.get(slot).copied().unwrap_or(false)
                 && let Some(entry) = statuses.get_mut(slot)
-                && *entry == simplex_basis::Status::Basic
+                && *entry == simplex_snapshot::Status::Basic
             {
                 *entry = default_col
                     .get(slot)
                     .copied()
-                    .unwrap_or(simplex_basis::Status::Lower);
+                    .unwrap_or(simplex_snapshot::Status::Lower);
                 excess = excess.saturating_sub(1);
             }
         }
@@ -1879,12 +1879,12 @@ fn adapt_warm_basis_onto_sub_lp(
                 break;
             }
             if let Some(entry) = statuses.get_mut(slot)
-                && *entry == simplex_basis::Status::Basic
+                && *entry == simplex_snapshot::Status::Basic
             {
                 *entry = default_col
                     .get(slot)
                     .copied()
-                    .unwrap_or(simplex_basis::Status::Lower);
+                    .unwrap_or(simplex_snapshot::Status::Lower);
                 excess = excess.saturating_sub(1);
             }
         }
@@ -1901,9 +1901,9 @@ fn adapt_warm_basis_onto_sub_lp(
                 break;
             }
             if let Some(entry) = statuses.get_mut(ncols.saturating_add(r_slot))
-                && *entry == simplex_basis::Status::Basic
+                && *entry == simplex_snapshot::Status::Basic
             {
-                *entry = simplex_basis::Status::Lower;
+                *entry = simplex_snapshot::Status::Lower;
                 excess = excess.saturating_sub(1);
             }
         }
@@ -1921,8 +1921,8 @@ fn adapt_warm_basis_onto_sub_lp(
             if deficit == 0 {
                 break;
             }
-            if *entry != simplex_basis::Status::Basic {
-                *entry = simplex_basis::Status::Basic;
+            if *entry != simplex_snapshot::Status::Basic {
+                *entry = simplex_snapshot::Status::Basic;
                 deficit = deficit.saturating_sub(1);
             }
         }
@@ -1938,8 +1938,8 @@ fn adapt_warm_basis_onto_sub_lp(
             if deficit == 0 {
                 break;
             }
-            if *entry != simplex_basis::Status::Basic {
-                *entry = simplex_basis::Status::Basic;
+            if *entry != simplex_snapshot::Status::Basic {
+                *entry = simplex_snapshot::Status::Basic;
                 deficit = deficit.saturating_sub(1);
             }
         }
@@ -1951,7 +1951,7 @@ fn adapt_warm_basis_onto_sub_lp(
     }
 
     if !frame.is_expired()
-        && let Ok(snap) = simplex_basis::Snapshot::from_statuses(smodel, &statuses)
+        && let Ok(snap) = simplex_snapshot::Snapshot::from_statuses(smodel, &statuses)
     {
         let adapted = basis::BasisState::from_snapshot_only(snap);
         let _ = lp.load_basis(&adapted);

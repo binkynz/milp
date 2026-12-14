@@ -123,7 +123,7 @@ pub enum WarmMethod {
 /// Primal simplex edge-weight maintenance strategy (`Goldfarb & Reid 1977`; `Harris 1973`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum PrimalPricing {
-    /// Deterministic adaptive [`Crossover`](crate::session::basis::crossover) between exact
+    /// Deterministic adaptive crossover between exact
     /// steepest edge and Harris Devex.
     #[default]
     Auto,

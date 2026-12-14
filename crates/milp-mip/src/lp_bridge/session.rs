@@ -12,7 +12,7 @@ use thiserror::Error;
 
 use milp_core::{clock, domain, problem, row_origin};
 use milp_exact::{dixon, linear, number, value};
-use milp_simplex::session::basis as simplex_basis;
+use milp_simplex::session::snapshot as simplex_snapshot;
 use milp_simplex::{
     bound, cert, counter, model as simplex_model, policy as simplex_policy,
     presolve as simplex_presolve, session as simplex_session, solve,
@@ -66,7 +66,7 @@ pub enum SessionError {
     Hold {
         /// Underlying hold error.
         #[from]
-        error: simplex_session::basis::hold::Error,
+        error: simplex_session::hold::Error,
     },
     /// Appending a dynamic cutting plane was rejected by simplex rowset checks.
     #[error("simplex session rejected appended cutting plane")]
@@ -279,7 +279,7 @@ struct DynamicCutRow {
 /// Opaque single-slot hot-start receipt captured by [`LpSession::hold`].
 #[must_use]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct LpHold(simplex_session::basis::hold::Hold);
+pub struct LpHold(simplex_session::hold::Hold);
 
 /// Stateful incremental dual simplex relaxation session for branch-and-bound nodes.
 #[non_exhaustive]
@@ -414,8 +414,8 @@ impl LpSession {
     }
 
     /// Captures a full simplex basis snapshot (including pricing weights) for warm re-solve ladders.
-    pub(crate) fn snapshot(&self) -> simplex_basis::Snapshot {
-        self.simplex.basis(simplex_basis::Weights::Keep)
+    pub(crate) fn snapshot(&self) -> simplex_snapshot::Snapshot {
+        self.simplex.basis(simplex_snapshot::Weights::Keep)
     }
 
     /// Rebuilds the simplex engine for the re-solve `pass`, keeping the active objective and, for
@@ -426,7 +426,7 @@ impl LpSession {
     pub(crate) fn reseat(
         &mut self,
         pass: simplex_policy::Polish,
-        warm_snapshot: Option<&simplex_basis::Snapshot>,
+        warm_snapshot: Option<&simplex_snapshot::Snapshot>,
     ) -> Result<bool, SessionError> {
         let objective = self.simplex.active_objective();
         let mut simplex = simplex_session::Session::new(
@@ -449,7 +449,7 @@ impl LpSession {
             let snapshot = match warm_snapshot {
                 Some(snap) => snap,
                 None => {
-                    owned_snapshot = self.simplex.basis(simplex_basis::Weights::Keep);
+                    owned_snapshot = self.simplex.basis(simplex_snapshot::Weights::Keep);
                     &owned_snapshot
                 }
             };
@@ -592,7 +592,7 @@ impl LpSession {
         let (red_snap, red_primals, red_pivots, red_baseline_scale) = if red_model.columns() == 0
             && red_model.rows() == 0
         {
-            let Ok(snap) = simplex_basis::Snapshot::from_statuses(red_model, &[]) else {
+            let Ok(snap) = simplex_snapshot::Snapshot::from_statuses(red_model, &[]) else {
                 return Ok(PresolveWarmOutcome {
                     applied_warm: false,
                     red_pivots: 0,
@@ -685,7 +685,7 @@ impl LpSession {
                     presolve_sub_ticks: pre_spent,
                 });
             }
-            let snap = red_sess.basis(simplex_basis::Weights::Drop);
+            let snap = red_sess.basis(simplex_snapshot::Weights::Drop);
             (snap, primals, red_pivots, red_baseline_scale)
         };
 
@@ -1519,7 +1519,7 @@ impl LpSession {
             let active_obj = self.simplex.active_objective();
             if let Ok(rebuilt) = self
                 .simplex
-                .rebuild(&[], simplex_session::basis::Weights::Keep)
+                .rebuild(&[], simplex_session::snapshot::Weights::Keep)
             {
                 let (mut fresh_simplex, renumbering) = rebuilt.into_parts();
                 fresh_simplex
@@ -1669,13 +1669,13 @@ impl LpSession {
         for (km_slot, &sid) in self.lowered.col_map.iter().enumerate() {
             let bounds = self.simplex.bounds(bound::Target::Column(sid))?;
             match iterate.status(sid)? {
-                simplex_basis::Status::Basic => {
+                simplex_snapshot::Status::Basic => {
                     *basic_index.get_mut(km_slot)? = Some(basic_count);
                     basic_count = basic_count.saturating_add(1);
                     nonbasic_values.push(None);
                 }
-                simplex_basis::Status::Lower => nonbasic_values.push(Some(bounds.lower())),
-                simplex_basis::Status::Upper => nonbasic_values.push(Some(bounds.upper())),
+                simplex_snapshot::Status::Lower => nonbasic_values.push(Some(bounds.lower())),
+                simplex_snapshot::Status::Upper => nonbasic_values.push(Some(bounds.upper())),
             }
         }
 
@@ -1688,7 +1688,7 @@ impl LpSession {
             let r_u32 = u32::try_from(r_idx).ok()?;
             let eng_row = eng_model.row_id(r_u32)?;
             let status = iterate.row_status(eng_row)?;
-            if status == simplex_basis::Status::Basic {
+            if status == simplex_snapshot::Status::Basic {
                 continue;
             }
             if self.simplex.row_deactivated(eng_row) || equations.len() >= basic_count {
@@ -1696,7 +1696,7 @@ impl LpSession {
                 return None;
             }
             let bounds = self.simplex.bounds(bound::Target::Row(eng_row))?;
-            let side_value = if status == simplex_basis::Status::Lower {
+            let side_value = if status == simplex_snapshot::Status::Lower {
                 bounds.lower()
             } else {
                 bounds.upper()
@@ -1890,7 +1890,7 @@ impl LpSession {
             let built_steering = eng_model.steering(bound::Target::Column(eng_col))?;
             let bounds = self.simplex.bounds(bound::Target::Column(eng_col))?;
             let status = iterate.status(eng_col)?;
-            if status == simplex_basis::Status::Basic {
+            if status == simplex_snapshot::Status::Basic {
                 let b_slot = u32::try_from(basic_cols.len()).ok()?;
                 if let Some(dst) = col_to_basic.get_mut(c_idx) {
                     *dst = b_slot;
@@ -1933,7 +1933,7 @@ impl LpSession {
             let deactivated = self.simplex.row_deactivated(eng_row);
 
             let row_entry = if deactivated {
-                if status != simplex_basis::Status::Basic {
+                if status != simplex_snapshot::Status::Basic {
                     return None;
                 }
                 OwnedPolishRow {
@@ -1988,7 +1988,7 @@ impl LpSession {
             total_nnz = total_nnz.saturating_add(row_entry.terms.len());
             owned_rows.push(row_entry);
             row_statuses.push(status);
-            if status != simplex_basis::Status::Basic {
+            if status != simplex_snapshot::Status::Basic {
                 nonbasic_rows.push(r_u32);
             }
         }

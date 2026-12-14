@@ -257,3 +257,186 @@ impl Raise {
         self == Raise::Spent
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::dual::{iteration, perturbation, tests as core};
+    use crate::{counter, policy};
+
+    fn started() -> perturbation::Perturbation {
+        ruled(policy::Raise::default())
+    }
+
+    fn ruled(rule: policy::Raise) -> perturbation::Perturbation {
+        let mut perturbation = perturbation::Perturbation::new(policy::Perturbation::On, rule);
+        perturbation.begin();
+        perturbation
+    }
+
+    // A solve raises its spread once and never again.
+    #[test]
+    fn the_default_rule_raises_once() {
+        let (mut state, scaling) = core::covering();
+        let spread = policy::PerturbationPolicy::default();
+        let mut perturbation = started();
+
+        assert_eq!(
+            perturbation.stall(spread),
+            perturbation::Stall::Steps(spread.stall_pivots)
+        );
+        let first = perturbation.respond(&mut state, &scaling, spread).unwrap();
+        let second = perturbation.respond(&mut state, &scaling, spread).unwrap();
+
+        assert!(matches!(first, perturbation::Response::Raised(_)));
+        assert_eq!(second, perturbation::Response::Unchanged);
+        assert_eq!(perturbation.stall(spread), perturbation::Stall::Never);
+    }
+
+    // Under the steps rule the raise waits for as many degenerate pivots in a row as the objective
+    // rule waits for pivots with no rise, and no pivot reads the working objective: only the raise's
+    // own pass and the objective it rebases on are charged. The objective rule reads the working
+    // objective on every pivot until it raises once, and stops reading it afterwards.
+    #[test]
+    fn the_steps_rule_raises_on_degenerate_pivots_without_reading_the_objective() {
+        let (mut state, scaling) = core::covering();
+        let tolerances = policy::SimplexPolicy::default();
+        let limit = tolerances.perturbation.stall_pivots;
+        let mut tally = perturbation::Tally::default();
+        let mut counters = counter::Counters::default();
+        let mut perturbation = started();
+        assert_eq!(
+            perturbation.stall(tolerances.perturbation),
+            perturbation::Stall::Steps(limit)
+        );
+        let mut progress = iteration::Progress::new();
+        progress.begin(None);
+        let mut watch = |counters: &mut counter::Counters, step: f64| {
+            progress
+                .watch(
+                    (&mut perturbation, &mut tally),
+                    &mut state,
+                    &scaling,
+                    counters,
+                    tolerances,
+                    step > policy::ZERO,
+                )
+                .unwrap()
+                .0
+        };
+
+        for _ in 0..limit {
+            assert_eq!(watch(&mut counters, 1.0), None);
+        }
+        for _ in 1..limit {
+            assert_eq!(watch(&mut counters, 0.0), None);
+        }
+        let waiting = counters;
+        assert_eq!(watch(&mut counters, 0.0), None);
+
+        assert_eq!(waiting.search.perturbation_raises, 0);
+        assert_eq!(waiting.touched.passes.recomputed, 0);
+        // The spread reads 3 structurals and writes 4 entries for each of the 3 it perturbs.
+        assert_eq!(counters.search.perturbation_raises, 1);
+        assert_eq!(counters.touched.passes.recomputed, 3 + 3 * 4 + 4);
+        assert_eq!(watch(&mut counters, 0.0), None);
+        assert_eq!(counters.search.perturbation_raises, 1);
+        assert_eq!(counters.touched.passes.recomputed, 3 + 3 * 4 + 4);
+        assert_eq!(
+            perturbation.stall(tolerances.perturbation),
+            perturbation::Stall::Never
+        );
+    }
+
+    #[test]
+    fn the_objective_rule_raises_once_the_working_objective_stalls() {
+        let (mut state, scaling) = core::covering();
+        let tolerances = policy::SimplexPolicy::default();
+        let limit = tolerances.perturbation.stall_pivots;
+        let mut tally = perturbation::Tally::default();
+        let mut counters = counter::Counters::default();
+        let mut objective = ruled(policy::Raise::Objective);
+        assert_eq!(
+            objective.stall(tolerances.perturbation),
+            perturbation::Stall::Objective(limit)
+        );
+        let mut progress = iteration::Progress::new();
+        progress.begin(None);
+        let mut watch = |counters: &mut counter::Counters| {
+            progress
+                .watch(
+                    (&mut objective, &mut tally),
+                    &mut state,
+                    &scaling,
+                    counters,
+                    tolerances,
+                    true,
+                )
+                .unwrap()
+                .0
+        };
+
+        // First watch establishes the initial best objective; the next `limit - 1` pivots fail to
+        // improve it without yet reaching `limit`.
+        assert_eq!(watch(&mut counters), None);
+        assert_eq!(counters.touched.passes.recomputed, 4);
+        for _ in 1..limit {
+            assert_eq!(watch(&mut counters), None);
+        }
+        let waiting = counters;
+        assert_eq!(watch(&mut counters), None);
+
+        let per_pivot_reads = (u64::from(limit) + 1) * 4;
+        assert_eq!(waiting.search.perturbation_raises, 0);
+        assert_eq!(waiting.touched.passes.recomputed, u64::from(limit) * 4);
+        assert_eq!(counters.search.perturbation_raises, 1);
+        // The spread reads 3 structurals and writes 4 entries for each of the 3 it perturbs.
+        assert_eq!(
+            counters.touched.passes.recomputed,
+            per_pivot_reads + 3 + 3 * 4 + 4
+        );
+
+        // Once raised, further pivots neither raise again nor read the working objective.
+        assert_eq!(watch(&mut counters), None);
+        assert_eq!(counters.search.perturbation_raises, 1);
+        assert_eq!(
+            counters.touched.passes.recomputed,
+            per_pivot_reads + 3 + 3 * 4 + 4
+        );
+        assert_eq!(
+            objective.stall(tolerances.perturbation),
+            perturbation::Stall::Never
+        );
+    }
+
+    // In a debug build a d_j left with the wrong sign at a change of spread is an invariant error,
+    // not a pivot.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_change_of_spread_mid_solve_checks_the_reduced_costs() {
+        let (mut state, scaling) = core::covering();
+        core::reduced(&mut state, [1.0, 2.0, -1.0, 0.0]);
+        let tolerances = policy::SimplexPolicy::default();
+        let mut tally = perturbation::Tally::default();
+        let mut counters = counter::Counters::default();
+        let mut perturbation = started();
+        perturbation.defer();
+        let mut progress = iteration::Progress::new();
+        progress.begin(None);
+
+        let mut watched = Ok(None);
+        for _ in 0..tolerances.perturbation.deferred_stall_pivots {
+            watched = progress
+                .watch(
+                    (&mut perturbation, &mut tally),
+                    &mut state,
+                    &scaling,
+                    &mut counters,
+                    tolerances,
+                    false,
+                )
+                .map(|(exit, _)| exit);
+        }
+
+        assert_eq!(watched.unwrap_err().at, "price::ensure_feasible");
+    }
+}

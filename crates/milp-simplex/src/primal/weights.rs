@@ -11,9 +11,9 @@
 //! - Paula M. J. Harris (1973). Pivot selection methods of the Devex LP code. Mathematical Programming 5(1):1-28.
 
 use crate::basis;
+use crate::crossover;
 use crate::index::{self, Key as _};
 use crate::primal::ratio;
-use crate::session::basis::crossover;
 use crate::sparse::bitmap;
 use crate::state::{self, partition};
 use crate::{policy, scale, session, slot};

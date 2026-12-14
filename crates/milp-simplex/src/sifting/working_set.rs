@@ -9,7 +9,7 @@ use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 
 use crate::index::Key as _;
-use crate::session::basis as session_basis;
+use crate::session::snapshot;
 use crate::state::{self, partition};
 use crate::{model, policy, scale, session, slot};
 
@@ -90,7 +90,7 @@ pub(crate) struct WorkingSet {
     active_nnz: u64,
     stale_rounds: Vec<u16>,
     admitted_round: Vec<u32>,
-    round_snapshot: Vec<(slot::Var, session_basis::Status)>,
+    round_snapshot: Vec<(slot::Var, snapshot::Status)>,
 }
 
 impl WorkingSet {
@@ -399,7 +399,7 @@ impl WorkingSet {
         for &var in &self.active_struct {
             if let Ok(status) = partition.status(var) {
                 self.round_snapshot
-                    .push((var, session_basis::Status::from(status)));
+                    .push((var, snapshot::Status::from(status)));
             }
         }
         u64::try_from(self.active_struct.len()).unwrap_or(u64::MAX)
@@ -409,7 +409,7 @@ impl WorkingSet {
     /// returning work units consumed.
     pub(crate) fn capture_dual_sub_snapshot(
         &mut self,
-        parent_statuses: &[session_basis::Status],
+        parent_statuses: &[snapshot::Status],
     ) -> u64 {
         self.round_snapshot.clear();
         self.round_snapshot.reserve(self.active_struct.len());
@@ -441,7 +441,7 @@ impl WorkingSet {
         self.purge_with_probe(policy, dual_tol, round, None, |var, prev_status| {
             let slot = var.slot();
             let cur_p_status = partition.status(var).ok();
-            let cur_status = cur_p_status.map(session_basis::Status::from);
+            let cur_status = cur_p_status.map(snapshot::Status::from);
             let side = sides.get(slot).copied().unwrap_or(0);
             let moved = cur_status != prev_status;
             let x = primals.get(slot).copied().unwrap_or(0.0);
@@ -464,7 +464,7 @@ impl WorkingSet {
     pub(crate) fn purge_stale_dual_sub(
         &mut self,
         state: &state::State,
-        parent_statuses: &[session_basis::Status],
+        parent_statuses: &[snapshot::Status],
         policy: &policy::SiftingPolicy,
         dual_tol: f64,
         round: u32,
@@ -482,9 +482,9 @@ impl WorkingSet {
                 let slot = var.slot();
                 let cur_status = parent_statuses.get(slot).copied();
                 let side = match cur_status {
-                    Some(session_basis::Status::Lower) => 1_i8,
-                    Some(session_basis::Status::Upper) => -1_i8,
-                    Some(session_basis::Status::Basic) | None => 0_i8,
+                    Some(snapshot::Status::Lower) => 1_i8,
+                    Some(snapshot::Status::Upper) => -1_i8,
+                    Some(snapshot::Status::Basic) | None => 0_i8,
                 };
                 PurgeProbe {
                     side,
@@ -501,7 +501,7 @@ impl WorkingSet {
         dual_tol: f64,
         round: u32,
         mut purged_out: Option<&mut Vec<slot::Var>>,
-        probe: impl Fn(slot::Var, Option<session_basis::Status>) -> PurgeProbe,
+        probe: impl Fn(slot::Var, Option<snapshot::Status>) -> PurgeProbe,
     ) -> (u32, u64) {
         let min_keep = (self.rows as usize)
             .saturating_mul(policy.seed_multiplier.max(1) as usize)

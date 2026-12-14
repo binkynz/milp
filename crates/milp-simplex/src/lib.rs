@@ -31,7 +31,7 @@
 //! |---|---|
 //! | [`model`] | [`model::Model`], typestate [`model::builder::Builder`], and primitives ([`model::column`], [`model::row`], [`model::term`], [`model::objective`]) |
 //! | [`policy`] | [`policy::SimplexPolicy`], [`policy::BoundEvaluationPolicy`], scaling, pricing, refactor, numerical, and acceptance policies |
-//! | [`session`] | [`session::Session`], [`session::basis`], [`session::rowset`], [`session::trail`], and [`session::InvariantError`] |
+//! | [`session`] | [`session::Session`], [`session::snapshot`], [`session::hold`], [`session::crossover`], [`session::rebuilt`], [`session::rowset`], [`session::trail`], and [`session::InvariantError`] |
 //! | [`cert`] | [`cert::Farkas`], [`cert::Ray`], [`cert::Reduced`], [`cert::PrimalDual`], and [`cert::Binding`] |
 //! | [`solve`] | [`solve::Request`], [`solve::Budget`], [`solve::Outcome`], [`solve::solution`], and [`solve::tableau`] |
 //! | [`bound`] | [`bound::Safe`], [`bound::correction`], [`bound::correction::listing`], [`bound::deferred`], and mutation enums |
@@ -101,6 +101,7 @@ pub mod solve;
 pub(crate) use milp_core::index;
 
 pub(crate) mod basis;
+pub(crate) mod crossover;
 pub(crate) mod dual;
 pub(crate) mod factor;
 pub(crate) mod primal;

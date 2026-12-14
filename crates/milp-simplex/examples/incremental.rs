@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use milp_core::clock;
 use milp_simplex::model::{builder, column, row, term};
-use milp_simplex::session::{basis, rowset::cut};
+use milp_simplex::session::{rowset::cut, snapshot};
 use milp_simplex::{bound, policy, session, solve};
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -47,7 +47,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     };
 
     // Save basis snapshot & hot-start hold before switching objective level.
-    let saved_basis = sess.basis(basis::Weights::Keep);
+    let saved_basis = sess.basis(snapshot::Weights::Keep);
     let saved_hold = sess.hold();
 
     // Hold level-1 price at its proven value and solve level 2 with per-objective perturbation.
@@ -73,7 +73,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     // Compact dropped rows into a rebuilt session (carrying the basis and weights), and verify
     // hot-start vs. snapshot usage on a separate fresh copy.
-    let mut rebuilt = sess.rebuild(&[cut_row], basis::Weights::Keep)?;
+    let mut rebuilt = sess.rebuild(&[cut_row], snapshot::Weights::Keep)?;
     if let solve::Outcome::Optimal(view) = rebuilt.engine().solve(request)? {
         println!("rebuilt without cut: first_source = {}", view.objective());
     }

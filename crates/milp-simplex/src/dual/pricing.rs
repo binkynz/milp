@@ -2,7 +2,7 @@
 //!
 //! Every weight write goes through one owner so heap keys stay fresh; deterministic total order on
 //! ties; DSE/Devex pricing mode and CHUZR linear-scan/heap selection are steered by
-//! [`crate::session::basis::crossover::Crossover`] controllers, transitioning pricing mode solely at
+//! [`crate::crossover::Crossover`] controllers, transitioning pricing mode solely at
 //! refactorisation boundaries.
 //!
 //! # References
@@ -22,7 +22,7 @@ use crate::dual::iteration;
 use crate::dual::iteration::pivot;
 use crate::dual::pricing_selection as selection;
 use crate::policy;
-use crate::session::{self, basis};
+use crate::session::{self, snapshot};
 use crate::slot;
 use crate::sparse::scattered;
 use crate::state::{
@@ -305,7 +305,7 @@ impl Pricing {
         self.weights.mark_exact();
     }
 
-    pub(crate) fn load(&mut self, carried: Option<&basis::Carried>) -> Coverage {
+    pub(crate) fn load(&mut self, carried: Option<&snapshot::Carried>) -> Coverage {
         let coverage = self.weights.load(carried);
         self.rewritten();
         coverage

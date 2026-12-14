@@ -123,7 +123,7 @@ pub fn solve_exact_completion_metered(
 #[derive(Clone, Debug)]
 pub(crate) struct ColdCompletionBasis {
     model: Arc<simplex_model::Model>,
-    snapshot: simplex_session::basis::Snapshot,
+    snapshot: simplex_session::snapshot::Snapshot,
 }
 
 /// Result of [`solve_exact_completion_resumable`].
@@ -809,7 +809,7 @@ fn run_completion_attempt(
     .with_bound(simplex_policy::BoundEvaluationPolicy::SteeringOnly);
 
     let basis_snap = match sess.solve_with_clock(sreq, cancel, clock) {
-        Ok(solve::Outcome::Optimal(_)) => sess.basis(simplex_session::basis::Weights::Drop),
+        Ok(solve::Outcome::Optimal(_)) => sess.basis(simplex_session::snapshot::Weights::Drop),
         Ok(solve::Outcome::Infeasible(_)) => {
             return (CompletionStatus::Infeasible, RetryPolicy::Done);
         }
@@ -819,7 +819,7 @@ fn run_completion_attempt(
         Ok(solve::Outcome::Unsolved(u)) if matches!(u.cause, solve::Cause::Budget) => {
             *resume = Some(ColdCompletionBasis {
                 model: Arc::clone(ctx.sm),
-                snapshot: sess.basis(simplex_session::basis::Weights::Keep),
+                snapshot: sess.basis(simplex_session::snapshot::Weights::Keep),
             });
             return (CompletionStatus::Undecided, RetryPolicy::Done);
         }
@@ -1098,7 +1098,7 @@ pub fn settle_primary_or_adopt_aux(
 
 fn reconstruct_basis_rationals(
     ctx: &CompletionAttemptCtx<'_>,
-    basis_snap: &simplex_session::basis::Snapshot,
+    basis_snap: &simplex_session::snapshot::Snapshot,
     dixon_limit: linear::Limit,
     cancel: Option<&AtomicBool>,
     clock: &mut clock::DetClock,
@@ -1115,7 +1115,7 @@ fn reconstruct_basis_rationals(
         let spec = km.columns().get(orig_slot)?;
         let st = basis_snap.status(sid)?;
         let val = match st {
-            simplex_session::basis::Status::Basic => {
+            simplex_session::snapshot::Status::Basic => {
                 let b_idx = basic_cols.len();
                 if let Some(slot) = basic_slot.get_mut(c_idx) {
                     *slot = Some(b_idx);
@@ -1123,7 +1123,7 @@ fn reconstruct_basis_rationals(
                 basic_cols.push(c_idx);
                 None
             }
-            simplex_session::basis::Status::Lower => match spec.lower {
+            simplex_session::snapshot::Status::Lower => match spec.lower {
                 domain::Endpoint::Finite(v) => Some(v),
                 domain::Endpoint::Free => {
                     if spec.upper.is_free() {
@@ -1133,7 +1133,7 @@ fn reconstruct_basis_rationals(
                     }
                 }
             },
-            simplex_session::basis::Status::Upper => match spec.upper {
+            simplex_session::snapshot::Status::Upper => match spec.upper {
                 domain::Endpoint::Finite(v) => Some(v),
                 domain::Endpoint::Free => {
                     if spec.lower.is_free() {
@@ -1144,7 +1144,7 @@ fn reconstruct_basis_rationals(
                 }
             },
         };
-        if st != simplex_session::basis::Status::Basic && val.is_none() {
+        if st != simplex_session::snapshot::Status::Basic && val.is_none() {
             return None;
         }
         fixed.push(val);
@@ -1158,14 +1158,14 @@ fn reconstruct_basis_rationals(
         let Some(row_st) = basis_snap.row_status_at(raw_r_u32) else {
             continue;
         };
-        if row_st == simplex_session::basis::Status::Basic {
+        if row_st == simplex_session::snapshot::Status::Basic {
             continue;
         }
         let (lo, hi) = clipped_row_bounds(&r.terms, km, cont_cols, r.range);
         let rhs_i128 = match row_st {
-            simplex_session::basis::Status::Lower => lo?,
-            simplex_session::basis::Status::Upper => hi?,
-            simplex_session::basis::Status::Basic => return None,
+            simplex_session::snapshot::Status::Lower => lo?,
+            simplex_session::snapshot::Status::Upper => hi?,
+            simplex_session::snapshot::Status::Basic => return None,
         };
         let mut rhs = BigRational::from_integer(BigInt::from(rhs_i128));
         let mut row_map: BTreeMap<usize, BigRational> = BTreeMap::new();

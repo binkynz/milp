@@ -6,7 +6,7 @@ use num_traits::{Signed as _, ToPrimitive as _, Zero as _};
 
 use milp_core::domain;
 use milp_exact::number;
-use milp_simplex::session::basis as simplex_basis;
+use milp_simplex::session::snapshot as simplex_snapshot;
 
 use crate::lp;
 
@@ -44,8 +44,8 @@ pub(crate) struct EvalContext<'a> {
     pub(crate) cols: &'a [ActiveCol],
     pub(crate) rows: &'a [RowInfo<'a>],
     pub(crate) costs_min: &'a [i64],
-    pub(crate) col_statuses: &'a [simplex_basis::Status],
-    pub(crate) row_statuses: &'a [simplex_basis::Status],
+    pub(crate) col_statuses: &'a [simplex_snapshot::Status],
+    pub(crate) row_statuses: &'a [simplex_snapshot::Status],
     pub(crate) col_to_basic: &'a [u32],
     pub(crate) nonbasic_rows: &'a [u32],
     pub(crate) need_duals: NeedDuals,
@@ -161,7 +161,7 @@ pub(crate) fn make_row_info<'a>(
 
 pub(crate) fn collect_nonbasic_vals(
     cols: &[ActiveCol],
-    col_statuses: &[simplex_basis::Status],
+    col_statuses: &[simplex_snapshot::Status],
     steering: SteeringMode,
 ) -> Option<Vec<i64>> {
     cols.iter()
@@ -172,20 +172,20 @@ pub(crate) fn collect_nonbasic_vals(
 
 pub(crate) fn assign_nonbasic_i64(
     col: &ActiveCol,
-    status: simplex_basis::Status,
+    status: simplex_snapshot::Status,
     steering: SteeringMode,
 ) -> Option<i64> {
     let allow_steering = steering == SteeringMode::AllowSteered;
     match status {
-        simplex_basis::Status::Basic => Some(0),
-        simplex_basis::Status::Lower => {
+        simplex_snapshot::Status::Basic => Some(0),
+        simplex_snapshot::Status::Lower => {
             if col.free_lower && !allow_steering {
                 col.free_upper.then_some(0)
             } else {
                 Some(col.lower)
             }
         }
-        simplex_basis::Status::Upper => {
+        simplex_snapshot::Status::Upper => {
             if col.free_upper && !allow_steering {
                 col.free_lower.then_some(0)
             } else {
@@ -195,11 +195,14 @@ pub(crate) fn assign_nonbasic_i64(
     }
 }
 
-pub(crate) fn nonbasic_row_side(row: &RowInfo<'_>, status: simplex_basis::Status) -> Option<i64> {
+pub(crate) fn nonbasic_row_side(
+    row: &RowInfo<'_>,
+    status: simplex_snapshot::Status,
+) -> Option<i64> {
     match status {
-        simplex_basis::Status::Basic => None,
-        simplex_basis::Status::Lower => Some(row.box_lower),
-        simplex_basis::Status::Upper => Some(row.box_upper),
+        simplex_snapshot::Status::Basic => None,
+        simplex_snapshot::Status::Lower => Some(row.box_lower),
+        simplex_snapshot::Status::Upper => Some(row.box_upper),
     }
 }
 
@@ -508,7 +511,7 @@ fn verify_primals_big(
     })
 }
 
-fn dual_row_sign_ok(row: &RowInfo<'_>, status: simplex_basis::Status, sign: SignClass) -> bool {
+fn dual_row_sign_ok(row: &RowInfo<'_>, status: simplex_snapshot::Status, sign: SignClass) -> bool {
     let Some(val) = nonbasic_row_side(row, status) else {
         return false;
     };
@@ -521,16 +524,16 @@ fn dual_row_sign_ok(row: &RowInfo<'_>, status: simplex_basis::Status, sign: Sign
     }
 }
 
-fn rc_sign_ok(col: &ActiveCol, status: simplex_basis::Status, sign: SignClass) -> bool {
+fn rc_sign_ok(col: &ActiveCol, status: simplex_snapshot::Status, sign: SignClass) -> bool {
     if !col.free_lower && !col.free_upper && col.lower == col.upper {
         return true;
     }
     match status {
-        simplex_basis::Status::Basic => matches!(sign, SignClass::Zero),
-        simplex_basis::Status::Lower if col.free_lower => matches!(sign, SignClass::Zero),
-        simplex_basis::Status::Upper if col.free_upper => matches!(sign, SignClass::Zero),
-        simplex_basis::Status::Lower => !matches!(sign, SignClass::Negative),
-        simplex_basis::Status::Upper => !matches!(sign, SignClass::Positive),
+        simplex_snapshot::Status::Basic => matches!(sign, SignClass::Zero),
+        simplex_snapshot::Status::Lower if col.free_lower => matches!(sign, SignClass::Zero),
+        simplex_snapshot::Status::Upper if col.free_upper => matches!(sign, SignClass::Zero),
+        simplex_snapshot::Status::Lower => !matches!(sign, SignClass::Negative),
+        simplex_snapshot::Status::Upper => !matches!(sign, SignClass::Positive),
     }
 }
 

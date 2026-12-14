@@ -10,7 +10,7 @@
 
 use crate::index::{self, Key as _};
 use crate::model::column;
-use crate::session::{self, basis};
+use crate::session::{self, snapshot};
 use crate::sparse::{self, scattered};
 use crate::state::domain::nonbasic;
 use crate::state::{domain, price, primal};
@@ -174,7 +174,7 @@ impl Partition {
     // The partition a snapshot describes, with its basics placed in variable order. Variables
     // beyond the snapshot are the logicals of rows appended after it, and are basic.
     pub(crate) fn restored(
-        statuses: &basis::Packed,
+        statuses: &snapshot::Packed,
         vars: u32,
         rows: u32,
     ) -> Result<Partition, session::InvariantError> {
@@ -184,15 +184,15 @@ impl Partition {
         let mut status = index::Vec::new();
         let mut side = index::Vec::new();
         let mut basic = index::Vec::new();
-        let appended = (statuses.count()..vars).map(|_| Some(basis::Status::Basic));
+        let appended = (statuses.count()..vars).map(|_| Some(snapshot::Status::Basic));
 
         let structurals = vars.saturating_sub(rows);
         let mut upper_structurals = 0_u32;
         for (slot, packed) in (0_u32..).zip(statuses.iter().chain(appended)) {
             let entry = match packed.ok_or(missing)? {
-                basis::Status::Basic => Status::Basic(basic.push(slot::Var::from_slot(slot))),
-                basis::Status::Lower => Status::Lower,
-                basis::Status::Upper => {
+                snapshot::Status::Basic => Status::Basic(basic.push(slot::Var::from_slot(slot))),
+                snapshot::Status::Lower => Status::Lower,
+                snapshot::Status::Upper => {
                     upper_structurals =
                         upper_structurals.saturating_add(u32::from(slot < structurals));
                     Status::Upper

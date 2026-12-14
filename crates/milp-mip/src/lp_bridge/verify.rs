@@ -17,7 +17,7 @@ use milp_core::clock;
 use milp_core::domain;
 use milp_core::problem::column;
 use milp_exact::{number, rational, value};
-use milp_simplex::session::basis as simplex_basis;
+use milp_simplex::session::snapshot as simplex_snapshot;
 use milp_simplex::{bound, cert, model as simplex_model, session as simplex_session, solve};
 
 use crate::kernel::model;
@@ -120,9 +120,9 @@ pub fn extract_safe_reduced_costs(
                 continue;
             }
             let expected_side = match view.status(sid) {
-                Some(simplex_basis::Status::Lower) => domain::Side::Lower,
-                Some(simplex_basis::Status::Upper) => domain::Side::Upper,
-                None | Some(simplex_basis::Status::Basic) => continue,
+                Some(simplex_snapshot::Status::Lower) => domain::Side::Lower,
+                Some(simplex_snapshot::Status::Upper) => domain::Side::Upper,
+                None | Some(simplex_snapshot::Status::Basic) => continue,
             };
             let Some(rc) = view
                 .safe_reduced_cost(sid)
@@ -461,8 +461,8 @@ pub(crate) struct PolishEvalContext<'a> {
     pub(crate) rows: &'a [PolishRow<'a>],
     pub(crate) costs_min: &'a [i64],
     pub(crate) offset_min: i128,
-    pub(crate) col_statuses: &'a [simplex_basis::Status],
-    pub(crate) row_statuses: &'a [simplex_basis::Status],
+    pub(crate) col_statuses: &'a [simplex_snapshot::Status],
+    pub(crate) row_statuses: &'a [simplex_snapshot::Status],
     pub(crate) nonbasic_rows: &'a [u32],
 }
 
@@ -525,15 +525,19 @@ pub(crate) fn verify_duals_and_bound(
     verify_duals_and_bound_big(ctx, y_n_nums, y_den)
 }
 
-fn nonbasic_row_side(row: &PolishRow<'_>, status: simplex_basis::Status) -> Option<i64> {
+fn nonbasic_row_side(row: &PolishRow<'_>, status: simplex_snapshot::Status) -> Option<i64> {
     match status {
-        simplex_basis::Status::Basic => None,
-        simplex_basis::Status::Lower => Some(row.box_lower),
-        simplex_basis::Status::Upper => Some(row.box_upper),
+        simplex_snapshot::Status::Basic => None,
+        simplex_snapshot::Status::Lower => Some(row.box_lower),
+        simplex_snapshot::Status::Upper => Some(row.box_upper),
     }
 }
 
-fn dual_row_sign_ok(row: &PolishRow<'_>, status: simplex_basis::Status, sign: SignClass) -> bool {
+fn dual_row_sign_ok(
+    row: &PolishRow<'_>,
+    status: simplex_snapshot::Status,
+    sign: SignClass,
+) -> bool {
     let Some(val) = nonbasic_row_side(row, status) else {
         return false;
     };
@@ -546,16 +550,20 @@ fn dual_row_sign_ok(row: &PolishRow<'_>, status: simplex_basis::Status, sign: Si
     }
 }
 
-fn rc_sign_ok(col: &PolishCol, status: simplex_basis::Status, sign: SignClass) -> bool {
+fn rc_sign_ok(col: &PolishCol, status: simplex_snapshot::Status, sign: SignClass) -> bool {
     if !col.free_lower.is_free() && !col.free_upper.is_free() && col.lower == col.upper {
         return true;
     }
     match status {
-        simplex_basis::Status::Basic => matches!(sign, SignClass::Zero),
-        simplex_basis::Status::Lower if col.free_lower.is_free() => matches!(sign, SignClass::Zero),
-        simplex_basis::Status::Upper if col.free_upper.is_free() => matches!(sign, SignClass::Zero),
-        simplex_basis::Status::Lower => !matches!(sign, SignClass::Negative),
-        simplex_basis::Status::Upper => !matches!(sign, SignClass::Positive),
+        simplex_snapshot::Status::Basic => matches!(sign, SignClass::Zero),
+        simplex_snapshot::Status::Lower if col.free_lower.is_free() => {
+            matches!(sign, SignClass::Zero)
+        }
+        simplex_snapshot::Status::Upper if col.free_upper.is_free() => {
+            matches!(sign, SignClass::Zero)
+        }
+        simplex_snapshot::Status::Lower => !matches!(sign, SignClass::Negative),
+        simplex_snapshot::Status::Upper => !matches!(sign, SignClass::Positive),
     }
 }
 

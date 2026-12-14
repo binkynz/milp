@@ -20,7 +20,7 @@ use milp_exact::{integer, value, wide};
 use crate::bound::{self, effort, kernel};
 use crate::index::Key as _;
 use crate::model::{column, row};
-use crate::session::{self, basis, trail};
+use crate::session::{self, snapshot, trail};
 use crate::slot;
 
 /// An exact Farkas proof that the active LP has no feasible point.
@@ -202,7 +202,7 @@ impl Ray {
     pub(crate) fn edge(engine: &session::Session, column: column::Id) -> Option<Ray> {
         let partition = engine.state().partition();
         let entering = slot::Var::from(column);
-        let step = outward_step(basis::Status::from(partition.status(entering).ok()?))?;
+        let step = outward_step(snapshot::Status::from(partition.status(entering).ok()?))?;
 
         Ray::edge_along(
             engine,
@@ -222,7 +222,7 @@ impl Ray {
         let partition = engine.state().partition();
         let row_slot = slot::Row::from(row);
         let logical = engine.scaling().logical_of(row_slot)?;
-        let step = outward_step(basis::Status::from(partition.status(logical).ok()?))?;
+        let step = outward_step(snapshot::Status::from(partition.status(logical).ok()?))?;
 
         Ray::edge_along(
             engine,
@@ -343,11 +343,11 @@ enum EdgeSource {
     Row { slot: u32, step: i64 },
 }
 
-fn outward_step(status: basis::Status) -> Option<i64> {
+fn outward_step(status: snapshot::Status) -> Option<i64> {
     match status {
-        basis::Status::Lower => Some(-1),
-        basis::Status::Upper => Some(1),
-        basis::Status::Basic => None,
+        snapshot::Status::Lower => Some(-1),
+        snapshot::Status::Upper => Some(1),
+        snapshot::Status::Basic => None,
     }
 }
 

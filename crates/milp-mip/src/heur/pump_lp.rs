@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use milp_core::{clock, domain, problem};
-use milp_simplex::session::basis as simplex_basis;
+use milp_simplex::session::snapshot as simplex_snapshot;
 use milp_simplex::{model as simplex_model, session as simplex_session, solve};
 
 use crate::heur::verify;
@@ -586,7 +586,7 @@ fn build_interior_session(
     let mut int_simplex =
         simplex_session::Session::new(Arc::clone(&interior_model), lp_policy.to_simplex_policy());
 
-    let base_snap = base_simplex.basis(simplex_basis::Weights::Drop);
+    let base_snap = base_simplex.basis(simplex_snapshot::Weights::Drop);
     if usize::try_from(base_snap.columns()) == Ok(orig_col_map.len())
         && usize::try_from(base_snap.rows()) == Ok(base_rows)
     {
@@ -602,32 +602,32 @@ fn build_interior_session(
             let st = u32::try_from(c_idx)
                 .ok()
                 .and_then(|u| base_snap.column_status_at(u))
-                .unwrap_or(simplex_basis::Status::Lower);
+                .unwrap_or(simplex_snapshot::Status::Lower);
             statuses.push(st);
         }
         for _ in &active_pairs {
-            statuses.push(simplex_basis::Status::Lower);
-            statuses.push(simplex_basis::Status::Basic);
+            statuses.push(simplex_snapshot::Status::Lower);
+            statuses.push(simplex_snapshot::Status::Basic);
         }
         for r_idx in 0..base_rows {
             let st = u32::try_from(r_idx)
                 .ok()
                 .and_then(|u| base_snap.row_status_at(u))
-                .unwrap_or(simplex_basis::Status::Basic);
+                .unwrap_or(simplex_snapshot::Status::Basic);
             statuses.push(st);
         }
         for &(col_slot, _) in &active_pairs {
             let t_v = target.get(col_slot).copied().unwrap_or(0) as f64;
             let lp_v = prev_lp.get(col_slot).copied().unwrap_or(t_v);
             if lp_v >= t_v {
-                statuses.push(simplex_basis::Status::Lower);
-                statuses.push(simplex_basis::Status::Basic);
+                statuses.push(simplex_snapshot::Status::Lower);
+                statuses.push(simplex_snapshot::Status::Basic);
             } else {
-                statuses.push(simplex_basis::Status::Basic);
-                statuses.push(simplex_basis::Status::Lower);
+                statuses.push(simplex_snapshot::Status::Basic);
+                statuses.push(simplex_snapshot::Status::Lower);
             }
         }
-        if let Ok(snap) = simplex_basis::Snapshot::from_statuses(&interior_model, &statuses) {
+        if let Ok(snap) = simplex_snapshot::Snapshot::from_statuses(&interior_model, &statuses) {
             let _ = int_simplex.load(&snap);
         }
     }

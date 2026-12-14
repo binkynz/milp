@@ -18,7 +18,7 @@ use crate::dual::pricing;
 use crate::dual::pricing::tally;
 use crate::index::{self, Key as _};
 use crate::policy;
-use crate::session::{self, basis};
+use crate::session::{self, snapshot};
 use crate::slot;
 use crate::sparse::scattered;
 use crate::state::partition;
@@ -270,8 +270,8 @@ impl Weights {
     // A snapshot taken before rows were appended carries fewer weights than there are positions,
     // and those it carries are still exact: the appended rows' logicals are basic, so B⁻¹ keeps
     // every old row.
-    pub(crate) fn load(&mut self, carried: Option<&basis::Carried>) -> pricing::Coverage {
-        let weights = carried.map_or(&[][..], basis::Carried::weights);
+    pub(crate) fn load(&mut self, carried: Option<&snapshot::Carried>) -> pricing::Coverage {
+        let weights = carried.map_or(&[][..], snapshot::Carried::weights);
         let mut count: u32 = 0;
         for (slot, &weight) in self.values.values_mut().iter_mut().zip(weights) {
             *slot = weight;
@@ -693,7 +693,7 @@ mod tests {
     use crate::dual::pricing::{self, tally};
     use crate::index::Key as _;
     use crate::policy;
-    use crate::session::basis;
+    use crate::session::snapshot;
     use crate::slot;
     use crate::sparse::scattered;
 
@@ -1118,10 +1118,10 @@ mod tests {
         assert_eq!(weights.edge_weight(0), None);
         assert_eq!(weights.values(), &units()[..]);
 
-        let unweighed = basis::Carried::new(units(), weight::Provenance::Unweighed);
+        let unweighed = snapshot::Carried::new(units(), weight::Provenance::Unweighed);
         let _ = weights.load(Some(&unweighed));
         assert_eq!(weights.edge_weight(0), None);
-        let exact = basis::Carried::new(units(), weight::Provenance::Exact);
+        let exact = snapshot::Carried::new(units(), weight::Provenance::Exact);
         let _ = weights.load(Some(&exact));
         assert_eq!(weights.edge_weight(0), Some(1.0));
     }

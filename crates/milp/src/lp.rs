@@ -103,11 +103,11 @@ pub enum BasisStatus {
 }
 
 impl BasisStatus {
-    pub(crate) const fn from_simplex(status: simplex_session::basis::Status) -> Self {
+    pub(crate) const fn from_simplex(status: simplex_session::snapshot::Status) -> Self {
         match status {
-            simplex_session::basis::Status::Basic => Self::Basic,
-            simplex_session::basis::Status::Lower => Self::Lower,
-            simplex_session::basis::Status::Upper => Self::Upper,
+            simplex_session::snapshot::Status::Basic => Self::Basic,
+            simplex_session::snapshot::Status::Lower => Self::Lower,
+            simplex_session::snapshot::Status::Upper => Self::Upper,
         }
     }
 }

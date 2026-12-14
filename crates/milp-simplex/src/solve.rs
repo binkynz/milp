@@ -229,7 +229,7 @@ pub mod tableau {
 
     use crate::index::Key as _;
     use crate::model::{column, row};
-    use crate::session::{self, basis};
+    use crate::session::{self, snapshot};
     use crate::solve::solution;
     use crate::{counter, scale, slot};
 
@@ -290,13 +290,13 @@ pub mod tableau {
                 .collect()
         }
 
-        /// Returns the basis [`basis::Status`] of structural `column`, or `None` if unknown.
-        pub fn status(&self, column: column::Id) -> Option<basis::Status> {
+        /// Returns the basis [`snapshot::Status`] of structural `column`, or `None` if unknown.
+        pub fn status(&self, column: column::Id) -> Option<snapshot::Status> {
             self.view().status(column)
         }
 
-        /// Returns the basis [`basis::Status`] of `row`'s logical variable, or `None` if unknown.
-        pub fn row_status(&self, row: row::Id) -> Option<basis::Status> {
+        /// Returns the basis [`snapshot::Status`] of `row`'s logical variable, or `None` if unknown.
+        pub fn row_status(&self, row: row::Id) -> Option<snapshot::Status> {
             self.view().row_status(row)
         }
 
@@ -454,7 +454,7 @@ pub mod tableau {
             column, objective, row, {builder, fixture},
         };
         use crate::policy;
-        use crate::session::{self, basis};
+        use crate::session::{self, snapshot};
         use crate::solve::{self, tableau};
         use crate::{bound, slot};
 
@@ -632,7 +632,7 @@ pub mod tableau {
                 for column in 0..model.columns() {
                     let id = column::Id::new(column);
                     let got = priced.iter().find(|&&(c, _)| c == id).map(|&(_, v)| v);
-                    if tableau.status(id) == Some(basis::Status::Basic) {
+                    if tableau.status(id) == Some(snapshot::Status::Basic) {
                         assert_eq!(got, None);
                         continue;
                     }
@@ -700,7 +700,7 @@ pub mod tableau {
             assert!(engine.tableau().is_none());
             optimal(&mut engine);
 
-            let snapshot = engine.basis(basis::Weights::Keep);
+            let snapshot = engine.basis(snapshot::Weights::Keep);
             engine.load(&snapshot).unwrap();
             assert!(engine.tableau().is_none());
             optimal(&mut engine);
@@ -797,12 +797,12 @@ pub mod tableau {
             });
             let expected: Vec<tableau::Basic> = (0..columns)
                 .map(column::Id::new)
-                .filter(|&id| tableau.status(id) == Some(basis::Status::Basic))
+                .filter(|&id| tableau.status(id) == Some(snapshot::Status::Basic))
                 .map(tableau::Basic::Column)
                 .chain(
                     (0..rows)
                         .map(row::Id::new)
-                        .filter(|&id| tableau.row_status(id) == Some(basis::Status::Basic))
+                        .filter(|&id| tableau.row_status(id) == Some(snapshot::Status::Basic))
                         .map(tableau::Basic::Logical),
                 )
                 .collect();
@@ -816,10 +816,10 @@ pub mod tableau {
                 assert!(tableau.edge_weight(position).is_some());
                 match *basic {
                     tableau::Basic::Column(id) => {
-                        assert_eq!(tableau.status(id), Some(basis::Status::Basic))
+                        assert_eq!(tableau.status(id), Some(snapshot::Status::Basic))
                     }
                     tableau::Basic::Logical(id) => {
-                        assert_eq!(tableau.row_status(id), Some(basis::Status::Basic));
+                        assert_eq!(tableau.row_status(id), Some(snapshot::Status::Basic));
                     }
                 }
             }

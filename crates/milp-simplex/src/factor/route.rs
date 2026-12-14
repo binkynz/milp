@@ -10,8 +10,8 @@
 //! - J. A. J. Hall, K. I. M. McKinnon (2005). Hyper-sparsity in the revised simplex method and
 //!   how to exploit it. Computational Optimization and Applications 32(3):259-283.
 
+use crate::crossover;
 use crate::index::{self, Key as _};
-use crate::session::basis::crossover;
 use crate::sparse::{bitmap, scattered};
 use crate::{policy, session, slot};
 

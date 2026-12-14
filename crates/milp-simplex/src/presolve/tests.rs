@@ -10,7 +10,7 @@ use milp_exact::value;
 use crate::model::{
     column, row, {builder, fixture},
 };
-use crate::session::basis;
+use crate::session::snapshot;
 use crate::{policy, presolve, session, solve};
 
 #[test]
@@ -538,7 +538,7 @@ fn degree_two_equality_doubleton_handles_high_degree_partner_without_cliff() {
                 .unwrap_or(0.0)
         })
         .collect();
-    let red_snap = red_eng.basis(basis::Weights::Drop);
+    let red_snap = red_eng.basis(snapshot::Weights::Drop);
     let uncrushed = presolved
         .stack()
         .restore_basis(&orig, &red_snap, Some(&red_primals))
@@ -773,7 +773,7 @@ fn restore_basis_uncrushes_mixed_reductions_across_scaling_ladder() {
                 })
                 .collect()
         };
-        let red_snap = red_eng.basis(basis::Weights::Drop);
+        let red_snap = red_eng.basis(snapshot::Weights::Drop);
 
         for primals_arg in [Some(red_primals.as_slice()), None] {
             let uncrushed = presolved
@@ -883,7 +883,7 @@ fn presolve_with_clock_charges_scan_and_stops_cleanly_at_budget_across_ladder() 
                     .unwrap_or(0.0)
             })
             .collect();
-        let red_snap = red_eng.basis(basis::Weights::Drop);
+        let red_snap = red_eng.basis(snapshot::Weights::Drop);
         let uncrushed = tight_pre
             .stack()
             .restore_basis(&orig, &red_snap, Some(&red_primals))
@@ -973,7 +973,7 @@ fn parallel_rows_merge_opposite_signs_scaled_and_restore_basis_across_ladder() {
                     .unwrap_or(0.0)
             })
             .collect();
-        let red_snap = red_eng.basis(basis::Weights::Drop);
+        let red_snap = red_eng.basis(snapshot::Weights::Drop);
 
         for primals_arg in [Some(red_primals.as_slice()), None] {
             let uncrushed = presolved
@@ -1064,16 +1064,16 @@ fn parallel_rows_equality_merge_both_dual_signs_restore_basis_cleanly() {
                     .unwrap_or(0.0)
             })
             .collect();
-        let red_snap = red_eng.basis(basis::Weights::Drop);
+        let red_snap = red_eng.basis(snapshot::Weights::Drop);
         let uncrushed = presolved
             .stack()
             .restore_basis(&orig, &red_snap, Some(&red_primals))
             .unwrap();
         let basic_count = (0..orig.columns())
-            .filter(|&c| uncrushed.column_status_at(c) == Some(basis::Status::Basic))
+            .filter(|&c| uncrushed.column_status_at(c) == Some(snapshot::Status::Basic))
             .count()
             + (0..orig.rows())
-                .filter(|&r| uncrushed.row_status_at(r) == Some(basis::Status::Basic))
+                .filter(|&r| uncrushed.row_status_at(r) == Some(snapshot::Status::Basic))
                 .count();
         assert_eq!(basic_count, orig.rows() as usize);
         let mut warm_eng =
@@ -1189,7 +1189,7 @@ fn general_aggregator_scaling_ladder_unit_and_non_unit_pivots() {
                     .unwrap_or(0.0)
             })
             .collect();
-        let red_snap = red_eng.basis(basis::Weights::Drop);
+        let red_snap = red_eng.basis(snapshot::Weights::Drop);
 
         let uncrushed = presolved
             .stack()

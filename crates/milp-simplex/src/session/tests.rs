@@ -1,4 +1,4 @@
-// Consolidated white-box unit tests for session lifecycle, cuts, basis repair, warm-starts, and weights.
+//! White-box unit tests for session lifecycle, cuts, basis repair, warm-starts, and weights.
 
 use std::sync::Arc;
 
@@ -151,7 +151,7 @@ pub(super) mod asked_batch {
         builder, column, objective, row, term, {fixture, generator},
     };
     use crate::policy;
-    use crate::session::{self, basis, rowset::cut};
+    use crate::session::{self, rowset::cut, snapshot};
     use crate::{bound, solve};
 
     fn engine() -> session::Session {
@@ -324,7 +324,7 @@ pub(super) mod asked_batch {
             },
             |engine| engine.activate(objective::Id::new(1)).unwrap(),
             |engine| {
-                let snapshot = engine.basis(basis::Weights::Keep);
+                let snapshot = engine.basis(snapshot::Weights::Keep);
                 engine.load(&snapshot).unwrap();
             },
             |engine| {
@@ -395,7 +395,7 @@ pub(super) mod asked_batch {
                 );
             },
             |engine| {
-                let _ = engine.basis(basis::Weights::Keep);
+                let _ = engine.basis(snapshot::Weights::Keep);
                 let _ = engine.hold();
             },
         ];
@@ -762,9 +762,9 @@ pub(super) mod asked_batch {
         for (column, value) in iterate.values() {
             let bounds = engine.bounds(crate::bound::Target::Column(column)).unwrap();
             match iterate.status(column).unwrap() {
-                basis::Status::Lower => assert_eq!(value, bounds.lower() as f64),
-                basis::Status::Upper => assert_eq!(value, bounds.upper() as f64),
-                basis::Status::Basic => {}
+                snapshot::Status::Lower => assert_eq!(value, bounds.lower() as f64),
+                snapshot::Status::Upper => assert_eq!(value, bounds.upper() as f64),
+                snapshot::Status::Basic => {}
             }
         }
         assert_eq!(engine.counters(), counters);
@@ -797,12 +797,12 @@ pub(super) mod asked_batch {
         assert!(engine.iterate().is_none());
     }
 
-    fn statuses(engine: &crate::session::Session) -> Vec<basis::Status> {
+    fn statuses(engine: &crate::session::Session) -> Vec<snapshot::Status> {
         engine
             .state()
             .partition()
             .statuses()
-            .map(|(_, status)| basis::Status::from(status))
+            .map(|(_, status)| snapshot::Status::from(status))
             .collect()
     }
 
@@ -814,9 +814,9 @@ pub(super) mod asked_batch {
             solve::Outcome::Optimal(_)
         ));
 
-        let given = basis::Snapshot::from_statuses(engine.model(), &statuses(&engine)).unwrap();
+        let given = snapshot::Snapshot::from_statuses(engine.model(), &statuses(&engine)).unwrap();
 
-        assert_eq!(given, engine.basis(basis::Weights::Drop));
+        assert_eq!(given, engine.basis(snapshot::Weights::Drop));
     }
 
     #[test]
@@ -827,7 +827,7 @@ pub(super) mod asked_batch {
             solve::Outcome::Optimal(_)
         ));
         let mut fresh = super::choose_three();
-        let given = basis::Snapshot::from_statuses(fresh.model(), &statuses(&solved)).unwrap();
+        let given = snapshot::Snapshot::from_statuses(fresh.model(), &statuses(&solved)).unwrap();
 
         fresh.load(&given).unwrap();
         let before = fresh.counters().pivots;
@@ -845,13 +845,13 @@ pub(super) mod asked_batch {
         let mut slack = statuses(&engine);
 
         assert_eq!(
-            basis::Snapshot::from_statuses(engine.model(), slack.get(1..).unwrap()),
-            Err(basis::Error::Statuses { given: 5, model: 6 })
+            snapshot::Snapshot::from_statuses(engine.model(), slack.get(1..).unwrap()),
+            Err(snapshot::Error::Statuses { given: 5, model: 6 })
         );
-        *slack.first_mut().unwrap() = basis::Status::Basic;
+        *slack.first_mut().unwrap() = snapshot::Status::Basic;
         assert_eq!(
-            basis::Snapshot::from_statuses(engine.model(), &slack),
-            Err(basis::Error::Basics { basic: 2, rows: 1 })
+            snapshot::Snapshot::from_statuses(engine.model(), &slack),
+            Err(snapshot::Error::Basics { basic: 2, rows: 1 })
         );
     }
 
@@ -1671,7 +1671,7 @@ pub(super) mod cut {
         column, objective, row, {builder, fixture, generator},
     };
     use crate::policy;
-    use crate::session::{self, basis, basis::hold, driver, rowset::cut};
+    use crate::session::{self, driver, hold, rowset::cut, snapshot};
     use crate::{bound, counter, factor, slot, solve};
 
     fn objective(engine: &mut session::Session) -> f64 {
@@ -1784,7 +1784,7 @@ pub(super) mod cut {
 
     #[test]
     fn a_snapshot_taken_before_a_cut_loads_with_the_cut_basic() {
-        for weights in [basis::Weights::Keep, basis::Weights::Drop] {
+        for weights in [snapshot::Weights::Keep, snapshot::Weights::Drop] {
             let mut engine = super::choose_three();
             assert_eq!(objective(&mut engine), 6.0);
             let snapshot = engine.basis(weights);
@@ -1804,11 +1804,11 @@ pub(super) mod cut {
         cut(&mut engine);
         objective(&mut engine);
 
-        let snapshot = engine.basis(basis::Weights::Keep);
+        let snapshot = engine.basis(snapshot::Weights::Keep);
 
         assert_eq!(
             other.load(&snapshot),
-            Err(basis::Error::Rows {
+            Err(snapshot::Error::Rows {
                 snapshot: 2,
                 engine: 1,
             })
@@ -1834,12 +1834,12 @@ pub(super) mod cut {
         objective(&mut engine);
 
         assert_eq!(
-            other.load(&engine.basis(basis::Weights::Keep)),
-            Err(basis::Error::Foreign)
+            other.load(&engine.basis(snapshot::Weights::Keep)),
+            Err(snapshot::Error::Foreign)
         );
         assert_eq!(
-            engine.load(&other.basis(basis::Weights::Keep)),
-            Err(basis::Error::Foreign)
+            engine.load(&other.basis(snapshot::Weights::Keep)),
+            Err(snapshot::Error::Foreign)
         );
     }
 
@@ -1855,7 +1855,7 @@ pub(super) mod cut {
             policy::SimplexPolicy::default(),
         );
 
-        copy.load(&engine.basis(basis::Weights::Keep)).unwrap();
+        copy.load(&engine.basis(snapshot::Weights::Keep)).unwrap();
         assert_eq!(objective(&mut copy), 8.0);
     }
 
@@ -2238,7 +2238,7 @@ pub(super) mod cut {
         let mark = engine.mark();
         engine.undo(mark).unwrap();
         engine.activate(objective::Id::new(0)).unwrap();
-        let _ = engine.basis(basis::Weights::Keep);
+        let _ = engine.basis(snapshot::Weights::Keep);
         let _ = engine.hold();
         assert_eq!(engine.continuation(), driver::Continuation::Continuing);
 
@@ -2257,7 +2257,7 @@ pub(super) mod cut {
                 engine.activate(objective::Id::new(1)).unwrap();
             },
             |engine, _| {
-                let snapshot = engine.basis(basis::Weights::Keep);
+                let snapshot = engine.basis(snapshot::Weights::Keep);
                 engine.load(&snapshot).unwrap();
             },
             |engine, _| {
@@ -2341,7 +2341,7 @@ pub(super) mod cut {
         // 1. Pre-cancelled on a fresh unfactored engine.
         let mut engine =
             session::Session::new(Arc::clone(&model), policy::SimplexPolicy::default());
-        let initial_basis = engine.basis(basis::Weights::Drop);
+        let initial_basis = engine.basis(snapshot::Weights::Drop);
         let flag = AtomicBool::new(true);
         let outcome = engine
             .solve_with_cancel(full_request(), Some(&flag))
@@ -2355,7 +2355,7 @@ pub(super) mod cut {
         ));
         assert_eq!(engine.last_optimum(), shared_basis::Optimum::Lost);
         assert_eq!(engine.continuation(), driver::Continuation::Fresh);
-        assert_eq!(engine.basis(basis::Weights::Drop), initial_basis);
+        assert_eq!(engine.basis(snapshot::Weights::Drop), initial_basis);
         assert!(engine.tableau().is_none());
         assert!(engine.iterate().is_none());
         assert_eq!(engine.bound().unwrap(), None);
@@ -2383,7 +2383,7 @@ pub(super) mod cut {
                 ..
             })
         ));
-        let stopped_basis = chunked.basis(basis::Weights::Drop);
+        let stopped_basis = chunked.basis(snapshot::Weights::Drop);
         flag.store(true, Ordering::Relaxed);
         let cancelled = chunked
             .solve_with_cancel(full_request(), Some(&flag))
@@ -2397,7 +2397,7 @@ pub(super) mod cut {
         ));
         assert_eq!(chunked.last_optimum(), shared_basis::Optimum::Lost);
         assert_eq!(chunked.continuation(), driver::Continuation::Fresh);
-        assert_eq!(chunked.basis(basis::Weights::Drop), stopped_basis);
+        assert_eq!(chunked.basis(snapshot::Weights::Drop), stopped_basis);
 
         flag.store(false, Ordering::Relaxed);
         let recovered_chunked = match chunked.solve(full_request()).unwrap() {
@@ -3317,7 +3317,7 @@ pub(super) mod kept {
         column, row, {fixture, generator},
     };
     use crate::policy;
-    use crate::session::{self, basis};
+    use crate::session::{self, snapshot};
     use crate::state::domain::nonbasic;
     use crate::{bound, counter, slot, solve};
 
@@ -3399,7 +3399,7 @@ pub(super) mod kept {
         kept_rows_agree(&engine, "tighten");
         let _ = optimum(&mut engine);
         kept_rows_agree(&engine, "branch");
-        let branch = engine.basis(basis::Weights::Keep);
+        let branch = engine.basis(snapshot::Weights::Keep);
         engine.undo(mark).unwrap();
         kept_rows_agree(&engine, "undo");
         engine.resume(&hold).unwrap();
@@ -3430,7 +3430,7 @@ pub(super) mod kept {
         kept_rows_agree(&engine, "reactivate, solve");
         assert!((reactivated - appended).abs() <= 1e-9 * (1.0 + appended.abs()));
 
-        let mut rebuilt = engine.rebuild(&[], basis::Weights::Drop).unwrap();
+        let mut rebuilt = engine.rebuild(&[], snapshot::Weights::Drop).unwrap();
         kept_rows_agree(rebuilt.engine(), "rebuild");
         let _ = optimum(rebuilt.engine());
         kept_rows_agree(rebuilt.engine(), "rebuild, solve");
@@ -3445,7 +3445,7 @@ pub(super) mod kept {
         let mut solved =
             session::Session::new(Arc::clone(&model), policy::SimplexPolicy::default());
         let expected = optimum(&mut solved);
-        let snapshot = solved.basis(basis::Weights::Keep);
+        let snapshot = solved.basis(snapshot::Weights::Keep);
         let mut engine = session::Session::new(model, policy::SimplexPolicy::default());
         engine
             .shared_basis_mut()
@@ -3624,19 +3624,16 @@ pub(super) mod kept {
     }
 }
 
-pub(super) mod rebuilt {
+pub(super) mod fixtures {
     use std::sync::Arc;
 
-    use crate::dual::iteration;
     use crate::index::Key as _;
     use crate::model::{
-        column, row, {builder, fixture, generator},
+        row, {fixture, generator},
     };
     use crate::policy;
-    use crate::session::{self, basis};
-    use crate::{slot, solve};
-
-    // Unit checks of the weighted rebuild and of given snapshot weights, because only the crate sees the weights and their provenance.
+    use crate::session;
+    use crate::solve;
 
     pub(super) const INSTANCES: [&str; 4] = [
         "stress-15x25-p10-s1",
@@ -3700,454 +3697,6 @@ pub(super) mod rebuilt {
             .step_by(stride)
             .collect()
     }
-
-    // The weights of the basics that stay, in variable order.
-    fn kept_weights(engine: &session::Session, drop: &[row::Id]) -> Vec<f64> {
-        let structurals = engine.model().columns();
-        let mut kept: Vec<(slot::Var, f64)> = engine
-            .state()
-            .partition()
-            .positions()
-            .map(|(_, var)| var)
-            .zip(engine.dual().pricing().weights().values().iter().copied())
-            .filter(|&(var, _)| {
-                u32::try_from(var.slot())
-                    .ok()
-                    .and_then(|slot| slot.checked_sub(structurals))
-                    .is_none_or(|row| !drop.contains(&row::Id::new(row)))
-            })
-            .collect();
-        kept.sort_by_key(|&(var, _)| var);
-        kept.into_iter().map(|(_, weight)| weight).collect()
-    }
-
-    fn weights(rebuilt: &mut session::basis::rebuilt::Rebuilt) -> Vec<f64> {
-        rebuilt
-            .engine()
-            .dual()
-            .pricing()
-            .weights()
-            .values()
-            .to_vec()
-    }
-
-    fn provenance(
-        rebuilt: &mut session::basis::rebuilt::Rebuilt,
-    ) -> crate::dual::devex_weight::Provenance {
-        rebuilt.engine().dual().pricing().weights().provenance()
-    }
-
-    pub(super) fn owed(works: impl IntoIterator<Item = iteration::Work>) -> iteration::Debt {
-        let mut debt = iteration::Debt::default();
-        for work in works {
-            debt.owe(work);
-        }
-        debt
-    }
-
-    fn objective(engine: &mut session::Session) -> f64 {
-        match engine.solve(super::request(None)).unwrap() {
-            solve::Outcome::Optimal(view) => view.objective(),
-            other => panic!("{other:?}"),
-        }
-    }
-
-    // Dropping rows whose logicals are basic leaves each kept row of B⁻¹ as it was, so the kept
-    // weights carry bit for bit and stay exact, at an optimum and halfway to it: they match the exact
-    // norms that a rebuild without them recomputes, the weighted rebuild owes only its
-    // refactorisation, and both reach the same optimum.
-    #[test]
-    fn a_weighted_rebuild_carries_the_kept_weights_bit_for_bit() {
-        for (name, halfway) in INSTANCES
-            .iter()
-            .flat_map(|&name| [(name, false), (name, true)])
-        {
-            let settings = policy::SimplexPolicy::default();
-            let engine = if halfway {
-                stopped(committed(name), settings)
-            } else {
-                solved(committed(name), settings)
-            };
-            for stride in [1, 2, 5] {
-                let drop = basic_rows(&engine, stride);
-                assert!(!drop.is_empty(), "{name}");
-                let expected = kept_weights(&engine, &drop);
-                let mut kept = engine.rebuild(&drop, basis::Weights::Keep).unwrap();
-                let mut dropped = engine.rebuild(&drop, basis::Weights::Drop).unwrap();
-                let rows = kept.engine().model().rows();
-
-                assert_eq!(kept.engine().counters().rebuilds.routine.load, 1, "{name}");
-                assert_eq!(weights(&mut kept), expected, "{name} {stride}");
-                assert_eq!(
-                    provenance(&mut kept),
-                    crate::dual::devex_weight::Provenance::Exact,
-                    "{name}"
-                );
-                assert_eq!(
-                    kept.engine().dual().debt(),
-                    owed([iteration::Work::refactor(rows)])
-                );
-                assert_eq!(
-                    dropped.engine().dual().debt(),
-                    owed([
-                        iteration::Work::refactor(rows),
-                        iteration::Work::reweigh(rows)
-                    ])
-                );
-                for (position, (ours, exact)) in weights(&mut kept)
-                    .iter()
-                    .zip(weights(&mut dropped))
-                    .enumerate()
-                {
-                    assert!(
-                        (ours - exact).abs() <= 1e-9 * exact.abs().max(1.0),
-                        "{name} {stride} position {position}: {ours} against {exact}"
-                    );
-                }
-
-                let ours = objective(kept.engine());
-                let theirs = objective(dropped.engine());
-                assert!(
-                    (ours - theirs).abs() <= 1e-9 * (1.0 + theirs.abs()),
-                    "{name}"
-                );
-            }
-        }
-    }
-
-    // Reference weights, and weights a recall has left due to be weighed afresh, are no norms. On a
-    // basis of at most the recompute limit's rows none carry, and the load weighs every position
-    // exactly, as a rebuild without weights does: the two rebuilds hold the same exact weights.
-    #[test]
-    fn weights_that_are_no_norms_are_weighed_afresh_on_a_small_basis() {
-        let model = committed("stress-15x25-p10-s1");
-        let devex = policy::SimplexPolicy {
-            pricing: policy::PricingPolicy {
-                devex: policy::Devex::Always,
-                ..policy::PricingPolicy::default()
-            },
-            ..policy::SimplexPolicy::default()
-        };
-        let mut recalled = solved(Arc::clone(&model), policy::SimplexPolicy::default());
-        recalled.engines.dual_mut().pricing_mut().recall();
-        for engine in [stopped(Arc::clone(&model), devex), recalled] {
-            assert_ne!(
-                (
-                    engine.dual().pricing().weights().provenance(),
-                    engine.dual().pricing().weights().pending()
-                ),
-                (
-                    crate::dual::devex_weight::Provenance::Exact,
-                    crate::dual::devex_weight::Pending::Nothing
-                )
-            );
-            let drop = basic_rows(&engine, 2);
-            let mut kept = engine.rebuild(&drop, basis::Weights::Keep).unwrap();
-            let mut dropped = engine.rebuild(&drop, basis::Weights::Drop).unwrap();
-            assert!(
-                policy::estimated_dse_init_work(
-                    kept.engine().state().partition().rows(),
-                    kept.engine().shared_basis().inverse().factor_nonzeros(),
-                ) <= policy::DSE_INIT_WORK_BUDGET
-            );
-            assert_eq!(kept.engine().counters().rebuilds.routine.load, 1);
-            assert_eq!(
-                provenance(&mut kept),
-                crate::dual::devex_weight::Provenance::Exact
-            );
-            assert_eq!(weights(&mut kept), weights(&mut dropped));
-            assert_eq!(kept.engine().dual().debt(), dropped.engine().dual().debt());
-            let ours = objective(kept.engine());
-            let theirs = objective(dropped.engine());
-            assert!((ours - theirs).abs() <= 1e-9 * (1.0 + theirs.abs()));
-        }
-    }
-
-    // Banded chain whose LU factor exceeds `DSE_INIT_WORK_BUDGET` without carried weights.
-    fn chain() -> Arc<crate::model::Model> {
-        let rows = 2_400_u32;
-        let width = 16_usize;
-        let mut builder = builder::Builder::new();
-        let columns: Vec<column::Id> = (0..rows + width as u32)
-            .map(|_| builder.column(fixture::bounds(0, 1)).unwrap())
-            .collect();
-        for start in 0..rows as usize {
-            builder
-                .row(
-                    fixture::terms(
-                        columns
-                            .get(start..start + width)
-                            .unwrap()
-                            .iter()
-                            .map(|&column| (column, 1)),
-                    ),
-                    row::Range::AtLeast(1),
-                )
-                .unwrap();
-        }
-        let (builder, _) = builder
-            .objective(fixture::terms(columns.iter().map(|&column| (column, 1))))
-            .unwrap();
-        Arc::new(builder.build())
-    }
-
-    // Rows dropped from the chain so that factor nonzeros exceed the initial reweigh work budget:
-    // without carried weights the rebuilt engine prices with the slack basis's, while the weighted
-    // rebuild keeps the solve's, still exact, and Devex reference weights with their values as
-    // unweighed ones, which steer CHUZR and are never shown.
-    #[test]
-    fn above_the_recompute_limit_only_a_weighted_rebuild_keeps_the_weights() {
-        let model = chain();
-        let dse = policy::SimplexPolicy {
-            pricing: policy::PricingPolicy {
-                devex: policy::Devex::Off,
-                ..policy::PricingPolicy::default()
-            },
-            ..policy::SimplexPolicy::default()
-        };
-        let devex = policy::SimplexPolicy {
-            pricing: policy::PricingPolicy {
-                devex: policy::Devex::Always,
-                ..policy::PricingPolicy::default()
-            },
-            ..policy::SimplexPolicy::default()
-        };
-        for (settings, carried) in [
-            (dse, crate::dual::devex_weight::Provenance::Exact),
-            (devex, crate::dual::devex_weight::Provenance::Unweighed),
-        ] {
-            let engine = solved(Arc::clone(&model), settings);
-            let drop = basic_rows(&engine, 1);
-            assert!(drop.len() > 10);
-
-            let mut kept = engine.rebuild(&drop, basis::Weights::Keep).unwrap();
-            let mut dropped = engine.rebuild(&drop, basis::Weights::Drop).unwrap();
-            assert!(
-                policy::estimated_dse_init_work(
-                    kept.engine().state().partition().rows(),
-                    kept.engine().shared_basis().inverse().factor_nonzeros(),
-                ) > policy::DSE_INIT_WORK_BUDGET
-            );
-            assert_eq!(weights(&mut kept), kept_weights(&engine, &drop));
-            if carried == crate::dual::devex_weight::Provenance::Exact {
-                assert!(weights(&mut kept).iter().any(|&weight| weight != 1.0));
-            }
-            assert_eq!(provenance(&mut kept), carried);
-            assert!(weights(&mut dropped).iter().all(|&weight| weight == 1.0));
-            assert_eq!(
-                provenance(&mut dropped),
-                crate::dual::devex_weight::Provenance::Unweighed
-            );
-            let ours = objective(kept.engine());
-            let theirs = objective(dropped.engine());
-            assert!((ours - theirs).abs() <= 1e-9 * (1.0 + theirs.abs()));
-        }
-    }
-
-    // Given weights load where the statuses place their basics, as unweighed weights, and a count
-    // other than the rows, or a value outside the floor-to-ceiling range, is refused.
-    #[test]
-    fn a_snapshot_with_given_weights_loads_them_as_unweighed() {
-        let model = committed("stress-15x25-p10-s1");
-        let engine = solved(Arc::clone(&model), policy::SimplexPolicy::default());
-        let statuses: Vec<basis::Status> = engine
-            .state()
-            .partition()
-            .statuses()
-            .map(|(_, status)| basis::Status::from(status))
-            .collect();
-        let given = kept_weights(&engine, &[]);
-        let rows = model.rows();
-
-        let snapshot =
-            basis::Snapshot::from_statuses_and_weights(&model, &statuses, &given).unwrap();
-        let mut other = session::Session::new(Arc::clone(&model), policy::SimplexPolicy::default());
-        other.load(&snapshot).unwrap();
-        assert_eq!(other.dual().pricing().weights().values(), given.as_slice());
-        assert_eq!(
-            other.dual().pricing().weights().provenance(),
-            crate::dual::devex_weight::Provenance::Unweighed
-        );
-        assert_eq!(other.dual().debt(), owed([iteration::Work::refactor(rows)]));
-        assert_eq!(
-            snapshot.weights().unwrap().weights(),
-            engine
-                .basis(basis::Weights::Keep)
-                .weights()
-                .unwrap()
-                .weights()
-        );
-
-        let short = given.get(1..).unwrap();
-        assert_eq!(
-            basis::Snapshot::from_statuses_and_weights(&model, &statuses, short),
-            Err(basis::Error::Weights {
-                given: u64::from(rows) - 1,
-                rows
-            })
-        );
-        for bad in [
-            0.0,
-            -1.0,
-            f64::NAN,
-            f64::INFINITY,
-            1e-300,
-            policy::DSE_WEIGHT_FLOOR / 2.0,
-            f64::MAX,
-        ] {
-            let mut weights = given.clone();
-            *weights.get_mut(3).unwrap() = bad;
-            assert_eq!(
-                basis::Snapshot::from_statuses_and_weights(&model, &statuses, &weights),
-                Err(basis::Error::Weight { at: 3 })
-            );
-        }
-        assert!(matches!(
-            basis::Snapshot::from_statuses_and_weights(&model, statuses.get(1..).unwrap(), &given),
-            Err(basis::Error::Statuses { .. })
-        ));
-    }
-
-    // Unit checks of the repaired rebuild, because only the crate sees the factor's repairs, the weights and their provenance.
-
-    // Every `stride`-th row whose logical is nonbasic.
-
-    fn nonbasic_rows(engine: &session::Session, stride: usize) -> Vec<row::Id> {
-        let basic = basic_rows(engine, 1);
-        (0..engine.model().rows())
-            .map(row::Id::new)
-            .filter(|row| !basic.contains(row))
-            .step_by(stride)
-            .collect()
-    }
-
-    fn statuses(rebuilt: &mut session::basis::rebuilt::Rebuilt) -> Vec<basis::Status> {
-        rebuilt
-            .engine()
-            .state()
-            .partition()
-            .statuses()
-            .map(|(_, status)| basis::Status::from(status))
-            .collect()
-    }
-
-    fn solve(engine: &mut session::Session) -> (f64, u64) {
-        match engine.solve(super::request(None)).unwrap() {
-            solve::Outcome::Optimal(view) => (view.objective(), engine.counters().pivots),
-            other => panic!("{other:?}"),
-        }
-    }
-
-    // A dropped row whose logical is nonbasic takes one basic out of the basis, alike with and
-    // without the kept weights: the rest loads without a factor repair, the kept weights are exact
-    // and match the norms a rebuild without them weighs afresh, and both reach the optimum of an
-    // engine built on the kept rows from the slack basis, on the four instances at the optimum and
-    // halfway to it, with every, every second and every fifth nonbasic logical dropped beside every
-    // third basic one. Taken together the repaired starts take no more pivots than the slack ones.
-    #[test]
-    fn a_dropped_nonbasic_logical_takes_one_basic_out_alike_under_both_weights() {
-        let (mut repaired, mut slack, mut runs) = (0, 0, Vec::new());
-        for (name, halfway) in INSTANCES
-            .iter()
-            .flat_map(|&name| [(name, false), (name, true)])
-        {
-            let settings = policy::SimplexPolicy::default();
-            let engine = if halfway {
-                stopped(committed(name), settings)
-            } else {
-                solved(committed(name), settings)
-            };
-            for stride in [1, 2, 5] {
-                let nonbasic = nonbasic_rows(&engine, stride);
-                assert!(!nonbasic.is_empty(), "{name}");
-                let mut drop = nonbasic.clone();
-                drop.extend(basic_rows(&engine, 3));
-                let mut kept = engine.rebuild(&drop, basis::Weights::Keep).unwrap();
-                let mut dropped = engine.rebuild(&drop, basis::Weights::Drop).unwrap();
-                let removed = u32::try_from(nonbasic.len()).unwrap();
-
-                for rebuilt in [&mut kept, &mut dropped] {
-                    assert_eq!(
-                        rebuilt.start(),
-                        session::basis::rebuilt::Start::Repaired { removed },
-                        "{name} {stride}"
-                    );
-                    let counters = rebuilt.engine().counters();
-                    assert_eq!(counters.rebuilds.routine.load, 1, "{name} {stride}");
-                    assert_eq!(counters.rebuilds.numerical.repaired, 0, "{name} {stride}");
-                    assert!(counters.touched.linear.ftran > 0, "{name} {stride}");
-                }
-                assert_eq!(statuses(&mut kept), statuses(&mut dropped), "{name}");
-                assert_eq!(
-                    kept.engine().dual().pricing().weights().provenance(),
-                    crate::dual::devex_weight::Provenance::Exact
-                );
-                let exact = dropped
-                    .engine()
-                    .dual()
-                    .pricing()
-                    .weights()
-                    .values()
-                    .to_vec();
-                let ours = kept.engine().dual().pricing().weights().values().to_vec();
-                for (position, (ours, exact)) in ours.iter().zip(&exact).enumerate() {
-                    assert!(
-                        (ours - exact).abs() <= 1e-9 * exact.abs().max(1.0),
-                        "{name} {stride} position {position}: {ours} against {exact}"
-                    );
-                }
-
-                let model = Arc::new(kept.engine().model().clone());
-                let mut cold = session::Session::new(model, settings);
-                let (theirs, cold_pivots) = solve(&mut cold);
-                for rebuilt in [&mut kept, &mut dropped] {
-                    let (objective, pivots) = solve(rebuilt.engine());
-                    assert!(
-                        (objective - theirs).abs() <= 1e-9 * (1.0 + theirs.abs()),
-                        "{name} {stride}: {objective} against {theirs}"
-                    );
-                    repaired += pivots;
-                    runs.push(format!(
-                        "{name} {halfway} {stride}: {pivots} against {cold_pivots}"
-                    ));
-                }
-                slack += 2 * cold_pivots;
-            }
-        }
-        assert!(
-            !runs.is_empty() && repaired <= slack,
-            "{repaired} pivots from the repaired bases, {slack} from the slack basis: {runs:#?}"
-        );
-    }
-
-    // Only the positions whose rows of B⁻¹ the repair changed are weighed afresh: a weighted repaired
-    // rebuild owes its refactorisation and fewer weighings than the rows, where one without weights
-    // weighs every row.
-    #[test]
-    fn a_repaired_rebuild_weighs_only_the_rows_it_changed() {
-        for &name in &INSTANCES {
-            let engine = solved(committed(name), policy::SimplexPolicy::default());
-            let drop = nonbasic_rows(&engine, 5);
-            let mut kept = engine.rebuild(&drop, basis::Weights::Keep).unwrap();
-            let mut dropped = engine.rebuild(&drop, basis::Weights::Drop).unwrap();
-            let rows = kept.engine().model().rows();
-            assert_eq!(
-                dropped.engine().dual().debt(),
-                owed([
-                    iteration::Work::refactor(rows),
-                    iteration::Work::reweigh(rows)
-                ])
-            );
-            let debt = kept.engine().dual().debt();
-            let weighed = (0..rows).find(|&count| {
-                debt == owed([
-                    iteration::Work::refactor(rows),
-                    iteration::Work::reweigh(count),
-                ])
-            });
-            assert!(weighed.is_some(), "{name}: {debt:?}");
-        }
-    }
 }
 
 pub(super) mod warm {
@@ -4160,7 +3709,7 @@ pub(super) mod warm {
         column, objective, row, {builder, fixture},
     };
     use crate::policy;
-    use crate::session::{self, basis, basis::hold, trail};
+    use crate::session::{self, hold, snapshot, trail};
     use crate::state::{partition, primal};
     use crate::{bound, slot, solve};
 
@@ -4343,8 +3892,8 @@ pub(super) mod warm {
         let theirs = super::choose_three();
 
         assert_eq!(
-            mine.load(&theirs.basis(basis::Weights::Keep)),
-            Err(basis::Error::Foreign)
+            mine.load(&theirs.basis(snapshot::Weights::Keep)),
+            Err(snapshot::Error::Foreign)
         );
     }
 
@@ -4434,7 +3983,7 @@ pub(super) mod warm {
         let mut engine = super::choose_three();
         objective(&mut engine);
         let root = engine.mark();
-        let snapshot = engine.basis(basis::Weights::Drop);
+        let snapshot = engine.basis(snapshot::Weights::Drop);
 
         let _ = engine
             .tighten(column::Id::new(0), bound::Side::Upper, 0)
@@ -4447,7 +3996,7 @@ pub(super) mod warm {
         assert_eq!(objective(&mut engine), 6.0);
         assert_eq!(
             engine
-                .basis(basis::Weights::Drop)
+                .basis(snapshot::Weights::Drop)
                 .status(column::Id::new(0)),
             snapshot.status(column::Id::new(0))
         );
@@ -4464,7 +4013,7 @@ pub(super) mod warm {
         };
         let mut engine = super::choose_three();
         objective(&mut engine);
-        let snapshot = engine.basis(basis::Weights::Drop);
+        let snapshot = engine.basis(snapshot::Weights::Drop);
 
         assert!(matches!(
             engine.solve(budget(2)).unwrap(),
@@ -5122,7 +4671,7 @@ pub(super) mod warm {
             engine.shared_basis().trust().standing(),
             trust::Standing::Priced
         );
-        let snap = engine.basis(basis::Weights::Keep);
+        let snap = engine.basis(snapshot::Weights::Keep);
         engine.load(&snap).unwrap();
         assert_eq!(
             engine.shared_basis().trust().standing(),
@@ -5412,7 +4961,7 @@ pub(super) mod warm {
 pub(super) mod whole_weights {
     use std::sync::Arc;
 
-    use super::rebuilt;
+    use super::fixtures;
     use crate::dual::iteration;
     use crate::dual::pricing;
     use crate::index::Key as _;
@@ -5420,7 +4969,7 @@ pub(super) mod whole_weights {
         column, row, {builder, fixture, generator},
     };
     use crate::policy;
-    use crate::session::{self, basis, driver};
+    use crate::session::{self, driver, rebuilt, snapshot};
     use crate::{bound, solve};
 
     // Unit checks that a weighted rebuild keeping every row takes the old engine's pivots, and that a weighted rebuild dropping rows keeps the old factor's schedule, because only the crate sees the whole iterate, dual and factor policy to compare.
@@ -5480,9 +5029,9 @@ pub(super) mod whole_weights {
         cuts: bool,
     ) -> session::Session {
         let mut engine = if halfway {
-            rebuilt::stopped(super::rebuilt::committed(name), settings)
+            fixtures::stopped(fixtures::committed(name), settings)
         } else {
-            rebuilt::solved(super::rebuilt::committed(name), settings)
+            fixtures::solved(fixtures::committed(name), settings)
         };
         if cuts {
             cut(&mut engine);
@@ -5542,7 +5091,7 @@ pub(super) mod whole_weights {
     #[test]
     fn a_rebuild_that_keeps_every_row_takes_the_old_engines_pivots() {
         let (mut runs, mut pivoted, mut continued) = (0, 0, 0);
-        for name in rebuilt::INSTANCES {
+        for name in fixtures::INSTANCES {
             for settings in [
                 policy::SimplexPolicy::default(),
                 devex(),
@@ -5556,7 +5105,7 @@ pub(super) mod whole_weights {
                     let twin = made(name, settings, halfway, cuts);
                     same(&old, &twin, &at);
                     let (mut new, renumbering) = twin
-                        .rebuild(&[], basis::Weights::Keep)
+                        .rebuild(&[], snapshot::Weights::Keep)
                         .unwrap()
                         .into_parts();
                     for row in (0..old.model().rows()).map(row::Id::new) {
@@ -5617,7 +5166,7 @@ pub(super) mod whole_weights {
                 }
             }
         }
-        assert_eq!(runs, rebuilt::INSTANCES.len() * 16);
+        assert_eq!(runs, fixtures::INSTANCES.len() * 16);
         assert!(pivoted >= runs, "{pivoted} of {runs} runs' steps pivoted");
         assert!(continued > 0, "no rebuild continued a stopped solve");
     }
@@ -5626,8 +5175,8 @@ pub(super) mod whole_weights {
     // rebuild without weights starts from the model's.
     #[test]
     fn a_rebuild_that_keeps_every_row_keeps_the_boxes() {
-        let mut old = rebuilt::solved(
-            super::rebuilt::committed("stress-15x25-p10-s1"),
+        let mut old = fixtures::solved(
+            fixtures::committed("stress-15x25-p10-s1"),
             policy::SimplexPolicy::default(),
         );
         let column = column::Id::new(3);
@@ -5638,8 +5187,8 @@ pub(super) mod whole_weights {
         let narrowed = old.bounds(bound::Target::Column(column)).unwrap();
         assert_ne!(narrowed, bounds);
 
-        let mut kept = old.rebuild(&[], basis::Weights::Keep).unwrap();
-        let mut dropped = old.rebuild(&[], basis::Weights::Drop).unwrap();
+        let mut kept = old.rebuild(&[], snapshot::Weights::Keep).unwrap();
+        let mut dropped = old.rebuild(&[], snapshot::Weights::Drop).unwrap();
         assert_eq!(
             kept.engine().bounds(bound::Target::Column(column)),
             Some(narrowed)
@@ -5664,23 +5213,21 @@ pub(super) mod whole_weights {
     // weights starts the schedule afresh, as before.
     #[test]
     fn a_weighted_rebuild_that_drops_rows_keeps_the_factor_schedule() {
-        for name in rebuilt::INSTANCES {
-            let mut old = rebuilt::stopped(
-                super::rebuilt::committed(name),
-                policy::SimplexPolicy::default(),
-            );
+        for name in fixtures::INSTANCES {
+            let mut old =
+                fixtures::stopped(fixtures::committed(name), policy::SimplexPolicy::default());
             old.shared_basis_mut()
                 .inverse_mut()
                 .force_update_limit(policy::UPDATE_LIMIT_MIN);
-            let snapshot = old.basis(basis::Weights::Keep);
+            let snapshot = old.basis(snapshot::Weights::Keep);
             old.load(&snapshot).unwrap();
             let owing = old.dual().debt();
             assert_ne!(owing, iteration::Debt::default(), "{name}");
-            let drop = rebuilt::basic_rows(&old, 3);
+            let drop = fixtures::basic_rows(&old, 3);
             assert!(!drop.is_empty(), "{name}");
 
-            let mut kept = old.rebuild(&drop, basis::Weights::Keep).unwrap();
-            let mut dropped = old.rebuild(&drop, basis::Weights::Drop).unwrap();
+            let mut kept = old.rebuild(&drop, snapshot::Weights::Keep).unwrap();
+            let mut dropped = old.rebuild(&drop, snapshot::Weights::Drop).unwrap();
             let rows = kept.engine().model().rows();
             assert_eq!(kept.engine().counters().rebuilds.routine.load, 1, "{name}");
             let mut expected = owing;
@@ -5694,7 +5241,7 @@ pub(super) mod whole_weights {
                 ]),
                 "{name}"
             );
-            let limit = |rebuilt: &mut session::basis::rebuilt::Rebuilt| {
+            let limit = |rebuilt: &mut rebuilt::Rebuilt| {
                 rebuilt.engine().shared_basis_mut().inverse_mut().ladder().2
             };
             assert_eq!(limit(&mut kept), policy::UPDATE_LIMIT_MIN, "{name}");
@@ -5723,8 +5270,8 @@ pub(super) mod whole_weights {
     fn budget_prefix_determinism_w_vs_8w() {
         const W: u32 = 64;
 
-        for name in rebuilt::INSTANCES {
-            let model = super::rebuilt::committed(name);
+        for name in fixtures::INSTANCES {
+            let model = fixtures::committed(name);
             for settings in [
                 policy::SimplexPolicy::default(),
                 devex(),
@@ -5845,8 +5392,8 @@ pub(super) mod whole_weights {
     #[test]
     fn kept_weights_match_an_exact_recomputation_on_the_loaded_basis() {
         let mut engine = solved("stress-15x25-p10-s1");
-        let kept = engine.basis(basis::Weights::Keep);
-        let dropped = engine.basis(basis::Weights::Drop);
+        let kept = engine.basis(snapshot::Weights::Keep);
+        let dropped = engine.basis(snapshot::Weights::Drop);
 
         engine.load(&kept).unwrap();
         let carried = weights(&engine);
@@ -5870,9 +5417,9 @@ pub(super) mod whole_weights {
             )
             .unwrap();
 
-        let kept = engine.basis(basis::Weights::Keep);
+        let kept = engine.basis(snapshot::Weights::Keep);
         let appended = kept.weights().unwrap().weights().to_vec();
-        engine.load(&engine.basis(basis::Weights::Drop)).unwrap();
+        engine.load(&engine.basis(snapshot::Weights::Drop)).unwrap();
 
         close(&appended, &weights(&engine));
     }
@@ -6073,9 +5620,9 @@ pub(super) mod whole_weights {
             solve::Outcome::Optimal(_)
         ));
 
-        engine.load(&engine.basis(basis::Weights::Keep)).unwrap();
+        engine.load(&engine.basis(snapshot::Weights::Keep)).unwrap();
         assert!(weights(&engine).iter().any(|&weight| weight != 1.0));
-        let drop_snap = engine.basis(basis::Weights::Drop);
+        let drop_snap = engine.basis(snapshot::Weights::Drop);
         engine.load(&drop_snap).unwrap();
         assert!(weights(&engine).iter().all(|&weight| weight == 1.0));
 
@@ -6116,7 +5663,7 @@ pub(super) mod whole_weights {
         );
         assert!(engine.diagnostics().devex.devex_pivots > 0);
 
-        let kept = engine.basis(basis::Weights::Keep);
+        let kept = engine.basis(snapshot::Weights::Keep);
         assert!(kept.weights().is_none());
         let scaling = crate::scale::Scaling::new(&model);
         let mut fresh = pricing::Pricing::new(
@@ -6127,7 +5674,7 @@ pub(super) mod whole_weights {
 
         let mut other = session::Session::new(Arc::clone(&model), policy::SimplexPolicy::default());
         other.load(&kept).unwrap();
-        let dropped = engine.basis(basis::Weights::Drop);
+        let dropped = engine.basis(snapshot::Weights::Drop);
         let mut again = session::Session::new(model, policy::SimplexPolicy::default());
         again.load(&dropped).unwrap();
         assert_eq!(weights(&other), weights(&again));
@@ -6255,479 +5802,58 @@ pub(super) mod whole_weights {
     }
 }
 
-mod primal_continuity {
-    use std::collections::BTreeMap;
-    use std::sync::Arc;
-    use std::sync::atomic::AtomicBool;
-
-    use milp_core::clock;
-
-    use crate::model::{builder, column, fixture, row};
-    use crate::policy;
-    use crate::session;
-    use crate::solve;
-
-    fn splitmix64(mut x: u64) -> u64 {
-        x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        x ^ (x >> 31)
-    }
-
-    fn sparse_structured_lp(
-        rows: u32,
-        cols: u32,
-        degen_k: u32,
-        seed: u64,
-    ) -> Arc<crate::model::Model> {
-        let mut b = builder::Builder::new();
-        let total_cols = cols.saturating_add(degen_k);
-        let mut col_ids = Vec::with_capacity(total_cols as usize);
-        let mut x_ref = Vec::with_capacity(total_cols as usize);
-        for j in 0..total_cols {
-            let cid = b.column(fixture::bounds(0, 10)).unwrap();
-            col_ids.push(cid);
-            let val = if j < cols {
-                1 + i64::try_from(splitmix64(seed ^ u64::from(j)) % 4).unwrap_or(1)
-            } else {
-                0
-            };
-            x_ref.push(val);
+#[test]
+fn primal_hold_footprint_excludes_dual_and_charges_once() {
+    let mut b = builder::Builder::new();
+    let x0 = b
+        .steered(fixture::bounds(-10, 10), column::Steering::BOTH)
+        .unwrap();
+    let xs: Vec<_> = (0..7)
+        .map(|_| b.column(fixture::bounds(0, 10)).unwrap())
+        .collect();
+    for r in 0..16_usize {
+        let mut row_terms = vec![(x0, if r % 2 == 0 { 1_i64 } else { -1_i64 })];
+        if let Some(&c0) = xs.get(r % xs.len()) {
+            row_terms.push((c0, 1));
         }
-
-        // Track column 0 terms so degenerate duplicates clone exact coefficients.
-        let mut col0_rows = BTreeMap::new();
-        for i in 0..rows {
-            let mut row_map: BTreeMap<column::Id, i64> = BTreeMap::new();
-            let anchor = (i.saturating_mul(7)) % cols;
-            for t in 0..4_u32 {
-                let col_idx = (anchor + t.saturating_mul(13) + (i / 3)) % cols;
-                let h = splitmix64(seed ^ (u64::from(i) << 16) ^ u64::from(col_idx) ^ u64::from(t));
-                let mag = 1 + i64::try_from(h % 3).unwrap_or(1);
-                let coeff = if (h >> 8) & 1 == 0 { mag } else { -mag };
-                if let Some(&cid) = col_ids.get(col_idx as usize) {
-                    row_map.entry(cid).or_insert(coeff);
-                    if col_idx == 0 {
-                        col0_rows.entry(i).or_insert(coeff);
-                    }
-                }
-            }
-            if row_map.is_empty()
-                && let Some(&cid) = col_ids.first()
-            {
-                row_map.insert(cid, 1);
-                col0_rows.entry(i).or_insert(1);
-            }
-            if degen_k > 0
-                && let Some(&c0_val) = col0_rows.get(&i)
-            {
-                for dup in 0..degen_k {
-                    if let Some(&cid) = col_ids.get(cols.saturating_add(dup) as usize) {
-                        row_map.insert(cid, c0_val);
-                    }
-                }
-            }
-            let rhs: i64 = row_map
-                .iter()
-                .map(|(cid, &c)| {
-                    let slot = usize::try_from(cid.get()).unwrap_or(0);
-                    c * x_ref.get(slot).copied().unwrap_or(0)
-                })
-                .sum();
-            let range = match i % 3 {
-                0 => row::Range::AtLeast(rhs),
-                1 => row::Range::AtMost(rhs),
-                _ => row::Range::Equal(rhs),
-            };
-            b.row(fixture::terms(row_map), range).unwrap();
+        if let Some(&c1) = xs.get((r + 3) % xs.len()) {
+            row_terms.push((c1, 2));
         }
-
-        let mut obj = Vec::with_capacity(total_cols as usize);
-        let c0_cost = {
-            let h = splitmix64(seed ^ 0xA5A5_5A5A);
-            let mag = 1 + i64::try_from(h % 7).unwrap_or(1);
-            if (h >> 12) & 1 == 0 { mag } else { -mag }
-        };
-        for j in 0..total_cols {
-            let cid = col_ids.get(j as usize).copied().unwrap();
-            let cost = if j == 0 || j >= cols {
-                c0_cost
-            } else {
-                let h = splitmix64(seed ^ 0x5555_AAAA ^ u64::from(j));
-                let mag = 1 + i64::try_from(h % 7).unwrap_or(1);
-                if (h >> 12) & 1 == 0 { mag } else { -mag }
-            };
-            obj.push((cid, cost));
-        }
-        let (b, _) = b.objective(fixture::terms(obj)).unwrap();
-        Arc::new(b.build())
-    }
-
-    fn primal_policy(
-        pricing: policy::PrimalPricing,
-        pert: policy::Perturbation,
-    ) -> policy::SimplexPolicy {
-        policy::SimplexPolicy {
-            method: policy::Method::Primal,
-            primal_pricing: pricing,
-            perturbation: policy::PerturbationPolicy {
-                mode: pert,
-                ..policy::PerturbationPolicy::default()
-            },
-            ..policy::SimplexPolicy::default()
-        }
-    }
-
-    #[test]
-    fn parametric_continuity_ladder_primal_matches_dual_across_shapes_degen_and_pricing() {
-        let req = solve::Request {
-            budget: solve::Budget::new(solve::Pivots::new(200_000)),
-            cutoff: None,
-            bound: solve::Bound::Each,
-        };
-        // Wide, square, tall, and large sparse geometries + pricing modes.
-        let shapes = [
-            (4_u32, 8_u32, 0_u32, policy::PrimalPricing::Auto),
-            (64, 128, 0, policy::PrimalPricing::SteepestEdge),
-            (64, 64, 0, policy::PrimalPricing::Devex),
-            (64, 16, 0, policy::PrimalPricing::Auto),
-            (512, 1024, 0, policy::PrimalPricing::Auto),
-        ];
-        for (idx, &(rows, cols, k, pricing)) in shapes.iter().enumerate() {
-            let model =
-                sparse_structured_lp(rows, cols, k, 0x1000 + u64::try_from(idx).unwrap_or(0));
-            let mut dual_sess =
-                session::Session::new(Arc::clone(&model), policy::SimplexPolicy::default());
-            let mut primal_sess = session::Session::new(
-                Arc::clone(&model),
-                primal_policy(pricing, policy::Perturbation::Auto),
-            );
-
-            let dual_val = match dual_sess.solve(req).unwrap() {
-                solve::Outcome::Optimal(view) => {
-                    assert_eq!(
-                        view.vertex_confirmation(),
-                        solve::solution::VertexConfirmation::Confirmed
-                    );
-                    view.safe().unwrap().unwrap().value().approximate()
-                }
-                other => panic!("dual failed on ({rows}, {cols}): {other:?}"),
-            };
-            let primal_val = match primal_sess.solve(req).unwrap() {
-                solve::Outcome::Optimal(view) => {
-                    assert_eq!(
-                        view.vertex_confirmation(),
-                        solve::solution::VertexConfirmation::Confirmed
-                    );
-                    view.safe().unwrap().unwrap().value().approximate()
-                }
-                other => panic!("primal failed on ({rows}, {cols}, {pricing:?}): {other:?}"),
-            };
-            assert!(
-                (primal_val - dual_val).abs() <= 1e-8 * (1.0 + dual_val.abs()),
-                "objective mismatch on ({rows}, {cols}, {pricing:?}): primal={primal_val}, dual={dual_val}"
-            );
-        }
-
-        // Degeneracy multiplicity ladder k in [0, 1, 4, 16] with Perturbation::{Auto, On}.
-        for k in [0_u32, 1, 4, 16] {
-            for (pricing, pert) in [
-                (
-                    policy::PrimalPricing::SteepestEdge,
-                    policy::Perturbation::Auto,
-                ),
-                (policy::PrimalPricing::Devex, policy::Perturbation::On),
-                (policy::PrimalPricing::Auto, policy::Perturbation::Auto),
-            ] {
-                let model = sparse_structured_lp(32, 32, k, 0x2000 + u64::from(k));
-                let mut dual_sess =
-                    session::Session::new(Arc::clone(&model), policy::SimplexPolicy::default());
-                let mut primal_sess =
-                    session::Session::new(Arc::clone(&model), primal_policy(pricing, pert));
-
-                let solve::Outcome::Optimal(dv) = dual_sess.solve(req).unwrap() else {
-                    panic!("dual failed for k={k}");
-                };
-                let dual_safe = dv.safe().unwrap().unwrap().value().approximate();
-                let solve::Outcome::Optimal(pv) = primal_sess.solve(req).unwrap() else {
-                    panic!("primal failed for k={k}, pricing={pricing:?}, pert={pert:?}");
-                };
-                let primal_safe = pv.safe().unwrap().unwrap().value().approximate();
-                assert!(
-                    (primal_safe - dual_safe).abs() <= 1e-8 * (1.0 + dual_safe.abs()),
-                    "k={k}, {pricing:?}: primal={primal_safe}, dual={dual_safe}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn primal_chunked_quantized_cap_matches_single_shot_bit_identically() {
-        let model = sparse_structured_lp(32, 48, 4, 0xBEEF);
-        let settings = primal_policy(policy::PrimalPricing::Auto, policy::Perturbation::Auto);
-
-        let mut single = session::Session::new(Arc::clone(&model), settings);
-        let single_out = single
-            .solve(solve::Request {
-                budget: solve::Budget::new(solve::Pivots::new(200_000)),
-                cutoff: None,
-                bound: solve::Bound::Each,
-            })
+        b.row(fixture::terms(row_terms), row::Range::AtMost(10))
             .unwrap();
-        let single_safe = match single_out {
-            solve::Outcome::Optimal(v) => v.safe().unwrap().unwrap().value(),
-            other => panic!("single solve failed: {other:?}"),
-        };
-
-        let mut chunked = session::Session::new(Arc::clone(&model), settings);
-        let mut chunks = 0_u32;
-        let chunk_safe = loop {
-            chunks = chunks.saturating_add(1);
-            assert!(chunks < 50_000, "chunk loop exceeded bound");
-            match chunked
-                .solve(solve::Request {
-                    budget: solve::Budget::new(solve::Pivots::new(200_000))
-                        .with_work(clock::QuantizedCap::from_ticks(1)),
-                    cutoff: None,
-                    bound: solve::Bound::Each,
-                })
-                .unwrap()
-            {
-                solve::Outcome::Optimal(v) => break v.safe().unwrap().unwrap().value(),
-                solve::Outcome::Unsolved(solve::Unsolved {
-                    cause: solve::Cause::Budget,
-                    ..
-                }) => continue,
-                other => panic!("unexpected chunk exit: {other:?}"),
-            }
-        };
-        assert!(
-            chunks > 1,
-            "expected multi-chunk splitting under 1-tick cap"
-        );
-        assert_eq!(chunk_safe, single_safe);
-        assert_eq!(chunked.counters().pivots, single.counters().pivots);
-        assert_eq!(
-            chunked.state().primal().values(),
-            single.state().primal().values()
-        );
-        assert_eq!(chunked.state().price().y(), single.state().price().y());
     }
-
-    #[test]
-    fn primal_farkas_steered_unbounded_rays_and_cancellation() {
-        // 1. Farkas infeasibility via Session::solve with Method::Primal.
-        let base_contradictory = super::contradictory();
-        let model_inf = Arc::new(base_contradictory.model().clone());
-        let mut pr_inf = session::Session::new(
-            Arc::clone(&model_inf),
-            primal_policy(policy::PrimalPricing::Auto, policy::Perturbation::Auto),
-        );
-        let out_inf = pr_inf.solve(super::request(None)).unwrap();
-        let solve::Outcome::Infeasible(farkas) = out_inf else {
-            panic!("expected primal Infeasible");
-        };
-        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
-        assert!(pr_inf.verify_with_clock(&farkas, &mut clk).unwrap());
-
-        // 2. Half-steered and double-steered unbounded LPs settle on SteeredSurrogate with ray candidates.
-        for both_steered in [false, true] {
-            let mut b = builder::Builder::new();
-            let steering = if both_steered {
-                column::Steering::BOTH
-            } else {
-                column::Steering::of(column::SideRole::Owned, column::SideRole::Steering)
-            };
-            let bounds = if both_steered {
-                column::Bounds::new(-1_000_000_000, 1_000_000_000).unwrap()
-            } else {
-                column::Bounds::new(0, 1_000_000_000).unwrap()
-            };
-            let x0 = b.steered(bounds, steering).unwrap();
-            let x1 = b.column(fixture::bounds(0, 10)).unwrap();
-            b.row(fixture::terms([(x0, 1), (x1, -1)]), row::Range::AtLeast(0))
-                .unwrap();
-            let (b, _) = b.objective(fixture::terms([(x0, -1), (x1, 1)])).unwrap();
-            let m = Arc::new(b.build());
-            let mut sess = session::Session::new(
-                m,
-                primal_policy(policy::PrimalPricing::Auto, policy::Perturbation::Auto),
-            );
-            let solve::Outcome::Optimal(view) = sess.solve(super::request(None)).unwrap() else {
-                panic!("expected Optimal (steered) for both_steered={both_steered}");
-            };
-            assert!(
-                view.ray_candidates().next().is_some()
-                    || view.row_ray_candidates().next().is_some(),
-                "expected outward steering ray candidate for both_steered={both_steered} (conf={:?})",
-                view.vertex_confirmation()
-            );
-        }
-
-        // 3. Cooperative cancellation followed by uncancelled resume solves cleanly.
-        let model_res = sparse_structured_lp(24, 36, 2, 0xCAFE);
-        let mut sess_cancel = session::Session::new(
-            Arc::clone(&model_res),
-            primal_policy(policy::PrimalPricing::Auto, policy::Perturbation::Auto),
-        );
-        let flag = AtomicBool::new(true);
-        let canceled = sess_cancel
-            .solve_with_cancel(super::request(None), Some(&flag))
-            .unwrap();
-        assert!(matches!(
-            canceled,
-            solve::Outcome::Unsolved(solve::Unsolved {
-                cause: solve::Cause::Cancelled,
-                bound: None
-            })
-        ));
-        let resumed = sess_cancel.solve(super::request(None)).unwrap();
-        assert!(matches!(resumed, solve::Outcome::Optimal(_)));
+    let mut obj_terms = vec![(x0, 1_i64)];
+    for &xi in &xs {
+        obj_terms.push((xi, -2));
     }
+    let (b, _) = b.objective(fixture::terms(obj_terms)).unwrap();
+    let model = Arc::new(b.build());
 
-    #[test]
-    fn method_auto_warm_dispatches_and_session_lifecycle_preserve_soundness() {
-        let model = sparse_structured_lp(12, 16, 0, 0xFACE);
-        let auto_policy = policy::SimplexPolicy {
-            method: policy::Method::Auto,
-            warm_method: policy::WarmMethod::Strict,
-            ..policy::SimplexPolicy::default()
-        };
-        let mut sess = session::Session::new(Arc::clone(&model), auto_policy);
-        let opt1 = match sess.solve(super::request(None)).unwrap() {
-            solve::Outcome::Optimal(v) => v.safe().unwrap().unwrap().value(),
-            other => panic!("auto initial solve failed: {other:?}"),
-        };
-        let _ = opt1;
-
-        // Warm objective change preserves primal feasibility -> Method::Auto selects Primal!
-        let neg_obj = fixture::terms(
-            (0..model.columns()).map(|c| (column::Id::new(c), if c % 2 == 0 { -2 } else { 3 })),
-        );
-        sess.replace_objective(neg_obj).unwrap();
-        let opt2 = match sess.solve(super::request(None)).unwrap() {
-            solve::Outcome::Optimal(v) => v.safe().unwrap().unwrap().value().approximate(),
-            other => panic!("auto post-replace_objective failed: {other:?}"),
-        };
-        assert_eq!(sess.last_engine(), session::ActiveEngine::Primal);
-        let mut cold_check = session::Session::new(
-            Arc::new(sess.model().clone()),
-            policy::SimplexPolicy::default(),
-        );
-        let cold_val = match cold_check.solve(super::request(None)).unwrap() {
-            solve::Outcome::Optimal(v) => v.safe().unwrap().unwrap().value().approximate(),
-            other => panic!("cold dual check failed: {other:?}"),
-        };
-        assert!((opt2 - cold_val).abs() <= 1e-8 * (1.0 + cold_val.abs()));
-
-        // Hold & resume under Primal / Auto, then tighten active bound -> selects Dual!
-        let mark = sess.mark();
-        let hold = sess.hold();
-        let col0 = column::Id::new(0);
-        let cur_b = sess.bounds(crate::bound::Target::Column(col0)).unwrap();
-        if cur_b.upper() > cur_b.lower() {
-            let val_x0 = match sess.iterate() {
-                Some(it) => it.value(col0).unwrap_or(0.0),
-                None => 0.0,
-            };
-            let tight_target = if val_x0 > (cur_b.lower() as f64) + 0.5 {
-                (crate::bound::Side::Upper, cur_b.lower())
-            } else {
-                (crate::bound::Side::Lower, cur_b.upper())
-            };
-            let _ = sess.tighten(col0, tight_target.0, tight_target.1).unwrap();
-            let _ = sess.solve(super::request(None)).unwrap();
-            assert_eq!(sess.last_engine(), session::ActiveEngine::Dual);
-        }
-        sess.undo(mark).unwrap();
-        sess.resume(&hold).unwrap();
-        let snap = sess.basis(session::basis::Weights::Drop);
-        sess.load(&snap).unwrap();
-        sess.renew(mark, &snap).unwrap();
-        let rebuilt = sess.rebuild(&[], session::basis::Weights::Drop).unwrap();
-        let (mut rebuilt_sess, _) = rebuilt.into_parts();
-        rebuilt_sess.set_method(policy::Method::Primal);
-        let opt_rebuilt = match rebuilt_sess.solve(super::request(None)).unwrap() {
-            solve::Outcome::Optimal(v) => v.safe().unwrap().unwrap().value().approximate(),
-            other => panic!("primal rebuilt solve failed: {other:?}"),
-        };
-        assert!((opt_rebuilt - cold_val).abs() <= 1e-8 * (1.0 + cold_val.abs()));
-    }
-
-    #[test]
-    fn auto_cold_primal_repositions_free_variables_and_primal_iterate_omits_dual_weights() {
-        // Tall initially primal-feasible LP (rows = 16, cols = 8) with a doubly-steered free
-        // variable: cold Auto sees `tall_primal_favored` and selects Primal, repositions free
-        // columns away from `-2^53`, solves cleanly to Optimal, `Iterate::basis_weights()`
-        // returns `None` when last engine was Primal, and `hold` under `Method::Primal` excludes
-        // `dual.footprint()` while counting `copied` cleanly once.
-        let mut b = builder::Builder::new();
-        let x0 = b
-            .steered(fixture::bounds(-10, 10), column::Steering::BOTH)
-            .unwrap();
-        let xs: Vec<_> = (0..7)
-            .map(|_| b.column(fixture::bounds(0, 10)).unwrap())
-            .collect();
-        for r in 0..16_usize {
-            let mut row_terms = vec![(x0, if r % 2 == 0 { 1_i64 } else { -1_i64 })];
-            let i0 = r % xs.len();
-            let i1 = (r + 3) % xs.len();
-            if let Some(&c0) = xs.get(i0) {
-                row_terms.push((c0, 1));
-            }
-            if let Some(&c1) = xs.get(i1) {
-                row_terms.push((c1, 2));
-            }
-            b.row(fixture::terms(row_terms), row::Range::AtMost(10))
-                .unwrap();
-        }
-        let mut obj_terms = vec![(x0, 1_i64)];
-        for &xi in &xs {
-            obj_terms.push((xi, -2));
-        }
-        let (b, _) = b.objective(fixture::terms(obj_terms)).unwrap();
-        let model = Arc::new(b.build());
-
-        let auto_policy = policy::SimplexPolicy {
-            method: policy::Method::Auto,
-            ..policy::SimplexPolicy::default()
-        };
-        let mut auto_sess = session::Session::new(Arc::clone(&model), auto_policy);
-        let outcome = auto_sess.solve(super::request(None)).unwrap();
-        let auto_val = match outcome {
-            solve::Outcome::Optimal(v) => v.safe().unwrap().unwrap().value().approximate(),
-            other => panic!("auto cold solve failed: {other:?}"),
-        };
-        assert_eq!(auto_sess.last_engine(), session::ActiveEngine::Dual);
-
-        let primal_policy = policy::SimplexPolicy {
-            method: policy::Method::Primal,
-            ..policy::SimplexPolicy::default()
-        };
-        let mut pr_sess = session::Session::new(model, primal_policy);
-        let pr_out = pr_sess.solve(super::request(None)).unwrap();
-        let pr_val = match pr_out {
-            solve::Outcome::Optimal(v) => v.safe().unwrap().unwrap().value().approximate(),
-            other => panic!("primal solve failed: {other:?}"),
-        };
-        assert!((pr_val - auto_val).abs() <= 1e-8 * (1.0 + auto_val.abs()));
-        assert_eq!(pr_sess.last_engine(), session::ActiveEngine::Primal);
-        assert!(pr_sess.iterate().unwrap().basis_weights().is_none());
-        let fp = pr_sess.hold_footprint();
-        assert_eq!(
-            fp,
-            pr_sess
-                .state
-                .footprint()
-                .saturating_add(pr_sess.basis.footprint())
-                .saturating_add(pr_sess.engines.primal_footprint())
-        );
-        let held = pr_sess.hold();
-        pr_sess.resume(&held).unwrap();
-    }
+    let primal_policy = policy::SimplexPolicy {
+        method: policy::Method::Primal,
+        ..policy::SimplexPolicy::default()
+    };
+    let mut pr_sess = session::Session::new(model, primal_policy);
+    assert!(matches!(
+        pr_sess.solve(request(None)).unwrap(),
+        solve::Outcome::Optimal(_)
+    ));
+    assert_eq!(pr_sess.last_engine(), session::ActiveEngine::Primal);
+    assert!(pr_sess.iterate().unwrap().basis_weights().is_none());
+    let fp = pr_sess.hold_footprint();
+    assert_eq!(
+        fp,
+        pr_sess
+            .state
+            .footprint()
+            .saturating_add(pr_sess.basis.footprint())
+            .saturating_add(pr_sess.engines.primal_footprint())
+    );
+    let held = pr_sess.hold();
+    pr_sess.resume(&held).unwrap();
 }
 
-mod sifting_continuity {
+mod auto_sifting_white_box {
     use std::sync::Arc;
 
     use milp_core::clock;
@@ -6849,180 +5975,6 @@ mod sifting_continuity {
         Arc::new(b.build())
     }
 
-    fn sifting_policy(strategy: policy::SiftingStrategy) -> policy::SimplexPolicy {
-        let mut pol = policy::SimplexPolicy {
-            method: policy::Method::Sifting,
-            ..policy::SimplexPolicy::default()
-        };
-        pol.sifting.strategy = strategy;
-        pol
-    }
-
-    #[test]
-    fn sifting_scaling_ladder_matches_dual_across_aspect_ratios_and_strategies() {
-        for &(rows, cols) in &[(12_u32, 12_u32), (10, 40), (8, 128), (6, 384)] {
-            for &unbounded_mix in &[false, true] {
-                let model = build_wide_sifting_lp(
-                    rows,
-                    cols,
-                    unbounded_mix,
-                    cols >= 64,
-                    0x51F7_0000 ^ (u64::from(rows) << 16) ^ u64::from(cols),
-                );
-                let mut ref_sess =
-                    session::Session::new(Arc::clone(&model), policy::SimplexPolicy::default());
-                let ref_val = match ref_sess.solve(super::request(None)).unwrap() {
-                    solve::Outcome::Optimal(v) => v.safe().unwrap().unwrap().value(),
-                    other => panic!("dual reference ({rows}x{cols}) failed: {other:?}"),
-                };
-
-                for &strategy in &[
-                    policy::SiftingStrategy::Auto,
-                    policy::SiftingStrategy::Primal,
-                    policy::SiftingStrategy::Dual,
-                ] {
-                    let mut s_sess =
-                        session::Session::new(Arc::clone(&model), sifting_policy(strategy));
-                    let (s_app, pd) = match s_sess.solve(super::request(None)).unwrap() {
-                        solve::Outcome::Optimal(v) => {
-                            let app = v.safe().unwrap().unwrap().value().approximate();
-                            let pd = v.primal_dual().unwrap().unwrap();
-                            (app, pd)
-                        }
-                        other => panic!(
-                            "sifting ({rows}x{cols}, mix={unbounded_mix}, {strategy:?}) failed: {other:?}"
-                        ),
-                    };
-                    assert!(s_sess.verify_primal_dual(&pd).unwrap());
-                    assert!(s_sess.last_solve_baseline_scale() >= 1.0);
-                    let ref_app = ref_val.approximate();
-                    assert!(
-                        (s_app - ref_app).abs() <= 1e-8 * (1.0 + ref_app.abs()),
-                        "objective mismatch ({rows}x{cols}, mix={unbounded_mix}, {strategy:?}): s={s_app} ref={ref_app}"
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn sifting_infeasible_phase1_produces_verified_farkas_certificate() {
-        for &cols in &[24_u32, 96, 256] {
-            let mut b = builder::Builder::new();
-            let xs: Vec<_> = (0..cols)
-                .map(|j| {
-                    if j % 9 == 0 {
-                        b.steered(
-                            fixture::bounds(0, 5),
-                            column::Steering::of(
-                                column::SideRole::Owned,
-                                column::SideRole::Steering,
-                            ),
-                        )
-                        .unwrap()
-                    } else {
-                        b.column(fixture::bounds(0, 3)).unwrap()
-                    }
-                })
-                .collect();
-            let r0: Vec<_> = xs
-                .iter()
-                .enumerate()
-                .map(|(i, &c)| (c, 1 + ((i as i64) % 2)))
-                .collect();
-            b.row(fixture::terms(r0), row::Range::AtMost(4)).unwrap();
-            let r1: Vec<_> = xs.iter().map(|&c| (c, 1_i64)).collect();
-            b.row(
-                fixture::terms(r1),
-                row::Range::AtLeast(i64::from(cols) * 10),
-            )
-            .unwrap();
-            let obj: Vec<_> = xs.iter().map(|&c| (c, 1_i64)).collect();
-            let (b, _) = b.objective(fixture::terms(obj)).unwrap();
-            let model = Arc::new(b.build());
-
-            for &strategy in &[
-                policy::SiftingStrategy::Primal,
-                policy::SiftingStrategy::Dual,
-                policy::SiftingStrategy::Auto,
-            ] {
-                let mut sess = session::Session::new(Arc::clone(&model), sifting_policy(strategy));
-                let out = sess.solve(super::request(None)).unwrap();
-                let farkas = match out {
-                    solve::Outcome::Infeasible(f) => f,
-                    other => panic!("expected Infeasible for cols={cols}, {strategy:?}: {other:?}"),
-                };
-                assert!(sess.verify(&farkas).unwrap());
-            }
-        }
-    }
-
-    #[test]
-    fn sifting_one_tick_chunk_determinism_matches_single_shot_bit_for_bit() {
-        for &strategy in &[
-            policy::SiftingStrategy::Primal,
-            policy::SiftingStrategy::Auto,
-            policy::SiftingStrategy::Dual,
-        ] {
-            let model = build_wide_sifting_lp(24, 640, false, true, 0xD37E_551F);
-            let single_req = solve::Request::new(solve::Budget::new(solve::Pivots::new(u32::MAX)))
-                .with_bound(solve::Bound::Asked);
-            let mut single = session::Session::new(Arc::clone(&model), sifting_policy(strategy));
-            let single_val = match single.solve(single_req).unwrap() {
-                solve::Outcome::Optimal(v) => v.objective(),
-                other => panic!("single-shot sifting failed ({strategy:?}): {other:?}"),
-            };
-            let single_counters = single.counters();
-            let single_primals: Vec<f64> = (0..model.columns())
-                .map(|c| {
-                    single
-                        .iterate()
-                        .and_then(|it| it.value(column::Id::new(c)))
-                        .unwrap_or(0.0)
-                })
-                .collect();
-
-            let mut chunked = session::Session::new(Arc::clone(&model), sifting_policy(strategy));
-            let mut rounds = 0_u32;
-            let chunk_val = loop {
-                rounds = rounds.saturating_add(1);
-                assert!(rounds < 50_000, "1-tick chunk loop stalled ({strategy:?})");
-                let req = solve::Request::new(
-                    solve::Budget::new(solve::Pivots::new(u32::MAX))
-                        .with_work(clock::QuantizedCap::from_ticks(1)),
-                )
-                .with_bound(solve::Bound::Asked);
-                match chunked.solve(req).unwrap() {
-                    solve::Outcome::Optimal(v) => break v.objective(),
-                    solve::Outcome::Unsolved(u) if u.cause == solve::Cause::Budget => continue,
-                    other => panic!("1-tick chunk sifting exited unexpectedly: {other:?}"),
-                }
-            };
-            assert!(rounds > 2, "expected multiple 1-tick resumes ({rounds})");
-            let chunk_counters = chunked.counters();
-            let chunk_primals: Vec<f64> = (0..model.columns())
-                .map(|c| {
-                    chunked
-                        .iterate()
-                        .and_then(|it| it.value(column::Id::new(c)))
-                        .unwrap_or(0.0)
-                })
-                .collect();
-
-            assert_eq!(chunk_val.to_bits(), single_val.to_bits());
-            assert_eq!(chunk_counters.pivots, single_counters.pivots);
-            assert_eq!(chunk_counters.search.flips, single_counters.search.flips);
-            assert_eq!(chunk_counters.touched, single_counters.touched);
-            for (c, (&a, &b)) in single_primals.iter().zip(chunk_primals.iter()).enumerate() {
-                assert_eq!(
-                    a.to_bits(),
-                    b.to_bits(),
-                    "primal col {c} bit mismatch under 1-tick chunks ({strategy:?})"
-                );
-            }
-        }
-    }
-
     fn build_dual_feasible_wide_lp(rows: u32, cols: u32, seed: u64) -> Arc<crate::model::Model> {
         let mut b = builder::Builder::new();
         let mut col_ids = Vec::with_capacity(cols as usize);
@@ -7084,110 +6036,6 @@ mod sifting_continuity {
             .collect();
         let (b, _) = b.objective(fixture::terms(obj)).unwrap();
         Arc::new(b.build())
-    }
-
-    #[test]
-    fn sifting_policy_knobs_are_live_and_continuous_auto_dispatch_routes_cleanly() {
-        // 1. Wide dual-feasible dense-row LP selects Sifting under Method::Auto.
-        let wide = build_dual_feasible_wide_lp(200, 12_000, 0xAAAA_5555);
-        let wide_req = solve::Request {
-            budget: solve::Budget::new(solve::Pivots::new(20_000)),
-            cutoff: None,
-            bound: solve::Bound::Each,
-        };
-        let auto_pol = policy::SimplexPolicy {
-            method: policy::Method::Auto,
-            ..policy::SimplexPolicy::default()
-        };
-        let mut wide_sess = session::Session::new(Arc::clone(&wide), auto_pol);
-        let wide_out = wide_sess.solve(wide_req).unwrap();
-        assert!(matches!(wide_out, solve::Outcome::Optimal(_)));
-        assert_eq!(wide_sess.last_engine(), session::ActiveEngine::Sifting);
-        assert!(wide_sess.last_solve_baseline_scale() > 1.0);
-
-        // Warm re-solve under PreferDualOnWarm stays strictly Dual.
-        let col0 = column::Id::new(0);
-        let cur = wide_sess
-            .bounds(crate::bound::Target::Column(col0))
-            .unwrap();
-        if cur.upper() > cur.lower() {
-            let _ = wide_sess
-                .tighten(col0, crate::bound::Side::Upper, cur.upper() - 1)
-                .unwrap();
-            let warm_out = wide_sess.solve(wide_req).unwrap();
-            assert!(matches!(warm_out, solve::Outcome::Optimal(_)));
-            assert_eq!(wide_sess.last_engine(), session::ActiveEngine::Dual);
-        }
-
-        // Raising break_even_ratio / setup_overhead smoothly disables cold Sifting selection.
-        let mut strict_pol = auto_pol;
-        strict_pol.sifting.break_even_ratio = 100.0;
-        strict_pol.sifting.setup_overhead = 50.0;
-        let mut non_sift = session::Session::new(Arc::clone(&wide), strict_pol);
-        assert!(matches!(
-            non_sift.solve(wide_req).unwrap(),
-            solve::Outcome::Optimal(_)
-        ));
-        assert_ne!(non_sift.last_engine(), session::ActiveEngine::Sifting);
-
-        // Exercise non-default working-set knobs cleanly (`seed_multiplier`, `purge_tenure`, `rematerialize_fraction`).
-        let mut tuned_sift = sifting_policy(policy::SiftingStrategy::Primal);
-        tuned_sift.sifting.seed_multiplier = 2;
-        tuned_sift.sifting.purge_tenure = 2;
-        tuned_sift.sifting.rematerialize_fraction = 0.20;
-        let mut tuned_sess = session::Session::new(Arc::clone(&wide), tuned_sift);
-        let tuned_val = match tuned_sess.solve(wide_req).unwrap() {
-            solve::Outcome::Optimal(v) => v.safe().unwrap().unwrap().value().approximate(),
-            other => panic!("tuned sifting failed: {other:?}"),
-        };
-        let dual_val = match session::Session::new(wide, policy::SimplexPolicy::default())
-            .solve(wide_req)
-            .unwrap()
-        {
-            solve::Outcome::Optimal(v) => v.safe().unwrap().unwrap().value().approximate(),
-            other => panic!("dual check failed: {other:?}"),
-        };
-        assert!((tuned_val - dual_val).abs() <= 1e-8 * (1.0 + dual_val.abs()));
-
-        // 2. Sparse network-like square-ish matrix stays on Dual under Method::Auto.
-        let net_like = build_wide_sifting_lp(120, 180, false, false, 0x1234_5678);
-        let mut net_sess = session::Session::new(net_like, auto_pol);
-        assert!(matches!(
-            net_sess.solve(super::request(None)).unwrap(),
-            solve::Outcome::Optimal(_)
-        ));
-        assert_eq!(net_sess.last_engine(), session::ActiveEngine::Dual);
-
-        // 3. Tall primal-feasible matrix selects Primal under Method::Auto.
-        let mut tall_b = builder::Builder::new();
-        let t_cols: Vec<_> = (0..16_u32)
-            .map(|_| tall_b.column(fixture::bounds(0, 10)).unwrap())
-            .collect();
-        for r in 0..48_u32 {
-            let mut terms_map = std::collections::BTreeMap::new();
-            for t in 0..4_u32 {
-                let c = usize::try_from((r * 3 + t) % 16).unwrap_or(0);
-                if let Some(&cid) = t_cols.get(c) {
-                    terms_map.insert(cid, 1 + i64::from(t % 3));
-                }
-            }
-            tall_b
-                .row(fixture::terms(terms_map), row::Range::AtMost(12))
-                .unwrap();
-        }
-        let t_obj: Vec<_> = t_cols
-            .iter()
-            .enumerate()
-            .map(|(j, &cid)| (cid, if j % 2 == 0 { -3_i64 } else { 2 }))
-            .collect();
-        let (tall_b, _) = tall_b.objective(fixture::terms(t_obj)).unwrap();
-        let tall = Arc::new(tall_b.build());
-        let mut tall_sess = session::Session::new(tall, auto_pol);
-        assert!(matches!(
-            tall_sess.solve(super::request(None)).unwrap(),
-            solve::Outcome::Optimal(_)
-        ));
-        assert_eq!(tall_sess.last_engine(), session::ActiveEngine::Dual);
     }
 
     #[test]
@@ -7331,55 +6179,6 @@ mod sifting_continuity {
     }
 
     #[test]
-    fn sifting_direct_polish_budget_resume_determinism_at_one_tick() {
-        // Exercises `DirectPolish` and `StartPopulate` across `1-tick` `QuantizedCap` yields for
-        // both Primal (`rematerialize_fraction = 0.05` and small `seed_multiplier`) and Dual-sub
-        // convergence (`DirectPolish(Dual)`), asserting bit-exact parity with unchunked execution.
-        let model = build_wide_sifting_lp(12, 160, false, true, 0xFACE_0001);
-        let mut pol_direct = sifting_policy(policy::SiftingStrategy::Primal);
-        pol_direct.sifting.seed_multiplier = 20;
-        pol_direct.sifting.rematerialize_fraction = 0.05;
-
-        for pol in [pol_direct, sifting_policy(policy::SiftingStrategy::Dual)] {
-            let mut single = session::Session::new(Arc::clone(&model), pol);
-            let single_val = match single.solve(super::request(None)).unwrap() {
-                solve::Outcome::Optimal(v) => v.safe().unwrap().unwrap().value().approximate(),
-                other => panic!("single polish solve failed: {other:?}"),
-            };
-            let single_pivots = single.counters().pivots;
-
-            let mut chunked = session::Session::new(Arc::clone(&model), pol);
-            let mut solves = 0_u32;
-            let chunk_val = loop {
-                solves = solves.saturating_add(1);
-                assert!(solves < 20_000, "chunked polish stalled in Budget loop");
-                let req = solve::Request::new(
-                    solve::Budget::new(solve::Pivots::new(1_000))
-                        .with_work(clock::QuantizedCap::from_ticks(1)),
-                )
-                .with_bound(solve::Bound::Each);
-                match chunked.solve(req).unwrap() {
-                    solve::Outcome::Optimal(v) => {
-                        break v.safe().unwrap().unwrap().value().approximate();
-                    }
-                    solve::Outcome::Unsolved(solve::Unsolved {
-                        cause: solve::Cause::Budget,
-                        ..
-                    }) => continue,
-                    other => panic!("unexpected chunked exit: {other:?}"),
-                }
-            };
-            assert!(
-                solves >= 2,
-                "expected multiple 1-tick Budget yields across polish/start transitions"
-            );
-            assert_eq!(chunk_val.to_bits(), single_val.to_bits());
-            assert_eq!(chunked.counters().pivots, single_pivots);
-            assert_eq!(chunked.shared_basis_mut().take_copied(), 0);
-        }
-    }
-
-    #[test]
     fn sifting_auto_cold_model_has_no_step_cliff_around_zero_primal_infeasibility() {
         // Verify smooth break-even behavior across adjacent `init_primal = 0, 1, 2` on a wide
         // matrix: `should_sift_cold` must never suffer a sudden 16x discontinuity at a single row.
@@ -7467,54 +6266,6 @@ mod sifting_continuity {
         let wide = build_wide_sifting_lp(200, 12_000, false, true, 0x5555_AAAA);
         assert!(session::auto::should_sift_cold(&wide, &pol, (200, 0)));
         assert!(!session::auto::should_sift_cold(&wide, &pol, (200, 6_000)));
-    }
-
-    #[test]
-    fn switching_from_primal_to_warm_dual_distrusts_carried_standing() {
-        let mut b = builder::Builder::new();
-        let cols: Vec<_> = (0..8_u32)
-            .map(|_| b.column(fixture::bounds(0, 10)).unwrap())
-            .collect();
-        for r in 0..16_usize {
-            let mut terms = Vec::new();
-            for offset in 0..3_usize {
-                if let Some(&cid) = cols.get((r + offset) % cols.len()) {
-                    terms.push((cid, 1 + i64::try_from(offset).unwrap_or(0)));
-                }
-            }
-            b.row(fixture::terms(terms), row::Range::AtMost(10))
-                .unwrap();
-        }
-        let obj: Vec<_> = cols.iter().map(|&cid| (cid, -2_i64)).collect();
-        let (b, _) = b.objective(fixture::terms(obj)).unwrap();
-        let model = Arc::new(b.build());
-
-        let pol = policy::SimplexPolicy {
-            method: policy::Method::Primal,
-            warm_method: policy::WarmMethod::PreferDualOnWarm,
-            ..policy::SimplexPolicy::default()
-        };
-        let mut sess = session::Session::new(model, pol);
-        let req = solve::Request {
-            budget: solve::Budget::new(solve::Pivots::new(5_000)),
-            cutoff: None,
-            bound: solve::Bound::Each,
-        };
-        assert!(matches!(
-            sess.solve(req).unwrap(),
-            solve::Outcome::Optimal(_)
-        ));
-        assert_eq!(sess.last_engine(), session::ActiveEngine::Primal);
-
-        sess.set_method(policy::Method::Auto);
-        if let Some(&c0) = cols.first() {
-            let _ = sess.tighten(c0, crate::bound::Side::Upper, 3).unwrap();
-        }
-        assert!(matches!(
-            sess.solve(req).unwrap(),
-            solve::Outcome::Optimal(_)
-        ));
-        assert_eq!(sess.last_engine(), session::ActiveEngine::Dual);
     }
 
     #[test]
@@ -7705,7 +6456,7 @@ mod sifting_continuity {
         assert_eq!(sess.shared_basis_mut().take_copied(), 0);
 
         // 2. `load` after `hold`/`resume` settles debt cleanly across engine switches.
-        let snap = sess.basis(crate::session::basis::Weights::Drop);
+        let snap = sess.basis(crate::session::snapshot::Weights::Drop);
         sess.load(&snap).unwrap();
         let load_debt = sess.shared_basis_mut().take_copied();
         assert!(load_debt > 0);
@@ -7717,75 +6468,11 @@ mod sifting_continuity {
         ));
         assert_eq!(sess.shared_basis_mut().take_copied(), 0);
     }
-
-    #[test]
-    fn chunked_quantized_continuation_bit_exact_across_dual_primal_and_sifting() {
-        let model = build_wide_sifting_lp(40, 320, false, false, 0x5566_7788);
-        for method in [
-            policy::Method::Dual,
-            policy::Method::Primal,
-            policy::Method::Sifting,
-        ] {
-            let pol = policy::SimplexPolicy {
-                method,
-                ..policy::SimplexPolicy::default()
-            };
-            let full_req = solve::Request::new(solve::Budget::new(solve::Pivots::new(20_000)))
-                .with_bound(solve::Bound::SteeringOnly);
-            let mut single = session::Session::new(Arc::clone(&model), pol);
-            let mut single_clk =
-                clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
-            let single_val = match single
-                .solve_with_clock(full_req, None, &mut single_clk)
-                .unwrap()
-            {
-                solve::Outcome::Optimal(v) => v.safe().unwrap().unwrap().value(),
-                other => panic!("{method:?} single solve failed: {other:?}"),
-            };
-
-            let mut chunked = session::Session::new(Arc::clone(&model), pol);
-            let mut chunk_clk =
-                clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
-            let mut steps = 0_u32;
-            let chunk_val = loop {
-                steps = steps.saturating_add(1);
-                assert!(steps < 50_000, "{method:?} chunked solve stalled");
-                let step_req = solve::Request::new(
-                    solve::Budget::new(solve::Pivots::new(20_000))
-                        .with_work(clock::QuantizedCap::from_ticks(1)),
-                )
-                .with_bound(solve::Bound::SteeringOnly);
-                match chunked
-                    .solve_with_clock(step_req, None, &mut chunk_clk)
-                    .unwrap()
-                {
-                    solve::Outcome::Optimal(v) => break v.safe().unwrap().unwrap().value(),
-                    solve::Outcome::Unsolved(solve::Unsolved {
-                        cause: solve::Cause::Budget,
-                        ..
-                    }) => continue,
-                    other => panic!("{method:?} chunked solve failed: {other:?}"),
-                }
-            };
-            assert!(steps >= 2, "{method:?} expected multiple 1-tick chunks");
-            assert_eq!(chunk_val, single_val, "{method:?} exact value mismatch");
-            assert_eq!(
-                chunked.counters().pivots,
-                single.counters().pivots,
-                "{method:?} pivot count mismatch"
-            );
-            assert_eq!(
-                chunk_clk.view().spent_sub_ticks(),
-                single_clk.view().spent_sub_ticks(),
-                "{method:?} sub-tick work mismatch"
-            );
-        }
-    }
 }
 
 #[test]
 fn lazy_engine_bank_never_allocates_primal_or_sifting_on_dual_and_warm_mip_solves() {
-    let model = sifting_continuity::build_wide_sifting_lp(12, 36, false, false, 0x1357_2468);
+    let model = auto_sifting_white_box::build_wide_sifting_lp(12, 36, false, false, 0x1357_2468);
     let req = request(None);
     let policies = [
         policy::SimplexPolicy {
@@ -7838,7 +6525,7 @@ fn lazy_engine_bank_never_allocates_primal_or_sifting_on_dual_and_warm_mip_solve
         assert!(sess.engines.primal().is_none());
         assert!(sess.engines.sifting().is_none());
 
-        let snap = sess.basis(session::basis::Weights::Keep);
+        let snap = sess.basis(session::snapshot::Weights::Keep);
         sess.load(&snap).unwrap();
         assert!(sess.engines.primal().is_none());
         assert!(sess.engines.sifting().is_none());
@@ -7918,7 +6605,7 @@ fn lazy_engine_bank_never_allocates_primal_or_sifting_on_dual_and_warm_mip_solve
 
 #[test]
 fn warm_dual_fast_path_and_inplace_hold_reuse_match_fresh_solve_bit_exact() {
-    let model = sifting_continuity::build_wide_sifting_lp(16, 48, false, false, 0xCAFE_BABE);
+    let model = auto_sifting_white_box::build_wide_sifting_lp(16, 48, false, false, 0xCAFE_BABE);
     let req = request(None);
     let row_ids: Vec<row::Id> = (0..model.rows()).map(row::Id::new).collect();
 

@@ -2,17 +2,18 @@
 //!
 //! CHUZR linear-scan vs. candidate-heap crossover controller.
 //!
-//! Uses [`crate::session::basis::crossover::Crossover`] over exact comparison and heap work units without
+//! Uses [`crate::crossover::Crossover`] over exact comparison and heap work units without
 //! changing the row picked.
 
 use crate::counter::{self, diagnostics as counter_diag};
+use crate::crossover;
 use crate::dual::devex_weight as weight;
 use crate::dual::iteration::pivot;
 use crate::dual::pricing_candidates as candidate;
 use crate::dual::pricing_ranking as ranking;
 use crate::index::{self, Key as _};
 use crate::policy;
-use crate::session::{self, basis::crossover};
+use crate::session;
 use crate::slot;
 use crate::sparse::scattered;
 use crate::state::{

@@ -58,7 +58,7 @@ pub(crate) enum VerifiedBasis {
     },
     Optimal {
         reconstructed: Box<ReconstructedBasis>,
-        basis_snap: simplex_session::basis::Snapshot,
+        basis_snap: simplex_session::snapshot::Snapshot,
         extra_pivots: u64,
     },
     Unsolved {
@@ -82,7 +82,7 @@ struct NonbasicRhs {
 pub(crate) fn reconstruct_basis_exact(
     target: &VerifyTarget<'_>,
     sess: &simplex_session::Session,
-    basis_snap: &simplex_session::basis::Snapshot,
+    basis_snap: &simplex_session::snapshot::Snapshot,
     cancel: Option<&AtomicBool>,
 ) -> Option<ReconstructedBasis> {
     if target.col_ids.len() != target.prime_bounds.len()
@@ -125,7 +125,7 @@ pub(crate) fn reconstruct_basis_exact(
                 }
                 basis_snap.row_status_at(rid.get())?
             }
-            None => simplex_session::basis::Status::Basic,
+            None => simplex_session::snapshot::Status::Basic,
         };
         rows_info.push(info);
         row_statuses.push(st);
@@ -138,7 +138,7 @@ pub(crate) fn reconstruct_basis_exact(
 
     for (c_idx, (col, &status)) in cols.iter().zip(&col_statuses).enumerate() {
         match status {
-            simplex_session::basis::Status::Basic => {
+            simplex_session::snapshot::Status::Basic => {
                 let b_slot = u32::try_from(basic_cols.len()).ok()?;
                 let c_slot = u32::try_from(c_idx).ok()?;
                 if let Some(dst) = col_to_basic.get_mut(c_idx) {
@@ -146,27 +146,28 @@ pub(crate) fn reconstruct_basis_exact(
                 }
                 basic_cols.push(c_slot);
             }
-            simplex_session::basis::Status::Lower if col.free_lower => {
+            simplex_session::snapshot::Status::Lower if col.free_lower => {
                 if !col.free_upper {
                     singly_steered = true;
                 } else if col.lower != 0 {
                     doubly_steered_nonzero = true;
                 }
             }
-            simplex_session::basis::Status::Upper if col.free_upper => {
+            simplex_session::snapshot::Status::Upper if col.free_upper => {
                 if !col.free_lower {
                     singly_steered = true;
                 } else if col.upper != 0 {
                     doubly_steered_nonzero = true;
                 }
             }
-            simplex_session::basis::Status::Lower | simplex_session::basis::Status::Upper => {}
+            simplex_session::snapshot::Status::Lower | simplex_session::snapshot::Status::Upper => {
+            }
         }
     }
 
     let mut nonbasic_rows = Vec::new();
     for (r_idx, &status) in row_statuses.iter().enumerate() {
-        if status != simplex_session::basis::Status::Basic {
+        if status != simplex_session::snapshot::Status::Basic {
             nonbasic_rows.push(u32::try_from(r_idx).ok()?);
         }
     }
@@ -361,7 +362,7 @@ fn reconstruct_rational_fallback(
 fn build_nonbasic_rhs(
     rows: &[ve::RowInfo<'_>],
     nonbasic_rows: &[u32],
-    row_statuses: &[simplex_session::basis::Status],
+    row_statuses: &[simplex_session::snapshot::Status],
     col_to_basic: &[u32],
     nonbasic_vals: &[i64],
     collect: MatrixCollect,
@@ -433,7 +434,7 @@ pub(crate) fn verify_or_polish_optimal(
     cancel: Option<&AtomicBool>,
     work_clock: &mut clock::DetClock,
 ) -> Result<VerifiedBasis, lp::LpError> {
-    let init_snap = sess.basis(simplex_session::basis::Weights::Drop);
+    let init_snap = sess.basis(simplex_session::snapshot::Weights::Drop);
     if let Some(reconstructed) = reconstruct_basis_exact(&ctx.target, sess, &init_snap, cancel) {
         return Ok(VerifiedBasis::Optimal {
             reconstructed: Box::new(reconstructed),
@@ -442,7 +443,7 @@ pub(crate) fn verify_or_polish_optimal(
         });
     }
 
-    let snap_with_weights = sess.basis(simplex_session::basis::Weights::Keep);
+    let snap_with_weights = sess.basis(simplex_session::snapshot::Weights::Keep);
     let model = Arc::new(sess.model().clone());
     let has_free_side = ctx
         .target
@@ -535,7 +536,7 @@ pub(crate) fn verify_or_polish_optimal(
             });
         }
         if keep_optimal {
-            let keep_snap = polish_sess.basis(simplex_session::basis::Weights::Keep);
+            let keep_snap = polish_sess.basis(simplex_session::snapshot::Weights::Keep);
             if let Some(reconstructed) =
                 reconstruct_basis_exact(&ctx.target, &polish_sess, &keep_snap, cancel)
             {

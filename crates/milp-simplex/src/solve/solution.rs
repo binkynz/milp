@@ -5,7 +5,7 @@ use milp_core::clock;
 use crate::bound::{self, correction, deferred, proof};
 use crate::dual::devex_weight as weight;
 use crate::model::{column, row};
-use crate::session::{self, basis, trail};
+use crate::session::{self, snapshot, trail};
 use crate::{cert, scale, slot};
 
 /// Slice of `(row, multiplier)` pairs backing a [`View::safe_multipliers`] query.
@@ -214,8 +214,8 @@ impl<'e> View<'e> {
         })
     }
 
-    /// Returns the basis [`basis::Status`] of structural `column`, or `None` if unknown.
-    pub fn status(&self, column: column::Id) -> Option<basis::Status> {
+    /// Returns the basis [`snapshot::Status`] of structural `column`, or `None` if unknown.
+    pub fn status(&self, column: column::Id) -> Option<snapshot::Status> {
         if column.get() >= self.engine.model().columns() {
             return None;
         }
@@ -223,8 +223,8 @@ impl<'e> View<'e> {
         self.status_of(slot::Var::from(column))
     }
 
-    /// Returns the basis [`basis::Status`] of `row`'s logical variable, or `None` if unknown.
-    pub fn row_status(&self, row: row::Id) -> Option<basis::Status> {
+    /// Returns the basis [`snapshot::Status`] of `row`'s logical variable, or `None` if unknown.
+    pub fn row_status(&self, row: row::Id) -> Option<snapshot::Status> {
         self.status_of(self.engine.scaling().logical_of(slot::Row::from(row))?)
     }
 
@@ -263,9 +263,11 @@ impl<'e> View<'e> {
                 _ => steering,
             };
             let side = match self.status(column)? {
-                basis::Status::Lower if steering.lower.is_steering() => bound::Side::Lower,
-                basis::Status::Upper if steering.upper.is_steering() => bound::Side::Upper,
-                basis::Status::Basic | basis::Status::Lower | basis::Status::Upper => return None,
+                snapshot::Status::Lower if steering.lower.is_steering() => bound::Side::Lower,
+                snapshot::Status::Upper if steering.upper.is_steering() => bound::Side::Upper,
+                snapshot::Status::Basic | snapshot::Status::Lower | snapshot::Status::Upper => {
+                    return None;
+                }
             };
             let reduced = self.reduced_cost(column)?;
             let outward = match side {
@@ -347,9 +349,11 @@ impl<'e> View<'e> {
             let steering = model.ranges().get(row_slot)?.steering();
             let logical = scaling.logical_of(row_slot)?;
             let side = match self.status_of(logical)? {
-                basis::Status::Lower if steering.lower.is_steering() => bound::Side::Lower,
-                basis::Status::Upper if steering.upper.is_steering() => bound::Side::Upper,
-                basis::Status::Basic | basis::Status::Lower | basis::Status::Upper => return None,
+                snapshot::Status::Lower if steering.lower.is_steering() => bound::Side::Lower,
+                snapshot::Status::Upper if steering.upper.is_steering() => bound::Side::Upper,
+                snapshot::Status::Basic | snapshot::Status::Lower | snapshot::Status::Upper => {
+                    return None;
+                }
             };
             let reduced = price.reduced(logical).ok()?;
             let outward = match side {
@@ -411,13 +415,13 @@ impl<'e> View<'e> {
         Some(value * self.engine.scaling().column_factor(var))
     }
 
-    fn status_of(&self, var: slot::Var) -> Option<basis::Status> {
+    fn status_of(&self, var: slot::Var) -> Option<snapshot::Status> {
         self.engine
             .state()
             .partition()
             .status(var)
             .ok()
-            .map(basis::Status::from)
+            .map(snapshot::Status::from)
     }
 }
 
@@ -440,13 +444,13 @@ impl<'e> Iterate<'e> {
         }
     }
 
-    /// Returns the basis [`basis::Status`] of structural `column`, or `None` if unknown.
-    pub fn status(&self, column: column::Id) -> Option<basis::Status> {
+    /// Returns the basis [`snapshot::Status`] of structural `column`, or `None` if unknown.
+    pub fn status(&self, column: column::Id) -> Option<snapshot::Status> {
         self.view.status(column)
     }
 
-    /// Returns the basis [`basis::Status`] of `row`'s logical variable, or `None` if unknown.
-    pub fn row_status(&self, row: row::Id) -> Option<basis::Status> {
+    /// Returns the basis [`snapshot::Status`] of `row`'s logical variable, or `None` if unknown.
+    pub fn row_status(&self, row: row::Id) -> Option<snapshot::Status> {
         self.view.row_status(row)
     }
 

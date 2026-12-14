@@ -13,7 +13,7 @@ use milp_core::clock;
 
 use crate::index::Key as _;
 use crate::model::{self, builder, column, row, term};
-use crate::session::basis as session_basis;
+use crate::session::snapshot;
 use crate::sifting::working_set;
 use crate::state;
 use crate::{counter, dual, policy, scale, session, slot, solve};
@@ -206,7 +206,7 @@ pub(crate) struct DualSub {
     policy: policy::SimplexPolicy,
     fixed_activity: Vec<i128>,
     obj_int: Vec<i64>,
-    parent_statuses: Vec<session_basis::Status>,
+    parent_statuses: Vec<snapshot::Status>,
     active_col_map: Vec<slot::Var>,
     sub_session: Option<Box<session::Session>>,
     cum_pivots: u64,
@@ -265,7 +265,7 @@ impl DualSub {
         let total_vars = model.columns().saturating_add(model.rows()) as usize;
         let mut parent_statuses = Vec::with_capacity(total_vars);
         for (_, st) in state.partition().statuses() {
-            parent_statuses.push(session_basis::Status::from(st));
+            parent_statuses.push(snapshot::Status::from(st));
         }
         if total_vars > 0 {
             clock.record(
@@ -290,7 +290,7 @@ impl DualSub {
         Ok(Some(ds))
     }
 
-    pub(crate) fn parent_statuses(&self) -> &[session_basis::Status] {
+    pub(crate) fn parent_statuses(&self) -> &[snapshot::Status] {
         &self.parent_statuses
     }
 
@@ -410,7 +410,7 @@ impl DualSub {
                 .parent_statuses
                 .get(var.slot())
                 .copied()
-                .unwrap_or(session_basis::Status::Lower);
+                .unwrap_or(snapshot::Status::Lower);
             sub_statuses.push(p_status);
 
             let cost = self.obj_int.get(var.slot()).copied().unwrap_or(0);
@@ -452,7 +452,7 @@ impl DualSub {
                 .parent_statuses
                 .get(parent_cols.saturating_add(r_idx))
                 .copied()
-                .unwrap_or(session_basis::Status::Basic);
+                .unwrap_or(snapshot::Status::Basic);
             sub_statuses.push(log_status);
         }
 
@@ -463,8 +463,8 @@ impl DualSub {
             return Ok(None);
         };
         let sub_model = Arc::new(ready.build());
-        let snap = session_basis::Snapshot::from_statuses(&sub_model, &sub_statuses)
-            .map_err(|_| missing)?;
+        let snap =
+            snapshot::Snapshot::from_statuses(&sub_model, &sub_statuses).map_err(|_| missing)?;
         let mut sess = session::Session::new(Arc::clone(&sub_model), self.policy);
         if sub_cols > 0 && sess.load(&snap).is_err() {
             return Ok(None);
@@ -561,7 +561,7 @@ impl DualSub {
 
         for (sub_idx, &p_var) in self.active_col_map.iter().enumerate() {
             let sub_var = slot::Var::from_slot(u32::try_from(sub_idx).map_err(|_| missing)?);
-            let status = session_basis::Status::from(sub_part.status(sub_var)?);
+            let status = snapshot::Status::from(sub_part.status(sub_var)?);
             if let Some(dst) = self.parent_statuses.get_mut(p_var.slot()) {
                 *dst = status;
             }
@@ -570,7 +570,7 @@ impl DualSub {
             let sub_log = slot::Var::from_slot(
                 u32::try_from(sub_cols.saturating_add(r)).map_err(|_| missing)?,
             );
-            let status = session_basis::Status::from(sub_part.status(sub_log)?);
+            let status = snapshot::Status::from(sub_part.status(sub_log)?);
             if let Some(dst) = self.parent_statuses.get_mut(parent_cols.saturating_add(r)) {
                 *dst = status;
             }
@@ -627,8 +627,8 @@ impl DualSub {
         if ops > 0 {
             clock.record(clock::CounterFamily::Scan, ops);
         }
-        let snap = session_basis::Snapshot::from_statuses(model, &self.parent_statuses)
-            .map_err(|_| missing)?;
+        let snap =
+            snapshot::Snapshot::from_statuses(model, &self.parent_statuses).map_err(|_| missing)?;
         let partition = snap.partition(model).map_err(|_| missing)?;
         state.placement().restore(partition)?;
         dual.load(basis, state, scaling, counters, None)?;
@@ -637,20 +637,20 @@ impl DualSub {
 }
 
 #[inline]
-fn to_partition_nonbasic(status: session_basis::Status) -> Option<state::partition::Status> {
+fn to_partition_nonbasic(status: snapshot::Status) -> Option<state::partition::Status> {
     match status {
-        session_basis::Status::Lower => Some(state::partition::Status::Lower),
-        session_basis::Status::Upper => Some(state::partition::Status::Upper),
-        session_basis::Status::Basic => None,
+        snapshot::Status::Lower => Some(state::partition::Status::Lower),
+        snapshot::Status::Upper => Some(state::partition::Status::Upper),
+        snapshot::Status::Basic => None,
     }
 }
 
 #[inline]
-fn status_side(status: session_basis::Status) -> i8 {
+fn status_side(status: snapshot::Status) -> i8 {
     match status {
-        session_basis::Status::Basic => 0,
-        session_basis::Status::Lower => 1,
-        session_basis::Status::Upper => -1,
+        snapshot::Status::Basic => 0,
+        snapshot::Status::Lower => 1,
+        snapshot::Status::Upper => -1,
     }
 }
 

@@ -21,7 +21,7 @@ use crate::dual::trace;
 use crate::factor::{self, policy as factor_policy, route};
 use crate::index::Key as _;
 use crate::policy;
-use crate::session::{self, basis as session_basis, rowset::cut};
+use crate::session::{self, rowset::cut, snapshot};
 use crate::state::domain;
 use crate::{counter, scale, slot, state};
 
@@ -231,7 +231,7 @@ impl<'b> DualBasis<'b> {
         state: &mut state::State,
         scaling: &scale::Scaling,
         counters: &mut counter::Counters,
-        carried: Option<&session_basis::Carried>,
+        carried: Option<&snapshot::Carried>,
     ) -> Result<iteration::Work, session::InvariantError> {
         self.shared.distrust();
         let coverage = self.pricing.load(carried);
@@ -248,7 +248,7 @@ impl<'b> DualBasis<'b> {
             });
         };
         let reweighed = self.reweigh_loaded_basis(coverage, state, scaling)?;
-        let stale = carried.map_or(&[][..], session_basis::Carried::stale);
+        let stale = carried.map_or(&[][..], snapshot::Carried::stale);
         if stale.is_empty() {
             return Ok(refactored.plus(reweighed));
         }

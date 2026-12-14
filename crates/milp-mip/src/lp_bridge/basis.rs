@@ -10,7 +10,9 @@ use milp_core::{domain, problem, row_origin};
 use milp_exact::value;
 use milp_simplex::bound;
 use milp_simplex::model as simplex_model;
-use milp_simplex::session::{self as simplex_session, basis as simplex_basis};
+use milp_simplex::session::{
+    self as simplex_session, crossover as simplex_crossover, snapshot as simplex_snapshot,
+};
 
 use crate::lp_bridge::direct;
 use crate::policy;
@@ -24,7 +26,7 @@ pub enum BridgeBasisError {
     RestoreFailed {
         /// Underlying basis validation error.
         #[from]
-        error: simplex_basis::Error,
+        error: simplex_snapshot::Error,
     },
 }
 
@@ -47,11 +49,11 @@ impl BasisStatus {
         matches!(self, Self::Basic)
     }
 
-    pub(crate) const fn from_simplex(status: simplex_basis::Status) -> Self {
+    pub(crate) const fn from_simplex(status: simplex_snapshot::Status) -> Self {
         match status {
-            simplex_basis::Status::Basic => Self::Basic,
-            simplex_basis::Status::Lower => Self::Lower,
-            simplex_basis::Status::Upper => Self::Upper,
+            simplex_snapshot::Status::Basic => Self::Basic,
+            simplex_snapshot::Status::Lower => Self::Lower,
+            simplex_snapshot::Status::Upper => Self::Upper,
         }
     }
 }
@@ -82,9 +84,9 @@ impl DynamicRowId {
 #[derive(Clone, Debug, PartialEq)]
 pub struct BasisState {
     /// Dense 2-bit-per-variable basis partition and optional steepest-edge weights.
-    pub snapshot: Arc<simplex_basis::Snapshot>,
+    pub snapshot: Arc<simplex_snapshot::Snapshot>,
     /// Optional crossover perturbation snapshot matching the settled solve.
-    pub crossover: Option<Arc<simplex_basis::crossover::CrossoverSnapshot>>,
+    pub crossover: Option<Arc<simplex_crossover::CrossoverSnapshot>>,
     /// Active dynamic cut row origin references aligned to dynamic row slots (`base_rows..rows`).
     pub cut_refs: Arc<[Option<row_origin::RowRef>]>,
 }
@@ -104,8 +106,8 @@ impl BasisState {
         capture_crossover: policy::Switch,
     ) -> Self {
         let weights = match keep_weights {
-            policy::Switch::On => simplex_basis::Weights::Keep,
-            policy::Switch::Off => simplex_basis::Weights::Drop,
+            policy::Switch::On => simplex_snapshot::Weights::Keep,
+            policy::Switch::Off => simplex_snapshot::Weights::Drop,
         };
         let crossover = capture_crossover
             .is_on()
@@ -173,17 +175,20 @@ impl BasisState {
 
     /// Returns basis status of `col` in the snapshot, if present.
     #[must_use]
-    pub fn column_status(&self, col: simplex_model::column::Id) -> Option<simplex_basis::Status> {
+    pub fn column_status(
+        &self,
+        col: simplex_model::column::Id,
+    ) -> Option<simplex_snapshot::Status> {
         self.snapshot.status(col)
     }
 
     /// Returns basis status of `row` in the snapshot, if present.
     #[must_use]
-    pub fn row_status(&self, row: simplex_model::row::Id) -> Option<simplex_basis::Status> {
+    pub fn row_status(&self, row: simplex_model::row::Id) -> Option<simplex_snapshot::Status> {
         self.snapshot.row_status(row)
     }
 
-    pub(crate) fn from_snapshot_only(snapshot: simplex_basis::Snapshot) -> Self {
+    pub(crate) fn from_snapshot_only(snapshot: simplex_snapshot::Snapshot) -> Self {
         Self {
             snapshot: Arc::new(snapshot),
             crossover: None,
@@ -226,7 +231,7 @@ pub(crate) fn apply_or_adapt_tracked(
     match state.apply(session) {
         Ok(()) => return Ok(true),
         Err(BridgeBasisError::RestoreFailed {
-            error: simplex_basis::Error::Foreign | simplex_basis::Error::Rows { .. },
+            error: simplex_snapshot::Error::Foreign | simplex_snapshot::Error::Rows { .. },
         }) => {}
         Err(other) => return Err(other),
     }
@@ -234,25 +239,25 @@ pub(crate) fn apply_or_adapt_tracked(
     let model = session.model();
     let Ok(ncols) = usize::try_from(model.columns()) else {
         return Err(BridgeBasisError::RestoreFailed {
-            error: simplex_basis::Error::Foreign,
+            error: simplex_snapshot::Error::Foreign,
         });
     };
     let Ok(nrows) = usize::try_from(model.rows()) else {
         return Err(BridgeBasisError::RestoreFailed {
-            error: simplex_basis::Error::Foreign,
+            error: simplex_snapshot::Error::Foreign,
         });
     };
     if usize::try_from(state.snapshot.columns()).ok() != Some(ncols)
         || lowered.col_map.len() != ncols
     {
         return Err(BridgeBasisError::RestoreFailed {
-            error: simplex_basis::Error::Foreign,
+            error: simplex_snapshot::Error::Foreign,
         });
     }
 
     let total = ncols.saturating_add(nrows);
     let mut col_fixed = vec![false; ncols];
-    let mut default_col = vec![simplex_basis::Status::Lower; ncols];
+    let mut default_col = vec![simplex_snapshot::Status::Lower; ncols];
     for (slot, &sid) in lowered.col_map.iter().enumerate() {
         if let Some(b) = session.bounds(bound::Target::Column(sid)) {
             if let Some(f) = col_fixed.get_mut(slot) {
@@ -269,14 +274,14 @@ pub(crate) fn apply_or_adapt_tracked(
         let def = default_col
             .get(slot)
             .copied()
-            .unwrap_or(simplex_basis::Status::Lower);
+            .unwrap_or(simplex_snapshot::Status::Lower);
         let st = u32::try_from(slot)
             .ok()
             .and_then(|s| state.snapshot.column_status_at(s))
             .unwrap_or(def);
         statuses.push(st);
     }
-    statuses.resize(total, simplex_basis::Status::Basic);
+    statuses.resize(total, simplex_snapshot::Status::Basic);
 
     let src_rows = usize::try_from(state.snapshot.rows()).unwrap_or(0);
     let lowered_base_rows = usize::try_from(lowered.simplex_model.rows()).unwrap_or(nrows);
@@ -340,7 +345,7 @@ pub(crate) fn apply_or_adapt_tracked(
 
     let basic_count = statuses
         .iter()
-        .filter(|&&st| st == simplex_basis::Status::Basic)
+        .filter(|&&st| st == simplex_snapshot::Status::Basic)
         .count();
 
     if basic_count > nrows {
@@ -358,12 +363,13 @@ pub(crate) fn apply_or_adapt_tracked(
 
     let adapted = match adapt_dse_weights(state, &statuses, ncols, nrows, &matched_src_row) {
         Some(weights) => {
-            match simplex_basis::Snapshot::from_statuses_and_weights(model, &statuses, &weights) {
+            match simplex_snapshot::Snapshot::from_statuses_and_weights(model, &statuses, &weights)
+            {
                 Ok(snapshot) => snapshot,
-                Err(_) => simplex_basis::Snapshot::from_statuses(model, &statuses)?,
+                Err(_) => simplex_snapshot::Snapshot::from_statuses(model, &statuses)?,
             }
         }
-        None => simplex_basis::Snapshot::from_statuses(model, &statuses)?,
+        None => simplex_snapshot::Snapshot::from_statuses(model, &statuses)?,
     };
     session.load(&adapted)?;
 
@@ -373,28 +379,28 @@ pub(crate) fn apply_or_adapt_tracked(
 fn default_status_for_bounds(
     bounds: simplex_model::column::Bounds,
     steering: Option<simplex_model::column::Steering>,
-) -> simplex_basis::Status {
+) -> simplex_snapshot::Status {
     if let Some(st) = steering {
         if st.lower.is_steering() && !st.upper.is_steering() {
-            return simplex_basis::Status::Upper;
+            return simplex_snapshot::Status::Upper;
         }
         if st.upper.is_steering() && !st.lower.is_steering() {
-            return simplex_basis::Status::Lower;
+            return simplex_snapshot::Status::Lower;
         }
     }
     if bounds.lower() > -domain::BOUND_LIMIT || bounds.upper() >= domain::BOUND_LIMIT {
-        simplex_basis::Status::Lower
+        simplex_snapshot::Status::Lower
     } else {
-        simplex_basis::Status::Upper
+        simplex_snapshot::Status::Upper
     }
 }
 
 fn balance_excess_basics(
     model: &simplex_model::Model,
     session: &simplex_session::Session,
-    statuses: &mut [simplex_basis::Status],
+    statuses: &mut [simplex_snapshot::Status],
     col_fixed: &[bool],
-    default_col: &[simplex_basis::Status],
+    default_col: &[simplex_snapshot::Status],
     mut excess: usize,
 ) {
     let ncols = col_fixed.len();
@@ -406,12 +412,12 @@ fn balance_excess_basics(
         }
         if col_fixed.get(slot).copied().unwrap_or(false)
             && let Some(entry) = statuses.get_mut(slot)
-            && *entry == simplex_basis::Status::Basic
+            && *entry == simplex_snapshot::Status::Basic
         {
             *entry = default_col
                 .get(slot)
                 .copied()
-                .unwrap_or(simplex_basis::Status::Lower);
+                .unwrap_or(simplex_snapshot::Status::Lower);
             excess = excess.saturating_sub(1);
         }
     }
@@ -424,7 +430,7 @@ fn balance_excess_basics(
             let Some(entry) = statuses.get_mut(ncols.saturating_add(r_slot)) else {
                 continue;
             };
-            if *entry != simplex_basis::Status::Basic {
+            if *entry != simplex_snapshot::Status::Basic {
                 continue;
             }
             let Ok(r_u32) = u32::try_from(r_slot) else {
@@ -452,12 +458,12 @@ fn balance_excess_basics(
             return;
         }
         if let Some(entry) = statuses.get_mut(slot)
-            && *entry == simplex_basis::Status::Basic
+            && *entry == simplex_snapshot::Status::Basic
         {
             *entry = default_col
                 .get(slot)
                 .copied()
-                .unwrap_or(simplex_basis::Status::Lower);
+                .unwrap_or(simplex_snapshot::Status::Lower);
             excess = excess.saturating_sub(1);
         }
     }
@@ -474,16 +480,16 @@ fn balance_excess_basics(
             continue;
         }
         if let Some(entry) = statuses.get_mut(ncols.saturating_add(r_slot))
-            && *entry == simplex_basis::Status::Basic
+            && *entry == simplex_snapshot::Status::Basic
         {
-            *entry = simplex_basis::Status::Lower;
+            *entry = simplex_snapshot::Status::Lower;
             excess = excess.saturating_sub(1);
         }
     }
 }
 
 fn balance_deficit_basics(
-    statuses: &mut [simplex_basis::Status],
+    statuses: &mut [simplex_snapshot::Status],
     ncols: usize,
     mut deficit: usize,
 ) {
@@ -491,8 +497,8 @@ fn balance_deficit_basics(
         if deficit == 0 {
             return;
         }
-        if *entry != simplex_basis::Status::Basic {
-            *entry = simplex_basis::Status::Basic;
+        if *entry != simplex_snapshot::Status::Basic {
+            *entry = simplex_snapshot::Status::Basic;
             deficit = deficit.saturating_sub(1);
         }
     }
@@ -500,8 +506,8 @@ fn balance_deficit_basics(
         if deficit == 0 {
             return;
         }
-        if *entry != simplex_basis::Status::Basic {
-            *entry = simplex_basis::Status::Basic;
+        if *entry != simplex_snapshot::Status::Basic {
+            *entry = simplex_snapshot::Status::Basic;
             deficit = deficit.saturating_sub(1);
         }
     }
@@ -521,7 +527,7 @@ fn sanitize_dse_weight(weight: f64) -> f64 {
 
 fn adapt_dse_weights(
     state: &BasisState,
-    statuses: &[simplex_basis::Status],
+    statuses: &[simplex_snapshot::Status],
     ncols: usize,
     nrows: usize,
     matched_src_row: &[Option<usize>],
@@ -539,7 +545,7 @@ fn adapt_dse_weights(
         let was_basic = u32::try_from(slot)
             .ok()
             .and_then(|s| state.snapshot.column_status_at(s))
-            == Some(simplex_basis::Status::Basic);
+            == Some(simplex_snapshot::Status::Basic);
         let src_weight = if was_basic {
             let weight = src_weights.get(src_basic_idx).copied();
             src_basic_idx = src_basic_idx.saturating_add(1);
@@ -547,7 +553,7 @@ fn adapt_dse_weights(
         } else {
             None
         };
-        if statuses.get(slot).copied() == Some(simplex_basis::Status::Basic) {
+        if statuses.get(slot).copied() == Some(simplex_snapshot::Status::Basic) {
             adapted.push(sanitize_dse_weight(src_weight.unwrap_or(1.0)));
         }
     }
@@ -557,7 +563,7 @@ fn adapt_dse_weights(
         let was_basic = u32::try_from(r_slot)
             .ok()
             .and_then(|r| state.snapshot.row_status_at(r))
-            == Some(simplex_basis::Status::Basic);
+            == Some(simplex_snapshot::Status::Basic);
         if was_basic {
             if let Some(dst) = src_row_weights.get_mut(r_slot) {
                 *dst = src_weights.get(src_basic_idx).copied();
@@ -567,7 +573,8 @@ fn adapt_dse_weights(
     }
 
     for r_slot in 0..nrows {
-        if statuses.get(ncols.saturating_add(r_slot)).copied() == Some(simplex_basis::Status::Basic)
+        if statuses.get(ncols.saturating_add(r_slot)).copied()
+            == Some(simplex_snapshot::Status::Basic)
         {
             let src_weight = matched_src_row
                 .get(r_slot)

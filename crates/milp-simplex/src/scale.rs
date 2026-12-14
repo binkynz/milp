@@ -718,7 +718,7 @@ mod tests {
         row, {builder, fixture},
     };
     use crate::policy;
-    use crate::session::{self, basis};
+    use crate::session::{self, rebuilt, snapshot};
     use crate::{scale, slot, solve};
 
     // used ∈ [0, 1] and spend ∈ [0, 10^8] linked by spend − 10^8·used ≤ 0, with spend ≥ 3·10^7, at
@@ -1132,8 +1132,8 @@ mod tests {
         if let solve::Outcome::Optimal(view) = opt {
             assert!(view.safe().unwrap().is_some());
         }
-        let whole = spread_engine.rebuild(&[], basis::Weights::Keep).unwrap();
-        assert_eq!(whole.start(), session::basis::rebuilt::Start::Whole);
+        let whole = spread_engine.rebuild(&[], snapshot::Weights::Keep).unwrap();
+        assert_eq!(whole.start(), rebuilt::Start::Whole);
     }
 
     #[test]
