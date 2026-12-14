@@ -8,6 +8,10 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Changed
 
+- **Continuous analytical `Method::Auto` dispatch & decoupled root LP cost scaling (`milp-simplex`, `milp-mip`, `milp`, `milp-bench`, breaking):**
+  - Updated `policy::Method` with `Method::Sifting` alongside `SiftingStrategy` and `SiftingPolicy`, and moved `LpBridgePolicy::default().method` to `SimplexMethodMode::Auto` (with `WarmMethod::PreferDualOnWarm` retaining Dual on warm tree nodes, strong branching, and post-cut resolves).
+  - Replaced cold aspect heuristic thresholds in `milp-simplex::session::auto` with a continuous analytical work-unit ratio model across Dual Simplex, Primal Simplex, and Column Sifting (`EstWorkDirect / (setup_overhead + EstWorkSift) > break_even_ratio`).
+  - Extended `milp-mip::kernel::lp_cost::LpCostRecord` with `effective_resolve_sub_ticks` (seeded via `Session::last_solve_baseline_scale`) so accelerated sifted cold root LPs never starve root cut loops, completion anchors, or restart pacing.
 - **Rebalanced pre-LP primal gate and bounded `LockFixing` backtrack revisit (`milp-mip`, breaking):**
   - Rebalanced `BeforeLpGatePolicy::default()` to `total_work_cap: 13_312` ticks (`~13.63M` WU, down from `16_384`), `box_repair: PreLpStageLimit::new(2_048, 6, 2)`, `fix_propagate: PreLpStageLimit::new(16_384, 9, 4)`, `constructive: PreLpStageLimit::new(8_192, 6, 2)`, and `walk_repair: PreLpStageLimit::new(12_288, 36, 4)` (down from `40`).
   - Scaled early pre-LP stages (`Propagation` capped at `1/8` of the early share alongside `BoxRepair`, `FixPropagate`, and `Constructive`) proportionally within `60%` of `BeforeLpGatePolicy::total_work_cap` in `BeforeLpGate::decide`, while reserving the remaining `40%` floor (plus unused early slack) for `WalkRepair` in `BeforeLpGate::execute`.
@@ -21,6 +25,9 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Added
 
+- **Clean-room In-Place Primal Sifting with optional Dual subproblem mode (`milp-simplex`, `milp`, `milp-mip`, `milp-bench`):**
+  - Added `milp-simplex::sifting` (`working_set`, `pricing`, `dual_sub`) sharing immutable parent `Model`, `Scaling`, `Basis`, `State`, and `Primal` via `ColumnScope::WorkingSet`, preserving warm primal feasibility across outer rounds, certifying Phase I infeasibility with exact `cert::Farkas` proofs, and maintaining `QuantizedCap::from_ticks(1)` chunk bit-determinism.
+  - Wired `--method sifting` into `milp::lp::LpMethod::Sifting`, `milp-mip::policy::SimplexMethodMode::Sifting`, and `milp-bench`.
 - **Exact-certified two-phase Primal Simplex engine & multi-method dispatch (`milp-simplex`, `milp`, `milp-mip`, breaking):**
   - Extracted shared `basis` infrastructure (`Inverse`, `Workspace`, `Maintenance`, `Recovery`, and `Verification`) with compensated RHS accumulation for steered bounds and unified `Session` ownership across Dual and Primal Simplex.
   - Added the two-phase exact-certified `primal` simplex engine featuring piecewise-linear sum-of-infeasibilities Phase I with exact `Farkas` certification, bound-flipping Harris/EXPAND Phase II, exact Primal Steepest Edge & Primal Devex (`PrimalPricing::{Auto, SteepestEdge, Devex}`), cyclic partial pricing, adaptive perturbation with unperturbed polish, and compensated iterative refinement.
