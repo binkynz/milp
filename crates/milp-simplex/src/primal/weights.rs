@@ -27,6 +27,9 @@ const PSE_DRIFT_RESET_RATIO: f64 = 64.0;
 /// Maximum candidate pivots accumulated before forcing an interval Crossover evaluation.
 const INTERVAL_BOUNDARY_CAP: u32 = 64;
 
+/// Deterministic column batch size for chunked initial weight seeding.
+const SEED_WEIGHTS_BATCH: u32 = 512;
+
 /// Consecutive stalled Devex intervals before recalling Steepest Edge to check progress.
 const DEVEX_STALL_LIMIT: u32 = 3;
 
@@ -264,92 +267,106 @@ impl EdgeWeights {
         state: &state::State,
         scope: partition::ColumnScope<'_>,
     ) -> Result<u64, session::InvariantError> {
-        let vars = state.partition().vars();
-        self.grow(vars);
-        self.pending_reset = WeightReset::Clean;
-
         let mut scan_ops = 0_u64;
+        let mut next_idx = 0_u32;
+        loop {
+            let (ops, done) =
+                self.seed_weights_chunk_scoped(scaling, state, scope, &mut next_idx)?;
+            scan_ops = scan_ops.saturating_add(ops);
+            if done {
+                return Ok(scan_ops);
+            }
+        }
+    }
+
+    /// Seeds initial edge weights for one deterministic chunk starting at `*next_idx`, returning
+    /// `(scan_ops, finished)`.
+    pub(crate) fn seed_weights_chunk_scoped(
+        &mut self,
+        scaling: &scale::Scaling,
+        state: &state::State,
+        scope: partition::ColumnScope<'_>,
+        next_idx: &mut u32,
+    ) -> Result<(u64, bool), session::InvariantError> {
+        let missing = session::InvariantError {
+            at: "primal_weights::seed_weights",
+        };
+        let vars = state.partition().vars();
+        let structurals_u32 = scaling.structurals();
+        let structurals = structurals_u32 as usize;
+        if *next_idx == 0 {
+            self.grow(vars);
+            self.pending_reset = WeightReset::Clean;
+            if self.arm() == PricingArm::Devex {
+                self.ref_set.clear();
+            }
+        }
+
+        let cand_len = scope.candidate_len(vars, structurals_u32);
+        let end = next_idx.saturating_add(SEED_WEIGHTS_BATCH).min(cand_len);
+        let mut scan_ops = 0_u64;
+        let mut touched = 0_u64;
+
         match self.arm() {
             PricingArm::Devex => {
-                scan_ops = scan_ops.saturating_add(self.rectify_devex_scoped(state, scope));
+                let sides = state.partition().side_slice();
+                for pos in *next_idx..end {
+                    let Some(var) = scope.candidate_var(pos, structurals_u32) else {
+                        continue;
+                    };
+                    let slot = var.slot();
+                    if slot < structurals && !scope.allows(var, structurals_u32) {
+                        continue;
+                    }
+                    if sides.get(slot).copied().unwrap_or(0) != 0
+                        && let Ok(bit) = u32::try_from(slot)
+                    {
+                        self.ref_set.insert(bit);
+                    }
+                    if let Some(dst) = self.weights.get_mut(var) {
+                        *dst = WEIGHT_FLOOR;
+                    }
+                    scan_ops = scan_ops.saturating_add(1);
+                    touched = touched.saturating_add(1);
+                }
+                if end >= cand_len {
+                    self.devex_resets = self.devex_resets.saturating_add(1);
+                }
             }
             PricingArm::SteepestEdge => {
                 let by_col = scaling.by_column();
-                let structurals = scaling.structurals() as usize;
-                match scope {
-                    partition::ColumnScope::WorkingSet {
-                        structurals: active_struct,
-                        ..
-                    } => {
-                        for &var in active_struct {
-                            let slot =
-                                u32::try_from(var.slot()).map_err(|_| session::InvariantError {
-                                    at: "primal_weights::seed_weights",
-                                })?;
-                            if (slot as usize) >= structurals {
-                                continue;
-                            }
-                            let (_, vals) =
-                                by_col.line_slices(slot).ok_or(session::InvariantError {
-                                    at: "primal_weights::seed_weights",
-                                })?;
-                            let norm_sq: f64 = vals.iter().map(|&v| v * v).sum();
-                            scan_ops = scan_ops.saturating_add(vals.len() as u64 + 1);
-                            let w = if norm_sq.is_finite() {
-                                (1.0 + norm_sq).max(WEIGHT_FLOOR)
-                            } else {
-                                WEIGHT_FLOOR
-                            };
-                            if let Some(dst) = self.weights.get_mut(var) {
-                                *dst = w;
-                            }
-                        }
-                        for slot in scaling.structurals()..vars {
-                            let var = slot::Var::from_slot(slot);
-                            if let Some(dst) = self.weights.get_mut(var) {
-                                *dst = 2.0;
-                            }
-                            scan_ops = scan_ops.saturating_add(1);
-                        }
-                        let touched = u64::try_from(active_struct.len())
-                            .unwrap_or(u64::MAX)
-                            .saturating_add(u64::from(vars.saturating_sub(scaling.structurals())));
-                        self.update_ops = self.update_ops.saturating_add(touched);
+                for pos in *next_idx..end {
+                    let Some(var) = scope.candidate_var(pos, structurals_u32) else {
+                        continue;
+                    };
+                    let slot = var.slot();
+                    if slot < structurals && !scope.allows(var, structurals_u32) {
+                        continue;
                     }
-                    partition::ColumnScope::All | partition::ColumnScope::Mask(_) => {
-                        for slot in 0..vars {
-                            let var = slot::Var::from_slot(slot);
-                            if (slot as usize) < structurals
-                                && !scope.allows(var, scaling.structurals())
-                            {
-                                continue;
-                            }
-                            let w = if (slot as usize) < structurals {
-                                let (_, vals) =
-                                    by_col.line_slices(slot).ok_or(session::InvariantError {
-                                        at: "primal_weights::seed_weights",
-                                    })?;
-                                let norm_sq: f64 = vals.iter().map(|&v| v * v).sum();
-                                scan_ops = scan_ops.saturating_add(vals.len() as u64 + 1);
-                                if norm_sq.is_finite() {
-                                    (1.0 + norm_sq).max(WEIGHT_FLOOR)
-                                } else {
-                                    WEIGHT_FLOOR
-                                }
-                            } else {
-                                scan_ops = scan_ops.saturating_add(1);
-                                2.0
-                            };
-                            if let Some(dst) = self.weights.get_mut(var) {
-                                *dst = w;
-                            }
+                    let w = if slot < structurals {
+                        let col = u32::try_from(slot).map_err(|_| missing)?;
+                        let (_, vals) = by_col.line_slices(col).ok_or(missing)?;
+                        let norm_sq: f64 = vals.iter().map(|&v| v * v).sum();
+                        scan_ops = scan_ops.saturating_add(vals.len() as u64 + 1);
+                        if norm_sq.is_finite() {
+                            (1.0 + norm_sq).max(WEIGHT_FLOOR)
+                        } else {
+                            WEIGHT_FLOOR
                         }
-                        self.update_ops = self.update_ops.saturating_add(u64::from(vars));
+                    } else {
+                        scan_ops = scan_ops.saturating_add(1);
+                        2.0
+                    };
+                    if let Some(dst) = self.weights.get_mut(var) {
+                        *dst = w;
                     }
+                    touched = touched.saturating_add(1);
                 }
             }
         }
-        Ok(scan_ops)
+        self.update_ops = self.update_ops.saturating_add(touched);
+        *next_idx = end;
+        Ok((scan_ops, end >= cand_len))
     }
 
     /// Updates PSE or Devex column weights immediately BEFORE LU eta update while `basis`

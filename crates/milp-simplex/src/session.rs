@@ -299,6 +299,11 @@ impl Session {
         &self,
         clock: &mut clock::DetClock,
     ) -> Result<ActiveEngine, InvariantError> {
+        let warmth = if self.stats.counters.solves > 0 || self.history.warm_loaded {
+            auto::BasisWarmth::Warm
+        } else {
+            auto::BasisWarmth::Cold
+        };
         auto::select_engine(
             self.spec.problem.model(),
             &self.state,
@@ -308,7 +313,7 @@ impl Session {
                 self.history.continuation,
                 self.last_engine,
                 self.effective_last_engine(),
-                self.stats.counters.solves > 0 || self.history.warm_loaded,
+                warmth,
             ),
             clock,
         )
@@ -373,10 +378,7 @@ impl Session {
             policy::Crash::Triangular => state::State::crash(model, scaling),
             policy::Crash::Auto => state::State::crash_auto(model, scaling),
         };
-        if matches!(
-            settings.method,
-            policy::Method::Primal | policy::Method::Sifting
-        ) {
+        if settings.method == policy::Method::Primal {
             state.reposition_for_primal_cold(model);
         }
         let basis = shared_basis::Basis::new(scaling, settings);
@@ -401,10 +403,7 @@ impl Session {
     fn from_slack(problem: Problem, settings: policy::SimplexPolicy) -> Session {
         let (model, scaling) = (problem.model(), problem.scaling());
         let mut state = state::State::slack(model, scaling);
-        if matches!(
-            settings.method,
-            policy::Method::Primal | policy::Method::Sifting
-        ) {
+        if settings.method == policy::Method::Primal {
             state.reposition_for_primal_cold(model);
         }
         let basis = shared_basis::Basis::new(scaling, settings);
@@ -1218,18 +1217,9 @@ mod checkpoint {
             match self.spec.settings.method {
                 crate::policy::Method::Dual => self.dual.owe_copied(copied),
                 crate::policy::Method::Primal => self.primal.owe_copied(copied),
-                crate::policy::Method::Sifting => {
+                crate::policy::Method::Sifting | crate::policy::Method::Auto => {
                     self.dual.owe_copied(copied);
                     self.primal.owe_copied(copied);
-                }
-                crate::policy::Method::Auto => {
-                    if self.spec.settings.warm_method == crate::policy::WarmMethod::PreferDualOnWarm
-                    {
-                        self.dual.owe_copied(copied);
-                    } else {
-                        self.dual.owe_copied(copied);
-                        self.primal.owe_copied(copied);
-                    }
                 }
             }
         }

@@ -803,10 +803,12 @@ pub(crate) enum ColumnScope<'a> {
     /// (`slot >= structurals` logicals stay eligible if `mask.len() == structurals`).
     Mask(&'a [bool]),
     /// Restrict pricing and nonbasic dual updates to active structurals `structurals` (with
-    /// membership mirrored in `mask`) plus all row logicals.
+    /// membership mirrored in `mask`, and exact structural nonzero count `nonzeros`) plus all row
+    /// logicals.
     WorkingSet {
         mask: &'a [bool],
         structurals: &'a [slot::Var],
+        nonzeros: u64,
     },
 }
 

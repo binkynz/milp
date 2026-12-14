@@ -13,7 +13,7 @@ use crate::sifting::working_set;
 use crate::state;
 use crate::{scale, session, slot};
 
-/// Deterministic column batch scanned between [`clock::DetClock`] budget checks.
+/// Deterministic column batch scanned between [`milp_core::clock::DetClock`] budget checks.
 const PRICE_BATCH: u32 = 256;
 
 /// Minimum batch size admitted per outer sectioned pricing step.
@@ -138,7 +138,11 @@ impl OuterPriceCursor {
         let domain = state.domain();
         let (fixed, fixed_count) = domain.fixed_bitmap();
         let by_col = scaling.by_column();
-        let compensated = scaling.width() == scale::Width::Wide;
+        let acc_mode = if scaling.width() == scale::Width::Wide {
+            AccumulationMode::Compensated
+        } else {
+            AccumulationMode::Plain
+        };
 
         let min_section_scan = (structurals / 8).max(64).min(structurals);
 
@@ -183,7 +187,7 @@ impl OuterPriceCursor {
 
                 let (col_rows, col_vals) = by_col.line_slices(slot).ok_or(missing)?;
                 ops = ops.saturating_add(col_rows.len() as u64);
-                let dot = dot_column(col_rows, col_vals, y_values, compensated, missing)?;
+                let dot = dot_column(col_rows, col_vals, y_values, acc_mode, missing)?;
                 let cost = match self.mode {
                     OuterPriceMode::PhaseII => *working_costs.get(slot as usize).ok_or(missing)?,
                     OuterPriceMode::PhaseI => 0.0,
@@ -270,15 +274,21 @@ fn int_sqrt_u64(x: u64) -> u64 {
     lo
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AccumulationMode {
+    Plain,
+    Compensated,
+}
+
 #[inline]
 fn dot_column(
     rows: &[slot::Row],
     vals: &[f64],
     y_values: &[f64],
-    compensated: bool,
+    mode: AccumulationMode,
     missing: session::InvariantError,
 ) -> Result<f64, session::InvariantError> {
-    if !compensated {
+    if mode == AccumulationMode::Plain {
         let mut dot = 0.0_f64;
         for (&row, &val) in rows.iter().zip(vals) {
             let y = *y_values.get(row.slot()).ok_or(missing)?;

@@ -21,16 +21,39 @@ use crate::{counter, dual, policy, scale, session, slot, solve};
 /// Batch size for incremental initial `fixed_activity` scan across `0..structurals`.
 const INIT_ACTIVITY_BATCH: u32 = 512;
 
+/// Seed dual-feasibility policy required to enter Dual subproblem sifting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DualFeasibilitySeed {
+    /// Require every nonbasic structural variable at its bound to already be dual feasible.
+    RequireFeasible,
+    /// Permit dual-infeasible nonbasic columns (fixed at current bounds via bounded Dual BFRT).
+    AllowInfeasible,
+}
+
 /// Returns `true` when `model` + `state` satisfy conservative Dual subproblem sifting
 /// preconditions: fresh slack basis, no deactivated rows, no structural steering/free bounds, no row
-/// with both sides unconstrained, and (when `require_dual_feasible` holds) non-negative dual slack
-/// across every nonbasic structural column at its current finite bound.
+/// with both sides unconstrained, and (when `seed == DualFeasibilitySeed::RequireFeasible`)
+/// non-negative dual slack across every nonbasic structural column at its current finite bound.
 pub(crate) fn can_start_dual_sub(
     model: &model::Model,
     state: &state::State,
     dual_tol: f64,
-    require_dual_feasible: bool,
+    seed: DualFeasibilitySeed,
+    clock: &mut clock::DetClock,
 ) -> bool {
+    let (eligible, ops) = check_dual_sub_eligibility(model, state, dual_tol, seed);
+    if ops > 0 {
+        clock.record(clock::CounterFamily::Scan, ops);
+    }
+    eligible
+}
+
+fn check_dual_sub_eligibility(
+    model: &model::Model,
+    state: &state::State,
+    dual_tol: f64,
+    seed: DualFeasibilitySeed,
+) -> (bool, u64) {
     let structurals = model.columns();
     let rows = model.rows();
     if structurals == 0
@@ -39,42 +62,48 @@ pub(crate) fn can_start_dual_sub(
         || state.costs().altered_count() != 0
         || state.partition().has_structurals(structurals)
     {
-        return false;
+        return (false, 1);
     }
 
+    let mut ops = 0_u64;
     let col_steering = model.column_steering().values();
-    if col_steering.iter().any(|s| s.any()) {
-        return false;
+    for s in col_steering {
+        ops = ops.saturating_add(1);
+        if s.any() {
+            return (false, ops);
+        }
     }
     for r in 0..rows {
+        ops = ops.saturating_add(1);
         let Some(range) = model.ranges().get(slot::Row::from_slot(r)) else {
-            return false;
+            return (false, ops);
         };
         if range.steering().lower.is_steering() && range.steering().upper.is_steering() {
-            return false;
+            return (false, ops);
         }
     }
 
     let sides = state.partition().side_slice();
     let working = state.costs().working_values();
     for c_slot in 0..structurals {
+        ops = ops.saturating_add(1);
         let slot = c_slot as usize;
         let var = slot::Var::from_slot(c_slot);
         let Ok(fixed) = state.domain().fixed(var) else {
-            return false;
+            return (false, ops);
         };
         if fixed {
             continue;
         }
         let side = sides.get(slot).copied().unwrap_or(0);
-        if require_dual_feasible && side != 0 {
+        if seed == DualFeasibilitySeed::RequireFeasible && side != 0 {
             let cost = working.get(slot).copied().unwrap_or(0.0);
             if -f64::from(side) * cost > dual_tol {
-                return false;
+                return (false, ops);
             }
         }
     }
-    true
+    (true, ops)
 }
 
 /// Incremental initializer computing `fixed_activity = A_{N_off} x_{N_off}^*` in `O(nnz)` chunks.
@@ -86,16 +115,25 @@ pub(crate) struct DualSubInit {
 }
 
 impl DualSubInit {
-    pub(crate) fn new(model: &model::Model, state: &state::State) -> DualSubInit {
+    pub(crate) fn new(
+        model: &model::Model,
+        state: &state::State,
+        clock: &mut clock::DetClock,
+    ) -> DualSubInit {
         let n = model.columns() as usize;
         let m = model.rows() as usize;
+        let mut ops = u64::try_from(n.saturating_add(m)).unwrap_or(u64::MAX);
         let mut obj_int = vec![0_i64; n];
         if let Some(entries) = model.objective(state.costs().objective()) {
+            ops = ops.saturating_add(u64::try_from(entries.len()).unwrap_or(u64::MAX));
             for &(var, cost) in entries {
                 if let Some(dst) = obj_int.get_mut(var.slot()) {
                     *dst = cost;
                 }
             }
+        }
+        if ops > 0 {
+            clock.record(clock::CounterFamily::Scan, ops);
         }
         DualSubInit {
             next_col: 0,
@@ -143,10 +181,19 @@ impl DualSubInit {
     }
 }
 
+/// Cause for yielding mid-subproblem inside Dual subproblem sifting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum YieldReason {
+    /// Deterministic work-unit or pivot budget exhausted.
+    Budget,
+    /// Cooperative cancellation flag triggered.
+    Cancelled,
+}
+
 /// Outcome of one Dual subproblem chunk step.
 pub(crate) enum DualSubOutcome {
     /// Deterministic budget expired or cancelled mid-subproblem; resume identically next call.
-    Yielded { cancelled: bool },
+    Yielded { reason: YieldReason },
     /// Current `W_k` subproblem solved to dual & primal optimality; parent `state.price().y()` updated.
     SubOptimal,
     /// Bound-flip explosion, infeasibility, range overflow, or numerical guard triggered fallback.
@@ -219,6 +266,12 @@ impl DualSub {
         for (_, st) in state.partition().statuses() {
             parent_statuses.push(session_basis::Status::from(st));
         }
+        if total_vars > 0 {
+            clock.record(
+                clock::CounterFamily::Scan,
+                u64::try_from(total_vars).unwrap_or(u64::MAX),
+            );
+        }
 
         let mut ds = DualSub {
             policy: sub_policy,
@@ -236,13 +289,17 @@ impl DualSub {
         Ok(Some(ds))
     }
 
+    pub(crate) fn parent_statuses(&self) -> &[session_basis::Status] {
+        &self.parent_statuses
+    }
+
     /// Updates `fixed_activity` for removed (`purged`) and added (`admitted`) columns in `O(nnz(delta))`
     /// and constructs the warm-started subproblem for `W_{k+1}`. Returns `false` on integer range
-    /// overflow (triggering clean fallback to in-place primal sifting).
+    /// overflow or snapshot mismatch (triggering clean fallback to in-place primal sifting).
     pub(crate) fn advance_round(
         &mut self,
         model: &model::Model,
-        state: &state::State,
+        state: &mut state::State,
         working_set: &working_set::WorkingSet,
         (purged, admitted): (&[slot::Var], &[slot::Var]),
         clock: &mut clock::DetClock,
@@ -250,13 +307,14 @@ impl DualSub {
         let missing = session::InvariantError {
             at: "dual_sub::advance_round",
         };
-        let sides = state.partition().side_slice();
         let by_col = model.by_column();
         let mut ops = 0_u64;
 
         for &var in purged {
+            ops = ops.saturating_add(1);
             let slot = var.slot();
-            let side = *sides.get(slot).ok_or(missing)?;
+            let p_status = *self.parent_statuses.get(slot).ok_or(missing)?;
+            let side = status_side(p_status);
             let x_val = fixed_int_value(state.domain().bounds(var)?, side);
             if x_val != 0 {
                 let (rows, coeffs) = by_col
@@ -269,13 +327,15 @@ impl DualSub {
                     }
                 }
             }
-            if let Some(st) = self.parent_statuses.get_mut(slot) {
-                *st = session_basis::Status::from(state.partition().status(var)?);
+            if let Some(rest_status) = to_partition_nonbasic(p_status) {
+                state.sync_nonbasic_side(var, rest_status)?;
             }
         }
         for &var in admitted {
+            ops = ops.saturating_add(1);
             let slot = var.slot();
-            let side = *sides.get(slot).ok_or(missing)?;
+            let p_status = *self.parent_statuses.get(slot).ok_or(missing)?;
+            let side = status_side(p_status);
             let x_val = fixed_int_value(state.domain().bounds(var)?, side);
             if x_val != 0 {
                 let (rows, coeffs) = by_col
@@ -302,6 +362,25 @@ impl DualSub {
         working_set: &working_set::WorkingSet,
         clock: &mut clock::DetClock,
     ) -> Result<bool, session::InvariantError> {
+        let mut ops = 0_u64;
+        let built = self.assemble_submodel(model, state, working_set, &mut ops)?;
+        if ops > 0 {
+            clock.record(clock::CounterFamily::Scan, ops);
+        }
+        let Some(sess) = built else {
+            return Ok(false);
+        };
+        self.sub_session = Some(sess);
+        Ok(true)
+    }
+
+    fn assemble_submodel(
+        &mut self,
+        model: &model::Model,
+        state: &state::State,
+        working_set: &working_set::WorkingSet,
+        ops: &mut u64,
+    ) -> Result<Option<Box<session::Session>>, session::InvariantError> {
         let missing = session::InvariantError {
             at: "dual_sub::rebuild_submodel",
         };
@@ -316,13 +395,13 @@ impl DualSub {
         let mut row_entries: Vec<Vec<(column::Id, term::Coefficient)>> = vec![Vec::new(); rows];
         let mut obj_terms: Vec<(column::Id, term::Coefficient)> = Vec::new();
         let mut sub_statuses = Vec::with_capacity(sub_cols.saturating_add(rows));
-        let mut ops = u64::try_from(sub_cols.saturating_add(rows)).unwrap_or(u64::MAX);
+        *ops = u64::try_from(sub_cols.saturating_add(rows)).unwrap_or(u64::MAX);
 
         let by_col = model.by_column();
         for &var in active {
             let bounds = state.domain().bounds(var)?;
             let Ok(cid) = builder.column(bounds) else {
-                return Ok(false);
+                return Ok(None);
             };
             col_ids.push(cid);
 
@@ -336,17 +415,17 @@ impl DualSub {
             let cost = self.obj_int.get(var.slot()).copied().unwrap_or(0);
             if cost != 0 {
                 let Ok(coeff) = term::Coefficient::new(cost) else {
-                    return Ok(false);
+                    return Ok(None);
                 };
                 obj_terms.push((cid, coeff));
             }
 
             let col_u32 = u32::try_from(var.slot()).map_err(|_| missing)?;
             let (col_rows, col_vals) = by_col.line_slices(col_u32).ok_or(missing)?;
-            ops = ops.saturating_add(col_rows.len() as u64);
+            *ops = ops.saturating_add(col_rows.len() as u64);
             for (&row, &val) in col_rows.iter().zip(col_vals) {
                 let Ok(coeff) = term::Coefficient::new(val) else {
-                    return Ok(false);
+                    return Ok(None);
                 };
                 if let Some(target_row) = row_entries.get_mut(row.slot()) {
                     target_row.push((cid, coeff));
@@ -360,13 +439,13 @@ impl DualSub {
             let range = *model.ranges().get(row_slot).ok_or(missing)?;
             let fixed_act = self.fixed_activity.get(r_idx).copied().unwrap_or(0);
             let Some(shifted_range) = shift_range(range, fixed_act) else {
-                return Ok(false);
+                return Ok(None);
             };
             let Ok(terms) = term::Terms::new(entries) else {
-                return Ok(false);
+                return Ok(None);
             };
             if builder.row(terms, shifted_range).is_err() {
-                return Ok(false);
+                return Ok(None);
             }
             let log_status = self
                 .parent_statuses
@@ -377,30 +456,28 @@ impl DualSub {
         }
 
         let Ok(sub_obj) = term::Terms::new(obj_terms) else {
-            return Ok(false);
+            return Ok(None);
         };
         let Ok((ready, _)) = builder.objective(sub_obj) else {
-            return Ok(false);
+            return Ok(None);
         };
         let sub_model = Arc::new(ready.build());
         let snap = session_basis::Snapshot::from_statuses(&sub_model, &sub_statuses)
             .map_err(|_| missing)?;
         let mut sess = session::Session::new(Arc::clone(&sub_model), self.policy);
-        if sub_cols > 0 {
-            let _ = sess.load(&snap);
+        if sub_cols > 0 && sess.load(&snap).is_err() {
+            return Ok(None);
         }
-        clock.record(clock::CounterFamily::Scan, ops);
-        self.sub_session = Some(Box::new(sess));
-        Ok(true)
+        Ok(Some(Box::new(sess)))
     }
 
     pub(crate) fn solve_step(
         &mut self,
-        parent_model: &model::Model,
-        parent_scaling: &scale::Scaling,
+        (parent_model, parent_scaling): (&model::Model, &scale::Scaling),
         parent_state: &mut state::State,
         cancel: Option<&AtomicBool>,
         counters: &mut counter::Counters,
+        pivots: solve::Pivots,
         clock: &mut clock::DetClock,
     ) -> Result<DualSubOutcome, session::InvariantError> {
         let rows = parent_model.rows();
@@ -409,8 +486,8 @@ impl DualSub {
         };
 
         let before = sess.counters();
-        let req = solve::Request::new(solve::Budget::new(solve::Pivots::new(u32::MAX)))
-            .with_bound(solve::Bound::SteeringOnly);
+        let req =
+            solve::Request::new(solve::Budget::new(pivots)).with_bound(solve::Bound::SteeringOnly);
         let outcome_tag = match sess.solve_with_clock(req, cancel, clock) {
             Ok(solve::Outcome::Unsolved(solve::Unsolved {
                 cause: solve::Cause::Budget,
@@ -441,10 +518,14 @@ impl DualSub {
         }
 
         match outcome_tag {
-            1_u8 => Ok(DualSubOutcome::Yielded { cancelled: false }),
-            2_u8 => Ok(DualSubOutcome::Yielded { cancelled: true }),
+            1_u8 => Ok(DualSubOutcome::Yielded {
+                reason: YieldReason::Budget,
+            }),
+            2_u8 => Ok(DualSubOutcome::Yielded {
+                reason: YieldReason::Cancelled,
+            }),
             3_u8 => {
-                self.capture_sub_solution(parent_model, parent_scaling, parent_state)?;
+                self.capture_sub_solution(parent_model, parent_scaling, parent_state, clock)?;
                 self.sub_session = None;
                 Ok(DualSubOutcome::SubOptimal)
             }
@@ -460,6 +541,7 @@ impl DualSub {
         parent_model: &model::Model,
         parent_scaling: &scale::Scaling,
         parent_state: &mut state::State,
+        clock: &mut clock::DetClock,
     ) -> Result<(), session::InvariantError> {
         let missing = session::InvariantError {
             at: "dual_sub::capture_sub_solution",
@@ -473,6 +555,8 @@ impl DualSub {
         let rows = parent_model.rows() as usize;
         let sub_cols = self.active_col_map.len();
         let parent_cols = parent_model.columns() as usize;
+        let mut ops =
+            u64::try_from(sub_cols.saturating_add(rows.saturating_mul(2))).unwrap_or(u64::MAX);
 
         for (sub_idx, &p_var) in self.active_col_map.iter().enumerate() {
             let sub_var = slot::Var::from_slot(u32::try_from(sub_idx).map_err(|_| missing)?);
@@ -504,6 +588,23 @@ impl DualSub {
             *dst = y_sub_r * scale::Scaling::power(exp_diff);
         }
         parent_state.copy_duals_from_slice(&parent_y)?;
+
+        let by_col = parent_scaling.by_column();
+        for &p_var in &self.active_col_map {
+            let col = u32::try_from(p_var.slot()).map_err(|_| missing)?;
+            let (col_rows, col_vals) = by_col.line_slices(col).ok_or(missing)?;
+            ops = ops.saturating_add(col_rows.len() as u64 + 1);
+            let mut dot = 0.0_f64;
+            for (&row, &val) in col_rows.iter().zip(col_vals) {
+                let y = *parent_y.get(row.slot()).ok_or(missing)?;
+                dot += val * y;
+            }
+            let cost = parent_state.costs().working(p_var)?;
+            parent_state.set_reduced(p_var, cost - dot)?;
+        }
+        if ops > 0 {
+            clock.record(clock::CounterFamily::Scan, ops);
+        }
         Ok(())
     }
 
@@ -511,22 +612,44 @@ impl DualSub {
     /// once full outer confirmation finds zero improving columns across `0..structurals`.
     pub(crate) fn install_optimal_basis(
         &self,
-        model: &model::Model,
-        scaling: &scale::Scaling,
+        (model, scaling): (&model::Model, &scale::Scaling),
         basis: &mut crate::basis::Basis,
         state: &mut state::State,
         dual: &mut dual::Dual,
         counters: &mut counter::Counters,
+        clock: &mut clock::DetClock,
     ) -> Result<(), session::InvariantError> {
         let missing = session::InvariantError {
             at: "dual_sub::install_optimal_basis",
         };
+        let ops = u64::from(state.partition().vars());
+        if ops > 0 {
+            clock.record(clock::CounterFamily::Scan, ops);
+        }
         let snap = session_basis::Snapshot::from_statuses(model, &self.parent_statuses)
             .map_err(|_| missing)?;
         let partition = snap.partition(model).map_err(|_| missing)?;
         state.placement().restore(partition)?;
         dual.load(basis, state, scaling, counters, None)?;
         Ok(())
+    }
+}
+
+#[inline]
+fn to_partition_nonbasic(status: session_basis::Status) -> Option<state::partition::Status> {
+    match status {
+        session_basis::Status::Lower => Some(state::partition::Status::Lower),
+        session_basis::Status::Upper => Some(state::partition::Status::Upper),
+        session_basis::Status::Basic => None,
+    }
+}
+
+#[inline]
+fn status_side(status: session_basis::Status) -> i8 {
+    match status {
+        session_basis::Status::Basic => 0,
+        session_basis::Status::Lower => 1,
+        session_basis::Status::Upper => -1,
     }
 }
 

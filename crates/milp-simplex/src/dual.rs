@@ -335,10 +335,13 @@ impl Dual {
         if !priced && !fresh_objective {
             state.restore_costs();
             basis.reprice(state, scaling)?;
+            basis.priced();
             self.flush_touched_to_clock(basis, clock);
             let _ = self.step.budget.poll_clock(clock);
             if clock.is_frame_expired() {
-                basis.distrust();
+                if check != maintenance::Check::Every || state.costs().altered() {
+                    basis.distrust();
+                }
                 return Ok(StartOutcome::Budget);
             }
         }
@@ -391,7 +394,9 @@ impl Dual {
         self.flush_touched_to_clock(basis, clock);
         let _ = self.step.budget.poll_clock(clock);
         if clock.is_frame_expired() {
-            basis.distrust();
+            if check != maintenance::Check::Every || state.costs().altered() {
+                basis.distrust();
+            }
             return Ok(StartOutcome::Budget);
         }
         Ok(StartOutcome::Started)

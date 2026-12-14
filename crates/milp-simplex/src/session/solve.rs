@@ -150,10 +150,8 @@ impl super::Session {
         };
         let before_pivots = self.stats.counters.pivots;
         let fresh = self.history.continuation == run::Continuation::Fresh;
-        if matches!(
-            active,
-            super::ActiveEngine::Primal | super::ActiveEngine::Sifting
-        ) && self.spec.settings.method == crate::policy::Method::Auto
+        if active == super::ActiveEngine::Primal
+            && self.spec.settings.method == crate::policy::Method::Auto
             && fresh
             && self.stats.counters.solves == 0
             && !self.history.warm_loaded
@@ -204,10 +202,7 @@ impl super::Session {
             self.tally();
             let (model, scaling) = (self.spec.problem.model(), self.spec.problem.scaling());
             let mut renewed = state::State::renewed(model, scaling, &self.state)?;
-            if matches!(
-                active,
-                super::ActiveEngine::Primal | super::ActiveEngine::Sifting
-            ) {
+            if active == super::ActiveEngine::Primal {
                 renewed.reposition_for_primal_cold(model);
             }
             self.proofs.proof.forget(&mut self.stats.counters);
@@ -791,13 +786,17 @@ pub(in crate::session) mod run {
                             )?
                         }
                         super::super::ActiveEngine::Sifting => {
-                            self.sifting
-                                .begin(self.basis, self.primal, request.budget.pivots);
+                            self.sifting.begin(
+                                self.basis,
+                                self.primal,
+                                request.budget.pivots,
+                                self.counters.pivots,
+                            );
                             self.sifting.start(
                                 model,
                                 self.state,
                                 self.basis,
-                                self.primal,
+                                (&mut *self.dual, &mut *self.primal),
                                 cancel,
                                 clock,
                             )

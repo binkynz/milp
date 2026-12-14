@@ -63,6 +63,16 @@ pub(super) enum ColTabuRetry {
     ClearedOnce,
 }
 
+/// Resumable sub-stage of primal basis startup population (`start_populate_scoped`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PopulateStage {
+    SeedWeights { next_idx: u32 },
+    Primals,
+    PhaseAndDuals,
+    Perturbation,
+    Complete,
+}
+
 /// Top-level primal simplex engine state carried across chunk resumes and hot-start holds.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Primal {
@@ -94,6 +104,7 @@ pub(crate) struct Primal {
     pub(super) degen_unperturbed_streak: u32,
     pub(super) unperturbed_stall_pivots: u32,
     pub(super) unperturbed_best_obj: f64,
+    populate_stage: PopulateStage,
 }
 
 impl Primal {
@@ -128,6 +139,7 @@ impl Primal {
             degen_unperturbed_streak: 0,
             unperturbed_stall_pivots: 0,
             unperturbed_best_obj: f64::INFINITY,
+            populate_stage: PopulateStage::SeedWeights { next_idx: 0 },
         }
     }
 
@@ -144,6 +156,11 @@ impl Primal {
         let vars = scaling.structurals().saturating_add(scaling.rows());
         self.pricing.invalidate_shortlist(vars);
         self.pricing.mark_weights_for_reset();
+        self.populate_stage = PopulateStage::SeedWeights { next_idx: 0 };
+    }
+
+    pub(crate) fn reset_populate(&mut self) {
+        self.populate_stage = PopulateStage::SeedWeights { next_idx: 0 };
     }
 
     pub(crate) fn mark_crashed(&mut self) {
@@ -263,6 +280,7 @@ impl Primal {
         self.degen_unperturbed_streak = 0;
         self.unperturbed_stall_pivots = 0;
         self.unperturbed_best_obj = f64::INFINITY;
+        self.populate_stage = PopulateStage::SeedWeights { next_idx: 0 };
     }
 
     pub(crate) fn proceed(
@@ -321,6 +339,7 @@ impl Primal {
 
         let vars = state.partition().vars();
         if basis.inverse().status() == inverse::Status::Unfactored {
+            self.populate_stage = PopulateStage::SeedWeights { next_idx: 0 };
             basis.distrust();
             let mut adapter = acceptance::PricingAdapter::new(&mut self.pricing, vars);
             let Some(work) = basis.refactor(
@@ -346,7 +365,7 @@ impl Primal {
     }
 
     /// Populates edge weights, primal iterate, and initial Phase I/II duals restricted to `scope`
-    /// once `basis` is factored.
+    /// once `basis` is factored, resuming step-by-step on `Budget` without repeating completed work.
     pub(crate) fn start_populate_scoped(
         &mut self,
         basis: &mut basis::Basis,
@@ -355,60 +374,93 @@ impl Primal {
         scope: partition::ColumnScope<'_>,
         clock: &mut clock::DetClock,
     ) -> Result<dual::StartOutcome, session::InvariantError> {
-        basis.recovery_mut().begin(state.partition());
-        self.pricing
-            .seed_weights_scoped(env.scaling, state, scope)?;
-        self.flush_touched_to_clock(basis, clock);
-        let _ = self.budget.poll_clock(clock);
-        if clock.is_frame_expired() {
-            basis.distrust();
-            return Ok(dual::StartOutcome::Budget);
-        }
-        state.restore_costs();
-        basis.recompute_primals(env.scaling, state)?;
-        if basis.tolerances().numerical.feasibility.primal <= 1e-10 {
-            basis.refine_primals(env.scaling, state)?;
-        }
-        self.flush_touched_to_clock(basis, clock);
-        let _ = self.budget.poll_clock(clock);
-        if clock.is_frame_expired() {
-            basis.distrust();
-            return Ok(dual::StartOutcome::Budget);
-        }
-
-        let allowance = self
-            .strictness
-            .allowance(basis.tolerances().numerical.feasibility.primal);
-        let in_phase1 = self
-            .phase
-            .rebuild_from_primal(env.model, state, allowance)?;
-        if in_phase1 {
-            self.phase.price_phase1(basis, env.scaling, state, scope)?;
-        } else {
-            let _ = basis.recompute_duals_scoped(state, env.scaling, scope)?;
-            self.flush_touched_to_clock(basis, clock);
-            let _ = self.budget.poll_clock(clock);
-            if clock.is_frame_expired() {
-                basis.distrust();
-                return Ok(dual::StartOutcome::Budget);
+        loop {
+            if cancelled(env.cancel) {
+                return Ok(dual::StartOutcome::Cancelled);
             }
-            let primal_tol = basis.tolerances().numerical.feasibility.primal;
-            if self
-                .perturbation
-                .should_activate(phase::PhaseMode::PhaseII, primal_tol)
-            {
-                self.perturbation
-                    .apply_phase2(env.model, env.scaling, state, basis, clock)?;
+            match self.populate_stage {
+                PopulateStage::SeedWeights { mut next_idx } => {
+                    if next_idx == 0 {
+                        basis.recovery_mut().begin(state.partition());
+                    }
+                    let done = self.pricing.seed_weights_chunk_scoped(
+                        env.scaling,
+                        state,
+                        scope,
+                        &mut next_idx,
+                    )?;
+                    self.populate_stage = if done {
+                        PopulateStage::Primals
+                    } else {
+                        PopulateStage::SeedWeights { next_idx }
+                    };
+                    self.flush_touched_to_clock(basis, clock);
+                    let _ = self.budget.poll_clock(clock);
+                    if clock.is_frame_expired() {
+                        basis.distrust();
+                        return Ok(dual::StartOutcome::Budget);
+                    }
+                }
+                PopulateStage::Primals => {
+                    state.restore_costs();
+                    basis.recompute_primals(env.scaling, state)?;
+                    if basis.tolerances().numerical.feasibility.primal <= 1e-10 {
+                        basis.refine_primals(env.scaling, state)?;
+                    }
+                    self.populate_stage = PopulateStage::PhaseAndDuals;
+                    self.flush_touched_to_clock(basis, clock);
+                    let _ = self.budget.poll_clock(clock);
+                    if clock.is_frame_expired() {
+                        basis.distrust();
+                        return Ok(dual::StartOutcome::Budget);
+                    }
+                }
+                PopulateStage::PhaseAndDuals => {
+                    let allowance = self
+                        .strictness
+                        .allowance(basis.tolerances().numerical.feasibility.primal);
+                    let in_phase1 = self
+                        .phase
+                        .rebuild_from_primal(env.model, state, allowance)?;
+                    if in_phase1 {
+                        self.phase.price_phase1(basis, env.scaling, state, scope)?;
+                        self.populate_stage = PopulateStage::Complete;
+                    } else {
+                        let _ = basis.recompute_duals_scoped(state, env.scaling, scope)?;
+                        self.populate_stage = PopulateStage::Perturbation;
+                    }
+                    self.flush_touched_to_clock(basis, clock);
+                    let _ = self.budget.poll_clock(clock);
+                    if clock.is_frame_expired() {
+                        basis.distrust();
+                        return Ok(dual::StartOutcome::Budget);
+                    }
+                }
+                PopulateStage::Perturbation => {
+                    let primal_tol = basis.tolerances().numerical.feasibility.primal;
+                    if self
+                        .perturbation
+                        .should_activate(phase::PhaseMode::PhaseII, primal_tol)
+                    {
+                        self.perturbation.apply_phase2(
+                            env.model,
+                            env.scaling,
+                            state,
+                            basis,
+                            clock,
+                        )?;
+                    }
+                    self.populate_stage = PopulateStage::Complete;
+                    self.flush_touched_to_clock(basis, clock);
+                    let _ = self.budget.poll_clock(clock);
+                    if clock.is_frame_expired() {
+                        basis.distrust();
+                        return Ok(dual::StartOutcome::Budget);
+                    }
+                }
+                PopulateStage::Complete => return Ok(dual::StartOutcome::Started),
             }
         }
-        self.flush_touched_to_clock(basis, clock);
-        let _ = self.budget.poll_clock(clock);
-        if clock.is_frame_expired() {
-            basis.distrust();
-            return Ok(dual::StartOutcome::Budget);
-        }
-
-        Ok(dual::StartOutcome::Started)
     }
 
     pub(crate) fn iterate(
@@ -494,7 +546,7 @@ impl Primal {
         Ok(())
     }
 
-    /// Records external scan work from outer sifting onto [`DetClock`] and checks budget expiry.
+    /// Records external scan work from outer sifting onto [`clock::DetClock`] and checks budget expiry.
     pub(crate) fn record_external_scan_poll(
         &mut self,
         basis: &mut basis::Basis,

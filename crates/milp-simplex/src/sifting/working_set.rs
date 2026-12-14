@@ -9,6 +9,7 @@ use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 
 use crate::index::Key as _;
+use crate::session::basis as session_basis;
 use crate::state::{self, partition};
 use crate::{model, policy, scale, session, slot};
 
@@ -85,9 +86,11 @@ pub(crate) struct WorkingSet {
     mask: Vec<bool>,
     active_struct: Vec<slot::Var>,
     col_norms: Vec<f64>,
+    col_nnz: Vec<u32>,
+    active_nnz: u64,
     stale_rounds: Vec<u16>,
     admitted_round: Vec<u32>,
-    round_snapshot: Vec<(slot::Var, partition::Status)>,
+    round_snapshot: Vec<(slot::Var, session_basis::Status)>,
 }
 
 impl WorkingSet {
@@ -104,10 +107,39 @@ impl WorkingSet {
             mask,
             active_struct: Vec::new(),
             col_norms: vec![1.0; structurals as usize],
+            col_nnz: vec![0; structurals as usize],
+            active_nnz: 0,
             stale_rounds: vec![0; structurals as usize],
             admitted_round: vec![0; structurals as usize],
             round_snapshot: Vec::new(),
         }
+    }
+
+    /// Resizes tables in place only when model dimensions changed, returning exact entry count
+    /// touched when resizing (0 when already sized).
+    pub(crate) fn ensure_dimensions(&mut self, structurals: u32, rows: u32) -> u64 {
+        let vars = structurals.saturating_add(rows);
+        if self.structurals == structurals && self.rows == rows && self.vars == vars {
+            self.active_struct.clear();
+            self.round_snapshot.clear();
+            self.active_nnz = 0;
+            return 0;
+        }
+        self.structurals = structurals;
+        self.rows = rows;
+        self.vars = vars;
+        self.mask.resize(vars as usize, false);
+        if let Some(logicals) = self.mask.get_mut(structurals as usize..) {
+            logicals.fill(true);
+        }
+        self.active_struct.clear();
+        self.col_norms.resize(structurals as usize, 1.0);
+        self.col_nnz.resize(structurals as usize, 0);
+        self.active_nnz = 0;
+        self.stale_rounds.resize(structurals as usize, 0);
+        self.admitted_round.resize(structurals as usize, 0);
+        self.round_snapshot.clear();
+        u64::from(structurals).saturating_add(u64::from(rows))
     }
 
     #[inline]
@@ -140,11 +172,13 @@ impl WorkingSet {
         partition::ColumnScope::WorkingSet {
             mask: &self.mask,
             structurals: &self.active_struct,
+            nonzeros: self.active_nnz,
         }
     }
 
-    /// Computes scaled Euclidean norms `||a_tilde_j||_2` for one batch starting at `*next_col`,
-    /// returning `(scan_ops, finished)`.
+    /// Computes scaled Euclidean norms `||a_tilde_j||_2`, records column nonzeros, and resets
+    /// per-column masks and tenure counters for one batch starting at `*next_col`, returning
+    /// `(scan_ops, finished)`.
     pub(crate) fn init_norms_step(
         &mut self,
         scaling: &scale::Scaling,
@@ -153,16 +187,39 @@ impl WorkingSet {
         let missing = session::InvariantError {
             at: "sifting_working_set::init_norms",
         };
+        let mut ops = 0_u64;
+        if *next_col == 0 {
+            self.active_struct.clear();
+            self.round_snapshot.clear();
+            self.active_nnz = 0;
+            if let Some(logicals) = self.mask.get_mut(self.structurals as usize..) {
+                logicals.fill(true);
+            }
+            ops = ops.saturating_add(u64::from(self.rows));
+        }
+
         let end = next_col.saturating_add(NORM_BATCH).min(self.structurals);
         let by_col = scaling.by_column();
-        let mut ops = 0_u64;
 
         for col in *next_col..end {
+            let slot = col as usize;
             let (_, vals) = by_col.line_slices(col).ok_or(missing)?;
-            ops = ops.saturating_add(vals.len() as u64 + 1);
+            ops = ops.saturating_add(vals.len() as u64 + 2);
             let norm = stable_l2_norm(vals);
-            let slot_dst = self.col_norms.get_mut(col as usize).ok_or(missing)?;
-            *slot_dst = norm;
+            let norm_dst = self.col_norms.get_mut(slot).ok_or(missing)?;
+            *norm_dst = norm;
+            if let Some(nnz_dst) = self.col_nnz.get_mut(slot) {
+                *nnz_dst = u32::try_from(vals.len()).unwrap_or(u32::MAX);
+            }
+            if let Some(mask_bit) = self.mask.get_mut(slot) {
+                *mask_bit = false;
+            }
+            if let Some(stale) = self.stale_rounds.get_mut(slot) {
+                *stale = 0;
+            }
+            if let Some(round) = self.admitted_round.get_mut(slot) {
+                *round = 0;
+            }
         }
         *next_col = end;
         Ok((ops, *next_col >= self.structurals))
@@ -257,22 +314,22 @@ impl WorkingSet {
         Ok(ops)
     }
 
-    /// Materializes `W_0` from completed `seed` alongside every currently basic structural variable.
+    /// Materializes `W_0` from completed `seed` alongside every currently basic structural variable,
+    /// returning deterministic work units consumed.
     pub(crate) fn finalize_seed(
         &mut self,
         partition: &partition::Partition,
         seed: &mut SeedBuilder,
-    ) {
-        self.mask.fill(false);
-        if let Some(logicals) = self.mask.get_mut(self.structurals as usize..) {
-            logicals.fill(true);
-        }
-        self.stale_rounds.fill(0);
-        self.admitted_round.fill(0);
+    ) -> u64 {
         self.active_struct.clear();
+        self.active_nnz = 0;
 
         let struct_usize = self.structurals as usize;
-        for &basic in partition.basic_slice() {
+        let basic_slice = partition.basic_slice();
+        let mut ops = u64::try_from(basic_slice.len())
+            .unwrap_or(u64::MAX)
+            .saturating_add(u64::try_from(seed.best_row_col.len()).unwrap_or(u64::MAX));
+        for &basic in basic_slice {
             if basic.slot() < struct_usize {
                 self.mark_active(basic, 0);
             }
@@ -285,6 +342,11 @@ impl WorkingSet {
         }
         let max_size = seed.target.max(self.active_struct.len());
         let mut ranked: Vec<SeedCandidate> = seed.heap.drain().map(|Reverse(c)| c).collect();
+        ops = ops.saturating_add(
+            u64::try_from(ranked.len())
+                .unwrap_or(u64::MAX)
+                .saturating_mul(2),
+        );
         ranked.sort_by(|a, b| b.cmp(a));
         for cand in ranked {
             if self.active_struct.len() >= max_size {
@@ -294,61 +356,162 @@ impl WorkingSet {
                 self.mark_active(cand.var, 0);
             }
         }
+        ops = ops.saturating_add(
+            u64::try_from(self.active_struct.len())
+                .unwrap_or(u64::MAX)
+                .saturating_mul(2),
+        );
         self.active_struct.sort_unstable();
         self.active_struct.dedup();
+        ops
     }
 
-    /// Synchronizes all currently basic structural columns into `W_k` cleanly (`O(|B| + |W_k|)`).
-    pub(crate) fn sync_basics(&mut self, partition: &partition::Partition, round: u32) {
+    /// Synchronizes all currently basic structural columns into `W_k` cleanly (`O(|B| + |W_k|)`),
+    /// returning work units consumed.
+    pub(crate) fn sync_basics(&mut self, partition: &partition::Partition, round: u32) -> u64 {
         let struct_usize = self.structurals as usize;
+        let basic_slice = partition.basic_slice();
+        let mut ops = u64::try_from(basic_slice.len()).unwrap_or(u64::MAX);
         let mut added = false;
-        for &basic in partition.basic_slice() {
+        for &basic in basic_slice {
             if basic.slot() < struct_usize && !self.is_active(basic) {
                 self.mark_active(basic, round);
                 added = true;
             }
         }
         if added {
+            ops = ops.saturating_add(
+                u64::try_from(self.active_struct.len())
+                    .unwrap_or(u64::MAX)
+                    .saturating_mul(2),
+            );
             self.active_struct.sort_unstable();
             self.active_struct.dedup();
         }
+        ops
     }
 
-    /// Captures pre-round statuses for active structural columns (`O(|W_k|)`).
-    pub(crate) fn capture_round_snapshot(&mut self, partition: &partition::Partition) {
+    /// Captures pre-round statuses for active structural columns (`O(|W_k|)`), returning work
+    /// units consumed.
+    pub(crate) fn capture_round_snapshot(&mut self, partition: &partition::Partition) -> u64 {
         self.round_snapshot.clear();
         self.round_snapshot.reserve(self.active_struct.len());
         for &var in &self.active_struct {
             if let Ok(status) = partition.status(var) {
+                self.round_snapshot
+                    .push((var, session_basis::Status::from(status)));
+            }
+        }
+        u64::try_from(self.active_struct.len()).unwrap_or(u64::MAX)
+    }
+
+    /// Captures pre-round statuses for active structural columns from Dual subproblem status tracking,
+    /// returning work units consumed.
+    pub(crate) fn capture_dual_sub_snapshot(
+        &mut self,
+        parent_statuses: &[session_basis::Status],
+    ) -> u64 {
+        self.round_snapshot.clear();
+        self.round_snapshot.reserve(self.active_struct.len());
+        for &var in &self.active_struct {
+            if let Some(&status) = parent_statuses.get(var.slot()) {
                 self.round_snapshot.push((var, status));
             }
         }
+        u64::try_from(self.active_struct.len()).unwrap_or(u64::MAX)
     }
 
     /// Ages inactive unpromising nonbasic columns and evicts stale ones cleanly with hysteresis,
-    /// returning the count of purged columns. Never evicts basics, moved interiors, or columns
-    /// with small reduced costs.
+    /// returning `(purged_count, scan_ops)`. Never evicts basics, moved interiors, or columns with
+    /// small reduced costs.
     pub(crate) fn purge_stale(
         &mut self,
         state: &state::State,
         policy: &policy::SiftingPolicy,
         (primal_tol, dual_tol): (f64, f64),
         round: u32,
-    ) -> u32 {
-        let min_keep = (self.rows as usize)
-            .saturating_mul(policy.seed_multiplier.max(1) as usize)
-            .min(self.structurals as usize);
-        let tenure = u16::try_from(policy.purge_tenure.max(1)).unwrap_or(u16::MAX);
+    ) -> (u32, u64) {
         let partition = state.partition();
         let domain = state.domain();
         let sides = partition.side_slice();
         let reduced = state.price().reduced_slice();
         let primals = state.primal().values();
+        let tol = primal_tol.max(1e-12);
 
+        self.purge_with_probe(policy, dual_tol, round, None, |var, prev_status| {
+            let slot = var.slot();
+            let cur_p_status = partition.status(var).ok();
+            let cur_status = cur_p_status.map(session_basis::Status::from);
+            let side = sides.get(slot).copied().unwrap_or(0);
+            let moved = cur_status != prev_status;
+            let x = primals.get(slot).copied().unwrap_or(0.0);
+            let is_interior = domain.is_free_interior(var, x);
+            let at_rest = cur_p_status
+                .and_then(|st| domain.rest(var, st).ok().flatten())
+                .is_some_and(|rest| (x - rest).abs() <= tol * (1.0 + rest.abs()))
+                || (is_interior && x == 0.0);
+            PurgeProbe {
+                side,
+                protect: moved || !at_rest || is_interior,
+                reduced: reduced.get(slot).copied().unwrap_or(0.0),
+            }
+        })
+    }
+
+    /// Dual-subproblem variant of [`WorkingSet::purge_stale`] reading converged subproblem statuses
+    /// from `parent_statuses` and collecting purged structural columns directly into `purged_out`,
+    /// returning `(purged_count, scan_ops)`.
+    pub(crate) fn purge_stale_dual_sub(
+        &mut self,
+        state: &state::State,
+        parent_statuses: &[session_basis::Status],
+        policy: &policy::SiftingPolicy,
+        dual_tol: f64,
+        round: u32,
+        purged_out: &mut Vec<slot::Var>,
+    ) -> (u32, u64) {
+        purged_out.clear();
+        let reduced = state.price().reduced_slice();
+
+        self.purge_with_probe(
+            policy,
+            dual_tol,
+            round,
+            Some(purged_out),
+            |var, prev_status| {
+                let slot = var.slot();
+                let cur_status = parent_statuses.get(slot).copied();
+                let side = match cur_status {
+                    Some(session_basis::Status::Lower) => 1_i8,
+                    Some(session_basis::Status::Upper) => -1_i8,
+                    Some(session_basis::Status::Basic) | None => 0_i8,
+                };
+                PurgeProbe {
+                    side,
+                    protect: cur_status != prev_status,
+                    reduced: reduced.get(slot).copied().unwrap_or(0.0),
+                }
+            },
+        )
+    }
+
+    fn purge_with_probe(
+        &mut self,
+        policy: &policy::SiftingPolicy,
+        dual_tol: f64,
+        round: u32,
+        mut purged_out: Option<&mut Vec<slot::Var>>,
+        probe: impl Fn(slot::Var, Option<session_basis::Status>) -> PurgeProbe,
+    ) -> (u32, u64) {
+        let min_keep = (self.rows as usize)
+            .saturating_mul(policy.seed_multiplier.max(1) as usize)
+            .min(self.structurals as usize);
+        let tenure = u16::try_from(policy.purge_tenure.max(1)).unwrap_or(u16::MAX);
         let slack_threshold = -(dual_tol * PURGE_SLACK_MULTIPLIER).max(1e-5);
         let mut purged = 0_u32;
         let mut remaining = self.active_struct.len();
-        let mut kept = Vec::with_capacity(self.active_struct.len());
+        let ops = u64::try_from(remaining).unwrap_or(u64::MAX);
+        let mut kept = Vec::with_capacity(remaining);
 
         let mut snap_idx = 0_usize;
         for &var in &self.active_struct {
@@ -366,34 +529,18 @@ impl WorkingSet {
                 .get(snap_idx)
                 .filter(|&&(sv, _)| sv == var)
                 .map(|&(_, st)| st);
-
-            let cur_status = partition.status(var).ok();
-            let side = sides.get(slot).copied().unwrap_or(0);
             let admitted_recently = self
                 .admitted_round
                 .get(slot)
                 .copied()
                 .is_some_and(|r| r >= round.saturating_sub(1));
-            let moved = cur_status != prev_status;
-            let x = primals.get(slot).copied().unwrap_or(0.0);
-            let is_interior = domain.is_free_interior(var, x);
-            let tol = primal_tol.max(1e-12);
-            let at_rest = cur_status
-                .and_then(|st| domain.rest(var, st).ok().flatten())
-                .is_some_and(|rest| (x - rest).abs() <= tol * (1.0 + rest.abs()))
-                || (is_interior && x == 0.0);
-
-            if side == 0 || admitted_recently || moved || !at_rest || is_interior {
-                if let Some(age) = self.stale_rounds.get_mut(slot) {
-                    *age = 0;
-                }
-                kept.push(var);
-                continue;
-            }
-
-            let d = reduced.get(slot).copied().unwrap_or(0.0);
-            let signed_slack = -f64::from(side) * d;
-            if signed_slack >= slack_threshold {
+            let cand = probe(var, prev_status);
+            let keep_active = if cand.side == 0 || admitted_recently || cand.protect {
+                true
+            } else {
+                -f64::from(cand.side) * cand.reduced >= slack_threshold
+            };
+            if keep_active {
                 if let Some(age) = self.stale_rounds.get_mut(slot) {
                     *age = 0;
                 }
@@ -408,14 +555,21 @@ impl WorkingSet {
                 0
             };
             if next_age >= tenure && remaining > min_keep {
-                if let Some(bit) = self.mask.get_mut(slot) {
+                if let Some(bit) = self.mask.get_mut(slot)
+                    && *bit
+                {
                     *bit = false;
+                    let nnz = u64::from(self.col_nnz.get(slot).copied().unwrap_or(0));
+                    self.active_nnz = self.active_nnz.saturating_sub(nnz);
                 }
                 if let Some(age) = self.stale_rounds.get_mut(slot) {
                     *age = 0;
                 }
                 remaining = remaining.saturating_sub(1);
                 purged = purged.saturating_add(1);
+                if let Some(out) = purged_out.as_deref_mut() {
+                    out.push(var);
+                }
             } else {
                 kept.push(var);
             }
@@ -423,12 +577,14 @@ impl WorkingSet {
 
         self.active_struct = kept;
         self.round_snapshot.clear();
-        purged
+        (purged, ops)
     }
 
-    /// Admits `vars` into `W_k`, recording `round` hysteresis and maintaining ascending `active_struct`.
-    pub(crate) fn admit(&mut self, vars: &[slot::Var], round: u32) -> u32 {
+    /// Admits `vars` into `W_k`, recording `round` hysteresis and maintaining ascending `active_struct`,
+    /// returning `(admitted_count, scan_ops)`.
+    pub(crate) fn admit(&mut self, vars: &[slot::Var], round: u32) -> (u32, u64) {
         let mut admitted = 0_u32;
+        let mut ops = u64::try_from(vars.len()).unwrap_or(u64::MAX);
         for &var in vars {
             if var.slot() < self.structurals as usize && !self.is_active(var) {
                 self.mark_active(var, round);
@@ -436,10 +592,15 @@ impl WorkingSet {
             }
         }
         if admitted > 0 {
+            ops = ops.saturating_add(
+                u64::try_from(self.active_struct.len())
+                    .unwrap_or(u64::MAX)
+                    .saturating_mul(2),
+            );
             self.active_struct.sort_unstable();
             self.active_struct.dedup();
         }
-        admitted
+        (admitted, ops)
     }
 
     fn mark_active(&mut self, var: slot::Var, round: u32) {
@@ -449,6 +610,8 @@ impl WorkingSet {
         {
             *bit = true;
             self.active_struct.push(var);
+            let nnz = u64::from(self.col_nnz.get(slot).copied().unwrap_or(0));
+            self.active_nnz = self.active_nnz.saturating_add(nnz);
         }
         if let Some(age) = self.stale_rounds.get_mut(slot) {
             *age = 0;
@@ -457,6 +620,12 @@ impl WorkingSet {
             *r = round;
         }
     }
+}
+
+struct PurgeProbe {
+    side: i8,
+    protect: bool,
+    reduced: f64,
 }
 
 fn stable_l2_norm(vals: &[f64]) -> f64 {

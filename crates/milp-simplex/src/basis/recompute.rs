@@ -474,7 +474,6 @@ impl Recompute {
         let by_col = scaling.by_column();
 
         for _ in 0..6 {
-            self.pass_over(scaling, state);
             self.positions.clear();
             self.positions.set_lost();
             let pos_values = self.positions.values_mut();
@@ -487,14 +486,17 @@ impl Recompute {
             }
 
             let mut max_res = 0.0_f64;
+            let mut basic_ops = 0_u64;
             for (position, var) in state.partition().positions() {
                 let cost = state.costs().working(var)?;
                 let slot = var.slot();
                 let dot = if slot < structurals {
                     let line = u32::try_from(slot).map_err(|_| missing)?;
                     let (col_rows, col_vals) = by_col.line_slices(line).ok_or(missing)?;
+                    basic_ops = basic_ops.saturating_add(col_rows.len() as u64 + 1);
                     dot_col_y(col_rows, col_vals, y_slice, missing)?
                 } else {
+                    basic_ops = basic_ops.saturating_add(1);
                     -*y_slice
                         .get(slot.saturating_sub(structurals))
                         .ok_or(missing)?
@@ -503,6 +505,7 @@ impl Recompute {
                 *pos_values.get_mut(position.slot()).ok_or(missing)? = res;
                 max_res = Recompute::larger(max_res, res);
             }
+            self.charge(counter::Pass::over(basic_ops));
             if max_res == 0.0 || !max_res.is_finite() {
                 self.positions.clear();
                 break;
@@ -930,21 +933,38 @@ impl Recompute {
         state: &state::State,
         scope: partition::ColumnScope<'_>,
     ) {
-        match scope.active_structurals() {
-            Some(active) => {
-                let structurals = scaling.structurals().max(1);
-                let total_nnz = scaling.by_column().nonzeros() as u64;
-                let active_count = u64::try_from(active.len()).unwrap_or(u64::MAX);
-                let active_nnz = total_nnz
-                    .saturating_mul(active_count)
-                    .checked_div(u64::from(structurals))
-                    .unwrap_or(0);
+        match scope {
+            partition::ColumnScope::WorkingSet {
+                structurals,
+                nonzeros,
+                ..
+            } => {
+                let active_count = u64::try_from(structurals.len()).unwrap_or(u64::MAX);
+                let touched = active_count
+                    .saturating_add(u64::from(scaling.rows()))
+                    .saturating_add(nonzeros);
+                self.charge(counter::Pass::over(touched));
+            }
+            partition::ColumnScope::Mask(_) => {
+                let by_col = scaling.by_column();
+                let col_count = scaling.structurals();
+                let mut active_count = 0_u64;
+                let mut active_nnz = 0_u64;
+                for col in 0..col_count {
+                    let var = slot::Var::from_slot(col);
+                    if scope.allows(var, col_count) {
+                        active_count = active_count.saturating_add(1);
+                        if let Some((col_rows, _)) = by_col.line_slices(col) {
+                            active_nnz = active_nnz.saturating_add(col_rows.len() as u64);
+                        }
+                    }
+                }
                 let touched = active_count
                     .saturating_add(u64::from(scaling.rows()))
                     .saturating_add(active_nnz);
                 self.charge(counter::Pass::over(touched));
             }
-            None => self.pass_over(scaling, state),
+            partition::ColumnScope::All => self.pass_over(scaling, state),
         }
     }
 

@@ -211,20 +211,39 @@ impl Pricing {
 
     /// Seeds initial column edge weights from scaling column norms or unit Devex reference weights
     /// restricted to `scope`.
+    #[cfg(test)]
     pub(crate) fn seed_weights_scoped(
         &mut self,
         scaling: &scale::Scaling,
         state: &state::State,
         scope: partition::ColumnScope<'_>,
     ) -> Result<(), session::InvariantError> {
-        let vars = state.partition().vars();
-        self.shortlist.clear();
-        self.shortlist_age = 0;
-        self.clear_tabu_cols();
-        self.reset_sweep(vars);
-        let ops = self.weights.seed_weights_scoped(scaling, state, scope)?;
-        self.scans.record(ops);
+        let mut next_idx = 0_u32;
+        while !self.seed_weights_chunk_scoped(scaling, state, scope, &mut next_idx)? {}
         Ok(())
+    }
+
+    /// Seeds one deterministic chunk of column edge weights starting at `*next_idx`, returning `true`
+    /// once the active `scope` is completely initialized.
+    pub(crate) fn seed_weights_chunk_scoped(
+        &mut self,
+        scaling: &scale::Scaling,
+        state: &state::State,
+        scope: partition::ColumnScope<'_>,
+        next_idx: &mut u32,
+    ) -> Result<bool, session::InvariantError> {
+        if *next_idx == 0 {
+            let vars = state.partition().vars();
+            self.shortlist.clear();
+            self.shortlist_age = 0;
+            self.clear_tabu_cols();
+            self.reset_sweep(vars);
+        }
+        let (ops, done) = self
+            .weights
+            .seed_weights_chunk_scoped(scaling, state, scope, next_idx)?;
+        self.scans.record(ops);
+        Ok(done)
     }
 
     pub(crate) fn admit_column(&mut self, var: slot::Var, norm_sq: f64) {

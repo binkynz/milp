@@ -12,17 +12,26 @@ use crate::session::solve::run as solve_run;
 use crate::sifting::working_set;
 use crate::{basis as shared_basis, model, policy, session, slot, state};
 
+/// Whether the current solve starts from a fresh cold slack/crash basis or a warm/prior state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BasisWarmth {
+    /// Fresh unfactored initial solve without prior basis history.
+    Cold,
+    /// Warm-loaded basis, hold/resume, or prior solve in the same session.
+    Warm,
+}
+
 /// Selects the simplex execution engine for the next [`session::Session::solve`] call.
 pub(crate) fn select_engine(
     model: &model::Model,
     state: &state::State,
     basis: &shared_basis::Basis,
     settings: &policy::SimplexPolicy,
-    (continuation, last_engine, terminal_engine, is_warm): (
+    (continuation, last_engine, terminal_engine, warmth): (
         solve_run::Continuation,
         session::ActiveEngine,
         session::ActiveEngine,
-        bool,
+        BasisWarmth,
     ),
     clock: &mut clock::DetClock,
 ) -> Result<session::ActiveEngine, session::InvariantError> {
@@ -34,7 +43,9 @@ pub(crate) fn select_engine(
             if continuation == solve_run::Continuation::Continuing {
                 return Ok(last_engine);
             }
-            if settings.warm_method == policy::WarmMethod::PreferDualOnWarm && is_warm {
+            if settings.warm_method == policy::WarmMethod::PreferDualOnWarm
+                && warmth == BasisWarmth::Warm
+            {
                 return Ok(session::ActiveEngine::Dual);
             }
             if basis.inverse().status() == shared_basis::inverse::Status::Factored {
@@ -232,10 +243,13 @@ pub(crate) fn should_sift_cold(
     let basis_fill = (b_nnz / (b_nnz + 900.0)).powi(2);
     let comp_w = ((r_w - 1.0).max(0.0) / (r_w + 2.5)).powf(1.5);
 
-    // Pure primal-feasible dual solves benefit strongly from bounded BFRT (`fit2d`), whereas
-    // dense/wide mixed or cover constraints increase direct dual pivot counts smoothly.
-    let pure_dual_only = init_primal == 0 && init_dual > 0;
-    let dual_easy = if pure_dual_only { 0.25 } else { 1.0 };
+    // Smooth feasibility blend: when nearly all primal rows start feasible (`p_frac -> 0`) while
+    // dual violations exist (`d_frac > 0`), direct dual with bounded ratio steps converges
+    // cleanly at lower pivot cost, whereas increasing primal infeasibilities shifts smoothly back to
+    // full pivot pressure with zero step discontinuity across `init_primal`.
+    let primal_feas_weight = 1.0 / (1.0 + (p_frac / 0.04).powi(2));
+    let dual_viol_weight = d_frac / (d_frac + 1e-3);
+    let dual_easy = 1.0 - 0.75 * primal_feas_weight * dual_viol_weight;
     let piv_dir =
         m * (0.65 + 2.2 * p_frac * col_chain * r_w.ln().max(0.0) + 0.6 * d_frac.sqrt()) * dual_easy;
 
@@ -247,7 +261,7 @@ pub(crate) fn should_sift_cold(
     let est_work_direct = (piv_dir * (lu_op + price_dir)) / s_scan;
 
     let r_out = 2.0 + 0.55 * ln_rw;
-    let sift_d0_pen = if pure_dual_only { 4.0 } else { 1.0 };
+    let sift_d0_pen = 1.0 / dual_easy;
     let piv_sift = piv_dir * sift_d0_pen * (1.0 + 0.10 * ln_rw + 2.5 * p_frac / r_w);
     let sub_price = price_dir.min(price_dir / r_w + rho * (avg_row / r_w));
     let est_work_sub = (piv_sift * (lu_op + sub_price)) / s_scan;

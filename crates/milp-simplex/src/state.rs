@@ -157,6 +157,20 @@ impl State {
         let _ = self.placement().settle_nonbasics_preserving_free();
     }
 
+    /// Synchronizes one nonbasic column's partition bound side and primal rest value without
+    /// altering basic variables or recording `moved` updates.
+    pub(crate) fn sync_nonbasic_side(
+        &mut self,
+        var: slot::Var,
+        side: partition::Status,
+    ) -> Result<(), session::InvariantError> {
+        self.partition.rest(var, side)?;
+        if let Some(rest) = self.domain.rest(var, side)? {
+            self.primal.set(var, rest)?;
+        }
+        Ok(())
+    }
+
     fn from_partition(
         model: &model::Model,
         scaling: &scale::Scaling,

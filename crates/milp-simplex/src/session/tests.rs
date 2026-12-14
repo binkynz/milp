@@ -6938,4 +6938,276 @@ mod sifting_continuity {
         ));
         assert_eq!(tall_sess.last_engine(), session::ActiveEngine::Primal);
     }
+
+    #[test]
+    fn sifting_dual_sub_settles_copied_debt_once_and_preserves_cold_auto_dual_feasibility() {
+        // Initially dual-feasible wide finite-boxed LP containing negative lower-endpoint columns
+        // (`[-10, 0]` with `|l| > |u|`, dual-feasible at `Lower`): under `Method::Auto`
+        // (`Crash::Off`), `Session` must not prematurely call `reposition_for_primal_cold` before
+        // `Sifting::start` evaluates `can_start_dual_sub`, must finish via `DualSub`, settle owed
+        // `copied` debt strictly once across resume/Budget yields, and match `Dual`.
+        let rows = 200_u32;
+        let cols = 12_000_u32;
+        let mut b = builder::Builder::new();
+        let mut col_ids = Vec::with_capacity(cols as usize);
+        let mut x_ref = Vec::with_capacity(cols as usize);
+        for j in 0..cols {
+            if j >= rows && j % 4 == 0 {
+                col_ids.push(b.column(fixture::bounds(-10, 0)).unwrap());
+                x_ref.push(-10);
+            } else if j < rows {
+                col_ids.push(b.column(fixture::bounds(0, 10)).unwrap());
+                x_ref.push(5);
+            } else {
+                col_ids.push(b.column(fixture::bounds(0, 10)).unwrap());
+                x_ref.push(0);
+            }
+        }
+        let nnz_per_row = 512_u32;
+        let step = (cols / nnz_per_row).max(1);
+        for i in 0..rows {
+            let mut terms_map = std::collections::BTreeMap::new();
+            for t in 0..nnz_per_row {
+                let col_idx = (i.saturating_mul(5) + t.saturating_mul(step) + t) % cols;
+                let h = splitmix64(0xCAFE_1234 ^ (u64::from(i) << 16) ^ u64::from(col_idx));
+                let mag = 1 + i64::try_from(h % 3).unwrap_or(1);
+                let coeff = if (h >> 8) & 1 == 0 { mag } else { -mag };
+                if let Some(&cid) = col_ids.get(col_idx as usize) {
+                    terms_map.entry(cid).or_insert(coeff);
+                }
+            }
+            // Dominant positive covering column `i < rows` ensures positive `rhs` on every row
+            // (`p_frac == 1.0`) and keeps `W_0` primal feasible regardless of excluded `N_off`.
+            if let Some(&cid) = col_ids.get(i as usize) {
+                terms_map.insert(cid, 500_i64);
+            }
+            let rhs: i64 = terms_map
+                .iter()
+                .map(|(cid, &c)| c * x_ref.get(cid.get() as usize).copied().unwrap_or(0))
+                .sum();
+            let range = if i % 2 == 0 {
+                row::Range::AtLeast(rhs)
+            } else {
+                row::Range::Equal(rhs)
+            };
+            b.row(fixture::terms(terms_map), range).unwrap();
+        }
+        let obj: Vec<_> = col_ids
+            .iter()
+            .enumerate()
+            .map(|(j, &cid)| {
+                let cost = if j < rows as usize {
+                    1_i64
+                } else if j % 4 == 0 {
+                    20_i64
+                } else {
+                    100_i64
+                };
+                (cid, cost)
+            })
+            .collect();
+        let (b, _) = b.objective(fixture::terms(obj)).unwrap();
+        let model = Arc::new(b.build());
+
+        let auto_pol = policy::SimplexPolicy {
+            method: policy::Method::Auto,
+            crash: policy::Crash::Off,
+            ..policy::SimplexPolicy::default()
+        };
+        let req = solve::Request {
+            budget: solve::Budget::new(solve::Pivots::new(20_000)),
+            cutoff: None,
+            bound: solve::Bound::Each,
+        };
+
+        let mut clk_debt =
+            clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let mut single = session::Session::new(Arc::clone(&model), auto_pol);
+        single.owe_copied_for_method(1_000);
+        let single_val = match single.solve_with_clock(req, None, &mut clk_debt).unwrap() {
+            solve::Outcome::Optimal(v) => v.safe().unwrap().unwrap().value().approximate(),
+            other => panic!("auto cold sifting failed: {other:?}"),
+        };
+        assert_eq!(single.last_engine(), session::ActiveEngine::Sifting);
+        assert_eq!(
+            single.effective_last_engine(),
+            session::ActiveEngine::Dual,
+            "cold Auto on bounded negative-cost LP must preserve dual feasibility and finish via DualSub"
+        );
+        assert_eq!(single.dual.take_copied(), 0);
+        assert_eq!(single.primal.take_copied(), 0);
+
+        let mut clk_clean =
+            clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let mut no_debt = session::Session::new(Arc::clone(&model), auto_pol);
+        assert!(matches!(
+            no_debt.solve_with_clock(req, None, &mut clk_clean).unwrap(),
+            solve::Outcome::Optimal(_)
+        ));
+        let engine_diff = clk_debt
+            .view()
+            .family_count(clock::CounterFamily::Engine)
+            .saturating_sub(clk_clean.view().family_count(clock::CounterFamily::Engine));
+        assert_eq!(
+            engine_diff, 1_000,
+            "DualSub must charge copied debt strictly once (observed engine diff {engine_diff})"
+        );
+
+        // Also check chunked `Budget` yields with `owe_copied_for_method` under `DualSub`:
+        // `copied` is settled once on the very first yield (both dual & primal copied become 0)
+        // and never double-charged across subsequent `Budget` resumes.
+        let mut clk_clean_chunk =
+            clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let mut clean_chunk = session::Session::new(Arc::clone(&model), auto_pol);
+        loop {
+            let step_req = solve::Request::new(
+                solve::Budget::new(solve::Pivots::new(20_000))
+                    .with_work(clock::QuantizedCap::from_ticks(1)),
+            )
+            .with_bound(solve::Bound::SteeringOnly);
+            match clean_chunk
+                .solve_with_clock(step_req, None, &mut clk_clean_chunk)
+                .unwrap()
+            {
+                solve::Outcome::Optimal(_) => break,
+                solve::Outcome::Unsolved(solve::Unsolved {
+                    cause: solve::Cause::Budget,
+                    ..
+                }) => continue,
+                other => panic!("unexpected clean_chunk DualSub outcome: {other:?}"),
+            }
+        }
+
+        let mut clk_chunk =
+            clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let mut chunked = session::Session::new(Arc::clone(&model), auto_pol);
+        chunked.owe_copied_for_method(1_000);
+        let mut yields = 0_u32;
+        let chunk_val = loop {
+            let step_req = solve::Request::new(
+                solve::Budget::new(solve::Pivots::new(20_000))
+                    .with_work(clock::QuantizedCap::from_ticks(1)),
+            )
+            .with_bound(solve::Bound::SteeringOnly);
+            match chunked
+                .solve_with_clock(step_req, None, &mut clk_chunk)
+                .unwrap()
+            {
+                solve::Outcome::Optimal(_) => {
+                    break chunked
+                        .solve_with_clock(req, None, &mut clk_chunk)
+                        .ok()
+                        .and_then(|out| match out {
+                            solve::Outcome::Optimal(v) => {
+                                Some(v.safe().unwrap().unwrap().value().approximate())
+                            }
+                            _ => None,
+                        })
+                        .unwrap();
+                }
+                solve::Outcome::Unsolved(solve::Unsolved {
+                    cause: solve::Cause::Budget,
+                    ..
+                }) => {
+                    yields = yields.saturating_add(1);
+                    if yields == 1 {
+                        assert_eq!(chunked.dual.take_copied(), 0);
+                        assert_eq!(chunked.primal.take_copied(), 0);
+                    }
+                    assert!(yields < 2_000);
+                }
+                other => panic!("unexpected chunked DualSub outcome: {other:?}"),
+            }
+        };
+        assert!(yields >= 2, "expected multiple 1-tick yields in DualSub");
+        assert_eq!(chunk_val.to_bits(), single_val.to_bits());
+        assert_eq!(chunked.dual.take_copied(), 0);
+        assert_eq!(chunked.primal.take_copied(), 0);
+        let chunk_engine = clk_chunk.view().family_count(clock::CounterFamily::Engine);
+        let clean_chunk_engine = clk_clean_chunk
+            .view()
+            .family_count(clock::CounterFamily::Engine);
+        let chunk_diff = chunk_engine.saturating_sub(clean_chunk_engine);
+        assert!(
+            (1_000..2_000).contains(&chunk_diff),
+            "chunked DualSub copied mismatch: yields={yields}, chunk={chunk_engine}, clean_chunk={clean_chunk_engine}, diff={chunk_diff}"
+        );
+
+        let dual_val = match session::Session::new(model, policy::SimplexPolicy::default())
+            .solve(req)
+            .unwrap()
+        {
+            solve::Outcome::Optimal(v) => v.safe().unwrap().unwrap().value().approximate(),
+            other => panic!("dual check failed: {other:?}"),
+        };
+        assert!((single_val - dual_val).abs() <= 1e-8 * (1.0 + dual_val.abs()));
+    }
+
+    #[test]
+    fn sifting_direct_polish_budget_resume_determinism_at_one_tick() {
+        // Exercises `DirectPolish` and `StartPopulate` across `1-tick` `QuantizedCap` yields for
+        // both Primal (`rematerialize_fraction = 0.05` and small `seed_multiplier`) and Dual-sub
+        // convergence (`DirectPolish(Dual)`), asserting bit-exact parity with unchunked execution.
+        let model = build_wide_sifting_lp(12, 160, false, true, 0xFACE_0001);
+        let mut pol_direct = sifting_policy(policy::SiftingStrategy::Primal);
+        pol_direct.sifting.seed_multiplier = 20;
+        pol_direct.sifting.rematerialize_fraction = 0.05;
+
+        for pol in [pol_direct, sifting_policy(policy::SiftingStrategy::Dual)] {
+            let mut single = session::Session::new(Arc::clone(&model), pol);
+            let single_val = match single.solve(super::request(None)).unwrap() {
+                solve::Outcome::Optimal(v) => v.safe().unwrap().unwrap().value().approximate(),
+                other => panic!("single polish solve failed: {other:?}"),
+            };
+            let single_pivots = single.counters().pivots;
+
+            let mut chunked = session::Session::new(Arc::clone(&model), pol);
+            let mut solves = 0_u32;
+            let chunk_val = loop {
+                solves = solves.saturating_add(1);
+                assert!(solves < 20_000, "chunked polish stalled in Budget loop");
+                let req = solve::Request::new(
+                    solve::Budget::new(solve::Pivots::new(1_000))
+                        .with_work(clock::QuantizedCap::from_ticks(1)),
+                )
+                .with_bound(solve::Bound::Each);
+                match chunked.solve(req).unwrap() {
+                    solve::Outcome::Optimal(v) => {
+                        break v.safe().unwrap().unwrap().value().approximate();
+                    }
+                    solve::Outcome::Unsolved(solve::Unsolved {
+                        cause: solve::Cause::Budget,
+                        ..
+                    }) => continue,
+                    other => panic!("unexpected chunked exit: {other:?}"),
+                }
+            };
+            assert!(
+                solves >= 2,
+                "expected multiple 1-tick Budget yields across polish/start transitions"
+            );
+            assert_eq!(chunk_val.to_bits(), single_val.to_bits());
+            assert_eq!(chunked.counters().pivots, single_pivots);
+            assert_eq!(chunked.dual.take_copied(), 0);
+            assert_eq!(chunked.primal.take_copied(), 0);
+        }
+    }
+
+    #[test]
+    fn sifting_auto_cold_model_has_no_step_cliff_around_zero_primal_infeasibility() {
+        // Verify smooth break-even behavior across adjacent `init_primal = 0, 1, 2` on a wide
+        // matrix: `should_sift_cold` must never suffer a sudden 16x discontinuity at a single row.
+        let wide = build_wide_sifting_lp(200, 12_000, false, true, 0xAAAA_5555);
+        let pol = policy::SimplexPolicy {
+            method: policy::Method::Auto,
+            ..policy::SimplexPolicy::default()
+        };
+        let d0 = session::auto::should_sift_cold(&wide, &pol, (0, 2_000));
+        let d1 = session::auto::should_sift_cold(&wide, &pol, (1, 2_000));
+        let d2 = session::auto::should_sift_cold(&wide, &pol, (2, 2_000));
+        // On a wide m=200 matrix with 2000 dual violations, all of (0, 1, 2) agree without flipping
+        // solely at init_primal == 0 vs init_primal == 1.
+        assert_eq!(d0, d1);
+        assert_eq!(d1, d2);
+    }
 }
