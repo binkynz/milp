@@ -25,6 +25,12 @@ pub struct SimplexPolicy {
     pub scaling: ScalingPolicy,
     /// Dual pricing weights, ranker selection, and adaptive Devex switches.
     pub pricing: PricingPolicy,
+    /// Simplex algorithm family selector (`Dual`, `Primal`, or `Auto`).
+    pub method: Method,
+    /// Warm-start preference when both primal and dual bounds are violated under [`Method::Auto`].
+    pub warm_method: WarmMethod,
+    /// Primal simplex edge-weight maintenance strategy (`Auto` crossover, exact PSE, or Devex).
+    pub primal_pricing: PrimalPricing,
     /// Routine basis refactorization trigger, cycle-guard window, and dense-bump gate.
     pub refactor: RefactorPolicy,
     /// Scaled-space primal/dual feasibility, pivot tolerance, and mismatch thresholds.
@@ -41,6 +47,42 @@ pub struct SimplexPolicy {
     pub bound: BoundEvaluationPolicy,
     /// Diagnostic exact-weight sampling frequency.
     pub diagnostics: Sampling,
+}
+
+/// Simplex algorithm family selector.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Method {
+    /// Dual simplex solver (default).
+    #[default]
+    Dual,
+    /// Primal simplex solver (piecewise-linear Phase I and edge-weighted Phase II).
+    Primal,
+    /// Feasibility- and structure-aware selector between [`Method::Dual`] and [`Method::Primal`].
+    Auto,
+}
+
+/// Warm-start resolution policy when both primal and dual violations exist under [`Method::Auto`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum WarmMethod {
+    /// Conservative MILP node default: prefer [`Method::Dual`] when warm start is both primal-
+    /// and dual-infeasible.
+    #[default]
+    PreferDualOnWarm,
+    /// Select strictly by normalized aspect-ratio and infeasibility score even when warm-started.
+    Strict,
+}
+
+/// Primal simplex edge-weight maintenance strategy (`Goldfarb & Reid 1977`; `Harris 1973`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PrimalPricing {
+    /// Deterministic adaptive [`Crossover`](crate::session::basis::crossover) between exact
+    /// steepest edge and Harris Devex.
+    #[default]
+    Auto,
+    /// Exact Forrest-Goldfarb Primal Steepest Edge (`gamma_j = 1 + ||B^{-1} a_j||^2`).
+    SteepestEdge,
+    /// Approximate Harris Primal Devex reference framework.
+    Devex,
 }
 
 /// Matrix scaling strategy and bounded power-of-two equilibration parameters.
@@ -765,6 +807,9 @@ mod tests {
     fn policy_defaults_match_enum_defaults() {
         let defaults = policy::SimplexPolicy::default();
         assert_eq!(policy::Perturbation::default(), defaults.perturbation.mode);
+        assert_eq!(policy::Method::default(), defaults.method);
+        assert_eq!(policy::WarmMethod::default(), defaults.warm_method);
+        assert_eq!(policy::PrimalPricing::default(), defaults.primal_pricing);
         assert_eq!(policy::Hypersparsity::default(), defaults.hypersparsity);
         assert_eq!(policy::Sampling::default(), defaults.diagnostics);
         assert_eq!(policy::Raise::default(), defaults.perturbation.raise);
@@ -838,6 +883,30 @@ mod tests {
         assert_ne!(
             hash_of(&policy::BoundEvaluationPolicy::Asked),
             hash_of(&policy::BoundEvaluationPolicy::SteeringOnly)
+        );
+        assert_ne!(
+            hash_of(&policy::Method::Dual),
+            hash_of(&policy::Method::Primal)
+        );
+        assert_ne!(
+            hash_of(&policy::Method::Dual),
+            hash_of(&policy::Method::Auto)
+        );
+        assert_ne!(
+            hash_of(&policy::Method::Primal),
+            hash_of(&policy::Method::Auto)
+        );
+        assert_ne!(
+            hash_of(&policy::WarmMethod::PreferDualOnWarm),
+            hash_of(&policy::WarmMethod::Strict)
+        );
+        assert_ne!(
+            hash_of(&policy::PrimalPricing::Auto),
+            hash_of(&policy::PrimalPricing::SteepestEdge)
+        );
+        assert_ne!(
+            hash_of(&policy::PrimalPricing::SteepestEdge),
+            hash_of(&policy::PrimalPricing::Devex)
         );
         assert_eq!(
             hash_of(&policy::RefactorPolicy::default()),

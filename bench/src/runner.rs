@@ -229,9 +229,10 @@ pub(crate) fn run_bench(args: crate::RunArgs) -> Result<ExitCode, crate::BenchEr
                 ));
             }
             let scale = args.exec.scale;
+            let method = args.exec.method;
             if permutations == 1 {
                 run_parallel(&selected, workers, |entry| {
-                    netlib::run_instance(entry, &data_dir, scale, timeout, None)
+                    netlib::run_instance(entry, &data_dir, (scale, method), timeout, None)
                 })
             } else {
                 let tasks: Vec<(&manifest::NetlibEntry, u32)> = selected
@@ -239,8 +240,13 @@ pub(crate) fn run_bench(args: crate::RunArgs) -> Result<ExitCode, crate::BenchEr
                     .flat_map(|entry| (0..permutations).map(move |perm_idx| (entry, perm_idx)))
                     .collect();
                 run_parallel(&tasks, workers, |(entry, perm_idx)| {
-                    let mut row =
-                        netlib::run_instance(entry, &data_dir, scale, timeout, Some(*perm_idx));
+                    let mut row = netlib::run_instance(
+                        entry,
+                        &data_dir,
+                        (scale, method),
+                        timeout,
+                        Some(*perm_idx),
+                    );
                     row.id.instance = format!("{}#p{perm_idx}", entry.name);
                     row
                 })
@@ -352,6 +358,7 @@ pub(crate) fn run_bench(args: crate::RunArgs) -> Result<ExitCode, crate::BenchEr
                 workers,
                 threads: args.exec.threads,
                 scale: args.exec.scale,
+                method: args.exec.method,
                 options: base_options,
                 timeout,
                 permutations,

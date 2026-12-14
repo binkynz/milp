@@ -54,7 +54,7 @@ pub(crate) fn solve_scaled_spec(
 pub fn run_instance(
     entry: &manifest::NetlibEntry,
     data_dir: &Path,
-    scale_mode: crate::ScaleMode,
+    (scale_mode, method_mode): (crate::ScaleMode, crate::MethodMode),
     timeout: Option<Duration>,
     permutation: Option<u32>,
 ) -> crate::BenchRow {
@@ -180,9 +180,15 @@ pub fn run_instance(
     };
 
     let cancel = exec::CancelToken::new();
+    let lp_method = match method_mode {
+        crate::MethodMode::Dual => lp::LpMethod::Dual,
+        crate::MethodMode::Primal => lp::LpMethod::Primal,
+        crate::MethodMode::Auto => lp::LpMethod::Auto,
+    };
     let lp_opts = lp::LpOptions::new()
         .with_pivot_limit(NETLIB_PIVOT_BUDGET)
         .with_presolve(lp::LpPresolve::Auto)
+        .with_method(lp_method)
         .with_cancel(cancel.clone());
 
     let timed = runner::run_with_timeout(timeout, &cancel, || solver.solve_with(&lp_opts));

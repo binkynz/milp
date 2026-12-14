@@ -604,3 +604,89 @@ fn pure_lps_through_the_mip_entry_point_keep_options_and_outcome_semantics() {
         Err(outcome::SolveError::InvalidWarmStart { .. })
     ));
 }
+
+#[test]
+fn lp_solver_primal_and_auto_match_exact_rational_optima_infeasible_and_unbounded() {
+    // 1. Exact non-dyadic rational optimum parity between Dual, Primal, and Auto:
+    //    max 4x + 5y s.t. 3x + 2y <= 12, x + 3y <= 9, x, y >= 0 -> x = 18/7, y = 15/7, obj = 21.
+    let make_lp = || {
+        let mut lp_m = lp::LpModel::new();
+        let x = lp_m.real_var(0.0..).unwrap();
+        let y = lp_m.real_var(0.0..).unwrap();
+        let r0 = lp_m.add_le([(x, 3), (y, 2)], 12).unwrap();
+        let r1 = lp_m.add_le([(x, 1), (y, 3)], 9).unwrap();
+        lp_m.set_objective(model::Sense::Maximize, [(x, 4), (y, 5)])
+            .unwrap();
+        (lp_m.build().unwrap(), x, y, r0, r1)
+    };
+
+    let (mut dual_solver, _, _, dr0, dr1) = make_lp();
+    let dual_sol = dual_solver
+        .solve_with(&lp::LpOptions::new().with_method(lp::LpMethod::Dual))
+        .unwrap();
+    let (mut primal_solver, x, y, r0, r1) = make_lp();
+    let primal_sol = primal_solver
+        .solve_with(&lp::LpOptions::new().with_method(lp::LpMethod::Primal))
+        .unwrap();
+    assert_eq!(dual_sol.status(), lp::Status::Optimal);
+    assert_eq!(primal_sol.status(), lp::Status::Optimal);
+    assert_eq!(primal_sol.objective(), dual_sol.objective());
+    assert_eq!(primal_sol.primals(), dual_sol.primals());
+    assert_eq!(primal_sol.dual(r0), dual_sol.dual(dr0));
+    assert_eq!(primal_sol.dual(r1), dual_sol.dual(dr1));
+
+    // Warm objective flip + warm tightening through LpMethod::Auto matches fresh Dual exact optimum.
+    primal_solver
+        .replace_objective(model::Sense::Minimize, 2 * x + y)
+        .unwrap();
+    primal_solver.add_ge([(x, 1), (y, 1)], 2).unwrap();
+    let auto_sol = primal_solver
+        .solve_with(&lp::LpOptions::new().with_method(lp::LpMethod::Auto))
+        .unwrap();
+    assert_eq!(auto_sol.status(), lp::Status::Optimal);
+    assert_eq!(
+        auto_sol.objective(),
+        Some(&exact::Rational::from(2)),
+        "expected min 2x + y = 2 at (0, 2)"
+    );
+
+    // 2. Exact Farkas infeasibility proof via Primal.
+    let mut inf_m = lp::LpModel::new();
+    let u = inf_m.real_var(0.0..=1.0).unwrap();
+    let v = inf_m.real_var(0.0..=1.0).unwrap();
+    let w = inf_m.real_var(0.0..=1.0).unwrap();
+    inf_m.add_ge([(u, 1), (v, 1)], 2).unwrap();
+    inf_m.add_le([(u, 1), (v, 1), (w, -1)], 0).unwrap();
+    inf_m
+        .set_objective(model::Sense::Minimize, [(u, 1), (v, 1), (w, 1)])
+        .unwrap();
+    let inf_sol = inf_m
+        .build()
+        .unwrap()
+        .solve_with(&lp::LpOptions::new().with_method(lp::LpMethod::Primal))
+        .unwrap();
+    assert_eq!(inf_sol.status(), lp::Status::Infeasible);
+    assert!(inf_sol.farkas().is_some());
+
+    // 3. Half-steered and doubly-steered unbounded LPs produce exact Unbounded + LpRay under Primal.
+    for full_free in [false, true] {
+        let mut ub_m = lp::LpModel::new();
+        let rx = if full_free {
+            ub_m.real_var(..).unwrap()
+        } else {
+            ub_m.real_var(0.0..).unwrap()
+        };
+        let ry = ub_m.real_var(0.0..=5.0).unwrap();
+        ub_m.add_ge([(rx, 1), (ry, -1)], 0).unwrap();
+        ub_m.set_objective(model::Sense::Minimize, [(rx, -1), (ry, 1)])
+            .unwrap();
+        let ub_sol = ub_m
+            .build()
+            .unwrap()
+            .solve_with(&lp::LpOptions::new().with_method(lp::LpMethod::Primal))
+            .unwrap();
+        assert_eq!(ub_sol.status(), lp::Status::Unbounded);
+        let ray = ub_sol.ray().expect("expected exact unbounded ray");
+        assert!(ray.step(rx) > 0);
+    }
+}

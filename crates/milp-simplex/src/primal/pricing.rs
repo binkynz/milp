@@ -19,16 +19,7 @@ use crate::primal::ratio;
 use crate::session::basis::crossover;
 use crate::sparse::bitmap;
 use crate::state::{self, partition};
-use crate::{scale, session, slot};
-
-/// Pricing strategy selector used internally by primal pricing (`Auto` adaptive PSE/Devex).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum PricingMode {
-    #[default]
-    Auto,
-    SteepestEdge,
-    Devex,
-}
+use crate::{policy, scale, session, slot};
 
 /// Bounded shortlist cache size kept warm across cyclic partial pricing slices.
 const SHORTLIST_CAP: usize = 32;
@@ -134,7 +125,7 @@ pub(crate) struct PickEnv<'a> {
 /// Primal edge-weight table, Devex reference bitmap, shortlist cache, and deterministic cyclic cursor.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Pricing {
-    mode: PricingMode,
+    mode: policy::PrimalPricing,
     crossover: crossover::Crossover<PricingArm>,
     weights: index::Vec<slot::Var, f64>,
     ref_set: bitmap::Bitmap,
@@ -158,10 +149,12 @@ impl Pricing {
         margin_den: 5,
     };
 
-    pub(crate) fn new(vars: u32, mode: PricingMode) -> Pricing {
+    pub(crate) fn new(vars: u32, mode: policy::PrimalPricing) -> Pricing {
         let initial = match mode {
-            PricingMode::Auto | PricingMode::SteepestEdge => PricingArm::SteepestEdge,
-            PricingMode::Devex => PricingArm::Devex,
+            policy::PrimalPricing::Auto | policy::PrimalPricing::SteepestEdge => {
+                PricingArm::SteepestEdge
+            }
+            policy::PrimalPricing::Devex => PricingArm::Devex,
         };
         let mut weights = index::Vec::new();
         weights.fill(vars, WEIGHT_FLOOR);
@@ -192,9 +185,9 @@ impl Pricing {
 
     pub(crate) fn arm(&self) -> PricingArm {
         match self.mode {
-            PricingMode::SteepestEdge => PricingArm::SteepestEdge,
-            PricingMode::Devex => PricingArm::Devex,
-            PricingMode::Auto => self.crossover.active(),
+            policy::PrimalPricing::SteepestEdge => PricingArm::SteepestEdge,
+            policy::PrimalPricing::Devex => PricingArm::Devex,
+            policy::PrimalPricing::Auto => self.crossover.active(),
         }
     }
 
@@ -466,7 +459,7 @@ impl Pricing {
             .saturating_add(self.update_ops)
             .saturating_sub(pivot_work_before)
             .max(1);
-        if self.mode == PricingMode::Auto {
+        if self.mode == policy::PrimalPricing::Auto {
             let next_arm = self.crossover.observe_arm(
                 arm,
                 crossover::Observation {
@@ -777,7 +770,7 @@ mod tests {
         let mut bs = basis::Basis::new(&scaling, policy::SimplexPolicy::default());
         let mut cnt = counter::Counters::default();
         let vars = st.partition().vars();
-        let mut pr = pricing::Pricing::new(vars, pricing::PricingMode::SteepestEdge);
+        let mut pr = pricing::Pricing::new(vars, policy::PrimalPricing::SteepestEdge);
         let mut adapter = acceptance::PricingAdapter::new(&mut pr, vars);
         assert!(
             bs.refactor(&mut st, &scaling, &mut cnt, &mut adapter, None, None)
@@ -885,7 +878,7 @@ mod tests {
         let mut bs = basis::Basis::new(&scaling, policy::SimplexPolicy::default());
         let mut cnt = counter::Counters::default();
         let vars = st.partition().vars();
-        let mut devex = pricing::Pricing::new(vars, pricing::PricingMode::Devex);
+        let mut devex = pricing::Pricing::new(vars, policy::PrimalPricing::Devex);
         let mut adapter = acceptance::PricingAdapter::new(&mut devex, vars);
         assert!(
             bs.refactor(&mut st, &scaling, &mut cnt, &mut adapter, None, None)

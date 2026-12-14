@@ -45,7 +45,7 @@ impl<'e> View<'e> {
     /// steering stand-in without confirming primal feasibility.
     #[must_use]
     pub fn vertex_confirmation(&self) -> VertexConfirmation {
-        self.engine.dual().vertex_confirmation()
+        self.engine.last_vertex_confirmation()
     }
 
     /// Returns the active objective value at the primal iterate in floating point (steering only).

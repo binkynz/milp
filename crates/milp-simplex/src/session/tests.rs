@@ -6082,3 +6082,403 @@ pub(super) mod whole_weights {
         assert_eq!(third.position, pos(2));
     }
 }
+
+mod primal_continuity {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    use milp_core::clock;
+
+    use crate::model::{builder, column, fixture, row};
+    use crate::policy;
+    use crate::session;
+    use crate::solve;
+
+    fn splitmix64(mut x: u64) -> u64 {
+        x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        x ^ (x >> 31)
+    }
+
+    fn sparse_structured_lp(
+        rows: u32,
+        cols: u32,
+        degen_k: u32,
+        seed: u64,
+    ) -> Arc<crate::model::Model> {
+        let mut b = builder::Builder::new();
+        let total_cols = cols.saturating_add(degen_k);
+        let mut col_ids = Vec::with_capacity(total_cols as usize);
+        let mut x_ref = Vec::with_capacity(total_cols as usize);
+        for j in 0..total_cols {
+            let cid = b.column(fixture::bounds(0, 10)).unwrap();
+            col_ids.push(cid);
+            let val = if j < cols {
+                1 + i64::try_from(splitmix64(seed ^ u64::from(j)) % 4).unwrap_or(1)
+            } else {
+                0
+            };
+            x_ref.push(val);
+        }
+
+        // Track column 0 terms so degenerate duplicates clone exact coefficients.
+        let mut col0_rows = BTreeMap::new();
+        for i in 0..rows {
+            let mut row_map: BTreeMap<column::Id, i64> = BTreeMap::new();
+            let anchor = (i.saturating_mul(7)) % cols;
+            for t in 0..4_u32 {
+                let col_idx = (anchor + t.saturating_mul(13) + (i / 3)) % cols;
+                let h = splitmix64(seed ^ (u64::from(i) << 16) ^ u64::from(col_idx) ^ u64::from(t));
+                let mag = 1 + i64::try_from(h % 3).unwrap_or(1);
+                let coeff = if (h >> 8) & 1 == 0 { mag } else { -mag };
+                if let Some(&cid) = col_ids.get(col_idx as usize) {
+                    row_map.entry(cid).or_insert(coeff);
+                    if col_idx == 0 {
+                        col0_rows.entry(i).or_insert(coeff);
+                    }
+                }
+            }
+            if row_map.is_empty()
+                && let Some(&cid) = col_ids.first()
+            {
+                row_map.insert(cid, 1);
+                col0_rows.entry(i).or_insert(1);
+            }
+            if degen_k > 0
+                && let Some(&c0_val) = col0_rows.get(&i)
+            {
+                for dup in 0..degen_k {
+                    if let Some(&cid) = col_ids.get(cols.saturating_add(dup) as usize) {
+                        row_map.insert(cid, c0_val);
+                    }
+                }
+            }
+            let rhs: i64 = row_map
+                .iter()
+                .map(|(cid, &c)| {
+                    let slot = usize::try_from(cid.get()).unwrap_or(0);
+                    c * x_ref.get(slot).copied().unwrap_or(0)
+                })
+                .sum();
+            let range = match i % 3 {
+                0 => row::Range::AtLeast(rhs),
+                1 => row::Range::AtMost(rhs),
+                _ => row::Range::Equal(rhs),
+            };
+            b.row(fixture::terms(row_map), range).unwrap();
+        }
+
+        let mut obj = Vec::with_capacity(total_cols as usize);
+        let c0_cost = {
+            let h = splitmix64(seed ^ 0xA5A5_5A5A);
+            let mag = 1 + i64::try_from(h % 7).unwrap_or(1);
+            if (h >> 12) & 1 == 0 { mag } else { -mag }
+        };
+        for j in 0..total_cols {
+            let cid = col_ids.get(j as usize).copied().unwrap();
+            let cost = if j == 0 || j >= cols {
+                c0_cost
+            } else {
+                let h = splitmix64(seed ^ 0x5555_AAAA ^ u64::from(j));
+                let mag = 1 + i64::try_from(h % 7).unwrap_or(1);
+                if (h >> 12) & 1 == 0 { mag } else { -mag }
+            };
+            obj.push((cid, cost));
+        }
+        let (b, _) = b.objective(fixture::terms(obj)).unwrap();
+        Arc::new(b.build())
+    }
+
+    fn primal_policy(
+        pricing: policy::PrimalPricing,
+        pert: policy::Perturbation,
+    ) -> policy::SimplexPolicy {
+        policy::SimplexPolicy {
+            method: policy::Method::Primal,
+            primal_pricing: pricing,
+            perturbation: policy::PerturbationPolicy {
+                mode: pert,
+                ..policy::PerturbationPolicy::default()
+            },
+            ..policy::SimplexPolicy::default()
+        }
+    }
+
+    #[test]
+    fn parametric_continuity_ladder_primal_matches_dual_across_shapes_degen_and_pricing() {
+        let req = solve::Request {
+            budget: solve::Budget::new(solve::Pivots::new(200_000)),
+            cutoff: None,
+            bound: solve::Bound::Each,
+        };
+        // Wide, square, tall, and large sparse geometries + pricing modes.
+        let shapes = [
+            (4_u32, 8_u32, 0_u32, policy::PrimalPricing::Auto),
+            (64, 128, 0, policy::PrimalPricing::SteepestEdge),
+            (64, 64, 0, policy::PrimalPricing::Devex),
+            (64, 16, 0, policy::PrimalPricing::Auto),
+            (512, 1024, 0, policy::PrimalPricing::Auto),
+        ];
+        for (idx, &(rows, cols, k, pricing)) in shapes.iter().enumerate() {
+            let model =
+                sparse_structured_lp(rows, cols, k, 0x1000 + u64::try_from(idx).unwrap_or(0));
+            let mut dual_sess =
+                session::Session::new(Arc::clone(&model), policy::SimplexPolicy::default());
+            let mut primal_sess = session::Session::new(
+                Arc::clone(&model),
+                primal_policy(pricing, policy::Perturbation::Auto),
+            );
+
+            let dual_val = match dual_sess.solve(req).unwrap() {
+                solve::Outcome::Optimal(view) => {
+                    assert_eq!(
+                        view.vertex_confirmation(),
+                        solve::solution::VertexConfirmation::Confirmed
+                    );
+                    view.safe().unwrap().unwrap().value().approximate()
+                }
+                other => panic!("dual failed on ({rows}, {cols}): {other:?}"),
+            };
+            let primal_val = match primal_sess.solve(req).unwrap() {
+                solve::Outcome::Optimal(view) => {
+                    assert_eq!(
+                        view.vertex_confirmation(),
+                        solve::solution::VertexConfirmation::Confirmed
+                    );
+                    view.safe().unwrap().unwrap().value().approximate()
+                }
+                other => panic!("primal failed on ({rows}, {cols}, {pricing:?}): {other:?}"),
+            };
+            assert!(
+                (primal_val - dual_val).abs() <= 1e-8 * (1.0 + dual_val.abs()),
+                "objective mismatch on ({rows}, {cols}, {pricing:?}): primal={primal_val}, dual={dual_val}"
+            );
+        }
+
+        // Degeneracy multiplicity ladder k in [0, 1, 4, 16] with Perturbation::{Auto, On}.
+        for k in [0_u32, 1, 4, 16] {
+            for (pricing, pert) in [
+                (
+                    policy::PrimalPricing::SteepestEdge,
+                    policy::Perturbation::Auto,
+                ),
+                (policy::PrimalPricing::Devex, policy::Perturbation::On),
+                (policy::PrimalPricing::Auto, policy::Perturbation::Auto),
+            ] {
+                let model = sparse_structured_lp(32, 32, k, 0x2000 + u64::from(k));
+                let mut dual_sess =
+                    session::Session::new(Arc::clone(&model), policy::SimplexPolicy::default());
+                let mut primal_sess =
+                    session::Session::new(Arc::clone(&model), primal_policy(pricing, pert));
+
+                let solve::Outcome::Optimal(dv) = dual_sess.solve(req).unwrap() else {
+                    panic!("dual failed for k={k}");
+                };
+                let dual_safe = dv.safe().unwrap().unwrap().value().approximate();
+                let solve::Outcome::Optimal(pv) = primal_sess.solve(req).unwrap() else {
+                    panic!("primal failed for k={k}, pricing={pricing:?}, pert={pert:?}");
+                };
+                let primal_safe = pv.safe().unwrap().unwrap().value().approximate();
+                assert!(
+                    (primal_safe - dual_safe).abs() <= 1e-8 * (1.0 + dual_safe.abs()),
+                    "k={k}, {pricing:?}: primal={primal_safe}, dual={dual_safe}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn primal_chunked_quantized_cap_matches_single_shot_bit_identically() {
+        let model = sparse_structured_lp(32, 48, 4, 0xBEEF);
+        let settings = primal_policy(policy::PrimalPricing::Auto, policy::Perturbation::Auto);
+
+        let mut single = session::Session::new(Arc::clone(&model), settings);
+        let single_out = single
+            .solve(solve::Request {
+                budget: solve::Budget::new(solve::Pivots::new(200_000)),
+                cutoff: None,
+                bound: solve::Bound::Each,
+            })
+            .unwrap();
+        let single_safe = match single_out {
+            solve::Outcome::Optimal(v) => v.safe().unwrap().unwrap().value(),
+            other => panic!("single solve failed: {other:?}"),
+        };
+
+        let mut chunked = session::Session::new(Arc::clone(&model), settings);
+        let mut chunks = 0_u32;
+        let chunk_safe = loop {
+            chunks = chunks.saturating_add(1);
+            assert!(chunks < 50_000, "chunk loop exceeded bound");
+            match chunked
+                .solve(solve::Request {
+                    budget: solve::Budget::new(solve::Pivots::new(200_000))
+                        .with_work(clock::QuantizedCap::from_ticks(1)),
+                    cutoff: None,
+                    bound: solve::Bound::Each,
+                })
+                .unwrap()
+            {
+                solve::Outcome::Optimal(v) => break v.safe().unwrap().unwrap().value(),
+                solve::Outcome::Unsolved(solve::Unsolved {
+                    cause: solve::Cause::Budget,
+                    ..
+                }) => continue,
+                other => panic!("unexpected chunk exit: {other:?}"),
+            }
+        };
+        assert!(
+            chunks > 1,
+            "expected multi-chunk splitting under 1-tick cap"
+        );
+        assert_eq!(chunk_safe, single_safe);
+        assert_eq!(chunked.counters().pivots, single.counters().pivots);
+        assert_eq!(
+            chunked.state().primal().values(),
+            single.state().primal().values()
+        );
+        assert_eq!(chunked.state().price().y(), single.state().price().y());
+    }
+
+    #[test]
+    fn primal_farkas_steered_unbounded_rays_and_cancellation() {
+        // 1. Farkas infeasibility via Session::solve with Method::Primal.
+        let base_contradictory = super::contradictory();
+        let model_inf = Arc::new(base_contradictory.model().clone());
+        let mut pr_inf = session::Session::new(
+            Arc::clone(&model_inf),
+            primal_policy(policy::PrimalPricing::Auto, policy::Perturbation::Auto),
+        );
+        let out_inf = pr_inf.solve(super::request(None)).unwrap();
+        let solve::Outcome::Infeasible(farkas) = out_inf else {
+            panic!("expected primal Infeasible");
+        };
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        assert!(pr_inf.verify_with_clock(&farkas, &mut clk).unwrap());
+
+        // 2. Half-steered and double-steered unbounded LPs settle on SteeredSurrogate with ray candidates.
+        for both_steered in [false, true] {
+            let mut b = builder::Builder::new();
+            let steering = if both_steered {
+                column::Steering::BOTH
+            } else {
+                column::Steering::of(column::SideRole::Owned, column::SideRole::Steering)
+            };
+            let bounds = if both_steered {
+                column::Bounds::new(-1_000_000_000, 1_000_000_000).unwrap()
+            } else {
+                column::Bounds::new(0, 1_000_000_000).unwrap()
+            };
+            let x0 = b.steered(bounds, steering).unwrap();
+            let x1 = b.column(fixture::bounds(0, 10)).unwrap();
+            b.row(fixture::terms([(x0, 1), (x1, -1)]), row::Range::AtLeast(0))
+                .unwrap();
+            let (b, _) = b.objective(fixture::terms([(x0, -1), (x1, 1)])).unwrap();
+            let m = Arc::new(b.build());
+            let mut sess = session::Session::new(
+                m,
+                primal_policy(policy::PrimalPricing::Auto, policy::Perturbation::Auto),
+            );
+            let solve::Outcome::Optimal(view) = sess.solve(super::request(None)).unwrap() else {
+                panic!("expected Optimal (steered) for both_steered={both_steered}");
+            };
+            assert!(
+                view.ray_candidates().next().is_some()
+                    || view.row_ray_candidates().next().is_some(),
+                "expected outward steering ray candidate for both_steered={both_steered} (conf={:?})",
+                view.vertex_confirmation()
+            );
+        }
+
+        // 3. Cooperative cancellation followed by uncancelled resume solves cleanly.
+        let model_res = sparse_structured_lp(24, 36, 2, 0xCAFE);
+        let mut sess_cancel = session::Session::new(
+            Arc::clone(&model_res),
+            primal_policy(policy::PrimalPricing::Auto, policy::Perturbation::Auto),
+        );
+        let flag = AtomicBool::new(true);
+        let canceled = sess_cancel
+            .solve_with_cancel(super::request(None), Some(&flag))
+            .unwrap();
+        assert!(matches!(
+            canceled,
+            solve::Outcome::Unsolved(solve::Unsolved {
+                cause: solve::Cause::Cancelled,
+                bound: None
+            })
+        ));
+        let resumed = sess_cancel.solve(super::request(None)).unwrap();
+        assert!(matches!(resumed, solve::Outcome::Optimal(_)));
+    }
+
+    #[test]
+    fn method_auto_warm_dispatches_and_session_lifecycle_preserve_soundness() {
+        let model = sparse_structured_lp(12, 16, 0, 0xFACE);
+        let auto_policy = policy::SimplexPolicy {
+            method: policy::Method::Auto,
+            warm_method: policy::WarmMethod::Strict,
+            ..policy::SimplexPolicy::default()
+        };
+        let mut sess = session::Session::new(Arc::clone(&model), auto_policy);
+        let opt1 = match sess.solve(super::request(None)).unwrap() {
+            solve::Outcome::Optimal(v) => v.safe().unwrap().unwrap().value(),
+            other => panic!("auto initial solve failed: {other:?}"),
+        };
+        let _ = opt1;
+
+        // Warm objective change preserves primal feasibility -> Method::Auto selects Primal!
+        let neg_obj = fixture::terms(
+            (0..model.columns()).map(|c| (column::Id::new(c), if c % 2 == 0 { -2 } else { 3 })),
+        );
+        sess.replace_objective(neg_obj).unwrap();
+        let opt2 = match sess.solve(super::request(None)).unwrap() {
+            solve::Outcome::Optimal(v) => v.safe().unwrap().unwrap().value().approximate(),
+            other => panic!("auto post-replace_objective failed: {other:?}"),
+        };
+        assert_eq!(sess.last_engine(), session::ActiveEngine::Primal);
+        let mut cold_check = session::Session::new(
+            Arc::new(sess.model().clone()),
+            policy::SimplexPolicy::default(),
+        );
+        let cold_val = match cold_check.solve(super::request(None)).unwrap() {
+            solve::Outcome::Optimal(v) => v.safe().unwrap().unwrap().value().approximate(),
+            other => panic!("cold dual check failed: {other:?}"),
+        };
+        assert!((opt2 - cold_val).abs() <= 1e-8 * (1.0 + cold_val.abs()));
+
+        // Hold & resume under Primal / Auto, then tighten active bound -> selects Dual!
+        let mark = sess.mark();
+        let hold = sess.hold();
+        let col0 = column::Id::new(0);
+        let cur_b = sess.bounds(crate::bound::Target::Column(col0)).unwrap();
+        if cur_b.upper() > cur_b.lower() {
+            let val_x0 = match sess.iterate() {
+                Some(it) => it.value(col0).unwrap_or(0.0),
+                None => 0.0,
+            };
+            let tight_target = if val_x0 > (cur_b.lower() as f64) + 0.5 {
+                (crate::bound::Side::Upper, cur_b.lower())
+            } else {
+                (crate::bound::Side::Lower, cur_b.upper())
+            };
+            let _ = sess.tighten(col0, tight_target.0, tight_target.1).unwrap();
+            let _ = sess.solve(super::request(None)).unwrap();
+            assert_eq!(sess.last_engine(), session::ActiveEngine::Dual);
+        }
+        sess.undo(mark).unwrap();
+        sess.resume(&hold).unwrap();
+        let snap = sess.basis(session::basis::Weights::Drop);
+        sess.load(&snap).unwrap();
+        sess.renew(mark, &snap).unwrap();
+        let rebuilt = sess.rebuild(&[], session::basis::Weights::Drop).unwrap();
+        let (mut rebuilt_sess, _) = rebuilt.into_parts();
+        rebuilt_sess.set_method(policy::Method::Primal);
+        let opt_rebuilt = match rebuilt_sess.solve(super::request(None)).unwrap() {
+            solve::Outcome::Optimal(v) => v.safe().unwrap().unwrap().value().approximate(),
+            other => panic!("primal rebuilt solve failed: {other:?}"),
+        };
+        assert!((opt_rebuilt - cold_val).abs() <= 1e-8 * (1.0 + cold_val.abs()));
+    }
+}

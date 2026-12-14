@@ -1391,5 +1391,6 @@ mod tests {
             p2.search.lex_hold.unsettled_exact,
             mip_policy::UnsettledExactMode::Stop
         );
+        assert_eq!(derived.simplex.method, super::simplex_policy::Method::Dual);
     }
 }

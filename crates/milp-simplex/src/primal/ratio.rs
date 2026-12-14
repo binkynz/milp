@@ -341,7 +341,7 @@ pub(crate) fn choose_phase1(
             a.t.total_cmp(&b.t)
                 .then_with(|| a.position.slot().cmp(&b.position.slot()))
         });
-        let log_k = (usize::BITS - k.leading_zeros()) as u64;
+        let log_k = u64::from(usize::BITS - k.leading_zeros());
         scan_ops = scan_ops.saturating_add((k as u64).saturating_mul(log_k.max(1)));
     }
 
@@ -820,7 +820,7 @@ mod tests {
         let mut bs = basis::Basis::new(&scaling, policy::SimplexPolicy::default());
         let mut cnt = counter::Counters::default();
         let mut dummy_pricing =
-            pricing::Pricing::new(st.partition().vars(), pricing::PricingMode::Auto);
+            pricing::Pricing::new(st.partition().vars(), policy::PrimalPricing::Auto);
         let mut adapter =
             acceptance::PricingAdapter::new(&mut dummy_pricing, st.partition().vars());
         assert!(
@@ -893,7 +893,7 @@ mod tests {
         let mut bs = basis::Basis::new(&scaling, policy::SimplexPolicy::default());
         let mut cnt = counter::Counters::default();
         let mut dummy_pricing =
-            pricing::Pricing::new(st.partition().vars(), pricing::PricingMode::Auto);
+            pricing::Pricing::new(st.partition().vars(), policy::PrimalPricing::Auto);
         let mut adapter =
             acceptance::PricingAdapter::new(&mut dummy_pricing, st.partition().vars());
         assert!(

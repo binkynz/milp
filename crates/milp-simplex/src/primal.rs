@@ -71,6 +71,7 @@ pub(crate) struct Primal {
     previous_basis_fingerprint: state::partition::Fingerprint,
     rebuilds_since_polish: u32,
     copied: u64,
+    start_basis: dual::session::StartBasis,
     clocked_touched: counter::Touched,
     clocked_work: counter::ClockWorkDeltas,
     pivot_rejects: u32,
@@ -81,7 +82,7 @@ impl Primal {
         let total_vars = scaling.structurals().saturating_add(scaling.rows());
         Primal {
             phase: phase::PhaseState::new(scaling.rows()),
-            pricing: pricing::Pricing::new(total_vars, pricing::PricingMode::Auto),
+            pricing: pricing::Pricing::new(total_vars, settings.primal_pricing),
             expand: ratio::ExpandState::new(settings.numerical.feasibility.primal),
             ratio_scratch: ratio::RatioScratch::default(),
             perturbation: perturbation::Perturbation::new(settings.perturbation),
@@ -98,6 +99,7 @@ impl Primal {
             previous_basis_fingerprint: state::partition::Fingerprint::default(),
             rebuilds_since_polish: 0,
             copied: 0,
+            start_basis: dual::session::StartBasis::Slack,
             clocked_touched: counter::Touched::default(),
             clocked_work: counter::ClockWorkDeltas::default(),
             pivot_rejects: 0,
@@ -108,6 +110,27 @@ impl Primal {
         let total_vars = scaling.structurals().saturating_add(scaling.rows());
         self.phase.grow(scaling.rows());
         self.pricing.grow(total_vars);
+    }
+
+    pub(crate) fn invalidate_after_mutation(&mut self, scaling: &scale::Scaling) {
+        self.grow(scaling);
+        self.optimum = dual::Optimum::Lost;
+        self.phase.set_phase_ii();
+        let vars = scaling.structurals().saturating_add(scaling.rows());
+        self.pricing.invalidate_shortlist(vars);
+        self.pricing.mark_weights_for_reset();
+    }
+
+    pub(crate) fn mark_crashed(&mut self) {
+        self.start_basis = dual::session::StartBasis::Crashed;
+    }
+
+    pub(crate) fn clear_start_basis(&mut self) {
+        self.start_basis = dual::session::StartBasis::Slack;
+    }
+
+    pub(crate) fn start_basis(&self) -> dual::session::StartBasis {
+        self.start_basis
     }
 
     pub(crate) fn footprint(&self) -> u64 {
@@ -135,31 +158,10 @@ impl Primal {
         self.vertex_confirmation = held.vertex_confirmation;
         self.retry = held.retry;
         self.unscaled = held.unscaled;
-        self.pending_diagnostics = held.pending_diagnostics.clone();
+        self.pending_diagnostics = held.pending_diagnostics;
         self.held = held.held;
         self.optimum = held.optimum;
         self.bland_remaining = held.bland_remaining;
-    }
-
-    pub(crate) fn resumes_as(&self, other: &Primal) -> bool {
-        self.phase == other.phase
-            && self.pricing == other.pricing
-            && self.perturbation == other.perturbation
-            && (
-                self.debt,
-                self.strictness,
-                self.vertex_confirmation,
-                self.retry,
-                self.held,
-                self.optimum,
-            ) == (
-                other.debt,
-                other.strictness,
-                other.vertex_confirmation,
-                other.retry,
-                other.held,
-                other.optimum,
-            )
     }
 
     pub(crate) fn carry(&mut self, old: &Primal) {
@@ -200,24 +202,6 @@ impl Primal {
         self.retry.exponent().is_some()
     }
 
-    #[cfg(test)]
-    pub(crate) fn spend_retry(&mut self) {
-        self.retry = self.retry.spent();
-    }
-
-    #[cfg(test)]
-    pub(crate) fn debt(&self) -> iteration::Debt {
-        self.debt
-    }
-
-    pub(crate) fn pricing(&self) -> &pricing::Pricing {
-        &self.pricing
-    }
-
-    pub(crate) fn phase(&self) -> &phase::PhaseState {
-        &self.phase
-    }
-
     pub(crate) fn begin(&mut self, basis: &mut basis::Basis, pivots: solve::Pivots) {
         basis.begin();
         self.budget = basis::Budget::new(pivots, self.debt.settle());
@@ -254,7 +238,8 @@ impl Primal {
         if cancelled(env.cancel) {
             return Ok(dual::StartOutcome::Cancelled);
         }
-        if self.budget.poll_clock(clock) {
+        let _ = self.budget.poll_clock(clock);
+        if clock.is_frame_expired() {
             return Ok(dual::StartOutcome::Budget);
         }
 
@@ -275,7 +260,8 @@ impl Primal {
             };
             self.budget.charge(work);
             self.flush_touched_to_clock(basis, clock);
-            if self.budget.poll_clock(clock) {
+            let _ = self.budget.poll_clock(clock);
+            if clock.is_frame_expired() {
                 basis.distrust();
                 return Ok(dual::StartOutcome::Budget);
             }
@@ -302,7 +288,8 @@ impl Primal {
             }
         }
         self.flush_touched_to_clock(basis, clock);
-        if self.budget.poll_clock(clock) {
+        let _ = self.budget.poll_clock(clock);
+        if clock.is_frame_expired() {
             basis.distrust();
             return Ok(dual::StartOutcome::Budget);
         }
@@ -412,7 +399,8 @@ impl Primal {
         self.pricing.invalidate_shortlist(vars);
         self.perturbation.disable_for_polish();
         self.flush_touched_to_clock(basis, clock);
-        if self.budget.poll_clock(clock) {
+        let _ = self.budget.poll_clock(clock);
+        if clock.is_frame_expired() {
             return Ok(dual::StartOutcome::Budget);
         }
         let _ = env.model;
@@ -526,7 +514,11 @@ impl Primal {
         Ok(settled)
     }
 
-    fn flush_touched_to_clock(&mut self, basis: &mut basis::Basis, clock: &mut clock::DetClock) {
+    pub(crate) fn flush_touched_to_clock(
+        &mut self,
+        basis: &mut basis::Basis,
+        clock: &mut clock::DetClock,
+    ) {
         self.settle_copied(clock);
         let raw = basis.take_touched();
         let (scan_ops, upd_ops, _devex_resets) = self.pricing.take_work_ops();

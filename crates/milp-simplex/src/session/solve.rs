@@ -76,7 +76,7 @@ impl super::Session {
         clock: &mut clock::DetClock,
     ) -> Result<bool, cert::ConfirmationError> {
         self.confirm(cert.binding())?;
-        if self.dual().vertex_confirmation() != solve::solution::VertexConfirmation::Confirmed
+        if self.last_vertex_confirmation() != solve::solution::VertexConfirmation::Confirmed
             || cert.safe_bound().is_none()
         {
             return Ok(false);
@@ -134,7 +134,7 @@ impl super::Session {
         if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             let _ = frame.finish();
             self.history.continuation = run::Continuation::Fresh;
-            self.dual.conclude(dual::Optimum::Lost);
+            self.conclude_all(dual::Optimum::Lost);
             self.proofs.proof.unbind();
             return Ok(solve::Outcome::Unsolved(solve::Unsolved {
                 cause: solve::Cause::Cancelled,
@@ -142,9 +142,15 @@ impl super::Session {
             }));
         }
 
-        let (start_basis, before_pivots) = (self.dual.start_basis(), self.stats.counters.pivots);
+        let active = self.select_engine(frame.clock_mut())?;
+        self.last_engine = active;
+        let start_basis = match active {
+            super::ActiveEngine::Dual => self.dual.start_basis(),
+            super::ActiveEngine::Primal => self.primal.start_basis(),
+        };
+        let before_pivots = self.stats.counters.pivots;
         let fresh = self.history.continuation == run::Continuation::Fresh;
-        let mut ended = self.run_once(request, cancel, frame.clock_mut());
+        let mut ended = self.run_once_with(active, request, cancel, frame.clock_mut());
 
         let cancelled_pre_pivot = self.stats.counters.pivots == before_pivots
             && matches!(
@@ -156,6 +162,7 @@ impl super::Session {
             );
         if !cancelled_pre_pivot {
             self.dual.clear_start_basis();
+            self.primal.clear_start_basis();
         }
 
         // A crashed starting basis that fails LU factorization/residual before any pivot falls back
@@ -173,11 +180,20 @@ impl super::Session {
                 }))
             )
         {
-            self.dual
-                .flush_touched_to_clock(&mut self.basis, frame.clock_mut());
+            match active {
+                super::ActiveEngine::Dual => self
+                    .dual
+                    .flush_touched_to_clock(&mut self.basis, frame.clock_mut()),
+                super::ActiveEngine::Primal => self
+                    .primal
+                    .flush_touched_to_clock(&mut self.basis, frame.clock_mut()),
+            }
             self.tally();
             let (model, scaling) = (self.spec.problem.model(), self.spec.problem.scaling());
-            let renewed = state::State::renewed(model, scaling, &self.state)?;
+            let mut renewed = state::State::renewed(model, scaling, &self.state)?;
+            if self.spec.settings.method == crate::policy::Method::Primal {
+                renewed.reposition_for_primal_cold(model);
+            }
             self.proofs.proof.forget(&mut self.stats.counters);
             let path = self.stats.diagnostics.trace.path;
             self.stats.diagnostics.absorb(&self.proofs.proof.tallied());
@@ -185,16 +201,44 @@ impl super::Session {
             self.state = renewed;
             self.basis = shared_basis::Basis::new(scaling, self.spec.settings);
             self.dual = dual::Dual::new(scaling, self.spec.settings);
+            self.primal = crate::primal::Primal::new(scaling, self.spec.settings);
             self.proofs.proof = proof::Proof::new(model.rows(), model.columns());
             self.history.hot.forget();
             self.history.continuation = run::Continuation::Fresh;
-            ended = self.run_once(request, cancel, frame.clock_mut());
+            ended = self.run_once_with(active, request, cancel, frame.clock_mut());
+        }
+
+        // Under `Method::Auto`, retry once with the complementary engine if numerical trouble stopped
+        // the primary solve before exhausting budget/cancellation.
+        if self.spec.settings.method == crate::policy::Method::Auto
+            && matches!(
+                ended,
+                Ok(run::Ended::Unsolved(solve::Unsolved {
+                    cause: solve::Cause::Numerical(_),
+                    ..
+                }))
+            )
+            && !frame.clock_mut().is_frame_expired()
+        {
+            match active {
+                super::ActiveEngine::Dual => self
+                    .dual
+                    .flush_touched_to_clock(&mut self.basis, frame.clock_mut()),
+                super::ActiveEngine::Primal => self
+                    .primal
+                    .flush_touched_to_clock(&mut self.basis, frame.clock_mut()),
+            }
+            let complement = active.other();
+            self.last_engine = complement;
+            self.history.continuation = run::Continuation::Fresh;
+            self.basis.distrust();
+            ended = self.run_once_with(complement, request, cancel, frame.clock_mut());
         }
 
         self.history.continuation = ended
             .as_ref()
             .map_or(run::Continuation::Fresh, run::Continuation::after);
-        self.dual.conclude(match ended {
+        let optimum = match ended {
             Ok(run::Ended::Optimal) => dual::Optimum::Factored,
             Ok(run::Ended::Unsolved(solve::Unsolved {
                 cause: solve::Cause::Budget,
@@ -207,9 +251,21 @@ impl super::Session {
             Ok(run::Ended::Unsolved(_)) => dual::Optimum::Troubled,
             Ok(run::Ended::StartBudget) => dual::Optimum::Lost,
             _ => dual::Optimum::Lost,
-        });
-        self.dual
-            .flush_touched_to_clock(&mut self.basis, frame.clock_mut());
+        };
+        match self.last_engine {
+            super::ActiveEngine::Dual => {
+                self.dual.conclude(optimum);
+                self.primal.conclude(dual::Optimum::Lost);
+                self.dual
+                    .flush_touched_to_clock(&mut self.basis, frame.clock_mut());
+            }
+            super::ActiveEngine::Primal => {
+                self.primal.conclude(optimum);
+                self.dual.conclude(dual::Optimum::Lost);
+                self.primal
+                    .flush_touched_to_clock(&mut self.basis, frame.clock_mut());
+            }
+        }
         let upkeep = self.state.take_upkeep();
         if upkeep > 0 {
             frame
@@ -239,8 +295,9 @@ impl super::Session {
         })
     }
 
-    fn run_once(
+    fn run_once_with(
         &mut self,
+        active: super::ActiveEngine,
         request: solve::Request,
         cancel: Option<&AtomicBool>,
         clock: &mut clock::DetClock,
@@ -249,7 +306,7 @@ impl super::Session {
             &self.spec.problem,
             &mut self.state,
             &mut self.basis,
-            &mut self.dual,
+            (&mut self.dual, &mut self.primal, active),
             &mut self.proofs.proof,
             &mut self.stats.counters,
             cert::Binding::new(self.history.trail.mark(), self.history.version),
@@ -263,7 +320,7 @@ impl super::Session {
     pub fn tableau(&mut self) -> Option<tableau::Tableau<'_>> {
         let identity = self.history.trail.engine();
 
-        (self.dual.optimum() == dual::Optimum::Factored)
+        (self.last_optimum() == dual::Optimum::Factored)
             .then(|| tableau::Tableau::new(identity, self))
     }
 
@@ -273,7 +330,7 @@ impl super::Session {
     /// Reading through the returned view charges no work and does not disturb continuation.
     pub fn iterate(&self) -> Option<solution::Iterate<'_>> {
         matches!(
-            self.dual.optimum(),
+            self.last_optimum(),
             dual::Optimum::Factored | dual::Optimum::Stopped
         )
         .then(|| solution::Iterate::new(self))
@@ -318,7 +375,7 @@ impl super::Session {
         clock: &mut clock::DetClock,
     ) -> Result<Option<bound::Safe>, solve::Error> {
         if !matches!(
-            self.dual.optimum(),
+            self.last_optimum(),
             dual::Optimum::Stopped | dual::Optimum::Troubled
         ) {
             return Ok(None);
@@ -334,7 +391,7 @@ impl super::Session {
             clock,
         )?;
         let (value, held) =
-            shared_basis::verification::Held::better(current, self.dual.held(binding));
+            shared_basis::verification::Held::better(current, self.last_held(binding));
         if held {
             self.proofs.proof.unbind();
         }
@@ -369,7 +426,7 @@ impl super::Session {
         self.proofs.root.forget();
         let binding = self.binding();
         let (model, scaling) = (self.spec.problem.model(), self.spec.problem.scaling());
-        let evaluated = match self.dual.optimum() {
+        let evaluated = match self.last_optimum() {
             dual::Optimum::Factored => {
                 self.proofs
                     .proof
@@ -415,7 +472,7 @@ impl super::Session {
         since: super::trail::Mark,
     ) -> Result<Option<bound::deferred::Deferred>, solve::Error> {
         if !matches!(
-            self.dual.optimum(),
+            self.last_optimum(),
             dual::Optimum::Stopped | dual::Optimum::Troubled
         ) {
             return Ok(None);
@@ -523,8 +580,8 @@ impl super::Session {
         since: super::trail::Mark,
     ) -> Result<bound::deferred::Deferred, super::InvariantError> {
         let binding = self.binding();
-        let held = match self.dual.optimum() {
-            dual::Optimum::Stopped | dual::Optimum::Troubled => self.dual.held(binding),
+        let held = match self.last_optimum() {
+            dual::Optimum::Stopped | dual::Optimum::Troubled => self.last_held(binding),
             dual::Optimum::Factored | dual::Optimum::Lost => None,
         };
         bound::deferred::Deferred::capture(
@@ -545,9 +602,8 @@ pub(in crate::session) mod run {
 
     use crate::basis::{self as shared_basis, verification};
     use crate::bound::{self, evaluation, kernel::vertex, proof};
-    use crate::dual;
-    use crate::dual::iteration;
-    use crate::{cert, counter, solve, state};
+    use crate::dual::{self, iteration};
+    use crate::{cert, counter, primal, solve, state};
 
     // Whether the next solve picks up the iterations where the last one stopped. Only a solve that
     // ran out of its budget leaves them to pick up, and only until a box, row, objective or basis
@@ -569,13 +625,15 @@ pub(in crate::session) mod run {
         StartBudget,
     }
 
-    // One solve on the engine's parts: the dual simplex's exits, each turned into the next step
-    // until one ends the solve.
+    // One solve on the engine's parts: dual or primal simplex exits turned into next steps until
+    // one ends the solve.
     pub(super) struct Run<'e> {
         problem: &'e super::super::Problem,
         state: &'e mut state::State,
         basis: &'e mut shared_basis::Basis,
         dual: &'e mut dual::Dual,
+        primal: &'e mut primal::Primal,
+        active: super::super::ActiveEngine,
         proof: &'e mut proof::Proof,
         counters: &'e mut counter::Counters,
         binding: cert::Binding,
@@ -602,7 +660,11 @@ pub(in crate::session) mod run {
             problem: &'e super::super::Problem,
             state: &'e mut state::State,
             basis: &'e mut shared_basis::Basis,
-            dual: &'e mut dual::Dual,
+            (dual, primal, active): (
+                &'e mut dual::Dual,
+                &'e mut primal::Primal,
+                super::super::ActiveEngine,
+            ),
             proof: &'e mut proof::Proof,
             counters: &'e mut counter::Counters,
             binding: cert::Binding,
@@ -612,6 +674,8 @@ pub(in crate::session) mod run {
                 state,
                 basis,
                 dual,
+                primal,
+                active,
                 proof,
                 counters,
                 binding,
@@ -631,29 +695,52 @@ pub(in crate::session) mod run {
             self.counters.solved();
             self.proof.forget(self.counters);
             match continuation {
-                Continuation::Continuing => {
-                    self.dual.proceed(
+                Continuation::Continuing => match self.active {
+                    super::super::ActiveEngine::Dual => self.dual.proceed(
                         self.state,
                         self.counters,
                         request.budget.pivots,
                         request.cutoff,
-                    );
-                }
+                    ),
+                    super::super::ActiveEngine::Primal => {
+                        self.primal
+                            .proceed(self.state, self.counters, request.budget.pivots)
+                    }
+                },
                 Continuation::Fresh => {
-                    let cutoff = verification::Retry::scaled_cutoff(self.state, request.cutoff);
-                    self.dual.begin(self.basis, request.budget.pivots, cutoff);
-                    match self.dual.start(
-                        self.basis,
-                        self.state,
-                        scaling,
-                        self.counters,
-                        cancel,
-                        clock,
-                    )? {
+                    let start = match self.active {
+                        super::super::ActiveEngine::Dual => {
+                            let cutoff =
+                                verification::Retry::scaled_cutoff(self.state, request.cutoff);
+                            self.dual.begin(self.basis, request.budget.pivots, cutoff);
+                            self.dual.start(
+                                self.basis,
+                                self.state,
+                                scaling,
+                                self.counters,
+                                cancel,
+                                clock,
+                            )?
+                        }
+                        super::super::ActiveEngine::Primal => {
+                            self.primal.begin(self.basis, request.budget.pivots);
+                            self.primal.start(
+                                self.basis,
+                                self.state,
+                                primal::RunEnv {
+                                    model,
+                                    scaling,
+                                    counters: self.counters,
+                                    cancel,
+                                },
+                                clock,
+                            )?
+                        }
+                    };
+                    match start {
                         dual::StartOutcome::Started => {}
                         dual::StartOutcome::Cancelled => {
-                            self.dual
-                                .leave(self.basis, self.state, self.counters, None, clock);
+                            self.leave_engine(None, clock);
                             self.proof.unbind();
                             return Ok(Ended::Unsolved(solve::Unsolved {
                                 cause: solve::Cause::Cancelled,
@@ -661,8 +748,7 @@ pub(in crate::session) mod run {
                             }));
                         }
                         dual::StartOutcome::Budget => {
-                            self.dual
-                                .leave(self.basis, self.state, self.counters, None, clock);
+                            self.leave_engine(None, clock);
                             self.proof.unbind();
                             return Ok(Ended::StartBudget);
                         }
@@ -673,14 +759,27 @@ pub(in crate::session) mod run {
             // Every return leaves the active objective at the model's exponent, before the proof
             // reads the iterate.
             let cause = loop {
-                let exit = self.dual.iterate(
-                    self.basis,
-                    self.state,
-                    scaling,
-                    self.counters,
-                    cancel,
-                    clock,
-                )?;
+                let exit = match self.active {
+                    super::super::ActiveEngine::Dual => self.dual.iterate(
+                        self.basis,
+                        self.state,
+                        scaling,
+                        self.counters,
+                        cancel,
+                        clock,
+                    )?,
+                    super::super::ActiveEngine::Primal => self.primal.iterate(
+                        self.basis,
+                        self.state,
+                        primal::RunEnv {
+                            model,
+                            scaling,
+                            counters: self.counters,
+                            cancel,
+                        },
+                        clock,
+                    )?,
+                };
                 let step = self.step(exit, request.cutoff, cancel, clock)?;
                 let ending = match &step {
                     Step::Continue => continue,
@@ -694,8 +793,7 @@ pub(in crate::session) mod run {
                     Step::Infeasible(_) => Some(counter::diagnostics::Ending::Infeasible),
                     Step::Cutoff(_) => Some(counter::diagnostics::Ending::Cutoff),
                 };
-                self.dual
-                    .leave(self.basis, self.state, self.counters, ending, clock);
+                self.leave_engine(ending, clock);
                 match step {
                     Step::Continue => {}
                     Step::Stop(cause) => break cause,
@@ -732,8 +830,11 @@ pub(in crate::session) mod run {
                         policy,
                         clock,
                     )?;
-                    let (value, held) =
-                        verification::Held::better(current, self.dual.held(self.binding));
+                    let engine_held = match self.active {
+                        super::super::ActiveEngine::Dual => self.dual.held(self.binding),
+                        super::super::ActiveEngine::Primal => self.primal.held(self.binding),
+                    };
+                    let (value, held) = verification::Held::better(current, engine_held);
                     if held {
                         self.proof.unbind();
                     }
@@ -745,6 +846,23 @@ pub(in crate::session) mod run {
                 }
             };
             Ok(Ended::Unsolved(solve::Unsolved { cause, bound }))
+        }
+
+        fn leave_engine(
+            &mut self,
+            ending: Option<counter::diagnostics::Ending>,
+            clock: &mut clock::DetClock,
+        ) {
+            match self.active {
+                super::super::ActiveEngine::Dual => {
+                    self.dual
+                        .leave(self.basis, self.state, self.counters, ending, clock);
+                }
+                super::super::ActiveEngine::Primal => {
+                    self.primal
+                        .leave(self.basis, self.state, self.counters, ending, clock);
+                }
+            }
         }
 
         // A candidate ray proves infeasibility only once certified exactly, and a cutoff only once
@@ -759,54 +877,98 @@ pub(in crate::session) mod run {
             let (model, scaling) = (self.problem.model(), self.problem.scaling());
 
             Ok(match exit {
-                // A vertex exact arithmetic places outside a box sends the solve back to pivoting
-                // under the strict primal tolerance, once; then it is numerical trouble. A vertex
-                // that passes has its reduced costs checked in model units: a failure the scaled
-                // test could not see sends the solve on pivoting at a lower objective exponent,
-                // until it passes, the allowance is spent or no exponent is left. An LP whose
-                // checks pass keeps the path it always had.
                 iteration::Exit::Optimal => {
-                    let scope = self.dual.scope();
+                    let scope = match self.active {
+                        super::super::ActiveEngine::Dual => self.dual.scope(),
+                        super::super::ActiveEngine::Primal => self.primal.scope(),
+                    };
                     let fit =
                         self.proof
                             .confirm(model, scaling, self.state, self.counters, scope)?;
                     let settled = match fit {
                         vertex::Fit::Within => dual::session::Settlement::Settled,
-                        vertex::Fit::Outside => self.dual.unconfirmed(
-                            self.basis,
-                            model,
-                            self.state,
-                            scaling,
-                            self.counters,
-                            cancel,
-                        )?,
+                        vertex::Fit::Outside => match self.active {
+                            super::super::ActiveEngine::Dual => self.dual.unconfirmed(
+                                self.basis,
+                                model,
+                                self.state,
+                                scaling,
+                                self.counters,
+                                cancel,
+                            )?,
+                            super::super::ActiveEngine::Primal => self.primal.unconfirmed(
+                                self.basis,
+                                self.state,
+                                primal::RunEnv {
+                                    model,
+                                    scaling,
+                                    counters: self.counters,
+                                    cancel,
+                                },
+                            )?,
+                        },
                     };
                     match settled {
                         dual::session::Settlement::Settled => {
-                            match self.dual.check(self.basis, self.state, scaling)? {
+                            let ruling = match self.active {
+                                super::super::ActiveEngine::Dual => {
+                                    self.dual.check(self.basis, self.state, scaling)?
+                                }
+                                super::super::ActiveEngine::Primal => {
+                                    self.primal.check(self.basis, self.state, scaling)?
+                                }
+                            };
+                            match ruling {
                                 verification::Ruling::Optimal => Step::Optimal,
                                 verification::Ruling::Recheck => Step::Continue,
                                 verification::Ruling::Retry(exponent) => {
-                                    // The first rejected optimum's bound is kept: weak duality makes it
-                                    // a bound whatever the retry's pivots reach.
-                                    if !self.dual.retrying() {
+                                    let already_retrying = match self.active {
+                                        super::super::ActiveEngine::Dual => self.dual.retrying(),
+                                        super::super::ActiveEngine::Primal => {
+                                            self.primal.retrying()
+                                        }
+                                    };
+                                    if !already_retrying {
                                         let value = self.proof.leaving(
                                             model,
                                             scaling,
                                             self.state,
                                             self.counters,
                                         )?;
-                                        self.dual.hold(value.map(|value| {
+                                        let held = value.map(|value| {
                                             verification::Held::new(value, self.binding)
-                                        }));
+                                        });
+                                        match self.active {
+                                            super::super::ActiveEngine::Dual => {
+                                                self.dual.hold(held);
+                                            }
+                                            super::super::ActiveEngine::Primal => {
+                                                self.primal.hold(held);
+                                            }
+                                        }
                                     }
-                                    match self.dual.retry(
-                                        self.basis,
-                                        (self.state, scaling, self.counters),
-                                        exponent,
-                                        cutoff,
-                                        cancel,
-                                    )? {
+                                    let outcome = match self.active {
+                                        super::super::ActiveEngine::Dual => self.dual.retry(
+                                            self.basis,
+                                            (self.state, scaling, self.counters),
+                                            exponent,
+                                            cutoff,
+                                            cancel,
+                                        )?,
+                                        super::super::ActiveEngine::Primal => self.primal.retry(
+                                            self.basis,
+                                            self.state,
+                                            primal::RunEnv {
+                                                model,
+                                                scaling,
+                                                counters: self.counters,
+                                                cancel,
+                                            },
+                                            exponent,
+                                            clock,
+                                        )?,
+                                    };
+                                    match outcome {
                                         dual::StartOutcome::Started => Step::Continue,
                                         dual::StartOutcome::Budget => {
                                             Step::Stop(solve::Cause::Budget)
@@ -816,7 +978,7 @@ pub(in crate::session) mod run {
                                         }
                                     }
                                 }
-                                // Stopped here rather than in the dual simplex, so distrusted here.
+                                // Stopped here rather than in the solver loop, so distrusted here.
                                 verification::Ruling::Exhausted => {
                                     self.basis.distrust();
                                     Step::Stop(solve::Cause::Numerical(solve::Trouble::Dual))
@@ -865,16 +1027,20 @@ pub(in crate::session) mod run {
                     }
 
                     // A failed certificate sends the row back through the recovery ladder.
-                    let stop = self.dual.uncertified(
-                        self.basis,
-                        position,
-                        shared_basis::VerifyEnv {
-                            state: self.state,
-                            scaling,
-                            counters: self.counters,
-                            cancel,
-                        },
-                    )?;
+                    let env = shared_basis::VerifyEnv {
+                        state: self.state,
+                        scaling,
+                        counters: self.counters,
+                        cancel,
+                    };
+                    let stop = match self.active {
+                        super::super::ActiveEngine::Dual => {
+                            self.dual.uncertified(self.basis, position, env)?
+                        }
+                        super::super::ActiveEngine::Primal => {
+                            self.primal.uncertified(self.basis, position, env)?
+                        }
+                    };
                     stop.map_or(Step::Continue, Step::Stop)
                 }
             })

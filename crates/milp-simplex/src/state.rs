@@ -108,6 +108,46 @@ impl State {
         State::from_partition(model, scaling, partition, nonbasic)
     }
 
+    /// Moves unsteered finite nonbasic variables to the bound endpoint closer to `0` (`|l| <= |u|`),
+    /// leaving half-steered variables off their steering surrogate, for a primal-friendly cold start.
+    pub(crate) fn reposition_for_primal_cold(&mut self, model: &model::Model) {
+        let vars = self.partition.vars();
+        for slot in 0..vars {
+            let var = slot::Var::from_slot(slot);
+            if self.partition.is_basic(var).unwrap_or(true) {
+                continue;
+            }
+            let steering = if slot < model.columns() {
+                model
+                    .column_steering()
+                    .get(var)
+                    .copied()
+                    .unwrap_or(column::Steering::NONE)
+            } else {
+                let row = slot::Row::from_slot(slot.saturating_sub(model.columns()));
+                model
+                    .ranges()
+                    .get(row)
+                    .map_or(column::Steering::NONE, |c| c.steering())
+            };
+            if steering.any() {
+                continue;
+            }
+            let Ok(bounds) = self.domain.bounds(var) else {
+                continue;
+            };
+            let side = if bounds.lower().saturating_abs() <= bounds.upper().saturating_abs() {
+                partition::Status::Lower
+            } else {
+                partition::Status::Upper
+            };
+            let _ = self.partition.rest(var, side);
+        }
+        if self.nonbasic.refill(&self.partition).is_ok() {
+            let _ = self.nonbasic.take_upkeep();
+        }
+    }
+
     fn from_partition(
         model: &model::Model,
         scaling: &scale::Scaling,

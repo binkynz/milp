@@ -94,6 +94,19 @@ pub enum ScaleMode {
     None,
 }
 
+/// Simplex algorithm selector for Netlib runs (`--method`).
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub enum MethodMode {
+    /// Dual simplex solver (default).
+    #[default]
+    Dual,
+    /// Primal simplex solver.
+    Primal,
+    /// Automatic Dual/Primal selection.
+    Auto,
+}
+
 /// Benchmark subcommands under `milp-bench`.
 #[non_exhaustive]
 #[derive(Debug, Subcommand)]
@@ -164,6 +177,9 @@ pub struct RunExecArgs {
     /// LP matrix scaling mode for Netlib (`equilibrated` or `none`).
     #[arg(long, value_enum, default_value_t = ScaleMode::Equilibrated)]
     pub scale: ScaleMode,
+    /// LP simplex algorithm selector for Netlib (`dual`, `primal`, or `auto`).
+    #[arg(long, value_enum, default_value_t = MethodMode::Dual)]
+    pub method: MethodMode,
     /// Optional JSON settings file configuring solver options.
     #[arg(long)]
     pub settings: Option<PathBuf>,

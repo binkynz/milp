@@ -197,6 +197,19 @@ pub enum LpPresolve {
     Off,
 }
 
+/// Simplex algorithm family selector for [`LpOptions`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum LpMethod {
+    /// Dual simplex engine (default).
+    #[default]
+    Dual,
+    /// Primal simplex engine (piecewise-linear Phase I and edge-weighted Phase II).
+    Primal,
+    /// Automatic feasibility- and structure-aware switching between Dual and Primal.
+    Auto,
+}
+
 /// Optional deterministic controls passed to [`LpSolver::solve_with`].
 #[non_exhaustive]
 #[derive(Clone, Debug, Default)]
@@ -211,6 +224,8 @@ pub struct LpOptions {
     pub cancel: Option<exec::CancelToken>,
     /// Exact `i128` LP presolve mode on clean solves.
     pub presolve: LpPresolve,
+    /// Simplex algorithm family selector.
+    pub method: LpMethod,
     /// Perturbation seed override.
     pub seed: u64,
 }
@@ -254,6 +269,14 @@ impl LpOptions {
     #[must_use]
     pub const fn with_presolve(mut self, presolve: LpPresolve) -> Self {
         self.presolve = presolve;
+        self
+    }
+
+    /// Selects the simplex algorithm family ([`LpMethod::Dual`], [`LpMethod::Primal`], or
+    /// [`LpMethod::Auto`]).
+    #[must_use]
+    pub const fn with_method(mut self, method: LpMethod) -> Self {
+        self.method = method;
         self
     }
 }

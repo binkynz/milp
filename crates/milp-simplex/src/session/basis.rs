@@ -485,7 +485,7 @@ mod tests {
 pub mod hold {
     use crate::basis as shared_basis;
     use crate::session::{self, trail};
-    use crate::{dual, state};
+    use crate::{dual, primal, state};
 
     /// Receipt for the single hot-start slot saved by [`crate::session::Session::hold`].
     ///
@@ -537,6 +537,8 @@ pub mod hold {
         state: state::State,
         basis: shared_basis::Basis,
         dual: dual::Dual,
+        primal: primal::Primal,
+        last_engine: session::ActiveEngine,
     }
 
     impl Saved {
@@ -544,8 +546,16 @@ pub mod hold {
             state: state::State,
             basis: shared_basis::Basis,
             dual: dual::Dual,
+            primal: primal::Primal,
+            last_engine: session::ActiveEngine,
         ) -> Saved {
-            Saved { state, basis, dual }
+            Saved {
+                state,
+                basis,
+                dual,
+                primal,
+                last_engine,
+            }
         }
 
         pub(crate) fn state(&self) -> &state::State {
@@ -558,6 +568,14 @@ pub mod hold {
 
         pub(crate) fn dual(&self) -> &dual::Dual {
             &self.dual
+        }
+
+        pub(crate) fn primal(&self) -> &primal::Primal {
+            &self.primal
+        }
+
+        pub(crate) fn last_engine(&self) -> session::ActiveEngine {
+            self.last_engine
         }
     }
 
@@ -595,9 +613,17 @@ pub mod hold {
             state: &state::State,
             basis: &shared_basis::Basis,
             dual: &dual::Dual,
+            primal: &primal::Primal,
+            last_engine: session::ActiveEngine,
         ) -> Hold {
             self.sequence = self.sequence.following();
-            self.saved = Some(Saved::new(state.clone(), basis.clone(), dual.clone()));
+            self.saved = Some(Saved::new(
+                state.clone(),
+                basis.clone(),
+                dual.clone(),
+                primal.clone(),
+                last_engine,
+            ));
 
             Hold::new(mark, self.sequence)
         }
@@ -1306,8 +1332,8 @@ pub mod rebuilt {
                     problem,
                     old.state.clone(),
                     old.basis.clone(),
-                    old.dual.clone(),
-                    old.spec.settings,
+                    (old.dual.clone(), old.primal.clone()),
+                    (old.spec.settings, old.last_engine),
                 );
                 engine.history.continuation = old.history.continuation;
                 return Ok(Rebuilt {
@@ -1371,6 +1397,7 @@ pub mod rebuilt {
                 if weights == basis::Weights::Keep {
                     fresh.basis.carry(&old.basis);
                     fresh.dual.carry(&old.dual);
+                    fresh.primal.carry(&old.primal);
                 }
                 fresh.state.placement().restore(partition)?;
                 fresh.dual.load(

@@ -416,7 +416,7 @@ mod tests {
         let mut bs = basis::Basis::new(&scaling, policy::SimplexPolicy::default());
         let mut cnt = counter::Counters::default();
         let mut dummy_pricing =
-            pricing::Pricing::new(st.partition().vars(), pricing::PricingMode::Auto);
+            pricing::Pricing::new(st.partition().vars(), policy::PrimalPricing::Auto);
         let mut adapter =
             acceptance::PricingAdapter::new(&mut dummy_pricing, st.partition().vars());
         assert!(

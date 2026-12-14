@@ -32,6 +32,8 @@ pub struct CanaryRequest<'a> {
     pub threads: u16,
     /// Netlib scaling mode.
     pub scale: crate::ScaleMode,
+    /// Netlib simplex algorithm selector.
+    pub method: crate::MethodMode,
     /// Base solver options (with any `--settings` applied).
     pub options: options::Options,
     /// Optional wall-clock timeout per instance.
@@ -169,7 +171,13 @@ fn execute_canary_item(
     match item {
         CanaryTarget::Netlib(entry) => {
             let dir = req.netlib_data.unwrap_or_else(|| Path::new("."));
-            netlib::run_instance(entry, dir, req.scale, req.timeout, permutation)
+            netlib::run_instance(
+                entry,
+                dir,
+                (req.scale, req.method),
+                req.timeout,
+                permutation,
+            )
         }
         CanaryTarget::Miplib(entry) => {
             let dir = req.data.unwrap_or_else(|| Path::new("."));

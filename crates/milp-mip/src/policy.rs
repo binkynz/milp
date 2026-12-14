@@ -170,6 +170,20 @@ pub enum ScalingMode {
     Equilibrated,
 }
 
+/// Simplex algorithm family selected for LP relaxation subproblems.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum SimplexMethodMode {
+    /// Dual simplex solver (default).
+    #[default]
+    Dual,
+    /// Primal simplex solver.
+    Primal,
+    /// Automatic feasibility- and structure-aware Dual/Primal selection.
+    Auto,
+}
+
 /// Crash basis construction mode used when starting fresh LP solves.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -1012,6 +1026,8 @@ impl Default for CutsPolicy {
 pub struct LpBridgePolicy {
     /// Matrix scaling algorithm applied to LP relaxations.
     pub scaling: ScalingMode,
+    /// Simplex algorithm family selector for LP relaxations.
+    pub method: SimplexMethodMode,
     /// Initial basis crash heuristic mode.
     pub crash: CrashMode,
     /// LU basis refactorization cadence strategy.
@@ -1043,6 +1059,11 @@ impl LpBridgePolicy {
         simplex.scaling.mode = match self.scaling {
             ScalingMode::BoxRow => simplex_policy::Scaling::BoxRow,
             ScalingMode::Equilibrated => simplex_policy::Scaling::Equilibrated,
+        };
+        simplex.method = match self.method {
+            SimplexMethodMode::Dual => simplex_policy::Method::Dual,
+            SimplexMethodMode::Primal => simplex_policy::Method::Primal,
+            SimplexMethodMode::Auto => simplex_policy::Method::Auto,
         };
         simplex.crash = match self.crash {
             CrashMode::Off => simplex_policy::Crash::Off,
@@ -1085,6 +1106,7 @@ impl Default for LpBridgePolicy {
     fn default() -> Self {
         Self {
             scaling: ScalingMode::Equilibrated,
+            method: SimplexMethodMode::Dual,
             crash: CrashMode::Off,
             refactor: RefactorMode::Amortised,
             hypersparsity: Switch::On,
@@ -2108,6 +2130,7 @@ mod tests {
         );
         assert_eq!(simplex.bound, simplex_policy::BoundEvaluationPolicy::Direct);
         assert_eq!(simplex.scaling.mode, simplex_policy::Scaling::Equilibrated);
+        assert_eq!(simplex.method, simplex_policy::Method::Dual);
     }
 
     #[test]

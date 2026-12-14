@@ -208,6 +208,13 @@ impl LpSolver {
     /// objective cutoff, and cancellation token.
     pub fn solve_with(&mut self, opts: &lp::LpOptions) -> Result<lp::LpSolution, lp::LpError> {
         let cancel_atomic = opts.cancel.as_ref().map(|c| c.as_core().as_atomic());
+        let simplex_method = match opts.method {
+            lp::LpMethod::Dual => simplex_policy::Method::Dual,
+            lp::LpMethod::Primal => simplex_policy::Method::Primal,
+            lp::LpMethod::Auto => simplex_policy::Method::Auto,
+        };
+        self.policy.method = simplex_method;
+        self.session.set_method(simplex_method);
         let mut work_clock =
             clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
 
