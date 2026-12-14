@@ -1035,7 +1035,7 @@ pub(super) mod asked_batch {
         assert_eq!(fixed.dual().pricing().mode(), pricing::Mode::Dse);
 
         let mut barred = session::Session::new(Arc::clone(&model), adaptive);
-        barred.dual_mut().basis_mut().recall_devex();
+        barred.dual_mut().pricing_mut().recall_for_recovery();
         let barred_before = barred.crossover_snapshot();
         barred.restore_crossover(&devex_snap);
         assert_eq!(barred.crossover_snapshot(), barred_before);
@@ -1139,7 +1139,7 @@ pub(super) mod asked_batch {
 pub(super) mod carried {
     use std::sync::Arc;
 
-    use crate::dual::basis::trust;
+    use crate::basis::maintenance as trust;
     use crate::model::{
         column, objective, row, {builder, fixture},
     };
@@ -1204,7 +1204,7 @@ pub(super) mod carried {
     fn audited(engine: &mut session::Session) {
         let (state, scaling) = (&engine.state, engine.spec.problem.scaling());
 
-        engine.dual.basis_mut().audit(state, scaling).unwrap();
+        engine.basis.audit(state, scaling).unwrap();
     }
 
     // A child one bound away from a checked optimum: y and d stand, x_B follows the moved column
@@ -1335,7 +1335,7 @@ pub(super) mod carried {
                     > before.rebuilds.verification.possibly_optimal,
             );
             assert!(matches!(
-                engine.dual.basis_mut().trust().standing(),
+                engine.shared_basis().trust().standing(),
                 trust::Standing::Verified(drift) if !drift.reaches(tight.acceptance.drift)
             ));
         }
@@ -1356,10 +1356,11 @@ pub(super) mod carried {
         };
 
         let _ = engine.tighten(column, bound::Side::Upper, 0).unwrap();
-        engine.dual.begin(BUDGET.pivots, None);
+        engine.dual.begin(&mut engine.basis, BUDGET.pivots, None);
         engine
             .dual
             .start(
+                &mut engine.basis,
                 &mut engine.state,
                 engine.spec.problem.scaling(),
                 &mut engine.stats.counters,
@@ -1653,9 +1654,8 @@ pub(super) mod cut {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    use crate::basis::inverse;
     use crate::dual;
-    use crate::dual::basis::fault;
-    use crate::dual::basis::inverse;
     use crate::index::Key as _;
     use crate::model::{
         column, objective, row, {builder, fixture, generator},
@@ -2058,7 +2058,9 @@ pub(super) mod cut {
         let _ = unsolved(engine.solve(request(2)).unwrap());
         assert!(engine.dual.held(engine.binding()).is_some());
 
-        engine.dual.begin(solve::Pivots::new(1), None);
+        engine
+            .dual
+            .begin(&mut engine.basis, solve::Pivots::new(1), None);
         assert!(engine.dual.held(engine.binding()).is_none());
     }
 
@@ -2417,21 +2419,23 @@ pub(super) mod cut {
             bound: solve::Bound::Asked,
         };
         let _ = engine.solve(partial).unwrap();
-        assert_eq!(engine.dual().inverse().status(), inverse::Status::Factored);
+        assert_eq!(
+            engine.shared_basis().inverse().status(),
+            inverse::Status::Factored
+        );
 
         // Simulate cancellation occurring inside refactorisation after pivots already moved the
         // basis away from slack, followed by `solve_with_cancel`'s state-reset contract.
         let flag = AtomicBool::new(true);
         let scaling = engine.spec.problem.scaling().clone();
         let factorised = engine
-            .dual
-            .basis_mut()
+            .basis
             .inverse_mut()
             .refactor(&mut engine.state, &scaling, Some(&flag))
             .unwrap();
         assert_eq!(factorised, factor::Factorised::Cancelled);
         assert_eq!(
-            engine.dual().inverse().status(),
+            engine.shared_basis().inverse().status(),
             inverse::Status::Unfactored
         );
         engine.history.continuation = run::Continuation::Fresh;
@@ -2441,6 +2445,7 @@ pub(super) mod cut {
         let started = engine
             .dual
             .start(
+                &mut engine.basis,
                 &mut engine.state,
                 &scaling,
                 &mut engine.stats.counters,
@@ -2453,7 +2458,7 @@ pub(super) mod cut {
             .unwrap();
         assert_eq!(started, dual::StartOutcome::Cancelled);
         assert_eq!(
-            engine.dual().inverse().status(),
+            engine.shared_basis().inverse().status(),
             inverse::Status::Unfactored
         );
 
@@ -2463,7 +2468,10 @@ pub(super) mod cut {
             solve::Outcome::Optimal(view) => view.safe().unwrap().unwrap().value(),
             other => panic!("expected optimal after LU invalidation, got {other:?}"),
         };
-        assert_eq!(engine.dual().inverse().status(), inverse::Status::Factored);
+        assert_eq!(
+            engine.shared_basis().inverse().status(),
+            inverse::Status::Factored
+        );
         assert_eq!(recovered, expected_value);
     }
 
@@ -2539,11 +2547,10 @@ pub(super) mod cut {
         // preserved `StartBasis::Crashed` triggers the one-time fallback to slack and converges.
         flag.store(false, Ordering::Relaxed);
         crashed
-            .dual_mut()
-            .basis_mut()
+            .shared_basis_mut()
             .inverse_mut()
             .fault_mut()
-            .singular = fault::Singular { after: 0, count: 1 };
+            .singular = inverse::SingularFault { after: 0, count: 1 };
         let recovered_crashed = match crashed.solve(full_request()).unwrap() {
             solve::Outcome::Optimal(view) => view.safe().unwrap().unwrap().value(),
             other => panic!("expected slack fallback optimal, got {other:?}"),
@@ -2555,8 +2562,7 @@ pub(super) mod cut {
 pub(super) mod faults {
     use std::sync::Arc;
 
-    use crate::dual::basis::fault;
-    use crate::dual::basis::inverse;
+    use crate::basis::inverse;
     use crate::model::{
         self, column, row, term, {builder, fixture, generator},
     };
@@ -2668,7 +2674,7 @@ pub(super) mod faults {
     }
 
     fn inverse(engine: &mut session::Session) -> &mut inverse::Inverse {
-        engine.dual.basis_mut().inverse_mut()
+        engine.shared_basis_mut().inverse_mut()
     }
 
     fn same(ours: f64, theirs: f64) {
@@ -2723,9 +2729,9 @@ pub(super) mod faults {
         let expected = optimum(&mut engine(&model));
         let mut ours = engine(&model);
 
-        inverse(&mut ours).inject(fault::Fault {
-            singular: fault::Singular { after: 1, count: 1 },
-            ..fault::Fault::default()
+        inverse(&mut ours).inject(inverse::Fault {
+            singular: inverse::SingularFault { after: 1, count: 1 },
+            ..inverse::Fault::default()
         });
         let found = optimum(&mut ours);
 
@@ -2757,9 +2763,9 @@ pub(super) mod faults {
             },
             ..policy::SimplexPolicy::default()
         };
-        let fault = fault::Fault {
-            singular: fault::Singular { after: 1, count: 1 },
-            ..fault::Fault::default()
+        let fault = inverse::Fault {
+            singular: inverse::SingularFault { after: 1, count: 1 },
+            ..inverse::Fault::default()
         };
         let mut scanned = engine(&model);
         inverse(&mut scanned).inject(fault);
@@ -2789,12 +2795,12 @@ pub(super) mod faults {
         let (model, _) = covering();
         let mut ours = engine(&model);
 
-        inverse(&mut ours).inject(fault::Fault {
-            singular: fault::Singular {
+        inverse(&mut ours).inject(inverse::Fault {
+            singular: inverse::SingularFault {
                 after: 1,
                 count: u32::MAX,
             },
-            ..fault::Fault::default()
+            ..inverse::Fault::default()
         });
         let outcome = solve(&mut ours);
 
@@ -2831,9 +2837,9 @@ pub(super) mod faults {
         let (model, _) = covering();
         let mut ours = engine(&model);
 
-        inverse(&mut ours).inject(fault::Fault {
-            mismatch: fault::Mismatch::Always,
-            ..fault::Fault::default()
+        inverse(&mut ours).inject(inverse::Fault {
+            mismatch: inverse::FaultMismatch::Always,
+            ..inverse::Fault::default()
         });
         let outcome = ours.solve(super::request(None)).unwrap();
 
@@ -2883,9 +2889,9 @@ pub(super) mod faults {
         let (model, _) = covering();
         let expected = optimum(&mut engine(&model));
         let mut ours = engine(&model);
-        let always = fault::Fault {
-            mismatch: fault::Mismatch::Always,
-            ..fault::Fault::default()
+        let always = inverse::Fault {
+            mismatch: inverse::FaultMismatch::Always,
+            ..inverse::Fault::default()
         };
 
         let mut rejected = Vec::new();
@@ -2899,7 +2905,7 @@ pub(super) mod faults {
             );
             rejected.push(ours.counters().search.rejected_pivots - before);
         }
-        inverse(&mut ours).inject(fault::Fault::default());
+        inverse(&mut ours).inject(inverse::Fault::default());
         let found = optimum(&mut ours);
 
         let steps = policy::LU_THRESHOLDS.len() as u64;
@@ -2916,9 +2922,9 @@ pub(super) mod faults {
         let expected = optimum(&mut engine(&model));
         let mut ours = engine(&model);
 
-        inverse(&mut ours).inject(fault::Fault {
-            check: fault::Check::SolveError,
-            ..fault::Fault::default()
+        inverse(&mut ours).inject(inverse::Fault {
+            check: inverse::FaultCheck::SolveError,
+            ..inverse::Fault::default()
         });
         let found = optimum(&mut ours);
 
@@ -2946,10 +2952,10 @@ pub(super) mod faults {
         let (model, _) = covering();
         let mut ours = engine(&model);
 
-        inverse(&mut ours).inject(fault::Fault {
-            check: fault::Check::SolveError,
-            mismatch: fault::Mismatch::Always,
-            ..fault::Fault::default()
+        inverse(&mut ours).inject(inverse::Fault {
+            check: inverse::FaultCheck::SolveError,
+            mismatch: inverse::FaultMismatch::Always,
+            ..inverse::Fault::default()
         });
         let outcome = solve(&mut ours);
 
@@ -2973,9 +2979,9 @@ pub(super) mod faults {
         let (model, _) = covering();
         let mut ours = engine(&model);
 
-        inverse(&mut ours).inject(fault::Fault {
-            check: fault::Check::Residual,
-            ..fault::Fault::default()
+        inverse(&mut ours).inject(inverse::Fault {
+            check: inverse::FaultCheck::Residual,
+            ..inverse::Fault::default()
         });
         let outcome = solve(&mut ours);
 
@@ -3081,6 +3087,10 @@ pub(super) mod faults {
                 "{case}"
             );
             assert!(batch.dual.resumes_as(&single.dual), "{case}");
+            assert!(
+                batch.shared_basis().resumes_as(single.shared_basis()),
+                "{case}"
+            );
             if !open {
                 return;
             }
@@ -3144,6 +3154,10 @@ pub(super) mod faults {
                         assert_eq!(bits(&batch), bits(&single), "{case}");
                         assert!(batch.dual.resumes_as(&single.dual), "{case}");
                         assert!(
+                            batch.shared_basis().resumes_as(single.shared_basis()),
+                            "{case}"
+                        );
+                        assert!(
                             batch.state().nonbasic() == single.state().nonbasic(),
                             "{case}"
                         );
@@ -3191,6 +3205,7 @@ pub(super) mod faults {
         assert_eq!(batch.version(), following(version, 3));
         assert_eq!(batch.counters(), single.counters());
         assert!(batch.dual.resumes_as(&single.dual));
+        assert!(batch.shared_basis().resumes_as(single.shared_basis()));
         solve_alike(&mut single, &mut batch, "empty");
     }
 
@@ -3241,10 +3256,13 @@ pub(super) mod faults {
                 solve_alike(&mut single, &mut batch, &instance.name);
                 let cuts = rows(&batch, count, 0);
                 for engine in [&mut single, &mut batch] {
-                    engine.dual.basis_mut().inverse_mut().inject(fault::Fault {
-                        singular: fault::Singular { after: 0, count: 1 },
-                        ..fault::Fault::default()
-                    });
+                    engine
+                        .shared_basis_mut()
+                        .inverse_mut()
+                        .inject(inverse::Fault {
+                            singular: inverse::SingularFault { after: 0, count: 1 },
+                            ..inverse::Fault::default()
+                        });
                 }
                 let Ok(_) = batch.append_rows(cuts.clone(), cut::Charge::Rows) else {
                     continue;
@@ -3277,7 +3295,7 @@ pub(super) mod faults {
 pub(super) mod kept {
     use std::sync::Arc;
 
-    use crate::dual::basis::fault;
+    use crate::basis::inverse;
     use crate::index::Key as _;
     use crate::model::{
         column, row, {fixture, generator},
@@ -3413,10 +3431,13 @@ pub(super) mod kept {
         let expected = optimum(&mut solved);
         let snapshot = solved.basis(basis::Weights::Keep);
         let mut engine = session::Session::new(model, policy::SimplexPolicy::default());
-        engine.dual.basis_mut().inverse_mut().inject(fault::Fault {
-            singular: fault::Singular { after: 0, count: 1 },
-            ..fault::Fault::default()
-        });
+        engine
+            .shared_basis_mut()
+            .inverse_mut()
+            .inject(inverse::Fault {
+                singular: inverse::SingularFault { after: 0, count: 1 },
+                ..inverse::Fault::default()
+            });
 
         engine.load(&snapshot).unwrap();
         assert_eq!(engine.counters().rebuilds.numerical.repaired, 1);
@@ -3786,7 +3807,7 @@ pub(super) mod rebuilt {
             ..policy::SimplexPolicy::default()
         };
         let mut recalled = solved(Arc::clone(&model), policy::SimplexPolicy::default());
-        recalled.dual.basis_mut().pricing_mut().recall();
+        recalled.dual.pricing_mut().recall();
         for engine in [stopped(Arc::clone(&model), devex), recalled] {
             assert_ne!(
                 (
@@ -3802,7 +3823,8 @@ pub(super) mod rebuilt {
             let mut kept = engine.rebuild(&drop, basis::Weights::Keep).unwrap();
             let mut dropped = engine.rebuild(&drop, basis::Weights::Drop).unwrap();
             assert!(
-                kept.engine().dual.inverse().factor_nonzeros() <= policy::REWEIGH_FACTOR_NNZ_BUDGET
+                kept.engine().shared_basis().inverse().factor_nonzeros()
+                    <= policy::REWEIGH_FACTOR_NNZ_BUDGET
             );
             assert_eq!(kept.engine().counters().rebuilds.routine.load, 1);
             assert_eq!(
@@ -3877,7 +3899,8 @@ pub(super) mod rebuilt {
             let mut kept = engine.rebuild(&drop, basis::Weights::Keep).unwrap();
             let mut dropped = engine.rebuild(&drop, basis::Weights::Drop).unwrap();
             assert!(
-                kept.engine().dual.inverse().factor_nonzeros() > policy::REWEIGH_FACTOR_NNZ_BUDGET
+                kept.engine().shared_basis().inverse().factor_nonzeros()
+                    > policy::REWEIGH_FACTOR_NNZ_BUDGET
             );
             assert_eq!(weights(&mut kept), kept_weights(&engine, &drop));
             if carried == crate::dual::devex::weight::Provenance::Exact {
@@ -4100,8 +4123,7 @@ pub(super) mod warm {
 
     use milp_exact::value;
 
-    use crate::dual::basis as dual_basis;
-    use crate::dual::basis::trust;
+    use crate::basis::{self as shared_basis, maintenance as trust};
     use crate::model::{
         column, objective, row, {builder, fixture},
     };
@@ -4298,7 +4320,11 @@ pub(super) mod warm {
     fn resume_restores_the_held_iterate_bitwise() {
         let mut engine = super::choose_three();
         objective(&mut engine);
-        let held = (engine.state.clone(), engine.dual.clone());
+        let held = (
+            engine.state.clone(),
+            engine.basis.clone(),
+            engine.dual.clone(),
+        );
         let hold = engine.hold();
         let mark = engine.mark();
 
@@ -4310,7 +4336,8 @@ pub(super) mod warm {
         engine.resume(&hold).unwrap();
 
         assert_eq!(&engine.state, &held.0);
-        assert!(engine.dual.resumes_as(&held.1));
+        assert!(engine.basis.resumes_as(&held.1));
+        assert!(engine.dual.resumes_as(&held.2));
         assert_eq!(engine.resume(&hold), Ok(()));
     }
 
@@ -4557,10 +4584,11 @@ pub(super) mod warm {
             assert!(!engine.state.moved().has_nonbasics());
 
             let before = engine.counters();
-            engine.dual.begin(BUDGET.pivots, None);
+            engine.dual.begin(&mut engine.basis, BUDGET.pivots, None);
             engine
                 .dual
                 .start(
+                    &mut engine.basis,
                     &mut engine.state,
                     engine.spec.problem.scaling(),
                     &mut engine.stats.counters,
@@ -4690,7 +4718,7 @@ pub(super) mod warm {
                 assert_eq!(tw, tr);
                 assert_eq!(tw, tf);
                 if tw == bound::Tightened::Applied {
-                    forced.dual.distrust();
+                    forced.shared_basis_mut().distrust();
                     let ow = exact_outcome(&mut warm, request(None));
                     let or = exact_outcome(&mut ranked, request(None));
                     let of = exact_outcome(&mut forced, request(None));
@@ -4728,7 +4756,7 @@ pub(super) mod warm {
         let _ = warm.tighten(b1, bound::Side::Upper, 0).unwrap();
         let _ = ranked.tighten(b1, bound::Side::Upper, 0).unwrap();
         let _ = forced.tighten(b1, bound::Side::Upper, 0).unwrap();
-        forced.dual.distrust();
+        forced.shared_basis_mut().distrust();
         assert_eq!(
             exact_outcome(&mut warm, request(None)),
             exact_outcome(&mut forced, request(None))
@@ -4750,7 +4778,7 @@ pub(super) mod warm {
             forced.relax(bound::Target::Column(b1), bound::Side::Upper, 2),
             Ok(bound::Relaxed::Applied)
         );
-        forced.dual.distrust();
+        forced.shared_basis_mut().distrust();
         assert_eq!(
             exact_outcome(&mut warm, request(None)),
             exact_outcome(&mut forced, request(None))
@@ -4767,7 +4795,7 @@ pub(super) mod warm {
         let _ = warm.tighten(b2, bound::Side::Upper, 0).unwrap();
         let _ = ranked.tighten(b2, bound::Side::Upper, 0).unwrap();
         let _ = forced.tighten(b2, bound::Side::Upper, 0).unwrap();
-        forced.dual.distrust();
+        forced.shared_basis_mut().distrust();
         let l1_warm = exact_outcome(&mut warm, request(None));
         let l1_ranked = exact_outcome(&mut ranked, request(None));
         let l1_forced = exact_outcome(&mut forced, request(None));
@@ -4778,7 +4806,7 @@ pub(super) mod warm {
         warm.undo(root_mark_warm).unwrap();
         ranked.undo(root_mark_ranked).unwrap();
         forced.undo(root_mark_forced).unwrap();
-        forced.dual.distrust();
+        forced.shared_basis_mut().distrust();
         assert_eq!(exact_outcome(&mut warm, request(None)), root);
         assert_eq!(exact_outcome(&mut ranked, request(None)), root);
         assert_eq!(exact_outcome(&mut forced, request(None)), root);
@@ -4845,11 +4873,10 @@ pub(super) mod warm {
         let before = engine.counters();
         assert_eq!(
             engine
-                .dual
-                .basis_mut()
+                .basis
                 .restore_carried(&mut engine.state, engine.spec.problem.scaling())
                 .unwrap(),
-            dual_basis::Restored::Carried
+            shared_basis::Restored::Carried
         );
         assert_eq!(engine.state.price().y(), &y_before);
         engine.tally();
@@ -4910,11 +4937,10 @@ pub(super) mod warm {
         let before = engine.counters();
         assert_eq!(
             engine
-                .dual
-                .basis_mut()
+                .basis
                 .restore_carried(&mut engine.state, engine.spec.problem.scaling())
                 .unwrap(),
-            dual_basis::Restored::Fallback
+            shared_basis::Restored::Fallback
         );
         assert_eq!(engine.state, snapshot_state);
         engine.tally();
@@ -4953,7 +4979,11 @@ pub(super) mod warm {
         let _ = engine.state.rescale_costs(0);
         engine
             .dual
-            .reprice(&mut engine.state, engine.spec.problem.scaling())
+            .reprice(
+                &mut engine.basis,
+                &mut engine.state,
+                engine.spec.problem.scaling(),
+            )
             .unwrap();
 
         let var = slot::Var::from(wide);
@@ -4971,8 +5001,7 @@ pub(super) mod warm {
 
         // Simulate a mid-solve `Recompute::duals` reading `working` (which absorbed the 1e-6 shift).
         engine
-            .dual
-            .basis_mut()
+            .basis
             .reprice(&mut engine.state, engine.spec.problem.scaling())
             .unwrap();
         assert_eq!(
@@ -4981,7 +5010,7 @@ pub(super) mod warm {
         );
 
         let mut reference_state = engine.state.clone();
-        let mut reference_basis = engine.dual.basis_mut().clone();
+        let mut reference_basis = engine.shared_basis().clone();
         reference_state.restore_costs();
         reference_basis
             .reprice(&mut reference_state, engine.spec.problem.scaling())
@@ -4989,11 +5018,10 @@ pub(super) mod warm {
 
         assert_eq!(
             engine
-                .dual
-                .basis_mut()
+                .basis
                 .restore_carried(&mut engine.state, engine.spec.problem.scaling())
                 .unwrap(),
-            dual_basis::Restored::Carried
+            shared_basis::Restored::Carried
         );
         assert_eq!(
             engine.state.price().reduced(var).unwrap().to_bits(),
@@ -5011,21 +5039,22 @@ pub(super) mod warm {
 
         engine.activate(objective::Id::new(1)).unwrap();
         assert_eq!(
-            engine.dual.basis_mut().trust().standing(),
+            engine.shared_basis().trust().standing(),
             trust::Standing::Priced
         );
         let first = *columns.first().unwrap();
         let _ = engine.tighten(first, bound::Side::Upper, 0).unwrap();
         assert_eq!(
-            engine.dual.basis_mut().trust().standing(),
+            engine.shared_basis().trust().standing(),
             trust::Standing::Priced
         );
 
         let before_start = engine.counters();
-        engine.dual.begin(BUDGET.pivots, None);
+        engine.dual.begin(&mut engine.basis, BUDGET.pivots, None);
         engine
             .dual
             .start(
+                &mut engine.basis,
                 &mut engine.state,
                 engine.spec.problem.scaling(),
                 &mut engine.stats.counters,
@@ -5049,26 +5078,26 @@ pub(super) mod warm {
         // A basis load or appended row clears Standing::Priced back to Unverified.
         engine.activate(objective::Id::new(0)).unwrap();
         assert_eq!(
-            engine.dual.basis_mut().trust().standing(),
+            engine.shared_basis().trust().standing(),
             trust::Standing::Priced
         );
         let snap = engine.basis(basis::Weights::Keep);
         engine.load(&snap).unwrap();
         assert_eq!(
-            engine.dual.basis_mut().trust().standing(),
+            engine.shared_basis().trust().standing(),
             trust::Standing::Unverified
         );
 
         let _ = exact_outcome(&mut engine, request(None));
         engine.activate(objective::Id::new(1)).unwrap();
         assert_eq!(
-            engine.dual.basis_mut().trust().standing(),
+            engine.shared_basis().trust().standing(),
             trust::Standing::Priced
         );
         let cut = fixture::terms(columns.iter().take(3).map(|&column| (column, 1)));
         engine.append_row(cut, row::Range::AtMost(4)).unwrap();
         assert_eq!(
-            engine.dual.basis_mut().trust().standing(),
+            engine.shared_basis().trust().standing(),
             trust::Standing::Unverified
         );
         let warm = exact_outcome(&mut engine, request(None));
@@ -5598,8 +5627,7 @@ pub(super) mod whole_weights {
                 super::rebuilt::committed(name),
                 policy::SimplexPolicy::default(),
             );
-            old.dual
-                .basis_mut()
+            old.shared_basis_mut()
                 .inverse_mut()
                 .force_update_limit(policy::UPDATE_LIMIT_MIN);
             let snapshot = old.basis(basis::Weights::Keep);
@@ -5625,7 +5653,7 @@ pub(super) mod whole_weights {
                 "{name}"
             );
             let limit = |rebuilt: &mut session::basis::rebuilt::Rebuilt| {
-                rebuilt.engine().dual.basis_mut().inverse_mut().ladder().2
+                rebuilt.engine().shared_basis_mut().inverse_mut().ladder().2
             };
             assert_eq!(limit(&mut kept), policy::UPDATE_LIMIT_MIN, "{name}");
             assert_ne!(limit(&mut dropped), policy::UPDATE_LIMIT_MIN, "{name}");
@@ -5692,6 +5720,10 @@ pub(super) mod whole_weights {
                     single_w.dual().resumes_as(two_stage.dual()),
                     "{name} W prefix dual"
                 );
+                assert!(
+                    single_w.shared_basis().resumes_as(two_stage.shared_basis()),
+                    "{name} W prefix basis"
+                );
                 assert_eq!(single_w.counters().pivots, two_stage.counters().pivots);
                 assert_eq!(single_w.counters().touched, two_stage.counters().touched);
 
@@ -5725,6 +5757,12 @@ pub(super) mod whole_weights {
                 assert!(
                     two_stage.dual().resumes_as(single_8w.dual()),
                     "{name} W+7W vs 8W dual"
+                );
+                assert!(
+                    two_stage
+                        .shared_basis()
+                        .resumes_as(single_8w.shared_basis()),
+                    "{name} W+7W vs 8W basis"
                 );
             }
         }
@@ -5942,15 +5980,15 @@ pub(super) mod whole_weights {
                 solve::Outcome::Optimal(_)
             ));
 
-            let basis = engine.dual.basis_mut();
-            let rows = u32::try_from(basis.pricing().weights().values().len()).unwrap();
+            let mut basis = engine.dual.dual_basis(&mut engine.basis);
+            let rows = u32::try_from(basis.pricing.weights().values().len()).unwrap();
             let mut nontrivial = 0;
             for slot in 0..rows {
                 let position = crate::index::Key::from_slot(slot);
                 basis.pivoting().btran(position).unwrap();
-                let refreshed = basis.pricing().weights().get(position).unwrap();
+                let refreshed = basis.pricing.weights().get(position).unwrap();
                 let _ = basis.reweigh_slot(slot).unwrap();
-                let reweighed = basis.pricing().weights().get(position).unwrap();
+                let reweighed = basis.pricing.weights().get(position).unwrap();
                 assert_eq!(refreshed.to_bits(), reweighed.to_bits());
                 nontrivial += usize::from(refreshed != 1.0);
             }

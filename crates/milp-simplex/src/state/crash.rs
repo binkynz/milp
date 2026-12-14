@@ -694,12 +694,11 @@ mod tests {
         crashed.activate(second).unwrap();
         assert_ne!(first, second);
         crashed
-            .dual_mut()
-            .basis_mut()
+            .shared_basis_mut()
             .inverse_mut()
-            .inject(crate::dual::basis::fault::Fault {
-                check: crate::dual::basis::fault::Check::Residual,
-                ..crate::dual::basis::fault::Fault::default()
+            .inject(crate::basis::inverse::Fault {
+                check: crate::basis::inverse::FaultCheck::Residual,
+                ..crate::basis::inverse::Fault::default()
             });
 
         let mut baseline = session::Session::new(
@@ -854,15 +853,23 @@ mod tests {
             let scaling = scale::Scaling::new(&built);
 
             let mut state = state::State::crash(&built, &scaling);
+            let mut basis = crate::basis::Basis::new(&scaling, policy::SimplexPolicy::default());
             let mut dual = crate::dual::Dual::new(&scaling, policy::SimplexPolicy::default());
             let mut counters = crate::counter::Counters::default();
             let mut clk = milp_core::clock::DetClock::new(
                 milp_core::clock::WorkerId::MAIN,
                 milp_core::clock::FamilyWeights::default(),
             );
-            dual.begin(solve::Pivots::new(100), None);
-            dual.start(&mut state, &scaling, &mut counters, None, &mut clk)
-                .unwrap();
+            dual.begin(&mut basis, solve::Pivots::new(100), None);
+            dual.start(
+                &mut basis,
+                &mut state,
+                &scaling,
+                &mut counters,
+                None,
+                &mut clk,
+            )
+            .unwrap();
             let flips = state
                 .placement()
                 .flip_infeasible(policy::DUAL_FEASIBILITY)

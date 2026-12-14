@@ -18,12 +18,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use milp_core::clock;
 
+use crate::basis::{self as shared_basis, inverse, maintenance, verification};
 use crate::counter::{self, diagnostics as counter_diag};
-use crate::dual::acceptance::{perturbation, recovery, retry, unscaled};
-use crate::dual::basis::{inverse, trust};
+use crate::dual::acceptance::perturbation;
 use crate::session::rowset::cut;
-use crate::sparse::scattered;
-use crate::{policy, scale, slot, solve, state};
+use crate::{policy, scale, solve, state};
 
 #[inline]
 fn cancelled(cancel: Option<&AtomicBool>) -> bool {
@@ -69,7 +68,7 @@ pub(crate) enum StartOutcome {
 // candidate ray, or a reason to stop.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Dual {
-    basis: basis::Basis,
+    pricing: pricing::Pricing,
     step: iteration::StepState,
     session: session::Session,
     telemetry: iteration::Telemetry,
@@ -84,14 +83,16 @@ pub(crate) struct Dual {
 impl Dual {
     pub(crate) fn new(scaling: &scale::Scaling, settings: policy::SimplexPolicy) -> Dual {
         Dual {
-            basis: basis::Basis::new(scaling, settings),
+            pricing: pricing::Pricing::new(
+                (scaling.rows(), scaling.structurals()),
+                (settings.pricing.devex, settings.pricing.chuzr),
+            ),
             step: iteration::StepState {
                 ratio: ratio::Ratio::default(),
                 perturbation: perturbation::Perturbation::new(
                     settings.perturbation.mode,
                     settings.perturbation.raise,
                 ),
-                recovery: recovery::Recovery::new(settings.refactor.cycle),
                 budget: iteration::Budget::new(solve::Pivots::new(0), iteration::Work::NONE),
                 progress: iteration::Progress::new(),
             },
@@ -99,9 +100,9 @@ impl Dual {
                 debt: iteration::Debt::default(),
                 acceptance: acceptance::Acceptance::new(settings.acceptance.cleanup_rounds),
                 optimum: Optimum::Lost,
-                strictness: session::Strictness::Loose,
+                strictness: verification::Strictness::Loose,
                 vertex_confirmation: solve::solution::VertexConfirmation::Confirmed,
-                retry: retry::Retry::default(),
+                retry: verification::Retry::default(),
                 held: None,
                 start_basis: session::StartBasis::Slack,
             },
@@ -109,7 +110,7 @@ impl Dual {
                 tally: perturbation::Tally::default(),
                 trace: trace::Trace::new(),
                 sample: trace::Sample::new(scaling.rows(), settings.diagnostics),
-                unscaled: unscaled::Unscaled::default(),
+                unscaled: verification::Unscaled::default(),
                 retried: counter_diag::Retried::default(),
             },
             clocked_touched: counter::Touched::default(),
@@ -120,10 +121,9 @@ impl Dual {
         }
     }
 
-    // The entries a copy of the factored basis and its pricing writes, as a hold or a resume
-    // makes one.
+    // The entries a copy of the dual pricing writes, as a hold or a resume makes one.
     pub(crate) fn footprint(&self) -> u64 {
-        self.basis.footprint()
+        self.pricing.footprint()
     }
 
     // Entries a hold, a resume, a load or a renewal copied outside any solve, owed to the clock
@@ -141,15 +141,15 @@ impl Dual {
         }
     }
 
-    // Back to a held basis, what is owed for it, and the held ending: a factored optimum or a
+    // Back to a held dual state, what is owed for it, and the held ending: a factored optimum or a
     // stopped iterate is that again, since the iterate is the held one. The ratio test's, the
     // recovery's and the progress's state is set afresh by every solve that does not continue
     // the last, and a resume ends any continuation, so it is not copied.
     pub(crate) fn resume(&mut self, held: &Dual) {
-        self.basis.resume(&held.basis);
+        self.pricing.clone_from(&held.pricing);
         // Recovery exclusions are never held, so a shortlist built under prior exclusions cannot
         // outlive a resume.
-        self.basis.clear_shortlist();
+        self.pricing.clear_shortlist();
         // The raise rule is the engine's now, which a rule set since the hold may have changed.
         self.step.perturbation = held.step.perturbation.ruled(self.step.perturbation.rule());
         self.session = session::Session {
@@ -165,7 +165,7 @@ impl Dual {
     }
 
     pub(crate) fn mark_unweighed(&mut self) {
-        self.basis.mark_unweighed();
+        self.pricing.mark_unweighed();
     }
 
     pub(crate) fn mark_crashed(&mut self) {
@@ -186,29 +186,24 @@ impl Dual {
     }
 
     // An engine rebuilt on fewer rows from `old`, before its basis is loaded: the factor's
-    // schedule and pivoting ladder go on, and what `old` owed is owed here. The perturbation and
-    // the recovery are set afresh by every solve, and the sample is a measurement only.
+    // schedule and pivoting ladder go on, and what `old` owed is owed here.
     pub(crate) fn carry(&mut self, old: &Dual) {
-        self.basis.carry(&old.basis);
         let mut owed = old.session.debt;
         self.session.debt.owe(owed.settle());
     }
 
-    pub(crate) fn crossover_snapshot(&self) -> crate::session::basis::crossover::CrossoverSnapshot {
-        self.basis.crossover_snapshot()
+    pub(crate) fn pricing_crossover(&self) -> pricing::CrossoverSnapshot {
+        self.pricing.crossover_snapshot()
     }
 
-    pub(crate) fn restore_crossover(
-        &mut self,
-        snapshot: &crate::session::basis::crossover::CrossoverSnapshot,
-    ) {
-        self.basis.restore_crossover(snapshot);
+    pub(crate) fn restore_pricing_crossover(&mut self, snapshot: &pricing::CrossoverSnapshot) {
+        self.pricing.restore_crossover(snapshot);
     }
 
     // Whether everything `resume` copies is equal.
     #[cfg(test)]
     pub(crate) fn resumes_as(&self, other: &Dual) -> bool {
-        self.basis.resumes_as(&other.basis)
+        self.pricing == other.pricing
             && (
                 self.step.perturbation,
                 self.session.debt,
@@ -241,24 +236,24 @@ impl Dual {
     }
 
     // `cutoff` is in the scaled units of the active objective.
-    pub(crate) fn begin(&mut self, pivots: solve::Pivots, cutoff: Option<f64>) {
-        self.basis.begin();
+    pub(crate) fn begin(
+        &mut self,
+        basis: &mut shared_basis::Basis,
+        pivots: solve::Pivots,
+        cutoff: Option<f64>,
+    ) {
+        basis.begin();
         self.step.budget = iteration::Budget::new(pivots, self.session.debt.settle());
         self.step.progress.begin(cutoff);
         self.step.perturbation.begin();
         self.session.acceptance.begin();
         self.telemetry.trace.rebase();
-        self.session.strictness = session::Strictness::Loose;
+        self.session.strictness = verification::Strictness::Loose;
         self.session.vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
-        self.session.retry = retry::Retry::default();
+        self.session.retry = verification::Retry::default();
         self.session.held = None;
     }
 
-    // Picks up the iterations of a solve that ran out of its budget, with nothing changed since:
-    // only the budget and the cutoff are new, and the prologue is skipped, so everything a solve
-    // keeps for itself carries on as if the solve had not stopped. A solve stopped at a lowered
-    // objective exponent goes back to it first, exactly, and its cutoff, in the model's units,
-    // is scaled at the exponent in force.
     pub(crate) fn proceed(
         &mut self,
         state: &mut state::State,
@@ -270,19 +265,12 @@ impl Dual {
         self.session.retry.resume(state, counters);
         self.step
             .progress
-            .retarget(retry::Retry::scaled_cutoff(state, cutoff));
+            .retarget(verification::Retry::scaled_cutoff(state, cutoff));
     }
 
-    // Every solve starts dual feasible under the costs it iterates with. From a verified
-    // iterate under the true costs, y and d already are, unless a step left a nonbasic beyond the
-    // dual tolerance through an entry too small to be a candidate: box changes since flipped what
-    // fixing or unfixing a box left on the wrong side, and x_B follows the moves they recorded.
-    // Otherwise whatever perturbation or shifts the previous solve's exit left behind are
-    // dropped, y and d are recomputed on the current factor and nonbasics with the wrong sign are
-    // flipped. A solve from a verified iterate perturbs only once it stalls; any other perturbs
-    // now, which keeps every d_j feasible, and recomputes x_B. That is checked before any pivot.
     pub(crate) fn start(
         &mut self,
+        basis: &mut shared_basis::Basis,
         state: &mut state::State,
         scaling: &scale::Scaling,
         counters: &mut counter::Counters,
@@ -297,59 +285,58 @@ impl Dual {
         if clock.is_frame_expired() {
             return Ok(StartOutcome::Budget);
         }
-        let tolerances = self.basis.tolerances();
-        if self.basis.inverse().status() == inverse::Status::Unfactored {
+        let tolerances = basis.tolerances();
+        if basis.inverse().status() == inverse::Status::Unfactored {
             let Some(work) = self
-                .basis
+                .dual_basis(basis)
                 .refactor_start(state, scaling, counters, cancel)?
             else {
                 return Ok(StartOutcome::Cancelled);
             };
             self.step.budget.charge(work);
-            self.flush_touched_to_clock(clock);
+            self.flush_touched_to_clock(basis, clock);
             let _ = self.step.budget.poll_clock(clock);
             if clock.is_frame_expired() {
-                self.basis.distrust();
+                basis.distrust();
                 return Ok(StartOutcome::Budget);
             }
         }
-        if self.step.recovery.blocked() || self.step.recovery.forbidden() {
-            self.basis.clear_shortlist();
+        if basis.recovery().blocked() || basis.recovery().forbidden() {
+            self.pricing.clear_shortlist();
         }
-        self.step.recovery.begin(state.partition());
+        basis.recovery_mut().begin(state.partition());
 
-        let check = self.basis.trust().check();
+        let check = basis.trust().check();
         let tolerance = tolerances.numerical.feasibility.dual;
         let crossed = state.crossed(tolerance)?;
-        let priced = if check == trust::Check::Guarded && !crossed {
+        let priced = if check == maintenance::Check::Guarded && !crossed {
             if !state.costs().altered() {
                 true
-            } else if self.basis.trust().accept() == trust::Accept::Carry {
-                self.basis.restore_carried(state, scaling)? == basis::Restored::Carried
+            } else if basis.trust().accept() == maintenance::Accept::Carry {
+                basis.restore_carried(state, scaling)? == shared_basis::Restored::Carried
             } else {
                 false
             }
         } else {
             false
         };
-        let fresh_objective = check == trust::Check::Every
-            && self.basis.trust().standing() == trust::Standing::Priced
+        let fresh_objective = check == maintenance::Check::Every
+            && basis.trust().standing() == maintenance::Standing::Priced
             && !state.costs().altered()
             && !crossed;
         if !priced && !fresh_objective {
             state.restore_costs();
-            self.basis.reprice(state, scaling)?;
-            // The reprice's passes are recorded here, at the work, not with the pivots' next.
-            self.flush_touched_to_clock(clock);
+            basis.reprice(state, scaling)?;
+            self.flush_touched_to_clock(basis, clock);
             let _ = self.step.budget.poll_clock(clock);
             if clock.is_frame_expired() {
-                self.basis.distrust();
+                basis.distrust();
                 return Ok(StartOutcome::Budget);
             }
         }
         match check {
-            trust::Check::Guarded => self.step.perturbation.defer(),
-            trust::Check::Every => {
+            maintenance::Check::Guarded => self.step.perturbation.defer(),
+            maintenance::Check::Every => {
                 let pass = self
                     .step
                     .perturbation
@@ -361,7 +348,7 @@ impl Dual {
                 counters.passed(pass);
                 let _ = self.step.budget.poll_clock(clock);
                 if clock.is_frame_expired() {
-                    self.basis.distrust();
+                    basis.distrust();
                     return Ok(StartOutcome::Budget);
                 }
             }
@@ -378,11 +365,11 @@ impl Dual {
             counters.passed(pass);
             let _ = self.step.budget.poll_clock(clock);
             if clock.is_frame_expired() {
-                self.basis.distrust();
+                basis.distrust();
                 return Ok(StartOutcome::Budget);
             }
         }
-        self.basis.primal(state, scaling)?;
+        self.dual_basis(basis).primal(state, scaling)?;
 
         #[cfg(debug_assertions)]
         if priced || fresh_objective {
@@ -390,89 +377,89 @@ impl Dual {
                 .price()
                 .ensure_feasible(state.partition(), state.domain(), tolerance)?;
             if priced {
-                self.basis.audit(state, scaling)?;
+                basis.audit(state, scaling)?;
             }
         }
-        self.flush_touched_to_clock(clock);
+        self.flush_touched_to_clock(basis, clock);
         let _ = self.step.budget.poll_clock(clock);
         if clock.is_frame_expired() {
-            self.basis.distrust();
+            basis.distrust();
             return Ok(StartOutcome::Budget);
         }
         Ok(StartOutcome::Started)
     }
 
-    // A snapshot's basis, on the factor it needs; the work is owed to the next solve.
     pub(crate) fn load(
         &mut self,
+        basis: &mut shared_basis::Basis,
         state: &mut state::State,
         scaling: &scale::Scaling,
         counters: &mut counter::Counters,
         carried: Option<&crate::session::basis::Carried>,
     ) -> Result<(), crate::session::InvariantError> {
         self.session.start_basis = session::StartBasis::Slack;
-        self.session
-            .debt
-            .owe(self.basis.load(state, scaling, counters, carried)?);
+        let owed = self
+            .dual_basis(basis)
+            .load(state, scaling, counters, carried)?;
+        self.session.debt.owe(owed);
         Ok(())
     }
 
-    // A row appended to the model; its refactorisation and weight are owed to the next solve.
     pub(crate) fn append(
         &mut self,
+        basis: &mut shared_basis::Basis,
         state: &mut state::State,
         scaling: &scale::Scaling,
         counters: &mut counter::Counters,
     ) -> Result<(), crate::session::InvariantError> {
-        self.session
-            .debt
-            .owe(self.basis.append(state, scaling, counters)?);
+        let owed = self.dual_basis(basis).append(state, scaling, counters)?;
+        self.session.debt.owe(owed);
         self.telemetry.sample.grow(scaling.rows());
         Ok(())
     }
 
-    // A batch of `count` rows with `nonzeros` entries appended to the model; one refactorisation,
-    // their weights and the batch's passes over its entries are owed to the next solve, or under
-    // `Charge::Rows` what appending them one at a time would owe.
     pub(crate) fn extend(
         &mut self,
+        basis: &mut shared_basis::Basis,
         state: &mut state::State,
         scaling: &scale::Scaling,
         counters: &mut counter::Counters,
         (count, nonzeros): (u32, u64),
         charge: cut::Charge,
     ) -> Result<(), crate::session::InvariantError> {
-        self.session.debt.owe(self.basis.extend(
-            state,
-            scaling,
-            counters,
-            (count, nonzeros),
-            charge,
-        )?);
+        let owed =
+            self.dual_basis(basis)
+                .extend(state, scaling, counters, (count, nonzeros), charge)?;
+        self.session.debt.owe(owed);
         self.telemetry.sample.grow(scaling.rows());
         Ok(())
     }
 
-    // After the costs changed: y and d under the new ones, and every nonbasic on the side its
-    // d_j selects. An unfactored basis waits for the next solve's prologue, which does the same.
-    // The next acceptance checks what this recomputed.
     pub(crate) fn reprice(
         &mut self,
+        basis: &mut shared_basis::Basis,
         state: &mut state::State,
         scaling: &scale::Scaling,
     ) -> Result<(), crate::session::InvariantError> {
-        self.basis.distrust();
-        if self.basis.inverse().status() == inverse::Status::Unfactored {
+        basis.distrust();
+        if basis.inverse().status() == inverse::Status::Unfactored {
             return Ok(());
         }
 
-        self.basis.reprice(state, scaling)?;
-        self.basis.priced();
+        basis.reprice(state, scaling)?;
+        basis.priced();
         Ok(())
     }
 
-    fn take_clock_work_deltas(&mut self) -> counter::ClockWorkDeltas {
-        let mut deltas = self.basis.take_clock_work_deltas();
+    fn take_clock_work_deltas(
+        &mut self,
+        basis: &mut shared_basis::Basis,
+    ) -> counter::ClockWorkDeltas {
+        let mut deltas = basis.take_clock_work_deltas();
+        let (dse_update, refresh, devex) = self.pricing.take_clock_work_deltas();
+        deltas.dse_update = dse_update;
+        deltas.refresh = refresh;
+        deltas.devex = devex;
         deltas.chuzc = self.step.ratio.take_clock_work_deltas();
         let (primal_update, dual_update) = self.telemetry.trace.take_clock_work_deltas();
         deltas.primal_update = primal_update;
@@ -480,9 +467,13 @@ impl Dual {
         deltas
     }
 
-    fn drain_cycle_diagnostics(&mut self) -> counter_diag::Diagnostics {
+    fn drain_cycle_diagnostics(
+        &mut self,
+        basis: &mut shared_basis::Basis,
+    ) -> counter_diag::Diagnostics {
         let mut diagnostics = counter_diag::Diagnostics::default();
-        self.basis.drain_into(&mut diagnostics);
+        basis.drain_into(&mut diagnostics);
+        self.pricing.drain_into(&mut diagnostics);
         self.step.ratio.drain_into(&mut diagnostics);
         self.telemetry.trace.drain_into(&mut diagnostics);
         self.telemetry.tally.drain_into(&mut diagnostics);
@@ -491,10 +482,15 @@ impl Dual {
         diagnostics
     }
 
-    pub(crate) fn flush_touched_to_clock(&mut self, clock: &mut clock::DetClock) {
+    pub(crate) fn flush_touched_to_clock(
+        &mut self,
+        basis: &mut shared_basis::Basis,
+        clock: &mut clock::DetClock,
+    ) {
         self.settle_copied(clock);
-        let raw = self.basis.take_touched();
-        let deltas = self.take_clock_work_deltas();
+        let mut raw = basis.take_touched();
+        raw.linear.chuzr = self.pricing.take_examined();
+        let deltas = self.take_clock_work_deltas(basis);
         self.clocked_touched.absorb(raw);
         self.clocked_work.absorb(deltas);
 
@@ -518,16 +514,20 @@ impl Dual {
         }
     }
 
-    pub(crate) fn take_touched(&mut self) -> counter::Touched {
+    pub(crate) fn take_touched(&mut self, basis: &mut shared_basis::Basis) -> counter::Touched {
         let mut out = std::mem::take(&mut self.clocked_touched);
-        out.absorb(self.basis.take_touched());
+        let mut raw = basis.take_touched();
+        raw.linear.chuzr = self.pricing.take_examined();
+        out.absorb(raw);
         out
     }
 
-    // What the solves measured since the last call; the path digest runs on.
-    pub(crate) fn take_diagnostics(&mut self) -> counter_diag::Diagnostics {
+    pub(crate) fn take_diagnostics(
+        &mut self,
+        basis: &mut shared_basis::Basis,
+    ) -> counter_diag::Diagnostics {
         let work = std::mem::take(&mut self.clocked_work);
-        let mut diagnostics = self.drain_cycle_diagnostics();
+        let mut diagnostics = self.drain_cycle_diagnostics(basis);
         work.apply_to_diagnostics(&mut diagnostics);
         diagnostics.retried = self.telemetry.retried;
         self.telemetry.retried = counter_diag::Retried::default();
@@ -535,25 +535,24 @@ impl Dual {
     }
 
     pub(crate) fn pricing(&self) -> &pricing::Pricing {
-        self.basis.pricing()
+        &self.pricing
     }
 
-    pub(crate) fn rho(&self) -> &scattered::Scattered<slot::Row> {
-        self.basis.workspace().rho()
+    #[cfg(test)]
+    pub(crate) fn pricing_mut(&mut self) -> &mut pricing::Pricing {
+        &mut self.pricing
     }
 
-    pub(crate) fn inverse(&self) -> &inverse::Inverse {
-        self.basis.inverse()
+    pub(crate) fn dual_basis<'b>(
+        &'b mut self,
+        basis: &'b mut shared_basis::Basis,
+    ) -> basis::DualBasis<'b> {
+        basis::DualBasis::new(basis, &mut self.pricing)
     }
 
-    // The factor, for solves into a workspace other than the pivots' own.
-    pub(crate) fn inverse_mut(&mut self) -> &mut inverse::Inverse {
-        self.basis.inverse_mut()
-    }
-
-    // Numerical trouble leaves an iterate the checks have not passed.
     pub(crate) fn iterate(
         &mut self,
+        basis: &mut shared_basis::Basis,
         state: &mut state::State,
         scaling: &scale::Scaling,
         counters: &mut counter::Counters,
@@ -561,7 +560,7 @@ impl Dual {
         clock: &mut clock::DetClock,
     ) -> Result<iteration::Exit, crate::session::InvariantError> {
         let before = counters.pivots;
-        let exit = self.pivots(state, scaling, counters, before, cancel, clock)?;
+        let exit = self.pivots(basis, (state, scaling, counters), before, cancel, clock)?;
         self.session.retry = self
             .session
             .retry
@@ -571,21 +570,15 @@ impl Dual {
             exit,
             iteration::Exit::Trouble(_) | iteration::Exit::Cancelled
         ) {
-            self.basis.distrust();
+            basis.distrust();
         }
         Ok(exit)
     }
 
-    #[cfg(test)]
-    pub(crate) fn basis_mut(&mut self) -> &mut basis::Basis {
-        &mut self.basis
-    }
-
     fn pivots(
         &mut self,
-        state: &mut state::State,
-        scaling: &scale::Scaling,
-        counters: &mut counter::Counters,
+        basis: &mut shared_basis::Basis,
+        (state, scaling, counters): (&mut state::State, &scale::Scaling, &mut counter::Counters),
         before: u64,
         cancel: Option<&AtomicBool>,
         clock: &mut clock::DetClock,
@@ -593,7 +586,7 @@ impl Dual {
         let allowance = self
             .session
             .strictness
-            .allowance(self.basis.tolerances().numerical.feasibility.primal);
+            .allowance(basis.tolerances().numerical.feasibility.primal);
 
         let mut step_count = 0_u32;
         loop {
@@ -614,7 +607,7 @@ impl Dual {
             }
             step_count = step_count.wrapping_add(1);
 
-            self.flush_touched_to_clock(clock);
+            self.flush_touched_to_clock(basis, clock);
             if self.step.budget.poll_clock(clock) {
                 return Ok(iteration::Exit::Budget);
             }
@@ -625,17 +618,17 @@ impl Dual {
             {
                 return Ok(iteration::Exit::Trouble(solve::Trouble::Dual));
             }
-            let renewed = self.basis.pivoting().renew()?;
+            let renewed = self.dual_basis(basis).pivoting().renew()?;
             self.step.budget.charge(renewed);
 
-            let next = self.step.recovery.next(&mut self.basis, state, allowance)?;
-            // No row may leave: the basis is primal feasible, or an infeasible row is excluded.
-            let recovery::Next::Leave { leaving, attempt } = next else {
-                if !self.basis.feasible(state, allowance)? {
-                    return Ok(iteration::Exit::Trouble(self.step.recovery.trouble()));
+            let next = self.dual_basis(basis).next_leaving(state, allowance)?;
+            let basis::Next::Leave { leaving, attempt } = next else {
+                if !self.dual_basis(basis).feasible(state, allowance)? {
+                    return Ok(iteration::Exit::Trouble(basis.recovery().trouble()));
                 }
+                let db = basis::DualBasis::new(basis, &mut self.pricing);
                 let verdict = self.session.acceptance.accept(
-                    &mut self.basis,
+                    db,
                     &mut self.step,
                     (state, scaling, counters),
                     allowance,
@@ -648,13 +641,12 @@ impl Dual {
                 continue;
             };
 
-            // Only a non-finite x_B has a non-finite violation, and no pivot can repair it.
             if !leaving.infeasibility.is_finite() {
                 return Ok(iteration::Exit::Trouble(solve::Trouble::Residual));
             }
 
             let exit = self
-                .iteration()
+                .iteration(basis)
                 .run(state, scaling, counters, leaving, attempt, cancel)?;
             if let Some(exit) = exit {
                 return Ok(exit);
@@ -662,13 +654,13 @@ impl Dual {
         }
     }
 
-    fn iteration(&mut self) -> iteration::Iteration<'_> {
+    fn iteration<'d>(&'d mut self, basis: &'d mut shared_basis::Basis) -> iteration::Iteration<'d> {
         let allowance = self
             .session
             .strictness
-            .allowance(self.basis.tolerances().numerical.feasibility.primal);
+            .allowance(basis.tolerances().numerical.feasibility.primal);
         iteration::Iteration::new(
-            &mut self.basis,
+            basis::DualBasis::new(basis, &mut self.pricing),
             &mut self.step,
             &mut self.telemetry,
             self.session.acceptance.relaxation(),
@@ -702,18 +694,16 @@ pub(crate) mod session {
     use milp_core::clock;
     use milp_exact::value;
 
+    use crate::basis::{self as shared_basis, inverse, recovery, verification};
     use crate::bound::kernel::vertex;
     use crate::cert as certificate;
     use crate::counter::{self, diagnostics as counter_diag};
-    use crate::dual::acceptance::{self, recovery, retry, unscaled};
-    use crate::dual::basis::inverse;
+    use crate::dual::acceptance;
     use crate::dual::iteration;
     use crate::factor::policy as factor_policy;
-    use crate::index::Key as _;
-    use crate::state::{
-        self, {domain, partition},
-    };
-    use crate::{model, scale, slot, solve};
+    use crate::{model, scale, slot, solve, state};
+
+    pub(crate) use crate::basis::verification::Settlement;
 
     // Whether the engine currently holds an un-solved crashed basis from construction.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -729,98 +719,60 @@ pub(crate) mod session {
         pub(super) debt: iteration::Debt,
         pub(super) acceptance: acceptance::Acceptance,
         pub(super) optimum: super::Optimum,
-        pub(super) strictness: Strictness,
+        pub(super) strictness: verification::Strictness,
         pub(super) vertex_confirmation: solve::solution::VertexConfirmation,
-        pub(super) retry: retry::Retry,
+        pub(super) retry: verification::Retry,
         // The exact bound of the optimum the retry first rejected, while the solve that rejected it
         // stands.
-        pub(super) held: Option<retry::Held>,
+        pub(super) held: Option<verification::Held>,
         pub(super) start_basis: StartBasis,
     }
 
-    // Which primal tolerance a solve's CHUZR and feasibility tests apply. Every solve starts Loose;
-    // an optimum whose vertex failed its exact check turns it Strict, and if a second check fails
-    // while nonbasics rest on single steering stand-in sides with dual-feasible opposite reduced costs,
-    // one retreat moves them to their finite bounds before failing.
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-    pub(super) enum Strictness {
-        #[default]
-        Loose,
-        Strict,
-        Retreated,
-    }
-
-    // Where an optimum's exact vertex check leads.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(crate) enum Settlement {
-        // Pivot on from the recomputed iterate.
-        Continue,
-        // Settle the optimum: its vertex passed, or rests on a stand-in pushed outward.
-        Settled,
-        Stop(solve::Cause),
-    }
-
-    impl Strictness {
-        pub(super) fn allowance(self, tolerance: f64) -> domain::Allowance {
-            match self {
-                Strictness::Loose => domain::Allowance::Loose(tolerance),
-                Strictness::Strict | Strictness::Retreated => domain::Allowance::Strict(tolerance),
-            }
-        }
-    }
-
     impl super::Dual {
-        // An optimum whose vertex passed, checked in model units. A failure read on the carried d
-        // distrusts the iterate, so the next acceptance recomputes it before the check reads it again.
         pub(crate) fn check(
             &mut self,
+            basis: &mut shared_basis::Basis,
             state: &state::State,
             scaling: &scale::Scaling,
-        ) -> Result<unscaled::Ruling, crate::session::InvariantError> {
-            let tolerance = self.basis.tolerances().numerical.feasibility.dual;
+        ) -> Result<verification::Ruling, crate::session::InvariantError> {
+            let tolerance = basis.tolerances().numerical.feasibility.dual;
             let retry_pass = if self.session.retry.exponent().is_some() {
-                unscaled::RetryPass::Retrying
+                verification::RetryPass::Retrying
             } else {
-                unscaled::RetryPass::Initial
+                verification::RetryPass::Initial
+            };
+            let origin = if self.session.acceptance.branch() == acceptance::Branch::Carried {
+                verification::CarryOrigin::Carried
+            } else {
+                verification::CarryOrigin::Full
             };
 
-            let ruling = self.telemetry.unscaled.check(
-                state,
-                scaling,
-                tolerance,
-                self.session.acceptance.branch(),
-                retry_pass,
-            )?;
-            if ruling == unscaled::Ruling::Recheck {
+            let ruling = self
+                .telemetry
+                .unscaled
+                .check(state, scaling, tolerance, origin, retry_pass)?;
+            if ruling == verification::Ruling::Recheck {
                 self.telemetry.retried.rechecked();
-                self.basis.distrust();
+                basis.distrust();
             }
             Ok(ruling)
         }
 
-        pub(crate) fn distrust(&mut self) {
-            self.basis.distrust();
-        }
-
-        // Which optima the exact vertex check holds: every one once the solve lowered its exponent.
         pub(crate) fn scope(&self) -> vertex::Scope {
             match self.session.retry {
-                retry::Retry::Idle { .. } => vertex::Scope::ByWidth,
-                retry::Retry::Active { .. } => vertex::Scope::Always,
+                verification::Retry::Idle { .. } => vertex::Scope::ByWidth,
+                verification::Retry::Active { .. } => vertex::Scope::Always,
             }
         }
 
-        // A round of the retry: from the rejected optimum's basis, the active objective at
-        // 2^-exponent, exactly; y and d recomputed under it on the current factor, with every
-        // non-fixed nonbasic now wrong-signed beyond the dual tolerance flipped to the side its sign
-        // picks; x_B recomputed from scratch, since flips across boxes of up to 2^53 would cost an
-        // update its precision; the stall watch's best objective and the cutoff rescaled with the
-        // costs. The dual simplex then goes on under its own rules.
         pub(crate) fn retry(
             &mut self,
-            state: &mut state::State,
-            scaling: &scale::Scaling,
-            counters: &mut counter::Counters,
+            basis: &mut shared_basis::Basis,
+            (state, scaling, counters): (
+                &mut state::State,
+                &scale::Scaling,
+                &mut counter::Counters,
+            ),
             exponent: i32,
             cutoff: Option<i64>,
             cancel: Option<&AtomicBool>,
@@ -834,39 +786,43 @@ pub(crate) mod session {
             self.telemetry.retried.round(round);
             self.session.retry = self.session.retry.round(exponent);
             self.session.vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
-            retry::Retry::rescale(state, counters, exponent, retry::Prices::Recomputed);
+            verification::Retry::rescale(
+                state,
+                counters,
+                exponent,
+                verification::Prices::Recomputed,
+            );
             self.step.progress.rescale(factor);
 
-            self.basis.distrust();
-            if self.basis.inverse().status() == inverse::Status::Unfactored {
+            basis.distrust();
+            if basis.inverse().status() == inverse::Status::Unfactored {
                 let Some(work) = self
-                    .basis
+                    .dual_basis(basis)
                     .refactor(state, scaling, counters, None, cancel)?
                 else {
                     return Ok(super::StartOutcome::Cancelled);
                 };
                 self.step.budget.charge(work);
             }
-            self.basis.reprice(state, scaling)?;
+            basis.reprice(state, scaling)?;
             state.lose_moved();
-            self.basis.primal(state, scaling)?;
+            self.dual_basis(basis).primal(state, scaling)?;
             self.telemetry.trace.rebase();
             self.step
                 .progress
-                .retarget(retry::Retry::scaled_cutoff(state, cutoff));
+                .retarget(verification::Retry::scaled_cutoff(state, cutoff));
             Ok(super::StartOutcome::Started)
         }
 
-        // The solve leaves at the model's exponent (`Retry::leave`); one that ends here, unlike one
-        // stopped by its budget, counts how its retry ended.
         pub(crate) fn leave(
             &mut self,
+            basis: &mut shared_basis::Basis,
             state: &mut state::State,
             counters: &mut counter::Counters,
             ending: Option<counter_diag::Ending>,
             clock: &mut clock::DetClock,
         ) {
-            self.flush_touched_to_clock(clock);
+            self.flush_touched_to_clock(basis, clock);
             let _ = self.step.budget.poll_clock(clock);
             if let (Some(ending), Some(_)) = (ending, self.session.retry.exponent()) {
                 let budget = if self.session.retry.capped(0) {
@@ -882,53 +838,37 @@ pub(crate) mod session {
             self.session.retry.leave(state, counters);
         }
 
-        // A ray whose certificate failed: rebuild and price the row again, or give it up.
         pub(crate) fn uncertified(
             &mut self,
+            basis: &mut shared_basis::Basis,
             position: slot::Position,
-            state: &mut state::State,
-            scaling: &scale::Scaling,
-            counters: &mut counter::Counters,
-            cancel: Option<&AtomicBool>,
+            env: shared_basis::VerifyEnv<'_>,
         ) -> Result<Option<solve::Cause>, crate::session::InvariantError> {
             let reason = factor_policy::Reason::PossiblyInfeasible;
-            counters.uncertified();
+            env.counters.uncertified();
 
-            match self.step.recovery.uncertified(position) {
+            match basis.recovery_mut().uncertified(position) {
                 recovery::Uncertified::Forbid => Ok(None),
                 recovery::Uncertified::Retry => {
-                    let verified = self.basis.rebuild(
-                        state,
-                        scaling,
-                        counters,
-                        &mut self.step.budget,
-                        reason,
-                        cancel,
-                    )?;
-                    Ok(
-                        match self.step.recovery.rebuilt(verified, state.partition()) {
-                            Some(iteration::Exit::Trouble(trouble)) => {
-                                Some(solve::Cause::Numerical(trouble))
+                    let partition = env.state.partition().clone();
+                    let verified = crate::dual::basis::DualBasis::new(basis, &mut self.pricing)
+                        .rebuild(env, &mut self.step.budget, reason)?;
+                    Ok(basis
+                        .recovery_mut()
+                        .rebuilt(verified, &partition)
+                        .map(|stop| match stop {
+                            recovery::RebuildStop::Trouble(trouble) => {
+                                solve::Cause::Numerical(trouble)
                             }
-                            Some(iteration::Exit::Cancelled) => Some(solve::Cause::Cancelled),
-                            _ => None,
-                        },
-                    )
+                            recovery::RebuildStop::Cancelled => solve::Cause::Cancelled,
+                        }))
                 }
             }
         }
 
-        // An optimum whose vertex failed its exact check. The first time in a solve the dual simplex
-        // goes on under the strict primal tolerance: the rows CHUZR listed and the carried iterate
-        // were judged under the loose one. If strict tolerances still fail and nonbasics rest on a
-        // single steering stand-in side with dual-feasible opposite reduced costs, retreat them to
-        // their finite bounds and recompute x_B once so 53-bit stand-in cancellation does not mask a
-        // valid vertex. A vertex that still fails while a nonbasic rests on a stand-in its reduced
-        // cost pushes outward is settled: its values are spanned by 2^53 stand-ins no f64 iterate
-        // resolves to the check's tolerance, and the caller certifies that basis's exact edge ray
-        // or verifies it exactly. Any other failure is numerical trouble.
         pub(crate) fn unconfirmed(
             &mut self,
+            basis: &mut shared_basis::Basis,
             model: &model::Model,
             state: &mut state::State,
             scaling: &scale::Scaling,
@@ -936,16 +876,16 @@ pub(crate) mod session {
             cancel: Option<&AtomicBool>,
         ) -> Result<Settlement, crate::session::InvariantError> {
             match self.session.strictness {
-                Strictness::Loose => {
-                    self.session.strictness = Strictness::Strict;
-                    self.basis.recall_devex();
-                    self.basis.relist();
-                    self.basis.distrust();
-                    if self.basis.inverse().status() == inverse::Status::Unfactored
-                        || self.basis.inverse().stale()
+                verification::Strictness::Loose => {
+                    self.session.strictness = verification::Strictness::Strict;
+                    self.pricing.recall_for_recovery();
+                    self.pricing.invalidate();
+                    basis.distrust();
+                    if basis.inverse().status() == inverse::Status::Unfactored
+                        || basis.inverse().stale()
                     {
                         let Some(work) = self
-                            .basis
+                            .dual_basis(basis)
                             .refactor(state, scaling, counters, None, cancel)?
                         else {
                             return Ok(Settlement::Stop(solve::Cause::Cancelled));
@@ -953,14 +893,14 @@ pub(crate) mod session {
                         self.step.budget.charge(work);
                     }
                     state.lose_moved();
-                    self.basis.primal(state, scaling)?;
+                    self.dual_basis(basis).primal(state, scaling)?;
                     Ok(Settlement::Continue)
                 }
-                Strictness::Strict => {
-                    let tolerance = self.basis.tolerances().numerical.feasibility.dual;
-                    let retreated = Self::retreat_steering(model, state, tolerance)?;
+                verification::Strictness::Strict => {
+                    let tolerance = basis.tolerances().numerical.feasibility.dual;
+                    let retreated = verification::retreat_steering(model, state, tolerance)?;
                     if retreated == 0 {
-                        let settlement = Self::settle_steered(model, state, tolerance)?;
+                        let settlement = verification::settle_steered(model, state, tolerance)?;
                         if settlement == Settlement::Settled {
                             self.session.vertex_confirmation =
                                 solve::solution::VertexConfirmation::SteeredSurrogate;
@@ -968,13 +908,13 @@ pub(crate) mod session {
                         return Ok(settlement);
                     }
 
-                    self.session.strictness = Strictness::Retreated;
-                    self.basis.recall_devex();
-                    self.basis.relist();
-                    self.basis.distrust();
-                    if self.basis.inverse().status() == inverse::Status::Unfactored {
+                    self.session.strictness = verification::Strictness::Retreated;
+                    self.pricing.recall_for_recovery();
+                    self.pricing.invalidate();
+                    basis.distrust();
+                    if basis.inverse().status() == inverse::Status::Unfactored {
                         let Some(work) = self
-                            .basis
+                            .dual_basis(basis)
                             .refactor(state, scaling, counters, None, cancel)?
                         else {
                             return Ok(Settlement::Stop(solve::Cause::Cancelled));
@@ -982,12 +922,12 @@ pub(crate) mod session {
                         self.step.budget.charge(work);
                     }
                     state.lose_moved();
-                    self.basis.primal(state, scaling)?;
+                    self.dual_basis(basis).primal(state, scaling)?;
                     Ok(Settlement::Continue)
                 }
-                Strictness::Retreated => {
-                    let tolerance = self.basis.tolerances().numerical.feasibility.dual;
-                    let settlement = Self::settle_steered(model, state, tolerance)?;
+                verification::Strictness::Retreated => {
+                    let tolerance = basis.tolerances().numerical.feasibility.dual;
+                    let settlement = verification::settle_steered(model, state, tolerance)?;
                     if settlement == Settlement::Settled {
                         self.session.vertex_confirmation =
                             solve::solution::VertexConfirmation::SteeredSurrogate;
@@ -997,101 +937,18 @@ pub(crate) mod session {
             }
         }
 
-        // Settles a failed vertex if some nonbasic rests on a stand-in side in force whose reduced
-        // cost pushes it outward beyond the dual tolerance; otherwise it is numerical trouble.
-        fn settle_steered(
-            model: &model::Model,
-            state: &state::State,
-            dual_tolerance: f64,
-        ) -> Result<Settlement, crate::session::InvariantError> {
-            if model.steered() {
-                for slot in 0..state.partition().vars() {
-                    let var = slot::Var::from_slot(slot);
-                    let steering = match model.bounds(var) {
-                        Some(built) => model
-                            .steering_of(var)
-                            .in_force(built, state.domain().bounds(var)?),
-                        None => model.steering_of(var),
-                    };
-                    let reduced = state.price().reduced(var)?;
-                    let outward = match state.partition().status(var)? {
-                        partition::Status::Lower => {
-                            steering.lower.is_steering() && reduced > dual_tolerance
-                        }
-                        partition::Status::Upper => {
-                            steering.upper.is_steering() && reduced < -dual_tolerance
-                        }
-                        partition::Status::Basic(_) => false,
-                    };
-                    if outward {
-                        return Ok(Settlement::Settled);
-                    }
-                }
-            }
-            Ok(Settlement::Stop(solve::Cause::Numerical(
-                solve::Trouble::Vertex,
-            )))
-        }
-
-        fn retreat_steering(
-            model: &model::Model,
-            state: &mut state::State,
-            dual_tolerance: f64,
-        ) -> Result<u32, crate::session::InvariantError> {
-            if !model.steered() {
-                return Ok(0);
-            }
-
-            let mut retreated: u32 = 0;
-            for slot in 0..state.partition().vars() {
-                let var = slot::Var::from_slot(slot);
-                if state.domain().fixed(var)? || state.rows().saved(var).is_some() {
-                    continue;
-                }
-                let status = state.partition().status(var)?;
-                let Some(built) = model.bounds(var) else {
-                    continue;
-                };
-                let now = state.domain().bounds(var)?;
-                let steering = model.steering_of(var).in_force(built, now);
-                let reduced = state.price().reduced(var)?;
-                let opposite = match (
-                    status,
-                    steering.lower.is_steering(),
-                    steering.upper.is_steering(),
-                ) {
-                    (partition::Status::Lower, true, false) if reduced <= dual_tolerance => {
-                        Some(partition::Status::Upper)
-                    }
-                    (partition::Status::Upper, false, true) if reduced >= -dual_tolerance => {
-                        Some(partition::Status::Lower)
-                    }
-                    _ => None,
-                };
-                if let Some(side) = opposite {
-                    state.placement().rest(var, side)?;
-                    retreated = retreated.saturating_add(1);
-                }
-            }
-            Ok(retreated)
-        }
-
         pub(crate) fn retrying(&self) -> bool {
             self.session.retry.exponent().is_some()
         }
 
-        // The exact bound of the optimum this solve's retry first rejected, kept for the iterate the
-        // solve stops at.
-        pub(crate) fn hold(&mut self, held: Option<retry::Held>) {
+        pub(crate) fn hold(&mut self, held: Option<verification::Held>) {
             self.session.held = held;
         }
 
-        // The held bound, while it was proved against `binding`.
         pub(crate) fn held(&self, binding: certificate::Binding) -> Option<value::Value> {
             self.session.held.and_then(|held| held.value(binding))
         }
 
-        // The retry's allowance spent at once, as if every pivot it may make had been made.
         #[cfg(test)]
         pub(crate) fn spend_retry(&mut self) {
             self.session.retry = self.session.retry.spent();
@@ -1104,687 +961,13 @@ pub(crate) mod session {
     }
 }
 
-/// Adaptive row-wise and column-wise dual PRICE.
-///
-/// Selects row-wise or column-wise accumulation via a uniform operation-cost model (`W_row <= W_col`),
-/// preserves sparse output indexing after cancellation, and accumulates in canonical sorted `rho` row
-/// order so both paths produce bit-identical results.
-///
-/// # References
-///
-/// - J. A. J. Hall, K. I. M. McKinnon (2005). Hyper-sparsity in the revised simplex method and how to exploit it. Computational Optimization and Applications 32(3):259-283.
-/// - Qi Huangfu, J. A. Julian Hall (2018). Parallelizing the dual revised simplex method. Mathematical Programming Computation 10(1):119-142.
-/// - Achim Koberstein (2005). The dual simplex method, techniques for a fast and stable implementation. Dissertation, Universität Paderborn.
-pub(crate) mod workspace {
-    use crate::dual::basis::inverse;
-    use crate::index::Key as _;
-    use crate::sparse::scattered;
-    use crate::state::{self, partition};
-    use crate::{factor, policy, scale, slot};
-
-    // The scattered vectors one iteration solves into, allocated once per engine.
-    #[derive(Clone, Debug, PartialEq)]
-    pub(crate) struct Workspace {
-        tableau: TableauVectors,
-        basis: BasisVectors,
-        rho_bits: Vec<u64>,
-        priced: u64,
-    }
-
-    #[derive(Clone, Debug, PartialEq)]
-    struct TableauVectors {
-        rho: scattered::Scattered<slot::Row>,
-        row: scattered::Scattered<slot::Var>,
-        column: scattered::Scattered<slot::Position>,
-        tau: scattered::Scattered<slot::Position>,
-    }
-
-    #[derive(Clone, Debug, PartialEq)]
-    struct BasisVectors {
-        unit: scattered::Scattered<slot::Position>,
-        flip: scattered::Scattered<slot::Position>,
-        rhs: scattered::Scattered<slot::Row>,
-    }
-
-    impl Workspace {
-        pub(crate) fn new(scaling: &scale::Scaling) -> Workspace {
-            let rows = scaling.rows();
-
-            Workspace {
-                tableau: TableauVectors {
-                    rho: scattered::Scattered::new(rows),
-                    row: scattered::Scattered::new(scaling.structurals().saturating_add(rows)),
-                    column: scattered::Scattered::new(rows),
-                    tau: scattered::Scattered::new(rows),
-                },
-                basis: BasisVectors {
-                    unit: scattered::Scattered::new(rows),
-                    flip: scattered::Scattered::new(rows),
-                    rhs: scattered::Scattered::new(rows),
-                },
-                rho_bits: Vec::new(),
-                priced: 0,
-            }
-        }
-
-        pub(crate) fn empty() -> Workspace {
-            Workspace {
-                tableau: TableauVectors {
-                    rho: scattered::Scattered::new(0),
-                    row: scattered::Scattered::new(0),
-                    column: scattered::Scattered::new(0),
-                    tau: scattered::Scattered::new(0),
-                },
-                basis: BasisVectors {
-                    unit: scattered::Scattered::new(0),
-                    flip: scattered::Scattered::new(0),
-                    rhs: scattered::Scattered::new(0),
-                },
-                rho_bits: Vec::new(),
-                priced: 0,
-            }
-        }
-
-        pub(crate) fn tableau_for(scaling: &scale::Scaling) -> Workspace {
-            let mut ws = Workspace::empty();
-            ws.prepare_tableau(scaling);
-            ws
-        }
-
-        pub(crate) fn prepare_tableau(&mut self, scaling: &scale::Scaling) {
-            let rows = scaling.rows();
-            let vars = scaling.structurals().saturating_add(rows);
-            self.tableau.rho.resize(rows);
-            self.tableau.row.resize(vars);
-            self.basis.unit.resize(rows);
-            self.priced = 0;
-        }
-
-        // ρ_r = B⁻ᵀe_r.
-        pub(crate) fn rho(&self) -> &scattered::Scattered<slot::Row> {
-            &self.tableau.rho
-        }
-
-        // α_r = ρ_rᵀ[A −I].
-        pub(crate) fn row(&self) -> &scattered::Scattered<slot::Var> {
-            &self.tableau.row
-        }
-
-        pub(crate) fn row_mut(&mut self) -> &mut scattered::Scattered<slot::Var> {
-            &mut self.tableau.row
-        }
-
-        // α_q = B⁻¹a_q.
-        pub(crate) fn column(&self) -> &scattered::Scattered<slot::Position> {
-            &self.tableau.column
-        }
-
-        // τ = B⁻¹ρ_r.
-        pub(crate) fn tau(&self) -> &scattered::Scattered<slot::Position> {
-            &self.tableau.tau
-        }
-
-        // B⁻¹ Σ a_j Δx_j over the flipped nonbasics.
-        pub(crate) fn flip(&self) -> &scattered::Scattered<slot::Position> {
-            &self.basis.flip
-        }
-
-        pub(crate) fn btran_unit(
-            &mut self,
-            inverse: &mut inverse::Inverse,
-            position: slot::Position,
-        ) -> Result<(), crate::session::InvariantError> {
-            self.basis.unit.clear();
-            self.basis
-                .unit
-                .add(position, 1.0, scattered::Mode::Sparse)?;
-            inverse.btran(
-                &self.basis.unit,
-                &mut self.tableau.rho,
-                factor::route::Purpose::Unit,
-            )
-        }
-
-        // The same solve under its own running density, for reads that must not steer the pivots'.
-        pub(crate) fn btran_tableau(
-            &mut self,
-            inverse: &mut inverse::Inverse,
-            position: slot::Position,
-        ) -> Result<(), crate::session::InvariantError> {
-            self.basis.unit.clear();
-            self.basis
-                .unit
-                .add(position, 1.0, scattered::Mode::Sparse)?;
-            inverse.btran(
-                &self.basis.unit,
-                &mut self.tableau.rho,
-                factor::route::Purpose::Tableau,
-            )
-        }
-
-        // α_rj for the nonbasic j, the only entries the ratio test and the dual step read. A sparse
-        // ρ_r is priced through its rows, the long ones through their nonbasic entries alone; a dense
-        // one whose rows hold more entries than the whole matrix through the nonbasic columns instead.
-        // Both add each entry's terms in row order, so they give the same bits. A logical's column is
-        // −e_i, so it picks up −ρ_i.
-        pub(crate) fn price(
-            &mut self,
-            scaling: &scale::Scaling,
-            state: &state::State,
-        ) -> Result<(), crate::session::InvariantError> {
-            self.price_inner(scaling, state, PriceFinish::TidyDense)
-        }
-
-        // Same priced row leaving dense row-wise output untidy so the ratio test can fuse tidying with
-        // breakpoint collection in a single pass.
-        pub(crate) fn price_for_ratio(
-            &mut self,
-            scaling: &scale::Scaling,
-            state: &state::State,
-        ) -> Result<(), crate::session::InvariantError> {
-            self.price_inner(scaling, state, PriceFinish::DeferDenseTidy)
-        }
-
-        // Same priced row with its sparse index materialized, for callers iterating `row().entries()`.
-        pub(crate) fn price_indexed(
-            &mut self,
-            scaling: &scale::Scaling,
-            state: &state::State,
-        ) -> Result<(), crate::session::InvariantError> {
-            self.price_inner(scaling, state, PriceFinish::TidyExact)
-        }
-
-        fn price_inner(
-            &mut self,
-            scaling: &scale::Scaling,
-            state: &state::State,
-            finish: PriceFinish,
-        ) -> Result<(), crate::session::InvariantError> {
-            let rho_count = self.tableau.rho.count();
-            let estimated_entries: usize = self
-                .tableau
-                .rho
-                .keys()
-                .map(|row| {
-                    if state.nonbasic().keeps(row) {
-                        state.nonbasic().row_len(row).unwrap_or(0)
-                    } else {
-                        let line = u32::try_from(row.slot()).unwrap_or(u32::MAX);
-                        scaling.by_row().length(line).unwrap_or(0)
-                    }
-                })
-                .sum();
-            let total_vars =
-                (scaling.structurals() as usize).saturating_add(scaling.rows() as usize);
-            let dense_rows = total_vars > 0 && estimated_entries.saturating_mul(2) >= total_vars;
-            let sparse_chuzc_step_cost = if dense_rows {
-                total_vars / 4
-            } else {
-                estimated_entries
-            };
-            let w_row = rho_count
-                .saturating_add(estimated_entries)
-                .saturating_add(sparse_chuzc_step_cost);
-
-            let nb_struct = state.partition().nonbasic_structurals_slice().len();
-            let total_struct = scaling.structurals() as usize;
-            let nnz_active_cols = if total_struct == 0 {
-                0
-            } else {
-                let total_nnz =
-                    u128::from(u64::try_from(scaling.by_column().nonzeros()).unwrap_or(u64::MAX));
-                let nb_u128 = u128::from(u64::try_from(nb_struct).unwrap_or(u64::MAX));
-                let struct_u128 = u128::from(u64::try_from(total_struct).unwrap_or(u64::MAX));
-                usize::try_from(total_nnz.saturating_mul(nb_u128) / struct_u128)
-                    .unwrap_or(usize::MAX)
-            };
-            let w_col = nb_struct
-                .saturating_add(nnz_active_cols)
-                .saturating_add(rho_count);
-            let by_rows = w_row <= w_col;
-
-            self.tableau.row.clear();
-            if by_rows {
-                self.price_rows(scaling, state, dense_rows)?;
-                match finish {
-                    PriceFinish::TidyExact => self.tableau.row.tidy(),
-                    PriceFinish::TidyDense => self.tableau.row.tidy_dense(),
-                    PriceFinish::DeferDenseTidy if !self.tableau.row.is_dense_dirty() => {
-                        self.tableau.row.tidy_dense()
-                    }
-                    PriceFinish::DeferDenseTidy => {}
-                }
-            } else {
-                let output = match finish {
-                    PriceFinish::TidyExact => ColumnOutput::Ordered,
-                    PriceFinish::TidyDense | PriceFinish::DeferDenseTidy => ColumnOutput::Listed,
-                };
-                self.price_columns(scaling, state.partition(), output)?;
-            }
-            Ok(())
-        }
-
-        pub(crate) fn take_priced(&mut self) -> u64 {
-            std::mem::take(&mut self.priced)
-        }
-
-        pub(crate) fn priced_total(&self) -> u64 {
-            self.priced
-        }
-
-        // Keeps the partially transformed spike for the factor update that follows the pivot.
-        pub(crate) fn ftran_entering(
-            &mut self,
-            inverse: &mut inverse::Inverse,
-            scaling: &scale::Scaling,
-            entering: slot::Var,
-        ) -> Result<(), crate::session::InvariantError> {
-            self.basis.rhs.clear();
-            scaling.add_column(entering, 1.0, &mut self.basis.rhs)?;
-            self.basis.rhs.tidy();
-            inverse.ftran(
-                &self.basis.rhs,
-                &mut self.tableau.column,
-                factor::route::Purpose::Entering,
-            )
-        }
-
-        pub(crate) fn ftran_tau(
-            &mut self,
-            inverse: &mut inverse::Inverse,
-        ) -> Result<(), crate::session::InvariantError> {
-            inverse.ftran(
-                &self.tableau.rho,
-                &mut self.tableau.tau,
-                factor::route::Purpose::Edge,
-            )
-        }
-
-        // B⁻¹ Σ a_j Δx_j over the net-moved nonbasics the state recorded since x_B was last in line,
-        // into the flips' column.
-        pub(crate) fn ftran_moved(
-            &mut self,
-            inverse: &mut inverse::Inverse,
-            scaling: &scale::Scaling,
-            state: &state::State,
-        ) -> Result<(), crate::session::InvariantError> {
-            self.basis.rhs.clear();
-            for (var, delta) in state.moved().nonbasics() {
-                if delta != 0.0 {
-                    scaling.add_column(var, delta, &mut self.basis.rhs)?;
-                }
-            }
-            self.basis.rhs.tidy();
-
-            self.basis.flip.clear();
-            if self.basis.rhs.count() == 0 {
-                return Ok(());
-            }
-            inverse.ftran(
-                &self.basis.rhs,
-                &mut self.basis.flip,
-                factor::route::Purpose::Moved,
-            )
-        }
-
-        // One solve for every flip, taken before the flips change any status.
-        pub(crate) fn ftran_flips(
-            &mut self,
-            inverse: &mut inverse::Inverse,
-            scaling: &scale::Scaling,
-            state: &state::State,
-            flips: &[slot::Var],
-        ) -> Result<(), crate::session::InvariantError> {
-            self.basis.rhs.clear();
-            for &var in flips {
-                scaling.add_column(var, state.flip_delta(var)?, &mut self.basis.rhs)?;
-            }
-            self.basis.rhs.tidy();
-
-            self.basis.flip.clear();
-            if self.basis.rhs.count() == 0 {
-                return Ok(());
-            }
-            inverse.ftran(
-                &self.basis.rhs,
-                &mut self.basis.flip,
-                factor::route::Purpose::Moved,
-            )
-        }
-
-        fn price_rows(
-            &mut self,
-            scaling: &scale::Scaling,
-            state: &state::State,
-            dense: bool,
-        ) -> Result<(), crate::session::InvariantError> {
-            let missing = crate::session::InvariantError {
-                at: "workspace::price_rows",
-            };
-            debug_assert!(self.tableau.rho.pattern() == scattered::Pattern::Tidy);
-            debug_assert!(
-                self.tableau
-                    .rho
-                    .keys_slice()
-                    .windows(2)
-                    .all(|w| w.first() < w.get(1))
-            );
-            let partition = state.partition();
-            let total_vars =
-                (scaling.structurals() as usize).saturating_add(scaling.rows() as usize);
-            let mut priced = 0_u64;
-
-            if dense {
-                self.tableau.row.set_lost();
-                let row_values = self.tableau.row.values_mut();
-                if row_values.len() < total_vars {
-                    return Err(missing);
-                }
-                for (row, rho) in self.tableau.rho.entries() {
-                    if state.nonbasic().keeps(row) {
-                        #[cfg(debug_assertions)]
-                        if !state.nonbasic().agrees(row, scaling.by_row(), partition)? {
-                            return Err(crate::session::InvariantError {
-                                at: "workspace::price_rows: the nonbasic rows left the partition",
-                            });
-                        }
-                        let (vars, values) = state.nonbasic().row_slices(row).ok_or(missing)?;
-                        priced += vars.len() as u64;
-                        for (&var, &value) in vars.iter().zip(values) {
-                            if let Some(target) = row_values.get_mut(var.slot()) {
-                                *target += rho * value;
-                            }
-                        }
-                    } else {
-                        let line = u32::try_from(row.slot()).map_err(|_| missing)?;
-                        let (vars, values) = scaling.by_row().line_slices(line).ok_or(missing)?;
-                        priced += vars.len() as u64;
-                        for (&var, &value) in vars.iter().zip(values) {
-                            if let Some(target) = row_values.get_mut(var.slot()) {
-                                *target += rho * value;
-                            }
-                        }
-                    }
-
-                    priced += 1;
-                    let logical = scaling.logical_of(row).ok_or(missing)?;
-                    if let Some(target) = row_values.get_mut(logical.slot()) {
-                        *target -= rho;
-                    }
-                }
-                let basics = partition.basic_slice();
-                priced += basics.len() as u64;
-                for &basic in basics {
-                    if let Some(target) = row_values.get_mut(basic.slot()) {
-                        *target = 0.0;
-                    }
-                }
-            } else {
-                let sides = partition.side_slice();
-                for (row, rho) in self.tableau.rho.entries() {
-                    if state.nonbasic().keeps(row) {
-                        #[cfg(debug_assertions)]
-                        if !state.nonbasic().agrees(row, scaling.by_row(), partition)? {
-                            return Err(crate::session::InvariantError {
-                                at: "workspace::price_rows: the nonbasic rows left the partition",
-                            });
-                        }
-                        let (vars, values) = state.nonbasic().row_slices(row).ok_or(missing)?;
-                        priced += vars.len() as u64;
-                        self.tableau.row.add_scaled_slice(vars, values, rho)?;
-                    } else {
-                        let line = u32::try_from(row.slot()).map_err(|_| missing)?;
-                        let (vars, values) = scaling.by_row().line_slices(line).ok_or(missing)?;
-                        priced += vars.len() as u64;
-                        let (row_values, row_member, row_index) =
-                            self.tableau.row.sparse_parts_mut();
-                        for (&var, &value) in vars.iter().zip(values) {
-                            let slot = var.slot();
-                            if *sides.get(slot).ok_or(missing)? != 0 {
-                                let target = row_values.get_mut(slot).ok_or(missing)?;
-                                let bit = u32::try_from(slot).unwrap_or(u32::MAX);
-                                if row_member.insert(bit) {
-                                    row_index.push(var);
-                                }
-                                *target += rho * value;
-                            }
-                        }
-                    }
-
-                    priced += 1;
-                    let logical = scaling.logical_of(row).ok_or(missing)?;
-                    if *sides.get(logical.slot()).ok_or(missing)? != 0 {
-                        self.tableau.row.add_sparse(logical, -rho)?;
-                    }
-                }
-            }
-            self.priced += priced;
-            Ok(())
-        }
-
-        fn price_columns(
-            &mut self,
-            scaling: &scale::Scaling,
-            partition: &partition::Partition,
-            output: ColumnOutput,
-        ) -> Result<(), crate::session::InvariantError> {
-            let missing = crate::session::InvariantError {
-                at: "workspace::price_columns",
-            };
-            let structurals = scaling.structurals() as usize;
-            let total_vars = structurals.saturating_add(scaling.rows() as usize);
-            let rho_values = self.tableau.rho.values();
-            let sides = partition.side_slice();
-            let by_col = scaling.by_column();
-            if sides.len() < total_vars {
-                return Err(missing);
-            }
-
-            let mut priced = 0_u64;
-            let use_rho_bits =
-                self.tableau.rho.count().saturating_mul(4) <= scaling.rows() as usize;
-            if use_rho_bits {
-                let words = (scaling.rows() as usize).div_ceil(64);
-                self.rho_bits.resize(words, 0);
-                self.rho_bits.fill(0);
-                for (row, _) in self.tableau.rho.entries() {
-                    let slot = row.slot();
-                    if let Some(word) = self.rho_bits.get_mut(slot >> 6) {
-                        *word |= 1_u64 << (slot & 63);
-                    }
-                }
-            }
-            let (row_values, row_index) = self.tableau.row.listed_parts_mut();
-            if row_values.len() < total_vars {
-                return Err(missing);
-            }
-            let rho_bits = &self.rho_bits;
-            for &var in partition.nonbasic_structurals_slice() {
-                priced += 1;
-                let column = u32::try_from(var.slot()).map_err(|_| missing)?;
-                let (rows, values) = by_col.line_slices(column).ok_or(missing)?;
-                priced += rows.len() as u64;
-                let mut sum = 0.0;
-                let mut hit = false;
-                if use_rho_bits {
-                    for (&row, &value) in rows.iter().zip(values) {
-                        let slot = row.slot();
-                        let active = rho_bits
-                            .get(slot >> 6)
-                            .is_some_and(|&w| ((w >> (slot & 63)) & 1) != 0);
-                        if active
-                            && let Some(&rho) = rho_values.get(slot)
-                            && rho != 0.0
-                        {
-                            sum += rho * value;
-                            hit = true;
-                        }
-                    }
-                } else {
-                    for (&row, &value) in rows.iter().zip(values) {
-                        if let Some(&rho) = rho_values.get(row.slot())
-                            && rho != 0.0
-                        {
-                            sum += rho * value;
-                            hit = true;
-                        }
-                    }
-                }
-                if hit && (sum.abs() >= policy::ZERO || sum.is_nan()) {
-                    *row_values.get_mut(var.slot()).ok_or(missing)? = sum;
-                    row_index.push(var);
-                }
-            }
-
-            for (row, rho) in self.tableau.rho.entries() {
-                priced += 1;
-                let logical = scaling.logical_of(row).ok_or(missing)?;
-                let slot = logical.slot();
-                if sides.get(slot).copied().unwrap_or(0) != 0 {
-                    let val = -rho;
-                    if val.abs() >= policy::ZERO || val.is_nan() {
-                        *row_values.get_mut(slot).ok_or(missing)? = val;
-                        row_index.push(logical);
-                    }
-                }
-            }
-            self.tableau.row.sort_listed();
-            if matches!(output, ColumnOutput::Ordered) {
-                self.tableau.row.promote_listed_to_exact();
-            }
-            self.priced += priced;
-            Ok(())
-        }
-    }
-
-    #[derive(Clone, Copy)]
-    enum ColumnOutput {
-        Listed,
-        Ordered,
-    }
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum PriceFinish {
-        TidyExact,
-        TidyDense,
-        DeferDenseTidy,
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use crate::dual::workspace;
-        use crate::index::Key as _;
-        use crate::model::{builder, fixture, row};
-        use crate::scale;
-        use crate::slot;
-        use crate::sparse::scattered;
-        use crate::state;
-
-        #[test]
-        fn price_rows_and_columns_match_bitwise_across_aspect_ratios_and_recover_sparse() {
-            for (rows, aspect) in [(8_u32, 1_u32), (40, 4), (200, 16), (40, 64)] {
-                let cols = rows * aspect;
-                let mut b = builder::Builder::new();
-                let vars: Vec<_> = (0..cols)
-                    .map(|_| b.column(fixture::bounds(0, 10)).unwrap())
-                    .collect();
-                for r in 0..rows {
-                    let c0 = *vars.get((r as usize) % (cols as usize)).unwrap();
-                    let c1 = *vars.get(((r as usize) * 3 + 1) % (cols as usize)).unwrap();
-                    let mut terms = vec![(c0, 3)];
-                    if c1 != c0 {
-                        terms.push((c1, -2));
-                    }
-                    // Add cancelling pair across rows 0 and 1 to test post-cancellation sparsity.
-                    if r == 0 || r == 1 {
-                        let sign = if r == 0 { 1 } else { -1 };
-                        for &v in vars.iter().take((cols as usize).min(rows as usize * 4)) {
-                            if v != c0 && v != c1 {
-                                terms.push((v, sign));
-                            }
-                        }
-                    }
-                    terms.sort_unstable_by_key(|&(v, _)| v);
-                    terms.dedup_by(|a, b| {
-                        if a.0 == b.0 {
-                            b.1 += a.1;
-                            true
-                        } else {
-                            false
-                        }
-                    });
-                    terms.retain(|&(_, coeff)| coeff != 0);
-                    b.row(fixture::terms(terms), row::Range::AtMost(100))
-                        .unwrap();
-                }
-                let (b, _) = b
-                    .objective(fixture::terms([(*vars.first().unwrap(), 1)]))
-                    .unwrap();
-                let model = b.build();
-                let scaling = scale::Scaling::new(&model);
-                // Exercise `crash` so structural columns are placed in the basis and skipped by
-                // `nonbasic_structurals_slice`.
-                let st = state::State::crash(&model, &scaling);
-
-                let mut ws_row = workspace::Workspace::new(&scaling);
-                let mut ws_col = workspace::Workspace::new(&scaling);
-                // Populate rho with cancelling rows 0 and 1 (same weight 1.5).
-                ws_row
-                    .tableau
-                    .rho
-                    .add(slot::Row::from_slot(0), 1.5, scattered::Mode::Sparse)
-                    .unwrap();
-                ws_row
-                    .tableau
-                    .rho
-                    .add(slot::Row::from_slot(1), 1.5, scattered::Mode::Sparse)
-                    .unwrap();
-                ws_row.tableau.rho.tidy();
-                ws_col.tableau.rho = ws_row.tableau.rho.clone();
-
-                ws_row.price(&scaling, &st).unwrap();
-                ws_col
-                    .price_columns(&scaling, st.partition(), workspace::ColumnOutput::Listed)
-                    .unwrap();
-
-                let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
-                assert_eq!(
-                    bits(ws_row.row().values()),
-                    bits(ws_col.row().values()),
-                    "rows={rows} aspect={aspect}"
-                );
-                assert_eq!(
-                    ws_row.row().keys_slice(),
-                    ws_col.row().keys_slice(),
-                    "keys mismatch rows={rows} aspect={aspect}"
-                );
-                // After cancellation, sparse output tracking must remain intact (not Index::Lost).
-                assert_ne!(ws_row.row().tracking(), scattered::Index::Lost);
-                // Sparse row-wise pricing on wide matrices must still beat full-matrix column work.
-                assert!(
-                    ws_row.priced_total()
-                        <= (u64::from(cols) + scaling.by_column().nonzeros() as u64)
-                );
-            }
-        }
-    }
-}
-
 /// Test degenerate pivots against an objective anchored once and advanced by each pivot's gain, measure weight error at hash-picked positions so sampling is unbiased, and hold carried iterates in debug builds to a from-scratch audit.
 pub(crate) mod trace {
+    use crate::basis::inverse;
     use crate::counter::{self, diagnostics as counter_diag};
-    #[cfg(test)]
-    use crate::dual::basis::fault;
-    use crate::dual::basis::inverse;
-    #[cfg(any(test, debug_assertions))]
-    use crate::dual::basis::recompute;
     use crate::factor::route;
-    #[cfg(any(test, debug_assertions))]
-    use crate::index;
     use crate::index::Key as _;
     use crate::policy;
-    #[cfg(any(test, debug_assertions))]
-    use crate::scale;
     use crate::slot;
     use crate::sparse::scattered;
     use crate::state::{self, partition};
@@ -1976,349 +1159,11 @@ pub(crate) mod trace {
         }
     }
 
-    // Debug builds hold every iterate trusted without recomputing to a recomputation of their own:
-    // x_B to a from-scratch solve and d to a fresh y, both within the feasibility tolerances
-    // relative to their size, and x and y to the residual checks a rebuild runs. Its solves leave no
-    // trace in the work counters or the route averages, so debug and release count the same work.
-    #[cfg(any(test, debug_assertions))]
-    #[derive(Clone, Debug, PartialEq)]
-    pub(crate) struct Audit {
-        rows: scattered::Scattered<slot::Row>,
-        solved: scattered::Scattered<slot::Position>,
-        positions: scattered::Scattered<slot::Position>,
-        duals: scattered::Scattered<slot::Row>,
-    }
-
-    #[cfg(any(test, debug_assertions))]
-    impl Audit {
-        pub(crate) fn new(rows: u32) -> Audit {
-            Audit {
-                rows: scattered::Scattered::new(rows),
-                solved: scattered::Scattered::new(rows),
-                positions: scattered::Scattered::new(rows),
-                duals: scattered::Scattered::new(rows),
-            }
-        }
-
-        pub(crate) fn carried(
-            &mut self,
-            inverse: &mut inverse::Inverse,
-            recompute: &mut recompute::Recompute,
-            scaling: &scale::Scaling,
-            state: &state::State,
-            tolerances: &policy::SimplexPolicy,
-        ) -> Result<(), crate::session::InvariantError> {
-            #[cfg(test)]
-            if inverse.corruption() == fault::Corruption::Injected {
-                return Ok(());
-            }
-
-            self.primal(
-                inverse,
-                scaling,
-                state,
-                tolerances.numerical.feasibility.primal,
-            )?;
-
-            let primal = recompute.unobserved(|recompute| {
-                recompute.primal_residual(scaling, state, tolerances.acceptance.residual)
-            })?;
-            let dual = Audit::dual_residual(scaling, state, tolerances.acceptance.residual)?;
-            if primal.and(dual) != recompute::Residual::Within {
-                return Err(crate::session::InvariantError {
-                    at: "audit::carried residual",
-                });
-            }
-
-            // Costs rescaled to a lower objective exponent are 2^(activated − exponent) times larger,
-            // and so is the rounding the carried d holds; on every other solve the factor is 1.
-            let costs = state.costs();
-            let widened = scale::Scaling::power(costs.activated().saturating_sub(costs.exponent()));
-            self.duals(
-                inverse,
-                scaling,
-                state,
-                tolerances.numerical.feasibility.dual * widened,
-            )
-        }
-
-        fn primal(
-            &mut self,
-            inverse: &mut inverse::Inverse,
-            scaling: &scale::Scaling,
-            state: &state::State,
-            tolerance: f64,
-        ) -> Result<(), crate::session::InvariantError> {
-            let drifted = crate::session::InvariantError {
-                at: "audit::primal",
-            };
-
-            self.rows.clear();
-            let mut largest: f64 = 0.0;
-            for (var, status) in state.partition().statuses() {
-                if matches!(status, state::partition::Status::Basic(_)) {
-                    continue;
-                }
-                let value = state.primal().value(var)?;
-                largest = recompute::Recompute::larger(largest, value);
-                if value != 0.0 {
-                    scaling.add_column(var, -value, &mut self.rows)?;
-                }
-            }
-            self.rows.tidy();
-            let (rows, solved) = (&self.rows, &mut self.solved);
-            inverse.unobserved(|inverse| inverse.ftran(rows, solved, route::Purpose::Primal))?;
-            self.rows.clear();
-
-            let bound = largest * scaling.largest();
-            for (position, var) in state.partition().positions() {
-                let fresh = self.solved.value(position).ok_or(drifted)?;
-                let carried = state.primal().value(var)?;
-                if recompute::Residual::of(
-                    (fresh - carried).abs(),
-                    tolerance * (1.0 + fresh.abs() + bound),
-                ) != recompute::Residual::Within
-                {
-                    return Err(drifted);
-                }
-            }
-            Ok(())
-        }
-
-        fn duals(
-            &mut self,
-            inverse: &mut inverse::Inverse,
-            scaling: &scale::Scaling,
-            state: &state::State,
-            tolerance: f64,
-        ) -> Result<(), crate::session::InvariantError> {
-            let drifted = crate::session::InvariantError { at: "audit::duals" };
-
-            self.positions.clear();
-            let mut largest_cost: f64 = 0.0;
-            for (position, var) in state.partition().positions() {
-                let cost = state.costs().working(var)?;
-                largest_cost = recompute::Recompute::larger(largest_cost, cost);
-                if cost != 0.0 {
-                    self.positions
-                        .add(position, cost, scattered::Mode::Sparse)?;
-                }
-            }
-            self.positions.tidy();
-            let (positions, duals) = (&self.positions, &mut self.duals);
-            inverse.unobserved(|inverse| inverse.btran(positions, duals, route::Purpose::Dual))?;
-            self.positions.clear();
-
-            let mut fresh = index::Vec::new();
-            fresh.fill(state.partition().rows(), 0.0);
-            for (row, value) in self.duals.entries() {
-                if !value.is_finite() {
-                    return Err(drifted);
-                }
-                *fresh.get_mut(row).ok_or(drifted)? = value;
-            }
-            for (var, status) in state.partition().statuses() {
-                if matches!(status, state::partition::Status::Basic(_)) {
-                    continue;
-                }
-                let cost = state.costs().working(var)?;
-                let mut dot = 0.0;
-                let mut abs_dot = 0.0;
-                for (row, value) in scaling.entries(var)? {
-                    let y = fresh.get(row).copied().ok_or(drifted)?;
-                    let term = value * y;
-                    dot += term;
-                    abs_dot += term.abs();
-                }
-                let d = cost - dot;
-                let carried = state.price().reduced(var)?;
-                let scale = recompute::Recompute::larger(
-                    recompute::Recompute::larger(largest_cost, cost),
-                    abs_dot,
-                );
-                if recompute::Residual::of((d - carried).abs(), tolerance * (1.0 + d.abs() + scale))
-                    != recompute::Residual::Within
-                {
-                    return Err(drifted);
-                }
-            }
-            Ok(())
-        }
-
-        // ‖B⁻ᵀc_B − y‖ through the basics' reduced costs, which are zero in exact arithmetic,
-        // against the scale of the working costs.
-        fn dual_residual(
-            scaling: &scale::Scaling,
-            state: &state::State,
-            tolerance: f64,
-        ) -> Result<recompute::Residual, crate::session::InvariantError> {
-            let mut residual: f64 = 0.0;
-            let mut largest: f64 = 0.0;
-
-            for (_, var) in state.partition().positions() {
-                let cost = state.costs().working(var)?;
-                largest = recompute::Recompute::larger(largest, cost);
-                residual = recompute::Recompute::larger(
-                    residual,
-                    cost - scaling.dot(var, state.price().y())?,
-                );
-            }
-            Ok(recompute::Residual::of(
-                residual,
-                tolerance * (1.0 + largest),
-            ))
-        }
-    }
-
     // Scratch vectors reserved for unbiased exact-weight sampling.
     #[derive(Clone, Debug, PartialEq)]
     struct SampleVectors {
         unit: scattered::Scattered<slot::Position>,
         rho: scattered::Scattered<slot::Row>,
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use std::sync::Arc;
-
-        use crate::dual::basis::inverse;
-        use crate::dual::basis::recompute;
-        use crate::index::Key as _;
-        use crate::model::{
-            row, {builder, fixture},
-        };
-        use crate::policy;
-        use crate::sparse::scattered;
-        use crate::{bound, slot, solve};
-
-        // ±2^40 coefficients cancelling down to O(1) leave O(2^40 * eps) rounding difference between
-        // a carried iterate and a fresh solve: Audit::carried must allow for the cancelled magnitude
-        // in both primal and dual checks rather than failing against the small post-cancellation O(1)
-        // residual alone.
-        #[test]
-        fn carried_audit_allows_cancellation_from_large_coefficients_and_costs() {
-            let big = 1_i64 << 40;
-            let a_x = 7_i64 << 20;
-            let mut build = builder::Builder::new();
-            let x = build.column(fixture::bounds(0, 10)).unwrap();
-            let y = build.column(fixture::bounds(0, 2)).unwrap();
-            let z = build.column(fixture::bounds(0, 2)).unwrap();
-            let w = build.column(fixture::bounds(0, 10)).unwrap();
-            let u = build.column(fixture::bounds(0, 2)).unwrap();
-            build
-                .row(
-                    fixture::terms([(x, a_x), (y, big), (z, -big + 3)]),
-                    row::Range::Equal(a_x + 3),
-                )
-                .unwrap();
-            build
-                .row(fixture::terms([(w, 7), (u, 7)]), row::Range::Equal(21))
-                .unwrap();
-            let (build, _) = build
-                .objective(fixture::terms([
-                    (x, 1_i64 << 20),
-                    (y, big),
-                    (z, big),
-                    (w, big),
-                    (u, big - (1_i64 << 24)),
-                ]))
-                .unwrap();
-            let model = Arc::new(build.build());
-
-            let mut engine =
-                crate::session::Session::new(Arc::clone(&model), policy::SimplexPolicy::default());
-            let request = solve::Request {
-                budget: solve::Budget::new(solve::Pivots::new(1_000)),
-                cutoff: None,
-                bound: solve::Bound::Each,
-            };
-            assert!(matches!(
-                engine.solve(request).unwrap(),
-                solve::Outcome::Optimal(_)
-            ));
-
-            let _ = engine.tighten(y, bound::Side::Lower, 1).unwrap();
-            let _ = engine.tighten(z, bound::Side::Lower, 1).unwrap();
-            let before = engine.counters();
-            assert!(matches!(
-                engine.solve(request).unwrap(),
-                solve::Outcome::Optimal(_)
-            ));
-            assert!(
-                engine.counters().search.carried_acceptances > before.search.carried_acceptances
-            );
-
-            // Now verify Audit::carried directly when carried x_B and carried d differ from fresh by
-            // the exact O(2^40 * eps) rounding that separate ±2^40 updates produce.
-            let scaling = engine.scaling();
-            let mut state = engine.state().clone();
-            let mut inverse = inverse::Inverse::new(
-                scaling,
-                policy::SimplexPolicy {
-                    hypersparsity: policy::Hypersparsity::Off,
-                    ..policy::SimplexPolicy::default()
-                },
-            );
-            inverse.refactor(&mut state, scaling, None).unwrap();
-            let mut recompute = recompute::Recompute::new(scaling.rows());
-            let tolerances = policy::SimplexPolicy::default();
-            recompute
-                .check(&mut inverse, scaling, &mut state, &tolerances)
-                .unwrap();
-
-            let x_var = slot::Var::from_slot(0);
-            let u_var = slot::Var::from_slot(4);
-            let pos = match state.partition().status(x_var).unwrap() {
-                crate::state::partition::Status::Basic(pos) => pos,
-                other => panic!("expected x basic, got {other:?}"),
-            };
-            let fresh_x = state.primal().value(x_var).unwrap();
-            let fresh_u_d = state.price().reduced(u_var).unwrap();
-            // Both drifts exceed unscaled `tolerance * (1 + |value|)` (≈ 2e-7 for x and 1.02e-7 for
-            // d_u) while staying within the cancellation-scaled bounds (≈ 2.69e-4 for x via
-            // `largest * scaling.largest() = 5.25 * 512`, and ≈ 1.025e-4 for d_u via `scale = 1024`).
-            let primal_drift = 5e-5;
-            let dual_drift = 2e-5;
-            let load_x = |state: &mut crate::state::State, delta: f64| {
-                let mut drifted_x = scattered::Scattered::new(scaling.rows());
-                for (position, var) in state.partition().positions() {
-                    let value = if position == pos {
-                        fresh_x + delta
-                    } else {
-                        state.primal().value(var).unwrap()
-                    };
-                    drifted_x
-                        .add(position, value, scattered::Mode::Sparse)
-                        .unwrap();
-                }
-                state.load_basics(&drifted_x).unwrap();
-            };
-            load_x(&mut state, primal_drift);
-            state.set_reduced(u_var, fresh_u_d + dual_drift).unwrap();
-
-            let mut audit = super::Audit::new(scaling.rows());
-            audit
-                .carried(&mut inverse, &mut recompute, scaling, &state, &tolerances)
-                .unwrap();
-
-            // Drift past the dual cancellation bound (1.025e-4) must still be rejected even when
-            // smaller than |d_u| = 0.015625.
-            state.set_reduced(u_var, fresh_u_d + 5e-4).unwrap();
-            assert_eq!(
-                audit.carried(&mut inverse, &mut recompute, scaling, &state, &tolerances),
-                Err(crate::session::InvariantError { at: "audit::duals" })
-            );
-
-            // Drift past the primal cancellation bound (2.69e-4) must still be rejected.
-            state.set_reduced(u_var, fresh_u_d).unwrap();
-            load_x(&mut state, 1e-3);
-            assert_eq!(
-                audit.carried(&mut inverse, &mut recompute, scaling, &state, &tolerances),
-                Err(crate::session::InvariantError {
-                    at: "audit::primal"
-                })
-            );
-        }
     }
 }
 
@@ -2326,8 +1171,9 @@ pub(crate) mod trace {
 pub(crate) mod tests {
     use milp_core::clock;
 
+    use crate::basis::{self, recovery};
     use crate::dual;
-    use crate::dual::acceptance::{perturbation, recovery};
+    use crate::dual::acceptance::perturbation;
     use crate::dual::iteration;
     use crate::dual::iteration::pivot;
     use crate::dual::ratio;
@@ -2996,7 +1842,7 @@ pub(crate) mod tests {
         state: &mut state::State,
         scaling: &scale::Scaling,
         perturbation: policy::Perturbation,
-    ) -> (dual::Dual, counter::Counters) {
+    ) -> (basis::Basis, dual::Dual, counter::Counters) {
         let settings = policy::SimplexPolicy {
             perturbation: policy::PerturbationPolicy {
                 mode: perturbation,
@@ -3004,14 +1850,15 @@ pub(crate) mod tests {
             },
             ..policy::SimplexPolicy::default()
         };
+        let mut basis = basis::Basis::new(scaling, settings);
         let mut dual = dual::Dual::new(scaling, settings);
         let mut counters = counter::Counters::default();
 
-        dual.begin(crate::solve::Pivots::new(1_000), None);
+        dual.begin(&mut basis, crate::solve::Pivots::new(1_000), None);
         let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
-        dual.start(state, scaling, &mut counters, None, &mut clk)
+        dual.start(&mut basis, state, scaling, &mut counters, None, &mut clk)
             .unwrap();
-        (dual, counters)
+        (basis, dual, counters)
     }
 
     // The slack row's logical is below its lower bound of 2 at x = 0.
@@ -3026,11 +1873,15 @@ pub(crate) mod tests {
     #[test]
     fn a_pivot_whose_priced_sign_disagrees_with_the_fresh_column_is_rejected_and_made_tabu() {
         let (mut state, scaling) = covering();
-        let (mut dual, mut counters) = started(&mut state, &scaling, policy::Perturbation::Off);
+        let (mut basis, mut dual, mut counters) =
+            started(&mut state, &scaling, policy::Perturbation::Off);
         let entering = slot::Var::from_slot(0);
         let position = slot::Position::from_slot(0);
-        dual.basis.pivoting().btran(position).unwrap();
-        dual.basis
+        dual.dual_basis(&mut basis)
+            .pivoting()
+            .btran(position)
+            .unwrap();
+        dual.dual_basis(&mut basis)
             .pivoting()
             .price(&scaling, &state, position)
             .unwrap();
@@ -3038,7 +1889,7 @@ pub(crate) mod tests {
         // On the slack basis α_rq is −1 from both the pivot row and the FTRAN.
         let pivot = pivot::Pivot::new(below_lower(), entering, 1.0, 1.0);
         let exit = dual
-            .iteration()
+            .iteration(&mut basis)
             .enter(&mut state, &scaling, &mut counters, pivot, None)
             .unwrap();
 
@@ -3047,8 +1898,8 @@ pub(crate) mod tests {
         assert_eq!(counters.pivots, 0);
         assert_eq!(counters.rebuilds.numerical.pivot_mismatch, 1);
         assert!(
-            dual.step
-                .recovery
+            basis
+                .recovery()
                 .tabu(pivot::Change::new(position, entering))
         );
         assert_eq!(
@@ -3060,17 +1911,21 @@ pub(crate) mod tests {
     #[test]
     fn a_pivot_that_agrees_only_loosely_is_taken_and_refactorised_after() {
         let (mut state, scaling) = covering();
-        let (mut dual, mut counters) = started(&mut state, &scaling, policy::Perturbation::Off);
+        let (mut basis, mut dual, mut counters) =
+            started(&mut state, &scaling, policy::Perturbation::Off);
         let entering = slot::Var::from_slot(0);
         let position = slot::Position::from_slot(0);
-        dual.basis.pivoting().btran(position).unwrap();
-        dual.basis
+        dual.dual_basis(&mut basis)
+            .pivoting()
+            .btran(position)
+            .unwrap();
+        dual.dual_basis(&mut basis)
             .pivoting()
             .price(&scaling, &state, position)
             .unwrap();
 
         let pivot = pivot::Pivot::new(below_lower(), entering, 1.0, -(1.0 + 1e-8));
-        dual.iteration()
+        dual.iteration(&mut basis)
             .enter(&mut state, &scaling, &mut counters, pivot, None)
             .unwrap();
 
@@ -3088,11 +1943,12 @@ pub(crate) mod tests {
     #[test]
     fn a_row_whose_only_entering_choice_is_tabu_waits_instead_of_stepping_past_it() {
         let (mut state, scaling) = covering_at_least(1);
-        let (mut dual, mut counters) = started(&mut state, &scaling, policy::Perturbation::Off);
+        let (mut basis, mut dual, mut counters) =
+            started(&mut state, &scaling, policy::Perturbation::Off);
         let entering = slot::Var::from_slot(0);
         let position = slot::Position::from_slot(0);
-        dual.step
-            .recovery
+        basis
+            .recovery_mut()
             .forbid(pivot::Change::new(position, entering));
         let leaving = pivot::Leaving {
             infeasibility: -1.0,
@@ -3100,7 +1956,7 @@ pub(crate) mod tests {
         };
 
         let exit = dual
-            .iteration()
+            .iteration(&mut basis)
             .run(
                 &mut state,
                 &scaling,
@@ -3112,12 +1968,13 @@ pub(crate) mod tests {
             .unwrap();
 
         assert_eq!(exit, None);
-        assert!(dual.step.recovery.blocked());
+        assert!(basis.recovery().blocked());
         assert_eq!(counters.pivots, 0);
         assert_eq!(state.price().reduced(entering).unwrap(), 1.0);
 
         let exit = dual
             .iterate(
+                &mut basis,
                 &mut state,
                 &scaling,
                 &mut counters,

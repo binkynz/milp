@@ -1552,12 +1552,11 @@ pub(crate) mod weight {
     use std::ops::Range;
 
     use super as devex;
+    use crate::basis::{inverse, maintenance, workspace};
     use crate::counter::{self, diagnostics as counter_diag};
-    use crate::dual::basis::inverse;
     use crate::dual::iteration;
     use crate::dual::pricing;
     use crate::dual::pricing::tally;
-    use crate::dual::workspace;
     use crate::index::{self, Key as _};
     use crate::policy;
     use crate::session::{self, basis};
@@ -2142,6 +2141,26 @@ pub(crate) mod weight {
         Exact,
         Unweighed,
         Reference,
+    }
+
+    impl From<Provenance> for maintenance::WeightTag {
+        fn from(provenance: Provenance) -> maintenance::WeightTag {
+            match provenance {
+                Provenance::Exact => maintenance::WeightTag::Exact,
+                Provenance::Unweighed => maintenance::WeightTag::Unweighed,
+                Provenance::Reference => maintenance::WeightTag::Reference,
+            }
+        }
+    }
+
+    impl From<maintenance::WeightTag> for Provenance {
+        fn from(tag: maintenance::WeightTag) -> Provenance {
+            match tag {
+                maintenance::WeightTag::Exact => Provenance::Exact,
+                maintenance::WeightTag::Unweighed => Provenance::Unweighed,
+                maintenance::WeightTag::Reference => Provenance::Reference,
+            }
+        }
     }
 
     // Whether the weights are due to be weighed afresh at the top of the next pivot, before CHUZR

@@ -10,8 +10,8 @@
 
 use std::ops::Range;
 
+use crate::basis::recovery;
 use crate::counter::{self, diagnostics as counter_diag};
-use crate::dual::acceptance::recovery;
 use crate::dual::iteration::pivot;
 use crate::sparse::scattered;
 use crate::{policy, session};
@@ -734,7 +734,7 @@ mod tests {
     use proptest::prelude::*;
 
     use super::breakpoint;
-    use crate::dual::acceptance::recovery;
+    use crate::basis::recovery;
     use crate::dual::ratio;
     use crate::index::Key as _;
     use crate::model::{builder, fixture, row};
@@ -1510,7 +1510,7 @@ mod breakpoint {
 
         use proptest::prelude::*;
 
-        use crate::dual::acceptance::recovery;
+        use crate::basis::recovery;
         use crate::dual::ratio;
         use crate::dual::ratio::breakpoint;
         use crate::index::Key as _;

@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use milp_core::clock;
 
+use crate::basis as shared_basis;
 use crate::bound::{self, correction, evaluation, proof};
 use crate::model::row;
 use crate::solve::{self, solution, tableau};
@@ -172,7 +173,8 @@ impl super::Session {
                 }))
             )
         {
-            self.dual.flush_touched_to_clock(frame.clock_mut());
+            self.dual
+                .flush_touched_to_clock(&mut self.basis, frame.clock_mut());
             self.tally();
             let (model, scaling) = (self.spec.problem.model(), self.spec.problem.scaling());
             let renewed = state::State::renewed(model, scaling, &self.state)?;
@@ -181,6 +183,7 @@ impl super::Session {
             self.stats.diagnostics.absorb(&self.proofs.proof.tallied());
             self.stats.diagnostics.trace.path = path;
             self.state = renewed;
+            self.basis = shared_basis::Basis::new(scaling, self.spec.settings);
             self.dual = dual::Dual::new(scaling, self.spec.settings);
             self.proofs.proof = proof::Proof::new(model.rows(), model.columns());
             self.history.hot.forget();
@@ -205,7 +208,8 @@ impl super::Session {
             Ok(run::Ended::StartBudget) => dual::Optimum::Lost,
             _ => dual::Optimum::Lost,
         });
-        self.dual.flush_touched_to_clock(frame.clock_mut());
+        self.dual
+            .flush_touched_to_clock(&mut self.basis, frame.clock_mut());
         let upkeep = self.state.take_upkeep();
         if upkeep > 0 {
             frame
@@ -244,6 +248,7 @@ impl super::Session {
         let run = run::Run::new(
             &self.spec.problem,
             &mut self.state,
+            &mut self.basis,
             &mut self.dual,
             &mut self.proofs.proof,
             &mut self.stats.counters,
@@ -328,7 +333,8 @@ impl super::Session {
             correction,
             clock,
         )?;
-        let (value, held) = dual::acceptance::retry::Held::better(current, self.dual.held(binding));
+        let (value, held) =
+            shared_basis::verification::Held::better(current, self.dual.held(binding));
         if held {
             self.proofs.proof.unbind();
         }
@@ -443,7 +449,7 @@ impl super::Session {
         self.stats.counters.corrected(effort);
         self.stats.diagnostics.read(reading);
 
-        let (value, _) = dual::acceptance::retry::Held::better(reading.value(), deferred.held());
+        let (value, _) = shared_basis::verification::Held::better(reading.value(), deferred.held());
         Ok(value.map(|value| bound::Safe::new(value, deferred.binding())))
     }
 
@@ -537,9 +543,9 @@ pub(in crate::session) mod run {
 
     use milp_core::clock;
 
+    use crate::basis::{self as shared_basis, verification};
     use crate::bound::{self, evaluation, kernel::vertex, proof};
     use crate::dual;
-    use crate::dual::acceptance::{retry, unscaled};
     use crate::dual::iteration;
     use crate::{cert, counter, solve, state};
 
@@ -568,6 +574,7 @@ pub(in crate::session) mod run {
     pub(super) struct Run<'e> {
         problem: &'e super::super::Problem,
         state: &'e mut state::State,
+        basis: &'e mut shared_basis::Basis,
         dual: &'e mut dual::Dual,
         proof: &'e mut proof::Proof,
         counters: &'e mut counter::Counters,
@@ -594,6 +601,7 @@ pub(in crate::session) mod run {
         pub(super) fn new(
             problem: &'e super::super::Problem,
             state: &'e mut state::State,
+            basis: &'e mut shared_basis::Basis,
             dual: &'e mut dual::Dual,
             proof: &'e mut proof::Proof,
             counters: &'e mut counter::Counters,
@@ -602,6 +610,7 @@ pub(in crate::session) mod run {
             Run {
                 problem,
                 state,
+                basis,
                 dual,
                 proof,
                 counters,
@@ -631,15 +640,20 @@ pub(in crate::session) mod run {
                     );
                 }
                 Continuation::Fresh => {
-                    let cutoff = retry::Retry::scaled_cutoff(self.state, request.cutoff);
-                    self.dual.begin(request.budget.pivots, cutoff);
-                    match self
-                        .dual
-                        .start(self.state, scaling, self.counters, cancel, clock)?
-                    {
+                    let cutoff = verification::Retry::scaled_cutoff(self.state, request.cutoff);
+                    self.dual.begin(self.basis, request.budget.pivots, cutoff);
+                    match self.dual.start(
+                        self.basis,
+                        self.state,
+                        scaling,
+                        self.counters,
+                        cancel,
+                        clock,
+                    )? {
                         dual::StartOutcome::Started => {}
                         dual::StartOutcome::Cancelled => {
-                            self.dual.leave(self.state, self.counters, None, clock);
+                            self.dual
+                                .leave(self.basis, self.state, self.counters, None, clock);
                             self.proof.unbind();
                             return Ok(Ended::Unsolved(solve::Unsolved {
                                 cause: solve::Cause::Cancelled,
@@ -647,7 +661,8 @@ pub(in crate::session) mod run {
                             }));
                         }
                         dual::StartOutcome::Budget => {
-                            self.dual.leave(self.state, self.counters, None, clock);
+                            self.dual
+                                .leave(self.basis, self.state, self.counters, None, clock);
                             self.proof.unbind();
                             return Ok(Ended::StartBudget);
                         }
@@ -658,9 +673,14 @@ pub(in crate::session) mod run {
             // Every return leaves the active objective at the model's exponent, before the proof
             // reads the iterate.
             let cause = loop {
-                let exit = self
-                    .dual
-                    .iterate(self.state, scaling, self.counters, cancel, clock)?;
+                let exit = self.dual.iterate(
+                    self.basis,
+                    self.state,
+                    scaling,
+                    self.counters,
+                    cancel,
+                    clock,
+                )?;
                 let step = self.step(exit, request.cutoff, cancel, clock)?;
                 let ending = match &step {
                     Step::Continue => continue,
@@ -674,7 +694,8 @@ pub(in crate::session) mod run {
                     Step::Infeasible(_) => Some(counter::diagnostics::Ending::Infeasible),
                     Step::Cutoff(_) => Some(counter::diagnostics::Ending::Cutoff),
                 };
-                self.dual.leave(self.state, self.counters, ending, clock);
+                self.dual
+                    .leave(self.basis, self.state, self.counters, ending, clock);
                 match step {
                     Step::Continue => {}
                     Step::Stop(cause) => break cause,
@@ -711,7 +732,8 @@ pub(in crate::session) mod run {
                         policy,
                         clock,
                     )?;
-                    let (value, held) = retry::Held::better(current, self.dual.held(self.binding));
+                    let (value, held) =
+                        verification::Held::better(current, self.dual.held(self.binding));
                     if held {
                         self.proof.unbind();
                     }
@@ -751,6 +773,7 @@ pub(in crate::session) mod run {
                     let settled = match fit {
                         vertex::Fit::Within => dual::session::Settlement::Settled,
                         vertex::Fit::Outside => self.dual.unconfirmed(
+                            self.basis,
                             model,
                             self.state,
                             scaling,
@@ -760,10 +783,10 @@ pub(in crate::session) mod run {
                     };
                     match settled {
                         dual::session::Settlement::Settled => {
-                            match self.dual.check(self.state, scaling)? {
-                                unscaled::Ruling::Optimal => Step::Optimal,
-                                unscaled::Ruling::Recheck => Step::Continue,
-                                unscaled::Ruling::Retry(exponent) => {
+                            match self.dual.check(self.basis, self.state, scaling)? {
+                                verification::Ruling::Optimal => Step::Optimal,
+                                verification::Ruling::Recheck => Step::Continue,
+                                verification::Ruling::Retry(exponent) => {
                                     // The first rejected optimum's bound is kept: weak duality makes it
                                     // a bound whatever the retry's pivots reach.
                                     if !self.dual.retrying() {
@@ -773,15 +796,13 @@ pub(in crate::session) mod run {
                                             self.state,
                                             self.counters,
                                         )?;
-                                        self.dual
-                                            .hold(value.map(|value| {
-                                                retry::Held::new(value, self.binding)
-                                            }));
+                                        self.dual.hold(value.map(|value| {
+                                            verification::Held::new(value, self.binding)
+                                        }));
                                     }
                                     match self.dual.retry(
-                                        self.state,
-                                        scaling,
-                                        self.counters,
+                                        self.basis,
+                                        (self.state, scaling, self.counters),
                                         exponent,
                                         cutoff,
                                         cancel,
@@ -796,8 +817,8 @@ pub(in crate::session) mod run {
                                     }
                                 }
                                 // Stopped here rather than in the dual simplex, so distrusted here.
-                                unscaled::Ruling::Exhausted => {
-                                    self.dual.distrust();
+                                verification::Ruling::Exhausted => {
+                                    self.basis.distrust();
                                     Step::Stop(solve::Cause::Numerical(solve::Trouble::Dual))
                                 }
                             }
@@ -832,7 +853,7 @@ pub(in crate::session) mod run {
                     direction,
                 } => {
                     let ray = proof::Ray {
-                        rho: self.dual.rho(),
+                        rho: self.basis.workspace().rho(),
                         direction,
                         binding: self.binding,
                     };
@@ -845,11 +866,14 @@ pub(in crate::session) mod run {
 
                     // A failed certificate sends the row back through the recovery ladder.
                     let stop = self.dual.uncertified(
+                        self.basis,
                         position,
-                        self.state,
-                        scaling,
-                        self.counters,
-                        cancel,
+                        shared_basis::VerifyEnv {
+                            state: self.state,
+                            scaling,
+                            counters: self.counters,
+                            cancel,
+                        },
                     )?;
                     stop.map_or(Step::Continue, Step::Stop)
                 }

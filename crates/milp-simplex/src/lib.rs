@@ -100,6 +100,7 @@ pub mod solve;
 
 pub(crate) use milp_core::index;
 
+pub(crate) mod basis;
 pub(crate) mod dual;
 pub(crate) mod factor;
 pub(crate) mod scale;

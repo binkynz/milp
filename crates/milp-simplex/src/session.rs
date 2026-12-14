@@ -12,10 +12,11 @@ use std::sync::Arc;
 
 use milp_core::clock;
 
+use crate::basis::{self as shared_basis, workspace};
 use crate::bound::proof;
 use crate::cert as certificate;
 use crate::counter::{self, diagnostics as counter_diag};
-use crate::dual::{self, workspace};
+use crate::dual;
 use crate::model::{self, row};
 use crate::session::basis::{crossover, hold};
 use crate::session::rowset::cut;
@@ -52,6 +53,7 @@ impl InvariantError {
 pub struct Session {
     spec: Spec,
     state: state::State,
+    basis: shared_basis::Basis,
     dual: dual::Dual,
     proofs: Proofs,
     history: History,
@@ -152,7 +154,10 @@ impl Session {
     /// Captures an opaque [`crossover::CrossoverSnapshot`] of the engine's adaptive crossover
     /// selectors (solve traversal routes, pricing mode, and CHUZR regime).
     pub fn crossover_snapshot(&self) -> crossover::CrossoverSnapshot {
-        self.dual.crossover_snapshot()
+        crossover::CrossoverSnapshot::new(
+            self.basis.inverse().route_snapshot(),
+            self.dual.pricing_crossover(),
+        )
     }
 
     /// Restores the engine's adaptive crossover selectors from `snapshot`.
@@ -161,11 +166,22 @@ impl Session {
     /// transferring the saved arms, phases, hold backoffs, and EWMA statistics across lexicographic
     /// levels or rebuilds.
     pub fn restore_crossover(&mut self, snapshot: &crossover::CrossoverSnapshot) {
-        self.dual.restore_crossover(snapshot);
+        self.basis.inverse_mut().restore_route(snapshot.route());
+        self.dual.restore_pricing_crossover(snapshot.pricing());
     }
 
     pub(crate) fn state(&self) -> &state::State {
         &self.state
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shared_basis(&self) -> &shared_basis::Basis {
+        &self.basis
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shared_basis_mut(&mut self) -> &mut shared_basis::Basis {
+        &mut self.basis
     }
 
     pub(crate) fn dual(&self) -> &dual::Dual {
@@ -196,7 +212,7 @@ impl Session {
         (
             &scale::Scaling,
             &state::State,
-            &mut dual::Dual,
+            &mut shared_basis::Basis,
             &mut counter::Counters,
             &mut workspace::Workspace,
         ),
@@ -208,7 +224,7 @@ impl Session {
         Ok((
             self.spec.problem.scaling(),
             &self.state,
-            &mut self.dual,
+            &mut self.basis,
             &mut self.stats.counters,
             workspace,
         ))
@@ -236,22 +252,24 @@ impl Session {
             policy::Crash::Triangular => state::State::crash(model, scaling),
             policy::Crash::Auto => state::State::crash_auto(model, scaling),
         };
+        let basis = shared_basis::Basis::new(scaling, settings);
         let mut dual = dual::Dual::new(scaling, settings);
         if state.partition().has_structurals(model.columns()) {
             dual.mark_unweighed();
             dual.mark_crashed();
         }
 
-        Session::assembled(problem, state, dual, settings)
+        Session::assembled(problem, state, basis, dual, settings)
     }
 
     // Fresh engine on the all-logical slack basis (for rebuild/repair paths).
     fn from_slack(problem: Problem, settings: policy::SimplexPolicy) -> Session {
         let (model, scaling) = (problem.model(), problem.scaling());
         let state = state::State::slack(model, scaling);
+        let basis = shared_basis::Basis::new(scaling, settings);
         let dual = dual::Dual::new(scaling, settings);
 
-        Session::assembled(problem, state, dual, settings)
+        Session::assembled(problem, state, basis, dual, settings)
     }
 
     // An engine of its own around an iterate and a dual: a new identity, an empty trail, no
@@ -259,6 +277,7 @@ impl Session {
     fn assembled(
         problem: Problem,
         state: state::State,
+        basis: shared_basis::Basis,
         dual: dual::Dual,
         settings: policy::SimplexPolicy,
     ) -> Session {
@@ -272,6 +291,7 @@ impl Session {
             },
             spec: Spec { problem, settings },
             state,
+            basis,
             dual,
             history: History {
                 trail: trail::Trail::new(identity),
@@ -288,11 +308,14 @@ impl Session {
     // into the diagnostics, with the factorisations' and updates' entries among it counted in the
     // counters too.
     pub(super) fn tally(&mut self) {
-        self.stats.counters.touched.absorb(self.dual.take_touched());
+        self.stats
+            .counters
+            .touched
+            .absorb(self.dual.take_touched(&mut self.basis));
         let mut upkeep = counter::Touched::default();
         upkeep.linear.price = self.state.take_upkeep();
         self.stats.counters.touched.absorb(upkeep);
-        let diagnostics = self.dual.take_diagnostics();
+        let diagnostics = self.dual.take_diagnostics(&mut self.basis);
         self.stats
             .counters
             .touched
@@ -497,6 +520,7 @@ pub mod rowset {
                 }
             };
             self.dual.extend(
+                &mut self.basis,
                 &mut self.state,
                 scaling,
                 &mut self.stats.counters,
@@ -583,8 +607,12 @@ pub mod rowset {
             self.proofs.proof = proof::Proof::new(model.rows(), model.columns());
             self.history.hot.forget();
             self.history.version = self.history.version.following();
-            self.dual
-                .append(&mut self.state, scaling, &mut self.stats.counters)?;
+            self.dual.append(
+                &mut self.basis,
+                &mut self.state,
+                scaling,
+                &mut self.stats.counters,
+            )?;
             self.tally();
             Ok(row)
         }
@@ -882,6 +910,7 @@ mod invariant_tests {
 
 /// Save and restore basis snapshots, a single hot-start slot, and post-error engine renewal, because branch-and-bound tree navigation needs basis jumps, factor reuse, and sound recovery without losing engine identity or trail marks.
 mod checkpoint {
+    use crate::basis as shared_basis;
     use crate::bound::proof;
     use crate::session::basis::{self, hold};
     use crate::session::solve::run;
@@ -912,6 +941,7 @@ mod checkpoint {
             self.dual.conclude(dual::Optimum::Lost);
             self.state.placement().restore(partition)?;
             self.dual.load(
+                &mut self.basis,
                 &mut self.state,
                 self.spec.problem.scaling(),
                 &mut self.stats.counters,
@@ -953,13 +983,18 @@ mod checkpoint {
             self.stats.diagnostics.absorb(&self.proofs.proof.tallied());
             self.stats.diagnostics.trace.path = path;
             self.state = state;
+            self.basis = shared_basis::Basis::new(scaling, self.spec.settings);
             self.dual = dual::Dual::new(scaling, self.spec.settings);
             self.proofs.proof = proof::Proof::new(model.rows(), model.columns());
             self.history.hot.forget();
             self.history.continuation = run::Continuation::Fresh;
             // The renewed iterate and the fresh basis were built entry by entry, owed with the
             // load's own restore to the next solve.
-            let built = self.state.footprint().saturating_add(self.dual.footprint());
+            let built = self
+                .state
+                .footprint()
+                .saturating_add(self.basis.footprint())
+                .saturating_add(self.dual.footprint());
             self.dual.owe_copied(built);
             self.undo(mark)?;
             self.load(snapshot)?;
@@ -968,13 +1003,17 @@ mod checkpoint {
 
         /// Entries a [`Self::hold`] of the current state copies.
         pub fn hold_footprint(&self) -> u64 {
-            self.state.footprint().saturating_add(self.dual.footprint())
+            self.state
+                .footprint()
+                .saturating_add(self.basis.footprint())
+                .saturating_add(self.dual.footprint())
         }
 
         /// Entries a [`Self::resume`] to a hold of the current state copies.
         pub fn resume_footprint(&self) -> u64 {
             self.state
                 .resumed_footprint(&self.state)
+                .saturating_add(self.basis.footprint())
                 .saturating_add(self.dual.footprint())
         }
 
@@ -984,10 +1023,12 @@ mod checkpoint {
         /// The entries the save copies are charged to the next solve.
         pub fn hold(&mut self) -> hold::Hold {
             let copied = self.hold_footprint();
-            let hold = self
-                .history
-                .hot
-                .hold(self.history.trail.mark(), &self.state, &self.dual);
+            let hold = self.history.hot.hold(
+                self.history.trail.mark(),
+                &self.state,
+                &self.basis,
+                &self.dual,
+            );
             self.dual.owe_copied(copied);
             hold
         }
@@ -1005,8 +1046,10 @@ mod checkpoint {
             let copied = self
                 .state
                 .resumed_footprint(saved.state())
+                .saturating_add(saved.basis().footprint())
                 .saturating_add(saved.dual().footprint());
             self.state.resume(saved.state())?;
+            self.basis.resume(saved.basis());
             self.dual.resume(saved.dual());
             self.dual.owe_copied(copied);
             Ok(())
@@ -1158,8 +1201,11 @@ mod modify {
             {
                 return Err(objective::Error::Unknown(obj_id));
             }
-            self.dual
-                .reprice(&mut self.state, self.spec.problem.scaling())?;
+            self.dual.reprice(
+                &mut self.basis,
+                &mut self.state,
+                self.spec.problem.scaling(),
+            )?;
             self.tally();
             Ok(())
         }
@@ -1173,7 +1219,12 @@ mod modify {
             if !self.history.trail.at(mark) {
                 self.history.continuation = run::Continuation::Fresh;
             }
-            let (problem, state, dual) = (&self.spec.problem, &mut self.state, &mut self.dual);
+            let (problem, state, basis, dual) = (
+                &self.spec.problem,
+                &mut self.state,
+                &mut self.basis,
+                &mut self.dual,
+            );
 
             self.history.trail.unwind(mark, |entry| match entry {
                 trail::Entry::Box { var, previous } => {
@@ -1185,7 +1236,7 @@ mod modify {
                             at: "engine::undo objective",
                         });
                     }
-                    dual.reprice(state, problem.scaling())
+                    dual.reprice(basis, state, problem.scaling())
                 }
             })?;
             self.tally();
@@ -1276,8 +1327,11 @@ mod modify {
                 return Err(objective::Error::Unknown(objective));
             }
 
-            self.dual
-                .reprice(&mut self.state, self.spec.problem.scaling())?;
+            self.dual.reprice(
+                &mut self.basis,
+                &mut self.state,
+                self.spec.problem.scaling(),
+            )?;
             self.tally();
             Ok(())
         }
@@ -1736,10 +1790,12 @@ pub(crate) mod tests {
             let held = engine
                 .state
                 .footprint()
+                .saturating_add(engine.basis.footprint())
                 .saturating_add(engine.dual.footprint());
             let resumed = engine
                 .state
                 .resumed_footprint(&engine.state)
+                .saturating_add(engine.basis.footprint())
                 .saturating_add(engine.dual.footprint());
             let hold = engine.hold();
             engine.resume(&hold).unwrap();

@@ -10,14 +10,10 @@
 
 use std::sync::atomic::AtomicBool;
 
-use milp_core::clock;
-
+use crate::basis::{self, inverse, recovery, verification};
 use crate::counter::{self, diagnostics as counter_diag};
 use crate::dual::acceptance::perturbation;
-use crate::dual::acceptance::recovery;
-use crate::dual::acceptance::unscaled;
-use crate::dual::basis;
-use crate::dual::basis::inverse;
+use crate::dual::basis as dual_basis;
 use crate::dual::devex::weight;
 use crate::dual::ratio;
 use crate::dual::trace;
@@ -26,12 +22,13 @@ use crate::state::{self, domain};
 use crate::{policy, session};
 use crate::{scale, slot, solve};
 
+pub(crate) use crate::basis::{Budget, Debt, Work};
+
 // Mutable per-iteration stepping state owned by `Dual`.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct StepState {
     pub(crate) ratio: ratio::Ratio,
     pub(crate) perturbation: perturbation::Perturbation,
-    pub(crate) recovery: recovery::Recovery,
     pub(crate) budget: Budget,
     pub(crate) progress: Progress,
 }
@@ -42,14 +39,14 @@ pub(crate) struct Telemetry {
     pub(crate) tally: perturbation::Tally,
     pub(crate) trace: trace::Trace,
     pub(crate) sample: trace::Sample,
-    pub(crate) unscaled: unscaled::Unscaled,
+    pub(crate) unscaled: verification::Unscaled,
     pub(crate) retried: counter_diag::Retried,
 }
 
 // One pivot of the dual simplex from a chosen leaving row: the ratio test, the FTRAN that must
 // agree with it, the basis change, and whatever rebuild or recovery that calls for.
 pub(crate) struct Iteration<'d> {
-    basis: &'d mut basis::Basis,
+    basis: dual_basis::DualBasis<'d>,
     step: &'d mut StepState,
     telemetry: &'d mut Telemetry,
     relaxation: ratio::Relaxation,
@@ -58,7 +55,7 @@ pub(crate) struct Iteration<'d> {
 
 impl<'d> Iteration<'d> {
     pub(crate) fn new(
-        basis: &'d mut basis::Basis,
+        basis: dual_basis::DualBasis<'d>,
         step: &'d mut StepState,
         telemetry: &'d mut Telemetry,
         relaxation: ratio::Relaxation,
@@ -97,18 +94,20 @@ impl<'d> Iteration<'d> {
             &self.basis.tolerances().numerical.feasibility,
             self.relaxation,
         );
-        let recovery = &self.step.recovery;
-        let choice = self.step.ratio.choose_mut(
-            self.basis.workspace_mut().row_mut(),
-            ratio::Params {
-                direction: leaving.direction(),
-                slope: leaving.infeasibility.abs(),
-                limits,
-            },
-            state,
-            scaling,
-            |var| recovery.tabu(pivot::Change::new(position, var)),
-        )?;
+        let choice = {
+            let recovery = &self.basis.shared.recovery;
+            self.step.ratio.choose_mut(
+                self.basis.shared.workspace.row_mut(),
+                ratio::Params {
+                    direction: leaving.direction(),
+                    slope: leaving.infeasibility.abs(),
+                    limits,
+                },
+                state,
+                scaling,
+                |var| recovery.tabu(pivot::Change::new(position, var)),
+            )?
+        };
 
         match choice {
             ratio::Choice::Enter { var, alpha, step } => {
@@ -120,7 +119,7 @@ impl<'d> Iteration<'d> {
                 Ok(Some(leaving.ray()))
             }
             ratio::Choice::Blocked => {
-                self.step.recovery.block(position);
+                self.basis.recovery_mut().block(position);
                 Ok(None)
             }
             ratio::Choice::Hidden => self.hidden(state, scaling, counters, position, cancel),
@@ -144,11 +143,7 @@ impl<'d> Iteration<'d> {
             {
                 break;
             }
-            let Some(repicked) = self
-                .step
-                .recovery
-                .choose(self.basis, state, self.allowance)?
-            else {
+            let Some(repicked) = self.basis.choose_filtered(state, self.allowance)? else {
                 break;
             };
             if repicked.position == leaving.position {
@@ -185,18 +180,18 @@ impl<'d> Iteration<'d> {
             policy::Agreement::Drifting => Some(factor_policy::Reason::PivotMismatch),
         };
 
-        let reason = pivot.apply(state, scaling, self.basis, &self.step.ratio, counters)?;
+        let reason = pivot.apply(state, scaling, &mut self.basis, &self.step.ratio, counters)?;
         let workspace = self.basis.workspace();
         self.telemetry.trace.updated(
             workspace.column().count() + workspace.flip().count(),
             workspace.row().count() + workspace.rho().count(),
         );
         self.step.budget.charge(Work::PIVOT);
-        let was_blocked = self.step.recovery.blocked();
-        let visit = self
-            .step
-            .recovery
-            .pivoted(position, pivot.entering(), state.partition());
+        let was_blocked = self.basis.recovery().blocked();
+        let visit =
+            self.basis
+                .recovery_mut()
+                .pivoted(position, pivot.entering(), state.partition());
         if was_blocked {
             self.basis.clear_shortlist();
         }
@@ -214,15 +209,21 @@ impl<'d> Iteration<'d> {
         let reason = reason.or(drift);
         if let Some(reason) = reason {
             let verified = self.basis.rebuild(
-                state,
-                scaling,
-                counters,
+                basis::VerifyEnv {
+                    state,
+                    scaling,
+                    counters,
+                    cancel,
+                },
                 &mut self.step.budget,
                 reason,
-                cancel,
             )?;
-            if let Some(exit) = self.step.recovery.rebuilt(verified, state.partition()) {
-                return Ok(Some(exit));
+            if let Some(stop) = self
+                .basis
+                .recovery_mut()
+                .rebuilt(verified, state.partition())
+            {
+                return Ok(Some(Exit::from_stop(stop)));
             }
         }
         self.basis
@@ -270,20 +271,26 @@ impl<'d> Iteration<'d> {
         cancel: Option<&AtomicBool>,
     ) -> Result<Option<Exit>, session::InvariantError> {
         if !self.basis.inverse().stale() {
-            self.step.recovery.block(position);
+            self.basis.recovery_mut().block(position);
             return Ok(None);
         }
 
         let reason = factor_policy::Reason::HiddenSlope;
         let verified = self.basis.rebuild(
-            state,
-            scaling,
-            counters,
+            basis::VerifyEnv {
+                state,
+                scaling,
+                counters,
+                cancel,
+            },
             &mut self.step.budget,
             reason,
-            cancel,
         )?;
-        Ok(self.step.recovery.rebuilt(verified, state.partition()))
+        Ok(self
+            .basis
+            .recovery_mut()
+            .rebuilt(verified, state.partition())
+            .map(Exit::from_stop))
     }
 
     // The pair is made tabu so the deterministic replay after the refactorisation cannot choose
@@ -300,8 +307,8 @@ impl<'d> Iteration<'d> {
         let reason = factor_policy::Reason::PivotMismatch;
         counters.rejected();
         self.step.budget.charge(Work::PIVOT);
-        self.step
-            .recovery
+        self.basis
+            .recovery_mut()
             .forbid(pivot::Change::new(position, entering));
 
         if self.basis.mismatched() == inverse::Escalation::Exhausted {
@@ -309,14 +316,20 @@ impl<'d> Iteration<'d> {
         }
 
         let verified = self.basis.rebuild(
-            state,
-            scaling,
-            counters,
+            basis::VerifyEnv {
+                state,
+                scaling,
+                counters,
+                cancel,
+            },
             &mut self.step.budget,
             reason,
-            cancel,
         )?;
-        Ok(self.step.recovery.rebuilt(verified, state.partition()))
+        Ok(self
+            .basis
+            .recovery_mut()
+            .rebuilt(verified, state.partition())
+            .map(Exit::from_stop))
     }
 }
 
@@ -487,178 +500,6 @@ impl Progress {
 
 // A solve's pivot budget and the work spent against it, so the same inputs stop at the same
 // point on every run.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct ClockOps {
-    engine: u64,
-    factorisation: u64,
-    update: u64,
-    setup: u64,
-}
-
-impl ClockOps {
-    const ZERO: ClockOps = ClockOps {
-        engine: 0,
-        factorisation: 0,
-        update: 0,
-        setup: 0,
-    };
-
-    const fn plus(self, other: ClockOps) -> ClockOps {
-        ClockOps {
-            engine: self.engine.saturating_add(other.engine),
-            factorisation: self.factorisation.saturating_add(other.factorisation),
-            update: self.update.saturating_add(other.update),
-            setup: self.setup.saturating_add(other.setup),
-        }
-    }
-
-    fn flush(&mut self, clock: &mut clock::DetClock) {
-        if self.engine > 0 {
-            clock.record(
-                clock::CounterFamily::Engine,
-                std::mem::take(&mut self.engine),
-            );
-        }
-        if self.factorisation > 0 {
-            clock.record(
-                clock::CounterFamily::Factorisation,
-                std::mem::take(&mut self.factorisation),
-            );
-        }
-        if self.update > 0 {
-            clock.record(
-                clock::CounterFamily::Update,
-                std::mem::take(&mut self.update),
-            );
-        }
-        if self.setup > 0 {
-            clock.record(clock::CounterFamily::Setup, std::mem::take(&mut self.setup));
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Budget {
-    limit: solve::Pivots,
-    spent: Work,
-    pending: ClockOps,
-}
-
-impl Budget {
-    // `owed` is work done since the last solve on its behalf, such as loading a snapshot.
-    pub(crate) fn new(limit: solve::Pivots, owed: Work) -> Budget {
-        Budget {
-            limit,
-            spent: owed,
-            pending: owed.ops,
-        }
-    }
-
-    pub(crate) fn charge(&mut self, work: Work) {
-        self.spent = self.spent.plus(work);
-        self.pending = self.pending.plus(work.ops);
-    }
-
-    pub(crate) fn charge_engine_ops(&mut self, ops: u64) {
-        self.pending.engine = self.pending.engine.saturating_add(ops);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn exhausted(&self) -> bool {
-        self.spent.reaches(self.limit)
-    }
-
-    pub(crate) fn poll_clock(&mut self, clock: &mut clock::DetClock) -> bool {
-        self.pending.flush(clock);
-        self.spent.reaches(self.limit) || clock.is_frame_expired()
-    }
-}
-
-// Work done between solves, such as loading a snapshot or appending a row, that the next solve
-// pays for.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Debt(Work);
-
-impl Debt {
-    pub(crate) fn owe(&mut self, work: Work) {
-        self.0 = self.0.plus(work);
-    }
-
-    pub(crate) fn settle(&mut self) -> Work {
-        std::mem::take(&mut self.0)
-    }
-}
-
-// Deterministic work in pivots: a pivot or a rejected pivot is one, a refactorisation and a
-// batch of steepest-edge recomputations or of appended rows cost what their size makes them
-// worth. Each increment also records exact operation counts onto `DetClock`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Work {
-    units: u32,
-    ops: ClockOps,
-}
-
-impl Work {
-    pub(crate) const NONE: Work = Work {
-        units: 0,
-        ops: ClockOps::ZERO,
-    };
-    pub(crate) const PIVOT: Work = Work {
-        units: 1,
-        ops: ClockOps {
-            engine: clock::SIMPLEX_PIVOT_OPS,
-            ..ClockOps::ZERO
-        },
-    };
-
-    pub(crate) fn refactor(rows: u32) -> Work {
-        Work {
-            units: rows.div_ceil(policy::REFACTOR_PIVOT_CHARGE),
-            ops: ClockOps {
-                factorisation: u64::from(rows),
-                ..ClockOps::ZERO
-            },
-        }
-    }
-
-    pub(crate) fn reweigh(positions: u32) -> Work {
-        Work {
-            units: positions.div_ceil(policy::DSE_RECOMPUTE_CHARGE),
-            ops: ClockOps {
-                update: u64::from(positions),
-                ..ClockOps::ZERO
-            },
-        }
-    }
-
-    // A batch of appended rows' own passes over their entries, charged by how many there are.
-    pub(crate) fn entries(nonzeros: u64) -> Work {
-        let charge = u64::from(policy::APPEND_ENTRY_CHARGE);
-        Work {
-            units: u32::try_from(nonzeros.div_ceil(charge)).unwrap_or(u32::MAX),
-            ops: if nonzeros == 0 {
-                ClockOps::ZERO
-            } else {
-                ClockOps {
-                    setup: nonzeros,
-                    ..ClockOps::ZERO
-                }
-            },
-        }
-    }
-
-    pub(crate) fn plus(self, other: Work) -> Work {
-        Work {
-            units: self.units.saturating_add(other.units),
-            ops: self.ops.plus(other.ops),
-        }
-    }
-
-    pub(crate) fn reaches(self, pivots: solve::Pivots) -> bool {
-        self.units >= pivots.get()
-    }
-}
-
 // How the iterations of one solve ended.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Exit {
@@ -673,6 +514,15 @@ pub(crate) enum Exit {
     Trouble(solve::Trouble),
 }
 
+impl Exit {
+    pub(crate) fn from_stop(stop: recovery::RebuildStop) -> Exit {
+        match stop {
+            recovery::RebuildStop::Cancelled => Exit::Cancelled,
+            recovery::RebuildStop::Trouble(trouble) => Exit::Trouble(trouble),
+        }
+    }
+}
+
 /// Basis change of the dual simplex method with bound flips.
 ///
 /// Uses the FTRAN pivot value after the agreement check, as Koberstein advises.
@@ -682,14 +532,16 @@ pub(crate) enum Exit {
 /// - Achim Koberstein (2005). The dual simplex method, techniques for a fast and stable implementation. Dissertation, Universität Paderborn.
 /// - István Maros (2003). Computational Techniques of the Simplex Method. International Series in Operations Research & Management Science 61. Kluwer, Boston.
 pub(crate) mod pivot {
-    use crate::dual::basis;
+    use crate::basis::workspace;
+    use crate::dual::basis as dual_basis;
     use crate::dual::iteration;
     use crate::dual::ratio;
-    use crate::dual::workspace;
     use crate::factor::policy as factor_policy;
     use crate::state::{self, partition};
     use crate::{counter, scale, slot};
     use crate::{policy, session};
+
+    pub(crate) use crate::basis::recovery::Change;
 
     // One basis change as the ratio test chose it: the leaving row, the entering variable, the dual
     // step length and the pivot element α_rq as the pivot row priced it.
@@ -738,7 +590,7 @@ pub(crate) mod pivot {
             &self,
             state: &mut state::State,
             scaling: &scale::Scaling,
-            basis: &mut basis::Basis,
+            basis: &mut dual_basis::DualBasis<'_>,
             ratio: &ratio::Ratio,
             counters: &mut counter::Counters,
         ) -> Result<Option<factor_policy::Reason>, session::InvariantError> {
@@ -845,21 +697,6 @@ pub(crate) mod pivot {
         }
     }
 
-    // A basis change: `entering` takes the basic position `position`. Ordered by position, then by
-    // variable, so a sorted list of them is searched by binary search.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-    pub(crate) struct Change {
-        position: slot::Position,
-        entering: slot::Var,
-    }
-
-    impl Change {
-        pub(crate) fn new(position: slot::Position, entering: slot::Var) -> Change {
-            Change { position, entering }
-        }
-    }
-
-    // Whether a pricing choice met another candidate of equal key, so that the tie-break decided it.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub(crate) enum Tie {
         #[default]
@@ -891,9 +728,8 @@ mod tests_cycle {
     use milp_core::clock;
 
     use super::pivot;
+    use crate::basis::{self, recovery};
     use crate::dual;
-    use crate::dual::acceptance::recovery;
-    use crate::dual::basis;
     use crate::dual::iteration;
     use crate::dual::ratio;
     use crate::index::Key as _;
@@ -1050,16 +886,24 @@ mod tests_cycle {
             },
             ..rules
         };
-        let mut dual = dual::Dual::new(&scaling, settings);
-        dual.basis.inverse_mut().force_update_limit(limit);
+        let mut basis = basis::Basis::new(&scaling, settings);
+        basis.inverse_mut().force_update_limit(limit);
         if rules.refactor.trigger == policy::RefactorTrigger::Amortised {
-            dual.basis.inverse_mut().force_amortised();
+            basis.inverse_mut().force_amortised();
         }
+        let mut dual = dual::Dual::new(&scaling, settings);
         let mut counters = counter::Counters::default();
-        dual.begin(solve::Pivots::new(1_000), None);
+        dual.begin(&mut basis, solve::Pivots::new(1_000), None);
         let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
-        dual.start(&mut state, &scaling, &mut counters, None, &mut clk)
-            .unwrap();
+        dual.start(
+            &mut basis,
+            &mut state,
+            &scaling,
+            &mut counters,
+            None,
+            &mut clk,
+        )
+        .unwrap();
         let position = slot::Position::from_slot(0);
         let mut caught = Caught {
             cycles: 0,
@@ -1072,8 +916,11 @@ mod tests_cycle {
 
         for step in 1..=2 * RING {
             let var = state.partition().basic_at(position).unwrap();
-            dual.basis.pivoting().btran(position).unwrap();
-            dual.basis
+            dual.dual_basis(&mut basis)
+                .pivoting()
+                .btran(position)
+                .unwrap();
+            dual.dual_basis(&mut basis)
                 .pivoting()
                 .price(&scaling, &state, position)
                 .unwrap();
@@ -1087,17 +934,17 @@ mod tests_cycle {
                 Entering::Chosen => {
                     let limits = ratio::Limits::of(
                         recovery::Attempt::First,
-                        dual.basis.inverse().pivot_tolerance(),
-                        &dual.basis.tolerances().numerical.feasibility,
+                        basis.inverse().pivot_tolerance(),
+                        &basis.tolerances().numerical.feasibility,
                         ratio::Relaxation::Harris,
                     );
-                    let recovery = &dual.step.recovery;
+                    let recovery = basis.recovery();
                     let choice = dual
                         .step
                         .ratio
                         .choose(
                             ratio::Request {
-                                row: dual.basis.workspace().row(),
+                                row: basis.workspace().row(),
                                 direction: leaving.direction(),
                                 slope: leaving.infeasibility.abs(),
                                 limits,
@@ -1113,24 +960,22 @@ mod tests_cycle {
                     var
                 }
             };
-            caught.reentered_tabu |= dual
-                .step
-                .recovery
+            caught.reentered_tabu |= basis
+                .recovery()
                 .tabu(pivot::Change::new(position, entering));
-            let priced = dual.basis.workspace().row().value(entering).unwrap();
+            let priced = basis.workspace().row().value(entering).unwrap();
             let pivot = pivot::Pivot::new(leaving, entering, 0.0, priced);
             let refactorisations =
                 counters.rebuilds.routine.update_limit + counters.rebuilds.routine.amortised;
             let exit = dual
-                .iteration()
+                .iteration(&mut basis)
                 .enter(&mut state, &scaling, &mut counters, pivot, None)
                 .unwrap();
             assert_eq!(exit, None);
             if counters.search.cycles > 0 && caught.refactorisations_before.is_none() {
                 caught.refactorisations_before = Some(refactorisations);
-                caught.tabu = dual
-                    .step
-                    .recovery
+                caught.tabu = basis
+                    .recovery()
                     .tabu(pivot::Change::new(position, entering));
             }
         }
@@ -1138,8 +983,15 @@ mod tests_cycle {
         caught.pivots = counters.pivots;
         caught.amortised = counters.rebuilds.routine.amortised;
         assert_eq!(
-            dual.iterate(&mut state, &scaling, &mut counters, None, &mut clk)
-                .unwrap(),
+            dual.iterate(
+                &mut basis,
+                &mut state,
+                &scaling,
+                &mut counters,
+                None,
+                &mut clk
+            )
+            .unwrap(),
             iteration::Exit::Optimal
         );
         if entering == Entering::Ring {

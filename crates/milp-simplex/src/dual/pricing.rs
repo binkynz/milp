@@ -14,13 +14,12 @@
 
 use std::ops::Range;
 
+use crate::basis::{self as shared_basis, inverse, maintenance, workspace};
 use crate::counter::diagnostics as counter_diag;
-use crate::dual::basis::inverse;
 use crate::dual::devex::account;
 use crate::dual::devex::weight;
 use crate::dual::iteration;
 use crate::dual::iteration::pivot;
-use crate::dual::workspace;
 use crate::policy;
 use crate::session::{self, basis};
 use crate::slot;
@@ -387,6 +386,36 @@ impl Pricing {
         if self.weights.take_rewritten() {
             self.selection.rekey();
         }
+    }
+}
+
+impl shared_basis::BasisPricing for Pricing {
+    fn invalidate(&mut self) {
+        Pricing::invalidate(self);
+    }
+
+    fn refactor_boundary(&mut self) {
+        Pricing::refactor_boundary(self);
+    }
+
+    fn weight_slice(&self) -> (&[f64], maintenance::WeightTag) {
+        let weights = self.weights();
+        (
+            weights.values(),
+            maintenance::WeightTag::from(weights.provenance()),
+        )
+    }
+
+    fn restore_weights(
+        &mut self,
+        values: &[f64],
+        tag: maintenance::WeightTag,
+    ) -> Result<(), session::InvariantError> {
+        self.restore((values, weight::Provenance::from(tag)))
+    }
+
+    fn reset_position(&mut self, position: slot::Position) -> Result<(), session::InvariantError> {
+        self.reset(position)
     }
 }
 

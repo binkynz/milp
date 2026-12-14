@@ -483,6 +483,7 @@ mod tests {
 
 /// Single-slot hot-start holds and resume errors.
 pub mod hold {
+    use crate::basis as shared_basis;
     use crate::session::{self, trail};
     use crate::{dual, state};
 
@@ -534,16 +535,25 @@ pub mod hold {
     #[derive(Clone, Debug, PartialEq)]
     pub(crate) struct Saved {
         state: state::State,
+        basis: shared_basis::Basis,
         dual: dual::Dual,
     }
 
     impl Saved {
-        pub(crate) fn new(state: state::State, dual: dual::Dual) -> Saved {
-            Saved { state, dual }
+        pub(crate) fn new(
+            state: state::State,
+            basis: shared_basis::Basis,
+            dual: dual::Dual,
+        ) -> Saved {
+            Saved { state, basis, dual }
         }
 
         pub(crate) fn state(&self) -> &state::State {
             &self.state
+        }
+
+        pub(crate) fn basis(&self) -> &shared_basis::Basis {
+            &self.basis
         }
 
         pub(crate) fn dual(&self) -> &dual::Dual {
@@ -583,10 +593,11 @@ pub mod hold {
             &mut self,
             mark: trail::Mark,
             state: &state::State,
+            basis: &shared_basis::Basis,
             dual: &dual::Dual,
         ) -> Hold {
             self.sequence = self.sequence.following();
-            self.saved = Some(Saved::new(state.clone(), dual.clone()));
+            self.saved = Some(Saved::new(state.clone(), basis.clone(), dual.clone()));
 
             Hold::new(mark, self.sequence)
         }
@@ -1197,7 +1208,8 @@ pub mod crossover {
 pub mod rebuilt {
     use std::sync::Arc;
 
-    use crate::dual::{basis::inverse, devex::weight, workspace};
+    use crate::basis::{inverse, workspace};
+    use crate::dual::devex::weight;
     use crate::index::Key as _;
     use crate::model::row;
     use crate::session::{self, basis};
@@ -1293,6 +1305,7 @@ pub mod rebuilt {
                 let mut engine = session::Session::assembled(
                     problem,
                     old.state.clone(),
+                    old.basis.clone(),
                     old.dual.clone(),
                     old.spec.settings,
                 );
@@ -1356,10 +1369,12 @@ pub mod rebuilt {
                 // The factor's schedule and densities and what the old engine owed go on; the factor
                 // itself is new, since it cannot drop rows.
                 if weights == basis::Weights::Keep {
+                    fresh.basis.carry(&old.basis);
                     fresh.dual.carry(&old.dual);
                 }
                 fresh.state.placement().restore(partition)?;
                 fresh.dual.load(
+                    &mut fresh.basis,
                     &mut fresh.state,
                     fresh.spec.problem.scaling(),
                     &mut fresh.stats.counters,
@@ -1402,7 +1417,7 @@ pub mod rebuilt {
             kept.sort_by_key(|&(var, _, _)| var);
             let provenance = match (weights.provenance(), weights.pending()) {
                 (weight::Provenance::Exact, weight::Pending::Nothing) => weight::Provenance::Exact,
-                _ if old.dual.inverse().factor_nonzeros() <= policy::REWEIGH_FACTOR_NNZ_BUDGET => {
+                _ if old.basis.inverse().factor_nonzeros() <= policy::REWEIGH_FACTOR_NNZ_BUDGET => {
                     return None;
                 }
                 _ => weight::Provenance::Unweighed,
@@ -1481,7 +1496,7 @@ pub mod rebuilt {
             dropped: &impl Fn(slot::Var) -> bool,
             counters: &mut counter::Counters,
         ) -> Result<Option<Repair>, session::InvariantError> {
-            let source = old.dual.inverse();
+            let source = old.basis.inverse();
             if source.status() != inverse::Status::Factored {
                 return Ok(None);
             }

@@ -397,12 +397,12 @@ pub mod tableau {
                     at: "tableau::solve: a position of another engine's view",
                 });
             }
-            let (scaling, state, dual, counters, workspace) = self.engine.tableau_parts()?;
+            let (scaling, state, basis, counters, workspace) = self.engine.tableau_parts()?;
             let position = slot::Position::from_slot(position.get());
             let var = state.partition().basic_at(position)?;
 
-            workspace.btran_tableau(dual.inverse_mut(), position)?;
-            counters.touched.absorb(dual.take_touched());
+            workspace.btran_tableau(basis.inverse_mut(), position)?;
+            counters.touched.absorb(basis.take_touched());
             match scaling.logical(var) {
                 Some(row) => scaling.exponent(row).map(scale::Scaling::power).ok_or(
                     session::InvariantError {
