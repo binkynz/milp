@@ -167,6 +167,7 @@ impl super::Session {
 
         let prev_engine = self.last_engine;
         let prev_effective = self.effective_last_engine();
+        let is_warm = self.stats.counters.solves > 0 || self.history.warm_loaded;
         let active = self.select_engine(frame.clock_mut())?;
         let switching_engine = self.history.continuation == run::Continuation::Fresh
             && active != prev_engine
@@ -191,6 +192,21 @@ impl super::Session {
         {
             self.state
                 .reposition_for_primal_cold(self.spec.problem.model());
+        }
+        match active {
+            super::ActiveEngine::Dual => {
+                let copied = self.dual.take_copied().max(self.primal.take_copied());
+                if copied > 0 {
+                    self.dual.owe_copied(copied);
+                }
+            }
+            super::ActiveEngine::Primal => {
+                let copied = self.primal.take_copied().max(self.dual.take_copied());
+                if copied > 0 {
+                    self.primal.owe_copied(copied);
+                }
+            }
+            super::ActiveEngine::Sifting => {}
         }
         let mut ended = self.run_once_with(active, request, cancel, frame.clock_mut());
 
@@ -256,10 +272,12 @@ impl super::Session {
         // Primal retries after Dual on wide matrices where sifting dominates full pricing), while
         // preserving whichever exact safe dual bound is tighter.
         let skip_primal_complement = active == super::ActiveEngine::Dual
-            && super::auto::exceeds_sift_upper_bound(
+            && (super::auto::exceeds_sift_upper_bound(
                 self.spec.problem.model(),
                 &self.spec.settings.sifting,
-            );
+            ) || (self.spec.settings.warm_method
+                == crate::policy::WarmMethod::PreferDualOnWarm
+                && is_warm));
         if self.spec.settings.method == crate::policy::Method::Auto
             && !skip_primal_complement
             && matches!(

@@ -105,7 +105,7 @@ impl ColdSiftShape {
         let rho = 1.0 + 0.35 * (m + 1.0).ln() + 0.14 * m.sqrt() * col_chain * row_press;
         // Primal sifting Phase I pivots pay `O(m * basis_fill * rho)` FTRAN/BTRAN/edge-weight fill
         // per pivot inside the basis inverse compared to zero-fill dual-feasible subproblems.
-        let lu_primal_extra = 0.13 * m * basis_fill * rho;
+        let lu_primal_extra = 0.16 * m * basis_fill * rho;
         let row_term = (0.35 + 0.50 * basis_fill * rho) * avg_row;
         let n_sweep = 0.25 * n * row_press * basis_fill * comp_w;
         let price_dir = (row_term + n_sweep).min(s_scan);
@@ -165,15 +165,16 @@ impl ColdSiftShape {
         let est_work_direct = (piv_dir * (self.lu_op + self.price_dir)) / self.s_scan;
 
         let sift_d0_pen = 1.0 / dual_easy;
-        // Any steered/free structural column disqualifies `DualSub`, so price the full
-        // `PrimalSub` LU-fill penalty and higher break-even threshold identically.
+        // Any steered/free structural column disqualifies `DualSub`, forcing `PrimalSub`, whose
+        // Phase-I basis-fill cost and higher break-even bar scale smoothly with `p_frac`.
         let primal_mode_weight = if any_col_steered {
             1.0
         } else {
             dual_viol_weight
         };
-        let primal_sub_penalty = 1.0 + 2.2 * primal_mode_weight;
-        let lu_sub = self.lu_op + primal_mode_weight * self.lu_primal_extra;
+        let phase1_weight = primal_mode_weight * p_frac;
+        let primal_sub_penalty = 1.0 + 2.2 * dual_viol_weight.max(phase1_weight);
+        let lu_sub = self.lu_op + phase1_weight * self.lu_primal_extra;
         let piv_sift = piv_dir
             * sift_d0_pen
             * primal_sub_penalty
@@ -182,7 +183,7 @@ impl ColdSiftShape {
         let est_work_sub = (piv_sift * (lu_sub + self.sub_price)) / self.s_scan;
         let est_work_sift = self.r_out * nz_pen + est_work_sub;
         let denom = sifting.setup_overhead + est_work_sift;
-        let req_ratio = sifting.break_even_ratio * (1.0 + primal_mode_weight);
+        let req_ratio = sifting.break_even_ratio * (1.0 + phase1_weight);
 
         denom > 0.0 && (est_work_direct / denom) > req_ratio
     }

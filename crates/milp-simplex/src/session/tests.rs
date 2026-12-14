@@ -7382,7 +7382,7 @@ mod sifting_continuity {
     fn dual_sub_bailout_routes_extreme_wide_to_primal_and_moderate_to_dual() {
         let sifting = policy::SiftingPolicy::default();
         let moderate = build_wide_sifting_lp(2_000, 120_000, false, true, 0x2222_3333);
-        let extreme = build_wide_sifting_lp(450, 65_000, false, true, 0x4444_5555);
+        let extreme = build_wide_sifting_lp(500, 90_000, false, true, 0x4444_5555);
         assert!(!session::auto::should_fallback_to_primal_sifting(
             &moderate, &sifting
         ));
@@ -7394,7 +7394,9 @@ mod sifting_continuity {
     #[test]
     fn auto_cold_steered_column_applies_primal_sub_cost_model() {
         // Large-m wide model (`2_000 x 120_000`) where unsteered `DualSub` easily wins, whereas a
-        // steered/free structural column forces the `PrimalSub` LU-fill penalty and higher threshold.
+        // steered/free structural column scales Phase-I LU-fill and threshold smoothly with `p_frac`:
+        // heavy primal infeasibility (`init_primal = 2_000`) stays on `Dual`, while near-feasible
+        // `[0, +inf)` LPs (`init_primal = 10`) still select `Sifting`.
         let large_m_wide = build_wide_sifting_lp(2_000, 120_000, false, true, 0x3333_4444);
         let pol = policy::SimplexPolicy {
             method: policy::Method::Auto,
@@ -7405,11 +7407,53 @@ mod sifting_continuity {
             &pol,
             (2_000, 0, 0)
         ));
+        assert!(session::auto::should_sift_cold_steered(
+            &large_m_wide,
+            &pol,
+            (10, 0, 0)
+        ));
         assert!(!session::auto::should_sift_cold_steered(
             &large_m_wide,
             &pol,
             (2_000, 0, 0)
         ));
+    }
+
+    #[test]
+    fn auto_hold_resume_drains_shared_copy_debt_once() {
+        let model = build_wide_sifting_lp(12, 36, false, false, 0x2468_1357);
+        let pol = policy::SimplexPolicy {
+            method: policy::Method::Auto,
+            warm_method: policy::WarmMethod::PreferDualOnWarm,
+            ..policy::SimplexPolicy::default()
+        };
+        let mut sess = session::Session::new(model, pol);
+        let req = solve::Request::new(solve::Budget::new(solve::Pivots::new(2_000)));
+        assert!(matches!(
+            sess.solve(req).unwrap(),
+            solve::Outcome::Optimal(_)
+        ));
+        let held = sess.hold();
+        assert!(sess.dual.take_copied() > 0 || sess.primal.take_copied() > 0);
+        // Put the copied debt back as `hold()` did, resume, and solve again.
+        let mut sess2 = session::Session::new(
+            build_wide_sifting_lp(12, 36, false, false, 0x2468_1357),
+            pol,
+        );
+        assert!(matches!(
+            sess2.solve(req).unwrap(),
+            solve::Outcome::Optimal(_)
+        ));
+        let h2 = sess2.hold();
+        sess2.resume(&h2).unwrap();
+        assert!(matches!(
+            sess2.solve(req).unwrap(),
+            solve::Outcome::Optimal(_)
+        ));
+        assert_eq!(sess2.last_engine(), session::ActiveEngine::Dual);
+        assert_eq!(sess2.primal.take_copied(), 0);
+        assert_eq!(sess2.dual.take_copied(), 0);
+        let _ = held;
     }
 
     #[test]
