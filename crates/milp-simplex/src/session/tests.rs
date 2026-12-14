@@ -6484,29 +6484,38 @@ mod primal_continuity {
 
     #[test]
     fn auto_cold_primal_repositions_free_variables_and_primal_iterate_omits_dual_weights() {
-        // Wide feasible LP (rows = 1, cols = 8) with a doubly-steered free variable: cold Auto
-        // selects Primal, repositions free columns away from `-2^53`, solves cleanly to Optimal,
-        // `Iterate::basis_weights()` returns `None` when last engine was Primal, and `hold`
-        // under `Method::Primal` excludes `dual.footprint()` while counting `copied` cleanly once.
+        // Tall initially primal-feasible LP (rows = 16, cols = 8) with a doubly-steered free
+        // variable: cold Auto sees `tall_primal_favored` and selects Primal, repositions free
+        // columns away from `-2^53`, solves cleanly to Optimal, `Iterate::basis_weights()`
+        // returns `None` when last engine was Primal, and `hold` under `Method::Primal` excludes
+        // `dual.footprint()` while counting `copied` cleanly once.
         let mut b = builder::Builder::new();
         let x0 = b
             .steered(fixture::bounds(-10, 10), column::Steering::BOTH)
             .unwrap();
-        let xs: Vec<_> = (0..15)
+        let xs: Vec<_> = (0..7)
             .map(|_| b.column(fixture::bounds(0, 10)).unwrap())
             .collect();
-        let mut row_terms = vec![(x0, 1_i64)];
-        for &xi in &xs {
-            row_terms.push((xi, 1));
+        for r in 0..16_usize {
+            let mut row_terms = vec![(x0, if r % 2 == 0 { 1_i64 } else { -1_i64 })];
+            let i0 = r % xs.len();
+            let i1 = (r + 3) % xs.len();
+            if let Some(&c0) = xs.get(i0) {
+                row_terms.push((c0, 1));
+            }
+            if let Some(&c1) = xs.get(i1) {
+                row_terms.push((c1, 2));
+            }
+            b.row(fixture::terms(row_terms), row::Range::AtMost(10))
+                .unwrap();
         }
-        b.row(fixture::terms(row_terms), row::Range::AtMost(10))
-            .unwrap();
         let mut obj_terms = vec![(x0, 1_i64)];
         for &xi in &xs {
             obj_terms.push((xi, -2));
         }
         let (b, _) = b.objective(fixture::terms(obj_terms)).unwrap();
         let model = Arc::new(b.build());
+        assert!(session::auto::tall_primal_favored(&model));
 
         let auto_policy = policy::SimplexPolicy {
             method: policy::Method::Auto,
@@ -7209,5 +7218,72 @@ mod sifting_continuity {
         // solely at init_primal == 0 vs init_primal == 1.
         assert_eq!(d0, d1);
         assert_eq!(d1, d2);
+    }
+
+    #[test]
+    fn auto_cold_upper_bound_dominates_and_avoids_dual_scan_work() {
+        let pol = policy::SimplexPolicy {
+            method: policy::Method::Auto,
+            ..policy::SimplexPolicy::default()
+        };
+
+        // 1. Verify exact upper-bound soundness (`!can_sift_cold_upper_bound => !should_sift_cold`)
+        // across a ladder of matrix shapes and all feasibility extreme combinations.
+        let shapes = [
+            (20_u32, 40_u32),
+            (64, 128),
+            (220, 1_820),
+            (520, 4_520),
+            (200, 12_000),
+        ];
+        for (rows, cols) in shapes {
+            let m = build_wide_sifting_lp(rows, cols, true, true, 0x1357_2468 ^ u64::from(cols));
+            let ub = session::auto::can_sift_cold_upper_bound(&m, &pol);
+            if !ub {
+                for p in [0_u64, 1, u64::from(rows / 2), u64::from(rows)] {
+                    for d in [0_u64, 1, u64::from(cols / 2), u64::from(cols)] {
+                        assert!(
+                            !session::auto::should_sift_cold(&m, &pol, (p, d)),
+                            "upper bound false yet should_sift_cold true on ({rows}, {cols}) at ({p}, {d})"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. Non-siftable, non-tall LP routes to Dual in O(1) with ZERO extra DetClock work.
+        let non_sift = build_wide_sifting_lp(40, 80, true, false, 0xCAFE_9001);
+        assert!(!session::auto::can_sift_cold_upper_bound(&non_sift, &pol));
+        assert!(!session::auto::tall_primal_favored(&non_sift));
+
+        let mut dual_pol = pol;
+        dual_pol.method = policy::Method::Dual;
+        let mut auto_sess = session::Session::new(Arc::clone(&non_sift), pol);
+        let mut dual_sess = session::Session::new(non_sift, dual_pol);
+
+        let mut auto_clk =
+            clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let mut dual_clk =
+            clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let req = solve::Request {
+            budget: solve::Budget::new(solve::Pivots::new(5_000)),
+            cutoff: None,
+            bound: solve::Bound::Each,
+        };
+        let auto_out = auto_sess
+            .solve_with_clock(req, None, &mut auto_clk)
+            .unwrap();
+        let dual_out = dual_sess
+            .solve_with_clock(req, None, &mut dual_clk)
+            .unwrap();
+        assert!(matches!(auto_out, solve::Outcome::Optimal(_)));
+        assert!(matches!(dual_out, solve::Outcome::Optimal(_)));
+        assert_eq!(auto_sess.last_engine(), session::ActiveEngine::Dual);
+        assert_eq!(
+            auto_clk.view().spent_sub_ticks(),
+            dual_clk.view().spent_sub_ticks(),
+            "Method::Auto charged extra work ticks when falling directly back to Dual"
+        );
+        assert_eq!(auto_sess.counters().pivots, dual_sess.counters().pivots);
     }
 }
