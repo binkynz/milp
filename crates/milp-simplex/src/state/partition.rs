@@ -12,8 +12,7 @@ use crate::index::{self, Key as _};
 use crate::model::column;
 use crate::session::{self, snapshot};
 use crate::sparse::{self, scattered};
-use crate::state::domain::nonbasic;
-use crate::state::{domain, price, primal};
+use crate::state::{domain, nonbasic, price, primal};
 use crate::{counter, factor, scale, slot};
 
 pub(crate) struct SplitMix;

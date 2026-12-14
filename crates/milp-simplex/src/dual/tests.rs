@@ -1337,10 +1337,10 @@ mod remedies {
             .primal(&mut state, &scaling)
             .unwrap();
 
-        let mut vertex = bound::kernel::vertex::Vertex::new();
+        let mut vertex = bound::vertex::Vertex::new();
         assert_eq!(
             vertex.check(&model, &scaling, &state).unwrap(),
-            bound::kernel::vertex::Fit::Outside
+            bound::vertex::Fit::Outside
         );
 
         // First failure switches Loose -> Strict without retreating.
@@ -1382,7 +1382,7 @@ mod remedies {
         assert!((x1 - (1.0 / 3.0)).abs() < 1e-12, "unexpected x1={x1}");
         assert_eq!(
             vertex.check(&model, &scaling, &state).unwrap(),
-            bound::kernel::vertex::Fit::Within
+            bound::vertex::Fit::Within
         );
 
         // Third failure stops with Numerical(Vertex).

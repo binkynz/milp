@@ -1,7 +1,9 @@
 //! Compose the iterate's boxes, partition, nonbasic row cache, primal/dual vectors, working costs and move log into one State so multi-part mutations stay consistent.
 
+pub(crate) mod cost;
 pub(crate) mod crash;
 pub(crate) mod domain;
+pub(crate) mod nonbasic;
 pub(crate) mod partition;
 pub(crate) mod price;
 pub(crate) mod primal;
@@ -12,8 +14,6 @@ use crate::index::Key as _;
 use crate::model::{self, column, objective, row};
 use crate::session::{self, rowset::cut};
 use crate::sparse::{self, scattered};
-use crate::state::domain::nonbasic;
-use crate::state::price::cost;
 use crate::{bound, counter, factor, scale, slot};
 
 // The engine's iterate. Each part keeps its own invariants; the methods here are the operations

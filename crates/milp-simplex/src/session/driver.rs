@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use milp_core::clock;
 
 use crate::basis::{self as shared_basis, verification};
-use crate::bound::{self, evaluation, kernel::vertex, proof};
+use crate::bound::{self, evaluation, proof, vertex};
 use crate::dual::{self, iteration};
 use crate::session::{self, auto, engine};
 use crate::{cert, counter, policy, solve, state};

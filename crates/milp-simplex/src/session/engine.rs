@@ -12,7 +12,7 @@ use milp_core::clock;
 use milp_exact::value;
 
 use crate::basis::{self as shared_basis, verification};
-use crate::bound::kernel::vertex;
+use crate::bound::vertex;
 use crate::cert;
 use crate::counter::{self, diagnostics as counter_diag};
 use crate::dual::{self, iteration};

@@ -11,8 +11,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::factor::active::submatrix;
-use crate::factor::{active, elimination_dense, eta, upper};
+use crate::factor::{active, elimination_dense, eta, submatrix, upper};
 use crate::index::{self, Key as _};
 use crate::{policy, session};
 use crate::{slot, sparse};

@@ -5,8 +5,7 @@ use crate::model::{
     self, {builder, fixture},
 };
 use crate::sparse::scattered;
-use crate::state::price::cost;
-use crate::state::{self, domain, partition, primal};
+use crate::state::{self, cost, domain, partition, primal};
 use crate::{policy, scale, slot};
 
 // Two unit columns in one row x0 + x1 in [0, 2], costs 3 and −4.

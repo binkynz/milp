@@ -765,7 +765,7 @@ impl Upper {
 /// - Leena M. Suhl, Uwe H. Suhl (1993). A fast LU update for linear programming. Annals of Operations Research 43(1):33-47.
 /// - J. J. H. Forrest, J. A. Tomlin (1972). Updated triangular factors of the basis to maintain sparsity in the product form simplex method. Mathematical Programming 2(1):263-278.
 mod upper_table {
-    use crate::factor::active::arena;
+    use crate::factor::arena;
     use crate::index::{self, Key as _};
     use crate::{session, slot};
 

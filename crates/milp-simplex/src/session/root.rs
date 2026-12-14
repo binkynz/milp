@@ -5,9 +5,7 @@ use std::sync::Arc;
 use milp_core::clock;
 use milp_exact::value;
 
-use crate::bound::evaluation;
-use crate::bound::proof::{self, shift};
-use crate::bound::{correction, effort};
+use crate::bound::{correction, effort, evaluation, proof, shift};
 use crate::counter::{self, diagnostics as counter_diag};
 use crate::index::Key as _;
 use crate::model::{self, builder, column, objective, row, term};

@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use milp_core::clock;
 
 use crate::basis::{self, inverse, recovery, verification};
-use crate::bound::kernel::vertex;
+use crate::bound::vertex;
 use crate::cert as certificate;
 use crate::counter::{self, diagnostics as counter_diag};
 use crate::dual::{self, iteration as dual_iter};

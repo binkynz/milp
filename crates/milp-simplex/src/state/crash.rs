@@ -539,8 +539,7 @@ mod tests {
         assert!(placed_vars.contains(&slot::Var::from(x2)));
 
         let partition = state::partition::Partition::crash(built.columns(), built.rows(), &placed);
-        let mut nonbasic =
-            state::domain::nonbasic::Nonbasic::new(scaling.by_row(), built.columns());
+        let mut nonbasic = state::nonbasic::Nonbasic::new(scaling.by_row(), built.columns());
         assert!(nonbasic.refill(&partition).is_ok());
         let crashed = state::State::crash(&built, &scaling);
         assert!(

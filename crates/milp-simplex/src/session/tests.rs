@@ -3318,7 +3318,7 @@ pub(super) mod kept {
     };
     use crate::policy;
     use crate::session::{self, snapshot};
-    use crate::state::domain::nonbasic;
+    use crate::state::nonbasic;
     use crate::{bound, counter, slot, solve};
 
     const BUDGET: solve::Budget = solve::Budget::new(solve::Pivots::new(100_000));

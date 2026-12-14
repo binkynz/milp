@@ -12,8 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::index::{self, Key as _};
 use crate::sparse::scattered;
-use crate::state::partition;
-use crate::state::price::cost;
+use crate::state::{cost, partition};
 use crate::{counter, session, slot};
 
 #[derive(Debug, PartialEq)]
