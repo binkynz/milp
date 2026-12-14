@@ -489,6 +489,14 @@ impl Fingerprint {
     }
 }
 
+/// Target side and movement direction for one primal simplex basis exchange.
+pub(crate) struct PrimalExchange {
+    pub(crate) position: slot::Position,
+    pub(crate) entering: slot::Var,
+    pub(crate) side: Status,
+    pub(crate) movement_sign: f64,
+}
+
 impl<'s> Placement<'s> {
     pub(super) fn new(
         domain: &'s mut domain::Domain,
@@ -556,6 +564,35 @@ impl<'s> Placement<'s> {
         Ok(())
     }
 
+    /// Settles nonbasic variables onto `domain.rest(var, side)` while preserving interior values
+    /// (such as `0.0`) already held on doubly-steered free variables.
+    pub(crate) fn settle_nonbasics_preserving_free(
+        &mut self,
+    ) -> Result<(), session::InvariantError> {
+        for slot in 0..self.partition.vars() {
+            let var = slot::Var::from_slot(slot);
+            if self.partition.is_basic(var)? {
+                continue;
+            }
+            let current = self.primal.value(var)?;
+            if self.domain.is_free_interior(var, current) {
+                continue;
+            }
+            self.settle(var)?;
+        }
+        Ok(())
+    }
+
+    /// Updates `var`'s partition side (`Lower` or `Upper`) without overwriting its current primal
+    /// value (used when moving an interior doubly-steered variable in its improving sign).
+    pub(crate) fn set_side_preserving_value(
+        &mut self,
+        var: slot::Var,
+        side: Status,
+    ) -> Result<(), session::InvariantError> {
+        self.partition.rest(var, side)
+    }
+
     // Moves every non-fixed nonbasic whose d_j has the wrong sign beyond the tolerance to the
     // bound its sign selects; with every variable boxed this always restores dual feasibility.
     // x_B follows the recorded moves at the next update.
@@ -594,6 +631,27 @@ impl<'s> Placement<'s> {
         let (before, after) = self.settle_moving(var)?;
         self.moved.record_nonbasic(var, before, after);
         Ok(true)
+    }
+
+    /// Flips nonbasic `var` to `side` using precomputed `column = B⁻¹ a_var`, preserving exact
+    /// `Ax = b` without a second FTRAN.
+    pub(crate) fn flip_primal(
+        &mut self,
+        var: slot::Var,
+        column: &scattered::Scattered<slot::Position>,
+        side: Status,
+    ) -> Result<(), session::InvariantError> {
+        let missing = session::InvariantError {
+            at: "state::flip_primal",
+        };
+        let target = self.domain.rest(var, side)?.ok_or(missing)?;
+        let step = target - self.primal.value(var)?;
+        self.partition.rest(var, side)?;
+        self.primal.set(var, target)?;
+        if step != 0.0 {
+            self.move_basics(column, step)?;
+        }
+        Ok(())
     }
 
     // Moves each nonbasic to its other bound, with `column` = B⁻¹ Σ a_j Δx_j over them solved
@@ -647,6 +705,40 @@ impl<'s> Placement<'s> {
         self.primal.set(leaving, target)?;
         self.partition.exchange(position, entering, side)?;
         self.nonbasic.exchange(entering, leaving)
+    }
+
+    /// Exchanges `exchange.entering` into `exchange.position` while clamping EXPAND overshoot
+    /// against reversing `exchange.movement_sign`.
+    pub(crate) fn pivot_primal(
+        &mut self,
+        exchange: PrimalExchange,
+        column: &scattered::Scattered<slot::Position>,
+    ) -> Result<(), session::InvariantError> {
+        let missing = session::InvariantError {
+            at: "state::pivot_primal",
+        };
+        if self.partition.is_basic(exchange.entering)? {
+            return Err(missing);
+        }
+
+        let leaving = self.partition.basic_at(exchange.position)?;
+        let target = self.domain.rest(leaving, exchange.side)?.ok_or(missing)?;
+        let alpha = column.value(exchange.position).ok_or(missing)?;
+        let raw_step = (self.primal.value(leaving)? - target) / alpha;
+        let step = if raw_step * exchange.movement_sign >= 0.0 {
+            raw_step
+        } else {
+            0.0
+        };
+
+        if step != 0.0 {
+            self.move_basics(column, step)?;
+            self.primal.add(exchange.entering, step)?;
+        }
+        self.primal.set(leaving, target)?;
+        self.partition
+            .exchange(exchange.position, exchange.entering, exchange.side)?;
+        self.nonbasic.exchange(exchange.entering, leaving)
     }
 
     // x_B −= `column`, for B⁻¹ Σ a_j Δx_j over the moves just recorded.

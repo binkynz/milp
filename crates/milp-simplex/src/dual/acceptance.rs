@@ -735,7 +735,9 @@ pub(crate) mod cleanup {
                 alpha: leaving.alpha,
                 step: leaving.step,
             }),
-            primal_ratio::StepOutcome::SteeredUnbounded => StepChoice::Unbounded,
+            primal_ratio::StepOutcome::SteeredUnbounded
+            | primal_ratio::StepOutcome::TabuBlocked
+            | primal_ratio::StepOutcome::RefactorNeeded => StepChoice::Unbounded,
         })
     }
 

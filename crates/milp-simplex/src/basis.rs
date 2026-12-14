@@ -242,7 +242,22 @@ impl Basis {
         state.lose_moved();
         self.maintenance
             .recompute
-            .primal(&mut self.inverse, scaling, state)
+            .primal_preserving_free(&mut self.inverse, scaling, state)
+    }
+
+    pub(crate) fn recompute_primals_shifted(
+        &mut self,
+        scaling: &scale::Scaling,
+        state: &mut state::State,
+        rhs_shift: &[f64],
+    ) -> Result<(), session::InvariantError> {
+        state.lose_moved();
+        self.maintenance.recompute.primal_preserving_free_shifted(
+            &mut self.inverse,
+            scaling,
+            state,
+            rhs_shift,
+        )
     }
 
     pub(crate) fn restore_carried(
@@ -282,6 +297,17 @@ impl Basis {
             state,
             self.tolerances.numerical.feasibility.dual,
         )
+    }
+
+    /// Refines `x_B` on the factored basis using compensated full-residual FTRAN steps.
+    pub(crate) fn refine_primals(
+        &mut self,
+        scaling: &scale::Scaling,
+        state: &mut state::State,
+    ) -> Result<(), session::InvariantError> {
+        self.maintenance
+            .recompute
+            .refine_primals(&mut self.inverse, scaling, state)
     }
 
     pub(crate) fn test_factor(
@@ -456,6 +482,31 @@ impl Basis {
                             attempt = rechecked;
                             continue;
                         }
+                        if health == maintenance::Health::Residual
+                            && adjust == maintenance::NonbasicAdjust::Preserve
+                        {
+                            self.maintenance.recompute.refine_primals(
+                                &mut self.inverse,
+                                env.scaling,
+                                env.state,
+                            )?;
+                            let refined = self.maintenance.recompute.primal_residual(
+                                env.scaling,
+                                env.state,
+                                self.tolerances.acceptance.residual,
+                            )?;
+                            let solve = self.maintenance.recompute.solve_error(
+                                &mut self.inverse,
+                                env.scaling,
+                                env.state,
+                                self.tolerances.acceptance.solve_error,
+                            )?;
+                            if maintenance::Health::of(refined, solve) == maintenance::Health::Clean
+                                || refined == maintenance::Residual::Within
+                            {
+                                return Ok(Verified::Trusted(moved));
+                            }
+                        }
                         return Ok(match health {
                             maintenance::Health::Residual => {
                                 Verified::Trouble(solve::Trouble::Residual)
@@ -600,6 +651,7 @@ impl Basis {
             .ftran_entering(&mut self.inverse, scaling, entering)
     }
 
+    #[cfg(test)]
     pub(crate) fn ftran_flip(
         &mut self,
         scaling: &scale::Scaling,

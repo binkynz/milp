@@ -108,8 +108,9 @@ impl State {
         State::from_partition(model, scaling, partition, nonbasic)
     }
 
-    /// Moves unsteered finite nonbasic variables to the bound endpoint closer to `0` (`|l| <= |u|`),
-    /// leaving half-steered variables off their steering surrogate, for a primal-friendly cold start.
+    /// Moves nonbasic variables to their nearest owned bound endpoint (`|l| <= |u|` when both
+    /// finite, or the single owned endpoint on half-steered variables), leaving doubly-steered
+    /// variables unchanged, and settles primal values to match the updated nonbasic sides.
     pub(crate) fn reposition_for_primal_cold(&mut self, model: &model::Model) {
         let vars = self.partition.vars();
         for slot in 0..vars {
@@ -130,22 +131,30 @@ impl State {
                     .get(row)
                     .map_or(column::Steering::NONE, |c| c.steering())
             };
-            if steering.any() {
-                continue;
-            }
-            let Ok(bounds) = self.domain.bounds(var) else {
-                continue;
-            };
-            let side = if bounds.lower().saturating_abs() <= bounds.upper().saturating_abs() {
-                partition::Status::Lower
-            } else {
-                partition::Status::Upper
+            let side = match (steering.lower.is_steering(), steering.upper.is_steering()) {
+                (false, true) => partition::Status::Lower,
+                (true, false) => partition::Status::Upper,
+                (true, true) => {
+                    let _ = self.primal.set(var, 0.0);
+                    continue;
+                }
+                (false, false) => {
+                    let Ok(bounds) = self.domain.bounds(var) else {
+                        continue;
+                    };
+                    if bounds.lower().saturating_abs() <= bounds.upper().saturating_abs() {
+                        partition::Status::Lower
+                    } else {
+                        partition::Status::Upper
+                    }
+                }
             };
             let _ = self.partition.rest(var, side);
         }
         if self.nonbasic.refill(&self.partition).is_ok() {
             let _ = self.nonbasic.take_upkeep();
         }
+        let _ = self.placement().settle_nonbasics_preserving_free();
     }
 
     fn from_partition(
@@ -571,6 +580,29 @@ impl State {
     ) -> Result<(), session::InvariantError> {
         self.price
             .step_primal(theta, (rho, row), (entering, leaving), &self.partition)
+    }
+
+    pub(crate) fn step_phase1_duals_primal(
+        &mut self,
+        theta: f64,
+        rho: &scattered::Scattered<slot::Row>,
+        row: &scattered::Scattered<slot::Var>,
+        (entering, leaving, leaving_weight): (slot::Var, slot::Var, f64),
+    ) -> Result<(), session::InvariantError> {
+        self.price.step_phase1_exchange(
+            theta,
+            (rho, row),
+            (entering, leaving, leaving_weight),
+            &self.partition,
+        )
+    }
+
+    pub(crate) fn shift_duals_primal(
+        &mut self,
+        rho: &scattered::Scattered<slot::Row>,
+        row: &scattered::Scattered<slot::Var>,
+    ) -> Result<(), session::InvariantError> {
+        self.price.shift_duals_primal(rho, row, &self.partition)
     }
 
     // After a pivot's flips, shifts and exchange: the nonbasics its step left beyond the dual

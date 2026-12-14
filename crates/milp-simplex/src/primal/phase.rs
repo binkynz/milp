@@ -97,6 +97,7 @@ pub(crate) struct PhaseState {
     infeasible: Vec<slot::Position>,
     infeasible_pos: index::Vec<slot::Position, u32>,
     w_rhs: scattered::Scattered<slot::Position>,
+    dw_rhs: scattered::Scattered<slot::Position>,
     scan_work: u64,
 }
 
@@ -125,6 +126,7 @@ impl PhaseState {
             infeasible: Vec::new(),
             infeasible_pos,
             w_rhs: scattered::Scattered::new(rows),
+            dw_rhs: scattered::Scattered::new(rows),
             scan_work: 0,
         }
     }
@@ -137,6 +139,7 @@ impl PhaseState {
         }
         if self.w_rhs.values().len() != rows as usize {
             self.w_rhs = scattered::Scattered::new(rows);
+            self.dw_rhs = scattered::Scattered::new(rows);
         }
     }
 
@@ -151,6 +154,11 @@ impl PhaseState {
         self.weights.values_mut().fill(0.0);
         self.infeasible_pos.values_mut().fill(ABSENT);
         self.w_rhs.clear();
+        self.dw_rhs.clear();
+    }
+
+    pub(crate) fn weight_at(&self, position: slot::Position) -> f64 {
+        self.weights.get(position).copied().unwrap_or(0.0)
     }
 
     #[cfg(test)]
@@ -229,8 +237,9 @@ impl PhaseState {
         state.load_phase1_duals(basis.workspace().rho(), scaling, self.weights.values())
     }
 
-    /// Updates affected basic `ViolateState` entries after a pivot or bound flip and refreshes
-    /// `y^I, d_N^I`. Returns `true` when zero infeasibilities remain and Phase I completes.
+    /// Updates affected basic `ViolateState` entries after a pivot or bound flip and shifts
+    /// `y^I, d_N^I` incrementally via hypersparse `B^{-T} dw_B` without rescanning all columns.
+    /// Returns `true` when zero infeasibilities remain and Phase I completes.
     pub(crate) fn update_after_step(
         &mut self,
         basis: &mut basis::Basis,
@@ -240,14 +249,10 @@ impl PhaseState {
         let missing = session::InvariantError {
             at: "primal_phase::update_after_step",
         };
-        let mut any_weight_changed = false;
-        let mut old_exchanged_weight = 0.0;
+        self.dw_rhs.clear();
 
         if let Some((ex_pos, _, _, _, _)) = update.exchanged {
-            old_exchanged_weight = *self.weights.get(ex_pos).ok_or(missing)?;
-            if self.set_position_state(ex_pos, ViolateState::Feasible)? {
-                any_weight_changed = true;
-            }
+            let _ = self.set_position_state(ex_pos, ViolateState::Feasible)?;
         }
 
         for &pos in update.touched {
@@ -256,10 +261,15 @@ impl PhaseState {
             {
                 continue;
             }
+            let prev_w = *self.weights.get(pos).ok_or(missing)?;
             let var = state.partition().basic_at(pos)?;
             let vs = classify_variable(update.model, state, var, update.allowance)?;
             if self.set_position_state(pos, vs)? {
-                any_weight_changed = true;
+                let next_w = *self.weights.get(pos).ok_or(missing)?;
+                let dw = next_w - prev_w;
+                if dw != 0.0 {
+                    self.dw_rhs.add_sparse(pos, dw)?;
+                }
             }
         }
         self.scan_work = self
@@ -268,26 +278,18 @@ impl PhaseState {
 
         if self.infeasible.is_empty() {
             self.mode = PhaseMode::PhaseII;
+            self.dw_rhs.clear();
             return Ok(true);
         }
 
-        if let Some((_, entering, leaving, entering_reduced, alpha_p)) = update.exchanged {
-            if !any_weight_changed && old_exchanged_weight == 0.0 {
-                let theta_d = entering_reduced / alpha_p;
-                let workspace = basis.workspace();
-                state.step_duals_primal(
-                    theta_d,
-                    workspace.rho(),
-                    workspace.row(),
-                    (entering, leaving),
-                )?;
-                return Ok(false);
-            }
-        } else if !any_weight_changed {
-            return Ok(false);
+        self.dw_rhs.tidy();
+        if !self.dw_rhs.keys_slice().is_empty() {
+            basis.btran_rhs(&self.dw_rhs, route::Purpose::Dual)?;
+            basis.price_indexed(update.scaling, state)?;
+            let ws = basis.workspace();
+            state.shift_duals_primal(ws.rho(), ws.row())?;
+            self.dw_rhs.clear();
         }
-
-        self.price_phase1(basis, update.scaling, state)?;
         Ok(false)
     }
 
@@ -304,7 +306,8 @@ impl PhaseState {
         Ok(true)
     }
 
-    /// Sums current Phase I objective violation `W(x)` over sparse infeasible positions (for telemetry).
+    /// Sums current Phase I objective violation `W(x)` over sparse infeasible positions (for tests).
+    #[cfg(test)]
     pub(crate) fn total_infeasibility(
         &self,
         state: &state::State,

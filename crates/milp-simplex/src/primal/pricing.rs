@@ -13,7 +13,7 @@
 
 use milp_core::clock;
 
-use crate::basis;
+use crate::basis::{self, verification};
 use crate::index::{self, Key as _};
 use crate::primal::ratio;
 use crate::session::basis::crossover;
@@ -23,6 +23,9 @@ use crate::{policy, scale, session, slot};
 
 /// Bounded shortlist cache size kept warm across cyclic partial pricing slices.
 const SHORTLIST_CAP: usize = 32;
+
+/// Maximum shortlist pivots served between consecutive cyclic partial-pricing slice refreshes.
+const SHORTLIST_AGE_CAP: u32 = 8;
 
 /// Minimum cyclic pricing slice length (smoothly switches to full single-pass below `256` vars).
 const MIN_SLICE_LEN: u32 = 256;
@@ -120,6 +123,62 @@ pub(crate) struct PickEnv<'a> {
     pub(crate) structurals: u32,
     pub(crate) dual_tol: f64,
     pub(crate) polish: ratio::PolishMode,
+    pub(crate) retry_guard: Option<verification::RetryDualGuard<'a>>,
+}
+
+/// Maximum candidate pivots accumulated before forcing an interval Crossover evaluation.
+const INTERVAL_BOUNDARY_CAP: u32 = 64;
+
+/// Consecutive stalled Devex intervals before recalling Steepest Edge to check progress.
+const DEVEX_STALL_LIMIT: u32 = 3;
+
+/// Whether a pending Devex stall/degrade recall awaits verification from Steepest Edge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecallCheck {
+    Idle,
+    AwaitingSteepestProof,
+}
+
+/// Consecutive degraded Devex intervals before recalling Steepest Edge.
+const DEVEX_DEGRADE_LIMIT: u32 = 2;
+
+/// Baseline non-degenerate progress rate accumulated while running Steepest Edge.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ProgressBaseline {
+    work: u64,
+    non_degenerate: u64,
+    pivots: u64,
+}
+
+impl ProgressBaseline {
+    fn record(&mut self, work: u64, non_degenerate: u32, pivots: u32) {
+        if self.pivots >= 128 {
+            self.decay();
+        }
+        self.work = self.work.saturating_add(work);
+        self.non_degenerate = self
+            .non_degenerate
+            .saturating_add(u64::from(non_degenerate));
+        self.pivots = self.pivots.saturating_add(u64::from(pivots));
+    }
+
+    fn decay(&mut self) {
+        self.work /= 2;
+        self.non_degenerate /= 2;
+        self.pivots /= 2;
+    }
+}
+
+/// Work and sparsity counters gathered over one refactorisation / step interval.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct IntervalStats {
+    pivots: u32,
+    non_degenerate: u32,
+    work: u64,
+    tau_work: u64,
+    tau_nnz: u64,
+    rest_nnz: u64,
+    alpha_nnz: u64,
 }
 
 /// Primal edge-weight table, Devex reference bitmap, shortlist cache, and deterministic cyclic cursor.
@@ -127,9 +186,20 @@ pub(crate) struct PickEnv<'a> {
 pub(crate) struct Pricing {
     mode: policy::PrimalPricing,
     crossover: crossover::Crossover<PricingArm>,
+    interval: IntervalStats,
+    pse_baseline: ProgressBaseline,
+    tau_heavy_streak: u32,
+    devex_stall_streak: u32,
+    devex_degrade_streak: u32,
+    stall_recalls: u8,
+    recall_backoff: u8,
+    recall_check: RecallCheck,
+    devex_barred: bool,
     weights: index::Vec<slot::Var, f64>,
     ref_set: bitmap::Bitmap,
     shortlist: Vec<slot::Var>,
+    tabu_cols: Vec<slot::Var>,
+    shortlist_age: u32,
     cursor: u32,
     sweep_remaining: u32,
     pending_reset: bool,
@@ -141,12 +211,12 @@ pub(crate) struct Pricing {
 
 impl Pricing {
     const CROSSOVER_SPEC: crossover::Spec = crossover::Spec {
-        probe_steps: 32,
-        hold_steps: 64,
+        probe_steps: 1,
+        hold_steps: 8,
         max_hold_steps: 512,
-        ewma_shift: 3,
-        margin_num: 4,
-        margin_den: 5,
+        ewma_shift: 1,
+        margin_num: 85,
+        margin_den: 100,
     };
 
     pub(crate) fn new(vars: u32, mode: policy::PrimalPricing) -> Pricing {
@@ -166,9 +236,20 @@ impl Pricing {
         Pricing {
             mode,
             crossover: crossover::Crossover::new(Pricing::CROSSOVER_SPEC, initial),
+            interval: IntervalStats::default(),
+            pse_baseline: ProgressBaseline::default(),
+            tau_heavy_streak: 0,
+            devex_stall_streak: 0,
+            devex_degrade_streak: 0,
+            stall_recalls: 0,
+            recall_backoff: 0,
+            recall_check: RecallCheck::Idle,
+            devex_barred: false,
             weights,
             ref_set,
             shortlist: Vec::with_capacity(SHORTLIST_CAP),
+            tabu_cols: Vec::new(),
+            shortlist_age: 0,
             cursor: 0,
             sweep_remaining: vars,
             pending_reset: false,
@@ -187,7 +268,13 @@ impl Pricing {
         match self.mode {
             policy::PrimalPricing::SteepestEdge => PricingArm::SteepestEdge,
             policy::PrimalPricing::Devex => PricingArm::Devex,
-            policy::PrimalPricing::Auto => self.crossover.active(),
+            policy::PrimalPricing::Auto => {
+                if self.devex_barred {
+                    PricingArm::SteepestEdge
+                } else {
+                    self.crossover.active()
+                }
+            }
         }
     }
 
@@ -206,9 +293,23 @@ impl Pricing {
 
     pub(crate) fn invalidate_shortlist(&mut self, vars: u32) {
         self.shortlist.clear();
+        self.shortlist_age = 0;
         self.reset_sweep(vars);
     }
 
+    pub(crate) fn mark_tabu_col(&mut self, var: slot::Var) {
+        if !self.tabu_cols.contains(&var) {
+            self.tabu_cols.push(var);
+        }
+    }
+
+    pub(crate) fn clear_tabu_cols(&mut self) {
+        self.tabu_cols.clear();
+    }
+
+    pub(crate) fn has_tabu_cols(&self) -> bool {
+        !self.tabu_cols.is_empty()
+    }
     pub(crate) fn reset_sweep(&mut self, vars: u32) {
         self.sweep_remaining = vars;
         if vars > 0 {
@@ -240,6 +341,8 @@ impl Pricing {
         let vars = state.partition().vars();
         self.grow(vars);
         self.shortlist.clear();
+        self.shortlist_age = 0;
+        self.tabu_cols.clear();
         self.reset_sweep(vars);
         self.pending_reset = false;
 
@@ -300,13 +403,21 @@ impl Pricing {
             return self.pick_bland(env, filter);
         }
 
-        let sides = env.state.partition().side_slice();
-        let reduced = env.state.price().reduced_slice();
-        let (fixed, fixed_count) = env.state.domain().fixed_bitmap();
-        let weights = self.weights.values();
-        if sides.len() < total_vars as usize
-            || reduced.len() < total_vars as usize
-            || weights.len() < total_vars as usize
+        let domain = env.state.domain();
+        let table = ScoreTable {
+            state: env.state,
+            sides: env.state.partition().side_slice(),
+            reduced: env.state.price().reduced_slice(),
+            weights: self.weights.values(),
+            primals: env.state.primal().values(),
+            domain,
+            fixed: domain.fixed_bitmap(),
+            retry_guard: env.retry_guard,
+        };
+        if table.sides.len() < total_vars as usize
+            || table.reduced.len() < total_vars as usize
+            || table.weights.len() < total_vars as usize
+            || table.primals.len() < total_vars as usize
         {
             return Err(missing);
         }
@@ -318,14 +429,10 @@ impl Pricing {
 
         for &var in &self.shortlist {
             self.scan_ops = self.scan_ops.saturating_add(1);
-            if !filter.allows(var, env.structurals) {
+            if !filter.allows(var, env.structurals) || self.tabu_cols.contains(&var) {
                 continue;
             }
-            if let Some((cand, score)) = score_candidate(
-                var,
-                (sides, reduced, weights, (fixed, fixed_count)),
-                env.dual_tol,
-            )? {
+            if let Some((cand, score)) = score_candidate(var, &table, env.dual_tol)? {
                 update_best(&mut best, cand, score);
                 insert_ranked(
                     &mut refreshed,
@@ -336,6 +443,15 @@ impl Pricing {
                 );
             }
         }
+
+        if self.shortlist_age < SHORTLIST_AGE_CAP
+            && let Some((winner, _)) = best
+        {
+            self.shortlist_age = self.shortlist_age.saturating_add(1);
+            self.sync_shortlist(&refreshed, refreshed_len);
+            return Ok(PickOutcome::Found(winner));
+        }
+        self.shortlist_age = 0;
 
         let slice_len = ((total_vars.saturating_add(SLICE_DIVISOR - 1)) / SLICE_DIVISOR)
             .max(MIN_SLICE_LEN)
@@ -350,14 +466,10 @@ impl Pricing {
                 self.scan_ops = self.scan_ops.saturating_add(1);
 
                 let var = slot::Var::from_slot(slot);
-                if !filter.allows(var, env.structurals) {
+                if !filter.allows(var, env.structurals) || self.tabu_cols.contains(&var) {
                     continue;
                 }
-                if let Some((cand, score)) = score_candidate(
-                    var,
-                    (sides, reduced, weights, (fixed, fixed_count)),
-                    env.dual_tol,
-                )? {
+                if let Some((cand, score)) = score_candidate(var, &table, env.dual_tol)? {
                     update_best(&mut best, cand, score);
                     insert_ranked(
                         &mut refreshed,
@@ -395,25 +507,31 @@ impl Pricing {
             at: "primal_pricing::pick_bland",
         };
         let total_vars = env.state.partition().vars();
-        let sides = env.state.partition().side_slice();
-        let reduced = env.state.price().reduced_slice();
-        let (fixed, fixed_count) = env.state.domain().fixed_bitmap();
-        let weights = self.weights.values();
-        if sides.len() < total_vars as usize || reduced.len() < total_vars as usize {
+        let domain = env.state.domain();
+        let table = ScoreTable {
+            state: env.state,
+            sides: env.state.partition().side_slice(),
+            reduced: env.state.price().reduced_slice(),
+            weights: self.weights.values(),
+            primals: env.state.primal().values(),
+            domain,
+            fixed: domain.fixed_bitmap(),
+            retry_guard: env.retry_guard,
+        };
+        if table.sides.len() < total_vars as usize
+            || table.reduced.len() < total_vars as usize
+            || table.primals.len() < total_vars as usize
+        {
             return Err(missing);
         }
 
         for slot in 0..total_vars {
             self.scan_ops = self.scan_ops.saturating_add(1);
             let var = slot::Var::from_slot(slot);
-            if !filter.allows(var, env.structurals) {
+            if !filter.allows(var, env.structurals) || self.tabu_cols.contains(&var) {
                 continue;
             }
-            if let Some((cand, _)) = score_candidate(
-                var,
-                (sides, reduced, weights, (fixed, fixed_count)),
-                env.dual_tol,
-            )? {
+            if let Some((cand, _)) = score_candidate(var, &table, env.dual_tol)? {
                 return Ok(PickOutcome::Found(cand));
             }
         }
@@ -436,17 +554,26 @@ impl Pricing {
 
         if self.pending_reset {
             self.pending_reset = false;
-            self.rectify_devex(state);
+            match arm {
+                PricingArm::SteepestEdge => self.seed_weights(scaling, state)?,
+                PricingArm::Devex => self.rectify_devex(state),
+            }
         }
 
-        match arm {
+        let alpha_nnz = basis.workspace().column().count() as u64;
+        let row_nnz = basis.workspace().row().count() as u64;
+        let (tau_work, tau_nnz) = match arm {
             PricingArm::SteepestEdge => {
-                self.update_pse(basis, scaling, state, entering, (pos, leaving_var, alpha_p))?;
+                let tau_ops =
+                    self.update_pse(basis, scaling, state, entering, (pos, leaving_var, alpha_p))?;
+                let nnz = basis.workspace().row().count() as u64;
+                (tau_ops, nnz)
             }
             PricingArm::Devex => {
                 self.update_devex(basis, state, entering, (leaving_var, alpha_p))?;
+                (0, 0)
             }
-        }
+        };
 
         // Seed improved candidates from updated `workspace.row()` (`supp(v_N)`).
         if let Some(w) = self.weights.get_mut(entering) {
@@ -458,18 +585,165 @@ impl Pricing {
             .scan_ops
             .saturating_add(self.update_ops)
             .saturating_sub(pivot_work_before)
+            .saturating_add(tau_work)
+            .saturating_add(alpha_nnz)
             .max(1);
-        if self.mode == policy::PrimalPricing::Auto {
-            let next_arm = self.crossover.observe_arm(
-                arm,
-                crossover::Observation {
-                    work: work_delta,
-                    steps: 1,
-                },
-            );
-            if next_arm != arm && next_arm == PricingArm::Devex {
+        self.interval.pivots = self.interval.pivots.saturating_add(1);
+        self.interval.work = self.interval.work.saturating_add(work_delta);
+        self.interval.tau_work = self.interval.tau_work.saturating_add(tau_work);
+        self.interval.tau_nnz = self.interval.tau_nnz.saturating_add(tau_nnz);
+        self.interval.rest_nnz = self.interval.rest_nnz.saturating_add(row_nnz);
+        self.interval.alpha_nnz = self.interval.alpha_nnz.saturating_add(alpha_nnz);
+        Ok(())
+    }
+
+    /// Evaluates adaptive [`Crossover`] switching between Steepest Edge and Devex across interval
+    /// boundaries, recalling Steepest Edge if Devex stalls or collapses non-degenerate progress.
+    pub(crate) fn observe_crossover_step(
+        &mut self,
+        scaling: &scale::Scaling,
+        state: &state::State,
+        step_class: ratio::StepClass,
+        refactored: bool,
+    ) -> Result<(), session::InvariantError> {
+        if step_class == ratio::StepClass::Positive {
+            self.interval.non_degenerate = self.interval.non_degenerate.saturating_add(1);
+        }
+        if self.mode != policy::PrimalPricing::Auto || self.devex_barred {
+            if refactored {
+                self.interval = IntervalStats::default();
+            }
+            return Ok(());
+        }
+        let close = if refactored {
+            self.interval.pivots >= 32
+        } else {
+            self.interval.pivots >= INTERVAL_BOUNDARY_CAP
+        };
+        if !close {
+            return Ok(());
+        }
+
+        let interval = std::mem::take(&mut self.interval);
+        let rows = scaling.rows();
+        let row_budget = u64::from(interval.pivots).saturating_mul(u64::from(rows));
+        let dense_qualifies = interval.tau_nnz > interval.rest_nnz
+            && interval.tau_work.saturating_mul(2) >= interval.work
+            && interval.alpha_nnz.saturating_mul(4) >= row_budget
+            && interval
+                .tau_nnz
+                .saturating_add(interval.alpha_nnz)
+                .saturating_mul(2)
+                >= row_budget
+            && interval.tau_work >= row_budget;
+        let edge_dominated = interval.tau_work > 0
+            && interval.tau_work.saturating_mul(4) >= interval.work.saturating_mul(3)
+            && interval.tau_nnz > interval.rest_nnz
+            && interval.tau_work >= row_budget;
+        let tau_heavy = interval.pivots >= 32 && (dense_qualifies || edge_dominated);
+
+        let executed = self.arm();
+        if executed == PricingArm::SteepestEdge {
+            self.pse_baseline
+                .record(interval.work, interval.non_degenerate, interval.pivots);
+            if self.recall_check == RecallCheck::AwaitingSteepestProof {
+                self.recall_check = RecallCheck::Idle;
+                if interval.non_degenerate > 0 && !tau_heavy {
+                    self.stall_recalls = self.stall_recalls.saturating_add(1);
+                    if u32::from(self.stall_recalls) >= DEVEX_DEGRADE_LIMIT {
+                        self.devex_barred = true;
+                        self.crossover.reseed(PricingArm::SteepestEdge);
+                        self.tau_heavy_streak = 0;
+                        return Ok(());
+                    }
+                } else {
+                    self.recall_backoff = self.recall_backoff.saturating_add(1).min(5);
+                    if tau_heavy || interval.non_degenerate == 0 {
+                        let obs = crossover::Observation {
+                            work: interval.work,
+                            steps: interval.pivots.max(1),
+                        };
+                        let _ = self.crossover.observe_arm(executed, obs);
+                        self.crossover.recall_with_backoff(PricingArm::Devex);
+                        self.rectify_devex(state);
+                        self.tau_heavy_streak = 0;
+                        self.devex_stall_streak = 0;
+                        self.devex_degrade_streak = 0;
+                        return Ok(());
+                    }
+                }
+            }
+            self.tau_heavy_streak = if tau_heavy {
+                self.tau_heavy_streak.saturating_add(1)
+            } else {
+                0
+            };
+            self.devex_stall_streak = 0;
+            self.devex_degrade_streak = 0;
+        } else {
+            self.tau_heavy_streak = 0;
+            self.devex_stall_streak = if interval.non_degenerate == 0 {
+                self.devex_stall_streak.saturating_add(1)
+            } else {
+                0
+            };
+            let degraded =
+                self.pse_baseline.pivots >= 32 && self.pse_baseline.non_degenerate > 0 && {
+                    let d_work = u128::from(interval.work);
+                    let d_nondeg = u128::from(interval.non_degenerate);
+                    let d_piv = u128::from(interval.pivots);
+                    let s_piv = u128::from(self.pse_baseline.pivots);
+                    let s_nondeg = u128::from(self.pse_baseline.non_degenerate);
+                    let s_work = u128::from(self.pse_baseline.work);
+                    d_nondeg.saturating_mul(s_piv).saturating_mul(2)
+                        < s_nondeg.saturating_mul(d_piv)
+                        && d_work.saturating_mul(s_nondeg)
+                            > s_work.saturating_mul(d_nondeg.max(1)).saturating_mul(2)
+                };
+            self.devex_degrade_streak = if degraded {
+                self.devex_degrade_streak.saturating_add(1)
+            } else {
+                0
+            };
+
+            let stall_limit = DEVEX_STALL_LIMIT << self.recall_backoff;
+            let degrade_limit = DEVEX_DEGRADE_LIMIT << self.recall_backoff;
+            if self.devex_stall_streak >= stall_limit || self.devex_degrade_streak >= degrade_limit
+            {
+                self.devex_stall_streak = 0;
+                self.devex_degrade_streak = 0;
+                self.recall_check = RecallCheck::AwaitingSteepestProof;
+                self.crossover.recall_with_backoff(PricingArm::SteepestEdge);
+                self.pse_baseline.decay();
+                self.seed_weights(scaling, state)?;
+                return Ok(());
+            }
+        }
+
+        let obs = crossover::Observation {
+            work: interval.work,
+            steps: interval.pivots.max(1),
+        };
+        let next = self.crossover.observe_arm(executed, obs);
+        match (executed, next) {
+            (PricingArm::SteepestEdge, PricingArm::Devex) => {
+                if matches!(
+                    self.crossover.phase(),
+                    crossover::Phase::Probe {
+                        candidate: PricingArm::Devex,
+                        ..
+                    }
+                ) && (self.tau_heavy_streak < 3 || !tau_heavy)
+                {
+                    self.crossover.defer_probe();
+                    return Ok(());
+                }
                 self.rectify_devex(state);
             }
+            (PricingArm::Devex, PricingArm::SteepestEdge) => {
+                self.seed_weights(scaling, state)?;
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -481,7 +755,7 @@ impl Pricing {
         state: &state::State,
         entering: slot::Var,
         (_, leaving_var, alpha_p): (slot::Position, slot::Var, f64),
-    ) -> Result<(), session::InvariantError> {
+    ) -> Result<u64, session::InvariantError> {
         let missing = session::InvariantError {
             at: "primal_pricing::update_pse",
         };
@@ -503,8 +777,15 @@ impl Pricing {
             .workspace()
             .row()
             .copy_entries_into(&mut self.scratch_v)?;
+        let priced_before = basis.workspace().priced_total();
         basis.btran_tau_for_pse()?;
+        let tau_count = basis.workspace().column().count() as u64;
         basis.price_tau_for_pse(scaling, state)?;
+        let priced_ops = basis
+            .workspace()
+            .priced_total()
+            .saturating_sub(priced_before)
+            .saturating_add(tau_count);
 
         let inv_p = 1.0 / alpha_p;
         let inv_p_sq = inv_p * inv_p;
@@ -535,7 +816,7 @@ impl Pricing {
         self.update_ops = self
             .update_ops
             .saturating_add(self.scratch_v.len() as u64 + 1);
-        Ok(())
+        Ok(priced_ops)
     }
 
     fn update_devex(
@@ -625,41 +906,66 @@ impl Pricing {
     }
 }
 
+struct ScoreTable<'a> {
+    state: &'a state::State,
+    sides: &'a [i8],
+    reduced: &'a [f64],
+    weights: &'a [f64],
+    primals: &'a [f64],
+    domain: &'a state::domain::Domain,
+    fixed: (&'a bitmap::Bitmap, u32),
+    retry_guard: Option<verification::RetryDualGuard<'a>>,
+}
+
 fn score_candidate(
     var: slot::Var,
-    (sides, reduced, weights, (fixed, fixed_count)): (
-        &[i8],
-        &[f64],
-        &[f64],
-        (&bitmap::Bitmap, u32),
-    ),
+    table: &ScoreTable<'_>,
     dual_tol: f64,
 ) -> Result<Option<(Entering, f64)>, session::InvariantError> {
     let missing = session::InvariantError {
         at: "primal_pricing::score_candidate",
     };
     let slot = var.slot();
-    let side_tag = *sides.get(slot).ok_or(missing)?;
+    let side_tag = *table.sides.get(slot).ok_or(missing)?;
     if side_tag == 0 {
         return Ok(None);
     }
+    let (fixed, fixed_count) = table.fixed;
     if fixed_count > 0 && fixed.contains(u32::try_from(slot).unwrap_or(u32::MAX)) {
         return Ok(None);
     }
-    let d = *reduced.get(slot).ok_or(missing)?;
+    let d = *table.reduced.get(slot).ok_or(missing)?;
     if !d.is_finite() {
         return Err(missing);
     }
-    let (status, sign) = if side_tag > 0 {
-        (partition::Status::Lower, ratio::MovementSign::Increase)
+    let x = *table.primals.get(slot).ok_or(missing)?;
+    let (status, sign, viol) = if table.domain.is_free_interior(var, x) {
+        if d < 0.0 {
+            (partition::Status::Lower, ratio::MovementSign::Increase, -d)
+        } else if d > 0.0 {
+            (partition::Status::Upper, ratio::MovementSign::Decrease, d)
+        } else {
+            return Ok(None);
+        }
     } else {
-        (partition::Status::Upper, ratio::MovementSign::Decrease)
+        let (status, sign) = if side_tag > 0 {
+            (partition::Status::Lower, ratio::MovementSign::Increase)
+        } else {
+            (partition::Status::Upper, ratio::MovementSign::Decrease)
+        };
+        (status, sign, -f64::from(side_tag) * d)
     };
-    let viol = -f64::from(side_tag) * d;
     if viol <= dual_tol {
-        return Ok(None);
+        let Some(guard) = table.retry_guard else {
+            return Ok(None);
+        };
+        let col_tol = guard.effective_tolerance(var, dual_tol);
+        if viol <= col_tol || !guard.is_acting(table.state, var, viol)? {
+            return Ok(None);
+        }
     }
-    let weight = weights
+    let weight = table
+        .weights
         .get(slot)
         .copied()
         .unwrap_or(WEIGHT_FLOOR)
@@ -802,6 +1108,7 @@ mod tests {
                     structurals: scaling.structurals(),
                     dual_tol: 1e-7,
                     polish: ratio::PolishMode::Standard,
+                    retry_guard: None,
                 },
                 pricing::ColumnFilter::Active(&mask),
                 &mut clk,
@@ -954,5 +1261,82 @@ mod tests {
         let (_, _, resets_after) = devex.take_work_ops();
         assert_eq!(resets_after, 1);
         assert_eq!(*devex.weights.get(x1_var).unwrap(), 1.0);
+    }
+
+    #[test]
+    fn crossover_recall_check_backs_off_and_returns_to_devex_on_steepest_stall() {
+        let mut b = builder::Builder::new();
+        let x0 = b.column(fixture::bounds(0, 10)).unwrap();
+        let x1 = b.column(fixture::bounds(0, 10)).unwrap();
+        b.row(fixture::terms([(x0, 1), (x1, 1)]), row::Range::AtMost(10))
+            .unwrap();
+        let (b, _) = b.objective(fixture::terms([(x0, -1), (x1, -1)])).unwrap();
+        let model = b.build();
+        let scaling = scale::Scaling::new(&model);
+        let st = state::State::slack(&model, &scaling);
+        let vars = st.partition().vars();
+
+        let mut pr = pricing::Pricing::new(vars, policy::PrimalPricing::Auto);
+        assert_eq!(pr.arm(), pricing::PricingArm::SteepestEdge);
+
+        let heavy = pricing::IntervalStats {
+            pivots: 64,
+            non_degenerate: 32,
+            work: 1_000_000,
+            tau_work: 900_000,
+            tau_nnz: 1_000,
+            rest_nnz: 100,
+            alpha_nnz: 100,
+        };
+        for _ in 0..16 {
+            pr.interval = heavy;
+            pr.observe_crossover_step(&scaling, &st, ratio::StepClass::Positive, false)
+                .unwrap();
+            if pr.arm() == pricing::PricingArm::Devex {
+                break;
+            }
+        }
+        assert_eq!(pr.arm(), pricing::PricingArm::Devex);
+
+        // Win Devex probe cleanly.
+        pr.interval = pricing::IntervalStats {
+            pivots: 64,
+            non_degenerate: 32,
+            work: 10_000,
+            ..pricing::IntervalStats::default()
+        };
+        pr.observe_crossover_step(&scaling, &st, ratio::StepClass::Positive, false)
+            .unwrap();
+        assert_eq!(pr.arm(), pricing::PricingArm::Devex);
+
+        // Stall Devex for DEVEX_STALL_LIMIT intervals to trigger SteepestEdge recall.
+        for _ in 0..pricing::DEVEX_STALL_LIMIT {
+            pr.interval = pricing::IntervalStats {
+                pivots: 64,
+                non_degenerate: 0,
+                work: 10_000,
+                ..pricing::IntervalStats::default()
+            };
+            pr.observe_crossover_step(&scaling, &st, ratio::StepClass::Degenerate, false)
+                .unwrap();
+        }
+        assert_eq!(pr.arm(), pricing::PricingArm::SteepestEdge);
+        assert_eq!(pr.recall_check, pricing::RecallCheck::AwaitingSteepestProof);
+
+        // SteepestEdge also stalling returns immediately to Devex with doubled recall backoff.
+        pr.interval = pricing::IntervalStats {
+            pivots: 64,
+            non_degenerate: 0,
+            work: 500_000,
+            tau_work: 400_000,
+            tau_nnz: 500,
+            rest_nnz: 100,
+            alpha_nnz: 50,
+        };
+        pr.observe_crossover_step(&scaling, &st, ratio::StepClass::Degenerate, false)
+            .unwrap();
+        assert_eq!(pr.arm(), pricing::PricingArm::Devex);
+        assert!(!pr.devex_barred);
+        assert_eq!(pr.recall_backoff, 1);
     }
 }

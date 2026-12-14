@@ -77,6 +77,13 @@ pub(crate) enum PhaseTwoVerdict {
     Cancelled,
 }
 
+/// Dual optimality verification scope at terminal Phase II checks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DualCheckScope {
+    Working,
+    RetryUnscaled,
+}
+
 /// Environment passed into primal terminal Phase II acceptance verification.
 pub(crate) struct VerifyContext<'a> {
     pub(crate) model: &'a model::Model,
@@ -85,6 +92,7 @@ pub(crate) struct VerifyContext<'a> {
     pub(crate) budget: &'a mut basis::Budget,
     pub(crate) allowance: domain::Allowance,
     pub(crate) filter: pricing::ColumnFilter<'a>,
+    pub(crate) dual_scope: DualCheckScope,
     pub(crate) cancel: Option<&'a AtomicBool>,
 }
 
@@ -100,39 +108,8 @@ pub(crate) fn verify_phase2_optimum(
 ) -> Result<PhaseTwoVerdict, session::InvariantError> {
     let vars = state.partition().vars();
     let restored = perturbation.restore(basis, ctx.scaling, state, clock)?;
-    if restored {
-        if basis.inverse().updates() > 0 {
-            let mut adapter = PricingAdapter::new(pricing, vars);
-            let Some(work) = basis.refactor(
-                state,
-                ctx.scaling,
-                ctx.counters,
-                &mut adapter,
-                Some(factor_policy::Reason::PossiblyOptimal),
-                ctx.cancel,
-            )?
-            else {
-                return Ok(PhaseTwoVerdict::Cancelled);
-            };
-            ctx.budget.charge(work);
-        }
-        basis.recompute_primals(ctx.scaling, state)?;
-        basis.recompute_duals(state, ctx.scaling)?;
-
-        if phase.rebuild_from_primal(ctx.model, state, ctx.allowance)? {
-            phase.price_phase1(basis, ctx.scaling, state)?;
-            pricing.invalidate_shortlist(vars);
-            return Ok(PhaseTwoVerdict::Continue);
-        }
-        let dual_tol = basis.tolerances().numerical.feasibility.dual;
-        let structurals = ctx.scaling.structurals();
-        if has_improving_dual(state, (ctx.filter, structurals), dual_tol)? {
-            pricing.invalidate_shortlist(vars);
-            return Ok(PhaseTwoVerdict::Continue);
-        }
-    }
-
-    let need_verify = basis.inverse().updates() > 0
+    let need_verify = restored
+        || basis.inverse().updates() > 0
         || !matches!(
             basis.trust().standing(),
             basis::maintenance::Standing::Verified(_)
@@ -162,6 +139,10 @@ pub(crate) fn verify_phase2_optimum(
             basis::Verified::Carried => {}
         }
 
+        if restored {
+            basis.refine_primals(ctx.scaling, state)?;
+            basis.recompute_duals(state, ctx.scaling)?;
+        }
         if phase.rebuild_from_primal(ctx.model, state, ctx.allowance)? {
             phase.price_phase1(basis, ctx.scaling, state)?;
             pricing.invalidate_shortlist(vars);
@@ -169,13 +150,14 @@ pub(crate) fn verify_phase2_optimum(
         }
         let dual_tol = basis.tolerances().numerical.feasibility.dual;
         let structurals = ctx.scaling.structurals();
-        if has_improving_dual(state, (ctx.filter, structurals), dual_tol)? {
+        let retry_guard = (ctx.dual_scope == DualCheckScope::RetryUnscaled)
+            .then(|| verification::RetryDualGuard::new(state, ctx.scaling));
+        if has_improving_dual(state, (ctx.filter, structurals), dual_tol, retry_guard)? {
             pricing.invalidate_shortlist(vars);
             return Ok(PhaseTwoVerdict::Continue);
         }
     }
 
-    basis.distrust();
     basis.recovery_mut().begin(state.partition());
     Ok(PhaseTwoVerdict::Optimal)
 }
@@ -185,15 +167,19 @@ pub(crate) fn has_improving_dual(
     state: &state::State,
     (filter, structurals): (pricing::ColumnFilter<'_>, u32),
     dual_tol: f64,
+    retry_guard: Option<verification::RetryDualGuard<'_>>,
 ) -> Result<bool, session::InvariantError> {
     let missing = session::InvariantError {
         at: "primal_acceptance::has_improving_dual",
     };
     let sides = state.partition().side_slice();
     let reduced = state.price().reduced_slice();
-    let (fixed, fixed_count) = state.domain().fixed_bitmap();
+    let primals = state.primal().values();
+    let domain = state.domain();
+    let (fixed, fixed_count) = domain.fixed_bitmap();
     let vars = state.partition().vars();
-    if sides.len() < vars as usize || reduced.len() < vars as usize {
+    if sides.len() < vars as usize || reduced.len() < vars as usize || primals.len() < vars as usize
+    {
         return Err(missing);
     }
     for slot in 0..vars {
@@ -212,7 +198,21 @@ pub(crate) fn has_improving_dual(
         if !d.is_finite() {
             return Err(missing);
         }
-        if -f64::from(side) * d > dual_tol {
+        let x = *primals.get(slot as usize).ok_or(missing)?;
+        let viol = if domain.is_free_interior(var, x) {
+            d.abs()
+        } else {
+            -f64::from(side) * d
+        };
+        let improves = if viol > dual_tol {
+            true
+        } else if let Some(guard) = retry_guard {
+            let col_tol = guard.effective_tolerance(var, dual_tol);
+            viol > col_tol && guard.is_acting(state, var, viol)?
+        } else {
+            false
+        };
+        if improves {
             return Ok(true);
         }
     }

@@ -1037,9 +1037,9 @@ pub(in crate::session) mod run {
                         super::super::ActiveEngine::Dual => {
                             self.dual.uncertified(self.basis, position, env)?
                         }
-                        super::super::ActiveEngine::Primal => {
-                            self.primal.uncertified(self.basis, position, env)?
-                        }
+                        super::super::ActiveEngine::Primal => self
+                            .primal
+                            .uncertified(self.basis, position, model, env, clock)?,
                     };
                     stop.map_or(Step::Continue, Step::Stop)
                 }

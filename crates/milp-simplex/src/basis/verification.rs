@@ -442,6 +442,48 @@ impl Unscaled {
     }
 }
 
+/// Per-variable threshold consistency helper during active model-unit retry rounds.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RetryDualGuard<'a> {
+    scaling: &'a scale::Scaling,
+    power: f64,
+    ulp_floor: f64,
+}
+
+impl<'a> RetryDualGuard<'a> {
+    /// Captures active working-objective exponent, scaling factors, and largest-cost ULP floor.
+    pub(crate) fn new(state: &state::State, scaling: &'a scale::Scaling) -> RetryDualGuard<'a> {
+        let exponent = state.costs().exponent();
+        let largest_cost = state.costs().largest();
+        RetryDualGuard {
+            scaling,
+            power: scale::Scaling::power(exponent),
+            ulp_floor: Unscaled::ulp(largest_cost),
+        }
+    }
+
+    /// Scaled dual threshold below which `var` also satisfies unscaled model-unit `base_tol`.
+    #[inline]
+    pub(crate) fn effective_tolerance(self, var: slot::Var, base_tol: f64) -> f64 {
+        let hiding = (self.power * self.scaling.box_factor(var)).max(1.0);
+        (base_tol / hiding).max(self.ulp_floor).min(base_tol)
+    }
+
+    /// Confirms `scaled_viol` is genuine dual violation rather than IEEE-754 dot-product rounding.
+    pub(crate) fn is_acting(
+        self,
+        state: &state::State,
+        var: slot::Var,
+        scaled_viol: f64,
+    ) -> Result<bool, session::InvariantError> {
+        if scaled_viol < self.ulp_floor {
+            return Ok(false);
+        }
+        let rounding = Finding::rounding(state, self.scaling, var)?;
+        Ok(scaled_viol >= Finding::ROUNDING_ALLOWANCE * rounding.0)
+    }
+}
+
 /// What the model-unit dual check rules at an optimum whose vertex passed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Ruling {
@@ -972,5 +1014,23 @@ mod tests {
 
         assert_eq!(ruling, verification::Ruling::Retry(expected));
         assert!(expected > 0);
+    }
+
+    #[test]
+    fn retry_dual_guard_matches_unscaled_rounding_threshold() {
+        let (mut state, scaling) = priced(1 << 40);
+        slack_prices(&mut state);
+        let v0 = slot::Var::from_slot(0);
+        let guard = verification::RetryDualGuard::new(&state, &scaling);
+        let eff = guard.effective_tolerance(v0, TOLERANCE);
+        assert!(eff > 0.0 && eff <= TOLERANCE);
+        // Sub-rounding noise (-2^-33) must be treated as non-acting (consistent with `Finding::acts()`).
+        assert!(
+            !guard
+                .is_acting(&state, v0, scale::Scaling::power(-33))
+                .unwrap()
+        );
+        // Genuine scaled violation must be flagged as acting.
+        assert!(guard.is_acting(&state, v0, 1.0).unwrap());
     }
 }

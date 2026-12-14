@@ -1,5 +1,7 @@
 //! Store exact integer and scaled variable boxes beside per-variable strict primal allowances and deactivate rows by widening their logical's box to the activity range so rows leave without renumbering.
 
+use std::collections::BTreeMap;
+
 use crate::index::{self, Key as _};
 use crate::model::{self, builder, column, row};
 use crate::sparse::bitmap;
@@ -16,6 +18,10 @@ pub(crate) struct Domain {
     // One bit per fixed variable (`scaled.lower == scaled.upper`), kept in lockstep with `scaled`.
     fixed: bitmap::Bitmap,
     fixed_count: u32,
+    // One bit per variable whose lower and upper endpoints remain full steering stand-ins.
+    steered_both: bitmap::Bitmap,
+    steered_both_count: u32,
+    steered_both_boxes: BTreeMap<slot::Var, column::Bounds>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -59,17 +65,29 @@ impl Domain {
         .unwrap_or(u32::MAX);
         let mut fixed = bitmap::Bitmap::new(total);
         let mut fixed_count = 0_u32;
+        let mut steered_both = bitmap::Bitmap::new(total);
+        let mut steered_both_count = 0_u32;
+        let mut steered_both_boxes = BTreeMap::new();
 
         for (var, &bounds) in model.boxes().iter() {
             let factor = scaling.box_factor(var);
             let lower = bounds.lower() as f64 * factor;
             let upper = bounds.upper() as f64 * factor;
+            let bit = u32::try_from(var.slot()).unwrap_or(u32::MAX);
 
             boxes.push(bounds);
             scaled.push(Scaled { lower, upper });
             strict.push(scaling.strict(var));
-            if lower == upper && fixed.insert(u32::try_from(var.slot()).unwrap_or(u32::MAX)) {
+            if lower == upper && fixed.insert(bit) {
                 fixed_count = fixed_count.saturating_add(1);
+            }
+            let steering = model.steering_of(var);
+            if steering.lower.is_steering()
+                && steering.upper.is_steering()
+                && steered_both.insert(bit)
+            {
+                steered_both_count = steered_both_count.saturating_add(1);
+                steered_both_boxes.insert(var, bounds);
             }
         }
         for (row, &range) in model.ranges().iter() {
@@ -78,14 +96,23 @@ impl Domain {
             let upper = range.upper() as f64 * factor;
 
             let var = boxes.push(range.bounds());
+            let bit = u32::try_from(var.slot()).unwrap_or(u32::MAX);
             scaled.push(Scaled { lower, upper });
             strict.push(
                 scaling
                     .logical_of(row)
                     .map_or(1.0, |var| scaling.strict(var)),
             );
-            if lower == upper && fixed.insert(u32::try_from(var.slot()).unwrap_or(u32::MAX)) {
+            if lower == upper && fixed.insert(bit) {
                 fixed_count = fixed_count.saturating_add(1);
+            }
+            let steering = range.steering();
+            if steering.lower.is_steering()
+                && steering.upper.is_steering()
+                && steered_both.insert(bit)
+            {
+                steered_both_count = steered_both_count.saturating_add(1);
+                steered_both_boxes.insert(var, range.bounds());
             }
         }
 
@@ -95,6 +122,9 @@ impl Domain {
             strict,
             fixed,
             fixed_count,
+            steered_both,
+            steered_both_count,
+            steered_both_boxes,
         }
     }
 
@@ -151,6 +181,17 @@ impl Domain {
                 self.fixed_count = self.fixed_count.saturating_sub(1);
             }
         }
+        if let Some(&orig) = self.steered_both_boxes.get(&var) {
+            let bit = u32::try_from(var.slot()).map_err(|_| missing)?;
+            if bounds == orig {
+                if self.steered_both.insert(bit) {
+                    self.steered_both_count = self.steered_both_count.saturating_add(1);
+                }
+            } else if self.steered_both.contains(bit) {
+                self.steered_both.remove(bit);
+                self.steered_both_count = self.steered_both_count.saturating_sub(1);
+            }
+        }
         Ok(())
     }
 
@@ -165,6 +206,7 @@ impl Domain {
         let var = self.boxes.push(bounds);
         let size = u32::try_from(self.boxes.values().len()).unwrap_or(u32::MAX);
         self.fixed.reserve(size);
+        self.steered_both.reserve(size);
         if lower == upper
             && self
                 .fixed
@@ -173,6 +215,26 @@ impl Domain {
             self.fixed_count = self.fixed_count.saturating_add(1);
         }
         var
+    }
+
+    /// Returns `true` when `var` is doubly-steered (`[-2^53, +2^53]`) and `value` lies strictly in
+    /// its interior rather than resting on a stand-in endpoint.
+    #[inline]
+    pub(crate) fn is_free_interior(&self, var: slot::Var, value: f64) -> bool {
+        if self.steered_both_count == 0 || !value.is_finite() {
+            return false;
+        }
+        let Ok(bit) = u32::try_from(var.slot()) else {
+            return false;
+        };
+        if !self.steered_both.contains(bit) {
+            return false;
+        }
+        let Ok((low, up)) = self.get(var) else {
+            return false;
+        };
+        let span = up - low;
+        span.is_finite() && span > 0.0 && (value - low) > 0.1 * span && (up - value) > 0.1 * span
     }
 
     pub(crate) fn fixed(&self, var: slot::Var) -> Result<bool, session::InvariantError> {

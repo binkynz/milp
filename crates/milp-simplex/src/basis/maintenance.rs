@@ -45,6 +45,13 @@ pub(crate) enum NonbasicAdjust {
     Preserve,
 }
 
+/// Nonbasic settlement mode during `Recompute::primal`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettleKind {
+    Standard,
+    PreserveFree,
+}
+
 /// Tag identifying the statistical provenance of saved pricing weights in [`Fallback`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum WeightTag {
@@ -269,10 +276,53 @@ impl Recompute {
         scaling: &scale::Scaling,
         state: &mut state::State,
     ) -> Result<(), session::InvariantError> {
+        self.primal_with_settle(inverse, scaling, state, SettleKind::Standard, None)
+    }
+
+    /// `x_B = B⁻¹(−N x_N)` keeping doubly-steered free nonbasics at interior `0.0` (for primal
+    /// simplex).
+    pub(crate) fn primal_preserving_free(
+        &mut self,
+        inverse: &mut inverse::Inverse,
+        scaling: &scale::Scaling,
+        state: &mut state::State,
+    ) -> Result<(), session::InvariantError> {
+        self.primal_with_settle(inverse, scaling, state, SettleKind::PreserveFree, None)
+    }
+
+    /// `x_B = B⁻¹(rhs_shift − N x_N)` preserving doubly-steered free nonbasics and active interior
+    /// RHS perturbation offsets across routine refactorizations.
+    pub(crate) fn primal_preserving_free_shifted(
+        &mut self,
+        inverse: &mut inverse::Inverse,
+        scaling: &scale::Scaling,
+        state: &mut state::State,
+        rhs_shift: &[f64],
+    ) -> Result<(), session::InvariantError> {
+        self.primal_with_settle(
+            inverse,
+            scaling,
+            state,
+            SettleKind::PreserveFree,
+            Some(rhs_shift),
+        )
+    }
+
+    fn primal_with_settle(
+        &mut self,
+        inverse: &mut inverse::Inverse,
+        scaling: &scale::Scaling,
+        state: &mut state::State,
+        settle: SettleKind,
+        rhs_shift: Option<&[f64]>,
+    ) -> Result<(), session::InvariantError> {
         let missing = session::InvariantError {
             at: "recompute::primal",
         };
-        state.placement().settle_nonbasics()?;
+        match settle {
+            SettleKind::Standard => state.placement().settle_nonbasics()?,
+            SettleKind::PreserveFree => state.placement().settle_nonbasics_preserving_free()?,
+        }
         self.pass_over(scaling, state);
 
         self.rows.clear();
@@ -282,7 +332,8 @@ impl Recompute {
         let structurals = scaling.structurals() as usize;
         let rows = scaling.rows() as usize;
         let by_col = scaling.by_column();
-        let compensated = scaling.width() == scale::Width::Wide;
+        let compensated =
+            scaling.width() == scale::Width::Wide || settle == SettleKind::PreserveFree;
         if compensated {
             self.comp.resize(rows, 0.0);
             self.comp.fill(0.0);
@@ -328,6 +379,22 @@ impl Recompute {
                     neumaier_add(sum, comp, term);
                 } else {
                     *row_values.get_mut(row).ok_or(missing)? += term;
+                }
+            }
+        }
+        if let Some(shifts) = rhs_shift {
+            if shifts.len() < rows {
+                return Err(missing);
+            }
+            for (row, &shift) in shifts.iter().take(rows).enumerate() {
+                if shift != 0.0 {
+                    if compensated {
+                        let sum = row_values.get_mut(row).ok_or(missing)?;
+                        let comp = self.comp.get_mut(row).ok_or(missing)?;
+                        neumaier_add(sum, comp, shift);
+                    } else {
+                        *row_values.get_mut(row).ok_or(missing)? += shift;
+                    }
                 }
             }
         }
@@ -395,17 +462,123 @@ impl Recompute {
         state: &state::State,
         tolerance: f64,
     ) -> Result<Residual, session::InvariantError> {
+        self.pass_over(scaling, state);
+        let largest = self.accumulate_full_residual(scaling, state, 1.0)?;
+        let rows = scaling.rows() as usize;
+        let residual = self
+            .rows
+            .values()
+            .iter()
+            .take(rows)
+            .fold(0.0, |residual, &value| Recompute::larger(residual, value));
+        self.rows.clear();
+        Ok(Residual::of(
+            residual,
+            tolerance * (1.0 + largest * scaling.largest()),
+        ))
+    }
+
+    /// Applies bounded compensated iterative refinement (`r = -([A −I] x)`, `dx_B = B⁻¹ r`,
+    /// `x_B += dx_B`) on the current clean factor so extreme-scale or borderline-conditioned
+    /// vertices satisfy strict unscaled activity bounds without disturbing [`Recompute::primal`].
+    pub(crate) fn refine_primals(
+        &mut self,
+        inverse: &mut inverse::Inverse,
+        scaling: &scale::Scaling,
+        state: &mut state::State,
+    ) -> Result<(), session::InvariantError> {
+        let missing = session::InvariantError {
+            at: "recompute::refine_primals",
+        };
+        let rows = scaling.rows();
+        let row_count = rows as usize;
+        for _ in 0..6 {
+            self.pass_over(scaling, state);
+            let _largest = self.accumulate_full_residual(scaling, state, -1.0)?;
+            let max_res = self
+                .rows
+                .values()
+                .iter()
+                .take(row_count)
+                .map(|v| v.abs())
+                .fold(0.0_f64, f64::max);
+            if max_res == 0.0 || !max_res.is_finite() {
+                self.rows.clear();
+                break;
+            }
+            // Power-of-two scaling preserves every mantissa bit while preventing sub-`ZERO`
+            // residuals and solution components on small-magnitude basic variables from being
+            // dropped by `tidy` or sparse `ftran` before they update near-zero `x_B`.
+            let max_exp = max_res.log2().floor().clamp(-120.0, 20.0) as i32;
+            let shift = (10_i32.saturating_sub(max_exp)).clamp(0, 60);
+            let scale = 2.0_f64.powi(shift);
+            let inv_scale = 2.0_f64.powi(-shift);
+            if shift > 0 {
+                let row_values = self.rows.values_mut().get_mut(..row_count).ok_or(missing)?;
+                for v in row_values {
+                    if *v != 0.0 && v.is_finite() {
+                        *v *= scale;
+                    }
+                }
+            }
+            self.rows.tidy();
+            if self.rows.keys_slice().is_empty() {
+                self.rows.clear();
+                break;
+            }
+            inverse.ftran(&self.rows, &mut self.solved, route::Purpose::Primal)?;
+            let mut changed = false;
+            if self.solved.tracking() == scattered::Index::Lost {
+                for slot in 0..rows {
+                    let pos = slot::Position::from_slot(slot);
+                    let dx = self.solved.value(pos).unwrap_or(0.0) * inv_scale;
+                    if dx != 0.0 && dx.is_finite() {
+                        let basic = state.partition().basic_at(pos)?;
+                        let prev = state.primal().value(basic)?;
+                        state.primal_mut().add(basic, dx)?;
+                        if state.primal().value(basic)?.to_bits() != prev.to_bits() {
+                            changed = true;
+                        }
+                    }
+                }
+            } else {
+                for &pos in self.solved.keys_slice() {
+                    let dx = self.solved.value(pos).unwrap_or(0.0) * inv_scale;
+                    if dx != 0.0 && dx.is_finite() {
+                        let basic = state.partition().basic_at(pos)?;
+                        let prev = state.primal().value(basic)?;
+                        state.primal_mut().add(basic, dx)?;
+                        if state.primal().value(basic)?.to_bits() != prev.to_bits() {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if !changed {
+                self.rows.clear();
+                break;
+            }
+        }
+        self.rows.clear();
+        Ok(())
+    }
+
+    fn accumulate_full_residual(
+        &mut self,
+        scaling: &scale::Scaling,
+        state: &state::State,
+        sign: f64,
+    ) -> Result<f64, session::InvariantError> {
         let missing = session::InvariantError {
             at: "recompute::primal_residual",
         };
-        self.pass_over(scaling, state);
         self.rows.clear();
         self.rows.set_lost();
         let values = state.primal().values();
         let structurals = scaling.structurals() as usize;
         let rows = scaling.rows() as usize;
         let by_col = scaling.by_column();
-        let compensated = scaling.width() == scale::Width::Wide;
+        let compensated = scaling.width() == scale::Width::Wide || sign < 0.0;
         if compensated {
             self.comp.resize(rows, 0.0);
             self.comp.fill(0.0);
@@ -426,7 +599,7 @@ impl Recompute {
                         let slot = row.slot();
                         let sum = row_values.get_mut(slot).ok_or(missing)?;
                         let comp = self.comp.get_mut(slot).ok_or(missing)?;
-                        neumaier_add(sum, comp, entry * value);
+                        neumaier_add(sum, comp, sign * entry * value);
                     }
                 } else {
                     for (&row, &entry) in col_rows.iter().zip(col_vals) {
@@ -442,7 +615,7 @@ impl Recompute {
                 if compensated {
                     let sum = row_values.get_mut(row).ok_or(missing)?;
                     let comp = self.comp.get_mut(row).ok_or(missing)?;
-                    neumaier_add(sum, comp, -value);
+                    neumaier_add(sum, comp, -sign * value);
                 } else {
                     *row_values.get_mut(row).ok_or(missing)? += -value;
                 }
@@ -457,15 +630,7 @@ impl Recompute {
                 *sum += comp;
             }
         }
-
-        let residual = row_values
-            .iter()
-            .fold(0.0, |residual, &value| Recompute::larger(residual, value));
-        self.rows.clear();
-        Ok(Residual::of(
-            residual,
-            tolerance * (1.0 + largest * scaling.largest()),
-        ))
+        Ok(largest)
     }
 
     /// Basic-column primal consistency `‖B x_B - rhs‖∞` using the `rhs = -N x_N` held in
@@ -620,7 +785,11 @@ impl Recompute {
         tolerances: &policy::SimplexPolicy,
         adjust: NonbasicAdjust,
     ) -> Result<Health, session::InvariantError> {
-        self.primal(inverse, scaling, state)?;
+        let settle = match adjust {
+            NonbasicAdjust::FlipDualInfeasible => SettleKind::Standard,
+            NonbasicAdjust::Preserve => SettleKind::PreserveFree,
+        };
+        self.primal_with_settle(inverse, scaling, state, settle, None)?;
         let dual = self.duals(inverse, scaling, state, tolerances.acceptance.residual)?;
         if adjust == NonbasicAdjust::FlipDualInfeasible
             && self.flip_infeasible(state, tolerances)? > 0
@@ -1019,6 +1188,45 @@ mod tests {
         assert_eq!(
             recompute.primal_residual(&scaling, &state, 1e-9).unwrap(),
             maintenance::Residual::Within
+        );
+    }
+
+    #[test]
+    fn refine_primals_recovers_sub_zero_threshold_violation_on_near_zero_basic() {
+        // Construct x in [-1, 1], row 1e9 * s? Wait: construct a well-scaled narrow matrix where
+        // exact x_1 = 0, x_0 = 1/3, or RHS leaves s0 = -1.0e-15 (below policy::ZERO = 1e-14)
+        // when state.primal() has 0.0 for s0 via cancellation: scaling column by 1e15 or exact FTRAN.
+        let mut b = builder::Builder::new();
+        let x0 = b.column(column::Bounds::new(0, 1000).unwrap()).unwrap();
+        let x1 = b.column(column::Bounds::new(0, 1000).unwrap()).unwrap();
+        let r0 = b
+            .row(fixture::terms([(x0, 1), (x1, 1)]), row::Range::AtLeast(0))
+            .unwrap();
+        let (b, _) = b.objective(fixture::terms([(x0, 1), (x1, 1)])).unwrap();
+        let model = b.build();
+        let scaling = scale::Scaling::new(&model);
+        let mut state = state::State::slack(&model, &scaling);
+        let mut inverse = inverse::Inverse::new(&scaling, policy::SimplexPolicy::default());
+        inverse.refactor(&mut state, &scaling, None).unwrap();
+
+        let row0: slot::Row = r0.into();
+        let s_var = scaling.logical_of(row0).unwrap();
+        let x0_var: slot::Var = x0.into();
+        let x1_var: slot::Var = x1.into();
+        // Set x0 + x1 = -1e-15 * s_coeff via fractional nonbasic x0 slightly below 0 + x1 canceling:
+        // Use x0 = 1.0 - 1.0e-15, x1 = -1.0 (in model/scaled units since coeff=1), and wrong s = 0.0.
+        state.primal_mut().set(x0_var, 1.0 - 1.0e-15).unwrap();
+        state.primal_mut().set(x1_var, -1.0).unwrap();
+        state.primal_mut().set(s_var, 0.0).unwrap();
+
+        let mut recompute = maintenance::Recompute::new(model.rows());
+        recompute
+            .refine_primals(&mut inverse, &scaling, &mut state)
+            .unwrap();
+        let refined = state.primal().value(s_var).unwrap();
+        assert!(
+            refined < -5.0e-16,
+            "power-of-2 scaled refine_primals must recover sub-1e-14 residual onto near-zero basic var, got {refined:.3e}"
         );
     }
 }

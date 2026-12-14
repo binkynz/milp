@@ -258,6 +258,53 @@ impl Price {
         self.set_reduced(entering, 0.0)
     }
 
+    /// Updates Phase I duals across a primal basis exchange (`y += theta * rho`,
+    /// `d_N -= theta * row`, `d_entering = 0`, `d_leaving = -leaving_weight - theta`).
+    pub(crate) fn step_phase1_exchange(
+        &mut self,
+        theta: f64,
+        (rho, row): (
+            &scattered::Scattered<slot::Row>,
+            &scattered::Scattered<slot::Var>,
+        ),
+        (entering, leaving, leaving_weight): (slot::Var, slot::Var, f64),
+        partition: &partition::Partition,
+    ) -> Result<(), session::InvariantError> {
+        let saved = self.crossed.len();
+        self.step_inner(theta, (rho, row), leaving, partition, 0.0)?;
+        self.crossed.truncate(saved);
+        self.set_reduced(leaving, -leaving_weight - theta)?;
+        self.set_reduced(entering, 0.0)
+    }
+
+    /// Shifts `(y, d_N)` in place by a precomputed Phase I weight-delta BTRAN/price pair
+    /// (`y += rho`, `d_N -= row`) without modifying any nonbasic reduced costs independently.
+    pub(crate) fn shift_duals_primal(
+        &mut self,
+        rho: &scattered::Scattered<slot::Row>,
+        row: &scattered::Scattered<slot::Var>,
+        partition: &partition::Partition,
+    ) -> Result<(), session::InvariantError> {
+        if partition.vars() == 0 {
+            return Ok(());
+        }
+        let saved = self.crossed.len();
+        // Reuse `step_inner` with `theta = 1.0`, restoring `d` at slot `leaving`? No: pick slot 0
+        // and restore it immediately after so `step_inner` never loses any nonbasic reduced cost.
+        let dummy = slot::Var::from_slot(0);
+        let prev_d0 = self.d.get(dummy).copied().unwrap_or(0.0);
+        let prev_side0 = partition.side_slice().first().copied().unwrap_or(0);
+        let alpha0 = row.value(dummy).unwrap_or(0.0);
+        self.step_inner(1.0, (rho, row), dummy, partition, 0.0)?;
+        self.crossed.truncate(saved);
+        let restored = if prev_side0 != 0 {
+            prev_d0 - alpha0
+        } else {
+            0.0
+        };
+        self.set_reduced(dummy, restored)
+    }
+
     fn step_inner(
         &mut self,
         theta: f64,

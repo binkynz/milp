@@ -35,7 +35,10 @@ use crate::state::{self, domain, partition};
 use crate::{policy, scale, session, slot, solve};
 
 const BLAND_BURST_LEN: u32 = 32;
+const UNPERTURBED_BLAND_STREAK: u32 = 64;
+const UNPERTURBED_STALL_LIMIT: u32 = 2_048;
 const SAFE_STEER_STEP_CAP: f64 = 1e8;
+const MAX_UNCONFIRMED_REFINES: u8 = 2;
 
 #[inline]
 fn cancelled(cancel: Option<&AtomicBool>) -> bool {
@@ -50,6 +53,14 @@ pub(crate) struct RunEnv<'a> {
     pub(crate) cancel: Option<&'a AtomicBool>,
 }
 
+/// Tracks whether column-level deferrals were already cleared once on the current vertex before
+/// spending basis-wide tabu recovery resets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ColTabuRetry {
+    Idle,
+    ClearedOnce,
+}
+
 /// Top-level primal simplex engine state carried across chunk resumes and hot-start holds.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Primal {
@@ -61,6 +72,7 @@ pub(crate) struct Primal {
     budget: basis::Budget,
     debt: iteration::Debt,
     strictness: verification::Strictness,
+    refine_attempts: u8,
     vertex_confirmation: solve::solution::VertexConfirmation,
     retry: verification::Retry,
     unscaled: verification::Unscaled,
@@ -75,6 +87,11 @@ pub(crate) struct Primal {
     clocked_touched: counter::Touched,
     clocked_work: counter::ClockWorkDeltas,
     pivot_rejects: u32,
+    col_tabu_retried: ColTabuRetry,
+    phase1_dual_scale: f64,
+    degen_unperturbed_streak: u32,
+    unperturbed_stall_pivots: u32,
+    unperturbed_best_obj: f64,
 }
 
 impl Primal {
@@ -89,6 +106,7 @@ impl Primal {
             budget: basis::Budget::new(solve::Pivots::new(0), basis::Work::NONE),
             debt: iteration::Debt::default(),
             strictness: verification::Strictness::Loose,
+            refine_attempts: 0,
             vertex_confirmation: solve::solution::VertexConfirmation::Confirmed,
             retry: verification::Retry::default(),
             unscaled: verification::Unscaled::default(),
@@ -103,6 +121,11 @@ impl Primal {
             clocked_touched: counter::Touched::default(),
             clocked_work: counter::ClockWorkDeltas::default(),
             pivot_rejects: 0,
+            col_tabu_retried: ColTabuRetry::Idle,
+            phase1_dual_scale: 0.5,
+            degen_unperturbed_streak: 0,
+            unperturbed_stall_pivots: 0,
+            unperturbed_best_obj: f64::INFINITY,
         }
     }
 
@@ -152,9 +175,10 @@ impl Primal {
         self.phase = held.phase.clone();
         self.pricing = held.pricing.clone();
         self.expand = held.expand;
-        self.perturbation = held.perturbation;
+        self.perturbation = held.perturbation.clone();
         self.debt = held.debt;
         self.strictness = held.strictness;
+        self.refine_attempts = held.refine_attempts;
         self.vertex_confirmation = held.vertex_confirmation;
         self.retry = held.retry;
         self.unscaled = held.unscaled;
@@ -162,6 +186,10 @@ impl Primal {
         self.held = held.held;
         self.optimum = held.optimum;
         self.bland_remaining = held.bland_remaining;
+        self.phase1_dual_scale = held.phase1_dual_scale;
+        self.degen_unperturbed_streak = held.degen_unperturbed_streak;
+        self.unperturbed_stall_pivots = held.unperturbed_stall_pivots;
+        self.unperturbed_best_obj = held.unperturbed_best_obj;
     }
 
     pub(crate) fn carry(&mut self, old: &Primal) {
@@ -208,13 +236,23 @@ impl Primal {
         self.expand
             .reset(basis.tolerances().numerical.feasibility.primal);
         self.perturbation.begin();
-        self.strictness = verification::Strictness::Loose;
+        self.strictness = if basis.tolerances().numerical.feasibility.primal <= 1e-10 {
+            verification::Strictness::Strict
+        } else {
+            verification::Strictness::Loose
+        };
+        self.refine_attempts = 0;
         self.vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
         self.retry = verification::Retry::default();
         self.held = None;
         self.bland_remaining = 0;
         self.rebuilds_since_polish = 0;
         self.pivot_rejects = 0;
+        self.col_tabu_retried = ColTabuRetry::Idle;
+        self.phase1_dual_scale = 0.5;
+        self.degen_unperturbed_streak = 0;
+        self.unperturbed_stall_pivots = 0;
+        self.unperturbed_best_obj = f64::INFINITY;
     }
 
     pub(crate) fn proceed(
@@ -271,6 +309,9 @@ impl Primal {
         self.pricing.seed_weights(env.scaling, state)?;
         state.restore_costs();
         basis.recompute_primals(env.scaling, state)?;
+        if basis.tolerances().numerical.feasibility.primal <= 1e-10 {
+            basis.refine_primals(env.scaling, state)?;
+        }
 
         let allowance = self
             .strictness
@@ -282,9 +323,13 @@ impl Primal {
             self.phase.price_phase1(basis, env.scaling, state)?;
         } else {
             let _ = basis.recompute_duals(state, env.scaling)?;
-            if self.perturbation.should_activate(phase::PhaseMode::PhaseII) {
+            let primal_tol = basis.tolerances().numerical.feasibility.primal;
+            if self
+                .perturbation
+                .should_activate(phase::PhaseMode::PhaseII, primal_tol)
+            {
                 self.perturbation
-                    .apply_phase2(env.model, state, basis, clock)?;
+                    .apply_phase2(env.model, env.scaling, state, basis, clock)?;
             }
         }
         self.flush_touched_to_clock(basis, clock);
@@ -415,9 +460,13 @@ impl Primal {
     ) -> Result<verification::Settlement, session::InvariantError> {
         let tolerances = basis.tolerances();
         let vars = state.partition().vars();
+        let mut env = env;
         match self.strictness {
             verification::Strictness::Loose => {
                 self.strictness = verification::Strictness::Strict;
+                if let Some(cancel_stop) = self.refactor_clean_for_vertex(basis, state, &mut env)? {
+                    return Ok(cancel_stop);
+                }
                 let allowance = self
                     .strictness
                     .allowance(tolerances.numerical.feasibility.primal);
@@ -430,6 +479,9 @@ impl Primal {
                     self.bland_remaining = BLAND_BURST_LEN;
                     return Ok(verification::Settlement::Continue);
                 }
+                if let Some(settled) = self.refine_for_vertex(basis, state, &mut env, allowance)? {
+                    return Ok(settled);
+                }
                 let retreated = verification::retreat_steering(
                     env.model,
                     state,
@@ -438,6 +490,7 @@ impl Primal {
                 if retreated > 0 {
                     self.strictness = verification::Strictness::Retreated;
                     basis.recompute_primals(env.scaling, state)?;
+                    basis.refine_primals(env.scaling, state)?;
                     basis.recompute_duals(state, env.scaling)?;
                     self.pricing.invalidate_shortlist(vars);
                     return Ok(verification::Settlement::Continue);
@@ -445,6 +498,24 @@ impl Primal {
                 self.settle_steered_vertex(env.model, state, tolerances.numerical.feasibility.dual)
             }
             verification::Strictness::Strict => {
+                if let Some(cancel_stop) = self.refactor_clean_for_vertex(basis, state, &mut env)? {
+                    return Ok(cancel_stop);
+                }
+                let allowance = self
+                    .strictness
+                    .allowance(tolerances.numerical.feasibility.primal);
+                if self
+                    .phase
+                    .rebuild_from_primal(env.model, state, allowance)?
+                {
+                    self.phase.price_phase1(basis, env.scaling, state)?;
+                    self.pricing.invalidate_shortlist(vars);
+                    self.bland_remaining = BLAND_BURST_LEN;
+                    return Ok(verification::Settlement::Continue);
+                }
+                if let Some(settled) = self.refine_for_vertex(basis, state, &mut env, allowance)? {
+                    return Ok(settled);
+                }
                 let retreated = verification::retreat_steering(
                     env.model,
                     state,
@@ -453,6 +524,7 @@ impl Primal {
                 if retreated > 0 {
                     self.strictness = verification::Strictness::Retreated;
                     basis.recompute_primals(env.scaling, state)?;
+                    basis.refine_primals(env.scaling, state)?;
                     basis.recompute_duals(state, env.scaling)?;
                     self.pricing.invalidate_shortlist(vars);
                     return Ok(verification::Settlement::Continue);
@@ -460,35 +532,190 @@ impl Primal {
                 self.settle_steered_vertex(env.model, state, tolerances.numerical.feasibility.dual)
             }
             verification::Strictness::Retreated => {
+                let allowance = self
+                    .strictness
+                    .allowance(tolerances.numerical.feasibility.primal);
+                if let Some(settled) = self.refine_for_vertex(basis, state, &mut env, allowance)? {
+                    return Ok(settled);
+                }
                 self.settle_steered_vertex(env.model, state, tolerances.numerical.feasibility.dual)
             }
         }
+    }
+
+    fn refactor_clean_for_vertex(
+        &mut self,
+        basis: &mut basis::Basis,
+        state: &mut state::State,
+        env: &mut RunEnv<'_>,
+    ) -> Result<Option<verification::Settlement>, session::InvariantError> {
+        let vars = state.partition().vars();
+        if basis.inverse().status() == inverse::Status::Unfactored
+            || basis.inverse().updates() > 0
+            || basis.inverse().stale()
+        {
+            let mut adapter = acceptance::PricingAdapter::new(&mut self.pricing, vars);
+            let Some(work) = basis.refactor(
+                state,
+                env.scaling,
+                env.counters,
+                &mut adapter,
+                Some(factor_policy::Reason::PossiblyOptimal),
+                env.cancel,
+            )?
+            else {
+                return Ok(Some(verification::Settlement::Stop(
+                    solve::Cause::Cancelled,
+                )));
+            };
+            self.budget.charge(work);
+            basis.recompute_primals(env.scaling, state)?;
+            basis.recompute_duals(state, env.scaling)?;
+            self.pricing.invalidate_shortlist(vars);
+        }
+        Ok(None)
+    }
+
+    fn refine_for_vertex(
+        &mut self,
+        basis: &mut basis::Basis,
+        state: &mut state::State,
+        env: &mut RunEnv<'_>,
+        allowance: domain::Allowance,
+    ) -> Result<Option<verification::Settlement>, session::InvariantError> {
+        if self.refine_attempts >= MAX_UNCONFIRMED_REFINES {
+            return Ok(None);
+        }
+        self.refine_attempts = self.refine_attempts.saturating_add(1);
+        let vars = state.partition().vars();
+        if self.refine_attempts > 1 {
+            let _ = basis.inverse_mut().tighten();
+        }
+        let mut adapter = acceptance::PricingAdapter::new(&mut self.pricing, vars);
+        let verify_env = basis::VerifyEnv {
+            state,
+            scaling: env.scaling,
+            counters: env.counters,
+            cancel: env.cancel,
+        };
+        let verified = basis.verify_primal(
+            verify_env,
+            &mut adapter,
+            &mut self.budget,
+            factor_policy::Reason::PossiblyOptimal,
+        )?;
+        match verified {
+            basis::Verified::Cancelled => {
+                return Ok(Some(verification::Settlement::Stop(
+                    solve::Cause::Cancelled,
+                )));
+            }
+            basis::Verified::Trouble(trouble) => {
+                return Ok(Some(verification::Settlement::Stop(
+                    solve::Cause::Numerical(trouble),
+                )));
+            }
+            basis::Verified::Trusted(_) | basis::Verified::Carried => {}
+        }
+
+        basis.refine_primals(env.scaling, state)?;
+        basis.recompute_duals(state, env.scaling)?;
+        if self
+            .phase
+            .rebuild_from_primal(env.model, state, allowance)?
+        {
+            self.phase.price_phase1(basis, env.scaling, state)?;
+            self.bland_remaining = BLAND_BURST_LEN;
+        }
+        self.pricing.invalidate_shortlist(vars);
+        Ok(Some(verification::Settlement::Continue))
     }
 
     pub(crate) fn uncertified(
         &mut self,
         basis: &mut basis::Basis,
         position: slot::Position,
+        model: &model::Model,
         env: basis::VerifyEnv<'_>,
+        clock: &mut clock::DetClock,
     ) -> Result<Option<solve::Cause>, session::InvariantError> {
         let reason = factor_policy::Reason::PossiblyInfeasible;
         env.counters.uncertified();
         match basis.recovery_mut().uncertified(position) {
-            recovery::Uncertified::Forbid => Ok(None),
+            recovery::Uncertified::Forbid => {
+                Ok(Some(solve::Cause::Numerical(basis.recovery().trouble())))
+            }
             recovery::Uncertified::Retry => {
-                let vars = env.state.partition().vars();
-                let partition = env.state.partition().clone();
+                basis.distrust();
+                let _ = basis.inverse_mut().tighten();
+                let state = env.state;
+                let scaling = env.scaling;
+                let counters = env.counters;
+                let cancel = env.cancel;
+                let vars = state.partition().vars();
+                let partition = state.partition().clone();
                 let mut adapter = acceptance::PricingAdapter::new(&mut self.pricing, vars);
-                let verified = basis.rebuild(env, &mut adapter, &mut self.budget, reason)?;
-                Ok(basis
-                    .recovery_mut()
-                    .rebuilt(verified, &partition)
-                    .map(|stop| match stop {
+                let verify_env = basis::VerifyEnv {
+                    state,
+                    scaling,
+                    counters,
+                    cancel,
+                };
+                let verified =
+                    basis.verify_primal(verify_env, &mut adapter, &mut self.budget, reason)?;
+                if let Some(stop) = basis.recovery_mut().rebuilt(verified, &partition) {
+                    return Ok(Some(match stop {
                         recovery::RebuildStop::Trouble(trouble) => solve::Cause::Numerical(trouble),
                         recovery::RebuildStop::Cancelled => solve::Cause::Cancelled,
-                    }))
+                    }));
+                }
+                basis.refine_primals(scaling, state)?;
+                let primal_tol = basis.tolerances().numerical.feasibility.primal;
+                let allowance = self.strictness.allowance(primal_tol);
+                if !self.phase.rebuild_from_primal(model, state, allowance)? {
+                    let run_env = RunEnv {
+                        model,
+                        scaling,
+                        counters,
+                        cancel,
+                    };
+                    self.handoff_to_phase2(basis, state, &run_env, clock)?;
+                } else {
+                    self.phase.price_phase1(basis, scaling, state)?;
+                }
+                self.pricing.invalidate_shortlist(vars);
+                self.bland_remaining = BLAND_BURST_LEN;
+                Ok(None)
             }
         }
+    }
+
+    fn verify_and_rebuild_primal(
+        &mut self,
+        basis: &mut basis::Basis,
+        state: &mut state::State,
+        env: &mut RunEnv<'_>,
+        reason: factor_policy::Reason,
+    ) -> Result<Option<iteration::Exit>, session::InvariantError> {
+        let vars = state.partition().vars();
+        let partition = state.partition().clone();
+        let mut adapter = acceptance::PricingAdapter::new(&mut self.pricing, vars);
+        let verify_env = basis::VerifyEnv {
+            state,
+            scaling: env.scaling,
+            counters: env.counters,
+            cancel: env.cancel,
+        };
+        let verified = basis.verify_primal(verify_env, &mut adapter, &mut self.budget, reason)?;
+        if let Some(stop) = basis.recovery_mut().rebuilt(verified, &partition) {
+            return Ok(Some(match stop {
+                recovery::RebuildStop::Trouble(trouble) => iteration::Exit::Trouble(trouble),
+                recovery::RebuildStop::Cancelled => iteration::Exit::Cancelled,
+            }));
+        }
+        basis.refine_primals(env.scaling, state)?;
+        self.perturbation.clear_after_unperturbed_rebuild();
+        Ok(None)
     }
 
     pub(crate) fn take_touched(&mut self, basis: &mut basis::Basis) -> counter::Touched {
@@ -574,12 +801,12 @@ impl Primal {
         let vars = state.partition().vars();
         let structurals = env.scaling.structurals();
 
-        let mut step_count = 0_u32;
+        let mut poll_count = 0_u32;
         loop {
-            if (step_count & 63) == 0 && cancelled(env.cancel) {
+            if (poll_count & 63) == 0 && cancelled(env.cancel) {
                 return Ok(iteration::Exit::Cancelled);
             }
-            step_count = step_count.wrapping_add(1);
+            poll_count = poll_count.wrapping_add(1);
 
             self.flush_touched_to_clock(basis, clock);
             if self.budget.poll_clock(clock) {
@@ -591,20 +818,36 @@ impl Primal {
             {
                 return Ok(iteration::Exit::Trouble(solve::Trouble::Dual));
             }
-
+            if !self.perturbation.allows_primal_shift(primal_tol)
+                && self.unperturbed_stall_pivots >= UNPERTURBED_STALL_LIMIT
+            {
+                return Ok(iteration::Exit::Trouble(solve::Trouble::Dual));
+            }
             let allowance = self.strictness.allowance(primal_tol);
-            let polish = if self.bland_remaining > 0 {
+            let bland_active = self.bland_remaining > 0
+                || (!self.perturbation.allows_primal_shift(primal_tol)
+                    && self.degen_unperturbed_streak >= UNPERTURBED_BLAND_STREAK);
+            let polish = if bland_active {
                 ratio::PolishMode::BlandStrict
             } else {
                 ratio::PolishMode::Standard
             };
 
+            let effective_dual_tol = if self.phase.mode() == phase::PhaseMode::PhaseI {
+                (dual_tol * self.phase1_dual_scale).max(1e-13)
+            } else {
+                dual_tol
+            };
+            let retry_guard = (self.phase.mode() == phase::PhaseMode::PhaseII
+                && self.retry.exponent().is_some())
+            .then(|| verification::RetryDualGuard::new(state, env.scaling));
             let pick = self.pricing.pick_entering(
                 pricing::PickEnv {
                     state,
                     structurals,
-                    dual_tol,
+                    dual_tol: effective_dual_tol,
                     polish,
+                    retry_guard,
                 },
                 filter,
                 clock,
@@ -615,6 +858,38 @@ impl Primal {
                 pricing::PickOutcome::Budget => return Ok(iteration::Exit::Budget),
                 pricing::PickOutcome::Found(cand) => cand,
                 pricing::PickOutcome::Optimal => {
+                    if self.pricing.has_tabu_cols() {
+                        if basis.inverse().updates() > 0 {
+                            self.pricing.clear_tabu_cols();
+                            self.col_tabu_retried = ColTabuRetry::Idle;
+                            if let Some(exit) = self.verify_and_rebuild_primal(
+                                basis,
+                                state,
+                                env,
+                                factor_policy::Reason::UpdateLimit,
+                            )? {
+                                return Ok(exit);
+                            }
+                            self.refresh_phase_duals(basis, state, env, allowance, clock)?;
+                            self.pricing.invalidate_shortlist(vars);
+                            continue;
+                        }
+                        if self.col_tabu_retried == ColTabuRetry::Idle {
+                            self.pricing.clear_tabu_cols();
+                            self.col_tabu_retried = ColTabuRetry::ClearedOnce;
+                            self.bland_remaining = BLAND_BURST_LEN;
+                            self.pricing.invalidate_shortlist(vars);
+                            continue;
+                        }
+                        self.pricing.clear_tabu_cols();
+                        self.col_tabu_retried = ColTabuRetry::Idle;
+                        if basis.recovery_mut().clear_tabu_once() {
+                            self.bland_remaining = BLAND_BURST_LEN;
+                            self.pricing.invalidate_shortlist(vars);
+                            continue;
+                        }
+                        return Ok(iteration::Exit::Trouble(solve::Trouble::PivotInstability));
+                    }
                     if self.phase.mode() == phase::PhaseMode::PhaseI {
                         let exit = self.finish_phase1(
                             basis,
@@ -628,6 +903,11 @@ impl Primal {
                             Phase1Finish::Exit(e) => return Ok(e),
                         }
                     } else {
+                        let dual_scope = if self.retry.exponent().is_some() {
+                            acceptance::DualCheckScope::RetryUnscaled
+                        } else {
+                            acceptance::DualCheckScope::Working
+                        };
                         let ctx = acceptance::VerifyContext {
                             model: env.model,
                             scaling: env.scaling,
@@ -635,6 +915,7 @@ impl Primal {
                             budget: &mut self.budget,
                             allowance,
                             filter,
+                            dual_scope,
                             cancel: env.cancel,
                         };
                         match acceptance::verify_phase2_optimum(
@@ -663,16 +944,29 @@ impl Primal {
                 }
             };
 
+            // Align interior doubly-steered variables' active side before FTRAN/ratio without moving
+            // their finite value (`0.0`).
+            if state.partition().status(entering.var)? != entering.side {
+                state
+                    .placement()
+                    .set_side_preserving_value(entering.var, entering.side)?;
+            }
+
             // Solve entering FTRAN column alpha = B^{-1} a_e.
             basis.ftran_column(env.scaling, entering.var)?;
 
+            let expand_delta = if self.perturbation.is_active() {
+                0.0
+            } else {
+                self.expand.delta()
+            };
             let pivot_tol = basis.inverse().pivot_tolerance();
             let ratio_params = ratio::RatioParams {
                 primal_tol,
                 dual_tol,
                 pivot_tol,
-                pivot_rel: 1e-4,
-                expand_delta: self.expand.delta(),
+                pivot_rel: 1e-9,
+                expand_delta,
                 polish,
             };
             let entering_info = ratio::EnteringInfo {
@@ -702,61 +996,68 @@ impl Primal {
                 ratio::StepOutcome::SteeredUnbounded => {
                     if basis.inverse().updates() > 0 || self.perturbation.is_active() {
                         self.perturbation
-                            .restore(basis, env.scaling, state, clock)?;
-                        if basis.inverse().updates() > 0 {
-                            let mut adapter =
-                                acceptance::PricingAdapter::new(&mut self.pricing, vars);
-                            let Some(work) = basis.refactor(
-                                state,
-                                env.scaling,
-                                env.counters,
-                                &mut adapter,
-                                Some(factor_policy::Reason::UpdateLimit),
-                                env.cancel,
-                            )?
-                            else {
-                                return Ok(iteration::Exit::Cancelled);
-                            };
-                            self.budget.charge(work);
+                            .restore_temporary(basis, env.scaling, state, clock)?;
+                        basis.distrust();
+                        if let Some(exit) = self.verify_and_rebuild_primal(
+                            basis,
+                            state,
+                            env,
+                            factor_policy::Reason::UpdateLimit,
+                        )? {
+                            return Ok(exit);
                         }
-                        basis.recompute_primals(env.scaling, state)?;
-                        self.refresh_phase_duals(basis, state, env.scaling, allowance, env.model)?;
+                        self.refresh_phase_duals(basis, state, env, allowance, clock)?;
                         self.pricing.invalidate_shortlist(vars);
                         continue;
                     }
-                    // At clean basis with finite 2^53 surrogate, no blocker was hit; finish gracefully.
                     if self.phase.mode() == phase::PhaseMode::PhaseI {
-                        let exit = self.finish_phase1(
-                            basis,
-                            state,
-                            &mut *env,
-                            (allowance, filter),
-                            clock,
-                        )?;
-                        match exit {
-                            Phase1Finish::Continue => continue,
-                            Phase1Finish::Exit(e) => return Ok(e),
-                        }
+                        self.pricing.mark_tabu_col(entering.var);
+                        self.pricing.invalidate_shortlist(vars);
+                        continue;
                     }
                     return Ok(iteration::Exit::Trouble(solve::Trouble::Residual));
                 }
 
+                ratio::StepOutcome::TabuBlocked => {
+                    self.pricing.mark_tabu_col(entering.var);
+                    self.pricing.invalidate_shortlist(vars);
+                    continue;
+                }
+
+                ratio::StepOutcome::RefactorNeeded => {
+                    if let Some(exit) = self.verify_and_rebuild_primal(
+                        basis,
+                        state,
+                        env,
+                        factor_policy::Reason::UpdateLimit,
+                    )? {
+                        return Ok(exit);
+                    }
+                    self.refresh_phase_duals(basis, state, env, allowance, clock)?;
+                    self.pricing.invalidate_shortlist(vars);
+                    continue;
+                }
+
                 ratio::StepOutcome::FlipEntering { step, class } => {
+                    let opp_side = opposite_partition_side(entering.side);
                     let opp_role =
                         phase::effective_steering(env.model, state.domain(), entering.var)
                             .side(opposite_bound_side(entering.side));
                     let touched: Vec<slot::Position> =
                         basis.workspace().column().keys_slice().to_vec();
-                    basis.ftran_flip(env.scaling, state, &[entering.var])?;
-                    let flipped = state
-                        .placement()
-                        .flip(&[entering.var], basis.workspace().flip())?;
+                    state.placement().flip_primal(
+                        entering.var,
+                        basis.workspace().column(),
+                        opp_side,
+                    )?;
                     if opp_role == model::column::SideRole::Steering && step > SAFE_STEER_STEP_CAP {
                         basis.recompute_primals(env.scaling, state)?;
                     }
-                    env.counters.flipped(flipped);
+                    env.counters.flipped(1);
                     env.counters.pivoted();
                     self.budget.charge(basis::Work::PIVOT);
+                    self.col_tabu_retried = ColTabuRetry::Idle;
+                    self.pricing.clear_tabu_cols();
                     self.pricing.invalidate_shortlist(vars);
 
                     if self.phase.mode() == phase::PhaseMode::PhaseI {
@@ -776,37 +1077,17 @@ impl Primal {
                         }
                     }
 
-                    self.advance_step_bookkeeping(basis, state, env, class, allowance, clock)?;
+                    self.advance_step_bookkeeping(
+                        basis,
+                        state,
+                        env,
+                        class,
+                        (allowance, false),
+                        clock,
+                    )?;
                 }
 
                 ratio::StepOutcome::Pivot(leaving) => {
-                    // Reject dangerously small pivot relative to column max when updates accumulated.
-                    let col_max = basis
-                        .workspace()
-                        .column()
-                        .entries()
-                        .map(|(_, a)| a.abs())
-                        .fold(0.0_f64, f64::max);
-                    if basis.inverse().updates() > 0 && leaving.alpha.abs() < 1e-4 * col_max {
-                        let mut adapter = acceptance::PricingAdapter::new(&mut self.pricing, vars);
-                        let Some(work) = basis.refactor(
-                            state,
-                            env.scaling,
-                            env.counters,
-                            &mut adapter,
-                            Some(factor_policy::Reason::PivotMismatch),
-                            env.cancel,
-                        )?
-                        else {
-                            return Ok(iteration::Exit::Cancelled);
-                        };
-                        self.budget.charge(work);
-                        basis.recompute_primals(env.scaling, state)?;
-                        self.refresh_phase_duals(basis, state, env.scaling, allowance, env.model)?;
-                        self.pricing.invalidate_shortlist(vars);
-                        continue;
-                    }
-
                     // Solve pivot row rho_p = B^{-T} e_p and price v_N = A_N^T rho_p.
                     basis.btran_unit(leaving.position)?;
                     basis.price_indexed(env.scaling, state)?;
@@ -820,26 +1101,26 @@ impl Primal {
                     if agreement == policy::Agreement::Reject {
                         self.pivot_rejects = self.pivot_rejects.saturating_add(1);
                         env.counters.rejected();
+                        basis
+                            .recovery_mut()
+                            .forbid(recovery::Change::new(leaving.position, entering.var));
+                        let reject_cap =
+                            u32::try_from(policy::LU_THRESHOLDS.len()).unwrap_or(u32::MAX);
                         if basis.inverse().updates() == 0
                             && basis.mismatched() == inverse::Escalation::Exhausted
+                            && self.pivot_rejects >= reject_cap
                         {
                             return Ok(iteration::Exit::Trouble(solve::Trouble::PivotInstability));
                         }
-                        let mut adapter = acceptance::PricingAdapter::new(&mut self.pricing, vars);
-                        let Some(work) = basis.refactor(
+                        if let Some(exit) = self.verify_and_rebuild_primal(
+                            basis,
                             state,
-                            env.scaling,
-                            env.counters,
-                            &mut adapter,
-                            Some(factor_policy::Reason::PivotMismatch),
-                            env.cancel,
-                        )?
-                        else {
-                            return Ok(iteration::Exit::Cancelled);
-                        };
-                        self.budget.charge(work);
-                        basis.recompute_primals(env.scaling, state)?;
-                        self.refresh_phase_duals(basis, state, env.scaling, allowance, env.model)?;
+                            env,
+                            factor_policy::Reason::PivotMismatch,
+                        )? {
+                            return Ok(exit);
+                        }
+                        self.refresh_phase_duals(basis, state, env, allowance, clock)?;
                         self.pricing.invalidate_shortlist(vars);
                         continue;
                     }
@@ -849,11 +1130,14 @@ impl Primal {
                         basis.workspace().column().keys_slice().to_vec();
 
                     // Perform exchange in state partition & primal values.
-                    state.placement().pivot(
-                        leaving.position,
-                        entering.var,
+                    state.placement().pivot_primal(
+                        partition::PrimalExchange {
+                            position: leaving.position,
+                            entering: entering.var,
+                            side: leaving.side,
+                            movement_sign: entering.sign.factor(),
+                        },
                         basis.workspace().column(),
-                        leaving.side,
                     )?;
                     let leave_role =
                         phase::effective_steering(env.model, state.domain(), leaving.var);
@@ -867,14 +1151,22 @@ impl Primal {
                     }
 
                     let was_phase1 = self.phase.mode() == phase::PhaseMode::PhaseI;
+                    let theta_d = entering.reduced / leaving.alpha;
+                    let ws = basis.workspace();
                     if !was_phase1 {
-                        let theta_d = entering.reduced / leaving.alpha;
-                        let ws = basis.workspace();
                         state.step_duals_primal(
                             theta_d,
                             ws.rho(),
                             ws.row(),
                             (entering.var, leaving.var),
+                        )?;
+                    } else {
+                        let leaving_prev_weight = self.phase.weight_at(leaving.position);
+                        state.step_phase1_duals_primal(
+                            theta_d,
+                            ws.rho(),
+                            ws.row(),
+                            (entering.var, leaving.var, leaving_prev_weight),
                         )?;
                     }
 
@@ -888,35 +1180,57 @@ impl Primal {
                     )?;
 
                     let refactor_reason = basis.primal_exchange(leaving.position, entering.var)?;
+                    let visit = basis.recovery_mut().pivoted(
+                        leaving.position,
+                        entering.var,
+                        state.partition(),
+                    );
+                    self.pricing.clear_tabu_cols();
+                    self.col_tabu_retried = ColTabuRetry::Idle;
                     env.counters.pivoted();
                     self.budget.charge(basis::Work::PIVOT);
 
                     // Update Zobrist cycle guard & trigger Bland fallback on repeated basis.
                     let fp = state.partition().fingerprint();
-                    if fp == self.previous_basis_fingerprint {
+                    if fp == self.previous_basis_fingerprint || visit == recovery::Visit::Repeated {
                         self.bland_remaining = BLAND_BURST_LEN;
                     }
                     self.previous_basis_fingerprint = fp;
 
-                    if agreement == policy::Agreement::Drifting || refactor_reason.is_some() {
-                        let reason = refactor_reason.or(Some(factor_policy::Reason::PivotMismatch));
+                    let mut refactored = false;
+                    if agreement == policy::Agreement::Drifting {
+                        refactored = true;
+                        if let Some(exit) = self.verify_and_rebuild_primal(
+                            basis,
+                            state,
+                            env,
+                            factor_policy::Reason::PivotMismatch,
+                        )? {
+                            return Ok(exit);
+                        }
+                        self.refresh_phase_duals(basis, state, env, allowance, clock)?;
+                    } else if let Some(reason) = refactor_reason {
+                        refactored = true;
                         let mut adapter = acceptance::PricingAdapter::new(&mut self.pricing, vars);
                         let Some(work) = basis.refactor(
                             state,
                             env.scaling,
                             env.counters,
                             &mut adapter,
-                            reason,
+                            Some(reason),
                             env.cancel,
                         )?
                         else {
                             return Ok(iteration::Exit::Cancelled);
                         };
                         self.budget.charge(work);
-                        if !self.perturbation.is_active() {
+                        if let Some(shift) = self.perturbation.row_rhs_shift() {
+                            basis.recompute_primals_shifted(env.scaling, state, shift)?;
+                        } else {
                             basis.recompute_primals(env.scaling, state)?;
+                            basis.refine_primals(env.scaling, state)?;
                         }
-                        self.refresh_phase_duals(basis, state, env.scaling, allowance, env.model)?;
+                        self.refresh_phase_duals(basis, state, env, allowance, clock)?;
                     } else if was_phase1 {
                         let done_p1 = self.phase.update_after_step(
                             basis,
@@ -945,7 +1259,7 @@ impl Primal {
                         state,
                         env,
                         leaving.class,
-                        allowance,
+                        (allowance, refactored),
                         clock,
                     )?;
                 }
@@ -959,13 +1273,54 @@ impl Primal {
         state: &mut state::State,
         env: &RunEnv<'_>,
         class: ratio::StepClass,
-        allowance: domain::Allowance,
+        (allowance, refactored): (domain::Allowance, bool),
         clock: &mut clock::DetClock,
     ) -> Result<(), session::InvariantError> {
         if self.bland_remaining > 0 {
             self.bland_remaining = self.bland_remaining.saturating_sub(1);
         }
         self.perturbation.record_step(class);
+        self.pricing
+            .observe_crossover_step(env.scaling, state, class, refactored)?;
+
+        if self.perturbation.is_active() {
+            self.degen_unperturbed_streak = 0;
+            self.unperturbed_stall_pivots = 0;
+        } else {
+            match class {
+                ratio::StepClass::Degenerate => {
+                    self.degen_unperturbed_streak = self.degen_unperturbed_streak.saturating_add(1);
+                }
+                ratio::StepClass::Positive => {
+                    self.degen_unperturbed_streak = 0;
+                }
+            }
+            let primal_tol = basis.tolerances().numerical.feasibility.primal;
+            if !self.perturbation.allows_primal_shift(primal_tol) {
+                let progressed = if self.phase.mode() == phase::PhaseMode::PhaseII {
+                    if let Ok((cur, _)) = state.working_objective() {
+                        let eps = 1e-11 * (1.0 + self.unperturbed_best_obj.abs());
+                        if !self.unperturbed_best_obj.is_finite()
+                            || cur < self.unperturbed_best_obj - eps
+                        {
+                            self.unperturbed_best_obj = cur;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    class == ratio::StepClass::Positive
+                };
+                if progressed {
+                    self.unperturbed_stall_pivots = 0;
+                } else {
+                    self.unperturbed_stall_pivots = self.unperturbed_stall_pivots.saturating_add(1);
+                }
+            }
+        }
 
         let primal_tol = basis.tolerances().numerical.feasibility.primal;
         if self.expand.advance(primal_tol) == ratio::ExpandReset::ResetNeeded
@@ -985,11 +1340,14 @@ impl Primal {
             }
         }
 
+        let primal_tol = basis.tolerances().numerical.feasibility.primal;
         if self.phase.mode() == phase::PhaseMode::PhaseII
-            && self.perturbation.should_activate(phase::PhaseMode::PhaseII)
+            && self
+                .perturbation
+                .should_activate(phase::PhaseMode::PhaseII, primal_tol)
         {
             self.perturbation
-                .apply_phase2(env.model, state, basis, clock)?;
+                .apply_phase2(env.model, env.scaling, state, basis, clock)?;
             self.pricing.invalidate_shortlist(state.partition().vars());
         }
         Ok(())
@@ -999,20 +1357,38 @@ impl Primal {
         &mut self,
         basis: &mut basis::Basis,
         state: &mut state::State,
-        scaling: &scale::Scaling,
+        env: &RunEnv<'_>,
         allowance: domain::Allowance,
-        model: &model::Model,
+        clock: &mut clock::DetClock,
     ) -> Result<(), session::InvariantError> {
         if self.phase.mode() == phase::PhaseMode::PhaseI {
-            if self.phase.rebuild_from_primal(model, state, allowance)? {
-                self.phase.price_phase1(basis, scaling, state)?;
-            } else {
-                self.phase.set_phase_ii();
-                let _ = basis.recompute_duals(state, scaling)?;
+            if self
+                .phase
+                .rebuild_from_primal(env.model, state, allowance)?
+            {
+                self.phase.price_phase1(basis, env.scaling, state)?;
+                return Ok(());
             }
-        } else {
-            basis.recompute_duals(state, scaling)?;
+            self.handoff_to_phase2(basis, state, env, clock)?;
+            return Ok(());
         }
+        let primal_tol = basis.tolerances().numerical.feasibility.primal;
+        let max_viol = max_owned_basic_violation(env.model, state)?;
+        if max_viol > 100.0 * primal_tol {
+            let _ = self
+                .perturbation
+                .restore_temporary(basis, env.scaling, state, clock)?;
+            if max_owned_basic_violation(env.model, state)? > 100.0 * primal_tol
+                && self
+                    .phase
+                    .rebuild_from_primal(env.model, state, allowance)?
+            {
+                self.phase.price_phase1(basis, env.scaling, state)?;
+                self.pricing.invalidate_shortlist(state.partition().vars());
+                return Ok(());
+            }
+        }
+        basis.recompute_duals(state, env.scaling)?;
         Ok(())
     }
 
@@ -1035,13 +1411,19 @@ impl Primal {
             return Ok(());
         }
         self.phase.set_phase_ii();
+        self.phase1_dual_scale = 0.5;
+        self.degen_unperturbed_streak = 0;
+        self.unperturbed_stall_pivots = 0;
+        self.unperturbed_best_obj = f64::INFINITY;
         self.expand.reset(primal_tol);
-        self.perturbation.re_enable();
         let _ = basis.recompute_duals(state, env.scaling)?;
         self.pricing.invalidate_shortlist(state.partition().vars());
-        if self.perturbation.should_activate(phase::PhaseMode::PhaseII) {
+        if self
+            .perturbation
+            .should_activate(phase::PhaseMode::PhaseII, primal_tol)
+        {
             self.perturbation
-                .apply_phase2(env.model, state, basis, clock)?;
+                .apply_phase2(env.model, env.scaling, state, basis, clock)?;
         }
         Ok(())
     }
@@ -1057,22 +1439,19 @@ impl Primal {
         let vars = state.partition().vars();
         self.perturbation
             .restore(basis, env.scaling, state, clock)?;
-        if basis.inverse().updates() > 0 && self.rebuilds_since_polish < 8 {
+        if self.rebuilds_since_polish < 8
+            && (basis.inverse().updates() > 0 || self.rebuilds_since_polish == 0)
+        {
             self.rebuilds_since_polish = self.rebuilds_since_polish.saturating_add(1);
-            let mut adapter = acceptance::PricingAdapter::new(&mut self.pricing, vars);
-            let Some(work) = basis.refactor(
+            basis.distrust();
+            if let Some(exit) = self.verify_and_rebuild_primal(
+                basis,
                 state,
-                env.scaling,
-                env.counters,
-                &mut adapter,
-                Some(factor_policy::Reason::PossiblyInfeasible),
-                env.cancel,
-            )?
-            else {
-                return Ok(Phase1Finish::Exit(iteration::Exit::Cancelled));
-            };
-            self.budget.charge(work);
-            basis.recompute_primals(env.scaling, state)?;
+                env,
+                factor_policy::Reason::PossiblyInfeasible,
+            )? {
+                return Ok(Phase1Finish::Exit(exit));
+            }
             if !self
                 .phase
                 .rebuild_from_primal(env.model, state, allowance)?
@@ -1081,9 +1460,28 @@ impl Primal {
                 return Ok(Phase1Finish::Continue);
             }
             self.phase.price_phase1(basis, env.scaling, state)?;
-            let dual_tol = 0.5 * basis.tolerances().numerical.feasibility.dual;
-            if acceptance::has_improving_dual(state, (filter, env.scaling.structurals()), dual_tol)?
-            {
+            let phase1_tol = (dual_tol_base(basis) * self.phase1_dual_scale).max(1e-13);
+            if acceptance::has_improving_dual(
+                state,
+                (filter, env.scaling.structurals()),
+                phase1_tol,
+                None,
+            )? {
+                self.pricing.invalidate_shortlist(vars);
+                self.bland_remaining = BLAND_BURST_LEN;
+                return Ok(Phase1Finish::Continue);
+            }
+        }
+
+        while self.phase1_dual_scale > 1e-5 {
+            self.phase1_dual_scale *= 0.01;
+            let next_tol = (dual_tol_base(basis) * self.phase1_dual_scale).max(1e-13);
+            if acceptance::has_improving_dual(
+                state,
+                (filter, env.scaling.structurals()),
+                next_tol,
+                None,
+            )? {
                 self.pricing.invalidate_shortlist(vars);
                 self.bland_remaining = BLAND_BURST_LEN;
                 return Ok(Phase1Finish::Continue);
@@ -1092,7 +1490,6 @@ impl Primal {
 
         if self.phase.prepare_farkas_ray(basis)? {
             let pos = first_infeasible_pos(&self.phase, state)?;
-            let _ = self.phase.total_infeasibility(state)?;
             return Ok(Phase1Finish::Exit(iteration::Exit::Ray {
                 position: pos,
                 direction: 1.0,
@@ -1109,6 +1506,28 @@ enum Phase1Finish {
     Exit(iteration::Exit),
 }
 
+fn max_owned_basic_violation(
+    model: &model::Model,
+    state: &state::State,
+) -> Result<f64, session::InvariantError> {
+    let mut worst = 0.0_f64;
+    for &var in state.partition().basic_slice() {
+        if state.rows().saved(var).is_some() {
+            continue;
+        }
+        let x = state.primal().value(var)?;
+        let (low, up) = state.domain().get(var)?;
+        let steering = phase::effective_steering(model, state.domain(), var);
+        if !steering.lower.is_steering() && low.is_finite() {
+            worst = worst.max(low - x);
+        }
+        if !steering.upper.is_steering() && up.is_finite() {
+            worst = worst.max(x - up);
+        }
+    }
+    Ok(worst)
+}
+
 fn first_infeasible_pos(
     phase: &phase::PhaseState,
     state: &state::State,
@@ -1121,6 +1540,17 @@ fn first_infeasible_pos(
         }
     }
     Ok(slot::Position::from_slot(0))
+}
+
+fn dual_tol_base(basis: &basis::Basis) -> f64 {
+    basis.tolerances().numerical.feasibility.dual
+}
+
+fn opposite_partition_side(side: partition::Status) -> partition::Status {
+    match side {
+        partition::Status::Lower | partition::Status::Basic(_) => partition::Status::Upper,
+        partition::Status::Upper => partition::Status::Lower,
+    }
 }
 
 fn opposite_bound_side(side: partition::Status) -> crate::bound::Side {
@@ -1297,5 +1727,78 @@ mod tests {
             )
             .unwrap();
         assert!(farkas.is_some());
+    }
+
+    #[test]
+    fn perturbation_off_degeneracy_triggers_bland_and_stall_exits_trouble_dual() {
+        let mut b = builder::Builder::new();
+        let x0 = b.column(column::Bounds::new(0, 10).unwrap()).unwrap();
+        b.row(fixture::terms([(x0, 1)]), row::Range::AtMost(10))
+            .unwrap();
+        let (b, _) = b.objective(fixture::terms([(x0, -1)])).unwrap();
+        let model = Arc::new(b.build());
+        let scaling = scale::Scaling::new(&model);
+        let mut st = state::State::slack(&model, &scaling);
+        let off_policy = policy::SimplexPolicy {
+            perturbation: policy::PerturbationPolicy {
+                mode: policy::Perturbation::Off,
+                ..policy::PerturbationPolicy::default()
+            },
+            ..policy::SimplexPolicy::default()
+        };
+        let mut bs = basis::Basis::new(&scaling, off_policy);
+        let mut pr = primal::Primal::new(&scaling, off_policy);
+        let mut cnt = counter::Counters::default();
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+
+        pr.begin(&mut bs, solve::Pivots::new(1_000));
+        assert_eq!(
+            pr.start(
+                &mut bs,
+                &mut st,
+                primal::RunEnv {
+                    model: &model,
+                    scaling: &scaling,
+                    counters: &mut cnt,
+                    cancel: None,
+                },
+                &mut clk,
+            )
+            .unwrap(),
+            dual::StartOutcome::Started
+        );
+
+        let allowance = crate::state::domain::Allowance::Loose(1e-7);
+        for _ in 0..=primal::UNPERTURBED_STALL_LIMIT {
+            pr.advance_step_bookkeeping(
+                &mut bs,
+                &mut st,
+                &primal::RunEnv {
+                    model: &model,
+                    scaling: &scaling,
+                    counters: &mut cnt,
+                    cancel: None,
+                },
+                crate::primal::ratio::StepClass::Degenerate,
+                (allowance, false),
+                &mut clk,
+            )
+            .unwrap();
+        }
+        assert!(pr.degen_unperturbed_streak >= primal::UNPERTURBED_BLAND_STREAK);
+        let exit = pr
+            .iterate(
+                &mut bs,
+                &mut st,
+                primal::RunEnv {
+                    model: &model,
+                    scaling: &scaling,
+                    counters: &mut cnt,
+                    cancel: None,
+                },
+                &mut clk,
+            )
+            .unwrap();
+        assert_eq!(exit, dual::iteration::Exit::Trouble(solve::Trouble::Dual));
     }
 }

@@ -1213,6 +1213,25 @@ pub(crate) mod vertex {
         columns: Vec<Interval>,
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum BoundSides {
+        None,
+        LowerOnly,
+        UpperOnly,
+        Both,
+    }
+
+    impl BoundSides {
+        fn owned(steering: model::column::Steering) -> BoundSides {
+            match (!steering.lower.is_steering(), !steering.upper.is_steering()) {
+                (true, true) => BoundSides::Both,
+                (true, false) => BoundSides::LowerOnly,
+                (false, true) => BoundSides::UpperOnly,
+                (false, false) => BoundSides::None,
+            }
+        }
+    }
+
     // Whether a vertex lies within every box in force, to the vertex check's tolerance, as exact
     // arithmetic finds it.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1254,11 +1273,12 @@ pub(crate) mod vertex {
                 .reserve(usize::try_from(model.columns()).unwrap_or(0));
             for slot in 0..model.columns() {
                 let var = slot::Var::from_slot(slot);
-                let value = state.primal().value(var)? * scaling.column_factor(var);
+                let raw_value = state.primal().value(var)?;
+                let value = raw_value * scaling.column_factor(var);
                 let Some(grid) = Vertex::grid(value) else {
                     return Ok(Fit::Outside);
                 };
-                if Vertex::fits(scaling, state, var, grid)? == Fit::Outside {
+                if Vertex::fits(model, scaling, state, var, raw_value, grid)? == Fit::Outside {
                     return Ok(Fit::Outside);
                 }
                 self.columns.push(grid);
@@ -1272,7 +1292,10 @@ pub(crate) mod vertex {
                 let logical = scaling
                     .logical_of(slot::Row::from_slot(slot))
                     .ok_or(missing)?;
-                if Vertex::fits(scaling, state, logical, activity)? == Fit::Outside {
+                let raw_value = state.primal().value(logical)?;
+                if Vertex::fits(model, scaling, state, logical, raw_value, activity)?
+                    == Fit::Outside
+                {
                     return Ok(Fit::Outside);
                 }
             }
@@ -1320,26 +1343,93 @@ pub(crate) mod vertex {
             }))
         }
 
-        // Both ends of a value within the variable's box, or within the tolerance of the bound a
-        // nonbasic rests at, which lies in its box.
+        // Both ends of a value within the variable's owned box, or within the tolerance of the
+        // bound a nonbasic rests at, which lies in its box. Basic variables with an active
+        // `SideRole::Steering` stand-in (and doubly-steered free nonbasics held at interior zero)
+        // have no true model bound on that side.
         fn fits(
+            model: &model::Model,
             scaling: &scale::Scaling,
             state: &state::State,
             var: slot::Var,
+            raw_value: f64,
             interval: Interval,
         ) -> Result<Fit, session::InvariantError> {
             let bounds = state.domain().bounds(var)?;
-            let (lower, upper) = match state.partition().status(var)? {
-                partition::Status::Basic(_) => (bounds.lower(), bounds.upper()),
-                partition::Status::Lower => (bounds.lower(), bounds.lower()),
-                partition::Status::Upper => (bounds.upper(), bounds.upper()),
+            let status = state.partition().status(var)?;
+            let steering = match model.bounds(var) {
+                Some(built) => model.steering_of(var).in_force(built, bounds),
+                None => model.steering_of(var),
             };
-            let exponent = policy::VERTEX_EXPONENT + scaling.primal_exponent(var);
-            if let Some(fit) = Vertex::near(interval, (lower, upper), exponent) {
-                return Ok(fit);
+            let free_interior = state.domain().is_free_interior(var, raw_value);
+            let (sides, lower, upper) = match status {
+                partition::Status::Basic(_) => {
+                    (BoundSides::owned(steering), bounds.lower(), bounds.upper())
+                }
+                partition::Status::Lower => (
+                    if free_interior && steering.lower.is_steering() && steering.upper.is_steering()
+                    {
+                        BoundSides::None
+                    } else {
+                        BoundSides::Both
+                    },
+                    bounds.lower(),
+                    bounds.lower(),
+                ),
+                partition::Status::Upper => (
+                    if free_interior && steering.lower.is_steering() && steering.upper.is_steering()
+                    {
+                        BoundSides::None
+                    } else {
+                        BoundSides::Both
+                    },
+                    bounds.upper(),
+                    bounds.upper(),
+                ),
+            };
+            if sides == BoundSides::None {
+                return Ok(Fit::Within);
             }
+            let exponent = policy::VERTEX_EXPONENT + scaling.primal_exponent(var);
+            if sides == BoundSides::Both {
+                if let Some(fit) = Vertex::near(interval, (lower, upper), exponent) {
+                    return Ok(fit);
+                }
+                return Ok(Vertex::far(interval, (lower, upper), exponent));
+            }
+            Ok(Vertex::far_sides(interval, (lower, upper), sides, exponent))
+        }
 
-            Ok(Vertex::far(interval, (lower, upper), exponent))
+        fn far_sides(
+            interval: Interval,
+            (lower, upper): (i64, i64),
+            sides: BoundSides,
+            exponent: i32,
+        ) -> Fit {
+            let Some(tolerance) = Vertex::point(1, exponent) else {
+                return Fit::Outside;
+            };
+            if matches!(sides, BoundSides::Both | BoundSides::LowerOnly) {
+                let Some(floor) =
+                    Vertex::point(lower, 0).and_then(|bound| bound.checked_sub(tolerance))
+                else {
+                    return Fit::Outside;
+                };
+                if interval.lower < floor {
+                    return Fit::Outside;
+                }
+            }
+            if matches!(sides, BoundSides::Both | BoundSides::UpperOnly) {
+                let Some(ceiling) =
+                    Vertex::point(upper, 0).and_then(|bound| bound.checked_add(tolerance))
+                else {
+                    return Fit::Outside;
+                };
+                if interval.upper > ceiling {
+                    return Fit::Outside;
+                }
+            }
+            Fit::Within
         }
 
         // The fit read on whole parts and fractions in i128, where the tolerance is finer than a unit
@@ -1637,6 +1727,94 @@ pub(crate) mod vertex {
                 .unwrap();
             assert_eq!(always, vertex::Fit::Outside);
             assert_eq!(counters.touched.passes.recomputed, model.pass().count());
+        }
+
+        #[test]
+        fn steering_bounds_on_basic_and_free_interior_nonbasic_pass_vertex_check() {
+            let mut b = builder::Builder::new();
+            let one_sided = b
+                .steered(
+                    crate::model::column::Bounds::new(0, 1_000_000).unwrap(),
+                    crate::model::column::Steering::of(
+                        crate::model::column::SideRole::Owned,
+                        crate::model::column::SideRole::Steering,
+                    ),
+                )
+                .unwrap();
+            let free = b
+                .steered(
+                    crate::model::column::Bounds::new(-1_000_000, 1_000_000).unwrap(),
+                    crate::model::column::Steering::of(
+                        crate::model::column::SideRole::Steering,
+                        crate::model::column::SideRole::Steering,
+                    ),
+                )
+                .unwrap();
+            b.row(
+                fixture::terms([(one_sided, 1), (free, 1)]),
+                crate::model::row::Range::Equal(2_000_000),
+            )
+            .unwrap();
+            let (b, _) = b.objective(fixture::terms([(one_sided, 1)])).unwrap();
+            let model = b.build();
+            let scaling = scale::Scaling::new(&model);
+            let mut state = state::State::slack(&model, &scaling);
+            let mut basis =
+                crate::basis::Basis::new(&scaling, crate::policy::SimplexPolicy::default());
+            let mut counters = crate::counter::Counters::default();
+            let mut pricing = crate::primal::pricing::Pricing::new(
+                state.partition().vars(),
+                crate::policy::PrimalPricing::Auto,
+            );
+            let mut adapter = crate::primal::acceptance::PricingAdapter::new(
+                &mut pricing,
+                state.partition().vars(),
+            );
+            basis
+                .refactor(
+                    &mut state,
+                    &scaling,
+                    &mut counters,
+                    &mut adapter,
+                    None,
+                    None,
+                )
+                .unwrap();
+
+            let one_var: crate::slot::Var = one_sided.into();
+            let free_var: crate::slot::Var = free.into();
+            let pos0 = <crate::slot::Position as crate::index::Key>::from_slot(0);
+            basis.ftran_column(&scaling, one_var).unwrap();
+            state
+                .placement()
+                .pivot(
+                    pos0,
+                    one_var,
+                    basis.workspace().column(),
+                    crate::state::partition::Status::Lower,
+                )
+                .unwrap();
+            state
+                .primal_mut()
+                .set(one_var, 2_000_000.0 / scaling.column_factor(one_var))
+                .unwrap();
+            state.primal_mut().set(free_var, 0.0).unwrap();
+
+            assert_eq!(
+                vertex::Vertex::new()
+                    .check(&model, &scaling, &state)
+                    .unwrap(),
+                vertex::Fit::Within
+            );
+
+            // Violating the owned lower bound (`< 0`) must still be rejected as `Fit::Outside`.
+            state.primal_mut().set(one_var, -1.0).unwrap();
+            assert_eq!(
+                vertex::Vertex::new()
+                    .check(&model, &scaling, &state)
+                    .unwrap(),
+                vertex::Fit::Outside
+            );
         }
     }
 }
