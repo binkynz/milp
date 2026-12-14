@@ -142,7 +142,15 @@ impl super::Session {
             }));
         }
 
+        let prev_engine = self.last_engine;
+        let prev_effective = self.effective_last_engine();
         let active = self.select_engine(frame.clock_mut())?;
+        let switching_engine = self.history.continuation == run::Continuation::Fresh
+            && active != prev_engine
+            && active != prev_effective;
+        if switching_engine {
+            self.basis.distrust();
+        }
         self.last_engine = active;
         let start_basis = match active {
             super::ActiveEngine::Dual => self.dual.start_basis(),

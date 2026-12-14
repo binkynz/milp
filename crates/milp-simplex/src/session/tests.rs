@@ -7286,4 +7286,51 @@ mod sifting_continuity {
         );
         assert_eq!(auto_sess.counters().pivots, dual_sess.counters().pivots);
     }
+
+    #[test]
+    fn switching_from_primal_to_warm_dual_distrusts_carried_standing() {
+        let mut b = builder::Builder::new();
+        let cols: Vec<_> = (0..8_u32)
+            .map(|_| b.column(fixture::bounds(0, 10)).unwrap())
+            .collect();
+        for r in 0..16_usize {
+            let mut terms = Vec::new();
+            for offset in 0..3_usize {
+                if let Some(&cid) = cols.get((r + offset) % cols.len()) {
+                    terms.push((cid, 1 + i64::try_from(offset).unwrap_or(0)));
+                }
+            }
+            b.row(fixture::terms(terms), row::Range::AtMost(10))
+                .unwrap();
+        }
+        let obj: Vec<_> = cols.iter().map(|&cid| (cid, -2_i64)).collect();
+        let (b, _) = b.objective(fixture::terms(obj)).unwrap();
+        let model = Arc::new(b.build());
+
+        let pol = policy::SimplexPolicy {
+            method: policy::Method::Auto,
+            warm_method: policy::WarmMethod::PreferDualOnWarm,
+            ..policy::SimplexPolicy::default()
+        };
+        let mut sess = session::Session::new(model, pol);
+        let req = solve::Request {
+            budget: solve::Budget::new(solve::Pivots::new(5_000)),
+            cutoff: None,
+            bound: solve::Bound::Each,
+        };
+        assert!(matches!(
+            sess.solve(req).unwrap(),
+            solve::Outcome::Optimal(_)
+        ));
+        assert_eq!(sess.last_engine(), session::ActiveEngine::Primal);
+
+        if let Some(&c0) = cols.first() {
+            let _ = sess.tighten(c0, crate::bound::Side::Upper, 3).unwrap();
+        }
+        assert!(matches!(
+            sess.solve(req).unwrap(),
+            solve::Outcome::Optimal(_)
+        ));
+        assert_eq!(sess.last_engine(), session::ActiveEngine::Dual);
+    }
 }
