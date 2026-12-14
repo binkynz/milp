@@ -539,8 +539,24 @@ fn confirm_contradiction(
                 return true;
             }
 
-            if clean::run(ws, milp_core::space::Acceptance::Every, None, clock).is_err() {
-                return true;
+            // Promote fixed-trigger indicators, fold/clean rows, and merge parallel rows so
+            // replay confirms row contradictions across all lightweight closure paths.
+            for _ in 0..2 {
+                if indicator::run(
+                    ws,
+                    orig_problem,
+                    crate::policy::IndicatorPresolveMode::Basic,
+                    1,
+                    milp_core::space::Acceptance::Every,
+                    None,
+                    clock,
+                )
+                .is_err()
+                    || clean::run(ws, milp_core::space::Acceptance::Every, None, clock).is_err()
+                    || reduce::merge_parallel_rows(ws, None, clock).is_err()
+                {
+                    return true;
+                }
             }
             let decomp = super::component::decompose(ws, clock);
             super::trivial::solve_trivial_components(

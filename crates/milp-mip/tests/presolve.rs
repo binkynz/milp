@@ -2381,3 +2381,112 @@ fn replay_applies_column_dominated_and_implied_integer() {
         "continuous sy = 0.5 must NOT be refuted without ImpliedInteger"
     );
 }
+
+#[test]
+fn replay_confirms_indicator_and_parallel_row_contradictions() {
+    // 1. Fixed trigger promotes indicator payload whose span contradicts fixed continuous col.
+    let mut pb_ind = problem::builder::Builder::new();
+    let x = pb_ind.add_continuous(0, 0).unwrap();
+    let b = pb_ind.add_integer(0, 1).unwrap();
+    pb_ind
+        .add_linear_domain(vec![(b, 1)], domain::Range::Equal(1), model_origin(0))
+        .unwrap();
+    let ind_id = pb_ind
+        .add_indicator_domain(
+            b,
+            problem::constraint::ActiveOn::One,
+            problem::constraint::IndicatorMode::If,
+            vec![(x, 1)],
+            domain::Range::AtMost(-1),
+            model_origin(1),
+        )
+        .unwrap();
+    let o1 = pb_ind.objective(vec![(x, 1)]).unwrap();
+    pb_ind
+        .level(problem::objective::Level::new(
+            o1,
+            0,
+            None,
+            problem::objective::HoldRule::Exact,
+            None,
+            problem::objective::Position::Last,
+        ))
+        .unwrap();
+    let prob_ind = pb_ind.build().unwrap();
+    let mut clk1 = test_clock();
+    let out1 = presolve::Presolve::run(
+        &prob_ind,
+        policy::PresolvePolicy::default(),
+        space::Acceptance::Every,
+        None,
+        None,
+        &mut clk1,
+    )
+    .unwrap();
+    let presolve::record::Outcome::Infeasible {
+        records: recs1,
+        contradiction: c1,
+        ..
+    } = out1
+    else {
+        panic!("expected indicator contradiction, got {out1:?}");
+    };
+    assert!(matches!(c1, presolve::record::Contradiction::Row { row, .. } if row == ind_id));
+    let mut vclk1 = test_clock();
+    let rep1 = presolve::replay::verify_replay(&prob_ind, &recs1, Some(&c1), &mut vclk1)
+        .expect("promoted indicator contradiction must be confirmed by replay");
+    assert!(rep1.contradiction_confirmed);
+
+    // 2. Fixing an integer column turns two continuous rows into conflicting parallel rows.
+    let mut pb_par = problem::builder::Builder::new();
+    let xc = pb_par.add_continuous(0, 2).unwrap();
+    let xi = pb_par.add_integer(-1, 1).unwrap();
+    pb_par
+        .add_linear_domain(
+            vec![(xc, 8), (xi, 1)],
+            domain::Range::AtLeast(16),
+            model_origin(0),
+        )
+        .unwrap();
+    pb_par
+        .add_linear_domain(
+            vec![(xi, 10), (xc, -6)],
+            domain::Range::AtLeast(1),
+            model_origin(1),
+        )
+        .unwrap();
+    let o2 = pb_par.objective(vec![(xc, 1)]).unwrap();
+    pb_par
+        .level(problem::objective::Level::new(
+            o2,
+            0,
+            None,
+            problem::objective::HoldRule::Exact,
+            None,
+            problem::objective::Position::Last,
+        ))
+        .unwrap();
+    let prob_par = pb_par.build().unwrap();
+    let mut clk2 = test_clock();
+    let out2 = presolve::Presolve::run(
+        &prob_par,
+        policy::PresolvePolicy::default(),
+        space::Acceptance::Every,
+        None,
+        None,
+        &mut clk2,
+    )
+    .unwrap();
+    let presolve::record::Outcome::Infeasible {
+        records: recs2,
+        contradiction: c2,
+        ..
+    } = out2
+    else {
+        panic!("expected parallel row contradiction, got {out2:?}");
+    };
+    let mut vclk2 = test_clock();
+    let rep2 = presolve::replay::verify_replay(&prob_par, &recs2, Some(&c2), &mut vclk2)
+        .expect("parallel row contradiction must be confirmed by replay");
+    assert!(rep2.contradiction_confirmed);
+}
