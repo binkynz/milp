@@ -780,7 +780,21 @@ const WEIGHT_HIGH: f64 = 17.0;
 pub(crate) const WEIGHT_REPICK_RATIO: f64 = 0.25;
 pub(crate) const DSE_MAX_REPICKS: u32 = 2;
 const DEVEX_RESET: f64 = 16.0;
-pub(crate) const REWEIGH_FACTOR_NNZ_BUDGET: usize = 16_384;
+pub(crate) const DSE_INIT_WORK_BUDGET: u64 = 64_000;
+const DSE_INIT_ROW_BASE_COST: u64 = 16;
+
+// Continuous structural work estimate (`sum_r (base + 2 * deg)`) for computing exact DSE weights
+// across `rows` rows of an LU factor with `factor_nonzeros` entries.
+pub(crate) fn estimated_dse_init_work(rows: u32, factor_nonzeros: usize) -> u64 {
+    let rows_u = u64::from(rows);
+    let nnz_u = u64::try_from(factor_nonzeros).unwrap_or(u64::MAX);
+    let avg_deg = nnz_u.div_ceil(rows_u.max(1));
+    rows_u.saturating_mul(DSE_INIT_ROW_BASE_COST.saturating_add(avg_deg.saturating_mul(2)))
+}
+
+// Minimum per-BTRAN fixed setup charge accumulated alongside touched entries during bounded exact
+// steepest-edge weight initialization.
+pub(crate) const DSE_INIT_CALL_OVERHEAD: u64 = DSE_INIT_ROW_BASE_COST;
 
 pub(crate) const SOLVE_ERROR_MIN_COUNT: u32 = 3;
 pub(crate) const SOLVE_ERROR_RATE_NUM: u64 = 1;

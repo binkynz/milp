@@ -175,6 +175,41 @@ impl<'b> DualBasis<'b> {
         }
     }
 
+    fn reweigh_loaded_basis(
+        &mut self,
+        coverage: pricing::Coverage,
+        state: &state::State,
+        scaling: &scale::Scaling,
+    ) -> Result<iteration::Work, session::InvariantError> {
+        let structurals = match state.partition().has_structurals(scaling.structurals()) {
+            true => pricing::StructuralPresence::Present,
+            false => pricing::StructuralPresence::Absent,
+        };
+        if coverage == pricing::Coverage::None && structurals == pricing::StructuralPresence::Absent
+        {
+            self.pricing.mark_exact();
+        }
+        let budget = (coverage == pricing::Coverage::None
+            && structurals == pricing::StructuralPresence::Present)
+            .then_some(policy::DSE_INIT_WORK_BUDGET);
+        let floor = self.shared.tolerances().pricing.dse_weight_floor;
+        match self.pricing.reweigh_within_budget(
+            coverage.stale(scaling.rows(), structurals),
+            &mut self.shared.inverse,
+            &mut self.shared.workspace,
+            floor,
+            budget,
+        )? {
+            pricing_weight::ReweighOutcome::Complete(work) => Ok(work),
+            pricing_weight::ReweighOutcome::BudgetExhausted(work) => {
+                if coverage == pricing::Coverage::None && self.pricing.adaptive_devex_eligible() {
+                    self.pricing.enter_devex_from_budget();
+                }
+                Ok(work)
+            }
+        }
+    }
+
     fn start_unweighed(
         &mut self,
         state: &mut state::State,
@@ -186,25 +221,7 @@ impl<'b> DualBasis<'b> {
         let Some(refactored) = self.refactor(state, scaling, counters, None, cancel)? else {
             return Ok(None);
         };
-        let structurals = match state.partition().has_structurals(scaling.structurals()) {
-            true => pricing::StructuralPresence::Present,
-            false => pricing::StructuralPresence::Absent,
-        };
-        if coverage == pricing::Coverage::None && structurals == pricing::StructuralPresence::Absent
-        {
-            self.pricing.mark_exact();
-        }
-        let floor = self.shared.tolerances().pricing.dse_weight_floor;
-        let reweighed = self.pricing.reweigh(
-            coverage.stale(
-                scaling.rows(),
-                self.shared.inverse.factor_nonzeros(),
-                structurals,
-            ),
-            &mut self.shared.inverse,
-            &mut self.shared.workspace,
-            floor,
-        )?;
+        let reweighed = self.reweigh_loaded_basis(coverage, state, scaling)?;
 
         Ok(Some(refactored.plus(reweighed)))
     }
@@ -230,30 +247,12 @@ impl<'b> DualBasis<'b> {
                 at: "dual_basis::load",
             });
         };
-        let structurals = match state.partition().has_structurals(scaling.structurals()) {
-            true => pricing::StructuralPresence::Present,
-            false => pricing::StructuralPresence::Absent,
-        };
-        if coverage == pricing::Coverage::None && structurals == pricing::StructuralPresence::Absent
-        {
-            self.pricing.mark_exact();
-        }
-
-        let floor = self.shared.tolerances().pricing.dse_weight_floor;
-        let reweighed = self.pricing.reweigh(
-            coverage.stale(
-                scaling.rows(),
-                self.shared.inverse.factor_nonzeros(),
-                structurals,
-            ),
-            &mut self.shared.inverse,
-            &mut self.shared.workspace,
-            floor,
-        )?;
+        let reweighed = self.reweigh_loaded_basis(coverage, state, scaling)?;
         let stale = carried.map_or(&[][..], session_basis::Carried::stale);
         if stale.is_empty() {
             return Ok(refactored.plus(reweighed));
         }
+        let floor = self.shared.tolerances().pricing.dse_weight_floor;
         let relisted = self.pricing.reweigh_listed(
             stale,
             &mut self.shared.inverse,
@@ -537,6 +536,22 @@ impl<'b> DualBasis<'b> {
             &mut self.shared.inverse,
             self.pricing.weights().values(),
             pivots,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_reweigh_within_budget(
+        &mut self,
+        rows: u32,
+        work_budget: u64,
+    ) -> Result<pricing_weight::ReweighOutcome, session::InvariantError> {
+        let floor = self.shared.tolerances().pricing.dse_weight_floor;
+        self.pricing.reweigh_within_budget(
+            0..rows,
+            &mut self.shared.inverse,
+            &mut self.shared.workspace,
+            floor,
+            Some(work_budget),
         )
     }
 }

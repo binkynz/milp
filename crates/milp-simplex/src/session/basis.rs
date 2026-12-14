@@ -1444,7 +1444,11 @@ pub mod rebuilt {
             kept.sort_by_key(|&(var, _, _)| var);
             let provenance = match (weights.provenance(), weights.pending()) {
                 (weight::Provenance::Exact, weight::Pending::Nothing) => weight::Provenance::Exact,
-                _ if old.basis.inverse().factor_nonzeros() <= policy::REWEIGH_FACTOR_NNZ_BUDGET => {
+                _ if policy::estimated_dse_init_work(
+                    old.state().partition().rows(),
+                    old.basis.inverse().factor_nonzeros(),
+                ) <= policy::DSE_INIT_WORK_BUDGET =>
+                {
                     return None;
                 }
                 _ => weight::Provenance::Unweighed,

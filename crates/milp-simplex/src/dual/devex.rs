@@ -543,6 +543,16 @@ pub(crate) mod account {
             }
         }
 
+        pub(crate) fn seed_devex(&mut self) {
+            if matches!(self.devex, policy::Devex::Account | policy::Devex::Rows)
+                && self.standing == Standing::Active
+            {
+                self.crossover.reseed(PricingArm::Devex);
+                self.interval = IntervalWork::default();
+                self.drift.reset_interval();
+            }
+        }
+
         pub(crate) fn bar(&mut self) {
             self.standing = Standing::Barred;
             if matches!(self.devex, policy::Devex::Account | policy::Devex::Rows) {
@@ -1541,7 +1551,7 @@ pub(crate) mod account {
 
 /// Dual steepest-edge weights and updates and dual Devex updates.
 ///
-/// Refreshes the leaving row's steepest-edge weight to ‖ρ_r‖² between BTRAN and PRICE (leaving Devex reference weights alone) and signals a CHUZR repick when carried weight was below `0.25 · ‖ρ_r‖²`; provenance so reference weights never pass as exact; divides before squaring in both updates (`w_i + κ_i(κ_i w_r − 2τ_i)`, `(w_r/α_rq)/α_rq`, and `κ_i(κ_i w_r)` under Devex) to avoid spurious overflow/underflow and cancellation; writes every weight through the one finite clamp so non-finite values reset to 1 instead of reaching the floor; load-time recompute only within REWEIGH_FACTOR_NNZ_BUDGET, charged to the next solve.
+/// Refreshes the leaving row's steepest-edge weight to ‖ρ_r‖² between BTRAN and PRICE (leaving Devex reference weights alone) and signals a CHUZR repick when carried weight was below `0.25 · ‖ρ_r‖²`; provenance so reference weights never pass as exact; divides before squaring in both updates (`w_i + κ_i(κ_i w_r − 2τ_i)`, `(w_r/α_rq)/α_rq`, and `κ_i(κ_i w_r)` under Devex) to avoid spurious overflow/underflow and cancellation; writes every weight through the one finite clamp so non-finite values reset to 1 instead of reaching the floor; initial recompute bounded by `DSE_INIT_WORK_BUDGET`, retaining any already-computed prefix norms on budget exhaustion.
 ///
 /// # References
 ///
@@ -1570,6 +1580,13 @@ pub(crate) mod weight {
     // them due to be weighed afresh. Every Devex pivot makes them reference weights. They only steer
     // CHUZR: no bound or certificate reads them, and `edge_weight` shows them only while they are
     // exact.
+    /// Outcome of work-budgeted exact steepest-edge initialization (`Weights::reweigh_within_budget`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum ReweighOutcome {
+        Complete(iteration::Work),
+        BudgetExhausted(iteration::Work),
+    }
+
     #[derive(Debug, PartialEq)]
     pub(crate) struct Weights {
         values: index::Vec<slot::Position, f64>,
@@ -1758,12 +1775,17 @@ pub(crate) mod weight {
             tolerances: policy::PricingPolicy,
         ) -> Result<iteration::Work, session::InvariantError> {
             if std::mem::take(&mut self.pending) == Pending::Reweigh {
-                return self.reweigh(
+                return match self.reweigh_within_budget(
                     0..self.count(),
                     inverse,
                     workspace,
                     tolerances.dse_weight_floor,
-                );
+                    None,
+                )? {
+                    ReweighOutcome::Complete(work) | ReweighOutcome::BudgetExhausted(work) => {
+                        Ok(work)
+                    }
+                };
             }
             Ok(iteration::Work::NONE)
         }
@@ -1828,7 +1850,6 @@ pub(crate) mod weight {
             coverage
         }
 
-        // w_i = ‖e_iᵀB⁻¹‖², one BTRAN per position. Every position weighed makes them exact again.
         pub(crate) fn reweigh(
             &mut self,
             slots: Range<u32>,
@@ -1836,17 +1857,60 @@ pub(crate) mod weight {
             workspace: &mut workspace::Workspace,
             floor: f64,
         ) -> Result<iteration::Work, session::InvariantError> {
-            let work = iteration::Work::reweigh(slots.end.saturating_sub(slots.start));
+            match self.reweigh_within_budget(slots, inverse, workspace, floor, None)? {
+                ReweighOutcome::Complete(work) | ReweighOutcome::BudgetExhausted(work) => Ok(work),
+            }
+        }
+
+        // w_i = ‖e_iᵀB⁻¹‖², one BTRAN per position within an optional BTRAN work budget.
+        pub(crate) fn reweigh_within_budget(
+            &mut self,
+            slots: Range<u32>,
+            inverse: &mut inverse::Inverse,
+            workspace: &mut workspace::Workspace,
+            floor: f64,
+            work_budget: Option<u64>,
+        ) -> Result<ReweighOutcome, session::InvariantError> {
+            let total_rows = slots.end.saturating_sub(slots.start);
+            if total_rows == 0 {
+                return Ok(ReweighOutcome::Complete(iteration::Work::NONE));
+            }
+            if let Some(budget) = work_budget
+                && policy::estimated_dse_init_work(total_rows, inverse.factor_nonzeros()) > budget
+            {
+                return Ok(ReweighOutcome::BudgetExhausted(iteration::Work::NONE));
+            }
+
+            let is_full = slots.start == 0 && slots.end == self.count();
+            let mut spent = 0_u64;
+            let mut done = 0_u32;
+            for slot in slots.clone() {
+                if let Some(budget) = work_budget
+                    && spent >= budget
+                {
+                    self.provenance = Provenance::Unweighed;
+                    self.pending = Pending::Nothing;
+                    self.keys = Keys::Outdated;
+                    self.devex.adopt(Provenance::Unweighed, self.count());
+                    return Ok(ReweighOutcome::BudgetExhausted(iteration::Work::reweigh(
+                        done,
+                    )));
+                }
+                self.weigh(slot::Position::from_slot(slot), inverse, workspace, floor)?;
+                done = done.saturating_add(1);
+                spent = spent.saturating_add(
+                    inverse
+                        .last_touched()
+                        .saturating_add(policy::DSE_INIT_CALL_OVERHEAD),
+                );
+            }
+
             self.keys = Keys::Outdated;
-            if slots.start == 0 && slots.end == self.count() {
+            if is_full {
                 self.provenance = Provenance::Exact;
                 self.devex.adopt(self.provenance, self.count());
             }
-
-            for slot in slots {
-                self.weigh(slot::Position::from_slot(slot), inverse, workspace, floor)?;
-            }
-            Ok(work)
+            Ok(ReweighOutcome::Complete(iteration::Work::reweigh(done)))
         }
 
         // The listed positions only, one BTRAN each, leaving where the weights came from as it was:

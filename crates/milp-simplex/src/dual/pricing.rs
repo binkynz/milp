@@ -147,6 +147,17 @@ impl Pricing {
         self.account.pivoted(alpha_count, gain);
     }
 
+    pub(crate) fn adaptive_devex_eligible(&self) -> bool {
+        matches!(self.devex, policy::Devex::Account | policy::Devex::Rows)
+            && !self.account.is_barred()
+    }
+
+    pub(crate) fn enter_devex_from_budget(&mut self) {
+        self.weights.switch(Mode::Devex);
+        self.account.seed_devex();
+        self.rewritten();
+    }
+
     // Evaluates pricing-mode crossover and drift-vs-FTRAN DSE recompute at a refactorisation
     // boundary, keeping mode transitions strictly aligned with fresh LU factorisations.
     pub(crate) fn refactor_boundary(&mut self) {
@@ -311,6 +322,21 @@ impl Pricing {
         Ok(work)
     }
 
+    pub(crate) fn reweigh_within_budget(
+        &mut self,
+        slots: Range<u32>,
+        inverse: &mut inverse::Inverse,
+        workspace: &mut workspace::Workspace,
+        floor: f64,
+        work_budget: Option<u64>,
+    ) -> Result<weight::ReweighOutcome, session::InvariantError> {
+        let outcome =
+            self.weights
+                .reweigh_within_budget(slots, inverse, workspace, floor, work_budget)?;
+        self.rewritten();
+        Ok(outcome)
+    }
+
     pub(crate) fn reweigh_listed(
         &mut self,
         positions: &[slot::Position],
@@ -465,21 +491,12 @@ pub(crate) enum Coverage {
 }
 
 impl Coverage {
-    // The positions to weigh exactly from the loaded factor. Without carried weights that is
-    // every position when initial factor nonzeros fit inside the work budget, and none otherwise.
-    pub(crate) fn stale(
-        self,
-        rows: u32,
-        factor_nonzeros: usize,
-        structurals: StructuralPresence,
-    ) -> Range<u32> {
+    // The positions to weigh exactly from the loaded factor; budget enforcement in
+    // `reweigh_within_budget` bounds actual BTRAN work cleanly when `Coverage::None` spans
+    // `0..rows`.
+    pub(crate) fn stale(self, rows: u32, structurals: StructuralPresence) -> Range<u32> {
         match self {
-            Coverage::None
-                if structurals == StructuralPresence::Present
-                    && factor_nonzeros <= policy::REWEIGH_FACTOR_NNZ_BUDGET =>
-            {
-                0..rows
-            }
+            Coverage::None if structurals == StructuralPresence::Present => 0..rows,
             Coverage::None | Coverage::All => rows..rows,
             Coverage::Prefix(carried) => carried..rows,
         }

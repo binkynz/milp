@@ -3823,8 +3823,10 @@ pub(super) mod rebuilt {
             let mut kept = engine.rebuild(&drop, basis::Weights::Keep).unwrap();
             let mut dropped = engine.rebuild(&drop, basis::Weights::Drop).unwrap();
             assert!(
-                kept.engine().shared_basis().inverse().factor_nonzeros()
-                    <= policy::REWEIGH_FACTOR_NNZ_BUDGET
+                policy::estimated_dse_init_work(
+                    kept.engine().state().partition().rows(),
+                    kept.engine().shared_basis().inverse().factor_nonzeros(),
+                ) <= policy::DSE_INIT_WORK_BUDGET
             );
             assert_eq!(kept.engine().counters().rebuilds.routine.load, 1);
             assert_eq!(
@@ -3839,7 +3841,7 @@ pub(super) mod rebuilt {
         }
     }
 
-    // Banded chain whose LU factor exceeds `REWEIGH_FACTOR_NNZ_BUDGET` without carried weights.
+    // Banded chain whose LU factor exceeds `DSE_INIT_WORK_BUDGET` without carried weights.
     fn chain() -> Arc<crate::model::Model> {
         let rows = 2_400_u32;
         let width = 16_usize;
@@ -3899,8 +3901,10 @@ pub(super) mod rebuilt {
             let mut kept = engine.rebuild(&drop, basis::Weights::Keep).unwrap();
             let mut dropped = engine.rebuild(&drop, basis::Weights::Drop).unwrap();
             assert!(
-                kept.engine().shared_basis().inverse().factor_nonzeros()
-                    > policy::REWEIGH_FACTOR_NNZ_BUDGET
+                policy::estimated_dse_init_work(
+                    kept.engine().state().partition().rows(),
+                    kept.engine().shared_basis().inverse().factor_nonzeros(),
+                ) > policy::DSE_INIT_WORK_BUDGET
             );
             assert_eq!(weights(&mut kept), kept_weights(&engine, &drop));
             if carried == crate::dual::devex::weight::Provenance::Exact {
@@ -5836,37 +5840,155 @@ pub(super) mod whole_weights {
     }
 
     #[test]
-    fn only_a_small_basis_without_carried_weights_is_reweighed_in_full() {
-        let limit = policy::REWEIGH_FACTOR_NNZ_BUDGET;
+    fn coverage_stale_defers_work_budgeting_without_binary_factor_cliff() {
         let rows = 500_u32;
 
         assert_eq!(
-            pricing::Coverage::None.stale(rows, limit, pricing::StructuralPresence::Present),
+            pricing::Coverage::None.stale(rows, pricing::StructuralPresence::Present),
             0..rows
         );
         assert_eq!(
-            pricing::Coverage::None.stale(rows, limit, pricing::StructuralPresence::Absent),
+            pricing::Coverage::None.stale(rows, pricing::StructuralPresence::Absent),
             rows..rows
         );
         assert_eq!(
-            pricing::Coverage::None.stale(rows, limit + 1, pricing::StructuralPresence::Present),
-            rows..rows
-        );
-        assert_eq!(
-            pricing::Coverage::Prefix(3).stale(
-                rows,
-                limit + 1,
-                pricing::StructuralPresence::Present
-            ),
+            pricing::Coverage::Prefix(3).stale(rows, pricing::StructuralPresence::Present),
             3..rows
         );
         assert_eq!(
-            pricing::Coverage::All.stale(rows, limit, pricing::StructuralPresence::Present),
+            pricing::Coverage::All.stale(rows, pricing::StructuralPresence::Present),
             rows..rows
         );
     }
 
-    // Banded chain whose LU factor exceeds `REWEIGH_FACTOR_NNZ_BUDGET`: a load without weights keeps
+    #[test]
+    fn mid_loop_reweigh_budget_retains_computed_weights_and_load_adapts_to_devex() {
+        // Construct a 40-row coupled triangular structural system where `estimated_dse_init_work`
+        // passes a tight budget (~1_000) cleanly while actual multi-row BTRAN back-substitution
+        // exhausts the budget mid-loop (`0 < done < rows`).
+        let rows = 40_u32;
+        let mut builder = builder::Builder::new();
+        let cols: Vec<column::Id> = (0..rows)
+            .map(|_| builder.column(fixture::bounds(0, 10)).unwrap())
+            .collect();
+        for r in 0..rows {
+            let mut terms = Vec::new();
+            let col_r = *cols.get(r as usize).unwrap();
+            terms.push((col_r, 1));
+            if r > 0 {
+                let col_prev = *cols.get((r - 1) as usize).unwrap();
+                terms.push((col_prev, 1));
+            }
+            if r >= 2 {
+                let col_prev2 = *cols.get((r - 2) as usize).unwrap();
+                terms.push((col_prev2, 1));
+            }
+            builder
+                .row(fixture::terms(terms), row::Range::AtLeast(1))
+                .unwrap();
+        }
+        let (builder, _) = builder
+            .objective(fixture::terms(cols.iter().map(|&c| (c, 1))))
+            .unwrap();
+        let model = Arc::new(builder.build());
+
+        let mut engine =
+            session::Session::new(Arc::clone(&model), policy::SimplexPolicy::default());
+        assert!(matches!(
+            engine.solve(super::request(None)).unwrap(),
+            solve::Outcome::Optimal(_)
+        ));
+        let factor_nnz = engine.shared_basis().inverse().factor_nonzeros();
+        let est = policy::estimated_dse_init_work(rows, factor_nnz);
+        assert!(est < est.saturating_mul(2));
+        let mid_budget = est.saturating_add(40);
+        let outcome = engine
+            .dual
+            .dual_basis(&mut engine.basis)
+            .test_reweigh_within_budget(rows, mid_budget)
+            .unwrap();
+        let crate::dual::devex::weight::ReweighOutcome::BudgetExhausted(work) = outcome else {
+            panic!("expected mid-loop BudgetExhausted for budget={mid_budget}, est={est}");
+        };
+        assert_ne!(work, crate::dual::iteration::Work::NONE);
+        // Exact prefix BTRANs computed before hitting `mid_budget` must be retained (`!= 1.0`),
+        // not wiped back to `1.0`.
+        assert!(
+            engine
+                .dual
+                .pricing()
+                .weights()
+                .values()
+                .iter()
+                .any(|&w| (w - 1.0).abs() > 1e-12),
+            "mid-loop budget exhaustion must retain already-computed exact prefix norms"
+        );
+    }
+
+    #[test]
+    fn unweighed_crashed_structural_start_preserves_strict_prefix_across_budgets() {
+        let rows = 32_u32;
+        let mut builder = builder::Builder::new();
+        let cols: Vec<column::Id> = (0..rows * 2)
+            .map(|_| builder.column(fixture::bounds(0, 10)).unwrap())
+            .collect();
+        for r in 0..rows {
+            let c1 = *cols.get(r as usize).unwrap();
+            let c2 = *cols.get((rows + r) as usize).unwrap();
+            let mut terms = vec![(c1, 2), (c2, 1)];
+            if r > 0 {
+                terms.push((*cols.get((r - 1) as usize).unwrap(), 1));
+            }
+            builder
+                .row(fixture::terms(terms), row::Range::Equal(4))
+                .unwrap();
+        }
+        let (builder, _) = builder
+            .objective(fixture::terms(
+                cols.iter()
+                    .enumerate()
+                    .map(|(i, &c)| (c, i64::try_from((i % 5) + 1).unwrap())),
+            ))
+            .unwrap();
+        let model = Arc::new(builder.build());
+        let pol = policy::SimplexPolicy {
+            crash: policy::Crash::Triangular,
+            ..policy::SimplexPolicy::default()
+        };
+
+        // Run with outer work budget `W = 2_000` (small) vs `8 * W = 16_000` (large): initial mode
+        // and weights after `refactor_start` / 1-pivot step must stay bit-for-bit identical.
+        let run_start = |work_budget: u64| {
+            let mut engine = session::Session::new(Arc::clone(&model), pol);
+            let mut clock = milp_core::clock::DetClock::new(
+                milp_core::clock::WorkerId::MAIN,
+                milp_core::clock::FamilyWeights::default(),
+            );
+            let cap = milp_core::clock::QuantizedCap::from_sub_ticks(work_budget);
+            let req = solve::Request::new(solve::Budget::new(solve::Pivots::new(1)).with_work(cap));
+            let _ = engine.solve_with_clock(req, None, &mut clock).unwrap();
+            (
+                engine.dual.pricing().mode(),
+                engine
+                    .dual
+                    .pricing()
+                    .weights()
+                    .values()
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+                engine.counters().pivots,
+            )
+        };
+
+        // Also test at `budget = 1` and `budget = 64` sub-ticks: strict prefix property guarantees
+        // initial pricing mode never depends on outer frame budget!
+        assert_eq!(run_start(1).0, crate::dual::pricing::Mode::Dse);
+        assert_eq!(run_start(64).0, crate::dual::pricing::Mode::Dse);
+        assert_eq!(run_start(2_000), run_start(16_000));
+    }
+
+    // Banded chain whose BTRAN initialization exceeds `DSE_INIT_WORK_BUDGET`: a load without weights keeps
     // the slack basis's, while the carried ones are the solve's.
     #[test]
     fn a_large_basis_without_carried_weights_starts_from_the_slack_basis_weights() {
@@ -5900,7 +6022,8 @@ pub(super) mod whole_weights {
             },
             ..policy::SimplexPolicy::default()
         };
-        let mut engine = session::Session::new(Arc::new(builder.build()), dse);
+        let model = Arc::new(builder.build());
+        let mut engine = session::Session::new(Arc::clone(&model), dse);
         let request = solve::Request {
             budget: solve::Budget::new(solve::Pivots::new(1_000_000)),
             cutoff: None,
@@ -5913,8 +6036,18 @@ pub(super) mod whole_weights {
 
         engine.load(&engine.basis(basis::Weights::Keep)).unwrap();
         assert!(weights(&engine).iter().any(|&weight| weight != 1.0));
-        engine.load(&engine.basis(basis::Weights::Drop)).unwrap();
+        let drop_snap = engine.basis(basis::Weights::Drop);
+        engine.load(&drop_snap).unwrap();
         assert!(weights(&engine).iter().all(|&weight| weight == 1.0));
+
+        // Under adaptive `Devex::Account`, loading without carried weights beyond
+        // `DSE_INIT_WORK_BUDGET` transitions smoothly to `Mode::Devex`.
+        let mut adaptive = session::Session::new(model, policy::SimplexPolicy::default());
+        adaptive.load(&drop_snap).unwrap();
+        assert_eq!(
+            adaptive.dual.pricing().mode(),
+            crate::dual::pricing::Mode::Devex
+        );
     }
 
     // Devex pivots make the weights reference weights: a snapshot drops them, so a load into any

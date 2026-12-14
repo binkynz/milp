@@ -8,6 +8,8 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Changed
 
+- **Work-budgeted exact DSE initialization & smooth Devex fallback (`milp-simplex`):**
+  - Replaced the binary `REWEIGH_FACTOR_NNZ_BUDGET` cliff in `milp-simplex::dual::{devex,pricing,basis}` with continuous `DetClock`-aligned BTRAN work budgeting (`DSE_INIT_WORK_BUDGET = 64_000`, `estimated_dse_init_work`) via `Weights::reweigh_within_budget`, retaining already-computed exact prefix norms and transitioning `Devex::{Account,Rows}` smoothly to Devex upon exhaustion while preserving strict prefix determinism.
 - **Continuous analytical `Method::Auto` dispatch & decoupled root LP cost scaling (`milp-simplex`, `milp-mip`, `milp`, `milp-bench`, breaking):**
   - Updated `policy::Method` with `Method::Sifting` alongside `SiftingStrategy` and `SiftingPolicy`, and moved `LpBridgePolicy::default().method` to `SimplexMethodMode::Auto` (with `WarmMethod::PreferDualOnWarm` retaining Dual on warm tree nodes, strong branching, and post-cut resolves).
   - Replaced cold aspect heuristic thresholds in `milp-simplex::session::auto` with a continuous analytical work-unit ratio model across Dual Simplex, Primal Simplex, and Column Sifting (`EstWorkDirect / (setup_overhead + EstWorkSift) > break_even_ratio`).
