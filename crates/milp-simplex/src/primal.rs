@@ -104,6 +104,35 @@ pub(crate) struct Primal {
     populate_stage: PopulateStage,
 }
 
+/// Lean snapshot of the primal solver state restored by a hold, omitting ratio scratch,
+/// work budgets, and pending clock deltas.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct HeldPrimal {
+    phase: phase::PhaseState,
+    pricing: pricing::Pricing,
+    expand: ratio::ExpandState,
+    perturbation: perturbation::Perturbation,
+    debt: dual_iter::Debt,
+    strictness: verification::Strictness,
+    refine_attempts: u8,
+    vertex_confirmation: solve::solution::VertexConfirmation,
+    retry: verification::Retry,
+    unscaled: verification::Unscaled,
+    pending_diagnostics: counter_diag::Diagnostics,
+    held: Option<verification::Held>,
+    bland_remaining: u32,
+    phase1_dual_scale: f64,
+    degen_unperturbed_streak: u32,
+    unperturbed_stall_pivots: u32,
+    unperturbed_best_obj: f64,
+}
+
+impl HeldPrimal {
+    pub(crate) fn footprint(&self) -> u64 {
+        self.pricing.footprint()
+    }
+}
+
 impl Primal {
     pub(crate) fn new(scaling: &scale::Scaling, settings: policy::SimplexPolicy) -> Primal {
         let total_vars = scaling.structurals().saturating_add(scaling.rows());
@@ -160,11 +189,53 @@ impl Primal {
         self.pricing.footprint()
     }
 
-    pub(crate) fn resume(&mut self, held: &Primal) {
-        self.phase = held.phase.clone();
-        self.pricing = held.pricing.clone();
+    pub(crate) fn capture_hold(&self) -> HeldPrimal {
+        HeldPrimal {
+            phase: self.phase.clone(),
+            pricing: self.pricing.clone(),
+            expand: self.expand,
+            perturbation: self.perturbation.clone(),
+            debt: self.debt,
+            strictness: self.strictness,
+            refine_attempts: self.refine_attempts,
+            vertex_confirmation: self.vertex_confirmation,
+            retry: self.retry,
+            unscaled: self.unscaled,
+            pending_diagnostics: self.pending_diagnostics,
+            held: self.held,
+            bland_remaining: self.bland_remaining,
+            phase1_dual_scale: self.phase1_dual_scale,
+            degen_unperturbed_streak: self.degen_unperturbed_streak,
+            unperturbed_stall_pivots: self.unperturbed_stall_pivots,
+            unperturbed_best_obj: self.unperturbed_best_obj,
+        }
+    }
+
+    pub(crate) fn overwrite_hold(&self, held: &mut HeldPrimal) {
+        held.phase.clone_from(&self.phase);
+        held.pricing.clone_from(&self.pricing);
+        held.expand = self.expand;
+        held.perturbation.clone_from(&self.perturbation);
+        held.debt = self.debt;
+        held.strictness = self.strictness;
+        held.refine_attempts = self.refine_attempts;
+        held.vertex_confirmation = self.vertex_confirmation;
+        held.retry = self.retry;
+        held.unscaled = self.unscaled;
+        held.pending_diagnostics = self.pending_diagnostics;
+        held.held = self.held;
+        held.bland_remaining = self.bland_remaining;
+        held.phase1_dual_scale = self.phase1_dual_scale;
+        held.degen_unperturbed_streak = self.degen_unperturbed_streak;
+        held.unperturbed_stall_pivots = self.unperturbed_stall_pivots;
+        held.unperturbed_best_obj = self.unperturbed_best_obj;
+    }
+
+    pub(crate) fn resume_hold(&mut self, held: &HeldPrimal) {
+        self.phase.clone_from(&held.phase);
+        self.pricing.clone_from(&held.pricing);
         self.expand = held.expand;
-        self.perturbation = held.perturbation.clone();
+        self.perturbation.clone_from(&held.perturbation);
         self.debt = held.debt;
         self.strictness = held.strictness;
         self.refine_attempts = held.refine_attempts;
@@ -184,8 +255,6 @@ impl Primal {
         let mut owed = old.debt;
         self.debt.owe(owed.settle());
     }
-
-    pub(crate) fn set_raise(&mut self, _rule: policy::Raise) {}
 
     pub(crate) fn vertex_confirmation(&self) -> solve::solution::VertexConfirmation {
         self.vertex_confirmation

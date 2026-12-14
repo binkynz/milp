@@ -484,7 +484,7 @@ mod tests {
 /// Single-slot hot-start holds and resume errors.
 pub mod hold {
     use crate::basis as shared_basis;
-    use crate::session::{self, trail};
+    use crate::session::{self, engine, trail};
     use crate::{dual, primal, state};
 
     /// Receipt for the single hot-start slot saved by [`crate::session::Session::hold`].
@@ -534,45 +534,60 @@ pub mod hold {
     // The iterate and the factored basis with its weights, as they stood at a hold.
     #[derive(Clone, Debug, PartialEq)]
     pub(crate) struct Saved {
-        state: state::State,
-        basis: shared_basis::Basis,
-        dual: dual::Dual,
-        primal: primal::Primal,
+        state: state::HeldState,
+        basis: shared_basis::HeldBasis,
+        dual: dual::HeldDual,
+        primal: Option<primal::HeldPrimal>,
         last_engine: session::ActiveEngine,
         optimum: shared_basis::Optimum,
     }
 
     impl Saved {
-        pub(crate) fn new(
-            state: state::State,
-            basis: shared_basis::Basis,
-            (dual, primal): (dual::Dual, primal::Primal),
+        fn capture(
+            state: &state::State,
+            basis: &shared_basis::Basis,
+            engines: &engine::EngineBank,
             (last_engine, optimum): (session::ActiveEngine, shared_basis::Optimum),
         ) -> Saved {
             Saved {
-                state,
-                basis,
-                dual,
-                primal,
+                state: state.capture_hold(),
+                basis: basis.capture_hold(),
+                dual: engines.dual().capture_hold(),
+                primal: engines.capture_primal_hold(),
                 last_engine,
                 optimum,
             }
         }
 
-        pub(crate) fn state(&self) -> &state::State {
+        fn overwrite_from(
+            &mut self,
+            state: &state::State,
+            basis: &shared_basis::Basis,
+            engines: &engine::EngineBank,
+            (last_engine, optimum): (session::ActiveEngine, shared_basis::Optimum),
+        ) {
+            state.overwrite_hold(&mut self.state);
+            basis.overwrite_hold(&mut self.basis);
+            engines.dual().overwrite_hold(&mut self.dual);
+            engines.overwrite_primal_hold(&mut self.primal);
+            self.last_engine = last_engine;
+            self.optimum = optimum;
+        }
+
+        pub(crate) fn state(&self) -> &state::HeldState {
             &self.state
         }
 
-        pub(crate) fn basis(&self) -> &shared_basis::Basis {
+        pub(crate) fn basis(&self) -> &shared_basis::HeldBasis {
             &self.basis
         }
 
-        pub(crate) fn dual(&self) -> &dual::Dual {
+        pub(crate) fn dual(&self) -> &dual::HeldDual {
             &self.dual
         }
 
-        pub(crate) fn primal(&self) -> &primal::Primal {
-            &self.primal
+        pub(crate) fn primal(&self) -> Option<&primal::HeldPrimal> {
+            self.primal.as_ref()
         }
 
         pub(crate) fn last_engine(&self) -> session::ActiveEngine {
@@ -617,16 +632,21 @@ pub mod hold {
             mark: trail::Mark,
             state: &state::State,
             basis: &shared_basis::Basis,
-            (dual, primal): (&dual::Dual, &primal::Primal),
+            engines: &engine::EngineBank,
             (last_engine, optimum): (session::ActiveEngine, shared_basis::Optimum),
         ) -> Hold {
             self.sequence = self.sequence.following();
-            self.saved = Some(Saved::new(
-                state.clone(),
-                basis.clone(),
-                (dual.clone(), primal.clone()),
-                (last_engine, optimum),
-            ));
+            match &mut self.saved {
+                Some(saved) => saved.overwrite_from(state, basis, engines, (last_engine, optimum)),
+                slot @ None => {
+                    *slot = Some(Saved::capture(
+                        state,
+                        basis,
+                        engines,
+                        (last_engine, optimum),
+                    ));
+                }
+            }
 
             Hold::new(mark, self.sequence)
         }
@@ -1335,7 +1355,7 @@ pub mod rebuilt {
                     problem,
                     old.state.clone(),
                     old.basis.clone(),
-                    (old.dual.clone(), old.primal.clone()),
+                    (old.dual().clone(), old.engines.clone_primal()),
                     (old.spec.settings, old.last_engine),
                 );
                 engine.history.continuation = old.history.continuation;
@@ -1400,11 +1420,14 @@ pub mod rebuilt {
                 // itself is new, since it cannot drop rows.
                 if weights == basis::Weights::Keep {
                     fresh.basis.carry(&old.basis);
-                    fresh.dual.carry(&old.dual);
-                    fresh.primal.carry(&old.primal);
+                    fresh.engines.carry_from(
+                        &old.engines,
+                        fresh.spec.problem.scaling(),
+                        fresh.spec.settings,
+                    );
                 }
                 fresh.state.placement().restore(partition)?;
-                fresh.dual.load(
+                fresh.engines.dual_mut().load(
                     &mut fresh.basis,
                     &mut fresh.state,
                     fresh.spec.problem.scaling(),
@@ -1436,7 +1459,7 @@ pub mod rebuilt {
             dropped: &impl Fn(slot::Var) -> bool,
             repair: &Repair,
         ) -> Option<basis::Carried> {
-            let weights = old.dual.pricing().weights();
+            let weights = old.dual().pricing().weights();
             let mut kept: Vec<(slot::Var, f64, bool)> = old
                 .state()
                 .partition()

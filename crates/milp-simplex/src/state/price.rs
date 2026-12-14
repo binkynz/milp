@@ -925,6 +925,28 @@ pub(crate) mod cost {
         support: Support,
     }
 
+    #[derive(Clone, Debug, PartialEq)]
+    struct HeldCostVectors {
+        perturbation: index::Vec<slot::Var, f64>,
+        shift: index::Vec<slot::Var, f64>,
+        working: index::Vec<slot::Var, f64>,
+    }
+
+    /// Minimal held working-cost delta, reusing buffers in place across repeated holds.
+    #[derive(Clone, Debug, PartialEq)]
+    pub(crate) struct HeldCosts {
+        altered: Option<(HeldCostVectors, CostTracking)>,
+        #[cfg(debug_assertions)]
+        objective: objective::Id,
+    }
+
+    impl HeldCosts {
+        #[cfg(debug_assertions)]
+        pub(crate) fn objective(&self) -> objective::Id {
+            self.objective
+        }
+    }
+
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     struct ActiveObjective {
         id: objective::Id,
@@ -1102,6 +1124,7 @@ pub(crate) mod cost {
             ])
         }
 
+        #[cfg(test)]
         pub(crate) fn resume(&mut self, held: &Costs) {
             if held.tracking.altered.is_empty() {
                 self.restore();
@@ -1116,6 +1139,74 @@ pub(crate) mod cost {
             self.tracking.altered.clone_from(&held.tracking.altered);
             self.tracking.listed.clone_from(&held.tracking.listed);
             self.tracking.support.clone_from(&held.tracking.support);
+        }
+
+        pub(crate) fn capture_hold(&self) -> HeldCosts {
+            let mut held = HeldCosts {
+                altered: None,
+                #[cfg(debug_assertions)]
+                objective: self.active.id,
+            };
+            self.overwrite_hold(&mut held);
+            held
+        }
+
+        pub(crate) fn overwrite_hold(&self, held: &mut HeldCosts) {
+            #[cfg(debug_assertions)]
+            {
+                held.objective = self.active.id;
+            }
+            if self.tracking.altered.is_empty() {
+                held.altered = None;
+                return;
+            }
+            match &mut held.altered {
+                Some((vectors, tracking)) => {
+                    vectors.perturbation.clone_from(&self.vectors.perturbation);
+                    vectors.shift.clone_from(&self.vectors.shift);
+                    vectors.working.clone_from(&self.vectors.working);
+                    tracking.altered.clone_from(&self.tracking.altered);
+                    tracking.listed.clone_from(&self.tracking.listed);
+                    tracking.support.clone_from(&self.tracking.support);
+                }
+                None => {
+                    held.altered = Some((
+                        HeldCostVectors {
+                            perturbation: self.vectors.perturbation.clone(),
+                            shift: self.vectors.shift.clone(),
+                            working: self.vectors.working.clone(),
+                        },
+                        self.tracking.clone(),
+                    ));
+                }
+            }
+        }
+
+        pub(crate) fn resumed_hold_footprint(&self, held: &HeldCosts) -> u64 {
+            match &held.altered {
+                None => counter::copied([self.tracking.altered.len()]),
+                Some((vectors, tracking)) => counter::copied([
+                    vectors.perturbation.len(),
+                    vectors.shift.len(),
+                    vectors.working.len(),
+                    tracking.altered.len(),
+                    tracking.listed.len(),
+                    tracking.support.words.len(),
+                ]),
+            }
+        }
+
+        pub(crate) fn resume_hold(&mut self, held: &HeldCosts) {
+            let Some((vectors, tracking)) = &held.altered else {
+                self.restore();
+                return;
+            };
+            self.vectors.perturbation.clone_from(&vectors.perturbation);
+            self.vectors.shift.clone_from(&vectors.shift);
+            self.vectors.working.clone_from(&vectors.working);
+            self.tracking.altered.clone_from(&tracking.altered);
+            self.tracking.listed.clone_from(&tracking.listed);
+            self.tracking.support.clone_from(&tracking.support);
         }
 
         pub(crate) fn altered(&self) -> bool {

@@ -30,6 +30,20 @@ pub(crate) struct State {
     rows: domain::Rows,
 }
 
+/// Lean snapshot of the mutable iterate restored by a hold, omitting immutable/trailed
+/// `domain` and `rows` (except debug-mode assertions) and supporting in-place buffer reuse.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct HeldState {
+    partition: partition::Partition,
+    nonbasic: nonbasic::Nonbasic,
+    primal: primal::Primal,
+    price: price::Price,
+    costs: cost::HeldCosts,
+    moved: primal::Moved,
+    #[cfg(debug_assertions)]
+    domain: domain::Domain,
+}
+
 impl State {
     pub(crate) fn slack(model: &model::Model, scaling: &scale::Scaling) -> State {
         State::from_partition(
@@ -302,9 +316,44 @@ impl State {
         .fold(0, u64::saturating_add)
     }
 
-    // Back to a held iterate, into the buffers already here. The trail stands where it stood at
-    // the hold, so the boxes and the active objective are the held ones and are not copied.
-    pub(crate) fn resume(&mut self, held: &State) -> Result<(), session::InvariantError> {
+    pub(crate) fn capture_hold(&self) -> HeldState {
+        HeldState {
+            partition: self.partition.clone(),
+            nonbasic: self.nonbasic.clone(),
+            primal: self.primal.clone(),
+            price: self.price.clone(),
+            costs: self.costs.capture_hold(),
+            moved: self.moved.clone(),
+            #[cfg(debug_assertions)]
+            domain: self.domain.clone(),
+        }
+    }
+
+    pub(crate) fn overwrite_hold(&self, held: &mut HeldState) {
+        held.partition.clone_from(&self.partition);
+        held.nonbasic.clone_from(&self.nonbasic);
+        held.primal.clone_from(&self.primal);
+        held.price.clone_from(&self.price);
+        self.costs.overwrite_hold(&mut held.costs);
+        held.moved.clone_from(&self.moved);
+        #[cfg(debug_assertions)]
+        held.domain.clone_from(&self.domain);
+    }
+
+    pub(crate) fn resumed_hold_footprint(&self, held: &HeldState) -> u64 {
+        [
+            held.partition.footprint(),
+            held.nonbasic.footprint(),
+            held.primal.footprint(),
+            held.price.footprint(),
+            self.costs.resumed_hold_footprint(&held.costs),
+            held.moved.footprint(),
+        ]
+        .into_iter()
+        .fold(0, u64::saturating_add)
+    }
+
+    pub(crate) fn resume_hold(&mut self, held: &HeldState) -> Result<(), session::InvariantError> {
         #[cfg(debug_assertions)]
         if self.domain != held.domain || self.costs.objective() != held.costs.objective() {
             return Err(session::InvariantError {
@@ -316,7 +365,7 @@ impl State {
         self.nonbasic.clone_from(&held.nonbasic);
         self.primal.clone_from(&held.primal);
         self.price.clone_from(&held.price);
-        self.costs.resume(&held.costs);
+        self.costs.resume_hold(&held.costs);
         self.moved.clone_from(&held.moved);
         Ok(())
     }

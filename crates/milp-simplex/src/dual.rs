@@ -97,6 +97,21 @@ pub(crate) struct Dual {
     pivot_trip: PivotTrip,
 }
 
+/// Lean snapshot of the dual solver state restored by a hold, omitting ratio-test scratch,
+/// progress counters, telemetry samples, and pending clock deltas.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct HeldDual {
+    pricing: pricing::Pricing,
+    perturbation: perturbation::Perturbation,
+    session: session::Session,
+}
+
+impl HeldDual {
+    pub(crate) fn footprint(&self) -> u64 {
+        self.pricing.footprint()
+    }
+}
+
 impl Dual {
     pub(crate) fn new(scaling: &scale::Scaling, settings: policy::SimplexPolicy) -> Dual {
         Dual {
@@ -144,6 +159,7 @@ impl Dual {
     // stopped iterate is that again, since the iterate is the held one. The ratio test's, the
     // recovery's and the progress's state is set afresh by every solve that does not continue
     // the last, and a resume ends any continuation, so it is not copied.
+    #[cfg(test)]
     pub(crate) fn resume(&mut self, held: &Dual) {
         self.pricing.clone_from(&held.pricing);
         // Recovery exclusions are never held, so a shortlist built under prior exclusions cannot
@@ -151,6 +167,30 @@ impl Dual {
         self.pricing.clear_shortlist();
         // The raise rule is the engine's now, which a rule set since the hold may have changed.
         self.step.perturbation = held.step.perturbation.ruled(self.step.perturbation.rule());
+        self.session = session::Session {
+            acceptance: self.session.acceptance,
+            ..held.session
+        };
+    }
+
+    pub(crate) fn capture_hold(&self) -> HeldDual {
+        HeldDual {
+            pricing: self.pricing.clone(),
+            perturbation: self.step.perturbation,
+            session: self.session,
+        }
+    }
+
+    pub(crate) fn overwrite_hold(&self, held: &mut HeldDual) {
+        held.pricing.clone_from(&self.pricing);
+        held.perturbation = self.step.perturbation;
+        held.session = self.session;
+    }
+
+    pub(crate) fn resume_hold(&mut self, held: &HeldDual) {
+        self.pricing.clone_from(&held.pricing);
+        self.pricing.clear_shortlist();
+        self.step.perturbation = held.perturbation.ruled(self.step.perturbation.rule());
         self.session = session::Session {
             acceptance: self.session.acceptance,
             ..held.session

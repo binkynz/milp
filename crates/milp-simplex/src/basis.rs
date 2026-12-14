@@ -81,6 +81,22 @@ pub(crate) struct Basis {
     audit: Audit,
 }
 
+/// Lean snapshot of the factored basis and maintenance state restored by a hold, omitting
+/// scratch workspace, cycle recovery, recompute buffers, copy debt, and debug audits.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct HeldBasis {
+    inverse: inverse::Inverse,
+    fallback: maintenance::Fallback,
+    trust: maintenance::Trust,
+    tolerances: policy::SimplexPolicy,
+}
+
+impl HeldBasis {
+    pub(crate) fn footprint(&self) -> u64 {
+        self.inverse.footprint()
+    }
+}
+
 impl Basis {
     pub(crate) fn new(scaling: &scale::Scaling, policy: policy::SimplexPolicy) -> Basis {
         Basis {
@@ -130,9 +146,34 @@ impl Basis {
         self.start_basis
     }
 
+    #[cfg(test)]
     pub(crate) fn resume(&mut self, held: &Basis) {
         self.inverse.resume(&held.inverse);
         self.maintenance.resume(&held.maintenance);
+        self.tolerances = held.tolerances;
+        self.start_basis = StartBasis::Slack;
+    }
+
+    pub(crate) fn capture_hold(&self) -> HeldBasis {
+        HeldBasis {
+            inverse: self.inverse.clone(),
+            fallback: self.maintenance.fallback.clone(),
+            trust: self.maintenance.trust,
+            tolerances: self.tolerances,
+        }
+    }
+
+    pub(crate) fn overwrite_hold(&self, held: &mut HeldBasis) {
+        held.inverse.resume(&self.inverse);
+        held.fallback.clone_from(&self.maintenance.fallback);
+        held.trust = self.maintenance.trust;
+        held.tolerances = self.tolerances;
+    }
+
+    pub(crate) fn resume_hold(&mut self, held: &HeldBasis) {
+        self.inverse.resume(&held.inverse);
+        self.maintenance.fallback.clone_from(&held.fallback);
+        self.maintenance.trust.resume(&held.trust);
         self.tolerances = held.tolerances;
         self.start_basis = StartBasis::Slack;
     }

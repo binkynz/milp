@@ -1,9 +1,10 @@
 //! Declarative solve-pipeline driver orchestrating multi-engine dispatch, crash recovery,
-//! complementary fallback, chunked continuation, and exact certification exit.
+//! complementary fallback, chunked continuation, warm-dual fast path, and exact certification.
 //!
 //! Isolating lifecycle transitions from individual LP engines (`dual`, `primal`, `sifting`) keeps
 //! cross-engine basis trust, `DetClock` accounting, and safe-bound confirmation uniform across
-//! cold and warm solves.
+//! cold and warm solves while allowing direct warm-dual node reoptimizations without cold
+//! classification or multi-engine dispatch overhead.
 
 use std::cmp::Ordering;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
@@ -13,8 +14,8 @@ use milp_core::clock;
 use crate::basis::{self as shared_basis, verification};
 use crate::bound::{self, evaluation, kernel::vertex, proof};
 use crate::dual::{self, iteration};
-use crate::session::{self, auto};
-use crate::{cert, counter, policy, primal, sifting, solve, state};
+use crate::session::{self, auto, engine};
+use crate::{cert, counter, policy, solve, state};
 
 /// Whether the next solve resumes from the previous budget-stopped iterate or starts fresh.
 ///
@@ -51,7 +52,8 @@ pub(in crate::session) enum Ended {
     StartBudget,
 }
 
-/// Unified multi-engine solve driver coordinating dispatch, retries, and clock/proof settlement.
+/// Unified multi-engine solve driver coordinating dispatch, warm fast path, retries, and clock
+/// settlement.
 pub(in crate::session) struct SolveDriver;
 
 impl SolveDriver {
@@ -82,6 +84,18 @@ impl SolveDriver {
         };
         let continuation = session.history.continuation;
         let start_basis = session.basis.start_basis();
+
+        let is_warm_dual_fast = continuation == Continuation::Fresh
+            && session.last_engine == session::ActiveEngine::Dual
+            && start_basis == shared_basis::StartBasis::Slack
+            && (session.spec.settings.method == policy::Method::Dual
+                || (session.spec.settings.method == policy::Method::Auto
+                    && session.spec.settings.warm_method == policy::WarmMethod::PreferDualOnWarm
+                    && warmth == auto::BasisWarmth::Warm));
+        if is_warm_dual_fast {
+            return Self::drive_warm_dual(session, request, cancel, frame);
+        }
+
         let before_pivots = session.stats.counters.pivots;
         let active = Self::select_and_prepare(
             session,
@@ -131,6 +145,36 @@ impl SolveDriver {
             );
         }
 
+        Self::conclude_and_flush(session, ended, frame)
+    }
+
+    fn drive_warm_dual<'s>(
+        session: &'s mut session::Session,
+        request: solve::Request,
+        cancel: Option<&AtomicBool>,
+        mut frame: clock::ClockFrame<'_>,
+    ) -> Result<solve::Outcome<'s>, solve::Error> {
+        // Warm slack-originated dual solves with matching prior engine never switch engines,
+        // reposition cold slacks, trigger crash fallback, or trigger primal complementary fallback.
+        let binding = cert::Binding::new(session.history.trail.mark(), session.history.version);
+        let ended = {
+            let mut ctx = engine::EngineCtx {
+                model: session.spec.problem.model(),
+                scaling: session.spec.problem.scaling(),
+                state: &mut session.state,
+                basis: &mut session.basis,
+                counters: &mut session.stats.counters,
+                cancel,
+                clock: frame.clock_mut(),
+            };
+            execute_engine(
+                session.engines.dual_mut(),
+                &mut ctx,
+                (&mut session.proofs.proof, binding),
+                request,
+                Continuation::Fresh,
+            )
+        };
         Self::conclude_and_flush(session, ended, frame)
     }
 
@@ -209,9 +253,7 @@ impl SolveDriver {
         session.stats.diagnostics.trace.path = path;
         session.state = renewed;
         session.basis = shared_basis::Basis::new(scaling, session.spec.settings);
-        session.dual = dual::Dual::new(scaling, session.spec.settings);
-        session.primal = primal::Primal::new(scaling, session.spec.settings);
-        session.sifting = sifting::Sifting::new(scaling, session.spec.settings);
+        session.engines = engine::EngineBank::new(scaling, session.spec.settings);
         session.proofs.proof = proof::Proof::new(model.rows(), model.columns());
         session.history.hot.forget();
         session.history.continuation = Continuation::Fresh;
@@ -256,7 +298,7 @@ impl SolveDriver {
         // safe dual bound is tighter.
         session.flush_effective_touched(clock);
         let complement = active.other();
-        session.sifting.invalidate_stage();
+        session.engines.invalidate_sifting_stage();
         session.last_engine = complement;
         session.history.continuation = Continuation::Fresh;
         session.basis.distrust();
@@ -328,19 +370,39 @@ impl SolveDriver {
         cancel: Option<&AtomicBool>,
         clock: &mut clock::DetClock,
     ) -> Result<Ended, solve::Error> {
-        let run = Run {
-            problem: &session.spec.problem,
+        let settings = session.spec.settings;
+        let binding = cert::Binding::new(session.history.trail.mark(), session.history.version);
+        let continuation = session.history.continuation;
+        let mut ctx = engine::EngineCtx {
+            model: session.spec.problem.model(),
+            scaling: session.spec.problem.scaling(),
             state: &mut session.state,
             basis: &mut session.basis,
-            dual: &mut session.dual,
-            primal: &mut session.primal,
-            sifting: &mut session.sifting,
-            active,
-            proof: &mut session.proofs.proof,
             counters: &mut session.stats.counters,
-            binding: cert::Binding::new(session.history.trail.mark(), session.history.version),
+            cancel,
+            clock,
         };
-        run.solve(request, session.history.continuation, cancel, clock)
+        let proof_pair = (&mut session.proofs.proof, binding);
+        match active {
+            session::ActiveEngine::Dual => execute_engine(
+                session.engines.dual_mut(),
+                &mut ctx,
+                proof_pair,
+                request,
+                continuation,
+            ),
+            session::ActiveEngine::Primal => execute_engine(
+                session.engines.primal_mut(ctx.scaling, settings),
+                &mut ctx,
+                proof_pair,
+                request,
+                continuation,
+            ),
+            session::ActiveEngine::Sifting => {
+                let mut driver = session.engines.sifting_driver(ctx.scaling, settings);
+                execute_engine(&mut driver, &mut ctx, proof_pair, request, continuation)
+            }
+        }
     }
 }
 
@@ -368,19 +430,6 @@ pub(in crate::session) fn merge_safe_bounds(
     }
 }
 
-struct Run<'e> {
-    problem: &'e session::Problem,
-    state: &'e mut state::State,
-    basis: &'e mut shared_basis::Basis,
-    dual: &'e mut dual::Dual,
-    primal: &'e mut primal::Primal,
-    sifting: &'e mut sifting::Sifting,
-    active: session::ActiveEngine,
-    proof: &'e mut proof::Proof,
-    counters: &'e mut counter::Counters,
-    binding: cert::Binding,
-}
-
 enum Step {
     Continue,
     Stop(solve::Cause),
@@ -389,450 +438,201 @@ enum Step {
     Cutoff(bound::Safe),
 }
 
-impl<'e> Run<'e> {
-    fn effective_engine(&self) -> session::ActiveEngine {
-        match self.active {
-            session::ActiveEngine::Dual => session::ActiveEngine::Dual,
-            session::ActiveEngine::Primal => session::ActiveEngine::Primal,
-            session::ActiveEngine::Sifting => self.sifting.terminal_family(),
-        }
-    }
-
-    fn solve(
-        mut self,
-        request: solve::Request,
-        continuation: Continuation,
-        cancel: Option<&AtomicBool>,
-        clock: &mut clock::DetClock,
-    ) -> Result<Ended, solve::Error> {
-        let (model, scaling) = (self.problem.model(), self.problem.scaling());
-
-        self.counters.solved();
-        self.proof.forget(self.counters);
-        match continuation {
-            Continuation::Continuing => self.proceed_engine(request),
-            Continuation::Fresh => match self.start_engine(request, cancel, clock)? {
+fn execute_engine<E: engine::SimplexEngine>(
+    engine: &mut E,
+    ctx: &mut engine::EngineCtx<'_>,
+    (proof, binding): (&mut proof::Proof, cert::Binding),
+    request: solve::Request,
+    continuation: Continuation,
+) -> Result<Ended, solve::Error> {
+    ctx.counters.solved();
+    proof.forget(ctx.counters);
+    let eng_req = engine::EngineRequest {
+        pivots: request.budget.pivots,
+        cutoff: request.cutoff,
+    };
+    match continuation {
+        Continuation::Continuing => engine.proceed(ctx, eng_req),
+        Continuation::Fresh => {
+            engine.begin(ctx, eng_req);
+            match engine.start(ctx)? {
                 dual::StartOutcome::Started => {}
                 dual::StartOutcome::Cancelled => {
-                    self.leave_engine(None, clock);
-                    self.proof.unbind();
+                    engine.leave(ctx, None);
+                    proof.unbind();
                     return Ok(Ended::Unsolved(solve::Unsolved {
                         cause: solve::Cause::Cancelled,
                         bound: None,
                     }));
                 }
                 dual::StartOutcome::Budget => {
-                    self.leave_engine(None, clock);
-                    self.proof.unbind();
+                    engine.leave(ctx, None);
+                    proof.unbind();
                     return Ok(Ended::StartBudget);
                 }
-            },
-        }
-
-        // Every return leaves the active objective at the model's exponent, before the proof reads
-        // the iterate.
-        let cause = loop {
-            let scaled_cutoff = verification::Retry::scaled_cutoff(self.state, request.cutoff);
-            let exit = self.iterate_engine(request.budget.pivots, scaled_cutoff, cancel, clock)?;
-            let step = self.step(exit, request.cutoff, cancel, clock)?;
-            let ending = match &step {
-                Step::Continue => continue,
-                Step::Stop(solve::Cause::Budget | solve::Cause::Cancelled) => None,
-                Step::Stop(solve::Cause::Numerical(trouble)) => Some(match trouble {
-                    solve::Trouble::Dual => counter::diagnostics::Ending::Exhausted,
-                    solve::Trouble::Vertex => counter::diagnostics::Ending::Vertex,
-                    _ => counter::diagnostics::Ending::Troubled,
-                }),
-                Step::Optimal => Some(counter::diagnostics::Ending::Optimal),
-                Step::Infeasible(_) => Some(counter::diagnostics::Ending::Infeasible),
-                Step::Cutoff(_) => Some(counter::diagnostics::Ending::Cutoff),
-            };
-            self.leave_engine(ending, clock);
-            match step {
-                Step::Continue => {}
-                Step::Stop(cause) => break cause,
-                Step::Optimal => {
-                    self.proof.settle(self.counters);
-                    return Ok(Ended::Optimal);
-                }
-                Step::Infeasible(farkas) => return Ok(Ended::Infeasible(farkas)),
-                Step::Cutoff(bound) => return Ok(Ended::Cutoff(bound)),
             }
+        }
+    }
+
+    // Every return leaves the active objective at the model's exponent, before the proof reads
+    // the iterate.
+    let cause = loop {
+        let scaled_cutoff = verification::Retry::scaled_cutoff(ctx.state, request.cutoff);
+        let exit = engine.iterate(ctx, request.budget.pivots, scaled_cutoff)?;
+        let step = step_engine(engine, ctx, (proof, binding), exit, request.cutoff)?;
+        let ending = match &step {
+            Step::Continue => continue,
+            Step::Stop(solve::Cause::Budget | solve::Cause::Cancelled) => None,
+            Step::Stop(solve::Cause::Numerical(trouble)) => Some(match trouble {
+                solve::Trouble::Dual => counter::diagnostics::Ending::Exhausted,
+                solve::Trouble::Vertex => counter::diagnostics::Ending::Vertex,
+                _ => counter::diagnostics::Ending::Troubled,
+            }),
+            Step::Optimal => Some(counter::diagnostics::Ending::Optimal),
+            Step::Infeasible(_) => Some(counter::diagnostics::Ending::Infeasible),
+            Step::Cutoff(_) => Some(counter::diagnostics::Ending::Cutoff),
         };
-
-        if cause == solve::Cause::Cancelled {
-            self.proof.unbind();
-            return Ok(Ended::Unsolved(solve::Unsolved { cause, bound: None }));
+        engine.leave(ctx, ending);
+        match step {
+            Step::Continue => {}
+            Step::Stop(cause) => break cause,
+            Step::Optimal => {
+                proof.settle(ctx.counters);
+                return Ok(Ended::Optimal);
+            }
+            Step::Infeasible(farkas) => return Ok(Ended::Infeasible(farkas)),
+            Step::Cutoff(bound) => return Ok(Ended::Cutoff(bound)),
         }
+    };
 
-        let bound = self.resolve_stopped_bound((model, scaling), request.bound, clock)?;
-        Ok(Ended::Unsolved(solve::Unsolved { cause, bound }))
+    if cause == solve::Cause::Cancelled {
+        proof.unbind();
+        return Ok(Ended::Unsolved(solve::Unsolved { cause, bound: None }));
     }
 
-    fn proceed_engine(&mut self, request: solve::Request) {
-        match self.active {
-            session::ActiveEngine::Dual => self.dual.proceed(
-                self.state,
-                self.counters,
-                request.budget.pivots,
-                request.cutoff,
-            ),
-            session::ActiveEngine::Primal => {
-                self.primal
-                    .proceed(self.state, self.counters, request.budget.pivots);
+    let bound = resolve_stopped_bound(engine, ctx, (proof, binding), request.bound)?;
+    Ok(Ended::Unsolved(solve::Unsolved { cause, bound }))
+}
+
+fn resolve_stopped_bound<E: engine::SimplexEngine>(
+    engine: &E,
+    ctx: &mut engine::EngineCtx<'_>,
+    (proof, binding): (&mut proof::Proof, cert::Binding),
+    bound_mode: solve::Bound,
+) -> Result<Option<bound::Safe>, solve::Error> {
+    match bound_mode {
+        solve::Bound::Each | solve::Bound::Direct => {
+            let policy = if bound_mode == solve::Bound::Each {
+                evaluation::CorrectionPolicy::Allow
+            } else {
+                evaluation::CorrectionPolicy::Skip
+            };
+            let current = proof.current_with_clock(
+                (ctx.model, ctx.scaling),
+                ctx.state,
+                binding,
+                ctx.counters,
+                policy,
+                ctx.clock,
+            )?;
+            let (value, held) = verification::Held::better(current, engine.held(binding));
+            if held {
+                proof.unbind();
             }
-            session::ActiveEngine::Sifting => self.sifting.proceed(
-                (&mut *self.dual, &mut *self.primal),
-                self.state,
-                self.counters,
-                request.budget.pivots,
-                request.cutoff,
-            ),
+            Ok(value.map(|value| bound::Safe::new(value, binding)))
+        }
+        solve::Bound::Asked | solve::Bound::SteeringOnly => {
+            proof.unbind();
+            Ok(None)
         }
     }
+}
 
-    fn start_engine(
-        &mut self,
-        request: solve::Request,
-        cancel: Option<&AtomicBool>,
-        clock: &mut clock::DetClock,
-    ) -> Result<dual::StartOutcome, session::InvariantError> {
-        let (model, scaling) = (self.problem.model(), self.problem.scaling());
-        match self.active {
-            session::ActiveEngine::Dual => {
-                let cutoff = verification::Retry::scaled_cutoff(self.state, request.cutoff);
-                self.dual.begin(self.basis, request.budget.pivots, cutoff);
-                self.dual.start(
-                    self.basis,
-                    self.state,
-                    scaling,
-                    self.counters,
-                    cancel,
-                    clock,
-                )
-            }
-            session::ActiveEngine::Primal => {
-                self.primal.begin(self.basis, request.budget.pivots);
-                self.primal.start(
-                    self.basis,
-                    self.state,
-                    primal::RunEnv {
-                        model,
-                        scaling,
-                        counters: self.counters,
-                        cancel,
-                    },
-                    clock,
-                )
-            }
-            session::ActiveEngine::Sifting => {
-                self.sifting.begin(
-                    self.basis,
-                    self.primal,
-                    request.budget.pivots,
-                    self.counters.pivots,
-                );
-                Ok(self.sifting.start(
-                    model,
-                    self.state,
-                    self.basis,
-                    (&mut *self.dual, &mut *self.primal),
-                    cancel,
-                    clock,
-                ))
-            }
-        }
-    }
-
-    fn iterate_engine(
-        &mut self,
-        pivots: solve::Pivots,
-        scaled_cutoff: Option<f64>,
-        cancel: Option<&AtomicBool>,
-        clock: &mut clock::DetClock,
-    ) -> Result<iteration::Exit, session::InvariantError> {
-        let (model, scaling) = (self.problem.model(), self.problem.scaling());
-        match self.active {
-            session::ActiveEngine::Dual => self.dual.iterate(
-                self.basis,
-                self.state,
-                scaling,
-                self.counters,
-                cancel,
-                clock,
-            ),
-            session::ActiveEngine::Primal => self.primal.iterate(
-                self.basis,
-                self.state,
-                primal::RunEnv {
-                    model,
-                    scaling,
-                    counters: self.counters,
-                    cancel,
-                },
-                clock,
-            ),
-            session::ActiveEngine::Sifting => self.sifting.iterate(
-                self.basis,
-                self.state,
-                (self.dual, self.primal),
-                sifting::SiftEnv {
-                    model,
-                    scaling,
-                    counters: self.counters,
-                    cutoff: scaled_cutoff,
-                    cancel,
-                },
-                pivots,
-                clock,
-            ),
-        }
-    }
-
-    fn resolve_stopped_bound(
-        &mut self,
-        (model, scaling): (&crate::model::Model, &crate::scale::Scaling),
-        bound_mode: solve::Bound,
-        clock: &mut clock::DetClock,
-    ) -> Result<Option<bound::Safe>, solve::Error> {
-        // A bound left to the caller's asking leaves no multipliers behind either, so none from an
-        // earlier solve are handed out as this one's. The optimum a retry rejected may have
-        // proved more than the iterate the solve stops at: the larger of the two is the bound,
-        // and a held one leaves no multipliers behind, since the scratch holds the iterate's.
-        match bound_mode {
-            solve::Bound::Each | solve::Bound::Direct => {
-                let policy = if bound_mode == solve::Bound::Each {
-                    evaluation::CorrectionPolicy::Allow
-                } else {
-                    evaluation::CorrectionPolicy::Skip
-                };
-                let current = self.proof.current_with_clock(
-                    (model, scaling),
-                    self.state,
-                    self.binding,
-                    self.counters,
-                    policy,
-                    clock,
-                )?;
-                let engine_held = match self.effective_engine() {
-                    session::ActiveEngine::Dual => self.dual.held(self.binding),
-                    session::ActiveEngine::Primal | session::ActiveEngine::Sifting => {
-                        self.primal.held(self.binding)
-                    }
-                };
-                let (value, held) = verification::Held::better(current, engine_held);
-                if held {
-                    self.proof.unbind();
-                }
-                Ok(value.map(|value| bound::Safe::new(value, self.binding)))
-            }
-            solve::Bound::Asked | solve::Bound::SteeringOnly => {
-                self.proof.unbind();
-                Ok(None)
-            }
-        }
-    }
-
-    fn leave_engine(
-        &mut self,
-        ending: Option<counter::diagnostics::Ending>,
-        clock: &mut clock::DetClock,
-    ) {
-        match self.effective_engine() {
-            session::ActiveEngine::Dual => {
-                self.dual
-                    .leave(self.basis, self.state, self.counters, ending, clock);
-            }
-            session::ActiveEngine::Primal | session::ActiveEngine::Sifting => {
-                self.primal
-                    .leave(self.basis, self.state, self.counters, ending, clock);
-            }
-        }
-    }
-
-    // A candidate ray proves infeasibility only once certified exactly, and a cutoff only once
-    // the exact bound exceeds it; the working objective only says when to look.
-    fn step(
-        &mut self,
-        exit: iteration::Exit,
-        cutoff: Option<i64>,
-        cancel: Option<&AtomicBool>,
-        clock: &mut clock::DetClock,
-    ) -> Result<Step, solve::Error> {
-        let (model, scaling) = (self.problem.model(), self.problem.scaling());
-
-        Ok(match exit {
-            iteration::Exit::Optimal => {
-                let eff = self.effective_engine();
-                let scope = match eff {
-                    session::ActiveEngine::Dual => self.dual.scope(),
-                    session::ActiveEngine::Primal | session::ActiveEngine::Sifting => {
-                        self.primal.scope()
-                    }
-                };
-                let fit = self
-                    .proof
-                    .confirm(model, scaling, self.state, self.counters, scope)?;
-                let settled = match fit {
-                    vertex::Fit::Within => dual::session::Settlement::Settled,
-                    vertex::Fit::Outside => match eff {
-                        session::ActiveEngine::Dual => self.dual.unconfirmed(
-                            self.basis,
-                            model,
-                            self.state,
-                            scaling,
-                            self.counters,
-                            cancel,
-                        )?,
-                        session::ActiveEngine::Primal | session::ActiveEngine::Sifting => {
-                            self.primal.unconfirmed(
-                                self.basis,
-                                self.state,
-                                primal::RunEnv {
-                                    model,
-                                    scaling,
-                                    counters: self.counters,
-                                    cancel,
-                                },
-                            )?
+fn step_engine<E: engine::SimplexEngine>(
+    engine: &mut E,
+    ctx: &mut engine::EngineCtx<'_>,
+    (proof, binding): (&mut proof::Proof, cert::Binding),
+    exit: iteration::Exit,
+    cutoff: Option<i64>,
+) -> Result<Step, solve::Error> {
+    Ok(match exit {
+        iteration::Exit::Optimal => {
+            let fit = proof.confirm(
+                ctx.model,
+                ctx.scaling,
+                ctx.state,
+                ctx.counters,
+                engine.scope(),
+            )?;
+            let settled = match fit {
+                vertex::Fit::Within => dual::session::Settlement::Settled,
+                vertex::Fit::Outside => engine.unconfirmed(ctx)?,
+            };
+            match settled {
+                dual::session::Settlement::Settled => match engine.check(ctx)? {
+                    verification::Ruling::Optimal => Step::Optimal,
+                    verification::Ruling::Recheck => Step::Continue,
+                    verification::Ruling::Retry(exponent) => {
+                        if !engine.retrying() {
+                            let value =
+                                proof.leaving(ctx.model, ctx.scaling, ctx.state, ctx.counters)?;
+                            let held = value.map(|value| verification::Held::new(value, binding));
+                            engine.hold_bound(held);
                         }
-                    },
-                };
-                match settled {
-                    dual::session::Settlement::Settled => {
-                        let ruling = match eff {
-                            session::ActiveEngine::Dual => {
-                                self.dual.check(self.basis, self.state, scaling)?
-                            }
-                            session::ActiveEngine::Primal | session::ActiveEngine::Sifting => {
-                                self.primal.check(self.basis, self.state, scaling)?
-                            }
-                        };
-                        match ruling {
-                            verification::Ruling::Optimal => Step::Optimal,
-                            verification::Ruling::Recheck => Step::Continue,
-                            verification::Ruling::Retry(exponent) => {
-                                let already_retrying = match eff {
-                                    session::ActiveEngine::Dual => self.dual.retrying(),
-                                    session::ActiveEngine::Primal
-                                    | session::ActiveEngine::Sifting => self.primal.retrying(),
-                                };
-                                if !already_retrying {
-                                    let value = self.proof.leaving(
-                                        model,
-                                        scaling,
-                                        self.state,
-                                        self.counters,
-                                    )?;
-                                    let held = value
-                                        .map(|value| verification::Held::new(value, self.binding));
-                                    match eff {
-                                        session::ActiveEngine::Dual => {
-                                            self.dual.hold(held);
-                                        }
-                                        session::ActiveEngine::Primal
-                                        | session::ActiveEngine::Sifting => {
-                                            self.primal.hold(held);
-                                        }
-                                    }
-                                }
-                                let outcome = match eff {
-                                    session::ActiveEngine::Dual => self.dual.retry(
-                                        self.basis,
-                                        (self.state, scaling, self.counters),
-                                        exponent,
-                                        cutoff,
-                                        cancel,
-                                    )?,
-                                    session::ActiveEngine::Primal
-                                    | session::ActiveEngine::Sifting => self.primal.retry(
-                                        self.basis,
-                                        self.state,
-                                        primal::RunEnv {
-                                            model,
-                                            scaling,
-                                            counters: self.counters,
-                                            cancel,
-                                        },
-                                        exponent,
-                                        clock,
-                                    )?,
-                                };
-                                match outcome {
-                                    dual::StartOutcome::Started => Step::Continue,
-                                    dual::StartOutcome::Budget => Step::Stop(solve::Cause::Budget),
-                                    dual::StartOutcome::Cancelled => {
-                                        Step::Stop(solve::Cause::Cancelled)
-                                    }
-                                }
-                            }
-                            // Stopped here rather than in the solver loop, so distrusted here.
-                            verification::Ruling::Exhausted => {
-                                self.basis.distrust();
-                                Step::Stop(solve::Cause::Numerical(solve::Trouble::Dual))
-                            }
+                        match engine.retry(ctx, exponent, cutoff)? {
+                            dual::StartOutcome::Started => Step::Continue,
+                            dual::StartOutcome::Budget => Step::Stop(solve::Cause::Budget),
+                            dual::StartOutcome::Cancelled => Step::Stop(solve::Cause::Cancelled),
                         }
                     }
-                    dual::session::Settlement::Continue => Step::Continue,
-                    dual::session::Settlement::Stop(cause) => Step::Stop(cause),
-                }
-            }
-            iteration::Exit::Budget => Step::Stop(solve::Cause::Budget),
-            iteration::Exit::Cancelled => Step::Stop(solve::Cause::Cancelled),
-            iteration::Exit::Trouble(trouble) => Step::Stop(solve::Cause::Numerical(trouble)),
-            iteration::Exit::Cutoff => {
-                let Some(cutoff) = cutoff else {
-                    return Ok(Step::Continue);
-                };
-                match self.proof.current_with_clock(
-                    (model, scaling),
-                    self.state,
-                    self.binding,
-                    self.counters,
-                    evaluation::CorrectionPolicy::Allow,
-                    clock,
-                )? {
-                    Some(value) if value.exceeds(cutoff) => {
-                        Step::Cutoff(bound::Safe::new(value, self.binding))
+                    // Stopped here rather than in the solver loop, so distrusted here.
+                    verification::Ruling::Exhausted => {
+                        ctx.basis.distrust();
+                        Step::Stop(solve::Cause::Numerical(solve::Trouble::Dual))
                     }
-                    _ => Step::Continue,
-                }
+                },
+                dual::session::Settlement::Continue => Step::Continue,
+                dual::session::Settlement::Stop(cause) => Step::Stop(cause),
             }
-            iteration::Exit::Ray {
-                position,
+        }
+        iteration::Exit::Budget => Step::Stop(solve::Cause::Budget),
+        iteration::Exit::Cancelled => Step::Stop(solve::Cause::Cancelled),
+        iteration::Exit::Trouble(trouble) => Step::Stop(solve::Cause::Numerical(trouble)),
+        iteration::Exit::Cutoff => {
+            let Some(cutoff) = cutoff else {
+                return Ok(Step::Continue);
+            };
+            match proof.current_with_clock(
+                (ctx.model, ctx.scaling),
+                ctx.state,
+                binding,
+                ctx.counters,
+                evaluation::CorrectionPolicy::Allow,
+                ctx.clock,
+            )? {
+                Some(value) if value.exceeds(cutoff) => {
+                    Step::Cutoff(bound::Safe::new(value, binding))
+                }
+                _ => Step::Continue,
+            }
+        }
+        iteration::Exit::Ray {
+            position,
+            direction,
+        } => {
+            let ray = proof::Ray {
+                rho: ctx.basis.workspace().rho(),
                 direction,
-            } => {
-                let ray = proof::Ray {
-                    rho: self.basis.workspace().rho(),
-                    direction,
-                    binding: self.binding,
-                };
-                let farkas = self
-                    .proof
-                    .certify(model, scaling, self.state, ray, self.counters)?;
-                if let Some(farkas) = farkas {
-                    return Ok(Step::Infeasible(farkas));
-                }
-
-                // A failed certificate sends the row back through the recovery ladder.
-                let eff = self.effective_engine();
-                let env = shared_basis::VerifyEnv {
-                    state: self.state,
-                    scaling,
-                    counters: self.counters,
-                    cancel,
-                };
-                let stop = match eff {
-                    session::ActiveEngine::Dual => {
-                        self.dual.uncertified(self.basis, position, env)?
-                    }
-                    session::ActiveEngine::Primal | session::ActiveEngine::Sifting => {
-                        self.primal
-                            .uncertified(self.basis, position, model, env, clock)?
-                    }
-                };
-                stop.map_or(Step::Continue, Step::Stop)
+                binding,
+            };
+            if let Some(farkas) =
+                proof.certify(ctx.model, ctx.scaling, ctx.state, ray, ctx.counters)?
+            {
+                return Ok(Step::Infeasible(farkas));
             }
-        })
-    }
+            engine
+                .uncertified(ctx, position)?
+                .map_or(Step::Continue, Step::Stop)
+        }
+    })
 }

@@ -57,6 +57,7 @@ impl Maintenance {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn resume(&mut self, held: &Maintenance) {
         self.fallback.clone_from(&held.fallback);
         self.trust.resume(&held.trust);

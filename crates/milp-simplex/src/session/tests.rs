@@ -2,8 +2,10 @@
 
 use std::sync::Arc;
 
+use milp_core::clock;
 use milp_exact::value;
 
+use crate::bound;
 use crate::model::{builder, column, fixture, row};
 use crate::policy;
 use crate::session;
@@ -522,7 +524,7 @@ pub(super) mod asked_batch {
     }
 
     fn weights(engine: &session::Session) -> Vec<f64> {
-        engine.dual.pricing().weights().values().to_vec()
+        engine.dual().pricing().weights().values().to_vec()
     }
 
     fn owed(works: impl IntoIterator<Item = iteration::Work>) -> iteration::Debt {
@@ -578,7 +580,7 @@ pub(super) mod asked_batch {
                     cuts + u64::from(count)
                 );
                 assert_eq!(
-                    batch.dual.debt(),
+                    batch.dual().debt(),
                     owed([
                         iteration::Work::refactor(rows + count),
                         iteration::Work::reweigh(count),
@@ -586,7 +588,7 @@ pub(super) mod asked_batch {
                     ])
                 );
                 assert_eq!(
-                    single.dual.debt(),
+                    single.dual().debt(),
                     owed((1..=count).flat_map(|added| {
                         [
                             iteration::Work::refactor(rows + added),
@@ -707,7 +709,7 @@ pub(super) mod asked_batch {
 
         assert_eq!(ids, vec![row::Id::new(1), row::Id::new(2)]);
         assert_eq!(engine.counters().rebuilds.routine.cut, 0);
-        assert_eq!(engine.dual.debt(), owed([iteration::Work::entries(4)]));
+        assert_eq!(engine.dual().debt(), owed([iteration::Work::entries(4)]));
         // x0 + x1 ≤ 1 and x1 + x2 ≤ 1 with three chosen: x1 = 0, x0 = x2 = 1 and one of x3, x4.
         assert_eq!(objective(&mut engine), 1.0 + 3.0 + 4.0);
     }
@@ -1035,7 +1037,11 @@ pub(super) mod asked_batch {
         assert_eq!(fixed.dual().pricing().mode(), pricing::Mode::Dse);
 
         let mut barred = session::Session::new(Arc::clone(&model), adaptive);
-        barred.dual_mut().pricing_mut().recall_for_recovery();
+        barred
+            .engines
+            .dual_mut()
+            .pricing_mut()
+            .recall_for_recovery();
         let barred_before = barred.crossover_snapshot();
         barred.restore_crossover(&devex_snap);
         assert_eq!(barred.crossover_snapshot(), barred_before);
@@ -1356,9 +1362,13 @@ pub(super) mod carried {
         };
 
         let _ = engine.tighten(column, bound::Side::Upper, 0).unwrap();
-        engine.dual.begin(&mut engine.basis, BUDGET.pivots, None);
         engine
-            .dual
+            .engines
+            .dual_mut()
+            .begin(&mut engine.basis, BUDGET.pivots, None);
+        engine
+            .engines
+            .dual_mut()
             .start(
                 &mut engine.basis,
                 &mut engine.state,
@@ -1451,7 +1461,7 @@ pub(super) mod carried {
                 }) => {
                     assert_eq!(engine.continuation(), driver::Continuation::Continuing);
                     unsolved += 1;
-                    if engine.dual.retrying() {
+                    if engine.dual().retrying() {
                         inside += 1;
                     }
                 }
@@ -1992,14 +2002,14 @@ pub(super) mod cut {
         let mark = engine.mark();
         let first = unsolved(engine.solve(request(2)).unwrap());
         assert_eq!(first.cause, solve::Cause::Budget);
-        assert!(engine.dual.retrying());
-        let rejected = engine.dual.held(engine.binding()).unwrap();
+        assert!(engine.dual().retrying());
+        let rejected = engine.dual().held(engine.binding()).unwrap();
         assert_eq!(rejected.approximate(), -80.0);
         // The iterate two pivots on proves more, so it is the bound, with its multipliers.
         assert_eq!(first.bound.unwrap().value().approximate(), -77.0);
         assert!(engine.multipliers().is_some());
 
-        engine.dual.spend_retry();
+        engine.engines.dual_mut().spend_retry();
         engine
             .state
             .set_dual(slot::Row::from_slot(0), -1.0)
@@ -2045,7 +2055,7 @@ pub(super) mod cut {
         let mut engine = steered();
         let pass = engine.spec.problem.model().pass().count();
         let _ = unsolved(engine.solve(request(2)).unwrap());
-        assert!(engine.dual.held(engine.binding()).is_some());
+        assert!(engine.dual().held(engine.binding()).is_some());
         assert_eq!(engine.stats.counters.touched.passes.bound, pass);
         assert_eq!(engine.stats.counters.proofs.unbounded_bounds, 0);
         assert_eq!(engine.stats.counters.proofs.safe_bound_overflows, 0);
@@ -2056,12 +2066,13 @@ pub(super) mod cut {
     fn a_fresh_solve_holds_no_earlier_bound() {
         let mut engine = steered();
         let _ = unsolved(engine.solve(request(2)).unwrap());
-        assert!(engine.dual.held(engine.binding()).is_some());
+        assert!(engine.dual().held(engine.binding()).is_some());
 
         engine
-            .dual
+            .engines
+            .dual_mut()
             .begin(&mut engine.basis, solve::Pivots::new(1), None);
-        assert!(engine.dual.held(engine.binding()).is_none());
+        assert!(engine.dual().held(engine.binding()).is_none());
     }
 
     fn engine() -> session::Session {
@@ -2443,7 +2454,8 @@ pub(super) mod cut {
 
         // Also verify `Dual::start` directly honours cancellation during initial factorization.
         let started = engine
-            .dual
+            .engines
+            .dual_mut()
             .start(
                 &mut engine.basis,
                 &mut engine.state,
@@ -2496,7 +2508,7 @@ pub(super) mod cut {
             session::Session::new(Arc::clone(&model), policy::SimplexPolicy::default());
         let flag = AtomicBool::new(false);
         // Step 0 passes; step 64 polls and trips `flag` mid-solve after real dual pivots ran.
-        engine.dual_mut().trip_cancel_after_polls(1);
+        engine.engines.dual_mut().trip_cancel_after_polls(1);
         let outcome = engine
             .solve_with_cancel(full_request(), Some(&flag))
             .unwrap();
@@ -3052,7 +3064,7 @@ pub(super) mod faults {
 
     fn bits(engine: &session::Session) -> Vec<u64> {
         engine
-            .dual
+            .dual()
             .pricing()
             .weights()
             .values()
@@ -3090,7 +3102,7 @@ pub(super) mod faults {
                 appended(single.counters()),
                 "{case}"
             );
-            assert!(batch.dual.resumes_as(&single.dual), "{case}");
+            assert!(batch.dual().resumes_as(single.dual()), "{case}");
             assert!(
                 batch.shared_basis().resumes_as(single.shared_basis()),
                 "{case}"
@@ -3154,9 +3166,9 @@ pub(super) mod faults {
                                 <= single.counters().touched.linear.factor,
                             "{case}"
                         );
-                        assert_eq!(batch.dual.debt(), single.dual.debt(), "{case}");
+                        assert_eq!(batch.dual().debt(), single.dual().debt(), "{case}");
                         assert_eq!(bits(&batch), bits(&single), "{case}");
-                        assert!(batch.dual.resumes_as(&single.dual), "{case}");
+                        assert!(batch.dual().resumes_as(single.dual()), "{case}");
                         assert!(
                             batch.shared_basis().resumes_as(single.shared_basis()),
                             "{case}"
@@ -3208,7 +3220,7 @@ pub(super) mod faults {
         assert_eq!(ids.len(), 3);
         assert_eq!(batch.version(), following(version, 3));
         assert_eq!(batch.counters(), single.counters());
-        assert!(batch.dual.resumes_as(&single.dual));
+        assert!(batch.dual().resumes_as(single.dual()));
         assert!(batch.shared_basis().resumes_as(single.shared_basis()));
         solve_alike(&mut single, &mut batch, "empty");
     }
@@ -3237,7 +3249,7 @@ pub(super) mod faults {
                         row::Range::AtMost(1),
                     ),
                 ],
-                cut::Charge::Rows,
+                session::rowset::cut::Charge::Rows,
             )
             .unwrap();
 
@@ -3288,7 +3300,7 @@ pub(super) mod faults {
                     "{case}"
                 );
                 assert_eq!(bits(&batch), bits(&single), "{case}");
-                assert!(batch.dual.resumes_as(&single.dual), "{case}");
+                assert!(batch.dual().resumes_as(single.dual()), "{case}");
                 compared += 1;
             }
         }
@@ -3697,7 +3709,7 @@ pub(super) mod rebuilt {
             .partition()
             .positions()
             .map(|(_, var)| var)
-            .zip(engine.dual.pricing().weights().values().iter().copied())
+            .zip(engine.dual().pricing().weights().values().iter().copied())
             .filter(|&(var, _)| {
                 u32::try_from(var.slot())
                     .ok()
@@ -3710,13 +3722,19 @@ pub(super) mod rebuilt {
     }
 
     fn weights(rebuilt: &mut session::basis::rebuilt::Rebuilt) -> Vec<f64> {
-        rebuilt.engine().dual.pricing().weights().values().to_vec()
+        rebuilt
+            .engine()
+            .dual()
+            .pricing()
+            .weights()
+            .values()
+            .to_vec()
     }
 
     fn provenance(
         rebuilt: &mut session::basis::rebuilt::Rebuilt,
     ) -> crate::dual::devex_weight::Provenance {
-        rebuilt.engine().dual.pricing().weights().provenance()
+        rebuilt.engine().dual().pricing().weights().provenance()
     }
 
     pub(super) fn owed(works: impl IntoIterator<Item = iteration::Work>) -> iteration::Debt {
@@ -3766,11 +3784,11 @@ pub(super) mod rebuilt {
                     "{name}"
                 );
                 assert_eq!(
-                    kept.engine().dual.debt(),
+                    kept.engine().dual().debt(),
                     owed([iteration::Work::refactor(rows)])
                 );
                 assert_eq!(
-                    dropped.engine().dual.debt(),
+                    dropped.engine().dual().debt(),
                     owed([
                         iteration::Work::refactor(rows),
                         iteration::Work::reweigh(rows)
@@ -3811,12 +3829,12 @@ pub(super) mod rebuilt {
             ..policy::SimplexPolicy::default()
         };
         let mut recalled = solved(Arc::clone(&model), policy::SimplexPolicy::default());
-        recalled.dual.pricing_mut().recall();
+        recalled.engines.dual_mut().pricing_mut().recall();
         for engine in [stopped(Arc::clone(&model), devex), recalled] {
             assert_ne!(
                 (
-                    engine.dual.pricing().weights().provenance(),
-                    engine.dual.pricing().weights().pending()
+                    engine.dual().pricing().weights().provenance(),
+                    engine.dual().pricing().weights().pending()
                 ),
                 (
                     crate::dual::devex_weight::Provenance::Exact,
@@ -3838,7 +3856,7 @@ pub(super) mod rebuilt {
                 crate::dual::devex_weight::Provenance::Exact
             );
             assert_eq!(weights(&mut kept), weights(&mut dropped));
-            assert_eq!(kept.engine().dual.debt(), dropped.engine().dual.debt());
+            assert_eq!(kept.engine().dual().debt(), dropped.engine().dual().debt());
             let ours = objective(kept.engine());
             let theirs = objective(dropped.engine());
             assert!((ours - theirs).abs() <= 1e-9 * (1.0 + theirs.abs()));
@@ -3945,12 +3963,12 @@ pub(super) mod rebuilt {
             basis::Snapshot::from_statuses_and_weights(&model, &statuses, &given).unwrap();
         let mut other = session::Session::new(Arc::clone(&model), policy::SimplexPolicy::default());
         other.load(&snapshot).unwrap();
-        assert_eq!(other.dual.pricing().weights().values(), given.as_slice());
+        assert_eq!(other.dual().pricing().weights().values(), given.as_slice());
         assert_eq!(
-            other.dual.pricing().weights().provenance(),
+            other.dual().pricing().weights().provenance(),
             crate::dual::devex_weight::Provenance::Unweighed
         );
-        assert_eq!(other.dual.debt(), owed([iteration::Work::refactor(rows)]));
+        assert_eq!(other.dual().debt(), owed([iteration::Work::refactor(rows)]));
         assert_eq!(
             snapshot.weights().unwrap().weights(),
             engine
@@ -4061,11 +4079,17 @@ pub(super) mod rebuilt {
                 }
                 assert_eq!(statuses(&mut kept), statuses(&mut dropped), "{name}");
                 assert_eq!(
-                    kept.engine().dual.pricing().weights().provenance(),
+                    kept.engine().dual().pricing().weights().provenance(),
                     crate::dual::devex_weight::Provenance::Exact
                 );
-                let exact = dropped.engine().dual.pricing().weights().values().to_vec();
-                let ours = kept.engine().dual.pricing().weights().values().to_vec();
+                let exact = dropped
+                    .engine()
+                    .dual()
+                    .pricing()
+                    .weights()
+                    .values()
+                    .to_vec();
+                let ours = kept.engine().dual().pricing().weights().values().to_vec();
                 for (position, (ours, exact)) in ours.iter().zip(&exact).enumerate() {
                     assert!(
                         (ours - exact).abs() <= 1e-9 * exact.abs().max(1.0),
@@ -4108,13 +4132,13 @@ pub(super) mod rebuilt {
             let mut dropped = engine.rebuild(&drop, basis::Weights::Drop).unwrap();
             let rows = kept.engine().model().rows();
             assert_eq!(
-                dropped.engine().dual.debt(),
+                dropped.engine().dual().debt(),
                 owed([
                     iteration::Work::refactor(rows),
                     iteration::Work::reweigh(rows)
                 ])
             );
-            let debt = kept.engine().dual.debt();
+            let debt = kept.engine().dual().debt();
             let weighed = (0..rows).find(|&count| {
                 debt == owed([
                     iteration::Work::refactor(rows),
@@ -4331,7 +4355,7 @@ pub(super) mod warm {
         let held = (
             engine.state.clone(),
             engine.basis.clone(),
-            engine.dual.clone(),
+            engine.dual().clone(),
         );
         let hold = engine.hold();
         let mark = engine.mark();
@@ -4345,7 +4369,7 @@ pub(super) mod warm {
 
         assert_eq!(&engine.state, &held.0);
         assert!(engine.basis.resumes_as(&held.1));
-        assert!(engine.dual.resumes_as(&held.2));
+        assert!(engine.dual().resumes_as(&held.2));
         assert_eq!(engine.resume(&hold), Ok(()));
     }
 
@@ -4592,9 +4616,13 @@ pub(super) mod warm {
             assert!(!engine.state.moved().has_nonbasics());
 
             let before = engine.counters();
-            engine.dual.begin(&mut engine.basis, BUDGET.pivots, None);
             engine
-                .dual
+                .engines
+                .dual_mut()
+                .begin(&mut engine.basis, BUDGET.pivots, None);
+            engine
+                .engines
+                .dual_mut()
                 .start(
                     &mut engine.basis,
                     &mut engine.state,
@@ -4986,7 +5014,8 @@ pub(super) mod warm {
         // Lower objective exponent to 0 so `base[wide] = 2^40` (ulp = 2^-12 >> 1e-6).
         let _ = engine.state.rescale_costs(0);
         engine
-            .dual
+            .engines
+            .dual_mut()
             .reprice(
                 &mut engine.basis,
                 &mut engine.state,
@@ -5058,9 +5087,13 @@ pub(super) mod warm {
         );
 
         let before_start = engine.counters();
-        engine.dual.begin(&mut engine.basis, BUDGET.pivots, None);
         engine
-            .dual
+            .engines
+            .dual_mut()
+            .begin(&mut engine.basis, BUDGET.pivots, None);
+        engine
+            .engines
+            .dual_mut()
             .start(
                 &mut engine.basis,
                 &mut engine.state,
@@ -5485,7 +5518,7 @@ pub(super) mod whole_weights {
     // Every part a solve reads or writes, bit for bit.
     fn same(ours: &session::Session, theirs: &session::Session, at: &str) {
         assert!(ours.state == theirs.state, "{at}: the iterates differ");
-        assert!(ours.dual == theirs.dual, "{at}: the duals differ");
+        assert!(ours.dual() == theirs.dual(), "{at}: the duals differ");
     }
 
     // The upper bound of the `step`-th column halved toward its lower one, on both engines alike.
@@ -5530,7 +5563,7 @@ pub(super) mod whole_weights {
                         assert_eq!(renumbering.get(row), Some(row), "{at}");
                     }
                     assert_eq!(new.counters().rebuilds.routine.load, 0, "{at}");
-                    assert_eq!(new.dual.debt(), old.dual.debt(), "{at}");
+                    assert_eq!(new.dual().debt(), old.dual().debt(), "{at}");
                     // The last ending and a budget stop's continuation carry: the same reads answer,
                     // and the next solve continues where the old engine's would.
                     assert_eq!(new.continuation(), old.continuation(), "{at}");
@@ -5641,7 +5674,7 @@ pub(super) mod whole_weights {
                 .force_update_limit(policy::UPDATE_LIMIT_MIN);
             let snapshot = old.basis(basis::Weights::Keep);
             old.load(&snapshot).unwrap();
-            let owing = old.dual.debt();
+            let owing = old.dual().debt();
             assert_ne!(owing, iteration::Debt::default(), "{name}");
             let drop = rebuilt::basic_rows(&old, 3);
             assert!(!drop.is_empty(), "{name}");
@@ -5652,9 +5685,9 @@ pub(super) mod whole_weights {
             assert_eq!(kept.engine().counters().rebuilds.routine.load, 1, "{name}");
             let mut expected = owing;
             expected.owe(iteration::Work::refactor(rows));
-            assert_eq!(kept.engine().dual.debt(), expected, "{name}");
+            assert_eq!(kept.engine().dual().debt(), expected, "{name}");
             assert_eq!(
-                dropped.engine().dual.debt(),
+                dropped.engine().dual().debt(),
                 owed([
                     iteration::Work::refactor(rows),
                     iteration::Work::reweigh(rows)
@@ -5794,7 +5827,7 @@ pub(super) mod whole_weights {
     }
 
     fn weights(engine: &session::Session) -> Vec<f64> {
-        engine.dual.pricing().weights().values().to_vec()
+        engine.dual().pricing().weights().values().to_vec()
     }
 
     fn close(ours: &[f64], exact: &[f64]) {
@@ -5908,7 +5941,8 @@ pub(super) mod whole_weights {
         assert!(est < est.saturating_mul(2));
         let mid_budget = est.saturating_add(40);
         let outcome = engine
-            .dual
+            .engines
+            .dual_mut()
             .dual_basis(&mut engine.basis)
             .test_reweigh_within_budget(rows, mid_budget)
             .unwrap();
@@ -5920,7 +5954,7 @@ pub(super) mod whole_weights {
         // not wiped back to `1.0`.
         assert!(
             engine
-                .dual
+                .dual()
                 .pricing()
                 .weights()
                 .values()
@@ -5973,9 +6007,9 @@ pub(super) mod whole_weights {
             let req = solve::Request::new(solve::Budget::new(solve::Pivots::new(1)).with_work(cap));
             let _ = engine.solve_with_clock(req, None, &mut clock).unwrap();
             (
-                engine.dual.pricing().mode(),
+                engine.dual().pricing().mode(),
                 engine
-                    .dual
+                    .dual()
                     .pricing()
                     .weights()
                     .values()
@@ -6050,7 +6084,7 @@ pub(super) mod whole_weights {
         let mut adaptive = session::Session::new(model, policy::SimplexPolicy::default());
         adaptive.load(&drop_snap).unwrap();
         assert_eq!(
-            adaptive.dual.pricing().mode(),
+            adaptive.dual().pricing().mode(),
             crate::dual::pricing::Mode::Devex
         );
     }
@@ -6077,7 +6111,7 @@ pub(super) mod whole_weights {
             solve::Outcome::Optimal(_)
         ));
         assert_eq!(
-            engine.dual.pricing().weights().provenance(),
+            engine.dual().pricing().weights().provenance(),
             crate::dual::devex_weight::Provenance::Reference
         );
         assert!(engine.diagnostics().devex.devex_pivots > 0);
@@ -6118,7 +6152,7 @@ pub(super) mod whole_weights {
                 solve::Outcome::Optimal(_)
             ));
 
-            let mut basis = engine.dual.dual_basis(&mut engine.basis);
+            let mut basis = engine.engines.dual_mut().dual_basis(&mut engine.basis);
             let rows = u32::try_from(basis.pricing.weights().values().len()).unwrap();
             let mut nontrivial = 0;
             for slot in 0..rows {
@@ -6686,7 +6720,7 @@ mod primal_continuity {
                 .state
                 .footprint()
                 .saturating_add(pr_sess.basis.footprint())
-                .saturating_add(pr_sess.primal.footprint())
+                .saturating_add(pr_sess.engines.primal_footprint())
         );
         let held = pr_sess.hold();
         pr_sess.resume(&held).unwrap();
@@ -6708,7 +6742,7 @@ mod sifting_continuity {
         x ^ (x >> 31)
     }
 
-    fn build_wide_sifting_lp(
+    pub(super) fn build_wide_sifting_lp(
         rows: u32,
         cols: u32,
         include_unbounded_mix: bool,
@@ -7747,4 +7781,383 @@ mod sifting_continuity {
             );
         }
     }
+}
+
+#[test]
+fn lazy_engine_bank_never_allocates_primal_or_sifting_on_dual_and_warm_mip_solves() {
+    let model = sifting_continuity::build_wide_sifting_lp(12, 36, false, false, 0x1357_2468);
+    let req = request(None);
+    let policies = [
+        policy::SimplexPolicy {
+            method: policy::Method::Dual,
+            ..policy::SimplexPolicy::default()
+        },
+        policy::SimplexPolicy {
+            method: policy::Method::Auto,
+            warm_method: policy::WarmMethod::PreferDualOnWarm,
+            ..policy::SimplexPolicy::default()
+        },
+    ];
+
+    for pol in policies {
+        let mut sess = session::Session::new(Arc::clone(&model), pol);
+        assert!(sess.engines.primal().is_none());
+        assert!(sess.engines.sifting().is_none());
+
+        assert!(matches!(
+            sess.solve(req).unwrap(),
+            solve::Outcome::Optimal(_)
+        ));
+        assert_eq!(sess.last_engine(), session::ActiveEngine::Dual);
+        assert!(sess.engines.primal().is_none());
+        assert!(sess.engines.sifting().is_none());
+
+        let mark = sess.mark();
+        let hold = sess.hold();
+        assert!(sess.engines.primal().is_none());
+        assert!(sess.engines.sifting().is_none());
+
+        let col0 = column::Id::new(0);
+        let bounds0 = sess.bounds(bound::Target::Column(col0)).unwrap();
+        let _ = sess
+            .tighten(col0, bound::Side::Lower, bounds0.lower().saturating_add(1))
+            .unwrap();
+        assert!(sess.engines.primal().is_none());
+        assert!(sess.engines.sifting().is_none());
+
+        let _ = sess.solve(req).unwrap();
+        assert_eq!(sess.last_engine(), session::ActiveEngine::Dual);
+        assert!(sess.engines.primal().is_none());
+        assert!(sess.engines.sifting().is_none());
+
+        sess.undo(mark).unwrap();
+        assert!(sess.engines.primal().is_none());
+        assert!(sess.engines.sifting().is_none());
+
+        sess.resume(&hold).unwrap();
+        assert!(sess.engines.primal().is_none());
+        assert!(sess.engines.sifting().is_none());
+
+        let snap = sess.basis(session::basis::Weights::Keep);
+        sess.load(&snap).unwrap();
+        assert!(sess.engines.primal().is_none());
+        assert!(sess.engines.sifting().is_none());
+
+        let _ = sess
+            .append_rows(
+                [(
+                    fixture::terms([(col0, 1), (column::Id::new(1), 1)]),
+                    row::Range::AtLeast(0),
+                )],
+                session::rowset::cut::Charge::Rows,
+            )
+            .unwrap();
+        assert!(sess.engines.primal().is_none());
+        assert!(sess.engines.sifting().is_none());
+
+        assert!(matches!(
+            sess.solve(req).unwrap(),
+            solve::Outcome::Optimal(_)
+        ));
+        assert_eq!(sess.last_engine(), session::ActiveEngine::Dual);
+        assert!(sess.engines.primal().is_none());
+        assert!(sess.engines.sifting().is_none());
+    }
+
+    // Explicitly switching to Primal allocates only Primal; switching to Sifting allocates both
+    // Primal and Sifting on first dispatch.
+    let mut sess = session::Session::new(
+        Arc::clone(&model),
+        policy::SimplexPolicy {
+            method: policy::Method::Dual,
+            ..policy::SimplexPolicy::default()
+        },
+    );
+    assert!(matches!(
+        sess.solve(req).unwrap(),
+        solve::Outcome::Optimal(_)
+    ));
+    assert!(sess.engines.primal().is_none());
+    assert!(sess.engines.sifting().is_none());
+
+    sess.set_method(policy::Method::Primal);
+    assert!(sess.engines.primal().is_none());
+    assert!(sess.engines.sifting().is_none());
+    assert!(matches!(
+        sess.solve(req).unwrap(),
+        solve::Outcome::Optimal(_)
+    ));
+    assert!(sess.engines.primal().is_some());
+    assert!(sess.engines.sifting().is_none());
+
+    sess.set_method(policy::Method::Sifting);
+    assert!(sess.engines.sifting().is_none());
+    assert!(matches!(
+        sess.solve(req).unwrap(),
+        solve::Outcome::Optimal(_)
+    ));
+    assert!(sess.engines.primal().is_some());
+    assert!(sess.engines.sifting().is_some());
+
+    let mut sift_only = session::Session::new(
+        model,
+        policy::SimplexPolicy {
+            method: policy::Method::Sifting,
+            ..policy::SimplexPolicy::default()
+        },
+    );
+    assert!(sift_only.engines.primal().is_none());
+    assert!(sift_only.engines.sifting().is_none());
+    assert!(matches!(
+        sift_only.solve(req).unwrap(),
+        solve::Outcome::Optimal(_)
+    ));
+    assert!(sift_only.engines.primal().is_some());
+    assert!(sift_only.engines.sifting().is_some());
+}
+
+#[test]
+fn warm_dual_fast_path_and_inplace_hold_reuse_match_fresh_solve_bit_exact() {
+    let model = sifting_continuity::build_wide_sifting_lp(16, 48, false, false, 0xCAFE_BABE);
+    let req = request(None);
+    let row_ids: Vec<row::Id> = (0..model.rows()).map(row::Id::new).collect();
+
+    // Part 1: Repeated `hold`/`resume` + `tighten`/`undo` + `drive_warm_dual` fast path vs fresh
+    // reference sessions solving the same root + bound tightening without hold/resume reuse.
+    for pol in [
+        policy::SimplexPolicy {
+            method: policy::Method::Dual,
+            ..policy::SimplexPolicy::default()
+        },
+        policy::SimplexPolicy {
+            method: policy::Method::Auto,
+            warm_method: policy::WarmMethod::PreferDualOnWarm,
+            ..policy::SimplexPolicy::default()
+        },
+    ] {
+        let mut sess = session::Session::new(Arc::clone(&model), pol);
+        assert!(matches!(
+            sess.solve(req).unwrap(),
+            solve::Outcome::Optimal(_)
+        ));
+        assert_eq!(sess.last_engine(), session::ActiveEngine::Dual);
+        assert!(sess.engines.primal().is_none());
+
+        let root_mark = sess.mark();
+        let root_hold = sess.hold();
+
+        let branches = [
+            (column::Id::new(0), bound::Side::Lower, 1_i64),
+            (column::Id::new(1), bound::Side::Upper, 2_i64),
+            (column::Id::new(2), bound::Side::Lower, 2_i64),
+            (column::Id::new(3), bound::Side::Upper, 1_i64),
+        ];
+
+        for (idx, &(col, side, val)) in branches.iter().enumerate() {
+            sess.undo(root_mark).unwrap();
+            sess.resume(&root_hold).unwrap();
+            let mut drain_clk =
+                clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+            sess.settle_copies(&mut drain_clk);
+
+            let _ = sess.tighten(col, side, val).unwrap();
+            let before_pivots = sess.counters().pivots;
+            let mut branch_clk =
+                clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+            let branch_outcome = sess.solve_with_clock(req, None, &mut branch_clk).unwrap();
+
+            // Fresh reference session performing the same root solve + bound tightening without
+            // hold/resume reuse.
+            let mut fresh = session::Session::new(Arc::clone(&model), pol);
+            assert!(matches!(
+                fresh.solve(req).unwrap(),
+                solve::Outcome::Optimal(_)
+            ));
+            let _ = fresh.tighten(col, side, val).unwrap();
+            let fresh_before_pivots = fresh.counters().pivots;
+            let mut fresh_clk =
+                clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+            let fresh_outcome = fresh.solve_with_clock(req, None, &mut fresh_clk).unwrap();
+
+            match (branch_outcome, fresh_outcome) {
+                (solve::Outcome::Optimal(b_view), solve::Outcome::Optimal(f_view)) => {
+                    assert_eq!(
+                        b_view.objective().to_bits(),
+                        f_view.objective().to_bits(),
+                        "branch {idx} objective bits mismatch"
+                    );
+                    assert_eq!(
+                        b_view.safe().unwrap().unwrap().value(),
+                        f_view.safe().unwrap().unwrap().value(),
+                        "branch {idx} exact safe value mismatch"
+                    );
+                    let b_duals: Vec<_> = row_ids
+                        .iter()
+                        .map(|&r| b_view.dual(r).map(f64::to_bits))
+                        .collect();
+                    let f_duals: Vec<_> = row_ids
+                        .iter()
+                        .map(|&r| f_view.dual(r).map(f64::to_bits))
+                        .collect();
+                    assert_eq!(b_duals, f_duals, "branch {idx} dual values mismatch");
+                }
+                (solve::Outcome::Infeasible(b_far), solve::Outcome::Infeasible(f_far)) => {
+                    assert_eq!(b_far.margin(), f_far.margin());
+                }
+                (other_b, other_f) => {
+                    panic!("branch {idx} outcome mismatch: {other_b:?} vs {other_f:?}")
+                }
+            }
+
+            assert_eq!(
+                sess.counters().pivots.saturating_sub(before_pivots),
+                fresh.counters().pivots.saturating_sub(fresh_before_pivots),
+                "branch {idx} pivot count mismatch"
+            );
+            assert_eq!(
+                branch_clk.view().spent_sub_ticks(),
+                fresh_clk.view().spent_sub_ticks(),
+                "branch {idx} sub-tick work mismatch"
+            );
+            assert_eq!(sess.last_engine(), session::ActiveEngine::Dual);
+            assert!(sess.engines.primal().is_none());
+            assert!(sess.engines.sifting().is_none());
+        }
+    }
+
+    // Part 2: Perturbed-cost hold/resume cycles covering `HeldCosts::altered` `None -> Some`,
+    // `Some -> Some`, `Some -> None` in-place slot reuse and bit-exact parity against fresh solve.
+    let pert_pol = policy::SimplexPolicy {
+        method: policy::Method::Dual,
+        perturbation: policy::PerturbationPolicy {
+            mode: policy::Perturbation::On,
+            ..policy::PerturbationPolicy::default()
+        },
+        ..policy::SimplexPolicy::default()
+    };
+    let one_pivot = solve::Request::new(solve::Budget::new(solve::Pivots::new(1)));
+
+    let mut sess = session::Session::new(Arc::clone(&model), pert_pol);
+    let mut fresh = session::Session::new(Arc::clone(&model), pert_pol);
+
+    // 1. Clean state (`altered == false` -> `HeldCosts::altered == None`).
+    assert!(!sess.state().costs().altered());
+    let h_clean = sess.hold();
+
+    // 2. One pivot under `Perturbation::On` leaves altered working costs (`None -> Some`).
+    assert!(matches!(
+        sess.solve(one_pivot).unwrap(),
+        solve::Outcome::Unsolved(solve::Unsolved {
+            cause: solve::Cause::Budget,
+            ..
+        })
+    ));
+    assert!(matches!(
+        fresh.solve(one_pivot).unwrap(),
+        solve::Outcome::Unsolved(solve::Unsolved {
+            cause: solve::Cause::Budget,
+            ..
+        })
+    ));
+    assert!(sess.state().costs().altered());
+    let h_pert_1 = sess.hold();
+
+    // 3. Another pivot still has altered costs (`Some -> Some` in-place vector reuse).
+    assert!(matches!(
+        sess.solve(one_pivot).unwrap(),
+        solve::Outcome::Unsolved(solve::Unsolved {
+            cause: solve::Cause::Budget,
+            ..
+        })
+    ));
+    assert!(matches!(
+        fresh.solve(one_pivot).unwrap(),
+        solve::Outcome::Unsolved(solve::Unsolved {
+            cause: solve::Cause::Budget,
+            ..
+        })
+    ));
+    assert!(sess.state().costs().altered());
+    let h_pert_2 = sess.hold();
+
+    // 4. Resume perturbed hold, drain hold/resume copy debt, and solve to optimality bit-exact
+    // against both an un-held continuation and a single-hold session (proving in-place slot reuse
+    // `None -> Some -> Some` adds zero behavioral or work-unit drift).
+    sess.resume(&h_pert_2).unwrap();
+    assert!(sess.state().costs().altered());
+    let mut drain_clk =
+        clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+    sess.settle_copies(&mut drain_clk);
+
+    let mut fresh_held = session::Session::new(Arc::clone(&model), pert_pol);
+    assert!(matches!(
+        fresh_held.solve(one_pivot).unwrap(),
+        solve::Outcome::Unsolved(solve::Unsolved {
+            cause: solve::Cause::Budget,
+            ..
+        })
+    ));
+    assert!(matches!(
+        fresh_held.solve(one_pivot).unwrap(),
+        solve::Outcome::Unsolved(solve::Unsolved {
+            cause: solve::Cause::Budget,
+            ..
+        })
+    ));
+    let fh = fresh_held.hold();
+    fresh_held.resume(&fh).unwrap();
+    fresh_held.settle_copies(&mut drain_clk);
+
+    let mut sess_clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+    let mut fresh_held_clk =
+        clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+    let sess_opt = sess.solve_with_clock(req, None, &mut sess_clk).unwrap();
+    let fresh_held_opt = fresh_held
+        .solve_with_clock(req, None, &mut fresh_held_clk)
+        .unwrap();
+    let fresh_opt = fresh.solve(req).unwrap();
+
+    match (sess_opt, fresh_held_opt, fresh_opt) {
+        (
+            solve::Outcome::Optimal(s_view),
+            solve::Outcome::Optimal(fh_view),
+            solve::Outcome::Optimal(f_view),
+        ) => {
+            assert_eq!(s_view.objective().to_bits(), fh_view.objective().to_bits());
+            assert_eq!(s_view.objective().to_bits(), f_view.objective().to_bits());
+            let s_safe = s_view.safe().unwrap().unwrap().value();
+            assert_eq!(s_safe, fh_view.safe().unwrap().unwrap().value());
+            assert_eq!(s_safe, f_view.safe().unwrap().unwrap().value());
+            let s_duals: Vec<_> = row_ids
+                .iter()
+                .map(|&r| s_view.dual(r).map(f64::to_bits))
+                .collect();
+            let fh_duals: Vec<_> = row_ids
+                .iter()
+                .map(|&r| fh_view.dual(r).map(f64::to_bits))
+                .collect();
+            let f_duals: Vec<_> = row_ids
+                .iter()
+                .map(|&r| f_view.dual(r).map(f64::to_bits))
+                .collect();
+            assert_eq!(s_duals, fh_duals);
+            assert_eq!(s_duals, f_duals);
+        }
+        (other_s, other_fh, other_f) => {
+            panic!("perturbed solve mismatch: {other_s:?} vs {other_fh:?} vs {other_f:?}")
+        }
+    }
+    assert_eq!(sess.counters().pivots, fresh_held.counters().pivots);
+    assert_eq!(sess.counters().pivots, fresh.counters().pivots);
+    assert_eq!(
+        sess_clk.view().spent_sub_ticks(),
+        fresh_held_clk.view().spent_sub_ticks()
+    );
+    assert!(!sess.state().costs().altered());
+
+    // 5. Overwrite the single hold slot back to unperturbed (`Some -> None` transition) and resume.
+    let h_clean_again = sess.hold();
+    sess.resume(&h_clean_again).unwrap();
+    assert!(!sess.state().costs().altered());
+    let _ = (h_clean, h_pert_1);
 }
