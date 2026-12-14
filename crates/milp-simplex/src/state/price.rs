@@ -114,6 +114,17 @@ impl Price {
         Ok(())
     }
 
+    pub(crate) fn add_dual(
+        &mut self,
+        row: slot::Row,
+        delta: f64,
+    ) -> Result<(), session::InvariantError> {
+        *self.y.get_mut(row).ok_or(session::InvariantError {
+            at: "price::add_dual",
+        })? += delta;
+        Ok(())
+    }
+
     // Takes y = B⁻ᵀc_B and recomputes every d_j from it; returns the largest |d_j| over the
     // basics, which is the dual residual since their reduced costs are zero in exact arithmetic.
     // A NaN residual stays NaN, so the check it feeds fails.
@@ -124,13 +135,31 @@ impl Price {
         costs: &cost::Costs,
         partition: &partition::Partition,
     ) -> Result<f64, session::InvariantError> {
-        let (residual, _) = self.load_with_costs(
+        let (residual, _, _) = self.load_with_costs(
             solved,
             scaling,
             CostSource::Working(costs.working_slice()),
             partition,
+            DotMode::Plain,
         )?;
         Ok(residual)
+    }
+
+    pub(crate) fn load_compensated(
+        &mut self,
+        solved: &scattered::Scattered<slot::Row>,
+        scaling: &scale::Scaling,
+        costs: &cost::Costs,
+        partition: &partition::Partition,
+    ) -> Result<(f64, f64), session::InvariantError> {
+        let (residual, _, max_basic_abs) = self.load_with_costs(
+            solved,
+            scaling,
+            CostSource::Working(costs.working_slice()),
+            partition,
+            DotMode::Compensated,
+        )?;
+        Ok((residual, max_basic_abs))
     }
 
     pub(crate) fn load_phase1(
@@ -140,7 +169,14 @@ impl Price {
         w_basic: &[f64],
         partition: &partition::Partition,
     ) -> Result<(f64, u64), session::InvariantError> {
-        self.load_with_costs(solved, scaling, CostSource::PhaseI(w_basic), partition)
+        let (residual, scanned, _) = self.load_with_costs(
+            solved,
+            scaling,
+            CostSource::PhaseI(w_basic),
+            partition,
+            DotMode::Plain,
+        )?;
+        Ok((residual, scanned))
     }
 
     fn load_with_costs(
@@ -149,7 +185,8 @@ impl Price {
         scaling: &scale::Scaling,
         costs: CostSource<'_>,
         partition: &partition::Partition,
-    ) -> Result<(f64, u64), session::InvariantError> {
+        mode: DotMode,
+    ) -> Result<(f64, u64, f64), session::InvariantError> {
         let missing = session::InvariantError { at: "price::load" };
         self.crossed.clear();
 
@@ -179,21 +216,44 @@ impl Price {
 
         let by_col = scaling.by_column();
         let mut residual: f64 = 0.0;
+        let mut max_basic_abs: f64 = 0.0;
         for col in 0..structurals {
             let line = u32::try_from(col).map_err(|_| missing)?;
             let (col_rows, col_values) = by_col.line_slices(line).ok_or(missing)?;
-            let mut dot = 0.0;
-            for (&row, &value) in col_rows.iter().zip(col_values) {
-                if let Some(&y) = y_values.get(row.slot()) {
-                    dot += value * y;
+            let (dot, abs_dot) = match mode {
+                DotMode::Plain => {
+                    let mut dot = 0.0;
+                    for (&row, &value) in col_rows.iter().zip(col_values) {
+                        if let Some(&y) = y_values.get(row.slot()) {
+                            dot += value * y;
+                        }
+                    }
+                    (dot, 0.0)
                 }
-            }
+                DotMode::Compensated => {
+                    let mut sum = 0.0;
+                    let mut comp = 0.0;
+                    let mut abs_sum = 0.0;
+                    for (&row, &value) in col_rows.iter().zip(col_values) {
+                        if let Some(&y) = y_values.get(row.slot()) {
+                            let prod = value * y;
+                            neumaier_step(&mut sum, &mut comp, prod);
+                            abs_sum += prod.abs();
+                        }
+                    }
+                    (sum + comp, abs_sum)
+                }
+            };
             let slot_col = u32::try_from(col).map_err(|_| missing)?;
             let side = *sides.get(col).ok_or(missing)?;
             let cost = costs.cost_of(slot::Var::from_slot(slot_col), side, partition)?;
             let d = cost - dot;
             let reduced = d_values.get_mut(col).ok_or(missing)?;
             if side == 0 {
+                let col_scale = cost.abs() + abs_dot;
+                if col_scale.is_nan() || col_scale > max_basic_abs {
+                    max_basic_abs = col_scale;
+                }
                 if d.is_nan() || d.abs() > residual {
                     residual = d.abs();
                 }
@@ -205,12 +265,17 @@ impl Price {
         for row in 0..rows {
             let slot = structurals.saturating_add(row);
             let slot_var = u32::try_from(slot).map_err(|_| missing)?;
-            let dot = -*y_values.get(row).ok_or(missing)?;
+            let y = *y_values.get(row).ok_or(missing)?;
+            let dot = -y;
             let side = *sides.get(slot).ok_or(missing)?;
             let cost = costs.cost_of(slot::Var::from_slot(slot_var), side, partition)?;
             let d = cost - dot;
             let reduced = d_values.get_mut(slot).ok_or(missing)?;
             if side == 0 {
+                let row_scale = cost.abs() + y.abs();
+                if row_scale.is_nan() || row_scale > max_basic_abs {
+                    max_basic_abs = row_scale;
+                }
                 if d.is_nan() || d.abs() > residual {
                     residual = d.abs();
                 }
@@ -221,7 +286,7 @@ impl Price {
         }
         let scanned =
             u64::try_from(total_vars.saturating_add(by_col.nonzeros())).unwrap_or(u64::MAX);
-        Ok((residual, scanned))
+        Ok((residual, scanned, max_basic_abs))
     }
 
     // The dual step y += θρ_r with d_j −= θα_rj over the nonbasic entries of the pivot row. The
@@ -672,6 +737,22 @@ impl Price {
         };
         Ok(infeasible && !domain.fixed(var)?)
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DotMode {
+    Plain,
+    Compensated,
+}
+
+fn neumaier_step(sum: &mut f64, comp: &mut f64, value: f64) {
+    let next = *sum + value;
+    if sum.abs() >= value.abs() {
+        *comp += (*sum - next) + value;
+    } else {
+        *comp += (value - next) + *sum;
+    }
+    *sum = next;
 }
 
 #[derive(Clone, Copy)]

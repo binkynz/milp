@@ -498,7 +498,7 @@ impl Basis {
                                 env.state,
                                 self.tolerances.acceptance.residual,
                             )?;
-                            let dual = self.maintenance.recompute.duals(
+                            let dual = self.maintenance.recompute.refine_duals(
                                 &mut self.inverse,
                                 env.scaling,
                                 env.state,
@@ -513,7 +513,7 @@ impl Basis {
                             let refined_health = maintenance::Health::of(refined.and(dual), solve);
                             #[cfg(test)]
                             let refined_health = self.inverse.health(refined_health);
-                            if refined_health == maintenance::Health::Clean {
+                            if !matches!(refined_health, maintenance::Health::Residual) {
                                 return Ok(Verified::Trusted(moved));
                             }
                         }

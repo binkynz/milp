@@ -333,10 +333,12 @@ mod tests {
     use std::sync::Arc;
 
     use super as maintenance;
-    use crate::basis::recovery;
+    use crate::basis::{inverse, recompute, recovery};
     use crate::index::Key as _;
-    use crate::slot;
+    use crate::model::{builder, column, fixture, row};
+    use crate::sparse::scattered;
     use crate::state::partition;
+    use crate::{policy, scale, slot, state};
 
     #[test]
     fn save_reuses_unique_snapshot_and_isolates_shared_hold() {
@@ -381,5 +383,149 @@ mod tests {
         };
         assert_ne!(ptr_reused, ptr_fresh);
         assert_ne!(fb, held);
+    }
+
+    #[test]
+    fn neumaier_rhs_preserves_unit_term_alongside_steered_magnitude() {
+        // Row: x0 + x1 + x2 - s = 0 with x0, x2 near +-2^53 and x1 in [3, 10].
+        // After wide column/row scaling (x0, x2 ~ 2^45 in row equation vs x1 = 3 * 2^-8),
+        // plain f64 summation loses 3 * 2^-8 below 2^45's ULP (2^-7), while Neumaier
+        // compensated summation preserves the exact model slack s = 3.0.
+        let big = (1_i64 << 53) - 100;
+        let mut b = builder::Builder::new();
+        let x0 = b
+            .column(column::Bounds::new(big, big + 100).unwrap())
+            .unwrap();
+        let x1 = b.column(column::Bounds::new(3, 10).unwrap()).unwrap();
+        let x2 = b
+            .column(column::Bounds::new(-big, -big + 100).unwrap())
+            .unwrap();
+        b.row(
+            fixture::terms([(x0, 1), (x1, 1), (x2, 1)]),
+            row::Range::AtLeast(-100),
+        )
+        .unwrap();
+        let (b, _) = b.objective(fixture::terms([(x1, 1)])).unwrap();
+        let model = b.build();
+        let scaling = scale::Scaling::new(&model);
+        let mut state = state::State::slack(&model, &scaling);
+        let mut inverse = inverse::Inverse::new(&scaling, policy::SimplexPolicy::default());
+        inverse.refactor(&mut state, &scaling, None).unwrap();
+
+        let mut recompute = recompute::Recompute::new(model.rows());
+        recompute
+            .primal(&mut inverse, &scaling, &mut state)
+            .unwrap();
+        let row0 = slot::Row::from_slot(0);
+        let s_var = scaling.logical_of(row0).unwrap();
+        let s_model = state.primal().value(s_var).unwrap()
+            * scale::Scaling::power(scaling.exponent(row0).unwrap());
+        assert!(
+            (s_model - 3.0).abs() < 1e-6,
+            "expected compensated basic slack == 3.0, got {s_model}"
+        );
+        assert_eq!(
+            recompute.primal_residual(&scaling, &state, 1e-9).unwrap(),
+            maintenance::Residual::Within
+        );
+    }
+
+    #[test]
+    fn refine_primals_recovers_sub_zero_threshold_violation_on_near_zero_basic() {
+        let mut b = builder::Builder::new();
+        let x0 = b.column(column::Bounds::new(0, 1000).unwrap()).unwrap();
+        let x1 = b.column(column::Bounds::new(0, 1000).unwrap()).unwrap();
+        let r0 = b
+            .row(fixture::terms([(x0, 1), (x1, 1)]), row::Range::AtLeast(0))
+            .unwrap();
+        let (b, _) = b.objective(fixture::terms([(x0, 1), (x1, 1)])).unwrap();
+        let model = b.build();
+        let scaling = scale::Scaling::new(&model);
+        let mut state = state::State::slack(&model, &scaling);
+        let mut inverse = inverse::Inverse::new(&scaling, policy::SimplexPolicy::default());
+        inverse.refactor(&mut state, &scaling, None).unwrap();
+
+        let row0: slot::Row = r0.into();
+        let s_var = scaling.logical_of(row0).unwrap();
+        let x0_var: slot::Var = x0.into();
+        let x1_var: slot::Var = x1.into();
+        state.primal_mut().set(x0_var, 1.0 - 1.0e-15).unwrap();
+        state.primal_mut().set(x1_var, -1.0).unwrap();
+        state.primal_mut().set(s_var, 0.0).unwrap();
+
+        let mut recompute = recompute::Recompute::new(model.rows());
+        recompute
+            .refine_primals(&mut inverse, &scaling, &mut state)
+            .unwrap();
+        let refined = state.primal().value(s_var).unwrap();
+        assert!(
+            refined < -5.0e-16,
+            "power-of-2 scaled refine_primals must recover sub-1e-14 residual onto near-zero basic var, got {refined:.3e}"
+        );
+    }
+
+    #[test]
+    fn refine_duals_recovers_compensated_residual_when_ill_conditioned() {
+        // B has an upper-right link (1000) between two [[1000, 999], [999, 998]] blocks (det = -1).
+        // Every coefficient is <= 1000, yet |y| reaches ~1e10 and |a_ij * y_i| reaches ~1e13.
+        let mut b = builder::Builder::new();
+        let x0 = b.column(column::Bounds::new(0, 10).unwrap()).unwrap();
+        let x1 = b.column(column::Bounds::new(0, 10).unwrap()).unwrap();
+        let x2 = b.column(column::Bounds::new(0, 10).unwrap()).unwrap();
+        let x3 = b.column(column::Bounds::new(0, 10).unwrap()).unwrap();
+        let r0 = b
+            .row(
+                fixture::terms([(x0, 1000), (x1, 999), (x2, 1000)]),
+                row::Range::Equal(1),
+            )
+            .unwrap();
+        let r1 = b
+            .row(fixture::terms([(x0, 999), (x1, 998)]), row::Range::Equal(1))
+            .unwrap();
+        let r2 = b
+            .row(
+                fixture::terms([(x2, 1000), (x3, 999)]),
+                row::Range::Equal(1),
+            )
+            .unwrap();
+        let r3 = b
+            .row(fixture::terms([(x2, 999), (x3, 998)]), row::Range::Equal(1))
+            .unwrap();
+        let (b, _) = b.objective(fixture::terms([(x0, 1)])).unwrap();
+        let model = b.build();
+        let scaling = scale::Scaling::new(&model);
+        let mut state = state::State::slack(&model, &scaling);
+        let rows = [r0, r1, r2, r3];
+        let vars = [x0, x1, x2, x3];
+        let mut p = state.partition().clone();
+        for (row, var) in rows.into_iter().zip(vars) {
+            let row: slot::Row = row.into();
+            p.exchange(
+                slot::Position::from_slot(row.slot() as u32),
+                var.into(),
+                partition::Status::Lower,
+            )
+            .unwrap();
+        }
+        state.placement().restore(p).unwrap();
+        let mut inverse = inverse::Inverse::new(&scaling, policy::SimplexPolicy::default());
+        inverse.refactor(&mut state, &scaling, None).unwrap();
+
+        // Seed an imprecise dual vector so dual residual initially fails, then confirm
+        // `refine_duals` restores dual feasibility within the quantization-aware limit.
+        let mut wrong_y = scattered::Scattered::new(model.rows());
+        for (idx, row) in rows.into_iter().enumerate() {
+            wrong_y
+                .add(row.into(), (idx as f64) * 1.0, scattered::Mode::Sparse)
+                .unwrap();
+        }
+        let initial_res = state.load_duals(&wrong_y, &scaling).unwrap();
+        assert!(initial_res > 0.1, "expected nonzero initial dual residual");
+
+        let mut recompute = recompute::Recompute::new(model.rows());
+        let refined = recompute
+            .refine_duals(&mut inverse, &scaling, &mut state, 1e-9)
+            .unwrap();
+        assert_eq!(refined, maintenance::Residual::Within);
     }
 }

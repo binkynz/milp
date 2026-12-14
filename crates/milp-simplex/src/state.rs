@@ -532,6 +532,15 @@ impl State {
             .load(solved, scaling, &self.costs, &self.partition)
     }
 
+    pub(crate) fn load_duals_compensated(
+        &mut self,
+        solved: &scattered::Scattered<slot::Row>,
+        scaling: &scale::Scaling,
+    ) -> Result<(f64, f64), session::InvariantError> {
+        self.price
+            .load_compensated(solved, scaling, &self.costs, &self.partition)
+    }
+
     pub(crate) fn load_phase1_duals(
         &mut self,
         solved: &scattered::Scattered<slot::Row>,
@@ -548,6 +557,14 @@ impl State {
         value: f64,
     ) -> Result<(), session::InvariantError> {
         self.price.set_reduced(var, value)
+    }
+
+    pub(crate) fn add_dual(
+        &mut self,
+        row: slot::Row,
+        delta: f64,
+    ) -> Result<(), session::InvariantError> {
+        self.price.add_dual(row, delta)
     }
 
     pub(crate) fn perturb(
