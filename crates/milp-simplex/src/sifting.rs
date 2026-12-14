@@ -831,7 +831,14 @@ impl Sifting {
                     dual.begin(basis, rem, env.cutoff);
                     self.dual_state = EngineRunState::Begun;
                 }
-                match dual.start(basis, state, env.scaling, env.counters, env.cancel, clock)? {
+                match dual.start_resumable(
+                    basis,
+                    state,
+                    env.scaling,
+                    env.counters,
+                    env.cancel,
+                    clock,
+                )? {
                     dual::StartOutcome::Started => {
                         self.stage =
                             SiftStage::DirectPolish(PolishMode::Dual(DualPolishStage::Iterate));

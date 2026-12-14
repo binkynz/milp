@@ -64,6 +64,14 @@ pub(crate) enum StartOutcome {
     Cancelled,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BudgetTrust {
+    /// Standard Dual behavior: distrust the basis whenever `start()` stops on frame expiry.
+    DistrustOnExpiry,
+    /// Resumable sifting-polish behavior: preserve `Standing::Priced` across fine chunk yields.
+    PreservePricedOnExpiry,
+}
+
 // The bounded dual simplex of one solve, from its dual feasible start to a verified optimum, a
 // candidate ray, or a reason to stop.
 #[derive(Clone, Debug, PartialEq)]
@@ -285,6 +293,43 @@ impl Dual {
         cancel: Option<&AtomicBool>,
         clock: &mut clock::DetClock,
     ) -> Result<StartOutcome, crate::session::InvariantError> {
+        self.start_inner(
+            (basis, state),
+            (scaling, counters),
+            cancel,
+            clock,
+            BudgetTrust::DistrustOnExpiry,
+        )
+    }
+
+    /// Starts dual simplex while preserving completed pricing standing across fine chunk yields
+    /// (used by [`sifting::Sifting`](crate::sifting::Sifting) direct dual polish).
+    pub(crate) fn start_resumable(
+        &mut self,
+        basis: &mut shared_basis::Basis,
+        state: &mut state::State,
+        scaling: &scale::Scaling,
+        counters: &mut counter::Counters,
+        cancel: Option<&AtomicBool>,
+        clock: &mut clock::DetClock,
+    ) -> Result<StartOutcome, crate::session::InvariantError> {
+        self.start_inner(
+            (basis, state),
+            (scaling, counters),
+            cancel,
+            clock,
+            BudgetTrust::PreservePricedOnExpiry,
+        )
+    }
+
+    fn start_inner(
+        &mut self,
+        (basis, state): (&mut shared_basis::Basis, &mut state::State),
+        (scaling, counters): (&scale::Scaling, &mut counter::Counters),
+        cancel: Option<&AtomicBool>,
+        clock: &mut clock::DetClock,
+        budget_trust: BudgetTrust,
+    ) -> Result<StartOutcome, crate::session::InvariantError> {
         self.settle_copied(clock);
         if cancelled(cancel) {
             return Ok(StartOutcome::Cancelled);
@@ -335,11 +380,16 @@ impl Dual {
         if !priced && !fresh_objective {
             state.restore_costs();
             basis.reprice(state, scaling)?;
-            basis.priced();
+            if budget_trust == BudgetTrust::PreservePricedOnExpiry {
+                basis.priced();
+            }
             self.flush_touched_to_clock(basis, clock);
             let _ = self.step.budget.poll_clock(clock);
             if clock.is_frame_expired() {
-                if check != maintenance::Check::Every || state.costs().altered() {
+                if budget_trust == BudgetTrust::DistrustOnExpiry
+                    || check != maintenance::Check::Every
+                    || state.costs().altered()
+                {
                     basis.distrust();
                 }
                 return Ok(StartOutcome::Budget);
@@ -394,7 +444,10 @@ impl Dual {
         self.flush_touched_to_clock(basis, clock);
         let _ = self.step.budget.poll_clock(clock);
         if clock.is_frame_expired() {
-            if check != maintenance::Check::Every || state.costs().altered() {
+            if budget_trust == BudgetTrust::DistrustOnExpiry
+                || check != maintenance::Check::Every
+                || state.costs().altered()
+            {
                 basis.distrust();
             }
             return Ok(StartOutcome::Budget);

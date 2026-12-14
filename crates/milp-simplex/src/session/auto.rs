@@ -172,7 +172,8 @@ impl ColdSiftShape {
         } else {
             dual_viol_weight
         };
-        let phase1_weight = primal_mode_weight * p_frac;
+        let p_sq = p_frac * p_frac;
+        let phase1_weight = primal_mode_weight * (p_sq / (p_sq + 0.12 * 0.12));
         let primal_sub_penalty = 1.0 + 2.2 * dual_viol_weight.max(phase1_weight);
         let lu_sub = self.lu_op + phase1_weight * self.lu_primal_extra;
         let piv_sift = piv_dir
