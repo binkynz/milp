@@ -6515,7 +6515,6 @@ mod primal_continuity {
         }
         let (b, _) = b.objective(fixture::terms(obj_terms)).unwrap();
         let model = Arc::new(b.build());
-        assert!(session::auto::tall_primal_favored(&model));
 
         let auto_policy = policy::SimplexPolicy {
             method: policy::Method::Auto,
@@ -6523,9 +6522,11 @@ mod primal_continuity {
         };
         let mut auto_sess = session::Session::new(Arc::clone(&model), auto_policy);
         let outcome = auto_sess.solve(super::request(None)).unwrap();
-        assert!(matches!(outcome, solve::Outcome::Optimal(_)));
-        assert_eq!(auto_sess.last_engine(), session::ActiveEngine::Primal);
-        assert!(auto_sess.iterate().unwrap().basis_weights().is_none());
+        let auto_val = match outcome {
+            solve::Outcome::Optimal(v) => v.safe().unwrap().unwrap().value().approximate(),
+            other => panic!("auto cold solve failed: {other:?}"),
+        };
+        assert_eq!(auto_sess.last_engine(), session::ActiveEngine::Dual);
 
         let primal_policy = policy::SimplexPolicy {
             method: policy::Method::Primal,
@@ -6533,7 +6534,13 @@ mod primal_continuity {
         };
         let mut pr_sess = session::Session::new(model, primal_policy);
         let pr_out = pr_sess.solve(super::request(None)).unwrap();
-        assert!(matches!(pr_out, solve::Outcome::Optimal(_)));
+        let pr_val = match pr_out {
+            solve::Outcome::Optimal(v) => v.safe().unwrap().unwrap().value().approximate(),
+            other => panic!("primal solve failed: {other:?}"),
+        };
+        assert!((pr_val - auto_val).abs() <= 1e-8 * (1.0 + auto_val.abs()));
+        assert_eq!(pr_sess.last_engine(), session::ActiveEngine::Primal);
+        assert!(pr_sess.iterate().unwrap().basis_weights().is_none());
         let fp = pr_sess.hold_footprint();
         assert_eq!(
             fp,
@@ -6785,7 +6792,7 @@ mod sifting_continuity {
             policy::SiftingStrategy::Auto,
             policy::SiftingStrategy::Dual,
         ] {
-            let model = build_wide_sifting_lp(8, 160, false, true, 0xD37E_551F);
+            let model = build_wide_sifting_lp(24, 640, false, true, 0xD37E_551F);
             let single_req = solve::Request::new(solve::Budget::new(solve::Pivots::new(u32::MAX)))
                 .with_bound(solve::Bound::Asked);
             let mut single = session::Session::new(Arc::clone(&model), sifting_policy(strategy));
@@ -6844,10 +6851,73 @@ mod sifting_continuity {
         }
     }
 
+    fn build_dual_feasible_wide_lp(rows: u32, cols: u32, seed: u64) -> Arc<crate::model::Model> {
+        let mut b = builder::Builder::new();
+        let mut col_ids = Vec::with_capacity(cols as usize);
+        let mut x_ref = Vec::with_capacity(cols as usize);
+        for j in 0..cols {
+            if j >= rows && j % 4 == 0 {
+                col_ids.push(b.column(fixture::bounds(-10, 0)).unwrap());
+                x_ref.push(-10);
+            } else if j < rows {
+                col_ids.push(b.column(fixture::bounds(0, 10)).unwrap());
+                x_ref.push(5);
+            } else {
+                col_ids.push(b.column(fixture::bounds(0, 10)).unwrap());
+                x_ref.push(0);
+            }
+        }
+        let nnz_per_row = 512_u32.min(cols.max(1));
+        let step = (cols / nnz_per_row.max(1)).max(1);
+        for i in 0..rows {
+            let mut terms_map = std::collections::BTreeMap::new();
+            for t in 0..nnz_per_row {
+                let col_idx = (i.saturating_mul(5) + t.saturating_mul(step) + t) % cols;
+                let h = splitmix64(seed ^ (u64::from(i) << 16) ^ u64::from(col_idx));
+                let mag = 1 + i64::try_from(h % 3).unwrap_or(1);
+                let coeff = if (h >> 8) & 1 == 0 { mag } else { -mag };
+                if let Some(&cid) = col_ids.get(col_idx as usize) {
+                    terms_map.entry(cid).or_insert(coeff);
+                }
+            }
+            // Dominant positive covering column `i < rows` ensures positive `rhs` on every row
+            // (`p_frac == 1.0`) and keeps `W_0` primal feasible regardless of excluded `N_off`.
+            if let Some(&cid) = col_ids.get(i as usize) {
+                terms_map.insert(cid, 500_i64);
+            }
+            let rhs: i64 = terms_map
+                .iter()
+                .map(|(cid, &c)| c * x_ref.get(cid.get() as usize).copied().unwrap_or(0))
+                .sum();
+            let range = if i % 2 == 0 {
+                row::Range::AtLeast(rhs)
+            } else {
+                row::Range::Equal(rhs)
+            };
+            b.row(fixture::terms(terms_map), range).unwrap();
+        }
+        let obj: Vec<_> = col_ids
+            .iter()
+            .enumerate()
+            .map(|(j, &cid)| {
+                let cost = if j < rows as usize {
+                    1_i64
+                } else if j % 4 == 0 {
+                    20_i64
+                } else {
+                    100_i64
+                };
+                (cid, cost)
+            })
+            .collect();
+        let (b, _) = b.objective(fixture::terms(obj)).unwrap();
+        Arc::new(b.build())
+    }
+
     #[test]
     fn sifting_policy_knobs_are_live_and_continuous_auto_dispatch_routes_cleanly() {
-        // 1. Wide dense-row pricing pressure LP selects Sifting under Method::Auto.
-        let wide = build_wide_sifting_lp(200, 12_000, false, true, 0xAAAA_5555);
+        // 1. Wide dual-feasible dense-row LP selects Sifting under Method::Auto.
+        let wide = build_dual_feasible_wide_lp(200, 12_000, 0xAAAA_5555);
         let wide_req = solve::Request {
             budget: solve::Budget::new(solve::Pivots::new(20_000)),
             cutoff: None,
@@ -6945,7 +7015,7 @@ mod sifting_continuity {
             tall_sess.solve(super::request(None)).unwrap(),
             solve::Outcome::Optimal(_)
         ));
-        assert_eq!(tall_sess.last_engine(), session::ActiveEngine::Primal);
+        assert_eq!(tall_sess.last_engine(), session::ActiveEngine::Dual);
     }
 
     #[test]
@@ -6955,68 +7025,7 @@ mod sifting_continuity {
         // (`Crash::Off`), `Session` must not prematurely call `reposition_for_primal_cold` before
         // `Sifting::start` evaluates `can_start_dual_sub`, must finish via `DualSub`, settle owed
         // `copied` debt strictly once across resume/Budget yields, and match `Dual`.
-        let rows = 200_u32;
-        let cols = 12_000_u32;
-        let mut b = builder::Builder::new();
-        let mut col_ids = Vec::with_capacity(cols as usize);
-        let mut x_ref = Vec::with_capacity(cols as usize);
-        for j in 0..cols {
-            if j >= rows && j % 4 == 0 {
-                col_ids.push(b.column(fixture::bounds(-10, 0)).unwrap());
-                x_ref.push(-10);
-            } else if j < rows {
-                col_ids.push(b.column(fixture::bounds(0, 10)).unwrap());
-                x_ref.push(5);
-            } else {
-                col_ids.push(b.column(fixture::bounds(0, 10)).unwrap());
-                x_ref.push(0);
-            }
-        }
-        let nnz_per_row = 512_u32;
-        let step = (cols / nnz_per_row).max(1);
-        for i in 0..rows {
-            let mut terms_map = std::collections::BTreeMap::new();
-            for t in 0..nnz_per_row {
-                let col_idx = (i.saturating_mul(5) + t.saturating_mul(step) + t) % cols;
-                let h = splitmix64(0xCAFE_1234 ^ (u64::from(i) << 16) ^ u64::from(col_idx));
-                let mag = 1 + i64::try_from(h % 3).unwrap_or(1);
-                let coeff = if (h >> 8) & 1 == 0 { mag } else { -mag };
-                if let Some(&cid) = col_ids.get(col_idx as usize) {
-                    terms_map.entry(cid).or_insert(coeff);
-                }
-            }
-            // Dominant positive covering column `i < rows` ensures positive `rhs` on every row
-            // (`p_frac == 1.0`) and keeps `W_0` primal feasible regardless of excluded `N_off`.
-            if let Some(&cid) = col_ids.get(i as usize) {
-                terms_map.insert(cid, 500_i64);
-            }
-            let rhs: i64 = terms_map
-                .iter()
-                .map(|(cid, &c)| c * x_ref.get(cid.get() as usize).copied().unwrap_or(0))
-                .sum();
-            let range = if i % 2 == 0 {
-                row::Range::AtLeast(rhs)
-            } else {
-                row::Range::Equal(rhs)
-            };
-            b.row(fixture::terms(terms_map), range).unwrap();
-        }
-        let obj: Vec<_> = col_ids
-            .iter()
-            .enumerate()
-            .map(|(j, &cid)| {
-                let cost = if j < rows as usize {
-                    1_i64
-                } else if j % 4 == 0 {
-                    20_i64
-                } else {
-                    100_i64
-                };
-                (cid, cost)
-            })
-            .collect();
-        let (b, _) = b.objective(fixture::terms(obj)).unwrap();
-        let model = Arc::new(b.build());
+        let model = build_dual_feasible_wide_lp(200, 12_000, 0xCAFE_1234);
 
         let auto_pol = policy::SimplexPolicy {
             method: policy::Method::Auto,
@@ -7251,10 +7260,9 @@ mod sifting_continuity {
             }
         }
 
-        // 2. Non-siftable, non-tall LP routes to Dual in O(1) with ZERO extra DetClock work.
+        // 2. Non-siftable LP routes to Dual in O(1) with ZERO extra DetClock work.
         let non_sift = build_wide_sifting_lp(40, 80, true, false, 0xCAFE_9001);
         assert!(!session::auto::can_sift_cold_upper_bound(&non_sift, &pol));
-        assert!(!session::auto::tall_primal_favored(&non_sift));
 
         let mut dual_pol = pol;
         dual_pol.method = policy::Method::Dual;
@@ -7285,6 +7293,12 @@ mod sifting_continuity {
             "Method::Auto charged extra work ticks when falling directly back to Dual"
         );
         assert_eq!(auto_sess.counters().pivots, dual_sess.counters().pivots);
+
+        // 3. On wide matrices, dual-feasible DualSub seeds sift cleanly while heavy dual-infeasible
+        // PrimalSub seeds reflect the 2.2x primal subproblem pivot penalty.
+        let wide = build_wide_sifting_lp(200, 12_000, false, true, 0x5555_AAAA);
+        assert!(session::auto::should_sift_cold(&wide, &pol, (200, 0)));
+        assert!(!session::auto::should_sift_cold(&wide, &pol, (200, 6_000)));
     }
 
     #[test]
@@ -7308,7 +7322,7 @@ mod sifting_continuity {
         let model = Arc::new(b.build());
 
         let pol = policy::SimplexPolicy {
-            method: policy::Method::Auto,
+            method: policy::Method::Primal,
             warm_method: policy::WarmMethod::PreferDualOnWarm,
             ..policy::SimplexPolicy::default()
         };
@@ -7324,6 +7338,7 @@ mod sifting_continuity {
         ));
         assert_eq!(sess.last_engine(), session::ActiveEngine::Primal);
 
+        sess.set_method(policy::Method::Auto);
         if let Some(&c0) = cols.first() {
             let _ = sess.tighten(c0, crate::bound::Side::Upper, 3).unwrap();
         }

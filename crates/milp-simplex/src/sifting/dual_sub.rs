@@ -196,8 +196,9 @@ pub(crate) enum DualSubOutcome {
     Yielded { reason: YieldReason },
     /// Current `W_k` subproblem solved to dual & primal optimality; parent `state.price().y()` updated.
     SubOptimal,
-    /// Bound-flip explosion, infeasibility, range overflow, or numerical guard triggered fallback.
-    FallbackToPrimal,
+    /// Bound-flip explosion, infeasibility, range overflow, or numerical guard triggered diversion
+    /// to direct dual simplex.
+    DivertToDirectDual,
 }
 
 /// Persistent Dual simplex subproblem state over working set `W_k`.
@@ -482,7 +483,7 @@ impl DualSub {
     ) -> Result<DualSubOutcome, session::InvariantError> {
         let rows = parent_model.rows();
         let Some(ref mut sess) = self.sub_session else {
-            return Ok(DualSubOutcome::FallbackToPrimal);
+            return Ok(DualSubOutcome::DivertToDirectDual);
         };
 
         let before = sess.counters();
@@ -514,7 +515,7 @@ impl DualSub {
             .max(512);
         if self.cum_flips > flip_cap {
             self.sub_session = None;
-            return Ok(DualSubOutcome::FallbackToPrimal);
+            return Ok(DualSubOutcome::DivertToDirectDual);
         }
 
         match outcome_tag {
@@ -531,7 +532,7 @@ impl DualSub {
             }
             _ => {
                 self.sub_session = None;
-                Ok(DualSubOutcome::FallbackToPrimal)
+                Ok(DualSubOutcome::DivertToDirectDual)
             }
         }
     }

@@ -155,7 +155,11 @@ impl ColdSiftShape {
         let est_work_direct = (piv_dir * (self.lu_op + self.price_dir)) / self.s_scan;
 
         let sift_d0_pen = 1.0 / dual_easy;
-        let piv_sift = piv_dir * sift_d0_pen * (1.0 + 0.10 * self.ln_rw + 2.5 * p_frac / self.r_w);
+        let primal_sub_penalty = 1.0 + 2.2 * dual_viol_weight;
+        let piv_sift = piv_dir
+            * sift_d0_pen
+            * primal_sub_penalty
+            * (1.0 + 0.10 * self.ln_rw + 2.5 * p_frac / self.r_w);
         let est_work_sub = (piv_sift * (self.lu_op + self.sub_price)) / self.s_scan;
         let est_work_sift = self.r_out + est_work_sub;
         let denom = settings.sifting.setup_overhead + est_work_sift;
@@ -249,12 +253,11 @@ fn select_cold(
     settings: &policy::SimplexPolicy,
     clock: &mut clock::DetClock,
 ) -> session::ActiveEngine {
-    let sift_shape = ColdSiftShape::from_model(model, settings)
-        .filter(|shape| shape.exceeds_break_even_upper_bound(settings));
-    let may_primal = tall_primal_favored(model);
-    if sift_shape.is_none() && !may_primal {
+    let Some(sift_shape) = ColdSiftShape::from_model(model, settings)
+        .filter(|shape| shape.exceeds_break_even_upper_bound(settings))
+    else {
         return session::ActiveEngine::Dual;
-    }
+    };
 
     let rows = model.rows();
     let cols = model.columns();
@@ -302,13 +305,11 @@ fn select_cold(
         u64::from(rows).saturating_add(u64::from(cols)),
     );
 
-    if sift_shape.is_some_and(|shape| shape.should_sift(settings, (init_primal, init_dual))) {
-        return session::ActiveEngine::Sifting;
+    if sift_shape.should_sift(settings, (init_primal, init_dual)) {
+        session::ActiveEngine::Sifting
+    } else {
+        session::ActiveEngine::Dual
     }
-    if may_primal && init_primal == 0 && init_dual > 0 {
-        return session::ActiveEngine::Primal;
-    }
-    session::ActiveEngine::Dual
 }
 
 #[cfg(test)]
@@ -331,20 +332,4 @@ pub(crate) fn should_sift_cold(
 ) -> bool {
     ColdSiftShape::from_model(model, settings)
         .is_some_and(|shape| shape.should_sift(settings, counts))
-}
-
-/// Evaluates continuously whether a tall matrix structure favors cold Primal simplex when initially
-/// primal-feasible, without any dimension cliff or `Scan` work cost when rejected.
-pub(crate) fn tall_primal_favored(model: &model::Model) -> bool {
-    if model.rows() == 0 || model.columns() == 0 {
-        return false;
-    }
-    let rows = f64::from(model.rows()) + 1.0;
-    let cols = f64::from(model.columns()) + 1.0;
-    let avg_col = (model.nonzeros() as f64 / cols).max(1.0);
-    let b_nnz = rows * avg_col;
-    let aspect = cols / rows;
-    let primal_cost = 2.5 * aspect * aspect * (1.0 + b_nnz / 800.0);
-    let dual_cost = 1.0 + 1.0 / aspect;
-    primal_cost < dual_cost
 }
