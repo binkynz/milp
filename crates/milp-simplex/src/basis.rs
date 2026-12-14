@@ -18,7 +18,6 @@ use crate::counter::{self, diagnostics as counter_diag};
 use crate::factor::{self, policy as factor_policy, route};
 #[cfg(any(test, debug_assertions))]
 use crate::index;
-#[cfg(any(test, debug_assertions))]
 use crate::sparse::scattered;
 use crate::state::primal;
 use crate::{policy, scale, session, slot, solve, state};
@@ -235,6 +234,17 @@ impl Basis {
         Ok(true)
     }
 
+    pub(crate) fn recompute_primals(
+        &mut self,
+        scaling: &scale::Scaling,
+        state: &mut state::State,
+    ) -> Result<(), session::InvariantError> {
+        state.lose_moved();
+        self.maintenance
+            .recompute
+            .primal(&mut self.inverse, scaling, state)
+    }
+
     pub(crate) fn restore_carried(
         &mut self,
         state: &mut state::State,
@@ -326,6 +336,30 @@ impl Basis {
             env,
             pricing,
             budget,
+            maintenance::NonbasicAdjust::FlipDualInfeasible,
+        )?;
+        if verified != Verified::Carried {
+            pricing.invalidate();
+        }
+        self.maintenance.trust.verified(verified);
+        Ok(verified)
+    }
+
+    /// Re-verifies primal/dual residuals and LU solve error for primal simplex without flipping
+    /// nonbasic bound assignments.
+    pub(crate) fn verify_primal(
+        &mut self,
+        env: VerifyEnv<'_>,
+        pricing: &mut impl BasisPricing,
+        budget: &mut Budget,
+        reason: factor_policy::Reason,
+    ) -> Result<Verified, session::InvariantError> {
+        let verified = self.run_verification(
+            Attempt::first(reason, self.maintenance.trust.check()),
+            env,
+            pricing,
+            budget,
+            maintenance::NonbasicAdjust::Preserve,
         )?;
         if verified != Verified::Carried {
             pricing.invalidate();
@@ -341,7 +375,13 @@ impl Basis {
         budget: &mut Budget,
         reason: factor_policy::Reason,
     ) -> Result<Verified, session::InvariantError> {
-        let verified = self.run_verification(Attempt::CurrentDual(reason), env, pricing, budget)?;
+        let verified = self.run_verification(
+            Attempt::CurrentDual(reason),
+            env,
+            pricing,
+            budget,
+            maintenance::NonbasicAdjust::FlipDualInfeasible,
+        )?;
         self.maintenance.trust.verified(verified);
         Ok(verified)
     }
@@ -352,6 +392,7 @@ impl Basis {
         env: VerifyEnv<'_>,
         pricing: &mut impl BasisPricing,
         budget: &mut Budget,
+        adjust: maintenance::NonbasicAdjust,
     ) -> Result<Verified, session::InvariantError> {
         let mut moved = Moved::Kept;
         self.inverse.settle();
@@ -393,7 +434,7 @@ impl Basis {
                 });
             }
 
-            let (health, flipped) = self.health(attempt, moved, env.state, env.scaling)?;
+            let (health, flipped) = self.health(attempt, moved, env.state, env.scaling, adjust)?;
             if flipped > 0 || matches!(attempt, Attempt::Refactored(_) | Attempt::Rechecked(_)) {
                 pricing.invalidate();
             }
@@ -436,6 +477,7 @@ impl Basis {
         moved: Moved,
         state: &mut state::State,
         scaling: &scale::Scaling,
+        adjust: maintenance::NonbasicAdjust,
     ) -> Result<(maintenance::Health, u32), session::InvariantError> {
         let clean_routine = moved == Moved::Refactored
             && matches!(
@@ -464,12 +506,26 @@ impl Basis {
             Attempt::CurrentDual(_) => {
                 recompute.check_duals(&mut self.inverse, scaling, state, &self.tolerances)?
             }
-            Attempt::Refactored(_) if clean_routine => (
-                recompute.check_routine(&mut self.inverse, scaling, state, &self.tolerances)?,
-                0,
-            ),
+            Attempt::Refactored(_)
+                if clean_routine && adjust == maintenance::NonbasicAdjust::FlipDualInfeasible =>
+            {
+                (
+                    recompute.check_routine(&mut self.inverse, scaling, state, &self.tolerances)?,
+                    0,
+                )
+            }
             Attempt::Current(_) | Attempt::Refactored(_) | Attempt::Rechecked(_) => (
-                recompute.check(&mut self.inverse, scaling, state, &self.tolerances)?,
+                match adjust {
+                    maintenance::NonbasicAdjust::FlipDualInfeasible => {
+                        recompute.check(&mut self.inverse, scaling, state, &self.tolerances)?
+                    }
+                    maintenance::NonbasicAdjust::Preserve => recompute.check_preserving_bounds(
+                        &mut self.inverse,
+                        scaling,
+                        state,
+                        &self.tolerances,
+                    )?,
+                },
                 0,
             ),
         };
@@ -510,6 +566,73 @@ impl Basis {
             return Ok(Singular::Cancelled);
         }
         Ok(Singular::Backtracked(change))
+    }
+
+    pub(crate) fn btran_unit(
+        &mut self,
+        position: slot::Position,
+    ) -> Result<(), session::InvariantError> {
+        self.workspace.btran_unit(&mut self.inverse, position)
+    }
+
+    pub(crate) fn btran_rhs(
+        &mut self,
+        rhs: &scattered::Scattered<slot::Position>,
+        purpose: route::Purpose,
+    ) -> Result<(), session::InvariantError> {
+        self.workspace.btran_rhs(&mut self.inverse, rhs, purpose)
+    }
+
+    pub(crate) fn price_indexed(
+        &mut self,
+        scaling: &scale::Scaling,
+        state: &state::State,
+    ) -> Result<(), session::InvariantError> {
+        self.workspace.price_indexed(scaling, state)
+    }
+
+    pub(crate) fn ftran_column(
+        &mut self,
+        scaling: &scale::Scaling,
+        entering: slot::Var,
+    ) -> Result<(), session::InvariantError> {
+        self.workspace
+            .ftran_entering(&mut self.inverse, scaling, entering)
+    }
+
+    pub(crate) fn ftran_flip(
+        &mut self,
+        scaling: &scale::Scaling,
+        state: &state::State,
+        flips: &[slot::Var],
+    ) -> Result<(), session::InvariantError> {
+        self.workspace
+            .ftran_flips(&mut self.inverse, scaling, state, flips)
+    }
+
+    pub(crate) fn btran_tau_for_pse(&mut self) -> Result<(), session::InvariantError> {
+        self.workspace.btran_tau_for_pse(&mut self.inverse)
+    }
+
+    pub(crate) fn price_tau_for_pse(
+        &mut self,
+        scaling: &scale::Scaling,
+        state: &state::State,
+    ) -> Result<(), session::InvariantError> {
+        self.workspace.price_tau_for_pse(scaling, state)
+    }
+
+    pub(crate) fn primal_exchange(
+        &mut self,
+        position: slot::Position,
+        entering: slot::Var,
+    ) -> Result<Option<factor_policy::Reason>, session::InvariantError> {
+        self.maintenance
+            .fallback
+            .changed(recovery::Change::new(position, entering));
+        self.maintenance.trust.updated();
+
+        self.inverse.update(position)
     }
 
     pub(crate) fn take_touched(&mut self) -> counter::Touched {

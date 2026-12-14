@@ -1,0 +1,256 @@
+//! Primal simplex unperturbed polish, residual acceptance checks, and model-unit retries.
+//!
+//! Coordinates removal of anti-degeneracy perturbations, shared basis verification
+//! (`residual`, `solve_error`, singular backtracking), Phase I vs Phase II re-entry on post-polish
+//! infeasibilities, strict-tolerance settlement, and unscaled reduced-cost verification.
+//!
+//! # References
+//!
+//! - Achim Koberstein (2005). The dual simplex method, techniques for a fast and stable implementation. Dissertation, Universität Paderborn.
+//! - István Maros (2003). Computational Techniques of the Simplex Method. International Series in Operations Research & Management Science 61. Kluwer, Boston.
+
+use std::sync::atomic::AtomicBool;
+
+use milp_core::clock;
+
+use crate::basis::{self, inverse, verification};
+use crate::factor::policy as factor_policy;
+use crate::index::Key as _;
+use crate::primal::{perturbation, phase, pricing};
+use crate::state::domain;
+use crate::{counter, model, scale, session, slot, solve, state};
+
+/// Adapter exposing primal pricing state to [`basis::BasisPricing`] during factorisation/verify.
+pub(crate) struct PricingAdapter<'p> {
+    pricing: &'p mut pricing::Pricing,
+    vars: u32,
+}
+
+impl<'p> PricingAdapter<'p> {
+    pub(crate) fn new(pricing: &'p mut pricing::Pricing, vars: u32) -> PricingAdapter<'p> {
+        PricingAdapter { pricing, vars }
+    }
+}
+
+impl basis::BasisPricing for PricingAdapter<'_> {
+    fn invalidate(&mut self) {
+        self.pricing.invalidate_shortlist(self.vars);
+    }
+
+    fn refactor_boundary(&mut self) {
+        self.pricing.invalidate_shortlist(self.vars);
+    }
+
+    fn weight_slice(&self) -> (&[f64], basis::maintenance::WeightTag) {
+        (&[][..], basis::maintenance::WeightTag::Unweighed)
+    }
+
+    fn restore_weights(
+        &mut self,
+        _values: &[f64],
+        _tag: basis::maintenance::WeightTag,
+    ) -> Result<(), session::InvariantError> {
+        self.pricing.mark_weights_for_reset();
+        self.pricing.invalidate_shortlist(self.vars);
+        Ok(())
+    }
+
+    fn reset_position(
+        &mut self,
+        _position: crate::slot::Position,
+    ) -> Result<(), session::InvariantError> {
+        self.pricing.invalidate_shortlist(self.vars);
+        Ok(())
+    }
+}
+
+/// Action to take when a Phase II pricing sweep finds no improving nonbasic candidates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PhaseTwoVerdict {
+    /// Continue pivoting cleanly (either perturbation restored, basis repaired, or Phase I re-entered).
+    Continue,
+    /// Basis is verified feasible and optimal in scaled space under unperturbed bounds and costs.
+    Optimal,
+    /// Solve stopped with a numerical trouble code.
+    Trouble(solve::Trouble),
+    /// Cooperative cancellation fired during polish refactorisation.
+    Cancelled,
+}
+
+/// Environment passed into primal terminal Phase II acceptance verification.
+pub(crate) struct VerifyContext<'a> {
+    pub(crate) model: &'a model::Model,
+    pub(crate) scaling: &'a scale::Scaling,
+    pub(crate) counters: &'a mut counter::Counters,
+    pub(crate) budget: &'a mut basis::Budget,
+    pub(crate) allowance: domain::Allowance,
+    pub(crate) filter: pricing::ColumnFilter<'a>,
+    pub(crate) cancel: Option<&'a AtomicBool>,
+}
+
+/// Unperturbs, verifies residuals via [`basis::Basis::verify`], checks Phase I feasibility and
+/// unperturbed dual optimality before confirming Phase II optimality.
+pub(crate) fn verify_phase2_optimum(
+    basis: &mut basis::Basis,
+    state: &mut state::State,
+    phase: &mut phase::PhaseState,
+    pricing: &mut pricing::Pricing,
+    perturbation: &mut perturbation::Perturbation,
+    (ctx, clock): (VerifyContext<'_>, &mut clock::DetClock),
+) -> Result<PhaseTwoVerdict, session::InvariantError> {
+    let vars = state.partition().vars();
+    let restored = perturbation.restore(basis, ctx.scaling, state, clock)?;
+    if restored {
+        if basis.inverse().updates() > 0 {
+            let mut adapter = PricingAdapter::new(pricing, vars);
+            let Some(work) = basis.refactor(
+                state,
+                ctx.scaling,
+                ctx.counters,
+                &mut adapter,
+                Some(factor_policy::Reason::PossiblyOptimal),
+                ctx.cancel,
+            )?
+            else {
+                return Ok(PhaseTwoVerdict::Cancelled);
+            };
+            ctx.budget.charge(work);
+        }
+        basis.recompute_primals(ctx.scaling, state)?;
+        basis.recompute_duals(state, ctx.scaling)?;
+
+        if phase.rebuild_from_primal(ctx.model, state, ctx.allowance)? {
+            phase.price_phase1(basis, ctx.scaling, state)?;
+            pricing.invalidate_shortlist(vars);
+            return Ok(PhaseTwoVerdict::Continue);
+        }
+        let dual_tol = basis.tolerances().numerical.feasibility.dual;
+        let structurals = ctx.scaling.structurals();
+        if has_improving_dual(state, (ctx.filter, structurals), dual_tol)? {
+            pricing.invalidate_shortlist(vars);
+            return Ok(PhaseTwoVerdict::Continue);
+        }
+    }
+
+    let need_verify = basis.inverse().updates() > 0
+        || !matches!(
+            basis.trust().standing(),
+            basis::maintenance::Standing::Verified(_)
+        );
+    if need_verify {
+        let mut adapter = PricingAdapter::new(pricing, vars);
+        let env = basis::VerifyEnv {
+            state,
+            scaling: ctx.scaling,
+            counters: ctx.counters,
+            cancel: ctx.cancel,
+        };
+        let verified = basis.verify_primal(
+            env,
+            &mut adapter,
+            ctx.budget,
+            factor_policy::Reason::PossiblyOptimal,
+        )?;
+        match verified {
+            basis::Verified::Cancelled => return Ok(PhaseTwoVerdict::Cancelled),
+            basis::Verified::Trouble(trouble) => return Ok(PhaseTwoVerdict::Trouble(trouble)),
+            basis::Verified::Trusted(moved) => {
+                if moved != basis::Moved::Kept {
+                    pricing.mark_weights_for_reset();
+                }
+            }
+            basis::Verified::Carried => {}
+        }
+
+        if phase.rebuild_from_primal(ctx.model, state, ctx.allowance)? {
+            phase.price_phase1(basis, ctx.scaling, state)?;
+            pricing.invalidate_shortlist(vars);
+            return Ok(PhaseTwoVerdict::Continue);
+        }
+        let dual_tol = basis.tolerances().numerical.feasibility.dual;
+        let structurals = ctx.scaling.structurals();
+        if has_improving_dual(state, (ctx.filter, structurals), dual_tol)? {
+            pricing.invalidate_shortlist(vars);
+            return Ok(PhaseTwoVerdict::Continue);
+        }
+    }
+
+    basis.distrust();
+    basis.recovery_mut().begin(state.partition());
+    Ok(PhaseTwoVerdict::Optimal)
+}
+
+/// Checks whether any allowed non-fixed nonbasic variable still violates dual optimality beyond `dual_tol`.
+pub(crate) fn has_improving_dual(
+    state: &state::State,
+    (filter, structurals): (pricing::ColumnFilter<'_>, u32),
+    dual_tol: f64,
+) -> Result<bool, session::InvariantError> {
+    let missing = session::InvariantError {
+        at: "primal_acceptance::has_improving_dual",
+    };
+    let sides = state.partition().side_slice();
+    let reduced = state.price().reduced_slice();
+    let (fixed, fixed_count) = state.domain().fixed_bitmap();
+    let vars = state.partition().vars();
+    if sides.len() < vars as usize || reduced.len() < vars as usize {
+        return Err(missing);
+    }
+    for slot in 0..vars {
+        let var = slot::Var::from_slot(slot);
+        if !filter.allows(var, structurals) {
+            continue;
+        }
+        let side = *sides.get(slot as usize).ok_or(missing)?;
+        if side == 0 {
+            continue;
+        }
+        if fixed_count > 0 && fixed.contains(slot) {
+            continue;
+        }
+        let d = *reduced.get(slot as usize).ok_or(missing)?;
+        if !d.is_finite() {
+            return Err(missing);
+        }
+        if -f64::from(side) * d > dual_tol {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Verifies model-unit reduced costs once scaled vertex checks pass (sharing [`verification::Unscaled`]).
+pub(crate) fn check_unscaled(
+    basis: &basis::Basis,
+    state: &mut state::State,
+    scaling: &scale::Scaling,
+    retry: &verification::Retry,
+    unscaled: &mut verification::Unscaled,
+) -> Result<verification::Ruling, session::InvariantError> {
+    let tolerance = basis.tolerances().numerical.feasibility.dual;
+    let retry_pass = if retry.exponent().is_some() {
+        verification::RetryPass::Retrying
+    } else {
+        verification::RetryPass::Initial
+    };
+    let ruling = unscaled.check(
+        state,
+        scaling,
+        tolerance,
+        verification::CarryOrigin::Full,
+        retry_pass,
+    )?;
+    if let verification::Ruling::Retry(_) = ruling
+        && !basis
+            .tolerances()
+            .numerical
+            .pivoting
+            .schedule
+            .steps
+            .is_empty()
+        && basis.inverse().status() == inverse::Status::Unfactored
+    {
+        return Ok(verification::Ruling::Recheck);
+    }
+    Ok(ruling)
+}

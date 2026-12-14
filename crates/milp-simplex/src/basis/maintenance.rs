@@ -35,6 +35,16 @@ fn neumaier_add(sum: &mut f64, comp: &mut f64, term: f64) {
     *sum = next;
 }
 
+/// Controls whether basis verification flips dual-infeasible nonbasic variables (`Dual`) or
+/// strictly preserves nonbasic bound assignments (`Primal`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NonbasicAdjust {
+    /// Dual mode: flip nonbasic variables whose recomputed reduced cost violates dual feasibility.
+    FlipDualInfeasible,
+    /// Primal mode: keep every nonbasic variable on its current bound and recompute `(x_B, y, d)` only.
+    Preserve,
+}
+
 /// Tag identifying the statistical provenance of saved pricing weights in [`Fallback`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum WeightTag {
@@ -576,9 +586,45 @@ impl Recompute {
         state: &mut state::State,
         tolerances: &policy::SimplexPolicy,
     ) -> Result<Health, session::InvariantError> {
+        self.check_inner(
+            inverse,
+            scaling,
+            state,
+            tolerances,
+            NonbasicAdjust::FlipDualInfeasible,
+        )
+    }
+
+    /// `x`, `y` and `d` from scratch without flipping any nonbasic bound assignment (for primal simplex).
+    pub(crate) fn check_preserving_bounds(
+        &mut self,
+        inverse: &mut inverse::Inverse,
+        scaling: &scale::Scaling,
+        state: &mut state::State,
+        tolerances: &policy::SimplexPolicy,
+    ) -> Result<Health, session::InvariantError> {
+        self.check_inner(
+            inverse,
+            scaling,
+            state,
+            tolerances,
+            NonbasicAdjust::Preserve,
+        )
+    }
+
+    fn check_inner(
+        &mut self,
+        inverse: &mut inverse::Inverse,
+        scaling: &scale::Scaling,
+        state: &mut state::State,
+        tolerances: &policy::SimplexPolicy,
+        adjust: NonbasicAdjust,
+    ) -> Result<Health, session::InvariantError> {
         self.primal(inverse, scaling, state)?;
         let dual = self.duals(inverse, scaling, state, tolerances.acceptance.residual)?;
-        if self.flip_infeasible(state, tolerances)? > 0 {
+        if adjust == NonbasicAdjust::FlipDualInfeasible
+            && self.flip_infeasible(state, tolerances)? > 0
+        {
             self.primal(inverse, scaling, state)?;
         }
 

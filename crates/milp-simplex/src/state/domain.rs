@@ -208,6 +208,24 @@ impl Domain {
         }
     }
 
+    pub(crate) fn scaled_tolerance(
+        &self,
+        var: slot::Var,
+        allowance: Allowance,
+    ) -> Result<f64, session::InvariantError> {
+        match allowance {
+            Allowance::Loose(tolerance) => Ok(tolerance),
+            Allowance::Strict(tolerance) => self
+                .strict
+                .get(var)
+                .copied()
+                .map(|factor| tolerance * factor)
+                .ok_or(session::InvariantError {
+                    at: "domain::scaled_tolerance",
+                }),
+        }
+    }
+
     // Signed distance beyond the violated bound, 0 within the tolerance. A value that is not
     // finite is never within its bounds, so it comes back as NaN rather than as feasible.
     pub(crate) fn violation(
@@ -220,19 +238,7 @@ impl Domain {
             .scaled
             .get(var)
             .ok_or(session::InvariantError { at: "domain::get" })?;
-        let tolerance = match allowance {
-            Allowance::Loose(tolerance) => tolerance,
-            Allowance::Strict(tolerance) => {
-                tolerance
-                    * self
-                        .strict
-                        .get(var)
-                        .copied()
-                        .ok_or(session::InvariantError {
-                            at: "domain::violation",
-                        })?
-            }
-        };
+        let tolerance = self.scaled_tolerance(var, allowance)?;
 
         Ok(Domain::violation_with(bounds, value, tolerance))
     }

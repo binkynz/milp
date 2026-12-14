@@ -32,6 +32,7 @@ struct TableauVectors {
     row: scattered::Scattered<slot::Var>,
     column: scattered::Scattered<slot::Position>,
     tau: scattered::Scattered<slot::Position>,
+    pse_tau: scattered::Scattered<slot::Row>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -51,6 +52,7 @@ impl Workspace {
                 row: scattered::Scattered::new(scaling.structurals().saturating_add(rows)),
                 column: scattered::Scattered::new(rows),
                 tau: scattered::Scattered::new(rows),
+                pse_tau: scattered::Scattered::new(rows),
             },
             basis: BasisVectors {
                 unit: scattered::Scattered::new(rows),
@@ -69,6 +71,7 @@ impl Workspace {
                 row: scattered::Scattered::new(0),
                 column: scattered::Scattered::new(0),
                 tau: scattered::Scattered::new(0),
+                pse_tau: scattered::Scattered::new(0),
             },
             basis: BasisVectors {
                 unit: scattered::Scattered::new(0),
@@ -140,6 +143,30 @@ impl Workspace {
         )
     }
 
+    /// Solves `B^T rho = rhs` using an arbitrary sparse RHS vector (used by Phase I `w_B` and restarts).
+    pub(crate) fn btran_rhs(
+        &mut self,
+        inverse: &mut inverse::Inverse,
+        rhs: &scattered::Scattered<slot::Position>,
+        purpose: factor::route::Purpose,
+    ) -> Result<(), session::InvariantError> {
+        inverse.btran(rhs, &mut self.tableau.rho, purpose)
+    }
+
+    /// Solves `B^T tau_p = alpha` for exact primal steepest-edge weight updates (`workspace.column()`).
+    pub(crate) fn btran_tau_for_pse(
+        &mut self,
+        inverse: &mut inverse::Inverse,
+    ) -> Result<(), session::InvariantError> {
+        inverse.btran(
+            &self.tableau.column,
+            &mut self.tableau.pse_tau,
+            factor::route::Purpose::Edge,
+        )?;
+        self.tableau.pse_tau.tidy();
+        Ok(())
+    }
+
     /// The same solve under its own running density, for reads that must not steer the pivots'.
     pub(crate) fn btran_tableau(
         &mut self,
@@ -187,6 +214,18 @@ impl Workspace {
         state: &state::State,
     ) -> Result<(), session::InvariantError> {
         self.price_inner(scaling, state, PriceFinish::TidyExact)
+    }
+
+    /// Prices `u_N = A_N^T tau_p` into `self.row()` while keeping `self.rho()` untouched.
+    pub(crate) fn price_tau_for_pse(
+        &mut self,
+        scaling: &scale::Scaling,
+        state: &state::State,
+    ) -> Result<(), session::InvariantError> {
+        std::mem::swap(&mut self.tableau.rho, &mut self.tableau.pse_tau);
+        let result = self.price_inner(scaling, state, PriceFinish::TidyDense);
+        std::mem::swap(&mut self.tableau.rho, &mut self.tableau.pse_tau);
+        result
     }
 
     fn price_inner(

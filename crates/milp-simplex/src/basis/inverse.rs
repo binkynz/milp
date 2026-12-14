@@ -289,6 +289,10 @@ impl Inverse {
         self.factor.factor_nonzeros()
     }
 
+    pub(crate) fn updates(&self) -> u32 {
+        self.factor.updates()
+    }
+
     /// The entries a copy of the factor writes.
     pub(crate) fn footprint(&self) -> u64 {
         self.factor.footprint()

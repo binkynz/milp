@@ -333,6 +333,7 @@ pub(crate) mod cleanup {
     use crate::dual::iteration;
     use crate::factor::policy as factor_policy;
     use crate::index::Key as _;
+    use crate::primal::ratio as primal_ratio;
     use crate::state::{self, domain, partition};
     use crate::{counter, scale, slot};
     use crate::{policy, session};
@@ -698,117 +699,44 @@ pub(crate) mod cleanup {
         entering: Entering,
         (primal_tol, pivot_tol, bland): (f64, f64, bool),
     ) -> Result<StepChoice, session::InvariantError> {
-        let column = basis.workspace().column();
-        let (low_e, up_e) = state.domain().get(entering.var)?;
-        let box_step = if entering.side == partition::Status::Lower {
-            if up_e.is_finite() {
-                (up_e - low_e).max(0.0)
-            } else {
-                f64::INFINITY
-            }
-        } else if low_e.is_finite() {
-            (up_e - low_e).max(0.0)
+        let sign = if entering.direction >= 0.0 {
+            primal_ratio::MovementSign::Increase
         } else {
-            f64::INFINITY
+            primal_ratio::MovementSign::Decrease
         };
-
-        let partition = state.partition();
-        let mut min_relaxed = if box_step.is_finite() {
-            box_step + primal_tol
-        } else {
-            f64::INFINITY
-        };
-        let mut min_exact = box_step;
-
-        for (position, alpha) in column.entries() {
-            let rate = entering.direction * alpha;
-            if alpha.abs() < pivot_tol {
-                continue;
-            }
-            let basic = partition.basic_at(position)?;
-            let x_b = state.primal().value(basic)?;
-            let (low_b, up_b) = state.domain().get(basic)?;
-            let raw_slack = if rate > 0.0 {
-                if !low_b.is_finite() {
-                    continue;
-                }
-                x_b - low_b
-            } else if up_b.is_finite() {
-                up_b - x_b
-            } else {
-                continue;
-            };
-            let exact = raw_slack.max(0.0) / rate.abs();
-            let relaxed = (raw_slack + primal_tol).max(0.0) / rate.abs();
-            if exact < min_exact {
-                min_exact = exact;
-            }
-            if relaxed < min_relaxed {
-                min_relaxed = relaxed;
-            }
-        }
-
-        let step_cap = if bland { min_exact } else { min_relaxed };
-        if !step_cap.is_finite() {
-            return Ok(StepChoice::Unbounded);
-        }
-
-        let mut chosen: Option<Leaving> = None;
-        for (position, alpha) in column.entries() {
-            let rate = entering.direction * alpha;
-            if alpha.abs() < pivot_tol {
-                continue;
-            }
-            let basic = partition.basic_at(position)?;
-            let x_b = state.primal().value(basic)?;
-            let (low_b, up_b) = state.domain().get(basic)?;
-            let (slack, out_side) = if rate > 0.0 {
-                if !low_b.is_finite() {
-                    continue;
-                }
-                ((x_b - low_b).max(0.0), partition::Status::Lower)
-            } else if up_b.is_finite() {
-                ((up_b - x_b).max(0.0), partition::Status::Upper)
-            } else {
-                continue;
-            };
-            let ratio = slack / rate.abs();
-            if ratio > step_cap {
-                continue;
-            }
-            let cand = Leaving {
-                position,
-                var: basic,
-                side: out_side,
-                alpha,
-                step: ratio,
-            };
-            let replace = match chosen {
-                None => true,
-                Some(prev) => {
-                    if bland {
-                        cand.var < prev.var
-                    } else {
-                        cand.alpha
-                            .abs()
-                            .total_cmp(&prev.alpha.abs())
-                            .then_with(|| prev.var.cmp(&cand.var))
-                            .is_gt()
-                    }
-                }
-            };
-            if replace {
-                chosen = Some(cand);
-            }
-        }
-
-        if box_step.is_finite() && (box_step <= min_exact || chosen.is_none()) {
-            return Ok(StepChoice::Flip(box_step));
-        }
-        match chosen {
-            Some(leaving) => Ok(StepChoice::Pivot(leaving)),
-            None => Ok(StepChoice::Unbounded),
-        }
+        let (outcome, _) = primal_ratio::choose_phase2_unmodeled(
+            basis,
+            state,
+            primal_ratio::EnteringInfo {
+                var: entering.var,
+                side: entering.side,
+                sign,
+                reduced: entering.reduced,
+            },
+            primal_ratio::RatioParams {
+                primal_tol,
+                dual_tol: primal_tol,
+                pivot_tol,
+                pivot_rel: 0.0,
+                expand_delta: primal_tol,
+                polish: if bland {
+                    primal_ratio::PolishMode::BlandStrict
+                } else {
+                    primal_ratio::PolishMode::Standard
+                },
+            },
+        )?;
+        Ok(match outcome {
+            primal_ratio::StepOutcome::FlipEntering { step, .. } => StepChoice::Flip(step),
+            primal_ratio::StepOutcome::Pivot(leaving) => StepChoice::Pivot(Leaving {
+                position: leaving.position,
+                var: leaving.var,
+                side: leaving.side,
+                alpha: leaving.alpha,
+                step: leaving.step,
+            }),
+            primal_ratio::StepOutcome::SteeredUnbounded => StepChoice::Unbounded,
+        })
     }
 
     #[cfg(test)]

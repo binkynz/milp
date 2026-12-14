@@ -124,6 +124,31 @@ impl Price {
         costs: &cost::Costs,
         partition: &partition::Partition,
     ) -> Result<f64, session::InvariantError> {
+        self.load_with_costs(
+            solved,
+            scaling,
+            CostSource::Working(costs.working_slice()),
+            partition,
+        )
+    }
+
+    pub(crate) fn load_phase1(
+        &mut self,
+        solved: &scattered::Scattered<slot::Row>,
+        scaling: &scale::Scaling,
+        w_basic: &[f64],
+        partition: &partition::Partition,
+    ) -> Result<f64, session::InvariantError> {
+        self.load_with_costs(solved, scaling, CostSource::PhaseI(w_basic), partition)
+    }
+
+    fn load_with_costs(
+        &mut self,
+        solved: &scattered::Scattered<slot::Row>,
+        scaling: &scale::Scaling,
+        costs: CostSource<'_>,
+        partition: &partition::Partition,
+    ) -> Result<f64, session::InvariantError> {
         let missing = session::InvariantError { at: "price::load" };
         self.crossed.clear();
 
@@ -137,16 +162,16 @@ impl Price {
         }
 
         let y_values = self.y.values();
-        let working = costs.working_slice();
         let sides = partition.side_slice();
         let d_values = self.d.values_mut();
         let structurals = scaling.structurals() as usize;
         let rows = scaling.rows() as usize;
         let total_vars = structurals.saturating_add(rows);
-        if y_values.len() < rows
-            || working.len() < total_vars
-            || sides.len() < total_vars
-            || d_values.len() < total_vars
+        if y_values.len() < rows || sides.len() < total_vars || d_values.len() < total_vars {
+            return Err(missing);
+        }
+        if let CostSource::Working(working) = costs
+            && working.len() < total_vars
         {
             return Err(missing);
         }
@@ -162,9 +187,12 @@ impl Price {
                     dot += value * y;
                 }
             }
-            let d = *working.get(col).ok_or(missing)? - dot;
+            let slot_col = u32::try_from(col).map_err(|_| missing)?;
+            let side = *sides.get(col).ok_or(missing)?;
+            let cost = costs.cost_of(slot::Var::from_slot(slot_col), side, partition)?;
+            let d = cost - dot;
             let reduced = d_values.get_mut(col).ok_or(missing)?;
-            if *sides.get(col).ok_or(missing)? == 0 {
+            if side == 0 {
                 if d.is_nan() || d.abs() > residual {
                     residual = d.abs();
                 }
@@ -175,10 +203,13 @@ impl Price {
         }
         for row in 0..rows {
             let slot = structurals.saturating_add(row);
-            let dot = 0.0 + (-1.0) * *y_values.get(row).ok_or(missing)?;
-            let d = *working.get(slot).ok_or(missing)? - dot;
+            let slot_var = u32::try_from(slot).map_err(|_| missing)?;
+            let dot = -*y_values.get(row).ok_or(missing)?;
+            let side = *sides.get(slot).ok_or(missing)?;
+            let cost = costs.cost_of(slot::Var::from_slot(slot_var), side, partition)?;
+            let d = cost - dot;
             let reduced = d_values.get_mut(slot).ok_or(missing)?;
-            if *sides.get(slot).ok_or(missing)? == 0 {
+            if side == 0 {
                 if d.is_nan() || d.abs() > residual {
                     residual = d.abs();
                 }
@@ -195,6 +226,39 @@ impl Price {
     // nonbasic the step leaves beyond the tolerance on its current side is listed; `settle`, once
     // the pivot's flips, shifts and exchange are made, keeps only those still beyond.
     pub(crate) fn step(
+        &mut self,
+        theta: f64,
+        (rho, row): (
+            &scattered::Scattered<slot::Row>,
+            &scattered::Scattered<slot::Var>,
+        ),
+        leaving: slot::Var,
+        partition: &partition::Partition,
+        tolerance: f64,
+    ) -> Result<(), session::InvariantError> {
+        let len_before = self.crossed.len();
+        self.step_inner(theta, (rho, row), leaving, partition, tolerance)?;
+        let _ = len_before;
+        Ok(())
+    }
+
+    pub(crate) fn step_primal(
+        &mut self,
+        theta: f64,
+        (rho, row): (
+            &scattered::Scattered<slot::Row>,
+            &scattered::Scattered<slot::Var>,
+        ),
+        (entering, leaving): (slot::Var, slot::Var),
+        partition: &partition::Partition,
+    ) -> Result<(), session::InvariantError> {
+        let saved = self.crossed.len();
+        self.step_inner(theta, (rho, row), leaving, partition, 0.0)?;
+        self.crossed.truncate(saved);
+        self.set_reduced(entering, 0.0)
+    }
+
+    fn step_inner(
         &mut self,
         theta: f64,
         (rho, row): (
@@ -557,6 +621,37 @@ impl Price {
             partition::Status::Basic(_) => false,
         };
         Ok(infeasible && !domain.fixed(var)?)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CostSource<'a> {
+    Working(&'a [f64]),
+    PhaseI(&'a [f64]),
+}
+
+impl CostSource<'_> {
+    fn cost_of(
+        self,
+        var: slot::Var,
+        side: i8,
+        partition: &partition::Partition,
+    ) -> Result<f64, session::InvariantError> {
+        let missing = session::InvariantError { at: "price::load" };
+        match self {
+            CostSource::Working(working) => working.get(var.slot()).copied().ok_or(missing),
+            CostSource::PhaseI(w_basic) => {
+                if side != 0 {
+                    return Ok(0.0);
+                }
+                match partition.status(var)? {
+                    partition::Status::Basic(pos) => {
+                        w_basic.get(pos.slot()).copied().ok_or(missing)
+                    }
+                    partition::Status::Lower | partition::Status::Upper => Ok(0.0),
+                }
+            }
+        }
     }
 }
 

@@ -178,6 +178,10 @@ impl State {
         &self.primal
     }
 
+    pub(crate) fn primal_mut(&mut self) -> &mut primal::Primal {
+        &mut self.primal
+    }
+
     pub(crate) fn price(&self) -> &price::Price {
         &self.price
     }
@@ -479,6 +483,16 @@ impl State {
             .load(solved, scaling, &self.costs, &self.partition)
     }
 
+    pub(crate) fn load_phase1_duals(
+        &mut self,
+        solved: &scattered::Scattered<slot::Row>,
+        scaling: &scale::Scaling,
+        w_basic: &[f64],
+    ) -> Result<f64, session::InvariantError> {
+        self.price
+            .load_phase1(solved, scaling, w_basic, &self.partition)
+    }
+
     pub(crate) fn set_reduced(
         &mut self,
         var: slot::Var,
@@ -506,6 +520,17 @@ impl State {
     ) -> Result<(), session::InvariantError> {
         self.price
             .step(theta, (rho, row), leaving, &self.partition, tolerance)
+    }
+
+    pub(crate) fn step_duals_primal(
+        &mut self,
+        theta: f64,
+        rho: &scattered::Scattered<slot::Row>,
+        row: &scattered::Scattered<slot::Var>,
+        (entering, leaving): (slot::Var, slot::Var),
+    ) -> Result<(), session::InvariantError> {
+        self.price
+            .step_primal(theta, (rho, row), (entering, leaving), &self.partition)
     }
 
     // After a pivot's flips, shifts and exchange: the nonbasics its step left beyond the dual
