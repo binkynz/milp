@@ -66,6 +66,7 @@ struct ColdSiftShape {
     col_chain: f64,
     ln_rw: f64,
     lu_op: f64,
+    lu_primal_extra: f64,
     price_dir: f64,
     r_out: f64,
     sub_price: f64,
@@ -102,6 +103,9 @@ impl ColdSiftShape {
 
         let lu_op = 2.5 * avg_col * (1.0 + 0.3 * (m + 2.0).ln());
         let rho = 1.0 + 0.35 * (m + 1.0).ln() + 0.14 * m.sqrt() * col_chain * row_press;
+        // Primal sifting Phase I pivots pay `O(m * basis_fill * rho)` FTRAN/BTRAN/edge-weight fill
+        // per pivot inside the basis inverse compared to zero-fill dual-feasible subproblems.
+        let lu_primal_extra = 0.13 * m * basis_fill * rho;
         let row_term = (0.35 + 0.50 * basis_fill * rho) * avg_row;
         let n_sweep = 0.25 * n * row_press * basis_fill * comp_w;
         let price_dir = (row_term + n_sweep).min(s_scan);
@@ -116,6 +120,7 @@ impl ColdSiftShape {
             col_chain,
             ln_rw,
             lu_op,
+            lu_primal_extra,
             price_dir,
             r_out,
             sub_price,
@@ -138,6 +143,7 @@ impl ColdSiftShape {
         &self,
         sifting: &policy::SiftingPolicy,
         (init_primal, init_dual, nonzero_rest): (u64, u64, u64),
+        any_col_steered: bool,
     ) -> bool {
         let p_frac = (init_primal as f64 / self.m).min(1.0);
         let d_frac = (init_dual as f64 / self.n).min(1.0);
@@ -159,24 +165,34 @@ impl ColdSiftShape {
         let est_work_direct = (piv_dir * (self.lu_op + self.price_dir)) / self.s_scan;
 
         let sift_d0_pen = 1.0 / dual_easy;
-        let primal_sub_penalty = 1.0 + 2.2 * dual_viol_weight;
+        // Any steered/free structural column disqualifies `DualSub`, so price the full
+        // `PrimalSub` LU-fill penalty and higher break-even threshold identically.
+        let primal_mode_weight = if any_col_steered {
+            1.0
+        } else {
+            dual_viol_weight
+        };
+        let primal_sub_penalty = 1.0 + 2.2 * primal_mode_weight;
+        let lu_sub = self.lu_op + primal_mode_weight * self.lu_primal_extra;
         let piv_sift = piv_dir
             * sift_d0_pen
             * primal_sub_penalty
             * nz_pen
             * (1.0 + 0.10 * self.ln_rw + 2.5 * p_frac / self.r_w);
-        let est_work_sub = (piv_sift * (self.lu_op + self.sub_price)) / self.s_scan;
+        let est_work_sub = (piv_sift * (lu_sub + self.sub_price)) / self.s_scan;
         let est_work_sift = self.r_out * nz_pen + est_work_sub;
         let denom = sifting.setup_overhead + est_work_sift;
+        let req_ratio = sifting.break_even_ratio * (1.0 + primal_mode_weight);
 
-        denom > 0.0 && (est_work_direct / denom) > sifting.break_even_ratio
+        denom > 0.0 && (est_work_direct / denom) > req_ratio
     }
 
     fn should_fallback_to_primal(&self, sifting: &policy::SiftingPolicy) -> bool {
         let piv_dir = self.m * (0.65 + 2.2 * self.col_chain * self.ln_rw);
         let est_work_direct = (piv_dir * (self.lu_op + self.price_dir)) / self.s_scan;
         let piv_primal = piv_dir * 3.2 * (1.0 + 0.10 * self.ln_rw + 2.5 / self.r_w);
-        let est_work_sub = (piv_primal * (self.lu_op + self.sub_price)) / self.s_scan;
+        let est_work_sub =
+            (piv_primal * (self.lu_op + self.lu_primal_extra + self.sub_price)) / self.s_scan;
         let denom = sifting.setup_overhead + self.r_out + est_work_sub;
         denom > 0.0 && (est_work_direct / denom) > 2.0 * sifting.break_even_ratio
     }
@@ -306,14 +322,18 @@ fn select_cold(
 
     let mut init_dual: u64 = 0;
     let mut nonzero_rest: u64 = 0;
+    let mut any_col_steered = false;
     let sides = state.partition().side_slice();
     for c_slot in 0..cols {
+        let var = slot::Var::from_slot(c_slot);
+        let steering = model.steering_of(var);
+        if steering.any() {
+            any_col_steered = true;
+        }
         let side = sides.get(c_slot as usize).copied().unwrap_or(1);
         if side == 0 {
             continue;
         }
-        let var = slot::Var::from_slot(c_slot);
-        let steering = model.steering_of(var);
         let is_free = steering.lower.is_steering() && steering.upper.is_steering();
         if !is_free && let Ok(bounds) = state.domain().bounds(var) {
             let rest_val = if side > 0 {
@@ -347,7 +367,11 @@ fn select_cold(
         u64::from(rows).saturating_add(u64::from(cols)),
     );
 
-    if sift_shape.should_sift(&settings.sifting, (init_primal, init_dual, nonzero_rest)) {
+    if sift_shape.should_sift(
+        &settings.sifting,
+        (init_primal, init_dual, nonzero_rest),
+        any_col_steered,
+    ) {
         session::ActiveEngine::Sifting
     } else {
         session::ActiveEngine::Dual
@@ -392,5 +416,16 @@ pub(crate) fn should_sift_cold_with_nonzero(
     counts: (u64, u64, u64),
 ) -> bool {
     ColdSiftShape::from_model(model, &settings.sifting)
-        .is_some_and(|shape| shape.should_sift(&settings.sifting, counts))
+        .is_some_and(|shape| shape.should_sift(&settings.sifting, counts, false))
+}
+
+#[cfg(test)]
+/// Evaluates [`should_sift_cold`] when structural steering disqualifies `DualSub`.
+pub(crate) fn should_sift_cold_steered(
+    model: &model::Model,
+    settings: &policy::SimplexPolicy,
+    counts: (u64, u64, u64),
+) -> bool {
+    ColdSiftShape::from_model(model, &settings.sifting)
+        .is_some_and(|shape| shape.should_sift(&settings.sifting, counts, true))
 }

@@ -7381,13 +7381,34 @@ mod sifting_continuity {
     #[test]
     fn dual_sub_bailout_routes_extreme_wide_to_primal_and_moderate_to_dual() {
         let sifting = policy::SiftingPolicy::default();
-        let moderate = build_wide_sifting_lp(200, 2_000, false, true, 0x2222_3333);
-        let extreme = build_wide_sifting_lp(500, 50_000, false, true, 0x4444_5555);
+        let moderate = build_wide_sifting_lp(2_000, 120_000, false, true, 0x2222_3333);
+        let extreme = build_wide_sifting_lp(450, 65_000, false, true, 0x4444_5555);
         assert!(!session::auto::should_fallback_to_primal_sifting(
             &moderate, &sifting
         ));
         assert!(session::auto::should_fallback_to_primal_sifting(
             &extreme, &sifting
+        ));
+    }
+
+    #[test]
+    fn auto_cold_steered_column_applies_primal_sub_cost_model() {
+        // Large-m wide model (`2_000 x 120_000`) where unsteered `DualSub` easily wins, whereas a
+        // steered/free structural column forces the `PrimalSub` LU-fill penalty and higher threshold.
+        let large_m_wide = build_wide_sifting_lp(2_000, 120_000, false, true, 0x3333_4444);
+        let pol = policy::SimplexPolicy {
+            method: policy::Method::Auto,
+            ..policy::SimplexPolicy::default()
+        };
+        assert!(session::auto::should_sift_cold_with_nonzero(
+            &large_m_wide,
+            &pol,
+            (2_000, 0, 0)
+        ));
+        assert!(!session::auto::should_sift_cold_steered(
+            &large_m_wide,
+            &pol,
+            (2_000, 0, 0)
         ));
     }
 
