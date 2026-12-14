@@ -7348,4 +7348,46 @@ mod sifting_continuity {
         ));
         assert_eq!(sess.last_engine(), session::ActiveEngine::Dual);
     }
+
+    #[test]
+    fn auto_cold_penalizes_nonzero_resting_bounds_smoothly() {
+        let wide = build_wide_sifting_lp(200, 12_000, false, true, 0x9999_1111);
+        let pol = policy::SimplexPolicy {
+            method: policy::Method::Auto,
+            ..policy::SimplexPolicy::default()
+        };
+        assert!(session::auto::should_sift_cold_with_nonzero(
+            &wide,
+            &pol,
+            (200, 0, 0)
+        ));
+        // Smooth degradation across rising non-zero resting counts without a binary cliff.
+        let s_half = session::auto::should_sift_cold_with_nonzero(&wide, &pol, (200, 0, 6_000));
+        assert!(!session::auto::should_sift_cold_with_nonzero(
+            &wide,
+            &pol,
+            (200, 0, 12_000)
+        ));
+        // Ensure zero-rest and mid-range remain consistent with monotonic penalty.
+        if !s_half {
+            assert!(!session::auto::should_sift_cold_with_nonzero(
+                &wide,
+                &pol,
+                (200, 0, 9_000)
+            ));
+        }
+    }
+
+    #[test]
+    fn dual_sub_bailout_routes_extreme_wide_to_primal_and_moderate_to_dual() {
+        let sifting = policy::SiftingPolicy::default();
+        let moderate = build_wide_sifting_lp(200, 2_000, false, true, 0x2222_3333);
+        let extreme = build_wide_sifting_lp(500, 50_000, false, true, 0x4444_5555);
+        assert!(!session::auto::should_fallback_to_primal_sifting(
+            &moderate, &sifting
+        ));
+        assert!(session::auto::should_fallback_to_primal_sifting(
+            &extreme, &sifting
+        ));
+    }
 }

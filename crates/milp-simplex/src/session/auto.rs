@@ -22,7 +22,7 @@ pub(crate) enum BasisWarmth {
 }
 
 /// Selects the simplex execution engine for the next [`session::Session::solve`] call.
-pub(crate) fn select_engine(
+pub(in crate::session) fn select_engine(
     model: &model::Model,
     state: &state::State,
     basis: &shared_basis::Basis,
@@ -72,7 +72,7 @@ struct ColdSiftShape {
 }
 
 impl ColdSiftShape {
-    fn from_model(model: &model::Model, settings: &policy::SimplexPolicy) -> Option<Self> {
+    fn from_model(model: &model::Model, sifting: &policy::SiftingPolicy) -> Option<Self> {
         let rows = model.rows();
         let cols = model.columns();
         if rows == 0 || cols == 0 {
@@ -83,7 +83,7 @@ impl ColdSiftShape {
         let nnz = (model.nonzeros() as f64).max(1.0);
         let s_scan = n + nnz;
 
-        let seed = working_set::SeedBuilder::new(rows, cols, settings.sifting.seed_multiplier);
+        let seed = working_set::SeedBuilder::new(rows, cols, sifting.seed_multiplier);
         let w = (seed.target() as f64).max(1.0);
         let r_w = n / w;
         if r_w <= 1.05 {
@@ -122,25 +122,29 @@ impl ColdSiftShape {
         })
     }
 
-    fn exceeds_break_even_upper_bound(&self, settings: &policy::SimplexPolicy) -> bool {
-        if settings.sifting.setup_overhead + self.r_out <= 0.0 {
+    fn exceeds_break_even_upper_bound(&self, sifting: &policy::SiftingPolicy) -> bool {
+        if sifting.setup_overhead + self.r_out <= 0.0 {
             return true;
         }
         let piv_dir_max = self.m * (0.65 + 2.2 * self.col_chain * self.ln_rw + 0.6);
         let est_work_direct_max = (piv_dir_max * (self.lu_op + self.price_dir)) / self.s_scan;
         let piv_sift_min = piv_dir_max * (1.0 + 0.10 * self.ln_rw);
         let est_work_sub_min = (piv_sift_min * (self.lu_op + self.sub_price)) / self.s_scan;
-        let denom_min = settings.sifting.setup_overhead + self.r_out + est_work_sub_min;
-        denom_min > 0.0 && (est_work_direct_max / denom_min) > settings.sifting.break_even_ratio
+        let denom_min = sifting.setup_overhead + self.r_out + est_work_sub_min;
+        denom_min > 0.0 && (est_work_direct_max / denom_min) > sifting.break_even_ratio
     }
 
     fn should_sift(
         &self,
-        settings: &policy::SimplexPolicy,
-        (init_primal, init_dual): (u64, u64),
+        sifting: &policy::SiftingPolicy,
+        (init_primal, init_dual, nonzero_rest): (u64, u64, u64),
     ) -> bool {
         let p_frac = (init_primal as f64 / self.m).min(1.0);
         let d_frac = (init_dual as f64 / self.n).min(1.0);
+        let nz_frac = (nonzero_rest as f64 / self.n).min(1.0);
+        // Non-zero excluded structural bounds inject large fixed row activities into `DualSub`,
+        // inflating outer rounds and Phase I recovery work smoothly with `(nz_frac)^2`.
+        let nz_pen = 1.0 + 3.0 * nz_frac * nz_frac;
 
         // Smooth feasibility blend: when nearly all primal rows start feasible (`p_frac -> 0`) while
         // dual violations exist (`d_frac > 0`), direct dual with bounded ratio steps converges
@@ -159,13 +163,33 @@ impl ColdSiftShape {
         let piv_sift = piv_dir
             * sift_d0_pen
             * primal_sub_penalty
+            * nz_pen
             * (1.0 + 0.10 * self.ln_rw + 2.5 * p_frac / self.r_w);
         let est_work_sub = (piv_sift * (self.lu_op + self.sub_price)) / self.s_scan;
-        let est_work_sift = self.r_out + est_work_sub;
-        let denom = settings.sifting.setup_overhead + est_work_sift;
+        let est_work_sift = self.r_out * nz_pen + est_work_sub;
+        let denom = sifting.setup_overhead + est_work_sift;
 
-        denom > 0.0 && (est_work_direct / denom) > settings.sifting.break_even_ratio
+        denom > 0.0 && (est_work_direct / denom) > sifting.break_even_ratio
     }
+
+    fn should_fallback_to_primal(&self, sifting: &policy::SiftingPolicy) -> bool {
+        let piv_dir = self.m * (0.65 + 2.2 * self.col_chain * self.ln_rw);
+        let est_work_direct = (piv_dir * (self.lu_op + self.price_dir)) / self.s_scan;
+        let piv_primal = piv_dir * 3.2 * (1.0 + 0.10 * self.ln_rw + 2.5 / self.r_w);
+        let est_work_sub = (piv_primal * (self.lu_op + self.sub_price)) / self.s_scan;
+        let denom = sifting.setup_overhead + self.r_out + est_work_sub;
+        denom > 0.0 && (est_work_direct / denom) > 2.0 * sifting.break_even_ratio
+    }
+}
+
+/// Evaluates whether an extreme-wide LP benefits from restarting via in-place primal sifting after
+/// a `DualSub` structural or numerical bailout rather than diverting straight to direct dual.
+pub(crate) fn should_fallback_to_primal_sifting(
+    model: &model::Model,
+    sifting: &policy::SiftingPolicy,
+) -> bool {
+    ColdSiftShape::from_model(model, sifting)
+        .is_some_and(|shape| shape.should_fallback_to_primal(sifting))
 }
 
 fn select_factored(
@@ -253,8 +277,8 @@ fn select_cold(
     settings: &policy::SimplexPolicy,
     clock: &mut clock::DetClock,
 ) -> session::ActiveEngine {
-    let Some(sift_shape) = ColdSiftShape::from_model(model, settings)
-        .filter(|shape| shape.exceeds_break_even_upper_bound(settings))
+    let Some(sift_shape) = ColdSiftShape::from_model(model, &settings.sifting)
+        .filter(|shape| shape.exceeds_break_even_upper_bound(&settings.sifting))
     else {
         return session::ActiveEngine::Dual;
     };
@@ -281,11 +305,16 @@ fn select_cold(
     }
 
     let mut init_dual: u64 = 0;
+    let mut nonzero_rest: u64 = 0;
     let sides = state.partition().side_slice();
+    let primals = state.primal().values();
     for c_slot in 0..cols {
         let side = sides.get(c_slot as usize).copied().unwrap_or(1);
         if side == 0 {
             continue;
+        }
+        if primals.get(c_slot as usize).copied().unwrap_or(0.0).abs() > 1e-12 {
+            nonzero_rest = nonzero_rest.saturating_add(1);
         }
         let var = slot::Var::from_slot(c_slot);
         let cost = state.costs().working(var).unwrap_or(0.0);
@@ -305,7 +334,7 @@ fn select_cold(
         u64::from(rows).saturating_add(u64::from(cols)),
     );
 
-    if sift_shape.should_sift(settings, (init_primal, init_dual)) {
+    if sift_shape.should_sift(&settings.sifting, (init_primal, init_dual, nonzero_rest)) {
         session::ActiveEngine::Sifting
     } else {
         session::ActiveEngine::Dual
@@ -318,8 +347,8 @@ pub(crate) fn can_sift_cold_upper_bound(
     model: &model::Model,
     settings: &policy::SimplexPolicy,
 ) -> bool {
-    ColdSiftShape::from_model(model, settings)
-        .is_some_and(|shape| shape.exceeds_break_even_upper_bound(settings))
+    ColdSiftShape::from_model(model, &settings.sifting)
+        .is_some_and(|shape| shape.exceeds_break_even_upper_bound(&settings.sifting))
 }
 
 #[cfg(test)]
@@ -328,8 +357,18 @@ pub(crate) fn can_sift_cold_upper_bound(
 pub(crate) fn should_sift_cold(
     model: &model::Model,
     settings: &policy::SimplexPolicy,
-    counts: (u64, u64),
+    (init_primal, init_dual): (u64, u64),
 ) -> bool {
-    ColdSiftShape::from_model(model, settings)
-        .is_some_and(|shape| shape.should_sift(settings, counts))
+    should_sift_cold_with_nonzero(model, settings, (init_primal, init_dual, 0))
+}
+
+#[cfg(test)]
+/// Evaluates [`should_sift_cold`] with an explicit count of non-zero nonbasic structural bounds.
+pub(crate) fn should_sift_cold_with_nonzero(
+    model: &model::Model,
+    settings: &policy::SimplexPolicy,
+    counts: (u64, u64, u64),
+) -> bool {
+    ColdSiftShape::from_model(model, &settings.sifting)
+        .is_some_and(|shape| shape.should_sift(&settings.sifting, counts))
 }

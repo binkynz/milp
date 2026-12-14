@@ -453,7 +453,7 @@ impl Sifting {
                             self.terminal = session::ActiveEngine::Dual;
                             self.stage = SiftStage::DualSubRound;
                         } else {
-                            self.divert_to_direct_dual(basis, primal, clock);
+                            self.handle_dual_sub_bailout(env.model, basis, state, primal, clock);
                         }
                     } else {
                         self.stage = SiftStage::DualSubInit(init);
@@ -467,7 +467,7 @@ impl Sifting {
                     let rem_pivots = self.remaining_pivots(pivots, env.counters);
                     let outcome = {
                         let Some(ref mut ds) = self.dual_sub else {
-                            self.divert_to_direct_dual(basis, primal, clock);
+                            self.handle_dual_sub_bailout(env.model, basis, state, primal, clock);
                             continue;
                         };
                         ds.solve_step(
@@ -505,8 +505,8 @@ impl Sifting {
                                 farkas_pos: None,
                             };
                         }
-                        sub::DualSubOutcome::DivertToDirectDual => {
-                            self.divert_to_direct_dual(basis, primal, clock);
+                        sub::DualSubOutcome::BailOut => {
+                            self.handle_dual_sub_bailout(env.model, basis, state, primal, clock);
                         }
                     }
                 }
@@ -736,7 +736,7 @@ impl Sifting {
                             (&purged_vars, &admit_vars),
                             clock,
                         )? {
-                            self.divert_to_direct_dual(basis, primal, clock);
+                            self.handle_dual_sub_bailout(env.model, basis, state, primal, clock);
                             continue;
                         }
                         let snap_ops = self
@@ -967,6 +967,35 @@ impl Sifting {
         primal.flush_touched_to_clock(basis, clock);
         self.terminal = session::ActiveEngine::Primal;
         self.stage = SiftStage::DirectPolish(PolishMode::Primal(PrimalPolishStage::Factor));
+    }
+
+    fn handle_dual_sub_bailout(
+        &mut self,
+        model: &model::Model,
+        basis: &mut basis::Basis,
+        state: &mut state::State,
+        primal: &mut primal::Primal,
+        clock: &mut clock::DetClock,
+    ) {
+        if session::auto::should_fallback_to_primal_sifting(model, &self.policy) {
+            self.dual_sub = None;
+            self.sub_pivots_accum = 0;
+            self.sub_weighted_cols = 0;
+            primal.flush_touched_to_clock(basis, clock);
+            state.reposition_for_primal_cold(model);
+            let ops = u64::from(model.columns()).saturating_add(u64::from(model.rows()));
+            if ops > 0 {
+                clock.record(clock::CounterFamily::Scan, ops);
+            }
+            primal.reset_populate();
+            basis.distrust();
+            self.terminal = session::ActiveEngine::Primal;
+            self.outer_rounds = 0;
+            self.stalled_rounds = 0;
+            self.stage = SiftStage::StartRefactor;
+        } else {
+            self.divert_to_direct_dual(basis, primal, clock);
+        }
     }
 
     fn divert_to_direct_dual(

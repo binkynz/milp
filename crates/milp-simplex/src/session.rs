@@ -2,7 +2,7 @@
 //!
 //! Assemble the stateful dual simplex Engine around its model, scaling, iterate, dual solver, proofs, history, and deterministic counters, because keeping lifecycle state and cross-cutting accessors in one root module lets private submodules share invariants cleanly.
 
-mod auto;
+pub(crate) mod auto;
 pub mod basis;
 pub mod solve;
 #[cfg(test)]
