@@ -21,6 +21,10 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Added
 
+- **Exact-certified two-phase Primal Simplex engine & multi-method dispatch (`milp-simplex`, `milp`, `milp-mip`, breaking):**
+  - Extracted shared `basis` infrastructure (`Inverse`, `Workspace`, `Maintenance`, `Recovery`, and `Verification`) with compensated RHS accumulation for steered bounds and unified `Session` ownership across Dual and Primal Simplex.
+  - Added the two-phase exact-certified `primal` simplex engine featuring piecewise-linear sum-of-infeasibilities Phase I with exact `Farkas` certification, bound-flipping Harris/EXPAND Phase II, exact Primal Steepest Edge & Primal Devex (`PrimalPricing::{Auto, SteepestEdge, Devex}`), cyclic partial pricing, adaptive perturbation with unperturbed polish, and compensated iterative refinement.
+  - Added `policy::Method::{Dual, Primal, Auto}` and `policy::WarmMethod::{PreferDualOnWarm, Strict}` wired through `milp::lp`, `milp-mip` (`LpBridgePolicy::method` / `SimplexMethodMode`), and `milp-bench --method`.
 - **Hyper-sparse dual pricing, cost-aware refactor scheduling, and condition-bounded LP aggregation (`milp-simplex`, breaking):**
   - Replaced `PricingPolicy::wide_aspect_ratio` with a unified work-cost comparison (`W_row <= W_col`)
     across row-wise and column-wise dual `PRICE`, added compact `nonbasic_structurals` tracking in
