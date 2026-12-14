@@ -124,12 +124,13 @@ impl Price {
         costs: &cost::Costs,
         partition: &partition::Partition,
     ) -> Result<f64, session::InvariantError> {
-        self.load_with_costs(
+        let (residual, _) = self.load_with_costs(
             solved,
             scaling,
             CostSource::Working(costs.working_slice()),
             partition,
-        )
+        )?;
+        Ok(residual)
     }
 
     pub(crate) fn load_phase1(
@@ -138,7 +139,7 @@ impl Price {
         scaling: &scale::Scaling,
         w_basic: &[f64],
         partition: &partition::Partition,
-    ) -> Result<f64, session::InvariantError> {
+    ) -> Result<(f64, u64), session::InvariantError> {
         self.load_with_costs(solved, scaling, CostSource::PhaseI(w_basic), partition)
     }
 
@@ -148,7 +149,7 @@ impl Price {
         scaling: &scale::Scaling,
         costs: CostSource<'_>,
         partition: &partition::Partition,
-    ) -> Result<f64, session::InvariantError> {
+    ) -> Result<(f64, u64), session::InvariantError> {
         let missing = session::InvariantError { at: "price::load" };
         self.crossed.clear();
 
@@ -218,7 +219,9 @@ impl Price {
                 *reduced = d;
             }
         }
-        Ok(residual)
+        let scanned =
+            u64::try_from(total_vars.saturating_add(by_col.nonzeros())).unwrap_or(u64::MAX);
+        Ok((residual, scanned))
     }
 
     // The dual step y += θρ_r with d_j −= θα_rj over the nonbasic entries of the pivot row. The

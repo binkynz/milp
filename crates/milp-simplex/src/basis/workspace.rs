@@ -249,11 +249,14 @@ impl Workspace {
             })
             .sum();
         let total_vars = (scaling.structurals() as usize).saturating_add(scaling.rows() as usize);
-        let dense_rows = total_vars > 0 && estimated_entries.saturating_mul(2) >= total_vars;
-        let sparse_chuzc_step_cost = if dense_rows {
-            total_vars / 4
+        let row_density = if total_vars > 0 && estimated_entries.saturating_mul(2) >= total_vars {
+            PriceDensity::Dense
         } else {
-            estimated_entries
+            PriceDensity::Sparse
+        };
+        let sparse_chuzc_step_cost = match row_density {
+            PriceDensity::Dense => total_vars / 4,
+            PriceDensity::Sparse => estimated_entries,
         };
         let w_row = rho_count
             .saturating_add(estimated_entries)
@@ -277,7 +280,7 @@ impl Workspace {
 
         self.tableau.row.clear();
         if by_rows {
-            self.price_rows(scaling, state, dense_rows)?;
+            self.price_rows(scaling, state, row_density)?;
             match finish {
                 PriceFinish::TidyExact => self.tableau.row.tidy(),
                 PriceFinish::TidyDense => self.tableau.row.tidy_dense(),
@@ -388,7 +391,7 @@ impl Workspace {
         &mut self,
         scaling: &scale::Scaling,
         state: &state::State,
-        dense: bool,
+        density: PriceDensity,
     ) -> Result<(), session::InvariantError> {
         let missing = session::InvariantError {
             at: "workspace::price_rows",
@@ -405,7 +408,7 @@ impl Workspace {
         let total_vars = (scaling.structurals() as usize).saturating_add(scaling.rows() as usize);
         let mut priced = 0_u64;
 
-        if dense {
+        if density == PriceDensity::Dense {
             self.tableau.row.set_lost();
             let row_values = self.tableau.row.values_mut();
             if row_values.len() < total_vars {
@@ -584,6 +587,12 @@ impl Workspace {
         self.priced += priced;
         Ok(())
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PriceDensity {
+    Sparse,
+    Dense,
 }
 
 #[derive(Clone, Copy)]

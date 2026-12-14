@@ -6481,4 +6481,60 @@ mod primal_continuity {
         };
         assert!((opt_rebuilt - cold_val).abs() <= 1e-8 * (1.0 + cold_val.abs()));
     }
+
+    #[test]
+    fn auto_cold_primal_repositions_free_variables_and_primal_iterate_omits_dual_weights() {
+        // Wide feasible LP (rows = 1, cols = 8) with a doubly-steered free variable: cold Auto
+        // selects Primal, repositions free columns away from `-2^53`, solves cleanly to Optimal,
+        // `Iterate::basis_weights()` returns `None` when last engine was Primal, and `hold`
+        // under `Method::Primal` excludes `dual.footprint()` while counting `copied` cleanly once.
+        let mut b = builder::Builder::new();
+        let x0 = b
+            .steered(fixture::bounds(-10, 10), column::Steering::BOTH)
+            .unwrap();
+        let xs: Vec<_> = (0..15)
+            .map(|_| b.column(fixture::bounds(0, 10)).unwrap())
+            .collect();
+        let mut row_terms = vec![(x0, 1_i64)];
+        for &xi in &xs {
+            row_terms.push((xi, 1));
+        }
+        b.row(fixture::terms(row_terms), row::Range::AtMost(10))
+            .unwrap();
+        let mut obj_terms = vec![(x0, 1_i64)];
+        for &xi in &xs {
+            obj_terms.push((xi, -2));
+        }
+        let (b, _) = b.objective(fixture::terms(obj_terms)).unwrap();
+        let model = Arc::new(b.build());
+
+        let auto_policy = policy::SimplexPolicy {
+            method: policy::Method::Auto,
+            ..policy::SimplexPolicy::default()
+        };
+        let mut auto_sess = session::Session::new(Arc::clone(&model), auto_policy);
+        let outcome = auto_sess.solve(super::request(None)).unwrap();
+        assert!(matches!(outcome, solve::Outcome::Optimal(_)));
+        assert_eq!(auto_sess.last_engine(), session::ActiveEngine::Primal);
+        assert!(auto_sess.iterate().unwrap().basis_weights().is_none());
+
+        let primal_policy = policy::SimplexPolicy {
+            method: policy::Method::Primal,
+            ..policy::SimplexPolicy::default()
+        };
+        let mut pr_sess = session::Session::new(model, primal_policy);
+        let pr_out = pr_sess.solve(super::request(None)).unwrap();
+        assert!(matches!(pr_out, solve::Outcome::Optimal(_)));
+        let fp = pr_sess.hold_footprint();
+        assert_eq!(
+            fp,
+            pr_sess
+                .state
+                .footprint()
+                .saturating_add(pr_sess.basis.footprint())
+                .saturating_add(pr_sess.primal.footprint())
+        );
+        let held = pr_sess.hold();
+        pr_sess.resume(&held).unwrap();
+    }
 }

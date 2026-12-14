@@ -152,7 +152,10 @@ pub(crate) fn verify_phase2_optimum(
         let structurals = ctx.scaling.structurals();
         let retry_guard = (ctx.dual_scope == DualCheckScope::RetryUnscaled)
             .then(|| verification::RetryDualGuard::new(state, ctx.scaling));
-        if has_improving_dual(state, (ctx.filter, structurals), dual_tol, retry_guard)? {
+        let (improving, scan_ops) =
+            has_improving_dual(state, (ctx.filter, structurals), dual_tol, retry_guard)?;
+        pricing.record_external_scans(scan_ops, clock);
+        if improving {
             pricing.invalidate_shortlist(vars);
             return Ok(PhaseTwoVerdict::Continue);
         }
@@ -162,13 +165,14 @@ pub(crate) fn verify_phase2_optimum(
     Ok(PhaseTwoVerdict::Optimal)
 }
 
-/// Checks whether any allowed non-fixed nonbasic variable still violates dual optimality beyond `dual_tol`.
+/// Checks whether any allowed non-fixed nonbasic variable still violates dual optimality beyond `dual_tol`,
+/// returning `(improving, vars_scanned)`.
 pub(crate) fn has_improving_dual(
     state: &state::State,
     (filter, structurals): (pricing::ColumnFilter<'_>, u32),
     dual_tol: f64,
     retry_guard: Option<verification::RetryDualGuard<'_>>,
-) -> Result<bool, session::InvariantError> {
+) -> Result<(bool, u64), session::InvariantError> {
     let missing = session::InvariantError {
         at: "primal_acceptance::has_improving_dual",
     };
@@ -182,7 +186,9 @@ pub(crate) fn has_improving_dual(
     {
         return Err(missing);
     }
+    let mut scanned = 0_u64;
     for slot in 0..vars {
+        scanned = scanned.saturating_add(1);
         let var = slot::Var::from_slot(slot);
         if !filter.allows(var, structurals) {
             continue;
@@ -213,10 +219,10 @@ pub(crate) fn has_improving_dual(
             false
         };
         if improves {
-            return Ok(true);
+            return Ok((true, scanned));
         }
     }
-    Ok(false)
+    Ok((false, scanned))
 }
 
 /// Verifies model-unit reduced costs once scaled vertex checks pass (sharing [`verification::Unscaled`]).

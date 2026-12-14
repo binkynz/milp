@@ -229,7 +229,6 @@ impl Session {
         &self.dual
     }
 
-    #[cfg(test)]
     pub(crate) fn last_engine(&self) -> ActiveEngine {
         self.last_engine
     }
@@ -302,7 +301,9 @@ impl Session {
                     let mut dual_infeas: u64 = 0;
                     let sides = self.state.partition().side_slice();
                     let reduced = self.state.price().reduced_slice();
-                    let (fixed, fixed_count) = self.state.domain().fixed_bitmap();
+                    let domain = self.state.domain();
+                    let (fixed, fixed_count) = domain.fixed_bitmap();
+                    let primals = self.state.primal().values();
                     for v_slot in 0..vars {
                         let side = sides.get(v_slot as usize).copied().unwrap_or(0);
                         if side == 0 {
@@ -311,8 +312,15 @@ impl Session {
                         if fixed_count > 0 && fixed.contains(v_slot) {
                             continue;
                         }
+                        let var = slot::Var::from_slot(v_slot);
                         let d = reduced.get(v_slot as usize).copied().unwrap_or(0.0);
-                        if !d.is_finite() || -f64::from(side) * d > dual_tol {
+                        let x = primals.get(v_slot as usize).copied().unwrap_or(0.0);
+                        let viol = if domain.is_free_interior(var, x) {
+                            d.abs()
+                        } else {
+                            -f64::from(side) * d
+                        };
+                        if !d.is_finite() || viol > dual_tol {
                             dual_infeas = dual_infeas.saturating_add(1);
                         }
                     }
@@ -372,7 +380,13 @@ impl Session {
                     }
                     let var = slot::Var::from_slot(c_slot);
                     let cost = self.state.costs().working(var).unwrap_or(0.0);
-                    if -f64::from(side) * cost > dual_tol {
+                    let steering = model.steering_of(var);
+                    let viol = if steering.lower.is_steering() && steering.upper.is_steering() {
+                        cost.abs()
+                    } else {
+                        -f64::from(side) * cost
+                    };
+                    if viol > dual_tol {
                         init_dual = init_dual.saturating_add(1);
                     }
                 }
@@ -1195,20 +1209,23 @@ mod checkpoint {
                 .invalidate_after_mutation(self.spec.problem.scaling());
             // The restore rewrote the partition, the nonbasic values and activity, and x; the load
             // reset the pricing's weights.
-            let mut restored = [
+            let common = [
                 self.state.partition().footprint(),
                 self.state.nonbasic().footprint(),
                 self.state.primal().footprint(),
-                self.dual.pricing().footprint(),
             ]
             .into_iter()
             .fold(0, u64::saturating_add);
-            if self.spec.settings.method != crate::policy::Method::Dual {
-                restored = restored.saturating_add(self.primal.footprint());
-                self.primal.owe_copied(restored);
-            } else {
-                self.dual.owe_copied(restored);
-            }
+            let restored = match self.spec.settings.method {
+                crate::policy::Method::Dual => {
+                    common.saturating_add(self.dual.pricing().footprint())
+                }
+                crate::policy::Method::Primal => common.saturating_add(self.primal.footprint()),
+                crate::policy::Method::Auto => common
+                    .saturating_add(self.dual.pricing().footprint())
+                    .saturating_add(self.primal.footprint()),
+            };
+            self.owe_copied_for_method(restored);
             self.tally();
             Ok(())
         }
@@ -1243,47 +1260,61 @@ mod checkpoint {
             self.history.continuation = run::Continuation::Fresh;
             // The renewed iterate and the fresh basis were built entry by entry, owed with the
             // load's own restore to the next solve.
-            let mut built = self
+            let common = self
                 .state
                 .footprint()
-                .saturating_add(self.basis.footprint())
-                .saturating_add(self.dual.footprint());
-            if self.spec.settings.method != crate::policy::Method::Dual {
-                built = built.saturating_add(self.primal.footprint());
-                self.primal.owe_copied(built);
-            } else {
-                self.dual.owe_copied(built);
-            }
+                .saturating_add(self.basis.footprint());
+            let built = match self.spec.settings.method {
+                crate::policy::Method::Dual => common.saturating_add(self.dual.footprint()),
+                crate::policy::Method::Primal => common.saturating_add(self.primal.footprint()),
+                crate::policy::Method::Auto => common
+                    .saturating_add(self.dual.footprint())
+                    .saturating_add(self.primal.footprint()),
+            };
+            self.owe_copied_for_method(built);
             self.undo(mark)?;
             self.load(snapshot)?;
             Ok(())
         }
 
+        fn owe_copied_for_method(&mut self, copied: u64) {
+            match self.spec.settings.method {
+                crate::policy::Method::Dual => self.dual.owe_copied(copied),
+                crate::policy::Method::Primal => self.primal.owe_copied(copied),
+                crate::policy::Method::Auto => {
+                    self.dual.owe_copied(copied);
+                    self.primal.owe_copied(copied);
+                }
+            }
+        }
+
         /// Entries a [`Self::hold`] of the current state copies.
         pub fn hold_footprint(&self) -> u64 {
-            let base = self
+            let common = self
                 .state
                 .footprint()
-                .saturating_add(self.basis.footprint())
-                .saturating_add(self.dual.footprint());
-            if self.spec.settings.method == crate::policy::Method::Dual {
-                base
-            } else {
-                base.saturating_add(self.primal.footprint())
+                .saturating_add(self.basis.footprint());
+            match self.spec.settings.method {
+                crate::policy::Method::Dual => common.saturating_add(self.dual.footprint()),
+                crate::policy::Method::Primal => common.saturating_add(self.primal.footprint()),
+                crate::policy::Method::Auto => common
+                    .saturating_add(self.dual.footprint())
+                    .saturating_add(self.primal.footprint()),
             }
         }
 
         /// Entries a [`Self::resume`] to a hold of the current state copies.
         pub fn resume_footprint(&self) -> u64 {
-            let base = self
+            let common = self
                 .state
                 .resumed_footprint(&self.state)
-                .saturating_add(self.basis.footprint())
-                .saturating_add(self.dual.footprint());
-            if self.spec.settings.method == crate::policy::Method::Dual {
-                base
-            } else {
-                base.saturating_add(self.primal.footprint())
+                .saturating_add(self.basis.footprint());
+            match self.spec.settings.method {
+                crate::policy::Method::Dual => common.saturating_add(self.dual.footprint()),
+                crate::policy::Method::Primal => common.saturating_add(self.primal.footprint()),
+                crate::policy::Method::Auto => common
+                    .saturating_add(self.dual.footprint())
+                    .saturating_add(self.primal.footprint()),
             }
         }
 
@@ -1301,12 +1332,7 @@ mod checkpoint {
                 &self.primal,
                 self.last_engine,
             );
-            if self.spec.settings.method == crate::policy::Method::Dual {
-                self.dual.owe_copied(copied);
-            } else {
-                self.dual.owe_copied(copied);
-                self.primal.owe_copied(copied);
-            }
+            self.owe_copied_for_method(copied);
             hold
         }
 
@@ -1320,27 +1346,23 @@ mod checkpoint {
             let saved = self.history.hot.resume(*hold, &self.history.trail)?;
 
             self.history.continuation = run::Continuation::Fresh;
-            let base_copied = self
+            let common = self
                 .state
                 .resumed_footprint(saved.state())
-                .saturating_add(saved.basis().footprint())
-                .saturating_add(saved.dual().footprint());
-            let copied = if self.spec.settings.method == crate::policy::Method::Dual {
-                base_copied
-            } else {
-                base_copied.saturating_add(saved.primal().footprint())
+                .saturating_add(saved.basis().footprint());
+            let copied = match self.spec.settings.method {
+                crate::policy::Method::Dual => common.saturating_add(saved.dual().footprint()),
+                crate::policy::Method::Primal => common.saturating_add(saved.primal().footprint()),
+                crate::policy::Method::Auto => common
+                    .saturating_add(saved.dual().footprint())
+                    .saturating_add(saved.primal().footprint()),
             };
             self.state.resume(saved.state())?;
             self.basis.resume(saved.basis());
             self.dual.resume(saved.dual());
             self.primal.resume(saved.primal());
             self.last_engine = saved.last_engine();
-            if self.spec.settings.method == crate::policy::Method::Dual {
-                self.dual.owe_copied(copied);
-            } else {
-                self.dual.owe_copied(copied);
-                self.primal.owe_copied(copied);
-            }
+            self.owe_copied_for_method(copied);
             Ok(())
         }
     }

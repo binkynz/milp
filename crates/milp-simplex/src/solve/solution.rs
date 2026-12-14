@@ -466,8 +466,11 @@ impl<'e> Iterate<'e> {
     }
 
     /// Returns the active dual steepest-edge pricing weights in basic-variable order when
-    /// available, or `None` when Devex reference weights are active.
+    /// available, or `None` when Devex reference weights or primal simplex are active.
     pub fn basis_weights(&self) -> Option<Vec<f64>> {
+        if self.view.engine.last_engine() != session::ActiveEngine::Dual {
+            return None;
+        }
         let pricing = self.view.engine.dual().pricing();
         if pricing.weights().provenance() == weight::Provenance::Reference {
             return None;

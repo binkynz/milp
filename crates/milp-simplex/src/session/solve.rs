@@ -150,6 +150,16 @@ impl super::Session {
         };
         let before_pivots = self.stats.counters.pivots;
         let fresh = self.history.continuation == run::Continuation::Fresh;
+        if active == super::ActiveEngine::Primal
+            && self.spec.settings.method == crate::policy::Method::Auto
+            && fresh
+            && self.stats.counters.solves == 0
+            && self.basis.inverse().status() == shared_basis::inverse::Status::Unfactored
+            && start_basis == dual::session::StartBasis::Slack
+        {
+            self.state
+                .reposition_for_primal_cold(self.spec.problem.model());
+        }
         let mut ended = self.run_once_with(active, request, cancel, frame.clock_mut());
 
         let cancelled_pre_pivot = self.stats.counters.pivots == before_pivots
@@ -191,7 +201,7 @@ impl super::Session {
             self.tally();
             let (model, scaling) = (self.spec.problem.model(), self.spec.problem.scaling());
             let mut renewed = state::State::renewed(model, scaling, &self.state)?;
-            if self.spec.settings.method == crate::policy::Method::Primal {
+            if active == super::ActiveEngine::Primal {
                 renewed.reposition_for_primal_cold(model);
             }
             self.proofs.proof.forget(&mut self.stats.counters);
@@ -312,7 +322,12 @@ impl super::Session {
             cert::Binding::new(self.history.trail.mark(), self.history.version),
         );
 
-        run.solve(request, self.history.continuation, cancel, clock)
+        let out = run.solve(request, self.history.continuation, cancel, clock);
+        match active {
+            super::ActiveEngine::Dual => self.primal.clear_copied(),
+            super::ActiveEngine::Primal => self.dual.clear_copied(),
+        }
+        out
     }
 
     /// Borrows a read-only [`tableau::Tableau`] over the last verified optimum's basis and factor,

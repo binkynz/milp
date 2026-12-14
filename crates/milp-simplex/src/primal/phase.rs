@@ -79,6 +79,15 @@ pub(crate) fn classify_variable(
     let (lower, upper) = state.domain().get(var)?;
     let tol = state.domain().scaled_tolerance(var, allowance)?;
     let steering = effective_steering(model, state.domain(), var);
+    if value.is_nan() {
+        return Ok(if !steering.lower.is_steering() {
+            ViolateState::BelowLower
+        } else if !steering.upper.is_steering() {
+            ViolateState::AboveUpper
+        } else {
+            ViolateState::Feasible
+        });
+    }
     if !steering.lower.is_steering() && value < lower - tol {
         Ok(ViolateState::BelowLower)
     } else if !steering.upper.is_steering() && value > upper + tol {
@@ -231,10 +240,10 @@ impl PhaseState {
         }
         self.sync_w_rhs()?;
         basis.btran_rhs(&self.w_rhs, route::Purpose::Dual)?;
-        self.scan_work = self
-            .scan_work
-            .saturating_add(u64::from(state.partition().vars()));
-        state.load_phase1_duals(basis.workspace().rho(), scaling, self.weights.values())
+        let (residual, scan_ops) =
+            state.load_phase1_duals(basis.workspace().rho(), scaling, self.weights.values())?;
+        self.scan_work = self.scan_work.saturating_add(scan_ops);
+        Ok(residual)
     }
 
     /// Updates affected basic `ViolateState` entries after a pivot or bound flip and shifts
@@ -252,7 +261,18 @@ impl PhaseState {
         self.dw_rhs.clear();
 
         if let Some((ex_pos, _, _, _, _)) = update.exchanged {
+            // `step_phase1_duals_primal` already shifted `(y, d_N)` to weight `0.0` at `ex_pos`;
+            // re-classify the incoming basic variable from `0.0` so any remaining violation enters
+            // `dw_rhs` and `infeasible` cleanly.
             let _ = self.set_position_state(ex_pos, ViolateState::Feasible)?;
+            let var = state.partition().basic_at(ex_pos)?;
+            let vs = classify_variable(update.model, state, var, update.allowance)?;
+            if self.set_position_state(ex_pos, vs)? {
+                let next_w = *self.weights.get(ex_pos).ok_or(missing)?;
+                if next_w != 0.0 {
+                    self.dw_rhs.add_sparse(ex_pos, next_w)?;
+                }
+            }
         }
 
         for &pos in update.touched {
@@ -457,5 +477,39 @@ mod tests {
             phase::classify_variable(&model, &st, x0_var, allowance).unwrap(),
             phase::ViolateState::Feasible
         );
+
+        // NaN primal values on an owned variable must never slip through as Feasible.
+        let x1_var: slot::Var = x1.into();
+        st.primal_mut().set(x1_var, f64::NAN).unwrap();
+        assert_eq!(
+            phase::classify_variable(&model, &st, x1_var, allowance).unwrap(),
+            phase::ViolateState::BelowLower
+        );
+
+        // `price_phase1` must meter both column scan variables and matrix nonzeros (`vars + nnz`).
+        let expected_scan =
+            u64::from(st.partition().vars()) + scaling.by_column().nonzeros() as u64;
+        assert!(ph.take_scan_work() >= expected_scan);
+
+        // Post-exchange `ex_pos` reclassification must detect when the incoming basic lands
+        // beyond its owned bound rather than blindly forcing `Feasible`.
+        let s1_var = st.partition().basic_at(pos1).unwrap();
+        let (_, s1_up) = st.domain().get(s1_var).unwrap();
+        st.primal_mut().set(s1_var, s1_up + 1.0).unwrap();
+        assert!(
+            !ph.update_after_step(
+                &mut bs,
+                &mut st,
+                phase::StepUpdate {
+                    model: &model,
+                    scaling: &scaling,
+                    allowance,
+                    touched: &[],
+                    exchanged: Some((pos1, s1_var, x0_var, 0.0, 1.0)),
+                },
+            )
+            .unwrap()
+        );
+        assert_eq!(ph.state_at(pos1), Some(phase::ViolateState::AboveUpper));
     }
 }

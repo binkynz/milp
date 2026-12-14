@@ -132,6 +132,10 @@ impl Dual {
         self.copied = self.copied.saturating_add(entries);
     }
 
+    pub(crate) fn clear_copied(&mut self) {
+        self.copied = 0;
+    }
+
     // What the copies since the last solve owe, recorded as the engine's work: each entry copied
     // is a step of a linear pass over an array, as a from-scratch pass's entries are.
     pub(crate) fn settle_copied(&mut self, clock: &mut clock::DetClock) {

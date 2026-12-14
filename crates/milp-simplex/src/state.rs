@@ -537,7 +537,7 @@ impl State {
         solved: &scattered::Scattered<slot::Row>,
         scaling: &scale::Scaling,
         w_basic: &[f64],
-    ) -> Result<f64, session::InvariantError> {
+    ) -> Result<(f64, u64), session::InvariantError> {
         self.price
             .load_phase1(solved, scaling, w_basic, &self.partition)
     }
