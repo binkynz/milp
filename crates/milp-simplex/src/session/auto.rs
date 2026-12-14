@@ -307,19 +307,32 @@ fn select_cold(
     let mut init_dual: u64 = 0;
     let mut nonzero_rest: u64 = 0;
     let sides = state.partition().side_slice();
-    let primals = state.primal().values();
     for c_slot in 0..cols {
         let side = sides.get(c_slot as usize).copied().unwrap_or(1);
         if side == 0 {
             continue;
         }
-        if primals.get(c_slot as usize).copied().unwrap_or(0.0).abs() > 1e-12 {
-            nonzero_rest = nonzero_rest.saturating_add(1);
-        }
         let var = slot::Var::from_slot(c_slot);
-        let cost = state.costs().working(var).unwrap_or(0.0);
         let steering = model.steering_of(var);
-        let viol = if steering.lower.is_steering() && steering.upper.is_steering() {
+        let is_free = steering.lower.is_steering() && steering.upper.is_steering();
+        if !is_free && let Ok(bounds) = state.domain().bounds(var) {
+            let rest_val = if side > 0 {
+                if steering.lower.is_steering() {
+                    0
+                } else {
+                    bounds.lower()
+                }
+            } else if steering.upper.is_steering() {
+                0
+            } else {
+                bounds.upper()
+            };
+            if rest_val != 0 {
+                nonzero_rest = nonzero_rest.saturating_add(1);
+            }
+        }
+        let cost = state.costs().working(var).unwrap_or(0.0);
+        let viol = if is_free {
             cost.abs()
         } else {
             -f64::from(side) * cost
@@ -341,14 +354,23 @@ fn select_cold(
     }
 }
 
+/// Evaluates the `O(1)` upper bound guarding cold sifting candidate scans and direct wide
+/// primal complement retries.
+pub(in crate::session) fn exceeds_sift_upper_bound(
+    model: &model::Model,
+    sifting: &policy::SiftingPolicy,
+) -> bool {
+    ColdSiftShape::from_model(model, sifting)
+        .is_some_and(|shape| shape.exceeds_break_even_upper_bound(sifting))
+}
+
 #[cfg(test)]
 /// Evaluates the `O(1)` upper bound guarding cold sifting candidate scans.
 pub(crate) fn can_sift_cold_upper_bound(
     model: &model::Model,
     settings: &policy::SimplexPolicy,
 ) -> bool {
-    ColdSiftShape::from_model(model, &settings.sifting)
-        .is_some_and(|shape| shape.exceeds_break_even_upper_bound(&settings.sifting))
+    exceeds_sift_upper_bound(model, &settings.sifting)
 }
 
 #[cfg(test)]

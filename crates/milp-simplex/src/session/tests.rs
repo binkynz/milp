@@ -7390,4 +7390,54 @@ mod sifting_continuity {
             &extreme, &sifting
         ));
     }
+
+    #[test]
+    fn auto_cold_reads_nonzero_resting_bounds_from_domain_and_guards_wide_complement() {
+        // Wide matrix where every nonbasic column rests at non-zero finite lower bound `[1, 5]`
+        // and nonnegative cost `c_j >= 1`: before `solve()`, `state.primal()` is zeroed, so
+        // `select_cold` must inspect `state.domain().bounds()` to route to `Dual` immediately.
+        let (rows, cols) = (200_u32, 12_000_u32);
+        let mut b = builder::Builder::new();
+        let col_ids: Vec<_> = (0..cols)
+            .map(|_| b.column(fixture::bounds(1, 5)).unwrap())
+            .collect();
+        for i in 0..rows {
+            let mut terms = std::collections::BTreeMap::new();
+            for t in 0..512_u32 {
+                let col_idx = (i.saturating_mul(7) + t.saturating_mul(23)) % cols;
+                if let Some(&cid) = col_ids.get(col_idx as usize) {
+                    terms.entry(cid).or_insert(1_i64);
+                }
+            }
+            let rhs = i64::try_from(terms.len()).unwrap_or(1) * 2;
+            b.row(fixture::terms(terms), row::Range::Equal(rhs))
+                .unwrap();
+        }
+        let obj: Vec<_> = col_ids
+            .iter()
+            .enumerate()
+            .map(|(j, &cid)| (cid, 1 + i64::try_from(j % 5).unwrap_or(0)))
+            .collect();
+        let (b, _) = b.objective(fixture::terms(obj)).unwrap();
+        let wide_nonzero = Arc::new(b.build());
+
+        let pol = policy::SimplexPolicy {
+            method: policy::Method::Auto,
+            ..policy::SimplexPolicy::default()
+        };
+        assert!(session::auto::exceeds_sift_upper_bound(
+            &wide_nonzero,
+            &pol.sifting
+        ));
+        let mut sess = session::Session::new(wide_nonzero, pol);
+        let req = solve::Request::new(solve::Budget::new(solve::Pivots::new(1)));
+        let _ = sess.solve(req).unwrap();
+        assert_eq!(sess.last_engine(), session::ActiveEngine::Dual);
+
+        let narrow = build_wide_sifting_lp(40, 80, false, false, 0x7777_8888);
+        assert!(!session::auto::exceeds_sift_upper_bound(
+            &narrow,
+            &pol.sifting
+        ));
+    }
 }

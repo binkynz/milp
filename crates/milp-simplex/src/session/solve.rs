@@ -1,6 +1,7 @@
 //! LP solve entrypoints, certified bound/proof confirmation, chunked continuation control, and root interior shifts.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::cmp::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
 use milp_core::clock;
 
@@ -9,6 +10,28 @@ use crate::bound::{self, correction, evaluation, proof};
 use crate::model::row;
 use crate::solve::{self, solution, tableau};
 use crate::{cert, dual, sifting, state};
+
+fn merge_safe_bounds(
+    first: Option<bound::Safe>,
+    second: Option<bound::Safe>,
+) -> Option<bound::Safe> {
+    match (first, second) {
+        (Some(a), Some(b)) => {
+            let cmp = a
+                .value()
+                .compare(&b.value())
+                .unwrap_or_else(|| a.value().approximate().total_cmp(&b.value().approximate()));
+            if cmp == Ordering::Less {
+                Some(b)
+            } else {
+                Some(a)
+            }
+        }
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
 
 impl super::Session {
     /// Confirms that `binding` matches this engine's current trail position and row-set version.
@@ -131,7 +154,7 @@ impl super::Session {
         clock: &mut clock::DetClock,
     ) -> Result<solve::Outcome<'_>, solve::Error> {
         let mut frame = clock.push_frame(request.budget.work);
-        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        if cancel.is_some_and(|flag| flag.load(AtomicOrdering::Relaxed)) {
             let _ = frame.finish();
             self.history.continuation = run::Continuation::Fresh;
             self.conclude_all(dual::Optimum::Lost);
@@ -229,8 +252,16 @@ impl super::Session {
         }
 
         // Under `Method::Auto`, retry once with the complementary engine if numerical trouble stopped
-        // the primary solve before exhausting budget/cancellation.
+        // the primary solve before exhausting budget/cancellation (skipping direct full-matrix
+        // Primal retries after Dual on wide matrices where sifting dominates full pricing), while
+        // preserving whichever exact safe dual bound is tighter.
+        let skip_primal_complement = active == super::ActiveEngine::Dual
+            && super::auto::exceeds_sift_upper_bound(
+                self.spec.problem.model(),
+                &self.spec.settings.sifting,
+            );
         if self.spec.settings.method == crate::policy::Method::Auto
+            && !skip_primal_complement
             && matches!(
                 ended,
                 Ok(run::Ended::Unsolved(solve::Unsolved {
@@ -240,6 +271,10 @@ impl super::Session {
             )
             && !frame.clock_mut().is_frame_expired()
         {
+            let first_bound = match &ended {
+                Ok(run::Ended::Unsolved(unsolved)) => unsolved.bound,
+                _ => None,
+            };
             match self.effective_last_engine() {
                 super::ActiveEngine::Dual => self
                     .dual
@@ -254,6 +289,9 @@ impl super::Session {
             self.history.continuation = run::Continuation::Fresh;
             self.basis.distrust();
             ended = self.run_once_with(complement, request, cancel, frame.clock_mut());
+            if let Ok(run::Ended::Unsolved(ref mut second)) = ended {
+                second.bound = merge_safe_bounds(first_bound, second.bound);
+            }
         }
 
         self.history.continuation = ended
