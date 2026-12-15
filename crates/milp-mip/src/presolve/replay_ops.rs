@@ -9,7 +9,9 @@ use std::collections::BTreeSet;
 
 use milp_core::{clock, domain, problem};
 
-use super::{math, record, reduce, reduce_subst, reduce_witness, replay, working};
+use super::{
+    clique, indicator_shadow, math, record, reduce, reduce_subst, reduce_witness, replay, working,
+};
 
 /// Extracts minimal backward slice of causal record indices leading up to contradiction `c`.
 #[must_use]
@@ -275,6 +277,7 @@ struct TightenedRowPayload {
     terms: Vec<(u32, i64)>,
     lower: Option<i128>,
     upper: Option<i128>,
+    old_coeff: i64,
 }
 
 fn compute_tightened_coeff_bounds(
@@ -289,24 +292,22 @@ fn compute_tightened_coeff_bounds(
         return None;
     }
     let &(_, old_a) = terms.iter().find(|&&(s, c)| s == col_slot && c != 0)?;
-    if old_a == new_coeff {
+    if old_a == new_coeff || new_coeff == 0 || !domain::Coefficient::admits(i128::from(new_coeff)) {
         return None;
     }
-    let col_idx = col_slot as usize;
-    let (Some(&col_box), Some(&col_open)) = (ws.boxes.get(col_idx), ws.opens.get(col_idx)) else {
-        return None;
-    };
-    if col_open.lower_open {
+    let col_idx = usize::try_from(col_slot).ok()?;
+    if !math::RowMath::is_unit_span_integer(col_idx, &ws.boxes, &ws.opens, &ws.kinds) {
         return None;
     }
+    let col_box = ws.boxes.get(col_idx)?;
     let l = i128::from(col_box.lower());
     let lp1 = l.checked_add(1)?;
     let (next_lo, next_hi) = match (lower, upper) {
         (None, Some(u)) => {
-            let next_u = if old_a > 0 && new_coeff >= 0 && new_coeff < old_a {
+            let next_u = if old_a > 0 && new_coeff > 0 && new_coeff < old_a {
                 let d = i128::from(old_a).checked_sub(i128::from(new_coeff))?;
                 d.checked_mul(lp1).and_then(|s| u.checked_sub(s))
-            } else if old_a < 0 && new_coeff <= 0 && new_coeff > old_a {
+            } else if old_a < 0 && new_coeff < 0 && new_coeff > old_a {
                 let d = i128::from(new_coeff).checked_sub(i128::from(old_a))?;
                 d.checked_mul(l).and_then(|s| u.checked_add(s))
             } else {
@@ -316,10 +317,10 @@ fn compute_tightened_coeff_bounds(
             (None, Some(nu))
         }
         (Some(lo), None) => {
-            let next_l = if old_a < 0 && new_coeff <= 0 && new_coeff > old_a {
+            let next_l = if old_a < 0 && new_coeff < 0 && new_coeff > old_a {
                 let d = i128::from(new_coeff).checked_sub(i128::from(old_a))?;
                 d.checked_mul(lp1).and_then(|s| lo.checked_add(s))
-            } else if old_a > 0 && new_coeff >= 0 && new_coeff < old_a {
+            } else if old_a > 0 && new_coeff > 0 && new_coeff < old_a {
                 let d = i128::from(old_a).checked_sub(i128::from(new_coeff))?;
                 d.checked_mul(l).and_then(|s| lo.checked_sub(s))
             } else {
@@ -334,9 +335,7 @@ fn compute_tightened_coeff_bounds(
     let mut next_terms = Vec::with_capacity(terms.len());
     for &(s, c) in terms {
         if s == col_slot {
-            if new_coeff != 0 {
-                next_terms.push((s, new_coeff));
-            }
+            next_terms.push((s, new_coeff));
         } else {
             next_terms.push((s, c));
         }
@@ -345,7 +344,26 @@ fn compute_tightened_coeff_bounds(
         terms: next_terms,
         lower: next_lo,
         upper: next_hi,
+        old_coeff: old_a,
     })
+}
+
+fn matches_box_span_tighten(
+    ws: &working::Working,
+    terms: &[(u32, i64)],
+    row_bounds: (Option<i128>, Option<i128>),
+    col_slot: u32,
+    old_coeff: i64,
+    new_coeff: i64,
+) -> bool {
+    let Some(col_box) = ws.boxes.get(col_slot as usize) else {
+        return false;
+    };
+    let Some(span) = math::Span::over(terms, &ws.boxes, &ws.opens) else {
+        return false;
+    };
+    math::RowMath::try_step_unit_span_tighten(row_bounds, span, col_box.lower(), old_coeff)
+        .is_some_and(|step| step.new_coeff == new_coeff)
 }
 
 pub(super) fn is_open_pivot_column(ws: &working::Working, col_idx: usize) -> bool {
@@ -364,6 +382,7 @@ pub(super) fn replay_coefficient_tightened(
     r_idx: usize,
     col_slot: u32,
     new_coeff: i64,
+    clock: &mut clock::DetClock,
 ) -> bool {
     let Some(row) = ws.rows.get(r_idx).cloned() else {
         return false;
@@ -376,6 +395,19 @@ pub(super) fn replay_coefficient_tightened(
     else {
         return false;
     };
+    let justified =
+        matches_box_span_tighten(
+            ws,
+            &row.terms,
+            (row.lower, row.upper),
+            col_slot,
+            next.old_coeff,
+            new_coeff,
+        ) || indicator_shadow::matches_indicator_big_m_tighten(ws, &row, col_slot, new_coeff)
+            || clique::verify_row_coeff_tighten_with_cliques(ws, &row, col_slot, new_coeff, clock);
+    if !justified {
+        return false;
+    }
     if let Some(row_mut) = ws.rows.get_mut(r_idx) {
         row_mut.lower = next.lower;
         row_mut.upper = next.upper;
@@ -393,7 +425,10 @@ pub(super) fn replay_indicator_coefficient_tightened(
     let Some(ind) = ws.indicators.get(i_idx).cloned() else {
         return false;
     };
-    if !ind.live || ws.eliminated.get(col_slot as usize).copied() != Some(false) {
+    if !ind.live
+        || !matches!(ind.mode, problem::constraint::IndicatorMode::If)
+        || ws.eliminated.get(col_slot as usize).copied() != Some(false)
+    {
         return false;
     }
     let Some(next) =
@@ -401,6 +436,16 @@ pub(super) fn replay_indicator_coefficient_tightened(
     else {
         return false;
     };
+    if !matches_box_span_tighten(
+        ws,
+        &ind.terms,
+        (ind.lower, ind.upper),
+        col_slot,
+        next.old_coeff,
+        new_coeff,
+    ) {
+        return false;
+    }
     if let Some(ind_mut) = ws.indicators.get_mut(i_idx) {
         ind_mut.lower = next.lower;
         ind_mut.upper = next.upper;

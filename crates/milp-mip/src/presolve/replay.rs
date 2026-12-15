@@ -123,7 +123,9 @@ pub fn verify_replay(
                             == working::BoundUpdate::Infeasible
                     });
                 if lo_infeasible || hi_infeasible {
-                    if let Some(c) = contradiction {
+                    if let Some(c) = contradiction
+                        && is_same_contradiction_column(c, *column)
+                    {
                         return Ok(ReplayReport {
                             records_checked: idx.saturating_add(1),
                             minimal_dependency: extract_dependency(records, idx, c),
@@ -180,7 +182,9 @@ pub fn verify_replay(
                     || ws.tighten_bound(slot, domain::Side::Upper, hi, record::Fixing::Probed, None)
                         == working::BoundUpdate::Infeasible
                 {
-                    if let Some(c) = contradiction {
+                    if let Some(c) = contradiction
+                        && is_same_contradiction_column(c, *column)
+                    {
                         return Ok(ReplayReport {
                             records_checked: idx.saturating_add(1),
                             minimal_dependency: extract_dependency(records, idx, c),
@@ -211,7 +215,9 @@ pub fn verify_replay(
                     return Err(ReplayError::InvalidRecord { index: idx });
                 };
                 if let Some(&r_idx) = ws.orig_row_map.get(row.slot()).and_then(|o| o.as_ref()) {
-                    if !replay_ops::replay_coefficient_tightened(&mut ws, r_idx, col_slot, *coeff) {
+                    if !replay_ops::replay_coefficient_tightened(
+                        &mut ws, r_idx, col_slot, *coeff, clock,
+                    ) {
                         return Err(ReplayError::InvalidRecord { index: idx });
                     }
                 } else if let Some(i_idx) = ws
@@ -899,6 +905,8 @@ mod tests {
         let z = b.add_binary().unwrap();
         let x = b.add_integer(0, 5).unwrap();
         let c = b.add_continuous(0, 10).unwrap();
+        let u = b.add_binary().unwrap();
+        let w = b.add_binary().unwrap();
         let r_eq = b
             .add_linear_domain(vec![(x, 1), (c, 2)], domain::Range::Equal(4), origin(20))
             .unwrap();
@@ -907,7 +915,7 @@ mod tests {
                 z,
                 problem::constraint::ActiveOn::One,
                 problem::constraint::IndicatorMode::If,
-                vec![(x, 4), (c, 1)],
+                vec![(u, 4), (w, 1)],
                 problem::scalar::LinearRange::le(4),
                 origin(21),
             )
@@ -972,11 +980,11 @@ mod tests {
             );
         }
 
-        // CoefficientTightened on a live indicator must replay validly.
+        // CoefficientTightened on a live `If` indicator with valid unit-span slack replays cleanly.
         let mut clk_ind = test_clock();
         let ind_ok = vec![record::Record::CoefficientTightened {
             row: r_ind,
-            column: x,
+            column: u,
             coeff: 1,
         }];
         let rep = super::verify_replay(&prob, &ind_ok, None, &mut clk_ind).unwrap();
@@ -1801,5 +1809,248 @@ mod tests {
         )
         .expect("valid BinaryEquivalent should replay");
         assert_eq!(rep.records_checked, 1);
+    }
+
+    #[test]
+    fn coefficient_tightened_rejects_invalid_and_accepts_box_indicator_and_clique_proofs() {
+        // 1. Continuous, non-unit-span integer, OnlyIf indicator, and unjustified [0, 1] shrinkage fail.
+        let mut b = problem::builder::Builder::new();
+        let x = b.add_binary().expect("x");
+        let y = b.add_binary().expect("y");
+        let z = b.add_binary().expect("z");
+        let c = b.add_continuous(0, 1).expect("c");
+        let n = b.add_integer(0, 2).expect("n");
+        let r_cont = b
+            .add_linear_domain(vec![(c, 4), (y, 1)], domain::Range::AtMost(4), origin(60))
+            .expect("r_cont");
+        let r_wide = b
+            .add_linear_domain(vec![(n, 4), (y, 1)], domain::Range::AtMost(4), origin(61))
+            .expect("r_wide");
+        let r_unjust = b
+            .add_linear_domain(
+                vec![(x, 10), (y, 10)],
+                domain::Range::AtMost(15),
+                origin(62),
+            )
+            .expect("r_unjust");
+        b.add_linear_domain(vec![(y, 1)], domain::Range::AtLeast(1), origin(63))
+            .expect("r_y_ge_1");
+        let r_only_if = b
+            .add_indicator(
+                z,
+                problem::constraint::ActiveOn::One,
+                problem::constraint::IndicatorMode::OnlyIf,
+                vec![(x, 4), (y, 1)],
+                problem::scalar::LinearRange::le(4),
+                origin(64),
+            )
+            .expect("r_only_if");
+        b.objective(vec![(x, 1)]).expect("obj");
+        let prob = b.build().expect("prob");
+
+        for bad_rec in [
+            record::Record::CoefficientTightened {
+                row: r_cont,
+                column: c,
+                coeff: 3,
+            },
+            record::Record::CoefficientTightened {
+                row: r_wide,
+                column: n,
+                coeff: 3,
+            },
+            record::Record::CoefficientTightened {
+                row: r_unjust,
+                column: x,
+                coeff: 1,
+            },
+            record::Record::CoefficientTightened {
+                row: r_only_if,
+                column: x,
+                coeff: 1,
+            },
+        ] {
+            let mut clk = test_clock();
+            assert!(
+                matches!(
+                    super::verify_replay(&prob, std::slice::from_ref(&bad_rec), None, &mut clk),
+                    Err(super::ReplayError::InvalidRecord { index: 0 })
+                ),
+                "expected InvalidRecord for {bad_rec:?}"
+            );
+        }
+
+        // Unjustified shrinkage must not confirm a false Contradiction::Row on a feasible model.
+        let mut clk_fake = test_clock();
+        let fake_row_c = record::Contradiction::Row {
+            row: r_unjust,
+            least: 10,
+            most: 11,
+        };
+        assert!(matches!(
+            super::verify_replay(
+                &prob,
+                &[record::Record::CoefficientTightened {
+                    row: r_unjust,
+                    column: x,
+                    coeff: 1,
+                }],
+                Some(&fake_row_c),
+                &mut clk_fake,
+            ),
+            Err(super::ReplayError::InvalidRecord { index: 0 })
+        ));
+
+        // 2. Valid box-span tightening replays cleanly.
+        let mut b_box = problem::builder::Builder::new();
+        let xb = b_box.add_binary().expect("xb");
+        let yb = b_box.add_binary().expect("yb");
+        let r_box = b_box
+            .add_linear_domain(vec![(xb, 4), (yb, 1)], domain::Range::AtMost(4), origin(70))
+            .expect("r_box");
+        b_box.objective(vec![(xb, 1)]).expect("obj_box");
+        let prob_box = b_box.build().expect("prob_box");
+        let mut clk_box = test_clock();
+        let mut ws_box =
+            super::working::Working::from_problem(&prob_box, None, &mut clk_box).expect("ws_box");
+        assert!(super::reduce::tighten_coefficients(&mut ws_box, None, &mut clk_box).expect("box"));
+        let mut rclk_box = test_clock();
+        let rep_box = super::verify_replay(&prob_box, &ws_box.records, None, &mut rclk_box)
+            .expect("box tightening must replay");
+        assert_eq!(rep_box.records_checked, ws_box.records.len());
+        assert!(
+            ws_box
+                .records
+                .contains(&record::Record::CoefficientTightened {
+                    row: r_box,
+                    column: xb,
+                    coeff: 1,
+                })
+        );
+
+        // 3. Valid live Big-M indicator tightening replays cleanly.
+        let mut b_bm = problem::builder::Builder::new();
+        let z_bm = b_bm.add_binary().expect("z_bm");
+        let p1 = b_bm.add_integer(0, 4).expect("p1");
+        let p2 = b_bm.add_integer(0, 4).expect("p2");
+        b_bm.add_indicator(
+            z_bm,
+            problem::constraint::ActiveOn::One,
+            problem::constraint::IndicatorMode::If,
+            vec![(p1, 1), (p2, 1)],
+            problem::scalar::LinearRange::le(5),
+            origin(80),
+        )
+        .expect("ind_bm");
+        let r_bm = b_bm
+            .add_linear_domain(
+                vec![(z_bm, 10), (p1, 1), (p2, 1)],
+                domain::Range::AtMost(15),
+                origin(81),
+            )
+            .expect("r_bm");
+        b_bm.objective(vec![(z_bm, 1)]).expect("obj_bm");
+        let prob_bm = b_bm.build().expect("prob_bm");
+        let mut clk_bm = test_clock();
+        let mut ws_bm =
+            super::working::Working::from_problem(&prob_bm, None, &mut clk_bm).expect("ws_bm");
+        assert!(super::indicator_shadow::tighten_indicator_big_m(
+            &mut ws_bm,
+            None,
+            &mut clk_bm
+        ));
+        assert!(
+            ws_bm
+                .records
+                .contains(&record::Record::CoefficientTightened {
+                    row: r_bm,
+                    column: z_bm,
+                    coeff: 3,
+                })
+        );
+        let mut rclk_bm = test_clock();
+        let rep_bm = super::verify_replay(&prob_bm, &ws_bm.records, None, &mut rclk_bm)
+            .expect("indicator Big-M tightening must replay");
+        assert_eq!(rep_bm.records_checked, ws_bm.records.len());
+
+        // 4. Valid clique-group slack tightening (where box-span alone cannot tighten) replays cleanly.
+        let mut b_clq = problem::builder::Builder::new();
+        let c1 = b_clq.add_binary().expect("c1");
+        let c2 = b_clq.add_binary().expect("c2");
+        let c3 = b_clq.add_binary().expect("c3");
+        let c4 = b_clq.add_binary().expect("c4");
+        b_clq
+            .add_linear_domain(vec![(c1, 1), (c2, 1)], domain::Range::AtMost(1), origin(90))
+            .expect("clq_row");
+        let r_clq = b_clq
+            .add_linear_domain(
+                vec![(c1, 4), (c2, 4), (c3, 3), (c4, 3)],
+                domain::Range::AtMost(8),
+                origin(91),
+            )
+            .expect("r_clq");
+        b_clq
+            .objective(vec![(c1, 1), (c2, 1), (c3, 1), (c4, 1)])
+            .expect("obj_clq");
+        let prob_clq = b_clq.build().expect("prob_clq");
+        let mut clk_clq = test_clock();
+        let mut ws_clq =
+            super::working::Working::from_problem(&prob_clq, None, &mut clk_clq).expect("ws_clq");
+        let _ = super::super::clique::run(
+            &mut ws_clq,
+            milp_core::space::Acceptance::Every,
+            None,
+            &mut clk_clq,
+        )
+        .expect("clique run");
+        assert!(
+            ws_clq.records.iter().any(|r| matches!(
+                r,
+                record::Record::CoefficientTightened { row, .. } if *row == r_clq
+            )),
+            "expected clique-justified CoefficientTightened on r_clq, got {:?}",
+            ws_clq.records
+        );
+        let mut rclk_clq = test_clock();
+        let rep_clq = super::verify_replay(&prob_clq, &ws_clq.records, None, &mut rclk_clq)
+            .expect("clique-group tightening must replay");
+        assert_eq!(rep_clq.records_checked, ws_clq.records.len());
+    }
+
+    #[test]
+    fn bound_tightened_infeasible_rejects_mismatched_contradiction_column() {
+        let mut b = problem::builder::Builder::new();
+        let x = b.add_integer(0, 5).expect("x");
+        let y = b.add_integer(0, 5).expect("y");
+        b.objective(vec![(x, 1), (y, 1)]).expect("obj");
+        let prob = b.build().expect("prob");
+
+        let recs = [record::Record::BoundTightened {
+            column: x,
+            lower: Some(6),
+            upper: None,
+            fixing: record::Fixing::Activity,
+        }];
+        let mismatched = record::Contradiction::Column {
+            column: y,
+            row: None,
+        };
+        let mut clk_bad = test_clock();
+        assert!(matches!(
+            super::verify_replay(&prob, &recs, Some(&mismatched), &mut clk_bad),
+            Err(super::ReplayError::InconsistentBound {
+                index: 0,
+                column: 0,
+            })
+        ));
+
+        let matched = record::Contradiction::Column {
+            column: x,
+            row: None,
+        };
+        let mut clk_ok = test_clock();
+        let rep = super::verify_replay(&prob, &recs, Some(&matched), &mut clk_ok)
+            .expect("matching contradiction column must confirm");
+        assert!(rep.contradiction_confirmed);
     }
 }

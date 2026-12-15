@@ -240,6 +240,130 @@ fn combine_shadow_terms(
     Some(out)
 }
 
+#[derive(Clone, Copy)]
+struct IndicatorBigMTarget {
+    side: domain::Side,
+    bound: i128,
+    m_tight: i128,
+    coeff_abs: i64,
+}
+
+fn indicator_big_m_target(
+    ind: &working::WorkingIndicator,
+    span: math::Span,
+) -> Option<IndicatorBigMTarget> {
+    let (side, bound, m_tight) = match (ind.lower, ind.upper) {
+        (None, Some(u)) if span.open_most == 0 && span.most > u => {
+            (domain::Side::Upper, u, span.most.checked_sub(u)?)
+        }
+        (Some(l), None) if span.open_least == 0 && span.least < l => {
+            (domain::Side::Lower, l, l.checked_sub(span.least)?)
+        }
+        _ => return None,
+    };
+    if m_tight <= 0 || !domain::Coefficient::admits(m_tight) {
+        return None;
+    }
+    let coeff_abs = i64::try_from(m_tight).ok()?;
+    Some(IndicatorBigMTarget {
+        side,
+        bound,
+        m_tight,
+        coeff_abs,
+    })
+}
+
+fn match_row_indicator_big_m(
+    ind: &working::WorkingIndicator,
+    target: IndicatorBigMTarget,
+    row: &working::WorkingRow,
+) -> Option<(i64, i128)> {
+    let opp_bound_present = match target.side {
+        domain::Side::Upper => row.lower.is_some(),
+        domain::Side::Lower => row.upper.is_some(),
+    };
+    if !row.live
+        || row.guard != working::Guard::Open
+        || row.shadow_of_indicator.is_some()
+        || opp_bound_present
+    {
+        return None;
+    }
+    let r_bound = match target.side {
+        domain::Side::Upper => row.upper?,
+        domain::Side::Lower => row.lower?,
+    };
+    if !row_matches_payload_plus_lit(&row.terms, &ind.terms, ind.literal) {
+        return None;
+    }
+    let a_lit = row
+        .terms
+        .binary_search_by_key(&ind.literal, |&(s, _)| s)
+        .ok()
+        .and_then(|p| row.terms.get(p).map(|&(_, a)| i128::from(a)))?;
+    let next_pair = match (target.side, ind.active_on) {
+        (domain::Side::Upper, problem::constraint::ActiveOn::One)
+            if a_lit > target.m_tight && r_bound.checked_sub(a_lit) == Some(target.bound) =>
+        {
+            target
+                .bound
+                .checked_add(target.m_tight)
+                .map(|nu| (target.coeff_abs, nu))
+        }
+        (domain::Side::Upper, problem::constraint::ActiveOn::Zero)
+            if a_lit < -target.m_tight && r_bound == target.bound =>
+        {
+            target.coeff_abs.checked_neg().map(|nc| (nc, target.bound))
+        }
+        (domain::Side::Lower, problem::constraint::ActiveOn::One)
+            if a_lit < -target.m_tight && r_bound.checked_sub(a_lit) == Some(target.bound) =>
+        {
+            target
+                .coeff_abs
+                .checked_neg()
+                .zip(target.bound.checked_sub(target.m_tight))
+        }
+        (domain::Side::Lower, problem::constraint::ActiveOn::Zero)
+            if a_lit > target.m_tight && r_bound == target.bound =>
+        {
+            Some((target.coeff_abs, target.bound))
+        }
+        _ => None,
+    }?;
+    math::side_fits(next_pair.1).then_some(next_pair)
+}
+
+/// Returns `true` if a live `If`/`Iff` indicator justifies tightening `col_slot` in `row`
+/// to `new_coeff` via [`tighten_indicator_big_m`].
+pub(super) fn matches_indicator_big_m_tighten(
+    ws: &working::Working,
+    row: &working::WorkingRow,
+    col_slot: u32,
+    new_coeff: i64,
+) -> bool {
+    if !ws.is_binary(col_slot) {
+        return false;
+    }
+    ws.indicators.iter().any(|ind| {
+        if !ind.live
+            || ind.literal != col_slot
+            || !ind.mode.includes_if()
+            || ind.terms.is_empty()
+            || ind.lower.is_some() == ind.upper.is_some()
+        {
+            return false;
+        }
+        let Some(span) = math::Span::over(&ind.terms, &ws.boxes, &ws.opens) else {
+            return false;
+        };
+        let Some(target) = indicator_big_m_target(ind, span) else {
+            return false;
+        };
+        match_row_indicator_big_m(ind, target, row)
+            .is_some_and(|(next_c64, _)| next_c64 == new_coeff)
+    })
+}
+
 /// Tightens multi-term linear Big-M formulations matching live native indicators when
 /// active column bounds prove a strictly smaller Big-M suffices.
 pub(super) fn tighten_indicator_big_m(
@@ -274,23 +398,7 @@ pub(super) fn tighten_indicator_big_m(
             clock::CounterFamily::Propagation,
             u64::try_from(ind_ref.terms.len().div_ceil(8).max(1)).unwrap_or(1),
         );
-        let side_tight = match (ind_ref.lower, ind_ref.upper) {
-            (None, Some(u)) if span.open_most == 0 && span.most > u => span
-                .most
-                .checked_sub(u)
-                .map(|m| (domain::Side::Upper, u, m)),
-            (Some(l), None) if span.open_least == 0 && span.least < l => l
-                .checked_sub(span.least)
-                .map(|m| (domain::Side::Lower, l, m)),
-            _ => None,
-        };
-        let Some((side, bound, m_tight)) = side_tight else {
-            continue;
-        };
-        if m_tight <= 0 || !domain::Coefficient::admits(m_tight) {
-            continue;
-        }
-        let Ok(c64) = i64::try_from(m_tight) else {
+        let Some(target) = indicator_big_m_target(ind_ref, span) else {
             continue;
         };
 
@@ -315,7 +423,7 @@ pub(super) fn tighten_indicator_big_m(
             let Some(row_ref) = ws.rows.get(r_idx) else {
                 continue;
             };
-            let opp_bound_present = match side {
+            let opp_bound_present = match target.side {
                 domain::Side::Upper => row_ref.lower.is_some(),
                 domain::Side::Lower => row_ref.upper.is_some(),
             };
@@ -326,56 +434,21 @@ pub(super) fn tighten_indicator_big_m(
             {
                 continue;
             }
-            let Some(r_bound) = (match side {
-                domain::Side::Upper => row_ref.upper,
-                domain::Side::Lower => row_ref.lower,
-            }) else {
-                continue;
+            let has_target_bound = match target.side {
+                domain::Side::Upper => row_ref.upper.is_some(),
+                domain::Side::Lower => row_ref.lower.is_some(),
             };
+            if !has_target_bound {
+                continue;
+            }
             clock.record(
                 clock::CounterFamily::Scan,
                 u64::try_from(row_ref.terms.len().div_ceil(8).max(1)).unwrap_or(1),
             );
-            if !row_matches_payload_plus_lit(&row_ref.terms, &ind.terms, ind.literal) {
-                continue;
-            }
-            let Some(a_lit) = row_ref
-                .terms
-                .binary_search_by_key(&ind.literal, |&(s, _)| s)
-                .ok()
-                .and_then(|p| row_ref.terms.get(p).map(|&(_, a)| i128::from(a)))
+            let Some((next_c64, next_bound)) = match_row_indicator_big_m(&ind, target, row_ref)
             else {
                 continue;
             };
-            let next_pair = match (side, ind.active_on) {
-                (domain::Side::Upper, problem::constraint::ActiveOn::One)
-                    if a_lit > m_tight && r_bound.checked_sub(a_lit) == Some(bound) =>
-                {
-                    bound.checked_add(m_tight).map(|nu| (c64, nu))
-                }
-                (domain::Side::Upper, problem::constraint::ActiveOn::Zero)
-                    if a_lit < -m_tight && r_bound == bound =>
-                {
-                    c64.checked_neg().map(|nc| (nc, bound))
-                }
-                (domain::Side::Lower, problem::constraint::ActiveOn::One)
-                    if a_lit < -m_tight && r_bound.checked_sub(a_lit) == Some(bound) =>
-                {
-                    c64.checked_neg().zip(bound.checked_sub(m_tight))
-                }
-                (domain::Side::Lower, problem::constraint::ActiveOn::Zero)
-                    if a_lit > m_tight && r_bound == bound =>
-                {
-                    Some((c64, bound))
-                }
-                _ => None,
-            };
-            let Some((next_c64, next_bound)) = next_pair else {
-                continue;
-            };
-            if !math::side_fits(next_bound) {
-                continue;
-            }
             let mut new_terms = row_ref.terms.clone();
             let orig_id = row_ref.orig_id;
             if let Ok(pos) = new_terms.binary_search_by_key(&ind.literal, |&(s, _)| s)
@@ -384,7 +457,7 @@ pub(super) fn tighten_indicator_big_m(
                 entry.1 = next_c64;
             }
             if let Some(r_mut) = ws.rows.get_mut(r_idx) {
-                match side {
+                match target.side {
                     domain::Side::Upper => r_mut.upper = Some(next_bound),
                     domain::Side::Lower => r_mut.lower = Some(next_bound),
                 }

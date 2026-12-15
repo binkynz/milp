@@ -51,17 +51,27 @@ pub struct CliqueAnalysis {
     pub(crate) cover: CoverIndex,
 }
 
-/// Runs clique/GUB detection, binary implication closure, Tarjan SCC equivalence
-/// extraction, and clique-partitioned activity tightening without losing partial progress.
-pub fn run(
-    ws: &mut working::Working,
-    acceptance: space::Acceptance,
+/// Extracts deduplicated cliques from `ws` without mutating `ws` or `cover`/`gubs`.
+struct ExtractedCliques {
+    cliques: kernel::structure::CliqueTable,
+    kept_cliques: Vec<(
+        Vec<kernel::structure::BinaryLiteral>,
+        kernel::structure::CliqueSense,
+        Option<problem::constraint::Id>,
+    )>,
+    gubs: kernel::structure::GubTable,
+    cover: CoverIndex,
+    retired_rows: Vec<usize>,
+}
+
+fn extract_dedup_cliques(
+    ws: &working::Working,
+    can_retire_rows: bool,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
-) -> Result<CliqueAnalysis, record::Contradiction> {
+) -> ExtractedCliques {
     let mut cliques = kernel::structure::CliqueTable::new();
     let mut gubs = kernel::structure::GubTable::new();
-    let mut implications = kernel::structure::ImplicationTable::new();
     let mut raw_cliques: Vec<RawClique> = Vec::new();
     let mut cover = CoverIndex::default();
     let root_val = kernel::structure::global_validity();
@@ -88,8 +98,7 @@ pub fn run(
         Option<problem::constraint::Id>,
     )> = Vec::new();
     let mut lit_to_kept: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
-    let mut subsumption_modified = false;
-    let can_retire_rows = !matches!(acceptance, space::Acceptance::Refusing);
+    let mut retired_rows: Vec<usize> = Vec::new();
 
     for cand in raw_cliques {
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
@@ -101,24 +110,11 @@ pub fn run(
         if let Some(subsuming_len) =
             find_subsuming_clique(&cand.members, &kept_cliques, &lit_to_kept, cancel, clock)
         {
-            // Only retire pure `AtMostOne` linear rows (open lower bound, open guard):
-            // a kept superset clique (`>=` length) already enforces every conflict inside it.
             if can_retire_rows
                 && cand.pure_at_most_one
                 && let Some(r_idx) = cand.linear_row_idx
-                && ws
-                    .rows
-                    .get(r_idx)
-                    .is_some_and(|row| row.live && matches!(row.guard, working::Guard::Open))
             {
-                let orig_id = ws.rows.get(r_idx).and_then(|row| row.orig_id);
-                if ws.retire_row(r_idx) {
-                    ws.counts.rows_removed = ws.counts.rows_removed.saturating_add(1);
-                    if let Some(id) = orig_id {
-                        ws.records.push(record::Record::RowRemoved { row: id });
-                    }
-                    subsumption_modified = true;
-                }
+                retired_rows.push(r_idx);
             }
             // Keep `ExactlyOne` cliques when only a strictly larger clique subsumes them
             // so `GubTable` and `== 1` implications retain the exact partition.
@@ -154,8 +150,59 @@ pub fn run(
             });
         }
         kept_cliques.push((cand.members, cand.sense, cand.orig_id));
-        ws.counts.cliques_extracted = ws.counts.cliques_extracted.saturating_add(1);
     }
+
+    ExtractedCliques {
+        cliques,
+        kept_cliques,
+        gubs,
+        cover,
+        retired_rows,
+    }
+}
+
+/// Runs clique/GUB detection, binary implication closure, Tarjan SCC equivalence
+/// extraction, and clique-partitioned activity tightening without losing partial progress.
+pub fn run(
+    ws: &mut working::Working,
+    acceptance: space::Acceptance,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> Result<CliqueAnalysis, record::Contradiction> {
+    let can_retire_rows = !matches!(acceptance, space::Acceptance::Refusing);
+    let ExtractedCliques {
+        cliques,
+        kept_cliques,
+        gubs,
+        mut cover,
+        retired_rows,
+    } = extract_dedup_cliques(ws, can_retire_rows, cancel, clock);
+    let mut implications = kernel::structure::ImplicationTable::new();
+    let root_val = kernel::structure::global_validity();
+    let mut subsumption_modified = false;
+
+    for r_idx in retired_rows {
+        // Only retire pure `AtMostOne` linear rows (open lower bound, open guard):
+        // a kept superset clique (`>=` length) already enforces every conflict inside it.
+        if ws
+            .rows
+            .get(r_idx)
+            .is_some_and(|row| row.live && matches!(row.guard, working::Guard::Open))
+        {
+            let orig_id = ws.rows.get(r_idx).and_then(|row| row.orig_id);
+            if ws.retire_row(r_idx) {
+                ws.counts.rows_removed = ws.counts.rows_removed.saturating_add(1);
+                if let Some(id) = orig_id {
+                    ws.records.push(record::Record::RowRemoved { row: id });
+                }
+                subsumption_modified = true;
+            }
+        }
+    }
+    ws.counts.cliques_extracted = ws
+        .counts
+        .cliques_extracted
+        .saturating_add(kept_cliques.len());
 
     cover.seal(clock);
 
@@ -3263,6 +3310,111 @@ fn tighten_row_coefficients(
     }
 
     any_changed
+}
+
+/// Verifies whether clique-partitioned slack extracted from `ws` justifies tightening
+/// `col_slot` on open linear `row` to `new_coeff`.
+pub(super) fn verify_row_coeff_tighten_with_cliques(
+    ws: &working::Working,
+    row: &working::WorkingRow,
+    col_slot: u32,
+    new_coeff: i64,
+    clock: &mut clock::DetClock,
+) -> bool {
+    if !row.live
+        || !matches!(row.guard, working::Guard::Open)
+        || row.shadow_of_indicator.is_some()
+        || row.terms.len() < 2
+        || row.lower.is_none() == row.upper.is_none()
+    {
+        return false;
+    }
+    let Some((pos, old_a)) = row
+        .terms
+        .iter()
+        .enumerate()
+        .find_map(|(i, &(s, a))| (s == col_slot && a != 0).then_some((i, a)))
+    else {
+        return false;
+    };
+    if old_a.unsigned_abs() <= 1
+        || !math::RowMath::is_unit_span_integer(col_slot as usize, &ws.boxes, &ws.opens, &ws.kinds)
+    {
+        return false;
+    }
+    let Some(&bounds) = ws.boxes.get(col_slot as usize) else {
+        return false;
+    };
+    if row
+        .terms
+        .iter()
+        .filter(|&&(s, a)| a != 0 && ws.is_binary(s))
+        .count()
+        < 2
+    {
+        return false;
+    }
+
+    let extracted = extract_dedup_cliques(ws, false, None, clock);
+    if extracted.cliques.records().is_empty() {
+        return false;
+    }
+    let Some((col_cliques, ColumnIndexCoverage::Indexed)) =
+        index_clique_columns(ws.boxes.len(), &extracted.cliques, None, clock)
+    else {
+        return false;
+    };
+    let Some(groups) = assign_row_clique_groups(
+        ws,
+        row.orig_id,
+        &row.terms,
+        &col_cliques,
+        &extracted.cliques,
+        None,
+        clock,
+    ) else {
+        return false;
+    };
+    if groups.is_empty() {
+        return false;
+    }
+
+    let mut term_group: Vec<Option<usize>> = vec![None; row.terms.len()];
+    for (g_idx, grp) in groups.iter().enumerate() {
+        for &(t_idx, _, _, _) in &grp.terms {
+            if let Some(slot) = term_group.get_mut(t_idx) {
+                *slot = Some(g_idx);
+            }
+        }
+    }
+    let Some((clique_least, open_least, clique_most, open_most)) =
+        compute_clique_row_span(ws, &row.terms, &term_group, &groups)
+    else {
+        return false;
+    };
+
+    let upper_side = match (row.lower, row.upper) {
+        (None, Some(_)) if open_most == 0 => true,
+        (Some(_), None) if open_least == 0 => false,
+        _ => return false,
+    };
+    let span_anchor = if upper_side {
+        clique_most
+    } else {
+        clique_least
+    };
+    let Some(m_slack) =
+        compute_clique_term_slack(pos, old_a, upper_side, &term_group, &groups, span_anchor)
+    else {
+        return false;
+    };
+    math::RowMath::try_step_unit_span_tighten_with_slack(
+        (row.lower, row.upper),
+        m_slack,
+        bounds.lower(),
+        old_a,
+    )
+    .is_some_and(|step| step.new_coeff == new_coeff)
 }
 
 /// Partitions a row's binary terms into disjoint clique groups by greedy hit-count priority.

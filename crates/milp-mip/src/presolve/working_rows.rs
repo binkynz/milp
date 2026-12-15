@@ -255,7 +255,10 @@ impl working::Working {
                     return false;
                 };
                 let cur_probe = obj.terms.get(&rep_col).copied().unwrap_or(0);
-                if cur_probe.checked_add(probe_add).is_none() {
+                let Some(next_val) = cur_probe.checked_add(probe_add) else {
+                    return false;
+                };
+                if next_val != 0 && !domain::Coefficient::admits(next_val) {
                     return false;
                 }
                 pending_obj_updates.push((o_idx, probe_add, const_delta));
@@ -726,9 +729,11 @@ pub fn canonicalize_terms(
 
 #[cfg(test)]
 mod tests {
-    use milp_core::{clock, domain, problem};
+    use milp_core::{clock, domain, problem, space};
 
-    use crate::presolve::working;
+    use crate::kernel::structure;
+    use crate::lp_bridge::direct;
+    use crate::presolve::{emit, probing, record, replay, working};
 
     #[test]
     fn replace_row_terms_keeps_row_inc_sorted() {
@@ -757,5 +762,150 @@ mod tests {
         // Replacing row 0 again with x1 must not duplicate 0.
         ws.replace_row_terms(0, vec![(0, 1), (1, 2)]);
         assert_eq!(ws.row_inc.get(x1.slot()).cloned(), Some(vec![0, 1, 2]));
+    }
+
+    #[test]
+    fn substitute_affine_column_with_objectives_declines_above_coeff_limit_and_i64_max() {
+        let origin = |i| problem::constraint::Origin::Model(problem::constraint::Tag::new(i));
+        let half_limit = 1_i64 << 45;
+
+        // Case 1: Probing substitution would yield `3 * 2^45` in `(2^46, i64::MAX]`.
+        let mut b1 = problem::builder::Builder::new();
+        let z1 = b1.add_binary().expect("z1");
+        let x1 = b1.add_integer(0, 4).expect("x1");
+        b1.add_indicator(
+            z1,
+            problem::constraint::ActiveOn::Zero,
+            problem::constraint::IndicatorMode::If,
+            vec![(x1, 1)],
+            problem::scalar::LinearRange::eq(0),
+            origin(10),
+        )
+        .expect("ind0");
+        b1.add_indicator(
+            z1,
+            problem::constraint::ActiveOn::One,
+            problem::constraint::IndicatorMode::If,
+            vec![(x1, 1)],
+            problem::scalar::LinearRange::eq(2),
+            origin(11),
+        )
+        .expect("ind1");
+        b1.add_linear_domain(
+            vec![(x1, 1), (z1, 1)],
+            domain::Range::AtMost(10),
+            origin(12),
+        )
+        .expect("lin");
+        b1.objective(vec![(x1, half_limit), (z1, half_limit)])
+            .expect("obj1");
+        let prob1 = b1.build().expect("prob1");
+
+        let mut clk1 =
+            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform());
+        let mut ws1 = working::Working::from_problem(&prob1, None, &mut clk1).expect("ws1");
+        let z1_slot = u32::try_from(z1.slot()).expect("z1 slot");
+        let x1_slot = u32::try_from(x1.slot()).expect("x1 slot");
+        assert!(!ws1.substitute_affine_column_with_objectives(
+            x1_slot,
+            z1_slot,
+            0,
+            2,
+            working::OpenGuardPolicy::EnforceOpen,
+            &mut clk1,
+        ));
+        assert_eq!(
+            ws1.objectives
+                .first()
+                .and_then(|o| o.terms.get(&z1_slot).copied()),
+            Some(i128::from(half_limit))
+        );
+
+        let mut imps1 = structure::ImplicationTable::new();
+        let _ = probing::run(
+            &mut ws1,
+            &mut imps1,
+            space::Acceptance::Every,
+            None,
+            &mut clk1,
+        )
+        .expect("probing1");
+        assert!(
+            !ws1.records
+                .iter()
+                .any(|r| matches!(r, record::Record::ProbingAggregated { .. })),
+            "probing aggregation must decline when objective coeff exceeds 2^46"
+        );
+        let red1 = emit::emit_reduced(&ws1, &prob1, None, &mut clk1).expect("emit_reduced 1");
+        direct::lower_problem(&red1.problem).expect("LP lowering 1 must succeed");
+        let mut rclk1 =
+            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform());
+        replay::verify_replay(&prob1, &ws1.records, None, &mut rclk1).expect("replay 1");
+
+        // Case 2: Probing substitution would yield `2^46 * 2^45 = 2^91 > i64::MAX`.
+        let mut b2 = problem::builder::Builder::new();
+        let z2 = b2.add_binary().expect("z2");
+        let x2 = b2.add_integer(0, half_limit).expect("x2");
+        b2.add_indicator(
+            z2,
+            problem::constraint::ActiveOn::Zero,
+            problem::constraint::IndicatorMode::If,
+            vec![(x2, 1)],
+            problem::scalar::LinearRange::eq(0),
+            origin(20),
+        )
+        .expect("ind20");
+        b2.add_indicator(
+            z2,
+            problem::constraint::ActiveOn::One,
+            problem::constraint::IndicatorMode::If,
+            vec![(x2, 1)],
+            problem::scalar::LinearRange::eq(half_limit),
+            origin(21),
+        )
+        .expect("ind21");
+        b2.add_linear_domain(
+            vec![(x2, 1), (z2, 1)],
+            domain::Range::AtMost(domain::BOUND_LIMIT),
+            origin(22),
+        )
+        .expect("lin2");
+        b2.objective(vec![(x2, domain::COEFFICIENT_LIMIT)])
+            .expect("obj2");
+        let prob2 = b2.build().expect("prob2");
+
+        let mut clk2 =
+            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform());
+        let mut ws2 = working::Working::from_problem(&prob2, None, &mut clk2).expect("ws2");
+        let z2_slot = u32::try_from(z2.slot()).expect("z2 slot");
+        let x2_slot = u32::try_from(x2.slot()).expect("x2 slot");
+        assert!(!ws2.substitute_affine_column_with_objectives(
+            x2_slot,
+            z2_slot,
+            0,
+            half_limit,
+            working::OpenGuardPolicy::EnforceOpen,
+            &mut clk2,
+        ));
+        let mut imps2 = structure::ImplicationTable::new();
+        let _ = probing::run(
+            &mut ws2,
+            &mut imps2,
+            space::Acceptance::Every,
+            None,
+            &mut clk2,
+        )
+        .expect("probing2");
+        assert!(
+            !ws2.records
+                .iter()
+                .any(|r| matches!(r, record::Record::ProbingAggregated { .. })),
+            "probing aggregation must decline when objective coeff exceeds i64::MAX"
+        );
+        let red2 = emit::emit_reduced(&ws2, &prob2, None, &mut clk2).expect("emit_reduced 2");
+        direct::lower_problem(&red2.problem).expect("LP lowering 2 must succeed");
+        let mut rclk2 =
+            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform());
+        replay::verify_replay(&prob2, &ws2.records, None, &mut rclk2).expect("replay 2");
     }
 }
