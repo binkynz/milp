@@ -8,6 +8,9 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Changed
 
+- **Exact Farkas general-integer bound widening & bound-widened 1-UIP resolution (`milp-mip`):**
+  - Added `Trail::premise_reason` and upgraded `ConflictStore::resolve_1uip` (`LearnedClause::resolved_clauses`) to resolve bound-widened general-integer conflict literals at the exact falsifying trail entry while composing full `Reach`/`Region` validity across resolved clauses.
+  - Added exact `u128`/`BigInt` general-integer bound widening, steered non-exact bound relaxation, threshold-accurate `premise_reason` validity narrowing, and a zero-slack fast path in `branch::learn::widen_farkas_candidates`.
 - **Strong-branching exact arm fathoming, disjunctive bound lifting, and child lower-bound propagation (`milp-mip`):**
   - Preserved the distinction between unproved and exact-bounds infeasible strong-branching probe arms in `CachedArmOutcome::from_probe_arm` (`exact_bounds_only`) and added optional rational bound accessors (`model_bound_opt`, `peek_child_bounds_opt`, `is_exact_infeasible`) in `branch::strong_cache`.
   - Wired `DominanceTarget` (respecting `TiePruning` and disabled under `CertifiedMode::Vipr`) and monotonic `StrongBranchProofBounds` disjunctive parent lower-bound lifting into `ReliabilitySelector::select_with_lp_with_learning` so exact rational and lattice-snapped probe cutoffs trigger single-arm fixings or immediate node pruning while preserving proved zero child bounds across negative-objective branches in `branch::spawn`.

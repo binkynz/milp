@@ -403,8 +403,8 @@ enum ChainHit {
     Empty,
     /// The endpoint before the first tightening already satisfied the predicate.
     BeforeFirst,
-    /// The earliest satisfying tightening was recorded at this decision depth.
-    At(u32),
+    /// The earliest satisfying tightening was recorded at this trail entry index.
+    At(usize),
     /// No tightening on the chain satisfies the predicate.
     Never,
 }
@@ -681,7 +681,7 @@ impl Trail {
 
         match self.earliest_on_chain(sm.head, satisfied_by_value) {
             ChainHit::BeforeFirst => 0,
-            ChainHit::At(depth) => depth,
+            ChainHit::At(idx) => self.entries.get(idx).map_or(sm.depth, |e| e.depth),
             ChainHit::Empty | ChainHit::Never => sm.depth,
         }
     }
@@ -704,7 +704,7 @@ impl Trail {
 
         match self.earliest_on_chain(sm.head, falsified_by_value) {
             ChainHit::BeforeFirst => 0,
-            ChainHit::At(depth) => depth,
+            ChainHit::At(idx) => self.entries.get(idx).map_or(sm.depth, |e| e.depth),
             ChainHit::Empty | ChainHit::Never => sm.depth,
         }
     }
@@ -733,14 +733,14 @@ impl Trail {
                 if entry.previous.finite().is_some_and(&holds) {
                     return ChainHit::BeforeFirst;
                 }
-                return ChainHit::At(entry.depth);
+                return ChainHit::At(idx);
             };
             match self.entries.get(prev_idx) {
                 Some(prev) if holds(prev.applied) => {
                     idx = prev_idx;
                     entry = prev;
                 }
-                _ => return ChainHit::At(entry.depth),
+                _ => return ChainHit::At(idx),
             }
         }
     }
@@ -752,6 +752,33 @@ impl Trail {
             return TrailReason::Root;
         };
         cm.side(side).reason
+    }
+
+    /// Explaining [`TrailReason`] for the earliest tightening on `(column, side)` that reached at
+    /// least `threshold` (`>= threshold` for `Lower`, `<= threshold` for `Upper`).
+    ///
+    /// Returns [`TrailReason::Root`] if `threshold` already held at the root box, or falls back to
+    /// [`Self::current_reason`] when no chain entry satisfies `threshold`.
+    #[must_use]
+    pub fn premise_reason(
+        &self,
+        column: column::Id,
+        side: domain::Side,
+        threshold: i64,
+    ) -> TrailReason {
+        let Some(cm) = self.meta.get(column.slot()) else {
+            return TrailReason::Root;
+        };
+        let sm = cm.side(side);
+        let satisfied_by_value = |v: i64| match side {
+            domain::Side::Lower => v >= threshold,
+            domain::Side::Upper => v <= threshold,
+        };
+        match self.earliest_on_chain(sm.head, satisfied_by_value) {
+            ChainHit::BeforeFirst => TrailReason::Root,
+            ChainHit::At(idx) => self.entries.get(idx).map_or(sm.reason, |e| e.reason),
+            ChainHit::Empty | ChainHit::Never => sm.reason,
+        }
     }
 }
 

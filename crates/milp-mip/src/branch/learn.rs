@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use num_bigint::{BigInt, Sign};
-use num_traits::Zero as _;
+use num_traits::{ToPrimitive as _, Zero as _};
 
 use milp_core::clock;
 use milp_core::domain;
@@ -197,6 +197,7 @@ impl ConflictAnalyzer {
 
         Self::record_infeasible_trail(spec, branch_trail, clauses, targets, clock);
     }
+
     /// Analyzes a falsified clause or constraint conflict using 1-UIP resolution along
     /// `branch_trail`, inserts valid clauses into `store`, and pushes newly learned clauses
     /// into `pending_delta_clauses` for epoch-barrier synchronization.
@@ -236,9 +237,9 @@ impl ConflictAnalyzer {
         // resolution itself, so rejected or uninserted clauses still pay for their analysis.
         clock.record(clock::CounterFamily::Propagation, resolve_ops);
 
-        let (norm_lits, lbd, backtrack_level) = match learned {
+        let (norm_lits, lbd, backtrack_level, resolved_clauses) = match learned {
             Some(c) if !c.literals.is_empty() && c.literals.len() <= ctx.max_clause_len => {
-                (c.literals, c.lbd, c.backtrack_level)
+                (c.literals, c.lbd, c.backtrack_level, c.resolved_clauses)
             }
             _ => {
                 clock.record(
@@ -249,7 +250,7 @@ impl ConflictAnalyzer {
                 if norm.is_empty() || norm.len() > ctx.max_clause_len {
                     return LearnSummary::default();
                 }
-                (norm, 1, branch_trail.depth())
+                (norm, 1, branch_trail.depth(), Vec::new())
             }
         };
 
@@ -262,17 +263,36 @@ impl ConflictAnalyzer {
         }
         let conflict_columns: Vec<column::Id> = bumped_cols.into_iter().collect();
 
-        // Symmetry-tainted derivations remain valid only inside the active node's subtree.
-        let clause_validity = if any_taint {
-            validity::Validity::below(ctx.node_id)
-        } else {
-            ctx.base_validity
-        };
+        // Compose validity from resolved premise clauses and symmetry taint before storing/exporting.
+        let mut clause_validity = ctx.base_validity;
+        let mut validity_ok = true;
+        for cid in resolved_clauses {
+            let Some(v) = store.clause_validity(cid) else {
+                validity_ok = false;
+                break;
+            };
+            let Some(joined) = join_validity(clause_validity, v, ctx.lineage) else {
+                validity_ok = false;
+                break;
+            };
+            clause_validity = joined;
+        }
+        if validity_ok && any_taint {
+            if let Some(joined) = join_validity(
+                clause_validity,
+                validity::Validity::below(ctx.node_id),
+                ctx.lineage,
+            ) {
+                clause_validity = joined;
+            } else {
+                validity_ok = false;
+            }
+        }
 
         let is_certified = matches!(ctx.certified, policy::CertifiedMode::Vipr);
         let mut clause_id = None;
         let mut delta_clause = None;
-        if !is_certified && ctx.clauses_enabled.is_on() {
+        if validity_ok && !is_certified && ctx.clauses_enabled.is_on() {
             clause_id = store.insert_with_lbd(
                 &norm_lits,
                 clause_validity,
@@ -557,20 +577,225 @@ fn resolve_farkas_row<'a>(
     }
 }
 
-fn inspect_farkas_column_literal(
-    ctx: LearnContext<'_>,
+trait ExactWeight: Ord + Clone {
+    fn is_zero_weight(&self) -> bool;
+    fn checked_mul_u64(&self, rhs: u64) -> Option<Self>;
+    fn checked_sub_assign(&mut self, rhs: &Self) -> bool;
+    fn floor_div_u64(num: &Self, den: &Self) -> u64;
+}
+
+impl ExactWeight for u128 {
+    fn is_zero_weight(&self) -> bool {
+        *self == 0
+    }
+
+    fn checked_mul_u64(&self, rhs: u64) -> Option<Self> {
+        self.checked_mul(u128::from(rhs))
+    }
+
+    fn checked_sub_assign(&mut self, rhs: &Self) -> bool {
+        if let Some(next) = self.checked_sub(*rhs) {
+            *self = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn floor_div_u64(num: &Self, den: &Self) -> u64 {
+        num.checked_div(*den)
+            .map_or(0, |q| u64::try_from(q).unwrap_or(u64::MAX))
+    }
+}
+
+impl ExactWeight for BigInt {
+    fn is_zero_weight(&self) -> bool {
+        <BigInt as num_traits::Zero>::is_zero(self)
+    }
+
+    fn checked_mul_u64(&self, rhs: u64) -> Option<Self> {
+        Some(self * BigInt::from(rhs))
+    }
+
+    fn checked_sub_assign(&mut self, rhs: &Self) -> bool {
+        if *self >= *rhs {
+            *self -= rhs;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn floor_div_u64(num: &Self, den: &Self) -> u64 {
+        num.checked_div(den)
+            .map_or(0, |q| q.to_u64().unwrap_or(u64::MAX))
+    }
+}
+
+struct DualProofCandidate<W> {
+    col: column::Id,
+    side_used: domain::Side,
+    bound_val: i64,
+    root_bound: Option<i64>,
+    abs_coeff: W,
+    origin: trail::BoxOrigin,
+}
+
+#[derive(Clone, Copy)]
+struct FarkasColumnBound {
+    side_used: domain::Side,
+    bound_val: i64,
+    root_bound: Option<i64>,
+    at_root: bool,
+    origin: trail::BoxOrigin,
+}
+
+#[derive(Clone, Copy)]
+struct WidenEnv<'a> {
+    ctx: LearnContext<'a>,
     active_position: objective::Position,
+    branch_trail: &'a trail::BranchTrail,
+    clauses: &'a conflict::ConflictStore,
+}
+
+fn max_literal_shift(side_used: domain::Side, bound_val: i64) -> u64 {
+    let dist = match side_used {
+        domain::Side::Lower => i128::from(bound_val) - (i128::from(-domain::BOUND_LIMIT) + 1),
+        domain::Side::Upper => (i128::from(domain::BOUND_LIMIT) - 1) - i128::from(bound_val),
+    };
+    u64::try_from(dist.max(0)).unwrap_or(0)
+}
+
+fn apply_widening_step(side_used: domain::Side, bound_val: i64, step: u64) -> Option<i64> {
+    let moved = match side_used {
+        domain::Side::Lower => i128::from(bound_val) - i128::from(step),
+        domain::Side::Upper => i128::from(bound_val) + i128::from(step),
+    };
+    i64::try_from(moved).ok()
+}
+
+fn negated_integer_literal(
+    col: column::Id,
+    side_used: domain::Side,
+    widened_bound: i64,
+) -> Option<kernel_trail::Literal> {
+    match side_used {
+        domain::Side::Lower => widened_bound
+            .checked_sub(1)
+            .map(|v| kernel_trail::Literal::upper(col, v)),
+        domain::Side::Upper => widened_bound
+            .checked_add(1)
+            .map(|v| kernel_trail::Literal::lower(col, v)),
+    }
+}
+
+fn narrow_validity_from_trail(
+    env: WidenEnv<'_>,
+    col: column::Id,
+    side_used: domain::Side,
+    threshold: i64,
+    validity_scope: &mut validity::Validity,
+) -> Option<()> {
+    match env
+        .branch_trail
+        .kernel()
+        .premise_reason(col, side_used, threshold)
+    {
+        kernel_trail::TrailReason::Clause { id } => {
+            let clause_val = env
+                .clauses
+                .clause_validity(id)
+                .unwrap_or_else(|| validity::Validity::below(env.ctx.node_id));
+            *validity_scope = join_validity(*validity_scope, clause_val, env.ctx.lineage)?;
+        }
+        kernel_trail::TrailReason::ObjectiveCutoff { .. } => {
+            let cutoff_val =
+                objective::View::new(env.ctx.active_level, env.active_position).at_cutoff();
+            *validity_scope = join_validity(*validity_scope, cutoff_val, env.ctx.lineage)?;
+        }
+        _ => {}
+    }
+    if env.branch_trail.is_sym_tainted(col, side_used) {
+        *validity_scope = join_validity(
+            *validity_scope,
+            validity::Validity::below(env.ctx.node_id),
+            env.ctx.lineage,
+        )?;
+    }
+    Some(())
+}
+
+// Relaxes steered non-exact bounds when slack permits and widens surviving general-integer
+// bounds strictly toward their root limits using remaining integer infeasibility slack.
+fn widen_farkas_candidates<W: ExactWeight>(
+    env: WidenEnv<'_>,
+    candidates: Vec<DualProofCandidate<W>>,
+    mut slack: W,
+    mut validity_scope: validity::Validity,
+    ops: &mut u64,
+) -> Option<(Vec<kernel_trail::Literal>, validity::Validity)> {
+    if slack.is_zero_weight() {
+        let mut lits = Vec::with_capacity(candidates.len());
+        // The caller's `acc` scan already charged 1 op per candidate; avoid
+        // double-charging `Correction384` work units on zero-slack rays.
+        for c in candidates {
+            if c.origin != trail::BoxOrigin::Exact {
+                return None;
+            }
+            narrow_validity_from_trail(env, c.col, c.side_used, c.bound_val, &mut validity_scope)?;
+            lits.push(negated_integer_literal(c.col, c.side_used, c.bound_val)?);
+        }
+        return Some((lits, validity_scope));
+    }
+
+    let mut exact = Vec::with_capacity(candidates.len());
+    for c in candidates {
+        *ops = ops.saturating_add(1);
+        if c.origin == trail::BoxOrigin::Exact {
+            exact.push(c);
+            continue;
+        }
+        let root = c.root_bound?;
+        let delta = c.bound_val.abs_diff(root);
+        let cost = c.abs_coeff.checked_mul_u64(delta)?;
+        if !slack.checked_sub_assign(&cost) {
+            return None;
+        }
+    }
+
+    let mut lits = Vec::with_capacity(exact.len());
+    for c in exact {
+        *ops = ops.saturating_add(1);
+        let mut widened = c.bound_val;
+        if slack >= c.abs_coeff {
+            let raw_step = W::floor_div_u64(&slack, &c.abs_coeff);
+            let max_strict = match c.root_bound {
+                Some(root) => c.bound_val.abs_diff(root).saturating_sub(1),
+                None => u64::MAX,
+            };
+            let max_repr = max_literal_shift(c.side_used, c.bound_val);
+            let step = raw_step.min(max_strict).min(max_repr);
+            if step > 0
+                && let Some(cost) = c.abs_coeff.checked_mul_u64(step)
+                && let Some(next_bound) = apply_widening_step(c.side_used, c.bound_val, step)
+                && slack.checked_sub_assign(&cost)
+            {
+                widened = next_bound;
+            }
+        }
+        narrow_validity_from_trail(env, c.col, c.side_used, widened, &mut validity_scope)?;
+        lits.push(negated_integer_literal(c.col, c.side_used, widened)?);
+    }
+
+    Some((lits, validity_scope))
+}
+
+fn read_farkas_candidate_bound(
+    ctx: LearnContext<'_>,
     col: column::Id,
     is_positive_coeff: bool,
     branch_trail: &trail::BranchTrail,
-    clauses: &conflict::ConflictStore,
-    state: (
-        &mut validity::Validity,
-        &mut bool,
-        &mut Vec<kernel_trail::Literal>,
-    ),
-) -> Option<i64> {
-    let (validity_scope, clause_ok, lits) = state;
+) -> Option<FarkasColumnBound> {
     let col_spec = ctx.kernel_model.columns().get(col.slot())?;
     let cbox = branch_trail.box_of(col)?;
     let side_used = if is_positive_coeff {
@@ -582,53 +807,22 @@ fn inspect_farkas_column_literal(
         domain::Side::Lower => cbox.lower.finite()?,
         domain::Side::Upper => cbox.upper.finite()?,
     };
-    if branch_trail.origin_of(col, side_used) != trail::BoxOrigin::Exact {
-        *clause_ok = false;
-    }
-    match branch_trail.kernel().current_reason(col, side_used) {
-        kernel_trail::TrailReason::Clause { id }
-            if clauses
-                .clause_validity(id)
-                .is_none_or(|v| v.region() != validity::Region::Global) =>
-        {
-            *validity_scope = join_validity(
-                *validity_scope,
-                validity::Validity::below(ctx.node_id),
-                ctx.lineage,
-            )?;
-        }
-        kernel_trail::TrailReason::ObjectiveCutoff { .. } => {
-            let cutoff_val = objective::View::new(ctx.active_level, active_position).at_cutoff();
-            *validity_scope = join_validity(*validity_scope, cutoff_val, ctx.lineage)?;
-        }
-        _ => {}
-    }
-    if branch_trail.is_sym_tainted(col, side_used) {
-        *validity_scope = join_validity(
-            *validity_scope,
-            validity::Validity::below(ctx.node_id),
-            ctx.lineage,
-        )?;
-    }
-
-    let at_root = match side_used {
-        domain::Side::Lower => col_spec
-            .lower
-            .finite()
-            .is_some_and(|root_lo| bound_val <= root_lo),
-        domain::Side::Upper => col_spec
-            .upper
-            .finite()
-            .is_some_and(|root_hi| bound_val >= root_hi),
+    let root_bound = match side_used {
+        domain::Side::Lower => col_spec.lower.finite(),
+        domain::Side::Upper => col_spec.upper.finite(),
     };
-    if *clause_ok && !at_root {
-        let neg_lit = match side_used {
-            domain::Side::Lower => kernel_trail::Literal::upper(col, bound_val.checked_sub(1)?),
-            domain::Side::Upper => kernel_trail::Literal::lower(col, bound_val.checked_add(1)?),
-        };
-        lits.push(neg_lit);
-    }
-    Some(bound_val)
+    let at_root = match side_used {
+        domain::Side::Lower => root_bound.is_some_and(|root_lo| bound_val <= root_lo),
+        domain::Side::Upper => root_bound.is_some_and(|root_hi| bound_val >= root_hi),
+    };
+    let origin = branch_trail.origin_of(col, side_used);
+    Some(FarkasColumnBound {
+        side_used,
+        bound_val,
+        root_bound,
+        at_root,
+        origin,
+    })
 }
 
 fn finalize_farkas_analysis(
@@ -900,38 +1094,71 @@ fn extract_farkas_narrow(
     };
 
     let mut min_act = 0_i128;
-    let mut lits = Vec::new();
-    let mut clause_ok = ctx.max_clause_len > 0;
+    let mut candidates = Vec::new();
     for &(col, coeff) in &acc {
         ops = ops.saturating_add(1);
         let reduced = coeff / g_i128;
-        let Some(bound_val) = inspect_farkas_column_literal(
-            ctx,
-            active_position,
-            col,
-            reduced > 0,
-            branch_trail,
-            clauses,
-            (&mut validity_scope, &mut clause_ok, &mut lits),
-        ) else {
+        let Some(bound) = read_farkas_candidate_bound(ctx, col, reduced > 0, branch_trail) else {
             return NarrowFarkas::Done {
                 analysis: None,
                 ops,
             };
         };
-        let Some(term) = reduced.checked_mul(i128::from(bound_val)) else {
+        let Some(term) = reduced.checked_mul(i128::from(bound.bound_val)) else {
             return NarrowFarkas::Overflow { ops };
         };
         let Some(next_act) = min_act.checked_add(term) else {
             return NarrowFarkas::Overflow { ops };
         };
         min_act = next_act;
+        if !bound.at_root {
+            candidates.push(DualProofCandidate {
+                col,
+                side_used: bound.side_used,
+                bound_val: bound.bound_val,
+                root_bound: bound.root_bound,
+                abs_coeff: reduced.unsigned_abs(),
+                origin: bound.origin,
+            });
+        }
+    }
+
+    let strictly_infeasible = min_act > final_rhs;
+    let mut lits = Vec::new();
+    let mut clause_ok = ctx.max_clause_len > 0 && strictly_infeasible;
+    if clause_ok {
+        let Some(slack_i128) = min_act
+            .checked_sub(final_rhs)
+            .and_then(|d| d.checked_sub(1))
+        else {
+            return NarrowFarkas::Overflow { ops };
+        };
+        let Ok(slack_u128) = u128::try_from(slack_i128) else {
+            return NarrowFarkas::Overflow { ops };
+        };
+        if let Some((widened_lits, narrowed_val)) = widen_farkas_candidates(
+            WidenEnv {
+                ctx,
+                active_position,
+                branch_trail,
+                clauses,
+            },
+            candidates,
+            slack_u128,
+            validity_scope,
+            &mut ops,
+        ) {
+            lits = widened_lits;
+            validity_scope = narrowed_val;
+        } else {
+            clause_ok = false;
+        }
     }
 
     NarrowFarkas::Done {
         analysis: Some(finalize_farkas_analysis(
             clause_ok,
-            min_act > final_rhs,
+            strictly_infeasible,
             ctx.max_clause_len,
             &lits,
             support_columns,
@@ -1061,31 +1288,58 @@ fn extract_farkas_wide(
     let final_rhs = floor_div_bigint(&rhs, &g);
 
     let mut min_act = BigInt::from(0_i64);
-    let mut lits = Vec::new();
-    let mut clause_ok = ctx.max_clause_len > 0;
+    let mut candidates = Vec::new();
     for (col, coeff) in &acc {
         ops = ops.saturating_add(1);
         let reduced = coeff / &g;
-        let Some(bound_val) = inspect_farkas_column_literal(
-            ctx,
-            active_position,
-            *col,
-            reduced.sign() == Sign::Plus,
-            branch_trail,
-            clauses,
-            (&mut validity_scope, &mut clause_ok, &mut lits),
-        ) else {
+        let Some(bound) =
+            read_farkas_candidate_bound(ctx, *col, reduced.sign() == Sign::Plus, branch_trail)
+        else {
             clock.record(clock::CounterFamily::CorrectionWide, ops.max(1));
             return None;
         };
-        min_act += &reduced * BigInt::from(bound_val);
+        min_act += &reduced * BigInt::from(bound.bound_val);
+        if !bound.at_root {
+            candidates.push(DualProofCandidate {
+                col: *col,
+                side_used: bound.side_used,
+                bound_val: bound.bound_val,
+                root_bound: bound.root_bound,
+                abs_coeff: BigInt::from(reduced.magnitude().clone()),
+                origin: bound.origin,
+            });
+        }
+    }
+
+    let strictly_infeasible = min_act > final_rhs;
+    let mut lits = Vec::new();
+    let mut clause_ok = ctx.max_clause_len > 0 && strictly_infeasible;
+    if clause_ok {
+        let slack = &min_act - &final_rhs - BigInt::from(1_i8);
+        if let Some((widened_lits, narrowed_val)) = widen_farkas_candidates(
+            WidenEnv {
+                ctx,
+                active_position,
+                branch_trail,
+                clauses,
+            },
+            candidates,
+            slack,
+            validity_scope,
+            &mut ops,
+        ) {
+            lits = widened_lits;
+            validity_scope = narrowed_val;
+        } else {
+            clause_ok = false;
+        }
     }
 
     clock.record(clock::CounterFamily::CorrectionWide, ops.max(1));
 
     Some(finalize_farkas_analysis(
         clause_ok,
-        min_act > final_rhs,
+        strictly_infeasible,
         ctx.max_clause_len,
         &lits,
         support_columns,
@@ -1562,5 +1816,542 @@ mod tests {
         .unwrap();
         assert!(!res.initial_literals.is_empty());
         assert!(overflow_clk.family_count(clock::CounterFamily::CorrectionWide) > 0);
+    }
+
+    #[test]
+    fn farkas_bound_widening_widens_general_integers_and_relaxes_steered_bounds() {
+        let mut mb = builder::Builder::new();
+        let x0 = mb.add_integer(0, 10).unwrap();
+        let x1 = mb.add_integer(0, 10).unwrap();
+        let x2 = mb.add_binary().unwrap();
+        // 2*x0 + 3*x1 + 1*x2 <= 10
+        mb.add_linear_domain(
+            vec![(x0, 2), (x1, 3), (x2, 1)],
+            domain::Range::AtMost(10),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x0, 1), (x1, 1), (x2, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = mb.build().unwrap();
+        let km = model::Model::from_problem(&prob).unwrap();
+        let node_id = space_node::NodeId::new(0, 1);
+        let global = structure::global_validity();
+        let ray = session::FarkasRay {
+            entries: vec![session::FarkasRayEntry {
+                origin: session::FarkasRowOrigin::LinearRow(0),
+                multiplier: session::DyadicMultiplier {
+                    numerator: -1,
+                    exponent: 0,
+                },
+            }],
+        };
+        let bundle =
+            crate::branch::state::ProblemBundle::unreduced(std::sync::Arc::new(prob)).unwrap();
+        let ctx = crate::branch::state::LevelContext::new(bundle, 0, None);
+        let node = crate::branch::store::StoredNode::root(node_id, 0);
+        let l_ctx = learn::build_learn_context(&ctx, &node, policy::MipPolicy::default());
+        let store = conflict::ConflictStore::with_limits(64, 16);
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+
+        // Case A: Steered x2 == 1 has cost 1 <= slack 9 -> relaxed (slack = 8), then x0 >= 5 widens
+        // by 8/2 = 4 down to x0 >= 1 (lit x0 <= 0) while x1 >= 3 keeps x1 <= 2.
+        let mut tr_steered = trail::BranchTrail::from_model(&km, global);
+        let _ = tr_steered
+            .push_decision(kernel_trail::Literal::lower(x0, 5), trail::BoxOrigin::Exact)
+            .unwrap();
+        let _ = tr_steered
+            .push_decision(kernel_trail::Literal::lower(x1, 3), trail::BoxOrigin::Exact)
+            .unwrap();
+        let _ = tr_steered
+            .push_decision(
+                kernel_trail::Literal::lower(x2, 1),
+                trail::BoxOrigin::Steered,
+            )
+            .unwrap();
+        let analysis_a = learn::extract_farkas_conflict(
+            l_ctx,
+            objective::Position::Last,
+            &ray,
+            &tr_steered,
+            &store,
+            &mut clk,
+        )
+        .unwrap();
+        assert_eq!(
+            analysis_a.initial_literals,
+            vec![
+                kernel_trail::Literal::upper(x0, 0),
+                kernel_trail::Literal::upper(x1, 2),
+            ]
+        );
+
+        // Case B: Insufficient slack to relax steered x1 >= 3 (cost 9 > slack 0) suppresses clause.
+        let mut tr_tight = trail::BranchTrail::from_model(&km, global);
+        let _ = tr_tight
+            .push_decision(kernel_trail::Literal::lower(x0, 1), trail::BoxOrigin::Exact)
+            .unwrap();
+        let _ = tr_tight
+            .push_decision(
+                kernel_trail::Literal::lower(x1, 3),
+                trail::BoxOrigin::Steered,
+            )
+            .unwrap();
+        let analysis_b = learn::extract_farkas_conflict(
+            l_ctx,
+            objective::Position::Last,
+            &ray,
+            &tr_tight,
+            &store,
+            &mut clk,
+        )
+        .unwrap();
+        assert!(analysis_b.initial_literals.is_empty());
+
+        // Case C: Zero-slack exact integers fast-path emits un-widened negated literals.
+        let mut tr_zero = trail::BranchTrail::from_model(&km, global);
+        let _ = tr_zero
+            .push_decision(kernel_trail::Literal::lower(x0, 1), trail::BoxOrigin::Exact)
+            .unwrap();
+        let _ = tr_zero
+            .push_decision(kernel_trail::Literal::lower(x1, 3), trail::BoxOrigin::Exact)
+            .unwrap();
+        let analysis_c = learn::extract_farkas_conflict(
+            l_ctx,
+            objective::Position::Last,
+            &ray,
+            &tr_zero,
+            &store,
+            &mut clk,
+        )
+        .unwrap();
+        assert_eq!(
+            analysis_c.initial_literals,
+            vec![
+                kernel_trail::Literal::upper(x0, 0),
+                kernel_trail::Literal::upper(x1, 2),
+            ]
+        );
+    }
+
+    #[test]
+    fn farkas_bound_widening_continuity_ladder() {
+        for width_w in [5_i64, 8, 12, 16] {
+            for slack_steps in [0_i64, 1, 2, 4] {
+                let mut mb = builder::Builder::new();
+                let x_main = mb.add_integer(0, 32).unwrap();
+                let cap_rhs = 2 * (width_w - slack_steps) - 1;
+                mb.add_linear_domain(
+                    vec![(x_main, 2)],
+                    domain::Range::AtMost(cap_rhs),
+                    constraint::Origin::Model(constraint::Tag::new(0)),
+                )
+                .unwrap();
+                mb.add_level(
+                    objective::Sense::Minimize,
+                    vec![(x_main, 1)],
+                    0_i64,
+                    objective::HoldRule::exact(),
+                )
+                .unwrap();
+                let prob = mb.build().unwrap();
+                let km = model::Model::from_problem(&prob).unwrap();
+                let mut tr = trail::BranchTrail::from_model(&km, structure::global_validity());
+                let _ = tr
+                    .push_decision(
+                        kernel_trail::Literal::lower(x_main, width_w),
+                        trail::BoxOrigin::Exact,
+                    )
+                    .unwrap();
+                let ray = session::FarkasRay {
+                    entries: vec![session::FarkasRayEntry {
+                        origin: session::FarkasRowOrigin::LinearRow(0),
+                        multiplier: session::DyadicMultiplier {
+                            numerator: -1,
+                            exponent: 0,
+                        },
+                    }],
+                };
+                let bundle =
+                    crate::branch::state::ProblemBundle::unreduced(std::sync::Arc::new(prob))
+                        .unwrap();
+                let ctx = crate::branch::state::LevelContext::new(bundle, 0, None);
+                let node = crate::branch::store::StoredNode::root(space_node::NodeId::new(0, 1), 0);
+                let l_ctx = learn::build_learn_context(&ctx, &node, policy::MipPolicy::default());
+                let store = conflict::ConflictStore::with_limits(64, 16);
+                let mut clk =
+                    clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+                let analysis = learn::extract_farkas_conflict(
+                    l_ctx,
+                    objective::Position::Last,
+                    &ray,
+                    &tr,
+                    &store,
+                    &mut clk,
+                )
+                .unwrap();
+                let expected_lower = (width_w - slack_steps).max(1);
+                assert_eq!(
+                    analysis.initial_literals,
+                    vec![kernel_trail::Literal::upper(x_main, expected_lower - 1)],
+                    "w={width_w} steps={slack_steps}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn farkas_widening_narrow_and_wide_agree_on_both_sides_and_steered_relaxation() {
+        let mut mb = builder::Builder::new();
+        let x0 = mb.add_integer(0, 10).unwrap();
+        let x1 = mb.add_integer(0, 10).unwrap();
+        let x2 = mb.add_integer(0, 10).unwrap();
+        let big = mb.add_binary().unwrap();
+        // Row 0: 2*x0 - 2*x1 - x2 <= -11; with x0 >= 6, x1 <= 4, steered x2 <= 8, min_act = -4 -> slack = 6.
+        mb.add_linear_domain(
+            vec![(x0, 2), (x1, -2), (x2, -1)],
+            domain::Range::AtMost(-11),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .unwrap();
+        mb.add_linear_domain(
+            vec![(big, 1)],
+            domain::Range::AtMost(1),
+            constraint::Origin::Model(constraint::Tag::new(1)),
+        )
+        .unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x0, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = mb.build().unwrap();
+        let km = model::Model::from_problem(&prob).unwrap();
+        let mut tr = trail::BranchTrail::from_model(&km, structure::global_validity());
+        let _ = tr
+            .push_decision(kernel_trail::Literal::lower(x0, 6), trail::BoxOrigin::Exact)
+            .unwrap();
+        let _ = tr
+            .push_decision(kernel_trail::Literal::upper(x1, 4), trail::BoxOrigin::Exact)
+            .unwrap();
+        let _ = tr
+            .push_decision(
+                kernel_trail::Literal::upper(x2, 8),
+                trail::BoxOrigin::Steered,
+            )
+            .unwrap();
+
+        let bundle =
+            crate::branch::state::ProblemBundle::unreduced(std::sync::Arc::new(prob)).unwrap();
+        let ctx = crate::branch::state::LevelContext::new(bundle, 0, None);
+        let node = crate::branch::store::StoredNode::root(space_node::NodeId::new(0, 1), 0);
+        let l_ctx = learn::build_learn_context(&ctx, &node, policy::MipPolicy::default());
+        let store = conflict::ConflictStore::with_limits(64, 16);
+
+        let narrow_ray = session::FarkasRay {
+            entries: vec![session::FarkasRayEntry {
+                origin: session::FarkasRowOrigin::LinearRow(0),
+                multiplier: session::DyadicMultiplier {
+                    numerator: -1,
+                    exponent: 0,
+                },
+            }],
+        };
+        let wide_ray = session::FarkasRay {
+            entries: vec![
+                session::FarkasRayEntry {
+                    origin: session::FarkasRowOrigin::LinearRow(0),
+                    multiplier: session::DyadicMultiplier {
+                        numerator: -1,
+                        exponent: 0,
+                    },
+                },
+                session::FarkasRayEntry {
+                    origin: session::FarkasRowOrigin::LinearRow(1),
+                    multiplier: session::DyadicMultiplier {
+                        numerator: -1,
+                        exponent: 130,
+                    },
+                },
+            ],
+        };
+        let mut clk_n =
+            clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let mut clk_w =
+            clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let res_n = learn::extract_farkas_conflict(
+            l_ctx,
+            objective::Position::Last,
+            &narrow_ray,
+            &tr,
+            &store,
+            &mut clk_n,
+        )
+        .unwrap();
+        let res_w = learn::extract_farkas_conflict(
+            l_ctx,
+            objective::Position::Last,
+            &wide_ray,
+            &tr,
+            &store,
+            &mut clk_w,
+        )
+        .unwrap();
+
+        assert!(clk_w.family_count(clock::CounterFamily::CorrectionWide) > 0);
+        // x2 steered upper=8 relaxes to root upper=10 (cost 2, slack 6->4); x0 lower=6 widens
+        // by 2 to 4 (`x0 <= 3`), exhausting slack; x1 upper=4 stays (`x1 >= 5`).
+        let expected = vec![
+            kernel_trail::Literal::upper(x0, 3),
+            kernel_trail::Literal::lower(x1, 5),
+        ];
+        assert_eq!(res_n.initial_literals, expected);
+        assert_eq!(res_w.initial_literals, expected);
+    }
+
+    #[test]
+    fn farkas_widening_and_1uip_preserve_node_local_and_level_reach_clause_validity() {
+        use milp_core::space::validity;
+
+        let global = structure::global_validity();
+        let mip = policy::MipPolicy::default();
+        let root_id = space_node::NodeId::new(0, 0);
+        let node_id = space_node::NodeId::new(0, 7);
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+
+        // Case 1: Subtree-local clause implies x >= 3, then global tightening pushes x >= 5, and
+        // Farkas widening widens x back to x >= 3 (`x <= 2`); learned clause must stay Below(node_id).
+        let mut mb1 = builder::Builder::new();
+        let y = mb1.add_binary().unwrap();
+        let x = mb1.add_integer(0, 10).unwrap();
+        let w = mb1.add_integer(0, 10).unwrap();
+        // Global implication `-3*y + w >= 0` (so `y >= 1 => w >= 3`).
+        mb1.add_linear_domain(
+            vec![(y, -3), (w, 1)],
+            domain::Range::AtLeast(0),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .unwrap();
+        // Global constraint `2*x + 2*w <= 11` (row 1).
+        mb1.add_linear_domain(
+            vec![(x, 2), (w, 2)],
+            domain::Range::AtMost(11),
+            constraint::Origin::Model(constraint::Tag::new(1)),
+        )
+        .unwrap();
+        mb1.add_level(
+            objective::Sense::Minimize,
+            vec![(y, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob1 = mb1.build().unwrap();
+        let km1 = model::Model::from_problem(&prob1).unwrap();
+        let bundle1 =
+            crate::branch::state::ProblemBundle::unreduced(std::sync::Arc::new(prob1)).unwrap();
+        let ctx1 = crate::branch::state::LevelContext::new(bundle1, 0, None);
+        let mut node1 = crate::branch::store::StoredNode::root(root_id, 0);
+        node1.id = node_id;
+        node1.tree.lineage = node1.tree.lineage.child(node_id);
+
+        let mut store1 = conflict::ConflictStore::with_limits(64, 16);
+        let c_local = store1
+            .insert_with_lbd(
+                &[
+                    kernel_trail::Literal::upper(y, 0),
+                    kernel_trail::Literal::lower(x, 3),
+                ],
+                validity::Validity::below(node_id),
+                2,
+                objective::LevelId::new(0),
+                Some(&node1.tree.lineage),
+                &mut clk,
+            )
+            .unwrap();
+
+        let mut tr1 = trail::BranchTrail::from_model(&km1, global);
+        let _ = tr1
+            .push_decision(kernel_trail::Literal::lower(y, 1), trail::BoxOrigin::Exact)
+            .unwrap();
+        let _ = tr1
+            .tighten(
+                x,
+                domain::Side::Lower,
+                3,
+                kernel_trail::TrailReason::Clause { id: c_local },
+                trail::BoxOrigin::Exact,
+                false,
+            )
+            .unwrap();
+        let _ = tr1
+            .tighten(
+                x,
+                domain::Side::Lower,
+                5,
+                kernel_trail::TrailReason::Constraint {
+                    id: constraint::Id::new(1),
+                },
+                trail::BoxOrigin::Exact,
+                false,
+            )
+            .unwrap();
+        let _ = tr1
+            .tighten(
+                w,
+                domain::Side::Lower,
+                3,
+                kernel_trail::TrailReason::Constraint {
+                    id: constraint::Id::new(0),
+                },
+                trail::BoxOrigin::Exact,
+                false,
+            )
+            .unwrap();
+
+        let ray1 = session::FarkasRay {
+            entries: vec![session::FarkasRayEntry {
+                origin: session::FarkasRowOrigin::LinearRow(1),
+                multiplier: session::DyadicMultiplier {
+                    numerator: -1,
+                    exponent: 0,
+                },
+            }],
+        };
+        let mut metrics1 = crate::kernel::metrics::MetricsDelta::default();
+        let mut pc1 = crate::branch::pseudocost::PendingPseudocostUpdates::new();
+        let mut exported1 = Vec::new();
+        learn::ConflictAnalyzer::record_farkas_infeasible(
+            (&ctx1, &node1, mip),
+            Some(&ray1),
+            &tr1,
+            &mut store1,
+            learn::ConflictRecordingTargets {
+                metrics: &mut metrics1,
+                pseudocosts: &mut pc1,
+                learned_clauses: &mut exported1,
+            },
+            &mut clk,
+        );
+        // Must NOT leak into global `exported1`, and stored unit clause must be scoped Below(node_id).
+        assert!(exported1.is_empty());
+        assert!(
+            store1
+                .units()
+                .iter()
+                .any(|u| u.literal == kernel_trail::Literal::upper(y, 0)
+                    && u.validity.region() == validity::Region::Below(node_id))
+        );
+
+        // Case 2: Level-scoped clause (`Reach::Level(0), Region::Global`) preserves `Reach::Level(0)`
+        // across both direct Farkas widening and 1-UIP clause resolution.
+        let mut mb2 = builder::Builder::new();
+        let yl = mb2.add_binary().unwrap();
+        let xl = mb2.add_integer(0, 10).unwrap();
+        mb2.add_linear_domain(
+            vec![(xl, 2)],
+            domain::Range::AtMost(5),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .unwrap();
+        mb2.add_level(
+            objective::Sense::Minimize,
+            vec![(yl, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        mb2.add_level(
+            objective::Sense::Minimize,
+            vec![(xl, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob2 = mb2.build().unwrap();
+        let km2 = model::Model::from_problem(&prob2).unwrap();
+        let bundle2 =
+            crate::branch::state::ProblemBundle::unreduced(std::sync::Arc::new(prob2)).unwrap();
+        let ctx2 = crate::branch::state::LevelContext::new(bundle2, 0, None);
+        let node2 = crate::branch::store::StoredNode::root(root_id, 0);
+
+        let mut store2 = conflict::ConflictStore::with_limits(64, 16);
+        let level0_val =
+            objective::View::new(objective::LevelId::new(0), objective::Position::Last).at_cutoff();
+        let c_level = store2
+            .insert_with_lbd(
+                &[
+                    kernel_trail::Literal::upper(yl, 0),
+                    kernel_trail::Literal::lower(xl, 3),
+                ],
+                level0_val,
+                2,
+                objective::LevelId::new(0),
+                None,
+                &mut clk,
+            )
+            .unwrap();
+
+        let mut tr2 = trail::BranchTrail::from_model(&km2, global);
+        let _ = tr2
+            .push_decision(kernel_trail::Literal::lower(yl, 1), trail::BoxOrigin::Exact)
+            .unwrap();
+        let _ = tr2
+            .tighten(
+                xl,
+                domain::Side::Lower,
+                3,
+                kernel_trail::TrailReason::Clause { id: c_level },
+                trail::BoxOrigin::Exact,
+                false,
+            )
+            .unwrap();
+        let _ = tr2
+            .tighten(
+                xl,
+                domain::Side::Lower,
+                5,
+                kernel_trail::TrailReason::Constraint {
+                    id: constraint::Id::new(0),
+                },
+                trail::BoxOrigin::Exact,
+                false,
+            )
+            .unwrap();
+
+        let ray2 = session::FarkasRay {
+            entries: vec![session::FarkasRayEntry {
+                origin: session::FarkasRowOrigin::LinearRow(0),
+                multiplier: session::DyadicMultiplier {
+                    numerator: -1,
+                    exponent: 0,
+                },
+            }],
+        };
+        let mut exported2 = Vec::new();
+        learn::ConflictAnalyzer::record_farkas_infeasible(
+            (&ctx2, &node2, mip),
+            Some(&ray2),
+            &tr2,
+            &mut store2,
+            learn::ConflictRecordingTargets {
+                metrics: &mut metrics1,
+                pseudocosts: &mut pc1,
+                learned_clauses: &mut exported2,
+            },
+            &mut clk,
+        );
+        assert_eq!(exported2.len(), 1);
+        assert_eq!(
+            exported2.first().unwrap().validity.reach(),
+            validity::Reach::Level(objective::LevelId::new(0))
+        );
     }
 }

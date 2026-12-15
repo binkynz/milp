@@ -75,6 +75,8 @@ pub struct LearnedClause {
     pub backtrack_level: u32,
     /// Literal block distance across trail decision levels.
     pub lbd: u16,
+    /// Clause identifiers resolved from [`trail::TrailReason::Clause`] premises during 1-UIP.
+    pub resolved_clauses: Vec<trail::ClauseId>,
 }
 
 /// Flat CSR literal-arena and indexed unit store for learned conflict clauses.
@@ -350,6 +352,7 @@ impl ConflictStore {
                 asserting: first,
                 backtrack_level: 0,
                 lbd: 1,
+                resolved_clauses: Vec::new(),
             });
         }
 
@@ -357,6 +360,7 @@ impl ConflictStore {
         *work_ops = work_ops.saturating_add(len_u64(resolvent.len()));
         let mut current_level_count = count_at_depth(&depths, current_depth);
         let mut seen_resolvents: BTreeSet<trail::Literal> = BTreeSet::new();
+        let mut resolved_clauses: Vec<trail::ClauseId> = Vec::new();
         for entry in trail.entries().iter().rev() {
             if entry.depth < current_depth || current_level_count <= 1 {
                 break;
@@ -364,27 +368,58 @@ impl ConflictStore {
             *work_ops = work_ops.saturating_add(1);
 
             let derived_lit = trail::Literal::new(entry.column, entry.side, entry.applied);
-            let Some(falsified_lit) = derived_lit.negated_integer(km.columns()) else {
-                continue;
-            };
-            // The resolvent is always a normalized disjunction, sorted by literal order.
-            if resolvent.binary_search(&falsified_lit).is_err() {
+            if derived_lit.negated_integer(km.columns()).is_none() {
                 continue;
             }
-            if !seen_resolvents.insert(falsified_lit) {
+            let target_side = entry.side.other();
+            let pos =
+                resolvent.partition_point(|l| (l.column, l.side) < (entry.column, target_side));
+            let Some(&matched_lit) = resolvent.get(pos) else {
+                continue;
+            };
+            if matched_lit.column != entry.column || matched_lit.side != target_side {
+                continue;
+            }
+            // Only resolve at the exact trail step that first falsified `matched_lit`.
+            let falsified_at_entry = match target_side {
+                domain::Side::Upper => {
+                    entry.applied > matched_lit.value
+                        && entry
+                            .previous
+                            .finite()
+                            .is_none_or(|prev| prev <= matched_lit.value)
+                }
+                domain::Side::Lower => {
+                    entry.applied < matched_lit.value
+                        && entry
+                            .previous
+                            .finite()
+                            .is_none_or(|prev| prev >= matched_lit.value)
+                }
+            };
+            if !falsified_at_entry {
+                continue;
+            }
+            if !seen_resolvents.insert(matched_lit) {
                 continue;
             }
 
-            let antecedent = match entry.reason {
+            let (used_clause_id, antecedent) = match entry.reason {
                 trail::TrailReason::Clause { id } => {
                     let clause = self.clause_literals(id);
                     if clause.is_empty() {
-                        extra_reason(entry.column, entry.side, entry.applied, entry.reason)
+                        (
+                            None,
+                            extra_reason(entry.column, entry.side, entry.applied, entry.reason),
+                        )
                     } else {
-                        Some(clause)
+                        (Some(id), Some(clause))
                     }
                 }
-                other => extra_reason(entry.column, entry.side, entry.applied, other),
+                other => (
+                    None,
+                    extra_reason(entry.column, entry.side, entry.applied, other),
+                ),
             };
             let Some(premise) = antecedent else {
                 continue;
@@ -392,7 +427,7 @@ impl ConflictStore {
 
             let mut combined = Vec::with_capacity(resolvent.len().saturating_add(premise.len()));
             for &lit in &resolvent {
-                if lit != falsified_lit {
+                if lit != matched_lit {
                     combined.push(lit);
                 }
             }
@@ -404,6 +439,9 @@ impl ConflictStore {
             *work_ops = work_ops.saturating_add(len_u64(combined.len()));
             let normalized = trail::normalize_disjunction(&combined);
             if !normalized.is_empty() && normalized.len() <= self.max_width {
+                if let Some(cid) = used_clause_id {
+                    resolved_clauses.push(cid);
+                }
                 resolvent = normalized;
                 depths = falsified_depths(&resolvent, trail);
                 *work_ops = work_ops.saturating_add(len_u64(resolvent.len()));
@@ -435,6 +473,7 @@ impl ConflictStore {
             asserting,
             backtrack_level: max_other_depth,
             lbd,
+            resolved_clauses,
         })
     }
 
@@ -825,5 +864,170 @@ mod tests {
             out3,
             conflict::ConflictPropOutcome::Conflict { .. }
         ));
+    }
+
+    #[test]
+    fn resolve_1uip_resolves_widened_general_integer_literal_at_exact_falsifying_step() {
+        let mut mb = builder::Builder::new();
+        let x0 = mb.add_integer(0, 10).unwrap();
+        let x1 = mb.add_integer(0, 10).unwrap();
+        let x2 = mb.add_integer(0, 10).unwrap();
+        let x3 = mb.add_binary().unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x0, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = mb.build().unwrap();
+        let km = model::Model::from_problem(&prob).unwrap();
+
+        let store = conflict::ConflictStore::with_limits(64, 16);
+        let mut tr = trail::Trail::from_model(&km);
+
+        // Depth 1: x0 >= 1.
+        let _ = tr.push_decision(trail::Literal::lower(x0, 1)).unwrap();
+        // Depth 2: x1 >= 4 implies x2 >= 5 and x3 >= 1, and x2 is further tightened to >= 7.
+        let _ = tr.push_decision(trail::Literal::lower(x1, 4)).unwrap();
+        let _ = tr
+            .propagate(
+                trail::Literal::lower(x2, 5),
+                trail::TrailReason::Implication { trigger: x1 },
+            )
+            .unwrap();
+        let _ = tr
+            .propagate(
+                trail::Literal::lower(x2, 7),
+                trail::TrailReason::Implication { trigger: x0 },
+            )
+            .unwrap();
+        let _ = tr
+            .propagate(
+                trail::Literal::lower(x3, 1),
+                trail::TrailReason::Implication { trigger: x1 },
+            )
+            .unwrap();
+
+        // Conflict contains widened general-integer literal (x2 <= 2), first falsified by x2 >= 5.
+        let conflict_lits = vec![
+            trail::Literal::upper(x0, 0),
+            trail::Literal::upper(x2, 2),
+            trail::Literal::upper(x3, 0),
+        ];
+        let mut seen_x2_applied = Vec::new();
+        let mut work_ops = 0_u64;
+        let learned = store
+            .resolve_1uip(
+                &conflict_lits,
+                &km,
+                &tr,
+                |col, _side, applied, reason| {
+                    if col == x2 {
+                        seen_x2_applied.push(applied);
+                    }
+                    match reason {
+                        trail::TrailReason::Implication { trigger } if trigger == x1 => Some(vec![
+                            trail::Literal::upper(x1, 3),
+                            trail::Literal::lower(col, applied),
+                        ]),
+                        _ => None,
+                    }
+                },
+                &mut work_ops,
+            )
+            .expect("1-UIP learned clause");
+
+        assert_eq!(seen_x2_applied, vec![5]);
+        assert_eq!(
+            learned.literals,
+            vec![trail::Literal::upper(x1, 3), trail::Literal::upper(x0, 0)]
+        );
+        assert_eq!(learned.asserting, trail::Literal::upper(x1, 3));
+        assert_eq!(learned.backtrack_level, 1);
+        assert!(learned.resolved_clauses.is_empty());
+    }
+
+    #[test]
+    fn resolve_1uip_resolves_widened_upper_bound_and_records_resolved_clause_ids() {
+        let mut mb = builder::Builder::new();
+        let x0 = mb.add_integer(0, 10).unwrap();
+        let x1 = mb.add_integer(0, 10).unwrap();
+        let x2 = mb.add_integer(0, 10).unwrap();
+        let x3 = mb.add_binary().unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x0, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = mb.build().unwrap();
+        let km = model::Model::from_problem(&prob).unwrap();
+
+        let mut store = conflict::ConflictStore::with_limits(64, 16);
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let node_id = space_node::NodeId::new(0, 2);
+        let lineage = space_node::Lineage::root(space_node::NodeId::new(0, 0)).child(node_id);
+        let cid = store
+            .insert_with_lbd(
+                &[trail::Literal::upper(x1, 3), trail::Literal::upper(x2, 5)],
+                validity::Validity::below(node_id),
+                2,
+                objective::LevelId::new(0),
+                Some(&lineage),
+                &mut clk,
+            )
+            .unwrap();
+
+        let mut tr = trail::Trail::from_model(&km);
+        let _ = tr.push_decision(trail::Literal::lower(x0, 1)).unwrap();
+        let _ = tr.push_decision(trail::Literal::lower(x1, 4)).unwrap();
+        let _ = tr
+            .propagate(
+                trail::Literal::upper(x2, 5),
+                trail::TrailReason::Clause { id: cid },
+            )
+            .unwrap();
+        let _ = tr
+            .propagate(
+                trail::Literal::upper(x2, 3),
+                trail::TrailReason::Implication { trigger: x0 },
+            )
+            .unwrap();
+        let _ = tr
+            .propagate(
+                trail::Literal::lower(x3, 1),
+                trail::TrailReason::Implication { trigger: x1 },
+            )
+            .unwrap();
+
+        // Conflict contains widened Side::Lower literal `x2 >= 7`, first falsified by `x2 <= 5`.
+        let conflict_lits = vec![
+            trail::Literal::upper(x0, 0),
+            trail::Literal::lower(x2, 7),
+            trail::Literal::upper(x3, 0),
+        ];
+        let mut work_ops = 0_u64;
+        let learned = store
+            .resolve_1uip(
+                &conflict_lits,
+                &km,
+                &tr,
+                |col, _side, applied, reason| match reason {
+                    trail::TrailReason::Implication { trigger } if trigger == x1 => Some(vec![
+                        trail::Literal::upper(x1, 3),
+                        trail::Literal::lower(col, applied),
+                    ]),
+                    _ => None,
+                },
+                &mut work_ops,
+            )
+            .expect("1-UIP learned clause");
+        assert_eq!(learned.resolved_clauses, vec![cid]);
+        assert_eq!(
+            learned.literals,
+            vec![trail::Literal::upper(x1, 3), trail::Literal::upper(x0, 0)]
+        );
     }
 }
