@@ -110,7 +110,15 @@ impl CachedArmOutcome {
                 safe_bound: safe_bound.clone(),
                 gain: *gain,
             },
-            probe::ProbeArmOutcome::Infeasible { .. } => Self::Fathomed { safe_bound: None },
+            probe::ProbeArmOutcome::Infeasible { exact_bounds_only } => {
+                if *exact_bounds_only {
+                    Self::Fathomed { safe_bound: None }
+                } else {
+                    Self::Unsolved {
+                        partial_bound: None,
+                    }
+                }
+            }
             probe::ProbeArmOutcome::Cutoff { safe_bound } => Self::Fathomed {
                 safe_bound: Some(safe_bound.clone()),
             },
@@ -126,6 +134,37 @@ impl CachedArmOutcome {
         matches!(self, Self::Fathomed { .. })
     }
 
+    /// Returns `true` when this arm proved infeasibility solely from exact bounds.
+    #[must_use]
+    pub const fn is_exact_infeasible(&self) -> bool {
+        matches!(self, Self::Fathomed { safe_bound: None })
+    }
+
+    /// Returns the raw (unshifted) exact rational bound carried by this arm, if any.
+    #[must_use]
+    pub(crate) fn raw_safe_bound(&self) -> Option<&number::Rational> {
+        match self {
+            Self::Optimal { safe_bound, .. } => safe_bound.as_ref(),
+            Self::Fathomed { safe_bound } => safe_bound.as_ref(),
+            Self::Unsolved { partial_bound } => partial_bound.as_ref(),
+        }
+    }
+
+    /// Converts any stored rational safe bound into model objective space using `objective`
+    /// and `obj_offset`, returning `None` when the arm produced no exact rational bound.
+    #[must_use]
+    pub fn model_bound_opt(
+        &self,
+        objective: Option<&state::ObjectiveState>,
+        obj_offset: i128,
+    ) -> Option<number::Rational> {
+        let raw_sb = self.raw_safe_bound()?;
+        Some(match objective {
+            Some(obj) => obj.snap_rational_to_lattice(raw_sb),
+            None => raw_sb.clone() + number::Rational::from(obj_offset),
+        })
+    }
+
     /// Converts any stored rational safe bound into model objective space using `objective`
     /// and `obj_offset`.
     #[must_use]
@@ -134,23 +173,8 @@ impl CachedArmOutcome {
         objective: Option<&state::ObjectiveState>,
         obj_offset: i128,
     ) -> number::Rational {
-        let raw_sb = match self {
-            Self::Optimal {
-                safe_bound: Some(sb),
-                ..
-            }
-            | Self::Fathomed {
-                safe_bound: Some(sb),
-            }
-            | Self::Unsolved {
-                partial_bound: Some(sb),
-            } => sb,
-            _ => return number::Rational::zero(),
-        };
-        match objective {
-            Some(obj) => obj.snap_rational_to_lattice(raw_sb),
-            None => raw_sb.clone() + number::Rational::from(obj_offset),
-        }
+        self.model_bound_opt(objective, obj_offset)
+            .unwrap_or_else(number::Rational::zero)
     }
 }
 
@@ -408,6 +432,28 @@ impl NodeProbeCache {
         })
     }
 
+    /// Reads optional conservative cached child dual bounds for `(node_key, col)` matching
+    /// `(floor_val, ceil_val)` without mutating LRU state or conflating absent proofs with zero.
+    #[must_use]
+    pub(crate) fn peek_child_bounds_opt(
+        &self,
+        node_key: NodeKey,
+        col: column::Id,
+        floor_val: i64,
+        ceil_val: i64,
+        objective: Option<&state::ObjectiveState>,
+        obj_offset: i128,
+    ) -> Option<(Option<number::Rational>, Option<number::Rational>)> {
+        let entry = self.entries.get(&(node_key, col))?;
+        if entry.floor_val != floor_val || entry.ceil_val != ceil_val {
+            return None;
+        }
+        let down_est = entry.down.model_bound_opt(objective, obj_offset);
+        let up_est = entry.up.model_bound_opt(objective, obj_offset);
+
+        Some((down_est, up_est))
+    }
+
     /// Reads conservative cached child dual bounds for `(node_key, col)` matching `(floor_val, ceil_val)`
     /// without mutating LRU state or requiring an exact LP-stamp match.
     #[must_use]
@@ -420,14 +466,13 @@ impl NodeProbeCache {
         objective: Option<&state::ObjectiveState>,
         obj_offset: i128,
     ) -> Option<(number::Rational, number::Rational)> {
-        let entry = self.entries.get(&(node_key, col))?;
-        if entry.floor_val != floor_val || entry.ceil_val != ceil_val {
-            return None;
-        }
-        let down_est = entry.down.model_bound_estimate(objective, obj_offset);
-        let up_est = entry.up.model_bound_estimate(objective, obj_offset);
+        let (down_opt, up_opt) =
+            self.peek_child_bounds_opt(node_key, col, floor_val, ceil_val, objective, obj_offset)?;
 
-        Some((down_est, up_est))
+        Some((
+            down_opt.unwrap_or_else(number::Rational::zero),
+            up_opt.unwrap_or_else(number::Rational::zero),
+        ))
     }
 
     /// Evicts all entries belonging to `node_key`.
@@ -579,7 +624,7 @@ mod tests {
     use milp_core::space::node as space_node;
     use milp_exact::number;
 
-    use crate::branch::strong_cache;
+    use crate::branch::{probe, strong_cache};
 
     fn make_entry(
         parent_obj: f64,
@@ -744,5 +789,40 @@ mod tests {
         );
         gen_cache.evict_node(n2);
         assert!(gen_cache.is_empty());
+    }
+
+    #[test]
+    fn non_exact_infeasible_arm_maps_to_unsolved_and_optional_bounds_distinguish_zero() {
+        let non_exact = probe::ProbeArmOutcome::Infeasible {
+            exact_bounds_only: false,
+        };
+        let cached_non_exact = strong_cache::CachedArmOutcome::from_probe_arm(&non_exact);
+        assert!(!cached_non_exact.is_fathomed());
+        assert!(!cached_non_exact.is_exact_infeasible());
+        assert_eq!(
+            cached_non_exact,
+            strong_cache::CachedArmOutcome::Unsolved {
+                partial_bound: None
+            }
+        );
+
+        let exact_infeas = probe::ProbeArmOutcome::Infeasible {
+            exact_bounds_only: true,
+        };
+        let cached_exact = strong_cache::CachedArmOutcome::from_probe_arm(&exact_infeas);
+        assert!(cached_exact.is_fathomed());
+        assert!(cached_exact.is_exact_infeasible());
+        assert_eq!(cached_exact.model_bound_opt(None, -5), None);
+
+        let proved_zero = probe::ProbeArmOutcome::Optimal {
+            objective_approx: 0.0,
+            safe_bound: Some(number::Rational::from(5_i64)),
+            gain: 0.0,
+        };
+        let cached_zero = strong_cache::CachedArmOutcome::from_probe_arm(&proved_zero);
+        assert_eq!(
+            cached_zero.model_bound_opt(None, -5),
+            Some(number::Rational::zero())
+        );
     }
 }

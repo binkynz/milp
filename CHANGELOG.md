@@ -8,6 +8,9 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Changed
 
+- **Strong-branching exact arm fathoming, disjunctive bound lifting, and child lower-bound propagation (`milp-mip`):**
+  - Preserved the distinction between unproved and exact-bounds infeasible strong-branching probe arms in `CachedArmOutcome::from_probe_arm` (`exact_bounds_only`) and added optional rational bound accessors (`model_bound_opt`, `peek_child_bounds_opt`, `is_exact_infeasible`) in `branch::strong_cache`.
+  - Wired `DominanceTarget` (respecting `TiePruning` and disabled under `CertifiedMode::Vipr`) and monotonic `StrongBranchProofBounds` disjunctive parent lower-bound lifting into `ReliabilitySelector::select_with_lp_with_learning` so exact rational and lattice-snapped probe cutoffs trigger single-arm fixings or immediate node pruning while preserving proved zero child bounds across negative-objective branches in `branch::spawn`.
 - **Direct `i64` Dixon/Markowitz exact vertex & completion solves (`milp-exact`, `milp-mip`):**
   - Added `linear::{solve_i64_scaled_with, solve_bigint_scaled_with}` in `milp-exact` supporting `DixonPolicy::AlwaysFirst` directly over flat `Vec<(u32, i64)>` rows without intermediate `BigRational` maps.
   - Rewrote `LpSession::exact_primal_vertex` and square `reconstruct_exact_continuous_vertex` systems in `milp-mip` to construct flat `i64` rows (lazily widening only on rare `i64` overflow), accumulate RHS in `i128`, and move scaled numerators directly without `BTreeMap<usize, BigRational>` allocations.

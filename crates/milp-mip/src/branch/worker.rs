@@ -2093,6 +2093,22 @@ fn handle_optimal_node(
 
     let br_before = worker.runtime.clock.spent_sub_ticks();
     let combined_metrics = branch_metrics(spec.metrics, &worker.pending.metrics);
+    let dominance = match (worker.policies.mip.cert.mode, spec.incumbent_bound) {
+        (policy::CertifiedMode::Vipr, _) | (_, None) => None,
+        (_, Some(incumbent)) => {
+            let tie_pruning = if spec.ctx.objective.position == objective::Position::Last
+                && spec.ctx.problems.problem.tie().entries().is_empty()
+            {
+                select::TiePruning::Allowed
+            } else {
+                select::TiePruning::Forbidden
+            };
+            Some(select::DominanceTarget {
+                incumbent,
+                tie_pruning,
+            })
+        }
+    };
     let mut select_rt = select::LpSelectRuntime {
         lp: &mut worker.relaxation.lp,
         trail: &mut worker.relaxation.trail,
@@ -2106,6 +2122,8 @@ fn handle_optimal_node(
                 pseudocosts: &mut worker.pending.pseudocosts,
                 learned_clauses: &mut worker.pending.learned_clauses,
             }),
+        dominance,
+        proof_bounds: select::StrongBranchProofBounds::default(),
     };
     let active_workers = match spec.topology {
         ExecutionTopology::SingleWorker => 1,
@@ -2115,7 +2133,7 @@ fn handle_optimal_node(
         .policies
         .branch_selector
         .set_active_workers(active_workers);
-    let sel_out = match worker
+    let sel_res = worker
         .policies
         .branch_selector
         .select_with_lp_with_learning(
@@ -2132,7 +2150,12 @@ fn handle_optimal_node(
             &mut select_rt,
             tables.cancel,
             &mut worker.runtime.clock,
-        ) {
+        );
+    let mut proof_bounds = select_rt.proof_bounds;
+    if worker.policies.mip.cert.mode == policy::CertifiedMode::Vipr {
+        proof_bounds = select::StrongBranchProofBounds::default();
+    }
+    let sel_out = match sel_res {
         Ok(outcome) => outcome,
         Err(branch::BranchError::Stopped { .. }) => {
             worker.pending.metrics.record_phase_elapsed(
@@ -2140,8 +2163,9 @@ fn handle_optimal_node(
                 br_before,
                 &worker.runtime.clock,
             );
+            let paused_lb = node_lb.max(proof_bounds.lifted_node_lb);
             return Ok(OptimalDisposition::Finished(Box::new(
-                build_paused_step_kind(node, worker, node_lb.as_ref(), None),
+                build_paused_step_kind(node, worker, paused_lb.as_ref(), None),
             )));
         }
         Err(err) => return Err(err),
@@ -2160,6 +2184,12 @@ fn handle_optimal_node(
             })))
         }
         select::LpSelectOutcome::TightenedResolve(fixings) => {
+            node.bound.lower = node
+                .bound
+                .lower
+                .clone()
+                .max(node_lb)
+                .max(proof_bounds.lifted_node_lb);
             for f in &fixings {
                 node.payload.deltas.push(
                     trail::PendingBoundDelta::new(f.col, f.side, f.bound, trail::BoxOrigin::Exact)
@@ -2199,16 +2229,19 @@ fn handle_optimal_node(
                 step.selected_col,
                 spec.incumbent_bound,
             );
+            let lifted_parent_lb = node_lb.max(proof_bounds.lifted_node_lb);
             let [mut first, mut second] = spawn::spawn_branch_children(
                 node,
                 &step,
                 spawn::SpawnContext {
                     candidate: cand_ref,
-                    parent_lower: node_lb.as_ref(),
+                    parent_lower: lifted_parent_lb.as_ref(),
                     parent_lp_obj: Some(objective_approx),
                     pseudocosts: Some(worker.policies.branch_selector.table()),
                     steering: Some(worker.policies.branch_selector.steering()),
                     plunge_dir,
+                    down_proved_lower: proof_bounds.down_proved_lb.as_ref(),
+                    up_proved_lower: proof_bounds.up_proved_lb.as_ref(),
                 },
                 Some(&parent_basis),
                 &mut worker.runtime.node_allocator,

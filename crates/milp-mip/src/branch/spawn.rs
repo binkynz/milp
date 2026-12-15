@@ -33,6 +33,10 @@ pub struct SpawnContext<'a> {
     pub steering: Option<&'a pseudocost::SteeringTable>,
     /// Preferred plunge child direction.
     pub plunge_dir: branch::BranchDirection,
+    /// Optional proved rational lower bound for the down child (`None` when unproved).
+    pub(crate) down_proved_lower: Option<&'a number::Rational>,
+    /// Optional proved rational lower bound for the up child (`None` when unproved).
+    pub(crate) up_proved_lower: Option<&'a number::Rational>,
 }
 
 impl<'a> SpawnContext<'a> {
@@ -176,6 +180,8 @@ pub fn split_column_children(
         pseudocosts: None,
         steering: None,
         plunge_dir: branch::BranchDirection::Down,
+        down_proved_lower: None,
+        up_proved_lower: None,
     };
     let d = build_child(
         parent,
@@ -285,6 +291,8 @@ pub fn tie_branch_children(
             pseudocosts: None,
             steering: None,
             plunge_dir: branch::BranchDirection::Up,
+            down_proved_lower: None,
+            up_proved_lower: None,
         };
         let u = build_child(
             parent,
@@ -436,17 +444,23 @@ fn build_child(
     );
 
     // Lower bound is strictly conservative: keep parent's proved lower bound unless arm proved tighter.
-    let conservative_lower = match (ctx.parent_lower, arm.dual_bound_estimate.is_zero()) {
-        (Some(p_lb), true) => Some(p_lb.clone()),
-        (Some(p_lb), false) => Some(p_lb.max(&arm.dual_bound_estimate).clone()),
-        (None, true) => None,
-        (None, false) => Some(arm.dual_bound_estimate.clone()),
+    let proved_arm = match arm.direction {
+        branch::BranchDirection::Down => ctx.down_proved_lower,
+        branch::BranchDirection::Up => ctx.up_proved_lower,
+    };
+    let explicit_arm = proved_arm
+        .or_else(|| (!arm.dual_bound_estimate.is_zero()).then_some(&arm.dual_bound_estimate));
+    let conservative_lower = match (ctx.parent_lower, explicit_arm) {
+        (Some(p_lb), None) => Some(p_lb.clone()),
+        (Some(p_lb), Some(a_lb)) => Some(p_lb.max(a_lb).clone()),
+        (None, None) => None,
+        (None, Some(a_lb)) => Some(a_lb.clone()),
     };
 
-    let estimate = if !arm.dual_bound_estimate.is_zero() {
+    let estimate = if let Some(a_lb) = explicit_arm {
         match &conservative_lower {
-            Some(lb) => arm.dual_bound_estimate.clone().max(lb.clone()),
-            None => arm.dual_bound_estimate.clone(),
+            Some(lb) => a_lb.clone().max(lb.clone()),
+            None => a_lb.clone(),
         }
     } else if let Some(ps_est) = pseudocost_child_estimate(ctx, arm) {
         match &conservative_lower {
@@ -790,6 +804,8 @@ mod tests {
                 pseudocosts: None,
                 steering: None,
                 plunge_dir: branch::BranchDirection::Up,
+                down_proved_lower: None,
+                up_proved_lower: None,
             },
             None,
             &mut alloc,
@@ -873,6 +889,8 @@ mod tests {
                 pseudocosts: Some(&ptable),
                 steering: None,
                 plunge_dir: branch::BranchDirection::Down,
+                down_proved_lower: None,
+                up_proved_lower: None,
             },
             None,
             &mut alloc,
@@ -896,6 +914,8 @@ mod tests {
                 pseudocosts: Some(&ptable),
                 steering: None,
                 plunge_dir: branch::BranchDirection::Down,
+                down_proved_lower: None,
+                up_proved_lower: None,
             },
             None,
             &mut alloc,
@@ -950,6 +970,8 @@ mod tests {
                 pseudocosts: Some(&ptable),
                 steering: None,
                 plunge_dir: branch::BranchDirection::Down,
+                down_proved_lower: None,
+                up_proved_lower: None,
             },
             None,
             &mut alloc,
@@ -987,6 +1009,8 @@ mod tests {
                 pseudocosts: Some(&ptable),
                 steering: Some(&steering),
                 plunge_dir: branch::BranchDirection::Up,
+                down_proved_lower: None,
+                up_proved_lower: None,
             },
             None,
             &mut alloc,
@@ -994,5 +1018,47 @@ mod tests {
         );
         assert_eq!(s_up.bound.estimate, number::Rational::from(13_i128));
         assert_eq!(s_down.bound.estimate, number::Rational::from(17_i128));
+
+        // Genuine proved 0 child lower bound on a negative-objective parent (-5) must not be
+        // discarded as unproved, whereas an unproved None bound inherits parent_lower (-5).
+        let neg_root_id = space_node::NodeId::new(0, 99);
+        let neg_parent_lb = number::Rational::from(-5_i128);
+        let neg_root = store::StoredNode::new(
+            neg_root_id,
+            store::NodeTreeMeta {
+                depth: 0,
+                generation: 1,
+                lineage: space_node::Lineage::root(neg_root_id),
+                parent: None,
+                last_branch_col: None,
+            },
+            store::NodeBoundMeta {
+                lower: Some(neg_parent_lb.clone()),
+                estimate: neg_parent_lb.clone(),
+                parent_lp_obj: Some(-5.0),
+            },
+            Vec::new(),
+        );
+        let zero_lb = number::Rational::zero();
+        let [neg_down, neg_up] = spawn::spawn_branch_children(
+            &neg_root,
+            &step,
+            spawn::SpawnContext {
+                candidate: Some(&cand),
+                parent_lower: Some(&neg_parent_lb),
+                parent_lp_obj: Some(-5.0),
+                pseudocosts: Some(&ptable),
+                steering: None,
+                plunge_dir: branch::BranchDirection::Down,
+                down_proved_lower: Some(&zero_lb),
+                up_proved_lower: None,
+            },
+            None,
+            &mut alloc,
+            &mut clk,
+        );
+        assert_eq!(neg_down.bound.lower, Some(zero_lb.clone()));
+        assert_eq!(neg_down.bound.estimate, zero_lb);
+        assert_eq!(neg_up.bound.lower, Some(neg_parent_lb));
     }
 }

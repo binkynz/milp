@@ -71,10 +71,46 @@ struct RankedCandidate<'a> {
     reliability: CandidateReliability,
 }
 
+/// Whether exact incumbent ties may prune strong-branching arms or nodes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum TiePruning {
+    /// Strict equality `bound >= incumbent` prunes (`Position::Last` with empty tie objective).
+    Allowed,
+    /// Only strict inequality `bound > incumbent` prunes (equal objectives must still explore ties).
+    Forbidden,
+}
+
+/// Verified incumbent dominance target governing strong-branching arm and node pruning.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DominanceTarget<'a> {
+    pub(crate) incumbent: &'a number::Rational,
+    pub(crate) tie_pruning: TiePruning,
+}
+
+impl DominanceTarget<'_> {
+    #[must_use]
+    fn dominates(self, bound: &number::Rational) -> bool {
+        match self.tie_pruning {
+            TiePruning::Allowed => bound >= self.incumbent,
+            TiePruning::Forbidden => bound > self.incumbent,
+        }
+    }
+}
+
+/// Verified rational dual bounds proved during strong-branching probes on the current node.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct StrongBranchProofBounds {
+    pub(crate) lifted_node_lb: Option<number::Rational>,
+    pub(crate) down_proved_lb: Option<number::Rational>,
+    pub(crate) up_proved_lb: Option<number::Rational>,
+}
+
 pub(crate) struct LpSelectRuntime<'a> {
     pub(crate) lp: &'a mut session::LpSession,
     pub(crate) trail: &'a mut trail::BranchTrail,
     pub(crate) learn_ctx: Option<probe::ProbeLearnContext<'a>>,
+    pub(crate) dominance: Option<DominanceTarget<'a>>,
+    pub(crate) proof_bounds: StrongBranchProofBounds,
 }
 
 /// Outcome returned by [`ReliabilitySelector::select_with_lp`], capturing forced strong-branching
@@ -351,6 +387,8 @@ impl ReliabilitySelector {
             lp,
             trail,
             learn_ctx: None,
+            dominance: None,
+            proof_bounds: StrongBranchProofBounds::default(),
         };
 
         self.select_with_lp_with_learning(input, lp_ctx, &mut rt, cancel, clock)
@@ -541,7 +579,7 @@ impl ReliabilitySelector {
                     primal_urgency,
                     scoring: &eff_scoring,
                 };
-                let (evaluated, from_cache) = if let Some(hit) =
+                let (mut evaluated, from_cache) = if let Some(hit) =
                     self.probe_cache
                         .lookup(strong_cache::CacheLookupRequest::new(
                             node_key,
@@ -609,13 +647,20 @@ impl ReliabilitySelector {
                     )
                 };
 
+                apply_arm_dominance_and_lift(
+                    &mut evaluated,
+                    &lp_ctx,
+                    rt.dominance,
+                    &mut rt.proof_bounds,
+                );
+
                 if evaluated.down.is_fathomed() && evaluated.up.is_fathomed() {
                     let reason = if matches!(
                         evaluated.down,
                         strong_cache::CachedArmOutcome::Fathomed {
                             safe_bound: Some(_)
                         }
-                    ) && matches!(
+                    ) || matches!(
                         evaluated.up,
                         strong_cache::CachedArmOutcome::Fathomed {
                             safe_bound: Some(_)
@@ -628,6 +673,20 @@ impl ReliabilitySelector {
                     self.record_sb_closure(cand.col, input.policy.sb_backoff);
                     self.probe_cache.evict_node(node_key);
                     return Ok(LpSelectOutcome::PruneNode { reason });
+                }
+
+                if let Some(dom) = rt.dominance
+                    && rt
+                        .proof_bounds
+                        .lifted_node_lb
+                        .as_ref()
+                        .is_some_and(|lb| dom.dominates(lb))
+                {
+                    self.record_sb_closure(cand.col, input.policy.sb_backoff);
+                    self.probe_cache.evict_node(node_key);
+                    return Ok(LpSelectOutcome::PruneNode {
+                        reason: branch::PruneReason::ObjectiveCutoff,
+                    });
                 }
 
                 if let Some((forced_side, forced_val)) = evaluated.single_forced_fixing() {
@@ -788,15 +847,15 @@ impl ReliabilitySelector {
             cur_bounds.upper(),
         );
 
-        let (down_est, up_est) =
+        let (down_opt, up_opt) =
             if let Some(ep) = winner.probe_idx.and_then(|i| probed_scores.get(i)) {
                 (
                     ep.down
-                        .model_bound_estimate(lp_ctx.objective.as_ref(), lp_ctx.obj_offset),
+                        .model_bound_opt(lp_ctx.objective.as_ref(), lp_ctx.obj_offset),
                     ep.up
-                        .model_bound_estimate(lp_ctx.objective.as_ref(), lp_ctx.obj_offset),
+                        .model_bound_opt(lp_ctx.objective.as_ref(), lp_ctx.obj_offset),
                 )
-            } else if let Some((cached_d, cached_u)) = self.probe_cache.peek_child_bounds(
+            } else if let Some((cached_d, cached_u)) = self.probe_cache.peek_child_bounds_opt(
                 node_key,
                 winner.cand.col,
                 floor_val,
@@ -806,8 +865,14 @@ impl ReliabilitySelector {
             ) {
                 (cached_d, cached_u)
             } else {
-                (number::Rational::zero(), number::Rational::zero())
+                (None, None)
             };
+        rt.proof_bounds.down_proved_lb = down_opt.clone();
+        rt.proof_bounds.up_proved_lb = up_opt.clone();
+        let (down_est, up_est) = (
+            down_opt.unwrap_or_else(number::Rational::zero),
+            up_opt.unwrap_or_else(number::Rational::zero),
+        );
 
         self.probe_cache.evict_node(node_key);
         let step = build_branch_step(
@@ -966,6 +1031,72 @@ struct EvaluatedProbe {
     down: strong_cache::CachedArmOutcome,
     up: strong_cache::CachedArmOutcome,
     conditioned_score: f64,
+}
+
+fn promote_dominated_arm(
+    arm: &mut strong_cache::CachedArmOutcome,
+    bound: Option<&number::Rational>,
+    dominance: Option<DominanceTarget<'_>>,
+) {
+    if !arm.is_fathomed()
+        && let Some(dom) = dominance
+        && let Some(lb) = bound
+        && dom.dominates(lb)
+    {
+        *arm = strong_cache::CachedArmOutcome::Fathomed {
+            safe_bound: arm.raw_safe_bound().cloned(),
+        };
+    }
+}
+
+fn disjunctive_node_bound(
+    down: &strong_cache::CachedArmOutcome,
+    up: &strong_cache::CachedArmOutcome,
+    down_lb: Option<&number::Rational>,
+    up_lb: Option<&number::Rational>,
+) -> Option<number::Rational> {
+    match (
+        down.is_exact_infeasible(),
+        up.is_exact_infeasible(),
+        down_lb,
+        up_lb,
+    ) {
+        (true, false, _, Some(u)) => Some(u.clone()),
+        (false, true, Some(d), _) => Some(d.clone()),
+        (false, false, Some(d), Some(u)) => Some(d.min(u).clone()),
+        _ => None,
+    }
+}
+
+fn update_max_bound(slot: &mut Option<number::Rational>, candidate: number::Rational) {
+    match slot {
+        Some(existing) if *existing >= candidate => {}
+        _ => *slot = Some(candidate),
+    }
+}
+
+fn apply_arm_dominance_and_lift(
+    evaluated: &mut EvaluatedProbe,
+    lp_ctx: &LpSelectContext,
+    dominance: Option<DominanceTarget<'_>>,
+    proof_bounds: &mut StrongBranchProofBounds,
+) {
+    let down_lb = evaluated
+        .down
+        .model_bound_opt(lp_ctx.objective.as_ref(), lp_ctx.obj_offset);
+    let up_lb = evaluated
+        .up
+        .model_bound_opt(lp_ctx.objective.as_ref(), lp_ctx.obj_offset);
+    promote_dominated_arm(&mut evaluated.down, down_lb.as_ref(), dominance);
+    promote_dominated_arm(&mut evaluated.up, up_lb.as_ref(), dominance);
+    if let Some(disj_lb) = disjunctive_node_bound(
+        &evaluated.down,
+        &evaluated.up,
+        down_lb.as_ref(),
+        up_lb.as_ref(),
+    ) {
+        update_max_bound(&mut proof_bounds.lifted_node_lb, disj_lb);
+    }
 }
 
 impl EvaluatedProbe {
@@ -1778,6 +1909,7 @@ mod tests {
     use milp_core::domain;
     use milp_core::problem::{column, metadata};
     use milp_core::space::node as space_node;
+    use milp_exact::number;
 
     use crate::branch::{
         self, BranchSelector as _, probe, pseudocost, select, state, strong_cache,
@@ -3918,5 +4050,333 @@ mod tests {
             panic!("expected Branch");
         };
         assert_eq!(step_wide.selected_col, c_infer.col);
+    }
+
+    #[test]
+    fn exact_sb_dominance_tie_pruning_and_disjunctive_lifting_across_ladder() {
+        use milp_core::problem::objective;
+
+        use crate::branch::trail;
+        use crate::lp_bridge::session;
+
+        // Helper proving fractional/lattice dominance and TiePruning without LP noise.
+        let mut mb_grid = milp_core::problem::builder::Builder::new();
+        let gx0 = mb_grid.add_binary().unwrap();
+        let gx1 = mb_grid.add_binary().unwrap();
+        let obj_id = mb_grid.objective(vec![(gx0, 2), (gx1, 2)]).unwrap();
+        mb_grid
+            .level(objective::Level::new(
+                obj_id,
+                0_i128,
+                Some(2_i128),
+                objective::HoldRule::exact(),
+                None,
+                objective::Position::Last,
+            ))
+            .unwrap();
+        let grid_prob = mb_grid.build().unwrap();
+        let obj_grid = state::ObjectiveState::from_problem(&grid_prob, 0);
+        assert_eq!(obj_grid.objective_grid, Some(2));
+        let lp_ctx = select::LpSelectContext::new(0.0, None, 0).with_objective(obj_grid);
+        let mut proof_bounds = select::StrongBranchProofBounds::default();
+        let cand = make_test_cand(column::Id::new(0), 0.5, 0, 0);
+        // Raw rational 5/2 snaps to 4 on even integer grid.
+        let arm_5_2 = strong_cache::CachedArmOutcome::Optimal {
+            objective_approx: 2.5,
+            safe_bound: Some(number::Rational::new(5, 2).unwrap()),
+            gain: 2.5,
+        };
+        let arm_4 = strong_cache::CachedArmOutcome::Optimal {
+            objective_approx: 4.0,
+            safe_bound: Some(number::Rational::from(4_i64)),
+            gain: 4.0,
+        };
+        let mut ev_allowed = select::EvaluatedProbe {
+            col: cand.col,
+            floor_val: 0,
+            ceil_val: 1,
+            down: arm_5_2.clone(),
+            up: arm_4.clone(),
+            conditioned_score: 1.0,
+        };
+        let inc_4 = number::Rational::from(4_i64);
+        select::apply_arm_dominance_and_lift(
+            &mut ev_allowed,
+            &lp_ctx,
+            Some(select::DominanceTarget {
+                incumbent: &inc_4,
+                tie_pruning: select::TiePruning::Allowed,
+            }),
+            &mut proof_bounds,
+        );
+        assert!(ev_allowed.down.is_fathomed());
+        assert!(ev_allowed.up.is_fathomed());
+        assert_eq!(proof_bounds.lifted_node_lb, Some(inc_4.clone()));
+
+        let mut ev_forbidden = select::EvaluatedProbe {
+            col: cand.col,
+            floor_val: 0,
+            ceil_val: 1,
+            down: arm_5_2,
+            up: arm_4,
+            conditioned_score: 1.0,
+        };
+        let mut pb_forbid = select::StrongBranchProofBounds::default();
+        select::apply_arm_dominance_and_lift(
+            &mut ev_forbidden,
+            &lp_ctx,
+            Some(select::DominanceTarget {
+                incumbent: &inc_4,
+                tie_pruning: select::TiePruning::Forbidden,
+            }),
+            &mut pb_forbid,
+        );
+        assert!(!ev_forbidden.down.is_fathomed());
+        assert!(!ev_forbidden.up.is_fathomed());
+        assert_eq!(pb_forbid.lifted_node_lb, Some(inc_4));
+
+        // Single-arm fractional cutoff promotes `TightenedResolve`, two-arm cutoff promotes `PruneNode`.
+        let mut mb = milp_core::problem::builder::Builder::new();
+        let x0 = mb.add_binary().unwrap();
+        let c_cont = mb.add_continuous(0_i64, 10_i64).unwrap();
+        mb.add_linear_domain(
+            vec![(x0, 2), (c_cont, 2)],
+            domain::Range::AtLeast(3),
+            milp_core::problem::constraint::Origin::Model(
+                milp_core::problem::constraint::Tag::new(0),
+            ),
+        )
+        .unwrap();
+        let p_obj_id = mb.objective(vec![(x0, 2), (c_cont, 2)]).unwrap();
+        mb.level(objective::Level::new(
+            p_obj_id,
+            0_i128,
+            None,
+            objective::HoldRule::exact(),
+            None,
+            objective::Position::Last,
+        ))
+        .unwrap();
+        let prob = mb.build().unwrap();
+        let lp_pol = policy::LpBridgePolicy::default();
+        let mut lp = session::LpSession::from_problem(&prob, lp_pol).unwrap();
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let session::LpOutcome::Optimal {
+            objective_approx: obj_p,
+            ..
+        } = lp
+            .solve(session::LpRequest::from_policy(&lp_pol), None, &mut clk)
+            .unwrap()
+        else {
+            panic!("expected Optimal");
+        };
+        let mut tr = trail::BranchTrail::from_problem(&prob).unwrap();
+        let mut sel_sb = select::ReliabilitySelector::new(7);
+        let pol = policy::BranchPolicy::default();
+        let metrics = crate::kernel::metrics::Metrics::new();
+        // LP minimum is 3; down arm x0=0 gives 3, up arm x0=1 gives 3 (equal at obj=3).
+        // With incumbent = 5/2 (< 3) and NO integer lp_cutoff, both arms are cutoff by rational DominanceTarget.
+        let inc_frac = number::Rational::new(5, 2).unwrap();
+        let cand0 = make_test_cand(x0, 0.5, 0, 0);
+        let mut rt_prune = select::LpSelectRuntime {
+            lp: &mut lp,
+            trail: &mut tr,
+            learn_ctx: None,
+            dominance: Some(select::DominanceTarget {
+                incumbent: &inc_frac,
+                tie_pruning: select::TiePruning::Allowed,
+            }),
+            proof_bounds: select::StrongBranchProofBounds::default(),
+        };
+        let prune_out = sel_sb
+            .select_with_lp_with_learning(
+                branch::BranchInput {
+                    node_id: space_node::NodeId::new(0, 10),
+                    depth: 0,
+                    policy: &pol,
+                    candidates: &[cand0],
+                    metrics: &metrics,
+                },
+                select::LpSelectContext::new(obj_p, None, 0),
+                &mut rt_prune,
+                None,
+                &mut clk,
+            )
+            .unwrap();
+        assert_eq!(
+            prune_out,
+            select::LpSelectOutcome::PruneNode {
+                reason: branch::PruneReason::ObjectiveCutoff
+            }
+        );
+
+        // Single-arm fractional cutoff promotes `TightenedResolve` when down=2 < 7/2 and up=5 >= 7/2.
+        let mut mb_single = milp_core::problem::builder::Builder::new();
+        let sx0 = mb_single.add_binary().unwrap();
+        let sc = mb_single.add_continuous(0_i64, 10_i64).unwrap();
+        mb_single
+            .add_linear_domain(
+                vec![(sc, 1)],
+                domain::Range::AtLeast(2),
+                milp_core::problem::constraint::Origin::Model(
+                    milp_core::problem::constraint::Tag::new(0),
+                ),
+            )
+            .unwrap();
+        mb_single
+            .add_level(
+                objective::Sense::Minimize,
+                vec![(sx0, 3), (sc, 1)],
+                0_i64,
+                objective::HoldRule::exact(),
+            )
+            .unwrap();
+        let p_single = mb_single.build().unwrap();
+        let mut lp_single = session::LpSession::from_problem(&p_single, lp_pol).unwrap();
+        let mut tr_single = trail::BranchTrail::from_problem(&p_single).unwrap();
+        let mut sel_single = select::ReliabilitySelector::new(7);
+        let inc_single = number::Rational::new(7, 2).unwrap();
+        let mut rt_single = select::LpSelectRuntime {
+            lp: &mut lp_single,
+            trail: &mut tr_single,
+            learn_ctx: None,
+            dominance: Some(select::DominanceTarget {
+                incumbent: &inc_single,
+                tie_pruning: select::TiePruning::Allowed,
+            }),
+            proof_bounds: select::StrongBranchProofBounds::default(),
+        };
+        let single_out = sel_single
+            .select_with_lp_with_learning(
+                branch::BranchInput {
+                    node_id: space_node::NodeId::new(0, 11),
+                    depth: 0,
+                    policy: &pol,
+                    candidates: &[make_test_cand(sx0, 0.5, 0, 0)],
+                    metrics: &metrics,
+                },
+                select::LpSelectContext::new(2.0, None, 0),
+                &mut rt_single,
+                None,
+                &mut clk,
+            )
+            .unwrap();
+        assert_eq!(
+            single_out,
+            select::LpSelectOutcome::TightenedResolve(vec![branch::DomainBoundChange::new(
+                sx0,
+                domain::Side::Upper,
+                0
+            )])
+        );
+        assert_eq!(
+            rt_single.proof_bounds.lifted_node_lb,
+            Some(number::Rational::from(2_i64))
+        );
+
+        // Disjunctive lifting across candidate count ladder (n = 2, 4, 8): probing candidate 0 yields
+        // lifted_node_lb even when another unprobed candidate with huge prior wins selection.
+        for n_cands in [2_usize, 4, 8] {
+            let mut mb_l = milp_core::problem::builder::Builder::new();
+            let mut xs = Vec::with_capacity(n_cands);
+            for _ in 0..n_cands {
+                xs.push(mb_l.add_binary().unwrap());
+            }
+            let x_first = *xs.first().unwrap();
+            let x_last = *xs.last().unwrap();
+            let c_var = mb_l.add_continuous(0_i64, 10_i64).unwrap();
+            // Root LP has sum(x_i) >= 1 and 2*x_first + 2*c_var >= 3 -> LP min on x_first alone is 3 > 0!
+            mb_l.add_linear_domain(
+                vec![(x_first, 2), (c_var, 2)],
+                domain::Range::AtLeast(3),
+                milp_core::problem::constraint::Origin::Model(
+                    milp_core::problem::constraint::Tag::new(0),
+                ),
+            )
+            .unwrap();
+            let half_sum: Vec<(column::Id, i64)> = xs.iter().map(|&c| (c, 2)).collect();
+            mb_l.add_linear_domain(
+                half_sum,
+                domain::Range::AtLeast(1),
+                milp_core::problem::constraint::Origin::Model(
+                    milp_core::problem::constraint::Tag::new(1),
+                ),
+            )
+            .unwrap();
+            let l_obj_id = mb_l.objective(vec![(x_first, 2), (c_var, 2)]).unwrap();
+            mb_l.level(objective::Level::new(
+                l_obj_id,
+                0_i128,
+                None,
+                objective::HoldRule::exact(),
+                None,
+                objective::Position::Last,
+            ))
+            .unwrap();
+            let p_l = mb_l.build().unwrap();
+            let mut lp_l = session::LpSession::from_problem(&p_l, lp_pol).unwrap();
+            let session::LpOutcome::Optimal {
+                objective_approx: obj_l,
+                ..
+            } = lp_l
+                .solve(session::LpRequest::from_policy(&lp_pol), None, &mut clk)
+                .unwrap()
+            else {
+                panic!("expected Optimal");
+            };
+            let mut tr_l = trail::BranchTrail::from_problem(&p_l).unwrap();
+            let mut sel_l = select::ReliabilitySelector::new(7);
+            let mut pol_l = policy::BranchPolicy::default();
+            pol_l.probe.lookahead_cap = policy::PositiveCount::const_new(1);
+            // Make x_last reliable with giant pseudocost so x_first is probed once (lifted LB = 3)
+            // while x_last (unprobed) wins selection.
+            for _ in 0..pol_l.scoring.reliability_threshold.get() {
+                sel_l.table_mut().record_observation(
+                    x_last,
+                    branch::BranchDirection::Down,
+                    500_000_000,
+                    1,
+                    pol_l.scoring,
+                );
+                sel_l.table_mut().record_observation(
+                    x_last,
+                    branch::BranchDirection::Up,
+                    500_000_000,
+                    1,
+                    pol_l.scoring,
+                );
+            }
+            let cands_l: Vec<branch::BranchCandidate> = xs
+                .iter()
+                .map(|&col| make_test_cand(col, 0.5, 0, 0))
+                .collect();
+            let mut rt_l = select::LpSelectRuntime {
+                lp: &mut lp_l,
+                trail: &mut tr_l,
+                learn_ctx: None,
+                dominance: None,
+                proof_bounds: select::StrongBranchProofBounds::default(),
+            };
+            let out_l = sel_l
+                .select_with_lp_with_learning(
+                    branch::BranchInput {
+                        node_id: space_node::NodeId::new(0, 20),
+                        depth: 0,
+                        policy: &pol_l,
+                        candidates: &cands_l,
+                        metrics: &metrics,
+                    },
+                    select::LpSelectContext::new(obj_l, None, 0),
+                    &mut rt_l,
+                    None,
+                    &mut clk,
+                )
+                .unwrap();
+            assert!(matches!(out_l, select::LpSelectOutcome::Branch(_)));
+            assert_eq!(
+                rt_l.proof_bounds.lifted_node_lb,
+                Some(number::Rational::from(3_i64))
+            );
+        }
     }
 }
