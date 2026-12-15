@@ -536,14 +536,19 @@ mod tests_cycle {
     // that holds one of the twelve variables at the row's position is optimal at x = 0, so a pivot
     // between them moves nothing and a ring of them is a degenerate cycle of twelve bases.
     fn ring() -> (state::State, scale::Scaling) {
+        ring_of(RING)
+    }
+
+    fn ring_of(ring_len: usize) -> (state::State, scale::Scaling) {
         let mut builder = builder::Builder::new();
-        let columns: Vec<_> = (0..11)
+        let cols = ring_len.saturating_sub(1);
+        let columns: Vec<_> = (0..cols)
             .map(|_| builder.column(fixture::bounds(0, 1)).unwrap())
             .collect();
         builder
             .row(
                 fixture::terms(columns.iter().map(|&column| (column, 1))),
-                fixture::between(0, 11),
+                fixture::between(0, i64::try_from(cols).unwrap()),
             )
             .unwrap();
         let (builder, _) = builder.objective(fixture::terms([])).unwrap();
@@ -556,12 +561,17 @@ mod tests_cycle {
     const RING: usize = 12;
 
     // The variable at the row's position after `step` pivots around the ring: the logical, then
-    // x1 to x11, then the logical again.
-    fn member(step: usize) -> slot::Var {
-        match u32::try_from(step % RING).unwrap() {
-            0 => slot::Var::from_slot(11),
+    // x1 to x_{ring_len-1}, then the logical again.
+    fn member_of(step: usize, ring_len: usize) -> slot::Var {
+        let cols = u32::try_from(ring_len.saturating_sub(1)).unwrap();
+        match u32::try_from(step % ring_len).unwrap() {
+            0 => slot::Var::from_slot(cols),
             column => slot::Var::from_slot(column - 1),
         }
+    }
+
+    fn member(step: usize) -> slot::Var {
+        member_of(step, RING)
     }
 
     fn recovery_around_the_ring(rule: policy::Window) -> (bool, bool) {
@@ -671,8 +681,23 @@ mod tests_cycle {
     // that closed it. The solve then goes on from the basis the ring left, with its window and tabu
     // pairs, and ends optimal; since every basis on the ring is optimal, that shows the guard leaves
     // the solve able to end, not that it broke a cycle CHUZR chose.
-    fn scripted(rules: policy::SimplexPolicy, entering: Entering, limit: u32) -> Caught {
-        let (mut state, scaling) = ring();
+    fn scripted(
+        rules: policy::SimplexPolicy,
+        entering: Entering,
+        limit: u32,
+        laps: usize,
+    ) -> Caught {
+        scripted_ring(rules, entering, limit, RING, laps)
+    }
+
+    fn scripted_ring(
+        rules: policy::SimplexPolicy,
+        entering: Entering,
+        limit: u32,
+        ring_len: usize,
+        laps: usize,
+    ) -> Caught {
+        let (mut state, scaling) = ring_of(ring_len);
         let settings = policy::SimplexPolicy {
             perturbation: policy::PerturbationPolicy {
                 mode: policy::Perturbation::Off,
@@ -708,7 +733,7 @@ mod tests_cycle {
             amortised: 0,
         };
 
-        for step in 1..=2 * RING {
+        for step in 1..=laps * ring_len {
             let var = state.partition().basic_at(position).unwrap();
             dual.dual_basis(&mut basis)
                 .pivoting()
@@ -724,7 +749,7 @@ mod tests_cycle {
                 infeasibility: -f64::MIN_POSITIVE,
             };
             let entering = match entering {
-                Entering::Ring => member(step),
+                Entering::Ring => member_of(step, ring_len),
                 Entering::Chosen => {
                     let limits = ratio::Limits::of(
                         recovery::Attempt::First,
@@ -812,12 +837,12 @@ mod tests_cycle {
     // window never holds the whole cycle and nothing is caught.
     #[test]
     fn the_kept_window_catches_a_degenerate_cycle_across_refactorisations() {
-        let kept = scripted(rules(policy::Window::Kept), Entering::Ring, 10);
+        let kept = scripted(rules(policy::Window::Kept), Entering::Ring, 10, 2);
         assert!(kept.cycles > 0);
         assert!(kept.refactorisations_before.unwrap() >= 1);
         assert!(kept.tabu);
 
-        let reset = scripted(rules(policy::Window::Reset), Entering::Ring, 10);
+        let reset = scripted(rules(policy::Window::Reset), Entering::Ring, 10, 2);
         assert_eq!(
             (reset.cycles, reset.refactorisations_before, reset.tabu),
             (0, None, false)
@@ -832,22 +857,23 @@ mod tests_cycle {
     // would to its budget.
     #[test]
     fn the_kept_window_catches_the_cycle_the_ratio_test_pivots_around() {
-        let kept = scripted(rules(policy::Window::Kept), Entering::Chosen, 1);
+        let kept = scripted(rules(policy::Window::Kept), Entering::Chosen, 1, 2);
         assert!(kept.cycles > 0);
         assert!(kept.refactorisations_before.unwrap() >= 1);
         assert!(kept.tabu && !kept.reentered_tabu);
         assert!(kept.pivots < 2 * RING as u64);
 
-        let reset = scripted(rules(policy::Window::Reset), Entering::Chosen, 1);
+        let reset = scripted(rules(policy::Window::Reset), Entering::Chosen, 1, 2);
         assert_eq!(
             (reset.cycles, reset.tabu, reset.pivots),
             (0, false, 2 * RING as u64)
         );
     }
 
-    // The amortised trigger may rebuild the factor as often as the update floor allows, inside a
-    // cycle of twelve bases. Forced to fire at the floor, it rebuilds the factor on its own reason
-    // every ten updates; with the update limit forced to the floor as well, the limit fires first.
+    // The amortised trigger may rebuild the factor as often as the warmup floor allows, inside a
+    // cycle of 63 bases (< CYCLE_WINDOW = 64). Forced to fire at the floor, it rebuilds the factor
+    // on its own reason every `UPDATE_LIMIT_MIN` updates; with the update limit forced to the
+    // floor as well, the limit fires first.
     // Either way the kept window holds the whole ring, the return is counted and becomes a tabu
     // pair, and the solve ends optimal, the same way with every CHUZR read off the heap of its rows.
     #[test]
@@ -860,8 +886,12 @@ mod tests_cycle {
             },
             ..base
         };
+        let ring_len = usize::try_from(policy::UPDATE_LIMIT_MIN)
+            .unwrap()
+            .saturating_add(2);
+        let laps = 2;
         for limit in [10 * policy::UPDATE_LIMIT_MIN, policy::UPDATE_LIMIT_MIN] {
-            let kept = scripted(amortised, Entering::Ring, limit);
+            let kept = scripted_ring(amortised, Entering::Ring, limit, ring_len, laps);
             let ranked = policy::SimplexPolicy {
                 pricing: policy::PricingPolicy {
                     chuzr: policy::Chuzr::Ranked,
@@ -869,7 +899,11 @@ mod tests_cycle {
                 },
                 ..amortised
             };
-            assert_eq!(scripted(ranked, Entering::Ring, limit), kept, "{limit}");
+            assert_eq!(
+                scripted_ring(ranked, Entering::Ring, limit, ring_len, laps),
+                kept,
+                "{limit}"
+            );
             assert!(kept.cycles > 0, "{limit}");
             assert!(kept.refactorisations_before.unwrap() >= 1, "{limit}");
             assert!(kept.tabu, "{limit}");

@@ -204,7 +204,9 @@ pub(crate) fn run_par_root(
         delta.node_lp_sub_ticks = delta.node_lp_sub_ticks.saturating_add(root_lp_delta);
         let lp_clk = det_clock.take_delta();
         global_clock.merge_deltas([lp_clk]);
-        best_basis = Some(primary_lp.capture_basis(mip_policy.search.lex_hold.carry_warm_basis));
+        best_basis = Some(primary_lp.capture_basis(basis::CaptureWeights::from(
+            mip_policy.search.lex_hold.carry_warm_basis,
+        )));
 
         match out {
             session::LpOutcome::Infeasible { verified: true, .. } => {
@@ -434,8 +436,9 @@ pub(crate) fn run_par_root(
                     delta.node_lp_sub_ticks = delta.node_lp_sub_ticks.saturating_add(lp_delta);
                     let lp_clk2 = det_clock.take_delta();
                     global_clock.merge_deltas([lp_clk2]);
-                    best_basis =
-                        Some(primary_lp.capture_basis(mip_policy.search.lex_hold.carry_warm_basis));
+                    best_basis = Some(primary_lp.capture_basis(basis::CaptureWeights::from(
+                        mip_policy.search.lex_hold.carry_warm_basis,
+                    )));
                     match out2 {
                         session::LpOutcome::Infeasible { verified: true, .. } => {
                             return Ok(ParRootOutcome::Infeasible);

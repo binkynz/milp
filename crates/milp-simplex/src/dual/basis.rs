@@ -50,6 +50,10 @@ impl<'b> DualBasis<'b> {
         self.shared.distrust();
     }
 
+    pub(crate) fn distrust_from_trouble(&mut self) {
+        self.shared.distrust_from_trouble();
+    }
+
     pub(crate) fn workspace(&self) -> &workspace::Workspace {
         self.shared.workspace()
     }
@@ -230,7 +234,7 @@ impl<'b> DualBasis<'b> {
         counters: &mut counter::Counters,
         carried: Option<&snapshot::Carried>,
     ) -> Result<iteration::Work, session::InvariantError> {
-        self.shared.distrust();
+        self.shared.distrust_for_load();
         let coverage = self.pricing.load(carried);
         let Some(refactored) = self.refactor(
             state,

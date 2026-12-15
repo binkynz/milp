@@ -12,7 +12,6 @@ use milp_exact::number;
 
 use crate::branch::{self, eval, probe, pseudocost, state, store, trail};
 use crate::lp_bridge::{basis, session};
-use crate::policy;
 
 /// Weight in deterministic ops charged per child node spawned.
 pub const SPAWN_NODE_OP_WEIGHT: u64 = 4;
@@ -707,7 +706,7 @@ pub fn resolve_unsolved_continuation(
         return UnsolvedContinuation::ClosedDominated;
     }
 
-    let parent_basis = lp.capture_basis(policy::Switch::On);
+    let parent_basis = lp.capture_basis(basis::CaptureWeights::Include);
     if let Some(children) = fallback_branch_children(
         FallbackBranchRequest {
             prob: &req.ctx.problems.problem,

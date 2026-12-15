@@ -20,6 +20,12 @@ impl session::Session {
         self.state.domain().bounds(var).ok()
     }
 
+    /// Returns the number of entries currently recorded on the undo trail.
+    #[must_use]
+    pub fn trail_len(&self) -> usize {
+        self.history.trail.len()
+    }
+
     /// Captures a copyable [`trail::Mark`] at the current position of the undo trail.
     pub fn mark(&self) -> trail::Mark {
         self.history.trail.mark()

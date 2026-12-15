@@ -7590,4 +7590,83 @@ pub(super) mod rebuilt {
             assert_eq!(got, expected, "cols={cols}");
         }
     }
+
+    #[test]
+    fn clean_loaded_basis_zero_updates_skips_possibly_optimal_rebuild() {
+        for k in [1_usize, 2, 4, 8] {
+            let n = 16_usize;
+            let mut build = builder::Builder::new();
+            let cols: Vec<_> = (0..n)
+                .map(|_| build.column(fixture::bounds(0, 10)).unwrap())
+                .collect();
+            let row0 = fixture::terms(cols.iter().take(4).map(|&c| (c, 1)));
+            build.row(row0, row::Range::AtLeast(4)).unwrap();
+            let row1 = fixture::terms(cols.iter().skip(4).map(|&c| (c, 1)));
+            build.row(row1, row::Range::AtMost(20)).unwrap();
+            let costs = fixture::terms(
+                cols.iter()
+                    .enumerate()
+                    .map(|(i, &c)| (c, i64::try_from(i).unwrap() + 1)),
+            );
+            let (build, _) = build.objective(costs).unwrap();
+            let model = Arc::new(build.build());
+
+            let req = solve::Request {
+                budget: solve::Budget::new(solve::Pivots::new(10_000)),
+                cutoff: None,
+                bound: solve::Bound::Each,
+            };
+            let mut root =
+                session::Session::new(Arc::clone(&model), policy::SimplexPolicy::default());
+            assert!(matches!(
+                root.solve(req).unwrap(),
+                solve::Outcome::Optimal(_)
+            ));
+            let snap = root.basis(snapshot::Weights::Keep);
+
+            let mut warm =
+                session::Session::new(Arc::clone(&model), policy::SimplexPolicy::default());
+            warm.load(&snap).unwrap();
+            assert_eq!(warm.shared_basis().inverse().updates(), 0);
+
+            let mut cold = session::Session::new(model, policy::SimplexPolicy::default());
+            for step in 0..k {
+                let target = *cols.get(4 + step).unwrap();
+                let _ = warm.tighten(target, crate::bound::Side::Upper, 5).unwrap();
+                let _ = cold.tighten(target, crate::bound::Side::Upper, 5).unwrap();
+
+                let before = warm.counters();
+                let warm_bits = match warm.solve(req).unwrap() {
+                    solve::Outcome::Optimal(view) => {
+                        let safe = view.safe().unwrap().unwrap();
+                        (
+                            safe.value().approximate().to_bits(),
+                            format!("{:?}", safe.value()),
+                        )
+                    }
+                    other => panic!("k={k}, step={step}: unexpected warm outcome {other:?}"),
+                };
+                let after = warm.counters();
+                assert_eq!(
+                    after.rebuilds.verification.possibly_optimal,
+                    before.rebuilds.verification.possibly_optimal,
+                    "k={k}, step={step}: updates()==0 must skip PossiblyOptimal rebuild"
+                );
+                assert_eq!(after.pivots, before.pivots, "k={k}, step={step}");
+                assert_eq!(warm.shared_basis().inverse().updates(), 0);
+
+                let cold_bits = match cold.solve(req).unwrap() {
+                    solve::Outcome::Optimal(view) => {
+                        let safe = view.safe().unwrap().unwrap();
+                        (
+                            safe.value().approximate().to_bits(),
+                            format!("{:?}", safe.value()),
+                        )
+                    }
+                    other => panic!("k={k}, step={step}: unexpected cold outcome {other:?}"),
+                };
+                assert_eq!(warm_bits, cold_bits, "k={k}, step={step}");
+            }
+        }
+    }
 }

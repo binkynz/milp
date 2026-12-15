@@ -2216,7 +2216,10 @@ fn handle_optimal_node(
         select::LpSelectOutcome::Branch(step) => {
             let parent_basis = match artifacts.pre_cut_basis.take() {
                 Some(pre_cut) => pre_cut,
-                None => worker.relaxation.lp.capture_basis(policy::Switch::On),
+                None => worker
+                    .relaxation
+                    .lp
+                    .capture_basis(basis::CaptureWeights::Include),
             };
             let cand_ref = cands.iter().find(|c| c.col == step.selected_col);
             let branch_lp_value = cand_ref
@@ -2267,7 +2270,10 @@ fn build_paused_step_kind(
     node_lb: Option<&number::Rational>,
     completion_basis: Option<basis::BasisState>,
 ) -> NodeStepKind {
-    let pause_basis = worker.relaxation.lp.capture_basis(policy::Switch::On);
+    let pause_basis = worker
+        .relaxation
+        .lp
+        .capture_basis(basis::CaptureWeights::Include);
     let mut updated = node.clone().with_basis(Some(pause_basis));
     if completion_basis.is_some() {
         updated = updated.with_completion_basis(completion_basis);

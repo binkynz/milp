@@ -625,8 +625,10 @@ pub(crate) fn run_root_stage(
                                         global_clock.cumulative_sub_ticks(),
                                     );
                                 }
-                                let partial_basis = primary_lp
-                                    .capture_basis(mip_policy.search.lex_hold.carry_warm_basis);
+                                let partial_basis =
+                                    primary_lp.capture_basis(basis::CaptureWeights::from(
+                                        mip_policy.search.lex_hold.carry_warm_basis,
+                                    ));
                                 let suspended = Some(Box::new(SuspendedRootStage {
                                     point: RootResumePoint::ParRoot {
                                         before_lp_fixings,
@@ -1124,8 +1126,9 @@ pub(crate) fn run_root_stage(
                     if let Some(ref mut st) = cut_state {
                         st.root_node.bound.lower = merged_lb.clone();
                     }
-                    let cut_basis =
-                        primary_lp.capture_basis(mip_policy.search.lex_hold.carry_warm_basis);
+                    let cut_basis = primary_lp.capture_basis(basis::CaptureWeights::from(
+                        mip_policy.search.lex_hold.carry_warm_basis,
+                    ));
                     let updated_primals = primary_lp
                         .primal_iterate()
                         .or_else(|| cut_state.as_ref().and_then(|st| st.last_primals.clone()))

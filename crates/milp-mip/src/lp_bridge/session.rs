@@ -314,6 +314,52 @@ enum PresolveWarmState {
     Attempted,
 }
 
+/// Monotonic epoch incremented whenever an external basis load or reset replaces the live basis.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BasisEpoch(u64);
+
+impl BasisEpoch {
+    /// Returns the raw monotonic epoch counter.
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+
+    fn advance(&mut self) {
+        self.0 = self.0.saturating_add(1);
+    }
+}
+
+/// Monotonic epoch incremented whenever dynamic cut rows or base model structure change.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct StructureEpoch(u64);
+
+impl StructureEpoch {
+    /// Returns the raw monotonic epoch counter.
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+
+    fn advance(&mut self) {
+        self.0 = self.0.saturating_add(1);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BasisAlignment {
+    Aligned,
+    Diverged,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct LoadedBasisCache {
+    state: basis::BasisState,
+    basis_epoch: BasisEpoch,
+    structure_epoch: StructureEpoch,
+    alignment: BasisAlignment,
+}
+
 /// Stateful incremental dual simplex relaxation session for branch-and-bound nodes.
 #[non_exhaustive]
 pub struct LpSession {
@@ -323,8 +369,13 @@ pub struct LpSession {
     dynamic_cuts: Vec<DynamicCutRow>,
     dynamic_cut_index: BTreeMap<simplex_model::row::Id, usize>,
     last_reduced_costs: Option<verify::RawReducedCostBundle>,
-    loaded_basis: Option<basis::BasisState>,
-    held_basis: Option<basis::BasisState>,
+    loaded_basis: Option<LoadedBasisCache>,
+    held_basis: Option<LoadedBasisCache>,
+    basis_epoch: BasisEpoch,
+    structure_epoch: StructureEpoch,
+    crossed_bound: Option<(usize, value::Value)>,
+    held_crossed_bound: Option<(usize, value::Value)>,
+    held_basis_epoch: BasisEpoch,
     last_farkas_ray: Option<FarkasRay>,
     base_row_origins: Option<Vec<Option<BaseRowOrigin>>>,
     restricted_base_rows: bool,
@@ -372,6 +423,11 @@ impl LpSession {
             last_reduced_costs: None,
             loaded_basis: None,
             held_basis: None,
+            basis_epoch: BasisEpoch::default(),
+            structure_epoch: StructureEpoch::default(),
+            crossed_bound: None,
+            held_crossed_bound: None,
+            held_basis_epoch: BasisEpoch::default(),
             last_farkas_ray: None,
             base_row_origins: None,
             restricted_base_rows: false,
@@ -499,7 +555,10 @@ impl LpSession {
             .saturating_add(self.lowered.simplex_model.nonzeros())
             .saturating_add(copied);
         self.simplex = simplex;
+        self.basis_epoch.advance();
         self.loaded_basis = None;
+        self.held_basis = None;
+        self.crossed_bound = None;
         self.presolve_warm_state = PresolveWarmState::Untried;
         self.last_reduced_costs = None;
         self.last_farkas_ray = None;
@@ -750,6 +809,7 @@ impl LpSession {
         self.unrecorded_captures = self
             .unrecorded_captures
             .saturating_add(u64::from(statuses_fp).saturating_add(u64::from(weights_fp)));
+        self.basis_epoch.advance();
         self.loaded_basis = None;
         self.last_reduced_costs = None;
         self.last_farkas_ray = None;
@@ -825,6 +885,26 @@ impl LpSession {
         self.solve_with_rc_cutoff(request, None, cancel, clock)
     }
 
+    /// Active monotonic basis epoch counter.
+    #[must_use]
+    pub const fn basis_epoch(&self) -> BasisEpoch {
+        self.basis_epoch
+    }
+
+    /// Active monotonic structure epoch counter.
+    #[must_use]
+    pub const fn structure_epoch(&self) -> StructureEpoch {
+        self.structure_epoch
+    }
+
+    /// Returns `true` when `loaded_basis` currently tracks a valid cached basis at the live epochs.
+    #[must_use]
+    pub fn has_loaded_basis(&self) -> bool {
+        self.loaded_basis.as_ref().is_some_and(|cur| {
+            cur.basis_epoch == self.basis_epoch && cur.structure_epoch == self.structure_epoch
+        })
+    }
+
     /// Executes incremental dual simplex metered onto `clock`, optionally filtering extracted
     /// reduced costs against `rc_raw_cutoff` (`strict_rc_cutoff - offset`).
     pub(crate) fn solve_with_rc_cutoff(
@@ -837,6 +917,17 @@ impl LpSession {
         self.last_farkas_ray = None;
         self.last_vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
         self.last_solve_pivots = 0;
+
+        // Tier 0 (`O(1)` incremental contradiction guard): exit immediately without touching
+        // LU or simplex arrays if any trailed column tightening crossed bounds.
+        if let Some((_, margin)) = self.crossed_bound {
+            self.last_reduced_costs = None;
+            return Ok(LpOutcome::Infeasible {
+                verified: true,
+                margin,
+            });
+        }
+
         let captured = std::mem::take(&mut self.unrecorded_captures);
         if captured > 0 {
             clock.record(clock::CounterFamily::Scan, captured);
@@ -880,6 +971,7 @@ impl LpSession {
                     .saturating_sub(before_counters.pivots);
                 self.last_solve_baseline_scale =
                     self.simplex.last_solve_baseline_scale().max(presolve_scale);
+                self.basis_epoch.advance();
                 self.loaded_basis = None;
                 self.last_reduced_costs = None;
                 return Err(err.into());
@@ -890,6 +982,12 @@ impl LpSession {
         self.last_solve_pivots = after_counters.pivots.saturating_sub(before_counters.pivots);
         self.last_solve_baseline_scale =
             self.simplex.last_solve_baseline_scale().max(presolve_scale);
+        if (after_counters.pivots != before_counters.pivots
+            || after_counters.search.flips != before_counters.search.flips)
+            && let Some(ref mut cur) = self.loaded_basis
+        {
+            cur.alignment = BasisAlignment::Diverged;
+        }
 
         match detailed.outcome {
             direct::DirectOutcome::Optimal {
@@ -902,11 +1000,6 @@ impl LpSession {
                     .vertex_confirmation
                     .unwrap_or(solve::solution::VertexConfirmation::Confirmed);
                 self.last_reduced_costs = detailed.reduced_costs;
-                if after_counters.pivots != before_counters.pivots
-                    || after_counters.search.flips != before_counters.search.flips
-                {
-                    self.loaded_basis = None;
-                }
 
                 Ok(LpOutcome::Optimal {
                     objective_approx,
@@ -931,6 +1024,9 @@ impl LpSession {
                 Ok(LpOutcome::Cutoff { safe_bound })
             }
             direct::DirectOutcome::Unsolved { cause, bound } => {
+                if matches!(cause, solve::Cause::Numerical(_)) {
+                    self.basis_epoch.advance();
+                }
                 self.loaded_basis = None;
                 self.last_reduced_costs = None;
 
@@ -947,8 +1043,13 @@ impl LpSession {
     /// Rewinds simplex domain bounds back to `mark`.
     pub fn undo(&mut self, mark: simplex_session::trail::Mark) -> Result<(), SessionError> {
         self.last_farkas_ray = None;
+        self.last_reduced_costs = None;
         self.last_vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
         self.simplex.undo(mark)?;
+        let new_len = self.simplex.trail_len();
+        if self.crossed_bound.is_some_and(|(len, _)| len >= new_len) {
+            self.crossed_bound = None;
+        }
 
         Ok(())
     }
@@ -957,6 +1058,8 @@ impl LpSession {
     /// and steepest-edge pricing weights.
     pub fn hold(&mut self) -> LpHold {
         self.held_basis = self.loaded_basis.clone();
+        self.held_crossed_bound = self.crossed_bound;
+        self.held_basis_epoch = self.basis_epoch;
 
         LpHold(self.simplex.hold())
     }
@@ -996,6 +1099,8 @@ impl LpSession {
         self.last_vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
         self.simplex.resume(&hold.0)?;
         self.loaded_basis = self.held_basis.clone();
+        self.crossed_bound = self.held_crossed_bound;
+        self.basis_epoch = self.held_basis_epoch;
 
         Ok(())
     }
@@ -1008,6 +1113,7 @@ impl LpSession {
         value: i64,
     ) -> Result<bound::Tightened, SessionError> {
         self.last_farkas_ray = None;
+        self.last_reduced_costs = None;
         self.last_vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
         let sid = self
             .lowered
@@ -1015,7 +1121,28 @@ impl LpSession {
             .get(col.slot())
             .copied()
             .ok_or(SessionError::UnknownColumn { slot: col.slot() })?;
+        let pre_bounds = self.simplex.bounds(bound::Target::Column(sid));
         let tightened = self.simplex.tighten(sid, side, value)?;
+        match tightened {
+            bound::Tightened::Applied | bound::Tightened::Unchanged => {}
+            bound::Tightened::Empty => {
+                if self.crossed_bound.is_none() {
+                    let gap = pre_bounds
+                        .map(|b| match side {
+                            domain::Side::Lower => {
+                                i128::from(value).saturating_sub(i128::from(b.upper()))
+                            }
+                            domain::Side::Upper => {
+                                i128::from(b.lower()).saturating_sub(i128::from(value))
+                            }
+                        })
+                        .unwrap_or(1)
+                        .max(1);
+                    self.crossed_bound =
+                        Some((self.simplex.trail_len(), value::Value::from_i128(gap)));
+                }
+            }
+        }
 
         Ok(tightened)
     }
@@ -1028,6 +1155,7 @@ impl LpSession {
         value: i64,
     ) -> Result<bound::Tightened, SessionError> {
         self.last_farkas_ray = None;
+        self.last_reduced_costs = None;
         self.last_vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
         let rid = self
             .lowered
@@ -1037,6 +1165,9 @@ impl LpSession {
             .flatten()
             .ok_or(SessionError::UnknownRow { slot: row_slot })?;
         let tightened = self.simplex.restrict(rid, side, value)?;
+        if tightened == bound::Tightened::Empty && self.crossed_bound.is_none() {
+            self.crossed_bound = Some((self.simplex.trail_len(), value::Value::from_i128(1)));
+        }
         self.restricted_base_rows = true;
 
         Ok(tightened)
@@ -1095,6 +1226,7 @@ impl LpSession {
             range,
         });
         self.dynamic_cut_index.insert(rid, idx);
+        self.structure_epoch.advance();
         self.loaded_basis = None;
         self.held_basis = None;
         self.last_farkas_ray = None;
@@ -1192,6 +1324,7 @@ impl LpSession {
                 *slot = Some(basis::DynamicRowId::from_simplex(rid));
             }
         }
+        self.structure_epoch.advance();
         self.loaded_basis = None;
         self.held_basis = None;
         self.last_farkas_ray = None;
@@ -1400,16 +1533,21 @@ impl LpSession {
     ///
     /// The capture's entries are recorded on the clock of the next [`Self::solve`].
     #[must_use]
-    pub fn capture_basis(&mut self, keep_weights: policy::Switch) -> basis::BasisState {
+    pub fn capture_basis(&mut self, capture_weights: basis::CaptureWeights) -> basis::BasisState {
         let cut_refs = self.active_dynamic_cut_refs();
         let cut_ref_count = u64::try_from(cut_refs.len()).unwrap_or(u64::MAX);
         let captured =
-            basis::BasisState::capture(&self.simplex, keep_weights).with_cut_refs(cut_refs);
+            basis::BasisState::capture(&self.simplex, capture_weights).with_cut_refs(cut_refs);
         self.unrecorded_captures = self
             .unrecorded_captures
             .saturating_add(capture_entries(&captured))
             .saturating_add(cut_ref_count);
-        self.loaded_basis = Some(captured.clone());
+        self.loaded_basis = Some(LoadedBasisCache {
+            state: captured.clone(),
+            basis_epoch: self.basis_epoch,
+            structure_epoch: self.structure_epoch,
+            alignment: BasisAlignment::Aligned,
+        });
 
         captured
     }
@@ -1418,18 +1556,25 @@ impl LpSession {
     pub fn load_basis(&mut self, state: &basis::BasisState) -> Result<(), SessionError> {
         self.last_farkas_ray = None;
         self.last_vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
-        if self
-            .loaded_basis
-            .as_ref()
-            .is_some_and(|cur| cur.ptr_eq(state))
-        {
+        if self.loaded_basis.as_ref().is_some_and(|cur| {
+            cur.alignment == BasisAlignment::Aligned
+                && cur.basis_epoch == self.basis_epoch
+                && cur.structure_epoch == self.structure_epoch
+                && cur.state.ptr_eq(state)
+        }) {
             return Ok(());
         }
+        self.basis_epoch.advance();
         if let Err(err) = state.apply(&mut self.simplex) {
             self.loaded_basis = None;
             return Err(err.into());
         }
-        self.loaded_basis = Some(state.clone());
+        self.loaded_basis = Some(LoadedBasisCache {
+            state: state.clone(),
+            basis_epoch: self.basis_epoch,
+            structure_epoch: self.structure_epoch,
+            alignment: BasisAlignment::Aligned,
+        });
 
         Ok(())
     }
@@ -1439,17 +1584,26 @@ impl LpSession {
     pub fn load_basis_or_adapt(&mut self, state: &basis::BasisState) -> Result<(), SessionError> {
         self.last_farkas_ray = None;
         self.last_vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
-        if self
-            .loaded_basis
-            .as_ref()
-            .is_some_and(|cur| cur.ptr_eq(state))
-        {
+        if self.loaded_basis.as_ref().is_some_and(|cur| {
+            cur.alignment == BasisAlignment::Aligned
+                && cur.basis_epoch == self.basis_epoch
+                && cur.structure_epoch == self.structure_epoch
+                && cur.state.ptr_eq(state)
+        }) {
             return Ok(());
         }
+        self.basis_epoch.advance();
         let dst_cut_refs = self.active_dynamic_cut_refs();
         match basis::apply_or_adapt_tracked(state, &self.lowered, &mut self.simplex, &dst_cut_refs)
         {
-            Ok(true) => self.loaded_basis = Some(state.clone()),
+            Ok(true) => {
+                self.loaded_basis = Some(LoadedBasisCache {
+                    state: state.clone(),
+                    basis_epoch: self.basis_epoch,
+                    structure_epoch: self.structure_epoch,
+                    alignment: BasisAlignment::Aligned,
+                });
+            }
             Ok(false) => self.loaded_basis = None,
             Err(err) => {
                 self.loaded_basis = None;
@@ -1468,7 +1622,7 @@ impl LpSession {
         outcome: &LpOutcome,
         work_sub_ticks: u64,
     ) -> Option<basis::AuxSettlement> {
-        let basis_state = basis::BasisState::capture(&self.simplex, policy::Switch::On)
+        let basis_state = basis::BasisState::capture(&self.simplex, basis::CaptureWeights::Include)
             .with_cut_refs(self.active_dynamic_cut_refs());
         let settled = match outcome {
             LpOutcome::Optimal {
@@ -1590,6 +1744,7 @@ impl LpSession {
                         }
                     }
                     self.last_reduced_costs = None;
+                    self.structure_epoch.advance();
                     self.loaded_basis = None;
                     self.held_basis = None;
                 }
@@ -1665,14 +1820,18 @@ impl LpSession {
             self.dynamic_cut_index = new_index;
             self.restricted_base_rows = false;
             self.last_reduced_costs = None;
+            self.basis_epoch.advance();
+            self.structure_epoch.advance();
             self.loaded_basis = None;
             self.held_basis = None;
+            self.crossed_bound = None;
             self.unrecorded_captures = self.unrecorded_captures.saturating_add(compact_scan);
         } else {
             let cut_refs = self.active_dynamic_cut_refs();
             let cut_ref_count = u64::try_from(cut_refs.len()).unwrap_or(u64::MAX);
-            let prior_basis = basis::BasisState::capture(&self.simplex, policy::Switch::On)
-                .with_cut_refs(cut_refs);
+            let prior_basis =
+                basis::BasisState::capture(&self.simplex, basis::CaptureWeights::Include)
+                    .with_cut_refs(cut_refs);
             let capture_cost = capture_entries(&prior_basis).saturating_add(cut_ref_count);
 
             let mut fresh = Self::from_lowered(Arc::clone(&self.lowered), self.policy);
@@ -2718,7 +2877,7 @@ mod tests {
     use milp_exact::number;
 
     use crate::kernel::model;
-    use crate::lp_bridge::session;
+    use crate::lp_bridge::{basis, session};
     use crate::policy;
 
     #[test]
@@ -2933,7 +3092,7 @@ mod tests {
             lp1.solve(req, None, &mut clk).unwrap(),
             session::LpOutcome::Optimal { .. }
         ));
-        let cut_basis = lp1.capture_basis(policy::Switch::On);
+        let cut_basis = lp1.capture_basis(basis::CaptureWeights::Include);
 
         // Restoring cut-carrying basis onto base model without cuts (fewer rows) adapts cleanly.
         assert!(lp2.load_basis(&cut_basis).is_err());
@@ -2942,7 +3101,7 @@ mod tests {
             lp2.solve(req, None, &mut clk).unwrap(),
             session::LpOutcome::Optimal { .. }
         ));
-        let base_basis = lp2.capture_basis(policy::Switch::On);
+        let base_basis = lp2.capture_basis(basis::CaptureWeights::Include);
 
         // Restoring base basis onto cut-augmented session adapts cleanly as well.
         lp1.load_basis_or_adapt(&base_basis).unwrap();
@@ -3055,7 +3214,7 @@ mod tests {
             lp.solve(req, None, &mut clk).unwrap(),
             session::LpOutcome::Optimal { .. }
         ));
-        let captured = lp.capture_basis(policy::Switch::On);
+        let captured = lp.capture_basis(basis::CaptureWeights::Include);
         let mark = lp.mark();
         let dyn_mark = lp.dynamic_cut_mark();
         let hold = lp.hold();
@@ -4359,6 +4518,145 @@ mod tests {
                 })
                 .fold(number::Rational::zero(), |acc, x| acc + x);
             assert!(act1 <= number::Rational::from(20_i128), "cols={cols}");
+        }
+    }
+
+    #[test]
+    fn node_lp_fast_probe_and_basis_epoch_carry_continuity() {
+        for depth in [1_usize, 4, 16] {
+            let blocks = depth.saturating_add(6);
+            let mut mb = builder::Builder::new();
+            let z = mb
+                .add_column(
+                    column::Column::bounded(0, 10, column::Integrality::Continuous).unwrap(),
+                )
+                .unwrap();
+            let mut xs = Vec::with_capacity(blocks);
+            let mut obj_terms = vec![(z, 1_i64)];
+            for b in 0..blocks {
+                let x = mb
+                    .add_column(
+                        column::Column::bounded(0, 10, column::Integrality::Continuous).unwrap(),
+                    )
+                    .unwrap();
+                let y = mb
+                    .add_column(
+                        column::Column::bounded(0, 10, column::Integrality::Continuous).unwrap(),
+                    )
+                    .unwrap();
+                mb.add_linear_domain(
+                    vec![(x, 2), (y, 1)],
+                    domain::Range::AtLeast(2),
+                    constraint::Origin::Model(constraint::Tag::new(u32::try_from(b).unwrap_or(0))),
+                )
+                .unwrap();
+                obj_terms.push((x, 1));
+                obj_terms.push((y, 3));
+                xs.push(x);
+            }
+            mb.add_level(
+                objective::Sense::Minimize,
+                obj_terms,
+                0_i64,
+                objective::HoldRule::exact(),
+            )
+            .unwrap();
+            let prob = mb.build().unwrap();
+
+            let lp_pol = policy::LpBridgePolicy::default();
+            let mut lp = session::LpSession::from_problem(&prob, lp_pol).unwrap();
+            let req = session::LpRequest::from_policy(&lp_pol);
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+
+            assert!(matches!(
+                lp.solve(req, None, &mut clk).unwrap(),
+                session::LpOutcome::Optimal { .. }
+            ));
+            let root_basis = lp.capture_basis(basis::CaptureWeights::Include);
+            assert!(lp.has_loaded_basis());
+
+            // Simulate plunging `depth` steps along tight bounds (`x_d >= 1`).
+            for d in 0..depth {
+                let Some(&x_d) = xs.get(d) else {
+                    break;
+                };
+                let _ = lp.tighten_column(x_d, domain::Side::Lower, 1).unwrap();
+            }
+            let depth_mark = lp.mark();
+            let depth_hold = lp.hold();
+
+            // 1. Zero-pivot warm solve preserves basis epoch and keeps `loaded_basis`.
+            let epoch_0 = lp.basis_epoch();
+            let _ = lp.tighten_column(z, domain::Side::Upper, 5).unwrap();
+            assert!(matches!(
+                lp.solve(req, None, &mut clk).unwrap(),
+                session::LpOutcome::Optimal { .. }
+            ));
+            assert_eq!(lp.last_solve_pivots(), 0, "depth={depth}");
+            assert_eq!(lp.basis_epoch(), epoch_0, "depth={depth}");
+            assert!(lp.has_loaded_basis(), "depth={depth}");
+            lp.undo(depth_mark).unwrap();
+
+            // 2. Single dual pivot warm probe succeeds cleanly and carries basis cache.
+            let Some(&x_one) = xs.get(depth) else {
+                panic!("missing block at index {depth}");
+            };
+            let _ = lp.tighten_column(x_one, domain::Side::Upper, 0).unwrap();
+            assert!(matches!(
+                lp.solve(req, None, &mut clk).unwrap(),
+                session::LpOutcome::Optimal { .. }
+            ));
+            assert_eq!(lp.last_solve_pivots(), 1, "depth={depth}");
+            assert!(lp.has_loaded_basis(), "depth={depth}");
+            lp.undo(depth_mark).unwrap();
+            lp.resume(&depth_hold).unwrap();
+
+            // 3. Multi-pivot warm re-solve (>= 5 pivots) reaches optimality cleanly.
+            for offset in 0..5_usize {
+                if let Some(&x_b) = xs.get(depth.saturating_add(offset)) {
+                    let _ = lp.tighten_column(x_b, domain::Side::Upper, 0).unwrap();
+                }
+            }
+            assert!(matches!(
+                lp.solve(req, None, &mut clk).unwrap(),
+                session::LpOutcome::Optimal { .. }
+            ));
+            assert!(lp.last_solve_pivots() >= 5, "depth={depth}");
+            assert!(lp.has_loaded_basis(), "depth={depth}");
+            lp.undo(depth_mark).unwrap();
+            lp.resume(&depth_hold).unwrap();
+
+            // 4. Tier-0 crossed bound (`k = 1`) proves Infeasible with zero LU refactors or pivots.
+            let factors_before = lp.counters().touched.linear.factor;
+            let pivots_before = lp.counters().pivots;
+            let _ = lp.tighten_column(z, domain::Side::Upper, 1).unwrap();
+            let _ = lp.tighten_column(z, domain::Side::Lower, 2).unwrap();
+            let crossed = lp.solve(req, None, &mut clk).unwrap();
+            assert!(
+                matches!(
+                    crossed,
+                    session::LpOutcome::Infeasible { verified: true, .. }
+                ),
+                "depth={depth}: got {crossed:?}"
+            );
+            assert_eq!(
+                lp.counters().touched.linear.factor,
+                factors_before,
+                "depth={depth}"
+            );
+            assert_eq!(lp.counters().pivots, pivots_before, "depth={depth}");
+            lp.undo(depth_mark).unwrap();
+
+            // 5. Cut insertion invalidates `loaded_basis` and advances `structure_epoch`.
+            lp.load_basis_or_adapt(&root_basis).unwrap();
+            assert!(lp.has_loaded_basis());
+            let struct_before = lp.structure_epoch();
+            let _ = lp
+                .append_integer_row(&[(z, 1)], domain::Range::AtLeast(1))
+                .unwrap();
+            assert!(lp.structure_epoch() > struct_before, "depth={depth}");
+            assert!(!lp.has_loaded_basis(), "depth={depth}");
         }
     }
 }

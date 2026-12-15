@@ -154,10 +154,25 @@ impl SolveDriver {
         cancel: Option<&AtomicBool>,
         mut frame: clock::ClockFrame<'_>,
     ) -> Result<solve::Outcome<'s>, solve::Error> {
-        // Warm slack-originated dual solves with matching prior engine never switch engines,
-        // reposition cold slacks, trigger crash fallback, or trigger primal complementary fallback.
+        // Warm slack-originated dual solves with matching prior engine run Tier-1 fast probe
+        // first without switching engines, repositioning cold slacks, or triggering crash fallback;
+        // if Tier 1 stalls with numerical trouble, Tier 2 escalates under a 1.2x sub-frame.
+        let dual_tol = session.spec.settings.numerical.feasibility.dual;
+        let warm_dual_feasible = session.basis.inverse().status()
+            == shared_basis::inverse::Status::Factored
+            && session.basis.trust().trigger()
+                == shared_basis::maintenance::CheckTrigger::FreshOrLoad
+            && !session.state.costs().altered()
+            && session.state.crossed(dual_tol) == Ok(false);
+        if warm_dual_feasible {
+            session.engines.dual_mut().arm_warm_probe();
+        } else {
+            session.engines.dual_mut().disarm_warm_probe();
+        }
+
+        let tier1_start = frame.clock_mut().spent_sub_ticks();
         let binding = cert::Binding::new(session.history.trail.mark(), session.history.version);
-        let ended = {
+        let mut ended = {
             let mut ctx = engine::EngineCtx {
                 model: session.spec.problem.model(),
                 scaling: session.spec.problem.scaling(),
@@ -175,6 +190,66 @@ impl SolveDriver {
                 Continuation::Fresh,
             )
         };
+        session.engines.dual_mut().disarm_warm_probe();
+
+        if warm_dual_feasible
+            && let Ok(Ended::Unsolved(solve::Unsolved {
+                cause: solve::Cause::Numerical(trouble),
+                bound: first_bound,
+            })) = ended
+            && !matches!(
+                trouble,
+                solve::Trouble::PivotInstability
+                    | solve::Trouble::Singular
+                    | solve::Trouble::Residual
+            )
+            && !frame.clock_mut().is_frame_expired()
+        {
+            let tier1_spent = frame
+                .clock_mut()
+                .spent_sub_ticks()
+                .saturating_sub(tier1_start);
+            let tier2_sub = tier1_spent
+                .max(clock::DetClock::work_units_to_sub_ticks(4_096))
+                .saturating_mul(6)
+                / 5;
+            let penalty = session.basis.footprint();
+            if penalty > 0 {
+                frame
+                    .clock_mut()
+                    .record(clock::CounterFamily::Engine, penalty);
+            }
+            session.flush_effective_touched(frame.clock_mut());
+            session.basis.distrust_from_trouble();
+            session.engines.invalidate_sifting_stage();
+            session.history.continuation = Continuation::Fresh;
+
+            let recovery_engine = if session.spec.settings.method == policy::Method::Auto
+                && session.spec.settings.warm_method != policy::WarmMethod::PreferDualOnWarm
+                && !auto::exceeds_sift_upper_bound(
+                    session.spec.problem.model(),
+                    &session.spec.settings.sifting,
+                ) {
+                session::ActiveEngine::Primal
+            } else {
+                session::ActiveEngine::Dual
+            };
+            let mut tier2_frame = frame.clock_mut().push_frame_sub_ticks(tier2_sub);
+            session.last_engine = recovery_engine;
+            let mut retry_ended = Self::run_once(
+                session,
+                recovery_engine,
+                request,
+                cancel,
+                tier2_frame.clock_mut(),
+            );
+            let _ = tier2_frame.finish();
+            if let Ok(Ended::Unsolved(ref mut second)) = retry_ended {
+                second.bound = merge_safe_bounds(first_bound, second.bound);
+            }
+            ended = retry_ended;
+        }
+
         Self::conclude_and_flush(session, ended, frame)
     }
 

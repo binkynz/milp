@@ -333,7 +333,9 @@ fn settle(
     let cancel_atomic = cancel.map(clock::CancelToken::as_atomic);
     let mut work_clock =
         clock::DetClock::new(clock::WorkerId::MAIN, mip_policy.execution.family_weights());
-    let saved_basis = Some(lp.capture_basis(mip_policy.search.lex_hold.carry_warm_basis));
+    let saved_basis = Some(lp.capture_basis(basis::CaptureWeights::from(
+        mip_policy.search.lex_hold.carry_warm_basis,
+    )));
     let raw_rc = lp.take_reduced_costs();
 
     match lp_outcome {

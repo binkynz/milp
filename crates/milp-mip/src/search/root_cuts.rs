@@ -134,7 +134,9 @@ pub(crate) fn run_root_cut_loop(
             BranchReadyState {
                 root_node,
                 primals: None,
-                basis: Some(lp.capture_basis(mip_policy.search.lex_hold.carry_warm_basis)),
+                basis: Some(lp.capture_basis(basis::CaptureWeights::from(
+                    mip_policy.search.lex_hold.carry_warm_basis,
+                ))),
                 reduced_costs: None,
                 cuts_applied: 0,
                 zero_root_flags_on_branch_entry: mip_policy
@@ -975,9 +977,9 @@ pub(crate) fn run_root_cut_loop(
                             BranchReadyState {
                                 root_node: state.root_node,
                                 primals: state.last_primals,
-                                basis: Some(
-                                    lp.capture_basis(mip_policy.search.lex_hold.carry_warm_basis),
-                                ),
+                                basis: Some(lp.capture_basis(basis::CaptureWeights::from(
+                                    mip_policy.search.lex_hold.carry_warm_basis,
+                                ))),
                                 reduced_costs: state.best_reduced_costs,
                                 cuts_applied: state.applied_refs_total,
                                 zero_root_flags_on_branch_entry: mip_policy
@@ -1088,7 +1090,9 @@ pub(crate) fn run_root_cut_loop(
         BranchReadyState {
             root_node: state.root_node,
             primals: state.last_primals,
-            basis: Some(lp.capture_basis(mip_policy.search.lex_hold.carry_warm_basis)),
+            basis: Some(lp.capture_basis(basis::CaptureWeights::from(
+                mip_policy.search.lex_hold.carry_warm_basis,
+            ))),
             reduced_costs: state.best_reduced_costs,
             cuts_applied: state.applied_refs_total,
             zero_root_flags_on_branch_entry: mip_policy

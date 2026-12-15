@@ -432,6 +432,12 @@ impl Model {
         self.integer_cols
     }
 
+    /// Exact number of continuous columns (`num_cols - num_integer_cols`).
+    #[must_use]
+    pub const fn num_continuous_cols(&self) -> usize {
+        self.columns.len().saturating_sub(self.integer_cols)
+    }
+
     /// Returns `true` when this model contains at least one continuous column.
     #[must_use]
     pub const fn has_continuous_columns(&self) -> bool {
@@ -602,51 +608,85 @@ impl Model {
     /// linear, indicator, and cardinality constraint in canonical order.
     #[must_use]
     pub fn check_candidate(&self, values: &[i128]) -> CandidateVerdict {
+        self.check_candidate_counted(values).0
+    }
+
+    /// Validates an integer assignment against bounds, linear rows, indicators, and cardinalities,
+    /// returning `(verdict, nnz_touched)` and stopping on the first violation.
+    #[must_use]
+    pub fn check_candidate_counted(&self, values: &[i128]) -> (CandidateVerdict, u64) {
+        let mut nnz_touched = 0_u64;
         if values.len() != self.columns.len() {
-            return CandidateVerdict::BoundViolated {
-                column_slot: values.len().min(self.columns.len()),
-            };
+            return (
+                CandidateVerdict::BoundViolated {
+                    column_slot: values.len().min(self.columns.len()),
+                },
+                1,
+            );
         }
 
         for (slot, (spec, &val)) in self.columns.iter().zip(values.iter()).enumerate() {
+            nnz_touched = nnz_touched.saturating_add(1);
             if let domain::Endpoint::Finite(lo) = spec.lower
                 && val < i128::from(lo)
             {
-                return CandidateVerdict::BoundViolated { column_slot: slot };
+                return (
+                    CandidateVerdict::BoundViolated { column_slot: slot },
+                    nnz_touched,
+                );
             }
             if let domain::Endpoint::Finite(hi) = spec.upper
                 && val > i128::from(hi)
             {
-                return CandidateVerdict::BoundViolated { column_slot: slot };
+                return (
+                    CandidateVerdict::BoundViolated { column_slot: slot },
+                    nnz_touched,
+                );
             }
         }
 
         for (slot, row) in self.linear_rows.iter().enumerate() {
             let terms = self.linear_terms(slot);
+            nnz_touched =
+                nnz_touched.saturating_add(u64::try_from(terms.len()).unwrap_or(u64::MAX).max(1));
             let Some(act) = Self::evaluate_terms_exact(terms, values) else {
-                return CandidateVerdict::LinearViolated {
-                    constraint_id: row.id,
-                };
+                return (
+                    CandidateVerdict::LinearViolated {
+                        constraint_id: row.id,
+                    },
+                    nnz_touched,
+                );
             };
             if !row.range.contains(act) {
-                return CandidateVerdict::LinearViolated {
-                    constraint_id: row.id,
-                };
+                return (
+                    CandidateVerdict::LinearViolated {
+                        constraint_id: row.id,
+                    },
+                    nnz_touched,
+                );
             }
         }
 
         for (slot, ind) in self.indicators.iter().enumerate() {
+            let terms = self.indicator_terms(slot);
+            nnz_touched =
+                nnz_touched.saturating_add(u64::try_from(terms.len()).unwrap_or(u64::MAX).max(1));
             let Some(&lit_val) = values.get(ind.literal.slot()) else {
-                return CandidateVerdict::IndicatorViolated {
-                    constraint_id: ind.id,
-                };
+                return (
+                    CandidateVerdict::IndicatorViolated {
+                        constraint_id: ind.id,
+                    },
+                    nnz_touched,
+                );
             };
             let lit_active = lit_val == i128::from(ind.active_on.value());
-            let Some(payload_act) = Self::evaluate_terms_exact(self.indicator_terms(slot), values)
-            else {
-                return CandidateVerdict::IndicatorViolated {
-                    constraint_id: ind.id,
-                };
+            let Some(payload_act) = Self::evaluate_terms_exact(terms, values) else {
+                return (
+                    CandidateVerdict::IndicatorViolated {
+                        constraint_id: ind.id,
+                    },
+                    nnz_touched,
+                );
             };
             let payload_holds = ind.range.contains(payload_act);
             let ok = match ind.mode {
@@ -656,37 +696,52 @@ impl Model {
                 _ => false,
             };
             if !ok {
-                return CandidateVerdict::IndicatorViolated {
-                    constraint_id: ind.id,
-                };
+                return (
+                    CandidateVerdict::IndicatorViolated {
+                        constraint_id: ind.id,
+                    },
+                    nnz_touched,
+                );
             }
         }
 
         for (slot, card) in self.cardinalities.iter().enumerate() {
+            let cols = self.cardinality_columns(slot);
+            nnz_touched =
+                nnz_touched.saturating_add(u64::try_from(cols.len()).unwrap_or(u64::MAX).max(1));
             let mut sum = 0_i128;
-            for &col in self.cardinality_columns(slot) {
+            for &col in cols {
                 let Some(&v) = values.get(col.slot()) else {
-                    return CandidateVerdict::CardinalityViolated {
-                        constraint_id: card.id,
-                    };
+                    return (
+                        CandidateVerdict::CardinalityViolated {
+                            constraint_id: card.id,
+                        },
+                        nnz_touched,
+                    );
                 };
                 sum = match sum.checked_add(v) {
                     Some(next) => next,
                     None => {
-                        return CandidateVerdict::CardinalityViolated {
-                            constraint_id: card.id,
-                        };
+                        return (
+                            CandidateVerdict::CardinalityViolated {
+                                constraint_id: card.id,
+                            },
+                            nnz_touched,
+                        );
                     }
                 };
             }
             if !card.sense.to_domain_range(card.rhs).contains(sum) {
-                return CandidateVerdict::CardinalityViolated {
-                    constraint_id: card.id,
-                };
+                return (
+                    CandidateVerdict::CardinalityViolated {
+                        constraint_id: card.id,
+                    },
+                    nnz_touched,
+                );
             }
         }
 
-        CandidateVerdict::Satisfied
+        (CandidateVerdict::Satisfied, nnz_touched)
     }
 }
 

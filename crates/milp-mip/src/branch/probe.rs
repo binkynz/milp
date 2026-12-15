@@ -451,7 +451,7 @@ mod tests {
     use milp_core::problem::{builder, column, constraint, metadata, objective};
 
     use crate::branch::{self, probe, trail};
-    use crate::lp_bridge::session;
+    use crate::lp_bridge::{basis, session};
     use crate::policy;
 
     #[test]
@@ -581,7 +581,7 @@ mod tests {
             other => panic!("expected optimal parent LP, got {other:?}"),
         };
 
-        let parent_basis = lp.capture_basis(policy::Switch::On);
+        let parent_basis = lp.capture_basis(basis::CaptureWeights::Include);
         let hold = lp.hold();
 
         let mut tr = trail::BranchTrail::from_problem(&prob).unwrap();
@@ -613,7 +613,10 @@ mod tests {
         .unwrap();
 
         lp.resume(&hold).unwrap();
-        assert_eq!(lp.capture_basis(policy::Switch::On), parent_basis);
+        assert_eq!(
+            lp.capture_basis(basis::CaptureWeights::Include),
+            parent_basis
+        );
         let pivots_before = lp.counters().pivots;
         let resolved = lp
             .solve(session::LpRequest::from_policy(&lp_pol), None, &mut clk)

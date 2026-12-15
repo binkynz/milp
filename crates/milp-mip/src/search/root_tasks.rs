@@ -98,7 +98,9 @@ pub(crate) fn run_root_worker_task(
             delta.node_lp_sub_ticks = delta.node_lp_sub_ticks.saturating_add(lp_delta);
 
             let rc_bundle = lp.take_reduced_costs();
-            let bas = Some(lp.capture_basis(env.mip_policy.search.lex_hold.carry_warm_basis));
+            let bas = Some(lp.capture_basis(basis::CaptureWeights::from(
+                env.mip_policy.search.lex_hold.carry_warm_basis,
+            )));
             let mut primals = lp.primal_iterate();
             let separated_cuts = Vec::new();
             let fixings = Vec::new();
@@ -160,7 +162,9 @@ pub(crate) fn run_root_worker_task(
             } else {
                 None
             };
-            let bas = Some(aux.capture_basis(env.mip_policy.search.lex_hold.carry_warm_basis));
+            let bas = Some(aux.capture_basis(basis::CaptureWeights::from(
+                env.mip_policy.search.lex_hold.carry_warm_basis,
+            )));
 
             let clk_delta = clk.take_delta();
             Ok(RootTaskOutput {

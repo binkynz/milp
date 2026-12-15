@@ -85,6 +85,15 @@ enum BudgetTrust {
     PreservePricedOnExpiry,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum WarmProbeMode {
+    #[default]
+    Standard,
+    /// Tier-1 1-iteration dual fast probe: skips upfront perturbation setup and pivot-1
+    /// weight re-normalization when warm dual feasibility already holds.
+    FastProbe,
+}
+
 // The bounded dual simplex of one solve, from its dual feasible start to a verified optimum, a
 // candidate ray, or a reason to stop.
 #[derive(Clone, Debug, PartialEq)]
@@ -95,6 +104,7 @@ pub(crate) struct Dual {
     pub(in crate::dual) telemetry: iteration::Telemetry,
     clocked_touched: counter::Touched,
     clocked_work: counter::ClockWorkDeltas,
+    warm_probe: WarmProbeMode,
     #[cfg(test)]
     pivot_trip: PivotTrip,
 }
@@ -147,6 +157,7 @@ impl Dual {
             },
             clocked_touched: counter::Touched::default(),
             clocked_work: counter::ClockWorkDeltas::default(),
+            warm_probe: WarmProbeMode::Standard,
             #[cfg(test)]
             pivot_trip: PivotTrip::default(),
         }
@@ -249,6 +260,14 @@ impl Dual {
 
     pub(crate) fn vertex_confirmation(&self) -> solve::solution::VertexConfirmation {
         self.session.vertex_confirmation
+    }
+
+    pub(crate) fn arm_warm_probe(&mut self) {
+        self.warm_probe = WarmProbeMode::FastProbe;
+    }
+
+    pub(crate) fn disarm_warm_probe(&mut self) {
+        self.warm_probe = WarmProbeMode::Standard;
     }
 
     // `cutoff` is in the scaled units of the active objective.
@@ -395,23 +414,22 @@ impl Dual {
                 return Ok(StartOutcome::Budget);
             }
         }
-        match check {
-            maintenance::Check::Guarded => self.step.perturbation.defer(),
-            maintenance::Check::Every => {
-                let pass = self
-                    .step
-                    .perturbation
-                    .apply(state, scaling, tolerances.perturbation)?;
-                if pass.count() > 0 {
-                    clock.record(clock::CounterFamily::Engine, pass.count());
-                    state.lose_moved();
-                }
-                counters.passed(pass);
-                let _ = self.step.budget.poll_clock(clock);
-                if clock.is_frame_expired() {
-                    basis.distrust();
-                    return Ok(StartOutcome::Budget);
-                }
+        if self.warm_probe == WarmProbeMode::FastProbe || check == maintenance::Check::Guarded {
+            self.step.perturbation.defer();
+        } else {
+            let pass = self
+                .step
+                .perturbation
+                .apply(state, scaling, tolerances.perturbation)?;
+            if pass.count() > 0 {
+                clock.record(clock::CounterFamily::Engine, pass.count());
+                state.lose_moved();
+            }
+            counters.passed(pass);
+            let _ = self.step.budget.poll_clock(clock);
+            if clock.is_frame_expired() {
+                basis.distrust();
+                return Ok(StartOutcome::Budget);
             }
         }
 
@@ -636,8 +654,9 @@ impl Dual {
             exit,
             iteration::Exit::Trouble(_) | iteration::Exit::Cancelled
         ) {
-            basis.distrust();
+            basis.distrust_from_trouble();
         }
+        self.warm_probe = WarmProbeMode::Standard;
         Ok(exit)
     }
 

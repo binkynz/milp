@@ -1112,7 +1112,7 @@ fn run_node_cut_round_with_controller(
         let mut newly_applied = 0_u64;
         if !batch_rows.is_empty() && !clock::CancelToken::flag_cancelled(req.cancel) {
             if pre_cut_basis.is_none() {
-                pre_cut_basis = Some(lp.capture_basis(policy::Switch::On));
+                pre_cut_basis = Some(lp.capture_basis(basis::CaptureWeights::Include));
             }
             let appended = match lp.append_integer_rows(&batch_rows) {
                 Ok(ids) => ids,
@@ -1169,7 +1169,7 @@ fn run_node_cut_round_with_controller(
         );
         if !sep_lazy.rows.is_empty() {
             if pre_cut_basis.is_none() {
-                pre_cut_basis = Some(lp.capture_basis(policy::Switch::On));
+                pre_cut_basis = Some(lp.capture_basis(basis::CaptureWeights::Include));
             }
             match candidate_lazy::apply_lazy_rows_to_lp(
                 &sep_lazy.rows,
@@ -1363,6 +1363,16 @@ pub fn evaluate_integral_node(
     clock: &mut clock::DetClock,
 ) -> Result<IntegralNodeDisposition, branch::BranchError> {
     let prob = &req.ctx.problems.problem;
+    if is_bound_dominated(
+        prob,
+        req.ctx.objective.position,
+        req.node_lower,
+        req.incumbent_bound,
+    ) {
+        let closure_proof = confirm_leaf_closure(&req, req.incumbent_bound, trail, lp, clock);
+        return Ok(IntegralNodeDisposition::CutoffRejected { closure_proof });
+    }
+
     let int_vals: Vec<i64> = prob
         .columns()
         .iter()
@@ -1381,17 +1391,56 @@ pub fn evaluate_integral_node(
         clock::CounterFamily::Scan,
         u64::try_from(int_vals.len().max(1)).unwrap_or(u64::MAX),
     );
-    let has_continuous = prob
-        .columns()
-        .iter()
-        .any(|(_, c)| c.integrality() == column::Integrality::Continuous);
+    let km = &req.ctx.problems.kernel_model;
 
-    let point = if has_continuous {
+    let point = if km.num_continuous_cols() > 0 {
+        if let Some(partial_lb) = partial_integer_objective_lower_bound(
+            km,
+            req.ctx.objective.active_slot,
+            &int_vals,
+            trail,
+            clock,
+        ) && is_exact_obj_dominated(prob, &req, &partial_lb)
+        {
+            let closure_proof = confirm_leaf_closure(&req, req.incumbent_bound, trail, lp, clock);
+            return Ok(IntegralNodeDisposition::CutoffRejected { closure_proof });
+        }
         match node_lp_candidate(&req, &int_vals, lp, clock)? {
             NodeLpCandidate::Exact(values) => candidate::CandidatePoint::ReducedRational(values),
+            NodeLpCandidate::CutoffDominated => {
+                let closure_proof =
+                    confirm_leaf_closure(&req, req.incumbent_bound, trail, lp, clock);
+                return Ok(IntegralNodeDisposition::CutoffRejected { closure_proof });
+            }
             NodeLpCandidate::Settled(disposition) => return Ok(*disposition),
         }
     } else {
+        let vals_i128: Vec<i128> = int_vals.iter().map(|&v| i128::from(v)).collect();
+        let (verdict, touched) = km.check_candidate_counted(&vals_i128);
+        clock.record(clock::CounterFamily::Scan, touched.max(1));
+        if verdict != model::CandidateVerdict::Satisfied {
+            return Ok(IntegralNodeDisposition::Rejected);
+        }
+        let terms = km.level_terms(req.ctx.objective.active_slot);
+        clock.record(
+            clock::CounterFamily::Scan,
+            u64::try_from(terms.len().max(1)).unwrap_or(u64::MAX),
+        );
+        if req
+            .ctx
+            .problems
+            .original_problem
+            .families()
+            .listed()
+            .is_empty()
+            && let Some(level_spec) = km.levels().get(req.ctx.objective.active_slot)
+            && let Some(dot) = model::Model::evaluate_terms_exact(terms, &vals_i128)
+            && let Some(obj_exact) = dot.checked_add(level_spec.offset)
+            && is_exact_obj_dominated(prob, &req, &number::Rational::from(obj_exact))
+        {
+            let closure_proof = confirm_leaf_closure(&req, req.incumbent_bound, trail, lp, clock);
+            return Ok(IntegralNodeDisposition::CutoffRejected { closure_proof });
+        }
         candidate::CandidatePoint::ReducedIntegral(space::Point::new(int_vals))
     };
 
@@ -1413,7 +1462,7 @@ pub fn evaluate_integral_node(
     if let Some(inc) = eval_res.incumbent {
         let closure_proof =
             confirm_leaf_closure(&req, Some(&inc.candidate.active_value), trail, lp, clock);
-        let parent_basis = lp.capture_basis(policy::Switch::On);
+        let parent_basis = lp.capture_basis(basis::CaptureWeights::Include);
         let tie_children = spawn::tie_branch_children(
             spawn::TieBranchRequest {
                 prob: &req.ctx.problems.problem,
@@ -1453,7 +1502,7 @@ pub fn evaluate_integral_node(
         && !applied_refs.is_empty()
     {
         let child_id = node_allocator.next_id();
-        let child_basis = lp.capture_basis(policy::Switch::On);
+        let child_basis = lp.capture_basis(basis::CaptureWeights::Include);
         let child = store::StoredNode::lazy_child(
             req.node,
             child_id,
@@ -1528,9 +1577,71 @@ fn confirm_leaf_closure(
     LeafClosureProof::Unproved
 }
 
+#[must_use]
+fn is_exact_obj_dominated(
+    prob: &problem::Problem,
+    req: &IntegralNodeRequest<'_>,
+    bound: &number::Rational,
+) -> bool {
+    let Some(inc) = req.incumbent_bound else {
+        return false;
+    };
+    if bound > inc {
+        return true;
+    }
+
+    bound == inc
+        && req.ctx.objective.active_slot == 0
+        && req.incumbent_rank.is_none()
+        && prob.tie().entries().is_empty()
+        && req.ctx.objective.position == objective::Position::Last
+}
+
+fn partial_integer_objective_lower_bound(
+    km: &model::Model,
+    obj_slot: usize,
+    int_vals: &[i64],
+    trail: &trail::BranchTrail,
+    clock: &mut clock::DetClock,
+) -> Option<number::Rational> {
+    let terms = km.level_terms(obj_slot);
+    clock.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(terms.len().max(1)).unwrap_or(u64::MAX),
+    );
+    let level_spec = km.levels().get(obj_slot)?;
+    let mut sum = level_spec.offset;
+    for term in terms {
+        let col_spec = km.columns().get(term.column.slot())?;
+        let contrib = if col_spec.integrality == column::Integrality::Integer {
+            let v = *int_vals.get(term.column.slot())?;
+            i128::from(term.coeff).checked_mul(i128::from(v))?
+        } else if term.coeff == 0 {
+            0
+        } else {
+            let (lo_ep, hi_ep) = match trail.box_of(term.column) {
+                Some(cbox) => (cbox.lower, cbox.upper),
+                None => (col_spec.lower, col_spec.upper),
+            };
+            let ep = if term.coeff > 0 { lo_ep } else { hi_ep };
+            match ep {
+                domain::Endpoint::Finite(bound) => {
+                    i128::from(term.coeff).checked_mul(i128::from(bound))?
+                }
+                domain::Endpoint::Free => return None,
+            }
+        };
+        sum = sum.checked_add(contrib)?;
+    }
+
+    Some(number::Rational::from(sum))
+}
+
 enum NodeLpCandidate {
     /// Exact completed point in reduced column order.
     Exact(Vec<number::Rational>),
+    /// Safe LP or exact bounds proved the fixed-integer subproblem cannot beat the incumbent.
+    CutoffDominated,
     /// The node is settled without a candidate (rejected or paused).
     Settled(Box<IntegralNodeDisposition>),
 }
@@ -1560,16 +1671,30 @@ fn node_lp_candidate(
         .filter_map(|(id, _)| int_vals.get(id.slot()).map(|&v| (id, v)))
         .collect();
     let node_work = lp.policy().node_work_cap;
-    let done = completion::complete_on_working_lp(
+    let completion_cutoff = req.incumbent_bound.map(|inc| completion::CompletionCutoff {
+        lp_cutoff: req.ctx.objective.safe_lp_cutoff(prob, inc),
+        canonical_bound: inc,
+        offset: req.ctx.objective.offset,
+        ties_prune: prob.tie().entries().is_empty()
+            && req.ctx.objective.position == objective::Position::Last
+            && req.incumbent_rank.is_none(),
+    });
+    let done = completion::complete_on_working_lp_with_cutoff(
         lp,
         km,
         &fixed,
-        node_work,
-        req.node.payload.completion_basis.as_ref(),
+        completion::WorkingCompletionOptions {
+            work: node_work,
+            warm: req.node.payload.completion_basis.as_ref(),
+            cutoff: completion_cutoff.as_ref(),
+        },
         req.cancel,
         clock,
     )
     .map_err(branch::BranchError::Session)?;
+    if done.cutoff_dominated {
+        return Ok(NodeLpCandidate::CutoffDominated);
+    }
 
     Ok(match done.status {
         completion::CompletionStatus::OptimalExact { values } => NodeLpCandidate::Exact(values),
@@ -1647,7 +1772,7 @@ pub fn fallback_branch_rejected_integral(
         parent_lower: req.node_lower,
         primals_approx: None,
     };
-    let parent_basis = lp.capture_basis(policy::Switch::On);
+    let parent_basis = lp.capture_basis(basis::CaptureWeights::Include);
 
     // Prefer branching directly on unfixed indicator literals (or payload integers) for violated indicators.
     for (slot, ind) in km.indicators().iter().enumerate() {
@@ -3356,6 +3481,329 @@ mod tests {
                 eval::has_fractional_integer_in(&prob, &tr, &primals, basic_ids.into_iter()),
                 !expected.is_empty()
             );
+        }
+    }
+
+    #[test]
+    fn integral_node_early_cutoff_and_pure_int_fastpath() {
+        use std::sync::Arc;
+
+        use milp_core::clock;
+        use milp_core::problem::{builder, column, constraint, objective};
+
+        use crate::branch::trail;
+        use crate::lp_bridge::{completion, session};
+        use crate::policy;
+
+        let mut pure_dom_ticks = Vec::new();
+        let mut mixed_dom_ticks = Vec::new();
+
+        for n in [20_usize, 200, 1000] {
+            // Part 1: Pure-integer model (`n` integer variables, 0 continuous variables).
+            let mut mb_pure = builder::Builder::new();
+            let mut pure_cols = Vec::with_capacity(n);
+            for _ in 0..n {
+                pure_cols.push(
+                    mb_pure
+                        .add_column(
+                            column::Column::bounded(0, 1, column::Integrality::Integer).unwrap(),
+                        )
+                        .unwrap(),
+                );
+            }
+            let sum_terms: Vec<(column::Id, i64)> = pure_cols.iter().map(|&c| (c, 1)).collect();
+            mb_pure
+                .add_linear_domain(
+                    sum_terms,
+                    domain::Range::AtLeast(1),
+                    constraint::Origin::Model(constraint::Tag::new(0)),
+                )
+                .unwrap();
+            let obj_terms: Vec<(column::Id, i64)> = pure_cols
+                .iter()
+                .enumerate()
+                .map(|(i, &c)| (c, i64::try_from((i % 3) + 1).unwrap_or(1)))
+                .collect();
+            mb_pure
+                .add_level(
+                    objective::Sense::Minimize,
+                    obj_terms,
+                    0_i64,
+                    objective::HoldRule::exact(),
+                )
+                .unwrap();
+            let pure_prob = Arc::new(mb_pure.build().unwrap());
+            let pure_bundle = state::ProblemBundle::unreduced(Arc::clone(&pure_prob)).unwrap();
+            let pure_ctx = state::LevelContext::new(pure_bundle, 0, None);
+            let lp_pol = policy::LpBridgePolicy::default();
+            let mut pure_lp =
+                session::LpSession::from_kernel_model(&pure_ctx.problems.kernel_model, lp_pol)
+                    .unwrap();
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+            let pure_primals = match pure_lp
+                .solve(session::LpRequest::from_policy(&lp_pol), None, &mut clk)
+                .unwrap()
+            {
+                session::LpOutcome::Optimal { primal, .. } => primal,
+                other => panic!("n={n}: expected optimal pure LP, got {other:?}"),
+            };
+            let pure_node = store::StoredNode::root(space_node::NodeId::new(0, 1), 0);
+            let pure_trail = trail::BranchTrail::from_problem(&pure_prob).unwrap();
+            let mut alloc = store::NodeAllocator::new(0, 2);
+
+            // Improving pure-int node produces exact proven incumbent with 0 LP resolves.
+            let solves_before = pure_lp.counters().solves;
+            let disp_acc = eval::evaluate_integral_node(
+                eval::IntegralNodeRequest {
+                    ctx: &pure_ctx,
+                    node: &pure_node,
+                    lp_policy: lp_pol,
+                    incumbent_bound: None,
+                    incumbent_rank: None,
+                    held_limits: &[],
+                    node_lower: None,
+                    own_lower_proven: eval::LeafClosureProof::Unproved,
+                    objective_approx: 1.0,
+                    cancel: None,
+                },
+                &pure_primals,
+                &pure_trail,
+                &mut pure_lp,
+                None,
+                &mut alloc,
+                &mut clk,
+            )
+            .unwrap();
+            let inc = match disp_acc {
+                eval::IntegralNodeDisposition::Accepted { incumbent, .. } => incumbent,
+                other => panic!("n={n}: expected Accepted pure incumbent, got {other:?}"),
+            };
+            assert!(inc.exact_proven);
+            assert_eq!(inc.candidate.active_value, number::Rational::from(1_i128));
+            assert_eq!(pure_lp.counters().solves, solves_before);
+
+            // Dominated pure-int node rejects immediately without completion or LP resolves.
+            let inc_bound = number::Rational::from(1_i128);
+            let solves_dom_before = pure_lp.counters().solves;
+            let t0 = clk.spent_sub_ticks();
+            let disp_dom = eval::evaluate_integral_node(
+                eval::IntegralNodeRequest {
+                    ctx: &pure_ctx,
+                    node: &pure_node,
+                    lp_policy: lp_pol,
+                    incumbent_bound: Some(&inc_bound),
+                    incumbent_rank: None,
+                    held_limits: &[],
+                    node_lower: None,
+                    own_lower_proven: eval::LeafClosureProof::Unproved,
+                    objective_approx: 1.0,
+                    cancel: None,
+                },
+                &pure_primals,
+                &pure_trail,
+                &mut pure_lp,
+                None,
+                &mut alloc,
+                &mut clk,
+            )
+            .unwrap();
+            let dt_pure = clk.spent_sub_ticks().saturating_sub(t0);
+            assert!(
+                matches!(
+                    disp_dom,
+                    eval::IntegralNodeDisposition::CutoffRejected { .. }
+                ),
+                "n={n}: expected CutoffRejected, got {disp_dom:?}"
+            );
+            assert_eq!(pure_lp.counters().solves, solves_dom_before);
+            pure_dom_ticks.push(dt_pure);
+
+            // Part 2: Mixed-integer model (`half` integer + `half` continuous variables).
+            let half = n / 2;
+            let mut mb_mix = builder::Builder::new();
+            let mut int_cols = Vec::with_capacity(half);
+            let mut cont_cols = Vec::with_capacity(half);
+            for _ in 0..half {
+                int_cols.push(
+                    mb_mix
+                        .add_column(
+                            column::Column::bounded(0, 1, column::Integrality::Integer).unwrap(),
+                        )
+                        .unwrap(),
+                );
+            }
+            for _ in 0..half {
+                cont_cols.push(
+                    mb_mix
+                        .add_column(
+                            column::Column::bounded(1, 3, column::Integrality::Continuous).unwrap(),
+                        )
+                        .unwrap(),
+                );
+            }
+            let int_sum: Vec<(column::Id, i64)> = int_cols.iter().map(|&c| (c, 1)).collect();
+            mb_mix
+                .add_linear_domain(
+                    int_sum,
+                    domain::Range::AtLeast(1),
+                    constraint::Origin::Model(constraint::Tag::new(0)),
+                )
+                .unwrap();
+            let Some(&i0) = int_cols.first() else {
+                panic!("missing int col");
+            };
+            let Some(&c0) = cont_cols.first() else {
+                panic!("missing cont col");
+            };
+            mb_mix
+                .add_linear_domain(
+                    vec![(i0, 1), (c0, 1)],
+                    domain::Range::AtLeast(2),
+                    constraint::Origin::Model(constraint::Tag::new(1)),
+                )
+                .unwrap();
+            let mut mix_obj: Vec<(column::Id, i64)> =
+                int_cols.iter().map(|&c| (c, 5_i64)).collect();
+            mix_obj.extend(cont_cols.iter().map(|&c| (c, 1_i64)));
+            mb_mix
+                .add_level(
+                    objective::Sense::Minimize,
+                    mix_obj,
+                    0_i64,
+                    objective::HoldRule::exact(),
+                )
+                .unwrap();
+            let mix_prob = Arc::new(mb_mix.build().unwrap());
+            let mix_bundle = state::ProblemBundle::unreduced(Arc::clone(&mix_prob)).unwrap();
+            let mix_ctx = state::LevelContext::new(mix_bundle, 0, None);
+            let mut mix_lp =
+                session::LpSession::from_kernel_model(&mix_ctx.problems.kernel_model, lp_pol)
+                    .unwrap();
+            let mix_primals = match mix_lp
+                .solve(session::LpRequest::from_policy(&lp_pol), None, &mut clk)
+                .unwrap()
+            {
+                session::LpOutcome::Optimal { primal, .. } => primal,
+                other => panic!("n={n}: expected optimal mixed LP, got {other:?}"),
+            };
+            let mix_node = store::StoredNode::root(space_node::NodeId::new(0, 2), 0);
+            let mix_trail = trail::BranchTrail::from_problem(&mix_prob).unwrap();
+
+            // Improving mixed-int node accepts exact rational incumbent cleanly.
+            let mix_acc = eval::evaluate_integral_node(
+                eval::IntegralNodeRequest {
+                    ctx: &mix_ctx,
+                    node: &mix_node,
+                    lp_policy: lp_pol,
+                    incumbent_bound: None,
+                    incumbent_rank: None,
+                    held_limits: &[],
+                    node_lower: None,
+                    own_lower_proven: eval::LeafClosureProof::Unproved,
+                    objective_approx: (5 + half) as f64,
+                    cancel: None,
+                },
+                &mix_primals,
+                &mix_trail,
+                &mut mix_lp,
+                None,
+                &mut alloc,
+                &mut clk,
+            )
+            .unwrap();
+            assert!(
+                matches!(
+                    mix_acc,
+                    eval::IntegralNodeDisposition::Accepted { incumbent, .. }
+                        if incumbent.exact_proven
+                ),
+                "n={n}: expected Accepted mixed incumbent"
+            );
+
+            // Dominated via partial integer+box objective gate makes 0 calls to completion LP.
+            let mix_bound = number::Rational::from(i128::try_from(4 + half).unwrap_or(0));
+            let mix_solves_before = mix_lp.counters().solves;
+            let mix_pivots_before = mix_lp.counters().pivots;
+            let t_mix = clk.spent_sub_ticks();
+            let mix_dom = eval::evaluate_integral_node(
+                eval::IntegralNodeRequest {
+                    ctx: &mix_ctx,
+                    node: &mix_node,
+                    lp_policy: lp_pol,
+                    incumbent_bound: Some(&mix_bound),
+                    incumbent_rank: None,
+                    held_limits: &[],
+                    node_lower: None,
+                    own_lower_proven: eval::LeafClosureProof::Unproved,
+                    objective_approx: (5 + half) as f64,
+                    cancel: None,
+                },
+                &mix_primals,
+                &mix_trail,
+                &mut mix_lp,
+                None,
+                &mut alloc,
+                &mut clk,
+            )
+            .unwrap();
+            let dt_mix = clk.spent_sub_ticks().saturating_sub(t_mix);
+            assert!(
+                matches!(
+                    mix_dom,
+                    eval::IntegralNodeDisposition::CutoffRejected { .. }
+                ),
+                "n={n}: expected partial-bound CutoffRejected, got {mix_dom:?}"
+            );
+            assert_eq!(mix_lp.counters().solves, mix_solves_before);
+            assert_eq!(mix_lp.counters().pivots, mix_pivots_before);
+            mixed_dom_ticks.push(dt_mix);
+
+            // Direct working completion with `CompletionCutoff` exits early as cutoff-dominated.
+            let fixed: Vec<(column::Id, i64)> = int_cols
+                .iter()
+                .map(|&id| {
+                    let v = mix_primals
+                        .get(id.slot())
+                        .copied()
+                        .map_or(0, |x| x.round() as i64);
+                    (id, v)
+                })
+                .collect();
+            let cut = completion::CompletionCutoff {
+                lp_cutoff: mix_ctx.objective.safe_lp_cutoff(&mix_prob, &mix_bound),
+                canonical_bound: &mix_bound,
+                offset: mix_ctx.objective.offset,
+                ties_prune: true,
+            };
+            let done = completion::complete_on_working_lp_with_cutoff(
+                &mut mix_lp,
+                &mix_ctx.problems.kernel_model,
+                &fixed,
+                completion::WorkingCompletionOptions {
+                    work: lp_pol.node_work_cap,
+                    warm: None,
+                    cutoff: Some(&cut),
+                },
+                None,
+                &mut clk,
+            )
+            .unwrap();
+            assert!(done.cutoff_dominated, "n={n}: expected cutoff_dominated");
+        }
+
+        for pair in pure_dom_ticks.windows(2) {
+            if let (Some(&a), Some(&b)) = (pair.first(), pair.get(1)) {
+                assert!(b >= a, "pure_dom_ticks must grow monotonically: {a} -> {b}");
+            }
+        }
+        for pair in mixed_dom_ticks.windows(2) {
+            if let (Some(&a), Some(&b)) = (pair.first(), pair.get(1)) {
+                assert!(
+                    b >= a,
+                    "mixed_dom_ticks must grow monotonically: {a} -> {b}"
+                );
+            }
         }
     }
 }

@@ -197,12 +197,22 @@ impl Residual {
     }
 }
 
+/// Reason [`Check::Every`] became active so fresh zero-update factorisations avoid paying
+/// repeated verification cost unless triggered by residual failure or drift exhaustion.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum CheckTrigger {
+    #[default]
+    FreshOrLoad,
+    ResidualOrDrift,
+}
+
 /// How far the iterate can be trusted without recomputing it, and what that makes the current solve
 /// check. The check is fixed when a solve begins, from the standing it begins with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Trust {
     standing: Standing,
     check: Check,
+    trigger: CheckTrigger,
     limit: u32,
 }
 
@@ -211,6 +221,7 @@ impl Trust {
         Trust {
             standing: Standing::Unverified,
             check: Check::Every,
+            trigger: CheckTrigger::FreshOrLoad,
             limit,
         }
     }
@@ -224,10 +235,17 @@ impl Trust {
             Standing::Verified(_) => Check::Guarded,
             Standing::Unverified | Standing::Priced => Check::Every,
         };
+        if self.check == Check::Guarded && self.standing.due(self.limit) {
+            self.trigger = CheckTrigger::ResidualOrDrift;
+        }
     }
 
     pub(crate) fn check(&self) -> Check {
         self.check
+    }
+
+    pub(crate) fn trigger(&self) -> CheckTrigger {
+        self.trigger
     }
 
     pub(crate) fn priced(&mut self) {
@@ -248,18 +266,37 @@ impl Trust {
     /// An incremental update of `x`, `y` or `d`: a pivot, or `x_B` following moved bounds.
     pub(crate) fn updated(&mut self) {
         self.standing = self.standing.updated();
+        if self.standing.due(self.limit) && matches!(self.standing, Standing::Verified(_)) {
+            self.trigger = CheckTrigger::ResidualOrDrift;
+        }
     }
 
     pub(crate) fn distrust(&mut self) {
         self.standing = Standing::Unverified;
     }
 
+    pub(crate) fn distrust_for_load(&mut self) {
+        self.standing = Standing::Unverified;
+        self.trigger = CheckTrigger::FreshOrLoad;
+    }
+
+    pub(crate) fn distrust_from_trouble(&mut self) {
+        self.standing = Standing::Unverified;
+        self.trigger = CheckTrigger::ResidualOrDrift;
+    }
+
     pub(crate) fn verified(&mut self, verified: basis::Verified) {
-        self.standing = match verified {
-            basis::Verified::Trusted(_) => Standing::Verified(Drift::NONE),
-            basis::Verified::Carried => self.standing,
-            basis::Verified::Trouble(_) | basis::Verified::Cancelled => Standing::Unverified,
-        };
+        match verified {
+            basis::Verified::Trusted(_) => {
+                self.standing = Standing::Verified(Drift::NONE);
+                self.trigger = CheckTrigger::FreshOrLoad;
+            }
+            basis::Verified::Carried => {}
+            basis::Verified::Trouble(_) | basis::Verified::Cancelled => {
+                self.standing = Standing::Unverified;
+                self.trigger = CheckTrigger::ResidualOrDrift;
+            }
+        }
     }
 }
 

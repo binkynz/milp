@@ -79,6 +79,27 @@ impl DynamicRowId {
     }
 }
 
+/// Controls whether basis capture clones pricing edge weights (`Include`) or stores only
+/// compact partition statuses (`Omit`) to avoid weight-vector cloning during immediate dives.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CaptureWeights {
+    /// Omit pricing edge-weight cloning and retain only basis partition statuses.
+    Omit,
+    /// Include full pricing edge-weight cloning alongside basis partition statuses.
+    #[default]
+    Include,
+}
+
+impl From<policy::Switch> for CaptureWeights {
+    fn from(value: policy::Switch) -> Self {
+        match value {
+            policy::Switch::On => Self::Include,
+            policy::Switch::Off => Self::Omit,
+        }
+    }
+}
+
 /// Compact basis partition and optional crossover pricing snapshot.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq)]
@@ -94,20 +115,20 @@ pub struct BasisState {
 impl BasisState {
     /// Captures the current basis snapshot from `session`, leaving crossover capture off.
     #[must_use]
-    pub fn capture(session: &simplex_session::Session, keep_weights: policy::Switch) -> Self {
-        Self::capture_with_crossover(session, keep_weights, policy::Switch::Off)
+    pub fn capture(session: &simplex_session::Session, capture_weights: CaptureWeights) -> Self {
+        Self::capture_with_crossover(session, capture_weights, policy::Switch::Off)
     }
 
     /// Captures the current basis snapshot and optionally the crossover snapshot from `session`.
     #[must_use]
     pub fn capture_with_crossover(
         session: &simplex_session::Session,
-        keep_weights: policy::Switch,
+        capture_weights: CaptureWeights,
         capture_crossover: policy::Switch,
     ) -> Self {
-        let weights = match keep_weights {
-            policy::Switch::On => simplex_snapshot::Weights::Keep,
-            policy::Switch::Off => simplex_snapshot::Weights::Drop,
+        let weights = match capture_weights {
+            CaptureWeights::Include => simplex_snapshot::Weights::Keep,
+            CaptureWeights::Omit => simplex_snapshot::Weights::Drop,
         };
         let crossover = capture_crossover
             .is_on()
@@ -692,30 +713,30 @@ mod tests {
             lp1.solve(req, None, &mut clk).unwrap(),
             session::LpOutcome::Optimal { .. }
         ));
-        let cut_basis = lp1.capture_basis(policy::Switch::On);
+        let cut_basis = lp1.capture_basis(basis::CaptureWeights::Include);
 
         // Adapting cut-carrying basis onto base session preserves weights and skips reweighing.
         let before_updates = lp2.counters().touched.linear.update;
         lp2.load_basis_or_adapt(&cut_basis).unwrap();
         assert_eq!(lp2.counters().touched.linear.update, before_updates);
-        let loaded_on_base = lp2.capture_basis(policy::Switch::On);
+        let loaded_on_base = lp2.capture_basis(basis::CaptureWeights::Include);
         assert_eq!(loaded_on_base.footprint().1, 1);
 
         assert!(matches!(
             lp2.solve(req, None, &mut clk).unwrap(),
             session::LpOutcome::Optimal { .. }
         ));
-        let base_basis = lp2.capture_basis(policy::Switch::On);
+        let base_basis = lp2.capture_basis(basis::CaptureWeights::Include);
 
         // Adapting base basis onto cut-augmented session also preserves weights without reweighing.
         let before_updates_1 = lp1.counters().touched.linear.update;
         lp1.load_basis_or_adapt(&base_basis).unwrap();
         assert_eq!(lp1.counters().touched.linear.update, before_updates_1);
-        let loaded_on_cut = lp1.capture_basis(policy::Switch::On);
+        let loaded_on_cut = lp1.capture_basis(basis::CaptureWeights::Include);
         assert_eq!(loaded_on_cut.footprint().1, 2);
 
-        // Dropping weights via Switch::Off omits retained weights cleanly.
-        let dropped = lp1.capture_basis(policy::Switch::Off);
+        // Dropping weights via CaptureWeights::Omit omits retained weights cleanly.
+        let dropped = lp1.capture_basis(basis::CaptureWeights::Omit);
         assert!(dropped.crossover.is_none());
         assert_eq!(dropped.footprint().1, 0);
         assert!(cut_basis.ptr_eq(&cut_basis.clone()));
@@ -731,7 +752,7 @@ mod tests {
         ));
         let with_cross = basis::BasisState::capture_with_crossover(
             &fresh_sess,
-            policy::Switch::Off,
+            basis::CaptureWeights::Omit,
             policy::Switch::On,
         );
         assert!(with_cross.crossover.is_some());
@@ -764,7 +785,7 @@ mod tests {
 
         let lp_pol = policy::LpBridgePolicy::default();
         let mut lp = session::LpSession::from_problem(&prob, lp_pol).unwrap();
-        let base = lp.capture_basis(policy::Switch::Off);
+        let base = lp.capture_basis(basis::CaptureWeights::Omit);
         assert_eq!(base.rows(), 1);
         assert_eq!(base.footprint().1, 0);
         assert!(base.cut_refs.is_empty());
@@ -775,7 +796,7 @@ mod tests {
                 (&[(x0, 2), (x1, 1)], domain::Range::AtLeast(4)),
             ])
             .unwrap();
-        let after = lp.capture_basis(policy::Switch::Off);
+        let after = lp.capture_basis(basis::CaptureWeights::Omit);
         assert_eq!(after.rows(), 3);
         assert_eq!(after.footprint().1, 0);
     }
@@ -837,7 +858,7 @@ mod tests {
             lp1.solve(req, None, &mut clk).unwrap(),
             session::LpOutcome::Optimal { .. }
         ));
-        let basis1 = lp1.capture_basis(policy::Switch::On);
+        let basis1 = lp1.capture_basis(basis::CaptureWeights::Include);
         assert_eq!(basis1.rows(), 4);
         assert_eq!(basis1.cut_refs.as_ref(), &[Some(rref_a), Some(rref_b)]);
         assert_eq!(
@@ -863,7 +884,7 @@ mod tests {
 
         assert!(lp2.load_basis(&basis1).is_err());
         lp2.load_basis_or_adapt(&basis1).unwrap();
-        let adapted = lp2.capture_basis(policy::Switch::On);
+        let adapted = lp2.capture_basis(basis::CaptureWeights::Include);
         assert_eq!(
             adapted.column_basis_status(lp2.lowered(), x0),
             Some(basis::BasisStatus::Basic)
@@ -887,7 +908,7 @@ mod tests {
         // When target has fewer rows, excess basics evict inequality rows before structural columns.
         let mut lp3 = session::LpSession::from_problem(&prob, lp_pol).unwrap();
         lp3.load_basis_or_adapt(&basis1).unwrap();
-        let shrunk = lp3.capture_basis(policy::Switch::On);
+        let shrunk = lp3.capture_basis(basis::CaptureWeights::Include);
         assert_eq!(
             shrunk.column_basis_status(lp3.lowered(), x0),
             Some(basis::BasisStatus::Basic)

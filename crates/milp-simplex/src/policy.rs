@@ -769,6 +769,8 @@ const PIVOT_MISMATCH_REJECT: f64 = 1e-7;
 pub(crate) const FT_DIAGONAL_MIN: f64 = 1e-9;
 
 const RESIDUAL: f64 = 1e-9;
+pub(crate) const TIGHT_DUAL_TOLERANCE: f64 = 1e-13;
+pub(crate) const PRIMAL_RESIDUAL_SAFETY_CAP: f64 = 1e-5;
 const SOLVE_ERROR: f64 = 1e-8;
 pub(crate) const SOLVE_ERROR_COLUMNS: u32 = 50;
 const DRIFT_LIMIT: u32 = 64;

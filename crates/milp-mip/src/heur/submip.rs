@@ -1691,7 +1691,7 @@ pub(crate) fn run_submip_with_extras(
                     None
                 } else {
                     if sibling_basis.is_none() && lp_optimal {
-                        sibling_basis = Some(lp.capture_basis(policy::Switch::On));
+                        sibling_basis = Some(lp.capture_basis(basis::CaptureWeights::Include));
                     }
                     sibling_basis.clone()
                 };

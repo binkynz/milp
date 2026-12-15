@@ -103,15 +103,17 @@ impl Acceptance {
         if self.rounds < self.limit && basis.trust().accept() == maintenance::Accept::Carry {
             if basis.test_factor(state, scaling)? == maintenance::Residual::Within {
                 return self.carry(
-                    &mut basis,
-                    &mut step.perturbation,
-                    state,
-                    scaling,
-                    counters,
+                    CarryContext {
+                        basis: &mut basis,
+                        perturbation: &mut step.perturbation,
+                        state,
+                        scaling,
+                        counters,
+                    },
                     allowance,
                 );
             }
-            basis.distrust();
+            basis.distrust_from_trouble();
         }
         let reason = factor_policy::Reason::PossiblyOptimal;
 
@@ -196,13 +198,16 @@ impl Acceptance {
     // solve, and a row left infeasible sends the solve back to the dual simplex.
     fn carry(
         &mut self,
-        basis: &mut dual_basis::DualBasis<'_>,
-        perturbation: &mut perturbation::Perturbation,
-        state: &mut state::State,
-        scaling: &scale::Scaling,
-        counters: &mut counter::Counters,
+        ctx: CarryContext<'_, '_>,
         allowance: domain::Allowance,
     ) -> Result<Verdict, session::InvariantError> {
+        let CarryContext {
+            basis,
+            perturbation,
+            state,
+            scaling,
+            counters,
+        } = ctx;
         counters.carried();
         let crossed = state.crossed(basis.tolerances().numerical.feasibility.dual)?;
         let altered = state.costs().altered();
@@ -250,6 +255,14 @@ impl Acceptance {
             Verdict::Continue
         }
     }
+}
+
+struct CarryContext<'a, 'b> {
+    basis: &'a mut dual_basis::DualBasis<'b>,
+    perturbation: &'a mut perturbation::Perturbation,
+    state: &'a mut state::State,
+    scaling: &'a scale::Scaling,
+    counters: &'a mut counter::Counters,
 }
 
 // Which way an acceptance reached its optimum: by recomputing y and d under unaltered costs, by

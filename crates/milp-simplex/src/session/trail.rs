@@ -139,6 +139,10 @@ impl Trail {
         mark.engine() == self.engine
     }
 
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
     // True when nothing has been pushed since the mark, or everything since has been undone.
     pub(crate) fn at(&self, mark: Mark) -> bool {
         self.length(mark) == Ok(self.entries.len())

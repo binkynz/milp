@@ -115,7 +115,7 @@ fn first_rebuild(
     cost: u64,
     growth: usize,
 ) -> Option<(u32, crate::factor::policy::Reason)> {
-    let mut policy = factor_policy::Policy::new(trigger, 100);
+    let mut policy = factor_policy::Policy::new(trigger, 4_800);
     policy.restart(1_000, cost);
     for update in 1..=1_000_u32 {
         for _ in 0..4 {
@@ -165,7 +165,7 @@ fn the_amortised_trigger_rebuilds_where_the_work_per_update_is_lowest() {
     assert_eq!(
         first_rebuild(policy::RefactorTrigger::Amortised, 1_000, 0),
         Some((
-            policy::RefactorTrigger::UpdateLimit.limit(0),
+            policy::RefactorTrigger::Amortised.limit(4_800),
             crate::factor::policy::Reason::UpdateLimit
         ))
     );
@@ -173,7 +173,7 @@ fn the_amortised_trigger_rebuilds_where_the_work_per_update_is_lowest() {
     assert_eq!(
         first_rebuild(policy::RefactorTrigger::Amortised, 10_000_000_000, 1),
         Some((
-            policy::RefactorTrigger::UpdateLimit.limit(0),
+            policy::RefactorTrigger::Amortised.limit(4_800),
             crate::factor::policy::Reason::UpdateLimit
         ))
     );
@@ -1233,7 +1233,7 @@ fn update_without_a_kept_spike_is_an_invariant_error() {
             route::Purpose::Primal,
         )
         .unwrap();
-    assert!(factor.update(slot::Position::from_slot(0)).is_err());
+    assert!(factor.update(slot::Position::from_slot(0),).is_err());
 }
 
 #[test]
@@ -1251,7 +1251,7 @@ fn small_diagonal_asks_for_a_rebuild() {
             route::Purpose::Entering,
         )
         .unwrap();
-    assert_eq!(factor.update(slot::Position::from_slot(0)).unwrap(), None);
+    assert_eq!(factor.update(slot::Position::from_slot(0),).unwrap(), None);
 
     factor
         .ftran(
@@ -1261,7 +1261,7 @@ fn small_diagonal_asks_for_a_rebuild() {
         )
         .unwrap();
     assert_eq!(
-        factor.update(slot::Position::from_slot(1)).unwrap(),
+        factor.update(slot::Position::from_slot(1),).unwrap(),
         Some(crate::factor::policy::Reason::SmallDiagonal)
     );
 }
@@ -1352,7 +1352,7 @@ fn small_diagonal_is_relative_to_the_spike() {
                 route::Purpose::Entering,
             )
             .unwrap();
-        assert_eq!(factor.update(slot::Position::from_slot(0)).unwrap(), None);
+        assert_eq!(factor.update(slot::Position::from_slot(0),).unwrap(), None);
 
         factor
             .ftran(
@@ -1396,7 +1396,7 @@ fn update_limit_asks_for_a_rebuild() {
         let expected = (update == policy::RefactorTrigger::UpdateLimit.limit(0))
             .then_some(crate::factor::policy::Reason::UpdateLimit);
         assert_eq!(
-            factor.update(slot::Position::from_slot(0)).unwrap(),
+            factor.update(slot::Position::from_slot(0),).unwrap(),
             expected,
             "update {update}"
         );
@@ -2245,5 +2245,63 @@ fn upper_btran_dense_drops_subtolerance_and_negative_zero_consistently() {
     assert_eq!(
         out_dense.value(slot::Row::from_slot(0)).unwrap().to_bits(),
         0.0_f64.to_bits()
+    );
+}
+
+#[test]
+fn factor_policy_amortised_warmup_continuity() {
+    let sizes = [8_u32, 25, 100, 300];
+
+    // 1. Across synthetic basis sizes m in {8, 25, 100, 300}, amortized trigger respects the
+    //    UPDATE_LIMIT_MIN floor (naturally clamped by hard_cap) with no discontinuities at
+    //    m = 24 or m = 100.
+    for hard_cap in [8_u32, 100_u32] {
+        let mut prev_trigger: Option<u32> = None;
+        for m in sizes {
+            let mut pol = factor_policy::Policy::new(policy::RefactorTrigger::Amortised, m);
+            pol.begin(m);
+            if hard_cap < pol.limit() {
+                pol.force_limit(hard_cap);
+            }
+            let lu_cost = 350_u64;
+            let growth = 20_usize;
+            pol.restart(1_000, lu_cost);
+            let mut triggered_at = None;
+            for update in 1..=pol.limit() {
+                for _ in 0..4 {
+                    pol.solved(1_000 + growth * (update as usize - 1));
+                }
+                if let Some(reason) = pol.updated(1.0, 1.0, 1_000) {
+                    triggered_at = Some((update, reason));
+                    break;
+                }
+            }
+            let (update, reason) = triggered_at.expect("expected trigger within limit");
+            assert_eq!(update, policy::UPDATE_LIMIT_MIN.min(hard_cap));
+            if hard_cap < policy::UPDATE_LIMIT_MIN {
+                assert_eq!(reason, factor_policy::Reason::UpdateLimit);
+            }
+            if let Some(prev) = prev_trigger {
+                assert_eq!(update, prev, "no discontinuity across m={m}");
+            }
+            prev_trigger = Some(update);
+        }
+    }
+
+    // 2. Safety triggers (SmallDiagonal, FillGrowth > 2.0) never get skipped before warmup floor.
+    let mut diag_pol = factor_policy::Policy::new(policy::RefactorTrigger::Amortised, 100);
+    diag_pol.begin(100);
+    diag_pol.restart(1_000, 10_000);
+    assert_eq!(
+        diag_pol.updated(1e-12, 1.0, 1_000),
+        Some(factor_policy::Reason::SmallDiagonal)
+    );
+
+    let mut fill_pol = factor_policy::Policy::new(policy::RefactorTrigger::Amortised, 100);
+    fill_pol.begin(100);
+    fill_pol.restart(1_000, 10_000);
+    assert_eq!(
+        fill_pol.updated(1.0, 1.0, 2_001),
+        Some(factor_policy::Reason::FillGrowth)
     );
 }

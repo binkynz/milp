@@ -1305,6 +1305,7 @@ mod tests {
 
     use crate::heur::{adapter, scheduler, verify};
     use crate::kernel::{lp_cost, metrics, model, regime};
+    use crate::lp_bridge::basis;
     use crate::{heur, policy};
 
     #[test]
@@ -2616,7 +2617,7 @@ mod tests {
         clk: &mut clock::DetClock,
     ) -> u64 {
         let hold = live_lp.hold();
-        let basis = live_lp.capture_basis(policy::Switch::On);
+        let basis = live_lp.capture_basis(basis::CaptureWeights::Include);
         live_lp.load_basis(&basis).expect("load");
         live_lp.settle_owed(clk);
         let req = crate::lp_bridge::session::LpRequest::from_policy(&lp_pol)

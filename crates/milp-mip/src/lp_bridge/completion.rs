@@ -213,8 +213,44 @@ pub(crate) fn certify_lp_vertex_within(
     }
 }
 
+/// Optional cutoff target passed to [`complete_on_working_lp_with_cutoff`] so fixed-integer
+/// completion exits early when dual bounds prove no better solution exists in the subproblem.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CompletionCutoff<'a> {
+    /// Conservative integer cutoff on the un-offset active objective (`LpRequest::cutoff`).
+    pub(crate) lp_cutoff: Option<i64>,
+    /// Canonical objective upper bound (`incumbent_bound` with problem offset already applied).
+    pub(crate) canonical_bound: &'a number::Rational,
+    /// Constant problem objective offset added to raw LP safe bounds before comparison.
+    pub(crate) offset: i128,
+    /// True when exact ties at `canonical_bound` also dominate (last level with empty tie list).
+    pub(crate) ties_prune: bool,
+}
+
+impl CompletionCutoff<'_> {
+    #[must_use]
+    pub(crate) fn dominates_raw_lp_bound(&self, raw_lp_bound: &number::Rational) -> bool {
+        let shifted = raw_lp_bound.clone() + number::Rational::from(self.offset);
+        if shifted > *self.canonical_bound {
+            return true;
+        }
+        self.ties_prune && shifted == *self.canonical_bound
+    }
+}
+
+/// Configuration options for [`complete_on_working_lp_with_cutoff`].
+#[derive(Clone, Copy)]
+pub(crate) struct WorkingCompletionOptions<'a> {
+    /// Deterministic work cap for the restore-bounded completion frame.
+    pub(crate) work: policy::DetBudget,
+    /// Optional saved basis from an earlier budget-stopped completion attempt.
+    pub(crate) warm: Option<&'a basis::BasisState>,
+    /// Optional objective cutoff enabling early dominance pruning before vertex certification.
+    pub(crate) cutoff: Option<&'a CompletionCutoff<'a>>,
+}
+
 /// Result of a fixed-integer completion run on the working LP by
-/// [`complete_on_working_lp`].
+/// [`complete_on_working_lp`] or [`complete_on_working_lp_with_cutoff`].
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct WorkingCompletion {
     /// Exact completion verdict.
@@ -222,6 +258,19 @@ pub(crate) struct WorkingCompletion {
     /// Basis reached when the fixed-integer LP stopped on its work or pivot budget, so a later
     /// attempt resumes from it instead of restarting from the node basis.
     pub(crate) resume_basis: Option<basis::BasisState>,
+    /// True when the fixed-integer LP hit a safe objective cutoff or extracted a safe dual
+    /// lower bound already dominated by the caller's cutoff target before vertex certification.
+    pub(crate) cutoff_dominated: bool,
+}
+
+impl WorkingCompletion {
+    const fn undecided() -> Self {
+        Self {
+            status: CompletionStatus::Undecided,
+            resume_basis: None,
+            cutoff_dominated: false,
+        }
+    }
 }
 
 /// Completes the continuous columns for the integer assignment `fixed` on the existing working
@@ -251,20 +300,52 @@ pub(crate) fn complete_on_working_lp(
     cancel: Option<&AtomicBool>,
     clock: &mut clock::DetClock,
 ) -> Result<WorkingCompletion, session::SessionError> {
-    let undecided = WorkingCompletion {
-        status: CompletionStatus::Undecided,
-        resume_basis: None,
-    };
+    complete_on_working_lp_with_cutoff(
+        lp,
+        km,
+        fixed,
+        WorkingCompletionOptions {
+            work,
+            warm,
+            cutoff: None,
+        },
+        cancel,
+        clock,
+    )
+}
+
+/// Variant of [`complete_on_working_lp`] that accepts an optional [`CompletionCutoff`], exiting
+/// early with [`WorkingCompletion::cutoff_dominated`] before vertex certification when dual
+/// bounds prove the fixed-integer subproblem cannot beat the incumbent.
+pub(crate) fn complete_on_working_lp_with_cutoff(
+    lp: &mut session::LpSession,
+    km: &model::Model,
+    fixed: &[(problem::column::Id, i64)],
+    options: WorkingCompletionOptions<'_>,
+    cancel: Option<&AtomicBool>,
+    clock: &mut clock::DetClock,
+) -> Result<WorkingCompletion, session::SessionError> {
     if clock::CancelToken::flag_cancelled(cancel) {
-        return Ok(undecided);
+        return Ok(WorkingCompletion::undecided());
     }
-    let mut frame = clock.push_frame(work.as_cap());
+    let mut frame = clock.push_frame(options.work.as_cap());
     let clk = frame.clock_mut();
     let hold = lp.hold();
     let restore_sub = lp.restore_charge_sub_ticks(clk.weights());
     let mark = lp.mark();
     let saved_reduced_costs = lp.take_reduced_costs();
-    let attempt = fix_and_resolve(lp, km, fixed, warm, restore_sub, cancel, clk);
+    let attempt = fix_and_resolve(
+        lp,
+        km,
+        fixed,
+        FixResolveOptions {
+            warm: options.warm,
+            cutoff: options.cutoff,
+            restore_sub,
+        },
+        cancel,
+        clk,
+    );
 
     lp.undo(mark)?;
     lp.resume(&hold)?;
@@ -275,20 +356,21 @@ pub(crate) fn complete_on_working_lp(
     attempt
 }
 
+struct FixResolveOptions<'a> {
+    warm: Option<&'a basis::BasisState>,
+    cutoff: Option<&'a CompletionCutoff<'a>>,
+    restore_sub: u64,
+}
+
 fn fix_and_resolve(
     lp: &mut session::LpSession,
     km: &model::Model,
     fixed: &[(problem::column::Id, i64)],
-    warm: Option<&basis::BasisState>,
-    restore_sub: u64,
+    options: FixResolveOptions<'_>,
     cancel: Option<&AtomicBool>,
     clock: &mut clock::DetClock,
 ) -> Result<WorkingCompletion, session::SessionError> {
-    let undecided = WorkingCompletion {
-        status: CompletionStatus::Undecided,
-        resume_basis: None,
-    };
-    if let Some(state) = warm {
+    if let Some(state) = options.warm {
         // A stale or incompatible saved basis only costs warmth: the current basis stays loaded.
         let _ = lp.load_basis_or_adapt(state);
     }
@@ -298,12 +380,13 @@ fn fix_and_resolve(
     );
     for &(col, value) in fixed {
         let Some(live) = lp.column_bounds(col) else {
-            return Ok(undecided);
+            return Ok(WorkingCompletion::undecided());
         };
         if value < live.lower() || value > live.upper() {
             return Ok(WorkingCompletion {
                 status: CompletionStatus::Infeasible,
                 resume_basis: None,
+                cutoff_dominated: false,
             });
         }
         if live.lower() < value {
@@ -319,37 +402,61 @@ fn fix_and_resolve(
     let solve_sub = clock
         .frame_budget_remaining_sub_ticks()
         .unwrap_or(u64::MAX)
-        .saturating_sub(restore_sub);
+        .saturating_sub(options.restore_sub);
     let lp_policy = lp.policy();
+    let (bound_mode, lp_cutoff) = match options.cutoff {
+        Some(cutoff) => (policy::BoundEvalMode::Direct, cutoff.lp_cutoff),
+        None => (policy::BoundEvalMode::SteeringOnly, None),
+    };
     let request = session::LpRequest::from_policy(&lp_policy)
         .with_budget(
             lp_policy.max_node_pivots,
             policy::DetBudget::from_sub_ticks(solve_sub),
         )
-        .with_bound_mode(policy::BoundEvalMode::SteeringOnly)
+        .with_bound_mode(bound_mode)
+        .with_cutoff(lp_cutoff)
         .with_capture_primal(policy::Switch::Off);
     let outcome = {
         let mut solve_frame = clock.push_frame_sub_ticks(solve_sub);
         lp.solve(request, cancel, solve_frame.clock_mut())?
     };
     match outcome {
-        session::LpOutcome::Optimal { .. } => Ok(WorkingCompletion {
-            status: certify_lp_vertex(lp, km, cancel, clock),
+        session::LpOutcome::Cutoff { .. } => Ok(WorkingCompletion {
+            status: CompletionStatus::Undecided,
             resume_basis: None,
+            cutoff_dominated: true,
         }),
+        session::LpOutcome::Optimal { safe_bound, .. } => {
+            if let (Some(cutoff), Some(sb)) = (options.cutoff, safe_bound)
+                && cutoff.dominates_raw_lp_bound(&number::Rational::from_value(sb.value()))
+            {
+                return Ok(WorkingCompletion {
+                    status: CompletionStatus::Undecided,
+                    resume_basis: None,
+                    cutoff_dominated: true,
+                });
+            }
+            Ok(WorkingCompletion {
+                status: certify_lp_vertex(lp, km, cancel, clock),
+                resume_basis: None,
+                cutoff_dominated: false,
+            })
+        }
         session::LpOutcome::Infeasible { verified: true, .. } => Ok(WorkingCompletion {
             status: CompletionStatus::Infeasible,
             resume_basis: None,
+            cutoff_dominated: false,
         }),
         outcome @ session::LpOutcome::Unsolved { .. } if outcome.is_budget_pause() => {
             Ok(WorkingCompletion {
                 status: CompletionStatus::Undecided,
-                resume_basis: Some(lp.capture_basis(policy::Switch::On)),
+                resume_basis: Some(lp.capture_basis(basis::CaptureWeights::Include)),
+                cutoff_dominated: false,
             })
         }
-        session::LpOutcome::Infeasible { .. }
-        | session::LpOutcome::Cutoff { .. }
-        | session::LpOutcome::Unsolved { .. } => Ok(undecided),
+        session::LpOutcome::Infeasible { .. } | session::LpOutcome::Unsolved { .. } => {
+            Ok(WorkingCompletion::undecided())
+        }
     }
 }
 
@@ -1069,7 +1176,7 @@ pub fn settle_primary_or_adopt_aux(
             safe_bound,
             ..
         } => {
-            let b = primary.capture_basis(policy::Switch::On);
+            let b = primary.capture_basis(basis::CaptureWeights::Include);
             Ok(SettleDecision::PrimaryOptimal {
                 objective_approx,
                 safe_bound,
@@ -1879,7 +1986,7 @@ mod tests {
         let lp_pol = policy::LpBridgePolicy::default();
         let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
         let (km, mut lp) = solved_working_lp(&prob, lp_pol, &mut clk);
-        let node_basis = lp.capture_basis(policy::Switch::Off);
+        let node_basis = lp.capture_basis(basis::CaptureWeights::Omit);
 
         let fixed: Vec<(column::Id, i64)> = xs.iter().map(|&x| (x, 1)).collect();
         let spent_before = clk.spent_sub_ticks();
@@ -1917,7 +2024,7 @@ mod tests {
             assert_eq!((b.lower(), b.upper()), (0, 1));
         }
         assert_eq!(
-            lp.capture_basis(policy::Switch::Off).snapshot,
+            lp.capture_basis(basis::CaptureWeights::Omit).snapshot,
             node_basis.snapshot
         );
     }

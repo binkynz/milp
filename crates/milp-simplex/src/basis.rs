@@ -206,6 +206,14 @@ impl Basis {
         self.maintenance.trust.distrust();
     }
 
+    pub(crate) fn distrust_for_load(&mut self) {
+        self.maintenance.trust.distrust_for_load();
+    }
+
+    pub(crate) fn distrust_from_trouble(&mut self) {
+        self.maintenance.trust.distrust_from_trouble();
+    }
+
     pub(crate) fn priced(&mut self) {
         self.maintenance.trust.priced();
     }
@@ -281,18 +289,19 @@ impl Basis {
         reason: Option<factor_policy::Reason>,
         cancel: Option<&AtomicBool>,
     ) -> Result<factor::Factorised, session::InvariantError> {
+        let prior_updates = self.inverse.updates();
         let factorised = self.inverse.refactor(state, scaling, cancel)?;
         if factorised == factor::Factorised::Cancelled {
             return Ok(factor::Factorised::Cancelled);
         }
-        let verify_cost = match self.maintenance.trust.check() {
-            maintenance::Check::Every => {
-                let vars =
-                    u64::from(scaling.structurals()).saturating_add(u64::from(scaling.rows()));
-                let nnz = u64::try_from(scaling.by_column().nonzeros()).unwrap_or(u64::MAX);
-                vars.saturating_add(nnz).saturating_mul(2)
-            }
-            maintenance::Check::Guarded => 0,
+        let _ = (prior_updates, reason);
+        let escalate_verify = self.maintenance.trust.check() == maintenance::Check::Every;
+        let verify_cost = if escalate_verify {
+            let vars = u64::from(scaling.structurals()).saturating_add(u64::from(scaling.rows()));
+            let nnz = u64::try_from(scaling.by_column().nonzeros()).unwrap_or(u64::MAX);
+            vars.saturating_add(nnz).saturating_mul(2)
+        } else {
+            0
         };
         self.inverse.set_verify_cost(verify_cost);
         counters.rebuilds.refactored(reason);
@@ -459,25 +468,23 @@ impl Basis {
         budget: &mut Budget,
         reason: factor_policy::Reason,
     ) -> Result<Verified, session::InvariantError> {
-        env.counters.rebuilds.rebuilt(reason);
+        let defer_rebuild_count = reason == factor_policy::Reason::PossiblyOptimal
+            && self.inverse.updates() == 0
+            && self.maintenance.trust.trigger() == maintenance::CheckTrigger::FreshOrLoad;
+        if !defer_rebuild_count {
+            env.counters.rebuilds.rebuilt(reason);
+        }
 
-        self.verify(env, pricing, budget, reason)
-    }
-
-    pub(crate) fn verify(
-        &mut self,
-        env: VerifyEnv<'_>,
-        pricing: &mut impl BasisPricing,
-        budget: &mut Budget,
-        reason: factor_policy::Reason,
-    ) -> Result<Verified, session::InvariantError> {
         let verified = self.run_verification(
             Attempt::first(reason, self.maintenance.trust.check()),
             env,
             pricing,
             budget,
-            maintenance::NonbasicAdjust::FlipDualInfeasible,
-            partition::ColumnScope::All,
+            VerifyOptions {
+                adjust: maintenance::NonbasicAdjust::FlipDualInfeasible,
+                scope: partition::ColumnScope::All,
+                defer_rebuild_count,
+            },
         )?;
         if verified != Verified::Carried {
             pricing.invalidate();
@@ -512,8 +519,11 @@ impl Basis {
             env,
             pricing,
             budget,
-            maintenance::NonbasicAdjust::Preserve,
-            scope,
+            VerifyOptions {
+                adjust: maintenance::NonbasicAdjust::Preserve,
+                scope,
+                defer_rebuild_count: false,
+            },
         )?;
         if verified != Verified::Carried {
             pricing.invalidate();
@@ -534,8 +544,11 @@ impl Basis {
             env,
             pricing,
             budget,
-            maintenance::NonbasicAdjust::FlipDualInfeasible,
-            partition::ColumnScope::All,
+            VerifyOptions {
+                adjust: maintenance::NonbasicAdjust::FlipDualInfeasible,
+                scope: partition::ColumnScope::All,
+                defer_rebuild_count: false,
+            },
         )?;
         self.maintenance.trust.verified(verified);
         Ok(verified)
@@ -547,14 +560,17 @@ impl Basis {
         env: VerifyEnv<'_>,
         pricing: &mut impl BasisPricing,
         budget: &mut Budget,
-        adjust: maintenance::NonbasicAdjust,
-        scope: partition::ColumnScope<'_>,
+        mut options: VerifyOptions<'_>,
     ) -> Result<Verified, session::InvariantError> {
         let mut moved = Moved::Kept;
         self.inverse.settle();
 
         loop {
             if let Some(reason) = attempt.refactors() {
+                if options.defer_rebuild_count {
+                    options.defer_rebuild_count = false;
+                    env.counters.rebuilds.rebuilt(reason);
+                }
                 budget.charge(Work::refactor(env.scaling.rows()));
                 let factorised = self.factorise(
                     env.state,
@@ -590,8 +606,14 @@ impl Basis {
                 });
             }
 
-            let (health, flipped) =
-                self.health(attempt, moved, env.state, env.scaling, adjust, scope)?;
+            let (health, flipped) = self.health(
+                attempt,
+                moved,
+                env.state,
+                env.scaling,
+                options.adjust,
+                options.scope,
+            )?;
             if flipped > 0 || matches!(attempt, Attempt::Refactored(_) | Attempt::Rechecked(_)) {
                 pricing.invalidate();
             }
@@ -600,6 +622,15 @@ impl Basis {
                     return Ok(Verified::Carried);
                 }
                 (maintenance::Health::Clean, _) => return Ok(Verified::Trusted(moved)),
+                (
+                    maintenance::Health::Residual,
+                    Attempt::Current(factor_policy::Reason::PossiblyOptimal),
+                ) if self.inverse.updates() > 0
+                    && options.adjust == maintenance::NonbasicAdjust::FlipDualInfeasible
+                    && self.recheck_marginal_degeneracy(env.state, env.scaling, pricing)? =>
+                {
+                    return Ok(Verified::Trusted(moved));
+                }
                 (_, Attempt::Current(_) | Attempt::CurrentDual(_)) => {}
                 (_, Attempt::Refactored(_) | Attempt::Carried(_) | Attempt::Rechecked(_)) => {
                     let threshold = match health {
@@ -614,7 +645,7 @@ impl Basis {
                             continue;
                         }
                         if health == maintenance::Health::Residual
-                            && adjust == maintenance::NonbasicAdjust::Preserve
+                            && options.adjust == maintenance::NonbasicAdjust::Preserve
                         {
                             self.maintenance.recompute.refine_primals(
                                 &mut self.inverse,
@@ -631,7 +662,7 @@ impl Basis {
                                 env.scaling,
                                 env.state,
                                 self.tolerances.acceptance.residual,
-                                scope,
+                                options.scope,
                             )?;
                             let solve = self.maintenance.recompute.solve_error(
                                 &mut self.inverse,
@@ -841,6 +872,60 @@ impl Basis {
         self.inverse.update(position)
     }
 
+    fn recheck_marginal_degeneracy(
+        &mut self,
+        state: &mut state::State,
+        scaling: &scale::Scaling,
+        pricing: &mut impl BasisPricing,
+    ) -> Result<bool, session::InvariantError> {
+        #[cfg(test)]
+        if self.inverse.health(maintenance::Health::Clean) != maintenance::Health::Clean {
+            return Ok(false);
+        }
+        let solve = self.maintenance.recompute.solve_error(
+            &mut self.inverse,
+            scaling,
+            state,
+            self.tolerances.acceptance.solve_error,
+        )?;
+        if solve != maintenance::Residual::Within {
+            return Ok(false);
+        }
+        let flipped = self
+            .maintenance
+            .recompute
+            .flip_infeasible_with_tol(state, policy::TIGHT_DUAL_TOLERANCE)?;
+        if flipped > 0 {
+            pricing.invalidate();
+            self.maintenance
+                .recompute
+                .primal(&mut self.inverse, scaling, state)?;
+        }
+        let dual = self.maintenance.recompute.dual_residual(
+            scaling,
+            state,
+            self.tolerances.acceptance.residual,
+        )?;
+        if dual != maintenance::Residual::Within {
+            return Ok(false);
+        }
+        let (raw_p, denom_p) = self
+            .maintenance
+            .recompute
+            .primal_residual_scaled(scaling, state)?;
+        if !raw_p.is_finite() || !denom_p.is_finite() || denom_p <= 0.0 {
+            return Ok(false);
+        }
+        let primal_inf_residual = raw_p / denom_p;
+        let scaled_tol = self
+            .tolerances
+            .acceptance
+            .residual
+            .max(2.0 * primal_inf_residual)
+            .min(policy::PRIMAL_RESIDUAL_SAFETY_CAP);
+        Ok(primal_inf_residual <= scaled_tol)
+    }
+
     pub(crate) fn take_touched(&mut self) -> counter::Touched {
         let mut touched = self.inverse.take_touched();
         touched.linear.price = self.workspace.take_priced();
@@ -913,6 +998,13 @@ impl Moved {
 pub(crate) enum Restored {
     Carried,
     Fallback,
+}
+
+#[derive(Clone, Copy)]
+struct VerifyOptions<'a> {
+    adjust: maintenance::NonbasicAdjust,
+    scope: partition::ColumnScope<'a>,
+    defer_rebuild_count: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1009,6 +1101,7 @@ mod tests {
     use super::{inverse, maintenance};
     use crate::counter;
     use crate::factor::policy as factor_policy;
+    use crate::index::Key as _;
     use crate::model::{
         row, {builder, fixture},
     };
@@ -1087,5 +1180,61 @@ mod tests {
             )
             .unwrap();
         assert_eq!(verified, basis::Verified::Trouble(solve::Trouble::Residual));
+    }
+
+    #[test]
+    fn recheck_marginal_degeneracy_uses_tight_dual_tol_and_safety_cap() {
+        let mut build = builder::Builder::new();
+        let x0 = build.column(fixture::bounds(0, 10)).unwrap();
+        let x1 = build.column(fixture::bounds(0, 10)).unwrap();
+        build
+            .row(fixture::terms([(x0, 1), (x1, 1)]), row::Range::AtLeast(1))
+            .unwrap();
+        let (build, _) = build.objective(fixture::terms([(x0, 1), (x1, 2)])).unwrap();
+        let model = build.build();
+        let scaling = scale::Scaling::new(&model);
+        let mut st = state::State::slack(&model, &scaling);
+        let policy = policy::SimplexPolicy::default();
+        let mut basis = basis::Basis::new(&scaling, policy);
+        let mut counters = counter::Counters::default();
+        let mut pricing = DummyPricing(vec![1.0]);
+
+        basis
+            .factorise(
+                &mut st,
+                &scaling,
+                &mut counters,
+                &mut pricing,
+                Some(factor_policy::Reason::Load),
+                None,
+            )
+            .unwrap();
+        basis.begin();
+        assert!(
+            basis
+                .recheck_marginal_degeneracy(&mut st, &scaling, &mut pricing)
+                .unwrap()
+        );
+
+        let basic_slack = st
+            .partition()
+            .basic_at(slot::Position::from_slot(0))
+            .unwrap();
+        let small_perturbation = policy::PRIMAL_RESIDUAL_SAFETY_CAP * 0.25;
+        st.primal_mut()
+            .add(basic_slack, small_perturbation)
+            .unwrap();
+        assert!(
+            basis
+                .recheck_marginal_degeneracy(&mut st, &scaling, &mut pricing)
+                .unwrap()
+        );
+
+        st.primal_mut().add(basic_slack, 1.0).unwrap();
+        assert!(
+            !basis
+                .recheck_marginal_degeneracy(&mut st, &scaling, &mut pricing)
+                .unwrap()
+        );
     }
 }

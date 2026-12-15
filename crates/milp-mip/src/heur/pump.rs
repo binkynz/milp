@@ -167,7 +167,7 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
         let captured = req
             .warm_basis
             .is_none()
-            .then(|| live.capture_basis(policy::Switch::On));
+            .then(|| live.capture_basis(basis::CaptureWeights::Include));
         (engine, captured)
     } else {
         let engine = match req.lowered {

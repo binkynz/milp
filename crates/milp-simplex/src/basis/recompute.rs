@@ -341,6 +341,16 @@ impl Recompute {
         state: &state::State,
         tolerance: f64,
     ) -> Result<maintenance::Residual, session::InvariantError> {
+        let (residual, denom) = self.primal_residual_scaled(scaling, state)?;
+        Ok(maintenance::Residual::of(residual, tolerance * denom))
+    }
+
+    /// Returns `(‖[A −I] x‖∞, 1 + ‖x‖∞ · ‖A‖∞)` for normalized residual scaling.
+    pub(crate) fn primal_residual_scaled(
+        &mut self,
+        scaling: &scale::Scaling,
+        state: &state::State,
+    ) -> Result<(f64, f64), session::InvariantError> {
         self.pass_over(scaling, state);
         let largest = self.accumulate_full_residual(scaling, state, 1.0)?;
         let rows = scaling.rows() as usize;
@@ -351,9 +361,51 @@ impl Recompute {
             .take(rows)
             .fold(0.0, |residual, &value| Recompute::larger(residual, value));
         self.rows.clear();
+        Ok((residual, 1.0 + largest * scaling.largest()))
+    }
+
+    /// `‖c_B − Bᵀ y‖∞` against the scale of basic costs `c_B`.
+    pub(crate) fn dual_residual(
+        &mut self,
+        scaling: &scale::Scaling,
+        state: &state::State,
+        tolerance: f64,
+    ) -> Result<maintenance::Residual, session::InvariantError> {
+        let missing = session::InvariantError {
+            at: "recompute::dual_residual",
+        };
+        let rows = scaling.rows() as usize;
+        let structurals = scaling.structurals() as usize;
+        let by_col = scaling.by_column();
+        let y_slice = state.price().y().values();
+        if y_slice.len() < rows {
+            return Err(missing);
+        }
+
+        let mut residual = 0.0_f64;
+        let mut largest = 0.0_f64;
+        let mut basic_ops = 0_u64;
+        for (_, var) in state.partition().positions() {
+            let cost = state.costs().working(var)?;
+            largest = Recompute::larger(largest, cost);
+            let slot = var.slot();
+            let dot = if slot < structurals {
+                let line = u32::try_from(slot).map_err(|_| missing)?;
+                let (col_rows, col_vals) = by_col.line_slices(line).ok_or(missing)?;
+                basic_ops = basic_ops.saturating_add(col_rows.len() as u64 + 1);
+                dot_col_y(col_rows, col_vals, y_slice, missing)?
+            } else {
+                basic_ops = basic_ops.saturating_add(1);
+                -*y_slice
+                    .get(slot.saturating_sub(structurals))
+                    .ok_or(missing)?
+            };
+            residual = Recompute::larger(residual, cost - dot);
+        }
+        self.charge(counter::Pass::over(basic_ops));
         Ok(maintenance::Residual::of(
             residual,
-            tolerance * (1.0 + largest * scaling.largest()),
+            tolerance * (1.0 + largest),
         ))
     }
 
@@ -975,11 +1027,18 @@ impl Recompute {
         state: &mut state::State,
         tolerances: &policy::SimplexPolicy,
     ) -> Result<u32, session::InvariantError> {
+        self.flip_infeasible_with_tol(state, tolerances.numerical.feasibility.dual)
+    }
+
+    /// Moves every nonbasic whose `d` violates `dual_tolerance`; returns how many moved.
+    pub(crate) fn flip_infeasible_with_tol(
+        &mut self,
+        state: &mut state::State,
+        dual_tolerance: f64,
+    ) -> Result<u32, session::InvariantError> {
         self.charge(counter::Pass::over(u64::from(state.partition().vars())));
 
-        state
-            .placement()
-            .flip_infeasible(tolerances.numerical.feasibility.dual)
+        state.placement().flip_infeasible(dual_tolerance)
     }
 }
 

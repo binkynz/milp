@@ -1928,12 +1928,12 @@ fn sync_worker_pool_cuts_for_node(
     let needs_rebuild = delta.generation_mismatch_detected
         || slot.state.relaxation.lp.dynamic_cut_count() >= target_cut_cap.saturating_mul(2);
     if needs_rebuild {
-        let prev_basis = slot
-            .state
-            .relaxation
-            .lp
-            .primal_iterate()
-            .map(|_| slot.state.relaxation.lp.capture_basis(policy::Switch::On));
+        let prev_basis = slot.state.relaxation.lp.primal_iterate().map(|_| {
+            slot.state
+                .relaxation
+                .lp
+                .capture_basis(basis::CaptureWeights::Include)
+        });
         let mut fresh_lp =
             session::LpSession::from_lowered(Arc::clone(&slot.lowered), view.mip_policy.lp_bridge);
         fresh_lp.activate_objective(view.ctx.objective.active_slot)?;

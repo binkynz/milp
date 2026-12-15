@@ -59,7 +59,7 @@ impl dual::Dual {
             .check(state, scaling, tolerance, origin, retry_pass)?;
         if ruling == verification::Ruling::Recheck {
             self.telemetry.retried.rechecked();
-            basis.distrust();
+            basis.distrust_from_trouble();
         }
         Ok(ruling)
     }
