@@ -6,7 +6,7 @@
 //!   Weninger (2020). Presolve reductions in mixed integer programming. INFORMS
 //!   Journal on Computing 32(2):473-506.
 
-use std::{cmp::Ordering, collections::BTreeMap};
+use std::collections::BTreeMap;
 
 use milp_core::{clock, domain, problem, space};
 
@@ -536,10 +536,13 @@ fn dominator_headroom_ok(
     let (Some(inc_i), Some(inc_j)) = (ws.row_inc.get(c_i), ws.row_inc.get(c_j)) else {
         return Some(false);
     };
-    let mut p_i = 0_usize;
-    let mut p_j = 0_usize;
+    let shorter = if inc_i.len() <= inc_j.len() {
+        inc_i
+    } else {
+        inc_j
+    };
     let mut merge_work = 0_usize;
-    while p_i < inc_i.len() && p_j < inc_j.len() {
+    for &r_idx in shorter {
         merge_work = merge_work.saturating_add(1);
         if merge_work >= 16 {
             flush_dom_cand_work(&mut merge_work, clock);
@@ -547,51 +550,36 @@ fn dominator_headroom_ok(
                 return None;
             }
         }
-        let (Some(&r_i), Some(&r_j)) = (inc_i.get(p_i), inc_j.get(p_j)) else {
-            break;
+        let Some(row) = ws.rows.get(r_idx) else {
+            continue;
         };
-        match r_i.cmp(&r_j) {
-            Ordering::Less => {
-                p_i = p_i.saturating_add(1);
-            }
-            Ordering::Greater => {
-                p_j = p_j.saturating_add(1);
-            }
-            Ordering::Equal => {
-                p_i = p_i.saturating_add(1);
-                p_j = p_j.saturating_add(1);
-                let Some(row) = ws.rows.get(r_i) else {
-                    continue;
-                };
-                if !row.live {
-                    continue;
-                }
-                merge_work = merge_work.saturating_add(4);
-                let a_i = reduce::row_coeff(&row.terms, col_i);
-                let a_j = reduce::row_coeff(&row.terms, col_j);
-                if a_i == 0 || a_j == 0 {
-                    continue;
-                }
-                let ok = headroom_row_proves(
-                    ws,
-                    &HeadroomRowCtx {
-                        shift,
-                        r_idx: r_i,
-                        col_i,
-                        a_i,
-                        col_j,
-                        a_j,
-                        pair_integrality,
-                        target_sum,
-                    },
-                    row_span_cache,
-                    clock,
-                );
-                if ok {
-                    flush_dom_cand_work(&mut merge_work, clock);
-                    return Some(true);
-                }
-            }
+        if !row.live {
+            continue;
+        }
+        merge_work = merge_work.saturating_add(4);
+        let a_i = reduce::row_coeff(&row.terms, col_i);
+        let a_j = reduce::row_coeff(&row.terms, col_j);
+        if a_i == 0 || a_j == 0 {
+            continue;
+        }
+        let ok = headroom_row_proves(
+            ws,
+            &HeadroomRowCtx {
+                shift,
+                r_idx,
+                col_i,
+                a_i,
+                col_j,
+                a_j,
+                pair_integrality,
+                target_sum,
+            },
+            row_span_cache,
+            clock,
+        );
+        if ok {
+            flush_dom_cand_work(&mut merge_work, clock);
+            return Some(true);
         }
     }
     flush_dom_cand_work(&mut merge_work, clock);

@@ -2410,11 +2410,19 @@ fn replay_applies_column_dominated_and_implied_integer() {
     // RowScaled rounds `sy >= 1` and `sy <= 0`, which `confirm_contradiction` refutes).
     let mut pb_scale = problem::builder::Builder::new();
     let sy = pb_scale.add_continuous(0, 3).unwrap();
+    let sz = pb_scale.add_integer(0, 3).unwrap();
     let sc_ge = pb_scale
         .add_linear_domain(vec![(sy, 2)], domain::Range::AtLeast(1), model_origin(0))
         .unwrap();
     let sc_le = pb_scale
         .add_linear_domain(vec![(sy, 2)], domain::Range::AtMost(1), model_origin(1))
+        .unwrap();
+    pb_scale
+        .add_linear_domain(
+            vec![(sy, 2), (sz, -2)],
+            domain::Range::Equal(0),
+            model_origin(2),
+        )
         .unwrap();
     let so_id = pb_scale.objective(vec![(sy, 1)]).unwrap();
     pb_scale

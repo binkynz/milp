@@ -23,17 +23,14 @@ use crate::policy;
 pub(crate) use super::reduce_dominance::{DominanceScope, fix_dominated_cols_with_policy};
 pub(crate) use super::reduce_dual::dual_fix_with_policy;
 pub(super) use super::reduce_subst::{
-    LiveDegreeMemo, SubstitutionRecordKind, apply_formula_substitution_tracking,
+    LiveDegreeMemo, MAX_PIVOT_DENOM, MAX_SCALED_SUBSTITUTE_FILL, MAX_SUBSTITUTE_FILL,
+    SubstitutionRecordKind, apply_formula_substitution_tracking,
     apply_singleton_bound_substitution, build_formula, fold_continuous_inequalities, is_zero_cost,
     live_degree,
 };
 pub(super) use super::reduce_witness::{
     PivotRowIntegrality, has_incident_witnesses, pivot_implied_free_sides_from_rest_span,
 };
-
-pub(super) const MAX_SUBSTITUTE_FILL: i128 = 12;
-pub(super) const MAX_SCALED_SUBSTITUTE_FILL: i128 = 8;
-pub(super) const MAX_PIVOT_DENOM: i64 = 64;
 
 /// Runs Savelsbergh unit-span coefficient tightening on open linear constraints
 /// to fixpoint per row under `DetClock` and cancellation.
@@ -1997,5 +1994,52 @@ mod tests {
             assert!(ws.rows.get(shadow_idx).is_some_and(|r| r.live));
             assert!(ws.rows.get(promoted_idx).is_some_and(|r| r.live));
         }
+    }
+
+    #[test]
+    fn dominated_column_headroom_works_after_out_of_order_row_rewrite() {
+        let tag = |i| problem::constraint::Origin::Model(problem::constraint::Tag::new(i));
+        let mut b = problem::builder::Builder::new();
+        let x0 = b.add_integer(0, 4).expect("x0");
+        let x1 = b.add_integer(0, 4).expect("x1");
+        let z = b.add_integer(0, 4).expect("z");
+        // Row 0 initially omits x1; Row 1 mentions both x0 and x1 without headroom.
+        b.add_linear_domain(vec![(x0, 1)], domain::Range::AtMost(3), tag(0))
+            .expect("r0");
+        b.add_linear_domain(
+            vec![(x0, 1), (x1, 1), (z, 1)],
+            domain::Range::AtMost(10),
+            tag(1),
+        )
+        .expect("r1");
+        // Objective favors x0 (coeff 1) over x1 (coeff 2).
+        b.objective(vec![(x0, 1), (x1, 2), (z, 1)]).expect("obj");
+        let prob = b.build().expect("prob");
+
+        let mut clk = test_clock();
+        let mut ws = working::Working::from_problem(&prob, None, &mut clk).expect("ws");
+        // Rewrite row 0 to `x0 + x1 <= 2`, which proves headroom for x0 over x1 (`x0 + x1 <= 2 < 0 + 4`).
+        // Also reverse x1's row_inc manually to confirm dominator_headroom_ok does not assume sorted row_inc.
+        ws.replace_row_terms(0, vec![(0, 1), (1, 1)]);
+        if let Some(row0) = ws.rows.get_mut(0) {
+            row0.upper = Some(2);
+        }
+        if let Some(inc) = ws.row_inc.get_mut(x1.slot()) {
+            inc.reverse();
+        }
+
+        assert!(
+            reduce::fix_dominated_cols_with_policy(
+                &mut ws,
+                space::Acceptance::Every,
+                policy::Switch::Off,
+                reduce::DominanceScope::OpenAndBounded,
+                None,
+                &mut clk,
+            )
+            .expect("dominance"),
+            "x1 should be dominated and fixed to 0 even when row_inc order was reversed"
+        );
+        assert_eq!(ws.fixed_value(1), Some(0));
     }
 }

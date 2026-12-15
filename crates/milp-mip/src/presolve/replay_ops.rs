@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 
 use milp_core::{clock, domain, problem};
 
-use super::{math, record, reduce, replay, working};
+use super::{math, record, reduce, reduce_subst, reduce_witness, replay, working};
 
 /// Extracts minimal backward slice of causal record indices leading up to contradiction `c`.
 #[must_use]
@@ -513,21 +513,76 @@ fn try_apply_slack_fold(
     col_slot: u32,
     clock: &mut clock::DetClock,
 ) -> bool {
-    let side_rhs = ws.rows.get(r_idx).and_then(|r| {
+    let Some((a_piv, lower, upper)) = ws.rows.get(r_idx).and_then(|r| {
         if !is_open_linear_row(r) {
             return None;
         }
-        match (r.lower, r.upper) {
-            (None, Some(hi)) => Some(hi),
-            (Some(lo), None) => Some(lo),
-            _ => None,
-        }
-    });
-    let Some(formula) =
-        side_rhs.and_then(|rhs| build_row_formula_for_replay(ws, r_idx, col_slot, rhs, None))
-    else {
+        let &(_, a_piv) = r.terms.iter().find(|&&(s, c)| s == col_slot && c != 0)?;
+        Some((a_piv, r.lower, r.upper))
+    }) else {
         return false;
     };
+    let Some((rhs, dir)) = reduce_subst::fold_direction(a_piv, lower, upper) else {
+        return false;
+    };
+    let (_, all_nonneg, all_nonpos) = ws.column_cost_sign(col_slot);
+    let cost_ok = match dir {
+        reduce_subst::FoldDirection::Increase => all_nonpos,
+        reduce_subst::FoldDirection::Decrease => all_nonneg,
+    };
+    if !cost_ok {
+        return false;
+    }
+    let Some(inc) = ws.row_inc.get(col_slot as usize) else {
+        return false;
+    };
+    let mut other_rows = Vec::new();
+    for &other_idx in inc {
+        if other_idx == r_idx {
+            continue;
+        }
+        let Some(other_row) = ws.rows.get(other_idx) else {
+            continue;
+        };
+        if !other_row.live {
+            continue;
+        }
+        let other_coeff = reduce::row_coeff(&other_row.terms, col_slot);
+        if other_coeff == 0 {
+            continue;
+        }
+        if !is_open_linear_row(other_row)
+            || reduce_subst::row_blocks_fold(other_row, other_coeff, dir)
+        {
+            return false;
+        }
+        if !other_rows.contains(&other_idx) {
+            other_rows.push(other_idx);
+        }
+    }
+    let Some(formula) = build_row_formula_for_replay(ws, r_idx, col_slot, rhs, None) else {
+        return false;
+    };
+    let (Some(&bounds), Some(&open)) = (
+        ws.boxes.get(col_slot as usize),
+        ws.opens.get(col_slot as usize),
+    ) else {
+        return false;
+    };
+    let implied_free =
+        reduce_witness::is_implied_free_with_witness(ws, &formula, bounds, open, None)
+            || other_rows.iter().any(|&w_idx| {
+                reduce_witness::is_implied_free_with_witness(
+                    ws,
+                    &formula,
+                    bounds,
+                    open,
+                    ws.rows.get(w_idx),
+                )
+            });
+    if !implied_free {
+        return false;
+    }
     let mut ignored = Vec::new();
     matches!(
         reduce::apply_formula_substitution_tracking(

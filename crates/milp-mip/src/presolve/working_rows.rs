@@ -13,6 +13,16 @@ use milp_core::{clock, domain, problem};
 use super::{math, record, working};
 use crate::kernel;
 
+fn insert_row_inc(row_inc: &mut [Vec<usize>], slot: u32, r_idx: usize) {
+    if let Some(list) = row_inc.get_mut(slot as usize) {
+        if list.last().is_none_or(|&last| last < r_idx) {
+            list.push(r_idx);
+        } else if let Err(pos) = list.binary_search(&r_idx) {
+            list.insert(pos, r_idx);
+        }
+    }
+}
+
 impl working::Working {
     /// Appends a synthesized or promoted linear row and registers all column and row maps.
     pub fn push_linear_row(&mut self, row: working::WorkingRow) -> usize {
@@ -21,11 +31,7 @@ impl working::Working {
             self.live_nnz = self.live_nnz.saturating_add(row.terms.len());
         }
         for &(slot, _) in &row.terms {
-            if let Some(list) = self.row_inc.get_mut(slot as usize)
-                && list.last().copied() != Some(r_idx)
-            {
-                list.push(r_idx);
-            }
+            insert_row_inc(&mut self.row_inc, slot, r_idx);
         }
         if let Some(id) = row.orig_id {
             if let Some(slot) = self.orig_row_map.get_mut(id.slot()) {
@@ -43,7 +49,7 @@ impl working::Working {
         r_idx
     }
 
-    /// Replaces linear row terms in place while preserving append-only incidence links and exact `live_nnz`.
+    /// Replaces linear row terms in place while preserving sorted incidence links and exact `live_nnz`.
     pub fn replace_row_terms(&mut self, r_idx: usize, new_terms: Vec<(u32, i64)>) {
         let Some((was_live, old_len)) = self.rows.get_mut(r_idx).map(|r| {
             let old_len = r.terms.len();
@@ -61,11 +67,7 @@ impl working::Working {
         }
         if let Some(terms) = self.rows.get(r_idx).map(|r| &r.terms) {
             for &(slot, _) in terms {
-                if let Some(list) = self.row_inc.get_mut(slot as usize)
-                    && !list.contains(&r_idx)
-                {
-                    list.push(r_idx);
-                }
+                insert_row_inc(&mut self.row_inc, slot, r_idx);
             }
         }
         self.mark_row_dirty(r_idx);
@@ -720,4 +722,40 @@ pub fn canonicalize_terms(
     }
 
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::{clock, domain, problem};
+
+    use crate::presolve::working;
+
+    #[test]
+    fn replace_row_terms_keeps_row_inc_sorted() {
+        let mut b = problem::builder::Builder::new();
+        let x0 = b.add_integer(0, 5).expect("x0");
+        let x1 = b.add_integer(0, 5).expect("x1");
+        let origin = |i| problem::constraint::Origin::Model(problem::constraint::Tag::new(i));
+        b.add_linear_domain(vec![(x0, 1)], domain::Range::AtMost(5), origin(0))
+            .expect("r0");
+        b.add_linear_domain(vec![(x1, 1)], domain::Range::AtMost(5), origin(1))
+            .expect("r1");
+        b.add_linear_domain(vec![(x1, 2)], domain::Range::AtMost(6), origin(2))
+            .expect("r2");
+        b.objective(vec![(x0, 1), (x1, 1)]).expect("obj");
+        let prob = b.build().expect("prob");
+
+        let mut clk =
+            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform());
+        let mut ws = working::Working::from_problem(&prob, None, &mut clk).expect("ws");
+        assert_eq!(ws.row_inc.get(x1.slot()).cloned(), Some(vec![1, 2]));
+
+        // Replacing row 0 to include x1 must insert 0 in sorted position ahead of [1, 2].
+        ws.replace_row_terms(0, vec![(0, 1), (1, 1)]);
+        assert_eq!(ws.row_inc.get(x1.slot()).cloned(), Some(vec![0, 1, 2]));
+
+        // Replacing row 0 again with x1 must not duplicate 0.
+        ws.replace_row_terms(0, vec![(0, 1), (1, 2)]);
+        assert_eq!(ws.row_inc.get(x1.slot()).cloned(), Some(vec![0, 1, 2]));
+    }
 }

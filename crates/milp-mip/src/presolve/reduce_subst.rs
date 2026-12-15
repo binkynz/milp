@@ -25,7 +25,7 @@ pub(super) enum SubstitutionRecordKind {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum FoldDirection {
+pub(super) enum FoldDirection {
     Increase,
     Decrease,
 }
@@ -724,7 +724,7 @@ fn try_fold_continuous_slack(
     )
 }
 
-fn fold_direction(
+pub(super) fn fold_direction(
     coeff: i64,
     lower: Option<i128>,
     upper: Option<i128>,
@@ -750,7 +750,11 @@ fn fold_direction(
     }
 }
 
-fn row_blocks_fold(other: &working::WorkingRow, other_coeff: i64, dir: FoldDirection) -> bool {
+pub(super) fn row_blocks_fold(
+    other: &working::WorkingRow,
+    other_coeff: i64,
+    dir: FoldDirection,
+) -> bool {
     if other.guard == working::Guard::Protected || other.shadow_of_indicator.is_some() {
         return true;
     }

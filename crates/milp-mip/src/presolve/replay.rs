@@ -145,12 +145,8 @@ pub fn verify_replay(
                 at_zero,
                 at_one,
             } => {
-                let Ok(slot) = u32::try_from(column.slot()) else {
-                    return Err(ReplayError::InvalidRecord { index: idx });
-                };
-                let Ok(rep_slot) = u32::try_from(binary.slot()) else {
-                    return Err(ReplayError::InvalidRecord { index: idx });
-                };
+                let slot = parse_admitted_column_slot(&ws, *column, idx)?;
+                let rep_slot = parse_admitted_column_slot(&ws, *binary, idx)?;
                 if slot == rep_slot
                     || !ws.is_binary(rep_slot)
                     || *at_zero == *at_one
@@ -168,6 +164,16 @@ pub fn verify_replay(
                 }
                 let lo = (*at_zero).min(*at_one);
                 let hi = (*at_zero).max(*at_one);
+                let (Some(&col_box), Some(&col_open)) =
+                    (ws.boxes.get(slot as usize), ws.opens.get(slot as usize))
+                else {
+                    return Err(ReplayError::InvalidRecord { index: idx });
+                };
+                if (!col_open.lower_open && lo < col_box.lower())
+                    || (!col_open.upper_open && hi > col_box.upper())
+                {
+                    return Err(ReplayError::InvalidRecord { index: idx });
+                }
                 if ws.tighten_bound(slot, domain::Side::Lower, lo, record::Fixing::Probed, None)
                     == working::BoundUpdate::Infeasible
                     || ws.tighten_bound(slot, domain::Side::Upper, hi, record::Fixing::Probed, None)
@@ -390,7 +396,23 @@ pub fn verify_replay(
                 }
             }
             record::Record::ImpliedInteger { column } => {
-                let col_idx = column.slot();
+                let slot = parse_admitted_column_slot(&ws, *column, idx)?;
+                let col_idx = slot as usize;
+                if ws.eliminated.get(col_idx).copied() != Some(false)
+                    || !matches!(
+                        ws.kinds.get(col_idx),
+                        Some(problem::column::Integrality::Continuous)
+                    )
+                    || !ws.row_inc.get(col_idx).is_some_and(|inc| {
+                        inc.iter().any(|&r_idx| {
+                            ws.rows.get(r_idx).is_some_and(|row| {
+                                clean::implied_integer_candidate(&ws, row) == Some(slot)
+                            })
+                        })
+                    })
+                {
+                    return Err(ReplayError::InvalidRecord { index: idx });
+                }
                 if let Some(kind) = ws.kinds.get_mut(col_idx) {
                     *kind = problem::column::Integrality::Integer;
                     if let (Some(&b), Some(&o)) = (ws.boxes.get(col_idx), ws.opens.get(col_idx))
@@ -400,9 +422,7 @@ pub fn verify_replay(
                     {
                         ws.binary_dirty = true;
                     }
-                    if let Ok(slot) = u32::try_from(col_idx) {
-                        ws.mark_col_rows_dirty(slot);
-                    }
+                    ws.mark_col_rows_dirty(slot);
                 }
             }
             record::Record::IndicatorReduced { constraint } => {
@@ -1378,6 +1398,285 @@ mod tests {
                     Err(super::ReplayError::InvalidRecord { index: 0 })
                 ));
             }
+        }
+    }
+
+    #[test]
+    fn replay_rejects_out_of_box_probing_aggregated_and_unsound_slack_fold_and_invalid_implied_integer()
+     {
+        // 1. ProbingAggregated partial-overlap out-of-box endpoints on closed & half-open columns.
+        {
+            let mut b = problem::builder::Builder::new();
+            let z = b.add_binary().expect("z");
+            let x_closed = b.add_integer(2, 5).expect("x_closed");
+            let x_upper_only = b
+                .add_column(
+                    problem::column::Column::sided(
+                        problem::column::Side::Free,
+                        problem::column::Side::Finite(5),
+                        problem::column::Integrality::Integer,
+                    )
+                    .expect("x_upper_only_col"),
+                )
+                .expect("x_upper_only");
+            let x_lower_only = b
+                .add_column(
+                    problem::column::Column::sided(
+                        problem::column::Side::Finite(2),
+                        problem::column::Side::Free,
+                        problem::column::Integrality::Integer,
+                    )
+                    .expect("x_lower_only_col"),
+                )
+                .expect("x_lower_only");
+            b.add_linear_domain(
+                vec![(x_closed, 1), (x_upper_only, 1), (x_lower_only, 1), (z, 1)],
+                domain::Range::AtLeast(0),
+                origin(80),
+            )
+            .expect("r");
+            b.objective(vec![
+                (x_closed, 1),
+                (x_upper_only, 1),
+                (x_lower_only, 1),
+                (z, 1),
+            ])
+            .expect("obj");
+            let prob = b.build().expect("prob");
+
+            for (col, at_zero, at_one) in [
+                (x_closed, 0, 4),
+                (x_closed, 3, 6),
+                (x_upper_only, 0, 10),
+                (x_lower_only, 0, 4),
+            ] {
+                let mut clk = test_clock();
+                assert!(
+                    matches!(
+                        super::verify_replay(
+                            &prob,
+                            &[record::Record::ProbingAggregated {
+                                column: col,
+                                binary: z,
+                                at_zero,
+                                at_one,
+                            }],
+                            None,
+                            &mut clk,
+                        ),
+                        Err(super::ReplayError::InvalidRecord { index: 0 })
+                    ),
+                    "expected InvalidRecord for col={col:?}, at_zero={at_zero}, at_one={at_one}"
+                );
+            }
+
+            // Valid half-open ProbingAggregated inside upper bound succeeds.
+            let mut clk_ok = test_clock();
+            let rep = super::verify_replay(
+                &prob,
+                &[record::Record::ProbingAggregated {
+                    column: x_upper_only,
+                    binary: z,
+                    at_zero: -10,
+                    at_one: 4,
+                }],
+                None,
+                &mut clk_ok,
+            )
+            .expect("valid half-open ProbingAggregated should replay");
+            assert_eq!(rep.records_checked, 1);
+        }
+
+        // 2. SlackFolded rejects wrong objective cost, blocking incident row, and un-witnessed bounds.
+        {
+            let free_cont = |b: &mut problem::builder::Builder| {
+                b.add_column(
+                    problem::column::Column::sided(
+                        problem::column::Side::Free,
+                        problem::column::Side::Free,
+                        problem::column::Integrality::Continuous,
+                    )
+                    .expect("free_col"),
+                )
+                .expect("free")
+            };
+
+            // 2a. Wrong objective cost sign (`x + y <= 5` -> Increase requires cost <= 0).
+            for (range, obj_coeff) in [
+                (domain::Range::AtMost(5), 1_i64),
+                (domain::Range::AtLeast(1), -1_i64),
+            ] {
+                let mut b = problem::builder::Builder::new();
+                let x = free_cont(&mut b);
+                let y = b.add_continuous(0, 10).expect("y");
+                let r_def = b
+                    .add_linear_domain(vec![(x, 1), (y, 1)], range, origin(81))
+                    .expect("r_def");
+                b.objective(vec![(x, obj_coeff), (y, 1)]).expect("obj");
+                let prob = b.build().expect("prob");
+                let mut clk = test_clock();
+                assert!(matches!(
+                    super::verify_replay(
+                        &prob,
+                        &[record::Record::SlackFolded {
+                            column: x,
+                            row: r_def,
+                        }],
+                        None,
+                        &mut clk,
+                    ),
+                    Err(super::ReplayError::InvalidRecord { index: 0 })
+                ));
+            }
+
+            // 2b. Blocking live incident row (opposing inequality or equality).
+            for block_range in [domain::Range::AtMost(4), domain::Range::Equal(4)] {
+                let mut b = problem::builder::Builder::new();
+                let x = free_cont(&mut b);
+                let y = b.add_continuous(0, 10).expect("y");
+                let z = b.add_continuous(0, 10).expect("z");
+                let r_def = b
+                    .add_linear_domain(vec![(x, 1), (y, 1)], domain::Range::AtMost(5), origin(82))
+                    .expect("r_def");
+                b.add_linear_domain(vec![(x, 1), (z, 1)], block_range, origin(83))
+                    .expect("r_block");
+                b.objective(vec![(y, 1)]).expect("obj");
+                let prob = b.build().expect("prob");
+                let mut clk = test_clock();
+                assert!(matches!(
+                    super::verify_replay(
+                        &prob,
+                        &[record::Record::SlackFolded {
+                            column: x,
+                            row: r_def,
+                        }],
+                        None,
+                        &mut clk,
+                    ),
+                    Err(super::ReplayError::InvalidRecord { index: 0 })
+                ));
+            }
+
+            // 2c. Non-blocking incident row that is Protected or shadow_of_indicator rejects SlackFolded.
+            for use_shadow in [false, true] {
+                let mut b = problem::builder::Builder::new();
+                let x = free_cont(&mut b);
+                let y = b.add_continuous(0, 10).expect("y");
+                let z = b.add_continuous(0, 10).expect("z");
+                let r_def = b
+                    .add_linear_domain(vec![(x, 1), (y, 1)], domain::Range::AtMost(5), origin(84))
+                    .expect("r_def");
+                b.add_linear_domain(vec![(x, 1), (z, 1)], domain::Range::AtLeast(0), origin(85))
+                    .expect("r_other");
+                b.objective(vec![(y, 1)]).expect("obj");
+                let prob = b.build().expect("prob");
+                let mut clk = test_clock();
+                let mut ws =
+                    super::working::Working::from_problem(&prob, None, &mut clk).expect("ws");
+                if let Some(row) = ws.rows.get_mut(1) {
+                    if use_shadow {
+                        row.shadow_of_indicator = Some(0);
+                    } else {
+                        row.guard = super::working::Guard::Protected;
+                    }
+                }
+                assert!(matches!(
+                    super::replay_ops::replay_slack_fold(&mut ws, x, r_def, &mut clk, 0),
+                    Err(super::ReplayError::InvalidRecord { index: 0 })
+                ));
+            }
+
+            // 2d. Un-witnessed bounded column rejects SlackFolded (would drop active bounds).
+            {
+                let mut b = problem::builder::Builder::new();
+                let x = b.add_continuous(0, 10).expect("x");
+                let y = b.add_continuous(0, 10).expect("y");
+                let r_def = b
+                    .add_linear_domain(vec![(x, 1), (y, 1)], domain::Range::AtMost(5), origin(86))
+                    .expect("r_def");
+                b.objective(vec![(y, 1)]).expect("obj");
+                let prob = b.build().expect("prob");
+                let mut clk = test_clock();
+                assert!(matches!(
+                    super::verify_replay(
+                        &prob,
+                        &[record::Record::SlackFolded {
+                            column: x,
+                            row: r_def,
+                        }],
+                        None,
+                        &mut clk,
+                    ),
+                    Err(super::ReplayError::InvalidRecord { index: 0 })
+                ));
+            }
+        }
+
+        // 3. ImpliedInteger rejects out-of-range, eliminated, and un-witnessed columns.
+        {
+            let mut b = problem::builder::Builder::new();
+            let c_elim = b.add_continuous(0, 5).expect("c_elim");
+            let c_unwit = b.add_continuous(0, 5).expect("c_unwit");
+            let z = b.add_integer(0, 5).expect("z");
+            let r_eq = b
+                .add_linear_domain(
+                    vec![(c_elim, 1), (z, -1)],
+                    domain::Range::Equal(0),
+                    origin(87),
+                )
+                .expect("r_eq");
+            b.add_linear_domain(
+                vec![(c_unwit, 2), (z, 3)],
+                domain::Range::Equal(4),
+                origin(88),
+            )
+            .expect("r_indiv");
+            b.objective(vec![(c_unwit, 1), (z, 1)]).expect("obj");
+            let prob = b.build().expect("prob");
+
+            // Out-of-range column slot.
+            let mut clk1 = test_clock();
+            assert!(matches!(
+                super::verify_replay(
+                    &prob,
+                    &[record::Record::ImpliedInteger {
+                        column: problem::column::Id::new(99),
+                    }],
+                    None,
+                    &mut clk1,
+                ),
+                Err(super::ReplayError::InvalidRecord { index: 0 })
+            ));
+
+            // Un-witnessed continuous column (indivisible equality 2*c_unwit + 3*z == 4).
+            let mut clk2 = test_clock();
+            assert!(matches!(
+                super::verify_replay(
+                    &prob,
+                    &[record::Record::ImpliedInteger { column: c_unwit }],
+                    None,
+                    &mut clk2,
+                ),
+                Err(super::ReplayError::InvalidRecord { index: 0 })
+            ));
+
+            // Eliminated column.
+            let mut clk3 = test_clock();
+            assert!(matches!(
+                super::verify_replay(
+                    &prob,
+                    &[
+                        record::Record::Substituted {
+                            column: c_elim,
+                            row: r_eq,
+                        },
+                        record::Record::ImpliedInteger { column: c_elim },
+                    ],
+                    None,
+                    &mut clk3,
+                ),
+                Err(super::ReplayError::InvalidRecord { index: 1 })
+            ));
         }
     }
 }

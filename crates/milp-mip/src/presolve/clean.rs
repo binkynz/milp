@@ -752,58 +752,9 @@ fn infer_implied_integers(
             u64::try_from(row.terms.len()).unwrap_or(u64::MAX),
         );
 
-        let mut rhs_eff = lo;
-        let mut cont_cand: Option<(u32, i64)> = None;
-        let mut multiple_cont = false;
-        let mut arith_ok = true;
-
-        for &(slot, a) in &row.terms {
-            if a == 0 {
-                continue;
-            }
-            if let Some(fixed_val) = ws.fixed_value(slot) {
-                let Some(next_rhs) = i128::from(a)
-                    .checked_mul(i128::from(fixed_val))
-                    .and_then(|prod| rhs_eff.checked_sub(prod))
-                else {
-                    arith_ok = false;
-                    break;
-                };
-                rhs_eff = next_rhs;
-                continue;
-            }
-            if ws
-                .kinds
-                .get(slot as usize)
-                .copied()
-                .is_some_and(|k| matches!(k, problem::column::Integrality::Continuous))
-            {
-                if cont_cand.is_some() {
-                    multiple_cont = true;
-                    break;
-                }
-                cont_cand = Some((slot, a));
-            }
-        }
-        if !arith_ok || multiple_cont {
-            continue;
-        }
-        let Some((target, a_k)) = cont_cand else {
+        let Some(target) = implied_integer_candidate(ws, row) else {
             continue;
         };
-        let divisor = i128::from(a_k).abs();
-        if divisor == 0 || rhs_eff % divisor != 0 {
-            continue;
-        }
-        let all_divisible = row.terms.iter().all(|&(slot, a)| {
-            a == 0
-                || slot == target
-                || ws.fixed_value(slot).is_some()
-                || i128::from(a) % divisor == 0
-        });
-        if !all_divisible {
-            continue;
-        }
         if let Some(kind) = ws.kinds.get_mut(target as usize) {
             *kind = problem::column::Integrality::Integer;
             if let (Some(&b), Some(&o)) =
@@ -845,6 +796,53 @@ fn infer_implied_integers(
     }
 
     progress
+}
+
+pub(super) fn implied_integer_candidate(
+    ws: &working::Working,
+    row: &working::WorkingRow,
+) -> Option<u32> {
+    if !row.live {
+        return None;
+    }
+    let (Some(lo), Some(hi)) = (row.lower, row.upper) else {
+        return None;
+    };
+    if lo != hi || row.terms.is_empty() {
+        return None;
+    }
+    let mut rhs_eff = lo;
+    let mut cont_cand: Option<(u32, i64)> = None;
+
+    for &(slot, a) in &row.terms {
+        if a == 0 {
+            continue;
+        }
+        if let Some(fixed_val) = ws.fixed_value(slot) {
+            rhs_eff = rhs_eff.checked_sub(i128::from(a).checked_mul(i128::from(fixed_val))?)?;
+            continue;
+        }
+        if ws
+            .kinds
+            .get(slot as usize)
+            .copied()
+            .is_some_and(|k| matches!(k, problem::column::Integrality::Continuous))
+        {
+            if cont_cand.is_some() {
+                return None;
+            }
+            cont_cand = Some((slot, a));
+        }
+    }
+    let (target, a_k) = cont_cand?;
+    let divisor = i128::from(a_k).abs();
+    if divisor == 0 || rhs_eff % divisor != 0 {
+        return None;
+    }
+    let all_divisible = row.terms.iter().all(|&(slot, a)| {
+        a == 0 || slot == target || ws.fixed_value(slot).is_some() || i128::from(a) % divisor == 0
+    });
+    all_divisible.then_some(target)
 }
 
 fn eliminate_trivial_columns(
