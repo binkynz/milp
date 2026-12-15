@@ -27,7 +27,8 @@ use crate::basis::{self as shared_basis, workspace};
 use crate::bound::proof;
 use crate::cert as certificate;
 use crate::counter::{self, diagnostics as counter_diag};
-use crate::model::{self, row};
+use crate::index::Key as _;
+use crate::model::{self, column, row};
 use crate::{dual, policy, primal, scale, slot, state};
 
 /// Which simplex engine (`Dual`, `Primal`, or `Sifting`) executes or most recently executed a solve.
@@ -174,6 +175,22 @@ impl Session {
     /// Returns `true` if `row` is currently deactivated on this engine.
     pub fn row_deactivated(&self, row: row::Id) -> bool {
         self.state.rows().deactivated(slot::Row::from(row))
+    }
+
+    /// Iterates over the currently basic structural column identifiers in basis-position order.
+    pub fn basic_columns(&self) -> impl Iterator<Item = column::Id> + '_ {
+        let model = self.spec.problem.model();
+        let structurals = model.columns();
+        self.state
+            .partition()
+            .basic_slice()
+            .iter()
+            .filter_map(move |&var| {
+                let slot = u32::try_from(var.slot()).ok()?;
+                (slot < structurals)
+                    .then(|| model.column_id(slot))
+                    .flatten()
+            })
     }
 
     /// Returns a snapshot of the engine's deterministic work and event [`counter::Counters`].

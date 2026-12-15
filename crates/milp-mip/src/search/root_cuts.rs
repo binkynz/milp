@@ -891,12 +891,36 @@ pub(crate) fn run_root_cut_loop(
                     det_clock,
                 );
 
-                let empty_f64: BTreeMap<problem::column::Id, f64> = BTreeMap::new();
-                let empty_u64: BTreeMap<problem::column::Id, u64> = BTreeMap::new();
-                let fracs = eval::collect_fractional_candidates(
-                    prob, root_trail, &primal, &empty_f64, &empty_u64,
-                );
-                if fracs.is_empty() {
+                let has_frac =
+                    if lp.has_settled_basis() && lp.basic_row_count() < prob.columns().len() {
+                        let found = eval::has_fractional_integer_in(
+                            prob,
+                            root_trail,
+                            &primal,
+                            lp.basic_mip_columns(),
+                        );
+                        #[cfg(debug_assertions)]
+                        if prob.columns().len() <= 4_096 {
+                            let empty_f64: BTreeMap<problem::column::Id, f64> = BTreeMap::new();
+                            let empty_u64: BTreeMap<problem::column::Id, u64> = BTreeMap::new();
+                            debug_assert_eq!(
+                                found,
+                                !eval::collect_fractional_candidates(
+                                    prob, root_trail, &primal, &empty_f64, &empty_u64,
+                                )
+                                .is_empty()
+                            );
+                        }
+                        found
+                    } else {
+                        eval::has_fractional_integer_in(
+                            prob,
+                            root_trail,
+                            &primal,
+                            prob.columns().iter().map(|(id, _)| id),
+                        )
+                    };
+                if !has_frac {
                     let own_lower_proven = if state.root_node.bound.lower.is_some() {
                         eval::LeafClosureProof::Proven
                     } else {

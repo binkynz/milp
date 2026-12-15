@@ -7543,4 +7543,51 @@ pub(super) mod rebuilt {
             }
         }
     }
+
+    #[test]
+    fn basic_columns_matches_optimal_view_basic_statuses_across_width_ladder() {
+        for cols in [4_usize, 16, 64] {
+            let mut build = builder::Builder::new();
+            let vars: Vec<_> = (0..cols)
+                .map(|_| build.column(fixture::bounds(0, 10)).unwrap())
+                .collect();
+            let row0 = fixture::terms(
+                vars.iter()
+                    .enumerate()
+                    .map(|(i, &c)| (c, i64::try_from(i).unwrap() + 1)),
+            );
+            let row1 = fixture::terms(
+                vars.iter()
+                    .enumerate()
+                    .map(|(i, &c)| (c, i64::try_from(cols - i).unwrap_or(1))),
+            );
+            build.row(row0, row::Range::AtLeast(10)).unwrap();
+            build.row(row1, row::Range::AtMost(25)).unwrap();
+            let costs = fixture::terms(
+                vars.iter()
+                    .enumerate()
+                    .map(|(i, &c)| (c, (i64::try_from(i).unwrap() % 5) + 1)),
+            );
+            let (build, _) = build.objective(costs).unwrap();
+            let model = Arc::new(build.build());
+            let mut engine = session::Session::new(model, policy::SimplexPolicy::default());
+            let req = solve::Request {
+                budget: solve::Budget::new(solve::Pivots::new(10_000)),
+                cutoff: None,
+                bound: solve::Bound::Each,
+            };
+            let expected: Vec<u32> = match engine.solve(req).unwrap() {
+                solve::Outcome::Optimal(view) => vars
+                    .iter()
+                    .copied()
+                    .filter(|&c| view.status(c) == Some(snapshot::Status::Basic))
+                    .map(column::Id::get)
+                    .collect(),
+                other => panic!("cols={cols}: unexpected outcome {other:?}"),
+            };
+            let mut got: Vec<u32> = engine.basic_columns().map(column::Id::get).collect();
+            got.sort_unstable();
+            assert_eq!(got, expected, "cols={cols}");
+        }
+    }
 }

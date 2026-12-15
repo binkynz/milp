@@ -492,6 +492,13 @@ pub fn compute_fractionality_ppm(prob: &problem::Problem, primals: &[f64]) -> u6
     }
 }
 
+/// Borrowed dense slot-indexed conflict and inference scores for fractional candidate scoring.
+pub(crate) struct DenseCandidateScores<'a> {
+    pub(crate) conflict_scores: &'a [f64],
+    pub(crate) conflict_max: f64,
+    pub(crate) inference_gains: &'a [u64],
+}
+
 /// Extracts fractional integer branching candidates from relaxation `primals` and active `trail`.
 #[must_use]
 pub fn collect_fractional_candidates(
@@ -537,25 +544,141 @@ pub(crate) fn collect_fractional_candidates_dense(
     conflict_max: f64,
     inference_gains: &[u64],
 ) -> Vec<branch::BranchCandidate> {
+    let scores = DenseCandidateScores {
+        conflict_scores,
+        conflict_max,
+        inference_gains,
+    };
     collect_fractional_candidates_with(
         prob,
         branch_trail,
         primals,
+        |col_id| dense_conflict_ppm(scores.conflict_scores, scores.conflict_max, col_id),
         |col_id| {
-            if conflict_max > 0.0 {
-                conflict_scores
-                    .get(col_id.slot())
-                    .copied()
-                    .filter(|s| s.is_finite() && *s > 0.0)
-                    .map_or(0, |s| {
-                        float_score_to_ppm((s / conflict_max).clamp(0.0, 1.0))
-                    })
-            } else {
-                0
-            }
+            scores
+                .inference_gains
+                .get(col_id.slot())
+                .copied()
+                .unwrap_or(0)
         },
-        |col_id| inference_gains.get(col_id.slot()).copied().unwrap_or(0),
     )
+}
+
+/// Extracts fractional integer branching candidates over `basic_cols` and sorts into canonical
+/// column order (`<= O(m)` instead of `O(n)`).
+pub(crate) fn collect_fractional_candidates_basic_dense(
+    prob: &problem::Problem,
+    branch_trail: &trail::BranchTrail,
+    primals: &[f64],
+    scores: DenseCandidateScores<'_>,
+    basic_cols: impl Iterator<Item = column::Id>,
+) -> Vec<branch::BranchCandidate> {
+    let priorities = prob.priorities();
+    let conflict_ppm_fn =
+        |col_id| dense_conflict_ppm(scores.conflict_scores, scores.conflict_max, col_id);
+    let infer_ppm_fn = |col_id: column::Id| {
+        scores
+            .inference_gains
+            .get(col_id.slot())
+            .copied()
+            .unwrap_or(0)
+    };
+    let mut out = Vec::new();
+
+    for col_id in basic_cols {
+        if let Some(col_def) = prob.columns().get(col_id)
+            && let Some(cand) = build_fractional_candidate(
+                col_id,
+                col_def,
+                (branch_trail, primals, priorities),
+                &conflict_ppm_fn,
+                &infer_ppm_fn,
+            )
+        {
+            out.push(cand);
+        }
+    }
+    out.sort_unstable_by_key(|c| c.col);
+    out
+}
+
+/// Returns `true` if any unfixed integer column in `cols` has a fractional primal value.
+pub(crate) fn has_fractional_integer_in(
+    prob: &problem::Problem,
+    branch_trail: &trail::BranchTrail,
+    primals: &[f64],
+    cols: impl Iterator<Item = column::Id>,
+) -> bool {
+    cols.into_iter().any(|col_id| {
+        prob.columns().get(col_id).is_some_and(|col_def| {
+            is_column_fractional(col_id, col_def, branch_trail, primals).is_some()
+        })
+    })
+}
+
+fn dense_conflict_ppm(conflict_scores: &[f64], conflict_max: f64, col_id: column::Id) -> u64 {
+    if conflict_max > 0.0 {
+        conflict_scores
+            .get(col_id.slot())
+            .copied()
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .map_or(0, |s| {
+                float_score_to_ppm((s / conflict_max).clamp(0.0, 1.0))
+            })
+    } else {
+        0
+    }
+}
+
+fn is_column_fractional(
+    col_id: column::Id,
+    col_def: &column::Column,
+    branch_trail: &trail::BranchTrail,
+    primals: &[f64],
+) -> Option<(domain::Bounds, f64)> {
+    if col_def.integrality() != column::Integrality::Integer {
+        return None;
+    }
+    let bounds = branch_trail.bounds(col_id)?;
+    if bounds.is_fixed() {
+        return None;
+    }
+    let &lp_val = primals.get(col_id.slot())?;
+    if !lp_val.is_finite() {
+        return None;
+    }
+    let frac = (lp_val - lp_val.round()).abs();
+    (frac > branch::INTEGRALITY_EPS).then_some((bounds, lp_val))
+}
+
+fn build_fractional_candidate<F, G>(
+    col_id: column::Id,
+    col_def: &column::Column,
+    (branch_trail, primals, priorities): (
+        &trail::BranchTrail,
+        &[f64],
+        &problem::metadata::PriorityOrder,
+    ),
+    conflict_ppm_fn: &F,
+    infer_ppm_fn: &G,
+) -> Option<branch::BranchCandidate>
+where
+    F: Fn(column::Id) -> u64,
+    G: Fn(column::Id) -> u64,
+{
+    let (bounds, lp_val) = is_column_fractional(col_id, col_def, branch_trail, primals)?;
+    let p_class = priorities
+        .class(col_id)
+        .unwrap_or_else(|| problem::metadata::PriorityClass::new(u32::MAX / 2));
+
+    Some(branch::BranchCandidate {
+        col: col_id,
+        lp_value: lp_val,
+        current_bounds: bounds,
+        conflict_score_ppm: conflict_ppm_fn(col_id),
+        inference_gain_ppm: infer_ppm_fn(col_id),
+        priority_class: p_class,
+    })
 }
 
 fn collect_fractional_candidates_with<F, G>(
@@ -573,39 +696,15 @@ where
     let mut out = Vec::new();
 
     for (col_id, col_def) in prob.columns().iter() {
-        if col_def.integrality() != column::Integrality::Integer {
-            continue;
+        if let Some(cand) = build_fractional_candidate(
+            col_id,
+            col_def,
+            (branch_trail, primals, priorities),
+            &conflict_ppm_fn,
+            &infer_ppm_fn,
+        ) {
+            out.push(cand);
         }
-        let Some(bounds) = branch_trail.bounds(col_id) else {
-            continue;
-        };
-        if bounds.is_fixed() {
-            continue;
-        }
-        let Some(&lp_val) = primals.get(col_id.slot()) else {
-            continue;
-        };
-        if !lp_val.is_finite() {
-            continue;
-        }
-        let frac = (lp_val - lp_val.round()).abs();
-        if frac <= branch::INTEGRALITY_EPS {
-            continue;
-        }
-        let conflict_ppm = conflict_ppm_fn(col_id);
-        let infer_ppm = infer_ppm_fn(col_id);
-        let p_class = priorities
-            .class(col_id)
-            .unwrap_or_else(|| problem::metadata::PriorityClass::new(u32::MAX / 2));
-
-        out.push(branch::BranchCandidate {
-            col: col_id,
-            lp_value: lp_val,
-            current_bounds: bounds,
-            conflict_score_ppm: conflict_ppm,
-            inference_gain_ppm: infer_ppm,
-            priority_class: p_class,
-        });
     }
 
     out
@@ -1934,11 +2033,11 @@ mod tests {
     use std::sync::Arc;
 
     use milp_core::domain;
-    use milp_core::problem::{builder, constraint, objective};
+    use milp_core::problem::{builder, column, constraint, objective};
     use milp_core::space::{node as space_node, validity};
     use milp_exact::number;
 
-    use crate::branch::{eval, state, store};
+    use crate::branch::{eval, state, store, trail};
 
     #[test]
     fn bound_dominance_checks_at_most_and_strictly_better_incumbent() {
@@ -3169,5 +3268,94 @@ mod tests {
             0,
             "policy-disabled node must pay zero TreeCuts scan ticks"
         );
+    }
+
+    #[test]
+    fn collect_fractional_candidates_basic_matches_dense_across_width_ladder() {
+        use milp_core::clock;
+
+        use crate::lp_bridge::session;
+        use crate::policy;
+
+        for (cols, upper_rhs) in [(4_usize, 5_i64), (32, 5), (256, 5), (32, 4)] {
+            let mut b = builder::Builder::new();
+            let mut vars = Vec::with_capacity(cols);
+            for _ in 0..cols {
+                vars.push(b.add_binary().unwrap());
+            }
+            let t0: Vec<_> = vars.iter().map(|&c| (c, 2_i64)).collect();
+            let t1: Vec<_> = vars
+                .iter()
+                .enumerate()
+                .map(|(i, &c)| (c, i64::try_from((i % 3) + 1).unwrap_or(1)))
+                .collect();
+            b.add_linear_domain(
+                t0,
+                domain::Range::AtMost(upper_rhs),
+                constraint::Origin::Model(constraint::Tag::new(0)),
+            )
+            .unwrap();
+            b.add_linear_domain(
+                t1,
+                domain::Range::AtLeast(1),
+                constraint::Origin::Model(constraint::Tag::new(1)),
+            )
+            .unwrap();
+            let obj: Vec<_> = vars
+                .iter()
+                .enumerate()
+                .map(|(i, &c)| (c, -i64::try_from((i % 7) + 1).unwrap_or(1)))
+                .collect();
+            b.add_level(
+                objective::Sense::Minimize,
+                obj,
+                0_i64,
+                objective::HoldRule::Exact,
+            )
+            .unwrap();
+            let prob = Arc::new(b.build().unwrap());
+            let tr = trail::BranchTrail::from_problem(&prob).unwrap();
+            let lp_pol = policy::LpBridgePolicy::default();
+            let mut lp = session::LpSession::from_problem(&prob, lp_pol).unwrap();
+            let req = session::LpRequest::from_policy(&lp_pol);
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+            let primals = match lp.solve(req, None, &mut clk).unwrap() {
+                session::LpOutcome::Optimal { primal, .. } => primal,
+                other => panic!("cols={cols}: unexpected {other:?}"),
+            };
+
+            let conflict_scores: Vec<f64> = (0..cols)
+                .map(|i| f64::from(u32::try_from(i % 5).unwrap()))
+                .collect();
+            let inference_gains: Vec<u64> = (0..cols)
+                .map(|i| u64::try_from((i % 4) * 10).unwrap_or(0))
+                .collect();
+            let expected = eval::collect_fractional_candidates_dense(
+                &prob,
+                &tr,
+                &primals,
+                &conflict_scores,
+                4.0,
+                &inference_gains,
+            );
+            let basic = eval::collect_fractional_candidates_basic_dense(
+                &prob,
+                &tr,
+                &primals,
+                eval::DenseCandidateScores {
+                    conflict_scores: &conflict_scores,
+                    conflict_max: 4.0,
+                    inference_gains: &inference_gains,
+                },
+                lp.basic_mip_columns(),
+            );
+            assert_eq!(basic, expected, "cols={cols}, rhs={upper_rhs}");
+            let basic_ids: Vec<column::Id> = lp.basic_mip_columns().collect();
+            assert_eq!(
+                eval::has_fractional_integer_in(&prob, &tr, &primals, basic_ids.into_iter()),
+                !expected.is_empty()
+            );
+        }
     }
 }

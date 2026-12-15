@@ -8,6 +8,9 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Changed
 
+- **`O(min(m, n))` basic-column candidate collection & single-shot root LP presolve (`milp-simplex`, `milp-mip`):**
+  - Added `Session::basic_columns` (`milp-simplex`) and `LpSession::{basic_row_count, basic_mip_columns}` (`milp-mip`) so optimal relaxation candidate checks scan only basic structural columns when `rows < cols`, avoiding full `O(n)` column sweeps on wide models while preserving identical canonical candidate lists.
+  - Added `PresolveWarmState` in `LpSession::presolve_warm_start` so zero-pivot or skipped (`<5%` reduction) bounded LP presolve probes run at most once per session across root LP burst rounds.
 - **Incremental `ActivePathCache` checkpointing across budget-expired propagation (`milp-mip`):**
   - Removed the over-strict `!propagator.has_pending_work()` prerequisite when recording `ActivePathCache` plunge checkpoints in `branch::worker::run_node_step_inner`, relying on `Propagation::rollback_to` during `rewind_to_lca`/`restore_active_tip` to clear any undrained queues deterministically across plunged depths.
   - Preserved valid `objective_cache` state in `Propagation::rollback_to` when only pending queues are cleared without rolling back column boxes or synced trail history.

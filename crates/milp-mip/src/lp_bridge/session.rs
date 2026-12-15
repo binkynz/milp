@@ -281,6 +281,14 @@ struct DynamicCutRow {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LpHold(simplex_session::hold::Hold);
 
+/// Tracks whether bounded LP presolve warm-start has already been attempted on this session.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum PresolveWarmState {
+    #[default]
+    Untried,
+    Attempted,
+}
+
 /// Stateful incremental dual simplex relaxation session for branch-and-bound nodes.
 #[non_exhaustive]
 pub struct LpSession {
@@ -295,6 +303,7 @@ pub struct LpSession {
     last_farkas_ray: Option<FarkasRay>,
     base_row_origins: Option<Vec<Option<BaseRowOrigin>>>,
     restricted_base_rows: bool,
+    presolve_warm_state: PresolveWarmState,
     last_vertex_confirmation: solve::solution::VertexConfirmation,
     /// Dual simplex pivots executed during the latest [`Self::solve`] call.
     last_solve_pivots: u64,
@@ -341,6 +350,7 @@ impl LpSession {
             last_farkas_ray: None,
             base_row_origins: None,
             restricted_base_rows: false,
+            presolve_warm_state: PresolveWarmState::Untried,
             last_vertex_confirmation: solve::solution::VertexConfirmation::Confirmed,
             last_solve_pivots: 0,
             last_presolve_baseline_scale: 1.0,
@@ -465,6 +475,7 @@ impl LpSession {
             .saturating_add(copied);
         self.simplex = simplex;
         self.loaded_basis = None;
+        self.presolve_warm_state = PresolveWarmState::Untried;
         self.last_reduced_costs = None;
         self.last_farkas_ray = None;
         self.last_vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
@@ -541,7 +552,8 @@ impl LpSession {
         cancel: Option<&AtomicBool>,
         clock: &mut clock::DetClock,
     ) -> Result<PresolveWarmOutcome, SessionError> {
-        if self.loaded_basis.is_some()
+        if self.presolve_warm_state == PresolveWarmState::Attempted
+            || self.loaded_basis.is_some()
             || !self.dynamic_cuts.is_empty()
             || self.restricted_base_rows
             || self.simplex.is_optimal()
@@ -549,6 +561,7 @@ impl LpSession {
         {
             return Ok(PresolveWarmOutcome::default());
         }
+        self.presolve_warm_state = PresolveWarmState::Attempted;
 
         let warm_budget_sub = request.work.sub_ticks().max(1);
         let mut warm_frame = clock.push_frame_sub_ticks(warm_budget_sub);
@@ -1331,6 +1344,30 @@ impl LpSession {
             col_statuses,
             constraint_row_statuses,
             dynamic_row_statuses,
+        })
+    }
+
+    /// Returns the number of rows in the underlying simplex basis (`m`).
+    #[must_use]
+    pub(crate) fn basic_row_count(&self) -> usize {
+        usize::try_from(self.simplex.model().rows()).unwrap_or(usize::MAX)
+    }
+
+    /// Returns `true` once at least one simplex solve has run on this session so its basis
+    /// partition corresponds to a real LP iterate rather than an untouched cold slack basis.
+    #[must_use]
+    pub(crate) fn has_settled_basis(&self) -> bool {
+        self.simplex.counters().solves > 0
+    }
+
+    /// Iterates over currently basic structural MIP column identifiers (`O(m)`).
+    pub(crate) fn basic_mip_columns(&self) -> impl Iterator<Item = problem::column::Id> + '_ {
+        let col_count = self.lowered.col_map.len();
+        self.simplex.basic_columns().filter_map(move |sid| {
+            let idx = sid.get();
+            let slot = usize::try_from(idx).ok()?;
+            debug_assert_eq!(self.lowered.col_map.get(slot), Some(&sid));
+            (slot < col_count).then(|| problem::column::Id::new(idx))
         })
     }
 
@@ -3536,6 +3573,11 @@ mod tests {
                 "k={k}: <5% reduction must skip duplicate red_sess"
             );
             assert_eq!(out.red_pivots, 0);
+            let spent_after_first = clk.spent_sub_ticks();
+            let out2 = lp.presolve_warm_start(req, 0, None, &mut clk).unwrap();
+            assert!(!out2.applied_warm);
+            assert_eq!(out2.presolve_sub_ticks, 0);
+            assert_eq!(clk.spent_sub_ticks(), spent_after_first);
 
             // Also verify `certify_stopped_bound` recovers an exact safe dual bound when `solve`
             // stops short at a tight pivot cap under `Direct` mode, and aborts cleanly on cancel.
@@ -3929,6 +3971,84 @@ mod tests {
             let first = run_case();
             let second = run_case();
             assert_eq!(first, second, "compaction path must be bit-deterministic");
+        }
+    }
+
+    #[test]
+    fn basic_mip_columns_matches_optimal_tableau_across_width_ladder() {
+        use milp_core::problem::{builder, column, constraint, objective};
+        use milp_core::{clock, domain};
+
+        for cols in [4_usize, 16, 64] {
+            let mut mb = builder::Builder::new();
+            let mut vars = Vec::with_capacity(cols);
+            for _ in 0..cols {
+                vars.push(
+                    mb.add_column(
+                        column::Column::bounded(0, 10, column::Integrality::Integer).unwrap(),
+                    )
+                    .unwrap(),
+                );
+            }
+            let t0: Vec<_> = vars
+                .iter()
+                .enumerate()
+                .map(|(i, &c)| (c, i64::try_from(i + 1).unwrap_or(1)))
+                .collect();
+            let t1: Vec<_> = vars
+                .iter()
+                .enumerate()
+                .map(|(i, &c)| (c, i64::try_from(cols - i).unwrap_or(1)))
+                .collect();
+            mb.add_linear_domain(
+                t0,
+                domain::Range::AtLeast(10),
+                constraint::Origin::Model(constraint::Tag::new(0)),
+            )
+            .unwrap();
+            mb.add_linear_domain(
+                t1,
+                domain::Range::AtMost(25),
+                constraint::Origin::Model(constraint::Tag::new(1)),
+            )
+            .unwrap();
+            let obj: Vec<_> = vars
+                .iter()
+                .enumerate()
+                .map(|(i, &c)| (c, i64::try_from((i % 5) + 1).unwrap_or(1)))
+                .collect();
+            mb.add_level(
+                objective::Sense::Minimize,
+                obj,
+                0_i64,
+                objective::HoldRule::exact(),
+            )
+            .unwrap();
+            let prob = mb.build().unwrap();
+            let lp_pol = policy::LpBridgePolicy::default();
+            let mut lp = session::LpSession::from_problem(&prob, lp_pol).unwrap();
+            let req = session::LpRequest::from_policy(&lp_pol);
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+            assert!(matches!(
+                lp.solve(req, None, &mut clk).unwrap(),
+                session::LpOutcome::Optimal { .. }
+            ));
+
+            assert_eq!(lp.basic_row_count(), 2);
+            let mut expected: Vec<u32> = lp
+                .tableau(&prob)
+                .unwrap()
+                .col_statuses
+                .iter()
+                .enumerate()
+                .filter(|&(_, &st)| st == Some(crate::lp_bridge::basis::BasisStatus::Basic))
+                .map(|(i, _)| u32::try_from(i).unwrap())
+                .collect();
+            expected.sort_unstable();
+            let mut got: Vec<u32> = lp.basic_mip_columns().map(|c| c.get()).collect();
+            got.sort_unstable();
+            assert_eq!(got, expected, "cols={cols}");
         }
     }
 }

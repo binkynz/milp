@@ -1943,19 +1943,55 @@ fn handle_optimal_node(
 ) -> Result<OptimalDisposition, branch::BranchError> {
     let (objective_approx, node_lb, own_lower_proven, primals, lp_cutoff) = view;
     worker.sync_pending_conflicts_to_steering();
-    // Candidate collection sweeps every problem column (integrality, trail bounds, LP value).
-    worker.runtime.clock.record(
-        clock::CounterFamily::Scan,
-        u64::try_from(spec.ctx.problems.problem.columns().len()).unwrap_or(u64::MAX),
-    );
-    let mut cands = eval::collect_fractional_candidates_dense(
-        &spec.ctx.problems.problem,
-        &worker.relaxation.trail,
-        primals,
-        &worker.policies.conflict_scores,
-        worker.policies.conflict_max,
-        &[],
-    );
+    // Candidate collection needs only the <= m basic columns when rows < cols because nonbasics
+    // at an optimal simplex vertex sit at exact integer bounds.
+    let num_rows = worker.relaxation.lp.basic_row_count();
+    let num_cols = spec.ctx.problems.problem.columns().len();
+    let mut cands = if worker.relaxation.lp.has_settled_basis() && num_rows < num_cols {
+        let out = eval::collect_fractional_candidates_basic_dense(
+            &spec.ctx.problems.problem,
+            &worker.relaxation.trail,
+            primals,
+            eval::DenseCandidateScores {
+                conflict_scores: &worker.policies.conflict_scores,
+                conflict_max: worker.policies.conflict_max,
+                inference_gains: &[],
+            },
+            worker.relaxation.lp.basic_mip_columns(),
+        );
+        worker.runtime.clock.record(
+            clock::CounterFamily::Scan,
+            u64::try_from(num_rows.saturating_add(out.len())).unwrap_or(u64::MAX),
+        );
+        #[cfg(debug_assertions)]
+        if num_cols <= 4_096 {
+            debug_assert_eq!(
+                out,
+                eval::collect_fractional_candidates_dense(
+                    &spec.ctx.problems.problem,
+                    &worker.relaxation.trail,
+                    primals,
+                    &worker.policies.conflict_scores,
+                    worker.policies.conflict_max,
+                    &[],
+                )
+            );
+        }
+        out
+    } else {
+        worker.runtime.clock.record(
+            clock::CounterFamily::Scan,
+            u64::try_from(num_cols).unwrap_or(u64::MAX),
+        );
+        eval::collect_fractional_candidates_dense(
+            &spec.ctx.problems.problem,
+            &worker.relaxation.trail,
+            primals,
+            &worker.policies.conflict_scores,
+            worker.policies.conflict_max,
+            &[],
+        )
+    };
     populate_inference_gains(
         &mut cands,
         &spec.ctx.problems.kernel_model,
