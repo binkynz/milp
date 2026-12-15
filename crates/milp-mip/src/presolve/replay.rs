@@ -737,4 +737,37 @@ mod tests {
         let rep = super::verify_replay(&prob, &ind_ok, None, &mut clk_ind).unwrap();
         assert_eq!(rep.records_checked, 1);
     }
+
+    #[test]
+    fn slack_fold_replays_cleanly_with_unfolded_fixed_col_and_nonzero_obj() {
+        let tag = |i| problem::constraint::Origin::Model(problem::constraint::Tag::new(i));
+        let mut b = problem::builder::Builder::new();
+        let x1 = b.add_binary().unwrap();
+        let x2 = b.add_continuous(1, 1).unwrap();
+        let x5 = b.add_continuous(-1, 0).unwrap();
+        let r0 = b
+            .add_linear_domain(
+                vec![(x5, 13), (x2, -6), (x1, 14)],
+                domain::Range::AtLeast(-6),
+                tag(0),
+            )
+            .unwrap();
+        b.objective(vec![(x1, 5), (x2, 5), (x5, 6)]).unwrap();
+        let prob = b.build().unwrap();
+
+        let records = vec![
+            record::Record::CoefficientTightened {
+                row: r0,
+                column: x1,
+                coeff: 13,
+            },
+            record::Record::SlackFolded {
+                column: x5,
+                row: r0,
+            },
+        ];
+        let mut clk = test_clock();
+        let rep = super::verify_replay(&prob, &records, None, &mut clk).unwrap();
+        assert_eq!(rep.records_checked, 2);
+    }
 }

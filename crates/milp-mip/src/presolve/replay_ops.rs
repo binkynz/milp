@@ -364,6 +364,7 @@ pub(super) fn replay_equality_substitution(
     let Ok(col_slot) = u32::try_from(column.slot()) else {
         return Err(replay::ReplayError::InvalidRecord { index: idx });
     };
+    let _ = ws.fold_linear_row_in_place(r_idx);
     let eq_rhs = |w: &working::Working| -> Option<i128> {
         let r = w.rows.get(r_idx)?;
         match (r.lower, r.upper) {
@@ -371,17 +372,8 @@ pub(super) fn replay_equality_substitution(
             _ => None,
         }
     };
-    let mut formula = eq_rhs(ws)
+    let formula = eq_rhs(ws)
         .and_then(|rhs| build_row_formula_for_replay(ws, r_idx, col_slot, rhs, expected_denom));
-    if formula.is_none()
-        && matches!(
-            ws.fold_linear_row_in_place(r_idx),
-            Some(working::BoundUpdate::Updated)
-        )
-    {
-        formula = eq_rhs(ws)
-            .and_then(|rhs| build_row_formula_for_replay(ws, r_idx, col_slot, rhs, expected_denom));
-    }
     let Some(f) = formula else {
         return Err(replay::ReplayError::InvalidRecord { index: idx });
     };
@@ -413,6 +405,7 @@ pub(super) fn replay_slack_fold(
     let Ok(col_slot) = u32::try_from(column.slot()) else {
         return Err(replay::ReplayError::InvalidRecord { index: idx });
     };
+    let _ = ws.fold_linear_row_in_place(r_idx);
     let side_rhs = |w: &working::Working| -> Option<i128> {
         let r = w.rows.get(r_idx)?;
         if !r.live {
@@ -424,17 +417,8 @@ pub(super) fn replay_slack_fold(
             _ => None,
         }
     };
-    let mut formula =
+    let formula =
         side_rhs(ws).and_then(|rhs| build_row_formula_for_replay(ws, r_idx, col_slot, rhs, None));
-    if formula.is_none()
-        && matches!(
-            ws.fold_linear_row_in_place(r_idx),
-            Some(working::BoundUpdate::Updated)
-        )
-    {
-        formula = side_rhs(ws)
-            .and_then(|rhs| build_row_formula_for_replay(ws, r_idx, col_slot, rhs, None));
-    }
     let Some(f) = formula else {
         return Err(replay::ReplayError::InvalidRecord { index: idx });
     };
@@ -472,6 +456,7 @@ pub(super) fn replay_bound_substituted(
     let Ok(col_slot) = u32::try_from(column.slot()) else {
         return Err(replay::ReplayError::InvalidRecord { index: idx });
     };
+    let _ = ws.fold_linear_row_in_place(r_idx);
     let eq_snap = |w: &working::Working| -> Option<BoundSubstSnap> {
         let r = w.rows.get(r_idx)?;
         let (Some(lo), Some(hi)) = (r.lower, r.upper) else {
@@ -487,15 +472,7 @@ pub(super) fn replay_bound_substituted(
             formula,
         })
     };
-    let mut snap = eq_snap(ws);
-    if snap.is_none()
-        && matches!(
-            ws.fold_linear_row_in_place(r_idx),
-            Some(working::BoundUpdate::Updated)
-        )
-    {
-        snap = eq_snap(ws);
-    }
+    let snap = eq_snap(ws);
     let Some(BoundSubstSnap {
         terms,
         rhs_eq,

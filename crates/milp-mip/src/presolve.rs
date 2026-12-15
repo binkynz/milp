@@ -314,14 +314,7 @@ impl Presolve {
                 }
                 if policy.strengthen.is_on() && !frame.is_expired() {
                     if gates.probing.should_run(round_idx, ws_revision(&ws)) {
-                        let probe_wu = math::probing_work_budget_wu(
-                            ws.total_live_nnz(),
-                            ws.count_unfixed_binaries(),
-                            u64::from(effort),
-                        );
-                        let probe_cap = presolve_pass_sub_ticks(clique_nnz, 4, effort).max(
-                            clock::DetClock::work_units_to_sub_ticks(probe_wu.saturating_mul(2)),
-                        );
+                        let probe_cap = presolve_pass_sub_ticks(clique_nnz, 4, effort);
                         let mut pframe = frame.push_frame_sub_ticks(probe_cap);
                         let res = probing::run_with_policy(
                             &mut ws,

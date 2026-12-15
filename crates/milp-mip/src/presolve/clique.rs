@@ -3153,10 +3153,12 @@ fn tighten_row_coefficients(
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             break;
         }
-        clock.record(
-            clock::CounterFamily::Detection,
-            u64::try_from(terms.len().div_ceil(8)).unwrap_or(u64::MAX),
-        );
+        if any_changed {
+            clock.record(
+                clock::CounterFamily::Detection,
+                u64::try_from(terms.len().div_ceil(8)).unwrap_or(u64::MAX),
+            );
+        }
         let mut step_applied = false;
         let mut state_ok = true;
 
@@ -5192,6 +5194,81 @@ mod tests {
                 last = found;
             }
             assert_eq!(last, full, "k={k}");
+        }
+    }
+
+    #[test]
+    fn tighten_row_coefficients_avoids_duplicate_sweep_zero_clock_charge_ladder() {
+        for &len in &[16_usize, 64, 256] {
+            let mut b = problem::builder::Builder::new();
+            let mut cols = Vec::with_capacity(len);
+            for _ in 0..len {
+                cols.push(b.add_binary().unwrap());
+            }
+            let (Some(&c0), Some(&c1)) = (cols.first(), cols.get(1)) else {
+                panic!("expected at least 2 columns");
+            };
+            b.add_linear_domain(
+                vec![(c0, 1), (c1, 1)],
+                domain::Range::AtMost(1),
+                problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+            )
+            .unwrap();
+            let row_terms: Vec<_> = cols.iter().map(|&c| (c, 1_i64)).collect();
+            b.add_linear_domain(
+                row_terms,
+                domain::Range::AtMost(i64::try_from(len).unwrap()),
+                problem::constraint::Origin::Model(problem::constraint::Tag::new(1)),
+            )
+            .unwrap();
+            let prob = b.build().unwrap();
+
+            let mut ws_clk = test_clock();
+            let mut ws = working::Working::from_problem(&prob, None, &mut ws_clk).unwrap();
+
+            let mut cliques = kernel::structure::CliqueTable::new();
+            let _ = cliques.insert(kernel::structure::CliqueRecord {
+                members: vec![
+                    kernel::structure::BinaryLiteral {
+                        column: c0,
+                        polarity: kernel::structure::BinaryPolarity::One,
+                    },
+                    kernel::structure::BinaryLiteral {
+                        column: c1,
+                        polarity: kernel::structure::BinaryPolarity::One,
+                    },
+                ],
+                sense: kernel::structure::CliqueSense::AtMostOne,
+                support: None,
+                validity: kernel::structure::global_validity(),
+            });
+            let mut col_cliques = vec![Vec::new(); len];
+            if let Some(list) = col_cliques.first_mut() {
+                list.push((0, kernel::structure::BinaryPolarity::One));
+            }
+            if let Some(list) = col_cliques.get_mut(1) {
+                list.push((0, kernel::structure::BinaryPolarity::One));
+            }
+
+            let mut clk = test_clock();
+            let before = clk.spent_sub_ticks();
+            let changed = clique::tighten_row_coefficients(
+                &mut ws,
+                1,
+                &col_cliques,
+                &cliques,
+                None,
+                &mut clk,
+            );
+            assert!(!changed, "len={len}");
+            let spent = clk.spent_sub_ticks().saturating_sub(before);
+
+            let mut expected_clk = test_clock();
+            expected_clk.record(
+                clock::CounterFamily::Detection,
+                u64::try_from(len.div_ceil(8).saturating_add(5)).unwrap(),
+            );
+            assert_eq!(spent, expected_clk.spent_sub_ticks(), "len={len}");
         }
     }
 }
