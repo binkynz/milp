@@ -58,45 +58,31 @@ fn substitution_preserves_sparsity(row_len: usize, deg: usize, max_net_fill: i12
     added.saturating_sub(removed) <= max_net_fill
 }
 
-/// Live column degrees memoized across the candidate scans of one equality sweep.
+/// Live column degrees memoized lazily across candidate scans within one equality sweep.
 ///
-/// Pivot selection reads the workspace immutably, so a column's live degree can only change
-/// when a substitution rewrites rows.
+/// Pivot selection reads the workspace immutably, so cached column degrees remain valid until
+/// a substitution rewrites rows (`invalidate`).
 pub(super) struct LiveDegreeMemo {
-    epoch: u32,
-    stamps: Vec<u32>,
-    degrees: Vec<usize>,
+    degrees: BTreeMap<usize, usize>,
 }
 
 impl LiveDegreeMemo {
-    pub(super) fn new(num_cols: usize) -> Self {
+    pub(super) fn new() -> Self {
         Self {
-            epoch: 1,
-            stamps: vec![0; num_cols],
-            degrees: vec![0; num_cols],
+            degrees: BTreeMap::new(),
         }
     }
 
     pub(super) fn invalidate(&mut self) {
-        if let Some(next) = self.epoch.checked_add(1) {
-            self.epoch = next;
-        } else {
-            self.stamps.fill(0);
-            self.epoch = 1;
-        }
+        self.degrees.clear();
     }
 
     pub(super) fn degree(&mut self, ws: &working::Working, idx: usize, slot: u32) -> usize {
-        if self.stamps.get(idx) == Some(&self.epoch)
-            && let Some(&deg) = self.degrees.get(idx)
-        {
+        if let Some(&deg) = self.degrees.get(&idx) {
             return deg;
         }
         let deg = live_degree(ws, idx, slot);
-        if let (Some(stamp), Some(cached)) = (self.stamps.get_mut(idx), self.degrees.get_mut(idx)) {
-            *stamp = self.epoch;
-            *cached = deg;
-        }
+        self.degrees.insert(idx, deg);
         deg
     }
 }

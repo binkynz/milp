@@ -6,7 +6,7 @@
 //!   Weninger (2020). Presolve reductions in mixed integer programming. INFORMS
 //!   Journal on Computing 32(2):473-506.
 
-use std::cmp::Ordering;
+use std::{cmp::Ordering, collections::BTreeMap};
 
 use milp_core::{clock, domain, problem, space};
 
@@ -28,7 +28,7 @@ enum DomStep {
 
 struct DomPacing<'a> {
     eligible: &'a mut [Option<bool>],
-    row_span_cache: &'a mut Vec<Option<Option<math::Span>>>,
+    row_span_cache: &'a mut BTreeMap<usize, Option<math::Span>>,
     row_stamp: &'a mut Vec<u32>,
     cur_stamp: &'a mut u32,
     dom_base_wu: u64,
@@ -134,7 +134,7 @@ pub(crate) fn fix_dominated_cols_with_policy(
 
     let mut row_stamp = vec![0_u32; ws.rows.len()];
     let mut cur_stamp = 0_u32;
-    let mut row_span_cache: Vec<Option<Option<math::Span>>> = vec![None; ws.rows.len()];
+    let mut row_span_cache: BTreeMap<usize, Option<math::Span>> = BTreeMap::new();
     let mut pacing = DomPacing {
         eligible: &mut eligible,
         row_span_cache: &mut row_span_cache,
@@ -361,13 +361,11 @@ fn try_dominate_direction(
 fn invalidate_incident_row_spans(
     ws: &working::Working,
     col_idx: usize,
-    cache: &mut [Option<Option<math::Span>>],
+    cache: &mut BTreeMap<usize, Option<math::Span>>,
 ) {
     if let Some(inc) = ws.row_inc.get(col_idx) {
         for &r_idx in inc {
-            if let Some(slot) = cache.get_mut(r_idx) {
-                *slot = None;
-            }
+            cache.remove(&r_idx);
         }
     }
 }
@@ -491,7 +489,7 @@ fn dominator_headroom_ok(
     shift: DominanceShift,
     (col_i, col_j): (u32, u32),
     scope: DominanceScope,
-    row_span_cache: &mut Vec<Option<Option<math::Span>>>,
+    row_span_cache: &mut BTreeMap<usize, Option<math::Span>>,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Option<bool> {
@@ -621,7 +619,7 @@ struct HeadroomRowCtx {
 fn headroom_row_proves(
     ws: &working::Working,
     ctx: &HeadroomRowCtx,
-    row_span_cache: &mut Vec<Option<Option<math::Span>>>,
+    row_span_cache: &mut BTreeMap<usize, Option<math::Span>>,
     clock: &mut clock::DetClock,
 ) -> bool {
     let HeadroomRowCtx {

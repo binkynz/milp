@@ -1881,7 +1881,7 @@ mod tests {
         for k in 1..=3_usize {
             let mut ws = ladder_workspace(k, 0xdec0_u64.wrapping_add(u64::try_from(k).unwrap()));
             let n = ws.boxes.len();
-            let mut memo = reduce::LiveDegreeMemo::new(n);
+            let mut memo = reduce::LiveDegreeMemo::new();
             for _ in 0..2 {
                 for idx in 0..n {
                     let slot = u32::try_from(idx).unwrap();

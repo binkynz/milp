@@ -6,6 +6,8 @@
 //!   Weninger (2020). Presolve reductions in mixed integer programming. INFORMS
 //!   Journal on Computing 32(2):473-506.
 
+use std::collections::BTreeMap;
+
 use milp_core::{clock, domain};
 
 use super::{math, reduce, working};
@@ -96,7 +98,7 @@ pub(super) fn has_incident_witnesses(
     pivot_row_idx: usize,
     col_slot: u32,
     init_sides: (bool, bool),
-    row_span_cache: &mut Vec<Option<Option<math::Span>>>,
+    row_span_cache: &mut BTreeMap<usize, Option<math::Span>>,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> bool {
@@ -438,13 +440,10 @@ fn row_implies_column_side_from_rest(
 pub(super) fn cached_row_span(
     ws: &working::Working,
     r_idx: usize,
-    cache: &mut Vec<Option<Option<math::Span>>>,
+    cache: &mut BTreeMap<usize, Option<math::Span>>,
     clock: &mut clock::DetClock,
 ) -> Option<math::Span> {
-    if r_idx >= cache.len() {
-        cache.resize(ws.rows.len(), None);
-    }
-    if let Some(Some(span_opt)) = cache.get(r_idx).copied() {
+    if let Some(&span_opt) = cache.get(&r_idx) {
         return span_opt;
     }
     let row = ws.rows.get(r_idx)?;
@@ -453,14 +452,14 @@ pub(super) fn cached_row_span(
         u64::try_from(row.terms.len().div_ceil(8).max(1)).unwrap_or(1),
     );
     let computed = math::Span::over(&row.terms, &ws.boxes, &ws.opens);
-    if let Some(slot) = cache.get_mut(r_idx) {
-        *slot = Some(computed);
-    }
+    cache.insert(r_idx, computed);
     computed
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use milp_core::{clock, domain, problem};
 
     use crate::presolve::working;
@@ -500,7 +499,7 @@ mod tests {
             row1.terms = overflow_terms;
             row1.lower = Some(0);
         }
-        let mut row_span_cache = vec![None; ws.rows.len()];
+        let mut row_span_cache = BTreeMap::new();
         let before = clk.spent_sub_ticks();
         let found = super::has_incident_witnesses(
             &ws,

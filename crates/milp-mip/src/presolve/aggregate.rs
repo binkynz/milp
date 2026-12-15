@@ -13,6 +13,8 @@
 //! - Harry M. Markowitz (1957). The elimination form of the inverse and its
 //!   application to linear programming. Management Science 3(3):255-269.
 
+use std::collections::BTreeMap;
+
 use milp_core::{clock, domain, problem, space};
 
 use super::{math, record, reduce, working};
@@ -23,7 +25,7 @@ struct RoundSweepCtx<'a> {
     cum_net_fill: i128,
     max_dynamism: policy::PositiveU64,
     degrees: &'a mut reduce::LiveDegreeMemo,
-    row_span_cache: &'a mut Vec<Option<Option<math::Span>>>,
+    row_span_cache: &'a mut BTreeMap<usize, Option<math::Span>>,
 }
 
 enum RoundPivotChoice {
@@ -58,18 +60,8 @@ pub fn substitute_equalities_with_policy(
     let initial_nnz = i128::try_from(ws.total_live_nnz()).unwrap_or(i128::MAX);
     let max_cum_fill = initial_nnz.saturating_mul(i128::from(fill_per_mille.get())) / 1_000;
     let mut progress = false;
-    let setup_ops = ws.rows.len().saturating_add(ws.boxes.len());
-    if setup_ops > 0 {
-        clock.record(
-            clock::CounterFamily::Setup,
-            u64::try_from(setup_ops.div_ceil(8)).unwrap_or(u64::MAX),
-        );
-    }
-    if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
-        return Ok(false);
-    }
-    let mut degrees = reduce::LiveDegreeMemo::new(ws.boxes.len());
-    let mut row_span_cache = vec![None; ws.rows.len()];
+    let mut degrees = reduce::LiveDegreeMemo::new();
+    let mut row_span_cache = BTreeMap::new();
     let mut ctx = RoundSweepCtx {
         max_cum_fill,
         cum_net_fill: 0,
@@ -169,9 +161,7 @@ pub fn substitute_equalities_with_policy(
         if applied {
             progress = true;
             ctx.degrees.invalidate();
-            if let Some(slot) = ctx.row_span_cache.get_mut(r_idx) {
-                *slot = None;
-            }
+            ctx.row_span_cache.remove(&r_idx);
             invalidate_span_cache(ctx.row_span_cache, &rewritten_rows);
         }
     }
@@ -186,11 +176,9 @@ pub fn substitute_equalities_with_policy(
     Ok(progress)
 }
 
-fn invalidate_span_cache(cache: &mut [Option<Option<math::Span>>], rows: &[usize]) {
+fn invalidate_span_cache(cache: &mut BTreeMap<usize, Option<math::Span>>, rows: &[usize]) {
     for &r_idx in rows {
-        if let Some(slot) = cache.get_mut(r_idx) {
-            *slot = None;
-        }
+        cache.remove(&r_idx);
     }
 }
 
@@ -305,12 +293,7 @@ fn select_pivot_candidate_with_policy(
     clock: &mut clock::DetClock,
 ) -> Option<RoundPivotChoice> {
     let summary = summarize_row(ws, terms);
-    if ctx.row_span_cache.len() <= pivot_row_idx {
-        ctx.row_span_cache.resize(ws.rows.len(), None);
-    }
-    if let Some(span_slot) = ctx.row_span_cache.get_mut(pivot_row_idx) {
-        *span_slot = Some(summary.row_span);
-    }
+    ctx.row_span_cache.insert(pivot_row_idx, summary.row_span);
 
     let mut best_implied: Option<(bool, i64, usize, i128, working::Formula)> = None;
     let mut best_singleton: Option<(bool, i64, working::Formula)> = None;
