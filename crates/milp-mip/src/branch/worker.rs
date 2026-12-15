@@ -1510,9 +1510,10 @@ fn run_node_step_inner(
     record_branch_inferences(node, worker, inferred);
     worker.active_path.lp_trail_synced_len = worker.relaxation.trail.kernel().len();
 
-    let mut cached_checkpoint = (!worker.relaxation.propagator.has_pending_work()
-        && worker.relaxation.lp.dynamic_cut_mark() == dyn_mark)
-        .then(|| PathCheckpoint {
+    // `prop_mark` checkpoints consistent boxes, activities, undo log, and synced history;
+    // `restore_active_tip`/`rewind_to_lca` clears undrained queues deterministically via `rollback_to`.
+    let mut cached_checkpoint =
+        (worker.relaxation.lp.dynamic_cut_mark() == dyn_mark).then(|| PathCheckpoint {
             deltas_len: node.payload.deltas.len(),
             trail_mark: worker.relaxation.trail.mark(),
             prop_mark: worker.relaxation.propagator.mark(),
@@ -1781,9 +1782,7 @@ fn run_node_step_inner(
                         );
                         worker.active_path.lp_trail_synced_len =
                             worker.relaxation.trail.kernel().len();
-                        if !worker.relaxation.propagator.has_pending_work()
-                            && worker.relaxation.lp.dynamic_cut_mark() == dyn_mark
-                        {
+                        if worker.relaxation.lp.dynamic_cut_mark() == dyn_mark {
                             cached_checkpoint = Some(PathCheckpoint {
                                 deltas_len: node.payload.deltas.len(),
                                 trail_mark: worker.relaxation.trail.mark(),
@@ -1848,9 +1847,7 @@ fn run_node_step_inner(
                         );
                         worker.active_path.lp_trail_synced_len =
                             worker.relaxation.trail.kernel().len();
-                        if !worker.relaxation.propagator.has_pending_work()
-                            && worker.relaxation.lp.dynamic_cut_mark() == dyn_mark
-                        {
+                        if worker.relaxation.lp.dynamic_cut_mark() == dyn_mark {
                             cached_checkpoint = Some(PathCheckpoint {
                                 deltas_len: node.payload.deltas.len(),
                                 trail_mark: worker.relaxation.trail.mark(),
@@ -3616,5 +3613,120 @@ mod tests {
             })
             .expect("live Linesearch dive with root_point ok");
         assert!(out.candidate.is_some());
+    }
+
+    #[test]
+    fn active_path_caches_frames_and_bounds_rollback_work_across_budget_expired_plunge_ladder() {
+        let mut mb = builder::Builder::new();
+        let nvars = 120_usize;
+        let nrows = 50_usize;
+        let vars: Vec<_> = (0..nvars).map(|_| mb.add_integer(0, 10).unwrap()).collect();
+        let tag = constraint::Tag::new(0);
+        // Each row touches all 120 integer columns with even base weights plus a fractional RHS so
+        // depth >= 1 propagation (`prop_wu <= 1075`) expires mid-queue (`has_pending_work == true`)
+        // while keeping LP relaxations fractional across a multi-step plunge.
+        for r in 0..nrows {
+            let mut terms: Vec<_> = vars
+                .iter()
+                .enumerate()
+                .map(|(j, &col)| {
+                    let c = if j == r { 3 } else { 2 };
+                    (col, c)
+                })
+                .collect();
+            terms.shrink_to_fit();
+            mb.add_linear_domain(
+                terms,
+                domain::Range::AtLeast(15),
+                constraint::Origin::Model(tag),
+            )
+            .unwrap();
+        }
+        mb.add_level(
+            objective::Sense::Minimize,
+            vars.iter().map(|&c| (c, 1_i64)),
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = Arc::new(mb.build().unwrap());
+        let bundle = state::ProblemBundle::unreduced(prob).unwrap();
+        let ctx = state::LevelContext::new(bundle, 0, None);
+        let mip = policy::MipPolicy::default();
+
+        let mut w =
+            worker::WorkerState::from_context(&ctx, mip, clock::WorkerId::MAIN, 1, 0).unwrap();
+        let mut clauses = conflict::ConflictStore::from_policy(&mip.kernel);
+        let mut tables = worker::NodeStepTables {
+            clauses: Some(&mut clauses),
+            cut_pool: None,
+            cancel: None,
+        };
+        let spec = worker::NodeRunSpec {
+            ctx: &ctx,
+            global_fixings: &[],
+            incumbent_bound: None,
+            incumbent_rank: None,
+            held_limits: &[],
+            topology: worker::ExecutionTopology::SingleWorker,
+            tree_cuts_enabled: policy::Switch::Off,
+            metrics: None,
+        };
+
+        let mut current = store::StoredNode::root(space_node::NodeId::new(0, 0), 0);
+        let mut sibling_at_depth2: Option<store::StoredNode> = None;
+
+        for depth in 0_usize..=5 {
+            let res = worker::run_node_step(&spec, &mut current, &mut w, &mut tables).unwrap();
+            assert!(
+                !w.relaxation.propagator.has_pending_work(),
+                "restore_active_tip must clear any undrained queues after depth {depth}"
+            );
+            assert!(
+                w.active_path.frames.len() > depth,
+                "active_path must cache plunged frame at depth {depth}, got {} frames",
+                w.active_path.frames.len()
+            );
+            let worker::NodeStepKind::Branched { mut children, .. } = res.kind else {
+                panic!("expected branch at depth {depth}");
+            };
+            assert!(
+                children.len() >= 2,
+                "expected binary split at depth {depth}"
+            );
+            let mut it = children.drain(..);
+            let first = it.next().unwrap();
+            let second = it.next().unwrap();
+            if depth == 1 {
+                sibling_at_depth2 = Some(second);
+            }
+            current = first;
+        }
+
+        // Backtrack from depth-5 plunge tip to the saved depth-2 sibling and verify exact parity
+        // with a fresh worker solving that sibling from scratch.
+        let mut sib_node = sibling_at_depth2.unwrap();
+        let mut sib_copy = sib_node.clone();
+        let sib_res = worker::run_node_step(&spec, &mut sib_node, &mut w, &mut tables).unwrap();
+        assert!(!w.relaxation.propagator.has_pending_work());
+
+        let mut fresh_w =
+            worker::WorkerState::from_context(&ctx, mip, clock::WorkerId::MAIN, 1, 0).unwrap();
+        let mut fresh_clauses = conflict::ConflictStore::from_policy(&mip.kernel);
+        let mut fresh_tables = worker::NodeStepTables {
+            clauses: Some(&mut fresh_clauses),
+            cut_pool: None,
+            cancel: None,
+        };
+        let fresh_res =
+            worker::run_node_step(&spec, &mut sib_copy, &mut fresh_w, &mut fresh_tables).unwrap();
+        assert_eq!(
+            std::mem::discriminant(&sib_res.kind),
+            std::mem::discriminant(&fresh_res.kind)
+        );
+        assert_eq!(
+            w.relaxation.trail.all_finite_bounds(),
+            fresh_w.relaxation.trail.all_finite_bounds()
+        );
     }
 }

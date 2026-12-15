@@ -8,6 +8,9 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Changed
 
+- **Incremental `ActivePathCache` checkpointing across budget-expired propagation (`milp-mip`):**
+  - Removed the over-strict `!propagator.has_pending_work()` prerequisite when recording `ActivePathCache` plunge checkpoints in `branch::worker::run_node_step_inner`, relying on `Propagation::rollback_to` during `rewind_to_lca`/`restore_active_tip` to clear any undrained queues deterministically across plunged depths.
+  - Preserved valid `objective_cache` state in `Propagation::rollback_to` when only pending queues are cleared without rolling back column boxes or synced trail history.
 - **Zero-heap exact reduced-cost extraction & conservative pre-screen (`milp-simplex`, `milp-mip`, breaking):**
   - Added read-only `solve::solution::View::column_bounds` in `milp-simplex`.
   - Stored exact nonbasic reduced-cost magnitudes inline via `verify::ReducedCostMagnitude` (`value::Value` without per-column `Rational` heap allocations), added cutoff-aware filtering (`extract_safe_reduced_costs_filtered` / `LpSession::solve_with_rc_cutoff`) skipping dominated node solves and fixed/non-tightening columns before rational conversion or propagation scans, and added a conservative `f64` span pre-screen in `SafeReducedCostTable::exact_optimal_face_fixings` before exact `BigRational` division.

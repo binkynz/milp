@@ -653,7 +653,11 @@ impl Propagation {
         self.ind_queue.clear();
         self.card_queue.clear();
         self.col_struct_queue.clear();
-        if let Some(cache) = self.objective_cache.as_mut() {
+        if (restore_ops > 0
+            || self.synced_trail_len != cp.synced_len
+            || self.synced_serial != cp.serial)
+            && let Some(cache) = self.objective_cache.as_mut()
+        {
             cache.last_checked = None;
             cache.obj_dirty = true;
         }
@@ -3427,5 +3431,65 @@ mod tests {
         }
         let (first, rest) = per_decision.split_first().unwrap();
         assert!(rest.iter().all(|c| c <= first), "{per_decision:?}");
+    }
+
+    #[test]
+    fn rollback_to_preserves_clean_objective_cache_when_no_box_state_changed() {
+        let mut mb = builder::Builder::new();
+        let x0 = mb.add_integer(0, 2).unwrap();
+        let x1 = mb.add_integer(0, 2).unwrap();
+        let x2 = mb.add_integer(0, 2).unwrap();
+        mb.add_linear_domain(
+            vec![(x0, 2), (x1, 2), (x2, 2)],
+            domain::Range::AtLeast(1),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x0, 1), (x1, 1), (x2, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = mb.build().unwrap();
+        let km = Arc::new(model::Model::from_problem(&prob).unwrap());
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let mut tr = trail::Trail::from_model(&km);
+        let mut prop = propagation::Propagation::new_idle(Arc::clone(&km));
+        prop.sync_root_boxes_idle(&tr);
+
+        // Push a trail tightening and run `propagate_objective_cutoff` so `linear_queue` holds
+        // pending work while `objective_cache` becomes clean.
+        assert_eq!(
+            tr.push_decision(trail::Literal::upper(x0, 1)).unwrap(),
+            trail::TightenOutcome::Tightened
+        );
+        let inc = number::Rational::from(100_i128);
+        assert!(matches!(
+            prop.propagate_objective_cutoff(0, &inc, false, &mut tr, &mut clk),
+            propagation::PropagateOutcome::Consistent { applied: 0 }
+        ));
+        assert!(prop.has_pending_work());
+        assert!(prop.is_objective_cutoff_clean(0, &inc, false));
+
+        // No-op `rollback_to(mark)` clears dirty queues without invalidating `objective_cache`.
+        let mark_after = prop.mark();
+        let tr_mark = tr.mark();
+        prop.rollback_to(mark_after);
+        assert!(!prop.has_pending_work());
+        assert!(prop.is_objective_cutoff_clean(0, &inc, false));
+
+        // Real state rollback (undoing a later tightening) invalidates `objective_cache`.
+        assert_eq!(
+            tr.push_decision(trail::Literal::upper(x1, 1)).unwrap(),
+            trail::TightenOutcome::Tightened
+        );
+        prop.sync_from_trail(&tr);
+        assert!(!prop.is_objective_cutoff_clean(0, &inc, false));
+        tr.rollback_to(tr_mark);
+        prop.rollback_to(mark_after);
+        assert!(!prop.has_pending_work());
+        assert!(!prop.is_objective_cutoff_clean(0, &inc, false));
     }
 }
