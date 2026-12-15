@@ -149,6 +149,7 @@ pub fn verify_replay(
                 let rep_slot = parse_admitted_column_slot(&ws, *binary, idx)?;
                 if slot == rep_slot
                     || !ws.is_binary(rep_slot)
+                    || ws.eliminated.get(rep_slot as usize).copied() != Some(false)
                     || *at_zero == *at_one
                     || !domain::Bounds::admits(i128::from(*at_zero))
                     || !domain::Bounds::admits(i128::from(*at_one))
@@ -359,7 +360,12 @@ pub fn verify_replay(
             } => {
                 let t_slot = parse_admitted_column_slot(&ws, *target, idx)?;
                 let s_slot = parse_admitted_column_slot(&ws, *source, idx)?;
-                if t_slot == s_slot {
+                if t_slot == s_slot
+                    || !ws.is_binary(t_slot)
+                    || !ws.is_binary(s_slot)
+                    || ws.eliminated.get(t_slot as usize).copied() != Some(false)
+                    || ws.eliminated.get(s_slot as usize).copied() != Some(false)
+                {
                     return Err(ReplayError::InvalidRecord { index: idx });
                 }
                 let (src_coeff, rhs_val) = match relation {
@@ -1678,5 +1684,122 @@ mod tests {
                 Err(super::ReplayError::InvalidRecord { index: 1 })
             ));
         }
+    }
+
+    #[test]
+    fn replay_rejects_eliminated_binary_representative_and_invalid_binary_equivalent() {
+        let mut b = problem::builder::Builder::new();
+        let z_elim = b.add_binary().expect("z_elim");
+        let z_live = b.add_binary().expect("z_live");
+        let z_other = b.add_binary().expect("z_other");
+        let x_int = b.add_integer(0, 5).expect("x_int");
+        let c_unit = b.add_continuous(0, 1).expect("c_unit");
+        let r_sub = b
+            .add_linear_domain(
+                vec![(z_elim, 1), (z_live, -1)],
+                domain::Range::Equal(0),
+                origin(90),
+            )
+            .expect("r_sub");
+        b.add_linear_domain(
+            vec![(x_int, 1), (z_live, 1), (z_other, 1), (c_unit, 1)],
+            domain::Range::AtLeast(0),
+            origin(91),
+        )
+        .expect("r_live");
+        b.objective(vec![(x_int, 1), (z_live, 1), (z_other, 1)])
+            .expect("obj");
+        let prob = b.build().expect("prob");
+
+        // 1. ProbingAggregated rejects an already-eliminated binary representative.
+        let mut clk_probe = test_clock();
+        assert!(matches!(
+            super::verify_replay(
+                &prob,
+                &[
+                    record::Record::Substituted {
+                        column: z_elim,
+                        row: r_sub,
+                    },
+                    record::Record::ProbingAggregated {
+                        column: x_int,
+                        binary: z_elim,
+                        at_zero: 1,
+                        at_one: 3,
+                    },
+                ],
+                None,
+                &mut clk_probe,
+            ),
+            Err(super::ReplayError::InvalidRecord { index: 1 })
+        ));
+
+        // 2. BinaryEquivalent rejects non-binary target or source columns.
+        for (target, source) in [
+            (x_int, z_live),
+            (z_live, x_int),
+            (c_unit, z_live),
+            (z_live, c_unit),
+        ] {
+            let mut clk = test_clock();
+            assert!(
+                matches!(
+                    super::verify_replay(
+                        &prob,
+                        &[record::Record::BinaryEquivalent {
+                            target,
+                            source,
+                            relation: record::Relation::Equal,
+                        }],
+                        None,
+                        &mut clk,
+                    ),
+                    Err(super::ReplayError::InvalidRecord { index: 0 })
+                ),
+                "expected InvalidRecord for non-binary BinaryEquivalent ({target:?}, {source:?})"
+            );
+        }
+
+        // 3. BinaryEquivalent rejects already-eliminated target or source columns.
+        for (target, source) in [(z_elim, z_other), (z_other, z_elim)] {
+            let mut clk = test_clock();
+            assert!(
+                matches!(
+                    super::verify_replay(
+                        &prob,
+                        &[
+                            record::Record::Substituted {
+                                column: z_elim,
+                                row: r_sub,
+                            },
+                            record::Record::BinaryEquivalent {
+                                target,
+                                source,
+                                relation: record::Relation::Complement,
+                            },
+                        ],
+                        None,
+                        &mut clk,
+                    ),
+                    Err(super::ReplayError::InvalidRecord { index: 1 })
+                ),
+                "expected InvalidRecord for eliminated BinaryEquivalent ({target:?}, {source:?})"
+            );
+        }
+
+        // 4. Valid BinaryEquivalent on live binary columns replays cleanly.
+        let mut clk_ok = test_clock();
+        let rep = super::verify_replay(
+            &prob,
+            &[record::Record::BinaryEquivalent {
+                target: z_other,
+                source: z_live,
+                relation: record::Relation::Equal,
+            }],
+            None,
+            &mut clk_ok,
+        )
+        .expect("valid BinaryEquivalent should replay");
+        assert_eq!(rep.records_checked, 1);
     }
 }
