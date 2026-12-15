@@ -8,6 +8,9 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Changed
 
+- **Cap LNS useful-call admission & budget gates consistently at `submip_work_cap` (`milp-mip`):**
+  - Updated `search::root::{lns_useful_need_sub_ticks, stage4_role_rules}` and `heur::suite::{HeurSuite::run_rules_with_live_lp, SuiteTreeCostModel}` (both budgeted and unbudgeted paths) to bound LNS useful-call costs with `heur::scheduler::capped_lns_useful`, matching `search::epoch::tree_lns_need_sub_ticks` instead of using uncapped `setup + 2 * RootLp` or `ExpiredBeforeRoot` estimates.
+  - Updated `heur::scheduler::capped_lns_useful` and Stage-4 rule filtering to return `0` / omit disabled or zero-capped sub-MIP roles (`heur.submip.enabled == Off || submip_work_cap == 0`) instead of starving sibling Stage-4 passes.
 - **2-level hierarchical 64-ary bitsets for sparse simplex factor solves & vector sorting (`milp-simplex`):**
   - Added `bitmap::HierBitmap` (`O(N / 4096)` summary words), upgrading `factor::route::Reach::sort` and large `Queue` walks (`active_len >= 1024`) to skip empty 4,096-slot intervals.
   - Added summary-accelerated scatter-drain sorting in `sparse::scattered::Scattered::{sort_listed, tidy}` across large sparse vectors while preserving identical output order and `DetClock` work accounting.

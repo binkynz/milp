@@ -1662,9 +1662,15 @@ pub(crate) fn run_root_stage(
                             Stage4PassKind::LnsRens,
                             IncumbentPresence::of(best_incumbent.as_ref()),
                             suite_driver.pool.entries().len(),
+                            &mip_policy.heur.submip,
                         )
                         .map_or(0, |rules| {
-                            lns_useful_need_sub_ticks(heur_scheduler, lns_prior, rules)
+                            lns_useful_need_sub_ticks(
+                                heur_scheduler,
+                                lns_prior,
+                                rules,
+                                &mip_policy.heur.submip,
+                            )
                         });
                         if should_dispatch_parallel_stage4(
                             best_incumbent.is_some(),
@@ -1691,6 +1697,7 @@ pub(crate) fn run_root_stage(
                                 lns_cost: LnsRoleCost {
                                     sched: heur_scheduler,
                                     prior: lns_prior,
+                                    submip: &mip_policy.heur.submip,
                                 },
                                 setup_sub: lp_role_setup_sub,
                             });
@@ -1806,9 +1813,12 @@ pub(crate) fn run_root_stage(
                 }
 
                 let incumbent_now = IncumbentPresence::of(best_incumbent.as_ref());
-                let Some(rules) =
-                    stage4_role_rules(pass_kind, incumbent_now, suite_driver.pool.entries().len())
-                else {
+                let Some(rules) = stage4_role_rules(
+                    pass_kind,
+                    incumbent_now,
+                    suite_driver.pool.entries().len(),
+                    &mip_policy.heur.submip,
+                ) else {
                     completed_mask |= pass_kind.mask_bit();
                     continue;
                 };
@@ -1824,7 +1834,12 @@ pub(crate) fn run_root_stage(
                 .min(rem_phase);
                 // A sub-MIP role gets at least one useful call of its cheapest rule, or is skipped.
                 let raw_share = if pass_kind.is_lns() {
-                    let need = lns_useful_need_sub_ticks(heur_scheduler, lns_prior, rules);
+                    let need = lns_useful_need_sub_ticks(
+                        heur_scheduler,
+                        lns_prior,
+                        rules,
+                        &mip_policy.heur.submip,
+                    );
                     if need > rem_phase {
                         completed_mask |= pass_kind.mask_bit();
                         continue;
@@ -2443,12 +2458,17 @@ const CROSSOVER_DINS_RULES: &[heur::RuleFamily] =
 const DINS_RULES: &[heur::RuleFamily] = &[heur::RuleFamily::Dins];
 
 /// Rule set of a non-constructive role for the current incumbent state; `None` when the role
-/// has nothing to run (crossover/DINS without pooled solutions).
+/// has nothing to run (crossover/DINS without pooled solutions, or LNS when sub-MIPs are disabled
+/// or capped at zero).
 fn stage4_role_rules(
     kind: Stage4PassKind,
     incumbent: IncumbentPresence,
     pool_len: usize,
+    submip: &policy::SubMipPolicy,
 ) -> Option<&'static [heur::RuleFamily]> {
+    if kind.is_lns() && (submip.enabled.is_off() || submip.submip_work_cap.sub_ticks() == 0) {
+        return None;
+    }
     let has_incumbent = incumbent.is_present();
     match kind {
         Stage4PassKind::Jump => Some(if has_incumbent {
@@ -2507,18 +2527,24 @@ struct Stage4ConcurrentRoleInput<'a> {
 struct LnsRoleCost<'a> {
     sched: &'a scheduler::HeurScheduler,
     prior: scheduler::LnsCostPrior,
+    submip: &'a policy::SubMipPolicy,
 }
 
-/// Cheapest useful sub-MIP call among the LNS rules of `rules`; `0` when none is a sub-MIP.
+/// Cheapest useful sub-MIP call among the LNS rules of `rules` (capped at `submip_work_cap`);
+/// `0` when none is a sub-MIP or when sub-MIPs are disabled / zero-capped.
 fn lns_useful_need_sub_ticks(
     sched: &scheduler::HeurScheduler,
     prior: scheduler::LnsCostPrior,
     rules: &[heur::RuleFamily],
+    submip: &policy::SubMipPolicy,
 ) -> u64 {
+    if submip.enabled.is_off() || submip.submip_work_cap.sub_ticks() == 0 {
+        return 0;
+    }
     rules
         .iter()
         .filter(|r| r.lns_class() == heur::LnsClass::Lns)
-        .map(|&r| sched.lns_useful_cost_sub_ticks(r, prior))
+        .map(|&r| scheduler::capped_lns_useful(sched.lns_useful_cost_sub_ticks(r, prior), submip))
         .min()
         .unwrap_or(0)
 }
@@ -2535,7 +2561,12 @@ fn stage4_concurrent_roles(input: Stage4ConcurrentRoleInput<'_>) -> Vec<Stage4Wo
         if !role.kind.runs_concurrently() || (input.completed_mask & role.kind.mask_bit()) != 0 {
             continue;
         }
-        let Some(rules) = stage4_role_rules(role.kind, input.incumbent, input.pool_len) else {
+        let Some(rules) = stage4_role_rules(
+            role.kind,
+            input.incumbent,
+            input.pool_len,
+            input.lns_cost.submip,
+        ) else {
             continue;
         };
         let budget_sub_ticks = stage4_role_share(Stage4ShareInput {
@@ -2549,7 +2580,12 @@ fn stage4_concurrent_roles(input: Stage4ConcurrentRoleInput<'_>) -> Vec<Stage4Wo
         })
         .min(rem_phase);
         let budget_sub_ticks = if role.kind.is_lns() {
-            let need = lns_useful_need_sub_ticks(input.lns_cost.sched, input.lns_cost.prior, rules);
+            let need = lns_useful_need_sub_ticks(
+                input.lns_cost.sched,
+                input.lns_cost.prior,
+                rules,
+                input.lns_cost.submip,
+            );
             if need > rem_phase {
                 continue;
             }
@@ -3726,6 +3762,7 @@ mod tests {
                         lns_cost: super::LnsRoleCost {
                             sched: &sched,
                             prior,
+                            submip: &policy::SubMipPolicy::default(),
                         },
                         setup_sub: 0,
                     });
@@ -3733,14 +3770,24 @@ mod tests {
                     assert!(total <= phase_cap);
                     let mut rem = phase_cap;
                     let mut admitted = 0_usize;
+                    let submip_default = policy::SubMipPolicy::default();
                     for role in order.iter().filter(|r| r.kind.runs_concurrently()) {
-                        let Some(rules) = super::stage4_role_rules(role.kind, incumbent, 2) else {
+                        let Some(rules) =
+                            super::stage4_role_rules(role.kind, incumbent, 2, &submip_default)
+                        else {
                             continue;
                         };
                         let got = batch.iter().find(|b| b.kind == role.kind);
                         if role.kind.is_lns() {
-                            assert_eq!(rules.len(), k);
-                            let need = super::lns_useful_need_sub_ticks(&sched, prior, rules);
+                            if role.kind == super::Stage4PassKind::LnsRens {
+                                assert_eq!(rules.len(), k);
+                            }
+                            let need = super::lns_useful_need_sub_ticks(
+                                &sched,
+                                prior,
+                                rules,
+                                &submip_default,
+                            );
                             assert_eq!(got.is_some(), need <= rem, "n={n} w={w} K={k}");
                             if let Some(g) = got {
                                 assert!(g.budget_sub_ticks >= need);
@@ -3755,6 +3802,174 @@ mod tests {
                 assert_eq!(prev_admitted, 1, "the largest root LP admits the LNS role");
             }
         }
+    }
+
+    #[test]
+    fn root_lns_need_is_capped_at_submip_work_cap_across_large_root_lp_ladder() {
+        let weights = clock::FamilyWeights::default();
+        let roles = policy::RootRolePolicy::default();
+        let submip = policy::SubMipPolicy::default();
+        let cap = submip.submip_work_cap.sub_ticks();
+        let wu = clock::DetClock::work_units_to_sub_ticks;
+        let sched = heur::scheduler::HeurScheduler::default();
+
+        for n in [16_usize, 256, 4_096] {
+            let km = chain_model(n);
+            for &root_lp_wu in &[500_000_u64, 1_500_000, 4_000_000, 12_000_000] {
+                let w_ref = wu(root_lp_wu);
+                let prior = heur::scheduler::LnsCostPrior::for_model(&weights, &km, w_ref);
+                for (incumbent, k) in [
+                    (super::IncumbentPresence::Absent, 1_usize),
+                    (super::IncumbentPresence::Present, 3_usize),
+                ] {
+                    let order = super::stage4_role_order(incumbent);
+                    let rules = super::stage4_role_rules(
+                        super::Stage4PassKind::LnsRens,
+                        incumbent,
+                        2,
+                        &submip,
+                    )
+                    .expect("LnsRens rules");
+                    assert_eq!(rules.len(), k);
+                    let need = super::lns_useful_need_sub_ticks(&sched, prior, rules, &submip);
+                    assert!(
+                        need <= cap,
+                        "uncapped need leaked above submip_work_cap on n={n} root_lp={root_lp_wu}"
+                    );
+                    if root_lp_wu >= 1_500_000 {
+                        assert_eq!(need, cap);
+                        if let Some(cd_rules) = super::stage4_role_rules(
+                            super::Stage4PassKind::CrossoverDins,
+                            incumbent,
+                            2,
+                            &submip,
+                        ) {
+                            assert_eq!(cd_rules.len(), 2);
+                            assert_eq!(
+                                super::lns_useful_need_sub_ticks(&sched, prior, cd_rules, &submip),
+                                cap
+                            );
+                        }
+                        assert!(super::should_dispatch_parallel_stage4(
+                            incumbent.is_present(),
+                            wu(3_000_000),
+                            need,
+                        ));
+                        let too_tight_rem = cap.saturating_sub(1);
+                        let masked_for_lns = super::Stage4PassKind::Constructive.mask_bit()
+                            | super::Stage4PassKind::Jump.mask_bit()
+                            | super::Stage4PassKind::DiveFractional.mask_bit()
+                            | super::Stage4PassKind::Pump.mask_bit()
+                            | super::Stage4PassKind::DiveSecondary.mask_bit();
+                        let rejected_batch =
+                            super::stage4_concurrent_roles(super::Stage4ConcurrentRoleInput {
+                                order: &order,
+                                roles: &roles,
+                                incumbent,
+                                completed_mask: masked_for_lns,
+                                lns_cap: cap,
+                                pool_len: 2,
+                                phase_cap: w_ref.saturating_mul(4),
+                                rem_phase: too_tight_rem,
+                                w_ref,
+                                lns_cost: super::LnsRoleCost {
+                                    sched: &sched,
+                                    prior,
+                                    submip: &submip,
+                                },
+                                setup_sub: 0,
+                            });
+                        assert!(
+                            !rejected_batch
+                                .iter()
+                                .any(|r| r.kind == super::Stage4PassKind::LnsRens)
+                        );
+                        let admitted_rem = wu(3_000_000);
+                        let batch =
+                            super::stage4_concurrent_roles(super::Stage4ConcurrentRoleInput {
+                                order: &order,
+                                roles: &roles,
+                                incumbent,
+                                completed_mask: masked_for_lns,
+                                lns_cap: cap,
+                                pool_len: 2,
+                                phase_cap: w_ref.saturating_mul(4),
+                                rem_phase: admitted_rem,
+                                w_ref,
+                                lns_cost: super::LnsRoleCost {
+                                    sched: &sched,
+                                    prior,
+                                    submip: &submip,
+                                },
+                                setup_sub: 0,
+                            });
+                        let lns_role = batch
+                            .iter()
+                            .find(|r| r.kind == super::Stage4PassKind::LnsRens)
+                            .expect("capped need fits 3M WU phase budget");
+                        assert!(lns_role.budget_sub_ticks >= need);
+                        assert!(lns_role.budget_sub_ticks <= admitted_rem);
+                    }
+                }
+            }
+        }
+
+        // Measured ExpiredBeforeRoot sample (2 * cap) also caps at submip_work_cap, while
+        // submip.enabled == Off / submip_work_cap == 0 suppresses LNS roles cleanly without
+        // blocking other Stage-4 roles or parallel dispatch.
+        let km = chain_model(256);
+        let prior = heur::scheduler::LnsCostPrior::for_model(&weights, &km, wu(4_000_000));
+        let mut sched_exp = heur::scheduler::HeurScheduler::default();
+        sched_exp.record_submip_reach(
+            heur::RuleFamily::Rens,
+            cap,
+            heur::submip::SubMipReach::ExpiredBeforeRoot,
+        );
+        let rules = [heur::RuleFamily::Rens];
+        assert_eq!(
+            super::lns_useful_need_sub_ticks(&sched_exp, prior, &rules, &submip),
+            cap
+        );
+
+        let disabled_submip = policy::SubMipPolicy {
+            enabled: policy::Switch::Off,
+            submip_work_cap: policy::DetBudget::ZERO,
+            ..policy::SubMipPolicy::default()
+        };
+        assert!(
+            super::stage4_role_rules(
+                super::Stage4PassKind::LnsRens,
+                super::IncumbentPresence::Present,
+                2,
+                &disabled_submip,
+            )
+            .is_none()
+        );
+        assert_eq!(
+            super::lns_useful_need_sub_ticks(&sched_exp, prior, &rules, &disabled_submip),
+            0
+        );
+        assert!(super::should_dispatch_parallel_stage4(true, wu(100_000), 0));
+        let order_present = super::stage4_role_order(super::IncumbentPresence::Present);
+        let batch_disabled = super::stage4_concurrent_roles(super::Stage4ConcurrentRoleInput {
+            order: &order_present,
+            roles: &roles,
+            incumbent: super::IncumbentPresence::Present,
+            completed_mask: super::Stage4PassKind::Constructive.mask_bit(),
+            lns_cap: 0,
+            pool_len: 2,
+            phase_cap: wu(16_000_000),
+            rem_phase: wu(16_000_000),
+            w_ref: wu(4_000_000),
+            lns_cost: super::LnsRoleCost {
+                sched: &sched_exp,
+                prior,
+                submip: &disabled_submip,
+            },
+            setup_sub: 0,
+        });
+        assert!(!batch_disabled.iter().any(|r| r.kind.is_lns()));
+        assert!(batch_disabled.iter().any(|r| !r.kind.is_lns()));
     }
 
     /// The LP-guided roles (dives and pump) receive the priced model setup on top of their
@@ -3831,6 +4046,7 @@ mod tests {
             lns_cost: super::LnsRoleCost {
                 sched: &heur::scheduler::HeurScheduler::default(),
                 prior: ZERO_LNS_PRIOR,
+                submip: &policy::SubMipPolicy::default(),
             },
             setup_sub: 0,
         })
@@ -3969,6 +4185,7 @@ mod tests {
                     lns_cost: super::LnsRoleCost {
                         sched: &heur::scheduler::HeurScheduler::default(),
                         prior: ZERO_LNS_PRIOR,
+                        submip: &policy::SubMipPolicy::default(),
                     },
                     setup_sub: 0,
                 });

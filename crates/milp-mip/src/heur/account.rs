@@ -485,11 +485,15 @@ impl LnsCostPrior {
     }
 }
 
-/// One useful LNS call, `useful_sub_ticks`, within the per-call `submip_work_cap`.
+/// One useful LNS call, `useful_sub_ticks`, within the per-call `submip_work_cap` (`0` when
+/// `heur.submip` is disabled or has zero work cap).
 #[must_use]
 pub const fn capped_lns_useful(useful_sub_ticks: u64, submip: &policy::SubMipPolicy) -> u64 {
+    if !submip.enabled.is_on() {
+        return 0;
+    }
     let cap = submip.submip_work_cap.sub_ticks();
-    if cap > 0 && cap < useful_sub_ticks {
+    if cap == 0 || cap < useful_sub_ticks {
         cap
     } else {
         useful_sub_ticks

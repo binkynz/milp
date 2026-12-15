@@ -43,6 +43,7 @@ struct SuiteTreeCostModel<'a> {
     std_cost: u64,
     lns_prior: scheduler::LnsCostPrior,
     scheduler: &'a scheduler::HeurScheduler,
+    submip: &'a policy::SubMipPolicy,
 }
 
 impl scheduler::TreeCostModel for SuiteTreeCostModel<'_> {
@@ -51,8 +52,11 @@ impl scheduler::TreeCostModel for SuiteTreeCostModel<'_> {
     }
 
     fn lns_need_sub_ticks(&self, rule: heur::RuleFamily) -> u64 {
-        self.scheduler
-            .lns_useful_cost_sub_ticks(rule, self.lns_prior)
+        scheduler::capped_lns_useful(
+            self.scheduler
+                .lns_useful_cost_sub_ticks(rule, self.lns_prior),
+            self.submip,
+        )
     }
 }
 
@@ -540,14 +544,17 @@ impl HeurSuite {
             } else {
                 None
             };
+            // One useful call within the per-call cap (`0` when disabled or zero-capped).
+            let capped_need = scheduler::capped_lns_useful(lns_useful, &self.heur_policy.submip);
+            if is_lns_rule && capped_need == 0 {
+                continue;
+            }
             // Scale root LNS sub-MIP calls continuously from RootLp and one useful call.
             let root_lns_cap = if req.stage == heur::ExecutionStage::Root && is_lns_rule {
-                adapter::root_lns_cap_sub_ticks(eff_root_lp_sub, lns_useful)
+                adapter::root_lns_cap_sub_ticks(eff_root_lp_sub, capped_need)
             } else {
                 None
             };
-            // One useful call within the per-call cap; the tree scheduler admitted it on this.
-            let tree_lns_need = scheduler::capped_lns_useful(lns_useful, &self.heur_policy.submip);
             let allowance = if let Some(rem_stage) = rem_stage_budget {
                 if rem_stage == 0 {
                     break;
@@ -567,12 +574,12 @@ impl HeurSuite {
                 };
                 let bounded_elastic = root_lns_cap.map_or(elastic_cap, |cap| elastic_cap.min(cap));
                 let effective = if req.stage == heur::ExecutionStage::Tree && is_lns_rule {
-                    bounded_elastic.max(tree_lns_need).min(rem_stage)
+                    bounded_elastic.max(capped_need).min(rem_stage)
                 } else if req.stage == heur::ExecutionStage::Root && is_lns_rule {
-                    if lns_useful > rem_stage {
+                    if capped_need > rem_stage {
                         continue;
                     }
-                    bounded_elastic.max(lns_useful)
+                    bounded_elastic.max(capped_need)
                 } else {
                     bounded_elastic
                 };
@@ -595,12 +602,12 @@ impl HeurSuite {
                 let base_budget = match req.stage {
                     heur::ExecutionStage::PreLp => wu(8_192).max(nnz_u64.saturating_mul(wu(128))),
                     heur::ExecutionStage::Root | heur::ExecutionStage::Polish => {
-                        let raw = eff_root_lp_sub.max(wu(65_536)).max(lns_useful);
+                        let raw = eff_root_lp_sub.max(wu(65_536)).max(capped_need);
                         root_lns_cap.or(root_size_cap).map_or(raw, |sc| raw.min(sc))
                     }
                     heur::ExecutionStage::Tree => {
                         if is_lns_rule {
-                            lns_useful.max(node_lp_sub / 8)
+                            capped_need.max(node_lp_sub / 8)
                         } else {
                             eff_root_lp_sub.max(node_lp_sub / 8).max(wu(16_384))
                         }
@@ -615,7 +622,7 @@ impl HeurSuite {
                         shifted
                     };
                     if req.stage == heur::ExecutionStage::Tree && capped > 0 {
-                        capped.max(tree_lns_need)
+                        capped.max(capped_need)
                     } else {
                         capped
                     }
@@ -1160,6 +1167,7 @@ impl HeurSuite {
                     std_cost,
                     lns_prior: sel.lns_prior,
                     scheduler: &self.scheduler,
+                    submip: &self.heur_policy.submip,
                 };
                 let frac_freshness = if sel.has_lp && (!sel.has_incumbent || sel.has_local_inc) {
                     scheduler::SnapshotFreshness::Fresh
@@ -1878,6 +1886,203 @@ mod tests {
             clamped.submip.submip_work_cap.sub_ticks(),
             policy::DetBudget::from_sub_ticks(wu(24_000)).sub_ticks()
         );
+    }
+
+    #[test]
+    fn root_lns_execution_caps_useful_cost_at_submip_work_cap() {
+        let wu = clock::DetClock::work_units_to_sub_ticks;
+        let submip_cap = policy::HeurPolicy::default()
+            .submip
+            .submip_work_cap
+            .sub_ticks();
+
+        // Scale across model size and LNS rule count K = 1 (no incumbent) and K = 3 (with incumbent).
+        for n in [4_usize, 16] {
+            let mut b = problem::builder::Builder::new();
+            let cols: Vec<_> = (0..n).map(|_| b.add_binary().expect("bin")).collect();
+            b.add_linear(
+                cols.iter().map(|&c| (c, 1_i64)),
+                problem::scalar::LinearRange::ge(2_i64),
+                problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+            )
+            .expect("cov");
+            b.add_level(
+                problem::objective::Sense::Minimize,
+                cols.iter()
+                    .enumerate()
+                    .map(|(i, &c)| (c, i64::try_from(i.saturating_add(1)).unwrap_or(1))),
+                0_i64,
+                problem::objective::HoldRule::Exact,
+            )
+            .expect("obj");
+            let prob = b.build().expect("prob");
+            let km = model::Model::from_problem(&prob).expect("km");
+            let rel = space::Relaxed::new(vec![0.5_f64; n]);
+
+            for with_inc in [false, true] {
+                let mut suite = super::HeurSuite::new(
+                    policy::HeurPolicy::default(),
+                    policy::LpBridgePolicy::default(),
+                );
+                if with_inc {
+                    suite.pool.insert(
+                        &km,
+                        heur::PrimalCandidate {
+                            values: vec![milp_exact::number::Rational::one(); n],
+                            objective: milp_exact::number::Rational::from(
+                                i64::try_from(n.saturating_mul(n + 1) / 2).unwrap_or(1),
+                            ),
+                            source: heur::CandidateSource::Rounding,
+                            rule: Some(heur::RuleFamily::Rounding),
+                        },
+                    );
+                }
+                let rules: &[heur::RuleFamily] = if with_inc {
+                    &[
+                        heur::RuleFamily::Rens,
+                        heur::RuleFamily::Rins,
+                        heur::RuleFamily::Proximity,
+                    ]
+                } else {
+                    &[heur::RuleFamily::Rens]
+                };
+                let mut m = metrics::Metrics::default();
+                // RootLp > submip_work_cap (2,048 ticks quantized = 2,150,400 WU); uncapped 2 * RootLp = 8M WU.
+                m.record_phase(metrics::Phase::RootLp, wu(4_000_000));
+                let regime = regime::SearchRegime::from_f64_bounds_and_metrics(
+                    None,
+                    Some(1),
+                    Some(1.0),
+                    &m,
+                    0,
+                    regime::RegimeConfig::default(),
+                );
+                let mut clk =
+                    clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+
+                // Below quantized submip_work_cap (1.5M WU < 2,150,400 WU): skipped cleanly.
+                let _ = suite
+                    .run_stage(
+                        super::SuiteStageRequest {
+                            stage: heur::ExecutionStage::Root,
+                            model: &km,
+                            relaxation: Some(&rel),
+                            structure: None,
+                            regime,
+                            metrics: &m,
+                            stage_budget_sub_ticks: Some(wu(1_500_000)),
+                            cancel: None,
+                            selected_rules: Some(rules),
+                            active_slot: 0,
+                        },
+                        &mut clk,
+                    )
+                    .expect("below cap skipped ok");
+                assert_eq!(suite.scheduler.account(heur::RuleFamily::Rens).calls, 0);
+
+                // Above quantized submip_work_cap (3M WU >= 2,150,400 WU, < uncapped 8M WU): runs
+                // cleanly, even when K = 3 sets elastic_cap = 1.5M WU < submip_work_cap.
+                let _ = suite
+                    .run_stage(
+                        super::SuiteStageRequest {
+                            stage: heur::ExecutionStage::Root,
+                            model: &km,
+                            relaxation: Some(&rel),
+                            structure: None,
+                            regime,
+                            metrics: &m,
+                            stage_budget_sub_ticks: Some(wu(3_000_000)),
+                            cancel: None,
+                            selected_rules: Some(rules),
+                            active_slot: 0,
+                        },
+                        &mut clk,
+                    )
+                    .expect("capped root lns runs ok");
+                let total_lns_calls: u64 = rules
+                    .iter()
+                    .map(|&r| suite.scheduler.account(r).calls)
+                    .sum();
+                assert!(total_lns_calls >= 1, "n={n} with_inc={with_inc}");
+                assert!(suite.last_stage_work.sub_mip_sub_ticks > 0);
+            }
+
+            // RootLp == 0 keeps prior setup-only, and ExpiredBeforeRoot (2 * cap) stays bounded by submip_cap.
+            let mut suite_samples = super::HeurSuite::new(
+                policy::HeurPolicy::default(),
+                policy::LpBridgePolicy::default(),
+            );
+            suite_samples.scheduler.record_submip_reach(
+                heur::RuleFamily::Rens,
+                submip_cap,
+                heur::submip::SubMipReach::ExpiredBeforeRoot,
+            );
+            let m_zero = metrics::Metrics::default();
+            let reg_zero = regime::SearchRegime::default();
+            let mut clk_s =
+                clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+            let _ = suite_samples
+                .run_stage(
+                    super::SuiteStageRequest {
+                        stage: heur::ExecutionStage::Root,
+                        model: &km,
+                        relaxation: Some(&rel),
+                        structure: None,
+                        regime: reg_zero,
+                        metrics: &m_zero,
+                        stage_budget_sub_ticks: Some(submip_cap),
+                        cancel: None,
+                        selected_rules: Some(&[heur::RuleFamily::Rens]),
+                        active_slot: 0,
+                    },
+                    &mut clk_s,
+                )
+                .expect("expired sample stays capped ok");
+            assert_eq!(
+                suite_samples
+                    .scheduler
+                    .account(heur::RuleFamily::Rens)
+                    .calls,
+                1
+            );
+
+            // SuiteTreeCostModel also caps Lns need at submip_work_cap.
+            use crate::heur::scheduler::TreeCostModel as _;
+            let mut m_tree = metrics::Metrics::default();
+            m_tree.record_phase(metrics::Phase::RootLp, wu(6_000_000));
+            m_tree.record_phase(metrics::Phase::NodeLp, wu(4_000_000));
+            let cm = super::SuiteTreeCostModel {
+                std_cost: wu(16_384),
+                lns_prior: scheduler::LnsCostPrior::for_tree(wu(32_768), km.total_nnz(), &m_tree),
+                scheduler: &suite_samples.scheduler,
+                submip: &suite_samples.heur_policy.submip,
+            };
+            assert_eq!(cm.lns_need_sub_ticks(heur::RuleFamily::Rens), submip_cap);
+
+            // Disabled / zero-capped submip policy omits LNS execution cleanly even without stage cap.
+            let mut off_pol = policy::HeurPolicy::default();
+            off_pol.submip.enabled = policy::Switch::Off;
+            off_pol.submip.submip_work_cap = policy::DetBudget::ZERO;
+            let mut suite_off = super::HeurSuite::new(off_pol, policy::LpBridgePolicy::default());
+            let _ = suite_off
+                .run_stage(
+                    super::SuiteStageRequest {
+                        stage: heur::ExecutionStage::Root,
+                        model: &km,
+                        relaxation: Some(&rel),
+                        structure: None,
+                        regime: reg_zero,
+                        metrics: &m_tree,
+                        stage_budget_sub_ticks: None,
+                        cancel: None,
+                        selected_rules: Some(&[heur::RuleFamily::Rens]),
+                        active_slot: 0,
+                    },
+                    &mut clk_s,
+                )
+                .expect("disabled submip skipped ok");
+            assert_eq!(suite_off.scheduler.account(heur::RuleFamily::Rens).calls, 0);
+        }
     }
 
     #[test]
