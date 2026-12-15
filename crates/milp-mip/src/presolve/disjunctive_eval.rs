@@ -435,14 +435,14 @@ fn farkas_row_pair_feasible(
             anchor_a.unsigned_abs(),
             anchor_b.unsigned_abs(),
         ));
-        let den = i128::from(anchor_a).abs() / g;
-        let num = i128::from(anchor_b).abs() / g;
+        let scale_a = i128::from(anchor_b).abs() / g;
+        let scale_b_abs = i128::from(anchor_a).abs() / g;
         let same_sign = (anchor_a > 0) == (anchor_b > 0);
-        let scale_b = if same_sign { -num } else { num };
-        if seen_scales.contains(&(den, scale_b, same_sign)) {
+        let scale_b = if same_sign { -scale_b_abs } else { scale_b_abs };
+        if seen_scales.contains(&(scale_a, scale_b, same_sign)) {
             continue;
         }
-        seen_scales.push((den, scale_b, same_sign));
+        seen_scales.push((scale_a, scale_b, same_sign));
         clock.record(
             clock::CounterFamily::Propagation,
             u64::try_from(
@@ -455,7 +455,7 @@ fn farkas_row_pair_feasible(
             .unwrap_or(1),
         );
 
-        let Some(rem_span) = combined_span(boxes, ind.terms, &row.terms, den, scale_b) else {
+        let Some(rem_span) = combined_span(boxes, ind.terms, &row.terms, scale_a, scale_b) else {
             continue;
         };
 
@@ -467,9 +467,9 @@ fn farkas_row_pair_feasible(
             };
             if let Some(rhs_r) = rhs_opt
                 && rem_span.open_most == 0
-                && let Some(prod) = num.checked_mul(rhs_r)
+                && let Some(prod) = scale_b_abs.checked_mul(rhs_r)
                 && let (Some(lhs), Some(rhs_sum)) =
-                    (den.checked_mul(l_ind), rem_span.most.checked_add(prod))
+                    (scale_a.checked_mul(l_ind), rem_span.most.checked_add(prod))
                 && lhs > rhs_sum
             {
                 return false;
@@ -483,9 +483,9 @@ fn farkas_row_pair_feasible(
             };
             if let Some(rhs_r) = rhs_opt
                 && rem_span.open_least == 0
-                && let Some(prod) = num.checked_mul(rhs_r)
+                && let Some(prod) = scale_b_abs.checked_mul(rhs_r)
                 && let (Some(lhs), Some(rhs_sum)) =
-                    (den.checked_mul(u_ind), rem_span.least.checked_add(prod))
+                    (scale_a.checked_mul(u_ind), rem_span.least.checked_add(prod))
                 && lhs < rhs_sum
             {
                 return false;
@@ -575,4 +575,116 @@ fn combined_span(
         open_least,
         open_most,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::{clock, problem};
+
+    use crate::presolve::working;
+
+    fn test_clock() -> clock::DetClock {
+        clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform())
+    }
+
+    #[test]
+    fn farkas_row_pair_cancels_unequal_anchor_coefficients() {
+        let mut b = problem::builder::Builder::new();
+        let x = b.add_integer(0, 100).unwrap();
+        let _y = b.add_integer(0, 2).unwrap();
+        b.objective(vec![(x, 1)]).unwrap();
+        let prob = b.build().unwrap();
+
+        let mut clk = test_clock();
+        let ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
+        let boxes = super::BranchBoxes {
+            ws: &ws,
+            col_stamp: &[0, 0],
+            cur_col_stamp: 1,
+            lo_override: &[0, 0],
+            hi_override: &[100, 2],
+            lo_open_override: &[false, false],
+            hi_open_override: &[false, false],
+        };
+
+        // 2x + 3y >= 10 with 3x + 2y <= 8 eliminates x to 5y >= 14, contradicting y <= 2.
+        let origin = problem::constraint::Origin::Model(problem::constraint::Tag::new(1));
+        let ind_same = super::RowSpec {
+            terms: &[(0, 2), (1, 3)],
+            lower: Some(10),
+            upper: None,
+        };
+        let row_same = working::WorkingRow {
+            origin,
+            orig_id: None,
+            terms: vec![(0, 3), (1, 2)],
+            lower: None,
+            upper: Some(8),
+            live: true,
+            guard: working::Guard::Open,
+            shadow_of_indicator: None,
+        };
+        assert!(!super::farkas_row_pair_feasible(
+            boxes, ind_same, &row_same, None, &mut clk
+        ));
+
+        // 2x - 3y >= 10 with -3x + 2y >= -8 eliminates x to -5y >= 14, contradicting y >= 0.
+        let ind_opp_lo = super::RowSpec {
+            terms: &[(0, 2), (1, -3)],
+            lower: Some(10),
+            upper: None,
+        };
+        let row_opp_lo = working::WorkingRow {
+            origin,
+            orig_id: None,
+            terms: vec![(0, -3), (1, 2)],
+            lower: Some(-8),
+            upper: None,
+            live: true,
+            guard: working::Guard::Open,
+            shadow_of_indicator: None,
+        };
+        assert!(!super::farkas_row_pair_feasible(
+            boxes,
+            ind_opp_lo,
+            &row_opp_lo,
+            None,
+            &mut clk
+        ));
+
+        // 2x - 3y <= -10 with -3x + 2y <= 8 eliminates x to -5y <= -14, contradicting y <= 2.
+        let ind_opp_hi = super::RowSpec {
+            terms: &[(0, 2), (1, -3)],
+            lower: None,
+            upper: Some(-10),
+        };
+        let row_opp_hi = working::WorkingRow {
+            origin,
+            orig_id: None,
+            terms: vec![(0, -3), (1, 2)],
+            lower: None,
+            upper: Some(8),
+            live: true,
+            guard: working::Guard::Open,
+            shadow_of_indicator: None,
+        };
+        assert!(!super::farkas_row_pair_feasible(
+            boxes,
+            ind_opp_hi,
+            &row_opp_hi,
+            None,
+            &mut clk
+        ));
+
+        // Relaxing 3x + 2y <= 10 gives 5y >= 10, compatible with y = 2.
+        let mut row_compat = row_same;
+        row_compat.upper = Some(10);
+        assert!(super::farkas_row_pair_feasible(
+            boxes,
+            ind_same,
+            &row_compat,
+            None,
+            &mut clk
+        ));
+    }
 }

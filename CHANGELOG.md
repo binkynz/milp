@@ -36,7 +36,7 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 ### Added
 
 - **Markowitz equality aggregation and non-binary probing reductions (`milp-mip`, breaking):**
-  - Added `presolve::aggregate::substitute_equalities_with_policy` (Round-0 single-pass equality substitution bounded by `PresolvePolicy::aggregate_fill_per_mille = 200` cumulative positive-fill budget, `PresolvePolicy::aggregate_max_dynamism = 1_000_000`, single-row implied-free witnesses, singleton bound folding, and exact doubleton box-image projection) alongside `presolve::aggregate_heap::substitute_equalities_min_fill` (deterministic `BTreeSet` min-fill heap aggregator).
+  - Added `presolve::aggregate::substitute_equalities_with_policy` (Round-0 single-pass equality substitution bounded by `PresolvePolicy::aggregate_fill_per_mille = 200` cumulative positive-fill budget, `PresolvePolicy::aggregate_max_dynamism = 1_000_000`, single-row implied-free witnesses, singleton bound folding, and exact doubleton box-image projection).
   - Materialized non-binary probing affine aggregations (`Record::ProbingAggregated`) and integer-only, non-zeroing Savelsbergh residual-activity probing coefficient lifting in `presolve::probing` (without inflating `probing_roi` yield credit) with full `Postsolve` and `replay::verify_replay` verification.
 
 - **Clean-room In-Place Primal Sifting with optional Dual subproblem mode (`milp-simplex`, `milp`, `milp-mip`, `milp-bench`):**

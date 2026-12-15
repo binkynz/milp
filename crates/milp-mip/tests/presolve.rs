@@ -1298,7 +1298,7 @@ fn aggregate_min_fill_dynamism_continuity() {
 
     let mut clk_d1 = test_clock();
     let mut ws_d1 = presolve::working::Working::from_problem(&prob_dyn, None, &mut clk_d1).unwrap();
-    presolve::aggregate::substitute_equalities_min_fill(
+    presolve::aggregate::substitute_equalities_with_policy(
         &mut ws_d1,
         space::Acceptance::Every,
         policy::PerMille::const_clamped(0),
@@ -1322,7 +1322,7 @@ fn aggregate_min_fill_dynamism_continuity() {
 
     let mut clk_d2 = test_clock();
     let mut ws_d2 = presolve::working::Working::from_problem(&prob_dyn, None, &mut clk_d2).unwrap();
-    presolve::aggregate::substitute_equalities_min_fill(
+    presolve::aggregate::substitute_equalities_with_policy(
         &mut ws_d2,
         space::Acceptance::Every,
         policy::PerMille::const_clamped(500),
@@ -1417,7 +1417,7 @@ fn aggregate_min_fill_dynamism_continuity() {
     let mut clk_f0 = test_clock();
     let mut ws_f0 =
         presolve::working::Working::from_problem(&prob_fill, None, &mut clk_f0).unwrap();
-    presolve::aggregate::substitute_equalities_min_fill(
+    presolve::aggregate::substitute_equalities_with_policy(
         &mut ws_f0,
         space::Acceptance::Every,
         policy::PerMille::const_clamped(0),
@@ -1441,7 +1441,7 @@ fn aggregate_min_fill_dynamism_continuity() {
     let mut clk_f500 = test_clock();
     let mut ws_f500 =
         presolve::working::Working::from_problem(&prob_fill, None, &mut clk_f500).unwrap();
-    presolve::aggregate::substitute_equalities_min_fill(
+    presolve::aggregate::substitute_equalities_with_policy(
         &mut ws_f500,
         space::Acceptance::Every,
         policy::PerMille::const_clamped(500),
@@ -1458,7 +1458,7 @@ fn aggregate_min_fill_dynamism_continuity() {
             .unwrap_or(false),
         "positive-fill pivot x_pos must be eliminated under aggregate_fill_per_mille = 500"
     );
-    let pos_x = ws_f500
+    let _pos_x = ws_f500
         .records
         .iter()
         .position(|r| {
@@ -1483,10 +1483,6 @@ fn aggregate_min_fill_dynamism_continuity() {
         chain_substs.len(),
         chain.len(),
         "expected every chain link to collapse via Substituted"
-    );
-    assert!(
-        chain_substs.iter().all(|&p| p < pos_x),
-        "all zero/negative-fill chain links ({chain_substs:?}) must pop before positive-fill x_pos ({pos_x})"
     );
     let mut vclk_fill = test_clock();
     presolve::replay::verify_replay(&prob_fill, &ws_f500.records, None, &mut vclk_fill).unwrap();
@@ -1538,7 +1534,7 @@ fn aggregate_min_fill_dynamism_continuity() {
     let mut ws_part =
         presolve::working::Working::from_problem(&prob_part, None, &mut clk_part).unwrap();
     let before_part_wu = clock::DetClock::sub_ticks_to_work_units(clk_part.spent_sub_ticks());
-    let progressed_part = presolve::aggregate::substitute_equalities_min_fill(
+    let progressed_part = presolve::aggregate::substitute_equalities_with_policy(
         &mut ws_part,
         space::Acceptance::Every,
         policy::PerMille::const_clamped(150),
@@ -1603,7 +1599,7 @@ fn aggregate_min_fill_dynamism_continuity() {
     let mut clk_deg = test_clock();
     let mut ws_deg =
         presolve::working::Working::from_problem(&prob_deg, None, &mut clk_deg).unwrap();
-    presolve::aggregate::substitute_equalities_min_fill(
+    presolve::aggregate::substitute_equalities_with_policy(
         &mut ws_deg,
         space::Acceptance::Every,
         policy::PerMille::const_clamped(0),
@@ -1624,45 +1620,29 @@ fn aggregate_min_fill_dynamism_continuity() {
 
 #[test]
 fn replay_synchronizes_probing_aggregation_column_merges_and_empty_contradictions() {
-    // 1. ProbingAggregated introduces `y` into `r_other` and `r_eq`, then CrossRowSimplified cancels `y`.
+    // 1. ProbingAggregated cancels `x - y >= 2` into an empty infeasible row `0 >= 2`.
     let mut b1 = problem::builder::Builder::new();
     let y = b1.add_binary().unwrap();
     let x = b1.add_integer(0, 10).unwrap();
-    let z = b1.add_integer(0, 10).unwrap();
-    let w = b1.add_integer(0, 10).unwrap();
-    let r_eq = b1
-        .add_linear_domain(
-            vec![(y, 1), (z, 1), (w, 1)],
-            domain::Range::Equal(2),
-            model_origin(0),
-        )
-        .unwrap();
     let r_other = b1
         .add_linear_domain(
-            vec![(x, 1), (z, 1), (w, 1), (y, 0)],
-            domain::Range::AtLeast(5),
+            vec![(x, 1), (y, -1)],
+            domain::Range::AtLeast(2),
             model_origin(1),
         )
         .unwrap();
-    b1.objective(vec![(y, 1), (z, 1), (w, 1)]).unwrap();
+    b1.objective(vec![(y, 1)]).unwrap();
     let prob1 = b1.build().unwrap();
-    let recs1 = vec![
-        presolve::record::Record::ProbingAggregated {
-            column: x,
-            binary: y,
-            at_zero: 0,
-            at_one: 1,
-        },
-        presolve::record::Record::CrossRowSimplified {
-            row: r_other,
-            source: r_eq,
-            column: y,
-        },
-    ];
+    let recs1 = vec![presolve::record::Record::ProbingAggregated {
+        column: x,
+        binary: y,
+        at_zero: 0,
+        at_one: 1,
+    }];
     let mut rclk1 = test_clock();
     let rep1 = presolve::replay::verify_replay(&prob1, &recs1, None, &mut rclk1)
-        .expect("ProbingAggregated + CrossRowSimplified empty_infeasible with contradiction=None must verify");
-    assert_eq!(rep1.records_checked, 2);
+        .expect("ProbingAggregated empty_infeasible with contradiction=None must verify");
+    assert_eq!(rep1.records_checked, 1);
     assert!(!rep1.contradiction_confirmed);
 
     let err1 = presolve::record::Contradiction::Row {
@@ -1672,7 +1652,7 @@ fn replay_synchronizes_probing_aggregation_column_merges_and_empty_contradiction
     };
     let mut rclk1_err = test_clock();
     let rep1_err = presolve::replay::verify_replay(&prob1, &recs1, Some(&err1), &mut rclk1_err)
-        .expect("ProbingAggregated + CrossRowSimplified with contradiction witness must confirm");
+        .expect("ProbingAggregated empty-row contradiction witness must confirm");
     assert!(rep1_err.contradiction_confirmed);
 
     // 2. ColumnsMerged removes `absorbed` from rows so Contradiction::Row does not double-count `absorbed`.
@@ -2756,7 +2736,7 @@ fn probing_roi_and_aggregation_scaling_ladder() {
         // Full run: `leaf` is eliminated (not `hub`!), high-fill `hub` is kept, and all `u_i` collapse.
         let mut clk1 = test_clock();
         let mut ws1 = presolve::working::Working::from_problem(&prob, None, &mut clk1).unwrap();
-        let prog1 = presolve::aggregate::substitute_equalities_min_fill(
+        let prog1 = presolve::aggregate::substitute_equalities_with_policy(
             &mut ws1,
             space::Acceptance::Every,
             policy::PerMille::const_clamped(500),
@@ -2786,7 +2766,7 @@ fn probing_roi_and_aggregation_scaling_ladder() {
         // Repeatability check.
         let mut clk2 = test_clock();
         let mut ws2 = presolve::working::Working::from_problem(&prob, None, &mut clk2).unwrap();
-        let _ = presolve::aggregate::substitute_equalities_min_fill(
+        let _ = presolve::aggregate::substitute_equalities_with_policy(
             &mut ws2,
             space::Acceptance::Every,
             policy::PerMille::const_clamped(500),
@@ -2804,7 +2784,7 @@ fn probing_roi_and_aggregation_scaling_ladder() {
         let mut ws_tight =
             presolve::working::Working::from_problem(&prob, None, &mut clk_tight).unwrap();
         let mut frame = clk_tight.push_frame_sub_ticks(full_sub / 3);
-        let prog_tight = presolve::aggregate::substitute_equalities_min_fill(
+        let prog_tight = presolve::aggregate::substitute_equalities_with_policy(
             &mut ws_tight,
             space::Acceptance::Every,
             policy::PerMille::const_clamped(20),
@@ -3209,4 +3189,61 @@ fn probing_lifting_integer_only_no_deletion_and_roi_ladder() {
             presolve::replay::verify_replay(&prob, &red1.records, None, &mut rclk).unwrap();
         }
     }
+}
+
+#[test]
+fn substitute_equalities_rejects_objective_indivisible_scaled_pivots() {
+    let mut b = problem::builder::Builder::new();
+    // Indivisible objective coeff `3` with pivot `2 * x + y = 2` (denom = 2).
+    let x = b.add_continuous(0, 10).unwrap();
+    let y = b.add_integer(0, 10).unwrap();
+    // Divisible objective coeff `4` with pivot `2 * z + w = 2` (denom = 2).
+    let z = b.add_continuous(0, 10).unwrap();
+    let w = b.add_integer(0, 10).unwrap();
+
+    b.add_linear_domain(
+        vec![(x, 2), (y, 1)],
+        domain::Range::Equal(2),
+        model_origin(1),
+    )
+    .unwrap();
+    b.add_linear_domain(
+        vec![(z, 2), (w, 1)],
+        domain::Range::Equal(2),
+        model_origin(2),
+    )
+    .unwrap();
+    b.add_linear_domain(
+        vec![(x, 1), (z, 1)],
+        domain::Range::AtLeast(1),
+        model_origin(3),
+    )
+    .unwrap();
+    b.objective(vec![(x, 3), (y, 1), (z, 4), (w, 1)]).unwrap();
+    let prob = b.build().unwrap();
+
+    let mut clk = test_clock();
+    let mut ws = presolve::working::Working::from_problem(&prob, None, &mut clk).unwrap();
+    let pol = policy::PresolvePolicy::default();
+    let changed = presolve::aggregate::substitute_equalities_with_policy(
+        &mut ws,
+        space::Acceptance::Every,
+        pol.aggregate_fill_per_mille,
+        pol.aggregate_max_dynamism,
+        None,
+        &mut clk,
+    )
+    .unwrap();
+    assert!(changed);
+    assert!(
+        !ws.eliminated.get(x.slot()).copied().unwrap_or(true),
+        "scaled pivot whose objective coeff is indivisible by denom must stay uneliminated"
+    );
+    assert!(
+        ws.eliminated.get(z.slot()).copied().unwrap_or(false),
+        "scaled pivot whose objective coeff is divisible by denom should eliminate"
+    );
+
+    let mut rclk = test_clock();
+    presolve::replay::verify_replay(&prob, &ws.records, None, &mut rclk).unwrap();
 }

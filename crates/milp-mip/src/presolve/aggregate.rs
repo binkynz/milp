@@ -1,9 +1,8 @@
 //! Equality pivot aggregation, doubleton box projection, and policy bounds.
 //!
 //! Provides Round-0 single-pass equality substitution (`substitute_equalities_with_policy`)
-//! bounded by pivot dynamism, cumulative net-fill limits, and [`clock::DetClock`],
-//! alongside exact doubleton box projection and re-exported Markowitz min-fill heap
-//! aggregation (`substitute_equalities_min_fill`).
+//! bounded by pivot dynamism, cumulative net-fill limits, objective divisibility,
+//! cached row summaries, and [`clock::DetClock`], alongside exact doubleton box projection.
 //!
 //! # References
 //!
@@ -15,7 +14,6 @@
 
 use milp_core::{clock, domain, problem, space};
 
-pub use super::aggregate_heap::substitute_equalities_min_fill;
 use super::{math, record, reduce, working};
 use crate::policy;
 
@@ -24,12 +22,24 @@ struct RoundSweepCtx<'a> {
     cum_net_fill: i128,
     max_dynamism: policy::PositiveU64,
     degrees: &'a mut reduce::LiveDegreeMemo,
+    row_span_cache: &'a mut Vec<Option<Option<math::Span>>>,
 }
 
 enum RoundPivotChoice {
     Implied(working::Formula, i128),
     SingletonBound(working::Formula),
     Doubleton(working::Formula),
+}
+
+struct RowSummary {
+    row_span: Option<math::Span>,
+    max_abs1: u128,
+    max_abs1_count: usize,
+    max_abs2: u128,
+    non_int_count: usize,
+    first_non_int_slot: Option<u32>,
+    prefix_gcd: Vec<u128>,
+    suffix_gcd: Vec<u128>,
 }
 
 /// Runs deterministic Round-0 single-pass equality substitution with dynamism and fill policy bounds.
@@ -48,52 +58,61 @@ pub fn substitute_equalities_with_policy(
     let max_cum_fill = initial_nnz.saturating_mul(i128::from(fill_per_mille.get())) / 1_000;
     let mut progress = false;
     let mut degrees = reduce::LiveDegreeMemo::new(ws.boxes.len());
+    let mut row_span_cache = vec![None; ws.rows.len()];
     let mut ctx = RoundSweepCtx {
         max_cum_fill,
         cum_net_fill: 0,
         max_dynamism,
         degrees: &mut degrees,
+        row_span_cache: &mut row_span_cache,
     };
 
     for r_idx in 0..ws.rows.len() {
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             return Ok(progress);
         }
-        let Some(row) = ws.rows.get(r_idx).cloned() else {
+        let Some(row_ref) = ws.rows.get(r_idx) else {
             continue;
         };
-        if !row.live
-            || row.guard == working::Guard::Protected
-            || row.shadow_of_indicator.is_some()
-            || row.terms.len() < 2
+        if !row_ref.live
+            || row_ref.guard == working::Guard::Protected
+            || row_ref.shadow_of_indicator.is_some()
+            || row_ref.terms.len() < 2
         {
             continue;
         }
-        let (Some(lo), Some(hi)) = (row.lower, row.upper) else {
+        let (Some(lo), Some(hi)) = (row_ref.lower, row_ref.upper) else {
             continue;
         };
         if lo != hi {
             continue;
         }
+        let terms = row_ref.terms.clone();
+        let orig_id = row_ref.orig_id;
         clock.record(
             clock::CounterFamily::Scan,
-            u64::try_from(row.terms.len()).unwrap_or(u64::MAX),
+            u64::try_from(terms.len()).unwrap_or(u64::MAX),
         );
 
         let Some(choice) =
-            select_pivot_candidate_with_policy(ws, r_idx, &row.terms, lo, &mut ctx, clock)
+            select_pivot_candidate_with_policy(ws, r_idx, &terms, lo, &mut ctx, cancel, clock)
         else {
             continue;
         };
-        ctx.degrees.invalidate();
+        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+            return Ok(progress);
+        }
+
+        let mut rewritten_rows = Vec::new();
         let applied = match choice {
             RoundPivotChoice::Implied(formula, net_fill) => {
-                let ok = reduce::apply_formula_substitution(
+                let ok = reduce::apply_formula_substitution_tracking(
                     ws,
                     r_idx,
-                    row.orig_id,
+                    orig_id,
                     formula,
                     reduce::SubstitutionRecordKind::Equality,
+                    &mut rewritten_rows,
                     clock,
                 )?;
                 if ok {
@@ -102,34 +121,39 @@ pub fn substitute_equalities_with_policy(
                 ok
             }
             RoundPivotChoice::SingletonBound(formula) => {
-                reduce::apply_singleton_bound_substitution(
-                    ws,
-                    r_idx,
-                    row.orig_id,
-                    &row.terms,
-                    lo,
-                    formula,
-                    clock,
-                )?
+                let ok = reduce::apply_singleton_bound_substitution(
+                    ws, r_idx, orig_id, &terms, lo, formula, clock,
+                )?;
+                if ok {
+                    rewritten_rows.push(r_idx);
+                }
+                ok
             }
             RoundPivotChoice::Doubleton(formula) => {
-                let mut ignored = Vec::new();
                 let outcome = apply_doubleton_substitution(
                     ws,
                     r_idx,
-                    row.orig_id,
+                    orig_id,
                     &formula,
-                    &mut ignored,
+                    &mut rewritten_rows,
                     clock,
                 )?;
                 if outcome.bound_updated {
                     progress = true;
+                    if let Some(inc) = ws.row_inc.get(outcome.q_slot as usize) {
+                        invalidate_span_cache(ctx.row_span_cache, inc);
+                    }
                 }
                 outcome.applied
             }
         };
         if applied {
             progress = true;
+            ctx.degrees.invalidate();
+            if let Some(slot) = ctx.row_span_cache.get_mut(r_idx) {
+                *slot = None;
+            }
+            invalidate_span_cache(ctx.row_span_cache, &rewritten_rows);
         }
     }
 
@@ -140,31 +164,101 @@ pub fn substitute_equalities_with_policy(
     Ok(progress)
 }
 
-fn passes_dynamism_terms(
-    terms: &[(u32, i64)],
-    a_k: i64,
-    max_dynamism: policy::PositiveU64,
-) -> bool {
+fn invalidate_span_cache(cache: &mut [Option<Option<math::Span>>], rows: &[usize]) {
+    for &r_idx in rows {
+        if let Some(slot) = cache.get_mut(r_idx) {
+            *slot = None;
+        }
+    }
+}
+
+fn summarize_row(ws: &working::Working, terms: &[(u32, i64)]) -> RowSummary {
+    let len = terms.len();
+    let row_span = math::Span::over(terms, &ws.boxes, &ws.opens);
+
+    let mut max_abs1 = 0_u128;
+    let mut max_abs1_count = 0_usize;
+    let mut max_abs2 = 0_u128;
+    let mut non_int_count = 0_usize;
+    let mut first_non_int_slot: Option<u32> = None;
+
+    let mut prefix_gcd = vec![0_u128; len];
+    let mut acc_pre = 0_u128;
+    for (pos, &(slot, c)) in terms.iter().enumerate() {
+        if let Some(out) = prefix_gcd.get_mut(pos) {
+            *out = acc_pre;
+        }
+        if c != 0 {
+            let abs_c = u128::from(c.unsigned_abs());
+            acc_pre = math::RowMath::gcd_u128(acc_pre, abs_c);
+            if abs_c > max_abs1 {
+                max_abs2 = max_abs1;
+                max_abs1 = abs_c;
+                max_abs1_count = 1;
+            } else if abs_c == max_abs1 {
+                max_abs1_count = max_abs1_count.saturating_add(1);
+            } else if abs_c > max_abs2 {
+                max_abs2 = abs_c;
+            }
+            if ws
+                .kinds
+                .get(slot as usize)
+                .copied()
+                .is_some_and(|k| !matches!(k, problem::column::Integrality::Integer))
+            {
+                non_int_count = non_int_count.saturating_add(1);
+                if first_non_int_slot.is_none() {
+                    first_non_int_slot = Some(slot);
+                }
+            }
+        }
+    }
+
+    let mut suffix_gcd = vec![0_u128; len];
+    let mut acc_suf = 0_u128;
+    for (pos, &(_, c)) in terms.iter().enumerate().rev() {
+        if let Some(out) = suffix_gcd.get_mut(pos) {
+            *out = acc_suf;
+        }
+        if c != 0 {
+            acc_suf = math::RowMath::gcd_u128(acc_suf, u128::from(c.unsigned_abs()));
+        }
+    }
+
+    RowSummary {
+        row_span,
+        max_abs1,
+        max_abs1_count,
+        max_abs2,
+        non_int_count,
+        first_non_int_slot,
+        prefix_gcd,
+        suffix_gcd,
+    }
+}
+
+fn passes_dynamism_fast(summary: &RowSummary, a_k: i64, max_dynamism: policy::PositiveU64) -> bool {
     let piv_abs = u128::from(a_k.unsigned_abs());
     if piv_abs == 0 {
         return false;
     }
-    let limit = piv_abs.saturating_mul(u128::from(max_dynamism.get()));
-    let mut skipped_one = false;
-    for &(_, c) in terms {
-        if c == 0 {
-            continue;
-        }
-        let abs_c = u128::from(c.unsigned_abs());
-        if abs_c == piv_abs && !skipped_one {
-            skipped_one = true;
-            continue;
-        }
-        if abs_c > limit {
-            return false;
-        }
+    let max_other = if piv_abs == summary.max_abs1 && summary.max_abs1_count == 1 {
+        summary.max_abs2
+    } else {
+        summary.max_abs1
+    };
+    max_other <= piv_abs.saturating_mul(u128::from(max_dynamism.get()))
+}
+
+fn objective_divisible(ws: &working::Working, slot: u32, denom: i64) -> bool {
+    if denom <= 1 {
+        return true;
     }
-    true
+    let denom_i = i128::from(denom);
+    ws.objectives.iter().all(|obj| {
+        let c = obj.terms.get(&slot).copied().unwrap_or(0);
+        c == 0 || c % denom_i == 0
+    })
 }
 
 pub(super) fn pivot_net_fill(row_len: usize, deg: usize) -> i128 {
@@ -185,16 +279,34 @@ fn select_pivot_candidate_with_policy(
     terms: &[(u32, i64)],
     rhs_eq: i128,
     ctx: &mut RoundSweepCtx<'_>,
+    cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Option<RoundPivotChoice> {
+    let summary = summarize_row(ws, terms);
+    if ctx.row_span_cache.len() <= pivot_row_idx {
+        ctx.row_span_cache.resize(ws.rows.len(), None);
+    }
+    if let Some(span_slot) = ctx.row_span_cache.get_mut(pivot_row_idx) {
+        *span_slot = Some(summary.row_span);
+    }
+
     let mut best_implied: Option<(bool, i64, usize, i128, working::Formula)> = None;
     let mut best_singleton: Option<(bool, i64, working::Formula)> = None;
     let mut best_doubleton: Option<(bool, i64, usize, working::Formula)> = None;
     let is_doubleton_row = terms.len() == 2;
+    let mut term_batch = 0_usize;
 
-    for &(slot, a_k) in terms {
-        if clock.is_frame_expired() {
-            break;
+    for (pos, &(slot, a_k)) in terms.iter().enumerate() {
+        term_batch = term_batch.saturating_add(1);
+        if term_batch >= 8 {
+            clock.record(
+                clock::CounterFamily::Detection,
+                u64::try_from(term_batch.div_ceil(8)).unwrap_or(1),
+            );
+            term_batch = 0;
+            if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+                return None;
+            }
         }
         if a_k == 0 {
             continue;
@@ -209,65 +321,109 @@ fn select_pivot_candidate_with_policy(
         {
             continue;
         }
-        if !passes_dynamism_terms(terms, a_k, ctx.max_dynamism) {
-            continue;
-        }
-        let Some(kind) = ws.kinds.get(idx).copied() else {
+        let (Some(&bounds), Some(&open), Some(kind)) =
+            (ws.boxes.get(idx), ws.opens.get(idx), ws.kinds.get(idx))
+        else {
             continue;
         };
         let is_int = matches!(kind, problem::column::Integrality::Integer);
-        let inc_len = ws.row_inc.get(idx).map_or(0, Vec::len);
-        clock.record(
-            clock::CounterFamily::Detection,
-            u64::try_from(inc_len.div_ceil(8).max(1)).unwrap_or(1),
+        let rest_all_int = summary.non_int_count == 0
+            || (summary.non_int_count == 1 && summary.first_non_int_slot == Some(slot));
+        if is_int && !rest_all_int {
+            continue;
+        }
+        if !passes_dynamism_fast(&summary, a_k, ctx.max_dynamism) {
+            continue;
+        }
+
+        let (Some(&pre_g), Some(&suf_g)) =
+            (summary.prefix_gcd.get(pos), summary.suffix_gcd.get(pos))
+        else {
+            continue;
+        };
+        let denom_abs = u128::from(a_k.unsigned_abs());
+        let Some(rhs_num) = (if a_k > 0 {
+            Some(rhs_eq)
+        } else {
+            rhs_eq.checked_neg()
+        }) else {
+            continue;
+        };
+        let g = math::RowMath::gcd_u128(
+            math::RowMath::gcd_u128(denom_abs, rhs_num.unsigned_abs()),
+            math::RowMath::gcd_u128(pre_g, suf_g),
         );
-        let deg = ctx.degrees.degree(ws, idx, slot);
+        if g == 0 {
+            continue;
+        }
+        let Ok(denom) = i64::try_from(denom_abs / g) else {
+            continue;
+        };
+        if denom < 1 || (denom > 1 && (is_int || denom > reduce::MAX_PIVOT_DENOM)) {
+            continue;
+        }
+        if !objective_divisible(ws, slot, denom) {
+            continue;
+        }
+
+        let deg = ctx.degrees.degree_metered(ws, idx, slot, clock);
         if deg == 0 {
             continue;
         }
 
-        let max_fill = if a_k.unsigned_abs() == 1 {
-            reduce::MAX_SUBSTITUTE_FILL
-        } else {
+        let scaled = denom > 1;
+        let max_fill = if scaled {
             reduce::MAX_SCALED_SUBSTITUTE_FILL
+        } else {
+            reduce::MAX_SUBSTITUTE_FILL
         };
         let net_fill = pivot_net_fill(terms.len(), deg);
         let fill_ok = net_fill <= 0
             || (ctx.max_cum_fill > 0
                 && net_fill <= max_fill
                 && ctx.cum_net_fill.saturating_add(net_fill) <= ctx.max_cum_fill);
+
+        let imp_key = (scaled, denom, deg, slot);
         if fill_ok
-            && let Some(formula) = reduce::build_formula(ws, slot, a_k, rhs_eq, terms, is_int)
+            && best_implied
+                .as_ref()
+                .is_none_or(|b| (b.0, b.1, b.2, b.4.column) > imp_key)
         {
-            clock.record(
-                clock::CounterFamily::Detection,
-                u64::try_from(inc_len.div_ceil(8).max(1)).unwrap_or(1),
-            );
-            if reduce::pivot_implied_free(ws, slot, a_k, rhs_eq, terms, is_int)
-                || is_implied_free_with_incident_witnesses(ws, pivot_row_idx, &formula, idx)
+            let (lo_piv, hi_piv) = summary
+                .row_span
+                .and_then(|sp| sp.without_term(a_k, bounds, open))
+                .map_or((false, false), |rest_sp| {
+                    reduce::pivot_implied_free_sides_from_rest_span(
+                        bounds,
+                        open,
+                        a_k,
+                        rhs_eq,
+                        rest_sp,
+                        if is_int && rest_all_int {
+                            reduce::PivotRowIntegrality::AllInteger
+                        } else {
+                            reduce::PivotRowIntegrality::HasContinuous
+                        },
+                    )
+                });
+            if (lo_piv && hi_piv)
+                || reduce::has_incident_witnesses_metered(
+                    ws,
+                    pivot_row_idx,
+                    slot,
+                    (lo_piv, hi_piv),
+                    ctx.row_span_cache,
+                    cancel,
+                    clock,
+                )
             {
-                let scaled = formula.denom > 1;
-                let key = (scaled, formula.denom, deg, slot);
-                if best_implied
-                    .as_ref()
-                    .is_none_or(|b| (b.0, b.1, b.2, b.4.column) > key)
-                {
+                clock.record(
+                    clock::CounterFamily::Detection,
+                    u64::try_from(terms.len().div_ceil(8).max(1)).unwrap_or(1),
+                );
+                if let Some(formula) = reduce::build_formula(ws, slot, a_k, rhs_eq, terms, is_int) {
                     best_implied = Some((scaled, formula.denom, deg, net_fill, formula));
-                }
-                continue;
-            }
-            if best_implied.is_none()
-                && best_singleton.is_none()
-                && is_doubleton_row
-                && doubleton_box_projection(ws, &formula).is_some()
-            {
-                let scaled = formula.denom > 1;
-                let key = (scaled, formula.denom, deg, slot);
-                if best_doubleton
-                    .as_ref()
-                    .is_none_or(|b| (b.0, b.1, b.2, b.3.column) > key)
-                {
-                    best_doubleton = Some((scaled, formula.denom, deg, formula));
+                    continue;
                 }
             }
         }
@@ -275,46 +431,47 @@ fn select_pivot_candidate_with_policy(
         if best_implied.is_none()
             && deg == 1
             && reduce::is_zero_cost(ws, slot)
-            && let Some(formula) = reduce::build_formula(ws, slot, a_k, rhs_eq, terms, is_int)
-        {
-            let scaled = formula.denom > 1;
-            let key = (scaled, formula.denom, slot);
-            if best_singleton
+            && best_singleton
                 .as_ref()
-                .is_none_or(|b| (b.0, b.1, b.2.column) > key)
-            {
+                .is_none_or(|b| (b.0, b.1, b.2.column) > (scaled, denom, slot))
+        {
+            clock.record(
+                clock::CounterFamily::Detection,
+                u64::try_from(terms.len().div_ceil(8).max(1)).unwrap_or(1),
+            );
+            if let Some(formula) = reduce::build_formula(ws, slot, a_k, rhs_eq, terms, is_int) {
                 best_singleton = Some((scaled, formula.denom, formula));
+                continue;
             }
         }
+
+        if best_implied.is_none()
+            && best_singleton.is_none()
+            && is_doubleton_row
+            && fill_ok
+            && best_doubleton
+                .as_ref()
+                .is_none_or(|b| (b.0, b.1, b.2, b.3.column) > (scaled, denom, deg, slot))
+        {
+            clock.record(clock::CounterFamily::Detection, 1);
+            if let Some(formula) = reduce::build_formula(ws, slot, a_k, rhs_eq, terms, is_int)
+                && doubleton_box_projection(ws, &formula).is_some()
+            {
+                best_doubleton = Some((scaled, formula.denom, deg, formula));
+            }
+        }
+    }
+    if term_batch > 0 {
+        clock.record(
+            clock::CounterFamily::Detection,
+            u64::try_from(term_batch.div_ceil(8)).unwrap_or(1),
+        );
     }
 
     best_implied
         .map(|(_, _, _, fill, f)| RoundPivotChoice::Implied(f, fill))
         .or_else(|| best_singleton.map(|(_, _, f)| RoundPivotChoice::SingletonBound(f)))
         .or_else(|| best_doubleton.map(|(_, _, _, f)| RoundPivotChoice::Doubleton(f)))
-}
-
-fn is_implied_free_with_incident_witnesses(
-    ws: &working::Working,
-    pivot_row_idx: usize,
-    formula: &working::Formula,
-    col_idx: usize,
-) -> bool {
-    let (Some(&bounds), Some(&open)) = (ws.boxes.get(col_idx), ws.opens.get(col_idx)) else {
-        return false;
-    };
-    if reduce::is_implied_free_with_witness(ws, formula, bounds, open, None) {
-        return true;
-    }
-
-    ws.row_inc.get(col_idx).is_some_and(|inc| {
-        inc.iter().any(|&w_idx| {
-            w_idx != pivot_row_idx
-                && ws.rows.get(w_idx).is_some_and(|row| {
-                    reduce::is_implied_free_with_witness(ws, formula, bounds, open, Some(row))
-                })
-        })
-    })
 }
 
 /// Projects box bounds `[l_p, u_p]` of doubleton pivot `x_p = (rhs + coeff_q * x_q) / denom`

@@ -18,7 +18,6 @@
 //!   integer programming problems. ORSA Journal on Computing 6(4):445-454.
 
 pub mod aggregate;
-pub mod aggregate_heap;
 pub mod clean;
 pub mod clique;
 pub mod component;
@@ -26,15 +25,25 @@ pub mod cover;
 pub mod disjunctive;
 pub(crate) mod disjunctive_eval;
 pub mod emit;
+mod emit_structure;
 pub mod indicator;
+mod indicator_shadow;
 pub mod math;
+mod math_row;
 pub mod postsolve;
 pub mod probing;
+mod probing_rank;
 pub mod record;
 pub mod reduce;
+mod reduce_dominance;
+mod reduce_dual;
+mod reduce_subst;
+mod reduce_witness;
 pub mod replay;
+mod replay_ops;
 pub mod trivial;
 pub mod working;
+mod working_rows;
 
 use milp_core::{clock, problem, space};
 
@@ -1038,14 +1047,16 @@ mod tests {
         let mut ws = super::working::Working::from_problem(&prob, None, &mut clk).unwrap();
         // Verify implied-free check still rejects fractional bound excursion on `x_cont`,
         // while doubleton box projection preserves `y_bin = 0` cleanly.
-        assert!(!super::reduce::pivot_implied_free(
-            &ws,
-            0,
+        let rest_span = super::math::Span::over(&[(1, -1)], &ws.boxes, &ws.opens).unwrap();
+        let (lo_ok, hi_ok) = super::reduce::pivot_implied_free_sides_from_rest_span(
+            *ws.boxes.first().unwrap(),
+            *ws.opens.first().unwrap(),
             2,
             0,
-            &[(0, 2), (1, -1)],
-            false,
-        ));
+            rest_span,
+            super::reduce::PivotRowIntegrality::HasContinuous,
+        );
+        assert!(!(lo_ok && hi_ok));
         let _sub =
             super::reduce::substitute_equalities(&mut ws, space::Acceptance::Every, None, &mut clk)
                 .unwrap();
