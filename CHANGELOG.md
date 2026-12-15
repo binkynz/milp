@@ -8,6 +8,9 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Changed
 
+- **Direct `i64` Dixon/Markowitz exact vertex & completion solves (`milp-exact`, `milp-mip`):**
+  - Added `linear::{solve_i64_scaled_with, solve_bigint_scaled_with}` in `milp-exact` supporting `DixonPolicy::AlwaysFirst` directly over flat `Vec<(u32, i64)>` rows without intermediate `BigRational` maps.
+  - Rewrote `LpSession::exact_primal_vertex` and square `reconstruct_exact_continuous_vertex` systems in `milp-mip` to construct flat `i64` rows (lazily widening only on rare `i64` overflow), accumulate RHS in `i128`, and move scaled numerators directly without `BTreeMap<usize, BigRational>` allocations.
 - **Zero-heap dyadic Farkas conflict extraction (`milp-mip`):**
   - Stored Farkas row multipliers inline as normalized `(numerator, exponent)` dyadics (`DyadicMultiplier`) in `LpSession::build_farkas_ray` and added a checked `i128` fast path (with direct-shift `BigInt` fallback) in `ConflictAnalyzer::record_farkas_infeasible`, eliminating per-entry `BigRational` / `BigInt::lcm` allocations.
 - **`O(min(m, n))` basic-column candidate collection & single-shot root LP presolve (`milp-simplex`, `milp-mip`):**

@@ -1816,10 +1816,10 @@ impl LpSession {
         }
 
         let row_sources = self.row_sources(num_rows);
-        let mut equations: Vec<(BTreeMap<usize, BigRational>, BigRational)> =
-            Vec::with_capacity(basic_count);
+        let mut system = DirectLinearSystem::with_capacity(basic_count);
         let mut tight_nnz = 0_usize;
         let mut pending_scan = u64::try_from(num_cols.saturating_add(num_rows)).unwrap_or(u64::MAX);
+        let mut scratch_terms: Vec<(usize, i64)> = Vec::new();
         for (r_idx, source) in row_sources.iter().enumerate() {
             let r_u32 = u32::try_from(r_idx).ok()?;
             let eng_row = eng_model.row_id(r_u32)?;
@@ -1827,7 +1827,7 @@ impl LpSession {
             if status == simplex_snapshot::Status::Basic {
                 continue;
             }
-            if self.simplex.row_deactivated(eng_row) || equations.len() >= basic_count {
+            if self.simplex.row_deactivated(eng_row) || system.row_count() >= basic_count {
                 clock.record(clock::CounterFamily::Scan, pending_scan.max(1));
                 return None;
             }
@@ -1837,20 +1837,17 @@ impl LpSession {
             } else {
                 bounds.upper()
             };
-            let mut rhs = BigInt::from(side_value);
-            let mut coeffs: BTreeMap<usize, BigRational> = BTreeMap::new();
+            let mut rhs = RhsAcc::new(i128::from(side_value));
+            scratch_terms.clear();
             let mut add_term = |slot: usize, coeff: i64| -> Option<()> {
                 if coeff == 0 {
                     return Some(());
                 }
                 match basic_index.get(slot).copied()? {
-                    Some(b_idx) => {
-                        let entry = coeffs.entry(b_idx).or_insert_with(BigRational::zero);
-                        *entry += BigRational::from_integer(BigInt::from(coeff));
-                    }
+                    Some(b_idx) => scratch_terms.push((b_idx, coeff)),
                     None => {
                         let value = nonbasic_values.get(slot).copied().flatten()?;
-                        rhs -= BigInt::from(coeff) * BigInt::from(value);
+                        rhs.sub_prod(coeff, value);
                     }
                 }
                 Some(())
@@ -1880,11 +1877,10 @@ impl LpSession {
             };
             tight_nnz = tight_nnz.saturating_add(row_nnz);
             pending_scan = pending_scan.saturating_add(u64::try_from(row_nnz).unwrap_or(u64::MAX));
-            coeffs.retain(|_, v| !v.is_zero());
-            equations.push((coeffs, BigRational::from_integer(rhs)));
+            system.push_row(&scratch_terms, rhs.into_bigint());
         }
         clock.record(clock::CounterFamily::Scan, pending_scan.max(1));
-        if equations.len() != basic_count || clock::CancelToken::flag_cancelled(cancel) {
+        if system.row_count() != basic_count || clock::CancelToken::flag_cancelled(cancel) {
             return None;
         }
 
@@ -1892,10 +1888,10 @@ impl LpSession {
             .unwrap_or(u64::MAX)
             .max(1);
         let (numerators, common_den) = if basic_count == 0 {
-            (BTreeMap::new(), BigInt::one())
+            (Vec::new(), BigInt::one())
         } else {
-            let Some(solved) = linear::solve_rational_scaled_with(
-                equations,
+            let Some(solved) = system.solve(
+                basic_count,
                 linear::DixonPolicy::AlwaysFirst,
                 factor_limit,
                 cancel,
@@ -1917,19 +1913,20 @@ impl LpSession {
             );
             (nums, den)
         };
-        if common_den.is_zero() {
+        if common_den.is_zero() || numerators.len() != basic_count {
             return None;
         }
 
         let mut values = Vec::with_capacity(num_cols);
+        let mut numer_iter = numerators.into_iter().enumerate();
         for (slot, fixed) in nonbasic_values.iter().enumerate() {
             match fixed {
                 Some(v) => values.push(number::Rational::from(i128::from(*v))),
                 None => {
                     let b_idx = basic_index.get(slot).copied().flatten()?;
-                    let numer = numerators.get(&b_idx).cloned().unwrap_or_else(BigInt::zero);
-                    values
-                        .push(number::Rational::from_bigint_parts(numer, common_den.clone()).ok()?);
+                    let (expected_idx, numer) = numer_iter.next()?;
+                    debug_assert_eq!(expected_idx, b_idx);
+                    values.push(rational_from_scaled_numerator(numer, &common_den)?);
                 }
             }
         }
@@ -2360,6 +2357,232 @@ fn has_meaningful_presolve_reduction(
 fn capture_entries(captured: &basis::BasisState) -> u64 {
     let (statuses, weights) = captured.snapshot.footprint();
     u64::from(statuses).saturating_add(u64::from(weights))
+}
+
+/// Fast `i128`-first RHS accumulator that promotes to `BigInt` only on overflow.
+pub(crate) enum RhsAcc {
+    Narrow(i128),
+    Wide(BigInt),
+}
+
+impl RhsAcc {
+    pub(crate) fn new(initial: i128) -> Self {
+        Self::Narrow(initial)
+    }
+
+    pub(crate) fn sub_prod(&mut self, coeff: i64, val: i64) {
+        let prod = i128::from(coeff) * i128::from(val);
+        match self {
+            Self::Narrow(acc) => {
+                if let Some(next) = acc.checked_sub(prod) {
+                    *acc = next;
+                } else {
+                    *self = Self::Wide(BigInt::from(*acc) - BigInt::from(prod));
+                }
+            }
+            Self::Wide(acc) => *acc -= BigInt::from(prod),
+        }
+    }
+
+    pub(crate) fn into_bigint(self) -> BigInt {
+        match self {
+            Self::Narrow(acc) => BigInt::from(acc),
+            Self::Wide(acc) => acc,
+        }
+    }
+}
+
+/// Sparse linear system builder preferring direct `i64` rows and promoting lazily to `BigInt`
+/// only when duplicate column entries overflow `i64` or indices exceed `u32::MAX`.
+pub(crate) struct DirectLinearSystem {
+    i64_rows: Vec<Vec<(u32, i64)>>,
+    wide_rows: Option<Vec<Vec<(usize, BigInt)>>>,
+    rhs: Vec<BigInt>,
+    nnz: usize,
+}
+
+impl DirectLinearSystem {
+    pub(crate) fn with_capacity(rows: usize) -> Self {
+        Self {
+            i64_rows: Vec::with_capacity(rows),
+            wide_rows: None,
+            rhs: Vec::with_capacity(rows),
+            nnz: 0,
+        }
+    }
+
+    pub(crate) fn row_count(&self) -> usize {
+        self.rhs.len()
+    }
+
+    pub(crate) fn nnz(&self) -> usize {
+        self.nnz
+    }
+
+    pub(crate) fn push_row(&mut self, raw_terms: &[(usize, i64)], rhs_val: BigInt) {
+        self.rhs.push(rhs_val);
+        if let Some(wide) = &mut self.wide_rows {
+            let row = coalesce_wide_terms(raw_terms);
+            self.nnz = self.nnz.saturating_add(row.len());
+            wide.push(row);
+            return;
+        }
+        if let Some(row) = build_coalesced_i64_row(raw_terms) {
+            self.nnz = self.nnz.saturating_add(row.len());
+            self.i64_rows.push(row);
+        } else {
+            let mut wide: Vec<Vec<(usize, BigInt)>> = std::mem::take(&mut self.i64_rows)
+                .into_iter()
+                .map(|r| {
+                    r.into_iter()
+                        .map(|(col, val)| (usize::try_from(col).unwrap_or(0), BigInt::from(val)))
+                        .collect()
+                })
+                .collect();
+            let row = coalesce_wide_terms(raw_terms);
+            self.nnz = self.nnz.saturating_add(row.len());
+            wide.push(row);
+            self.wide_rows = Some(wide);
+        }
+    }
+
+    pub(crate) fn solve(
+        &self,
+        unknowns: usize,
+        dixon: linear::DixonPolicy,
+        limit: linear::Limit,
+        cancel: Option<&AtomicBool>,
+    ) -> Option<linear::SolveResult<dixon::ScaledSolution>> {
+        match &self.wide_rows {
+            Some(wide) => {
+                linear::solve_bigint_scaled_with(unknowns, wide, &self.rhs, dixon, limit, cancel)
+            }
+            None => linear::solve_i64_scaled_with(
+                unknowns,
+                &self.i64_rows,
+                &self.rhs,
+                dixon,
+                limit,
+                cancel,
+            ),
+        }
+    }
+
+    pub(crate) fn into_rational_equations(
+        self,
+    ) -> Vec<(BTreeMap<usize, BigRational>, BigRational)> {
+        match self.wide_rows {
+            Some(wide) => wide
+                .into_iter()
+                .zip(self.rhs)
+                .map(|(row, b)| {
+                    let map = row
+                        .into_iter()
+                        .map(|(c, v)| (c, BigRational::from_integer(v)))
+                        .collect();
+                    (map, BigRational::from_integer(b))
+                })
+                .collect(),
+            None => self
+                .i64_rows
+                .into_iter()
+                .zip(self.rhs)
+                .map(|(row, b)| {
+                    let map = row
+                        .into_iter()
+                        .filter_map(|(c, v)| {
+                            Some((
+                                usize::try_from(c).ok()?,
+                                BigRational::from_integer(BigInt::from(v)),
+                            ))
+                        })
+                        .collect();
+                    (map, BigRational::from_integer(b))
+                })
+                .collect(),
+        }
+    }
+}
+
+pub(crate) fn rational_from_scaled_numerator(
+    numer: BigInt,
+    common_den: &BigInt,
+) -> Option<number::Rational> {
+    if common_den.is_one()
+        && let Ok(val) = i128::try_from(&numer)
+    {
+        return Some(number::Rational::from(val));
+    }
+    number::Rational::from_bigint_parts(numer, common_den.clone()).ok()
+}
+
+fn build_coalesced_i64_row(raw_terms: &[(usize, i64)]) -> Option<Vec<(u32, i64)>> {
+    let mut row = Vec::with_capacity(raw_terms.len());
+    for &(col, coeff) in raw_terms {
+        if coeff == 0 {
+            continue;
+        }
+        row.push((u32::try_from(col).ok()?, coeff));
+    }
+    let strictly_increasing = row
+        .windows(2)
+        .all(|w| matches!((w.first(), w.get(1)), (Some(&(a, _)), Some(&(b, _))) if a < b));
+    if strictly_increasing {
+        return Some(row);
+    }
+    row.sort_unstable_by_key(|&(col, _)| col);
+    let mut write = 0_usize;
+    let mut read = 0_usize;
+    while read < row.len() {
+        let Some(&(col, first)) = row.get(read) else {
+            break;
+        };
+        let mut sum = i128::from(first);
+        read += 1;
+        while let Some(&(next_col, next_val)) = row.get(read)
+            && next_col == col
+        {
+            sum = sum.checked_add(i128::from(next_val))?;
+            read += 1;
+        }
+        if sum != 0 {
+            let coeff = i64::try_from(sum).ok()?;
+            if let Some(dst) = row.get_mut(write) {
+                *dst = (col, coeff);
+            }
+            write += 1;
+        }
+    }
+    row.truncate(write);
+    Some(row)
+}
+
+fn coalesce_wide_terms(raw_terms: &[(usize, i64)]) -> Vec<(usize, BigInt)> {
+    let mut pairs: Vec<(usize, i64)> = raw_terms
+        .iter()
+        .copied()
+        .filter(|&(_, coeff)| coeff != 0)
+        .collect();
+    pairs.sort_unstable_by_key(|&(col, _)| col);
+    let mut out: Vec<(usize, BigInt)> = Vec::with_capacity(pairs.len());
+    let mut read = 0_usize;
+    while read < pairs.len() {
+        let Some(&(col, first)) = pairs.get(read) else {
+            break;
+        };
+        let mut sum = BigInt::from(first);
+        read += 1;
+        while let Some(&(next_col, next_val)) = pairs.get(read)
+            && next_col == col
+        {
+            sum += BigInt::from(next_val);
+            read += 1;
+        }
+        if !sum.is_zero() {
+            out.push((col, sum));
+        }
+    }
+    out
 }
 
 /// Origin of a tableau row mapped back to canonical MIP problem or dynamic rows.
@@ -4052,6 +4275,90 @@ mod tests {
             let mut got: Vec<u32> = lp.basic_mip_columns().map(|c| c.get()).collect();
             got.sort_unstable();
             assert_eq!(got, expected, "cols={cols}");
+        }
+    }
+
+    #[test]
+    fn exact_primal_vertex_matches_bounds_and_equations_across_width_ladder() {
+        use milp_core::problem::{builder, column, constraint, objective};
+        use milp_core::{clock, domain};
+        use milp_exact::{linear, number};
+
+        for cols in [4_usize, 16, 64] {
+            let mut mb = builder::Builder::new();
+            let int_v = mb.add_binary().unwrap();
+            let mut cont_vars = Vec::with_capacity(cols);
+            for _ in 0..cols {
+                cont_vars.push(
+                    mb.add_column(
+                        column::Column::bounded(0, 10, column::Integrality::Continuous).unwrap(),
+                    )
+                    .unwrap(),
+                );
+            }
+            let mut t0 = vec![(int_v, 3_i64)];
+            for (i, &c) in cont_vars.iter().enumerate() {
+                t0.push((c, i64::try_from((i % 4) + 1).unwrap_or(1)));
+            }
+            mb.add_linear_domain(
+                t0.clone(),
+                domain::Range::AtLeast(15),
+                constraint::Origin::Model(constraint::Tag::new(0)),
+            )
+            .unwrap();
+            let mut t1 = vec![(int_v, 1_i64)];
+            for (i, &c) in cont_vars.iter().enumerate() {
+                t1.push((c, i64::try_from(((i + 2) % 3) + 1).unwrap_or(1)));
+            }
+            mb.add_linear_domain(
+                t1.clone(),
+                domain::Range::AtMost(20),
+                constraint::Origin::Model(constraint::Tag::new(1)),
+            )
+            .unwrap();
+            let obj: Vec<_> = cont_vars
+                .iter()
+                .enumerate()
+                .map(|(i, &c)| (c, i64::try_from((i % 5) + 1).unwrap_or(1)))
+                .collect();
+            mb.add_level(
+                objective::Sense::Minimize,
+                obj,
+                0_i64,
+                objective::HoldRule::exact(),
+            )
+            .unwrap();
+            let prob = mb.build().unwrap();
+            let km = model::Model::from_problem(&prob).unwrap();
+            let lp_pol = policy::LpBridgePolicy::default();
+            let mut lp = session::LpSession::from_problem(&prob, lp_pol).unwrap();
+            let req = session::LpRequest::from_policy(&lp_pol);
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+            assert!(matches!(
+                lp.solve(req, None, &mut clk).unwrap(),
+                session::LpOutcome::Optimal { .. }
+            ));
+
+            let vertex = lp
+                .exact_primal_vertex(&km, linear::Limit::Steps(20_000), None, &mut clk)
+                .unwrap();
+            assert_eq!(vertex.len(), 1 + cols);
+
+            let act0: number::Rational = t0
+                .iter()
+                .map(|&(c, a)| {
+                    vertex.get(c.slot()).unwrap() * &number::Rational::from(i128::from(a))
+                })
+                .fold(number::Rational::zero(), |acc, x| acc + x);
+            assert!(act0 >= number::Rational::from(15_i128), "cols={cols}");
+            let act1: number::Rational = t1
+                .iter()
+                .map(|&(c, a)| {
+                    vertex.get(c.slot()).unwrap() * &number::Rational::from(i128::from(a))
+                })
+                .fold(number::Rational::zero(), |acc, x| acc + x);
+            assert!(act1 <= number::Rational::from(20_i128), "cols={cols}");
         }
     }
 }

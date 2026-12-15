@@ -1,7 +1,6 @@
 //! Exact continuous LP completion via Dixon/Markowitz rational reconstruction
 //! and non-dropping auxiliary LP settlement synchronization.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -1150,7 +1149,8 @@ fn reconstruct_basis_rationals(
         fixed.push(val);
     }
 
-    let mut eqs: Vec<(BTreeMap<usize, BigRational>, BigRational)> = Vec::new();
+    let mut system = session::DirectLinearSystem::with_capacity(basic_cols.len());
+    let mut row_terms: Vec<(usize, i64)> = Vec::new();
     for (r_idx, r) in reduced_rows.iter().enumerate() {
         let Ok(raw_r_u32) = u32::try_from(r_idx) else {
             return None;
@@ -1167,23 +1167,21 @@ fn reconstruct_basis_rationals(
             simplex_session::snapshot::Status::Upper => hi?,
             simplex_session::snapshot::Status::Basic => return None,
         };
-        let mut rhs = BigRational::from_integer(BigInt::from(rhs_i128));
-        let mut row_map: BTreeMap<usize, BigRational> = BTreeMap::new();
+        let mut rhs = session::RhsAcc::new(rhs_i128);
+        row_terms.clear();
         for &(c_idx, coeff) in &r.terms {
             match fixed.get(c_idx).copied().flatten() {
-                Some(fv) => {
-                    rhs -= BigRational::from_integer(BigInt::from(coeff) * BigInt::from(fv));
-                }
+                Some(fv) => rhs.sub_prod(coeff, fv),
                 None => {
                     let b_idx = basic_slot.get(c_idx).copied().flatten()?;
-                    row_map.insert(b_idx, BigRational::from_integer(BigInt::from(coeff)));
+                    row_terms.push((b_idx, coeff));
                 }
             }
         }
-        eqs.push((row_map, rhs));
+        system.push_row(&row_terms, rhs.into_bigint());
     }
 
-    if basic_cols.is_empty() && eqs.is_empty() {
+    if basic_cols.is_empty() && system.row_count() == 0 {
         let vals = fixed
             .into_iter()
             .map(|v| {
@@ -1193,52 +1191,86 @@ fn reconstruct_basis_rationals(
         return Some(vals);
     }
 
-    if eqs.len() < basic_cols.len() {
+    if system.row_count() < basic_cols.len() {
         return None;
     }
 
-    let eq_nnz: usize = eqs.iter().map(|(m, _)| m.len()).sum();
+    let eq_nnz = system.nnz();
     let base_ops = u64::try_from(basic_cols.len().saturating_add(eq_nnz))
         .unwrap_or(u64::MAX)
         .max(1);
-    let solved = match linear::solve_rational_scaled_with(
-        eqs,
-        linear::DixonPolicy::AlwaysFirst,
-        dixon_limit,
-        cancel,
-    ) {
-        Some(res) => res,
-        None => {
-            let fallback_ops = match dixon_limit {
-                linear::Limit::Steps(cap) => base_ops.min(cap).max(1),
-                linear::Limit::Unlimited | _ => base_ops,
-            };
-            clock.record(clock::CounterFamily::Factorisation, fallback_ops);
-            return None;
-        }
+    let record_failure = |clock: &mut clock::DetClock| {
+        let fallback_ops = match dixon_limit {
+            linear::Limit::Steps(cap) => base_ops.min(cap).max(1),
+            linear::Limit::Unlimited | _ => base_ops,
+        };
+        clock.record(clock::CounterFamily::Factorisation, fallback_ops);
     };
-    let (numer_map, common_den) = solved.solution;
-    let lift_steps = (common_den.bits() / 60).max(1);
-    let dixon_ops = lift_steps.saturating_mul(base_ops);
-    clock.record(
-        clock::CounterFamily::Factorisation,
-        solved.markowitz_ops.max(dixon_ops),
-    );
-    if common_den.is_zero() {
-        return None;
-    }
+    let record_success = |clock: &mut clock::DetClock, markowitz_ops: u64, common_den: &BigInt| {
+        let lift_steps = (common_den.bits() / 60).max(1);
+        let dixon_ops = lift_steps.saturating_mul(base_ops);
+        clock.record(
+            clock::CounterFamily::Factorisation,
+            markowitz_ops.max(dixon_ops),
+        );
+    };
 
     let mut out = Vec::with_capacity(cont_cols.len());
-    for (c_idx, &mv) in fixed.iter().enumerate() {
-        match mv {
-            Some(v) => out.push(number::Rational::from_value(value::Value::from_i128(
-                i128::from(v),
-            ))),
-            None => {
-                let b_idx = basic_slot.get(c_idx).copied().flatten()?;
-                let numer = numer_map.get(&b_idx)?.clone();
-                let rat = number::Rational::from_bigint_parts(numer, common_den.clone()).ok()?;
-                out.push(rat);
+    if system.row_count() == basic_cols.len() {
+        let Some(solved) = system.solve(
+            basic_cols.len(),
+            linear::DixonPolicy::AlwaysFirst,
+            dixon_limit,
+            cancel,
+        ) else {
+            record_failure(clock);
+            return None;
+        };
+        let (numerators, common_den) = solved.solution;
+        record_success(clock, solved.markowitz_ops, &common_den);
+        if common_den.is_zero() || numerators.len() != basic_cols.len() {
+            return None;
+        }
+        let mut numer_iter = numerators.into_iter().enumerate();
+        for (c_idx, &mv) in fixed.iter().enumerate() {
+            match mv {
+                Some(v) => out.push(number::Rational::from_value(value::Value::from_i128(
+                    i128::from(v),
+                ))),
+                None => {
+                    let b_idx = basic_slot.get(c_idx).copied().flatten()?;
+                    let (expected_idx, numer) = numer_iter.next()?;
+                    debug_assert_eq!(expected_idx, b_idx);
+                    out.push(session::rational_from_scaled_numerator(numer, &common_den)?);
+                }
+            }
+        }
+    } else {
+        let eqs = system.into_rational_equations();
+        let Some(solved) = linear::solve_rational_scaled_with(
+            eqs,
+            linear::DixonPolicy::AlwaysFirst,
+            dixon_limit,
+            cancel,
+        ) else {
+            record_failure(clock);
+            return None;
+        };
+        let (numer_map, common_den) = solved.solution;
+        record_success(clock, solved.markowitz_ops, &common_den);
+        if common_den.is_zero() {
+            return None;
+        }
+        for (c_idx, &mv) in fixed.iter().enumerate() {
+            match mv {
+                Some(v) => out.push(number::Rational::from_value(value::Value::from_i128(
+                    i128::from(v),
+                ))),
+                None => {
+                    let b_idx = basic_slot.get(c_idx).copied().flatten()?;
+                    let numer = numer_map.get(&b_idx)?.clone();
+                    out.push(session::rational_from_scaled_numerator(numer, &common_den)?);
+                }
             }
         }
     }

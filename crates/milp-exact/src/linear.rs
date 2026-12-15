@@ -82,12 +82,35 @@ pub fn solve_i64_scaled(
     limit: Limit,
     abort: Option<&AtomicBool>,
 ) -> Option<SolveResult<dixon::ScaledSolution>> {
+    solve_i64_scaled_with(
+        unknowns,
+        rows,
+        rhs,
+        DixonPolicy::UnlimitedOnly,
+        limit,
+        abort,
+    )
+}
+
+/// Solves a square sparse `i64`-coefficient system `A x = b` over the rationals using `dixon`
+/// policy before falling back to sparse Markowitz elimination under `limit`, returning
+/// `(numerators, common_denominator)` with `common_denominator > 0`.
+pub fn solve_i64_scaled_with(
+    unknowns: usize,
+    rows: &[Vec<(u32, i64)>],
+    rhs: &[BigInt],
+    dixon: DixonPolicy,
+    limit: Limit,
+    abort: Option<&AtomicBool>,
+) -> Option<SolveResult<dixon::ScaledSolution>> {
     if is_aborted(abort) || unknowns == 0 || rows.len() != unknowns || rhs.len() != unknowns {
         return None;
     }
-    if limit == Limit::Unlimited
-        && let Some(solution) = dixon::solve_i64_scaled(unknowns, rows, rhs)
-    {
+    let try_dixon = match dixon {
+        DixonPolicy::UnlimitedOnly => limit == Limit::Unlimited,
+        DixonPolicy::AlwaysFirst => true,
+    };
+    if try_dixon && let Some(solution) = dixon::solve_i64_scaled(unknowns, rows, rhs) {
         return Some(SolveResult {
             solution,
             markowitz_ops: 0,
@@ -113,12 +136,35 @@ pub fn solve_bigint_scaled(
     limit: Limit,
     abort: Option<&AtomicBool>,
 ) -> Option<SolveResult<dixon::ScaledSolution>> {
+    solve_bigint_scaled_with(
+        unknowns,
+        rows,
+        rhs,
+        DixonPolicy::UnlimitedOnly,
+        limit,
+        abort,
+    )
+}
+
+/// Solves a square sparse `BigInt`-coefficient system `A x = b` over the rationals using `dixon`
+/// policy before falling back to sparse Markowitz elimination under `limit`, returning
+/// `(numerators, common_denominator)` with `common_denominator > 0`.
+pub fn solve_bigint_scaled_with(
+    unknowns: usize,
+    rows: &[Vec<(usize, BigInt)>],
+    rhs: &[BigInt],
+    dixon: DixonPolicy,
+    limit: Limit,
+    abort: Option<&AtomicBool>,
+) -> Option<SolveResult<dixon::ScaledSolution>> {
     if is_aborted(abort) || unknowns == 0 || rows.len() != unknowns || rhs.len() != unknowns {
         return None;
     }
-    if limit == Limit::Unlimited
-        && let Some(solution) = dixon::solve_bigint_scaled(unknowns, rows, rhs)
-    {
+    let try_dixon = match dixon {
+        DixonPolicy::UnlimitedOnly => limit == Limit::Unlimited,
+        DixonPolicy::AlwaysFirst => true,
+    };
+    if try_dixon && let Some(solution) = dixon::solve_bigint_scaled(unknowns, rows, rhs) {
         return Some(SolveResult {
             solution,
             markowitz_ops: 0,
@@ -1111,6 +1157,70 @@ mod tests {
                 prop_assert_eq!(
                     BigRational::new(s_nums.get(&1).unwrap().clone(), s_den),
                     x1.clone()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn solve_i64_and_bigint_scaled_with_match_rational_across_size_ladder() {
+        for n in [2_usize, 8, 32] {
+            let mut i64_rows = Vec::with_capacity(n);
+            let mut big_rows = Vec::with_capacity(n);
+            let mut rhs = Vec::with_capacity(n);
+            let mut rat_eqs = Vec::with_capacity(n);
+            for r in 0..n {
+                let diag = i64::try_from((r % 5) + 3).unwrap();
+                let mut i64_row = vec![(u32::try_from(r).unwrap(), diag)];
+                let mut big_row = vec![(r, BigInt::from(diag))];
+                let mut rat_map = BTreeMap::from([(r, rat(diag, 1))]);
+                if r + 1 < n {
+                    i64_row.push((u32::try_from(r + 1).unwrap(), -1));
+                    big_row.push((r + 1, BigInt::from(-1_i64)));
+                    rat_map.insert(r + 1, rat(-1, 1));
+                }
+                let b_val = i64::try_from((r * 7 + 5) % 19 + 1).unwrap();
+                i64_rows.push(i64_row);
+                big_rows.push(big_row);
+                rhs.push(BigInt::from(b_val));
+                rat_eqs.push((rat_map, rat(b_val, 1)));
+            }
+
+            let rat_sol = linear::solve_rational_scaled_with(
+                rat_eqs,
+                linear::DixonPolicy::AlwaysFirst,
+                linear::Limit::Steps(20_000),
+                None,
+            )
+            .unwrap()
+            .solution;
+            let expected: Vec<BigRational> = (0..n)
+                .map(|c| {
+                    BigRational::new(
+                        rat_sol.0.get(&c).cloned().unwrap_or_default(),
+                        rat_sol.1.clone(),
+                    )
+                })
+                .collect();
+
+            for (dixon, limit) in [
+                (
+                    linear::DixonPolicy::AlwaysFirst,
+                    linear::Limit::Steps(20_000),
+                ),
+                (linear::DixonPolicy::UnlimitedOnly, linear::Limit::Unlimited),
+            ] {
+                let s64 = linear::solve_i64_scaled_with(n, &i64_rows, &rhs, dixon, limit, None)
+                    .unwrap()
+                    .solution;
+                let sbig = linear::solve_bigint_scaled_with(n, &big_rows, &rhs, dixon, limit, None)
+                    .unwrap()
+                    .solution;
+                assert_eq!(s64, sbig, "n={n}, dixon={dixon:?}");
+                assert_eq!(
+                    rational::Rational::to_rationals(&s64.0, &s64.1),
+                    expected,
+                    "n={n}, dixon={dixon:?}"
                 );
             }
         }
