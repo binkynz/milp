@@ -99,26 +99,6 @@ impl LiveDegreeMemo {
         }
         deg
     }
-
-    pub(super) fn degree_metered(
-        &mut self,
-        ws: &working::Working,
-        idx: usize,
-        slot: u32,
-        clock: &mut clock::DetClock,
-    ) -> usize {
-        if self.stamps.get(idx) == Some(&self.epoch)
-            && let Some(&deg) = self.degrees.get(idx)
-        {
-            return deg;
-        }
-        let inc_len = ws.row_inc.get(idx).map_or(0, Vec::len);
-        clock.record(
-            clock::CounterFamily::Detection,
-            u64::try_from(inc_len.div_ceil(8).max(1)).unwrap_or(1),
-        );
-        self.degree(ws, idx, slot)
-    }
 }
 
 pub(super) fn live_degree(ws: &working::Working, idx: usize, slot: u32) -> usize {

@@ -294,19 +294,10 @@ fn select_pivot_candidate_with_policy(
     let mut best_singleton: Option<(bool, i64, working::Formula)> = None;
     let mut best_doubleton: Option<(bool, i64, usize, working::Formula)> = None;
     let is_doubleton_row = terms.len() == 2;
-    let mut term_batch = 0_usize;
 
     for (pos, &(slot, a_k)) in terms.iter().enumerate() {
-        term_batch = term_batch.saturating_add(1);
-        if term_batch >= 8 {
-            clock.record(
-                clock::CounterFamily::Detection,
-                u64::try_from(term_batch.div_ceil(8)).unwrap_or(1),
-            );
-            term_batch = 0;
-            if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
-                return None;
-            }
+        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+            break;
         }
         if a_k == 0 {
             continue;
@@ -366,16 +357,21 @@ fn select_pivot_candidate_with_policy(
             continue;
         }
 
-        let deg = ctx.degrees.degree_metered(ws, idx, slot, clock);
+        let inc_len = ws.row_inc.get(idx).map_or(0, Vec::len);
+        clock.record(
+            clock::CounterFamily::Detection,
+            u64::try_from(inc_len.div_ceil(8).max(1)).unwrap_or(1),
+        );
+        let deg = ctx.degrees.degree(ws, idx, slot);
         if deg == 0 {
             continue;
         }
 
         let scaled = denom > 1;
-        let max_fill = if scaled {
-            reduce::MAX_SCALED_SUBSTITUTE_FILL
-        } else {
+        let max_fill = if a_k.unsigned_abs() == 1 {
             reduce::MAX_SUBSTITUTE_FILL
+        } else {
+            reduce::MAX_SCALED_SUBSTITUTE_FILL
         };
         let net_fill = pivot_net_fill(terms.len(), deg);
         let fill_ok = net_fill <= 0
@@ -389,6 +385,10 @@ fn select_pivot_candidate_with_policy(
                 .as_ref()
                 .is_none_or(|b| (b.0, b.1, b.2, b.4.column) > imp_key)
         {
+            clock.record(
+                clock::CounterFamily::Detection,
+                u64::try_from(inc_len.div_ceil(8).max(1)).unwrap_or(1),
+            );
             let (lo_piv, hi_piv) = summary
                 .row_span
                 .and_then(|sp| sp.without_term(a_k, bounds, open))
@@ -406,25 +406,19 @@ fn select_pivot_candidate_with_policy(
                         },
                     )
                 });
-            if (lo_piv && hi_piv)
-                || reduce::has_incident_witnesses_metered(
+            if ((lo_piv && hi_piv)
+                || reduce::has_incident_witnesses(
                     ws,
                     pivot_row_idx,
                     slot,
                     (lo_piv, hi_piv),
                     ctx.row_span_cache,
                     cancel,
-                    clock,
-                )
+                ))
+                && let Some(formula) = reduce::build_formula(ws, slot, a_k, rhs_eq, terms, is_int)
             {
-                clock.record(
-                    clock::CounterFamily::Detection,
-                    u64::try_from(terms.len().div_ceil(8).max(1)).unwrap_or(1),
-                );
-                if let Some(formula) = reduce::build_formula(ws, slot, a_k, rhs_eq, terms, is_int) {
-                    best_implied = Some((scaled, formula.denom, deg, net_fill, formula));
-                    continue;
-                }
+                best_implied = Some((scaled, formula.denom, deg, net_fill, formula));
+                continue;
             }
         }
 
@@ -434,15 +428,10 @@ fn select_pivot_candidate_with_policy(
             && best_singleton
                 .as_ref()
                 .is_none_or(|b| (b.0, b.1, b.2.column) > (scaled, denom, slot))
+            && let Some(formula) = reduce::build_formula(ws, slot, a_k, rhs_eq, terms, is_int)
         {
-            clock.record(
-                clock::CounterFamily::Detection,
-                u64::try_from(terms.len().div_ceil(8).max(1)).unwrap_or(1),
-            );
-            if let Some(formula) = reduce::build_formula(ws, slot, a_k, rhs_eq, terms, is_int) {
-                best_singleton = Some((scaled, formula.denom, formula));
-                continue;
-            }
+            best_singleton = Some((scaled, formula.denom, formula));
+            continue;
         }
 
         if best_implied.is_none()
@@ -452,20 +441,11 @@ fn select_pivot_candidate_with_policy(
             && best_doubleton
                 .as_ref()
                 .is_none_or(|b| (b.0, b.1, b.2, b.3.column) > (scaled, denom, deg, slot))
+            && let Some(formula) = reduce::build_formula(ws, slot, a_k, rhs_eq, terms, is_int)
+            && doubleton_box_projection(ws, &formula).is_some()
         {
-            clock.record(clock::CounterFamily::Detection, 1);
-            if let Some(formula) = reduce::build_formula(ws, slot, a_k, rhs_eq, terms, is_int)
-                && doubleton_box_projection(ws, &formula).is_some()
-            {
-                best_doubleton = Some((scaled, formula.denom, deg, formula));
-            }
+            best_doubleton = Some((scaled, formula.denom, deg, formula));
         }
-    }
-    if term_batch > 0 {
-        clock.record(
-            clock::CounterFamily::Detection,
-            u64::try_from(term_batch.div_ceil(8)).unwrap_or(1),
-        );
     }
 
     best_implied

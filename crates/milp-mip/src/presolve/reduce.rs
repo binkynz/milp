@@ -29,7 +29,7 @@ pub(super) use super::reduce_subst::{
     apply_singleton_bound_substitution, build_formula, fold_continuous_inequalities, is_zero_cost,
 };
 pub(super) use super::reduce_witness::{
-    PivotRowIntegrality, has_incident_witnesses_metered, pivot_implied_free_sides_from_rest_span,
+    PivotRowIntegrality, has_incident_witnesses, pivot_implied_free_sides_from_rest_span,
 };
 
 pub(super) const MAX_SUBSTITUTE_FILL: i128 = 12;
@@ -383,17 +383,18 @@ pub fn merge_parallel_cols(
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Result<bool, record::Contradiction> {
-    if matches!(acceptance, space::Acceptance::Refusing) {
+    if matches!(acceptance, space::Acceptance::Refusing)
+        || clock::CancelToken::any_cancelled(cancel)
+        || clock.is_frame_expired()
+    {
         return Ok(false);
     }
 
     let n = ws.boxes.len();
     type ColSignature = (bool, Vec<i128>, Vec<(usize, i64)>);
     let mut sig_groups: BTreeMap<ColSignature, Vec<u32>> = BTreeMap::new();
-    let live_by_col = live_row_coefficients_by_column_metered(ws, n, cancel, clock);
-    if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
-        return Ok(false);
-    }
+    let live_by_col = live_row_coefficients_by_column(ws, n);
+    let transpose_wu = u64::try_from(ws.total_live_nnz().div_ceil(8).max(1)).unwrap_or(1);
 
     for idx in 0..n {
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
@@ -453,6 +454,8 @@ pub fn merge_parallel_cols(
             .or_default()
             .push(slot);
     }
+
+    clock.record(clock::CounterFamily::Detection, transpose_wu);
 
     let mut progress = false;
     for cols in sig_groups.into_values() {
@@ -537,25 +540,16 @@ pub fn merge_parallel_cols(
 }
 
 /// Transposes the live linear rows into per-column `(row, coefficient)` lists in one
-/// `O(nnz)` sweep metered cleanly onto [`clock::DetClock`].
-fn live_row_coefficients_by_column_metered(
+/// non-truncating `O(nnz)` sweep.
+fn live_row_coefficients_by_column(
     ws: &working::Working,
     num_cols: usize,
-    cancel: Option<&clock::CancelToken>,
-    clock: &mut clock::DetClock,
 ) -> Vec<Vec<(usize, i64)>> {
     let mut by_col: Vec<Vec<(usize, i64)>> = vec![Vec::new(); num_cols];
     for (r_idx, row) in ws.rows.iter().enumerate() {
-        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
-            break;
-        }
         if !row.live {
             continue;
         }
-        clock.record(
-            clock::CounterFamily::Detection,
-            u64::try_from(row.terms.len().div_ceil(8).max(1)).unwrap_or(1),
-        );
         for &(slot, coeff) in &row.terms {
             if let Ok(col) = usize::try_from(slot)
                 && let Some(list) = by_col.get_mut(col)
@@ -1812,8 +1806,7 @@ mod tests {
                 row.live = false;
             }
             let n = ws.boxes.len();
-            let mut clk = test_clock();
-            let by_col = reduce::live_row_coefficients_by_column_metered(&ws, n, None, &mut clk);
+            let by_col = reduce::live_row_coefficients_by_column(&ws, n);
             assert_eq!(by_col.len(), n);
             for idx in 0..n {
                 let slot = u32::try_from(idx).unwrap();

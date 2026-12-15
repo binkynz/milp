@@ -420,11 +420,6 @@ pub(super) fn pair_complementary_branches(
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Result<bool, record::Contradiction> {
-    let live_ind_count = ws.indicators.iter().filter(|ind| ind.live).count();
-    if live_ind_count < 2 {
-        return Ok(false);
-    }
-
     let mut progress = false;
     let mut by_lit: BTreeMap<u32, LiteralBranchBucket> = BTreeMap::new();
 

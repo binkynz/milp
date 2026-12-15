@@ -641,10 +641,10 @@ mod tests {
     use milp_core::{clock, domain, problem, space};
 
     use crate::policy;
-    use crate::presolve::{self, indicator, working};
+    use crate::presolve::{indicator, working};
 
     #[test]
-    fn indicator_run_skips_complementary_row_scan_when_fewer_than_two_live_indicators() {
+    fn complementary_pairing_runs_on_pure_linear_vubs_without_native_indicators() {
         let tag = |i| problem::constraint::Origin::Model(problem::constraint::Tag::new(i));
         let mut b = problem::builder::Builder::new();
         let y = b.add_binary().unwrap();
@@ -662,7 +662,6 @@ mod tests {
         let mut ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
         assert!(ws.indicators.is_empty());
 
-        let before = clk.spent_sub_ticks();
         let progressed = indicator::run(
             &mut ws,
             &prob,
@@ -673,20 +672,7 @@ mod tests {
             &mut clk,
         )
         .unwrap();
-        assert!(!progressed);
-        assert_eq!(clk.spent_sub_ticks(), before);
-
-        // Full presolve still tightens x <= 9 via binary probing.
-        let mut pclk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
-        let out = presolve::Presolve::run(
-            &prob,
-            policy::PresolvePolicy::default(),
-            space::Acceptance::Every,
-            None,
-            None,
-            &mut pclk,
-        )
-        .unwrap();
-        assert!(matches!(out, presolve::record::Outcome::Reduced(_)));
+        assert!(progressed);
+        assert_eq!(ws.boxes.get(x.slot()).map(|bx| bx.upper()), Some(9));
     }
 }

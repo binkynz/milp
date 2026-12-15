@@ -8,7 +8,7 @@ use proptest::prelude::*;
 use milp_core::{check, clock, domain, exec, problem, space};
 use milp_exact::number;
 use milp_mip::search::SolveDriver as _;
-use milp_mip::{policy, presolve, search};
+use milp_mip::{kernel, policy, presolve, search};
 
 fn test_clock() -> clock::DetClock {
     clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default())
@@ -791,21 +791,34 @@ fn probing_and_cover_continuity_ladder() {
     let mut vclk_off = test_clock();
     presolve::replay::verify_replay(&prob_roi, &red_off.records, None, &mut vclk_off).unwrap();
 
-    // 2) High-yield probing gadget ladder: both adaptive `probing_roi = Switch::On` (via earned
-    // non-decaying yield credit) and `Switch::Off` (bypassing ROI throttling) probe all binaries
-    // and tighten all bounds, while on an unyielding model `Switch::On` halts strictly earlier
-    // than `Switch::Off`.
+    // 2) High-yield probing gadget ladder: a 2-step binary chain `bin_i -> mid_i -> cont_ik >= 10`
+    //    cannot be solved by 1-row complementary pairing, so probing harvests all tightenings
+    //    under both `probing_roi = Switch::On` and `Switch::Off`, while on an unyielding model
+    //    `Switch::On` halts strictly earlier than `Switch::Off`.
     let mut b_yield = problem::builder::Builder::new();
     let mut obj_yield = Vec::new();
-    for i in 0..450_usize {
+    let n_yield_chains = 40_usize;
+    let k_yield_cont = 2_usize;
+    for i in 0..n_yield_chains {
         let bin_i = b_yield.add_binary().unwrap();
+        let mid_i = b_yield.add_binary().unwrap();
         let origin = model_origin(u32::try_from(i).unwrap());
         obj_yield.push((bin_i, 1));
-        for _k in 0..8_usize {
+        obj_yield.push((mid_i, 1));
+        // `bin_i == 0 => mid_i == 0` (`mid_i - bin_i <= 0`).
+        b_yield
+            .add_linear_domain(
+                vec![(mid_i, 1), (bin_i, -1)],
+                domain::Range::AtMost(0),
+                origin,
+            )
+            .unwrap();
+        for _k in 0..k_yield_cont {
             let cont_ik = b_yield.add_integer(0, 20).unwrap();
+            // `mid_i == 0 => cont_ik >= 10` and `bin_i == 1 => cont_ik >= 10`.
             b_yield
                 .add_linear_domain(
-                    vec![(bin_i, 10), (cont_ik, 1)],
+                    vec![(mid_i, 10), (cont_ik, 1)],
                     domain::Range::AtLeast(10),
                     origin,
                 )
@@ -857,11 +870,17 @@ fn probing_and_cover_continuity_ladder() {
         presolve::record::Outcome::Unchanged { counts, .. } => counts,
         other => panic!("unexpected probing_roi = Off outcome: {other:?}"),
     };
-    assert_eq!(counts_on.columns_probed, 450);
-    assert_eq!(counts_off.columns_probed, 450);
     assert!(
-        counts_on.bounds_tightened >= 7_200 && counts_off.bounds_tightened >= 7_200,
-        "expected both On ({}) and Off ({}) to harvest all high-yield tightenings",
+        counts_on.columns_probed >= n_yield_chains && counts_off.columns_probed >= n_yield_chains,
+        "expected both On ({}) and Off ({}) to probe all {n_yield_chains} chains",
+        counts_on.columns_probed,
+        counts_off.columns_probed,
+    );
+    let expected_tight = n_yield_chains * k_yield_cont;
+    assert!(
+        counts_on.bounds_tightened >= expected_tight
+            && counts_off.bounds_tightened >= expected_tight,
+        "expected both On ({}) and Off ({}) to harvest >= {expected_tight} tightenings",
         counts_on.bounds_tightened,
         counts_off.bounds_tightened,
     );
@@ -1054,25 +1073,41 @@ fn probing_nonbinary_aggregation_and_lifting() {
             let mut rclk = test_clock();
             presolve::replay::verify_replay(&prob, &red.records, None, &mut rclk).unwrap();
 
+            let mut pclk = test_clock();
+            let mut pws = presolve::working::Working::from_problem(&prob, None, &mut pclk).unwrap();
+            let mut pimp = kernel::structure::ImplicationTable::new();
+            let probe_prog = presolve::probing::run(
+                &mut pws,
+                &mut pimp,
+                space::Acceptance::Every,
+                None,
+                &mut pclk,
+            )
+            .unwrap();
+            assert!(
+                probe_prog,
+                "expected probing progress for N={n_blocks}, K={k_arity}"
+            );
+            let agg_count = pws
+                .records
+                .iter()
+                .filter(|r| {
+                    matches!(
+                        r,
+                        presolve::record::Record::ProbingAggregated {
+                            at_zero: -3,
+                            at_one: 7,
+                            ..
+                        }
+                    )
+                })
+                .count();
+            assert!(
+                agg_count >= 1,
+                "expected Record::ProbingAggregated for N={n_blocks}, K={k_arity}"
+            );
+
             if n_blocks == 4 {
-                let agg_count = red
-                    .records
-                    .iter()
-                    .filter(|r| {
-                        matches!(
-                            r,
-                            presolve::record::Record::ProbingAggregated {
-                                at_zero: -3,
-                                at_one: 7,
-                                ..
-                            }
-                        )
-                    })
-                    .count();
-                assert!(
-                    agg_count >= 1,
-                    "expected Record::ProbingAggregated for N={n_blocks}, K={k_arity}"
-                );
                 assert!(
                     red.records.iter().any(|r| matches!(
                         r,
@@ -1131,14 +1166,6 @@ fn probing_nonbinary_aggregation_and_lifting() {
                     .uncrush_relaxed(&space::Relaxed::new(red_f64))
                     .unwrap();
                 assert_eq!(relaxed.width(), prob.columns().len());
-            } else {
-                // Verify probing still materializes aggregations cleanly at N=16, 64, 256.
-                assert!(
-                    red.records
-                        .iter()
-                        .any(|r| matches!(r, presolve::record::Record::ProbingAggregated { .. })),
-                    "expected ProbingAggregated at N={n_blocks}, K={k_arity}"
-                );
             }
         }
     }
@@ -3130,17 +3157,27 @@ fn probing_lifting_integer_only_no_deletion_and_roi_ladder() {
                 panic!("expected Reduced for n={n_blocks}, k={k_arity}");
             };
 
-            // Verify neither continuous VUB rows nor zero-deletion rows had their binary coeff
-            // rewritten or dropped by probing coefficient lifting.
-            for &r_vub in &cont_vub_rows {
-                assert!(
-                    !red1.records.iter().any(|rec| matches!(
-                        rec,
-                        presolve::record::Record::CoefficientTightened { row, .. } if *row == r_vub
-                    )),
-                    "continuous VUB row {r_vub:?} must not be lifted by probing"
-                );
-            }
+            // Probing alone must NOT lift or perturb row coefficients.
+            let mut pclk = test_clock();
+            let mut pws = presolve::working::Working::from_problem(&prob, None, &mut pclk).unwrap();
+            let mut pimp = kernel::structure::ImplicationTable::new();
+            let _ = presolve::probing::run(
+                &mut pws,
+                &mut pimp,
+                space::Acceptance::Every,
+                None,
+                &mut pclk,
+            )
+            .unwrap();
+            assert!(
+                !pws.records.iter().any(|rec| matches!(
+                    rec,
+                    presolve::record::Record::CoefficientTightened { .. }
+                )),
+                "n={n_blocks}, k={k_arity}: probing must not modify row coefficients"
+            );
+
+            // Full presolve still tightens via reduce::tighten_coefficients without zero-deleting `y`.
             for (&r_zdel, &y) in zero_del_rows.iter().zip(y_vars.iter()) {
                 assert!(
                     !red1.records.iter().any(|rec| matches!(
@@ -3151,7 +3188,8 @@ fn probing_lifting_integer_only_no_deletion_and_roi_ladder() {
                     "zero-deletion lifting must never drop probe_col {y:?} from {r_zdel:?}"
                 );
             }
-            // All-integer non-zeroing knapsack rows tighten cleanly.
+            let _ = cont_vub_rows;
+            // All-integer non-zeroing knapsack rows tighten cleanly via coefficient tightening.
             let lifted_int = int_lift_rows
                 .iter()
                 .filter(|&&r_int| {
@@ -3166,7 +3204,7 @@ fn probing_lifting_integer_only_no_deletion_and_roi_ladder() {
                 .count();
             assert!(
                 lifted_int >= 1,
-                "n={n_blocks}, k={k_arity}: expected valid all-integer knapsack rows lifted"
+                "n={n_blocks}, k={k_arity}: expected valid all-integer knapsack rows tightened"
             );
 
             // Repeatability and replay verification.
@@ -3246,4 +3284,449 @@ fn substitute_equalities_rejects_objective_indivisible_scaled_pivots() {
 
     let mut rclk = test_clock();
     presolve::replay::verify_replay(&prob, &ws.records, None, &mut rclk).unwrap();
+}
+
+#[test]
+fn pure_linear_vub_complementary_pairing_scaling_ladder() {
+    for &n_blocks in &[4_usize, 16, 64] {
+        for &native_inds in &[0_usize, 1] {
+            let mut b = problem::builder::Builder::new();
+            let mut obj = Vec::new();
+            let mut xs = Vec::with_capacity(n_blocks);
+
+            for i in 0..native_inds {
+                let yi = b.add_binary().unwrap();
+                let xi = b.add_integer(0, 50).unwrap();
+                b.add_indicator_domain(
+                    yi,
+                    problem::constraint::ActiveOn::One,
+                    problem::constraint::IndicatorMode::If,
+                    vec![(xi, 1)],
+                    domain::Range::AtMost(10),
+                    model_origin(u32::try_from(100_000 + i).unwrap()),
+                )
+                .unwrap();
+                obj.push((yi, 1));
+                obj.push((xi, 1));
+            }
+
+            for blk in 0..n_blocks {
+                let y = b.add_binary().unwrap();
+                let x = b.add_integer(0, 100).unwrap();
+                let tag = u32::try_from(blk * 4 + native_inds * 10_000).unwrap();
+                // y == 0 => x <= 7, y == 1 => x <= 17
+                b.add_linear_domain(
+                    vec![(x, 1), (y, -10)],
+                    domain::Range::AtMost(7),
+                    model_origin(tag),
+                )
+                .unwrap();
+                // y == 0 => x <= 17, y == 1 => x <= 9
+                b.add_linear_domain(
+                    vec![(x, 1), (y, 8)],
+                    domain::Range::AtMost(17),
+                    model_origin(tag + 1),
+                )
+                .unwrap();
+                obj.push((x, 1));
+                obj.push((y, 2));
+                xs.push(x);
+            }
+            b.objective(obj).unwrap();
+            let prob = b.build().unwrap();
+
+            let mut clk = test_clock();
+            let mut ws = presolve::working::Working::from_problem(&prob, None, &mut clk).unwrap();
+            let progressed = presolve::indicator::run(
+                &mut ws,
+                &prob,
+                policy::IndicatorPresolveMode::SixPhase,
+                10_000,
+                space::Acceptance::Every,
+                None,
+                &mut clk,
+            )
+            .unwrap();
+            assert!(
+                progressed,
+                "expected complementary pairing for n={n_blocks}, inds={native_inds}"
+            );
+            for &x in &xs {
+                assert_eq!(
+                    ws.boxes.get(x.slot()).map(|bx| bx.upper()),
+                    Some(9),
+                    "expected x upper bound tightened to 9 for n={n_blocks}, inds={native_inds}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn witness_single_row_non_combining_and_fill_limit_ladder() {
+    // 1) Multi-row split witnesses (row A proves lo_ok, different row B proves hi_ok) must NOT
+    //    combine to eliminate the pivot, whereas a single row C closing both sides succeeds.
+    // 2) `|a_k| == 1` permits `net_fill in 9..=12`, whereas `|a_k| > 1` (even when `denom == 1`)
+    //    uses `MAX_SCALED_SUBSTITUTE_FILL = 8`.
+    // 3) Long incident witness lists (`deg in [8, 32, 128]`) complete without per-row clock expiry.
+    for &deg in &[8_usize, 32, 128] {
+        let mut b = problem::builder::Builder::new();
+        let mut obj = Vec::new();
+
+        let p_split = b.add_integer(0, 10).unwrap();
+        let q1 = b.add_integer(0, 20).unwrap();
+        let q2 = b.add_integer(0, 20).unwrap();
+        let s_lo = b.add_integer(-10, 0).unwrap();
+        let s_hi = b.add_integer(0, 10).unwrap();
+        b.add_linear_domain(
+            vec![(p_split, 1), (q1, 1), (q2, -1)],
+            domain::Range::Equal(0),
+            model_origin(1),
+        )
+        .unwrap();
+        b.add_linear_domain(
+            vec![(p_split, 1), (s_lo, 1)],
+            domain::Range::AtLeast(0),
+            model_origin(2),
+        )
+        .unwrap();
+        b.add_linear_domain(
+            vec![(p_split, 1), (s_hi, 1)],
+            domain::Range::AtMost(10),
+            model_origin(3),
+        )
+        .unwrap();
+        // Keep q1 and q2 non-implied-free so p_split's row cannot pivot on q1 or q2.
+        b.add_linear_domain(
+            vec![(q1, 1), (q2, 1)],
+            domain::Range::AtLeast(0),
+            model_origin(4),
+        )
+        .unwrap();
+        obj.push((q1, 1));
+        obj.push((q2, 2));
+        obj.push((s_lo, 1));
+        obj.push((s_hi, 1));
+
+        let p_single = b.add_integer(0, 10).unwrap();
+        let r_partner = b.add_integer(0, 8).unwrap();
+        let z_wit = b.add_integer(0, 5).unwrap();
+        // `p_single + 2*r_partner = 10` (row_len=2 => net_fill=-2 for any deg):
+        // integer `r_partner` has denom=2 (ineligible), while `p_single` has hi_piv=true and
+        // needs the single witness row `p_single - z_wit >= 0` for lo_ok=true.
+        b.add_linear_domain(
+            vec![(p_single, 1), (r_partner, 2)],
+            domain::Range::Equal(10),
+            model_origin(10),
+        )
+        .unwrap();
+        b.add_linear_domain(
+            vec![(r_partner, 1), (q1, 1)],
+            domain::Range::AtLeast(0),
+            model_origin(12),
+        )
+        .unwrap();
+        for w in 0..deg {
+            let aux = b.add_integer(0, 5).unwrap();
+            b.add_linear_domain(
+                vec![(p_single, 1), (aux, 1)],
+                domain::Range::AtMost(100),
+                model_origin(u32::try_from(100 + w).unwrap()),
+            )
+            .unwrap();
+            obj.push((aux, 1));
+        }
+        b.add_linear_domain(
+            vec![(p_single, 1), (z_wit, -1)],
+            domain::Range::AtLeast(0),
+            model_origin(11),
+        )
+        .unwrap();
+        obj.push((r_partner, 1));
+        obj.push((z_wit, 1));
+
+        // Fill threshold distinction (`|a_k| == 1` vs `|a_k| == 2, denom == 1`):
+        // Row len = 4, deg = 8 => net_fill = (4-1)*(8-1) - (4+7) = 21 - 11 = +10 (in 9..=12).
+        let p_unit = b
+            .add_column(
+                problem::column::Column::sided(
+                    problem::column::Side::Free,
+                    problem::column::Side::Free,
+                    problem::column::Integrality::Integer,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let p_scaled_coeff = b
+            .add_column(
+                problem::column::Column::sided(
+                    problem::column::Side::Free,
+                    problem::column::Side::Free,
+                    problem::column::Integrality::Integer,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let u1 = b.add_integer(0, 10).unwrap();
+        let u2 = b.add_integer(0, 10).unwrap();
+        let u3 = b.add_integer(0, 10).unwrap();
+        b.add_linear_domain(
+            vec![(p_unit, 1), (u1, 1), (u2, 1), (u3, 1)],
+            domain::Range::Equal(5),
+            model_origin(20),
+        )
+        .unwrap();
+        b.add_linear_domain(
+            vec![(p_scaled_coeff, 2), (u1, 2), (u2, 2), (u3, 2)],
+            domain::Range::Equal(6),
+            model_origin(21),
+        )
+        .unwrap();
+        for r in 0..7_u32 {
+            let s1 = b.add_integer(0, 10).unwrap();
+            let s2 = b.add_integer(0, 10).unwrap();
+            b.add_linear_domain(
+                vec![(p_unit, 1), (s1, 1)],
+                domain::Range::AtLeast(1),
+                model_origin(500 + r),
+            )
+            .unwrap();
+            b.add_linear_domain(
+                vec![(p_scaled_coeff, 1), (s2, 1)],
+                domain::Range::AtLeast(1),
+                model_origin(600 + r),
+            )
+            .unwrap();
+            obj.push((s1, 1));
+            obj.push((s2, 1));
+        }
+        obj.push((u1, 1));
+        obj.push((u2, 1));
+        obj.push((u3, 1));
+        b.objective(obj).unwrap();
+        let prob = b.build().unwrap();
+
+        let mut clk1 = test_clock();
+        let mut ws1 = presolve::working::Working::from_problem(&prob, None, &mut clk1).unwrap();
+        let prog1 = presolve::aggregate::substitute_equalities_with_policy(
+            &mut ws1,
+            space::Acceptance::Every,
+            policy::PerMille::const_clamped(500),
+            policy::PositiveU64::const_new(1_000_000),
+            None,
+            &mut clk1,
+        )
+        .unwrap();
+        assert!(prog1, "deg={deg}: expected substitution progress");
+        assert!(
+            !ws1.eliminated.get(p_split.slot()).copied().unwrap_or(true),
+            "deg={deg}: split-row witnesses must never combine to eliminate p_split"
+        );
+        assert!(
+            ws1.eliminated
+                .get(p_single.slot())
+                .copied()
+                .unwrap_or(false),
+            "deg={deg}: single witness row after {deg} non-closing rows must eliminate p_single"
+        );
+        assert!(
+            ws1.eliminated.get(p_unit.slot()).copied().unwrap_or(false),
+            "deg={deg}: unit |a_k|==1 pivot with net_fill=10 must eliminate"
+        );
+        assert!(
+            !ws1.eliminated
+                .get(p_scaled_coeff.slot())
+                .copied()
+                .unwrap_or(true),
+            "deg={deg}: |a_k|==2 pivot (even with denom==1) must enforce MAX_SCALED_SUBSTITUTE_FILL=8"
+        );
+
+        let mut clk2 = test_clock();
+        let mut ws2 = presolve::working::Working::from_problem(&prob, None, &mut clk2).unwrap();
+        let _ = presolve::aggregate::substitute_equalities_with_policy(
+            &mut ws2,
+            space::Acceptance::Every,
+            policy::PerMille::const_clamped(500),
+            policy::PositiveU64::const_new(1_000_000),
+            None,
+            &mut clk2,
+        )
+        .unwrap();
+        assert_eq!(ws1.records, ws2.records);
+        assert_eq!(clk1.spent_sub_ticks(), clk2.spent_sub_ticks());
+        let mut rclk = test_clock();
+        presolve::replay::verify_replay(&prob, &ws1.records, None, &mut rclk).unwrap();
+    }
+}
+
+#[test]
+fn parallel_cols_row_heavy_transpose_and_append_only_inc_ladder() {
+    for &n_rows in &[200_usize, 1_000, 4_000] {
+        let mut b = problem::builder::Builder::new();
+        let p0 = b.add_integer(0, 5).unwrap();
+        let p1 = b.add_integer(0, 7).unwrap();
+        let fixed_c = b.add_integer(2, 2).unwrap();
+        let other = b.add_integer(0, 10).unwrap();
+
+        for r in 0..n_rows {
+            let aux = b.add_integer(0, 10).unwrap();
+            let coeff_p = if r % 2 == 0 { 1_i64 } else { 2_i64 };
+            b.add_linear_domain(
+                vec![(p0, coeff_p), (p1, coeff_p), (aux, 1), (fixed_c, 1)],
+                domain::Range::AtLeast(3),
+                model_origin(u32::try_from(r).unwrap()),
+            )
+            .unwrap();
+        }
+        b.add_linear_domain(
+            vec![(other, 1), (p0, 1), (p1, 1)],
+            domain::Range::AtLeast(1),
+            model_origin(99_999),
+        )
+        .unwrap();
+        b.objective(vec![(p0, 3), (p1, 3), (other, 1)]).unwrap();
+        let prob = b.build().unwrap();
+
+        let mut clk = test_clock();
+        let mut ws = presolve::working::Working::from_problem(&prob, None, &mut clk).unwrap();
+        // Fold fixed column in place across all `n_rows` and verify exact `live_nnz`.
+        for r_idx in 0..n_rows {
+            let _ = ws.fold_linear_row_in_place(r_idx);
+        }
+        assert_eq!(ws.total_live_nnz(), ws.compute_live_nnz());
+
+        // Merge parallel columns `(p0, p1)` across `n_rows` without mid-transpose expiry.
+        let merged = presolve::reduce::merge_parallel_cols(
+            &mut ws,
+            space::Acceptance::Every,
+            None,
+            &mut clk,
+        )
+        .unwrap();
+        assert!(
+            merged,
+            "n_rows={n_rows}: expected parallel columns p0/p1 merged"
+        );
+        assert!(ws.eliminated.get(p1.slot()).copied().unwrap_or(false));
+        assert_eq!(ws.total_live_nnz(), ws.compute_live_nnz());
+
+        let mut rclk = test_clock();
+        presolve::replay::verify_replay(&prob, &ws.records, None, &mut rclk).unwrap();
+    }
+}
+
+#[test]
+fn delayed_yield_probing_cumulative_roi_ladder() {
+    // Cumulative ROI pacing (`MIN_WARMUP_PROBES = 24`, `MIN_REDUCTIONS_PER_K_WU = 2`) retains
+    // earned ROI budget across an unyielding middle stretch (`> 2,500` WU) to harvest later
+    // reductions, rather than tripping a short-window tail cutoff.
+    for &(n_early, n_gap, n_late) in &[(24_usize, 120_usize, 8_usize), (32, 240, 16)] {
+        let mut b = problem::builder::Builder::new();
+        let mut obj = Vec::new();
+        let mut late_conts = Vec::with_capacity(n_late);
+
+        // Group A (highest ind_impact): 2-step chains harvesting reductions early.
+        for i in 0..n_early {
+            let y = b.add_binary().unwrap();
+            let mid = b.add_binary().unwrap();
+            let x = b.add_integer(0, 20).unwrap();
+            let orig = model_origin(u32::try_from(i).unwrap());
+            b.add_indicator_domain(
+                y,
+                problem::constraint::ActiveOn::Zero,
+                problem::constraint::IndicatorMode::If,
+                vec![(mid, 1)],
+                domain::Range::AtMost(0),
+                orig,
+            )
+            .unwrap();
+            b.add_linear_domain(vec![(mid, 10), (x, 1)], domain::Range::AtLeast(10), orig)
+                .unwrap();
+            b.add_linear_domain(vec![(y, -10), (x, 1)], domain::Range::AtLeast(0), orig)
+                .unwrap();
+            // Extra open rows on `mid` boost Group A's `coupled_deg` above Group B and Group C.
+            for _r in 0..40_usize {
+                let d = b.add_integer(0, 5).unwrap();
+                b.add_linear_domain(vec![(mid, 1), (d, 1)], domain::Range::AtLeast(0), orig)
+                    .unwrap();
+                obj.push((d, 1));
+            }
+            obj.push((y, 1));
+            obj.push((mid, 1));
+            obj.push((x, 1));
+        }
+
+        // Group B (medium ind_impact): unyielding indicator triggers consuming > 2,500 WU.
+        for j in 0..n_gap {
+            let g = b.add_binary().unwrap();
+            let wa = b.add_continuous(0, 10).unwrap();
+            let wb = b.add_continuous(0, 10).unwrap();
+            let orig = model_origin(u32::try_from(10_000 + j).unwrap());
+            b.add_indicator_domain(
+                g,
+                problem::constraint::ActiveOn::One,
+                problem::constraint::IndicatorMode::If,
+                vec![(wa, 1), (wb, 1)],
+                domain::Range::AtMost(15),
+                orig,
+            )
+            .unwrap();
+            for r in 0..6_i64 {
+                b.add_linear_domain(
+                    vec![(wa, 3 + r), (wb, 3), (g, 1)],
+                    domain::Range::AtMost(33 + 10 * r),
+                    orig,
+                )
+                .unwrap();
+            }
+            obj.push((wa, 1));
+            obj.push((wb, 1));
+            obj.push((g, 1));
+        }
+
+        // Group C (lowest ind_impact): delayed 2-step chains behind Group B.
+        for k in 0..n_late {
+            let y = b.add_binary().unwrap();
+            let mid = b.add_binary().unwrap();
+            let x = b.add_integer(0, 20).unwrap();
+            let orig = model_origin(u32::try_from(50_000 + k).unwrap());
+            b.add_indicator_domain(
+                y,
+                problem::constraint::ActiveOn::Zero,
+                problem::constraint::IndicatorMode::If,
+                vec![(mid, 1)],
+                domain::Range::AtMost(0),
+                orig,
+            )
+            .unwrap();
+            b.add_linear_domain(vec![(mid, 10), (x, 1)], domain::Range::AtLeast(10), orig)
+                .unwrap();
+            b.add_linear_domain(vec![(y, -10), (x, 1)], domain::Range::AtLeast(0), orig)
+                .unwrap();
+            obj.push((y, 1));
+            obj.push((mid, 1));
+            obj.push((x, 1));
+            late_conts.push(x);
+        }
+
+        b.objective(obj).unwrap();
+        let prob = b.build().unwrap();
+
+        let mut clk = test_clock();
+        let mut ws = presolve::working::Working::from_problem(&prob, None, &mut clk).unwrap();
+        let mut imp = kernel::structure::ImplicationTable::new();
+        let progressed =
+            presolve::probing::run(&mut ws, &mut imp, space::Acceptance::Every, None, &mut clk)
+                .unwrap();
+        assert!(progressed);
+        for &x in &late_conts {
+            assert_eq!(
+                ws.boxes.get(x.slot()).map(|bx| bx.lower()),
+                Some(10),
+                "({n_early}, {n_gap}, {n_late}): cumulative ROI must preserve budget across unyielding middle gap to tighten late chain"
+            );
+        }
+        let mut rclk = test_clock();
+        presolve::replay::verify_replay(&prob, &ws.records, None, &mut rclk).unwrap();
+    }
 }

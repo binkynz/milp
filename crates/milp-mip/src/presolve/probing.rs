@@ -21,7 +21,9 @@ use milp_core::{clock, domain, problem, space};
 use super::{cover, disjunctive, math, probing_rank, record, reduce, working};
 use crate::{kernel, policy};
 
-const ROI_CREDIT_PER_REDUCTION_WU: u64 = 512;
+const MIN_WARMUP_PROBES: u64 = 24;
+const MIN_WARMUP_WORK_UNITS: u64 = 1_024;
+const MIN_REDUCTIONS_PER_K_WU: u64 = 2;
 
 /// Runs generalized ranked probing + cardinality covering refutations over `ws`.
 ///
@@ -63,19 +65,16 @@ pub(crate) fn run_with_policy(
     let total_budget_wu = math::probing_work_budget_wu(live_nnz, unfixed_bins, effort_factor);
     let eff_nnz = math::effective_presolve_nnz(live_nnz);
     let eff = effort_factor.max(1);
-    let nnz_slice_wu = eff_nnz.saturating_mul(2).saturating_mul(eff) / 16;
-    let slice_cap_wu = (total_budget_wu * 2 / 3).max(nnz_slice_wu).max(2_048);
-    let rest_cap_wu = (total_budget_wu / 2).max(nnz_slice_wu).max(2_048);
-    let cover_cap_wu = (total_budget_wu / 2).max(nnz_slice_wu).max(1_024);
-    let slice_cap_sub = clock::DetClock::work_units_to_sub_ticks(slice_cap_wu);
-    let rest_cap_sub = clock::DetClock::work_units_to_sub_ticks(rest_cap_wu);
-    let cover_cap_sub = clock::DetClock::work_units_to_sub_ticks(cover_cap_wu);
+    let slice_wu = eff_nnz.saturating_mul(2).saturating_mul(eff) / 16;
+    let slice_cap_sub = clock::DetClock::work_units_to_sub_ticks(slice_wu)
+        .max(clock::DetClock::work_units_to_sub_ticks(2_048));
+    let cover_cap_sub =
+        clock::DetClock::work_units_to_sub_ticks((total_budget_wu / 2).max(slice_wu).max(1_024));
+    let tail_wu = (total_budget_wu / 4).max(eff_nnz.saturating_mul(eff) / 16);
     let total_probe_sub = slice_cap_sub
-        .saturating_add(rest_cap_sub)
+        .saturating_mul(2)
         .saturating_add(cover_cap_sub)
-        .saturating_add(clock::DetClock::work_units_to_sub_ticks(
-            (total_budget_wu / 4).max(eff_nnz).max(1_024),
-        ));
+        .saturating_add(clock::DetClock::work_units_to_sub_ticks(tail_wu));
     let mut probe_frame = clock.push_frame_sub_ticks(total_probe_sub);
     let clock = probe_frame.clock_mut();
     let mut engine = disjunctive::SparseBranchEngine::new(ws, clock);
@@ -87,7 +86,6 @@ pub(crate) fn run_with_policy(
         probing_rank::rank_binary_probe_candidates_metered(ws, cancel, Some(clock));
     let root_val = kernel::structure::global_validity();
     let cond_cover_base = eff_nnz.saturating_mul(2_048).max(4_194_304);
-    let slice_roi_base_wu = 1_024_u64;
     let mut loop_state = ProbeLoopState {
         cond_cover_base,
         cond_cover_rem: cond_cover_base,
@@ -99,8 +97,6 @@ pub(crate) fn run_with_policy(
         acceptance,
         root_val,
         probing_roi,
-        slice_roi_base_wu,
-        slice_roi_max_warmup_wu: (slice_cap_wu / 2).max(slice_roi_base_wu),
         cancel,
     };
 
@@ -148,17 +144,13 @@ pub(crate) fn run_with_policy(
     }
 
     if !rest_candidates.is_empty() {
-        let mut slice_frame = clock.push_frame_sub_ticks(rest_cap_sub);
-        let rest_opts = ProbeLoopOpts {
-            slice_roi_max_warmup_wu: (rest_cap_wu / 2).max(slice_roi_base_wu),
-            ..slice_opts
-        };
+        let mut slice_frame = clock.push_frame_sub_ticks(slice_cap_sub);
         probe_candidate_slice(
             ws,
             &mut engine,
             implications,
             &rest_candidates,
-            rest_opts,
+            slice_opts,
             &mut loop_state,
             slice_frame.clock_mut(),
         )?;
@@ -173,8 +165,6 @@ struct ProbeLoopOpts<'a> {
     acceptance: space::Acceptance,
     root_val: milp_core::space::validity::Validity,
     probing_roi: policy::Switch,
-    slice_roi_base_wu: u64,
-    slice_roi_max_warmup_wu: u64,
     cancel: Option<&'a clock::CancelToken>,
 }
 
@@ -197,8 +187,8 @@ fn probe_candidate_slice(
 ) -> Result<(), record::Contradiction> {
     let cancel = opts.cancel;
     let slice_start_sub = clock.spent_sub_ticks();
-    let mut yield_credit_wu = 0_u64;
-    let mut last_yield_wu = 0_u64;
+    let mut slice_probes = 0_u64;
+    let mut slice_reductions = 0_u64;
 
     for &col_slot in candidates {
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
@@ -207,20 +197,12 @@ fn probe_candidate_slice(
         let spent_wu = clock::DetClock::sub_ticks_to_work_units(
             clock.spent_sub_ticks().saturating_sub(slice_start_sub),
         );
-        let effective_base_wu = state
-            .cost
-            .avg_work_units()
-            .map_or(opts.slice_roi_base_wu, |avg| {
-                opts.slice_roi_base_wu
-                    .max(avg.saturating_mul(24).min(opts.slice_roi_max_warmup_wu))
-            });
-        if !math::roi_budget_allows(
-            spent_wu,
-            effective_base_wu,
-            yield_credit_wu,
-            last_yield_wu,
-            opts.probing_roi,
-        ) {
+        if opts.probing_roi.is_on()
+            && slice_probes >= MIN_WARMUP_PROBES
+            && spent_wu >= MIN_WARMUP_WORK_UNITS
+            && slice_reductions.saturating_mul(1_000)
+                < spent_wu.saturating_mul(MIN_REDUCTIONS_PER_K_WU)
+        {
             break;
         }
         if !ws.is_binary(col_slot) {
@@ -230,6 +212,7 @@ fn probe_candidate_slice(
             return Ok(());
         }
         ws.counts.columns_probed = ws.counts.columns_probed.saturating_add(1);
+        slice_probes = slice_probes.saturating_add(1);
 
         let probe_start = clock.spent_sub_ticks();
         let mut out_0 = engine.probe_branch(ws, implications, col_slot, 0, cancel, clock);
@@ -285,16 +268,10 @@ fn probe_candidate_slice(
                         .probing_fixings
                         .saturating_sub(prev_fixings)
                         .max(1);
-                    yield_credit_wu = yield_credit_wu.saturating_add(
-                        u64::try_from(gained)
-                            .unwrap_or(1)
-                            .saturating_mul(ROI_CREDIT_PER_REDUCTION_WU),
-                    );
+                    slice_reductions =
+                        slice_reductions.saturating_add(u64::try_from(gained).unwrap_or(1));
                     state.progress = true;
                     engine.refresh_base(ws, clock);
-                    last_yield_wu = clock::DetClock::sub_ticks_to_work_units(
-                        clock.spent_sub_ticks().saturating_sub(slice_start_sub),
-                    );
                 }
             }
             (
@@ -308,16 +285,10 @@ fn probe_candidate_slice(
                         .probing_fixings
                         .saturating_sub(prev_fixings)
                         .max(1);
-                    yield_credit_wu = yield_credit_wu.saturating_add(
-                        u64::try_from(gained)
-                            .unwrap_or(1)
-                            .saturating_mul(ROI_CREDIT_PER_REDUCTION_WU),
-                    );
+                    slice_reductions =
+                        slice_reductions.saturating_add(u64::try_from(gained).unwrap_or(1));
                     state.progress = true;
                     engine.refresh_base(ws, clock);
-                    last_yield_wu = clock::DetClock::sub_ticks_to_work_units(
-                        clock.spent_sub_ticks().saturating_sub(slice_start_sub),
-                    );
                 }
             }
             (
@@ -333,29 +304,12 @@ fn probe_candidate_slice(
                 let prev_subs = ws.substitutions.len();
                 let harvested =
                     harvest_common_and_equiv(ws, col_slot, &c0, &c1, opts.acceptance, clock)?;
-                let lifted = probing_rank::lift_probed_row_coefficients(
-                    ws,
-                    col_slot,
-                    &c0,
-                    &c1,
-                    opts.acceptance,
-                    cancel,
-                    clock,
-                );
                 if harvested {
                     let fix_gain = ws.counts.probing_fixings.saturating_sub(prev_fixings);
                     let agg_gain = ws.substitutions.len().saturating_sub(prev_subs);
                     let total_strong = fix_gain.saturating_add(agg_gain).max(1);
-                    yield_credit_wu = yield_credit_wu.saturating_add(
-                        u64::try_from(total_strong)
-                            .unwrap_or(1)
-                            .saturating_mul(ROI_CREDIT_PER_REDUCTION_WU),
-                    );
-                    last_yield_wu = clock::DetClock::sub_ticks_to_work_units(
-                        clock.spent_sub_ticks().saturating_sub(slice_start_sub),
-                    );
-                }
-                if harvested || lifted {
+                    slice_reductions =
+                        slice_reductions.saturating_add(u64::try_from(total_strong).unwrap_or(1));
                     state.progress = true;
                     engine.refresh_base(ws, clock);
                 }
@@ -1409,8 +1363,6 @@ mod tests {
             acceptance: space::Acceptance::Every,
             root_val: crate::kernel::structure::global_validity(),
             probing_roi: policy::Switch::On,
-            slice_roi_base_wu: 4_096,
-            slice_roi_max_warmup_wu: 4_096,
             cancel: None,
         };
         super::probe_candidate_slice(
@@ -1485,8 +1437,6 @@ mod tests {
             acceptance: space::Acceptance::Every,
             root_val: crate::kernel::structure::global_validity(),
             probing_roi: policy::Switch::On,
-            slice_roi_base_wu: 4_096,
-            slice_roi_max_warmup_wu: 4_096,
             cancel: None,
         };
         let mut frame = clk.push_frame_sub_ticks(frame_sub);

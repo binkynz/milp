@@ -91,17 +91,15 @@ pub(super) fn pivot_implied_free_sides_from_rest_span(
     (lo_ok, hi_ok)
 }
 
-pub(super) fn has_incident_witnesses_metered(
+pub(super) fn has_incident_witnesses(
     ws: &working::Working,
     pivot_row_idx: usize,
     col_slot: u32,
     init_sides: (bool, bool),
     row_span_cache: &mut Vec<Option<Option<math::Span>>>,
     cancel: Option<&clock::CancelToken>,
-    clock: &mut clock::DetClock,
 ) -> bool {
-    let (mut lo_ok, mut hi_ok) = init_sides;
-    if lo_ok && hi_ok {
+    if init_sides.0 && init_sides.1 {
         return true;
     }
     let col_idx = col_slot as usize;
@@ -112,8 +110,10 @@ pub(super) fn has_incident_witnesses_metered(
         return false;
     };
 
-    let mut skipped_batch = 0_usize;
     for &w_idx in inc {
+        if clock::CancelToken::any_cancelled(cancel) {
+            return false;
+        }
         if w_idx == pivot_row_idx {
             continue;
         }
@@ -121,37 +121,17 @@ pub(super) fn has_incident_witnesses_metered(
             continue;
         };
         if !row.live || row.guard != working::Guard::Open || row.shadow_of_indicator.is_some() {
-            skipped_batch = skipped_batch.saturating_add(1);
-            if skipped_batch >= 16 {
-                clock.record(
-                    clock::CounterFamily::Detection,
-                    u64::try_from(skipped_batch.div_ceil(8)).unwrap_or(1),
-                );
-                skipped_batch = 0;
-                if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
-                    return false;
-                }
-            }
             continue;
         }
-        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
-            if skipped_batch > 0 {
-                clock.record(
-                    clock::CounterFamily::Detection,
-                    u64::try_from(skipped_batch.div_ceil(8)).unwrap_or(1),
-                );
-            }
-            return false;
-        }
-
         let coeff = reduce::row_coeff(&row.terms, col_slot);
         if coeff == 0 {
-            skipped_batch = skipped_batch.saturating_add(1);
             continue;
         }
-        clock.record(clock::CounterFamily::Detection, 1);
 
-        let rest_opt = cached_row_span(ws, w_idx, row_span_cache, clock)
+        // Each single witness row must close all missing sides alongside the pivot row's own
+        // implied sides (`init_sides`), without combining one side from row A and one from row B.
+        let (mut lo_ok, mut hi_ok) = init_sides;
+        let rest_opt = cached_row_span_unmetered(ws, w_idx, row_span_cache)
             .and_then(|span| span.without_term(coeff, bounds, open));
         if let Some(rest_span) = rest_opt {
             if !lo_ok
@@ -177,11 +157,6 @@ pub(super) fn has_incident_witnesses_metered(
                 hi_ok = true;
             }
         } else {
-            // Span overflow fallback keeps the slower O(row_len) scan explicitly charged.
-            clock.record(
-                clock::CounterFamily::Detection,
-                u64::try_from(row.terms.len().div_ceil(8).max(1)).unwrap_or(1),
-            );
             if !lo_ok
                 && row_implies_column_side(
                     row,
@@ -209,22 +184,10 @@ pub(super) fn has_incident_witnesses_metered(
         }
 
         if lo_ok && hi_ok {
-            if skipped_batch > 0 {
-                clock.record(
-                    clock::CounterFamily::Detection,
-                    u64::try_from(skipped_batch.div_ceil(8)).unwrap_or(1),
-                );
-            }
             return true;
         }
     }
 
-    if skipped_batch > 0 {
-        clock.record(
-            clock::CounterFamily::Detection,
-            u64::try_from(skipped_batch.div_ceil(8)).unwrap_or(1),
-        );
-    }
     false
 }
 
@@ -454,6 +417,25 @@ fn row_implies_column_side_from_rest(
             }
         }
     }
+}
+
+fn cached_row_span_unmetered(
+    ws: &working::Working,
+    r_idx: usize,
+    cache: &mut Vec<Option<Option<math::Span>>>,
+) -> Option<math::Span> {
+    if r_idx >= cache.len() {
+        cache.resize(ws.rows.len(), None);
+    }
+    if let Some(Some(span_opt)) = cache.get(r_idx).copied() {
+        return span_opt;
+    }
+    let row = ws.rows.get(r_idx)?;
+    let computed = math::Span::over(&row.terms, &ws.boxes, &ws.opens);
+    if let Some(slot) = cache.get_mut(r_idx) {
+        *slot = Some(computed);
+    }
+    computed
 }
 
 pub(super) fn cached_row_span(

@@ -33,79 +33,31 @@ impl working::Working {
         r_idx
     }
 
-    /// Updates row `r_idx` terms in place while keeping `row_inc` sorted and `live_nnz` exact.
-    fn update_row_terms_and_inc(&mut self, r_idx: usize, new_terms: Vec<(u32, i64)>) {
-        let Some((was_live, old_terms)) = self
-            .rows
-            .get_mut(r_idx)
-            .map(|r| (r.live, std::mem::replace(&mut r.terms, new_terms)))
-        else {
+    /// Replaces linear row terms in place while preserving append-only incidence links and exact `live_nnz`.
+    pub fn replace_row_terms(&mut self, r_idx: usize, new_terms: Vec<(u32, i64)>) {
+        let Some((was_live, old_len)) = self.rows.get_mut(r_idx).map(|r| {
+            let old_len = r.terms.len();
+            r.terms = new_terms;
+            (r.live, old_len)
+        }) else {
             return;
         };
         let new_len = self.rows.get(r_idx).map_or(0, |r| r.terms.len());
         if was_live {
             self.live_nnz = self
                 .live_nnz
-                .saturating_sub(old_terms.len())
+                .saturating_sub(old_len)
                 .saturating_add(new_len);
         }
-
-        // Prune stale `r_idx` from dropped columns and insert into newly added columns in sorted order.
-        let mut oi = 0_usize;
-        let mut ni = 0_usize;
-        let new_slice = self
-            .rows
-            .get(r_idx)
-            .map(|r| r.terms.as_slice())
-            .unwrap_or(&[]);
-        while oi < old_terms.len() || ni < new_slice.len() {
-            match (old_terms.get(oi), new_slice.get(ni)) {
-                (Some(&(os, _)), Some(&(ns, _))) => match os.cmp(&ns) {
-                    std::cmp::Ordering::Less => {
-                        if let Some(list) = self.row_inc.get_mut(os as usize)
-                            && let Ok(pos) = list.binary_search(&r_idx)
-                        {
-                            list.remove(pos);
-                        }
-                        oi = oi.saturating_add(1);
-                    }
-                    std::cmp::Ordering::Greater => {
-                        if let Some(list) = self.row_inc.get_mut(ns as usize)
-                            && let Err(pos) = list.binary_search(&r_idx)
-                        {
-                            list.insert(pos, r_idx);
-                        }
-                        ni = ni.saturating_add(1);
-                    }
-                    std::cmp::Ordering::Equal => {
-                        oi = oi.saturating_add(1);
-                        ni = ni.saturating_add(1);
-                    }
-                },
-                (Some(&(os, _)), None) => {
-                    if let Some(list) = self.row_inc.get_mut(os as usize)
-                        && let Ok(pos) = list.binary_search(&r_idx)
-                    {
-                        list.remove(pos);
-                    }
-                    oi = oi.saturating_add(1);
+        if let Some(terms) = self.rows.get(r_idx).map(|r| &r.terms) {
+            for &(slot, _) in terms {
+                if let Some(list) = self.row_inc.get_mut(slot as usize)
+                    && !list.contains(&r_idx)
+                {
+                    list.push(r_idx);
                 }
-                (None, Some(&(ns, _))) => {
-                    if let Some(list) = self.row_inc.get_mut(ns as usize)
-                        && let Err(pos) = list.binary_search(&r_idx)
-                    {
-                        list.insert(pos, r_idx);
-                    }
-                    ni = ni.saturating_add(1);
-                }
-                (None, None) => break,
             }
         }
-    }
-
-    /// Replaces linear row terms in place while updating sorted incidence links and `live_nnz`.
-    pub fn replace_row_terms(&mut self, r_idx: usize, new_terms: Vec<(u32, i64)>) {
-        self.update_row_terms_and_inc(r_idx, new_terms);
         self.mark_row_dirty(r_idx);
     }
 
@@ -135,7 +87,7 @@ impl working::Working {
         true
     }
 
-    /// Removes `col_slot` from all live linear rows on its incidence list.
+    /// Removes `col_slot` from all linear rows on its incidence list while keeping `live_nnz` exact.
     pub fn remove_column_from_rows(&mut self, col_slot: u32) {
         let inc = self
             .row_inc
@@ -143,15 +95,17 @@ impl working::Working {
             .cloned()
             .unwrap_or_default();
         for r_idx in inc {
-            if let Some(next_terms) = self.rows.get(r_idx).filter(|r| r.live).map(|row| {
-                row.terms
-                    .iter()
-                    .copied()
-                    .filter(|&(s, _)| s != col_slot)
-                    .collect::<Vec<_>>()
-            }) {
-                self.replace_row_terms(r_idx, next_terms);
+            if let Some(row_mut) = self.rows.get_mut(r_idx) {
+                let old_len = row_mut.terms.len();
+                row_mut.terms.retain(|&(s, _)| s != col_slot);
+                if row_mut.live {
+                    self.live_nnz = self
+                        .live_nnz
+                        .saturating_sub(old_len)
+                        .saturating_add(row_mut.terms.len());
+                }
             }
+            self.mark_row_dirty(r_idx);
         }
     }
 
@@ -616,9 +570,18 @@ impl working::Working {
             }
             None => None,
         };
+        let old_len = row.terms.len();
+        let new_len = kept.len();
+        let was_live = row.live;
+        row.terms = kept;
         row.lower = next_lo;
         row.upper = next_hi;
-        self.update_row_terms_and_inc(r_idx, kept);
+        if was_live {
+            self.live_nnz = self
+                .live_nnz
+                .saturating_sub(old_len)
+                .saturating_add(new_len);
+        }
 
         Some(working::BoundUpdate::Updated)
     }
