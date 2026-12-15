@@ -18,6 +18,7 @@
 //!   integer programming problems. ORSA Journal on Computing 6(4):445-454.
 
 pub mod aggregate;
+pub mod aggregate_heap;
 pub mod clean;
 pub mod clique;
 pub mod component;
@@ -107,13 +108,12 @@ impl Presolve {
         let init_nnz = ws.total_live_nnz().max(1);
         let max_rounds = policy.rounds.as_usize();
         let effort_base = math::presolve_work_base(init_nnz);
-        // Additive floor (16,384 WU) plus smooth sublinear work scaling (`effort_base * effort_factor` WU)
-        // for round 0, decaying smoothly toward a 4,096 WU floor on subsequent rounds.
-        let mut round_budget_sub_ticks = 16_777_216_u64.saturating_add(
-            effort_base
-                .saturating_mul(u64::from(policy.effort_factor.get()))
-                .saturating_mul(1_024),
-        );
+        // Scale default `effort_factor = 16` to `16 * effort_base` WorkUnits (`16,384 WU` floor)
+        // for round 0, decaying smoothly toward a `4,096 WU` floor on subsequent rounds.
+        let mut round_budget_sub_ticks = effort_base
+            .saturating_mul(u64::from(policy.effort_factor.get()))
+            .saturating_mul(1_024)
+            .max(16_777_216);
 
         let mut last_cliques: Option<clique::CliqueAnalysis> = None;
         let mut stopped_reason: Option<clock::StopReason> = None;
@@ -595,7 +595,7 @@ fn run_fast_column_reductions(
 
     if gates.subst_eq.should_run(ctx.round_idx, ws_revision(ws)) {
         let mut sframe = clock.push_frame_sub_ticks(pass_cap);
-        let res = aggregate::substitute_equalities_min_fill(
+        let res = aggregate::substitute_equalities_with_policy(
             ws,
             ctx.acceptance,
             ctx.aggregate_fill_per_mille,
@@ -654,12 +654,11 @@ fn unchanged_outcome(
 }
 
 fn presolve_pass_sub_ticks(nnz: usize, mult: u64, effort_factor: u32) -> u64 {
-    mult.saturating_mul(1_048_576).saturating_add(
-        math::presolve_work_base(nnz)
-            .saturating_mul(mult)
-            .saturating_mul(u64::from(effort_factor.max(1)))
-            .saturating_mul(64),
-    )
+    math::presolve_work_base(nnz)
+        .saturating_mul(mult)
+        .saturating_mul(u64::from(effort_factor.max(1)))
+        .saturating_mul(64)
+        .max(mult.saturating_mul(1_048_576))
 }
 
 fn stop_reason_now(
@@ -1297,6 +1296,31 @@ mod tests {
                             "rows={rows} degree={degree} dups={dups}: per-nnz {per_nnz:?}"
                         );
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn presolve_budget_floor_exact_max_across_nnz_ladder() {
+        let mut prev_pass = [0_u64; 4];
+        for &nnz in &[1_usize, 100, 1_024, 10_000, 24_576, 100_000, 500_000] {
+            let eff = super::math::presolve_work_base(nnz);
+            let round_budget = eff.saturating_mul(16).saturating_mul(1_024).max(16_777_216);
+            assert!(round_budget >= 16_777_216);
+            if nnz <= 1_024 {
+                assert_eq!(round_budget, 16_777_216);
+            } else {
+                assert_eq!(round_budget, eff * 16_384);
+            }
+            for (idx, &mult) in [2_u64, 4, 5, 6].iter().enumerate() {
+                let cap = super::presolve_pass_sub_ticks(nnz, mult, 16);
+                let floor = mult.saturating_mul(1_048_576);
+                let scaled = eff.saturating_mul(mult).saturating_mul(1_024);
+                assert_eq!(cap, scaled.max(floor), "nnz={nnz} mult={mult}");
+                if let Some(prev) = prev_pass.get_mut(idx) {
+                    assert!(cap >= *prev, "monotone cap at nnz={nnz} mult={mult}");
+                    *prev = cap;
                 }
             }
         }

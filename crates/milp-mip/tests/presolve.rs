@@ -2823,3 +2823,390 @@ fn probing_roi_and_aggregation_scaling_ladder() {
         presolve::replay::verify_replay(&prob, &ws_tight.records, None, &mut rclk).unwrap();
     }
 }
+
+#[test]
+fn round_sweep_aggregation_policy_and_dynamism_scaling_ladder() {
+    for &n_blocks in &[8_usize, 32, 96] {
+        for &k_arity in &[1_usize, 2, 3] {
+            let mut b = problem::builder::Builder::new();
+            let mut obj = Vec::new();
+            let mut zero_fill_vars = Vec::with_capacity(n_blocks);
+            let mut wide_dyn_vars = Vec::with_capacity(n_blocks);
+            let mut pos_fill_vars = Vec::with_capacity(n_blocks);
+
+            for blk in 0..n_blocks {
+                let base_tag = u32::try_from(blk * 20 + k_arity * 10_000).unwrap();
+                // 1) Zero-fill free integer pair: zf - partner == 0.
+                let zf = b
+                    .add_column(
+                        problem::column::Column::sided(
+                            problem::column::Side::Free,
+                            problem::column::Side::Free,
+                            problem::column::Integrality::Integer,
+                        )
+                        .unwrap(),
+                    )
+                    .unwrap();
+                let partner = b.add_integer(0, 10).unwrap();
+                b.add_linear_domain(
+                    vec![(zf, 1), (partner, -1)],
+                    domain::Range::Equal(0),
+                    model_origin(base_tag),
+                )
+                .unwrap();
+                b.add_linear_domain(
+                    vec![(zf, 1), (partner, 1)],
+                    domain::Range::AtLeast(0),
+                    model_origin(base_tag + 1),
+                )
+                .unwrap();
+                obj.push((partner, 1));
+                zero_fill_vars.push(zf);
+
+                // 2) Wide-dynamism (ratio = 5_000 <= default 1_000_000) equality: wd + 5000*partner == 5000.
+                let wd = b
+                    .add_column(
+                        problem::column::Column::sided(
+                            problem::column::Side::Free,
+                            problem::column::Side::Free,
+                            problem::column::Integrality::Integer,
+                        )
+                        .unwrap(),
+                    )
+                    .unwrap();
+                b.add_linear_domain(
+                    vec![(wd, 1), (partner, 5_000)],
+                    domain::Range::Equal(5_000),
+                    model_origin(base_tag + 2),
+                )
+                .unwrap();
+                b.add_linear_domain(
+                    vec![(wd, 1), (partner, 1)],
+                    domain::Range::AtLeast(0),
+                    model_origin(base_tag + 3),
+                )
+                .unwrap();
+                wide_dyn_vars.push(wd);
+
+                // 3) Positive-fill single-witness equality (`net_fill > 0`):
+                //    pf + q_base + sum_{j=0..k_arity} q_j == 2, with `deg(pf) = 6`
+                //    (`row_len = 2 + k_arity >= 3`, `net_fill in [2, 10] <= 12`).
+                let pf = b
+                    .add_column(
+                        problem::column::Column::sided(
+                            problem::column::Side::Free,
+                            problem::column::Side::Free,
+                            problem::column::Integrality::Integer,
+                        )
+                        .unwrap(),
+                    )
+                    .unwrap();
+                let q_base = b.add_integer(0, 5).unwrap();
+                obj.push((q_base, 1));
+                let mut eq_terms = vec![(pf, 1_i64), (q_base, 1_i64)];
+                for j in 0..k_arity {
+                    let q = b.add_integer(0, 5).unwrap();
+                    eq_terms.push((q, 1));
+                    obj.push((q, 1 + i64::try_from(j).unwrap()));
+                }
+                b.add_linear_domain(
+                    eq_terms,
+                    domain::Range::Equal(2),
+                    model_origin(base_tag + 4),
+                )
+                .unwrap();
+                for r in 0..5_u32 {
+                    let s = b.add_integer(0, 10).unwrap();
+                    b.add_linear_domain(
+                        vec![(pf, 1), (s, 1)],
+                        domain::Range::AtLeast(1),
+                        model_origin(base_tag + 5 + r),
+                    )
+                    .unwrap();
+                    obj.push((s, 1));
+                }
+                pos_fill_vars.push(pf);
+            }
+
+            // High-dynamism hub exceeding 1_000_000 (`ratio = 10_000_000`): blocked under default dynamism.
+            let hi_dyn = b
+                .add_column(
+                    problem::column::Column::sided(
+                        problem::column::Side::Free,
+                        problem::column::Side::Free,
+                        problem::column::Integrality::Integer,
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            let hi_p = b.add_integer(0, 5).unwrap();
+            b.add_linear_domain(
+                vec![(hi_dyn, 1), (hi_p, 10_000_000)],
+                domain::Range::Equal(0),
+                model_origin(900_000 + u32::try_from(k_arity).unwrap()),
+            )
+            .unwrap();
+            b.add_linear_domain(
+                vec![(hi_dyn, 1), (hi_p, 1)],
+                domain::Range::AtLeast(0),
+                model_origin(900_100 + u32::try_from(k_arity).unwrap()),
+            )
+            .unwrap();
+            obj.push((hi_p, 1));
+            b.objective(obj).unwrap();
+            let prob = b.build().unwrap();
+
+            // `fill_per_mille = 0` eliminates zero-fill and wide-dynamism (`<= 1_000_000`) pivots
+            // while strictly blocking positive-fill `pf` and high-dynamism `hi_dyn`.
+            let mut clk_zero = test_clock();
+            let mut ws_zero =
+                presolve::working::Working::from_problem(&prob, None, &mut clk_zero).unwrap();
+            let prog_zero = presolve::aggregate::substitute_equalities_with_policy(
+                &mut ws_zero,
+                space::Acceptance::Every,
+                policy::PerMille::const_clamped(0),
+                policy::PositiveU64::const_new(1_000_000),
+                None,
+                &mut clk_zero,
+            )
+            .unwrap();
+            assert!(prog_zero);
+            for &v in &zero_fill_vars {
+                assert!(ws_zero.eliminated.get(v.slot()).copied().unwrap_or(false));
+            }
+            for &v in &wide_dyn_vars {
+                assert!(ws_zero.eliminated.get(v.slot()).copied().unwrap_or(false));
+            }
+            for &v in &pos_fill_vars {
+                assert!(!ws_zero.eliminated.get(v.slot()).copied().unwrap_or(true));
+            }
+            assert!(
+                !ws_zero
+                    .eliminated
+                    .get(hi_dyn.slot())
+                    .copied()
+                    .unwrap_or(true)
+            );
+            let mut rclk0 = test_clock();
+            presolve::replay::verify_replay(&prob, &ws_zero.records, None, &mut rclk0).unwrap();
+
+            // `fill_per_mille = 200` admits bounded positive-fill `pf` (`net_fill > 0`) while still
+            // enforcing `aggregate_max_dynamism = 1_000_000` on `hi_dyn`, and repeats bit-exactly.
+            let mut clk_pos1 = test_clock();
+            let mut ws_pos1 =
+                presolve::working::Working::from_problem(&prob, None, &mut clk_pos1).unwrap();
+            let prog_pos = presolve::aggregate::substitute_equalities_with_policy(
+                &mut ws_pos1,
+                space::Acceptance::Every,
+                policy::PerMille::const_clamped(200),
+                policy::PositiveU64::const_new(1_000_000),
+                None,
+                &mut clk_pos1,
+            )
+            .unwrap();
+            assert!(prog_pos);
+            let elim_pos = pos_fill_vars
+                .iter()
+                .filter(|v| ws_pos1.eliminated.get(v.slot()).copied().unwrap_or(false))
+                .count();
+            assert!(
+                elim_pos > 0,
+                "n={n_blocks} k={k_arity}: expected bounded positive-fill eliminations"
+            );
+            assert!(
+                !ws_pos1
+                    .eliminated
+                    .get(hi_dyn.slot())
+                    .copied()
+                    .unwrap_or(true)
+            );
+
+            let mut clk_pos2 = test_clock();
+            let mut ws_pos2 =
+                presolve::working::Working::from_problem(&prob, None, &mut clk_pos2).unwrap();
+            let _ = presolve::aggregate::substitute_equalities_with_policy(
+                &mut ws_pos2,
+                space::Acceptance::Every,
+                policy::PerMille::const_clamped(200),
+                policy::PositiveU64::const_new(1_000_000),
+                None,
+                &mut clk_pos2,
+            )
+            .unwrap();
+            assert_eq!(ws_pos1.records, ws_pos2.records);
+            assert_eq!(clk_pos1.spent_sub_ticks(), clk_pos2.spent_sub_ticks());
+            let mut rclk1 = test_clock();
+            presolve::replay::verify_replay(&prob, &ws_pos1.records, None, &mut rclk1).unwrap();
+        }
+    }
+}
+
+#[test]
+fn probing_lifting_integer_only_no_deletion_and_roi_ladder() {
+    for &n_blocks in &[4_usize, 16, 48] {
+        for &k_arity in &[1_usize, 2, 3] {
+            let mut b = problem::builder::Builder::new();
+            let mut obj = Vec::new();
+            let mut y_vars = Vec::with_capacity(n_blocks);
+            let mut cont_vub_rows = Vec::with_capacity(n_blocks);
+            let mut zero_del_rows = Vec::with_capacity(n_blocks);
+            let mut int_lift_rows = Vec::with_capacity(n_blocks);
+
+            for blk in 0..n_blocks {
+                let tag_base = u32::try_from(blk * 16 + k_arity * 10_000).unwrap();
+                let y = b.add_binary().unwrap();
+                let x_cont = b.add_continuous(0, 500).unwrap();
+                let z_int = b.add_integer(0, 8).unwrap();
+                let w_int = b.add_integer(0, 5).unwrap();
+
+                // Continuous/mixed VUB row (`x_cont - 480 * y <= 0` where global `x_cont <= 500`,
+                // while probing `y == 1` gives `x_cont <= 120` via `x_cont + 380 * y <= 500`):
+                // global `tighten_coefficients` cannot lift it, and probing lifting must leave
+                // continuous/mixed rows untouched.
+                let r_vub = b
+                    .add_linear_domain(
+                        vec![(x_cont, 1), (y, -480)],
+                        domain::Range::AtMost(0),
+                        model_origin(tag_base),
+                    )
+                    .unwrap();
+                b.add_linear_domain(
+                    vec![(x_cont, 1), (y, 380)],
+                    domain::Range::AtMost(500),
+                    model_origin(tag_base + 1),
+                )
+                .unwrap();
+
+                // All-integer row where lifting would delete `y` (`na64 == 0`):
+                // `y == 0 => z_int <= 5`, and `2 * y + z_int <= 7` (`slack = 7 - 5 = 2 == a_y`)
+                // must NOT zero out `y`.
+                b.add_linear_domain(
+                    vec![(z_int, 1), (y, -3)],
+                    domain::Range::AtMost(5),
+                    model_origin(tag_base + 2),
+                )
+                .unwrap();
+                let r_zdel = b
+                    .add_linear_domain(
+                        vec![(y, 2), (z_int, 1)],
+                        domain::Range::AtMost(7),
+                        model_origin(tag_base + 3),
+                    )
+                    .unwrap();
+
+                // All-integer knapsack row where `na64 != 0` (`10 * y + z_int (+ extras) <= 12`):
+                // lifting reduces `10` safely without deleting `y`.
+                let mut int_terms = vec![(y, 10_i64), (z_int, 1_i64)];
+                for extra in 1..k_arity {
+                    let q = b.add_integer(0, 1).unwrap();
+                    b.add_linear_domain(
+                        vec![(q, 1), (y, -1)],
+                        domain::Range::AtMost(0),
+                        model_origin(tag_base + 4 + u32::try_from(extra).unwrap()),
+                    )
+                    .unwrap();
+                    int_terms.push((q, 1));
+                    obj.push((q, 1));
+                }
+                let r_int = b
+                    .add_linear_domain(
+                        int_terms,
+                        domain::Range::AtMost(12),
+                        model_origin(tag_base + 10),
+                    )
+                    .unwrap();
+
+                // Give `w_int` a row coupled to `y` so `y` remains live.
+                b.add_linear_domain(
+                    vec![(w_int, 1), (y, 1)],
+                    domain::Range::AtLeast(1),
+                    model_origin(tag_base + 11),
+                )
+                .unwrap();
+
+                obj.push((y, 2));
+                obj.push((x_cont, 1));
+                obj.push((z_int, -1));
+                obj.push((w_int, 1));
+                y_vars.push(y);
+                cont_vub_rows.push(r_vub);
+                zero_del_rows.push(r_zdel);
+                int_lift_rows.push(r_int);
+            }
+            b.objective(obj).unwrap();
+            let prob = b.build().unwrap();
+
+            let mut clk1 = test_clock();
+            let out1 = presolve::Presolve::run(
+                &prob,
+                policy::PresolvePolicy::default(),
+                space::Acceptance::Every,
+                None,
+                None,
+                &mut clk1,
+            )
+            .unwrap();
+            let presolve::record::Outcome::Reduced(red1) = out1 else {
+                panic!("expected Reduced for n={n_blocks}, k={k_arity}");
+            };
+
+            // Verify neither continuous VUB rows nor zero-deletion rows had their binary coeff
+            // rewritten or dropped by probing coefficient lifting.
+            for &r_vub in &cont_vub_rows {
+                assert!(
+                    !red1.records.iter().any(|rec| matches!(
+                        rec,
+                        presolve::record::Record::CoefficientTightened { row, .. } if *row == r_vub
+                    )),
+                    "continuous VUB row {r_vub:?} must not be lifted by probing"
+                );
+            }
+            for (&r_zdel, &y) in zero_del_rows.iter().zip(y_vars.iter()) {
+                assert!(
+                    !red1.records.iter().any(|rec| matches!(
+                        rec,
+                        presolve::record::Record::CoefficientTightened { row, column, coeff: 0 }
+                            if *row == r_zdel && *column == y
+                    )),
+                    "zero-deletion lifting must never drop probe_col {y:?} from {r_zdel:?}"
+                );
+            }
+            // All-integer non-zeroing knapsack rows tighten cleanly.
+            let lifted_int = int_lift_rows
+                .iter()
+                .filter(|&&r_int| {
+                    red1.records.iter().any(|rec| {
+                        matches!(
+                            rec,
+                            presolve::record::Record::CoefficientTightened { row, coeff, .. }
+                                if *row == r_int && *coeff > 0
+                        )
+                    })
+                })
+                .count();
+            assert!(
+                lifted_int >= 1,
+                "n={n_blocks}, k={k_arity}: expected valid all-integer knapsack rows lifted"
+            );
+
+            // Repeatability and replay verification.
+            let mut clk2 = test_clock();
+            let out2 = presolve::Presolve::run(
+                &prob,
+                policy::PresolvePolicy::default(),
+                space::Acceptance::Every,
+                None,
+                None,
+                &mut clk2,
+            )
+            .unwrap();
+            let presolve::record::Outcome::Reduced(red2) = out2 else {
+                panic!("expected Reduced on repeat");
+            };
+            assert_eq!(red1.records, red2.records);
+            assert_eq!(clk1.spent_sub_ticks(), clk2.spent_sub_ticks());
+            let mut rclk = test_clock();
+            presolve::replay::verify_replay(&prob, &red1.records, None, &mut rclk).unwrap();
+        }
+    }
+}

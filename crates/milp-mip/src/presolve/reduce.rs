@@ -355,7 +355,7 @@ pub fn substitute_equalities(
     clock: &mut clock::DetClock,
 ) -> Result<bool, record::Contradiction> {
     let policy = policy::PresolvePolicy::default();
-    aggregate::substitute_equalities_min_fill(
+    aggregate::substitute_equalities_with_policy(
         ws,
         acceptance,
         policy.aggregate_fill_per_mille,
@@ -423,6 +423,15 @@ impl LiveDegreeMemo {
             epoch: 1,
             stamps: vec![0; num_cols],
             degrees: vec![0; num_cols],
+        }
+    }
+
+    pub(super) fn invalidate(&mut self) {
+        if let Some(next) = self.epoch.checked_add(1) {
+            self.epoch = next;
+        } else {
+            self.stamps.fill(0);
+            self.epoch = 1;
         }
     }
 
@@ -714,7 +723,6 @@ pub(super) fn is_zero_cost(ws: &working::Working, slot: u32) -> bool {
         .all(|obj| obj.terms.get(&slot).copied().unwrap_or(0) == 0)
 }
 
-#[cfg(test)]
 pub(super) fn pivot_implied_free(
     ws: &working::Working,
     slot: u32,
@@ -932,7 +940,7 @@ pub(super) fn apply_singleton_bound_substitution(
     Ok(true)
 }
 
-fn apply_formula_substitution(
+pub(super) fn apply_formula_substitution(
     ws: &mut working::Working,
     pivot_row_idx: usize,
     pivot_row_id: Option<problem::constraint::Id>,
@@ -1386,7 +1394,7 @@ fn row_blocks_fold(other: &working::WorkingRow, other_coeff: i64, dir: FoldDirec
     }
 }
 
-fn is_implied_free_with_witness(
+pub(super) fn is_implied_free_with_witness(
     ws: &working::Working,
     formula: &working::Formula,
     bounds: domain::Bounds,

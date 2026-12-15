@@ -930,24 +930,15 @@ pub(crate) fn run_cardinality_covering_refutations(
         return Ok(false);
     }
 
+    const COVER_ROI_BASE_WU: u64 = 1_024;
+
     let mut progress = false;
     let mut prober = SwitchProber::new(ws);
     let start_sub = clock.spent_sub_ticks();
     let start_fixings = ws.counts.probing_fixings;
     let start_bounds = ws.counts.bounds_tightened;
-    let total_switches: u64 = groups
-        .iter()
-        .map(|g| u64::try_from(g.literals.len()).unwrap_or(0))
-        .sum();
     let eff_nnz = math::effective_presolve_nnz(ws.total_live_nnz());
-    let eff_switches = if total_switches == 0 {
-        0
-    } else {
-        math::effective_presolve_nnz(usize::try_from(total_switches).unwrap_or(usize::MAX))
-    };
-    let cover_base_wu = (eff_nnz / 8)
-        .saturating_add(eff_switches)
-        .saturating_add(1_024);
+    let cover_base_wu = COVER_ROI_BASE_WU;
     let mut last_yield_count = 0_usize;
     let mut last_yield_wu = 0_u64;
 

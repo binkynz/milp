@@ -95,19 +95,8 @@ pub(crate) fn run_with_policy(
     let (ind_triggers, rest_candidates) =
         rank_binary_probe_candidates_metered(ws, cancel, Some(clock));
     let root_val = kernel::structure::global_validity();
-    let cond_cover_base = clock::DetClock::work_units_to_sub_ticks(
-        total_budget_wu
-            .saturating_mul(2)
-            .max(eff_nnz.saturating_mul(2)),
-    );
-    let eff_bins = if unfixed_bins == 0 {
-        0
-    } else {
-        math::effective_presolve_nnz(unfixed_bins)
-    };
-    let slice_roi_base_wu = (eff_nnz / 8)
-        .saturating_add(eff_bins / 4)
-        .saturating_add(1_024);
+    let cond_cover_base = eff_nnz.saturating_mul(2_048).max(4_194_304);
+    let slice_roi_base_wu = 1_024_u64;
     let mut loop_state = ProbeLoopState {
         cond_cover_base,
         cond_cover_rem: cond_cover_base,
@@ -351,7 +340,6 @@ fn probe_candidate_slice(
 
                 let prev_fixings = ws.counts.probing_fixings;
                 let prev_subs = ws.substitutions.len();
-                let prev_coeffs = ws.counts.coeffs_tightened;
                 let harvested =
                     harvest_common_and_equiv(ws, col_slot, &c0, &c1, opts.acceptance, clock)?;
                 let lifted = lift_probed_row_coefficients(
@@ -363,24 +351,22 @@ fn probe_candidate_slice(
                     cancel,
                     clock,
                 );
-                if harvested || lifted {
+                if harvested {
                     let fix_gain = ws.counts.probing_fixings.saturating_sub(prev_fixings);
                     let agg_gain = ws.substitutions.len().saturating_sub(prev_subs);
-                    let coeff_gain = ws.counts.coeffs_tightened.saturating_sub(prev_coeffs);
-                    let total_strong = fix_gain
-                        .saturating_add(agg_gain)
-                        .saturating_add(coeff_gain)
-                        .max(1);
+                    let total_strong = fix_gain.saturating_add(agg_gain).max(1);
                     yield_credit_wu = yield_credit_wu.saturating_add(
                         u64::try_from(total_strong)
                             .unwrap_or(1)
                             .saturating_mul(ROI_CREDIT_PER_REDUCTION_WU),
                     );
-                    state.progress = true;
-                    engine.refresh_base(ws, clock);
                     last_yield_wu = clock::DetClock::sub_ticks_to_work_units(
                         clock.spent_sub_ticks().saturating_sub(slice_start_sub),
                     );
+                }
+                if harvested || lifted {
+                    state.progress = true;
+                    engine.refresh_base(ws, clock);
                 }
             }
         }
@@ -1326,6 +1312,17 @@ fn lift_probed_row_coefficients(
         if row.lower.is_some() && row.upper.is_some() {
             continue;
         }
+        // Restrict residual-activity lifting to all-integer rows so continuous/mixed VUB rows
+        // retain their exact LP coupling and binary link coefficients.
+        let all_integer = row.terms.iter().all(|&(s, _)| {
+            ws.kinds
+                .get(s as usize)
+                .copied()
+                .is_some_and(|k| matches!(k, problem::column::Integrality::Integer))
+        });
+        if !all_integer {
+            continue;
+        }
         let Some(&(_, a_y)) = row.terms.iter().find(|&&(s, _)| s == probe_col) else {
             continue;
         };
@@ -1414,7 +1411,7 @@ fn lift_probed_row_coefficients(
         let Some(na64) = new_a else {
             continue;
         };
-        if na64 == a_y {
+        if na64 == a_y || na64 == 0 {
             continue;
         }
         let mut next_terms = Vec::with_capacity(row.terms.len());

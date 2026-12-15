@@ -35,9 +35,9 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Added
 
-- **Markowitz min-fill equality aggregator and non-binary probing reductions (`milp-mip`, breaking):**
-  - Added `presolve::aggregate::substitute_equalities_min_fill` with a deterministic `BTreeSet` min-fill heap (`deg` tie-breaking on equal-fill doubletons), incremental zero/negative-fill implied pivots and wave scan-and-drain, per-pivot fill cap (`<= 12` unscaled, `<= 8` scaled), doubleton box-image projection, singleton bound substitution, dynamic neighbor re-scoring, conservative cumulative net-fill budget (`PresolvePolicy::aggregate_fill_per_mille = 20`), and pivot dynamism limits (`PresolvePolicy::aggregate_max_dynamism = 1_000`).
-  - Materialized non-binary probing affine aggregations (`Record::ProbingAggregated`) and Savelsbergh residual-activity probing coefficient lifting in `presolve::probing` with full `Postsolve` and `replay::verify_replay` verification.
+- **Markowitz equality aggregation and non-binary probing reductions (`milp-mip`, breaking):**
+  - Added `presolve::aggregate::substitute_equalities_with_policy` (Round-0 single-pass equality substitution bounded by `PresolvePolicy::aggregate_fill_per_mille = 200` cumulative positive-fill budget, `PresolvePolicy::aggregate_max_dynamism = 1_000_000`, single-row implied-free witnesses, singleton bound folding, and exact doubleton box-image projection) alongside `presolve::aggregate_heap::substitute_equalities_min_fill` (deterministic `BTreeSet` min-fill heap aggregator).
+  - Materialized non-binary probing affine aggregations (`Record::ProbingAggregated`) and integer-only, non-zeroing Savelsbergh residual-activity probing coefficient lifting in `presolve::probing` (without inflating `probing_roi` yield credit) with full `Postsolve` and `replay::verify_replay` verification.
 
 - **Clean-room In-Place Primal Sifting with optional Dual subproblem mode (`milp-simplex`, `milp`, `milp-mip`, `milp-bench`):**
   - Added `milp-simplex::sifting` (`working_set`, `pricing`, `dual_sub`) sharing immutable parent `Model`, `Scaling`, `Basis`, `State`, and `Primal` via `ColumnScope::WorkingSet`, preserving warm primal feasibility across outer rounds, certifying Phase I infeasibility with exact `cert::Farkas` proofs, and maintaining `QuantizedCap::from_ticks(1)` chunk bit-determinism.
