@@ -8,6 +8,9 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Changed
 
+- **Zero-heap exact reduced-cost extraction & conservative pre-screen (`milp-simplex`, `milp-mip`, breaking):**
+  - Added read-only `solve::solution::View::column_bounds` in `milp-simplex`.
+  - Stored exact nonbasic reduced-cost magnitudes inline via `verify::ReducedCostMagnitude` (`value::Value` without per-column `Rational` heap allocations), added cutoff-aware filtering (`extract_safe_reduced_costs_filtered` / `LpSession::solve_with_rc_cutoff`) skipping dominated node solves and fixed/non-tightening columns before rational conversion or propagation scans, and added a conservative `f64` span pre-screen in `SafeReducedCostTable::exact_optimal_face_fixings` before exact `BigRational` division.
 - **Session module decomposition and `session::basis` promotion (`milp-simplex`, `milp-mip`, `milp`, breaking):**
   - Moved the generic multi-arm empirical selector (`Crossover`, `Arm`, `Spec`, `Observation`) down to internal `milp_simplex::crossover`.
   - Extracted public `session::{rowset, solve, trail}` and internal `session::{auto, checkpoint, driver, engine, modify, root}` into flat 2-level sibling modules under `milp_simplex::session`, flattening `rowset::cut` into `session::rowset` (`Charge`, `Error`, `BatchError`) and `bound::correction::listing` into `bound::listing`, and eliminating remaining 3rd-level and inline non-test modules across `milp-simplex`.

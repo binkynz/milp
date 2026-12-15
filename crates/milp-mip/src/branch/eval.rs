@@ -798,7 +798,7 @@ pub fn run_node_cut_round(
         budget,
         metrics_delta,
         clock,
-        capture_reduced_costs: false,
+        rc_raw_cutoff: None,
     };
     let (res, _, _) = run_node_cut_round_with_controller(req, trail, lp, &mut runtime)?;
 
@@ -811,7 +811,7 @@ struct NodeCutRoundRuntime<'a> {
     budget: scheduler::RoundBudget,
     metrics_delta: &'a mut metrics::MetricsDelta,
     clock: &'a mut clock::DetClock,
-    capture_reduced_costs: bool,
+    rc_raw_cutoff: Option<number::Rational>,
 }
 
 fn run_node_cut_round_with_controller(
@@ -832,7 +832,7 @@ fn run_node_cut_round_with_controller(
     let budget = rt.budget;
     let metrics_delta = &mut *rt.metrics_delta;
     let clock = &mut *rt.clock;
-    let capture_rc = rt.capture_reduced_costs;
+    let rc_raw_cutoff = rt.rc_raw_cutoff.as_ref();
     let mut out = NodeCutRoundResult::default();
     let mut stats = NodeCutRoundStats::default();
     let mut pre_cut_basis: Option<basis::BasisState> = None;
@@ -1123,7 +1123,7 @@ fn run_node_cut_round_with_controller(
         let lp_req = session::LpRequest::from_policy(&lp_pol)
             .with_budget(lp_pol.max_node_pivots, lp_work)
             .with_cutoff(req.lp_cutoff)
-            .with_reduced_costs(if capture_rc {
+            .with_reduced_costs(if rc_raw_cutoff.is_some() {
                 policy::Switch::On
             } else {
                 policy::Switch::Off
@@ -1132,12 +1132,12 @@ fn run_node_cut_round_with_controller(
         let next_outcome = if let Some(rem) = remaining_frame {
             let mut lp_frame = clock.push_frame_sub_ticks(rem);
             let res = lp
-                .solve(lp_req, req.cancel, lp_frame.clock_mut())
+                .solve_with_rc_cutoff(lp_req, rc_raw_cutoff, req.cancel, lp_frame.clock_mut())
                 .map_err(branch::BranchError::Session)?;
             let _ = lp_frame.finish();
             res
         } else {
-            lp.solve(lp_req, req.cancel, clock)
+            lp.solve_with_rc_cutoff(lp_req, rc_raw_cutoff, req.cancel, clock)
                 .map_err(branch::BranchError::Session)?
         };
         let lp_delta = clock.spent_sub_ticks().saturating_sub(lp_before);
@@ -1699,11 +1699,18 @@ pub(crate) fn solve_relaxation_with_tree_cuts_and_basis(
 ) -> Result<(session::LpOutcome, Option<basis::BasisState>), branch::BranchError> {
     let (tree_cuts, cut_scheduler) = cut_state;
     tree_cuts.sync_reset_if_cleared(cut_scheduler);
-    let capture_rc =
-        req.incumbent_bound.is_some() && !matches!(req.mip.cert.mode, policy::CertifiedMode::Vipr);
+    let rc_raw_cutoff = (!matches!(req.mip.cert.mode, policy::CertifiedMode::Vipr))
+        .then_some(req.incumbent_bound)
+        .flatten()
+        .map(|inc| {
+            req.ctx
+                .objective
+                .strict_rc_cutoff(&req.ctx.problems.problem, inc)
+                - number::Rational::from(req.ctx.objective.offset)
+        });
     let lp_req = session::LpRequest::from_policy(&req.mip.lp_bridge)
         .with_cutoff(req.lp_cutoff)
-        .with_reduced_costs(if capture_rc {
+        .with_reduced_costs(if rc_raw_cutoff.is_some() {
             policy::Switch::On
         } else {
             policy::Switch::Off
@@ -1711,7 +1718,7 @@ pub(crate) fn solve_relaxation_with_tree_cuts_and_basis(
     targets.metrics.lp_solves = targets.metrics.lp_solves.saturating_add(1);
     let lp_before = clock.spent_sub_ticks();
     let mut lp_outcome = lp
-        .solve(lp_req, req.cancel, clock)
+        .solve_with_rc_cutoff(lp_req, rc_raw_cutoff.as_ref(), req.cancel, clock)
         .map_err(branch::BranchError::Session)?;
     targets.metrics.simplex_pivots = targets
         .metrics
@@ -1821,7 +1828,7 @@ pub(crate) fn solve_relaxation_with_tree_cuts_and_basis(
                 budget,
                 metrics_delta: targets.metrics,
                 clock,
-                capture_reduced_costs: capture_rc,
+                rc_raw_cutoff: rc_raw_cutoff.clone(),
             };
             let (round_res, round_stats, cut_basis) = run_node_cut_round_with_controller(
                 NodeCutRoundRequest {

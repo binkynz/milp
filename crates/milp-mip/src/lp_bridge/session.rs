@@ -784,6 +784,18 @@ impl LpSession {
         cancel: Option<&AtomicBool>,
         clock: &mut clock::DetClock,
     ) -> Result<LpOutcome, SessionError> {
+        self.solve_with_rc_cutoff(request, None, cancel, clock)
+    }
+
+    /// Executes incremental dual simplex metered onto `clock`, optionally filtering extracted
+    /// reduced costs against `rc_raw_cutoff` (`strict_rc_cutoff - offset`).
+    pub(crate) fn solve_with_rc_cutoff(
+        &mut self,
+        request: LpRequest,
+        rc_raw_cutoff: Option<&number::Rational>,
+        cancel: Option<&AtomicBool>,
+        clock: &mut clock::DetClock,
+    ) -> Result<LpOutcome, SessionError> {
         self.last_farkas_ray = None;
         self.last_vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
         self.last_solve_pivots = 0;
@@ -801,6 +813,14 @@ impl LpSession {
         .with_cutoff(request.cutoff)
         .with_bound(direct::map_bound_eval_mode(request.bound_mode));
 
+        let reduced_cost_capture = if !request.capture_reduced_costs.is_on() {
+            verify::ReducedCostCapture::Off
+        } else if let Some(cutoff) = rc_raw_cutoff {
+            verify::ReducedCostCapture::FixingCutoff(cutoff)
+        } else {
+            verify::ReducedCostCapture::All
+        };
+
         let detailed = match direct::solve_session_detailed(
             &mut self.simplex,
             simplex_req,
@@ -809,7 +829,7 @@ impl LpSession {
             direct::SessionSolveOptions {
                 bound_mode: request.bound_mode,
                 capture_primal: request.capture_primal,
-                capture_reduced_costs: request.capture_reduced_costs,
+                reduced_cost_capture,
             },
             clock,
         ) {

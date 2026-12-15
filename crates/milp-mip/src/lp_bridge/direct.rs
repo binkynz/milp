@@ -538,10 +538,10 @@ pub fn solve_direct(
     solve_session_with_request(&mut sess, req, cancel, lowered, request.bound_mode, clock)
 }
 
-pub(crate) struct SessionSolveOptions {
+pub(crate) struct SessionSolveOptions<'a> {
     pub(crate) bound_mode: policy::BoundEvalMode,
     pub(crate) capture_primal: policy::Switch,
-    pub(crate) capture_reduced_costs: policy::Switch,
+    pub(crate) reduced_cost_capture: verify::ReducedCostCapture<'a>,
 }
 
 pub(crate) struct DetailedSessionOutcome {
@@ -567,7 +567,7 @@ pub(crate) fn solve_session_with_request(
         SessionSolveOptions {
             bound_mode,
             capture_primal: policy::Switch::On,
-            capture_reduced_costs: policy::Switch::Off,
+            reduced_cost_capture: verify::ReducedCostCapture::Off,
         },
         clock,
     )?;
@@ -580,7 +580,7 @@ pub(crate) fn solve_session_detailed(
     req: solve::Request,
     cancel: Option<&AtomicBool>,
     lowered: &LoweredModel,
-    options: SessionSolveOptions,
+    options: SessionSolveOptions<'_>,
     clock: &mut clock::DetClock,
 ) -> Result<DetailedSessionOutcome, DirectError> {
     enum RawSolved {
@@ -607,16 +607,26 @@ pub(crate) fn solve_session_detailed(
                     options.bound_mode,
                     clock,
                 )?);
-                let reduced_costs = if options.capture_reduced_costs.is_on() {
-                    verify::extract_safe_reduced_costs(
+                let reduced_costs = match options.reduced_cost_capture {
+                    verify::ReducedCostCapture::Off => None,
+                    verify::ReducedCostCapture::All => verify::extract_safe_reduced_costs_filtered(
                         &view,
                         &lowered.col_map,
                         &lowered.col_integrality,
                         options.bound_mode,
+                        None,
                         clock,
-                    )?
-                } else {
-                    None
+                    )?,
+                    verify::ReducedCostCapture::FixingCutoff(cutoff) => {
+                        verify::extract_safe_reduced_costs_filtered(
+                            &view,
+                            &lowered.col_map,
+                            &lowered.col_integrality,
+                            options.bound_mode,
+                            Some(cutoff),
+                            clock,
+                        )?
+                    }
                 };
                 let primal = if options.capture_primal.is_on() {
                     let mut primal = Vec::with_capacity(lowered.col_map.len());
@@ -654,19 +664,9 @@ pub(crate) fn solve_session_detailed(
             objective_approx,
             verified,
             primal,
-            mut reduced_costs,
+            reduced_costs,
             vertex_confirmation,
         } => {
-            if let Some(ref mut bundle) = reduced_costs {
-                for entry in &mut bundle.entries {
-                    if let Some(&sid) = lowered.col_map.get(entry.column.slot())
-                        && let Some(cb) = sess.bounds(bound::Target::Column(sid))
-                    {
-                        entry.session_lower = cb.lower();
-                        entry.session_upper = cb.upper();
-                    }
-                }
-            }
             let safe_bound = verified.safe_bound;
             let primal_dual_verified = match verified.primal_dual {
                 Some(ref cert) => {

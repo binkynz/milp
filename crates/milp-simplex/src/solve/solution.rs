@@ -148,6 +148,12 @@ impl<'e> View<'e> {
             .map(|value| cert::Reduced::new(value, binding)))
     }
 
+    /// Returns the active column bounds in model units for `column`.
+    #[must_use]
+    pub fn column_bounds(&self, column: column::Id) -> Option<column::Bounds> {
+        self.engine.bounds(bound::Target::Column(column))
+    }
+
     /// Returns the exact corrected multipliers behind [`View::safe`] when a 384-bit free-column
     /// correction produced the bound, paired with its [`cert::Binding`].
     ///

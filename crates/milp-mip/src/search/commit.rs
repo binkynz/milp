@@ -1087,7 +1087,7 @@ mod tests {
                 anchor_side: domain::Side::Lower,
                 session_lower: 0,
                 session_upper: 1,
-                abs_rc: number::Rational::from(8_i64),
+                abs_rc: verify::ReducedCostMagnitude::from_rational(number::Rational::from(8_i64)),
             }],
         };
         let rc_table = reduced_costs::SafeReducedCostTable::from_root_outcome(

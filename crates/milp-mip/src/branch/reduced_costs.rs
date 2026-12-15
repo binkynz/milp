@@ -16,11 +16,6 @@ use crate::branch::trail;
 use crate::kernel::structure;
 use crate::lp_bridge::verify;
 
-const REDUCED_COST_ZERO_TOL: f64 = 1e-5;
-const GAP_SAFETY_UPPER_FRACTION: f64 = 1.0 + 1e-6;
-const GAP_SAFETY_ABS_EPS: f64 = 1e-9;
-const RC_SAFETY_LOWER_FRACTION: f64 = 1.0 - 1e-6;
-
 /// Verified reduced-cost or conflict domain fixing propagated across workers via epoch barriers.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -143,7 +138,7 @@ struct SafeReducedCostEntry {
     anchor_value: i64,
     opposite_bound: Option<i64>,
     is_integer: bool,
-    abs_rc: number::Rational,
+    abs_rc: verify::ReducedCostMagnitude,
 }
 
 /// Exact root-LP reduced-cost table proving bound fixings across the optimal face once settled.
@@ -286,7 +281,13 @@ impl SafeReducedCostTable {
         incumbent: &number::Rational,
     ) -> Vec<(column::Id, domain::Side, i64)> {
         let gap = incumbent.to_big_rational() - self.raw_lp_lb.to_big_rational();
+        let gap_f64 = (incumbent - &self.raw_lp_lb).to_f64_lossy();
         let zero = num_rational::BigRational::zero();
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "BOUND_LIMIT = 2^53 is represented exactly in IEEE 754 f64"
+        )]
+        let max_free_span_f64 = 2.0 * (domain::BOUND_LIMIT as f64);
         let mut out = Vec::new();
 
         for entry in &self.entries {
@@ -296,6 +297,27 @@ impl SafeReducedCostTable {
             }
             if !entry.is_integer {
                 continue;
+            }
+            let rc_f64 = entry.abs_rc.approximate();
+            if rc_f64.is_finite() && rc_f64 >= 1e-200 && gap_f64.is_finite() && gap_f64 >= 1e-200 {
+                if let Some(opp) = entry.opposite_bound {
+                    let span_u64 = opp.abs_diff(entry.anchor_value);
+                    if span_u64 > 0 && span_u64 <= (1_u64 << 50) {
+                        #[expect(
+                            clippy::cast_precision_loss,
+                            reason = "span_u64 <= 2^50 is represented exactly in IEEE 754 f64"
+                        )]
+                        let span_f64 = span_u64 as f64;
+                        if (rc_f64 * span_f64) * 1.001 < gap_f64 {
+                            continue;
+                        }
+                    }
+                } else {
+                    let free_bound_prod = max_free_span_f64 * rc_f64 * 1.001;
+                    if free_bound_prod.is_finite() && gap_f64 > free_bound_prod {
+                        continue;
+                    }
+                }
             }
             let rc_br = entry.abs_rc.to_big_rational();
             if rc_br <= zero {
@@ -345,7 +367,7 @@ impl ReducedCostFixer {
         scope_validity: validity::Validity,
         clock: &mut clock::DetClock,
     ) -> Vec<GlobalFixing> {
-        let Some(safe_gap) = compute_safe_gap_f64(lp_lower_bound, incumbent_cutoff) else {
+        let Some(safe_gap) = verify::compute_safe_gap_f64(lp_lower_bound, incumbent_cutoff) else {
             return Vec::new();
         };
         let num_cols = prob.columns().len();
@@ -394,7 +416,7 @@ impl ReducedCostFixer {
         scope_validity: validity::Validity,
         clock: &mut clock::DetClock,
     ) -> Vec<GlobalFixing> {
-        let Some(safe_gap) = compute_safe_gap_f64(lp_lower_bound, incumbent_cutoff) else {
+        let Some(safe_gap) = verify::compute_safe_gap_f64(lp_lower_bound, incumbent_cutoff) else {
             return Vec::new();
         };
         clock.record(
@@ -410,7 +432,7 @@ impl ReducedCostFixer {
                 trail,
                 entry.anchor_side,
                 safe_gap,
-                entry.abs_rc.to_f64_lossy(),
+                entry.abs_rc.approximate(),
                 scope_validity,
             ) {
                 out.push(fixing);
@@ -429,22 +451,6 @@ fn representable_bound(target: &BigInt) -> Option<i64> {
         .filter(|&value| domain::Bounds::admits(i128::from(value)))
 }
 
-fn compute_safe_gap_f64(
-    lp_lower_bound: &number::Rational,
-    incumbent_cutoff: &number::Rational,
-) -> Option<f64> {
-    if incumbent_cutoff < lp_lower_bound {
-        return None;
-    }
-    let gap_rat = incumbent_cutoff.clone() - lp_lower_bound.clone();
-    let gap_f64 = gap_rat.to_f64_lossy();
-    if !gap_f64.is_finite() || gap_f64 < 0.0 {
-        return None;
-    }
-    // Widen the gap conservatively so finite `f64` rounding never under-estimates `floor(gap / |rc|)`.
-    Some(gap_f64 * GAP_SAFETY_UPPER_FRACTION + GAP_SAFETY_ABS_EPS)
-}
-
 fn try_rc_bound_fixing(
     col_id: column::Id,
     prob: &problem::Problem,
@@ -458,7 +464,7 @@ fn try_rc_bound_fixing(
     if col_def.integrality() != column::Integrality::Integer {
         return None;
     }
-    if !mag_rc.is_finite() || mag_rc <= REDUCED_COST_ZERO_TOL {
+    if !mag_rc.is_finite() || mag_rc <= verify::REDUCED_COST_ZERO_TOL {
         return None;
     }
     let cbox = trail.box_of(col_id)?;
@@ -469,7 +475,7 @@ fn try_rc_bound_fixing(
     if trail.origin_of(col_id, anchor_side) != trail::BoxOrigin::Exact {
         return None;
     }
-    let delta = compute_safe_integer_delta(safe_gap, mag_rc);
+    let delta = verify::compute_safe_integer_delta(safe_gap, mag_rc);
 
     match anchor_side {
         domain::Side::Lower => lo
@@ -480,29 +486,6 @@ fn try_rc_bound_fixing(
             .checked_sub(delta)
             .filter(|&new_lo| new_lo > lo && new_lo <= hi)
             .map(|new_lo| GlobalFixing::new(col_id, domain::Side::Lower, new_lo, scope_validity)),
-    }
-}
-
-fn compute_safe_integer_delta(gap: f64, magnitude_rc: f64) -> i64 {
-    if !gap.is_finite() || !magnitude_rc.is_finite() || magnitude_rc <= REDUCED_COST_ZERO_TOL {
-        return i64::MAX / 2;
-    }
-    let safe_rc = magnitude_rc * RC_SAFETY_LOWER_FRACTION;
-    if !safe_rc.is_finite() || safe_rc <= 0.0 {
-        return i64::MAX / 2;
-    }
-    let ratio = gap / safe_rc;
-    if !ratio.is_finite() || ratio >= 1e15 {
-        return i64::MAX / 2;
-    }
-    let clamped = ratio.floor().max(0.0);
-
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "clamped >= 0.0 and ratio < 1e15 fits well inside signed i64"
-    )]
-    {
-        clamped as i64
     }
 }
 
@@ -615,7 +598,7 @@ mod tests {
             anchor_side,
             session_lower: -domain::BOUND_LIMIT,
             session_upper: domain::BOUND_LIMIT,
-            abs_rc: number::Rational::from(1_i64),
+            abs_rc: verify::ReducedCostMagnitude::from_rational(number::Rational::from(1_i64)),
         };
         let raw = verify::RawReducedCostBundle {
             lp_bound: value::Value::from_i128(0),
@@ -710,5 +693,216 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    #[test]
+    fn exact_optimal_face_fixings_matches_exact_bigrational_reference_across_ladder() {
+        use num_bigint::BigInt;
+        use num_rational::BigRational;
+        use num_traits::Zero as _;
+
+        use milp_exact::wide;
+
+        type RefSpec = (
+            column::Id,
+            domain::Side,
+            i64,
+            Option<i64>,
+            bool,
+            number::Rational,
+        );
+
+        fn naive_reference(
+            raw_lp_lb: &number::Rational,
+            incumbent: &number::Rational,
+            specs: &[RefSpec],
+        ) -> Vec<(column::Id, domain::Side, i64)> {
+            let gap = incumbent.to_big_rational() - raw_lp_lb.to_big_rational();
+            let zero = BigRational::zero();
+            let mut out = Vec::new();
+            for &(col, side, anchor, opp, is_int, ref rc) in specs {
+                if gap <= zero {
+                    out.push((col, side.other(), anchor));
+                    continue;
+                }
+                if !is_int {
+                    continue;
+                }
+                let rc_br = rc.to_big_rational();
+                if rc_br <= zero {
+                    continue;
+                }
+                let k_max = (gap.clone() / rc_br).floor().to_integer();
+                match side {
+                    domain::Side::Lower => {
+                        let target = BigInt::from(anchor) + k_max;
+                        if let Some(hi) = i64::try_from(&target)
+                            .ok()
+                            .filter(|&v| domain::Bounds::admits(i128::from(v)))
+                            && opp.is_none_or(|o| hi < o)
+                        {
+                            out.push((col, domain::Side::Upper, hi));
+                        }
+                    }
+                    domain::Side::Upper => {
+                        let target = BigInt::from(anchor) - k_max;
+                        if let Some(lo) = i64::try_from(&target)
+                            .ok()
+                            .filter(|&v| domain::Bounds::admits(i128::from(v)))
+                            && opp.is_none_or(|o| lo > o)
+                        {
+                            out.push((col, domain::Side::Lower, lo));
+                        }
+                    }
+                }
+            }
+            out
+        }
+
+        let exponents = [0_u16, 64, 140, 220];
+        for n in [4_usize, 64, 512] {
+            let mut mb = builder::Builder::new();
+            let mut cols = Vec::with_capacity(n);
+            let mut obj_terms = Vec::with_capacity(n);
+            for i in 0..n {
+                let c = match i % 4 {
+                    0 => mb.add_binary().unwrap(),
+                    1 => mb.add_integer(-5, 25).unwrap(),
+                    2 => {
+                        if i % 3 == 1 {
+                            mb.sided(
+                                column::Column::sided(
+                                    column::Side::Free,
+                                    column::Side::Finite(0),
+                                    column::Integrality::Integer,
+                                )
+                                .unwrap(),
+                            )
+                            .unwrap()
+                        } else {
+                            mb.sided(
+                                column::Column::sided(
+                                    column::Side::Finite(0),
+                                    column::Side::Free,
+                                    column::Integrality::Integer,
+                                )
+                                .unwrap(),
+                            )
+                            .unwrap()
+                        }
+                    }
+                    _ => mb.add_continuous(0, 100).unwrap(),
+                };
+                cols.push(c);
+                obj_terms.push((c, 1_i64));
+            }
+            let _ = mb
+                .add_level(
+                    objective::Sense::Minimize,
+                    obj_terms,
+                    0_i64,
+                    objective::HoldRule::exact(),
+                )
+                .unwrap();
+            let prob = mb.build().unwrap();
+            let (level, _) = prob.objectives().levels().next().unwrap();
+
+            let mut entries = Vec::with_capacity(n);
+            let mut ref_specs = Vec::with_capacity(n);
+            for (i, &col) in cols.iter().enumerate() {
+                let exp = exponents.get(i % exponents.len()).copied().unwrap_or(0);
+                let mant = i128::try_from((i % 19) + 1).unwrap() << (exp % 32);
+                let signed_val = if i % 3 == 1 {
+                    value::Value::new(wide::Wide::from_i128(-mant), exp)
+                } else {
+                    value::Value::new(wide::Wide::from_i128(mant), exp)
+                };
+                let (side, abs_mag) = if signed_val.sign().is_lt() {
+                    (
+                        domain::Side::Upper,
+                        verify::ReducedCostMagnitude::from_negative_value(signed_val),
+                    )
+                } else {
+                    (
+                        domain::Side::Lower,
+                        verify::ReducedCostMagnitude::from_positive_value(signed_val),
+                    )
+                };
+                let (s_lo, s_hi, opp, is_int) = match i % 4 {
+                    0 => (
+                        0,
+                        1,
+                        Some(if side == domain::Side::Lower { 1 } else { 0 }),
+                        true,
+                    ),
+                    1 => (
+                        -5,
+                        25,
+                        Some(if side == domain::Side::Lower { 25 } else { -5 }),
+                        true,
+                    ),
+                    2 => {
+                        if side == domain::Side::Upper {
+                            (-domain::BOUND_LIMIT, 0, None, true)
+                        } else {
+                            (0, domain::BOUND_LIMIT, None, true)
+                        }
+                    }
+                    _ => (
+                        0,
+                        100,
+                        Some(if side == domain::Side::Lower { 100 } else { 0 }),
+                        false,
+                    ),
+                };
+                let anchor = if side == domain::Side::Lower {
+                    s_lo
+                } else {
+                    s_hi
+                };
+                ref_specs.push((col, side, anchor, opp, is_int, abs_mag.to_rational()));
+                entries.push(verify::RawReducedCost {
+                    column: col,
+                    anchor_side: side,
+                    session_lower: s_lo,
+                    session_upper: s_hi,
+                    abs_rc: abs_mag,
+                });
+            }
+
+            let lp_lb_val = value::Value::from_i128(10);
+            let raw = verify::RawReducedCostBundle {
+                lp_bound: lp_lb_val,
+                entries,
+            };
+            let table = reduced_costs::SafeReducedCostTable::from_root_outcome(
+                level,
+                prob.validity(),
+                0,
+                &prob,
+                &raw,
+                &[],
+            )
+            .unwrap();
+            let raw_lb = number::Rational::from_value(lp_lb_val);
+
+            let eps = number::Rational::new(1, 1_000_000_000_000).unwrap();
+            let test_gaps = [
+                number::Rational::from(-1_i64),
+                number::Rational::from(0_i64),
+                eps.clone(),
+                number::Rational::from(1_i64) - eps.clone(),
+                number::Rational::from(1_i64),
+                number::Rational::from(1_i64) + eps.clone(),
+                number::Rational::from(30_i64),
+                number::Rational::from(1_000_000_000_000_i64),
+            ];
+            for g in test_gaps {
+                let inc = raw_lb.clone() + g;
+                let got = table.exact_optimal_face_fixings(&inc);
+                let expected = naive_reference(&raw_lb, &inc, &ref_specs);
+                assert_eq!(got, expected, "mismatch at n={n} inc={inc}");
+            }
+        }
     }
 }
