@@ -5,10 +5,10 @@ use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 
 use num_bigint::BigInt;
 use num_rational::BigRational;
-use num_traits::{Signed as _, ToPrimitive as _, Zero as _};
+use num_traits::{One as _, Signed as _, ToPrimitive as _, Zero as _};
 use proptest::prelude::*;
 
-use crate::{decimal, number, value, wide};
+use crate::{decimal, number, rational, value, wide};
 
 fn hash_of(value: &number::Rational) -> u64 {
     let mut hasher = DefaultHasher::new();
@@ -80,6 +80,83 @@ fn canonical_invariants_and_i128_min_max_edges() {
     assert_eq!(spilled.as_ratio_i128(), None);
     let cancelled = &spilled - &number::Rational::from(i128::MAX);
     assert_eq!(cancelled.as_i128(), Some(i128::MAX));
+}
+
+#[test]
+fn from_bigint_parts_with_scratch_covers_zero_sign_inline_and_reuse() {
+    let mut scratch = rational::GcdScratch::new();
+
+    assert_eq!(
+        number::Rational::from_bigint_parts_with_scratch(
+            BigInt::from(5),
+            BigInt::zero(),
+            &mut scratch,
+        ),
+        Err(number::NumericError::ZeroDenominator)
+    );
+
+    let big_neg_den: BigInt = -(BigInt::one() << 200_u32);
+    let zero = number::Rational::from_bigint_parts_with_scratch(
+        BigInt::zero(),
+        big_neg_den.clone(),
+        &mut scratch,
+    )
+    .unwrap();
+    assert_eq!(zero, number::Rational::zero());
+    assert_eq!(zero.as_ratio_i128(), Some((0, 1)));
+
+    // Inline negative-denominator normalization and >128-bit negative-denominator normalization.
+    let small_neg_den = number::Rational::from_bigint_parts_with_scratch(
+        BigInt::from(6),
+        BigInt::from(-9),
+        &mut scratch,
+    )
+    .unwrap();
+    assert_eq!(small_neg_den.as_ratio_i128(), Some((-2, 3)));
+
+    let big_pos_num: BigInt = (BigInt::one() << 140_u32) + BigInt::from(3);
+    let big_signed = number::Rational::from_bigint_parts_with_scratch(
+        big_pos_num.clone(),
+        big_neg_den.clone(),
+        &mut scratch,
+    )
+    .unwrap();
+    assert_eq!(
+        big_signed.to_big_rational(),
+        BigRational::new(big_pos_num, big_neg_den)
+    );
+
+    // d_abs == 1 with numer = 2^127 and denom = -1 normalizes back to inline i128::MIN.
+    let i128_min_from_big = number::Rational::from_bigint_parts_with_scratch(
+        BigInt::one() << 127_u32,
+        BigInt::from(-1),
+        &mut scratch,
+    )
+    .unwrap();
+    assert_eq!(i128_min_from_big, number::Rational::from(i128::MIN));
+    assert_eq!(i128_min_from_big.as_i128(), Some(i128::MIN));
+
+    // Common factor g > 1 reduces >128-bit components back into inline i128.
+    let common_factor: BigInt = (BigInt::one() << 140_u32) + BigInt::from(19);
+    let reduced_inline = number::Rational::from_bigint_parts_with_scratch(
+        &common_factor * 7_i64,
+        &common_factor * 11_i64,
+        &mut scratch,
+    )
+    .unwrap();
+    assert_eq!(reduced_inline.as_ratio_i128(), Some((7, 11)));
+
+    // Reusing the same GcdScratch across mixed bit widths matches from_bigint_parts.
+    for bits in [0_u32, 64, 128, 130, 260] {
+        let base: BigInt = (BigInt::one() << bits) + BigInt::from(15);
+        let n = &base * -21_i64;
+        let d = &base * -35_i64;
+        let with_scratch =
+            number::Rational::from_bigint_parts_with_scratch(n.clone(), d.clone(), &mut scratch)
+                .unwrap();
+        let fresh = number::Rational::from_bigint_parts(n, d).unwrap();
+        assert_eq!(with_scratch, fresh);
+    }
 }
 
 #[test]

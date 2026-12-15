@@ -5,6 +5,7 @@
 //! common divisor computations via Lehmer reduction following Donald E. Knuth (1997), *The Art
 //! of Computer Programming*, Volume 2: Seminumerical Algorithms, 3rd edition, Section 4.5.2.
 
+use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::mem;
 
@@ -213,7 +214,7 @@ impl Rational {
 
     /// Computes non-negative `gcd(a, b)` using Lehmer reduction for multi-limb inputs.
     pub fn gcd(a: BigInt, b: BigInt) -> BigInt {
-        let g = gcd_biguint(a.into_parts().1, b.into_parts().1);
+        let g = gcd_biguint_ref(a.magnitude(), b.magnitude());
 
         BigInt::from_biguint(Sign::Plus, g)
     }
@@ -388,92 +389,155 @@ impl Rational {
 }
 
 const LEHMER_COFACTOR_LIMIT: u128 = 1_u128 << 62;
+const LOW_64_MASK: u128 = 0xffff_ffff_ffff_ffff;
 
-pub(crate) fn gcd_biguint(mut a: BigUint, mut b: BigUint) -> BigUint {
-    if a.is_zero() {
-        return b;
-    }
-    if b.is_zero() {
-        return a;
-    }
-    let tz_a = a.trailing_zeros().unwrap_or(0);
-    let tz_b = b.trailing_zeros().unwrap_or(0);
-    let shift = tz_a.min(tz_b);
-    if tz_a > 0 {
-        a >>= tz_a;
-    }
-    if tz_b > 0 {
-        b >>= tz_b;
-    }
+/// Reusable limb workspace eliminating per-call heap allocations across repeated
+/// arbitrary-precision GCD reductions (e.g., common-denominator rational vectors).
+#[derive(Clone, Debug, Default)]
+pub struct GcdScratch {
+    a: Vec<u64>,
+    b: Vec<u64>,
+    na: Vec<u64>,
+    nb: Vec<u64>,
+}
 
-    while !b.is_zero() {
-        if a < b {
-            mem::swap(&mut a, &mut b);
+impl GcdScratch {
+    /// Creates an empty reusable GCD limb workspace.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            a: Vec::new(),
+            b: Vec::new(),
+            na: Vec::new(),
+            nb: Vec::new(),
         }
-        if b.is_one() {
-            return BigUint::one() << shift;
+    }
+}
+
+#[inline]
+fn trim_limbs(limbs: &mut Vec<u64>) {
+    while limbs.last() == Some(&0) {
+        limbs.pop();
+    }
+}
+
+fn load_shifted_limbs(val: &BigUint, shift: u64, out: &mut Vec<u64>) {
+    out.clear();
+    let word_shift = usize::try_from(shift / 64).unwrap_or(usize::MAX);
+    let bit_shift = u32::try_from(shift % 64).unwrap_or(0);
+    let mut digits = val.iter_u64_digits();
+    for _ in 0..word_shift {
+        if digits.next().is_none() {
+            return;
         }
-        if a.bits() <= 128
-            && let (Some(ua), Some(ub)) = (a.to_u128(), b.to_u128())
-        {
-            return BigUint::from(gcd_u128(ua, ub)) << shift;
-        }
-        let bit_gap = a.bits().saturating_sub(b.bits());
-        let reduced_via_lehmer = if bit_gap <= 32 {
-            lehmer_step(&mut a, &mut b)
-        } else {
-            false
+    }
+    if bit_shift == 0 {
+        out.extend(digits);
+    } else {
+        let Some(mut prev) = digits.next() else {
+            return;
         };
-        if !reduced_via_lehmer {
-            a %= &b;
-            mem::swap(&mut a, &mut b);
+        let carry_shift = 64 - bit_shift;
+        for cur in digits {
+            out.push((prev >> bit_shift) | (cur << carry_shift));
+            prev = cur;
         }
-        strip_trailing_zeros(&mut a);
-        strip_trailing_zeros(&mut b);
+        let last = prev >> bit_shift;
+        if last != 0 {
+            out.push(last);
+        }
     }
-
-    a << shift
+    trim_limbs(out);
 }
 
-fn strip_trailing_zeros(value: &mut BigUint) {
-    if let Some(tz) = value.trailing_zeros()
-        && tz > 0
-    {
-        *value >>= tz;
+fn strip_trailing_zeros_limbs(limbs: &mut Vec<u64>) {
+    let Some(first_nz) = limbs.iter().position(|&w| w != 0) else {
+        limbs.clear();
+        return;
+    };
+    let bit_shift = limbs.get(first_nz).copied().unwrap_or(0).trailing_zeros();
+    let remaining = limbs.len().saturating_sub(first_nz);
+    if bit_shift == 0 {
+        if first_nz > 0 {
+            limbs.copy_within(first_nz.., 0);
+            limbs.truncate(remaining);
+        }
+    } else {
+        let carry_shift = 64 - bit_shift;
+        for i in 0..remaining {
+            let cur = limbs.get(first_nz + i).copied().unwrap_or(0);
+            let next = limbs.get(first_nz + i + 1).copied().unwrap_or(0);
+            if let Some(dst) = limbs.get_mut(i) {
+                *dst = (cur >> bit_shift) | (next << carry_shift);
+            }
+        }
+        limbs.truncate(remaining);
+        trim_limbs(limbs);
     }
 }
 
-fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
-    while b != 0 {
-        let r = a % b;
-        a = b;
-        b = r;
-    }
-
-    a
+#[inline]
+fn limbs_bit_len(limbs: &[u64]) -> u64 {
+    let Some(&top) = limbs.last() else {
+        return 0;
+    };
+    let high_words = u64::try_from(limbs.len().saturating_sub(1)).unwrap_or(u64::MAX);
+    high_words
+        .saturating_mul(64)
+        .saturating_add(u64::from(64 - top.leading_zeros()))
 }
 
-fn shift_right_top_u64(val: &BigUint, shift: u64) -> u64 {
+#[inline]
+fn cmp_limbs(a: &[u64], b: &[u64]) -> Ordering {
+    a.len()
+        .cmp(&b.len())
+        .then_with(|| a.iter().rev().cmp(b.iter().rev()))
+}
+
+#[inline]
+fn is_one_limbs(limbs: &[u64]) -> bool {
+    limbs.len() == 1 && limbs.first() == Some(&1)
+}
+
+#[inline]
+fn limbs_to_u128(limbs: &[u64]) -> u128 {
+    let lo = limbs.first().copied().unwrap_or(0);
+    let hi = limbs.get(1).copied().unwrap_or(0);
+    u128::from(lo) | (u128::from(hi) << 64)
+}
+
+fn limbs_to_biguint(limbs: &[u64]) -> BigUint {
+    if limbs.is_empty() {
+        return BigUint::zero();
+    }
+    let mut u32s = Vec::with_capacity(limbs.len().saturating_mul(2));
+    for &w in limbs {
+        u32s.push(u32::try_from(w & 0xffff_ffff).unwrap_or(0));
+        u32s.push(u32::try_from(w >> 32).unwrap_or(0));
+    }
+    BigUint::new(u32s)
+}
+
+#[inline]
+fn shift_right_top_u64_limbs(limbs: &[u64], shift: u64) -> u64 {
     let word = usize::try_from(shift / 64).unwrap_or(usize::MAX);
     let bit = u32::try_from(shift % 64).unwrap_or(0);
-    let mut digits = val.iter_u64_digits();
-    let lo = digits.nth(word).unwrap_or(0);
+    let lo = limbs.get(word).copied().unwrap_or(0);
     if bit == 0 {
         lo
     } else {
-        let hi = digits.next().unwrap_or(0);
+        let hi = limbs.get(word.saturating_add(1)).copied().unwrap_or(0);
         (lo >> bit) | (hi << (64 - bit))
     }
 }
 
-fn lehmer_cofactors(a: &BigUint, b: &BigUint) -> Option<(u64, u64, u64, u64, bool)> {
-    let bits = a.bits();
-    if bits <= 128 {
+fn lehmer_cofactors_limbs(a: &[u64], b: &[u64], a_bits: u64) -> Option<(u64, u64, u64, u64, bool)> {
+    if a_bits <= 128 {
         return None;
     }
-    let shift = bits - 63;
-    let mut u = shift_right_top_u64(a, shift);
-    let mut v = shift_right_top_u64(b, shift);
+    let shift = a_bits - 63;
+    let mut u = shift_right_top_u64_limbs(a, shift);
+    let mut v = shift_right_top_u64_limbs(b, shift);
     if v == 0 {
         return None;
     }
@@ -521,19 +585,107 @@ fn lehmer_cofactors(a: &BigUint, b: &BigUint) -> Option<(u64, u64, u64, u64, boo
     (steps > 0).then_some((a0, b0, a1, b1, even))
 }
 
-fn lehmer_step(a: &mut BigUint, b: &mut BigUint) -> bool {
-    let Some((a0, b0, a1, b1, even)) = lehmer_cofactors(a, b) else {
-        return false;
-    };
-    let (next_a, next_b) = if even {
-        (&*a * a0 - &*b * b0, &*b * b1 - &*a * a1)
-    } else {
-        (&*b * b0 - &*a * a0, &*a * a1 - &*b * b1)
-    };
-    *a = next_a;
-    *b = next_b;
+fn fused_sub_mul_limbs(x: &[u64], kx: u64, y: &[u64], ky: u64, out: &mut Vec<u64>) {
+    out.clear();
+    let n = x.len().max(y.len());
+    out.reserve(n.saturating_add(1));
+    let kx_u128 = u128::from(kx);
+    let ky_u128 = u128::from(ky);
+    let mut cx = 0_u128;
+    let mut cy = 0_u128;
+    let mut borrow = 0_u128;
+    for i in 0..n {
+        let xi = x.get(i).copied().unwrap_or(0);
+        let yi = y.get(i).copied().unwrap_or(0);
+        let px = u128::from(xi) * kx_u128 + cx;
+        let lx = px & LOW_64_MASK;
+        cx = px >> 64;
+        let py = u128::from(yi) * ky_u128 + cy;
+        let ly = py & LOW_64_MASK;
+        cy = py >> 64;
+        let sub = ly + borrow;
+        let digit = if lx >= sub {
+            borrow = 0;
+            lx - sub
+        } else {
+            borrow = 1;
+            ((1_u128 << 64) + lx) - sub
+        };
+        out.push(u64::try_from(digit).unwrap_or(0));
+    }
+    let tail = cy + borrow;
+    debug_assert!(cx >= tail);
+    if cx > tail {
+        out.push(u64::try_from(cx - tail).unwrap_or(0));
+    }
+    trim_limbs(out);
+}
 
-    true
+pub(crate) fn gcd_biguint_ref_with_scratch(
+    a: &BigUint,
+    b: &BigUint,
+    scratch: &mut GcdScratch,
+) -> BigUint {
+    if a.is_zero() {
+        return b.clone();
+    }
+    if b.is_zero() {
+        return a.clone();
+    }
+    let tz_a = a.trailing_zeros().unwrap_or(0);
+    let tz_b = b.trailing_zeros().unwrap_or(0);
+    let shift = tz_a.min(tz_b);
+    load_shifted_limbs(a, tz_a, &mut scratch.a);
+    load_shifted_limbs(b, tz_b, &mut scratch.b);
+
+    while !scratch.b.is_empty() {
+        if cmp_limbs(&scratch.a, &scratch.b) == Ordering::Less {
+            mem::swap(&mut scratch.a, &mut scratch.b);
+        }
+        if is_one_limbs(&scratch.b) {
+            return BigUint::one() << shift;
+        }
+        if scratch.a.len() <= 2 {
+            return BigUint::from(integer::gcd_u128(
+                limbs_to_u128(&scratch.a),
+                limbs_to_u128(&scratch.b),
+            )) << shift;
+        }
+        let a_bits = limbs_bit_len(&scratch.a);
+        let b_bits = limbs_bit_len(&scratch.b);
+        if a_bits.saturating_sub(b_bits) <= 32
+            && let Some((a0, b0, a1, b1, even)) =
+                lehmer_cofactors_limbs(&scratch.a, &scratch.b, a_bits)
+        {
+            if even {
+                fused_sub_mul_limbs(&scratch.a, a0, &scratch.b, b0, &mut scratch.na);
+                fused_sub_mul_limbs(&scratch.b, b1, &scratch.a, a1, &mut scratch.nb);
+            } else {
+                fused_sub_mul_limbs(&scratch.b, b0, &scratch.a, a0, &mut scratch.na);
+                fused_sub_mul_limbs(&scratch.a, a1, &scratch.b, b1, &mut scratch.nb);
+            }
+            mem::swap(&mut scratch.a, &mut scratch.na);
+            mem::swap(&mut scratch.b, &mut scratch.nb);
+        } else {
+            let rem = limbs_to_biguint(&scratch.a) % limbs_to_biguint(&scratch.b);
+            mem::swap(&mut scratch.a, &mut scratch.b);
+            load_shifted_limbs(&rem, 0, &mut scratch.b);
+        }
+        strip_trailing_zeros_limbs(&mut scratch.a);
+        strip_trailing_zeros_limbs(&mut scratch.b);
+    }
+
+    limbs_to_biguint(&scratch.a) << shift
+}
+
+pub(crate) fn gcd_biguint_ref(a: &BigUint, b: &BigUint) -> BigUint {
+    let mut scratch = GcdScratch::new();
+    gcd_biguint_ref_with_scratch(a, b, &mut scratch)
+}
+
+#[cfg(test)]
+pub(crate) fn gcd_biguint(a: BigUint, b: BigUint) -> BigUint {
+    gcd_biguint_ref(&a, &b)
 }
 
 #[cfg(test)]
@@ -686,6 +838,55 @@ mod tests {
         );
         assert_eq!(rational::Rational::gcd(BigInt::zero(), f0.clone()), f0);
         assert_eq!(rational::Rational::gcd(-f0.clone(), BigInt::zero()), f0);
+
+        let mut scratch = rational::GcdScratch::new();
+        let prod_a = (&f0 * &factor).into_parts().1;
+        let prod_b = (&f1 * &factor).into_parts().1;
+        assert_eq!(
+            rational::gcd_biguint_ref_with_scratch(&prod_a, &prod_b, &mut scratch),
+            factor.into_parts().1
+        );
+        // Repeated scratch reuse across powers of 2, 128-bit boundaries, and huge gaps.
+        for bits in [1_u32, 63, 64, 65, 127, 128, 129, 256, 512, 1024, 2048, 4096] {
+            let p2 = BigUint::one() << bits;
+            let shifted = (&p2 + 1_u64) << 17_u32;
+            let g_p2 =
+                rational::gcd_biguint_ref_with_scratch(&p2, &(p2.clone() << 7_u32), &mut scratch);
+            assert_eq!(g_p2, p2);
+            let g_gap = rational::gcd_biguint_ref_with_scratch(
+                &shifted,
+                &BigUint::from(3_u64),
+                &mut scratch,
+            );
+            let g_ref = rational::gcd_biguint(shifted, BigUint::from(3_u64));
+            assert_eq!(g_gap, g_ref);
+        }
+    }
+
+    #[test]
+    fn limb_helpers_handle_equal_products_and_full_zero_low_limbs() {
+        let mut out = vec![42_u64];
+        let x = [0x1122_3344_5566_7788_u64, 0x99aa_bbcc_ddee_ff00_u64];
+        rational::fused_sub_mul_limbs(&x, 17, &x, 17, &mut out);
+        assert!(out.is_empty());
+
+        // Cross-limb borrow propagation where high product wins by a carry.
+        let a = [0_u64, 1];
+        let b = [1_u64, 0];
+        rational::fused_sub_mul_limbs(&a, 2, &b, 3, &mut out);
+        assert_eq!(out, vec![u64::MAX - 2, 1]);
+
+        let mut aligned = vec![0_u64, 0, 5, 1];
+        rational::strip_trailing_zeros_limbs(&mut aligned);
+        assert_eq!(aligned, vec![5, 1]);
+
+        let mut unaligned = vec![0_u64, 1_u64 << 7, 3];
+        rational::strip_trailing_zeros_limbs(&mut unaligned);
+        assert_eq!(unaligned, vec![1_u64 | (3_u64 << 57)]);
+
+        let mut all_zero = vec![0_u64, 0];
+        rational::strip_trailing_zeros_limbs(&mut all_zero);
+        assert!(all_zero.is_empty());
     }
 
     proptest! {
@@ -716,6 +917,12 @@ mod tests {
             let a = BigInt::from_biguint(sign_a, &ua * &mul_g);
             let b = BigInt::from_biguint(sign_b, &ub * &mul_g);
             let got = rational::Rational::gcd(a.clone(), b.clone());
+            let mut scratch = rational::GcdScratch::new();
+            let got_scratch = BigInt::from_biguint(
+                Sign::Plus,
+                rational::gcd_biguint_ref_with_scratch(a.magnitude(), b.magnitude(), &mut scratch),
+            );
+            let got_int = crate::integer::gcd_bigint(&a, &b);
             let mut ea = a.abs();
             let mut eb = b.abs();
             while !eb.is_zero() {
@@ -723,7 +930,9 @@ mod tests {
                 ea = eb;
                 eb = r;
             }
-            prop_assert_eq!(got, ea);
+            prop_assert_eq!(&got, &ea);
+            prop_assert_eq!(&got_scratch, &ea);
+            prop_assert_eq!(&got_int, &ea);
         }
     }
 }

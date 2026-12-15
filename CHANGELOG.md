@@ -8,6 +8,9 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Changed
 
+- **Zero-allocation fused limb Lehmer GCD & sparse exact LP dual verification (`milp-exact`, `milp`):**
+  - Replaced per-step `BigUint` allocations in `milp_exact::rational` Lehmer GCD with a reusable `GcdScratch` 64-bit limb workspace (`fused_sub_mul_limbs`, in-place trailing-zero stripping, and binary Stein `gcd_u128`), wired `integer::gcd_bigint` to Lehmer GCD, and added `Rational::from_bigint_parts_with_scratch` in `milp_exact::number`.
+  - Updated `lp::verify_exact::{verify_primals_big, verify_duals_big}` in `milp` to reuse `GcdScratch`, accumulate `A^T y` sparsely without upfront `c * y_den` multiplications, and emit exact integer reduced costs `c_j` directly on unperturbed columns (`at_y == 0`) or zero numerators without invoking `BigInt` GCD.
 - **Exact Farkas general-integer bound widening & bound-widened 1-UIP resolution (`milp-mip`):**
   - Added `Trail::premise_reason` and upgraded `ConflictStore::resolve_1uip` (`LearnedClause::resolved_clauses`) to resolve bound-widened general-integer conflict literals at the exact falsifying trail entry while composing full `Reach`/`Region` validity across resolved clauses.
   - Added exact `u128`/`BigInt` general-integer bound widening, steered non-exact bound relaxation, threshold-accurate `premise_reason` validity narrowing, and a zero-slack fast path in `branch::learn::widen_farkas_candidates`.

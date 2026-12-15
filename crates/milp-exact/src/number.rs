@@ -113,6 +113,18 @@ impl Rational {
     /// Constructs a canonical [`Rational`] from arbitrary-precision `numer / denom`, accelerating
     /// reduction with Lehmer GCD and returning [`NumericError::ZeroDenominator`] if `denom == 0`.
     pub fn from_bigint_parts(numer: BigInt, denom: BigInt) -> Result<Self, NumericError> {
+        let mut scratch = rational::GcdScratch::new();
+
+        Self::from_bigint_parts_with_scratch(numer, denom, &mut scratch)
+    }
+
+    /// Constructs a canonical reduced [`Rational`] from arbitrary-precision `(numer, denom)`
+    /// while reusing `scratch` across batches of GCD reductions.
+    pub fn from_bigint_parts_with_scratch(
+        numer: BigInt,
+        denom: BigInt,
+        scratch: &mut rational::GcdScratch,
+    ) -> Result<Self, NumericError> {
         if denom.is_zero() {
             return Err(NumericError::ZeroDenominator);
         }
@@ -136,7 +148,7 @@ impl Rational {
             return Ok(Rational::from_big(BigRational::from_integer(signed_n)));
         }
 
-        let g = rational::gcd_biguint(n_abs.clone(), d_abs.clone());
+        let g = rational::gcd_biguint_ref_with_scratch(&n_abs, &d_abs, scratch);
         let (rn_abs, rd_abs) = if g.is_one() {
             (n_abs, d_abs)
         } else {

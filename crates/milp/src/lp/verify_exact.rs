@@ -5,7 +5,7 @@ use num_bigint::BigInt;
 use num_traits::{Signed as _, ToPrimitive as _, Zero as _};
 
 use milp_core::domain;
-use milp_exact::number;
+use milp_exact::{number, rational};
 use milp_simplex::session::snapshot as simplex_snapshot;
 
 use crate::lp;
@@ -222,7 +222,11 @@ pub(crate) fn rational_from_i128_pair(num: i128, den: i128) -> number::Rational 
     })
 }
 
-pub(crate) fn rational_from_big_pair(num: &BigInt, den: &BigInt) -> number::Rational {
+pub(crate) fn rational_from_big_pair_with_scratch(
+    num: &BigInt,
+    den: &BigInt,
+    scratch: &mut rational::GcdScratch,
+) -> number::Rational {
     if num.is_zero() {
         return number::Rational::zero();
     }
@@ -235,11 +239,21 @@ pub(crate) fn rational_from_big_pair(num: &BigInt, den: &BigInt) -> number::Rati
         return rational_from_i128_pair(n, d);
     }
 
-    number::Rational::from_bigint_parts(num.clone(), den.clone())
+    number::Rational::from_bigint_parts_with_scratch(num.clone(), den.clone(), scratch)
         .unwrap_or_else(|_| number::Rational::zero())
 }
 
 pub(crate) fn rational_from_owned_big_pair(num: BigInt, den: &BigInt) -> number::Rational {
+    let mut scratch = rational::GcdScratch::new();
+
+    rational_from_owned_big_pair_with_scratch(num, den, &mut scratch)
+}
+
+pub(crate) fn rational_from_owned_big_pair_with_scratch(
+    num: BigInt,
+    den: &BigInt,
+    scratch: &mut rational::GcdScratch,
+) -> number::Rational {
     if num.is_zero() {
         return number::Rational::zero();
     }
@@ -252,7 +266,7 @@ pub(crate) fn rational_from_owned_big_pair(num: BigInt, den: &BigInt) -> number:
         return rational_from_i128_pair(n, d);
     }
 
-    number::Rational::from_bigint_parts(num, den.clone())
+    number::Rational::from_bigint_parts_with_scratch(num, den.clone(), scratch)
         .unwrap_or_else(|_| number::Rational::zero())
 }
 
@@ -494,14 +508,19 @@ fn verify_primals_big(
         });
     }
 
-    let objective_min = rational_from_owned_big_pair(obj_num, x_den);
+    let mut gcd_scratch = rational::GcdScratch::new();
+    let objective_min = rational_from_owned_big_pair_with_scratch(obj_num, x_den, &mut gcd_scratch);
     let mut scaled_primals = Vec::with_capacity(ctx.cols.len());
     for (&b_slot, &nb_val) in ctx.col_to_basic.iter().zip(nonbasic_vals) {
         if b_slot == u32::MAX {
             scaled_primals.push(number::Rational::from(i128::from(nb_val)));
         } else {
             let x_num = x_b_nums.get(usize::try_from(b_slot).ok()?)?;
-            scaled_primals.push(rational_from_big_pair(x_num, x_den));
+            scaled_primals.push(rational_from_big_pair_with_scratch(
+                x_num,
+                x_den,
+                &mut gcd_scratch,
+            ));
         }
     }
 
@@ -628,11 +647,7 @@ fn verify_duals_big(
         }
     }
 
-    let mut rc_nums: Vec<BigInt> = ctx
-        .costs_min
-        .iter()
-        .map(|&c| BigInt::from(c) * y_den)
-        .collect();
+    let mut at_y: Vec<BigInt> = vec![BigInt::zero(); ctx.cols.len()];
     for (&r_slot, y) in ctx.nonbasic_rows.iter().zip(y_n_nums) {
         if y.is_zero() {
             continue;
@@ -640,33 +655,340 @@ fn verify_duals_big(
         let r_idx = usize::try_from(r_slot).ok()?;
         let row = ctx.rows.get(r_idx)?;
         for &(c_idx, coeff) in row.terms {
-            if let Some(rc) = rc_nums.get_mut(c_idx) {
-                *rc -= y * coeff;
+            if let Some(acc) = at_y.get_mut(c_idx) {
+                *acc += y * coeff;
             }
-        }
-    }
-
-    for ((col, &status), rc) in ctx.cols.iter().zip(ctx.col_statuses).zip(&rc_nums) {
-        if !rc_sign_ok(col, status, SignClass::of_big(rc)) {
-            return None;
         }
     }
 
     match ctx.need_duals {
-        NeedDuals::ScaledOnly => Some((Vec::new(), Vec::new())),
-        NeedDuals::Yes => {
-            let mut duals = vec![number::Rational::zero(); ctx.rows.len()];
-            for (&r_slot, y) in ctx.nonbasic_rows.iter().zip(y_n_nums) {
-                let r_idx = usize::try_from(r_slot).ok()?;
-                if let Some(dst) = duals.get_mut(r_idx) {
-                    *dst = rational_from_big_pair(y, y_den);
+        NeedDuals::ScaledOnly => {
+            for (((col, &status), &c), at_y_slot) in ctx
+                .cols
+                .iter()
+                .zip(ctx.col_statuses)
+                .zip(ctx.costs_min)
+                .zip(&at_y)
+            {
+                let sign = if at_y_slot.is_zero() {
+                    SignClass::of_i128(i128::from(c))
+                } else if c == 0 {
+                    SignClass::of_big(&(-at_y_slot))
+                } else {
+                    SignClass::of_big(&(BigInt::from(c) * y_den - at_y_slot))
+                };
+                if !rc_sign_ok(col, status, sign) {
+                    return None;
                 }
             }
-            let rcs = rc_nums
+            Some((Vec::new(), Vec::new()))
+        }
+        NeedDuals::Yes => {
+            let mut unperturbed = vec![false; ctx.cols.len()];
+            for ((((col, &status), &c), at_y_slot), unpert) in ctx
+                .cols
                 .iter()
-                .map(|rc| rational_from_big_pair(rc, y_den))
+                .zip(ctx.col_statuses)
+                .zip(ctx.costs_min)
+                .zip(&mut at_y)
+                .zip(&mut unperturbed)
+            {
+                if at_y_slot.is_zero() {
+                    *unpert = true;
+                    if !rc_sign_ok(col, status, SignClass::of_i128(i128::from(c))) {
+                        return None;
+                    }
+                } else {
+                    let prod = std::mem::take(at_y_slot);
+                    *at_y_slot = if c == 0 {
+                        -prod
+                    } else {
+                        BigInt::from(c) * y_den - prod
+                    };
+                    if !rc_sign_ok(col, status, SignClass::of_big(at_y_slot)) {
+                        return None;
+                    }
+                }
+            }
+
+            let mut gcd_scratch = rational::GcdScratch::new();
+            let mut duals = vec![number::Rational::zero(); ctx.rows.len()];
+            for (&r_slot, y) in ctx.nonbasic_rows.iter().zip(y_n_nums) {
+                if y.is_zero() {
+                    continue;
+                }
+                let r_idx = usize::try_from(r_slot).ok()?;
+                if let Some(dst) = duals.get_mut(r_idx) {
+                    *dst = rational_from_big_pair_with_scratch(y, y_den, &mut gcd_scratch);
+                }
+            }
+            let rcs = at_y
+                .into_iter()
+                .zip(unperturbed)
+                .zip(ctx.costs_min)
+                .map(|((rc_num, unpert), &c)| {
+                    if unpert {
+                        number::Rational::from(i128::from(c))
+                    } else if rc_num.is_zero() {
+                        number::Rational::zero()
+                    } else {
+                        rational_from_owned_big_pair_with_scratch(rc_num, y_den, &mut gcd_scratch)
+                    }
+                })
                 .collect();
             Some((duals, rcs))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use num_bigint::BigInt;
+    use num_traits::One as _;
+
+    use milp_core::domain;
+    use milp_exact::number;
+    use milp_simplex::session::snapshot as simplex_snapshot;
+
+    use crate::lp::verify_exact as ve;
+
+    #[test]
+    fn sparse_verify_duals_big_handles_unperturbed_zero_and_large_common_denom() {
+        // 5 columns:
+        // c0: c=7, unperturbed (at_y=0), Lower -> rc = 7 >= 0 (valid)
+        // c1: c=0, row0 coeff -3 -> at_y = -3*y0 -> rc = 3*y0/y_den > 0, Lower (valid)
+        // c2: c=5, row0 coeff 2 -> rc = (5*y_den - 2*y0)/y_den = 0 when 2*y0 = 5*y_den, Basic
+        // c3: c=11, row0 coeff 1 -> at_y = y0 -> rc = (11*y_den - y0)/y_den > 0, Lower (valid)
+        // c4: c=0, unperturbed (at_y=0), Lower -> rc = 0 (valid)
+        let col = ve::ActiveCol {
+            lower: 0,
+            upper: 10,
+            free_lower: false,
+            free_upper: false,
+        };
+        let cols = [col, col, col, col, col];
+        // Row0 nonbasic at Lower has y0 = 5/2 > 0; row1 has y1 = 0 so c4 remains unperturbed.
+        let terms_row0 = [(1_usize, -3_i64), (2_usize, 2_i64), (3_usize, 1_i64)];
+        let terms_row1 = [(4_usize, 4_i64)];
+        let rows = [
+            ve::RowInfo {
+                terms: &terms_row0,
+                range: Some(domain::Range::AtLeast(1)),
+                box_lower: 1,
+                box_upper: 100,
+                free_lower: false,
+                free_upper: true,
+            },
+            ve::RowInfo {
+                terms: &terms_row1,
+                range: Some(domain::Range::AtLeast(1)),
+                box_lower: 1,
+                box_upper: 100,
+                free_lower: false,
+                free_upper: true,
+            },
+        ];
+        let costs_min = [7_i64, 0, 5, 11, 0];
+        let col_statuses = [
+            simplex_snapshot::Status::Lower,
+            simplex_snapshot::Status::Lower,
+            simplex_snapshot::Status::Basic,
+            simplex_snapshot::Status::Lower,
+            simplex_snapshot::Status::Lower,
+        ];
+        let row_statuses = [
+            simplex_snapshot::Status::Lower,
+            simplex_snapshot::Status::Lower,
+        ];
+        let col_to_basic = [u32::MAX, u32::MAX, 0, u32::MAX, 1];
+        let nonbasic_rows = [0_u32, 1];
+
+        // Choose y_den > 2^260 (multiple of 2) so y0 = 5 * (y_den / 2) makes rc2 == 0 exactly.
+        let half_den = (BigInt::one() << 260) + BigInt::from(17_u64);
+        let y_den: BigInt = &half_den * 2_i64;
+        let y0: BigInt = &half_den * 5_i64;
+        let y_nums = [y0, BigInt::from(0)];
+
+        let ctx_yes = ve::EvalContext {
+            cols: &cols,
+            rows: &rows,
+            costs_min: &costs_min,
+            col_statuses: &col_statuses,
+            row_statuses: &row_statuses,
+            col_to_basic: &col_to_basic,
+            nonbasic_rows: &nonbasic_rows,
+            need_duals: ve::NeedDuals::Yes,
+        };
+        let (duals, rcs) =
+            ve::verify_duals_big(&ctx_yes, &y_nums, &y_den).expect("valid big duals");
+        assert_eq!(
+            duals,
+            vec![
+                number::Rational::new(5, 2).unwrap(),
+                number::Rational::zero(),
+            ]
+        );
+        assert_eq!(
+            rcs,
+            vec![
+                number::Rational::from(7_i128),
+                number::Rational::new(15, 2).unwrap(),
+                number::Rational::zero(),
+                number::Rational::new(17, 2).unwrap(),
+                number::Rational::zero(),
+            ]
+        );
+
+        let ctx_scaled = ve::EvalContext {
+            need_duals: ve::NeedDuals::ScaledOnly,
+            ..ctx_yes
+        };
+        assert_eq!(
+            ve::verify_duals_big(&ctx_scaled, &y_nums, &y_den),
+            Some((Vec::new(), Vec::new()))
+        );
+
+        // Violating Lower rc sign on unperturbed c0 < 0 must fail under Yes and ScaledOnly.
+        let bad_unpert_costs = [-7_i64, 0, 5, 11, 0];
+        let ctx_bad_unpert_yes = ve::EvalContext {
+            costs_min: &bad_unpert_costs,
+            ..ctx_yes
+        };
+        let ctx_bad_unpert_scaled = ve::EvalContext {
+            costs_min: &bad_unpert_costs,
+            ..ctx_scaled
+        };
+        assert_eq!(
+            ve::verify_duals_big(&ctx_bad_unpert_yes, &y_nums, &y_den),
+            None
+        );
+        assert_eq!(
+            ve::verify_duals_big(&ctx_bad_unpert_scaled, &y_nums, &y_den),
+            None
+        );
+
+        // Violating rc sign on perturbed column c3 (Lower -> Upper wants rc <= 0, gets +17/2) fails.
+        let bad_pert_statuses = [
+            simplex_snapshot::Status::Lower,
+            simplex_snapshot::Status::Lower,
+            simplex_snapshot::Status::Basic,
+            simplex_snapshot::Status::Upper,
+            simplex_snapshot::Status::Lower,
+        ];
+        let ctx_bad_pert_yes = ve::EvalContext {
+            col_statuses: &bad_pert_statuses,
+            ..ctx_yes
+        };
+        let ctx_bad_pert_scaled = ve::EvalContext {
+            col_statuses: &bad_pert_statuses,
+            ..ctx_scaled
+        };
+        assert_eq!(
+            ve::verify_duals_big(&ctx_bad_pert_yes, &y_nums, &y_den),
+            None
+        );
+        assert_eq!(
+            ve::verify_duals_big(&ctx_bad_pert_scaled, &y_nums, &y_den),
+            None
+        );
+    }
+
+    #[test]
+    fn verify_primals_big_handles_large_common_denom_exact_and_scaled() {
+        let cols = [
+            ve::ActiveCol {
+                lower: 0,
+                upper: 10,
+                free_lower: false,
+                free_upper: false,
+            },
+            ve::ActiveCol {
+                lower: 0,
+                upper: 10,
+                free_lower: false,
+                free_upper: false,
+            },
+            ve::ActiveCol {
+                lower: 0,
+                upper: 10,
+                free_lower: false,
+                free_upper: false,
+            },
+        ];
+        // Row0: 2*x0 + 3*x1 + x2 >= 5; with x0=3/2, x1=0, x2=2 -> 3 + 0 + 2 = 5 (feasible).
+        let terms = [(0_usize, 2_i64), (1_usize, 3_i64), (2_usize, 1_i64)];
+        let rows = [ve::RowInfo {
+            terms: &terms,
+            range: Some(domain::Range::AtLeast(5)),
+            box_lower: 5,
+            box_upper: 100,
+            free_lower: false,
+            free_upper: true,
+        }];
+        let costs_min = [4_i64, 0, 5];
+        let col_statuses = [
+            simplex_snapshot::Status::Basic,
+            simplex_snapshot::Status::Lower,
+            simplex_snapshot::Status::Lower,
+        ];
+        let row_statuses = [simplex_snapshot::Status::Lower];
+        let col_to_basic = [0_u32, u32::MAX, u32::MAX];
+        let nonbasic_rows = [0_u32];
+        let nonbasic_vals = [0_i64, 0, 2];
+
+        let half_den = (BigInt::one() << 260) + BigInt::from(29_u64);
+        let x_den: BigInt = &half_den * 2_i64;
+        let x_b_nums = [&half_den * 3_i64];
+
+        let ctx_yes = ve::EvalContext {
+            cols: &cols,
+            rows: &rows,
+            costs_min: &costs_min,
+            col_statuses: &col_statuses,
+            row_statuses: &row_statuses,
+            col_to_basic: &col_to_basic,
+            nonbasic_rows: &nonbasic_rows,
+            need_duals: ve::NeedDuals::Yes,
+        };
+        let exact =
+            ve::verify_primals_big(&ctx_yes, &nonbasic_vals, &x_b_nums, &x_den).expect("exact");
+        let ve::PrimalCheck::Exact {
+            scaled_primals,
+            objective_min,
+        } = exact
+        else {
+            panic!("expected PrimalCheck::Exact");
+        };
+        assert_eq!(
+            scaled_primals,
+            vec![
+                number::Rational::new(3, 2).unwrap(),
+                number::Rational::zero(),
+                number::Rational::from(2_i128),
+            ]
+        );
+        // 4*(3/2) + 5*2 = 16
+        assert_eq!(objective_min, number::Rational::from(16_i128));
+
+        let ctx_scaled = ve::EvalContext {
+            need_duals: ve::NeedDuals::ScaledOnly,
+            ..ctx_yes
+        };
+        let scaled =
+            ve::verify_primals_big(&ctx_scaled, &nonbasic_vals, &x_b_nums, &x_den).expect("scaled");
+        let ve::PrimalCheck::Scaled {
+            primal_nums,
+            objective_min_num,
+            common_den,
+        } = scaled
+        else {
+            panic!("expected PrimalCheck::Scaled");
+        };
+        assert_eq!(
+            primal_nums,
+            vec![&half_den * 3_i64, BigInt::from(0), &x_den * 2_i64]
+        );
+        assert_eq!(objective_min_num, &x_den * 16_i64);
+        assert_eq!(common_den, x_den);
     }
 }

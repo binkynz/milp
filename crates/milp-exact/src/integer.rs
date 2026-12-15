@@ -102,15 +102,10 @@ pub fn gcd_i128(a: i128, b: i128) -> u128 {
 #[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]
 #[must_use]
 pub fn gcd_bigint(a: &BigInt, b: &BigInt) -> BigInt {
-    let mut x = a.abs();
-    let mut y = b.abs();
-    while !y.is_zero() {
-        let r = &x % &y;
-        x = y;
-        y = r;
-    }
-
-    x
+    BigInt::from(crate::rational::gcd_biguint_ref(
+        a.magnitude(),
+        b.magnitude(),
+    ))
 }
 
 /// Computes `lcm(|a|, |b|)` for arbitrary-precision signed integers (`0` if either operand is `0`).
