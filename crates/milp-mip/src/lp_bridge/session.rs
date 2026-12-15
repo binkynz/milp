@@ -255,10 +255,35 @@ pub(crate) enum FarkasRowOrigin {
     },
 }
 
+/// Compact dyadic Farkas row multiplier `numerator * 2^-exponent` in MIP model units.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DyadicMultiplier {
+    pub(crate) numerator: i64,
+    pub(crate) exponent: i16,
+}
+
+impl DyadicMultiplier {
+    /// Converts a simplex [`bound::Multiplier`] into a normalized non-zero [`DyadicMultiplier`].
+    pub(crate) fn from_simplex(mult: bound::Multiplier) -> Option<Self> {
+        let num = mult.numerator();
+        if num == 0 || mult.exponent().unsigned_abs() > 1024 {
+            return None;
+        }
+        let tz = num.trailing_zeros();
+        let numerator = num >> tz;
+        let exp_i32 = i32::from(mult.exponent()).checked_sub(i32::try_from(tz).ok()?)?;
+        let exponent = i16::try_from(exp_i32).ok()?;
+        Some(Self {
+            numerator,
+            exponent,
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FarkasRayEntry {
     pub origin: FarkasRowOrigin,
-    pub multiplier: number::Rational,
+    pub multiplier: DyadicMultiplier,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2279,7 +2304,7 @@ impl LpSession {
             if mult.numerator() == 0 {
                 continue;
             }
-            let multiplier = multiplier_to_rational(mult)?;
+            let multiplier = DyadicMultiplier::from_simplex(mult)?;
             let origin = if let Ok(idx) = usize::try_from(rid.get())
                 && let Some(Some(base)) = origins.get(idx)
             {
@@ -2335,28 +2360,6 @@ fn has_meaningful_presolve_reduction(
 fn capture_entries(captured: &basis::BasisState) -> u64 {
     let (statuses, weights) = captured.snapshot.footprint();
     u64::from(statuses).saturating_add(u64::from(weights))
-}
-
-fn multiplier_to_rational(mult: bound::Multiplier) -> Option<number::Rational> {
-    let num = BigInt::from(mult.numerator());
-    let exp = mult.exponent();
-    let rational = if exp >= 0 {
-        let shift = usize::try_from(exp).ok()?;
-        if shift > 1024 {
-            return None;
-        }
-        let den = BigInt::from(1_u8) << shift;
-        BigRational::new(num, den)
-    } else {
-        let shift = usize::try_from(-i32::from(exp)).ok()?;
-        if shift > 1024 {
-            return None;
-        }
-        let scale = BigInt::from(1_u8) << shift;
-        BigRational::from_integer(num * scale)
-    };
-
-    Some(number::Rational::from_big(rational))
 }
 
 /// Origin of a tableau row mapped back to canonical MIP problem or dynamic rows.

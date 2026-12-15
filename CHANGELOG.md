@@ -8,6 +8,8 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Changed
 
+- **Zero-heap dyadic Farkas conflict extraction (`milp-mip`):**
+  - Stored Farkas row multipliers inline as normalized `(numerator, exponent)` dyadics (`DyadicMultiplier`) in `LpSession::build_farkas_ray` and added a checked `i128` fast path (with direct-shift `BigInt` fallback) in `ConflictAnalyzer::record_farkas_infeasible`, eliminating per-entry `BigRational` / `BigInt::lcm` allocations.
 - **`O(min(m, n))` basic-column candidate collection & single-shot root LP presolve (`milp-simplex`, `milp-mip`):**
   - Added `Session::basic_columns` (`milp-simplex`) and `LpSession::{basic_row_count, basic_mip_columns}` (`milp-mip`) so optimal relaxation candidate checks scan only basic structural columns when `rows < cols`, avoiding full `O(n)` column sweeps on wide models while preserving identical canonical candidate lists.
   - Added `PresolveWarmState` in `LpSession::presolve_warm_start` so zero-pivot or skipped (`<5%` reduction) bounded LP presolve probes run at most once per session across root LP burst rounds.

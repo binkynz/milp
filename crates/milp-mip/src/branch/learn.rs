@@ -10,7 +10,6 @@ use milp_core::clock;
 use milp_core::domain;
 use milp_core::problem::{self, column, constraint, objective};
 use milp_core::space::{node as space_node, validity};
-use milp_exact::rational;
 
 use crate::branch::{explain, pseudocost, state, store, trail};
 use crate::kernel::{conflict, metrics, model, structure, trail as kernel_trail};
@@ -473,6 +472,190 @@ struct FarkasConflictAnalysis {
     validity: validity::Validity,
 }
 
+enum NarrowFarkas {
+    Done {
+        analysis: Option<FarkasConflictAnalysis>,
+        ops: u64,
+    },
+    Overflow {
+        ops: u64,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum ResolvedRowTerms<'a> {
+    Linear(&'a [model::CsrTerm]),
+    Unit(&'a [column::Id]),
+    Pairs(&'a [(column::Id, i64)]),
+}
+
+fn checked_mul_pow2_i128(val: i128, shift: u32) -> Option<i128> {
+    if val == 0 || shift == 0 {
+        return Some(val);
+    }
+    if shift >= 127 {
+        return None;
+    }
+    let shifted = val.wrapping_shl(shift);
+    ((shifted >> shift) == val).then_some(shifted)
+}
+
+fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+fn resolve_farkas_row<'a>(
+    ctx: LearnContext<'a>,
+    active_level: objective::LevelId,
+    origin: &'a session::FarkasRowOrigin,
+    validity_scope: validity::Validity,
+) -> Option<(validity::Validity, domain::Range, ResolvedRowTerms<'a>, u64)> {
+    let km = ctx.kernel_model;
+    match origin {
+        session::FarkasRowOrigin::LinearRow(slot) => {
+            let row_spec = km.linear_rows().get(*slot)?;
+            let row_val = row_origin_validity(row_spec.origin, ctx.base_validity, active_level);
+            let joined = join_validity(validity_scope, row_val, ctx.lineage)?;
+            let terms = km.linear_terms(*slot);
+            let op = u64::try_from(terms.len()).unwrap_or(1).max(1);
+            Some((joined, row_spec.range, ResolvedRowTerms::Linear(terms), op))
+        }
+        session::FarkasRowOrigin::CardinalityRow(slot) => {
+            let card_spec = km.cardinalities().get(*slot)?;
+            let joined = join_validity(
+                validity_scope,
+                row_origin_validity(card_spec.origin, ctx.base_validity, active_level),
+                ctx.lineage,
+            )?;
+            let cols = km.cardinality_columns(*slot);
+            let op = u64::try_from(cols.len()).unwrap_or(1).max(1);
+            Some((
+                joined,
+                card_spec.sense.to_domain_range(card_spec.rhs),
+                ResolvedRowTerms::Unit(cols),
+                op,
+            ))
+        }
+        session::FarkasRowOrigin::GlobalCut { terms, range } => {
+            let op = u64::try_from(terms.len()).unwrap_or(1).max(1);
+            Some((validity_scope, *range, ResolvedRowTerms::Pairs(terms), op))
+        }
+        session::FarkasRowOrigin::NodeLocal { terms, range } => {
+            let joined = join_validity(
+                validity_scope,
+                validity::Validity::below(ctx.node_id),
+                ctx.lineage,
+            )?;
+            let op = u64::try_from(terms.len()).unwrap_or(1).max(1);
+            Some((joined, *range, ResolvedRowTerms::Pairs(terms), op))
+        }
+    }
+}
+
+fn inspect_farkas_column_literal(
+    ctx: LearnContext<'_>,
+    active_position: objective::Position,
+    col: column::Id,
+    is_positive_coeff: bool,
+    branch_trail: &trail::BranchTrail,
+    clauses: &conflict::ConflictStore,
+    state: (
+        &mut validity::Validity,
+        &mut bool,
+        &mut Vec<kernel_trail::Literal>,
+    ),
+) -> Option<i64> {
+    let (validity_scope, clause_ok, lits) = state;
+    let col_spec = ctx.kernel_model.columns().get(col.slot())?;
+    let cbox = branch_trail.box_of(col)?;
+    let side_used = if is_positive_coeff {
+        domain::Side::Lower
+    } else {
+        domain::Side::Upper
+    };
+    let bound_val = match side_used {
+        domain::Side::Lower => cbox.lower.finite()?,
+        domain::Side::Upper => cbox.upper.finite()?,
+    };
+    if branch_trail.origin_of(col, side_used) != trail::BoxOrigin::Exact {
+        *clause_ok = false;
+    }
+    match branch_trail.kernel().current_reason(col, side_used) {
+        kernel_trail::TrailReason::Clause { id }
+            if clauses
+                .clause_validity(id)
+                .is_none_or(|v| v.region() != validity::Region::Global) =>
+        {
+            *validity_scope = join_validity(
+                *validity_scope,
+                validity::Validity::below(ctx.node_id),
+                ctx.lineage,
+            )?;
+        }
+        kernel_trail::TrailReason::ObjectiveCutoff { .. } => {
+            let cutoff_val = objective::View::new(ctx.active_level, active_position).at_cutoff();
+            *validity_scope = join_validity(*validity_scope, cutoff_val, ctx.lineage)?;
+        }
+        _ => {}
+    }
+    if branch_trail.is_sym_tainted(col, side_used) {
+        *validity_scope = join_validity(
+            *validity_scope,
+            validity::Validity::below(ctx.node_id),
+            ctx.lineage,
+        )?;
+    }
+
+    let at_root = match side_used {
+        domain::Side::Lower => col_spec
+            .lower
+            .finite()
+            .is_some_and(|root_lo| bound_val <= root_lo),
+        domain::Side::Upper => col_spec
+            .upper
+            .finite()
+            .is_some_and(|root_hi| bound_val >= root_hi),
+    };
+    if *clause_ok && !at_root {
+        let neg_lit = match side_used {
+            domain::Side::Lower => kernel_trail::Literal::upper(col, bound_val.checked_sub(1)?),
+            domain::Side::Upper => kernel_trail::Literal::lower(col, bound_val.checked_add(1)?),
+        };
+        lits.push(neg_lit);
+    }
+    Some(bound_val)
+}
+
+fn finalize_farkas_analysis(
+    clause_ok: bool,
+    strictly_infeasible: bool,
+    max_clause_len: usize,
+    lits: &[kernel_trail::Literal],
+    support_columns: Vec<column::Id>,
+    validity: validity::Validity,
+) -> FarkasConflictAnalysis {
+    let initial_literals = if clause_ok && strictly_infeasible && !lits.is_empty() {
+        let norm = kernel_trail::normalize_disjunction(lits);
+        if !norm.is_empty() && norm.len() <= max_clause_len {
+            norm
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+    FarkasConflictAnalysis {
+        support_columns,
+        initial_literals,
+        validity,
+    }
+}
+
 fn extract_farkas_conflict(
     ctx: LearnContext<'_>,
     active_position: objective::Position,
@@ -481,112 +664,335 @@ fn extract_farkas_conflict(
     clauses: &conflict::ConflictStore,
     clock: &mut clock::DetClock,
 ) -> Option<FarkasConflictAnalysis> {
-    if ray.entries.is_empty() {
-        return None;
-    }
+    let max_exp = ray
+        .entries
+        .iter()
+        .filter(|e| e.multiplier.numerator != 0)
+        .map(|e| i32::from(e.multiplier.exponent))
+        .max()?;
 
+    match extract_farkas_narrow(ctx, active_position, max_exp, ray, branch_trail, clauses) {
+        NarrowFarkas::Done { analysis, ops } => {
+            clock.record(clock::CounterFamily::Correction384, ops.max(1));
+            analysis
+        }
+        NarrowFarkas::Overflow { ops } => {
+            if ops > 0 {
+                clock.record(clock::CounterFamily::Correction384, ops);
+            }
+            extract_farkas_wide(
+                ctx,
+                active_position,
+                max_exp,
+                ray,
+                branch_trail,
+                clauses,
+                clock,
+            )
+        }
+    }
+}
+
+fn extract_farkas_narrow(
+    ctx: LearnContext<'_>,
+    active_position: objective::Position,
+    max_exp: i32,
+    ray: &session::FarkasRay,
+    branch_trail: &trail::BranchTrail,
+    clauses: &conflict::ConflictStore,
+) -> NarrowFarkas {
     let km = ctx.kernel_model;
     let mut ops = 0_u64;
-    let mut common_den = BigInt::from(1_i64);
+    let mut validity_scope = ctx.base_validity;
+    let mut terms_buf: Vec<(column::Id, i128)> = Vec::new();
+    let mut rhs = 0_i128;
+
     for entry in &ray.entries {
         ops = ops.saturating_add(1);
-        if entry.multiplier.is_zero() {
+        if entry.multiplier.numerator == 0 {
             continue;
         }
-        let r = entry.multiplier.to_big_rational();
-        let d = r.denom();
-        if !(&common_den % d).is_zero() {
-            ops = ops.saturating_add(common_den.bits().max(d.bits()).div_ceil(64).max(1));
-            common_den = rational::Rational::lcm(&common_den, d);
+        let Ok(shift) = u32::try_from(max_exp - i32::from(entry.multiplier.exponent)) else {
+            return NarrowFarkas::Overflow { ops };
+        };
+        let Some(int_mult) = checked_mul_pow2_i128(i128::from(entry.multiplier.numerator), shift)
+        else {
+            return NarrowFarkas::Overflow { ops };
+        };
+        let Some(neg_mult) = int_mult.checked_neg() else {
+            return NarrowFarkas::Overflow { ops };
+        };
+
+        let Some((joined, range, terms, row_ops)) =
+            resolve_farkas_row(ctx, ctx.active_level, &entry.origin, validity_scope)
+        else {
+            return NarrowFarkas::Done {
+                analysis: None,
+                ops,
+            };
+        };
+        validity_scope = joined;
+        ops = ops.saturating_add(row_ops);
+
+        let (lo, hi) = range.bounds();
+        let side_rhs = if neg_mult < 0 { lo } else { hi };
+        let Some(row_rhs) = side_rhs else {
+            return NarrowFarkas::Done {
+                analysis: None,
+                ops,
+            };
+        };
+        let Some(rhs_term) = neg_mult.checked_mul(i128::from(row_rhs)) else {
+            return NarrowFarkas::Overflow { ops };
+        };
+        let Some(next_rhs) = rhs.checked_add(rhs_term) else {
+            return NarrowFarkas::Overflow { ops };
+        };
+        rhs = next_rhs;
+
+        let mut push_term = |col: column::Id, coeff: i64| -> bool {
+            if coeff == 0 {
+                return true;
+            }
+            let Some(prod) = neg_mult.checked_mul(i128::from(coeff)) else {
+                return false;
+            };
+            terms_buf.push((col, prod));
+            true
+        };
+        let terms_ok = match terms {
+            ResolvedRowTerms::Linear(slice) => slice.iter().all(|t| push_term(t.column, t.coeff)),
+            ResolvedRowTerms::Unit(cols) => cols.iter().all(|&c| push_term(c, 1_i64)),
+            ResolvedRowTerms::Pairs(pairs) => pairs.iter().all(|&(c, w)| push_term(c, w)),
+        };
+        if !terms_ok {
+            return NarrowFarkas::Overflow { ops };
         }
     }
 
+    if terms_buf.is_empty() {
+        return NarrowFarkas::Done {
+            analysis: None,
+            ops,
+        };
+    }
+
+    terms_buf.sort_unstable_by_key(|&(col, _)| col);
+    let mut acc: Vec<(column::Id, i128)> = Vec::new();
+    let mut cur_col = None;
+    let mut cur_val = 0_i128;
+
+    enum FlushCol {
+        Ok,
+        Overflow,
+        Invalid,
+    }
+
+    let mut flush_col = |col: column::Id, coeff: i128, rhs: &mut i128| -> FlushCol {
+        ops = ops.saturating_add(1);
+        if coeff == 0 {
+            return FlushCol::Ok;
+        }
+        let Some(col_spec) = km.columns().get(col.slot()) else {
+            return FlushCol::Invalid;
+        };
+        if col_spec.integrality != column::Integrality::Integer {
+            let bound = if coeff > 0 {
+                col_spec.lower.finite()
+            } else {
+                col_spec.upper.finite()
+            };
+            if let Some(b) = bound {
+                let Some(prod) = coeff.checked_mul(i128::from(b)) else {
+                    return FlushCol::Overflow;
+                };
+                let Some(next_rhs) = rhs.checked_sub(prod) else {
+                    return FlushCol::Overflow;
+                };
+                *rhs = next_rhs;
+                return FlushCol::Ok;
+            }
+        }
+        acc.push((col, coeff));
+        FlushCol::Ok
+    };
+
+    for &(col, val) in &terms_buf {
+        if cur_col == Some(col) {
+            let Some(sum) = cur_val.checked_add(val) else {
+                return NarrowFarkas::Overflow { ops };
+            };
+            cur_val = sum;
+        } else {
+            if let Some(prev) = cur_col {
+                match flush_col(prev, cur_val, &mut rhs) {
+                    FlushCol::Ok => {}
+                    FlushCol::Overflow => return NarrowFarkas::Overflow { ops },
+                    FlushCol::Invalid => {
+                        return NarrowFarkas::Done {
+                            analysis: None,
+                            ops,
+                        };
+                    }
+                }
+            }
+            cur_col = Some(col);
+            cur_val = val;
+        }
+    }
+    if let Some(prev) = cur_col {
+        match flush_col(prev, cur_val, &mut rhs) {
+            FlushCol::Ok => {}
+            FlushCol::Overflow => return NarrowFarkas::Overflow { ops },
+            FlushCol::Invalid => {
+                return NarrowFarkas::Done {
+                    analysis: None,
+                    ops,
+                };
+            }
+        }
+    }
+
+    if acc.is_empty() {
+        return NarrowFarkas::Done {
+            analysis: None,
+            ops,
+        };
+    }
+
+    let support_columns: Vec<column::Id> = acc
+        .iter()
+        .map(|&(col, _)| col)
+        .filter(|col| {
+            km.columns()
+                .get(col.slot())
+                .is_some_and(|c| c.integrality == column::Integrality::Integer)
+        })
+        .collect();
+    if support_columns.len() != acc.len() {
+        return NarrowFarkas::Done {
+            analysis: Some(FarkasConflictAnalysis {
+                support_columns,
+                initial_literals: Vec::new(),
+                validity: validity_scope,
+            }),
+            ops,
+        };
+    }
+
+    let mut g = 0_u128;
+    for &(_, coeff) in &acc {
+        ops = ops.saturating_add(1);
+        let abs = coeff.unsigned_abs();
+        g = if g == 0 { abs } else { gcd_u128(g, abs) };
+    }
+    if g == 0 {
+        return NarrowFarkas::Done {
+            analysis: None,
+            ops,
+        };
+    }
+    let Ok(g_i128) = i128::try_from(g) else {
+        return NarrowFarkas::Overflow { ops };
+    };
+    let Some(final_rhs) = rhs.checked_div_euclid(g_i128) else {
+        return NarrowFarkas::Overflow { ops };
+    };
+
+    let mut min_act = 0_i128;
+    let mut lits = Vec::new();
+    let mut clause_ok = ctx.max_clause_len > 0;
+    for &(col, coeff) in &acc {
+        ops = ops.saturating_add(1);
+        let reduced = coeff / g_i128;
+        let Some(bound_val) = inspect_farkas_column_literal(
+            ctx,
+            active_position,
+            col,
+            reduced > 0,
+            branch_trail,
+            clauses,
+            (&mut validity_scope, &mut clause_ok, &mut lits),
+        ) else {
+            return NarrowFarkas::Done {
+                analysis: None,
+                ops,
+            };
+        };
+        let Some(term) = reduced.checked_mul(i128::from(bound_val)) else {
+            return NarrowFarkas::Overflow { ops };
+        };
+        let Some(next_act) = min_act.checked_add(term) else {
+            return NarrowFarkas::Overflow { ops };
+        };
+        min_act = next_act;
+    }
+
+    NarrowFarkas::Done {
+        analysis: Some(finalize_farkas_analysis(
+            clause_ok,
+            min_act > final_rhs,
+            ctx.max_clause_len,
+            &lits,
+            support_columns,
+            validity_scope,
+        )),
+        ops,
+    }
+}
+
+fn extract_farkas_wide(
+    ctx: LearnContext<'_>,
+    active_position: objective::Position,
+    max_exp: i32,
+    ray: &session::FarkasRay,
+    branch_trail: &trail::BranchTrail,
+    clauses: &conflict::ConflictStore,
+    clock: &mut clock::DetClock,
+) -> Option<FarkasConflictAnalysis> {
+    let km = ctx.kernel_model;
+    let mut ops = 0_u64;
     let mut validity_scope = ctx.base_validity;
     let mut acc: BTreeMap<column::Id, BigInt> = BTreeMap::new();
     let mut rhs = BigInt::from(0_i64);
+
     for entry in &ray.entries {
         ops = ops.saturating_add(1);
-        let r = entry.multiplier.to_big_rational();
-        let int_mult = (&common_den / r.denom()) * r.numer();
-        if int_mult.is_zero() {
+        if entry.multiplier.numerator == 0 {
             continue;
         }
-        let neg_mult = -int_mult;
+        let shift = usize::try_from(max_exp - i32::from(entry.multiplier.exponent)).ok()?;
+        let neg_mult = -(BigInt::from(entry.multiplier.numerator) << shift);
 
-        let ok = match &entry.origin {
-            session::FarkasRowOrigin::LinearRow(slot) => {
-                if let Some(row_spec) = km.linear_rows().get(*slot)
-                    && let Some(row_val) = Some(row_origin_validity(
-                        row_spec.origin,
-                        ctx.base_validity,
-                        ctx.active_level,
-                    ))
-                    && let Some(joined) = join_validity(validity_scope, row_val, ctx.lineage)
-                {
-                    validity_scope = joined;
-                    let terms = km.linear_terms(*slot);
-                    ops = ops.saturating_add(u64::try_from(terms.len()).unwrap_or(1).max(1));
-                    accumulate_farkas_row(
-                        &mut acc,
-                        &mut rhs,
-                        &neg_mult,
-                        row_spec.range,
-                        terms.iter().map(|t| (t.column, t.coeff)),
-                    )
-                    .is_some()
-                } else {
-                    false
-                }
-            }
-            session::FarkasRowOrigin::CardinalityRow(slot) => {
-                if let Some(card_spec) = km.cardinalities().get(*slot)
-                    && let Some(joined) = join_validity(
-                        validity_scope,
-                        row_origin_validity(card_spec.origin, ctx.base_validity, ctx.active_level),
-                        ctx.lineage,
-                    )
-                {
-                    validity_scope = joined;
-                    let cols = km.cardinality_columns(*slot);
-                    ops = ops.saturating_add(u64::try_from(cols.len()).unwrap_or(1).max(1));
-                    accumulate_farkas_row(
-                        &mut acc,
-                        &mut rhs,
-                        &neg_mult,
-                        card_spec.sense.to_domain_range(card_spec.rhs),
-                        cols.iter().map(|&c| (c, 1_i64)),
-                    )
-                    .is_some()
-                } else {
-                    false
-                }
-            }
-            session::FarkasRowOrigin::GlobalCut { terms, range } => {
-                ops = ops.saturating_add(u64::try_from(terms.len()).unwrap_or(1).max(1));
-                accumulate_farkas_row(&mut acc, &mut rhs, &neg_mult, *range, terms.iter().copied())
-                    .is_some()
-            }
-            session::FarkasRowOrigin::NodeLocal { terms, range } => {
-                if let Some(joined) = join_validity(
-                    validity_scope,
-                    validity::Validity::below(ctx.node_id),
-                    ctx.lineage,
-                ) {
-                    validity_scope = joined;
-                    ops = ops.saturating_add(u64::try_from(terms.len()).unwrap_or(1).max(1));
-                    accumulate_farkas_row(
-                        &mut acc,
-                        &mut rhs,
-                        &neg_mult,
-                        *range,
-                        terms.iter().copied(),
-                    )
-                    .is_some()
-                } else {
-                    false
-                }
-            }
+        let Some((joined, range, terms, row_ops)) =
+            resolve_farkas_row(ctx, ctx.active_level, &entry.origin, validity_scope)
+        else {
+            clock.record(clock::CounterFamily::CorrectionWide, ops.max(1));
+            return None;
         };
+        validity_scope = joined;
+        ops = ops.saturating_add(row_ops);
+
+        let ok = match terms {
+            ResolvedRowTerms::Linear(slice) => accumulate_farkas_row(
+                &mut acc,
+                &mut rhs,
+                &neg_mult,
+                range,
+                slice.iter().map(|t| (t.column, t.coeff)),
+            ),
+            ResolvedRowTerms::Unit(cols) => accumulate_farkas_row(
+                &mut acc,
+                &mut rhs,
+                &neg_mult,
+                range,
+                cols.iter().map(|&c| (c, 1_i64)),
+            ),
+            ResolvedRowTerms::Pairs(pairs) => {
+                accumulate_farkas_row(&mut acc, &mut rhs, &neg_mult, range, pairs.iter().copied())
+            }
+        }
+        .is_some();
         if !ok {
             clock.record(clock::CounterFamily::CorrectionWide, ops.max(1));
             return None;
@@ -660,128 +1066,31 @@ fn extract_farkas_conflict(
     for (col, coeff) in &acc {
         ops = ops.saturating_add(1);
         let reduced = coeff / &g;
-        let Some(col_spec) = km.columns().get(col.slot()) else {
+        let Some(bound_val) = inspect_farkas_column_literal(
+            ctx,
+            active_position,
+            *col,
+            reduced.sign() == Sign::Plus,
+            branch_trail,
+            clauses,
+            (&mut validity_scope, &mut clause_ok, &mut lits),
+        ) else {
             clock.record(clock::CounterFamily::CorrectionWide, ops.max(1));
             return None;
-        };
-        let Some(cbox) = branch_trail.box_of(*col) else {
-            clock.record(clock::CounterFamily::CorrectionWide, ops.max(1));
-            return None;
-        };
-        let side_used = if reduced.sign() == Sign::Plus {
-            domain::Side::Lower
-        } else {
-            domain::Side::Upper
-        };
-        let bound_val = match side_used {
-            domain::Side::Lower => match cbox.lower.finite() {
-                Some(v) => v,
-                None => {
-                    clock.record(clock::CounterFamily::CorrectionWide, ops.max(1));
-                    return None;
-                }
-            },
-            domain::Side::Upper => match cbox.upper.finite() {
-                Some(v) => v,
-                None => {
-                    clock.record(clock::CounterFamily::CorrectionWide, ops.max(1));
-                    return None;
-                }
-            },
         };
         min_act += &reduced * BigInt::from(bound_val);
-
-        if branch_trail.origin_of(*col, side_used) != trail::BoxOrigin::Exact {
-            clause_ok = false;
-        }
-        match branch_trail.kernel().current_reason(*col, side_used) {
-            kernel_trail::TrailReason::Clause { id }
-                if clauses
-                    .clause_validity(id)
-                    .is_none_or(|v| v.region() != validity::Region::Global) =>
-            {
-                let Some(joined) = join_validity(
-                    validity_scope,
-                    validity::Validity::below(ctx.node_id),
-                    ctx.lineage,
-                ) else {
-                    clock.record(clock::CounterFamily::CorrectionWide, ops.max(1));
-                    return None;
-                };
-                validity_scope = joined;
-            }
-            kernel_trail::TrailReason::ObjectiveCutoff { .. } => {
-                let cutoff_val =
-                    objective::View::new(ctx.active_level, active_position).at_cutoff();
-                let Some(joined) = join_validity(validity_scope, cutoff_val, ctx.lineage) else {
-                    clock.record(clock::CounterFamily::CorrectionWide, ops.max(1));
-                    return None;
-                };
-                validity_scope = joined;
-            }
-            _ => {}
-        }
-        if branch_trail.is_sym_tainted(*col, side_used) {
-            let Some(joined) = join_validity(
-                validity_scope,
-                validity::Validity::below(ctx.node_id),
-                ctx.lineage,
-            ) else {
-                clock.record(clock::CounterFamily::CorrectionWide, ops.max(1));
-                return None;
-            };
-            validity_scope = joined;
-        }
-
-        let at_root = match side_used {
-            domain::Side::Lower => col_spec
-                .lower
-                .finite()
-                .is_some_and(|root_lo| bound_val <= root_lo),
-            domain::Side::Upper => col_spec
-                .upper
-                .finite()
-                .is_some_and(|root_hi| bound_val >= root_hi),
-        };
-        if clause_ok && !at_root {
-            let neg_lit = match side_used {
-                domain::Side::Lower => {
-                    let Some(prev) = bound_val.checked_sub(1) else {
-                        clock.record(clock::CounterFamily::CorrectionWide, ops.max(1));
-                        return None;
-                    };
-                    kernel_trail::Literal::upper(*col, prev)
-                }
-                domain::Side::Upper => {
-                    let Some(next) = bound_val.checked_add(1) else {
-                        clock.record(clock::CounterFamily::CorrectionWide, ops.max(1));
-                        return None;
-                    };
-                    kernel_trail::Literal::lower(*col, next)
-                }
-            };
-            lits.push(neg_lit);
-        }
     }
-
-    let initial_literals = if clause_ok && min_act > final_rhs && !lits.is_empty() {
-        let norm = kernel_trail::normalize_disjunction(&lits);
-        if !norm.is_empty() && norm.len() <= ctx.max_clause_len {
-            norm
-        } else {
-            Vec::new()
-        }
-    } else {
-        Vec::new()
-    };
 
     clock.record(clock::CounterFamily::CorrectionWide, ops.max(1));
 
-    Some(FarkasConflictAnalysis {
+    Some(finalize_farkas_analysis(
+        clause_ok,
+        min_act > final_rhs,
+        ctx.max_clause_len,
+        &lits,
         support_columns,
-        initial_literals,
-        validity: validity_scope,
-    })
+        validity_scope,
+    ))
 }
 
 fn row_origin_validity(
@@ -861,11 +1170,12 @@ fn floor_div_bigint(num: &BigInt, den: &BigInt) -> BigInt {
 mod tests {
     use milp_core::clock;
     use milp_core::domain;
-    use milp_core::problem::{builder, column, objective};
+    use milp_core::problem::{builder, column, constraint, objective};
     use milp_core::space::node as space_node;
 
     use crate::branch::{learn, trail};
     use crate::kernel::{conflict, model, structure, trail as kernel_trail};
+    use crate::lp_bridge::session;
     use crate::policy;
 
     #[test]
@@ -1115,5 +1425,142 @@ mod tests {
         assert!(f_pc.conflict_bumps.iter().any(|&(col, _)| col == a));
 
         let _ = column::Integrality::Integer;
+    }
+
+    #[test]
+    fn extract_farkas_narrow_matches_wide_across_exponent_and_overflow_ladder() {
+        let mut mb = builder::Builder::new();
+        let x0 = mb.add_binary().unwrap();
+        let x1 = mb.add_binary().unwrap();
+        let c0 = mb
+            .add_column(column::Column::bounded(2, 10, column::Integrality::Continuous).unwrap())
+            .unwrap();
+        // Cut 0: x0 + x1 + c0 >= 3 -> (when c0 >= 2, active; on backtrack we test x0 <= 0, x1 <= 0)
+        mb.add_linear_domain(
+            vec![(x0, 2), (x1, 1), (c0, 1)],
+            domain::Range::AtLeast(4),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .unwrap();
+        mb.add_linear_domain(
+            vec![(x0, 1), (x1, 3), (c0, -1)],
+            domain::Range::AtLeast(2),
+            constraint::Origin::Model(constraint::Tag::new(1)),
+        )
+        .unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x0, 1), (x1, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = mb.build().unwrap();
+        let km = model::Model::from_problem(&prob).unwrap();
+        let node_id = space_node::NodeId::new(0, 1);
+        let global = structure::global_validity();
+        let mut tr = trail::BranchTrail::from_model(&km, global);
+        let _ = tr
+            .push_decision(kernel_trail::Literal::upper(x0, 0), trail::BoxOrigin::Exact)
+            .unwrap();
+        let _ = tr
+            .push_decision(kernel_trail::Literal::upper(x1, 0), trail::BoxOrigin::Exact)
+            .unwrap();
+        let bundle =
+            crate::branch::state::ProblemBundle::unreduced(std::sync::Arc::new(prob)).unwrap();
+        let ctx = crate::branch::state::LevelContext::new(bundle, 0, None);
+        let node = crate::branch::store::StoredNode::root(node_id, 0);
+        let l_ctx = learn::build_learn_context(&ctx, &node, policy::MipPolicy::default());
+        let store = conflict::ConflictStore::with_limits(64, 16);
+
+        // Positive, negative, and continuous-cancellation cases: narrow matches wide bit-identically.
+        for (n0, e0, n1, e1) in [(3_i64, -2_i16, 2_i64, 1_i16), (1, 0, 1, 0), (3, 5, 2, 2)] {
+            let ray = session::FarkasRay {
+                entries: vec![
+                    session::FarkasRayEntry {
+                        origin: session::FarkasRowOrigin::LinearRow(0),
+                        multiplier: session::DyadicMultiplier {
+                            numerator: n0,
+                            exponent: e0,
+                        },
+                    },
+                    session::FarkasRayEntry {
+                        origin: session::FarkasRowOrigin::LinearRow(1),
+                        multiplier: session::DyadicMultiplier {
+                            numerator: n1,
+                            exponent: e1,
+                        },
+                    },
+                ],
+            };
+            let max_exp = i32::from(e0.max(e1));
+            let mut wide_clk =
+                clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+            let mut narrow_clk =
+                clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+            let wide = learn::extract_farkas_wide(
+                l_ctx,
+                objective::Position::Last,
+                max_exp,
+                &ray,
+                &tr,
+                &store,
+                &mut wide_clk,
+            )
+            .unwrap();
+            let narrow = learn::extract_farkas_conflict(
+                l_ctx,
+                objective::Position::Last,
+                &ray,
+                &tr,
+                &store,
+                &mut narrow_clk,
+            )
+            .unwrap();
+            assert_eq!(narrow.support_columns, wide.support_columns, "({e0},{e1})");
+            assert_eq!(
+                narrow.initial_literals, wide.initial_literals,
+                "({e0},{e1})"
+            );
+            assert_eq!(narrow.validity, wide.validity, "({e0},{e1})");
+            assert!(narrow_clk.family_count(clock::CounterFamily::Correction384) > 0);
+            assert_eq!(
+                narrow_clk.family_count(clock::CounterFamily::CorrectionWide),
+                0
+            );
+        }
+
+        // Large exponent spread (> 126) forces NarrowFarkas::Overflow -> wide fallback.
+        let overflow_ray = session::FarkasRay {
+            entries: vec![
+                session::FarkasRayEntry {
+                    origin: session::FarkasRowOrigin::LinearRow(0),
+                    multiplier: session::DyadicMultiplier {
+                        numerator: 1,
+                        exponent: 100,
+                    },
+                },
+                session::FarkasRayEntry {
+                    origin: session::FarkasRowOrigin::LinearRow(1),
+                    multiplier: session::DyadicMultiplier {
+                        numerator: 1,
+                        exponent: -40,
+                    },
+                },
+            ],
+        };
+        let mut overflow_clk =
+            clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let res = learn::extract_farkas_conflict(
+            l_ctx,
+            objective::Position::Last,
+            &overflow_ray,
+            &tr,
+            &store,
+            &mut overflow_clk,
+        )
+        .unwrap();
+        assert!(!res.initial_literals.is_empty());
+        assert!(overflow_clk.family_count(clock::CounterFamily::CorrectionWide) > 0);
     }
 }
