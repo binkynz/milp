@@ -85,14 +85,14 @@ pub enum Record {
         /// Optional linear/indicator/cardinality constraint witnessing the fix.
         witness: Option<problem::constraint::Id>,
     },
-    /// Column domain tightened (`new_lower..=new_upper`) without fixing yet.
+    /// Column domain tightened (`lower..=upper`, with `None` denoting an open infinity side) without fixing yet.
     BoundTightened {
         /// Original column identifier.
         column: problem::column::Id,
-        /// Updated lower bound.
-        lower: i64,
-        /// Updated upper bound.
-        upper: i64,
+        /// Updated finite lower bound (`None` when lower side remains open `-infinity`).
+        lower: Option<i64>,
+        /// Updated finite upper bound (`None` when upper side remains open `+infinity`).
+        upper: Option<i64>,
         /// Justification reason.
         fixing: Fixing,
     },

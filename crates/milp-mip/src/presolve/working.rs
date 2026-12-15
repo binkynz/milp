@@ -729,8 +729,8 @@ impl Working {
         } else {
             self.records.push(record::Record::BoundTightened {
                 column: problem::column::Id::new(slot),
-                lower: next_lo,
-                upper: next_hi,
+                lower: (!next_lo_open).then_some(next_lo),
+                upper: (!next_hi_open).then_some(next_hi),
                 fixing,
             });
         }

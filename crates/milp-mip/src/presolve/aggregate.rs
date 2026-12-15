@@ -58,6 +58,16 @@ pub fn substitute_equalities_with_policy(
     let initial_nnz = i128::try_from(ws.total_live_nnz()).unwrap_or(i128::MAX);
     let max_cum_fill = initial_nnz.saturating_mul(i128::from(fill_per_mille.get())) / 1_000;
     let mut progress = false;
+    let setup_ops = ws.rows.len().saturating_add(ws.boxes.len());
+    if setup_ops > 0 {
+        clock.record(
+            clock::CounterFamily::Setup,
+            u64::try_from(setup_ops.div_ceil(8)).unwrap_or(u64::MAX),
+        );
+    }
+    if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+        return Ok(false);
+    }
     let mut degrees = reduce::LiveDegreeMemo::new(ws.boxes.len());
     let mut row_span_cache = vec![None; ws.rows.len()];
     let mut ctx = RoundSweepCtx {
@@ -67,6 +77,7 @@ pub fn substitute_equalities_with_policy(
         degrees: &mut degrees,
         row_span_cache: &mut row_span_cache,
     };
+    let mut skip_batch = 0_usize;
 
     for r_idx in 0..ws.rows.len() {
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
@@ -75,19 +86,26 @@ pub fn substitute_equalities_with_policy(
         let Some(row_ref) = ws.rows.get(r_idx) else {
             continue;
         };
-        if !row_ref.live
-            || row_ref.guard == working::Guard::Protected
-            || row_ref.shadow_of_indicator.is_some()
-            || row_ref.terms.len() < 2
-        {
+        let is_eq = row_ref.live
+            && row_ref.guard != working::Guard::Protected
+            && row_ref.shadow_of_indicator.is_none()
+            && row_ref.terms.len() >= 2
+            && matches!((row_ref.lower, row_ref.upper), (Some(lo), Some(hi)) if lo == hi);
+        if !is_eq {
+            skip_batch = skip_batch.saturating_add(1);
+            if skip_batch >= 8 {
+                clock.record(clock::CounterFamily::Scan, 1);
+                skip_batch = 0;
+            }
             continue;
         }
-        let (Some(lo), Some(hi)) = (row_ref.lower, row_ref.upper) else {
+        if skip_batch > 0 {
+            clock.record(clock::CounterFamily::Scan, 1);
+            skip_batch = 0;
+        }
+        let Some(lo) = row_ref.lower else {
             continue;
         };
-        if lo != hi {
-            continue;
-        }
         let terms = row_ref.terms.clone();
         let orig_id = row_ref.orig_id;
         clock.record(
@@ -156,6 +174,9 @@ pub fn substitute_equalities_with_policy(
             }
             invalidate_span_cache(ctx.row_span_cache, &rewritten_rows);
         }
+    }
+    if skip_batch > 0 {
+        clock.record(clock::CounterFamily::Scan, 1);
     }
 
     if !clock::CancelToken::any_cancelled(cancel) && !clock.is_frame_expired() {
@@ -947,5 +968,49 @@ mod tests {
         let rep = replay::verify_replay(&prob, &ws.records, Some(&contradiction), &mut rclk)
             .expect("replay");
         assert!(rep.contradiction_confirmed);
+    }
+
+    #[test]
+    fn substitute_equalities_meters_skipped_rows_and_expires_tiny_frame() {
+        let mut b = problem::builder::Builder::new();
+        let x0 = b.add_binary().expect("x0");
+        let x1 = b.add_binary().expect("x1");
+        for i in 0..80_u32 {
+            // Inequalities are skipped by equality substitution yet must charge `DetClock`.
+            b.add_linear_domain(vec![(x0, 1), (x1, 1)], domain::Range::AtMost(2), origin(i))
+                .expect("ineq");
+        }
+        b.objective(vec![(x0, 1), (x1, 1)]).expect("obj");
+        let prob = b.build().expect("prob");
+
+        let mut clk = test_clock();
+        let mut ws = working::Working::from_problem(&prob, None, &mut clk).expect("ws");
+        let before = clk.spent_sub_ticks();
+        let progressed = super::substitute_equalities_with_policy(
+            &mut ws,
+            space::Acceptance::Every,
+            policy::PerMille::const_clamped(500),
+            policy::PositiveU64::const_new(1_000_000),
+            None,
+            &mut clk,
+        )
+        .expect("aggregate");
+        assert!(!progressed);
+        assert!(clk.spent_sub_ticks() > before);
+
+        let mut clk_tiny = test_clock();
+        let mut ws_tiny = working::Working::from_problem(&prob, None, &mut clk_tiny).expect("ws2");
+        let mut frame = clk_tiny.push_frame_sub_ticks(1);
+        let progressed_tiny = super::substitute_equalities_with_policy(
+            &mut ws_tiny,
+            space::Acceptance::Every,
+            policy::PerMille::const_clamped(500),
+            policy::PositiveU64::const_new(1_000_000),
+            None,
+            frame.clock_mut(),
+        )
+        .expect("aggregate_tiny");
+        assert!(!progressed_tiny);
+        assert!(frame.is_expired());
     }
 }

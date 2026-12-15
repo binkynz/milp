@@ -549,6 +549,15 @@ fn simplify_spans_and_dual_locks(
         if !ind.live {
             continue;
         }
+        if let Some(lit_val) = ws.fixed_value(ind.literal) {
+            clock.record(
+                clock::CounterFamily::Propagation,
+                u64::try_from(ind.terms.len().saturating_add(1)).unwrap_or(u64::MAX),
+            );
+            progress |=
+                apply_fixed_trigger_indicator(ws, i_idx, lit_val, working::RecordLog::Emit)?;
+            continue;
+        }
         let Some(span) = math::Span::over(&ind.terms, &ws.boxes, &ws.opens) else {
             continue;
         };
@@ -679,6 +688,7 @@ pub(super) fn try_drop_non_binding_indicator_side(
     };
     if !ind.live
         || !matches!(ind.mode, problem::constraint::IndicatorMode::If)
+        || ws.fixed_value(ind.literal).is_some()
         || ind.lower.is_none()
         || ind.upper.is_none()
     {

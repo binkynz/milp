@@ -285,7 +285,7 @@ fn feasible_both_branch_tightening_harvested_and_checked() {
                 column,
                 upper,
                 ..
-            } if *column == x && *upper <= 9
+            } if *column == x && upper.is_some_and(|u| u <= 9)
         )
     });
     assert!(
@@ -1698,14 +1698,14 @@ fn replay_synchronizes_probing_aggregation_column_merges_and_empty_contradiction
     let recs2 = vec![
         presolve::record::Record::BoundTightened {
             column: c0,
-            lower: 0,
-            upper: 1,
+            lower: Some(0),
+            upper: Some(1),
             fixing: presolve::record::Fixing::Probed,
         },
         presolve::record::Record::BoundTightened {
             column: c1,
-            lower: 0,
-            upper: 1,
+            lower: Some(0),
+            upper: Some(1),
             fixing: presolve::record::Fixing::Probed,
         },
         presolve::record::Record::ColumnsMerged {
@@ -4519,20 +4519,26 @@ fn replay_enforces_structural_guards_and_open_bound_limits() {
         for bad_rec in [
             presolve::record::Record::BoundTightened {
                 column: x_free,
-                lower: domain::BOUND_LIMIT + 10,
-                upper: 5,
+                lower: Some(domain::BOUND_LIMIT + 10),
+                upper: Some(5),
                 fixing: presolve::record::Fixing::Activity,
             },
             presolve::record::Record::BoundTightened {
                 column: x_free,
-                lower: -domain::BOUND_LIMIT - 10,
-                upper: 5,
+                lower: Some(-domain::BOUND_LIMIT - 10),
+                upper: Some(5),
                 fixing: presolve::record::Fixing::Activity,
             },
             presolve::record::Record::BoundTightened {
                 column: x_free,
-                lower: 10,
-                upper: 5,
+                lower: Some(10),
+                upper: Some(5),
+                fixing: presolve::record::Fixing::Activity,
+            },
+            presolve::record::Record::BoundTightened {
+                column: x_free,
+                lower: None,
+                upper: None,
                 fixing: presolve::record::Fixing::Activity,
             },
             presolve::record::Record::ColumnFixed {
@@ -5359,4 +5365,254 @@ fn big_m_shadow_does_not_absorb_parallel_promoted_row_and_replays_cleanly() {
         check::check_problem(&prob, &inc_on.point.values, check::CheckMode::Integral).unwrap();
     assert_eq!(rank_off, rank_on);
     assert_eq!(inc_on.point.objective.to_string(), "-17");
+}
+
+#[test]
+fn half_open_bound_tightened_then_bound_substituted_and_coeff_tightened_replays_cleanly() {
+    // `s` is half-open `[0, +oo)`. `y = 1` tightens `s` via `s + y >= 2` -> `BoundTightened`
+    // (preserving `upper: None`), then `s + 3*z + x1 + x2 = 5` undergoes `BoundSubstituted`
+    // -> `3*z + x1 + x2 <= 4`, and `CoefficientTightened` shrinks `z`'s coeff from `3` to `1`.
+    let mut b = problem::builder::Builder::new();
+    let s = b
+        .add_column(
+            problem::column::Column::sided(
+                problem::column::Side::Finite(0),
+                problem::column::Side::Free,
+                problem::column::Integrality::Continuous,
+            )
+            .expect("s_col"),
+        )
+        .expect("s");
+    let y = b.add_binary().expect("y");
+    let z = b.add_binary().expect("z");
+    let x1 = b.add_binary().expect("x1");
+    let x2 = b.add_binary().expect("x2");
+    let w = b
+        .add_column(
+            problem::column::Column::sided(
+                problem::column::Side::Finite(0),
+                problem::column::Side::Free,
+                problem::column::Integrality::Integer,
+            )
+            .expect("w_col"),
+        )
+        .expect("w");
+
+    b.add_linear_domain(
+        vec![(y, 1)],
+        domain::Range::AtLeast(1),
+        model_origin(94_001),
+    )
+    .expect("r_y");
+    let r_tight = b
+        .add_linear_domain(
+            vec![(s, 1), (y, 1)],
+            domain::Range::AtLeast(2),
+            model_origin(94_002),
+        )
+        .expect("r_tight");
+    let r_eq = b
+        .add_linear_domain(
+            vec![(s, 1), (z, 3), (x1, 1), (x2, 1), (w, -2)],
+            domain::Range::Equal(5),
+            model_origin(94_003),
+        )
+        .expect("r_eq");
+    // Couple `z, x1, x2, w` so none are dual-fixed or substituted away before coeff tightening.
+    b.add_linear_domain(
+        vec![(z, 1), (x1, 1)],
+        domain::Range::AtLeast(1),
+        model_origin(94_004),
+    )
+    .expect("r_c1");
+    b.add_linear_domain(
+        vec![(z, 1), (x2, 1)],
+        domain::Range::AtLeast(1),
+        model_origin(94_005),
+    )
+    .expect("r_c2");
+    b.add_linear_domain(
+        vec![(x1, 1), (x2, 1)],
+        domain::Range::AtLeast(1),
+        model_origin(94_006),
+    )
+    .expect("r_c3");
+    b.add_linear_domain(
+        vec![(w, 1), (x1, 1)],
+        domain::Range::AtLeast(1),
+        model_origin(94_007),
+    )
+    .expect("r_c4");
+    b.objective(vec![(y, 1), (z, 1), (x1, 1), (x2, 1), (w, 1)])
+        .expect("obj");
+    let prob = b.build().expect("prob");
+
+    let mut clk = test_clock();
+    let out = presolve::Presolve::run(
+        &prob,
+        policy::PresolvePolicy::default(),
+        space::Acceptance::Every,
+        None,
+        None,
+        &mut clk,
+    )
+    .expect("presolve");
+    let presolve::record::Outcome::Reduced(red) = out else {
+        panic!("expected Reduced");
+    };
+
+    let bound_tight_pos = red
+        .records
+        .iter()
+        .position(|r| {
+            matches!(
+                r,
+                presolve::record::Record::BoundTightened {
+                    column,
+                    lower: Some(1),
+                    upper: None,
+                    ..
+                } if *column == s
+            )
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "expected open-upper BoundTightened on s near {r_tight:?}: {:?}",
+                red.records
+            )
+        });
+    let bound_subst_pos = red
+        .records
+        .iter()
+        .position(|r| {
+            matches!(
+                r,
+                presolve::record::Record::BoundSubstituted { column, row }
+                    if *column == s && *row == r_eq
+            )
+        })
+        .unwrap_or_else(|| panic!("expected BoundSubstituted on s: {:?}", red.records));
+    let coeff_tight_pos = red
+        .records
+        .iter()
+        .position(|r| {
+            matches!(
+                r,
+                presolve::record::Record::CoefficientTightened { row, column, .. }
+                    if *row == r_eq && *column == z
+            )
+        })
+        .unwrap_or_else(|| panic!("expected CoefficientTightened on r_eq: {:?}", red.records));
+
+    assert!(bound_tight_pos < bound_subst_pos);
+    assert!(bound_subst_pos < coeff_tight_pos);
+
+    let mut rclk = test_clock();
+    let rep = presolve::replay::verify_replay(&prob, &red.records, None, &mut rclk)
+        .expect("verify_replay must preserve half-open upper bound across BoundTightened");
+    assert_eq!(rep.records_checked, red.records.len());
+}
+
+#[test]
+fn simplify_spans_fixed_trigger_with_two_sided_if_indicator_replays_cleanly() {
+    // `ind0` (`z == 1 <= x0 >= 0`, `x0 in [0, 5]`) fixes `z = 1` inside
+    // `simplify_spans_and_dual_locks`. `ind1` shares trigger `z` and is a two-sided `If`
+    // indicator `z == 1 => 1 <= x1 + x2 <= 6` where `x1 in [2, 5], x2 in [0, 4]` makes
+    // the lower side non-binding (`2 >= 1`) while the upper side (`<= 6`) remains binding.
+    let mut b = problem::builder::Builder::new();
+    let z = b.add_binary().expect("z");
+    let x0 = b.add_integer(0, 5).expect("x0");
+    let x1 = b.add_integer(2, 5).expect("x1");
+    let x2 = b.add_integer(0, 4).expect("x2");
+
+    let r_ind0 = b
+        .add_indicator_domain(
+            z,
+            problem::constraint::ActiveOn::One,
+            problem::constraint::IndicatorMode::OnlyIf,
+            vec![(x0, 1)],
+            domain::Range::AtLeast(0),
+            model_origin(94_101),
+        )
+        .expect("ind0");
+    let r_ind1 = b
+        .add_indicator_domain(
+            z,
+            problem::constraint::ActiveOn::One,
+            problem::constraint::IndicatorMode::If,
+            vec![(x1, 1), (x2, 1)],
+            domain::Range::between(1, 6).expect("between"),
+            model_origin(94_102),
+        )
+        .expect("ind1");
+    // Couple variables so nothing is fixed or retired before `simplify_spans_and_dual_locks`.
+    b.add_linear_domain(
+        vec![(x0, 1), (x1, 1)],
+        domain::Range::AtLeast(4),
+        model_origin(94_103),
+    )
+    .expect("r_c1");
+    b.add_linear_domain(
+        vec![(x0, 1), (x2, 1)],
+        domain::Range::AtLeast(2),
+        model_origin(94_104),
+    )
+    .expect("r_c2");
+    b.objective(vec![(z, 1), (x0, 1), (x1, 1), (x2, 1)])
+        .expect("obj");
+    let prob = b.build().expect("prob");
+
+    let mut clk = test_clock();
+    let out = presolve::Presolve::run(
+        &prob,
+        policy::PresolvePolicy::default(),
+        space::Acceptance::Every,
+        None,
+        None,
+        &mut clk,
+    )
+    .expect("presolve");
+    let presolve::record::Outcome::Reduced(red) = out else {
+        panic!("expected Reduced");
+    };
+    let z_fix_pos = red
+        .records
+        .iter()
+        .position(|r| {
+            matches!(
+                r,
+                presolve::record::Record::ColumnFixed {
+                    column,
+                    value: 1,
+                    fixing: presolve::record::Fixing::IndicatorOrCardinality,
+                    witness: Some(w),
+                } if *column == z && *w == r_ind0
+            )
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "expected ind0 to fix z = 1 in simplify_spans_and_dual_locks: {:?}",
+                red.records
+            )
+        });
+    assert!(red.records.iter().any(|r| matches!(
+        r,
+        presolve::record::Record::IndicatorReduced { constraint } if *constraint == r_ind0
+    )));
+    let ind1_pos = red
+        .records
+        .iter()
+        .position(|r| {
+            matches!(
+                r,
+                presolve::record::Record::IndicatorReduced { constraint } if *constraint == r_ind1
+            )
+        })
+        .unwrap_or_else(|| panic!("expected IndicatorReduced for ind1: {:?}", red.records));
+    assert!(z_fix_pos < ind1_pos);
+
+    let mut rclk = test_clock();
+    let rep = presolve::replay::verify_replay(&prob, &red.records, None, &mut rclk)
+        .expect("verify_replay must cleanly replay shared-trigger ind0->ind1");
+    assert_eq!(rep.records_checked, red.records.len());
 }

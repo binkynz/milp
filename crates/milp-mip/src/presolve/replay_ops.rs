@@ -679,6 +679,37 @@ pub(super) fn replay_bound_substituted_at_row(
     Err(replay::ReplayError::InvalidRecord { index: idx })
 }
 
+fn open_linear_row_profile(
+    ws: &working::Working,
+    col_idx: usize,
+    col_slot: u32,
+) -> Option<Vec<(usize, i64)>> {
+    let inc = ws.row_inc.get(col_idx)?;
+    let mut profile = Vec::new();
+    for &r_idx in inc {
+        let Some(row) = ws.rows.get(r_idx) else {
+            continue;
+        };
+        if !row.live {
+            continue;
+        }
+        let coeff = reduce::row_coeff(&row.terms, col_slot);
+        if coeff == 0 {
+            continue;
+        }
+        if row.guard == working::Guard::Protected || row.shadow_of_indicator.is_some() {
+            return None;
+        }
+        profile.push((r_idx, coeff));
+    }
+    if profile.is_empty() {
+        return None;
+    }
+    profile.sort_unstable();
+    profile.dedup();
+    Some(profile)
+}
+
 pub(super) fn replay_columns_merged(
     ws: &mut working::Working,
     into: problem::column::Id,
@@ -690,7 +721,7 @@ pub(super) fn replay_columns_merged(
     if into_idx == abs_idx {
         return Err(replay::ReplayError::InvalidRecord { index: idx });
     }
-    let Ok(abs_slot) = u32::try_from(abs_idx) else {
+    let (Ok(into_slot), Ok(abs_slot)) = (u32::try_from(into_idx), u32::try_from(abs_idx)) else {
         return Err(replay::ReplayError::InvalidRecord { index: idx });
     };
     for col_idx in [into_idx, abs_idx] {
@@ -698,15 +729,38 @@ pub(super) fn replay_columns_merged(
             return Err(replay::ReplayError::InvalidRecord { index: idx });
         }
     }
-    let (Some(&b_into), Some(&o_into), Some(&b_abs), Some(&o_abs)) = (
+    let (Some(&b_into), Some(&o_into), Some(&k_into), Some(&b_abs), Some(&o_abs), Some(&k_abs)) = (
         ws.boxes.get(into_idx),
         ws.opens.get(into_idx),
+        ws.kinds.get(into_idx),
         ws.boxes.get(abs_idx),
         ws.opens.get(abs_idx),
+        ws.kinds.get(abs_idx),
     ) else {
         return Err(replay::ReplayError::InvalidRecord { index: idx });
     };
-    if !o_into.both_bounded() || !o_abs.both_bounded() {
+    if !o_into.both_bounded()
+        || !o_abs.both_bounded()
+        || b_into.lower() >= b_into.upper()
+        || b_abs.lower() >= b_abs.upper()
+        || k_into != k_abs
+    {
+        return Err(replay::ReplayError::InvalidRecord { index: idx });
+    }
+    let same_objectives = ws.objectives.iter().all(|obj| {
+        obj.terms.get(&into_slot).copied().unwrap_or(0)
+            == obj.terms.get(&abs_slot).copied().unwrap_or(0)
+    });
+    if !same_objectives {
+        return Err(replay::ReplayError::InvalidRecord { index: idx });
+    }
+    let (Some(into_prof), Some(abs_prof)) = (
+        open_linear_row_profile(ws, into_idx, into_slot),
+        open_linear_row_profile(ws, abs_idx, abs_slot),
+    ) else {
+        return Err(replay::ReplayError::InvalidRecord { index: idx });
+    };
+    if into_prof != abs_prof {
         return Err(replay::ReplayError::InvalidRecord { index: idx });
     }
     let (Some(nlo), Some(nhi)) = (

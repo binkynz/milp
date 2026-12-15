@@ -198,6 +198,9 @@ fn run_marginal_singletons(
     clock: &mut clock::DetClock,
 ) -> Result<bool, record::Contradiction> {
     let live_degrees = count_live_degrees(ws, clock);
+    if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+        return Ok(false);
+    }
     let mut is_merged_head = vec![false; ws.boxes.len()];
     for merge in &ws.merges {
         if let Some(flag) = is_merged_head.get_mut(merge.rep as usize) {
@@ -217,6 +220,7 @@ fn run_marginal_singletons(
     let row_count = ws.rows.len();
     let mut terms: Vec<(u32, i64)> = Vec::new();
     let mut progress = false;
+    let mut skip_batch = 0_usize;
 
     for row_idx in 0..row_count {
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
@@ -231,8 +235,21 @@ fn run_marginal_singletons(
             || row.terms.len() < 2
             || (row.upper.is_none() && row.lower.is_none())
         {
+            skip_batch = skip_batch.saturating_add(1);
+            if skip_batch >= 8 {
+                clock.record(clock::CounterFamily::Detection, 1);
+                skip_batch = 0;
+            }
             continue;
         }
+        if skip_batch > 0 {
+            clock.record(clock::CounterFamily::Detection, 1);
+            skip_batch = 0;
+        }
+        clock.record(
+            clock::CounterFamily::Detection,
+            u64::try_from(row.terms.len().div_ceil(8).max(1)).unwrap_or(1),
+        );
         let mut has_singleton = false;
         let mut has_coupled = false;
         for &(col_slot, coeff) in &row.terms {
@@ -252,7 +269,7 @@ fn run_marginal_singletons(
         }
         clock.record(
             clock::CounterFamily::Detection,
-            u64::try_from(row.terms.len().div_ceil(4).max(1)).unwrap_or(1),
+            u64::try_from(row.terms.len().div_ceil(8).max(1)).unwrap_or(1),
         );
 
         terms.clear();
@@ -266,6 +283,9 @@ fn run_marginal_singletons(
         if let Some(rhs) = lower {
             progress |= fix_marginal_side(ws, &ctx, &terms, MarginalRowSide::Lower, rhs)?;
         }
+    }
+    if skip_batch > 0 {
+        clock.record(clock::CounterFamily::Detection, 1);
     }
 
     Ok(progress)
@@ -716,4 +736,52 @@ fn fix_marginal_side(
     }
 
     Ok(progress)
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::{clock, domain, problem};
+
+    use crate::presolve::working;
+
+    #[test]
+    fn run_marginal_singletons_meters_non_qualifying_rows_and_expires_tiny_frame() {
+        let tag = |i| problem::constraint::Origin::Model(problem::constraint::Tag::new(i));
+        let mut b = problem::builder::Builder::new();
+        let x: Vec<_> = (0..16).map(|_| b.add_binary().expect("bin")).collect();
+        // Every variable has degree >= 2 across these 32 rows, so all rows fail `has_singleton`
+        // after scanning every term.
+        for r in 0..32_u32 {
+            let terms: Vec<_> = x.iter().map(|&c| (c, 1)).collect();
+            b.add_linear_domain(terms, domain::Range::AtMost(10), tag(r))
+                .expect("row");
+        }
+        b.objective(x.iter().map(|&c| (c, 1)).collect())
+            .expect("obj");
+        let prob = b.build().expect("prob");
+
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let mut ws = working::Working::from_problem(&prob, None, &mut clk).expect("ws");
+        let mut deg_clk =
+            clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let _ = super::count_live_degrees(&ws, &mut deg_clk);
+        let degree_only_sub = deg_clk.spent_sub_ticks();
+        let before = clk.spent_sub_ticks();
+        let progressed = super::run_marginal_singletons(&mut ws, &prob, None, &mut clk)
+            .expect("run_marginal_singletons");
+        assert!(!progressed);
+        let after = clk.spent_sub_ticks();
+        assert!(after.saturating_sub(before) > degree_only_sub);
+
+        // Tiny frame above degree setup expires cleanly inside the non-qualifying row scan.
+        let mut clk_tiny =
+            clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let mut ws_tiny = working::Working::from_problem(&prob, None, &mut clk_tiny).expect("ws2");
+        let mut frame = clk_tiny.push_frame_sub_ticks(degree_only_sub.saturating_add(1));
+        let progressed_tiny =
+            super::run_marginal_singletons(&mut ws_tiny, &prob, None, frame.clock_mut())
+                .expect("run_marginal_singletons_tiny");
+        assert!(!progressed_tiny);
+        assert!(frame.is_expired());
+    }
 }

@@ -100,17 +100,29 @@ pub fn verify_replay(
                 fixing,
             } => {
                 let slot = parse_admitted_column_slot(&ws, *column, idx)?;
-                if !domain::Bounds::admits(i128::from(*lower))
-                    || !domain::Bounds::admits(i128::from(*upper))
-                    || *lower > *upper
+                if lower.is_none() && upper.is_none() {
+                    return Err(ReplayError::InvalidRecord { index: idx });
+                }
+                if lower.is_some_and(|lo| !domain::Bounds::admits(i128::from(lo)))
+                    || upper.is_some_and(|hi| !domain::Bounds::admits(i128::from(hi)))
                 {
                     return Err(ReplayError::InvalidRecord { index: idx });
                 }
-                if ws.tighten_bound(slot, domain::Side::Lower, *lower, *fixing, None)
-                    == working::BoundUpdate::Infeasible
-                    || ws.tighten_bound(slot, domain::Side::Upper, *upper, *fixing, None)
-                        == working::BoundUpdate::Infeasible
+                if let (Some(lo), Some(hi)) = (*lower, *upper)
+                    && lo > hi
                 {
+                    return Err(ReplayError::InvalidRecord { index: idx });
+                }
+                let lo_infeasible = lower.is_some_and(|lo| {
+                    ws.tighten_bound(slot, domain::Side::Lower, lo, *fixing, None)
+                        == working::BoundUpdate::Infeasible
+                });
+                let hi_infeasible = !lo_infeasible
+                    && upper.is_some_and(|hi| {
+                        ws.tighten_bound(slot, domain::Side::Upper, hi, *fixing, None)
+                            == working::BoundUpdate::Infeasible
+                    });
+                if lo_infeasible || hi_infeasible {
                     if let Some(c) = contradiction {
                         return Ok(ReplayReport {
                             records_checked: idx.saturating_add(1),
@@ -142,6 +154,8 @@ pub fn verify_replay(
                 if slot == rep_slot
                     || !ws.is_binary(rep_slot)
                     || *at_zero == *at_one
+                    || !domain::Bounds::admits(i128::from(*at_zero))
+                    || !domain::Bounds::admits(i128::from(*at_one))
                     || !replay_ops::is_open_pivot_column(&ws, slot as usize)
                 {
                     return Err(ReplayError::InvalidRecord { index: idx });
@@ -1160,6 +1174,8 @@ mod tests {
             )
             .expect("y0");
         let y1 = b2.add_integer(0, 2).expect("y1");
+        b2.add_linear_domain(vec![(y0, 1), (y1, 1)], domain::Range::AtMost(5), origin(61))
+            .expect("row2");
         b2.objective(vec![(y0, 1), (y1, 1)]).expect("obj2");
         let p2 = b2.build().expect("p2");
 
@@ -1181,6 +1197,8 @@ mod tests {
         let mut b3 = problem::builder::Builder::new();
         let z0 = b3.add_integer(0, domain::BOUND_LIMIT).expect("z0");
         let z1 = b3.add_integer(0, 1).expect("z1");
+        b3.add_linear_domain(vec![(z0, 1), (z1, 1)], domain::Range::AtMost(5), origin(62))
+            .expect("row3");
         b3.objective(vec![(z0, 1), (z1, 1)]).expect("obj3");
         let p3 = b3.build().expect("p3");
 
@@ -1197,5 +1215,169 @@ mod tests {
             ),
             Err(super::ReplayError::InvalidRecord { index: 0 })
         ));
+    }
+
+    #[test]
+    fn columns_merged_validates_kind_bounds_objectives_and_row_profiles_and_probing_checks_bounds()
+    {
+        // 1. Mismatched integrality rejected.
+        {
+            let mut b = problem::builder::Builder::new();
+            let c0 = b.add_integer(0, 3).expect("c0");
+            let c1 = b.add_continuous(0, 3).expect("c1");
+            b.add_linear_domain(vec![(c0, 1), (c1, 1)], domain::Range::AtMost(5), origin(70))
+                .expect("r");
+            b.objective(vec![(c0, 1), (c1, 1)]).expect("obj");
+            let prob = b.build().expect("prob");
+            let mut clk = test_clock();
+            assert!(matches!(
+                super::verify_replay(
+                    &prob,
+                    &[record::Record::ColumnsMerged {
+                        into: c0,
+                        absorbed: c1,
+                    }],
+                    None,
+                    &mut clk,
+                ),
+                Err(super::ReplayError::InvalidRecord { index: 0 })
+            ));
+        }
+
+        // 2. Fixed column rejected.
+        {
+            let mut b = problem::builder::Builder::new();
+            let c0 = b.add_integer(2, 2).expect("c0");
+            let c1 = b.add_integer(0, 3).expect("c1");
+            b.add_linear_domain(vec![(c0, 1), (c1, 1)], domain::Range::AtMost(5), origin(71))
+                .expect("r");
+            b.objective(vec![(c0, 1), (c1, 1)]).expect("obj");
+            let prob = b.build().expect("prob");
+            let mut clk = test_clock();
+            assert!(matches!(
+                super::verify_replay(
+                    &prob,
+                    &[record::Record::ColumnsMerged {
+                        into: c0,
+                        absorbed: c1,
+                    }],
+                    None,
+                    &mut clk,
+                ),
+                Err(super::ReplayError::InvalidRecord { index: 0 })
+            ));
+        }
+
+        // 3. Mismatched objective coefficient rejected.
+        {
+            let mut b = problem::builder::Builder::new();
+            let c0 = b.add_integer(0, 3).expect("c0");
+            let c1 = b.add_integer(0, 3).expect("c1");
+            b.add_linear_domain(vec![(c0, 1), (c1, 1)], domain::Range::AtMost(5), origin(72))
+                .expect("r");
+            b.objective(vec![(c0, 1), (c1, 2)]).expect("obj");
+            let prob = b.build().expect("prob");
+            let mut clk = test_clock();
+            assert!(matches!(
+                super::verify_replay(
+                    &prob,
+                    &[record::Record::ColumnsMerged {
+                        into: c0,
+                        absorbed: c1,
+                    }],
+                    None,
+                    &mut clk,
+                ),
+                Err(super::ReplayError::InvalidRecord { index: 0 })
+            ));
+        }
+
+        // 4. Mismatched or empty open linear row profiles rejected.
+        for with_mismatched_row in [false, true] {
+            let mut b = problem::builder::Builder::new();
+            let c0 = b.add_integer(0, 3).expect("c0");
+            let c1 = b.add_integer(0, 3).expect("c1");
+            if with_mismatched_row {
+                b.add_linear_domain(vec![(c0, 1), (c1, 2)], domain::Range::AtMost(5), origin(73))
+                    .expect("r");
+            }
+            b.objective(vec![(c0, 1), (c1, 1)]).expect("obj");
+            let prob = b.build().expect("prob");
+            let mut clk = test_clock();
+            assert!(matches!(
+                super::verify_replay(
+                    &prob,
+                    &[record::Record::ColumnsMerged {
+                        into: c0,
+                        absorbed: c1,
+                    }],
+                    None,
+                    &mut clk,
+                ),
+                Err(super::ReplayError::InvalidRecord { index: 0 })
+            ));
+        }
+
+        // 5. Incident Protected row or shadow_of_indicator row rejected without mutating workspace.
+        for use_shadow in [false, true] {
+            let mut b = problem::builder::Builder::new();
+            let c0 = b.add_integer(0, 3).expect("c0");
+            let c1 = b.add_integer(0, 3).expect("c1");
+            b.add_linear_domain(vec![(c0, 1), (c1, 1)], domain::Range::AtMost(5), origin(74))
+                .expect("r");
+            b.objective(vec![(c0, 1), (c1, 1)]).expect("obj");
+            let prob = b.build().expect("prob");
+            let mut clk = test_clock();
+            let mut ws = super::working::Working::from_problem(&prob, None, &mut clk).expect("ws");
+            if let Some(row) = ws.rows.get_mut(0) {
+                if use_shadow {
+                    row.shadow_of_indicator = Some(0);
+                } else {
+                    row.guard = super::working::Guard::Protected;
+                }
+            }
+            assert!(matches!(
+                super::replay_ops::replay_columns_merged(&mut ws, c0, c1, 0),
+                Err(super::ReplayError::InvalidRecord { index: 0 })
+            ));
+            assert_eq!(ws.eliminated.get(c1.slot()).copied(), Some(false));
+        }
+
+        // 6. ProbingAggregated rejects out-of-range `at_zero` / `at_one`.
+        {
+            let mut b = problem::builder::Builder::new();
+            let z = b.add_binary().expect("z");
+            let x = b
+                .add_column(
+                    problem::column::Column::sided(
+                        problem::column::Side::Free,
+                        problem::column::Side::Free,
+                        problem::column::Integrality::Integer,
+                    )
+                    .expect("x_col"),
+                )
+                .expect("x");
+            b.add_linear_domain(vec![(x, 1), (z, -2)], domain::Range::Equal(1), origin(75))
+                .expect("r");
+            b.objective(vec![(x, 1), (z, 1)]).expect("obj");
+            let prob = b.build().expect("prob");
+            for (at_zero, at_one) in [(domain::BOUND_LIMIT + 1, 0), (0, -domain::BOUND_LIMIT - 1)] {
+                let mut clk = test_clock();
+                assert!(matches!(
+                    super::verify_replay(
+                        &prob,
+                        &[record::Record::ProbingAggregated {
+                            column: x,
+                            binary: z,
+                            at_zero,
+                            at_one,
+                        }],
+                        None,
+                        &mut clk,
+                    ),
+                    Err(super::ReplayError::InvalidRecord { index: 0 })
+                ));
+            }
+        }
     }
 }
