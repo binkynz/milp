@@ -8,6 +8,9 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Changed
 
+- **2-level hierarchical 64-ary bitsets for sparse simplex factor solves & vector sorting (`milp-simplex`):**
+  - Added `bitmap::HierBitmap` (`O(N / 4096)` summary words), upgrading `factor::route::Reach::sort` and large `Queue` walks (`active_len >= 1024`) to skip empty 4,096-slot intervals.
+  - Added summary-accelerated scatter-drain sorting in `sparse::scattered::Scattered::{sort_listed, tidy}` across large sparse vectors while preserving identical output order and `DetClock` work accounting.
 - **Zero-allocation fused limb Lehmer GCD & sparse exact LP dual verification (`milp-exact`, `milp`):**
   - Replaced per-step `BigUint` allocations in `milp_exact::rational` Lehmer GCD with a reusable `GcdScratch` 64-bit limb workspace (`fused_sub_mul_limbs`, in-place trailing-zero stripping, and binary Stein `gcd_u128`), wired `integer::gcd_bigint` to Lehmer GCD, and added `Rational::from_bigint_parts_with_scratch` in `milp_exact::number`.
   - Updated `lp::verify_exact::{verify_primals_big, verify_duals_big}` in `milp` to reuse `GcdScratch`, accumulate `A^T y` sparsely without upfront `c * y_den` multiplications, and emit exact integer reduced costs `c_j` directly on unperturbed columns (`at_y == 0`) or zero numerators without invoking `BigInt` GCD.

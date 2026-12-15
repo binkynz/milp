@@ -1,6 +1,6 @@
 //! Scattered vectors with pattern tracking.
 //!
-//! Members held as a bitmap; a tracked pattern is put in slot order by a pass over its members' words, an untracked one is rebuilt by a scan of the values, and `tidy_dense` keeps a bitmap-free sorted index (`Index::Listed`) below 3/4 density or switches to a branchless count-only dense scan (`Index::Lost`) via sampled dense detection, 8-slot bitmask tidying, and zero-sweep `mark_zeroed`.
+//! Members held as a bitmap; a tracked pattern is put in slot order by a pass over its members' words or via a 2-level `O(N / 4096)` summary bitset when sparse over large dimensions, an untracked one is rebuilt by a scan of the values, and `tidy_dense` keeps a bitmap-free sorted index (`Index::Listed`) below 3/4 density or switches to a branchless count-only dense scan (`Index::Lost`) via sampled dense detection, 8-slot bitmask tidying, and zero-sweep `mark_zeroed`.
 //!
 //! # References
 //!
@@ -14,6 +14,7 @@ use crate::{index, policy, session};
 pub(crate) struct Scattered<I> {
     value: Vec<f64>,
     member: bitmap::Bitmap,
+    sort_summary: Vec<u64>,
     index: Vec<I>,
     dense_count: usize,
     member_state: MemberBitmap,
@@ -62,15 +63,74 @@ pub(crate) enum Mode {
     Dense,
 }
 
+fn visit_summary_words(
+    summary: &mut [u64],
+    min_s: usize,
+    max_s: usize,
+    mut visit: impl FnMut(usize),
+) {
+    if min_s > max_s {
+        return;
+    }
+    let Some(summary_slice) = summary.get_mut(min_s..=max_s) else {
+        return;
+    };
+    for (offset, s_slot) in summary_slice.iter_mut().enumerate() {
+        let mut sm = *s_slot;
+        if sm == 0 {
+            continue;
+        }
+        *s_slot = 0;
+        let s_base = (min_s + offset) << 6;
+        while sm != 0 {
+            let sw_bit = sm.trailing_zeros() as usize;
+            sm &= sm - 1;
+            visit(s_base + sw_bit);
+        }
+    }
+}
+
+#[inline]
+fn tidy_member_word<I: index::Key>(
+    values: &mut [f64],
+    word: &mut u64,
+    base: u32,
+    index: &mut Vec<I>,
+) {
+    let orig = *word;
+    if orig == 0 {
+        return;
+    }
+    let mut rest = orig;
+    let mut kept = orig;
+    while rest != 0 {
+        let bit = rest.trailing_zeros();
+        rest &= rest - 1;
+        match values.get_mut(bit as usize) {
+            Some(entry) if entry.abs() < policy::ZERO => {
+                *entry = 0.0;
+                kept &= !(1_u64 << bit);
+            }
+            Some(_) => index.push(I::from_slot(base.saturating_add(bit))),
+            None => kept &= !(1_u64 << bit),
+        }
+    }
+    if kept != orig {
+        *word = kept;
+    }
+}
+
 impl<I: crate::index::Key + Ord> Scattered<I> {
-    // A tracked pattern is put in order by a pass over its members' words from this many
-    // entries a word on, and by a sort below it, which costs a logarithm more per entry.
-    const WORDS_PER_ENTRY: usize = 8;
+    // Fast L1 sequential word scan threshold vs 2-level hierarchical summary threshold.
+    const FLAT_WORDS_PER_ENTRY: usize = 8;
+    const SUMMARY_WORDS_PER_ENTRY: usize = 2;
+    const MIN_HIER_ENTRIES: usize = 64;
 
     pub(crate) fn new(size: u32) -> Scattered<I> {
         Scattered {
             value: vec![0.0; size as usize],
             member: bitmap::Bitmap::new(size),
+            sort_summary: Vec::new(),
             index: Vec::new(),
             dense_count: 0,
             member_state: MemberBitmap::Clear,
@@ -471,8 +531,10 @@ impl<I: index::Key + Ord> Scattered<I> {
         if self.tracking == Index::Exact {
             let words =
                 bitmap::Bitmap::words_for(u32::try_from(self.value.len()).unwrap_or(u32::MAX));
-            let value = &mut self.value;
-            if words <= self.index.len().saturating_mul(Self::WORDS_PER_ENTRY) {
+            let s_words = words.div_ceil(bitmap::Bitmap::BITS as usize);
+            let k = self.index.len();
+            if words <= k.saturating_mul(Self::FLAT_WORDS_PER_ENTRY) {
+                let value = &mut self.value;
                 let index = &mut self.index;
                 index.clear();
                 let mut base = 0_u32;
@@ -480,40 +542,52 @@ impl<I: index::Key + Ord> Scattered<I> {
                     .chunks_mut(bitmap::Bitmap::BITS as usize)
                     .zip(self.member.words_mut())
                 {
-                    let orig = *word;
-                    if orig != 0 {
-                        let mut rest = orig;
-                        let mut kept = orig;
-                        while rest != 0 {
-                            let bit = rest.trailing_zeros();
-                            rest &= rest - 1;
-                            match values.get_mut(bit as usize) {
-                                Some(entry) if entry.abs() < policy::ZERO => {
-                                    *entry = 0.0;
-                                    kept &= !(1 << bit);
-                                }
-                                Some(_) => index.push(I::from_slot(base.saturating_add(bit))),
-                                None => kept &= !(1 << bit),
-                            }
-                        }
-                        if kept != orig {
-                            *word = kept;
-                        }
-                    }
+                    tidy_member_word(values, word, base, index);
                     base = base.saturating_add(bitmap::Bitmap::BITS);
                 }
+            } else if k > Self::MIN_HIER_ENTRIES
+                && s_words <= k.saturating_mul(Self::SUMMARY_WORDS_PER_ENTRY)
+            {
+                if self.sort_summary.len() < s_words {
+                    self.sort_summary.resize(s_words, 0);
+                }
+                let mut ok = true;
+                let mut min_s = usize::MAX;
+                let mut max_s = 0_usize;
+                for &key in &self.index {
+                    let w_idx = key.slot() >> 6;
+                    let s_idx = w_idx >> 6;
+                    let Some(s_slot) = self.sort_summary.get_mut(s_idx) else {
+                        ok = false;
+                        break;
+                    };
+                    *s_slot |= 1_u64 << (w_idx & 63);
+                    min_s = min_s.min(s_idx);
+                    max_s = max_s.max(s_idx);
+                }
+                if ok && min_s <= max_s {
+                    self.index.clear();
+                    let value = &mut self.value;
+                    let member_words = self.member.words_mut();
+                    let index = &mut self.index;
+                    visit_summary_words(&mut self.sort_summary, min_s, max_s, |w_idx| {
+                        let Some(word) = member_words.get_mut(w_idx) else {
+                            return;
+                        };
+                        let base_usize = w_idx << 6;
+                        if let Some(chunk) = value.get_mut(base_usize..) {
+                            let base = u32::try_from(base_usize).unwrap_or(u32::MAX);
+                            tidy_member_word(chunk, word, base, index);
+                        } else {
+                            *word = 0;
+                        }
+                    });
+                } else {
+                    visit_summary_words(&mut self.sort_summary, min_s, max_s, |_| {});
+                    self.sort_and_retain_exact();
+                }
             } else {
-                self.index.sort_unstable();
-                let member = &mut self.member;
-                self.index.retain(|key| match value.get_mut(key.slot()) {
-                    Some(entry) if entry.abs() < policy::ZERO => {
-                        *entry = 0.0;
-                        member.remove(Self::bit(*key));
-                        false
-                    }
-                    Some(_) => true,
-                    None => false,
-                });
+                self.sort_and_retain_exact();
             }
         } else {
             self.index.clear();
@@ -561,14 +635,92 @@ impl<I: index::Key + Ord> Scattered<I> {
         self.tracking = Index::Exact;
     }
 
+    fn sort_and_retain_exact(&mut self) {
+        self.index.sort_unstable();
+        let value = &mut self.value;
+        let member = &mut self.member;
+        self.index.retain(|key| match value.get_mut(key.slot()) {
+            Some(entry) if entry.abs() < policy::ZERO => {
+                *entry = 0.0;
+                member.remove(Self::bit(*key));
+                false
+            }
+            Some(_) => true,
+            None => false,
+        });
+    }
+
     // Sorts an `Index::Listed` vector whose keys are already unique and above tolerance (with all
-    // other slots zero), switching to a linear chunk scan when dense enough to beat `O(k log k)`.
+    // other slots zero), switching to a 2-level summary bitset scatter-drain when sparse over
+    // large vectors and to a linear chunk scan when dense enough to beat `O(k log k)`.
     pub(crate) fn sort_listed(&mut self) {
         if self.index.len().saturating_mul(4) >= self.value.len() {
             self.rebuild_listed_from_tidy_dense();
             return;
         }
-        self.index.sort_unstable();
+        let k = self.index.len();
+        let s_words = self.member.words().div_ceil(bitmap::Bitmap::BITS as usize);
+        if k > Self::MIN_HIER_ENTRIES
+            && self.member_state == MemberBitmap::Clear
+            && s_words <= k.saturating_mul(Self::SUMMARY_WORDS_PER_ENTRY)
+        {
+            if self.sort_summary.len() < s_words {
+                self.sort_summary.resize(s_words, 0);
+            }
+            let mut ok = true;
+            let mut min_s = usize::MAX;
+            let mut max_s = 0_usize;
+            {
+                let words = self.member.words_mut();
+                for &key in &self.index {
+                    let slot = key.slot();
+                    let w_idx = slot >> 6;
+                    let s_idx = w_idx >> 6;
+                    let (Some(w_slot), Some(s_slot)) =
+                        (words.get_mut(w_idx), self.sort_summary.get_mut(s_idx))
+                    else {
+                        ok = false;
+                        break;
+                    };
+                    let bit = 1_u64 << (slot & 63);
+                    if *w_slot & bit != 0 {
+                        ok = false;
+                        break;
+                    }
+                    *w_slot |= bit;
+                    *s_slot |= 1_u64 << (w_idx & 63);
+                    min_s = min_s.min(s_idx);
+                    max_s = max_s.max(s_idx);
+                }
+                if ok && min_s <= max_s {
+                    self.index.clear();
+                    let index = &mut self.index;
+                    visit_summary_words(&mut self.sort_summary, min_s, max_s, |w_idx| {
+                        let Some(w_slot) = words.get_mut(w_idx) else {
+                            return;
+                        };
+                        let mut bits = *w_slot;
+                        *w_slot = 0;
+                        let base = u32::try_from(w_idx)
+                            .unwrap_or(u32::MAX)
+                            .saturating_mul(bitmap::Bitmap::BITS);
+                        while bits != 0 {
+                            index.push(I::from_slot(base.saturating_add(bits.trailing_zeros())));
+                            bits &= bits - 1;
+                        }
+                    });
+                } else {
+                    visit_summary_words(&mut self.sort_summary, min_s, max_s, |w_idx| {
+                        if let Some(w_slot) = words.get_mut(w_idx) {
+                            *w_slot = 0;
+                        }
+                    });
+                    self.index.sort_unstable();
+                }
+            }
+        } else {
+            self.index.sort_unstable();
+        }
         self.dense_count = 0;
         self.tracking = Index::Listed;
         self.pattern = Pattern::Tidy;
@@ -1550,5 +1702,165 @@ mod tests {
                 (slot::Row::from_slot(30), 3.0),
             ]
         );
+    }
+
+    #[test]
+    fn hierarchical_sort_listed_and_tidy_match_sort_across_scaling_ladder() {
+        for size in [64_u32, 512, 4_096, 16_384, 200_000] {
+            for k in [0_usize, 1, 32, 33, 63, 64, 65, 256, 4_000] {
+                if k > size as usize {
+                    continue;
+                }
+                let stride = (size as usize / k.max(1)).max(1);
+                let mut slots = Vec::with_capacity(k);
+                for i in 0..k {
+                    let s = ((i * stride + (i & 3) * 7) % size as usize) as u32;
+                    if !slots.contains(&s) {
+                        slots.push(s);
+                    }
+                }
+
+                // 1) sort_listed continuity & repeated reuse cleanly zeroing member + sort_summary.
+                let mut vec_listed = scattered::Scattered::new(size);
+                {
+                    let (values, keys) = vec_listed.listed_parts_mut();
+                    for &s in slots.iter().rev() {
+                        *values.get_mut(s as usize).unwrap() = f64::from(s) + 1.0;
+                        keys.push(slot::Row::from_slot(s));
+                    }
+                }
+                vec_listed.sort_listed();
+                let mut expected_slots = slots.clone();
+                expected_slots.sort_unstable();
+                let got_listed: Vec<u32> = vec_listed
+                    .keys()
+                    .map(|row| u32::try_from(row.slot()).unwrap())
+                    .collect();
+                assert_eq!(got_listed, expected_slots, "sort_listed size={size} k={k}");
+                assert!(vec_listed.member.words_slice().iter().all(|&w| w == 0));
+                assert!(vec_listed.sort_summary.iter().all(|&w| w == 0));
+
+                // 2) tidy (Exact) continuity with cancelled entries and NaN preservation.
+                let mut vec_exact = scattered::Scattered::new(size);
+                let mut expected_entries = Vec::new();
+                for (pos, &s) in slots.iter().rev().enumerate() {
+                    let v = match pos % 7 {
+                        0 => 1e-16,
+                        1 => f64::NAN,
+                        _ => f64::from(s) + 2.5,
+                    };
+                    vec_exact
+                        .add(slot::Row::from_slot(s), v, scattered::Mode::Sparse)
+                        .unwrap();
+                    if v.abs() >= 1e-14 || v.is_nan() {
+                        expected_entries.push((s, v.to_bits()));
+                    }
+                }
+                expected_entries.sort_unstable_by_key(|&(s, _)| s);
+                vec_exact.tidy();
+                let got_entries: Vec<(u32, u64)> = vec_exact
+                    .entries()
+                    .map(|(row, v)| (u32::try_from(row.slot()).unwrap(), v.to_bits()))
+                    .collect();
+                assert_eq!(got_entries, expected_entries, "tidy size={size} k={k}");
+                assert!(vec_exact.sort_summary.iter().all(|&w| w == 0));
+            }
+        }
+    }
+
+    #[test]
+    fn hierarchical_fallbacks_populated_member_duplicates_and_clone_partial_eq() {
+        // 1) k > 64 with s_words > 2 * k exercises the sort fallback for both sort_listed and tidy.
+        let big_size = 1_000_000_u32;
+        let k = 65_usize;
+        let mut big_listed = scattered::Scattered::new(big_size);
+        let mut big_exact = scattered::Scattered::new(big_size);
+        let mut big_slots = Vec::with_capacity(k);
+        for i in 0..k {
+            let s = u32::try_from(i * 15_000).unwrap();
+            big_slots.push(s);
+        }
+        {
+            let (values, keys) = big_listed.listed_parts_mut();
+            for &s in big_slots.iter().rev() {
+                *values.get_mut(s as usize).unwrap() = f64::from(s) + 1.0;
+                keys.push(slot::Row::from_slot(s));
+            }
+        }
+        big_listed.sort_listed();
+        assert_eq!(
+            big_listed
+                .keys()
+                .map(|r| u32::try_from(r.slot()).unwrap())
+                .collect::<Vec<_>>(),
+            big_slots
+        );
+        for &s in big_slots.iter().rev() {
+            big_exact
+                .add(slot::Row::from_slot(s), 3.0, scattered::Mode::Sparse)
+                .unwrap();
+        }
+        big_exact.tidy();
+        assert_eq!(
+            big_exact
+                .keys()
+                .map(|r| u32::try_from(r.slot()).unwrap())
+                .collect::<Vec<_>>(),
+            big_slots
+        );
+
+        // 2) sort_listed with MemberBitmap::Populated falls back safely without clearing member bits.
+        let mut pop_vec = scattered::Scattered::new(200_000);
+        for i in 0_u32..70 {
+            pop_vec
+                .add(
+                    slot::Row::from_slot(i * 2_000),
+                    1.0,
+                    scattered::Mode::Sparse,
+                )
+                .unwrap();
+        }
+        assert_eq!(pop_vec.member_state, scattered::MemberBitmap::Populated);
+        pop_vec.sort_listed();
+        assert!(pop_vec.member.contains(0));
+        assert!(pop_vec.sort_summary.iter().all(|&w| w == 0));
+
+        // 3) Defensive ok = false fallback on duplicate key in listed_parts_mut cleans up member + summary.
+        let mut dup_vec = scattered::Scattered::new(16_384);
+        {
+            let (values, keys) = dup_vec.listed_parts_mut();
+            for i in (0_u32..70).rev() {
+                let s = i * 200;
+                *values.get_mut(s as usize).unwrap() = 2.0;
+                keys.push(slot::Row::from_slot(s));
+            }
+            keys.push(slot::Row::from_slot(400));
+        }
+        dup_vec.sort_listed();
+        assert!(dup_vec.member.words_slice().iter().all(|&w| w == 0));
+        assert!(dup_vec.sort_summary.iter().all(|&w| w == 0));
+        assert_eq!(dup_vec.count(), 71);
+
+        // 4) Clone, PartialEq, and resize stay consistent around hierarchical operations.
+        let mut a = scattered::Scattered::new(20_000);
+        let mut b = scattered::Scattered::new(20_000);
+        for i in 0_u32..70 {
+            let s = i * 250;
+            a.add(slot::Row::from_slot(s), 1.0, scattered::Mode::Sparse)
+                .unwrap();
+            b.add(slot::Row::from_slot(s), 1.0, scattered::Mode::Sparse)
+                .unwrap();
+        }
+        a.tidy();
+        let a_clone = a.clone();
+        b.sort_listed();
+        b.tidy();
+        assert_eq!(a, a_clone);
+        a.resize(30_000);
+        a.add(slot::Row::from_slot(25_000), 4.0, scattered::Mode::Sparse)
+            .unwrap();
+        a.tidy();
+        assert_eq!(a.count(), 1);
+        assert!(a.sort_summary.iter().all(|&w| w == 0));
     }
 }

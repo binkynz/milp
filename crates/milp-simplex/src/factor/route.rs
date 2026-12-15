@@ -535,16 +535,25 @@ pub(crate) struct Reach {
     bfs: Vec<slot::Row>,
     bfs_head: usize,
     found: Vec<u32>,
-    order: bitmap::Bitmap,
+    order: bitmap::HierBitmap,
 }
 
-// Slots waiting to be taken in one direction, one bit each. A slot may only be added beyond the
-// last one taken, which is where a triangular solve's writes land, so a single pass over the
-// words in that direction takes every slot in order. A solve opens it and closes it again, so
-// `words` stays zeroed between solves without re-zeroing on every `open`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QueueIndex {
+    Flat,
+    Summary,
+}
+
+// Slots waiting to be taken in one direction, one bit each, optionally indexed by a 2-level
+// 64-ary summary bitmap once `active_len >= SUMMARY_MIN_WORDS` so popping across large sparse
+// intervals skips up to 4,096 empty slots per step without burdening small L1-resident queues.
+// A slot may only be added beyond the last one taken, which is where a triangular solve's writes
+// land. A solve opens it and closes it again, keeping `words` and `summary` zeroed between solves.
 #[derive(Clone, Debug, Eq)]
 pub(crate) struct Queue {
     words: Vec<u64>,
+    summary: Vec<u64>,
+    index: QueueIndex,
     active_len: usize,
     #[cfg(test)]
     direction: Direction,
@@ -573,9 +582,8 @@ pub(crate) enum Direction {
 }
 
 impl Reach {
-    // A pass over the order's words costs about what a sort spends on this many places each,
-    // so the places are put in order by the bitmap from that share of the words on.
-    const WORDS_PER_PLACE: usize = 4;
+    const MIN_HIER_PLACES: usize = 64;
+    const SUMMARY_WORDS_PER_PLACE: usize = 2;
 
     pub(crate) fn new() -> Reach {
         Reach {
@@ -586,7 +594,7 @@ impl Reach {
             bfs: Vec::new(),
             bfs_head: 0,
             found: Vec::new(),
-            order: bitmap::Bitmap::default(),
+            order: bitmap::HierBitmap::default(),
         }
     }
 
@@ -597,7 +605,7 @@ impl Reach {
         self.bfs.clear();
         self.bfs_head = 0;
         self.found.clear();
-        self.order = bitmap::Bitmap::default();
+        self.order = bitmap::HierBitmap::default();
     }
 
     // Every mark cleared, as `reset` leaves them for the rows there are.
@@ -710,8 +718,8 @@ impl Reach {
     }
 
     // Puts the places found in the direction's order. Each row has a place of its own, so the
-    // order is the same however it is made: by a pass over a bitmap of the `places` the factor
-    // gives out when enough were found, else by a sort. On the bitmap's pass a place beyond them,
+    // order is the same however it is made: by a pass over a 2-level summary bitmap when enough
+    // places exist relative to summary words, else by an unstable sort. A place beyond `places`,
     // or one found twice, is an invariant error.
     pub(crate) fn sort(
         &mut self,
@@ -721,31 +729,39 @@ impl Reach {
         if self.found.is_empty() {
             return Ok(());
         }
-        let words = bitmap::Bitmap::words_for(places);
-        if words > self.found.len().saturating_mul(Reach::WORDS_PER_PLACE) {
+        let k = self.found.len();
+        let summary_words = bitmap::HierBitmap::summary_words_for(places);
+        if k <= Reach::MIN_HIER_PLACES
+            || summary_words > k.saturating_mul(Reach::SUMMARY_WORDS_PER_PLACE)
+        {
             match direction {
                 Direction::Forward => self.found.sort_unstable(),
                 Direction::Backward => self.found.sort_unstable_by(|a, b| b.cmp(a)),
+            }
+            let max_place = match direction {
+                Direction::Forward => self.found.last().copied(),
+                Direction::Backward => self.found.first().copied(),
+            };
+            if max_place.is_some_and(|p| p >= places)
+                || self
+                    .found
+                    .iter()
+                    .zip(self.found.iter().skip(1))
+                    .any(|(a, b)| a == b)
+            {
+                return Err(session::InvariantError { at: "reach::sort" });
             }
             return Ok(());
         }
 
         self.order.reserve(places);
         let mut placed = true;
-        let mut min_word = usize::MAX;
-        let mut max_word = 0_usize;
         for &place in &self.found {
             placed &= place < places && self.order.insert(place);
-            let word = (place / bitmap::Bitmap::BITS) as usize;
-            min_word = min_word.min(word);
-            max_word = max_word.max(word);
         }
         self.found.clear();
         let found = &mut self.found;
-        if min_word <= max_word {
-            self.order
-                .drain_range(direction, min_word, max_word + 1, |place| found.push(place));
-        }
+        self.order.drain(direction, |place| found.push(place));
         if placed {
             Ok(())
         } else {
@@ -820,10 +836,14 @@ impl Clone for Reach {
 
 impl Queue {
     const BITS: u32 = u64::BITS;
+    // Engage the 2-level summary only once the flat bitset reaches 8 KiB (65,536 slots).
+    const SUMMARY_MIN_WORDS: usize = 1024;
 
     pub(crate) fn new() -> Queue {
         Queue {
             words: Vec::new(),
+            summary: Vec::new(),
+            index: QueueIndex::Flat,
             active_len: 0,
             #[cfg(test)]
             direction: Direction::Forward,
@@ -849,10 +869,22 @@ impl Queue {
         )]
         direction: Direction,
     ) {
+        if self.min_word <= self.max_word {
+            let _ = self.close();
+        }
         let needed = slots.div_ceil(Queue::BITS) as usize;
         if self.words.len() < needed {
             self.words.resize(needed, 0);
         }
+        self.index = if needed >= Queue::SUMMARY_MIN_WORDS {
+            let needed_summary = needed.div_ceil(Queue::BITS as usize);
+            if self.summary.len() < needed_summary {
+                self.summary.resize(needed_summary, 0);
+            }
+            QueueIndex::Summary
+        } else {
+            QueueIndex::Flat
+        };
         self.active_len = needed;
         #[cfg(test)]
         {
@@ -866,19 +898,21 @@ impl Queue {
     }
 
     #[inline]
-    pub(crate) fn insert_forward(&mut self, slot: u32) -> Result<(), session::InvariantError> {
+    fn set_slot(&mut self, slot: u32) -> Result<(), session::InvariantError> {
         let misplaced = session::InvariantError {
             at: "queue::insert",
         };
-        if self.last.is_some_and(|last| slot <= last) {
-            return Err(misplaced);
-        }
         let w = (slot / Queue::BITS) as usize;
         if w >= self.active_len {
             return Err(misplaced);
         }
         let word = self.words.get_mut(w).ok_or(misplaced)?;
-        *word |= 1 << (slot % Queue::BITS);
+        *word |= 1_u64 << (slot % Queue::BITS);
+        if self.index == QueueIndex::Summary {
+            let s = w >> 6;
+            let s_word = self.summary.get_mut(s).ok_or(misplaced)?;
+            *s_word |= 1_u64 << (w & 63);
+        }
         if w < self.min_word {
             self.min_word = w;
         }
@@ -889,26 +923,23 @@ impl Queue {
     }
 
     #[inline]
+    pub(crate) fn insert_forward(&mut self, slot: u32) -> Result<(), session::InvariantError> {
+        if self.last.is_some_and(|last| slot <= last) {
+            return Err(session::InvariantError {
+                at: "queue::insert",
+            });
+        }
+        self.set_slot(slot)
+    }
+
+    #[inline]
     pub(crate) fn insert_backward(&mut self, slot: u32) -> Result<(), session::InvariantError> {
-        let misplaced = session::InvariantError {
-            at: "queue::insert",
-        };
         if self.last.is_some_and(|last| slot >= last) {
-            return Err(misplaced);
+            return Err(session::InvariantError {
+                at: "queue::insert",
+            });
         }
-        let w = (slot / Queue::BITS) as usize;
-        if w >= self.active_len {
-            return Err(misplaced);
-        }
-        let word = self.words.get_mut(w).ok_or(misplaced)?;
-        *word |= 1 << (slot % Queue::BITS);
-        if w < self.min_word {
-            self.min_word = w;
-        }
-        if w > self.max_word {
-            self.max_word = w;
-        }
-        Ok(())
+        self.set_slot(slot)
     }
 
     #[inline]
@@ -920,21 +951,75 @@ impl Queue {
             self.cursor = self.min_word;
             self.started = true;
         }
-        while self.cursor <= self.max_word {
-            let word = self.words.get_mut(self.cursor)?;
+        if self.index == QueueIndex::Flat {
+            while self.cursor <= self.max_word {
+                let word = self.words.get_mut(self.cursor)?;
+                let bits = *word;
+                if bits == 0 {
+                    self.cursor += 1;
+                    continue;
+                }
+                let bit = bits.trailing_zeros();
+                *word = bits & (bits - 1);
+                let slot = u32::try_from(self.cursor).ok()?.checked_mul(Queue::BITS)? + bit;
+                self.last = Some(slot);
+                return Some(slot);
+            }
+            self.min_word = usize::MAX;
+            self.max_word = 0;
+            self.started = false;
+            return None;
+        }
+        if let Some(word) = self.words.get_mut(self.cursor)
+            && *word != 0
+        {
+            let bits = *word;
+            let bit = bits.trailing_zeros();
+            let rem = bits & (bits - 1);
+            *word = rem;
+            if rem == 0
+                && let Some(s_word) = self.summary.get_mut(self.cursor >> 6)
+            {
+                *s_word &= !(1_u64 << (self.cursor & 63));
+            }
+            let slot = u32::try_from(self.cursor).ok()?.checked_mul(Queue::BITS)? + bit;
+            self.last = Some(slot);
+            return Some(slot);
+        }
+        let max_s = self.max_word >> 6;
+        let mut s = self.cursor >> 6;
+        while s <= max_s {
+            let sm = *self.summary.get(s)?;
+            if sm == 0 {
+                s += 1;
+                continue;
+            }
+            let sw_bit = sm.trailing_zeros() as usize;
+            let w_idx = (s << 6) + sw_bit;
+            self.cursor = w_idx;
+            let word = self.words.get_mut(w_idx)?;
             let bits = *word;
             if bits == 0 {
-                self.cursor += 1;
+                if let Some(s_word) = self.summary.get_mut(s) {
+                    *s_word &= !(1_u64 << sw_bit);
+                }
                 continue;
             }
             let bit = bits.trailing_zeros();
-            *word = bits & (bits - 1);
-            let slot = u32::try_from(self.cursor).ok()?.checked_mul(Queue::BITS)? + bit;
+            let rem = bits & (bits - 1);
+            *word = rem;
+            if rem == 0
+                && let Some(s_word) = self.summary.get_mut(s)
+            {
+                *s_word &= !(1_u64 << sw_bit);
+            }
+            let slot = u32::try_from(w_idx).ok()?.checked_mul(Queue::BITS)? + bit;
             self.last = Some(slot);
             return Some(slot);
         }
         self.min_word = usize::MAX;
         self.max_word = 0;
+        self.started = false;
         None
     }
 
@@ -947,24 +1032,81 @@ impl Queue {
             self.cursor = self.max_word;
             self.started = true;
         }
-        loop {
-            let word = self.words.get_mut(self.cursor)?;
-            let bits = *word;
-            if bits == 0 {
-                if self.cursor <= self.min_word {
-                    self.min_word = usize::MAX;
-                    self.max_word = 0;
-                    return None;
+        if self.index == QueueIndex::Flat {
+            loop {
+                let word = self.words.get_mut(self.cursor)?;
+                let bits = *word;
+                if bits == 0 {
+                    if self.cursor <= self.min_word {
+                        self.min_word = usize::MAX;
+                        self.max_word = 0;
+                        self.started = false;
+                        return None;
+                    }
+                    self.cursor -= 1;
+                    continue;
                 }
-                self.cursor -= 1;
-                continue;
+                let bit = Queue::BITS - 1 - bits.leading_zeros();
+                *word = bits & !(1_u64 << bit);
+                let slot = u32::try_from(self.cursor).ok()?.checked_mul(Queue::BITS)? + bit;
+                self.last = Some(slot);
+                return Some(slot);
             }
+        }
+        if let Some(word) = self.words.get_mut(self.cursor)
+            && *word != 0
+        {
+            let bits = *word;
             let bit = Queue::BITS - 1 - bits.leading_zeros();
-            *word = bits & !(1 << bit);
+            let rem = bits & !(1_u64 << bit);
+            *word = rem;
+            if rem == 0
+                && let Some(s_word) = self.summary.get_mut(self.cursor >> 6)
+            {
+                *s_word &= !(1_u64 << (self.cursor & 63));
+            }
             let slot = u32::try_from(self.cursor).ok()?.checked_mul(Queue::BITS)? + bit;
             self.last = Some(slot);
             return Some(slot);
         }
+        let min_s = self.min_word >> 6;
+        let mut s = self.cursor >> 6;
+        loop {
+            let sm = *self.summary.get(s)?;
+            if sm == 0 {
+                if s <= min_s {
+                    break;
+                }
+                s -= 1;
+                continue;
+            }
+            let sw_bit = 63 - sm.leading_zeros() as usize;
+            let w_idx = (s << 6) + sw_bit;
+            self.cursor = w_idx;
+            let word = self.words.get_mut(w_idx)?;
+            let bits = *word;
+            if bits == 0 {
+                if let Some(s_word) = self.summary.get_mut(s) {
+                    *s_word &= !(1_u64 << sw_bit);
+                }
+                continue;
+            }
+            let bit = Queue::BITS - 1 - bits.leading_zeros();
+            let rem = bits & !(1_u64 << bit);
+            *word = rem;
+            if rem == 0
+                && let Some(s_word) = self.summary.get_mut(s)
+            {
+                *s_word &= !(1_u64 << sw_bit);
+            }
+            let slot = u32::try_from(w_idx).ok()?.checked_mul(Queue::BITS)? + bit;
+            self.last = Some(slot);
+            return Some(slot);
+        }
+        self.min_word = usize::MAX;
+        self.max_word = 0;
+        self.started = false;
+        None
     }
 
     #[cfg(test)]
@@ -988,11 +1130,37 @@ impl Queue {
     pub(crate) fn close(&mut self) -> u64 {
         let words = self.active_len as u64;
         if self.min_word <= self.max_word {
-            let end = self.max_word.saturating_add(1).min(self.words.len());
-            if let Some(slice) = self.words.get_mut(self.min_word..end) {
-                slice.fill(0);
+            match self.index {
+                QueueIndex::Flat => {
+                    let end = self.max_word.saturating_add(1).min(self.words.len());
+                    if let Some(slice) = self.words.get_mut(self.min_word..end) {
+                        slice.fill(0);
+                    }
+                }
+                QueueIndex::Summary => {
+                    let min_s = self.min_word >> 6;
+                    let max_s = (self.max_word >> 6).min(self.summary.len().saturating_sub(1));
+                    if let Some(summary_slice) = self.summary.get_mut(min_s..=max_s) {
+                        for (offset, s_slot) in summary_slice.iter_mut().enumerate() {
+                            let mut sm = *s_slot;
+                            if sm == 0 {
+                                continue;
+                            }
+                            *s_slot = 0;
+                            let s_base = (min_s + offset) << 6;
+                            while sm != 0 {
+                                let sw_bit = sm.trailing_zeros() as usize;
+                                sm &= sm - 1;
+                                if let Some(w_slot) = self.words.get_mut(s_base + sw_bit) {
+                                    *w_slot = 0;
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
+        self.index = QueueIndex::Flat;
         self.active_len = 0;
         #[cfg(test)]
         {
@@ -1143,5 +1311,173 @@ mod reach_tests {
         queue.open(128, super::Direction::Forward);
         assert_eq!(queue.pop(), None);
         assert_eq!(queue.close(), super::Queue::words(128));
+    }
+
+    #[test]
+    fn reach_sort_matches_unstable_across_parametric_scaling_ladder() {
+        for rows in [128_u32, 4_096, 200_000] {
+            for k in [0_usize, 1, 63, 64, 65, 512, 4_096] {
+                if k > rows as usize {
+                    continue;
+                }
+                let stride = (rows as usize / k.max(1)).max(1);
+                let mut input = Vec::with_capacity(k);
+                for i in 0..k {
+                    // Scramble order deterministically so both sort and HierBitmap must reorder.
+                    let slot = ((i * stride + (i & 7) * 13) % rows as usize) as u32;
+                    if !input.contains(&slot) {
+                        input.push(slot);
+                    }
+                }
+                for direction in [super::Direction::Forward, super::Direction::Backward] {
+                    let mut reach = super::Reach::new();
+                    reach.reset(rows);
+                    reach.start_explore();
+                    for &p in input.iter().rev() {
+                        reach.record_place(p);
+                    }
+                    reach.sort(direction, rows).unwrap();
+                    let got: Vec<u32> = reach.places().collect();
+                    let mut expected = input.clone();
+                    expected.sort_unstable();
+                    if direction == super::Direction::Backward {
+                        expected.reverse();
+                    }
+                    assert_eq!(got, expected, "rows={rows} k={k} dir={direction:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn queue_hierarchical_summary_handles_200k_sparse_walks_reinsertion_and_close() {
+        let slots = 200_000_u32;
+        let mut queue = super::Queue::new();
+
+        // Forward sparse walk crossing multiple 4096-slot summary words + same-word reinsertion.
+        queue.open(slots, super::Direction::Forward);
+        queue.insert(2).unwrap();
+        queue.insert(190_005).unwrap();
+        assert_eq!(queue.pop(), Some(2));
+        // Re-insert into word 0 after word 0 was emptied on pop(2).
+        queue.insert(10).unwrap();
+        queue.insert(4_100).unwrap();
+        queue.insert(80_000).unwrap();
+        assert_eq!(drain(&mut queue), vec![10, 4_100, 80_000, 190_005]);
+        assert!(queue.summary.iter().all(|&s| s == 0));
+        assert!(queue.words.iter().all(|&w| w == 0));
+        assert_eq!(queue.close(), super::Queue::words(slots));
+
+        // Backward sparse walk + early close across disparate summary words.
+        queue.open(slots, super::Direction::Backward);
+        queue.insert(195_000).unwrap();
+        queue.insert(130_000).unwrap();
+        queue.insert(5_000).unwrap();
+        queue.insert(7).unwrap();
+        assert_eq!(queue.pop(), Some(195_000));
+        // Re-insert into high word and lower word dynamically.
+        queue.insert(194_999).unwrap();
+        queue.insert(60_000).unwrap();
+        assert_eq!(queue.pop(), Some(194_999));
+        assert_eq!(queue.pop(), Some(130_000));
+        assert_eq!(queue.close(), super::Queue::words(slots));
+        assert!(queue.summary.iter().all(|&s| s == 0));
+        assert!(queue.words.iter().all(|&w| w == 0));
+
+        // Subsequent reuse must see none of the closed remaining slots.
+        queue.open(slots, super::Direction::Forward);
+        queue.insert(4_096).unwrap();
+        assert_eq!(drain(&mut queue), vec![4_096]);
+        queue.close();
+    }
+
+    #[test]
+    fn reach_sort_validates_bounds_duplicates_and_large_sort_fallback() {
+        // k > 64 with large `places` where summary_words > 2 * k exercises the sort fallback.
+        let big_places = 600_000_u32;
+        let k = 65_usize;
+        let mut reach = super::Reach::new();
+        reach.reset(128);
+        reach.start_explore();
+        for i in (0..k).rev() {
+            reach.record_place((i as u32) * 7_000);
+        }
+        reach.sort(super::Direction::Forward, big_places).unwrap();
+        let expected: Vec<u32> = (0..k).map(|i| (i as u32) * 7_000).collect();
+        assert_eq!(reach.places().collect::<Vec<_>>(), expected);
+
+        // Sort path rejects out-of-range place and duplicate place.
+        reach.start_explore();
+        reach.record_place(1);
+        reach.record_place(10);
+        assert!(reach.sort(super::Direction::Forward, 10).is_err());
+
+        reach.start_explore();
+        for p in [4_u32, 9, 4, 2] {
+            reach.record_place(p);
+        }
+        assert!(reach.sort(super::Direction::Backward, 20).is_err());
+
+        // HierBitmap path rejects duplicate place and still leaves `order` clean for reuse.
+        reach.start_explore();
+        for p in 0_u32..70 {
+            reach.record_place(p);
+        }
+        reach.record_place(17);
+        assert!(reach.sort(super::Direction::Forward, 200).is_err());
+        assert!(reach.order.is_clean_empty());
+
+        // Reuse after error must succeed with clean state.
+        reach.start_explore();
+        for p in (0_u32..80).rev() {
+            reach.record_place(p);
+        }
+        reach.sort(super::Direction::Forward, 200).unwrap();
+        assert_eq!(
+            reach.places().collect::<Vec<_>>(),
+            (0_u32..80).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn queue_summary_threshold_backward_exhaustion_and_unclosed_reopen() {
+        let mut queue = super::Queue::new();
+
+        // Exact SUMMARY_MIN_WORDS = 1024 boundary: 65_472 slots = 1023 words -> Flat, 65_536 -> Summary.
+        queue.open(65_472, super::Direction::Forward);
+        assert_eq!(queue.index, super::QueueIndex::Flat);
+        queue.insert(65_471).unwrap();
+        assert_eq!(drain(&mut queue), vec![65_471]);
+        assert_eq!(queue.close(), 1023);
+
+        queue.open(65_536, super::Direction::Backward);
+        assert_eq!(queue.index, super::QueueIndex::Summary);
+        // Full backward exhaustion down to min_s == 0 (slot 5) returning None and resetting `started`.
+        for s in [5_u32, 4_100, 65_535] {
+            queue.insert(s).unwrap();
+        }
+        assert_eq!(drain(&mut queue), vec![65_535, 4_100, 5]);
+        assert_eq!(queue.pop(), None);
+        assert!(!queue.started);
+        // Post-exhaustion reinsertion in Summary mode after exhausting to None.
+        queue.open(200_000, super::Direction::Forward);
+        queue.insert(10).unwrap();
+        assert_eq!(queue.pop(), Some(10));
+        assert_eq!(queue.pop(), None);
+        assert!(!queue.started);
+        queue.insert(5_000).unwrap();
+        assert_eq!(drain(&mut queue), vec![5_000]);
+        queue.close();
+
+        // Transition Summary -> Flat without closing first (simulating an aborted walk recovery).
+        queue.open(200_000, super::Direction::Forward);
+        queue.insert(150_000).unwrap();
+        queue.insert(10).unwrap();
+        queue.open(128, super::Direction::Forward);
+        assert_eq!(queue.index, super::QueueIndex::Flat);
+        assert_eq!(queue.pop(), None);
+        assert!(queue.summary.iter().all(|&s| s == 0));
+        assert!(queue.words.iter().all(|&w| w == 0));
+        queue.close();
     }
 }
