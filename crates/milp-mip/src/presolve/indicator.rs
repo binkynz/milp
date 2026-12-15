@@ -108,105 +108,195 @@ fn resolve_fixed_triggers(
         let Some(lit_val) = ws.fixed_value(ind.literal) else {
             continue;
         };
-
-        let ind = ind.clone();
         clock.record(
             clock::CounterFamily::Propagation,
             u64::try_from(ind.terms.len().saturating_add(1)).unwrap_or(u64::MAX),
         );
+        progress |= apply_fixed_trigger_indicator(ws, i_idx, lit_val, working::RecordLog::Emit)?;
+    }
 
-        let is_active = ind.active_on.matches_i64(lit_val);
-        if is_active {
-            if ind.mode.includes_if() {
-                // Trigger fixed ON -> promote payload to an unconditional linear row.
-                let promoted = working::WorkingRow {
+    Ok(progress)
+}
+
+pub(super) fn apply_fixed_trigger_indicator(
+    ws: &mut working::Working,
+    i_idx: usize,
+    lit_val: i64,
+    log: working::RecordLog,
+) -> Result<bool, record::Contradiction> {
+    let Some(ind) = ws.indicators.get(i_idx).cloned() else {
+        return Ok(false);
+    };
+    if !ind.live {
+        return Ok(false);
+    }
+
+    let is_active = ind.active_on.matches_i64(lit_val);
+    if is_active {
+        if ind.mode.includes_if() {
+            // Trigger fixed ON -> promote payload to an unconditional linear row.
+            let promoted = working::WorkingRow {
+                terms: ind.terms,
+                lower: ind.lower,
+                upper: ind.upper,
+                live: true,
+                guard: working::Guard::Open,
+                origin: ind.origin,
+                orig_id: ind.orig_id,
+                shadow_of_indicator: None,
+            };
+            ws.push_linear_row(promoted);
+        }
+        retire_indicator_and_shadow_with_log(ws, i_idx, ind.shadow_row, ind.orig_id, log);
+        return Ok(true);
+    }
+
+    // Trigger fixed OFF:
+    if !ind.mode.includes_only_if() {
+        // `If` is vacuously satisfied when trigger is off.
+        retire_indicator_and_shadow_with_log(ws, i_idx, ind.shadow_row, ind.orig_id, log);
+        return Ok(true);
+    }
+
+    // `OnlyIf`/`Iff` requires NOT(payload)! Check whether payload is always satisfied
+    // (immediate contradiction) or a pure-integer one-sided linear constraint we can negate!
+    let Some(span) = math::Span::over(&ind.terms, &ws.boxes, &ws.opens) else {
+        return Ok(false);
+    };
+    if span.always_satisfied(ind.lower, ind.upper) {
+        let c = record::Contradiction::Row {
+            row: ind
+                .orig_id
+                .unwrap_or_else(|| problem::constraint::Id::new(0)),
+            least: span.least,
+            most: span.most,
+        };
+        ws.record_contradiction(c.clone());
+        return Err(c);
+    }
+    if span.is_infeasible(ind.lower, ind.upper) {
+        retire_indicator_and_shadow_with_log(ws, i_idx, ind.shadow_row, ind.orig_id, log);
+        return Ok(true);
+    }
+    let all_int = ind.terms.iter().all(|&(s, _)| {
+        ws.kinds
+            .get(s as usize)
+            .copied()
+            .is_some_and(|k| matches!(k, problem::column::Integrality::Integer))
+    });
+    if all_int {
+        match (ind.lower, ind.upper) {
+            (None, Some(u)) if math::side_fits(u.saturating_add(1)) => {
+                let negated = working::WorkingRow {
                     terms: ind.terms,
-                    lower: ind.lower,
-                    upper: ind.upper,
+                    lower: Some(u.saturating_add(1)),
+                    upper: None,
                     live: true,
                     guard: working::Guard::Open,
                     origin: ind.origin,
                     orig_id: ind.orig_id,
                     shadow_of_indicator: None,
                 };
-                ws.push_linear_row(promoted);
+                ws.push_linear_row(negated);
+                retire_indicator_and_shadow_with_log(ws, i_idx, ind.shadow_row, ind.orig_id, log);
+                return Ok(true);
             }
-            retire_indicator_and_shadow(ws, i_idx, ind.shadow_row, ind.orig_id);
-            progress = true;
-        } else {
-            // Trigger fixed OFF:
-            if !ind.mode.includes_only_if() {
-                // `If` is vacuously satisfied when trigger is off.
-                retire_indicator_and_shadow(ws, i_idx, ind.shadow_row, ind.orig_id);
-                progress = true;
-            } else {
-                // `OnlyIf`/`Iff` requires NOT(payload)! Check whether payload is always satisfied
-                // (immediate contradiction) or a pure-integer one-sided linear constraint we can negate!
-                let Some(span) = math::Span::over(&ind.terms, &ws.boxes, &ws.opens) else {
-                    continue;
+            (Some(l), None) if math::side_fits(l.saturating_sub(1)) => {
+                let negated = working::WorkingRow {
+                    terms: ind.terms,
+                    lower: None,
+                    upper: Some(l.saturating_sub(1)),
+                    live: true,
+                    guard: working::Guard::Open,
+                    origin: ind.origin,
+                    orig_id: ind.orig_id,
+                    shadow_of_indicator: None,
                 };
-                if span.always_satisfied(ind.lower, ind.upper) {
-                    let c = record::Contradiction::Row {
-                        row: ind
-                            .orig_id
-                            .unwrap_or_else(|| problem::constraint::Id::new(0)),
-                        least: span.least,
-                        most: span.most,
-                    };
-                    ws.record_contradiction(c.clone());
-                    return Err(c);
-                }
-                if span.is_infeasible(ind.lower, ind.upper) {
-                    retire_indicator_and_shadow(ws, i_idx, ind.shadow_row, ind.orig_id);
-                    progress = true;
-                    continue;
-                }
-                let all_int = ind.terms.iter().all(|&(s, _)| {
-                    ws.kinds
-                        .get(s as usize)
-                        .copied()
-                        .is_some_and(|k| matches!(k, problem::column::Integrality::Integer))
-                });
-                if all_int {
-                    match (ind.lower, ind.upper) {
-                        (None, Some(u)) if math::side_fits(u.saturating_add(1)) => {
-                            let negated = working::WorkingRow {
-                                terms: ind.terms,
-                                lower: Some(u.saturating_add(1)),
-                                upper: None,
-                                live: true,
-                                guard: working::Guard::Open,
-                                origin: ind.origin,
-                                orig_id: ind.orig_id,
-                                shadow_of_indicator: None,
-                            };
-                            ws.push_linear_row(negated);
-                            retire_indicator_and_shadow(ws, i_idx, ind.shadow_row, ind.orig_id);
-                            progress = true;
-                        }
-                        (Some(l), None) if math::side_fits(l.saturating_sub(1)) => {
-                            let negated = working::WorkingRow {
-                                terms: ind.terms,
-                                lower: None,
-                                upper: Some(l.saturating_sub(1)),
-                                live: true,
-                                guard: working::Guard::Open,
-                                origin: ind.origin,
-                                orig_id: ind.orig_id,
-                                shadow_of_indicator: None,
-                            };
-                            ws.push_linear_row(negated);
-                            retire_indicator_and_shadow(ws, i_idx, ind.shadow_row, ind.orig_id);
-                            progress = true;
-                        }
-                        _ => {}
-                    }
-                }
+                ws.push_linear_row(negated);
+                retire_indicator_and_shadow_with_log(ws, i_idx, ind.shadow_row, ind.orig_id, log);
+                return Ok(true);
             }
+            _ => {}
         }
     }
 
-    Ok(progress)
+    Ok(false)
+}
+
+pub(super) fn fold_indicator_payload_in_place(
+    ws: &mut working::Working,
+    i_idx: usize,
+) -> working::BoundUpdate {
+    let Some(ind_snap) = ws.indicators.get(i_idx).cloned() else {
+        return working::BoundUpdate::Unchanged;
+    };
+    if !ind_snap.live {
+        return working::BoundUpdate::Unchanged;
+    }
+
+    let mut fixed_sum = 0_i128;
+    let mut kept = Vec::with_capacity(ind_snap.terms.len());
+    let mut changed = false;
+
+    for &(slot, coeff) in &ind_snap.terms {
+        if coeff == 0 {
+            changed = true;
+            continue;
+        }
+        if slot == ind_snap.literal
+            && matches!(ind_snap.mode, problem::constraint::IndicatorMode::If)
+        {
+            // Trigger equals `active_on.value()` whenever payload activates under `If`.
+            let act_v = i128::from(ind_snap.active_on.value());
+            let Some(prod) = i128::from(coeff).checked_mul(act_v) else {
+                return working::BoundUpdate::Unchanged;
+            };
+            let Some(sum) = fixed_sum.checked_add(prod) else {
+                return working::BoundUpdate::Unchanged;
+            };
+            fixed_sum = sum;
+            changed = true;
+            continue;
+        }
+        if let Some(val) = ws.fixed_value(slot) {
+            let Some(prod) = i128::from(coeff).checked_mul(i128::from(val)) else {
+                return working::BoundUpdate::Unchanged;
+            };
+            let Some(sum) = fixed_sum.checked_add(prod) else {
+                return working::BoundUpdate::Unchanged;
+            };
+            fixed_sum = sum;
+            changed = true;
+        } else {
+            kept.push((slot, coeff));
+        }
+    }
+    if !changed {
+        return working::BoundUpdate::Unchanged;
+    }
+
+    let new_lo = match ind_snap.lower {
+        Some(l) => l.checked_sub(fixed_sum).filter(|&v| math::side_fits(v)),
+        None => None,
+    };
+    let new_hi = match ind_snap.upper {
+        Some(u) => u.checked_sub(fixed_sum).filter(|&v| math::side_fits(v)),
+        None => None,
+    };
+    let sides_ok = (ind_snap.lower.is_none() || new_lo.is_some())
+        && (ind_snap.upper.is_none() || new_hi.is_some());
+    if !sides_ok {
+        return working::BoundUpdate::Unchanged;
+    }
+
+    if let Some(ind_mut) = ws.indicators.get_mut(i_idx) {
+        ind_mut.lower = new_lo;
+        ind_mut.upper = new_hi;
+        ws.replace_indicator_terms(i_idx, kept);
+        return working::BoundUpdate::Updated;
+    }
+
+    working::BoundUpdate::Unchanged
 }
 
 fn normalize_indicator_payloads(
@@ -220,83 +310,25 @@ fn normalize_indicator_payloads(
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             return Ok(progress);
         }
-        let Some(ind_snap) = ws.indicators.get(i_idx).cloned() else {
+        let Some(ind_snap) = ws.indicators.get(i_idx) else {
             continue;
         };
         if !ind_snap.live {
             continue;
         }
+        let orig_id = ind_snap.orig_id;
         clock.record(
             clock::CounterFamily::Scan,
             u64::try_from(ind_snap.terms.len().saturating_add(1)).unwrap_or(u64::MAX),
         );
 
-        let mut fixed_sum = 0_i128;
-        let mut kept = Vec::with_capacity(ind_snap.terms.len());
-        let mut overflow = false;
-        let mut changed = false;
-
-        for &(slot, coeff) in &ind_snap.terms {
-            if coeff == 0 {
-                changed = true;
-                continue;
+        if fold_indicator_payload_in_place(ws, i_idx) == working::BoundUpdate::Updated {
+            if let Some(id) = orig_id {
+                ws.records
+                    .push(record::Record::IndicatorReduced { constraint: id });
             }
-            if slot == ind_snap.literal {
-                // Trigger equals `active_on.value()` whenever payload activates under `If`.
-                if matches!(ind_snap.mode, problem::constraint::IndicatorMode::If) {
-                    let act_v = i128::from(ind_snap.active_on.value());
-                    if let Some(prod) = i128::from(coeff).checked_mul(act_v)
-                        && let Some(sum) = fixed_sum.checked_add(prod)
-                    {
-                        fixed_sum = sum;
-                        changed = true;
-                        continue;
-                    }
-                    overflow = true;
-                    break;
-                }
-            }
-            if let Some(val) = ws.fixed_value(slot) {
-                let Some(prod) = i128::from(coeff).checked_mul(i128::from(val)) else {
-                    overflow = true;
-                    break;
-                };
-                let Some(sum) = fixed_sum.checked_add(prod) else {
-                    overflow = true;
-                    break;
-                };
-                fixed_sum = sum;
-                changed = true;
-            } else {
-                kept.push((slot, coeff));
-            }
-        }
-        if overflow {
-            continue;
-        }
-
-        if changed {
-            let new_lo = match ind_snap.lower {
-                Some(l) => l.checked_sub(fixed_sum).filter(|&v| math::side_fits(v)),
-                None => None,
-            };
-            let new_hi = match ind_snap.upper {
-                Some(u) => u.checked_sub(fixed_sum).filter(|&v| math::side_fits(v)),
-                None => None,
-            };
-            let sides_ok = (ind_snap.lower.is_none() || new_lo.is_some())
-                && (ind_snap.upper.is_none() || new_hi.is_some());
-            if sides_ok && let Some(ind_mut) = ws.indicators.get_mut(i_idx) {
-                ind_mut.lower = new_lo;
-                ind_mut.upper = new_hi;
-                ws.replace_indicator_terms(i_idx, kept);
-                if let Some(id) = ind_snap.orig_id {
-                    ws.records
-                        .push(record::Record::IndicatorReduced { constraint: id });
-                }
-                ws.counts.indicators_reduced = ws.counts.indicators_reduced.saturating_add(1);
-                progress = true;
-            }
+            ws.counts.indicators_reduced = ws.counts.indicators_reduced.saturating_add(1);
+            progress = true;
         }
 
         // Exact GCD scaling & conditional unit-span coefficient tightening inside payload row.
@@ -315,13 +347,16 @@ fn normalize_indicator_payloads(
             terms,
             lower,
             upper,
-            ..
+            gcd,
         } = scale
             && let Some(ind_mut) = ws.indicators.get_mut(i_idx)
         {
             ind_mut.lower = lower;
             ind_mut.upper = upper;
             ws.replace_indicator_terms(i_idx, terms);
+            if let Some(id) = ind_now.orig_id {
+                ws.records.push(record::Record::RowScaled { row: id, gcd });
+            }
             ws.counts.indicators_reduced = ws.counts.indicators_reduced.saturating_add(1);
             progress = true;
         }
@@ -388,11 +423,14 @@ fn normalize_indicator_payloads(
                     }
                 }
             }
-            if coeff_changed && let Some(ind_mut) = ws.indicators.get_mut(i_idx) {
-                ind_mut.lower = cur_lo;
-                ind_mut.upper = cur_hi;
-                ws.replace_indicator_terms(i_idx, updated_terms);
-                progress = true;
+            if coeff_changed {
+                updated_terms.retain(|&(_, c)| c != 0);
+                if let Some(ind_mut) = ws.indicators.get_mut(i_idx) {
+                    ind_mut.lower = cur_lo;
+                    ind_mut.upper = cur_hi;
+                    ws.replace_indicator_terms(i_idx, updated_terms);
+                    progress = true;
+                }
             }
         }
     }
@@ -416,70 +454,81 @@ fn compress_iff_equivalences(
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             return Ok(progress);
         }
-        let Some(ind) = ws.indicators.get(i_idx) else {
-            continue;
-        };
-        if !ind.live || !matches!(ind.mode, problem::constraint::IndicatorMode::Iff) {
-            continue;
+        if try_compress_iff_equivalence(ws, i_idx, working::RecordLog::Emit) {
+            clock.record(clock::CounterFamily::Propagation, 4);
+            progress = true;
         }
-        if ind.terms.len() != 1 {
-            continue;
-        }
-        let (target_col, a) = ind.terms.first().copied().unwrap_or((0, 0));
-        if target_col == ind.literal
-            || !ws.is_binary(ind.literal)
-            || !ws.is_binary(target_col)
-            || a == 0
-        {
-            continue;
-        }
-        let (Some(lo), Some(hi)) = (ind.lower, ind.upper) else {
-            continue;
-        };
-        if lo != hi {
-            continue;
-        }
-        // `lit == active_on <=> a * target_col == lo` where target_col in {0, 1}:
-        let zero_sat = 0_i128 == lo;
-        let one_sat = i128::from(a) == lo;
-        if zero_sat == one_sat {
-            continue;
-        }
-        let active_target = if one_sat { 1_i64 } else { 0_i64 };
-        let same_polarity = (matches!(ind.active_on, problem::constraint::ActiveOn::One)
-            && active_target == 1)
-            || (matches!(ind.active_on, problem::constraint::ActiveOn::Zero) && active_target == 0);
-
-        // Emit linear exact equivalence equality row `target_col - lit = 0` or `target_col + lit = 1`
-        // so downstream substitution eliminates `target_col` cleanly with LIFO postsolve!
-        let (lit_coeff, rhs_val) = if same_polarity {
-            (-1_i64, 0_i128)
-        } else {
-            (1_i64, 1_i128)
-        };
-        let eq_row = working::WorkingRow {
-            terms: if target_col < ind.literal {
-                vec![(target_col, 1), (ind.literal, lit_coeff)]
-            } else {
-                vec![(ind.literal, lit_coeff), (target_col, 1)]
-            },
-            lower: Some(rhs_val),
-            upper: Some(rhs_val),
-            live: true,
-            guard: working::Guard::Open,
-            origin: ind.origin,
-            orig_id: ind.orig_id,
-            shadow_of_indicator: None,
-        };
-        let shadow_row = ind.shadow_row;
-        let orig_id = ind.orig_id;
-        ws.push_linear_row(eq_row);
-        retire_indicator_and_shadow(ws, i_idx, shadow_row, orig_id);
-        clock.record(clock::CounterFamily::Propagation, 4);
-        progress = true;
     }
 
     Ok(progress)
+}
+
+pub(super) fn try_compress_iff_equivalence(
+    ws: &mut working::Working,
+    i_idx: usize,
+    log: working::RecordLog,
+) -> bool {
+    let Some(ind) = ws.indicators.get(i_idx) else {
+        return false;
+    };
+    if !ind.live || !matches!(ind.mode, problem::constraint::IndicatorMode::Iff) {
+        return false;
+    }
+    if ind.terms.len() != 1 {
+        return false;
+    }
+    let (target_col, a) = ind.terms.first().copied().unwrap_or((0, 0));
+    if target_col == ind.literal
+        || !ws.is_binary(ind.literal)
+        || !ws.is_binary(target_col)
+        || a == 0
+    {
+        return false;
+    }
+    let (Some(lo), Some(hi)) = (ind.lower, ind.upper) else {
+        return false;
+    };
+    if lo != hi {
+        return false;
+    }
+    // `lit == active_on <=> a * target_col == lo` where target_col in {0, 1}:
+    let zero_sat = 0_i128 == lo;
+    let one_sat = i128::from(a) == lo;
+    if zero_sat == one_sat {
+        return false;
+    }
+    let active_target = if one_sat { 1_i64 } else { 0_i64 };
+    let same_polarity = (matches!(ind.active_on, problem::constraint::ActiveOn::One)
+        && active_target == 1)
+        || (matches!(ind.active_on, problem::constraint::ActiveOn::Zero) && active_target == 0);
+
+    // Emit linear exact equivalence equality row `target_col - lit = 0` or `target_col + lit = 1`
+    // so downstream substitution eliminates `target_col` cleanly with LIFO postsolve!
+    let (lit_coeff, rhs_val) = if same_polarity {
+        (-1_i64, 0_i128)
+    } else {
+        (1_i64, 1_i128)
+    };
+    let eq_row = working::WorkingRow {
+        terms: if target_col < ind.literal {
+            vec![(target_col, 1), (ind.literal, lit_coeff)]
+        } else {
+            vec![(ind.literal, lit_coeff), (target_col, 1)]
+        },
+        lower: Some(rhs_val),
+        upper: Some(rhs_val),
+        live: true,
+        guard: working::Guard::Open,
+        origin: ind.origin,
+        orig_id: ind.orig_id,
+        shadow_of_indicator: None,
+    };
+    let shadow_row = ind.shadow_row;
+    let orig_id = ind.orig_id;
+    ws.push_linear_row(eq_row);
+    retire_indicator_and_shadow_with_log(ws, i_idx, shadow_row, orig_id, log);
+
+    true
 }
 
 fn simplify_spans_and_dual_locks(
@@ -561,25 +610,8 @@ fn simplify_spans_and_dual_locks(
         }
 
         // Drop non-binding side of a two-sided `If` indicator payload when always satisfied.
-        if matches!(ind.mode, problem::constraint::IndicatorMode::If) {
-            let drop_lo = ind
-                .lower
-                .is_some_and(|lo| span.open_least == 0 && span.least >= lo);
-            let drop_hi = ind
-                .upper
-                .is_some_and(|hi| span.open_most == 0 && span.most <= hi);
-            if (drop_lo || drop_hi)
-                && let Some(ind_mut) = ws.indicators.get_mut(i_idx)
-            {
-                if drop_lo {
-                    ind_mut.lower = None;
-                }
-                if drop_hi {
-                    ind_mut.upper = None;
-                }
-                ws.counts.indicators_reduced = ws.counts.indicators_reduced.saturating_add(1);
-                progress = true;
-            }
+        if try_drop_non_binding_indicator_side(ws, i_idx, working::RecordLog::Emit) {
+            progress = true;
         }
 
         // Dual-lock sense simplification for `Iff` -> `If` when objective pushes `literal` toward
@@ -616,11 +648,68 @@ fn simplify_spans_and_dual_locks(
     Ok(progress)
 }
 
+pub(super) fn try_drop_non_binding_indicator_side(
+    ws: &mut working::Working,
+    i_idx: usize,
+    log: working::RecordLog,
+) -> bool {
+    let Some(ind) = ws.indicators.get(i_idx) else {
+        return false;
+    };
+    if !ind.live
+        || !matches!(ind.mode, problem::constraint::IndicatorMode::If)
+        || ind.lower.is_none()
+        || ind.upper.is_none()
+    {
+        return false;
+    }
+    let Some(span) = math::Span::over(&ind.terms, &ws.boxes, &ws.opens) else {
+        return false;
+    };
+    let drop_lo = ind
+        .lower
+        .is_some_and(|lo| span.open_least == 0 && span.least >= lo);
+    let drop_hi = ind
+        .upper
+        .is_some_and(|hi| span.open_most == 0 && span.most <= hi);
+    if !(drop_lo || drop_hi) {
+        return false;
+    }
+    let orig_id = ind.orig_id;
+    if let Some(ind_mut) = ws.indicators.get_mut(i_idx) {
+        if drop_lo {
+            ind_mut.lower = None;
+        }
+        if drop_hi {
+            ind_mut.upper = None;
+        }
+        ws.counts.indicators_reduced = ws.counts.indicators_reduced.saturating_add(1);
+        if matches!(log, working::RecordLog::Emit)
+            && let Some(id) = orig_id
+        {
+            ws.records
+                .push(record::Record::IndicatorReduced { constraint: id });
+        }
+        return true;
+    }
+    false
+}
+
 pub(super) fn retire_indicator_and_shadow(
     ws: &mut working::Working,
     i_idx: usize,
     shadow_row: Option<usize>,
     orig_id: Option<problem::constraint::Id>,
+) {
+    retire_indicator_and_shadow_with_log(ws, i_idx, shadow_row, orig_id, working::RecordLog::Emit);
+}
+
+pub(super) fn retire_indicator_and_shadow_with_log(
+    ws: &mut working::Working,
+    i_idx: usize,
+    shadow_row: Option<usize>,
+    orig_id: Option<problem::constraint::Id>,
+    log: working::RecordLog,
 ) {
     ws.retire_indicator(i_idx);
     if let Some(ind_mut) = ws.indicators.get_mut(i_idx) {
@@ -630,7 +719,9 @@ pub(super) fn retire_indicator_and_shadow(
         ws.retire_row(sr);
     }
     ws.counts.indicators_reduced = ws.counts.indicators_reduced.saturating_add(1);
-    if let Some(id) = orig_id {
+    if matches!(log, working::RecordLog::Emit)
+        && let Some(id) = orig_id
+    {
         ws.records
             .push(record::Record::IndicatorReduced { constraint: id });
     }

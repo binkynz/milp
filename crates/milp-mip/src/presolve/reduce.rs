@@ -22,11 +22,10 @@ use crate::policy;
 
 pub(crate) use super::reduce_dominance::{DominanceScope, fix_dominated_cols_with_policy};
 pub(crate) use super::reduce_dual::dual_fix_with_policy;
-#[cfg(test)]
-pub(super) use super::reduce_subst::live_degree;
 pub(super) use super::reduce_subst::{
     LiveDegreeMemo, SubstitutionRecordKind, apply_formula_substitution_tracking,
     apply_singleton_bound_substitution, build_formula, fold_continuous_inequalities, is_zero_cost,
+    live_degree,
 };
 pub(super) use super::reduce_witness::{
     PivotRowIntegrality, has_incident_witnesses, pivot_implied_free_sides_from_rest_span,
@@ -226,12 +225,10 @@ pub fn merge_parallel_rows(
                     o_hi.and_then(|v| (v.checked_mul(keep_scale))?.checked_div(other_scale));
                 progress |= absorb_parallel_row(
                     ws,
-                    keeper_idx,
-                    keeper_id,
-                    other_idx,
-                    o_row.orig_id,
-                    scaled_lo,
-                    scaled_hi,
+                    (keeper_idx, keeper_id),
+                    (other_idx, o_row.orig_id),
+                    (scaled_lo, scaled_hi),
+                    working::RecordLog::Emit,
                 )?;
             } else {
                 let (o_lo, o_hi) = if keep_flip == other_flip {
@@ -241,12 +238,10 @@ pub fn merge_parallel_rows(
                 };
                 progress |= absorb_parallel_row(
                     ws,
-                    keeper_idx,
-                    keeper_id,
-                    other_idx,
-                    o_row.orig_id,
-                    o_lo,
-                    o_hi,
+                    (keeper_idx, keeper_id),
+                    (other_idx, o_row.orig_id),
+                    (o_lo, o_hi),
+                    working::RecordLog::Emit,
                 )?;
             }
         }
@@ -255,15 +250,28 @@ pub fn merge_parallel_rows(
     Ok(progress)
 }
 
+fn resolve_row_ref(
+    ws: &working::Working,
+    r_idx: usize,
+    orig_id: Option<problem::constraint::Id>,
+) -> Option<record::RowRef> {
+    orig_id.map(record::RowRef::Original).or_else(|| {
+        ws.row_to_synthetic
+            .get(&r_idx)
+            .copied()
+            .map(record::RowRef::Synthetic)
+    })
+}
+
 fn absorb_parallel_row(
     ws: &mut working::Working,
-    keeper_idx: usize,
-    keeper_id: Option<problem::constraint::Id>,
-    other_idx: usize,
-    other_id: Option<problem::constraint::Id>,
-    o_lo: Option<i128>,
-    o_hi: Option<i128>,
+    (keeper_idx, keeper_id): (usize, Option<problem::constraint::Id>),
+    (other_idx, other_id): (usize, Option<problem::constraint::Id>),
+    (o_lo, o_hi): (Option<i128>, Option<i128>),
+    log: working::RecordLog,
 ) -> Result<bool, record::Contradiction> {
+    let k_ref = resolve_row_ref(ws, keeper_idx, keeper_id);
+    let o_ref = resolve_row_ref(ws, other_idx, other_id);
     let Some(k_row) = ws.rows.get_mut(keeper_idx) else {
         return Ok(false);
     };
@@ -300,9 +308,18 @@ fn absorb_parallel_row(
     if ws.retire_row(other_idx) {
         ws.counts.rows_removed = ws.counts.rows_removed.saturating_add(1);
     }
-    if let (Some(into), Some(absorbed)) = (keeper_id, other_id) {
-        ws.records
-            .push(record::Record::RowMerged { into, absorbed });
+    if matches!(log, working::RecordLog::Emit) {
+        match (k_ref, o_ref) {
+            (Some(record::RowRef::Original(into)), Some(record::RowRef::Original(absorbed))) => {
+                ws.records
+                    .push(record::Record::RowMerged { into, absorbed });
+            }
+            (Some(into), Some(absorbed)) => {
+                ws.records
+                    .push(record::Record::SyntheticRowMerged { into, absorbed });
+            }
+            _ => {}
+        }
     }
     ws.mark_row_dirty(keeper_idx);
 
@@ -320,7 +337,11 @@ pub(super) fn replay_merge_parallel_rows(
     ) else {
         return Ok(false);
     };
-    if !k_row.live || !o_row.live {
+    if !k_row.live
+        || !o_row.live
+        || k_row.guard != working::Guard::Open
+        || o_row.guard != working::Guard::Open
+    {
         return Ok(false);
     }
     let (Some((k_sig, k_ent)), Some((o_sig, o_ent))) = (
@@ -351,7 +372,13 @@ pub(super) fn replay_merge_parallel_rows(
     } else {
         (o_lo, o_hi)
     };
-    absorb_parallel_row(ws, keeper_idx, None, other_idx, None, scaled_lo, scaled_hi)
+    absorb_parallel_row(
+        ws,
+        (keeper_idx, None),
+        (other_idx, None),
+        (scaled_lo, scaled_hi),
+        working::RecordLog::Suppress,
+    )
 }
 
 /// Eliminates implied-free equality pivots (`denom == 1` integer/continuous or

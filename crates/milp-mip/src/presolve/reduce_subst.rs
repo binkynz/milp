@@ -285,6 +285,12 @@ pub(super) fn apply_singleton_bound_substitution(
             column: problem::column::Id::new(slot),
             row: id,
         });
+    } else if let Some(&synthetic_row) = ws.row_to_synthetic.get(&pivot_row_idx) {
+        ws.records.push(record::Record::SyntheticSubstituted {
+            column: problem::column::Id::new(slot),
+            synthetic_row,
+            kind: record::SyntheticSubstitutionKind::BoundSingleton,
+        });
     }
     ws.transforms
         .push(working::Transform::Substitute(formula.clone()));
@@ -525,6 +531,28 @@ pub(super) fn apply_formula_substitution_tracking(
                     .push(record::Record::BoundSubstituted { column, row: id });
             }
         }
+    } else if let Some(&synthetic_row) = ws.row_to_synthetic.get(&pivot_row_idx) {
+        let column = problem::column::Id::new(pivot);
+        let kind = match record_kind {
+            SubstitutionRecordKind::Equality => {
+                if formula.denom > 1 {
+                    record::SyntheticSubstitutionKind::ScaledEquality {
+                        denom: formula.denom,
+                    }
+                } else {
+                    record::SyntheticSubstitutionKind::Equality
+                }
+            }
+            SubstitutionRecordKind::SlackFold => record::SyntheticSubstitutionKind::SlackFold,
+            SubstitutionRecordKind::BoundSingleton => {
+                record::SyntheticSubstitutionKind::BoundSingleton
+            }
+        };
+        ws.records.push(record::Record::SyntheticSubstituted {
+            column,
+            synthetic_row,
+            kind,
+        });
     }
     ws.transforms
         .push(working::Transform::Substitute(formula.clone()));

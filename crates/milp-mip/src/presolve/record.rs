@@ -43,6 +43,33 @@ pub enum Relation {
     Complement,
 }
 
+/// Constraint reference targeting either an original problem constraint or a synthesized row.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RowRef {
+    /// Constraint present in the original problem.
+    Original(problem::constraint::Id),
+    /// Zero-based synthesized linear equality row (`BinaryEquivalent` emission order).
+    Synthetic(u32),
+}
+
+/// Substitution mechanism applied to a presolve-synthesized row.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SyntheticSubstitutionKind {
+    /// Exact defining equality substitution (`denom == 1`).
+    Equality,
+    /// Exact gcd-scaled continuous equality substitution (`denom > 1`).
+    ScaledEquality {
+        /// Exact positive integer divisor.
+        denom: i64,
+    },
+    /// Continuous slack column folded into a one-sided bound.
+    SlackFold,
+    /// Singleton bound substitution preserving residual row bounds.
+    BoundSingleton,
+}
+
 /// One elementary exact reduction applied to the working problem.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -183,6 +210,22 @@ pub enum Record {
         at_zero: i64,
         /// Exact value of `column` when `binary == 1`.
         at_one: i64,
+    },
+    /// Column eliminated using a presolve-synthesized linear equality row.
+    SyntheticSubstituted {
+        /// Eliminated column.
+        column: problem::column::Id,
+        /// Zero-based index of the synthesized row (`BinaryEquivalent` emission order).
+        synthetic_row: u32,
+        /// Exact substitution mechanism applied.
+        kind: SyntheticSubstitutionKind,
+    },
+    /// Parallel row merge involving at least one presolve-synthesized linear row.
+    SyntheticRowMerged {
+        /// Surviving row absorbing `absorbed`.
+        into: RowRef,
+        /// Retired parallel row.
+        absorbed: RowRef,
     },
 }
 

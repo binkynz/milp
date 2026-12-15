@@ -14,7 +14,7 @@ use super::{math, record, working};
 use crate::kernel;
 
 impl working::Working {
-    /// Appends a synthesized or promoted linear row and registers all column incidences.
+    /// Appends a synthesized or promoted linear row and registers all column and row maps.
     pub fn push_linear_row(&mut self, row: working::WorkingRow) -> usize {
         let r_idx = self.rows.len();
         if row.live {
@@ -26,6 +26,16 @@ impl working::Working {
             {
                 list.push(r_idx);
             }
+        }
+        if let Some(id) = row.orig_id {
+            if let Some(slot) = self.orig_row_map.get_mut(id.slot()) {
+                *slot = Some(r_idx);
+            }
+        } else if row.shadow_of_indicator.is_none()
+            && let Ok(syn_id) = u32::try_from(self.synthetic_row_map.len())
+        {
+            self.synthetic_row_map.push(r_idx);
+            self.row_to_synthetic.insert(r_idx, syn_id);
         }
         self.rows.push(row);
         self.mark_row_dirty(r_idx);

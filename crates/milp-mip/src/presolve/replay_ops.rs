@@ -20,6 +20,7 @@ pub fn extract_dependency(
 ) -> Vec<usize> {
     let mut relevant_cols = BTreeSet::new();
     let mut relevant_cons = BTreeSet::new();
+    let mut relevant_syn_rows = BTreeSet::new();
 
     match c {
         record::Contradiction::Column { column, row } => {
@@ -51,16 +52,41 @@ pub fn extract_dependency(
     }
 
     let bound = limit_idx.min(records.len());
+    let mut rem_syn = u32::try_from(
+        records
+            .iter()
+            .take(bound)
+            .filter(|r| matches!(r, record::Record::BinaryEquivalent { .. }))
+            .count(),
+    )
+    .unwrap_or(u32::MAX);
     let mut chosen = Vec::new();
 
     for idx in (0..bound).rev() {
         let Some(rec) = records.get(idx) else {
             continue;
         };
-        let touches = record_touches(rec, &relevant_cols, &relevant_cons);
+        let syn_id = if matches!(rec, record::Record::BinaryEquivalent { .. }) {
+            rem_syn = rem_syn.saturating_sub(1);
+            Some(rem_syn)
+        } else {
+            None
+        };
+        let touches = record_touches(
+            rec,
+            syn_id,
+            &relevant_cols,
+            &relevant_cons,
+            &relevant_syn_rows,
+        );
         if touches {
             chosen.push(idx);
-            expand_record_dependencies(rec, &mut relevant_cols, &mut relevant_cons);
+            expand_record_dependencies(
+                rec,
+                &mut relevant_cols,
+                &mut relevant_cons,
+                &mut relevant_syn_rows,
+            );
         }
     }
     chosen.reverse();
@@ -68,7 +94,31 @@ pub fn extract_dependency(
     chosen
 }
 
-fn record_touches(rec: &record::Record, cols: &BTreeSet<usize>, cons: &BTreeSet<usize>) -> bool {
+fn row_ref_touches(r: &record::RowRef, cons: &BTreeSet<usize>, syn_rows: &BTreeSet<u32>) -> bool {
+    match r {
+        record::RowRef::Original(id) => cons.contains(&id.slot()),
+        record::RowRef::Synthetic(syn) => syn_rows.contains(syn),
+    }
+}
+
+fn insert_row_ref(r: &record::RowRef, cons: &mut BTreeSet<usize>, syn_rows: &mut BTreeSet<u32>) {
+    match r {
+        record::RowRef::Original(id) => {
+            cons.insert(id.slot());
+        }
+        record::RowRef::Synthetic(syn) => {
+            syn_rows.insert(*syn);
+        }
+    }
+}
+
+fn record_touches(
+    rec: &record::Record,
+    syn_id: Option<u32>,
+    cols: &BTreeSet<usize>,
+    cons: &BTreeSet<usize>,
+    syn_rows: &BTreeSet<u32>,
+) -> bool {
     match rec {
         record::Record::ColumnFixed {
             column, witness, ..
@@ -86,17 +136,27 @@ fn record_touches(rec: &record::Record, cols: &BTreeSet<usize>, cons: &BTreeSet<
         | record::Record::CoefficientTightened { column, row, .. } => {
             cols.contains(&column.slot()) || cons.contains(&row.slot())
         }
+        record::Record::SyntheticSubstituted {
+            column,
+            synthetic_row,
+            ..
+        } => cols.contains(&column.slot()) || syn_rows.contains(synthetic_row),
         record::Record::RowRemoved { row } | record::Record::RowScaled { row, .. } => {
             cons.contains(&row.slot())
         }
         record::Record::RowMerged { into, absorbed } => {
             cons.contains(&into.slot()) || cons.contains(&absorbed.slot())
         }
+        record::Record::SyntheticRowMerged { into, absorbed } => {
+            row_ref_touches(into, cons, syn_rows) || row_ref_touches(absorbed, cons, syn_rows)
+        }
         record::Record::IndicatorReduced { constraint }
         | record::Record::CardinalityReduced { constraint } => cons.contains(&constraint.slot()),
         record::Record::ShadowMaterialized { indicator, .. } => cons.contains(&indicator.slot()),
         record::Record::BinaryEquivalent { target, source, .. } => {
-            cols.contains(&target.slot()) || cols.contains(&source.slot())
+            cols.contains(&target.slot())
+                || cols.contains(&source.slot())
+                || syn_id.is_some_and(|id| syn_rows.contains(&id))
         }
         record::Record::ProbingAggregated { column, binary, .. } => {
             cols.contains(&column.slot()) || cols.contains(&binary.slot())
@@ -108,6 +168,7 @@ fn expand_record_dependencies(
     rec: &record::Record,
     cols: &mut BTreeSet<usize>,
     cons: &mut BTreeSet<usize>,
+    syn_rows: &mut BTreeSet<u32>,
 ) {
     match rec {
         record::Record::ColumnFixed {
@@ -130,9 +191,21 @@ fn expand_record_dependencies(
             cols.insert(column.slot());
             cons.insert(row.slot());
         }
+        record::Record::SyntheticSubstituted {
+            column,
+            synthetic_row,
+            ..
+        } => {
+            cols.insert(column.slot());
+            syn_rows.insert(*synthetic_row);
+        }
         record::Record::RowMerged { into, absorbed } => {
             cons.insert(into.slot());
             cons.insert(absorbed.slot());
+        }
+        record::Record::SyntheticRowMerged { into, absorbed } => {
+            insert_row_ref(into, cons, syn_rows);
+            insert_row_ref(absorbed, cons, syn_rows);
         }
         record::Record::BinaryEquivalent { target, source, .. } => {
             cols.insert(target.slot());
@@ -163,7 +236,7 @@ fn expand_record_dependencies(
 pub(super) fn replay_row_merged_step(
     ws: &mut working::Working,
     (k_idx, o_idx): (usize, usize),
-    (into, absorbed): (problem::constraint::Id, problem::constraint::Id),
+    (into, absorbed): (record::RowRef, record::RowRef),
     records: &[record::Record],
     idx: usize,
     contradiction: Option<&record::Contradiction>,
@@ -181,7 +254,9 @@ pub(super) fn replay_row_merged_step(
             if let Some(c) = contradiction {
                 if matches!(
                     c,
-                    record::Contradiction::Row { row, .. } if *row == into || *row == absorbed
+                    record::Contradiction::Row { row, .. }
+                        if record::RowRef::Original(*row) == into
+                            || record::RowRef::Original(*row) == absorbed
                 ) {
                     return Ok(Some(replay::ReplayReport {
                         records_checked: idx.saturating_add(1),
@@ -273,6 +348,17 @@ fn compute_tightened_coeff_bounds(
     })
 }
 
+pub(super) fn is_open_pivot_column(ws: &working::Working, col_idx: usize) -> bool {
+    ws.eliminated.get(col_idx).copied() == Some(false)
+        && ws.col_guards.get(col_idx).copied() == Some(working::Guard::Open)
+        && !ws.level_cols.get(col_idx).copied().unwrap_or(false)
+        && !reduce::has_live_indicator_or_card(ws, col_idx)
+}
+
+pub(super) fn is_open_linear_row(row: &working::WorkingRow) -> bool {
+    row.live && row.guard == working::Guard::Open && row.shadow_of_indicator.is_none()
+}
+
 pub(super) fn replay_coefficient_tightened(
     ws: &mut working::Working,
     r_idx: usize,
@@ -282,7 +368,7 @@ pub(super) fn replay_coefficient_tightened(
     let Some(row) = ws.rows.get(r_idx).cloned() else {
         return false;
     };
-    if !row.live {
+    if !is_open_linear_row(&row) || ws.eliminated.get(col_slot as usize).copied() != Some(false) {
         return false;
     }
     let Some(next) =
@@ -307,7 +393,7 @@ pub(super) fn replay_indicator_coefficient_tightened(
     let Some(ind) = ws.indicators.get(i_idx).cloned() else {
         return false;
     };
-    if !ind.live {
+    if !ind.live || ws.eliminated.get(col_slot as usize).copied() != Some(false) {
         return false;
     }
     let Some(next) =
@@ -331,7 +417,7 @@ fn build_row_formula_for_replay(
     expected_denom: Option<i64>,
 ) -> Option<working::Formula> {
     let row = ws.rows.get(r_idx)?;
-    if !row.live {
+    if !is_open_linear_row(row) {
         return None;
     }
     let (_, a_piv) = row
@@ -355,7 +441,7 @@ fn try_apply_equality_substitution(
     clock: &mut clock::DetClock,
 ) -> bool {
     let eq_rhs = ws.rows.get(r_idx).and_then(|r| match (r.lower, r.upper) {
-        (Some(lo), Some(hi)) if r.live && lo == hi => Some(lo),
+        (Some(lo), Some(hi)) if is_open_linear_row(r) && lo == hi => Some(lo),
         _ => None,
     });
     let Some(formula) = eq_rhs
@@ -389,9 +475,25 @@ pub(super) fn replay_equality_substitution(
     let Some(&r_idx) = ws.orig_row_map.get(row.slot()).and_then(|o| o.as_ref()) else {
         return Err(replay::ReplayError::InvalidRecord { index: idx });
     };
+    replay_equality_substitution_at_row(ws, column, r_idx, expected_denom, clock, idx)
+}
+
+pub(super) fn replay_equality_substitution_at_row(
+    ws: &mut working::Working,
+    column: problem::column::Id,
+    r_idx: usize,
+    expected_denom: Option<i64>,
+    clock: &mut clock::DetClock,
+    idx: usize,
+) -> Result<(), replay::ReplayError> {
     let Ok(col_slot) = u32::try_from(column.slot()) else {
         return Err(replay::ReplayError::InvalidRecord { index: idx });
     };
+    if !is_open_pivot_column(ws, col_slot as usize)
+        || !ws.rows.get(r_idx).is_some_and(is_open_linear_row)
+    {
+        return Err(replay::ReplayError::InvalidRecord { index: idx });
+    }
     if try_apply_equality_substitution(ws, r_idx, col_slot, expected_denom, clock) {
         return Ok(());
     }
@@ -412,7 +514,7 @@ fn try_apply_slack_fold(
     clock: &mut clock::DetClock,
 ) -> bool {
     let side_rhs = ws.rows.get(r_idx).and_then(|r| {
-        if !r.live {
+        if !is_open_linear_row(r) {
             return None;
         }
         match (r.lower, r.upper) {
@@ -451,9 +553,28 @@ pub(super) fn replay_slack_fold(
     let Some(&r_idx) = ws.orig_row_map.get(row.slot()).and_then(|o| o.as_ref()) else {
         return Err(replay::ReplayError::InvalidRecord { index: idx });
     };
+    replay_slack_fold_at_row(ws, column, r_idx, clock, idx)
+}
+
+pub(super) fn replay_slack_fold_at_row(
+    ws: &mut working::Working,
+    column: problem::column::Id,
+    r_idx: usize,
+    clock: &mut clock::DetClock,
+    idx: usize,
+) -> Result<(), replay::ReplayError> {
     let Ok(col_slot) = u32::try_from(column.slot()) else {
         return Err(replay::ReplayError::InvalidRecord { index: idx });
     };
+    if !is_open_pivot_column(ws, col_slot as usize)
+        || !matches!(
+            ws.kinds.get(col_slot as usize),
+            Some(problem::column::Integrality::Continuous)
+        )
+        || !ws.rows.get(r_idx).is_some_and(is_open_linear_row)
+    {
+        return Err(replay::ReplayError::InvalidRecord { index: idx });
+    }
     if try_apply_slack_fold(ws, r_idx, col_slot, clock) {
         return Ok(());
     }
@@ -479,11 +600,21 @@ fn try_apply_bound_substituted(
     col_slot: u32,
     clock: &mut clock::DetClock,
 ) -> bool {
+    let retains_row = ws
+        .opens
+        .get(col_slot as usize)
+        .is_some_and(|o| !(o.lower_open && o.upper_open));
+    if retains_row
+        && (reduce::live_degree(ws, col_slot as usize, col_slot) > 1
+            || !reduce::is_zero_cost(ws, col_slot))
+    {
+        return false;
+    }
     let snap = ws.rows.get(r_idx).and_then(|r| {
         let (Some(lo), Some(hi)) = (r.lower, r.upper) else {
             return None;
         };
-        if !r.live || lo != hi {
+        if !is_open_linear_row(r) || lo != hi {
             return None;
         }
         let formula = build_row_formula_for_replay(ws, r_idx, col_slot, lo, None)?;
@@ -517,9 +648,24 @@ pub(super) fn replay_bound_substituted(
     let Some(&r_idx) = ws.orig_row_map.get(row.slot()).and_then(|o| o.as_ref()) else {
         return Err(replay::ReplayError::InvalidRecord { index: idx });
     };
+    replay_bound_substituted_at_row(ws, column, r_idx, clock, idx)
+}
+
+pub(super) fn replay_bound_substituted_at_row(
+    ws: &mut working::Working,
+    column: problem::column::Id,
+    r_idx: usize,
+    clock: &mut clock::DetClock,
+    idx: usize,
+) -> Result<(), replay::ReplayError> {
     let Ok(col_slot) = u32::try_from(column.slot()) else {
         return Err(replay::ReplayError::InvalidRecord { index: idx });
     };
+    if !is_open_pivot_column(ws, col_slot as usize)
+        || !ws.rows.get(r_idx).is_some_and(is_open_linear_row)
+    {
+        return Err(replay::ReplayError::InvalidRecord { index: idx });
+    }
     if try_apply_bound_substituted(ws, r_idx, col_slot, clock) {
         return Ok(());
     }
@@ -548,11 +694,7 @@ pub(super) fn replay_columns_merged(
         return Err(replay::ReplayError::InvalidRecord { index: idx });
     };
     for col_idx in [into_idx, abs_idx] {
-        if ws.eliminated.get(col_idx).copied() != Some(false)
-            || ws.col_guards.get(col_idx).copied() != Some(working::Guard::Open)
-            || ws.level_cols.get(col_idx).copied().unwrap_or(false)
-            || reduce::has_live_indicator_or_card(ws, col_idx)
-        {
+        if !is_open_pivot_column(ws, col_idx) {
             return Err(replay::ReplayError::InvalidRecord { index: idx });
         }
     }

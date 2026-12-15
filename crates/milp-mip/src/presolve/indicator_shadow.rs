@@ -45,19 +45,7 @@ pub(super) fn synchronize_big_m_shadows(
 
         if let Some(spec) = build_big_m_shadow(&ind, span, max_m) {
             if can_linearize_single_var_if(&ind) {
-                let row = working::WorkingRow {
-                    terms: spec.terms,
-                    lower: spec.lower,
-                    upper: spec.upper,
-                    live: true,
-                    guard: working::Guard::Open,
-                    origin: ind.origin,
-                    orig_id: ind.orig_id,
-                    shadow_of_indicator: None,
-                };
-                ws.push_linear_row(row);
-                indicator::retire_indicator_and_shadow(ws, i_idx, ind.shadow_row, ind.orig_id);
-                ws.binary_dirty = true;
+                linearize_single_var_if_with_spec(ws, i_idx, &ind, spec, working::RecordLog::Emit);
                 progress = true;
                 continue;
             }
@@ -104,6 +92,50 @@ pub(super) fn synchronize_big_m_shadows(
     }
 
     progress
+}
+
+fn linearize_single_var_if_with_spec(
+    ws: &mut working::Working,
+    i_idx: usize,
+    ind: &working::WorkingIndicator,
+    spec: BigMShadowSpec,
+    log: working::RecordLog,
+) {
+    let row = working::WorkingRow {
+        terms: spec.terms,
+        lower: spec.lower,
+        upper: spec.upper,
+        live: true,
+        guard: working::Guard::Open,
+        origin: ind.origin,
+        orig_id: ind.orig_id,
+        shadow_of_indicator: None,
+    };
+    ws.push_linear_row(row);
+    indicator::retire_indicator_and_shadow_with_log(ws, i_idx, ind.shadow_row, ind.orig_id, log);
+    ws.binary_dirty = true;
+}
+
+pub(super) fn try_linearize_single_var_if(
+    ws: &mut working::Working,
+    i_idx: usize,
+    max_m: i128,
+    log: working::RecordLog,
+) -> bool {
+    let Some(ind) = ws.indicators.get(i_idx).cloned() else {
+        return false;
+    };
+    if !ind.live || !ws.is_binary(ind.literal) || !can_linearize_single_var_if(&ind) {
+        return false;
+    }
+    let Some(span) = math::Span::over(&ind.terms, &ws.boxes, &ws.opens) else {
+        return false;
+    };
+    let Some(spec) = build_big_m_shadow(&ind, span, max_m) else {
+        return false;
+    };
+    linearize_single_var_if_with_spec(ws, i_idx, &ind, spec, log);
+    true
 }
 
 fn can_linearize_single_var_if(ind: &working::WorkingIndicator) -> bool {

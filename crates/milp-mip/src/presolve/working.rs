@@ -37,6 +37,15 @@ pub enum OpenGuardPolicy {
     IgnoreGuards,
 }
 
+/// Controls whether shared reduction helpers append entries to `Working::records`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum RecordLog {
+    /// Emit reduction records during forward presolve.
+    Emit,
+    /// Suppress record emission when replaying an existing log.
+    Suppress,
+}
+
 /// Exact affine elimination formula `denom * column = rhs + sum c_j x_j` (`denom >= 1`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Formula {
@@ -205,6 +214,10 @@ pub struct Working {
     pub dominated: Vec<(u32, i64)>,
     /// Original constraint slot -> owning working row / ind / card mapping.
     pub orig_row_map: Vec<Option<usize>>,
+    /// Synthesized row slot (`BinaryEquivalent` order) -> working row index.
+    pub synthetic_row_map: Vec<usize>,
+    /// Working row index -> synthesized row slot (`BinaryEquivalent` order).
+    pub row_to_synthetic: BTreeMap<usize, u32>,
     /// Chronological reduction log.
     pub records: Vec<record::Record>,
     /// Recorded exact contradiction if primal infeasibility occurred.
@@ -491,6 +504,8 @@ impl Working {
             col_fixings,
             dominated: Vec::new(),
             orig_row_map,
+            synthetic_row_map: Vec::new(),
+            row_to_synthetic: BTreeMap::new(),
             records: Vec::new(),
             contradiction: None,
             counts: record::Counts::default(),

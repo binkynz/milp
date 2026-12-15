@@ -4064,3 +4064,847 @@ fn replay_guards_probing_aggregated_and_columns_merged_consistently() {
         ));
     }
 }
+
+#[test]
+fn iff_compression_and_indicator_promotions_replay_through_downstream_substitutions() {
+    // 1. Iff compression (`z == 1 <=> x == 1`) -> `Substituted` on `x` using `r_ind`.
+    {
+        let mut b = problem::builder::Builder::new();
+        let z = b.add_binary().unwrap();
+        let x = b.add_binary().unwrap();
+        let y = b.add_integer(0, 10).unwrap();
+        let r_ind = b
+            .add_indicator_domain(
+                z,
+                problem::constraint::ActiveOn::One,
+                problem::constraint::IndicatorMode::Iff,
+                vec![(x, 1)],
+                domain::Range::Equal(1),
+                model_origin(92_000),
+            )
+            .unwrap();
+        b.add_linear_domain(
+            vec![(x, 2), (y, 1)],
+            domain::Range::AtLeast(1),
+            model_origin(92_001),
+        )
+        .unwrap();
+        // Give `z` higher degree than `x` so `aggregate` substitutes `x` via `r_ind`.
+        b.add_linear_domain(
+            vec![(z, 2), (y, 1)],
+            domain::Range::AtLeast(1),
+            model_origin(92_002),
+        )
+        .unwrap();
+        b.add_linear_domain(
+            vec![(z, 3), (y, 1)],
+            domain::Range::AtLeast(1),
+            model_origin(92_003),
+        )
+        .unwrap();
+        b.objective(vec![(z, 2), (y, 1)]).unwrap();
+        let prob = b.build().unwrap();
+
+        let mut clk = test_clock();
+        let out = presolve::Presolve::run(
+            &prob,
+            policy::PresolvePolicy::default(),
+            space::Acceptance::Every,
+            None,
+            None,
+            &mut clk,
+        )
+        .unwrap();
+        let presolve::record::Outcome::Reduced(red) = out else {
+            panic!("expected Reduced");
+        };
+        let ind_pos = red
+            .records
+            .iter()
+            .position(|r| matches!(r, presolve::record::Record::IndicatorReduced { constraint } if *constraint == r_ind))
+            .unwrap_or_else(|| panic!("expected IndicatorReduced for compressed Iff: {:?}", red.records));
+        let sub_pos = red
+            .records
+            .iter()
+            .position(|r| matches!(r, presolve::record::Record::Substituted { column, row } if (*column == x || *column == z) && *row == r_ind))
+            .unwrap_or_else(|| panic!("expected Substituted on promoted Iff row: {:?}", red.records));
+        assert!(ind_pos < sub_pos);
+
+        let mut rclk = test_clock();
+        presolve::replay::verify_replay(&prob, &red.records, None, &mut rclk).unwrap();
+    }
+
+    // 2. Fixed-trigger promotion (`resolve_fixed_triggers`) -> `Substituted` on `r_ind`.
+    {
+        let mut b = problem::builder::Builder::new();
+        let z = b.add_binary().unwrap();
+        let x = b.add_integer(0, 10).unwrap();
+        let y = b.add_integer(0, 10).unwrap();
+        b.add_linear_domain(
+            vec![(z, 1)],
+            domain::Range::AtLeast(1),
+            model_origin(92_010),
+        )
+        .unwrap();
+        let r_ind = b
+            .add_indicator_domain(
+                z,
+                problem::constraint::ActiveOn::One,
+                problem::constraint::IndicatorMode::If,
+                vec![(x, 1), (y, -1)],
+                domain::Range::Equal(0),
+                model_origin(92_011),
+            )
+            .unwrap();
+        b.add_linear_domain(
+            vec![(x, 1), (y, 2)],
+            domain::Range::AtLeast(3),
+            model_origin(92_012),
+        )
+        .unwrap();
+        b.add_linear_domain(
+            vec![(y, 1), (x, 3)],
+            domain::Range::AtLeast(4),
+            model_origin(92_013),
+        )
+        .unwrap();
+        b.objective(vec![(x, 1), (y, 1)]).unwrap();
+        let prob = b.build().unwrap();
+
+        let mut clk = test_clock();
+        let out = presolve::Presolve::run(
+            &prob,
+            policy::PresolvePolicy::default(),
+            space::Acceptance::Every,
+            None,
+            None,
+            &mut clk,
+        )
+        .unwrap();
+        let presolve::record::Outcome::Reduced(red) = out else {
+            panic!("expected Reduced");
+        };
+        assert!(red.records.iter().any(|r| matches!(
+            r,
+            presolve::record::Record::IndicatorReduced { constraint } if *constraint == r_ind
+        )));
+        let mut rclk = test_clock();
+        presolve::replay::verify_replay(&prob, &red.records, None, &mut rclk).unwrap();
+    }
+
+    // 3. Single-var `If` Big-M linearization (`can_linearize_single_var_if`) -> `RowMerged` on `r_ind`.
+    {
+        let mut b = problem::builder::Builder::new();
+        let z = b.add_binary().unwrap();
+        let x = b.add_integer(0, 9).unwrap();
+        let w = b.add_integer(0, 9).unwrap();
+        let r_ind = b
+            .add_indicator_domain(
+                z,
+                problem::constraint::ActiveOn::One,
+                problem::constraint::IndicatorMode::If,
+                vec![(x, 1)],
+                domain::Range::AtMost(5),
+                model_origin(92_020),
+            )
+            .unwrap();
+        let r_par = b
+            .add_linear_domain(
+                vec![(x, 1), (z, 4)],
+                domain::Range::AtMost(9),
+                model_origin(92_021),
+            )
+            .unwrap();
+        b.add_linear_domain(
+            vec![(x, 1), (w, -1), (z, 1)],
+            domain::Range::AtLeast(-5),
+            model_origin(92_022),
+        )
+        .unwrap();
+        b.add_linear_domain(
+            vec![(w, 1), (x, 1)],
+            domain::Range::AtLeast(1),
+            model_origin(92_023),
+        )
+        .unwrap();
+        b.add_linear_domain(
+            vec![(w, 1), (x, -1)],
+            domain::Range::AtMost(5),
+            model_origin(92_024),
+        )
+        .unwrap();
+        b.objective(vec![(x, -1), (z, 1), (w, 1)]).unwrap();
+        let prob = b.build().unwrap();
+
+        let mut clk = test_clock();
+        let out = presolve::Presolve::run(
+            &prob,
+            policy::PresolvePolicy::default(),
+            space::Acceptance::Every,
+            None,
+            None,
+            &mut clk,
+        )
+        .unwrap();
+        let presolve::record::Outcome::Reduced(red) = out else {
+            panic!("expected Reduced");
+        };
+        assert!(red.records.iter().any(|r| matches!(
+            r,
+            presolve::record::Record::IndicatorReduced { constraint } if *constraint == r_ind
+        )));
+        assert!(
+            red.records.iter().any(|r| matches!(
+                r,
+                presolve::record::Record::RowMerged { into, absorbed }
+                    if (*into == r_par && *absorbed == r_ind) || (*into == r_ind && *absorbed == r_par)
+            )),
+            "expected RowMerged({r_par:?}, {r_ind:?}) in {:?}",
+            red.records
+        );
+        let mut rclk = test_clock();
+        presolve::replay::verify_replay(&prob, &red.records, None, &mut rclk).unwrap();
+    }
+}
+
+#[test]
+fn indicator_payload_folding_scaling_and_coeff_tightening_replays_cleanly() {
+    let mut b = problem::builder::Builder::new();
+    let z = b.add_binary().unwrap();
+    let f = b.add_integer(0, 1).unwrap();
+    let x = b.add_binary().unwrap();
+    let y = b.add_binary().unwrap();
+    b.add_linear_domain(
+        vec![(f, 1)],
+        domain::Range::AtLeast(1),
+        model_origin(92_030),
+    )
+    .unwrap();
+    // After folding `f = 1`: `6*x + 4*y <= 6` -> `RowScaled(gcd=2)`: `3*x + 2*y <= 3` -> `CoefficientTightened(x -> 1)`.
+    let r_ind = b
+        .add_indicator_domain(
+            z,
+            problem::constraint::ActiveOn::One,
+            problem::constraint::IndicatorMode::If,
+            vec![(f, 2), (x, 6), (y, 4)],
+            domain::Range::AtMost(8),
+            model_origin(92_031),
+        )
+        .unwrap();
+    // Keep z, x, y coupled and unfixed so neither dual-fix nor probing eliminates them prematurely.
+    b.add_linear_domain(
+        vec![(z, 1), (x, 1), (y, 1)],
+        domain::Range::AtLeast(1),
+        model_origin(92_032),
+    )
+    .unwrap();
+    b.add_linear_domain(
+        vec![(z, 1), (x, -1), (y, 1)],
+        domain::Range::AtMost(1),
+        model_origin(92_033),
+    )
+    .unwrap();
+    b.objective(vec![(z, 1), (x, 2), (y, 3), (f, 1)]).unwrap();
+    let prob = b.build().unwrap();
+
+    let mut clk = test_clock();
+    let out = presolve::Presolve::run(
+        &prob,
+        policy::PresolvePolicy::default(),
+        space::Acceptance::Every,
+        None,
+        None,
+        &mut clk,
+    )
+    .unwrap();
+    let presolve::record::Outcome::Reduced(red) = out else {
+        panic!("expected Reduced");
+    };
+    let fold_pos = red
+        .records
+        .iter()
+        .position(|r| matches!(r, presolve::record::Record::IndicatorReduced { constraint } if *constraint == r_ind))
+        .expect("expected IndicatorReduced for payload folding");
+    let scale_pos = red
+        .records
+        .iter()
+        .position(
+            |r| matches!(r, presolve::record::Record::RowScaled { row, gcd: 2 } if *row == r_ind),
+        )
+        .expect("expected RowScaled(gcd=2) on indicator payload");
+    let tight_pos = red
+        .records
+        .iter()
+        .position(|r| matches!(r, presolve::record::Record::CoefficientTightened { row, column, coeff: 2 } if *row == r_ind && *column == x))
+        .expect("expected CoefficientTightened on scaled indicator payload");
+    assert!(fold_pos < scale_pos && scale_pos < tight_pos);
+
+    let mut rclk = test_clock();
+    presolve::replay::verify_replay(&prob, &red.records, None, &mut rclk).unwrap();
+}
+
+#[test]
+fn binary_equivalent_aggregate_then_row_merged_replays_cleanly() {
+    let mut b = problem::builder::Builder::new();
+    let x0 = b.add_binary().unwrap();
+    let x1 = b.add_binary().unwrap();
+    let b_aux = b.add_binary().unwrap();
+    let c_aux = b.add_binary().unwrap();
+    let y = b.add_integer(0, 3).unwrap();
+    let w = b.add_integer(0, 3).unwrap();
+
+    // Implication cycle: x0 == !b_aux == x1 == !c_aux == x0 via non-parallel 2-var inequalities.
+    b.add_linear_domain(
+        vec![(x0, 1), (b_aux, 1)],
+        domain::Range::AtMost(1),
+        model_origin(92_040),
+    )
+    .unwrap();
+    b.add_linear_domain(
+        vec![(x1, 1), (b_aux, 1)],
+        domain::Range::AtLeast(1),
+        model_origin(92_041),
+    )
+    .unwrap();
+    b.add_linear_domain(
+        vec![(x1, 1), (c_aux, 1)],
+        domain::Range::AtMost(1),
+        model_origin(92_042),
+    )
+    .unwrap();
+    b.add_linear_domain(
+        vec![(x0, 1), (c_aux, 1)],
+        domain::Range::AtLeast(1),
+        model_origin(92_043),
+    )
+    .unwrap();
+
+    // Once `aggregate` substitutes `x1 = x0` from the `BinaryEquivalent` row, `r_keep` and `r_abs` become parallel!
+    let r_keep = b
+        .add_linear_domain(
+            vec![(x0, 1), (y, 1), (w, 1)],
+            domain::Range::AtLeast(2),
+            model_origin(92_044),
+        )
+        .unwrap();
+    let r_abs = b
+        .add_linear_domain(
+            vec![(x1, 2), (y, 2), (w, 2)],
+            domain::Range::AtLeast(6),
+            model_origin(92_045),
+        )
+        .unwrap();
+    // Extra rows on `x0`, `y`, `w` so none are dual-fixed or tightened and `x0` survives as representative.
+    b.add_linear_domain(
+        vec![(x0, 1), (y, 2), (w, 1)],
+        domain::Range::AtLeast(1),
+        model_origin(92_046),
+    )
+    .unwrap();
+    b.add_linear_domain(
+        vec![(x0, 1), (y, -1), (w, -1)],
+        domain::Range::AtMost(0),
+        model_origin(92_047),
+    )
+    .unwrap();
+    b.add_linear_domain(
+        vec![(y, 1), (w, 1)],
+        domain::Range::AtMost(5),
+        model_origin(92_048),
+    )
+    .unwrap();
+    b.objective(vec![
+        (x0, 5),
+        (x1, 1),
+        (b_aux, 1),
+        (c_aux, 1),
+        (y, 2),
+        (w, 3),
+    ])
+    .unwrap();
+    let prob = b.build().unwrap();
+
+    let mut clk = test_clock();
+    let out = presolve::Presolve::run(
+        &prob,
+        policy::PresolvePolicy::default(),
+        space::Acceptance::Every,
+        None,
+        None,
+        &mut clk,
+    )
+    .unwrap();
+    let presolve::record::Outcome::Reduced(red) = out else {
+        panic!("expected Reduced");
+    };
+    assert!(
+        red.records.iter().any(|r| matches!(
+            r,
+            presolve::record::Record::BinaryEquivalent { target, source, relation: presolve::record::Relation::Equal }
+                if *target == x1 && *source == x0
+        )),
+        "expected BinaryEquivalent in {:?}",
+        red.records
+    );
+    assert!(red.records.iter().any(|r| matches!(
+        r,
+        presolve::record::Record::SyntheticSubstituted { column, .. } if *column == x1
+    )));
+    assert!(
+        red.records.iter().any(|r| matches!(
+            r,
+            presolve::record::Record::RowMerged { into, absorbed }
+                if *into == r_keep && *absorbed == r_abs
+        )),
+        "expected RowMerged({r_keep:?}, {r_abs:?}) in {:?}",
+        red.records
+    );
+
+    let mut rclk = test_clock();
+    presolve::replay::verify_replay(&prob, &red.records, None, &mut rclk).unwrap();
+}
+
+#[test]
+fn replay_enforces_structural_guards_and_open_bound_limits() {
+    struct GuardFamily {
+        frozen: problem::column::Id,
+    }
+    impl space::lazy::LazyFamily for GuardFamily {
+        fn id(&self) -> space::lazy::Id {
+            space::lazy::Id::new(0)
+        }
+        fn capabilities(&self) -> space::lazy::Capabilities {
+            space::lazy::Capabilities::IntegralOnly
+        }
+        fn support(&self) -> &[problem::column::Id] {
+            std::slice::from_ref(&self.frozen)
+        }
+        fn owned(&self) -> &[problem::column::Id] {
+            &[]
+        }
+        fn check(&self, _: &space::Point, _: &mut space::lazy::Meter) -> space::lazy::Verdict {
+            space::lazy::Verdict::Holds
+        }
+        fn complete(&self, pt: &space::Point, _: &mut space::lazy::Meter) -> Option<space::Point> {
+            Some(pt.clone())
+        }
+        fn separate(
+            &self,
+            _: &space::Relaxed,
+            _: &mut Vec<problem::constraint::LinearConstraint>,
+            _: &mut space::lazy::Meter,
+        ) {
+        }
+        fn locks(&self, _: problem::column::Id) -> Option<space::lazy::Locks> {
+            None
+        }
+    }
+
+    // 1. Open-side bound validation rejects out-of-range and inverted bounds.
+    {
+        let mut b = problem::builder::Builder::new();
+        let x_free = b
+            .add_column(
+                problem::column::Column::sided(
+                    problem::column::Side::Free,
+                    problem::column::Side::Free,
+                    problem::column::Integrality::Integer,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        b.objective(vec![(x_free, 1)]).unwrap();
+        let prob = b.build().unwrap();
+
+        for bad_rec in [
+            presolve::record::Record::BoundTightened {
+                column: x_free,
+                lower: domain::BOUND_LIMIT + 10,
+                upper: 5,
+                fixing: presolve::record::Fixing::Activity,
+            },
+            presolve::record::Record::BoundTightened {
+                column: x_free,
+                lower: -domain::BOUND_LIMIT - 10,
+                upper: 5,
+                fixing: presolve::record::Fixing::Activity,
+            },
+            presolve::record::Record::BoundTightened {
+                column: x_free,
+                lower: 10,
+                upper: 5,
+                fixing: presolve::record::Fixing::Activity,
+            },
+            presolve::record::Record::ColumnFixed {
+                column: x_free,
+                value: domain::BOUND_LIMIT + 10,
+                fixing: presolve::record::Fixing::Activity,
+                witness: None,
+            },
+            presolve::record::Record::ColumnDominated {
+                column: x_free,
+                value: -domain::BOUND_LIMIT - 10,
+            },
+        ] {
+            let mut clk = test_clock();
+            assert!(
+                matches!(
+                    presolve::replay::verify_replay(
+                        &prob,
+                        std::slice::from_ref(&bad_rec),
+                        None,
+                        &mut clk,
+                    ),
+                    Err(presolve::replay::ReplayError::InvalidRecord { index: 0 })
+                ),
+                "expected InvalidRecord for {bad_rec:?}"
+            );
+        }
+    }
+
+    // 2. Substituted, SlackFolded, BoundSubstituted reject protected/level/indicator-card columns.
+    enum GuardMode {
+        Lazy,
+        Tie,
+        Indicator,
+        Cardinality,
+    }
+    for mode in [
+        GuardMode::Lazy,
+        GuardMode::Tie,
+        GuardMode::Indicator,
+        GuardMode::Cardinality,
+    ] {
+        let mut b = problem::builder::Builder::new();
+        let c0 = b.add_continuous(0, 10).unwrap();
+        let y = b.add_binary().unwrap();
+        let r_eq = b
+            .add_linear_domain(
+                vec![(c0, 1), (y, 1)],
+                domain::Range::Equal(1),
+                model_origin(92_050),
+            )
+            .unwrap();
+        let r_le = b
+            .add_linear_domain(
+                vec![(c0, 1), (y, 2)],
+                domain::Range::AtMost(5),
+                model_origin(92_051),
+            )
+            .unwrap();
+        if matches!(mode, GuardMode::Indicator) {
+            b.add_indicator_domain(
+                y,
+                problem::constraint::ActiveOn::One,
+                problem::constraint::IndicatorMode::If,
+                vec![(c0, 1)],
+                domain::Range::AtMost(4),
+                model_origin(92_052),
+            )
+            .unwrap();
+        } else if matches!(mode, GuardMode::Cardinality) {
+            let z = b.add_binary().unwrap();
+            b.add_cardinality(
+                vec![y, z],
+                problem::constraint::CardinalitySense::AtMost,
+                1,
+                model_origin(92_053),
+            )
+            .unwrap();
+        }
+        b.objective(vec![(y, 1)]).unwrap();
+        let pivot_col = if matches!(mode, GuardMode::Cardinality | GuardMode::Tie) {
+            y
+        } else {
+            c0
+        };
+        if matches!(mode, GuardMode::Tie) {
+            b.tie(problem::metadata::TieEntry::new(
+                problem::metadata::TieCoordinate::new(0),
+                pivot_col,
+                1,
+            ))
+            .unwrap();
+        }
+        let mut prob = b.build().unwrap();
+        if matches!(mode, GuardMode::Lazy) {
+            let fam = space::lazy::Families::new(vec![std::sync::Arc::new(GuardFamily {
+                frozen: pivot_col,
+            })]);
+            prob = prob.with_families(fam).unwrap();
+        }
+
+        let mut bad_recs = vec![
+            presolve::record::Record::Substituted {
+                column: pivot_col,
+                row: r_eq,
+            },
+            presolve::record::Record::BoundSubstituted {
+                column: pivot_col,
+                row: r_eq,
+            },
+        ];
+        if matches!(
+            mode,
+            GuardMode::Lazy | GuardMode::Tie | GuardMode::Indicator
+        ) {
+            bad_recs.push(presolve::record::Record::SlackFolded {
+                column: pivot_col,
+                row: r_le,
+            });
+        }
+        for bad_rec in bad_recs {
+            let mut clk = test_clock();
+            assert!(
+                matches!(
+                    presolve::replay::verify_replay(
+                        &prob,
+                        std::slice::from_ref(&bad_rec),
+                        None,
+                        &mut clk,
+                    ),
+                    Err(presolve::replay::ReplayError::InvalidRecord { index: 0 })
+                ),
+                "expected InvalidRecord for {bad_rec:?}"
+            );
+        }
+    }
+
+    // 3. Protected row (via Level::row) rejects Substituted, SlackFolded, BoundSubstituted, and CoefficientTightened.
+    for case in 0..4_usize {
+        let mut b = problem::builder::Builder::new();
+        let x = b.add_binary().unwrap();
+        let c = b.add_continuous(0, 10).unwrap();
+        let r_eq = b
+            .add_linear_domain(
+                vec![(c, 1), (x, 1)],
+                domain::Range::Equal(1),
+                model_origin(92_060),
+            )
+            .unwrap();
+        let r_le = b
+            .add_linear_domain(
+                vec![(c, 1), (x, 2)],
+                domain::Range::AtMost(2),
+                model_origin(92_061),
+            )
+            .unwrap();
+        let r_tight = b
+            .add_linear_domain(
+                vec![(x, 4), (c, 1)],
+                domain::Range::AtMost(4),
+                model_origin(92_062),
+            )
+            .unwrap();
+        let obj_id = b.objective(vec![(x, 1)]).unwrap();
+        let (r_prot, bad_rec) = match case {
+            0 => (
+                r_eq,
+                presolve::record::Record::Substituted {
+                    column: c,
+                    row: r_eq,
+                },
+            ),
+            1 => (
+                r_eq,
+                presolve::record::Record::BoundSubstituted {
+                    column: c,
+                    row: r_eq,
+                },
+            ),
+            2 => (
+                r_le,
+                presolve::record::Record::SlackFolded {
+                    column: c,
+                    row: r_le,
+                },
+            ),
+            _ => (
+                r_tight,
+                presolve::record::Record::CoefficientTightened {
+                    row: r_tight,
+                    column: x,
+                    coeff: 1,
+                },
+            ),
+        };
+        b.level(problem::objective::Level::new(
+            obj_id,
+            0,
+            None,
+            problem::objective::HoldRule::Exact,
+            Some(r_prot),
+            problem::objective::Position::Last,
+        ))
+        .unwrap();
+        let prob = b.build().unwrap();
+        let mut clk = test_clock();
+        assert!(
+            matches!(
+                presolve::replay::verify_replay(
+                    &prob,
+                    std::slice::from_ref(&bad_rec),
+                    None,
+                    &mut clk,
+                ),
+                Err(presolve::replay::ReplayError::InvalidRecord { index: 0 })
+            ),
+            "expected InvalidRecord for protected row on {bad_rec:?}"
+        );
+    }
+
+    // 4. BoundSubstituted rejects `live_degree > 1` or nonzero objective cost when retaining `r_idx`.
+    {
+        let mut b = problem::builder::Builder::new();
+        let x0 = b.add_continuous(0, 5).unwrap();
+        let x1 = b.add_continuous(0, 5).unwrap();
+        let y = b.add_integer(0, 5).unwrap();
+        let r_eq0 = b
+            .add_linear_domain(
+                vec![(x0, 1), (y, 1)],
+                domain::Range::Equal(3),
+                model_origin(92_070),
+            )
+            .unwrap();
+        b.add_linear_domain(
+            vec![(x0, 1), (y, 2)],
+            domain::Range::AtMost(8),
+            model_origin(92_071),
+        )
+        .unwrap();
+        let r_eq1 = b
+            .add_linear_domain(
+                vec![(x1, 1), (y, 1)],
+                domain::Range::Equal(3),
+                model_origin(92_072),
+            )
+            .unwrap();
+        b.objective(vec![(x1, 2), (y, 1)]).unwrap();
+        let prob = b.build().unwrap();
+
+        for bad_rec in [
+            // `x0` has live_degree == 2.
+            presolve::record::Record::BoundSubstituted {
+                column: x0,
+                row: r_eq0,
+            },
+            // `x1` has nonzero objective cost `2`.
+            presolve::record::Record::BoundSubstituted {
+                column: x1,
+                row: r_eq1,
+            },
+        ] {
+            let mut clk = test_clock();
+            assert!(
+                matches!(
+                    presolve::replay::verify_replay(
+                        &prob,
+                        std::slice::from_ref(&bad_rec),
+                        None,
+                        &mut clk,
+                    ),
+                    Err(presolve::replay::ReplayError::InvalidRecord { index: 0 })
+                ),
+                "expected InvalidRecord for {bad_rec:?}"
+            );
+        }
+    }
+
+    // 5. Eliminated column rejects Substituted, SlackFolded, BoundSubstituted, and CoefficientTightened.
+    {
+        let mut b = problem::builder::Builder::new();
+        let c_elim = b.add_continuous(0, 10).unwrap();
+        let c_other = b.add_continuous(0, 10).unwrap();
+        let x_bin = b.add_binary().unwrap();
+        let r_def = b
+            .add_linear_domain(
+                vec![(c_elim, 1), (c_other, -1)],
+                domain::Range::Equal(0),
+                model_origin(92_080),
+            )
+            .unwrap();
+        let r_eq = b
+            .add_linear_domain(
+                vec![(c_elim, 1), (x_bin, 1)],
+                domain::Range::Equal(1),
+                model_origin(92_081),
+            )
+            .unwrap();
+        let r_le = b
+            .add_linear_domain(
+                vec![(c_elim, 1), (x_bin, 2)],
+                domain::Range::AtMost(3),
+                model_origin(92_082),
+            )
+            .unwrap();
+        let r_tight = b
+            .add_linear_domain(
+                vec![(x_bin, 4), (c_other, 1)],
+                domain::Range::AtMost(4),
+                model_origin(92_083),
+            )
+            .unwrap();
+        let r_bin_elim = b
+            .add_linear_domain(
+                vec![(x_bin, 1)],
+                domain::Range::Equal(1),
+                model_origin(92_084),
+            )
+            .unwrap();
+        b.objective(vec![(c_other, 1)]).unwrap();
+        let prob = b.build().unwrap();
+
+        for (first, second) in [
+            (
+                presolve::record::Record::Substituted {
+                    column: c_elim,
+                    row: r_def,
+                },
+                presolve::record::Record::Substituted {
+                    column: c_elim,
+                    row: r_eq,
+                },
+            ),
+            (
+                presolve::record::Record::Substituted {
+                    column: c_elim,
+                    row: r_def,
+                },
+                presolve::record::Record::SlackFolded {
+                    column: c_elim,
+                    row: r_le,
+                },
+            ),
+            (
+                presolve::record::Record::Substituted {
+                    column: c_elim,
+                    row: r_def,
+                },
+                presolve::record::Record::BoundSubstituted {
+                    column: c_elim,
+                    row: r_eq,
+                },
+            ),
+            (
+                presolve::record::Record::Substituted {
+                    column: x_bin,
+                    row: r_bin_elim,
+                },
+                presolve::record::Record::CoefficientTightened {
+                    row: r_tight,
+                    column: x_bin,
+                    coeff: 1,
+                },
+            ),
+        ] {
+            let mut clk = test_clock();
+            assert!(
+                matches!(
+                    presolve::replay::verify_replay(&prob, &[first, second], None, &mut clk),
+                    Err(presolve::replay::ReplayError::InvalidRecord { index: 1 })
+                ),
+                "expected InvalidRecord at index 1"
+            );
+        }
+    }
+}
