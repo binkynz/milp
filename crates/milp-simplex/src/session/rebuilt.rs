@@ -112,6 +112,7 @@ impl Rebuilt {
             });
         }
         let mut fresh = session::Session::from_slack(problem, old.spec.settings);
+        fresh.basis.owe_copied(old.basis.pending_copied());
 
         let carries = state
             .partition()

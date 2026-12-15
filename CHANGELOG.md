@@ -414,6 +414,9 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
   the next visit. Candidate verification, indicator and cardinality checks, lazy-family checks and
   reduced-cost scans are now charged to `DetClock`; only proof emission and debug-only re-checks stay
   muted.
+- **Unrepresentable dynamic-cut compaction (`milp-mip`, `milp-simplex`):**
+  - `lp_bridge::session::LpSession::{deactivate_dynamic_cuts,deactivate_dynamic_cuts_since}` now fall back to atomic `compact_dynamic_cuts` when `simplex::deactivate` reports `DeactivationError::Unrepresentable`, resetting column and base-row bounds to `LoweredModel` bounds while preserving the active objective, surviving dynamic cuts, pool row references, and `DetClock` scan/copy accounting.
+  - Added `milp_simplex::session::Session::pending_copies` and carried pending basis-copy debt across `Session::rebuild`.
 
 ### Removed
 

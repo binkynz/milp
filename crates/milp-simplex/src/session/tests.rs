@@ -7517,4 +7517,30 @@ pub(super) mod rebuilt {
             assert!(weighed.is_some(), "{name}: {debt:?}");
         }
     }
+
+    #[test]
+    fn rebuild_preserves_pending_copies() {
+        for &name in &INSTANCES {
+            let mut engine = solved(committed(name), policy::SimplexPolicy::default());
+            let _hold = engine.hold();
+            let expected = engine.pending_copies();
+            assert!(expected > 0, "{name}");
+
+            for (weights, drop) in [
+                (snapshot::Weights::Keep, Vec::new()),
+                (snapshot::Weights::Keep, basic_rows(&engine, 2)),
+                (snapshot::Weights::Drop, nonbasic_rows(&engine, 5)),
+            ] {
+                let mut rebuilt = engine.rebuild(&drop, weights).unwrap();
+                assert_eq!(rebuilt.engine().pending_copies(), expected, "{name}");
+                let mut clk = milp_core::clock::DetClock::new(
+                    milp_core::clock::WorkerId::MAIN,
+                    milp_core::clock::FamilyWeights::default(),
+                );
+                rebuilt.engine().settle_copies(&mut clk);
+                assert_eq!(rebuilt.engine().pending_copies(), 0, "{name}");
+                assert!(clk.spent_sub_ticks() > 0, "{name}");
+            }
+        }
+    }
 }

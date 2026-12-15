@@ -121,6 +121,10 @@ impl Basis {
         self.copied = self.copied.saturating_add(entries);
     }
 
+    pub(crate) const fn pending_copied(&self) -> u64 {
+        self.copied
+    }
+
     #[cfg(test)]
     pub(crate) fn take_copied(&mut self) -> u64 {
         std::mem::take(&mut self.copied)

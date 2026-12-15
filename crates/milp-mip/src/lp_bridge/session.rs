@@ -1435,7 +1435,15 @@ impl LpSession {
     }
 
     /// Deactivates the specified dynamic cutting planes in place (including interior rows),
-    /// compacting inactive dynamic rows once they reach a proportional fraction of base model rows.
+    /// compacting inactive dynamic rows once they reach a proportional fraction of base model
+    /// rows (or immediately when `milp-simplex` reports `DeactivationError::Unrepresentable`).
+    ///
+    /// Compaction rebuilds the underlying simplex session at [`direct::LoweredModel`] column and base-row
+    /// bounds (clearing any [`Self::tighten_column`] or [`Self::restrict_linear_row`] updates,
+    /// invalidating prior [`Self::mark`] handles, and shrinking [`Self::dynamic_cut_mark`] to the
+    /// surviving cut count), while preserving the active objective, surviving dynamic cuts, and
+    /// pool row references. Callers detect compaction via `dynamic_cut_mark() < mark_before` and
+    /// re-apply active node/level bounds afterward.
     pub(crate) fn deactivate_dynamic_cuts(
         &mut self,
         ids: &[basis::DynamicRowId],
@@ -1454,33 +1462,24 @@ impl LpSession {
             .filter(|entry| entry.active && requested.contains(&entry.row))
             .map(|entry| entry.row)
             .collect();
-        if !to_deactivate.is_empty() {
-            let _ = self
-                .simplex
-                .deactivate(&to_deactivate)
-                .map_err(|_| SessionError::CutRejected)?;
-            for entry in &mut self.dynamic_cuts {
-                if requested.contains(&entry.row) {
-                    entry.active = false;
-                }
-            }
-            self.loaded_basis = None;
-            self.held_basis = None;
-        }
-
-        self.compact_inactive_dynamic_cuts_if_needed()
+        self.deactivate_and_maybe_compact(&to_deactivate, 0)
     }
 
     /// Deactivates every node-local dynamic cutting plane appended at or after `mark` (preserving
     /// globally valid lazy cuts), compacting inactive dynamic rows once they reach a proportional
-    /// fraction of base model rows.
+    /// fraction of base model rows (or immediately on `DeactivationError::Unrepresentable`).
     ///
-    /// Unwind any outer `undo(mark)` box marks pushed after row additions first, since compaction
-    /// rebuilds the underlying simplex session from lowered problem bounds.
+    /// Unwind any outer `undo(mark)` box marks pushed after row additions first. When compaction
+    /// runs, it rebuilds the underlying simplex session at [`direct::LoweredModel`] column and base-row
+    /// bounds (clearing any [`Self::tighten_column`] or [`Self::restrict_linear_row`] updates,
+    /// invalidating prior [`Self::mark`] handles, and shrinking [`Self::dynamic_cut_mark`] to the
+    /// surviving cut count), while preserving the active objective, surviving cuts, and pool row
+    /// references. Callers detect compaction via `dynamic_cut_mark() < mark_before` and re-apply
+    /// active node/level bounds afterward.
     pub fn deactivate_dynamic_cuts_since(&mut self, mark: usize) -> Result<(), SessionError> {
         self.last_farkas_ray = None;
         self.last_vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
-        let Some(slice) = self.dynamic_cuts.get_mut(mark..) else {
+        let Some(slice) = self.dynamic_cuts.get(mark..) else {
             return Ok(());
         };
         let to_deactivate: Vec<simplex_model::row::Id> = slice
@@ -1488,18 +1487,35 @@ impl LpSession {
             .filter(|entry| entry.active && entry.scope == DynamicCutScope::NodeLocal)
             .map(|entry| entry.row)
             .collect();
+        self.deactivate_and_maybe_compact(&to_deactivate, mark)
+    }
+
+    fn deactivate_and_maybe_compact(
+        &mut self,
+        to_deactivate: &[simplex_model::row::Id],
+        start_idx: usize,
+    ) -> Result<(), SessionError> {
         if !to_deactivate.is_empty() {
-            let _ = self
-                .simplex
-                .deactivate(&to_deactivate)
-                .map_err(|_| SessionError::CutRejected)?;
-            for entry in slice {
-                if entry.scope == DynamicCutScope::NodeLocal {
-                    entry.active = false;
+            match self.simplex.deactivate(to_deactivate) {
+                Ok(_) => {
+                    let dropped: BTreeSet<simplex_model::row::Id> =
+                        to_deactivate.iter().copied().collect();
+                    if let Some(slice) = self.dynamic_cuts.get_mut(start_idx..) {
+                        for entry in slice {
+                            if dropped.contains(&entry.row) {
+                                entry.active = false;
+                            }
+                        }
+                    }
+                    self.last_reduced_costs = None;
+                    self.loaded_basis = None;
+                    self.held_basis = None;
                 }
+                Err(simplex_model::row::DeactivationError::Unrepresentable { .. }) => {
+                    return self.compact_dynamic_cuts(to_deactivate, start_idx);
+                }
+                Err(_) => return Err(SessionError::CutRejected),
             }
-            self.loaded_basis = None;
-            self.held_basis = None;
         }
 
         self.compact_inactive_dynamic_cuts_if_needed()
@@ -1516,56 +1532,94 @@ impl LpSession {
             .div_ceil(4)
             .max(16);
         if inactive_count >= compact_threshold {
-            let active_obj = self.simplex.active_objective();
-            if let Ok(rebuilt) = self
-                .simplex
-                .rebuild(&[], simplex_session::snapshot::Weights::Keep)
-            {
-                let (mut fresh_simplex, renumbering) = rebuilt.into_parts();
-                fresh_simplex
-                    .activate(active_obj)
-                    .map_err(|_| SessionError::CutRejected)?;
-                let mut kept_cuts = Vec::new();
-                for mut entry in self.dynamic_cuts.drain(..) {
-                    if entry.active {
-                        let new_row = renumbering
-                            .get(entry.row)
-                            .ok_or(SessionError::CutRejected)?;
-                        entry.row = new_row;
-                        kept_cuts.push(entry);
-                    }
+            self.compact_dynamic_cuts(&[], self.dynamic_cuts.len())?;
+        }
+
+        Ok(())
+    }
+
+    fn compact_dynamic_cuts(
+        &mut self,
+        extra_drop: &[simplex_model::row::Id],
+        drop_start_idx: usize,
+    ) -> Result<(), SessionError> {
+        let active_obj = self.simplex.active_objective();
+        let dropped: BTreeSet<simplex_model::row::Id> = extra_drop.iter().copied().collect();
+        let cut_scan = u64::try_from(self.dynamic_cuts.len()).unwrap_or(u64::MAX);
+        let compact_scan = self.simplex.model().nonzeros().saturating_add(cut_scan);
+
+        let is_kept = |idx: usize, entry: &DynamicCutRow| {
+            entry.active && !(idx >= drop_start_idx && dropped.contains(&entry.row))
+        };
+
+        if let Ok(rebuilt) = self
+            .simplex
+            .rebuild(extra_drop, simplex_session::snapshot::Weights::Keep)
+        {
+            let (mut fresh_simplex, renumbering) = rebuilt.into_parts();
+            fresh_simplex
+                .activate(active_obj)
+                .map_err(|_| SessionError::CutRejected)?;
+
+            let mut kept_cuts = Vec::new();
+            for (idx, entry) in self.dynamic_cuts.iter().enumerate() {
+                if is_kept(idx, entry) {
+                    let new_row = renumbering
+                        .get(entry.row)
+                        .ok_or(SessionError::CutRejected)?;
+                    let mut cloned = entry.clone();
+                    cloned.row = new_row;
+                    kept_cuts.push(cloned);
                 }
-                self.simplex = fresh_simplex;
-                self.dynamic_cuts = kept_cuts;
-                self.dynamic_cut_index.clear();
-                for (idx, entry) in self.dynamic_cuts.iter().enumerate() {
-                    self.dynamic_cut_index.insert(entry.row, idx);
-                }
-                self.last_reduced_costs = None;
-                self.loaded_basis = None;
-                self.held_basis = None;
-            } else {
-                let prior_basis = self.capture_basis(policy::Switch::On);
-                let mut fresh = Self::from_lowered(Arc::clone(&self.lowered), self.policy);
-                fresh
-                    .simplex
-                    .activate(active_obj)
-                    .map_err(|_| SessionError::CutRejected)?;
-                for entry in &self.dynamic_cuts {
-                    if entry.active {
-                        let dyn_id = fresh.append_scoped_integer_row(
-                            &entry.terms,
-                            entry.range,
-                            entry.scope,
-                        )?;
-                        if let Some(rref) = entry.row_ref {
-                            fresh.set_dynamic_cut_ref(dyn_id, rref);
-                        }
-                    }
-                }
-                let _ = fresh.load_basis_or_adapt(&prior_basis);
-                *self = fresh;
             }
+
+            let mut new_index = BTreeMap::new();
+            for (idx, entry) in kept_cuts.iter().enumerate() {
+                new_index.insert(entry.row, idx);
+            }
+
+            self.simplex = fresh_simplex;
+            self.dynamic_cuts = kept_cuts;
+            self.dynamic_cut_index = new_index;
+            self.restricted_base_rows = false;
+            self.last_reduced_costs = None;
+            self.loaded_basis = None;
+            self.held_basis = None;
+            self.unrecorded_captures = self.unrecorded_captures.saturating_add(compact_scan);
+        } else {
+            let cut_refs = self.active_dynamic_cut_refs();
+            let cut_ref_count = u64::try_from(cut_refs.len()).unwrap_or(u64::MAX);
+            let prior_basis = basis::BasisState::capture(&self.simplex, policy::Switch::On)
+                .with_cut_refs(cut_refs);
+            let capture_cost = capture_entries(&prior_basis).saturating_add(cut_ref_count);
+
+            let mut fresh = Self::from_lowered(Arc::clone(&self.lowered), self.policy);
+            fresh
+                .simplex
+                .activate(active_obj)
+                .map_err(|_| SessionError::CutRejected)?;
+            fresh.restricted_base_rows = false;
+            fresh.last_solve_pivots = self.last_solve_pivots;
+            fresh.last_presolve_baseline_scale = self.last_presolve_baseline_scale;
+            fresh.last_solve_baseline_scale = self.last_solve_baseline_scale;
+
+            for (idx, entry) in self.dynamic_cuts.iter().enumerate() {
+                if is_kept(idx, entry) {
+                    let dyn_id =
+                        fresh.append_scoped_integer_row(&entry.terms, entry.range, entry.scope)?;
+                    if let Some(rref) = entry.row_ref {
+                        fresh.set_dynamic_cut_ref(dyn_id, rref);
+                    }
+                }
+            }
+
+            let _ = fresh.load_basis_or_adapt(&prior_basis);
+            fresh.unrecorded_captures = self
+                .unrecorded_captures
+                .saturating_add(self.simplex.pending_copies())
+                .saturating_add(capture_cost)
+                .saturating_add(compact_scan);
+            *self = fresh;
         }
 
         Ok(())
@@ -3635,6 +3689,226 @@ mod tests {
                 spent_1 <= aux_cap.saturating_add(slack),
                 "n={n}: certify_stopped_bound spent {spent_1} above 256-tick cap {aux_cap} + slack {slack}"
             );
+        }
+    }
+
+    #[test]
+    fn deactivate_unrepresentable_dynamic_cut_compacts_cleanly() {
+        let mut mb = builder::Builder::new();
+        let x0 = mb.add_integer(0, 1_i64 << 40).expect("x0");
+        let x1 = mb.add_integer(0, 10).expect("x1");
+        mb.add_linear_domain(
+            vec![(x0, 1), (x1, 1)],
+            domain::Range::AtLeast(1),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .expect("base_row");
+        mb.add_level(
+            objective::Sense::Minimize,
+            [(x0, 1), (x1, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj");
+        let prob = mb.build().expect("prob");
+        let lp_pol = policy::LpBridgePolicy::default();
+        let mut lp = session::LpSession::from_problem(&prob, lp_pol).expect("lp");
+        let req = session::LpRequest::from_policy(&lp_pol);
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+
+        // Dynamic cut with implied box activity (1 << 20) * (1 << 40) = 2^60 > 2^53 (Bounds::LIMIT):
+        // simplex::deactivate returns DeactivationError::Unrepresentable, so both dynamic-cut
+        // deactivation entrypoints must fall back to compact_dynamic_cuts and stay solvable.
+        let big_terms = [(x0, 1_i64 << 20), (x1, 1)];
+        let mark_before = lp.dynamic_cut_mark();
+        let ids = lp
+            .append_integer_rows(&[(&big_terms, domain::Range::AtMost(1_i64 << 30))])
+            .expect("append");
+        let cut_id = ids.into_iter().flatten().next().expect("cut_id");
+        lp.deactivate_dynamic_cuts(&[cut_id])
+            .expect("deactivate_dynamic_cuts must compact unrepresentable row cleanly");
+        assert_eq!(lp.dynamic_cut_count(), 0);
+        assert_eq!(lp.dynamic_cut_mark(), mark_before);
+
+        let ids2 = lp
+            .append_integer_rows(&[(&big_terms, domain::Range::AtMost(1_i64 << 30))])
+            .expect("append2");
+        assert!(ids2.into_iter().flatten().next().is_some());
+        lp.deactivate_dynamic_cuts_since(mark_before)
+            .expect("deactivate_dynamic_cuts_since must compact unrepresentable row cleanly");
+        assert_eq!(lp.dynamic_cut_count(), 0);
+        assert_eq!(lp.dynamic_cut_mark(), mark_before);
+
+        match lp.solve(req, None, &mut clk).expect("solve") {
+            session::LpOutcome::Optimal { safe_bound, .. } => {
+                assert_eq!(safe_bound.unwrap().value().floor(), Some(1));
+            }
+            other => panic!("expected Optimal after compaction, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn deactivate_unrepresentable_dynamic_cut_resets_bounds_and_preserves_surviving_cuts() {
+        for (extra_cols, n_surviving) in [(0_usize, 1_usize), (2, 2), (5, 3)] {
+            let run_case = || {
+                let mut mb = builder::Builder::new();
+                let x0 = mb.add_integer(0, 1_i64 << 40).expect("x0");
+                let x1 = mb.add_integer(0, 20).expect("x1");
+                let mut extras = Vec::with_capacity(extra_cols);
+                for _ in 0..extra_cols {
+                    extras.push(mb.add_integer(0, 10).expect("extra"));
+                }
+                mb.add_linear_domain(
+                    vec![(x0, 1), (x1, 1)],
+                    domain::Range::Between(domain::Between::new(1, 200).expect("between")),
+                    constraint::Origin::Model(constraint::Tag::new(0)),
+                )
+                .expect("r0");
+                for &ex in &extras {
+                    mb.add_linear_domain(
+                        vec![(ex, 1), (x1, 1)],
+                        domain::Range::AtLeast(1),
+                        constraint::Origin::Model(constraint::Tag::new(1)),
+                    )
+                    .expect("extra_row");
+                }
+                let mut obj_terms = vec![(x0, 2), (x1, 1)];
+                for &ex in &extras {
+                    obj_terms.push((ex, 1));
+                }
+                mb.add_level(
+                    objective::Sense::Minimize,
+                    obj_terms,
+                    0_i64,
+                    objective::HoldRule::exact(),
+                )
+                .expect("obj");
+                let prob = mb.build().expect("prob");
+
+                let lp_pol = policy::LpBridgePolicy::default();
+                let mut lp = session::LpSession::from_problem(&prob, lp_pol).expect("lp");
+                let req =
+                    session::LpRequest::from_policy(&lp_pol).with_reduced_costs(policy::Switch::On);
+                let mut clk =
+                    clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+
+                // Tighten column bound (x0 <= 0) and restrict linear row 0 (<= 50), simulating an
+                // active worker node before compaction.
+                let _ = lp
+                    .tighten_column(x0, domain::Side::Upper, 0)
+                    .expect("tighten_lo");
+                let _ = lp
+                    .restrict_linear_row(0, domain::Side::Upper, 50)
+                    .expect("restrict");
+                let old_trail_mark = lp.mark();
+
+                // Append surviving Global + NodeLocal cuts with distinct RowRefs.
+                let mut surviving_ids = Vec::with_capacity(n_surviving);
+                let mut expected_refs = Vec::with_capacity(n_surviving);
+                for k in 0..n_surviving {
+                    let terms = [(x0, 1_i64), (x1, 1)];
+                    let rhs = domain::Range::AtLeast(4 + i64::try_from(k).expect("k"));
+                    let dyn_id = if k == 0 {
+                        lp.append_global_integer_row(&terms, rhs).expect("global")
+                    } else {
+                        lp.append_integer_row(&terms, rhs).expect("local")
+                    };
+                    let rref = row_origin::RowRef::Pool(row_origin::PoolRef::new(
+                        u32::try_from(100 + k).expect("k"),
+                    ));
+                    lp.set_dynamic_cut_ref(dyn_id, rref);
+                    surviving_ids.push(dyn_id);
+                    expected_refs.push(Some(rref));
+                }
+
+                // Solve before adding/deactivating unrepresentable cut to populate basis/reduced costs,
+                // then capture a basis hold so pending copy debt is non-zero before compaction.
+                let pre = lp.solve(req, None, &mut clk).expect("pre_solve");
+                assert!(matches!(pre, session::LpOutcome::Optimal { .. }));
+                assert!(lp.last_reduced_costs().is_some());
+                let _hold = lp.hold();
+
+                // Add a representable interior node-local cut + an unrepresentable cut.
+                let rep_cut = lp
+                    .append_integer_row(&[(x0, 1), (x1, 2)], domain::Range::AtLeast(5))
+                    .expect("rep");
+                let big_terms = [(x0, 1_i64 << 20), (x1, 1)];
+                let unrep_cut = lp
+                    .append_integer_row(&big_terms, domain::Range::AtMost(1_i64 << 30))
+                    .expect("unrep");
+
+                // Mixed batch deactivation triggers compaction: resets bounds to LoweredModel while
+                // preserving surviving cuts and pool RowRefs.
+                let spent_before_compact = clk.spent_sub_ticks();
+                lp.deactivate_dynamic_cuts(&[rep_cut, unrep_cut])
+                    .expect("mixed deactivation must compact cleanly");
+                assert_eq!(lp.dynamic_cut_count(), n_surviving);
+                assert_eq!(lp.active_dynamic_cut_refs(), expected_refs);
+                assert!(lp.last_reduced_costs().is_none());
+                assert!(lp.undo(old_trail_mark).is_err());
+
+                // LoweredModel bounds restored so sibling branch `x0 <= 1` never fails with Widens.
+                let b_x0 = lp.column_bounds(x0).expect("x0_bounds");
+                assert_eq!(
+                    (b_x0.lower(), b_x0.upper()),
+                    (0, 1_i64 << 40),
+                    "extra_cols={extra_cols} n_surviving={n_surviving}"
+                );
+                let b_r0 = lp.linear_row_bounds(0).expect("r0_bounds");
+                assert_eq!(
+                    b_r0.upper(),
+                    200,
+                    "extra_cols={extra_cols} n_surviving={n_surviving}"
+                );
+                let _ = lp
+                    .tighten_column(x0, domain::Side::Upper, 1)
+                    .expect("sibling upper=1 must succeed after compaction reset");
+                let _ = lp
+                    .tighten_column(x0, domain::Side::Lower, 1)
+                    .expect("sibling lower=1 must succeed");
+
+                // Also verify deactivate_dynamic_cuts_since on an unrepresentable cut after mark.
+                let mark_before_unrep2 = lp.dynamic_cut_mark();
+                let unrep_2 = lp
+                    .append_integer_row(&big_terms, domain::Range::AtMost(1_i64 << 30))
+                    .expect("unrep_2");
+                assert_ne!(Some(unrep_2), surviving_ids.first().copied());
+                lp.deactivate_dynamic_cuts_since(mark_before_unrep2)
+                    .expect("since deactivation must compact cleanly");
+                assert_eq!(lp.dynamic_cut_count(), n_surviving);
+                assert_eq!(lp.active_dynamic_cut_refs(), expected_refs);
+                assert_eq!(lp.column_bounds(x0).expect("x0_b2").upper(), 1_i64 << 40);
+                assert_eq!(lp.linear_row_bounds(0).expect("r0_b2").upper(), 200);
+
+                // Re-apply node bound and solve; check dynamic_row_statuses + DetClock accounting.
+                let _ = lp
+                    .tighten_column(x0, domain::Side::Lower, 3)
+                    .expect("reapply x0 >= 3");
+                let post = lp.solve(req, None, &mut clk).expect("post_solve");
+                assert_eq!(lp.dynamic_row_statuses().len(), n_surviving);
+                let spent_after_solve = clk.spent_sub_ticks();
+                assert!(
+                    spent_after_solve > spent_before_compact,
+                    "compaction + solve must advance DetClock"
+                );
+                let bound_val = match post {
+                    session::LpOutcome::Optimal { safe_bound, .. } => safe_bound
+                        .expect("safe_bound")
+                        .value()
+                        .floor()
+                        .expect("floor"),
+                    other => panic!("expected Optimal post-compaction, got {other:?}"),
+                };
+                assert!(
+                    bound_val >= 7,
+                    "post bound {bound_val} violated x0 >= 3 and surviving cuts"
+                );
+                (bound_val, spent_after_solve)
+            };
+
+            let first = run_case();
+            let second = run_case();
+            assert_eq!(first, second, "compaction path must be bit-deterministic");
         }
     }
 }

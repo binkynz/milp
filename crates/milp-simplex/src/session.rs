@@ -203,6 +203,12 @@ impl Session {
         self.basis.settle_copied(clock);
     }
 
+    /// Returns unsettled copied-entry work currently owed by this session's basis.
+    #[must_use]
+    pub fn pending_copies(&self) -> u64 {
+        self.basis.pending_copied()
+    }
+
     /// Captures an opaque [`crossover::CrossoverSnapshot`] of the engine's adaptive crossover
     /// selectors (solve traversal routes, pricing mode, and CHUZR regime).
     pub fn crossover_snapshot(&self) -> crossover::CrossoverSnapshot {
