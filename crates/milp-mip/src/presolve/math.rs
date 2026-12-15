@@ -1064,37 +1064,41 @@ pub(crate) fn probing_work_budget_wu(
     PROBING_ADDITIVE_FLOOR_WU.saturating_add(scaled)
 }
 
-/// Continuous integer cross-multiplication ROI pacing check (`spent_wu * 1000 <= base_wu * roi_pm`).
+/// Non-decaying cumulative plus recent-window ROI pacing check (`spent_wu <= base_wu + yield_credit_wu`).
+///
+/// Bypasses ROI throttling when `probing_roi` is [`policy::Switch::Off`]. When active, permits
+/// spending up to `base_wu + yield_credit_wu` without decaying early gains as attempts grow, while
+/// stopping extended fruitless tails once `spent_wu - last_yield_wu` exceeds the recent window.
 #[must_use]
 pub(crate) fn roi_budget_allows(
     spent_wu: u64,
     base_wu: u64,
-    attempts: u64,
-    yield_score: u128,
+    yield_credit_wu: u64,
+    last_yield_wu: u64,
     probing_roi: policy::Switch,
 ) -> bool {
-    const ROI_BASE_PM: u128 = 750;
-    const ROI_MIN_PM: u128 = 500;
-    const ROI_MAX_PM: u128 = 8_000;
-    const ROI_SCALE_DIV: u128 = 10;
+    if probing_roi.is_off() {
+        return true;
+    }
 
-    let roi_pm = if probing_roi.is_on() {
-        let denom = u128::from(attempts.max(1)).saturating_mul(ROI_SCALE_DIV);
-        let boost = yield_score.saturating_mul(1_000) / denom;
-        ROI_BASE_PM
-            .saturating_add(boost)
-            .clamp(ROI_MIN_PM, ROI_MAX_PM)
+    let allowed_wu = base_wu.saturating_add(yield_credit_wu);
+    if spent_wu > allowed_wu {
+        return false;
+    }
+
+    let tail_cap_wu = if yield_credit_wu == 0 {
+        base_wu
     } else {
-        ROI_BASE_PM
+        base_wu.saturating_mul(2)
     };
-
-    u128::from(spent_wu).saturating_mul(1_000) <= u128::from(base_wu).saturating_mul(roi_pm)
+    spent_wu.saturating_sub(last_yield_wu) <= tail_cap_wu
 }
 
 #[cfg(test)]
 mod tests {
     use milp_core::{domain, problem};
 
+    use crate::policy;
     use crate::presolve::math;
 
     #[test]
@@ -1264,5 +1268,56 @@ mod tests {
             "expected tapered probing budget at 500k nnz / 48k bins, got {big_probe}"
         );
         assert_eq!(math::probing_work_budget_wu(100, 0, 16), 4_096 + 100);
+    }
+
+    #[test]
+    fn roi_budget_allows_non_decaying_and_off_bypass_ladder() {
+        for &base_wu in &[1_024_u64, 4_096, 16_384] {
+            // Switch::Off always bypasses ROI throttling without a 0.75x haircut.
+            for &spent in &[0_u64, base_wu, base_wu * 2, base_wu * 10] {
+                assert!(math::roi_budget_allows(
+                    spent,
+                    base_wu,
+                    0,
+                    0,
+                    policy::Switch::Off
+                ));
+            }
+
+            // Switch::On allows the full 1.0x base budget with zero yield, then stops smoothly.
+            assert!(math::roi_budget_allows(
+                base_wu,
+                base_wu,
+                0,
+                0,
+                policy::Switch::On
+            ));
+            assert!(!math::roi_budget_allows(
+                base_wu + 1,
+                base_wu,
+                0,
+                0,
+                policy::Switch::On
+            ));
+
+            // Earned yield credit never decays retroactively, while extended fruitless tails
+            // still stop cleanly once `spent - last_yield_wu > 2 * base_wu`.
+            let credit = base_wu * 4;
+            let last_yield = base_wu;
+            assert!(math::roi_budget_allows(
+                last_yield + base_wu * 2,
+                base_wu,
+                credit,
+                last_yield,
+                policy::Switch::On
+            ));
+            assert!(!math::roi_budget_allows(
+                last_yield + base_wu * 2 + 1,
+                base_wu,
+                credit,
+                last_yield,
+                policy::Switch::On
+            ));
+        }
     }
 }

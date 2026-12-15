@@ -791,8 +791,10 @@ fn probing_and_cover_continuity_ladder() {
     let mut vclk_off = test_clock();
     presolve::replay::verify_replay(&prob_roi, &red_off.records, None, &mut vclk_off).unwrap();
 
-    // 2) High-yield probing gadget ladder: adaptive `probing_roi = Switch::On` expands its ROI
-    // ceiling above the static 0.75x cap of `Switch::Off`, tightening strictly more bounds.
+    // 2) High-yield probing gadget ladder: both adaptive `probing_roi = Switch::On` (via earned
+    // non-decaying yield credit) and `Switch::Off` (bypassing ROI throttling) probe all binaries
+    // and tighten all bounds, while on an unyielding model `Switch::On` halts strictly earlier
+    // than `Switch::Off`.
     let mut b_yield = problem::builder::Builder::new();
     let mut obj_yield = Vec::new();
     for i in 0..450_usize {
@@ -855,14 +857,92 @@ fn probing_and_cover_continuity_ladder() {
         presolve::record::Outcome::Unchanged { counts, .. } => counts,
         other => panic!("unexpected probing_roi = Off outcome: {other:?}"),
     };
+    assert_eq!(counts_on.columns_probed, 450);
+    assert_eq!(counts_off.columns_probed, 450);
     assert!(
-        counts_on.bounds_tightened > counts_off.bounds_tightened
-            || counts_on.columns_probed > counts_off.columns_probed,
-        "expected adaptive probing_roi = On (probed={}, tightened={}) to outperform static Off (probed={}, tightened={})",
-        counts_on.columns_probed,
+        counts_on.bounds_tightened >= 7_200 && counts_off.bounds_tightened >= 7_200,
+        "expected both On ({}) and Off ({}) to harvest all high-yield tightenings",
         counts_on.bounds_tightened,
-        counts_off.columns_probed,
         counts_off.bounds_tightened,
+    );
+
+    // Unyielding model: `probing_roi = Switch::On` halts early while `Switch::Off` probes more.
+    // Two-row mixed-sense blocks `(3 + k) w_a + 3 w_b + z_i` prevent dual fixing, coefficient
+    // tightening, lifting, and single-row tightening while exceeding the sublinear ROI ceiling.
+    let mut b_unyield = problem::builder::Builder::new();
+    let mut obj_unyield = Vec::new();
+    let mut shared_pairs = Vec::new();
+    for _ in 0..80_usize {
+        let wa = b_unyield.add_continuous(0, 10).unwrap();
+        let wb = b_unyield.add_continuous(0, 10).unwrap();
+        obj_unyield.push((wa, 1));
+        obj_unyield.push((wb, 1));
+        shared_pairs.push((wa, wb));
+    }
+    for i in 0..800_usize {
+        let bin_i = b_unyield.add_binary().unwrap();
+        let origin = model_origin(u32::try_from(i).unwrap());
+        obj_unyield.push((bin_i, 1));
+        let (wa, wb) = *shared_pairs.get(i / 10).unwrap();
+        for k in 0..16_i64 {
+            let coeff_a = 3 + k;
+            let rhs_up = 33 + 10 * k;
+            b_unyield
+                .add_linear_domain(
+                    vec![(wa, coeff_a), (wb, 3), (bin_i, 1)],
+                    domain::Range::AtMost(rhs_up),
+                    origin,
+                )
+                .unwrap();
+            b_unyield
+                .add_linear_domain(
+                    vec![(wa, coeff_a), (wb, 3), (bin_i, 1)],
+                    domain::Range::AtLeast(3),
+                    origin,
+                )
+                .unwrap();
+        }
+    }
+    b_unyield.objective(obj_unyield).unwrap();
+    let prob_unyield = b_unyield.build().unwrap();
+
+    let mut clk_uy_on = test_clock();
+    let out_uy_on = presolve::Presolve::run(
+        &prob_unyield,
+        policy::PresolvePolicy::default(),
+        space::Acceptance::Every,
+        None,
+        None,
+        &mut clk_uy_on,
+    )
+    .unwrap();
+    let mut pol_uy_off = policy::PresolvePolicy::default();
+    pol_uy_off.probing_roi = policy::Switch::Off;
+    let mut clk_uy_off = test_clock();
+    let out_uy_off = presolve::Presolve::run(
+        &prob_unyield,
+        pol_uy_off,
+        space::Acceptance::Every,
+        None,
+        None,
+        &mut clk_uy_off,
+    )
+    .unwrap();
+    let counts_uy_on = match out_uy_on {
+        presolve::record::Outcome::Reduced(r) => r.counts,
+        presolve::record::Outcome::Stopped(s) => s.partial.counts,
+        presolve::record::Outcome::Unchanged { counts, .. } => counts,
+        other => panic!("unexpected unyielding On outcome: {other:?}"),
+    };
+    let counts_uy_off = match out_uy_off {
+        presolve::record::Outcome::Reduced(r) => r.counts,
+        presolve::record::Outcome::Stopped(s) => s.partial.counts,
+        presolve::record::Outcome::Unchanged { counts, .. } => counts,
+        other => panic!("unexpected unyielding Off outcome: {other:?}"),
+    };
+    assert!(
+        counts_uy_on.columns_probed < counts_uy_off.columns_probed,
+        "expected unyielding probing_roi = On ({counts_uy_on:?}) to stop earlier than bypass Switch::Off ({counts_uy_off:?})"
     );
 }
 
@@ -2489,4 +2569,257 @@ fn replay_confirms_indicator_and_parallel_row_contradictions() {
     let rep2 = presolve::replay::verify_replay(&prob_par, &recs2, Some(&c2), &mut vclk2)
         .expect("parallel row contradiction must be confirmed by replay");
     assert!(rep2.contradiction_confirmed);
+}
+
+#[test]
+fn probing_roi_and_aggregation_scaling_ladder() {
+    // 1. Probing ROI scaling across small/medium/large dimensions:
+    //    - Early yielding probes never decay away under long mixed/unyielding tails, while
+    //      extended fruitless tails still stop smoothly.
+    for &(n_yield, n_tail) in &[(16_usize, 120_usize), (48, 360), (96, 800)] {
+        let mut b = problem::builder::Builder::new();
+        let mut obj = Vec::new();
+        let mut y_vars = Vec::with_capacity(n_yield);
+        for i in 0..n_yield {
+            let y = b.add_binary().unwrap();
+            let origin = model_origin(u32::try_from(i).unwrap());
+            obj.push((y, 1));
+            for _k in 0..4_usize {
+                let x = b.add_integer(0, 20).unwrap();
+                b.add_linear_domain(vec![(y, 10), (x, 1)], domain::Range::AtLeast(10), origin)
+                    .unwrap();
+                b.add_linear_domain(vec![(y, -10), (x, 1)], domain::Range::AtLeast(0), origin)
+                    .unwrap();
+                obj.push((x, 1));
+            }
+            y_vars.push(y);
+        }
+        let mut tail_pairs = Vec::new();
+        for _ in 0..n_tail.div_ceil(10) {
+            let wa = b.add_continuous(0, 10).unwrap();
+            let wb = b.add_continuous(0, 10).unwrap();
+            obj.push((wa, 1));
+            obj.push((wb, 1));
+            tail_pairs.push((wa, wb));
+        }
+        for i in 0..n_tail {
+            let z = b.add_binary().unwrap();
+            let origin = model_origin(u32::try_from(10_000 + i).unwrap());
+            obj.push((z, 1));
+            let (wa, wb) = *tail_pairs.get(i / 10).unwrap();
+            for k in 0..16_i64 {
+                let coeff_a = 3 + k;
+                let rhs_up = 33 + 10 * k;
+                b.add_linear_domain(
+                    vec![(wa, coeff_a), (wb, 3), (z, 1)],
+                    domain::Range::AtMost(rhs_up),
+                    origin,
+                )
+                .unwrap();
+                b.add_linear_domain(
+                    vec![(wa, coeff_a), (wb, 3), (z, 1)],
+                    domain::Range::AtLeast(3),
+                    origin,
+                )
+                .unwrap();
+            }
+        }
+        b.objective(obj).unwrap();
+        let prob = b.build().unwrap();
+
+        let mut clk_on = test_clock();
+        let out_on = presolve::Presolve::run(
+            &prob,
+            policy::PresolvePolicy::default(),
+            space::Acceptance::Every,
+            None,
+            None,
+            &mut clk_on,
+        )
+        .unwrap();
+        let presolve::record::Outcome::Reduced(red_on) = out_on else {
+            panic!("expected Reduced for ({n_yield}, {n_tail})");
+        };
+        assert!(
+            red_on.counts.bounds_tightened >= 4 * n_yield,
+            "expected all {} yielding probes harvested (got {} bounds_tightened)",
+            4 * n_yield,
+            red_on.counts.bounds_tightened
+        );
+        let mut pol_off = policy::PresolvePolicy::default();
+        pol_off.probing_roi = policy::Switch::Off;
+        let mut clk_off = test_clock();
+        let out_off = presolve::Presolve::run(
+            &prob,
+            pol_off,
+            space::Acceptance::Every,
+            None,
+            None,
+            &mut clk_off,
+        )
+        .unwrap();
+        let presolve::record::Outcome::Reduced(red_off) = out_off else {
+            panic!("expected Reduced with probing_roi=Off for ({n_yield}, {n_tail})");
+        };
+        if n_tail >= 800 {
+            assert!(
+                red_on.counts.columns_probed < red_off.counts.columns_probed,
+                "({n_yield}, {n_tail}): expected ROI tail guard ({}) < Off ({})",
+                red_on.counts.columns_probed,
+                red_off.counts.columns_probed,
+            );
+        }
+        let mut vclk = test_clock();
+        presolve::replay::verify_replay(&prob, &red_on.records, None, &mut vclk).unwrap();
+    }
+
+    // 2. Equality aggregation scaling ladder across small/medium/large dimensions:
+    //    - 2-term equalities break ties by minimum column degree rather than raw slot index;
+    //    - high-fill implied pivots (net_fill > 12) remain blocked even under high fill_per_mille;
+    //    - incremental zero/negative-fill pivots still commit under tight DetClock frames without
+    //      returning Ok(false) empty-handed, and repeat bit-exactly.
+    for &n_rows in &[24_usize, 120, 480] {
+        let mut b = problem::builder::Builder::new();
+        let hub = b
+            .add_column(
+                problem::column::Column::sided(
+                    problem::column::Side::Free,
+                    problem::column::Side::Free,
+                    problem::column::Integrality::Integer,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let leaf = b
+            .add_column(
+                problem::column::Column::sided(
+                    problem::column::Side::Free,
+                    problem::column::Side::Free,
+                    problem::column::Integrality::Integer,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        // 2-term equality: hub has slot=0 (smaller slot!) and high degree, leaf has slot=1 and degree=1.
+        // Minimum-degree tie-breaking must eliminate `leaf` rather than `hub`.
+        b.add_linear_domain(
+            vec![(hub, 1), (leaf, -1)],
+            domain::Range::Equal(0),
+            model_origin(0),
+        )
+        .unwrap();
+        // Give `hub` high degree plus 3 extra terms in another equality (`net_fill > 12`).
+        let p_a = b.add_integer(0, 10).unwrap();
+        let p_b = b.add_integer(0, 10).unwrap();
+        let p_c = b.add_integer(0, 10).unwrap();
+        b.add_linear_domain(
+            vec![(hub, 1), (p_a, 1), (p_b, 1), (p_c, 1)],
+            domain::Range::Equal(10),
+            model_origin(1),
+        )
+        .unwrap();
+        for r_i in 0..14_u32 {
+            let aux = b.add_integer(0, 10).unwrap();
+            b.add_linear_domain(
+                vec![(hub, 1), (aux, 1)],
+                domain::Range::AtLeast(1),
+                model_origin(10 + r_i),
+            )
+            .unwrap();
+        }
+        // Add `n_rows` sparse zero-fill 2-term equality pairs `(u_i, v_i)`.
+        let mut u_vars = Vec::with_capacity(n_rows);
+        let mut obj = vec![(hub, 1_i64), (p_a, 1), (p_b, 1), (p_c, 1)];
+        for i in 0..n_rows {
+            let u = b
+                .add_column(
+                    problem::column::Column::sided(
+                        problem::column::Side::Free,
+                        problem::column::Side::Free,
+                        problem::column::Integrality::Integer,
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            let v = b.add_integer(0, 20).unwrap();
+            let orig = model_origin(u32::try_from(1_000 + i).unwrap());
+            b.add_linear_domain(vec![(u, 1), (v, -2)], domain::Range::Equal(0), orig)
+                .unwrap();
+            b.add_linear_domain(vec![(u, 1), (v, 1)], domain::Range::AtLeast(1), orig)
+                .unwrap();
+            obj.push((v, 1));
+            u_vars.push(u);
+        }
+        b.objective(obj).unwrap();
+        let prob = b.build().unwrap();
+
+        // Full run: `leaf` is eliminated (not `hub`!), high-fill `hub` is kept, and all `u_i` collapse.
+        let mut clk1 = test_clock();
+        let mut ws1 = presolve::working::Working::from_problem(&prob, None, &mut clk1).unwrap();
+        let prog1 = presolve::aggregate::substitute_equalities_min_fill(
+            &mut ws1,
+            space::Acceptance::Every,
+            policy::PerMille::const_clamped(500),
+            policy::PositiveU64::const_new(1_000),
+            None,
+            &mut clk1,
+        )
+        .unwrap();
+        assert!(prog1);
+        assert!(
+            ws1.eliminated.get(leaf.slot()).copied().unwrap_or(false),
+            "n={n_rows}: low-degree leaf must be eliminated before high-degree hub"
+        );
+        assert!(
+            !ws1.eliminated.get(hub.slot()).copied().unwrap_or(true),
+            "n={n_rows}: high-fill hub (net_fill > 12) must remain blocked by per-pivot cap"
+        );
+        let collapsed = u_vars
+            .iter()
+            .filter(|u| ws1.eliminated.get(u.slot()).copied().unwrap_or(false))
+            .count();
+        assert_eq!(
+            collapsed, n_rows,
+            "n={n_rows}: expected all {n_rows} zero-fill pairs collapsed"
+        );
+
+        // Repeatability check.
+        let mut clk2 = test_clock();
+        let mut ws2 = presolve::working::Working::from_problem(&prob, None, &mut clk2).unwrap();
+        let _ = presolve::aggregate::substitute_equalities_min_fill(
+            &mut ws2,
+            space::Acceptance::Every,
+            policy::PerMille::const_clamped(500),
+            policy::PositiveU64::const_new(1_000),
+            None,
+            &mut clk2,
+        )
+        .unwrap();
+        assert_eq!(ws1.records, ws2.records);
+        assert_eq!(clk1.spent_sub_ticks(), clk2.spent_sub_ticks());
+
+        // Tight DetClock sub-frame must commit partial zero-fill progress instead of returning false.
+        let full_sub = clk1.spent_sub_ticks().max(2_048);
+        let mut clk_tight = test_clock();
+        let mut ws_tight =
+            presolve::working::Working::from_problem(&prob, None, &mut clk_tight).unwrap();
+        let mut frame = clk_tight.push_frame_sub_ticks(full_sub / 3);
+        let prog_tight = presolve::aggregate::substitute_equalities_min_fill(
+            &mut ws_tight,
+            space::Acceptance::Every,
+            policy::PerMille::const_clamped(20),
+            policy::PositiveU64::const_new(1_000),
+            None,
+            frame.clock_mut(),
+        )
+        .unwrap();
+        let _ = frame.finish();
+        assert!(
+            prog_tight,
+            "n={n_rows}: tight DetClock frame must still make incremental zero-fill progress"
+        );
+        assert!(!ws_tight.records.is_empty());
+        let mut rclk = test_clock();
+        presolve::replay::verify_replay(&prob, &ws_tight.records, None, &mut rclk).unwrap();
+    }
 }

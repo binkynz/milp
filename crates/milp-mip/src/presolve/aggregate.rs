@@ -30,11 +30,12 @@ enum AggregateTier {
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct AggregateHeapKey {
-    positive_fill: bool,
     tier: AggregateTier,
+    positive_fill: bool,
     net_fill: i128,
     scaled: bool,
     denom: i64,
+    deg: usize,
     row_len: usize,
     row_idx: usize,
     col_slot: u32,
@@ -101,222 +102,247 @@ pub fn substitute_equalities_min_fill(
         row_span_cache: &mut row_span_cache,
     };
 
-    for r_idx in 0..num_rows {
+    let mut next_scan_row = 0_usize;
+    while next_scan_row < num_rows {
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             return Ok(progress);
         }
-        if let Some(entry) = score_equality_row(ws, r_idx, &mut score_ctx, cancel, clock) {
-            heap.insert(entry.key);
-            if let Some(slot) = best_for_row.get_mut(r_idx) {
-                *slot = Some(entry);
+        let scan_cap = clock
+            .frame_budget_remaining_sub_ticks()
+            .map(|rem| (rem * 3 / 4).max(clock::DetClock::SUB_TICKS_PER_WORK_UNIT));
+        let mut wave_state = ScanWaveState {
+            next_scan_row: &mut next_scan_row,
+            num_rows,
+            progress: &mut progress,
+            cum_net_fill: &mut cum_net_fill,
+            best_for_row: &mut best_for_row,
+            heap: &mut heap,
+        };
+        if let Some(cap) = scan_cap {
+            let mut scan_frame = clock.push_frame_sub_ticks(cap);
+            scan_equality_wave(
+                ws,
+                &mut wave_state,
+                &mut score_ctx,
+                cancel,
+                scan_frame.clock_mut(),
+            )?;
+            let _ = scan_frame.finish();
+        } else {
+            scan_equality_wave(ws, &mut wave_state, &mut score_ctx, cancel, clock)?;
+        }
+
+        while let Some(key) = heap.pop_first() {
+            if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+                return Ok(progress);
             }
-        }
-    }
-
-    while let Some(key) = heap.pop_first() {
-        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
-            return Ok(progress);
-        }
-        clock.record(clock::CounterFamily::Scan, 1);
-        let Some(cached_entry) = best_for_row.get_mut(key.row_idx).and_then(Option::take) else {
-            continue;
-        };
-        if cached_entry.key != key {
-            if let Some(slot) = best_for_row.get_mut(key.row_idx) {
-                *slot = Some(cached_entry);
-            }
-            continue;
-        }
-        if key.net_fill > 0 && cum_net_fill.saturating_add(key.net_fill) > max_cum_fill {
-            continue;
-        }
-
-        let Some(row) = ws.rows.get(key.row_idx).cloned() else {
-            continue;
-        };
-        if !row.live
-            || row.guard == working::Guard::Protected
-            || row.shadow_of_indicator.is_some()
-            || row.terms.len() < 2
-        {
-            continue;
-        }
-        let (Some(lo), Some(hi)) = (row.lower, row.upper) else {
-            continue;
-        };
-        if lo != hi {
-            continue;
-        }
-
-        // Re-score this row lazily if its candidate may have gone stale since last touch.
-        let Some(entry) = score_equality_row(ws, key.row_idx, &mut score_ctx, cancel, clock) else {
-            continue;
-        };
-        if entry.key != key {
-            heap.insert(entry.key);
-            if let Some(slot) = best_for_row.get_mut(key.row_idx) {
-                *slot = Some(entry);
-            }
-            continue;
-        }
-
-        let nnz_before = i128::try_from(ws.total_live_nnz()).unwrap_or(0);
-        let mut rewritten_rows = Vec::new();
-        let mut doubleton_bound_q: Option<u32> = None;
-        let applied = match entry.key.tier {
-            AggregateTier::Implied => {
-                if entry.key.net_fill > 0
-                    && cum_net_fill.saturating_add(entry.key.net_fill) > max_cum_fill
-                {
-                    continue;
+            clock.record(clock::CounterFamily::Scan, 1);
+            let Some(cached_entry) = best_for_row.get_mut(key.row_idx).and_then(Option::take)
+            else {
+                continue;
+            };
+            if cached_entry.key != key {
+                if let Some(slot) = best_for_row.get_mut(key.row_idx) {
+                    *slot = Some(cached_entry);
                 }
-                reduce::apply_formula_substitution_tracking(
-                    ws,
-                    key.row_idx,
-                    row.orig_id,
-                    entry.formula.clone(),
-                    reduce::SubstitutionRecordKind::Equality,
-                    &mut rewritten_rows,
-                    clock,
-                )?
+                continue;
             }
-            AggregateTier::Doubleton => {
-                let outcome = apply_doubleton_substitution(
-                    ws,
-                    key.row_idx,
-                    row.orig_id,
-                    &entry.formula,
-                    &mut rewritten_rows,
-                    clock,
-                )?;
-                if outcome.bound_updated {
-                    doubleton_bound_q = Some(outcome.q_slot);
+            if key.net_fill > 0 && cum_net_fill.saturating_add(key.net_fill) > max_cum_fill {
+                continue;
+            }
+
+            let Some(row) = ws.rows.get(key.row_idx).cloned() else {
+                continue;
+            };
+            if !row.live
+                || row.guard == working::Guard::Protected
+                || row.shadow_of_indicator.is_some()
+                || row.terms.len() < 2
+            {
+                continue;
+            }
+            let (Some(lo), Some(hi)) = (row.lower, row.upper) else {
+                continue;
+            };
+            if lo != hi {
+                continue;
+            }
+
+            // Re-score this row lazily if its candidate may have gone stale since last touch.
+            let Some(entry) = score_equality_row(ws, key.row_idx, &mut score_ctx, cancel, clock)
+            else {
+                continue;
+            };
+            if entry.key != key {
+                heap.insert(entry.key);
+                if let Some(slot) = best_for_row.get_mut(key.row_idx) {
+                    *slot = Some(entry);
                 }
-                outcome.applied
+                continue;
             }
-            AggregateTier::Singleton => {
-                let pivot = entry.formula.column;
-                let res = reduce::apply_singleton_bound_substitution(
-                    ws,
-                    key.row_idx,
-                    row.orig_id,
-                    &row.terms,
-                    lo,
-                    entry.formula.clone(),
-                    clock,
-                )?;
-                if res {
-                    rewritten_rows.push(key.row_idx);
-                    if let Some(inc) = ws.row_inc.get(pivot as usize) {
-                        rewritten_rows.extend(inc.iter().copied());
+
+            let nnz_before = i128::try_from(ws.total_live_nnz()).unwrap_or(0);
+            let mut rewritten_rows = Vec::new();
+            let mut doubleton_bound_q: Option<u32> = None;
+            let applied = match entry.key.tier {
+                AggregateTier::Implied => {
+                    if entry.key.net_fill > 0
+                        && cum_net_fill.saturating_add(entry.key.net_fill) > max_cum_fill
+                    {
+                        continue;
                     }
+                    reduce::apply_formula_substitution_tracking(
+                        ws,
+                        key.row_idx,
+                        row.orig_id,
+                        entry.formula.clone(),
+                        reduce::SubstitutionRecordKind::Equality,
+                        &mut rewritten_rows,
+                        clock,
+                    )?
                 }
-                res
-            }
-        };
+                AggregateTier::Doubleton => {
+                    let outcome = apply_doubleton_substitution(
+                        ws,
+                        key.row_idx,
+                        row.orig_id,
+                        &entry.formula,
+                        &mut rewritten_rows,
+                        clock,
+                    )?;
+                    if outcome.bound_updated {
+                        doubleton_bound_q = Some(outcome.q_slot);
+                    }
+                    outcome.applied
+                }
+                AggregateTier::Singleton => {
+                    let pivot = entry.formula.column;
+                    let res = reduce::apply_singleton_bound_substitution(
+                        ws,
+                        key.row_idx,
+                        row.orig_id,
+                        &row.terms,
+                        lo,
+                        entry.formula.clone(),
+                        clock,
+                    )?;
+                    if res {
+                        rewritten_rows.push(key.row_idx);
+                        if let Some(inc) = ws.row_inc.get(pivot as usize) {
+                            rewritten_rows.extend(inc.iter().copied());
+                        }
+                    }
+                    res
+                }
+            };
 
-        if !applied {
-            if let Some(q_slot) = doubleton_bound_q {
-                progress = true;
-                if score_ctx.row_span_cache.len() < ws.rows.len() {
-                    score_ctx.row_span_cache.resize(ws.rows.len(), None);
-                }
-                if let Some(inc) = ws.row_inc.get(q_slot as usize).cloned() {
-                    for r_idx in inc {
-                        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
-                            return Ok(progress);
-                        }
-                        if let Some(span_slot) = score_ctx.row_span_cache.get_mut(r_idx) {
-                            *span_slot = None;
-                        }
-                        if r_idx >= best_for_row.len() {
-                            best_for_row.resize(ws.rows.len(), None);
-                        }
-                        if let Some(old_entry) = best_for_row.get_mut(r_idx).and_then(Option::take)
-                        {
-                            let _ = heap.remove(&old_entry.key);
-                        }
-                        if let Some(new_entry) =
-                            score_equality_row(ws, r_idx, &mut score_ctx, cancel, clock)
-                        {
-                            heap.insert(new_entry.key);
-                            if let Some(slot) = best_for_row.get_mut(r_idx) {
-                                *slot = Some(new_entry);
+            if !applied {
+                if let Some(q_slot) = doubleton_bound_q {
+                    progress = true;
+                    if score_ctx.row_span_cache.len() < ws.rows.len() {
+                        score_ctx.row_span_cache.resize(ws.rows.len(), None);
+                    }
+                    if let Some(inc) = ws.row_inc.get(q_slot as usize).cloned() {
+                        for r_idx in inc {
+                            if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired()
+                            {
+                                return Ok(progress);
+                            }
+                            if let Some(span_slot) = score_ctx.row_span_cache.get_mut(r_idx) {
+                                *span_slot = None;
+                            }
+                            if r_idx >= best_for_row.len() {
+                                best_for_row.resize(ws.rows.len(), None);
+                            }
+                            if let Some(old_entry) =
+                                best_for_row.get_mut(r_idx).and_then(Option::take)
+                            {
+                                let _ = heap.remove(&old_entry.key);
+                            }
+                            if let Some(new_entry) =
+                                score_equality_row(ws, r_idx, &mut score_ctx, cancel, clock)
+                            {
+                                heap.insert(new_entry.key);
+                                if let Some(slot) = best_for_row.get_mut(r_idx) {
+                                    *slot = Some(new_entry);
+                                }
                             }
                         }
                     }
                 }
+                continue;
             }
-            continue;
-        }
 
-        progress = true;
-        let nnz_after = i128::try_from(ws.total_live_nnz()).unwrap_or(0);
-        cum_net_fill = cum_net_fill.saturating_add(nnz_after.saturating_sub(nnz_before));
+            progress = true;
+            let nnz_after = i128::try_from(ws.total_live_nnz()).unwrap_or(0);
+            cum_net_fill = cum_net_fill.saturating_add(nnz_after.saturating_sub(nnz_before));
 
-        // Update cached degrees and re-score only affected equality rows.
-        let mut touched_rows: BTreeSet<usize> = BTreeSet::new();
-        touched_rows.insert(key.row_idx);
-        score_ctx
-            .degrees
-            .invalidate_col(entry.formula.column as usize);
-        if matches!(entry.key.tier, AggregateTier::Singleton) {
-            if !ws.rows.get(key.row_idx).is_some_and(|r| r.live) {
+            // Update cached degrees and re-score only affected equality rows.
+            let mut touched_rows: BTreeSet<usize> = BTreeSet::new();
+            touched_rows.insert(key.row_idx);
+            score_ctx
+                .degrees
+                .invalidate_col(entry.formula.column as usize);
+            if matches!(entry.key.tier, AggregateTier::Singleton) {
+                if !ws.rows.get(key.row_idx).is_some_and(|r| r.live) {
+                    for &(c_slot, _) in &entry.formula.terms {
+                        if score_ctx
+                            .degrees
+                            .decrement_if_cached(c_slot as usize)
+                            .is_some_and(|d| d <= 2)
+                            && let Some(inc) = ws.row_inc.get(c_slot as usize)
+                        {
+                            touched_rows.extend(inc.iter().copied());
+                        }
+                    }
+                }
+            } else {
+                for r_idx in rewritten_rows {
+                    touched_rows.insert(r_idx);
+                }
+                if matches!(entry.key.tier, AggregateTier::Doubleton)
+                    && let Some(&(q_slot, _)) = entry.formula.terms.first()
+                    && let Some(inc) = ws.row_inc.get(q_slot as usize)
+                {
+                    touched_rows.extend(inc.iter().copied());
+                }
                 for &(c_slot, _) in &entry.formula.terms {
+                    score_ctx.degrees.invalidate_col(c_slot as usize);
                     if score_ctx
                         .degrees
-                        .decrement_if_cached(c_slot as usize)
-                        .is_some_and(|d| d <= 2)
+                        .degree_metered(ws, c_slot as usize, c_slot, clock)
+                        <= 2
                         && let Some(inc) = ws.row_inc.get(c_slot as usize)
                     {
                         touched_rows.extend(inc.iter().copied());
                     }
                 }
             }
-        } else {
-            for r_idx in rewritten_rows {
-                touched_rows.insert(r_idx);
+            if score_ctx.row_span_cache.len() < ws.rows.len() {
+                score_ctx.row_span_cache.resize(ws.rows.len(), None);
             }
-            if matches!(entry.key.tier, AggregateTier::Doubleton)
-                && let Some(&(q_slot, _)) = entry.formula.terms.first()
-                && let Some(inc) = ws.row_inc.get(q_slot as usize)
-            {
-                touched_rows.extend(inc.iter().copied());
-            }
-            for &(c_slot, _) in &entry.formula.terms {
-                score_ctx.degrees.invalidate_col(c_slot as usize);
-                if score_ctx
-                    .degrees
-                    .degree_metered(ws, c_slot as usize, c_slot, clock)
-                    <= 2
-                    && let Some(inc) = ws.row_inc.get(c_slot as usize)
-                {
-                    touched_rows.extend(inc.iter().copied());
+            for &r_idx in &touched_rows {
+                if let Some(span_slot) = score_ctx.row_span_cache.get_mut(r_idx) {
+                    *span_slot = None;
                 }
             }
-        }
-        if score_ctx.row_span_cache.len() < ws.rows.len() {
-            score_ctx.row_span_cache.resize(ws.rows.len(), None);
-        }
-        for &r_idx in &touched_rows {
-            if let Some(span_slot) = score_ctx.row_span_cache.get_mut(r_idx) {
-                *span_slot = None;
-            }
-        }
-        for r_idx in touched_rows {
-            if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
-                return Ok(progress);
-            }
-            if r_idx >= best_for_row.len() {
-                best_for_row.resize(ws.rows.len(), None);
-            }
-            if let Some(old_entry) = best_for_row.get_mut(r_idx).and_then(Option::take) {
-                let _ = heap.remove(&old_entry.key);
-            }
-            if let Some(new_entry) = score_equality_row(ws, r_idx, &mut score_ctx, cancel, clock) {
-                heap.insert(new_entry.key);
-                if let Some(slot) = best_for_row.get_mut(r_idx) {
-                    *slot = Some(new_entry);
+            for r_idx in touched_rows {
+                if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+                    return Ok(progress);
+                }
+                if r_idx >= best_for_row.len() {
+                    best_for_row.resize(ws.rows.len(), None);
+                }
+                if let Some(old_entry) = best_for_row.get_mut(r_idx).and_then(Option::take) {
+                    let _ = heap.remove(&old_entry.key);
+                }
+                if let Some(new_entry) =
+                    score_equality_row(ws, r_idx, &mut score_ctx, cancel, clock)
+                {
+                    heap.insert(new_entry.key);
+                    if let Some(slot) = best_for_row.get_mut(r_idx) {
+                        *slot = Some(new_entry);
+                    }
                 }
             }
         }
@@ -327,6 +353,75 @@ pub fn substitute_equalities_min_fill(
     }
 
     Ok(progress)
+}
+
+struct ScanWaveState<'a> {
+    next_scan_row: &'a mut usize,
+    num_rows: usize,
+    progress: &'a mut bool,
+    cum_net_fill: &'a mut i128,
+    best_for_row: &'a mut Vec<Option<AggregateEntry>>,
+    heap: &'a mut BTreeSet<AggregateHeapKey>,
+}
+
+fn scan_equality_wave(
+    ws: &mut working::Working,
+    state: &mut ScanWaveState<'_>,
+    score_ctx: &mut AggregateScoreCtx<'_>,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> Result<(), record::Contradiction> {
+    while *state.next_scan_row < state.num_rows {
+        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+            break;
+        }
+        let r_idx = *state.next_scan_row;
+        *state.next_scan_row = (*state.next_scan_row).saturating_add(1);
+        let Some(entry) = score_equality_row(ws, r_idx, score_ctx, cancel, clock) else {
+            continue;
+        };
+        // Process zero/negative-fill implied pivots incrementally so large matrices never
+        // wait on a full pre-scan before shrinking rows and degrees.
+        if entry.key.tier == AggregateTier::Implied && !entry.key.positive_fill {
+            let orig_id = ws.rows.get(r_idx).and_then(|r| r.orig_id);
+            let nnz_before = i128::try_from(ws.total_live_nnz()).unwrap_or(0);
+            let mut rewritten_rows = Vec::new();
+            if reduce::apply_formula_substitution_tracking(
+                ws,
+                r_idx,
+                orig_id,
+                entry.formula.clone(),
+                reduce::SubstitutionRecordKind::Equality,
+                &mut rewritten_rows,
+                clock,
+            )? {
+                *state.progress = true;
+                let nnz_after = i128::try_from(ws.total_live_nnz()).unwrap_or(0);
+                *state.cum_net_fill =
+                    (*state.cum_net_fill).saturating_add(nnz_after.saturating_sub(nnz_before));
+                score_ctx
+                    .degrees
+                    .invalidate_col(entry.formula.column as usize);
+                for &(c_slot, _) in &entry.formula.terms {
+                    score_ctx.degrees.invalidate_col(c_slot as usize);
+                }
+                if score_ctx.row_span_cache.len() < ws.rows.len() {
+                    score_ctx.row_span_cache.resize(ws.rows.len(), None);
+                }
+                for rr in rewritten_rows {
+                    if let Some(span_slot) = score_ctx.row_span_cache.get_mut(rr) {
+                        *span_slot = None;
+                    }
+                }
+                continue;
+            }
+        }
+        state.heap.insert(entry.key);
+        if let Some(slot) = state.best_for_row.get_mut(r_idx) {
+            *slot = Some(entry);
+        }
+    }
+    Ok(())
 }
 
 fn summarize_row(ws: &working::Working, terms: &[(u32, i64)]) -> RowSummary {
@@ -430,7 +525,7 @@ fn score_equality_row(
     }
     clock.record(
         clock::CounterFamily::Scan,
-        u64::try_from(row.terms.len().div_ceil(4).max(1)).unwrap_or(1),
+        u64::try_from(row.terms.len().div_ceil(8).max(1)).unwrap_or(1),
     );
     if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
         return None;
@@ -536,6 +631,7 @@ fn score_equality_row(
             net_fill,
             scaled: denom > 1,
             denom,
+            deg,
             row_len: row.terms.len(),
             row_idx: r_idx,
             col_slot: slot,
@@ -547,28 +643,35 @@ fn score_equality_row(
             continue;
         }
 
-        let (lo_piv, hi_piv) = summary
-            .row_span
-            .and_then(|sp| sp.without_term(a_k, bounds, open))
-            .map_or((false, false), |rest_sp| {
-                reduce::pivot_implied_free_sides_from_rest_span(
-                    bounds,
-                    open,
-                    a_k,
-                    lo,
-                    rest_sp,
-                    if is_int && rest_all_int {
-                        reduce::PivotRowIntegrality::AllInteger
-                    } else {
-                        reduce::PivotRowIntegrality::HasContinuous
-                    },
-                )
-            });
+        let max_pivot_fill = if denom > 1 {
+            reduce::MAX_SCALED_SUBSTITUTE_FILL
+        } else {
+            reduce::MAX_SUBSTITUTE_FILL
+        };
+        let implied_fill_ok =
+            net_fill <= 0 || (net_fill <= max_pivot_fill && net_fill <= ctx.max_cum_fill);
 
         let candidate_tier = if is_pure_partitioning && deg >= 2 {
             None
-        } else if net_fill <= ctx.max_cum_fill
-            && ((lo_piv && hi_piv)
+        } else if implied_fill_ok && {
+            let (lo_piv, hi_piv) = summary
+                .row_span
+                .and_then(|sp| sp.without_term(a_k, bounds, open))
+                .map_or((false, false), |rest_sp| {
+                    reduce::pivot_implied_free_sides_from_rest_span(
+                        bounds,
+                        open,
+                        a_k,
+                        lo,
+                        rest_sp,
+                        if is_int && rest_all_int {
+                            reduce::PivotRowIntegrality::AllInteger
+                        } else {
+                            reduce::PivotRowIntegrality::HasContinuous
+                        },
+                    )
+                });
+            (lo_piv && hi_piv)
                 || reduce::has_incident_witnesses_metered(
                     ws,
                     r_idx,
@@ -577,17 +680,23 @@ fn score_equality_row(
                     ctx.row_span_cache,
                     cancel,
                     clock,
-                ))
-        {
+                )
+        } {
             Some((AggregateTier::Implied, net_fill))
-        } else if is_doubleton {
-            let doubleton_ok = reduce::build_formula(ws, slot, a_k, lo, &row.terms, is_int)
-                .is_some_and(|formula| doubleton_box_projection(ws, &formula).is_some());
-            doubleton_ok.then_some((AggregateTier::Doubleton, net_fill))
-        } else if deg == 1 && reduce::is_zero_cost(ws, slot) {
-            Some((AggregateTier::Singleton, -1))
         } else {
-            None
+            fallback_doubleton_or_singleton(
+                ws,
+                row,
+                FallbackPivot {
+                    slot,
+                    a_k,
+                    rhs: lo,
+                    is_int,
+                    is_doubleton,
+                    deg,
+                    net_fill,
+                },
+            )
         };
 
         let Some((tier, eff_fill)) = candidate_tier else {
@@ -600,6 +709,7 @@ fn score_equality_row(
             net_fill: eff_fill,
             scaled: denom > 1,
             denom,
+            deg,
             row_len: row.terms.len(),
             row_idx: r_idx,
             col_slot: slot,
@@ -618,6 +728,33 @@ fn score_equality_row(
     let (key, a_k, is_int) = best?;
     let formula = reduce::build_formula(ws, key.col_slot, a_k, lo, &row.terms, is_int)?;
     Some(AggregateEntry { key, formula })
+}
+
+struct FallbackPivot {
+    slot: u32,
+    a_k: i64,
+    rhs: i128,
+    is_int: bool,
+    is_doubleton: bool,
+    deg: usize,
+    net_fill: i128,
+}
+
+fn fallback_doubleton_or_singleton(
+    ws: &working::Working,
+    row: &working::WorkingRow,
+    piv: FallbackPivot,
+) -> Option<(AggregateTier, i128)> {
+    if piv.is_doubleton {
+        let doubleton_ok =
+            reduce::build_formula(ws, piv.slot, piv.a_k, piv.rhs, &row.terms, piv.is_int)
+                .is_some_and(|formula| doubleton_box_projection(ws, &formula).is_some());
+        doubleton_ok.then_some((AggregateTier::Doubleton, piv.net_fill))
+    } else if piv.deg == 1 && reduce::is_zero_cost(ws, piv.slot) {
+        Some((AggregateTier::Singleton, -1))
+    } else {
+        None
+    }
 }
 
 fn objective_divisible(ws: &working::Working, slot: u32, denom: i64) -> bool {

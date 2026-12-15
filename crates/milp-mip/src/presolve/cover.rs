@@ -49,6 +49,14 @@ impl ProbeCost {
         self.probes = self.probes.saturating_add(1);
     }
 
+    /// Returns the measured average work units per completed probe, if at least one ran.
+    #[must_use]
+    pub(crate) fn avg_work_units(self) -> Option<u64> {
+        self.spent_sub_ticks
+            .checked_div(self.probes)
+            .map(clock::DetClock::sub_ticks_to_work_units)
+    }
+
     /// Returns `true` unless `count` further probes at the measured average cost exceed the
     /// remaining frame budget; with nothing measured yet the unit is always tried.
     #[must_use]
@@ -937,10 +945,11 @@ pub(crate) fn run_cardinality_covering_refutations(
     } else {
         math::effective_presolve_nnz(usize::try_from(total_switches).unwrap_or(usize::MAX))
     };
-    let cover_base_wu = (eff_nnz / 16)
+    let cover_base_wu = (eff_nnz / 8)
         .saturating_add(eff_switches)
         .saturating_add(1_024);
-    let mut switches_probed = 0_u64;
+    let mut last_yield_count = 0_usize;
+    let mut last_yield_wu = 0_u64;
 
     for group in groups {
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
@@ -949,18 +958,26 @@ pub(crate) fn run_cardinality_covering_refutations(
         let spent_wu = clock::DetClock::sub_ticks_to_work_units(
             clock.spent_sub_ticks().saturating_sub(start_sub),
         );
-        let yield_score = u128::try_from(ws.counts.probing_fixings.saturating_sub(start_fixings))
-            .unwrap_or(0)
-            .saturating_add(
-                u128::try_from(ws.counts.bounds_tightened.saturating_sub(start_bounds))
-                    .unwrap_or(0),
-            )
-            .saturating_mul(100);
+        let yield_count = ws
+            .counts
+            .probing_fixings
+            .saturating_sub(start_fixings)
+            .saturating_add(ws.counts.bounds_tightened.saturating_sub(start_bounds));
+        if yield_count > last_yield_count {
+            last_yield_count = yield_count;
+            last_yield_wu = spent_wu;
+        }
+        let yield_credit_wu = u64::try_from(yield_count)
+            .unwrap_or(u64::MAX / 512)
+            .saturating_mul(512);
+        let effective_base_wu = cost.avg_work_units().map_or(cover_base_wu, |avg| {
+            cover_base_wu.max(avg.saturating_mul(24).min(eff_nnz.max(cover_base_wu)))
+        });
         if !math::roi_budget_allows(
             spent_wu,
-            cover_base_wu,
-            switches_probed,
-            yield_score,
+            effective_base_wu,
+            yield_credit_wu,
+            last_yield_wu,
             probing_roi,
         ) {
             break;
@@ -989,7 +1006,6 @@ pub(crate) fn run_cardinality_covering_refutations(
                 complete = false;
                 break;
             }
-            switches_probed = switches_probed.saturating_add(1);
             let off_val = 1 - trig;
             let switch_start = clock.spent_sub_ticks();
             let off_res = prober.probe_branch(ws, implications, col, off_val, cancel, clock);

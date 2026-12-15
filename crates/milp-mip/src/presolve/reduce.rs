@@ -21,8 +21,8 @@ use milp_core::{clock, domain, problem, space};
 use super::{aggregate, math, record, working};
 use crate::policy;
 
-const MAX_SUBSTITUTE_FILL: i128 = 12;
-const MAX_SCALED_SUBSTITUTE_FILL: i128 = 8;
+pub(super) const MAX_SUBSTITUTE_FILL: i128 = 12;
+pub(super) const MAX_SCALED_SUBSTITUTE_FILL: i128 = 8;
 pub(super) const MAX_PIVOT_DENOM: i64 = 64;
 const MAX_FOLD_DEGREE: usize = 2;
 
@@ -1816,7 +1816,20 @@ pub fn fix_dominated_cols(
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Result<bool, record::Contradiction> {
-    fix_dominated_cols_with_policy(ws, acceptance, policy::Switch::On, cancel, clock)
+    fix_dominated_cols_with_policy(
+        ws,
+        acceptance,
+        policy::Switch::On,
+        DominanceScope::OpenAndBounded,
+        cancel,
+        clock,
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DominanceScope {
+    OpenOnly,
+    OpenAndBounded,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1833,10 +1846,10 @@ struct DomPacing<'a> {
     cur_stamp: &'a mut u32,
     dom_base_wu: u64,
     dom_yield_credit: u64,
+    last_yield_wu: u64,
     start_sub: u64,
-    cols_checked: u64,
-    dom_fixed: u128,
     probing_roi: policy::Switch,
+    scope: DominanceScope,
 }
 
 impl DomPacing<'_> {
@@ -1862,21 +1875,13 @@ impl DomPacing<'_> {
         }
         flag
     }
-
-    fn effective_base_wu(&self) -> u64 {
-        self.dom_base_wu
-            .saturating_add(if self.probing_roi.is_on() {
-                self.dom_yield_credit
-            } else {
-                0
-            })
-    }
 }
 
 pub(crate) fn fix_dominated_cols_with_policy(
     ws: &mut working::Working,
     acceptance: space::Acceptance,
     probing_roi: policy::Switch,
+    scope: DominanceScope,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Result<bool, record::Contradiction> {
@@ -1884,6 +1889,18 @@ pub(crate) fn fix_dominated_cols_with_policy(
         return Ok(false);
     }
     let num_cols = ws.boxes.len();
+    if matches!(scope, DominanceScope::OpenOnly) {
+        let any_open_dom = (0..num_cols).any(|idx| {
+            is_col_eligible_for_dominance(ws, idx)
+                && ws
+                    .opens
+                    .get(idx)
+                    .is_some_and(|o| o.upper_open || o.lower_open)
+        });
+        if !any_open_dom {
+            return Ok(false);
+        }
+    }
     let dom_base_wu =
         1_024_u64.saturating_add(math::effective_presolve_nnz(ws.total_live_nnz()) / 32);
     let start_sub = clock.spent_sub_ticks();
@@ -1900,10 +1917,10 @@ pub(crate) fn fix_dominated_cols_with_policy(
         cur_stamp: &mut cur_stamp,
         dom_base_wu,
         dom_yield_credit: 0,
+        last_yield_wu: 0,
         start_sub,
-        cols_checked: 0,
-        dom_fixed: 0,
         probing_roi,
+        scope,
     };
 
     for c_i in 0..num_cols {
@@ -1915,9 +1932,9 @@ pub(crate) fn fix_dominated_cols_with_policy(
         );
         if !math::roi_budget_allows(
             spent_wu,
-            pacing.effective_base_wu(),
-            pacing.cols_checked,
-            pacing.dom_fixed,
+            pacing.dom_base_wu,
+            pacing.dom_yield_credit,
+            pacing.last_yield_wu,
             pacing.probing_roi,
         ) {
             return Ok(progress);
@@ -1936,7 +1953,6 @@ pub(crate) fn fix_dominated_cols_with_policy(
         if o_i.lower_open && o_i.upper_open {
             continue;
         }
-        pacing.cols_checked = pacing.cols_checked.saturating_add(1);
 
         let Some(locking) = find_shortest_locking_rows_metered(ws, c_i, col_i, cancel, clock)
         else {
@@ -2029,9 +2045,9 @@ fn try_dominate_direction(
             );
             if !math::roi_budget_allows(
                 spent_wu,
-                pacing.effective_base_wu(),
-                pacing.cols_checked,
-                pacing.dom_fixed,
+                pacing.dom_base_wu,
+                pacing.dom_yield_credit,
+                pacing.last_yield_wu,
                 pacing.probing_roi,
             ) {
                 return Ok(DomStep::Stop);
@@ -2067,8 +2083,8 @@ fn try_dominate_direction(
         match dominator_headroom_ok(
             ws,
             shift,
-            col_i,
-            col_j,
+            (col_i, col_j),
+            pacing.scope,
             pacing.row_span_cache,
             cancel,
             clock,
@@ -2104,8 +2120,10 @@ fn try_dominate_direction(
                     column: problem::column::Id::new(col_i),
                     value: target,
                 });
-                pacing.dom_fixed = pacing.dom_fixed.saturating_add(100);
                 pacing.dom_yield_credit = pacing.dom_yield_credit.saturating_add(512);
+                pacing.last_yield_wu = clock::DetClock::sub_ticks_to_work_units(
+                    clock.spent_sub_ticks().saturating_sub(pacing.start_sub),
+                );
                 return Ok(DomStep::Fixed);
             }
             working::BoundUpdate::Unchanged => return Ok(DomStep::NoFix),
@@ -2274,8 +2292,8 @@ fn remainder_max_activity(
 fn dominator_headroom_ok(
     ws: &working::Working,
     shift: DominanceShift,
-    col_i: u32,
-    col_j: u32,
+    (col_i, col_j): (u32, u32),
+    scope: DominanceScope,
     row_span_cache: &mut Vec<Option<Option<math::Span>>>,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
@@ -2294,6 +2312,9 @@ fn dominator_headroom_ok(
             if o_j.upper_open {
                 return Some(true);
             }
+            if matches!(scope, DominanceScope::OpenOnly) {
+                return Some(false);
+            }
             (
                 false,
                 i128::from(b_j.upper()).checked_add(i128::from(b_i.lower())),
@@ -2302,6 +2323,9 @@ fn dominator_headroom_ok(
         DominanceShift::IncreaseFirst => {
             if o_j.lower_open {
                 return Some(true);
+            }
+            if matches!(scope, DominanceScope::OpenOnly) {
+                return Some(false);
             }
             (
                 false,
@@ -2531,7 +2555,14 @@ pub(crate) fn dual_fix_with_policy(
     if matches!(acceptance, space::Acceptance::Refusing) {
         return Ok(false);
     }
-    let mut progress = fix_dominated_cols_with_policy(ws, acceptance, probing_roi, cancel, clock)?;
+    let mut progress = fix_dominated_cols_with_policy(
+        ws,
+        acceptance,
+        probing_roi,
+        DominanceScope::OpenOnly,
+        cancel,
+        clock,
+    )?;
     if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
         return Ok(progress);
     }
