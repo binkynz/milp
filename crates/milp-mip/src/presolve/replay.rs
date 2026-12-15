@@ -190,6 +190,8 @@ pub fn verify_replay(
                     || !ws.is_binary(rep_slot)
                     || *at_zero == *at_one
                     || ws.eliminated.get(slot as usize).copied() != Some(false)
+                    || ws.col_guards.get(slot as usize).copied() != Some(working::Guard::Open)
+                    || ws.level_cols.get(slot as usize).copied().unwrap_or(false)
                 {
                     return Err(ReplayError::InvalidRecord { index: idx });
                 }
@@ -218,12 +220,12 @@ pub fn verify_replay(
                         column: slot,
                     });
                 }
-                if !ws.substitute_affine_column_in_rows(
+                if !ws.substitute_affine_column_with_objectives(
                     slot,
                     rep_slot,
                     *at_zero,
                     delta,
-                    working::OpenGuardPolicy::IgnoreGuards,
+                    working::OpenGuardPolicy::EnforceOpen,
                     clock,
                 ) {
                     return Err(ReplayError::InvalidRecord { index: idx });
@@ -255,31 +257,7 @@ pub fn verify_replay(
                 }
             }
             record::Record::ColumnsMerged { into, absorbed } => {
-                let into_idx = into.slot();
-                let abs_idx = absorbed.slot();
-                if let (Some(&b_into), Some(&o_into), Some(&b_abs), Some(&o_abs)) = (
-                    ws.boxes.get(into_idx),
-                    ws.opens.get(into_idx),
-                    ws.boxes.get(abs_idx),
-                    ws.opens.get(abs_idx),
-                ) && o_into.both_bounded()
-                    && o_abs.both_bounded()
-                    && let (Some(nlo), Some(nhi)) = (
-                        i128::from(b_into.lower()).checked_add(i128::from(b_abs.lower())),
-                        i128::from(b_into.upper()).checked_add(i128::from(b_abs.upper())),
-                    )
-                    && let (Ok(lo64), Ok(hi64)) = (i64::try_from(nlo), i64::try_from(nhi))
-                    && let Ok(widened) = domain::Bounds::new(lo64, hi64)
-                    && let Some(dst) = ws.boxes.get_mut(into_idx)
-                {
-                    *dst = widened;
-                    if let Ok(abs_slot) = u32::try_from(abs_idx) {
-                        ws.remove_column_from_rows(abs_slot);
-                    }
-                    if let Some(elim) = ws.eliminated.get_mut(abs_idx) {
-                        *elim = true;
-                    }
-                }
+                replay_ops::replay_columns_merged(&mut ws, *into, *absorbed, idx)?;
             }
             record::Record::Substituted { column, row } => {
                 replay_ops::replay_equality_substitution(
@@ -769,5 +747,228 @@ mod tests {
         let mut clk = test_clock();
         let rep = super::verify_replay(&prob, &records, None, &mut clk).unwrap();
         assert_eq!(rep.records_checked, 2);
+    }
+
+    #[test]
+    fn scaled_doubleton_fixing_companion_replays_cleanly() {
+        let mut b = problem::builder::Builder::new();
+        let x_p = b.add_continuous(0, 1).expect("x_p");
+        let x_q = b.add_integer(0, 1).expect("x_q");
+        let r0 = b
+            .add_linear_domain(
+                vec![(x_p, 2), (x_q, 3)],
+                domain::Range::Equal(3),
+                origin(30),
+            )
+            .expect("r0");
+        b.add_linear_domain(
+            vec![(x_p, 1), (x_q, 1)],
+            domain::Range::AtMost(10),
+            origin(31),
+        )
+        .expect("r1");
+        b.objective(vec![(x_q, 1)]).expect("obj");
+        let prob = b.build().expect("prob");
+
+        let mut clk = test_clock();
+        let mut ws = super::working::Working::from_problem(&prob, None, &mut clk).expect("ws");
+        assert!(
+            crate::presolve::aggregate::substitute_equalities_with_policy(
+                &mut ws,
+                milp_core::space::Acceptance::Every,
+                crate::policy::PerMille::new(200).expect("fill"),
+                crate::policy::PositiveU64::new(1_000_000, "aggregate_max_dynamism").expect("dyn"),
+                None,
+                &mut clk,
+            )
+            .expect("aggregate")
+        );
+        assert!(
+            ws.records.iter().any(|r| matches!(
+                r,
+                record::Record::ScaledSubstituted { column, row, denom: 2 }
+                    if *column == x_p && *row == r0
+            )),
+            "expected ScaledSubstituted with denom=2, got {:?}",
+            ws.records
+        );
+        assert_eq!(ws.fixed_value(1), Some(1));
+
+        let mut rclk = test_clock();
+        let rep = super::verify_replay(&prob, &ws.records, None, &mut rclk).expect("replay");
+        assert_eq!(rep.records_checked, ws.records.len());
+
+        // Even if the companion variable was fixed prior to ScaledSubstituted without folding `r0`,
+        // replay reconstructs the scaled formula without stripping the companion term.
+        let pre_fixed_records = vec![
+            record::Record::ColumnFixed {
+                column: x_q,
+                value: 1,
+                fixing: record::Fixing::Activity,
+                witness: Some(r0),
+            },
+            record::Record::ScaledSubstituted {
+                column: x_p,
+                row: r0,
+                denom: 2,
+            },
+        ];
+        let mut pclk = test_clock();
+        let rep2 = super::verify_replay(&prob, &pre_fixed_records, None, &mut pclk)
+            .expect("unfolded companion replay");
+        assert_eq!(rep2.records_checked, 2);
+    }
+
+    #[test]
+    fn bound_substituted_replays_cleanly_with_unfolded_fixed_companion() {
+        let mut b = problem::builder::Builder::new();
+        let x_p = b.add_continuous(0, 1).expect("x_p");
+        let x_q = b.add_binary().expect("x_q");
+        let r0 = b
+            .add_linear_domain(
+                vec![(x_p, 1), (x_q, 1)],
+                domain::Range::Equal(1),
+                origin(40),
+            )
+            .expect("r0");
+        b.objective(vec![(x_q, 1)]).expect("obj");
+        let prob = b.build().expect("prob");
+
+        let records = vec![
+            record::Record::ColumnFixed {
+                column: x_q,
+                value: 1,
+                fixing: record::Fixing::Activity,
+                witness: None,
+            },
+            record::Record::BoundSubstituted {
+                column: x_p,
+                row: r0,
+            },
+        ];
+        let mut clk = test_clock();
+        let rep = super::verify_replay(&prob, &records, None, &mut clk)
+            .expect("BoundSubstituted with un-folded fixed variable must replay");
+        assert_eq!(rep.records_checked, 2);
+    }
+
+    #[test]
+    fn probing_aggregated_enforces_open_guards_and_updates_objectives() {
+        let mut b = problem::builder::Builder::new();
+        let z = b.add_binary().expect("z");
+        let x = b.add_integer(0, 5).expect("x");
+        b.add_linear_domain(vec![(x, 1), (z, -2)], domain::Range::Equal(1), origin(50))
+            .expect("r_eq");
+        b.objective(vec![(x, 3), (z, 5)]).expect("obj");
+        let prob = b.build().expect("prob");
+
+        // Protected row must be rejected under EnforceOpen during ProbingAggregated replay.
+        let mut clk_prot = test_clock();
+        let mut ws_prot =
+            super::working::Working::from_problem(&prob, None, &mut clk_prot).expect("ws_prot");
+        if let Some(row) = ws_prot.rows.get_mut(0) {
+            row.guard = super::working::Guard::Protected;
+        }
+        assert!(!ws_prot.substitute_affine_column_with_objectives(
+            1,
+            0,
+            1,
+            2,
+            super::working::OpenGuardPolicy::EnforceOpen,
+            &mut clk_prot,
+        ));
+
+        // Open row updates objective constant (`+ 3 * 1 = 3`) and representative coeff (`5 + 3 * 2 = 11`).
+        let mut clk_open = test_clock();
+        let mut ws_open =
+            super::working::Working::from_problem(&prob, None, &mut clk_open).expect("ws_open");
+        assert!(ws_open.substitute_affine_column_with_objectives(
+            1,
+            0,
+            1,
+            2,
+            super::working::OpenGuardPolicy::EnforceOpen,
+            &mut clk_open,
+        ));
+        let obj = ws_open.objectives.first().expect("obj");
+        assert_eq!(obj.constant, 3);
+        assert_eq!(obj.terms.get(&1), None);
+        assert_eq!(obj.terms.get(&0), Some(&11));
+    }
+
+    #[test]
+    fn columns_merged_updates_objectives_and_rejects_open_or_overflowing_bounds() {
+        // 1. Valid bounded merge clears `absorbed` from all objectives.
+        let mut b1 = problem::builder::Builder::new();
+        let x0 = b1.add_integer(0, 3).expect("x0");
+        let x1 = b1.add_integer(1, 4).expect("x1");
+        b1.add_linear_domain(vec![(x0, 1), (x1, 1)], domain::Range::AtMost(5), origin(60))
+            .expect("row");
+        b1.objective(vec![(x0, 2), (x1, 2)]).expect("obj");
+        let p1 = b1.build().expect("p1");
+
+        let mut clk1 = test_clock();
+        let mut ws1 = super::working::Working::from_problem(&p1, None, &mut clk1).expect("ws1");
+        super::replay_ops::replay_columns_merged(&mut ws1, x0, x1, 0).expect("valid merge");
+        assert_eq!(
+            ws1.boxes.first().map(|bx| (bx.lower(), bx.upper())),
+            Some((1, 7))
+        );
+        assert_eq!(ws1.objectives.first().and_then(|o| o.terms.get(&1)), None);
+        assert_eq!(
+            ws1.objectives.first().and_then(|o| o.terms.get(&0)),
+            Some(&2)
+        );
+
+        // 2. Open bound on a merged column returns InvalidRecord rather than silently no-oping.
+        let mut b2 = problem::builder::Builder::new();
+        let y0 = b2
+            .add_column(
+                problem::column::Column::sided(
+                    problem::column::Side::Finite(0),
+                    problem::column::Side::Free,
+                    problem::column::Integrality::Integer,
+                )
+                .expect("y0_col"),
+            )
+            .expect("y0");
+        let y1 = b2.add_integer(0, 2).expect("y1");
+        b2.objective(vec![(y0, 1), (y1, 1)]).expect("obj2");
+        let p2 = b2.build().expect("p2");
+
+        let mut clk2 = test_clock();
+        assert!(matches!(
+            super::verify_replay(
+                &p2,
+                &[record::Record::ColumnsMerged {
+                    into: y0,
+                    absorbed: y1,
+                }],
+                None,
+                &mut clk2,
+            ),
+            Err(super::ReplayError::InvalidRecord { index: 0 })
+        ));
+
+        // 3. Widened bound exceeding domain::Bounds::LIMIT returns InvalidRecord.
+        let mut b3 = problem::builder::Builder::new();
+        let z0 = b3.add_integer(0, domain::BOUND_LIMIT).expect("z0");
+        let z1 = b3.add_integer(0, 1).expect("z1");
+        b3.objective(vec![(z0, 1), (z1, 1)]).expect("obj3");
+        let p3 = b3.build().expect("p3");
+
+        let mut clk3 = test_clock();
+        assert!(matches!(
+            super::verify_replay(
+                &p3,
+                &[record::Record::ColumnsMerged {
+                    into: z0,
+                    absorbed: z1,
+                }],
+                None,
+                &mut clk3,
+            ),
+            Err(super::ReplayError::InvalidRecord { index: 0 })
+        ));
     }
 }

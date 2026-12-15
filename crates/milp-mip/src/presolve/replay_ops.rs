@@ -7,7 +7,7 @@
 
 use std::collections::BTreeSet;
 
-use milp_core::{clock, problem};
+use milp_core::{clock, domain, problem};
 
 use super::{math, record, reduce, replay, working};
 
@@ -339,15 +339,43 @@ fn build_row_formula_for_replay(
         .iter()
         .copied()
         .find(|&(s, c)| s == col_slot && c != 0)?;
-    let is_int = matches!(
-        ws.kinds.get(col_slot as usize).copied(),
-        Some(problem::column::Integrality::Integer)
-    );
-    let formula = reduce::build_formula(ws, col_slot, a_piv, rhs_val, &row.terms, is_int)?;
+    let pivot_kind = ws.kinds.get(col_slot as usize).copied()?;
+    let formula = reduce::build_formula(ws, col_slot, a_piv, rhs_val, &row.terms, pivot_kind)?;
     if expected_denom.is_some_and(|d| formula.denom != d) {
         return None;
     }
     Some(formula)
+}
+
+fn try_apply_equality_substitution(
+    ws: &mut working::Working,
+    r_idx: usize,
+    col_slot: u32,
+    expected_denom: Option<i64>,
+    clock: &mut clock::DetClock,
+) -> bool {
+    let eq_rhs = ws.rows.get(r_idx).and_then(|r| match (r.lower, r.upper) {
+        (Some(lo), Some(hi)) if r.live && lo == hi => Some(lo),
+        _ => None,
+    });
+    let Some(formula) = eq_rhs
+        .and_then(|rhs| build_row_formula_for_replay(ws, r_idx, col_slot, rhs, expected_denom))
+    else {
+        return false;
+    };
+    let mut ignored = Vec::new();
+    matches!(
+        reduce::apply_formula_substitution_tracking(
+            ws,
+            r_idx,
+            None,
+            formula,
+            reduce::SubstitutionRecordKind::Equality,
+            &mut ignored,
+            clock,
+        ),
+        Ok(true)
+    )
 }
 
 pub(super) fn replay_equality_substitution(
@@ -364,32 +392,53 @@ pub(super) fn replay_equality_substitution(
     let Ok(col_slot) = u32::try_from(column.slot()) else {
         return Err(replay::ReplayError::InvalidRecord { index: idx });
     };
-    let _ = ws.fold_linear_row_in_place(r_idx);
-    let eq_rhs = |w: &working::Working| -> Option<i128> {
-        let r = w.rows.get(r_idx)?;
+    if try_apply_equality_substitution(ws, r_idx, col_slot, expected_denom, clock) {
+        return Ok(());
+    }
+    if matches!(
+        ws.fold_linear_row_in_place(r_idx),
+        Some(working::BoundUpdate::Updated)
+    ) && try_apply_equality_substitution(ws, r_idx, col_slot, expected_denom, clock)
+    {
+        return Ok(());
+    }
+    Err(replay::ReplayError::InvalidRecord { index: idx })
+}
+
+fn try_apply_slack_fold(
+    ws: &mut working::Working,
+    r_idx: usize,
+    col_slot: u32,
+    clock: &mut clock::DetClock,
+) -> bool {
+    let side_rhs = ws.rows.get(r_idx).and_then(|r| {
+        if !r.live {
+            return None;
+        }
         match (r.lower, r.upper) {
-            (Some(lo), Some(hi)) if r.live && lo == hi => Some(lo),
+            (None, Some(hi)) => Some(hi),
+            (Some(lo), None) => Some(lo),
             _ => None,
         }
-    };
-    let formula = eq_rhs(ws)
-        .and_then(|rhs| build_row_formula_for_replay(ws, r_idx, col_slot, rhs, expected_denom));
-    let Some(f) = formula else {
-        return Err(replay::ReplayError::InvalidRecord { index: idx });
+    });
+    let Some(formula) =
+        side_rhs.and_then(|rhs| build_row_formula_for_replay(ws, r_idx, col_slot, rhs, None))
+    else {
+        return false;
     };
     let mut ignored = Vec::new();
-    match reduce::apply_formula_substitution_tracking(
-        ws,
-        r_idx,
-        None,
-        f,
-        reduce::SubstitutionRecordKind::Equality,
-        &mut ignored,
-        clock,
-    ) {
-        Ok(true) => Ok(()),
-        Ok(false) | Err(_) => Err(replay::ReplayError::InvalidRecord { index: idx }),
-    }
+    matches!(
+        reduce::apply_formula_substitution_tracking(
+            ws,
+            r_idx,
+            None,
+            formula,
+            reduce::SubstitutionRecordKind::SlackFold,
+            &mut ignored,
+            clock,
+        ),
+        Ok(true)
+    )
 }
 
 pub(super) fn replay_slack_fold(
@@ -405,42 +454,57 @@ pub(super) fn replay_slack_fold(
     let Ok(col_slot) = u32::try_from(column.slot()) else {
         return Err(replay::ReplayError::InvalidRecord { index: idx });
     };
-    let _ = ws.fold_linear_row_in_place(r_idx);
-    let side_rhs = |w: &working::Working| -> Option<i128> {
-        let r = w.rows.get(r_idx)?;
-        if !r.live {
-            return None;
-        }
-        match (r.lower, r.upper) {
-            (None, Some(hi)) => Some(hi),
-            (Some(lo), None) => Some(lo),
-            _ => None,
-        }
-    };
-    let formula =
-        side_rhs(ws).and_then(|rhs| build_row_formula_for_replay(ws, r_idx, col_slot, rhs, None));
-    let Some(f) = formula else {
-        return Err(replay::ReplayError::InvalidRecord { index: idx });
-    };
-    let mut ignored = Vec::new();
-    match reduce::apply_formula_substitution_tracking(
-        ws,
-        r_idx,
-        None,
-        f,
-        reduce::SubstitutionRecordKind::SlackFold,
-        &mut ignored,
-        clock,
-    ) {
-        Ok(true) => Ok(()),
-        Ok(false) | Err(_) => Err(replay::ReplayError::InvalidRecord { index: idx }),
+    if try_apply_slack_fold(ws, r_idx, col_slot, clock) {
+        return Ok(());
     }
+    if matches!(
+        ws.fold_linear_row_in_place(r_idx),
+        Some(working::BoundUpdate::Updated)
+    ) && try_apply_slack_fold(ws, r_idx, col_slot, clock)
+    {
+        return Ok(());
+    }
+    Err(replay::ReplayError::InvalidRecord { index: idx })
 }
 
 struct BoundSubstSnap {
     terms: Vec<(u32, i64)>,
     rhs_eq: i128,
     formula: working::Formula,
+}
+
+fn try_apply_bound_substituted(
+    ws: &mut working::Working,
+    r_idx: usize,
+    col_slot: u32,
+    clock: &mut clock::DetClock,
+) -> bool {
+    let snap = ws.rows.get(r_idx).and_then(|r| {
+        let (Some(lo), Some(hi)) = (r.lower, r.upper) else {
+            return None;
+        };
+        if !r.live || lo != hi {
+            return None;
+        }
+        let formula = build_row_formula_for_replay(ws, r_idx, col_slot, lo, None)?;
+        Some(BoundSubstSnap {
+            terms: r.terms.clone(),
+            rhs_eq: lo,
+            formula,
+        })
+    });
+    let Some(BoundSubstSnap {
+        terms,
+        rhs_eq,
+        formula,
+    }) = snap
+    else {
+        return false;
+    };
+    matches!(
+        reduce::apply_singleton_bound_substitution(ws, r_idx, None, &terms, rhs_eq, formula, clock),
+        Ok(true)
+    )
 }
 
 pub(super) fn replay_bound_substituted(
@@ -456,35 +520,71 @@ pub(super) fn replay_bound_substituted(
     let Ok(col_slot) = u32::try_from(column.slot()) else {
         return Err(replay::ReplayError::InvalidRecord { index: idx });
     };
-    let _ = ws.fold_linear_row_in_place(r_idx);
-    let eq_snap = |w: &working::Working| -> Option<BoundSubstSnap> {
-        let r = w.rows.get(r_idx)?;
-        let (Some(lo), Some(hi)) = (r.lower, r.upper) else {
-            return None;
-        };
-        if !r.live || lo != hi {
-            return None;
-        }
-        let formula = build_row_formula_for_replay(w, r_idx, col_slot, lo, None)?;
-        Some(BoundSubstSnap {
-            terms: r.terms.clone(),
-            rhs_eq: lo,
-            formula,
-        })
-    };
-    let snap = eq_snap(ws);
-    let Some(BoundSubstSnap {
-        terms,
-        rhs_eq,
-        formula,
-    }) = snap
-    else {
+    if try_apply_bound_substituted(ws, r_idx, col_slot, clock) {
+        return Ok(());
+    }
+    if matches!(
+        ws.fold_linear_row_in_place(r_idx),
+        Some(working::BoundUpdate::Updated)
+    ) && try_apply_bound_substituted(ws, r_idx, col_slot, clock)
+    {
+        return Ok(());
+    }
+    Err(replay::ReplayError::InvalidRecord { index: idx })
+}
+
+pub(super) fn replay_columns_merged(
+    ws: &mut working::Working,
+    into: problem::column::Id,
+    absorbed: problem::column::Id,
+    idx: usize,
+) -> Result<(), replay::ReplayError> {
+    let into_idx = into.slot();
+    let abs_idx = absorbed.slot();
+    if into_idx == abs_idx {
+        return Err(replay::ReplayError::InvalidRecord { index: idx });
+    }
+    let Ok(abs_slot) = u32::try_from(abs_idx) else {
         return Err(replay::ReplayError::InvalidRecord { index: idx });
     };
-    match reduce::apply_singleton_bound_substitution(
-        ws, r_idx, None, &terms, rhs_eq, formula, clock,
-    ) {
-        Ok(true) => Ok(()),
-        Ok(false) | Err(_) => Err(replay::ReplayError::InvalidRecord { index: idx }),
+    let (Some(&b_into), Some(&o_into), Some(&b_abs), Some(&o_abs)) = (
+        ws.boxes.get(into_idx),
+        ws.opens.get(into_idx),
+        ws.boxes.get(abs_idx),
+        ws.opens.get(abs_idx),
+    ) else {
+        return Err(replay::ReplayError::InvalidRecord { index: idx });
+    };
+    if !o_into.both_bounded() || !o_abs.both_bounded() {
+        return Err(replay::ReplayError::InvalidRecord { index: idx });
     }
+    let (Some(nlo), Some(nhi)) = (
+        i128::from(b_into.lower()).checked_add(i128::from(b_abs.lower())),
+        i128::from(b_into.upper()).checked_add(i128::from(b_abs.upper())),
+    ) else {
+        return Err(replay::ReplayError::InvalidRecord { index: idx });
+    };
+    if !domain::Bounds::admits(nlo) || !domain::Bounds::admits(nhi) {
+        return Err(replay::ReplayError::InvalidRecord { index: idx });
+    }
+    let (Ok(lo64), Ok(hi64)) = (i64::try_from(nlo), i64::try_from(nhi)) else {
+        return Err(replay::ReplayError::InvalidRecord { index: idx });
+    };
+    let Ok(widened) = domain::Bounds::new(lo64, hi64) else {
+        return Err(replay::ReplayError::InvalidRecord { index: idx });
+    };
+    let Some(dst) = ws.boxes.get_mut(into_idx) else {
+        return Err(replay::ReplayError::InvalidRecord { index: idx });
+    };
+    *dst = widened;
+    ws.binary_dirty = true;
+    ws.remove_column_from_rows(abs_slot);
+    for obj in &mut ws.objectives {
+        let _ = obj.terms.remove(&abs_slot);
+    }
+    if let Some(elim) = ws.eliminated.get_mut(abs_idx) {
+        *elim = true;
+    }
+
+    Ok(())
 }

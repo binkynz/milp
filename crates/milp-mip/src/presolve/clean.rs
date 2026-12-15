@@ -689,102 +689,158 @@ fn infer_implied_integers(
     clock: &mut clock::DetClock,
 ) -> bool {
     let mut progress = false;
+    let mut queue = Vec::new();
+    let mut in_queue = vec![false; ws.rows.len()];
+    let mut scan_batch = 0_usize;
 
-    loop {
-        let mut iter_progress = false;
-        for r_idx in 0..ws.rows.len() {
+    for r_idx in 0..ws.rows.len() {
+        scan_batch = scan_batch.saturating_add(1);
+        if scan_batch >= 8 {
+            clock.record(clock::CounterFamily::Scan, 1);
+            scan_batch = 0;
             if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
                 return progress;
             }
-            let Some(row) = ws.rows.get(r_idx) else {
-                continue;
-            };
-            if !row.live {
-                continue;
+        }
+        let Some(row) = ws.rows.get(r_idx) else {
+            continue;
+        };
+        if row.live
+            && let (Some(lo), Some(hi)) = (row.lower, row.upper)
+            && lo == hi
+            && !row.terms.is_empty()
+        {
+            if let Some(flag) = in_queue.get_mut(r_idx) {
+                *flag = true;
             }
-            let (Some(lo), Some(hi)) = (row.lower, row.upper) else {
-                continue;
-            };
-            if lo != hi || row.terms.is_empty() {
-                continue;
-            }
-            clock.record(
-                clock::CounterFamily::Scan,
-                u64::try_from(row.terms.len()).unwrap_or(u64::MAX),
-            );
+            queue.push(r_idx);
+        }
+    }
+    if scan_batch > 0 {
+        clock.record(clock::CounterFamily::Scan, 1);
+        scan_batch = 0;
+    }
 
-            let mut rhs_eff = lo;
-            let mut cont_cand: Option<(u32, i64)> = None;
-            let mut multiple_cont = false;
-            let mut arith_ok = true;
+    let mut head = 0_usize;
+    while let Some(&r_idx) = queue.get(head) {
+        head = head.saturating_add(1);
+        if let Some(flag) = in_queue.get_mut(r_idx) {
+            *flag = false;
+        }
+        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+            return progress;
+        }
+        let Some(row) = ws.rows.get(r_idx) else {
+            continue;
+        };
+        if !row.live {
+            scan_batch = scan_batch.saturating_add(1);
+            if scan_batch >= 8 {
+                clock.record(clock::CounterFamily::Scan, 1);
+                scan_batch = 0;
+            }
+            continue;
+        }
+        let (Some(lo), Some(hi)) = (row.lower, row.upper) else {
+            continue;
+        };
+        if lo != hi || row.terms.is_empty() {
+            continue;
+        }
+        clock.record(
+            clock::CounterFamily::Scan,
+            u64::try_from(row.terms.len()).unwrap_or(u64::MAX),
+        );
 
-            for &(slot, a) in &row.terms {
-                if a == 0 {
-                    continue;
-                }
-                if let Some(fixed_val) = ws.fixed_value(slot) {
-                    let Some(next_rhs) = i128::from(a)
-                        .checked_mul(i128::from(fixed_val))
-                        .and_then(|prod| rhs_eff.checked_sub(prod))
-                    else {
-                        arith_ok = false;
-                        break;
-                    };
-                    rhs_eff = next_rhs;
-                    continue;
-                }
-                if ws
-                    .kinds
-                    .get(slot as usize)
-                    .copied()
-                    .is_some_and(|k| matches!(k, problem::column::Integrality::Continuous))
-                {
-                    if cont_cand.is_some() {
-                        multiple_cont = true;
-                        break;
-                    }
-                    cont_cand = Some((slot, a));
-                }
-            }
-            if !arith_ok || multiple_cont {
+        let mut rhs_eff = lo;
+        let mut cont_cand: Option<(u32, i64)> = None;
+        let mut multiple_cont = false;
+        let mut arith_ok = true;
+
+        for &(slot, a) in &row.terms {
+            if a == 0 {
                 continue;
             }
-            let Some((target, a_k)) = cont_cand else {
-                continue;
-            };
-            let divisor = i128::from(a_k).abs();
-            if divisor == 0 || rhs_eff % divisor != 0 {
-                continue;
-            }
-            let all_divisible = row.terms.iter().all(|&(slot, a)| {
-                a == 0
-                    || slot == target
-                    || ws.fixed_value(slot).is_some()
-                    || i128::from(a) % divisor == 0
-            });
-            if !all_divisible {
+            if let Some(fixed_val) = ws.fixed_value(slot) {
+                let Some(next_rhs) = i128::from(a)
+                    .checked_mul(i128::from(fixed_val))
+                    .and_then(|prod| rhs_eff.checked_sub(prod))
+                else {
+                    arith_ok = false;
+                    break;
+                };
+                rhs_eff = next_rhs;
                 continue;
             }
-            if let Some(kind) = ws.kinds.get_mut(target as usize) {
-                *kind = problem::column::Integrality::Integer;
-                if let (Some(&b), Some(&o)) =
-                    (ws.boxes.get(target as usize), ws.opens.get(target as usize))
-                    && o.both_bounded()
-                    && b.lower() >= 0
-                    && b.upper() <= 1
-                {
-                    ws.binary_dirty = true;
+            if ws
+                .kinds
+                .get(slot as usize)
+                .copied()
+                .is_some_and(|k| matches!(k, problem::column::Integrality::Continuous))
+            {
+                if cont_cand.is_some() {
+                    multiple_cont = true;
+                    break;
                 }
-                ws.records.push(record::Record::ImpliedInteger {
-                    column: problem::column::Id::new(target),
-                });
-                ws.mark_col_rows_dirty(target);
-                iter_progress = true;
-                progress = true;
+                cont_cand = Some((slot, a));
             }
         }
-        if !iter_progress {
-            break;
+        if !arith_ok || multiple_cont {
+            continue;
+        }
+        let Some((target, a_k)) = cont_cand else {
+            continue;
+        };
+        let divisor = i128::from(a_k).abs();
+        if divisor == 0 || rhs_eff % divisor != 0 {
+            continue;
+        }
+        let all_divisible = row.terms.iter().all(|&(slot, a)| {
+            a == 0
+                || slot == target
+                || ws.fixed_value(slot).is_some()
+                || i128::from(a) % divisor == 0
+        });
+        if !all_divisible {
+            continue;
+        }
+        if let Some(kind) = ws.kinds.get_mut(target as usize) {
+            *kind = problem::column::Integrality::Integer;
+            if let (Some(&b), Some(&o)) =
+                (ws.boxes.get(target as usize), ws.opens.get(target as usize))
+                && o.both_bounded()
+                && b.lower() >= 0
+                && b.upper() <= 1
+            {
+                ws.binary_dirty = true;
+            }
+            ws.records.push(record::Record::ImpliedInteger {
+                column: problem::column::Id::new(target),
+            });
+            ws.mark_col_rows_dirty(target);
+            progress = true;
+            if let Some(inc) = ws.row_inc.get(target as usize) {
+                clock.record(
+                    clock::CounterFamily::Scan,
+                    u64::try_from(inc.len().div_ceil(8).max(1)).unwrap_or(1),
+                );
+                for &inc_r in inc {
+                    if inc_r != r_idx
+                        && in_queue.get(inc_r) == Some(&false)
+                        && ws.rows.get(inc_r).is_some_and(|rw| {
+                            rw.live
+                                && rw.lower.is_some()
+                                && rw.lower == rw.upper
+                                && !rw.terms.is_empty()
+                        })
+                    {
+                        if let Some(flag) = in_queue.get_mut(inc_r) {
+                            *flag = true;
+                        }
+                        queue.push(inc_r);
+                    }
+                }
+            }
         }
     }
 
@@ -807,7 +863,7 @@ fn eliminate_trivial_columns(
         u64::try_from(n.div_ceil(8).max(1)).unwrap_or(u64::MAX),
     );
     let mut col_touched = vec![false; n];
-    for row in &ws.rows {
+    for (r_idx, row) in ws.rows.iter().enumerate() {
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             return false;
         }
@@ -823,9 +879,11 @@ fn eliminate_trivial_columns(
                     *f = true;
                 }
             }
+        } else if r_idx.is_multiple_of(8) {
+            clock.record(clock::CounterFamily::Scan, 1);
         }
     }
-    for ind in &ws.indicators {
+    for (i_idx, ind) in ws.indicators.iter().enumerate() {
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             return false;
         }
@@ -845,9 +903,11 @@ fn eliminate_trivial_columns(
                     *f = true;
                 }
             }
+        } else if i_idx.is_multiple_of(8) {
+            clock.record(clock::CounterFamily::Scan, 1);
         }
     }
-    for card in &ws.cardinalities {
+    for (k_idx, card) in ws.cardinalities.iter().enumerate() {
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             return false;
         }
@@ -861,12 +921,17 @@ fn eliminate_trivial_columns(
                     *f = true;
                 }
             }
+        } else if k_idx.is_multiple_of(8) {
+            clock.record(clock::CounterFamily::Scan, 1);
         }
     }
 
     for slot in 0..n {
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             return progress;
+        }
+        if slot.is_multiple_of(8) {
+            clock.record(clock::CounterFamily::Scan, 1);
         }
         let Ok(slot_u32) = u32::try_from(slot) else {
             break;
@@ -877,9 +942,6 @@ fn eliminate_trivial_columns(
             || col_touched.get(slot).copied().unwrap_or(false)
         {
             continue;
-        }
-        if slot.is_multiple_of(8) {
-            clock.record(clock::CounterFamily::Scan, 1);
         }
         let (all_zero, all_nonneg, all_nonpos) = ws.column_cost_sign(slot_u32);
         let Some(&b) = ws.boxes.get(slot) else {
@@ -1026,5 +1088,54 @@ mod tests {
             Some((0, 3))
         );
         assert!(ws.rows.get(r_exact.slot()).is_some_and(|r| !r.live));
+    }
+
+    #[test]
+    fn infer_implied_integers_meters_skipped_rows_and_propagates_via_worklist() {
+        let tag = |i| problem::constraint::Origin::Model(problem::constraint::Tag::new(i));
+        let mut b = problem::builder::Builder::new();
+        let x = b.add_binary().expect("x");
+        let y = b.add_continuous(0, 10).expect("y");
+        let z = b.add_continuous(0, 10).expect("z");
+        // Chain: row 0 makes `y` integer from `x`; row 65 (after 64 inequalities) makes `z` integer from `y`.
+        for i in 0..64_u32 {
+            b.add_linear_domain(vec![(x, 1), (y, 1)], domain::Range::AtMost(20), tag(i))
+                .expect("ineq");
+        }
+        b.add_linear_domain(vec![(y, 2), (z, -1)], domain::Range::Equal(0), tag(100))
+            .expect("eq2");
+        b.add_linear_domain(vec![(x, 1), (y, -1)], domain::Range::Equal(0), tag(101))
+            .expect("eq1");
+        b.objective(vec![(x, 1), (y, 1), (z, 1)]).expect("obj");
+        let prob = b.build().expect("prob");
+
+        let mut clk_full = test_clock();
+        let mut ws_full = working::Working::from_problem(&prob, None, &mut clk_full).expect("ws");
+        let before = clk_full.spent_sub_ticks();
+        assert!(super::infer_implied_integers(
+            &mut ws_full,
+            None,
+            &mut clk_full
+        ));
+        assert!(clk_full.spent_sub_ticks() > before);
+        assert!(matches!(
+            ws_full.kinds.get(1),
+            Some(problem::column::Integrality::Integer)
+        ));
+        assert!(matches!(
+            ws_full.kinds.get(2),
+            Some(problem::column::Integrality::Integer)
+        ));
+
+        // Tiny expired frame must halt inside skipped inequality scan without completing.
+        let mut clk_tiny = test_clock();
+        let mut ws_tiny = working::Working::from_problem(&prob, None, &mut clk_tiny).expect("ws2");
+        let mut frame = clk_tiny.push_frame_sub_ticks(1);
+        assert!(!super::infer_implied_integers(
+            &mut ws_tiny,
+            None,
+            frame.clock_mut()
+        ));
+        assert!(frame.is_expired());
     }
 }

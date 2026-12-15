@@ -1,8 +1,9 @@
 //! Equality pivot aggregation, doubleton box projection, and policy bounds.
 //!
-//! Provides Round-0 single-pass equality substitution (`substitute_equalities_with_policy`)
-//! bounded by pivot dynamism, cumulative net-fill limits, objective divisibility,
-//! cached row summaries, and [`clock::DetClock`], alongside exact doubleton box projection.
+//! Provides `PassGate`-gated multi-round net-fill equality substitution
+//! (`substitute_equalities_with_policy`) bounded by pivot dynamism, cumulative
+//! net-fill limits, objective divisibility, cached row summaries, and
+//! [`clock::DetClock`], alongside exact doubleton box projection.
 //!
 //! # References
 //!
@@ -42,7 +43,7 @@ struct RowSummary {
     suffix_gcd: Vec<u128>,
 }
 
-/// Runs deterministic Round-0 single-pass equality substitution with dynamism and fill policy bounds.
+/// Runs deterministic `PassGate`-gated multi-round net-fill equality substitution with dynamism and fill policy bounds.
 pub fn substitute_equalities_with_policy(
     ws: &mut working::Working,
     acceptance: space::Acceptance,
@@ -138,13 +139,13 @@ pub fn substitute_equalities_with_policy(
                     &mut rewritten_rows,
                     clock,
                 )?;
-                if outcome.bound_updated {
+                if matches!(outcome.bound_projection, BoundProjectionStatus::Updated) {
                     progress = true;
                     if let Some(inc) = ws.row_inc.get(outcome.q_slot as usize) {
                         invalidate_span_cache(ctx.row_span_cache, inc);
                     }
                 }
-                outcome.applied
+                matches!(outcome.substitution, SubstitutionStatus::Applied)
             }
         };
         if applied {
@@ -385,10 +386,6 @@ fn select_pivot_candidate_with_policy(
                 .as_ref()
                 .is_none_or(|b| (b.0, b.1, b.2, b.4.column) > imp_key)
         {
-            clock.record(
-                clock::CounterFamily::Detection,
-                u64::try_from(inc_len.div_ceil(8).max(1)).unwrap_or(1),
-            );
             let (lo_piv, hi_piv) = summary
                 .row_span
                 .and_then(|sp| sp.without_term(a_k, bounds, open))
@@ -414,8 +411,9 @@ fn select_pivot_candidate_with_policy(
                     (lo_piv, hi_piv),
                     ctx.row_span_cache,
                     cancel,
+                    clock,
                 ))
-                && let Some(formula) = reduce::build_formula(ws, slot, a_k, rhs_eq, terms, is_int)
+                && let Some(formula) = reduce::build_formula(ws, slot, a_k, rhs_eq, terms, *kind)
             {
                 best_implied = Some((scaled, formula.denom, deg, net_fill, formula));
                 continue;
@@ -428,7 +426,7 @@ fn select_pivot_candidate_with_policy(
             && best_singleton
                 .as_ref()
                 .is_none_or(|b| (b.0, b.1, b.2.column) > (scaled, denom, slot))
-            && let Some(formula) = reduce::build_formula(ws, slot, a_k, rhs_eq, terms, is_int)
+            && let Some(formula) = reduce::build_formula(ws, slot, a_k, rhs_eq, terms, *kind)
         {
             best_singleton = Some((scaled, formula.denom, formula));
             continue;
@@ -441,7 +439,7 @@ fn select_pivot_candidate_with_policy(
             && best_doubleton
                 .as_ref()
                 .is_none_or(|b| (b.0, b.1, b.2, b.3.column) > (scaled, denom, deg, slot))
-            && let Some(formula) = reduce::build_formula(ws, slot, a_k, rhs_eq, terms, is_int)
+            && let Some(formula) = reduce::build_formula(ws, slot, a_k, rhs_eq, terms, *kind)
             && doubleton_box_projection(ws, &formula).is_some()
         {
             best_doubleton = Some((scaled, formula.denom, deg, formula));
@@ -480,10 +478,26 @@ pub(super) fn doubleton_box_projection(
     let mut q_lo: Option<i64> = None;
     let mut q_hi: Option<i64> = None;
     let bound_checks = [
-        (!o_p.lower_open, b_p.lower(), coeff_q > 0),
-        (!o_p.upper_open, b_p.upper(), coeff_q <= 0),
+        (
+            !o_p.lower_open,
+            b_p.lower(),
+            if coeff_q > 0 {
+                domain::Side::Lower
+            } else {
+                domain::Side::Upper
+            },
+        ),
+        (
+            !o_p.upper_open,
+            b_p.upper(),
+            if coeff_q > 0 {
+                domain::Side::Upper
+            } else {
+                domain::Side::Lower
+            },
+        ),
     ];
-    for (bounded, p_bound, is_lower_for_q) in bound_checks {
+    for (bounded, p_bound, side) in bound_checks {
         if !bounded {
             continue;
         }
@@ -493,11 +507,6 @@ pub(super) fn doubleton_box_projection(
         if !q_is_int && num % coeff_q_i != 0 {
             return None;
         }
-        let side = if is_lower_for_q {
-            domain::Side::Lower
-        } else {
-            domain::Side::Upper
-        };
         let projected = i64::try_from(math::RowMath::round_implied_div(
             num, coeff_q_i, q_kind, side,
         )?)
@@ -511,10 +520,52 @@ pub(super) fn doubleton_box_projection(
     Some((q_slot, q_lo, q_hi))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SubstitutionStatus {
+    NotApplied,
+    Applied,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum BoundProjectionStatus {
+    Unchanged,
+    Updated,
+}
+
 pub(super) struct DoubletonOutcome {
-    pub(super) applied: bool,
-    pub(super) bound_updated: bool,
+    pub(super) substitution: SubstitutionStatus,
+    pub(super) bound_projection: BoundProjectionStatus,
     pub(super) q_slot: u32,
+}
+
+fn projection_conflicts_with_box(
+    ws: &working::Working,
+    q_slot: u32,
+    q_lo: Option<i64>,
+    q_hi: Option<i64>,
+) -> bool {
+    if let (Some(lo), Some(hi)) = (q_lo, q_hi)
+        && lo > hi
+    {
+        return true;
+    }
+    let q_idx = q_slot as usize;
+    let (Some(&b_q), Some(&o_q)) = (ws.boxes.get(q_idx), ws.opens.get(q_idx)) else {
+        return false;
+    };
+    if let Some(lo) = q_lo
+        && !o_q.upper_open
+        && lo > b_q.upper()
+    {
+        return true;
+    }
+    if let Some(hi) = q_hi
+        && !o_q.lower_open
+        && hi < b_q.lower()
+    {
+        return true;
+    }
+    false
 }
 
 pub(super) fn apply_doubleton_substitution(
@@ -527,13 +578,31 @@ pub(super) fn apply_doubleton_substitution(
 ) -> Result<DoubletonOutcome, record::Contradiction> {
     let Some((q_slot, q_lo, q_hi)) = doubleton_box_projection(ws, formula) else {
         return Ok(DoubletonOutcome {
-            applied: false,
-            bound_updated: false,
+            substitution: SubstitutionStatus::NotApplied,
+            bound_projection: BoundProjectionStatus::Unchanged,
             q_slot: 0,
         });
     };
 
-    let mut bound_updated = false;
+    // If the projected box immediately conflicts with the companion column's box,
+    // fail before substituting the pivot row so the contradiction stays clean.
+    let applied = if projection_conflicts_with_box(ws, q_slot, q_lo, q_hi) {
+        false
+    } else {
+        // Substitute using the pre-tightening formula first so any companion fixing
+        // appears after `Substituted`/`ScaledSubstituted` in the replay log.
+        reduce::apply_formula_substitution_tracking(
+            ws,
+            pivot_row_idx,
+            pivot_row_id,
+            formula.clone(),
+            reduce::SubstitutionRecordKind::Equality,
+            rewritten_rows,
+            clock,
+        )?
+    };
+
+    let mut bound_projection = BoundProjectionStatus::Unchanged;
     for (side, val_opt) in [(domain::Side::Lower, q_lo), (domain::Side::Upper, q_hi)] {
         let Some(val) = val_opt else {
             continue;
@@ -548,24 +617,18 @@ pub(super) fn apply_doubleton_substitution(
                         row: pivot_row_id,
                     }));
             }
-            working::BoundUpdate::Updated => bound_updated = true,
+            working::BoundUpdate::Updated => bound_projection = BoundProjectionStatus::Updated,
             working::BoundUpdate::Unchanged => {}
         }
     }
 
-    let applied = reduce::apply_formula_substitution_tracking(
-        ws,
-        pivot_row_idx,
-        pivot_row_id,
-        formula.clone(),
-        reduce::SubstitutionRecordKind::Equality,
-        rewritten_rows,
-        clock,
-    )?;
-
     Ok(DoubletonOutcome {
-        applied,
-        bound_updated,
+        substitution: if applied {
+            SubstitutionStatus::Applied
+        } else {
+            SubstitutionStatus::NotApplied
+        },
+        bound_projection,
         q_slot,
     })
 }

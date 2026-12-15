@@ -664,29 +664,7 @@ fn apply_probing_aggregation(
         terms: vec![(probe_col, delta)],
     };
 
-    let mut pending_obj_updates = Vec::new();
-    for (o_idx, obj) in ws.objectives.iter().enumerate() {
-        if let Some(&c_piv) = obj.terms.get(&target_col)
-            && c_piv != 0
-        {
-            let Some(const_delta) = formula.rhs.checked_mul(c_piv) else {
-                return false;
-            };
-            if obj.constant.checked_add(const_delta).is_none() {
-                return false;
-            }
-            let Some(probe_add) = i128::from(delta).checked_mul(c_piv) else {
-                return false;
-            };
-            let cur_probe = obj.terms.get(&probe_col).copied().unwrap_or(0);
-            if cur_probe.checked_add(probe_add).is_none() {
-                return false;
-            }
-            pending_obj_updates.push((o_idx, probe_add, const_delta));
-        }
-    }
-
-    if !ws.substitute_affine_column_in_rows(
+    if !ws.substitute_affine_column_with_objectives(
         target_col,
         probe_col,
         at_zero,
@@ -695,21 +673,6 @@ fn apply_probing_aggregation(
         clock,
     ) {
         return false;
-    }
-    for (o_idx, probe_add, const_delta) in pending_obj_updates {
-        if let Some(obj) = ws.objectives.get_mut(o_idx) {
-            let _ = obj.terms.remove(&target_col);
-            if let Some(next_const) = obj.constant.checked_add(const_delta) {
-                obj.constant = next_const;
-            }
-            let entry = obj.terms.entry(probe_col).or_insert(0);
-            if let Some(next_val) = entry.checked_add(probe_add) {
-                *entry = next_val;
-            }
-            if *entry == 0 {
-                let _ = obj.terms.remove(&probe_col);
-            }
-        }
     }
 
     if let Some(elim) = ws.eliminated.get_mut(t_idx) {

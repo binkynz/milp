@@ -217,6 +217,69 @@ impl working::Working {
         true
     }
 
+    /// Validates objective shifts, substitutes `target_col = at_zero + delta * rep_col`
+    /// across live incident linear rows, and updates all working objectives atomically.
+    pub(super) fn substitute_affine_column_with_objectives(
+        &mut self,
+        target_col: u32,
+        rep_col: u32,
+        at_zero: i64,
+        delta: i64,
+        guard_policy: working::OpenGuardPolicy,
+        clock: &mut clock::DetClock,
+    ) -> bool {
+        let mut pending_obj_updates = Vec::new();
+        for (o_idx, obj) in self.objectives.iter().enumerate() {
+            if let Some(&c_piv) = obj.terms.get(&target_col)
+                && c_piv != 0
+            {
+                let Some(const_delta) = i128::from(at_zero).checked_mul(c_piv) else {
+                    return false;
+                };
+                if obj.constant.checked_add(const_delta).is_none() {
+                    return false;
+                }
+                let Some(probe_add) = i128::from(delta).checked_mul(c_piv) else {
+                    return false;
+                };
+                let cur_probe = obj.terms.get(&rep_col).copied().unwrap_or(0);
+                if cur_probe.checked_add(probe_add).is_none() {
+                    return false;
+                }
+                pending_obj_updates.push((o_idx, probe_add, const_delta));
+            }
+        }
+
+        if !self.substitute_affine_column_in_rows(
+            target_col,
+            rep_col,
+            at_zero,
+            delta,
+            guard_policy,
+            clock,
+        ) {
+            return false;
+        }
+
+        for (o_idx, probe_add, const_delta) in pending_obj_updates {
+            if let Some(obj) = self.objectives.get_mut(o_idx) {
+                let _ = obj.terms.remove(&target_col);
+                if let Some(next_const) = obj.constant.checked_add(const_delta) {
+                    obj.constant = next_const;
+                }
+                let entry = obj.terms.entry(rep_col).or_insert(0);
+                if let Some(next_val) = entry.checked_add(probe_add) {
+                    *entry = next_val;
+                }
+                if *entry == 0 {
+                    let _ = obj.terms.remove(&rep_col);
+                }
+            }
+        }
+
+        true
+    }
+
     /// Retires native indicator `i_idx` cleanly and updates `live_nnz`.
     pub fn retire_indicator(&mut self, i_idx: usize) -> bool {
         let Some(ind) = self.indicators.get_mut(i_idx) else {

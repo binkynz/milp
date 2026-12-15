@@ -125,8 +125,9 @@ pub(super) fn build_formula(
     a_k: i64,
     rhs_eq: i128,
     terms: &[(u32, i64)],
-    pivot_is_int: bool,
+    pivot_kind: problem::column::Integrality,
 ) -> Option<working::Formula> {
+    let pivot_is_int = matches!(pivot_kind, problem::column::Integrality::Integer);
     if pivot_is_int
         && terms.iter().any(|&(s, c)| {
             s != pivot
@@ -669,8 +670,14 @@ fn try_fold_continuous_slack(
         None => None,
     };
 
-    let Some(formula) = build_formula(ws, cand.col_slot, def_inc.coeff, rhs, &def_row.terms, false)
-    else {
+    let Some(formula) = build_formula(
+        ws,
+        cand.col_slot,
+        def_inc.coeff,
+        rhs,
+        &def_row.terms,
+        problem::column::Integrality::Continuous,
+    ) else {
         return Ok(false);
     };
     if other_inc.is_some() {

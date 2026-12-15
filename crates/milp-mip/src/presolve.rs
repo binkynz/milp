@@ -184,7 +184,9 @@ impl Presolve {
                     res
                 };
                 match ind_res {
-                    Ok(prog) => gates.indicator.record(prog, ws_revision(&ws)),
+                    Ok(prog) => gates
+                        .indicator
+                        .record(PassYield::from_progress(prog), ws_revision(&ws)),
                     Err(c) => {
                         return Ok(infeasible_outcome(
                             &ws,
@@ -212,7 +214,9 @@ impl Presolve {
                     res
                 };
                 match coeff_res {
-                    Ok(prog) => gates.tighten_coeff.record(prog, ws_revision(&ws)),
+                    Ok(prog) => gates
+                        .tighten_coeff
+                        .record(PassYield::from_progress(prog), ws_revision(&ws)),
                     Err(c) => {
                         return Ok(infeasible_outcome(
                             &ws,
@@ -231,7 +235,9 @@ impl Presolve {
                     res
                 };
                 match prow_res {
-                    Ok(prog) => gates.parallel_rows.record(prog, ws_revision(&ws)),
+                    Ok(prog) => gates
+                        .parallel_rows
+                        .record(PassYield::from_progress(prog), ws_revision(&ws)),
                     Err(c) => {
                         return Ok(infeasible_outcome(
                             &ws,
@@ -329,7 +335,9 @@ impl Presolve {
                         match res {
                             Ok(prog) => {
                                 probing_prog = prog;
-                                gates.probing.record(prog, ws_revision(&ws));
+                                gates
+                                    .probing
+                                    .record(PassYield::from_progress(prog), ws_revision(&ws));
                             }
                             Err(c) => {
                                 return Ok(infeasible_outcome(
@@ -527,9 +535,26 @@ impl Presolve {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum PassYield {
+    #[default]
+    Unchanged,
+    Progressed,
+}
+
+impl PassYield {
+    const fn from_progress(progressed: bool) -> Self {
+        if progressed {
+            Self::Progressed
+        } else {
+            Self::Unchanged
+        }
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct PassGate {
-    last_yielded: bool,
+    last_yield: PassYield,
     rev_after_run: usize,
 }
 
@@ -537,11 +562,13 @@ impl PassGate {
     /// A deterministic pass re-run on unchanged input repeats its last outcome, so it runs
     /// again only after it yielded or the working model changed since it finished.
     const fn should_run(self, round_idx: usize, cur_rev: usize) -> bool {
-        round_idx == 0 || self.last_yielded || cur_rev != self.rev_after_run
+        round_idx == 0
+            || matches!(self.last_yield, PassYield::Progressed)
+            || cur_rev != self.rev_after_run
     }
 
-    const fn record(&mut self, yielded: bool, rev_after_run: usize) {
-        self.last_yielded = yielded;
+    const fn record(&mut self, last_yield: PassYield, rev_after_run: usize) {
+        self.last_yield = last_yield;
         self.rev_after_run = rev_after_run;
     }
 }
@@ -606,7 +633,9 @@ fn run_fast_column_reductions(
             sframe.clock_mut(),
         );
         let _ = sframe.finish();
-        gates.subst_eq.record(res?, ws_revision(ws));
+        gates
+            .subst_eq
+            .record(PassYield::from_progress(res?), ws_revision(ws));
     }
     if clock::CancelToken::any_cancelled(ctx.cancel) || clock.is_frame_expired() {
         return Ok(());
@@ -618,7 +647,9 @@ fn run_fast_column_reductions(
         let mut mframe = clock.push_frame_sub_ticks(pass_cap);
         let res = reduce::merge_parallel_cols(ws, ctx.acceptance, ctx.cancel, mframe.clock_mut());
         let _ = mframe.finish();
-        gates.parallel_cols.record(res?, ws_revision(ws));
+        gates
+            .parallel_cols
+            .record(PassYield::from_progress(res?), ws_revision(ws));
     }
     if clock::CancelToken::any_cancelled(ctx.cancel) || clock.is_frame_expired() {
         return Ok(());
@@ -634,7 +665,9 @@ fn run_fast_column_reductions(
             dframe.clock_mut(),
         );
         let _ = dframe.finish();
-        gates.dual_fix.record(res?, ws_revision(ws));
+        gates
+            .dual_fix
+            .record(PassYield::from_progress(res?), ws_revision(ws));
     }
 
     Ok(())
@@ -1184,7 +1217,10 @@ mod tests {
             )
             .unwrap();
             assert!(!yielded, "pairs={pairs}: no equality to substitute");
-            gate.record(yielded, super::ws_revision(&ws));
+            gate.record(
+                super::PassYield::from_progress(yielded),
+                super::ws_revision(&ws),
+            );
             assert!(
                 !gate.should_run(1, super::ws_revision(&ws)),
                 "pairs={pairs}"

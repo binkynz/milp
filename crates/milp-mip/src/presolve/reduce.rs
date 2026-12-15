@@ -393,12 +393,25 @@ pub fn merge_parallel_cols(
     let n = ws.boxes.len();
     type ColSignature = (bool, Vec<i128>, Vec<(usize, i64)>);
     let mut sig_groups: BTreeMap<ColSignature, Vec<u32>> = BTreeMap::new();
+    let transpose_wu = u64::try_from(
+        ws.total_live_nnz()
+            .saturating_add(ws.rows.len())
+            .div_ceil(8)
+            .max(1),
+    )
+    .unwrap_or(1);
+    clock.record(clock::CounterFamily::Detection, transpose_wu);
+    if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+        return Ok(false);
+    }
     let live_by_col = live_row_coefficients_by_column(ws, n);
-    let transpose_wu = u64::try_from(ws.total_live_nnz().div_ceil(8).max(1)).unwrap_or(1);
 
     for idx in 0..n {
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             break;
+        }
+        if idx.is_multiple_of(8) {
+            clock.record(clock::CounterFamily::Detection, 1);
         }
         let Ok(slot) = u32::try_from(idx) else {
             break;
@@ -454,8 +467,6 @@ pub fn merge_parallel_cols(
             .or_default()
             .push(slot);
     }
-
-    clock.record(clock::CounterFamily::Detection, transpose_wu);
 
     let mut progress = false;
     for cols in sig_groups.into_values() {
@@ -1869,5 +1880,18 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn merge_parallel_cols_charges_transpose_before_running() {
+        let ws_init = ladder_workspace(2, 0xfeed_u64);
+        let mut ws = ws_init;
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let mut frame = clk.push_frame_sub_ticks(1);
+        let merged =
+            reduce::merge_parallel_cols(&mut ws, space::Acceptance::Every, None, frame.clock_mut())
+                .expect("ok");
+        assert!(!merged);
+        assert!(frame.is_expired());
     }
 }

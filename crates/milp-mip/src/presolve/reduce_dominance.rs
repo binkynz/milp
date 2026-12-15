@@ -249,8 +249,7 @@ fn try_dominate_direction(
     let lock_terms = row_ref.terms.clone();
     let r_lo = row_ref.lower;
     let r_hi = row_ref.upper;
-    let r_prot =
-        row_ref.guard == working::Guard::Protected || row_ref.shadow_of_indicator.is_some();
+    let r_guard = row_guard(row_ref);
     clock.record(
         clock::CounterFamily::Detection,
         u64::try_from(lock_terms.len().div_ceil(8).max(1)).unwrap_or(1),
@@ -293,7 +292,7 @@ fn try_dominate_direction(
         {
             continue;
         }
-        if !row_delta_compatible(r_lo, r_hi, r_prot, a_i, a_j, shift) {
+        if !row_delta_compatible(r_lo, r_hi, r_guard, a_i, a_j, shift) {
             continue;
         }
         cand_work = cand_work.saturating_add(obj_cost);
@@ -835,10 +834,18 @@ fn dominates_all_objectives(ws: &working::Working, better_col: u32, worse_col: u
     })
 }
 
+fn row_guard(row: &working::WorkingRow) -> working::Guard {
+    if row.guard == working::Guard::Protected || row.shadow_of_indicator.is_some() {
+        working::Guard::Protected
+    } else {
+        working::Guard::Open
+    }
+}
+
 fn row_delta_compatible(
     lower: Option<i128>,
     upper: Option<i128>,
-    is_protected: bool,
+    guard: working::Guard,
     a_i: i64,
     a_j: i64,
     shift: DominanceShift,
@@ -847,7 +854,7 @@ fn row_delta_compatible(
         DominanceShift::DecreaseFirst => i128::from(a_j).saturating_sub(i128::from(a_i)),
         DominanceShift::IncreaseFirst => i128::from(a_i).saturating_sub(i128::from(a_j)),
     };
-    if is_protected {
+    if matches!(guard, working::Guard::Protected) {
         return delta == 0;
     }
     match (lower, upper) {
@@ -913,9 +920,7 @@ fn shift_dominates(
                 continue;
             }
             checked = checked.saturating_add(1);
-            let is_prot =
-                row.guard == working::Guard::Protected || row.shadow_of_indicator.is_some();
-            if !row_delta_compatible(row.lower, row.upper, is_prot, a_i, a_j, shift) {
+            if !row_delta_compatible(row.lower, row.upper, row_guard(row), a_i, a_j, shift) {
                 clock.record(clock::CounterFamily::Detection, checked.max(1));
                 return Some(false);
             }

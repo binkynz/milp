@@ -63,16 +63,16 @@ pub(super) fn rank_binary_probe_candidates_metered(
         {
             break;
         }
+        if let Some(clk) = clock.as_deref_mut()
+            && slot.is_multiple_of(8)
+        {
+            clk.record(clock::CounterFamily::Propagation, 1);
+        }
         let Ok(col_slot) = u32::try_from(slot) else {
             break;
         };
         if !ws.is_binary(col_slot) || ws.eliminated.get(slot).copied().unwrap_or(true) {
             continue;
-        }
-        if let Some(clk) = clock.as_deref_mut()
-            && slot.is_multiple_of(8)
-        {
-            clk.record(clock::CounterFamily::Propagation, 1);
         }
         let mut ind_impact = 0_usize;
         if let Some(ind_list) = ws.ind_lit_inc.get(slot) {
@@ -155,7 +155,7 @@ fn detect_linear_big_m_switches(
     mut clock: Option<&mut clock::DetClock>,
 ) -> Vec<usize> {
     let mut scores = vec![0_usize; ws.boxes.len()];
-    for row in &ws.rows {
+    for (r_idx, row) in ws.rows.iter().enumerate() {
         if clock::CancelToken::any_cancelled(cancel)
             || clock
                 .as_deref()
@@ -164,6 +164,11 @@ fn detect_linear_big_m_switches(
             break;
         }
         if !row.live || row.terms.len() < 2 || row.lower.is_some() == row.upper.is_some() {
+            if let Some(clk) = clock.as_deref_mut()
+                && r_idx.is_multiple_of(8)
+            {
+                clk.record(clock::CounterFamily::Propagation, 1);
+            }
             continue;
         }
         if let Some(clk) = clock.as_deref_mut() {
@@ -451,4 +456,33 @@ fn residual_unit_amo(
     }
 
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::{clock, domain, problem};
+
+    use crate::presolve::working;
+
+    #[test]
+    fn detect_linear_big_m_switches_meters_skipped_rows_onto_det_clock() {
+        let tag = |i| problem::constraint::Origin::Model(problem::constraint::Tag::new(i));
+        let mut b = problem::builder::Builder::new();
+        let x0 = b.add_binary().expect("x0");
+        let x1 = b.add_binary().expect("x1");
+        for i in 0..64_u32 {
+            // Equalities are skipped by `detect_linear_big_m_switches` yet must still meter `DetClock`.
+            b.add_linear_domain(vec![(x0, 1), (x1, 1)], domain::Range::Equal(1), tag(i))
+                .expect("eq");
+        }
+        b.objective(vec![(x0, 1)]).expect("obj");
+        let prob = b.build().expect("prob");
+
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let ws = working::Working::from_problem(&prob, None, &mut clk).expect("ws");
+        let before = clk.spent_sub_ticks();
+        let scores = super::detect_linear_big_m_switches(&ws, None, Some(&mut clk));
+        assert_eq!(scores, vec![0, 0]);
+        assert!(clk.spent_sub_ticks() > before);
+    }
 }

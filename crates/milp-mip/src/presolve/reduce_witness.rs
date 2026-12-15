@@ -98,6 +98,7 @@ pub(super) fn has_incident_witnesses(
     init_sides: (bool, bool),
     row_span_cache: &mut Vec<Option<Option<math::Span>>>,
     cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
 ) -> bool {
     if init_sides.0 && init_sides.1 {
         return true;
@@ -110,28 +111,40 @@ pub(super) fn has_incident_witnesses(
         return false;
     };
 
-    for &w_idx in inc {
-        if clock::CancelToken::any_cancelled(cancel) {
+    for (pos, &w_idx) in inc.iter().enumerate() {
+        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             return false;
         }
         if w_idx == pivot_row_idx {
+            if pos.is_multiple_of(8) {
+                clock.record(clock::CounterFamily::Detection, 1);
+            }
             continue;
         }
         let Some(row) = ws.rows.get(w_idx) else {
+            if pos.is_multiple_of(8) {
+                clock.record(clock::CounterFamily::Detection, 1);
+            }
             continue;
         };
         if !row.live || row.guard != working::Guard::Open || row.shadow_of_indicator.is_some() {
+            if pos.is_multiple_of(8) {
+                clock.record(clock::CounterFamily::Detection, 1);
+            }
             continue;
         }
         let coeff = reduce::row_coeff(&row.terms, col_slot);
         if coeff == 0 {
+            if pos.is_multiple_of(8) {
+                clock.record(clock::CounterFamily::Detection, 1);
+            }
             continue;
         }
 
         // Each single witness row must close all missing sides alongside the pivot row's own
         // implied sides (`init_sides`), without combining one side from row A and one from row B.
         let (mut lo_ok, mut hi_ok) = init_sides;
-        let rest_opt = cached_row_span_unmetered(ws, w_idx, row_span_cache)
+        let rest_opt = cached_row_span(ws, w_idx, row_span_cache, clock)
             .and_then(|span| span.without_term(coeff, bounds, open));
         if let Some(rest_span) = rest_opt {
             if !lo_ok
@@ -157,29 +170,32 @@ pub(super) fn has_incident_witnesses(
                 hi_ok = true;
             }
         } else {
-            if !lo_ok
-                && row_implies_column_side(
+            let scan_wu = u64::try_from(row.terms.len().div_ceil(8).max(1)).unwrap_or(1);
+            if !lo_ok {
+                clock.record(clock::CounterFamily::Detection, scan_wu);
+                if row_implies_column_side(
                     row,
                     col_slot,
                     domain::Side::Lower,
                     bounds.lower(),
                     &ws.boxes,
                     &ws.opens,
-                )
-            {
-                lo_ok = true;
+                ) {
+                    lo_ok = true;
+                }
             }
-            if !hi_ok
-                && row_implies_column_side(
+            if !hi_ok {
+                clock.record(clock::CounterFamily::Detection, scan_wu);
+                if row_implies_column_side(
                     row,
                     col_slot,
                     domain::Side::Upper,
                     bounds.upper(),
                     &ws.boxes,
                     &ws.opens,
-                )
-            {
-                hi_ok = true;
+                ) {
+                    hi_ok = true;
+                }
             }
         }
 
@@ -419,25 +435,6 @@ fn row_implies_column_side_from_rest(
     }
 }
 
-fn cached_row_span_unmetered(
-    ws: &working::Working,
-    r_idx: usize,
-    cache: &mut Vec<Option<Option<math::Span>>>,
-) -> Option<math::Span> {
-    if r_idx >= cache.len() {
-        cache.resize(ws.rows.len(), None);
-    }
-    if let Some(Some(span_opt)) = cache.get(r_idx).copied() {
-        return span_opt;
-    }
-    let row = ws.rows.get(r_idx)?;
-    let computed = math::Span::over(&row.terms, &ws.boxes, &ws.opens);
-    if let Some(slot) = cache.get_mut(r_idx) {
-        *slot = Some(computed);
-    }
-    computed
-}
-
 pub(super) fn cached_row_span(
     ws: &working::Working,
     r_idx: usize,
@@ -460,4 +457,61 @@ pub(super) fn cached_row_span(
         *slot = Some(computed);
     }
     computed
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::{clock, domain, problem};
+
+    use crate::presolve::working;
+
+    #[test]
+    fn has_incident_witnesses_meters_cached_and_fallback_scans() {
+        let tag = |i| problem::constraint::Origin::Model(problem::constraint::Tag::new(i));
+        let mut b = problem::builder::Builder::new();
+        let x = b.add_integer(0, 10).expect("x");
+        let y = b.add_integer(0, 10).expect("y");
+        let mut fixed_cols = Vec::with_capacity(2_050);
+        for _ in 0..2_050_usize {
+            fixed_cols.push(
+                b.add_integer(domain::BOUND_LIMIT, domain::BOUND_LIMIT)
+                    .expect("fixed"),
+            );
+        }
+        b.add_linear_domain(vec![(x, 1), (y, 1)], domain::Range::Equal(5), tag(0))
+            .expect("r0");
+        b.add_linear_domain(vec![(x, 1)], domain::Range::AtLeast(0), tag(1))
+            .expect("r1");
+        b.objective(vec![(x, 1)]).expect("obj");
+        let prob = b.build().expect("prob");
+
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let mut ws = working::Working::from_problem(&prob, None, &mut clk).expect("ws");
+        // Populate row 1 with enough large terms that `Span::over` overflows `i128`, exercising
+        // the fallback `row_implies_column_side` scan and verifying `DetClock` metering.
+        let mut overflow_terms = Vec::with_capacity(2_051);
+        overflow_terms.push((0_u32, 1_i64));
+        for i in 0..fixed_cols.len() {
+            if let Ok(slot) = u32::try_from(i.saturating_add(2)) {
+                overflow_terms.push((slot, i64::MAX));
+            }
+        }
+        if let Some(row1) = ws.rows.get_mut(1) {
+            row1.terms = overflow_terms;
+            row1.lower = Some(0);
+        }
+        let mut row_span_cache = vec![None; ws.rows.len()];
+        let before = clk.spent_sub_ticks();
+        let found = super::has_incident_witnesses(
+            &ws,
+            0,
+            0,
+            (false, false),
+            &mut row_span_cache,
+            None,
+            &mut clk,
+        );
+        assert!(!found);
+        assert!(clk.spent_sub_ticks() > before);
+    }
 }

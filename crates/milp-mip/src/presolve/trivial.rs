@@ -210,7 +210,7 @@ fn solve_tiny_integer_component(
     let mut best_rank: Option<Vec<i128>> = None;
     let mut best_point: Option<Vec<i64>> = None;
 
-    enum_block_dfs(
+    if enum_block_dfs(
         ws,
         comp,
         &ranges,
@@ -218,7 +218,11 @@ fn solve_tiny_integer_component(
         &mut current,
         &mut best_rank,
         &mut best_point,
-    );
+    )
+    .is_err()
+    {
+        return Ok(false);
+    }
 
     let Some(opt_point) = best_point else {
         let witness = comp
@@ -286,6 +290,9 @@ fn solve_tiny_integer_component(
     Ok(true)
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ExactOverflow;
+
 fn enum_block_dfs(
     ws: &working::Working,
     comp: &component::Component,
@@ -294,22 +301,20 @@ fn enum_block_dfs(
     current: &mut [i64],
     best_rank: &mut Option<Vec<i128>>,
     best_point: &mut Option<Vec<i64>>,
-) {
+) -> Result<(), ExactOverflow> {
     if depth == ranges.len() {
-        if !block_point_feasible(ws, comp, ranges, current) {
-            return;
+        if !block_point_feasible(ws, comp, ranges, current)? {
+            return Ok(());
         }
-        let Some(rank) = eval_lex_rank(ws, ranges, current) else {
-            return;
-        };
+        let rank = eval_lex_rank(ws, ranges, current)?;
         if best_rank.as_ref().is_none_or(|b| &rank < b) {
             *best_rank = Some(rank);
             *best_point = Some(current.to_vec());
         }
-        return;
+        return Ok(());
     }
     let Some(&(_, lo, hi)) = ranges.get(depth) else {
-        return;
+        return Ok(());
     };
     for v in lo..=hi {
         if let Some(slot) = current.get_mut(depth) {
@@ -323,8 +328,10 @@ fn enum_block_dfs(
             current,
             best_rank,
             best_point,
-        );
+        )?;
     }
+
+    Ok(())
 }
 
 fn block_point_feasible(
@@ -332,7 +339,7 @@ fn block_point_feasible(
     comp: &component::Component,
     ranges: &[(u32, i64, i64)],
     vals: &[i64],
-) -> bool {
+) -> Result<bool, ExactOverflow> {
     let val_of = |slot: u32| -> i64 {
         if let Ok(pos) = ranges.binary_search_by_key(&slot, |&(s, _, _)| s) {
             vals.get(pos).copied().unwrap_or(0)
@@ -348,14 +355,16 @@ fn block_point_feasible(
         if !row.live {
             continue;
         }
-        let Some(act) = row.terms.iter().try_fold(0_i128, |acc, &(s, a)| {
-            let prod = i128::from(a).checked_mul(i128::from(val_of(s)))?;
-            acc.checked_add(prod)
-        }) else {
-            return false;
-        };
+        let act = row
+            .terms
+            .iter()
+            .try_fold(0_i128, |acc, &(s, a)| {
+                let prod = i128::from(a).checked_mul(i128::from(val_of(s)))?;
+                acc.checked_add(prod)
+            })
+            .ok_or(ExactOverflow)?;
         if row.lower.is_some_and(|lo| act < lo) || row.upper.is_some_and(|hi| act > hi) {
-            return false;
+            return Ok(false);
         }
     }
 
@@ -367,19 +376,21 @@ fn block_point_feasible(
             continue;
         }
         let lit_active = ind.active_on.matches_i64(val_of(ind.literal));
-        let Some(act) = ind.terms.iter().try_fold(0_i128, |acc, &(s, a)| {
-            let prod = i128::from(a).checked_mul(i128::from(val_of(s)))?;
-            acc.checked_add(prod)
-        }) else {
-            return false;
-        };
+        let act = ind
+            .terms
+            .iter()
+            .try_fold(0_i128, |acc, &(s, a)| {
+                let prod = i128::from(a).checked_mul(i128::from(val_of(s)))?;
+                acc.checked_add(prod)
+            })
+            .ok_or(ExactOverflow)?;
         let payload_sat =
             ind.lower.is_none_or(|lo| act >= lo) && ind.upper.is_none_or(|hi| act <= hi);
         if ind.mode.includes_if() && lit_active && !payload_sat {
-            return false;
+            return Ok(false);
         }
         if ind.mode.includes_only_if() && payload_sat && !lit_active {
-            return false;
+            return Ok(false);
         }
     }
 
@@ -402,18 +413,18 @@ fn block_point_feasible(
             problem::constraint::CardinalitySense::Equal => sum == card.rhs,
         };
         if !ok {
-            return false;
+            return Ok(false);
         }
     }
 
-    true
+    Ok(true)
 }
 
 fn eval_lex_rank(
     ws: &working::Working,
     ranges: &[(u32, i64, i64)],
     vals: &[i64],
-) -> Option<Vec<i128>> {
+) -> Result<Vec<i128>, ExactOverflow> {
     ws.objectives
         .iter()
         .map(|obj| {
@@ -426,6 +437,98 @@ fn eval_lex_rank(
                     let prod = c.checked_mul(v)?;
                     acc.checked_add(prod)
                 })
+                .ok_or(ExactOverflow)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::{clock, domain, problem, space};
+
+    use crate::presolve::{component, trivial, working};
+
+    fn test_clock() -> clock::DetClock {
+        clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform())
+    }
+
+    #[test]
+    fn tiny_integer_component_activity_overflow_falls_back_safely() {
+        let tag = problem::constraint::Origin::Model(problem::constraint::Tag::new(0));
+        let mut b = problem::builder::Builder::new();
+        let x0 = b.add_integer(1, 2).expect("x0");
+        let x1 = b.add_integer(1, 2).expect("x1");
+        let mut fixed_cols = Vec::with_capacity(2_050);
+        for _ in 0..2_050_usize {
+            fixed_cols.push(
+                b.add_integer(domain::BOUND_LIMIT, domain::BOUND_LIMIT)
+                    .expect("fixed"),
+            );
+        }
+        b.add_linear_domain(vec![(x0, 1), (x1, 1)], domain::Range::AtLeast(3), tag)
+            .expect("row");
+        b.objective(vec![(x0, 1), (x1, 1)]).expect("obj");
+        let prob = b.build().expect("prob");
+
+        let mut clk = test_clock();
+        let mut ws = working::Working::from_problem(&prob, None, &mut clk).expect("ws");
+        // Induce exact `i128` activity overflow via un-folded fixed terms within valid `Bounds::LIMIT`.
+        let mut overflow_terms = Vec::with_capacity(2_052);
+        overflow_terms.push((0_u32, 1_i64));
+        overflow_terms.push((1_u32, 1_i64));
+        for i in 0..fixed_cols.len() {
+            if let Ok(slot) = u32::try_from(i.saturating_add(2)) {
+                overflow_terms.push((slot, i64::MAX));
+            }
+        }
+        if let Some(row) = ws.rows.get_mut(0) {
+            row.terms = overflow_terms;
+        }
+        let decomp = component::decompose(&ws, &mut clk);
+        let report = trivial::solve_trivial_components(
+            &mut ws,
+            &prob,
+            &decomp,
+            space::Acceptance::Every,
+            None,
+            &mut clk,
+        )
+        .expect("i128 overflow must fall back with Ok(false), not false infeasibility");
+        assert_eq!(report.solved_trivial, 0);
+        assert!(ws.fixed_value(0).is_none());
+    }
+
+    #[test]
+    fn tiny_integer_component_objective_overflow_falls_back_safely() {
+        let tag = problem::constraint::Origin::Model(problem::constraint::Tag::new(0));
+        let mut b = problem::builder::Builder::new();
+        let x0 = b.add_integer(1, 2).expect("x0");
+        let x1 = b.add_integer(1, 2).expect("x1");
+        b.add_linear_domain(vec![(x0, 1), (x1, 1)], domain::Range::AtLeast(3), tag)
+            .expect("row");
+        b.objective(vec![(x0, -1), (x1, 1)]).expect("obj");
+        let prob = b.build().expect("prob");
+
+        let mut clk = test_clock();
+        let mut ws = working::Working::from_problem(&prob, None, &mut clk).expect("ws");
+        // Set objective coeff so `(x0=2, x1=1)` overflows `i128` while `(x0=1, x1=2)` does not;
+        // fallback must refuse to fix the suboptimal point.
+        if let Some(obj) = ws.objectives.get_mut(0) {
+            obj.terms.insert(0, -(i128::MAX / 2) - 10);
+            obj.terms.insert(1, 1);
+        }
+        let decomp = component::decompose(&ws, &mut clk);
+        let report = trivial::solve_trivial_components(
+            &mut ws,
+            &prob,
+            &decomp,
+            space::Acceptance::Every,
+            None,
+            &mut clk,
+        )
+        .expect("objective overflow must fall back safely");
+        assert_eq!(report.solved_trivial, 0);
+        assert!(ws.fixed_value(0).is_none());
+        assert!(ws.fixed_value(1).is_none());
+    }
 }
