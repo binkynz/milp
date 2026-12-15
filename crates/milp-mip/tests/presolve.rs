@@ -4908,3 +4908,455 @@ fn replay_enforces_structural_guards_and_open_bound_limits() {
         }
     }
 }
+
+#[test]
+fn iff_dual_lock_requires_unfixed_binary_and_rejects_fixed_trigger_and_level_cols() {
+    // 1a. Fixed-off trigger (`ActiveOn::One`, `z = 0`) + continuous payload `Iff` must NOT be
+    //     weakened to `If` (and then retired) by dual-lock simplification, and must replay cleanly.
+    {
+        let mut b = problem::builder::Builder::new();
+        let z = b.add_binary().unwrap();
+        let x = b.add_continuous(0, 10).unwrap();
+        b.add_linear_domain(vec![(z, 1)], domain::Range::AtMost(0), model_origin(93_000))
+            .unwrap();
+        let r_ind = b
+            .add_indicator_domain(
+                z,
+                problem::constraint::ActiveOn::One,
+                problem::constraint::IndicatorMode::Iff,
+                vec![(x, 1)],
+                domain::Range::AtMost(5),
+                model_origin(93_001),
+            )
+            .unwrap();
+        // Negative cost pushes `z` toward `active_on = One`, with only `Iff`'s up-lock on `z`.
+        b.objective(vec![(z, -1), (x, 1)]).unwrap();
+        let prob = b.build().unwrap();
+
+        let mut clk = test_clock();
+        let out = presolve::Presolve::run(
+            &prob,
+            policy::PresolvePolicy::default(),
+            space::Acceptance::Every,
+            None,
+            None,
+            &mut clk,
+        )
+        .unwrap();
+        let presolve::record::Outcome::Reduced(red) = out else {
+            panic!("expected Reduced");
+        };
+        let has_live_iff = red.problem.constraints().iter().any(|(_, con)| {
+            matches!(
+                con.kind(),
+                problem::constraint::ConstraintKind::Indicator(ind)
+                    if matches!(ind.mode(), problem::constraint::IndicatorMode::Iff)
+            )
+        });
+        assert!(
+            has_live_iff,
+            "fixed-off trigger continuous Iff indicator must remain Iff, not relax to If"
+        );
+        let mut rclk = test_clock();
+        presolve::replay::verify_replay(&prob, &red.records, None, &mut rclk).unwrap();
+
+        // Spurious `IndicatorReduced` after `z` is fixed off (no payload change) must fail replay.
+        let mut bad_clk = test_clock();
+        let err = presolve::replay::verify_replay(
+            &prob,
+            &[
+                presolve::record::Record::ColumnFixed {
+                    column: z,
+                    value: 0,
+                    fixing: presolve::record::Fixing::SingletonRow,
+                    witness: None,
+                },
+                presolve::record::Record::IndicatorReduced { constraint: r_ind },
+            ],
+            None,
+            &mut bad_clk,
+        );
+        assert!(
+            matches!(
+                err,
+                Err(presolve::replay::ReplayError::InvalidRecord { index: 1 })
+            ),
+            "expected InvalidRecord at index 1 for fixed-off Iff->If replay, got {err:?}"
+        );
+    }
+
+    // 1b. Fixed-off trigger (`ActiveOn::One`, `z = 0`) + continuous payload with fixed term `f = 1`:
+    //     payload folding emits `IndicatorReduced`, `Iff` stays `Iff`, and `verify_replay` succeeds.
+    {
+        let mut b = problem::builder::Builder::new();
+        let z = b.add_binary().unwrap();
+        let f = b.add_integer(0, 1).unwrap();
+        let x = b.add_continuous(0, 10).unwrap();
+        b.add_linear_domain(vec![(z, 1)], domain::Range::AtMost(0), model_origin(93_010))
+            .unwrap();
+        b.add_linear_domain(
+            vec![(f, 1)],
+            domain::Range::AtLeast(1),
+            model_origin(93_011),
+        )
+        .unwrap();
+        let r_ind = b
+            .add_indicator_domain(
+                z,
+                problem::constraint::ActiveOn::One,
+                problem::constraint::IndicatorMode::Iff,
+                vec![(x, 1), (f, 1)],
+                domain::Range::AtMost(5),
+                model_origin(93_012),
+            )
+            .unwrap();
+        b.objective(vec![(z, -2), (x, 1), (f, 1)]).unwrap();
+        let prob = b.build().unwrap();
+
+        let mut clk = test_clock();
+        let out = presolve::Presolve::run(
+            &prob,
+            policy::PresolvePolicy::default(),
+            space::Acceptance::Every,
+            None,
+            None,
+            &mut clk,
+        )
+        .unwrap();
+        let presolve::record::Outcome::Reduced(red) = out else {
+            panic!("expected Reduced");
+        };
+        assert!(red.records.iter().any(|r| matches!(
+            r,
+            presolve::record::Record::IndicatorReduced { constraint } if *constraint == r_ind
+        )));
+        let kept_iff = red.problem.constraints().iter().any(|(_, con)| {
+            matches!(
+                con.kind(),
+                problem::constraint::ConstraintKind::Indicator(ind)
+                    if matches!(ind.mode(), problem::constraint::IndicatorMode::Iff)
+                        && ind.terms().len() == 1
+                        && ind.range().bounds() == (None, Some(4))
+            )
+        });
+        assert!(
+            kept_iff,
+            "expected folded continuous Iff payload `x <= 4` to remain Iff"
+        );
+        let mut rclk = test_clock();
+        presolve::replay::verify_replay(&prob, &red.records, None, &mut rclk).unwrap();
+    }
+
+    // 1c. Fixed-off trigger (`ActiveOn::Zero`, `z = 1`) + continuous payload `Iff` also remains `Iff`.
+    {
+        let mut b = problem::builder::Builder::new();
+        let z = b.add_binary().unwrap();
+        let x = b.add_continuous(0, 10).unwrap();
+        b.add_linear_domain(
+            vec![(z, 1)],
+            domain::Range::AtLeast(1),
+            model_origin(93_020),
+        )
+        .unwrap();
+        b.add_indicator_domain(
+            z,
+            problem::constraint::ActiveOn::Zero,
+            problem::constraint::IndicatorMode::Iff,
+            vec![(x, 1)],
+            domain::Range::AtMost(5),
+            model_origin(93_021),
+        )
+        .unwrap();
+        b.objective(vec![(z, 1), (x, 1)]).unwrap();
+        let prob = b.build().unwrap();
+
+        let mut clk = test_clock();
+        let out = presolve::Presolve::run(
+            &prob,
+            policy::PresolvePolicy::default(),
+            space::Acceptance::Every,
+            None,
+            None,
+            &mut clk,
+        )
+        .unwrap();
+        let presolve::record::Outcome::Reduced(red) = out else {
+            panic!("expected Reduced");
+        };
+        assert!(red.problem.constraints().iter().any(|(_, con)| {
+            matches!(
+                con.kind(),
+                problem::constraint::ConstraintKind::Indicator(ind)
+                    if matches!(ind.mode(), problem::constraint::IndicatorMode::Iff)
+            )
+        }));
+        let mut rclk = test_clock();
+        presolve::replay::verify_replay(&prob, &red.records, None, &mut rclk).unwrap();
+    }
+
+    // 1d. Unfixed binary trigger in `level_cols` (tie entry) must NOT weaken `Iff` -> `If`,
+    //     and `verify_replay` must reject a spurious `IndicatorReduced`.
+    {
+        let mut b = problem::builder::Builder::new();
+        let z = b.add_binary().unwrap();
+        let x = b.add_continuous(0, 10).unwrap();
+        let r_ind = b
+            .add_indicator_domain(
+                z,
+                problem::constraint::ActiveOn::One,
+                problem::constraint::IndicatorMode::Iff,
+                vec![(x, 1)],
+                domain::Range::AtMost(5),
+                model_origin(93_030),
+            )
+            .unwrap();
+        b.objective(vec![(z, -1), (x, 1)]).unwrap();
+        b.tie(problem::metadata::TieEntry::new(
+            problem::metadata::TieCoordinate::new(0),
+            z,
+            1,
+        ))
+        .unwrap();
+        let prob = b.build().unwrap();
+
+        let mut clk = test_clock();
+        let mut ws = presolve::working::Working::from_problem(&prob, None, &mut clk).unwrap();
+        let _progressed = presolve::indicator::run(
+            &mut ws,
+            &prob,
+            policy::IndicatorPresolveMode::SixPhase,
+            10_000,
+            space::Acceptance::Every,
+            None,
+            &mut clk,
+        )
+        .unwrap();
+        assert!(!ws.records.iter().any(|r| matches!(
+            r,
+            presolve::record::Record::IndicatorReduced { constraint } if *constraint == r_ind
+        )));
+        assert!(ws.indicators.iter().any(|ind| {
+            ind.live && matches!(ind.mode, problem::constraint::IndicatorMode::Iff)
+        }));
+
+        let mut bad_clk = test_clock();
+        let err = presolve::replay::verify_replay(
+            &prob,
+            &[presolve::record::Record::IndicatorReduced { constraint: r_ind }],
+            None,
+            &mut bad_clk,
+        );
+        assert!(matches!(
+            err,
+            Err(presolve::replay::ReplayError::InvalidRecord { index: 0 })
+        ));
+    }
+
+    // 1e. Positive control: unfixed open binary trigger with non-opposing up-lock and negative
+    //     objective cost weakens `Iff` -> `If` and replays cleanly.
+    {
+        let mut b = problem::builder::Builder::new();
+        let z = b.add_binary().unwrap();
+        let x1 = b.add_continuous(0, 10).unwrap();
+        let x2 = b.add_continuous(0, 10).unwrap();
+        let r_ind = b
+            .add_indicator_domain(
+                z,
+                problem::constraint::ActiveOn::One,
+                problem::constraint::IndicatorMode::Iff,
+                vec![(x1, 1), (x2, 1)],
+                domain::Range::AtMost(5),
+                model_origin(93_040),
+            )
+            .unwrap();
+        b.add_linear_domain(
+            vec![(x1, 1), (x2, -1)],
+            domain::Range::AtLeast(0),
+            model_origin(93_041),
+        )
+        .unwrap();
+        b.add_linear_domain(
+            vec![(x2, 1), (x1, -1)],
+            domain::Range::AtLeast(0),
+            model_origin(93_042),
+        )
+        .unwrap();
+        b.objective(vec![(z, -1), (x1, 1), (x2, 1)]).unwrap();
+        let prob = b.build().unwrap();
+
+        let mut clk = test_clock();
+        let out = presolve::Presolve::run(
+            &prob,
+            policy::PresolvePolicy::default(),
+            space::Acceptance::Every,
+            None,
+            None,
+            &mut clk,
+        )
+        .unwrap();
+        let presolve::record::Outcome::Reduced(red) = out else {
+            panic!("expected Reduced");
+        };
+        assert!(red.records.iter().any(|r| matches!(
+            r,
+            presolve::record::Record::IndicatorReduced { constraint } if *constraint == r_ind
+        )));
+        assert!(red.problem.constraints().iter().any(|(_, con)| {
+            matches!(
+                con.kind(),
+                problem::constraint::ConstraintKind::Indicator(ind)
+                    if matches!(ind.mode(), problem::constraint::IndicatorMode::If)
+            )
+        }));
+        let mut rclk = test_clock();
+        presolve::replay::verify_replay(&prob, &red.records, None, &mut rclk).unwrap();
+    }
+}
+
+#[test]
+fn big_m_shadow_does_not_absorb_parallel_promoted_row_and_replays_cleanly() {
+    // Round 1 materializes a Big-M shadow row `x + y + 15*z1 <= 20` (`shadow_of_indicator = Some(0)`).
+    // Probing in Round 1 fixes `z2 = 1`, so Round 2 promotes `r_ind2` (`z2 == 1 => x + y + 15*z1 <= 18`)
+    // into a linear row with the exact same term signature after the shadow row.
+    // `merge_parallel_rows` must NOT let the shadow row absorb/delete the promoted row or break replay.
+    let mut b = problem::builder::Builder::new();
+    let z1 = b.add_binary().unwrap();
+    let z2 = b.add_binary().unwrap();
+    let z3 = b.add_binary().unwrap();
+    let x = b.add_integer(0, 10).unwrap();
+    let y = b.add_integer(0, 10).unwrap();
+
+    b.add_indicator_domain(
+        z1,
+        problem::constraint::ActiveOn::One,
+        problem::constraint::IndicatorMode::If,
+        vec![(x, 1), (y, 1)],
+        domain::Range::AtMost(5),
+        model_origin(93_100),
+    )
+    .unwrap();
+    let r_ind2 = b
+        .add_indicator_domain(
+            z2,
+            problem::constraint::ActiveOn::One,
+            problem::constraint::IndicatorMode::If,
+            vec![(x, 1), (y, 1), (z1, 15)],
+            domain::Range::AtMost(18),
+            model_origin(93_101),
+        )
+        .unwrap();
+    // Coupling clauses forcing `z2 == 1` only under 2-var probing (`z2 + z3 >= 1` and `z2 - z3 >= 0`):
+    b.add_linear_domain(
+        vec![(z2, 1), (z3, 1)],
+        domain::Range::AtLeast(1),
+        model_origin(93_102),
+    )
+    .unwrap();
+    b.add_linear_domain(
+        vec![(z2, 1), (z3, -1)],
+        domain::Range::AtLeast(0),
+        model_origin(93_103),
+    )
+    .unwrap();
+    // Keep `x`, `y`, `z1` coupled so none are dual-fixed or substituted away trivially.
+    b.add_linear_domain(
+        vec![(x, 1), (y, -1), (z1, 2)],
+        domain::Range::AtLeast(0),
+        model_origin(93_104),
+    )
+    .unwrap();
+    b.add_linear_domain(
+        vec![(y, 1), (x, -1), (z1, 1)],
+        domain::Range::AtLeast(0),
+        model_origin(93_105),
+    )
+    .unwrap();
+    let obj_id = b
+        .objective(vec![(x, -1), (y, -1), (z1, 1), (z2, 1), (z3, 1)])
+        .unwrap();
+    b.level(problem::objective::Level::new(
+        obj_id,
+        0,
+        None,
+        problem::objective::HoldRule::Exact,
+        None,
+        problem::objective::Position::Last,
+    ))
+    .unwrap();
+    let prob = b.build().unwrap();
+
+    let mut clk = test_clock();
+    let out = presolve::Presolve::run(
+        &prob,
+        policy::PresolvePolicy::default(),
+        space::Acceptance::Every,
+        None,
+        None,
+        &mut clk,
+    )
+    .unwrap();
+    let presolve::record::Outcome::Reduced(red) = out else {
+        panic!("expected Reduced");
+    };
+    let shadow_pos = red
+        .records
+        .iter()
+        .position(|r| matches!(r, presolve::record::Record::ShadowMaterialized { .. }))
+        .expect("expected ShadowMaterialized in Round 1");
+    let ind2_pos = red
+        .records
+        .iter()
+        .position(|r| {
+            matches!(
+                r,
+                presolve::record::Record::IndicatorReduced { constraint } if *constraint == r_ind2
+            )
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "expected r_ind2 to be promoted after z2 is probed to 1: {:?}",
+                red.records
+            )
+        });
+    assert!(
+        shadow_pos < ind2_pos,
+        "expected Big-M shadow to exist before r_ind2 promotion: {:?}",
+        red.records
+    );
+    let mut rclk = test_clock();
+    presolve::replay::verify_replay(&prob, &red.records, None, &mut rclk).unwrap();
+
+    // Solve both with presolve OFF and presolve ON to verify optimal objective `-17`
+    // (x=y=9, z1=0, z2=1) is preserved; losing `<= 18` into `z1`'s `<= 20` Big-M shadow would
+    // allow `x=y=10` (`-19`).
+    let mut pol_off = policy::MipPolicy::default();
+    pol_off.presolve.enabled = policy::Switch::Off;
+    let pol_on = policy::MipPolicy::default();
+
+    let mut drv_off = search::KernelSearchDriver::new();
+    let mut drv_on = search::KernelSearchDriver::new();
+    let mut obs_off = search::NullObserver;
+    let mut obs_on = search::NullObserver;
+    let res_off = drv_off
+        .solve(
+            search::SearchRequest::new(&prob, &pol_off, exec::Execution::Inline),
+            &mut obs_off,
+        )
+        .unwrap();
+    let res_on = drv_on
+        .solve(
+            search::SearchRequest::new(&prob, &pol_on, exec::Execution::Inline),
+            &mut obs_on,
+        )
+        .unwrap();
+    assert_eq!(res_off.status, search::SolveStatus::Optimal);
+    assert_eq!(res_on.status, search::SolveStatus::Optimal);
+    let inc_off = res_off.incumbent.as_ref().unwrap();
+    let inc_on = res_on.incumbent.as_ref().unwrap();
+    let rank_off =
+        check::check_problem(&prob, &inc_off.point.values, check::CheckMode::Integral).unwrap();
+    let rank_on =
+        check::check_problem(&prob, &inc_on.point.values, check::CheckMode::Integral).unwrap();
+    assert_eq!(rank_off, rank_on);
+    assert_eq!(inc_on.point.objective.to_string(), "-17");
+}

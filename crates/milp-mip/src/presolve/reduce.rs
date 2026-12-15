@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 
 use milp_core::{clock, domain, problem, space};
 
-use super::{aggregate, math, record, working};
+use super::{aggregate, math, record, replay_ops, working};
 use crate::policy;
 
 pub(crate) use super::reduce_dominance::{DominanceScope, fix_dominated_cols_with_policy};
@@ -164,7 +164,7 @@ pub fn merge_parallel_rows(
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             break;
         }
-        if !row.live || row.guard == working::Guard::Protected || row.terms.is_empty() {
+        if !replay_ops::is_open_linear_row(row) || row.terms.is_empty() {
             continue;
         }
         clock.record(
@@ -203,7 +203,7 @@ pub fn merge_parallel_rows(
             ) else {
                 continue;
             };
-            if !k_row.live || !o_row.live {
+            if !replay_ops::is_open_linear_row(&k_row) || !replay_ops::is_open_linear_row(&o_row) {
                 continue;
             }
             if other_scale != keep_scale {
@@ -337,11 +337,7 @@ pub(super) fn replay_merge_parallel_rows(
     ) else {
         return Ok(false);
     };
-    if !k_row.live
-        || !o_row.live
-        || k_row.guard != working::Guard::Open
-        || o_row.guard != working::Guard::Open
-    {
+    if !replay_ops::is_open_linear_row(&k_row) || !replay_ops::is_open_linear_row(&o_row) {
         return Ok(false);
     }
     let (Some((k_sig, k_ent)), Some((o_sig, o_ent))) = (
@@ -1920,5 +1916,86 @@ mod tests {
                 .expect("ok");
         assert!(!merged);
         assert!(frame.is_expired());
+    }
+
+    #[test]
+    fn merge_parallel_rows_and_replay_skip_indicator_shadow_rows() {
+        let tag = |i| problem::constraint::Origin::Model(problem::constraint::Tag::new(i));
+        let mut b = problem::builder::Builder::new();
+        let z = b.add_binary().unwrap();
+        let x = b.add_integer(0, 10).unwrap();
+        let y = b.add_integer(0, 10).unwrap();
+        b.add_indicator_domain(
+            z,
+            problem::constraint::ActiveOn::One,
+            problem::constraint::IndicatorMode::If,
+            vec![(x, 1), (y, 1)],
+            domain::Range::AtMost(5),
+            tag(0),
+        )
+        .unwrap();
+        b.objective(vec![(x, 1), (y, 1), (z, 1)]).unwrap();
+        let prob = b.build().unwrap();
+
+        let z_slot = u32::try_from(z.slot()).unwrap();
+        let x_slot = u32::try_from(x.slot()).unwrap();
+        let y_slot = u32::try_from(y.slot()).unwrap();
+
+        for shadow_first in [true, false] {
+            let mut clk = test_clock();
+            let mut ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
+            let shadow_row = working::WorkingRow {
+                terms: vec![(z_slot, 15), (x_slot, 1), (y_slot, 1)],
+                lower: None,
+                upper: Some(20),
+                live: true,
+                guard: working::Guard::Open,
+                origin: tag(0),
+                orig_id: None,
+                shadow_of_indicator: Some(0),
+            };
+            let promoted_row = working::WorkingRow {
+                terms: vec![(z_slot, 15), (x_slot, 1), (y_slot, 1)],
+                lower: None,
+                upper: Some(18),
+                live: true,
+                guard: working::Guard::Open,
+                origin: tag(1),
+                orig_id: None,
+                shadow_of_indicator: None,
+            };
+            let (shadow_idx, promoted_idx) = if shadow_first {
+                let s = ws.push_linear_row(shadow_row);
+                let p = ws.push_linear_row(promoted_row);
+                (s, p)
+            } else {
+                let p = ws.push_linear_row(promoted_row);
+                let s = ws.push_linear_row(shadow_row);
+                (s, p)
+            };
+            if let Some(ind_mut) = ws.indicators.get_mut(0) {
+                ind_mut.shadow_row = Some(shadow_idx);
+            }
+
+            let mut mclk = test_clock();
+            assert!(!reduce::merge_parallel_rows(&mut ws, None, &mut mclk).unwrap());
+            assert!(ws.rows.get(shadow_idx).is_some_and(|r| r.live));
+            assert!(ws.rows.get(promoted_idx).is_some_and(|r| r.live));
+            assert_eq!(
+                ws.rows.get(promoted_idx).and_then(|r| r.upper),
+                Some(18),
+                "promoted row must retain its tighter bound"
+            );
+            assert!(ws.records.is_empty());
+
+            assert!(
+                !reduce::replay_merge_parallel_rows(&mut ws, shadow_idx, promoted_idx).unwrap()
+            );
+            assert!(
+                !reduce::replay_merge_parallel_rows(&mut ws, promoted_idx, shadow_idx).unwrap()
+            );
+            assert!(ws.rows.get(shadow_idx).is_some_and(|r| r.live));
+            assert!(ws.rows.get(promoted_idx).is_some_and(|r| r.live));
+        }
     }
 }

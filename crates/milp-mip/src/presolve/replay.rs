@@ -617,6 +617,7 @@ fn replay_indicator_reduced_step(
     }
 
     if matches!(ind.mode, problem::constraint::IndicatorMode::Iff)
+        && indicator::can_weaken_iff_to_if_preconditions(ws, &ind)
         && let Some(ind_mut) = ws.indicators.get_mut(i_idx)
     {
         ind_mut.mode = problem::constraint::IndicatorMode::If;

@@ -618,21 +618,15 @@ fn simplify_spans_and_dual_locks(
         // `active_on` and zero locks oppose moving in that direction!
         if !matches!(acceptance, space::Acceptance::Refusing)
             && let Some(ind_now) = ws.indicators.get(i_idx)
-            && matches!(ind_now.mode, problem::constraint::IndicatorMode::Iff)
-            && ws.col_guards.get(ind_now.literal as usize).copied() == Some(working::Guard::Open)
+            && can_weaken_iff_to_if_preconditions(ws, ind_now)
         {
             let orig_id = ind_now.orig_id;
             let lit_slot = ind_now.literal;
             let locks = ws.lock_counts(lit_slot);
-            let (all_zero, all_nonneg, all_nonpos) = ws.column_cost_sign(lit_slot);
-            let self_locked = ind_now.terms.iter().any(|&(s, _)| s == lit_slot);
-            let push_off_safe = !all_zero
-                && !self_locked
-                && ws.objectives.len() <= 1
-                && match ind_now.active_on {
-                    problem::constraint::ActiveOn::One => locks.up <= 1 && all_nonpos,
-                    problem::constraint::ActiveOn::Zero => locks.down <= 1 && all_nonneg,
-                };
+            let push_off_safe = match ind_now.active_on {
+                problem::constraint::ActiveOn::One => locks.up <= 1,
+                problem::constraint::ActiveOn::Zero => locks.down <= 1,
+            };
             if push_off_safe && let Some(ind_mut) = ws.indicators.get_mut(i_idx) {
                 ind_mut.mode = problem::constraint::IndicatorMode::If;
                 ws.counts.indicators_reduced = ws.counts.indicators_reduced.saturating_add(1);
@@ -646,6 +640,33 @@ fn simplify_spans_and_dual_locks(
     }
 
     Ok(progress)
+}
+
+pub(super) fn can_weaken_iff_to_if_preconditions(
+    ws: &working::Working,
+    ind: &working::WorkingIndicator,
+) -> bool {
+    let lit_slot = ind.literal;
+    if !matches!(ind.mode, problem::constraint::IndicatorMode::Iff)
+        || !ws.is_binary(lit_slot)
+        || ws.fixed_value(lit_slot).is_some()
+        || ws.col_guards.get(lit_slot as usize).copied() != Some(working::Guard::Open)
+        || ws
+            .level_cols
+            .get(lit_slot as usize)
+            .copied()
+            .unwrap_or(false)
+        || ws.objectives.len() > 1
+        || ind.terms.iter().any(|&(s, _)| s == lit_slot)
+    {
+        return false;
+    }
+    let (all_zero, all_nonneg, all_nonpos) = ws.column_cost_sign(lit_slot);
+    !all_zero
+        && match ind.active_on {
+            problem::constraint::ActiveOn::One => all_nonpos,
+            problem::constraint::ActiveOn::Zero => all_nonneg,
+        }
 }
 
 pub(super) fn try_drop_non_binding_indicator_side(
