@@ -630,6 +630,21 @@ impl Working {
             return BoundUpdate::Unchanged;
         };
 
+        if !domain::Bounds::admits(i128::from(val)) {
+            let crosses = match side {
+                domain::Side::Lower => !open.upper_open && val > cur.upper(),
+                domain::Side::Upper => !open.lower_open && val < cur.lower(),
+            };
+            if crosses {
+                self.record_contradiction(record::Contradiction::Column {
+                    column: problem::column::Id::new(slot),
+                    row: witness,
+                });
+                return BoundUpdate::Infeasible;
+            }
+            return BoundUpdate::Unchanged;
+        }
+
         let next_lo = match side {
             domain::Side::Lower => {
                 if !open.lower_open && val <= cur.lower() {

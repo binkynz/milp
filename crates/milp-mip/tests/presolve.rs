@@ -3730,3 +3730,337 @@ fn delayed_yield_probing_cumulative_roi_ladder() {
         presolve::replay::verify_replay(&prob, &ws.records, None, &mut rclk).unwrap();
     }
 }
+
+#[test]
+fn doubleton_open_upper_end_to_end_solve_preserves_feasibility_and_upper_bound() {
+    // Feasible open-upper doubleton: x_p in [0, BOUND_LIMIT], x_q in [0, +inf), x_p - x_q = -10.
+    let mut b_feas = problem::builder::Builder::new();
+    let xp_f = b_feas.add_integer(0, domain::BOUND_LIMIT).unwrap();
+    let xq_f = b_feas
+        .add_column(
+            problem::column::Column::sided(
+                problem::column::Side::Finite(0),
+                problem::column::Side::Free,
+                problem::column::Integrality::Integer,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let aux_f = b_feas.add_integer(0, 5).unwrap();
+    b_feas
+        .add_linear_domain(
+            vec![(xp_f, 1), (xq_f, -1)],
+            domain::Range::Equal(-10),
+            model_origin(90_000),
+        )
+        .unwrap();
+    b_feas
+        .add_linear_domain(
+            vec![(xp_f, 1), (aux_f, 1)],
+            domain::Range::AtLeast(0),
+            model_origin(90_001),
+        )
+        .unwrap();
+    let obj_feas = b_feas.objective(vec![(xq_f, 1), (aux_f, 1)]).unwrap();
+    b_feas
+        .level(problem::objective::Level::new(
+            obj_feas,
+            0,
+            None,
+            problem::objective::HoldRule::Exact,
+            None,
+            problem::objective::Position::Last,
+        ))
+        .unwrap();
+    let prob_feas = b_feas.build().unwrap();
+
+    let pol = policy::MipPolicy::default();
+    let mut drv = search::KernelSearchDriver::new();
+    let mut obs = search::NullObserver;
+    let res_feas = drv
+        .solve(
+            search::SearchRequest::new(&prob_feas, &pol, exec::Execution::Inline),
+            &mut obs,
+        )
+        .unwrap();
+    assert_eq!(res_feas.status, search::SolveStatus::Optimal);
+    let inc = res_feas.incumbent.unwrap();
+    check::check_problem(&prob_feas, &inc.point.values, check::CheckMode::Integral).unwrap();
+    assert_eq!(inc.point.values.first(), Some(&number::Rational::from(0)));
+    assert_eq!(inc.point.values.get(1), Some(&number::Rational::from(10)));
+
+    // Coupling x_q - z = BOUND_LIMIT (z in [20, 30]) forces x_q >= BOUND_LIMIT + 20, which
+    // with x_p <= BOUND_LIMIT and x_p - x_q = -10 must remain genuinely infeasible rather than
+    // dropping x_p <= BOUND_LIMIT during substitution.
+    let mut b_inf = problem::builder::Builder::new();
+    let xp_i = b_inf.add_integer(0, domain::BOUND_LIMIT).unwrap();
+    let xq_i = b_inf
+        .add_column(
+            problem::column::Column::sided(
+                problem::column::Side::Finite(0),
+                problem::column::Side::Free,
+                problem::column::Integrality::Integer,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let z_i = b_inf.add_integer(20, 30).unwrap();
+    b_inf
+        .add_linear_domain(
+            vec![(xp_i, 1), (xq_i, -1)],
+            domain::Range::Equal(-10),
+            model_origin(90_010),
+        )
+        .unwrap();
+    b_inf
+        .add_linear_domain(
+            vec![(xq_i, 1), (z_i, -1)],
+            domain::Range::Equal(domain::BOUND_LIMIT),
+            model_origin(90_011),
+        )
+        .unwrap();
+    let obj_inf = b_inf.objective(vec![(z_i, 1)]).unwrap();
+    b_inf
+        .level(problem::objective::Level::new(
+            obj_inf,
+            0,
+            None,
+            problem::objective::HoldRule::Exact,
+            None,
+            problem::objective::Position::Last,
+        ))
+        .unwrap();
+    let prob_inf = b_inf.build().unwrap();
+
+    let res_inf = drv
+        .solve(
+            search::SearchRequest::new(&prob_inf, &pol, exec::Execution::Inline),
+            &mut obs,
+        )
+        .unwrap();
+    assert_eq!(res_inf.status, search::SolveStatus::Infeasible);
+}
+
+#[test]
+fn replay_guards_probing_aggregated_and_columns_merged_consistently() {
+    // 1. ProbingAggregated rejects targets appearing in a live indicator or cardinality.
+    for use_indicator in [true, false] {
+        let mut b = problem::builder::Builder::new();
+        let bin = b.add_binary().unwrap();
+        let target = b.add_binary().unwrap();
+        if use_indicator {
+            b.add_indicator_domain(
+                bin,
+                problem::constraint::ActiveOn::One,
+                problem::constraint::IndicatorMode::If,
+                vec![(target, 1)],
+                domain::Range::AtLeast(1),
+                model_origin(91_000),
+            )
+            .unwrap();
+        } else {
+            b.add_cardinality(
+                vec![bin, target],
+                problem::constraint::CardinalitySense::AtMost,
+                1,
+                model_origin(91_001),
+            )
+            .unwrap();
+        }
+        b.objective(vec![(bin, 1), (target, 1)]).unwrap();
+        let prob = b.build().unwrap();
+
+        let mut clk = test_clock();
+        let res = presolve::replay::verify_replay(
+            &prob,
+            &[presolve::record::Record::ProbingAggregated {
+                column: target,
+                binary: bin,
+                at_zero: 0,
+                at_one: 1,
+            }],
+            None,
+            &mut clk,
+        );
+        assert!(matches!(
+            res,
+            Err(presolve::replay::ReplayError::InvalidRecord { index: 0 })
+        ));
+    }
+
+    // 2. ColumnsMerged rejects eliminated columns.
+    {
+        let mut b = problem::builder::Builder::new();
+        let c0 = b.add_integer(0, 3).unwrap();
+        let c1 = b.add_integer(0, 3).unwrap();
+        let c2 = b.add_integer(0, 3).unwrap();
+        b.add_linear_domain(
+            vec![(c0, 1), (c1, 1), (c2, 1)],
+            domain::Range::AtMost(5),
+            model_origin(91_010),
+        )
+        .unwrap();
+        b.objective(vec![(c0, 1), (c1, 1), (c2, 1)]).unwrap();
+        let prob = b.build().unwrap();
+
+        let mut clk = test_clock();
+        let res = presolve::replay::verify_replay(
+            &prob,
+            &[
+                presolve::record::Record::ColumnsMerged {
+                    into: c2,
+                    absorbed: c1,
+                },
+                presolve::record::Record::ColumnsMerged {
+                    into: c0,
+                    absorbed: c1,
+                },
+            ],
+            None,
+            &mut clk,
+        );
+        assert!(matches!(
+            res,
+            Err(presolve::replay::ReplayError::InvalidRecord { index: 1 })
+        ));
+    }
+
+    // 3. ColumnsMerged rejects protected columns (lazy family), tie/level_cols, and live indicator/card.
+    struct GuardFamily {
+        frozen: problem::column::Id,
+    }
+    impl space::lazy::LazyFamily for GuardFamily {
+        fn id(&self) -> space::lazy::Id {
+            space::lazy::Id::new(0)
+        }
+        fn capabilities(&self) -> space::lazy::Capabilities {
+            space::lazy::Capabilities::IntegralOnly
+        }
+        fn support(&self) -> &[problem::column::Id] {
+            std::slice::from_ref(&self.frozen)
+        }
+        fn owned(&self) -> &[problem::column::Id] {
+            &[]
+        }
+        fn check(&self, _: &space::Point, _: &mut space::lazy::Meter) -> space::lazy::Verdict {
+            space::lazy::Verdict::Holds
+        }
+        fn complete(&self, pt: &space::Point, _: &mut space::lazy::Meter) -> Option<space::Point> {
+            Some(pt.clone())
+        }
+        fn separate(
+            &self,
+            _: &space::Relaxed,
+            _: &mut Vec<problem::constraint::LinearConstraint>,
+            _: &mut space::lazy::Meter,
+        ) {
+        }
+        fn locks(&self, _: problem::column::Id) -> Option<space::lazy::Locks> {
+            None
+        }
+    }
+
+    {
+        let mut b = problem::builder::Builder::new();
+        let c0 = b.add_integer(0, 3).unwrap();
+        let c1 = b.add_integer(0, 3).unwrap();
+        b.add_linear_domain(
+            vec![(c0, 1), (c1, 1)],
+            domain::Range::AtMost(5),
+            model_origin(91_020),
+        )
+        .unwrap();
+        b.objective(vec![(c0, 1), (c1, 1)]).unwrap();
+        let fam = space::lazy::Families::new(vec![std::sync::Arc::new(GuardFamily { frozen: c1 })]);
+        let prob = b.build().unwrap().with_families(fam).unwrap();
+        let mut clk = test_clock();
+        let res = presolve::replay::verify_replay(
+            &prob,
+            &[presolve::record::Record::ColumnsMerged {
+                into: c0,
+                absorbed: c1,
+            }],
+            None,
+            &mut clk,
+        );
+        assert!(matches!(
+            res,
+            Err(presolve::replay::ReplayError::InvalidRecord { index: 0 })
+        ));
+    }
+
+    {
+        let mut b = problem::builder::Builder::new();
+        let c0 = b.add_integer(0, 3).unwrap();
+        let c1 = b.add_integer(0, 3).unwrap();
+        b.add_linear_domain(
+            vec![(c0, 1), (c1, 1)],
+            domain::Range::AtMost(5),
+            model_origin(91_030),
+        )
+        .unwrap();
+        b.objective(vec![(c0, 1), (c1, 1)]).unwrap();
+        b.tie(problem::metadata::TieEntry::new(
+            problem::metadata::TieCoordinate::new(0),
+            c1,
+            1,
+        ))
+        .unwrap();
+        let prob = b.build().unwrap();
+        let mut clk = test_clock();
+        let res = presolve::replay::verify_replay(
+            &prob,
+            &[presolve::record::Record::ColumnsMerged {
+                into: c0,
+                absorbed: c1,
+            }],
+            None,
+            &mut clk,
+        );
+        assert!(matches!(
+            res,
+            Err(presolve::replay::ReplayError::InvalidRecord { index: 0 })
+        ));
+    }
+
+    for use_indicator in [true, false] {
+        let mut b = problem::builder::Builder::new();
+        let c0 = b.add_binary().unwrap();
+        let c1 = b.add_binary().unwrap();
+        if use_indicator {
+            b.add_indicator_domain(
+                c0,
+                problem::constraint::ActiveOn::One,
+                problem::constraint::IndicatorMode::If,
+                vec![(c1, 1)],
+                domain::Range::AtLeast(1),
+                model_origin(91_040),
+            )
+            .unwrap();
+        } else {
+            b.add_cardinality(
+                vec![c0, c1],
+                problem::constraint::CardinalitySense::AtMost,
+                1,
+                model_origin(91_041),
+            )
+            .unwrap();
+        }
+        b.objective(vec![(c0, 1), (c1, 1)]).unwrap();
+        let prob = b.build().unwrap();
+        let mut clk = test_clock();
+        let res = presolve::replay::verify_replay(
+            &prob,
+            &[presolve::record::Record::ColumnsMerged {
+                into: c0,
+                absorbed: c1,
+            }],
+            None,
+            &mut clk,
+        );
+        assert!(matches!(
+            res,
+            Err(presolve::replay::ReplayError::InvalidRecord { index: 0 })
+        ));
+    }
+}

@@ -452,12 +452,48 @@ fn select_pivot_candidate_with_policy(
         .or_else(|| best_doubleton.map(|(_, _, _, f)| RoundPivotChoice::Doubleton(f)))
 }
 
+/// Result of projecting a doubleton pivot's box bounds onto the companion column.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DoubletonProjection {
+    /// Projected bounds fit (or slacken against existing closed bounds) cleanly.
+    Projected {
+        q_slot: u32,
+        q_lo: Option<i64>,
+        q_hi: Option<i64>,
+    },
+    /// Projected bounds immediately conflict with each other or the companion's closed box.
+    Infeasible { q_slot: u32 },
+}
+
+fn clamp_doubleton_endpoint(
+    raw_opt: Option<i128>,
+    side: domain::Side,
+    b_q: domain::Bounds,
+    o_q: math::Open,
+) -> Option<Option<i64>> {
+    let Some(raw) = raw_opt else {
+        return Some(None);
+    };
+    if domain::Bounds::admits(raw) {
+        return i64::try_from(raw).ok().map(Some);
+    }
+    // Out-of-range bounds that are strictly looser than an existing closed same-side bound
+    // carry no restriction when `x_p` is eliminated. Out-of-range bounds on open/tightening
+    // directions cannot be represented in `Bounds` without dropping an active `x_p` bound,
+    // so decline the substitution cleanly rather than dropping the bound or falsely failing.
+    let slackening = match side {
+        domain::Side::Lower => !o_q.lower_open && raw <= i128::from(b_q.lower()),
+        domain::Side::Upper => !o_q.upper_open && raw >= i128::from(b_q.upper()),
+    };
+    slackening.then_some(None)
+}
+
 /// Projects box bounds `[l_p, u_p]` of doubleton pivot `x_p = (rhs + coeff_q * x_q) / denom`
 /// cleanly onto exact bounds for surviving variable `x_q`.
 pub(super) fn doubleton_box_projection(
     ws: &working::Working,
     formula: &working::Formula,
-) -> Option<(u32, Option<i64>, Option<i64>)> {
+) -> Option<DoubletonProjection> {
     if formula.terms.len() != 1 {
         return None;
     }
@@ -468,15 +504,19 @@ pub(super) fn doubleton_box_projection(
     let p_idx = usize::try_from(formula.column).ok()?;
     let q_idx = usize::try_from(q_slot).ok()?;
     let (&b_p, &o_p) = (ws.boxes.get(p_idx)?, ws.opens.get(p_idx)?);
-    let q_kind = ws.kinds.get(q_idx).copied()?;
+    let (&b_q, &o_q, q_kind) = (
+        ws.boxes.get(q_idx)?,
+        ws.opens.get(q_idx)?,
+        ws.kinds.get(q_idx).copied()?,
+    );
     let q_is_int = matches!(q_kind, problem::column::Integrality::Integer);
 
     let denom_i = i128::from(formula.denom);
     let coeff_q_i = i128::from(coeff_q);
     let rhs_i = formula.rhs;
 
-    let mut q_lo: Option<i64> = None;
-    let mut q_hi: Option<i64> = None;
+    let mut q_lo_raw: Option<i128> = None;
+    let mut q_hi_raw: Option<i128> = None;
     let bound_checks = [
         (
             !o_p.lower_open,
@@ -507,17 +547,32 @@ pub(super) fn doubleton_box_projection(
         if !q_is_int && num % coeff_q_i != 0 {
             return None;
         }
-        let projected = i64::try_from(math::RowMath::round_implied_div(
-            num, coeff_q_i, q_kind, side,
-        )?)
-        .ok()?;
+        let projected = math::RowMath::round_implied_div(num, coeff_q_i, q_kind, side)?;
         match side {
-            domain::Side::Lower => q_lo = Some(q_lo.map_or(projected, |cur| cur.max(projected))),
-            domain::Side::Upper => q_hi = Some(q_hi.map_or(projected, |cur| cur.min(projected))),
+            domain::Side::Lower => {
+                q_lo_raw = Some(q_lo_raw.map_or(projected, |cur| cur.max(projected)));
+            }
+            domain::Side::Upper => {
+                q_hi_raw = Some(q_hi_raw.map_or(projected, |cur| cur.min(projected)));
+            }
         }
     }
 
-    Some((q_slot, q_lo, q_hi))
+    if let (Some(lo), Some(hi)) = (q_lo_raw, q_hi_raw)
+        && lo > hi
+    {
+        return Some(DoubletonProjection::Infeasible { q_slot });
+    }
+    if q_lo_raw.is_some_and(|lo| !o_q.upper_open && lo > i128::from(b_q.upper()))
+        || q_hi_raw.is_some_and(|hi| !o_q.lower_open && hi < i128::from(b_q.lower()))
+    {
+        return Some(DoubletonProjection::Infeasible { q_slot });
+    }
+
+    let q_lo = clamp_doubleton_endpoint(q_lo_raw, domain::Side::Lower, b_q, o_q)?;
+    let q_hi = clamp_doubleton_endpoint(q_hi_raw, domain::Side::Upper, b_q, o_q)?;
+
+    Some(DoubletonProjection::Projected { q_slot, q_lo, q_hi })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -538,36 +593,6 @@ pub(super) struct DoubletonOutcome {
     pub(super) q_slot: u32,
 }
 
-fn projection_conflicts_with_box(
-    ws: &working::Working,
-    q_slot: u32,
-    q_lo: Option<i64>,
-    q_hi: Option<i64>,
-) -> bool {
-    if let (Some(lo), Some(hi)) = (q_lo, q_hi)
-        && lo > hi
-    {
-        return true;
-    }
-    let q_idx = q_slot as usize;
-    let (Some(&b_q), Some(&o_q)) = (ws.boxes.get(q_idx), ws.opens.get(q_idx)) else {
-        return false;
-    };
-    if let Some(lo) = q_lo
-        && !o_q.upper_open
-        && lo > b_q.upper()
-    {
-        return true;
-    }
-    if let Some(hi) = q_hi
-        && !o_q.lower_open
-        && hi < b_q.lower()
-    {
-        return true;
-    }
-    false
-}
-
 pub(super) fn apply_doubleton_substitution(
     ws: &mut working::Working,
     pivot_row_idx: usize,
@@ -576,31 +601,37 @@ pub(super) fn apply_doubleton_substitution(
     rewritten_rows: &mut Vec<usize>,
     clock: &mut clock::DetClock,
 ) -> Result<DoubletonOutcome, record::Contradiction> {
-    let Some((q_slot, q_lo, q_hi)) = doubleton_box_projection(ws, formula) else {
-        return Ok(DoubletonOutcome {
-            substitution: SubstitutionStatus::NotApplied,
-            bound_projection: BoundProjectionStatus::Unchanged,
-            q_slot: 0,
-        });
+    let (q_slot, q_lo, q_hi) = match doubleton_box_projection(ws, formula) {
+        Some(DoubletonProjection::Projected { q_slot, q_lo, q_hi }) => (q_slot, q_lo, q_hi),
+        Some(DoubletonProjection::Infeasible { q_slot }) => {
+            // Fail before substituting the pivot row so the contradiction stays clean.
+            let contradiction = record::Contradiction::Column {
+                column: problem::column::Id::new(q_slot),
+                row: pivot_row_id,
+            };
+            ws.record_contradiction(contradiction.clone());
+            return Err(contradiction);
+        }
+        None => {
+            return Ok(DoubletonOutcome {
+                substitution: SubstitutionStatus::NotApplied,
+                bound_projection: BoundProjectionStatus::Unchanged,
+                q_slot: 0,
+            });
+        }
     };
 
-    // If the projected box immediately conflicts with the companion column's box,
-    // fail before substituting the pivot row so the contradiction stays clean.
-    let applied = if projection_conflicts_with_box(ws, q_slot, q_lo, q_hi) {
-        false
-    } else {
-        // Substitute using the pre-tightening formula first so any companion fixing
-        // appears after `Substituted`/`ScaledSubstituted` in the replay log.
-        reduce::apply_formula_substitution_tracking(
-            ws,
-            pivot_row_idx,
-            pivot_row_id,
-            formula.clone(),
-            reduce::SubstitutionRecordKind::Equality,
-            rewritten_rows,
-            clock,
-        )?
-    };
+    // Substitute using the pre-tightening formula first so any companion fixing
+    // appears after `Substituted`/`ScaledSubstituted` in the replay log.
+    let applied = reduce::apply_formula_substitution_tracking(
+        ws,
+        pivot_row_idx,
+        pivot_row_id,
+        formula.clone(),
+        reduce::SubstitutionRecordKind::Equality,
+        rewritten_rows,
+        clock,
+    )?;
 
     let mut bound_projection = BoundProjectionStatus::Unchanged;
     for (side, val_opt) in [(domain::Side::Lower, q_lo), (domain::Side::Upper, q_hi)] {
@@ -631,4 +662,290 @@ pub(super) fn apply_doubleton_substitution(
         bound_projection,
         q_slot,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::{clock, domain, problem, space};
+
+    use crate::policy;
+    use crate::presolve::{record, replay, working};
+
+    fn test_clock() -> clock::DetClock {
+        clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform())
+    }
+
+    fn origin(tag: u32) -> problem::constraint::Origin {
+        problem::constraint::Origin::Model(problem::constraint::Tag::new(tag))
+    }
+
+    #[test]
+    fn doubleton_open_upper_out_of_range_projection_is_feasible_and_preserves_bounds() {
+        let mut b = problem::builder::Builder::new();
+        let x_p = b.add_integer(0, domain::BOUND_LIMIT).expect("x_p");
+        let x_q = b
+            .add_column(
+                problem::column::Column::sided(
+                    problem::column::Side::Finite(0),
+                    problem::column::Side::Free,
+                    problem::column::Integrality::Integer,
+                )
+                .expect("x_q col"),
+            )
+            .expect("x_q");
+        let aux = b.add_integer(0, 10).expect("aux");
+        // Doubleton x_p - x_q = -10, plus a second row on x_p so `SingletonBound` does not preempt
+        // doubleton projection when `x_q` is blocked from acting as the pivot.
+        b.add_linear_domain(
+            vec![(x_p, 1), (x_q, -1)],
+            domain::Range::Equal(-10),
+            origin(1),
+        )
+        .expect("eq");
+        b.add_linear_domain(
+            vec![(x_p, 1), (aux, 1)],
+            domain::Range::AtLeast(0),
+            origin(2),
+        )
+        .expect("extra_p");
+        b.objective(vec![(x_q, 1), (aux, 1)]).expect("obj");
+        let prob = b.build().expect("prob");
+
+        let mut clk = test_clock();
+        let mut ws = working::Working::from_problem(&prob, None, &mut clk).expect("ws");
+        // Block `x_q` as pivot so `select_pivot_candidate_with_policy` evaluates `x_p` via doubleton.
+        if let Some(g) = ws.col_guards.get_mut(x_q.slot()) {
+            *g = working::Guard::Protected;
+        }
+
+        let formula = working::Formula {
+            column: u32::try_from(x_p.slot()).expect("p slot"),
+            denom: 1,
+            rhs: -10,
+            terms: vec![(u32::try_from(x_q.slot()).expect("q slot"), 1)],
+        };
+        assert_eq!(super::doubleton_box_projection(&ws, &formula), None);
+
+        // `tighten_bound` must not falsely declare open-sided columns infeasible past `BOUND_LIMIT`.
+        let q_slot = u32::try_from(x_q.slot()).expect("q slot");
+        assert_eq!(
+            ws.tighten_bound(
+                q_slot,
+                domain::Side::Upper,
+                domain::BOUND_LIMIT + 10,
+                record::Fixing::Activity,
+                None,
+            ),
+            working::BoundUpdate::Unchanged
+        );
+        assert_eq!(
+            ws.tighten_bound(
+                q_slot,
+                domain::Side::Lower,
+                domain::BOUND_LIMIT + 10,
+                record::Fixing::Activity,
+                None,
+            ),
+            working::BoundUpdate::Unchanged
+        );
+        assert!(ws.contradiction.is_none());
+
+        let progressed = super::substitute_equalities_with_policy(
+            &mut ws,
+            space::Acceptance::Every,
+            policy::PerMille::const_clamped(500),
+            policy::PositiveU64::const_new(1_000_000),
+            None,
+            &mut clk,
+        )
+        .expect("feasible open-upper doubleton must not fail as infeasible");
+        assert!(!progressed);
+        assert!(ws.contradiction.is_none());
+    }
+
+    #[test]
+    fn doubleton_open_lower_out_of_range_projection_is_feasible() {
+        let mut b = problem::builder::Builder::new();
+        let x_p = b.add_integer(-domain::BOUND_LIMIT, 0).expect("x_p");
+        let x_q = b
+            .add_column(
+                problem::column::Column::sided(
+                    problem::column::Side::Free,
+                    problem::column::Side::Finite(0),
+                    problem::column::Integrality::Integer,
+                )
+                .expect("x_q col"),
+            )
+            .expect("x_q");
+        let aux = b.add_integer(0, 10).expect("aux");
+        b.add_linear_domain(
+            vec![(x_p, 1), (x_q, -1)],
+            domain::Range::Equal(10),
+            origin(10),
+        )
+        .expect("eq");
+        b.add_linear_domain(
+            vec![(x_p, 1), (aux, 1)],
+            domain::Range::AtMost(10),
+            origin(11),
+        )
+        .expect("extra_p");
+        b.objective(vec![(x_q, -1), (aux, 1)]).expect("obj");
+        let prob = b.build().expect("prob");
+
+        let mut clk = test_clock();
+        let mut ws = working::Working::from_problem(&prob, None, &mut clk).expect("ws");
+        if let Some(g) = ws.col_guards.get_mut(x_q.slot()) {
+            *g = working::Guard::Protected;
+        }
+        let progressed = super::substitute_equalities_with_policy(
+            &mut ws,
+            space::Acceptance::Every,
+            policy::PerMille::const_clamped(500),
+            policy::PositiveU64::const_new(1_000_000),
+            None,
+            &mut clk,
+        )
+        .expect("feasible open-lower doubleton must not fail as infeasible");
+        assert!(!progressed);
+        assert!(ws.contradiction.is_none());
+    }
+
+    #[test]
+    fn doubleton_closed_slackening_out_of_range_drops_side_and_substitutes() {
+        let mut b = problem::builder::Builder::new();
+        let x_p = b.add_integer(0, domain::BOUND_LIMIT).expect("x_p");
+        let x_q = b.add_integer(0, 100).expect("x_q");
+        let aux = b.add_integer(0, 10).expect("aux");
+        b.add_linear_domain(
+            vec![(x_p, 1), (x_q, -1)],
+            domain::Range::Equal(-10),
+            origin(20),
+        )
+        .expect("eq");
+        b.add_linear_domain(
+            vec![(x_p, 1), (aux, 1)],
+            domain::Range::AtLeast(0),
+            origin(21),
+        )
+        .expect("extra_p");
+        // High degree on `x_q` prevents `x_q` from being implied-free / lowest-degree pivot.
+        let mut obj = vec![(x_q, 1), (aux, 1)];
+        for r in 0..20_u32 {
+            let s = b.add_integer(0, 5).expect("s");
+            b.add_linear_domain(
+                vec![(x_q, 1), (s, 1)],
+                domain::Range::AtLeast(0),
+                origin(30 + r),
+            )
+            .expect("extra_q");
+            obj.push((s, 1));
+        }
+        b.objective(obj).expect("obj");
+        let prob = b.build().expect("prob");
+
+        let mut clk = test_clock();
+        let mut ws = working::Working::from_problem(&prob, None, &mut clk).expect("ws");
+        let formula = working::Formula {
+            column: u32::try_from(x_p.slot()).expect("p slot"),
+            denom: 1,
+            rhs: -10,
+            terms: vec![(u32::try_from(x_q.slot()).expect("q slot"), 1)],
+        };
+        assert_eq!(
+            super::doubleton_box_projection(&ws, &formula),
+            Some(super::DoubletonProjection::Projected {
+                q_slot: u32::try_from(x_q.slot()).expect("q slot"),
+                q_lo: Some(10),
+                q_hi: None,
+            })
+        );
+
+        let progressed = super::substitute_equalities_with_policy(
+            &mut ws,
+            space::Acceptance::Every,
+            policy::PerMille::const_clamped(500),
+            policy::PositiveU64::const_new(1_000_000),
+            None,
+            &mut clk,
+        )
+        .expect("slackening closed-upper doubleton must succeed");
+        assert!(progressed);
+        assert!(ws.eliminated.get(x_p.slot()).copied().unwrap_or(false));
+        assert_eq!(
+            ws.boxes.get(x_q.slot()).map(|bx| (bx.lower(), bx.upper())),
+            Some((10, 100))
+        );
+
+        let mut rclk = test_clock();
+        replay::verify_replay(&prob, &ws.records, None, &mut rclk).expect("replay");
+    }
+
+    #[test]
+    fn doubleton_out_of_range_opposing_closed_bound_reports_contradiction() {
+        let mut b = problem::builder::Builder::new();
+        let x_p = b
+            .add_integer(-domain::BOUND_LIMIT, domain::BOUND_LIMIT)
+            .expect("x_p");
+        let x_q = b.add_integer(0, 5).expect("x_q");
+        let aux = b.add_integer(0, 10).expect("aux");
+        let r0 = b
+            .add_linear_domain(
+                vec![(x_p, 1), (x_q, -1)],
+                domain::Range::Equal(-domain::BOUND_LIMIT),
+                origin(40),
+            )
+            .expect("eq");
+        b.add_linear_domain(
+            vec![(x_p, 1), (aux, 1)],
+            domain::Range::AtLeast(0),
+            origin(41),
+        )
+        .expect("extra_p");
+        b.objective(vec![(x_q, 1), (aux, 1)]).expect("obj");
+        let prob = b.build().expect("prob");
+
+        let mut clk = test_clock();
+        let mut ws = working::Working::from_problem(&prob, None, &mut clk).expect("ws");
+        // Narrow `x_p >= 10` (e.g. from an earlier presolve pass) so the projected lower bound
+        // on `x_q` becomes `BOUND_LIMIT + 10`, exceeding both `BOUND_LIMIT` and `b_q.upper() = 5`.
+        assert_eq!(
+            ws.tighten_bound(
+                u32::try_from(x_p.slot()).expect("p slot"),
+                domain::Side::Lower,
+                10,
+                record::Fixing::SingletonRow,
+                Some(r0),
+            ),
+            working::BoundUpdate::Updated
+        );
+        let formula = working::Formula {
+            column: u32::try_from(x_p.slot()).expect("p slot"),
+            denom: 1,
+            rhs: -i128::from(domain::BOUND_LIMIT),
+            terms: vec![(u32::try_from(x_q.slot()).expect("q slot"), 1)],
+        };
+        assert_eq!(
+            super::doubleton_box_projection(&ws, &formula),
+            Some(super::DoubletonProjection::Infeasible {
+                q_slot: u32::try_from(x_q.slot()).expect("q slot"),
+            })
+        );
+
+        let res = super::substitute_equalities_with_policy(
+            &mut ws,
+            space::Acceptance::Every,
+            policy::PerMille::const_clamped(500),
+            policy::PositiveU64::const_new(1_000_000),
+            None,
+            &mut clk,
+        );
+        let contradiction = res.expect_err("doubleton projection must report contradiction");
+        assert!(!ws.eliminated.get(x_p.slot()).copied().unwrap_or(true));
+
+        let mut rclk = test_clock();
+        let rep = replay::verify_replay(&prob, &ws.records, Some(&contradiction), &mut rclk)
+            .expect("replay");
+        assert!(rep.contradiction_confirmed);
+    }
 }

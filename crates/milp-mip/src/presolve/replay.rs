@@ -192,6 +192,7 @@ pub fn verify_replay(
                     || ws.eliminated.get(slot as usize).copied() != Some(false)
                     || ws.col_guards.get(slot as usize).copied() != Some(working::Guard::Open)
                     || ws.level_cols.get(slot as usize).copied().unwrap_or(false)
+                    || reduce::has_live_indicator_or_card(&ws, slot as usize)
                 {
                     return Err(ReplayError::InvalidRecord { index: idx });
                 }

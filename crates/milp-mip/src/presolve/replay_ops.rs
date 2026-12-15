@@ -547,6 +547,15 @@ pub(super) fn replay_columns_merged(
     let Ok(abs_slot) = u32::try_from(abs_idx) else {
         return Err(replay::ReplayError::InvalidRecord { index: idx });
     };
+    for col_idx in [into_idx, abs_idx] {
+        if ws.eliminated.get(col_idx).copied() != Some(false)
+            || ws.col_guards.get(col_idx).copied() != Some(working::Guard::Open)
+            || ws.level_cols.get(col_idx).copied().unwrap_or(false)
+            || reduce::has_live_indicator_or_card(ws, col_idx)
+        {
+            return Err(replay::ReplayError::InvalidRecord { index: idx });
+        }
+    }
     let (Some(&b_into), Some(&o_into), Some(&b_abs), Some(&o_abs)) = (
         ws.boxes.get(into_idx),
         ws.opens.get(into_idx),
