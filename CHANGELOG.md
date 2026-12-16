@@ -15,6 +15,10 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Changed
 
+- **Direct dyadic vertex accumulation, single-limb 384-bit multiply fast path, and hoisted LU factor solve views (`milp-exact`, `milp-simplex`):**
+  - Added `Wide::checked_add_u128_shl_signed` and single-limb / unit fast paths in `Wide::checked_mul_i128` in `milp-exact::wide`.
+  - Replaced 48-byte `Wide` entries for exact dyadic vertex coordinates in `milp_simplex::bound::vertex::Vertex` with compact `(mantissa, shift, negative)` descriptors accumulated via `checked_add_u128_shl_signed`, alongside unit-coefficient fast paths on rounded interval terms.
+  - Added borrowed `arena::LineView` / `ExploreParts` views and hoisted flat-queue / slice lookups out of `Upper` and `Lower` FTRAN/BTRAN `Walk` and `Reach` inner loops in `milp-simplex::factor`.
 - **Exact shift constructors, extended integer/one-sided vertex bounds checks, and flat-queue `Upper` walks (`milp-exact`, `milp-simplex`):**
   - Added direct 384-bit shift constructors `Wide::from_i128_shl128` and `Wide::from_u64_shl_signed` in `milp-exact::wide`.
   - Extended `milp_simplex::bound::vertex::Vertex` exact `i128` fast paths (`fits_whole`, `near_sides`) to exponents `0..=125` and one-sided bounds, kept `ColTag::Int` terms accumulated in `i128` across mixed rows using direct slice iteration, and specialized `Evaluation::narrow_reduced_cost` to skip zero multipliers and `+1`/`-1` coefficients.

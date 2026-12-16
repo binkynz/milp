@@ -27,6 +27,21 @@ enum RowActivity {
     Interval(Interval),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DyadicPoint {
+    mantissa: u64,
+    shift: u16,
+    negative: bool,
+}
+
+enum ClassifiedGrid {
+    Exact {
+        interval: Interval,
+        point: DyadicPoint,
+    },
+    Range(Interval),
+}
+
 // The exact check of an optimum's vertex. Every structural's value x_j = x̃_j·2^k_j is a dyadic
 // f64, so it and every row's activity Σ a_ij·x_j are evaluated exactly on a grid of 2^-GRID,
 // each value rounded down and up, and both ends are held to the box in force, or for a nonbasic
@@ -38,7 +53,7 @@ enum RowActivity {
 pub(crate) struct Vertex {
     tags: Vec<ColTag>,
     vals: Vec<i64>,
-    points: Vec<wide::Wide>,
+    points: Vec<DyadicPoint>,
     ranges: Vec<Interval>,
 }
 
@@ -137,22 +152,32 @@ impl Vertex {
                 self.tags.push(ColTag::Int);
                 self.vals.push(iv);
             } else {
-                let Some(grid) = Vertex::grid(value) else {
+                let Some(classified) = Vertex::grid_classified(value) else {
                     return Ok(Fit::Outside);
                 };
-                if Vertex::fits(model, scaling, state, var, raw_value, grid)? == Fit::Outside {
-                    return Ok(Fit::Outside);
-                }
-                if grid.lower == grid.upper {
-                    let idx = u32::try_from(self.points.len()).map_err(|_| missing)?;
-                    self.points.push(grid.lower);
-                    self.tags.push(ColTag::Point);
-                    self.vals.push(i64::from(idx));
-                } else {
-                    let idx = u32::try_from(self.ranges.len()).map_err(|_| missing)?;
-                    self.ranges.push(grid);
-                    self.tags.push(ColTag::Range);
-                    self.vals.push(i64::from(idx));
+                match classified {
+                    ClassifiedGrid::Exact { interval, point } => {
+                        if Vertex::fits(model, scaling, state, var, raw_value, interval)?
+                            == Fit::Outside
+                        {
+                            return Ok(Fit::Outside);
+                        }
+                        let idx = u32::try_from(self.points.len()).map_err(|_| missing)?;
+                        self.points.push(point);
+                        self.tags.push(ColTag::Point);
+                        self.vals.push(i64::from(idx));
+                    }
+                    ClassifiedGrid::Range(grid) => {
+                        if Vertex::fits(model, scaling, state, var, raw_value, grid)?
+                            == Fit::Outside
+                        {
+                            return Ok(Fit::Outside);
+                        }
+                        let idx = u32::try_from(self.ranges.len()).map_err(|_| missing)?;
+                        self.ranges.push(grid);
+                        self.tags.push(ColTag::Range);
+                        self.vals.push(i64::from(idx));
+                    }
                 }
             }
         }
@@ -244,10 +269,11 @@ impl Vertex {
                         .and_then(|i| self.points.get(i))
                         .copied()
                         .ok_or(missing)?;
-                    let Some(term_w) = pt.checked_mul_i128(coeff) else {
-                        return Ok(None);
-                    };
-                    let Some(next_pt) = point_sum.checked_add(term_w) else {
+                    let mag = u128::from(pt.mantissa) * u128::from(coefficient.unsigned_abs());
+                    let neg = pt.negative != (coefficient < 0);
+                    let Some(next_pt) =
+                        point_sum.checked_add_u128_shl_signed(mag, u32::from(pt.shift), neg)
+                    else {
                         return Ok(None);
                     };
                     point_sum = next_pt;
@@ -259,16 +285,23 @@ impl Vertex {
                         .and_then(|i| self.ranges.get(i))
                         .copied()
                         .ok_or(missing)?;
-                    let (from, to) = if coeff < 0 {
-                        (interval.upper, interval.lower)
+                    let sums = if coefficient == 1 {
+                        low.checked_add(interval.lower)
+                            .zip(high.checked_add(interval.upper))
+                    } else if coefficient == -1 {
+                        low.checked_sub(interval.upper)
+                            .zip(high.checked_sub(interval.lower))
                     } else {
-                        (interval.lower, interval.upper)
+                        let (from, to) = if coeff < 0 {
+                            (interval.upper, interval.lower)
+                        } else {
+                            (interval.lower, interval.upper)
+                        };
+                        from.checked_mul_i128(coeff)
+                            .zip(to.checked_mul_i128(coeff))
+                            .and_then(|(f, t)| low.checked_add(f).zip(high.checked_add(t)))
                     };
-                    let Some(sums) = from
-                        .checked_mul_i128(coeff)
-                        .zip(to.checked_mul_i128(coeff))
-                        .and_then(|(f, t)| low.checked_add(f).zip(high.checked_add(t)))
-                    else {
+                    let Some(sums) = sums else {
                         return Ok(None);
                     };
                     (low, high) = sums;
@@ -548,8 +581,10 @@ impl Vertex {
         wide::Wide::from_i128(i128::from(value)).checked_shl(shift)
     }
 
-    // A finite f64 on the grid, rounded down and up; None if it is not finite or too large.
-    fn grid(value: f64) -> Option<Interval> {
+    // A finite f64 on the grid, classified as an exact `DyadicPoint` when no bits fall below
+    // 2^-GRID or as a rounded `[lower, upper]` grid interval otherwise; None if not finite or out
+    // of the 384-bit grid range.
+    fn grid_classified(value: f64) -> Option<ClassifiedGrid> {
         if !value.is_finite() {
             return None;
         }
@@ -558,9 +593,16 @@ impl Vertex {
         let fraction = bits & ((1 << 52) - 1);
         // Zero, of either sign, is most of a vertex's values: it is on the grid as it stands.
         if biased == 0 && fraction == 0 {
-            return Some(Interval {
-                lower: wide::Wide::ZERO,
-                upper: wide::Wide::ZERO,
+            return Some(ClassifiedGrid::Exact {
+                interval: Interval {
+                    lower: wide::Wide::ZERO,
+                    upper: wide::Wide::ZERO,
+                },
+                point: DyadicPoint {
+                    mantissa: 0,
+                    shift: 0,
+                    negative: false,
+                },
             });
         }
         let (mantissa, exponent) = match biased {
@@ -571,24 +613,57 @@ impl Vertex {
         let negative = value.is_sign_negative();
         match u32::try_from(shift) {
             Ok(left) => {
-                wide::Wide::from_u64_shl_signed(mantissa, left, negative).map(|exact| Interval {
-                    lower: exact,
-                    upper: exact,
+                let exact = wide::Wide::from_u64_shl_signed(mantissa, left, negative)?;
+                let shift_u16 = u16::try_from(left).ok()?;
+                Some(ClassifiedGrid::Exact {
+                    interval: Interval {
+                        lower: exact,
+                        upper: exact,
+                    },
+                    point: DyadicPoint {
+                        mantissa,
+                        shift: shift_u16,
+                        negative,
+                    },
                 })
             }
             Err(_) => {
+                let right = shift.unsigned_abs();
+                if right <= mantissa.trailing_zeros() {
+                    let shrunk = mantissa >> right;
+                    let exact = wide::Wide::from_u64_shl_signed(shrunk, 0, negative)?;
+                    return Some(ClassifiedGrid::Exact {
+                        interval: Interval {
+                            lower: exact,
+                            upper: exact,
+                        },
+                        point: DyadicPoint {
+                            mantissa: shrunk,
+                            shift: 0,
+                            negative,
+                        },
+                    });
+                }
                 let magnitude = wide::Wide::from_i128(i128::from(mantissa));
                 let signed = if negative {
                     magnitude.checked_neg()?
                 } else {
                     magnitude
                 };
-                let right = shift.unsigned_abs();
                 let lower = signed.floor_shr(right);
                 let upper = signed.checked_neg()?.floor_shr(right).checked_neg()?;
-                Some(Interval { lower, upper })
+                Some(ClassifiedGrid::Range(Interval { lower, upper }))
             }
         }
+    }
+
+    // A finite f64 on the grid, rounded down and up; None if it is not finite or too large.
+    #[cfg(test)]
+    fn grid(value: f64) -> Option<Interval> {
+        Vertex::grid_classified(value).map(|c| match c {
+            ClassifiedGrid::Exact { interval, .. } => interval,
+            ClassifiedGrid::Range(interval) => interval,
+        })
     }
 }
 
@@ -1139,11 +1214,11 @@ mod tests {
         let v = vertex::Vertex {
             tags: vec![super::ColTag::Int, super::ColTag::Int, super::ColTag::Point],
             vals: vec![1_i64 << 52, -(1_i64 << 52), 0],
-            points: vec![
-                wide::Wide::from_i128_shl128(1)
-                    .checked_add(wide::Wide::ONE)
-                    .unwrap(),
-            ],
+            points: vec![super::DyadicPoint {
+                mantissa: (1_u64 << 52) + 1,
+                shift: 76,
+                negative: false,
+            }],
             ranges: Vec::new(),
         };
         let mut vars = Vec::with_capacity(n_large + 1);
@@ -1159,17 +1234,93 @@ mod tests {
         vars.push(<crate::slot::Var as crate::index::Key>::from_slot(2));
         coeffs.push(1);
         let act = v.activity((&vars, &coeffs)).unwrap().unwrap();
+        let expected_point = wide::Wide::from_u64_shl_signed((1_u64 << 52) + 1, 76, false).unwrap();
         match act {
             super::RowActivity::Interval(iv) => {
-                assert_eq!(
-                    iv.lower,
-                    wide::Wide::from_i128_shl128(1)
-                        .checked_add(wide::Wide::ONE)
-                        .unwrap()
-                );
+                assert_eq!(iv.lower, expected_point);
                 assert_eq!(iv.upper, iv.lower);
             }
             super::RowActivity::Whole(_) => panic!("expected Interval due to Point term"),
+        }
+    }
+
+    #[test]
+    fn activity_dyadic_point_matches_wide_reference_across_scales_and_coeffs() {
+        let values = [
+            -1.25_f64,
+            0.375,
+            scale::Scaling::power(-128) * 3.0,
+            scale::Scaling::power(-130) * -4.0,
+            scale::Scaling::power(-140),
+            scale::Scaling::power(200) * 1.5,
+            scale::Scaling::power(200) * -1.75,
+        ];
+        let coeffs = [0_i64, 1, -1, 7, -13, i64::MAX, i64::MIN];
+        for &a in &values {
+            for &b in &values {
+                for &ca in &coeffs {
+                    for &cb in &coeffs {
+                        let mut v = vertex::Vertex::new();
+                        let mut expected = Some(super::Interval {
+                            lower: wide::Wide::ZERO,
+                            upper: wide::Wide::ZERO,
+                        });
+                        for (val, coeff) in [(a, ca), (b, cb)] {
+                            let iv = vertex::Vertex::grid(val).unwrap();
+                            let classified = vertex::Vertex::grid_classified(val).unwrap();
+                            match classified {
+                                super::ClassifiedGrid::Exact { point, .. } => {
+                                    let idx = i64::try_from(v.points.len()).unwrap();
+                                    v.points.push(point);
+                                    v.tags.push(super::ColTag::Point);
+                                    v.vals.push(idx);
+                                }
+                                super::ClassifiedGrid::Range(range_iv) => {
+                                    let idx = i64::try_from(v.ranges.len()).unwrap();
+                                    v.ranges.push(range_iv);
+                                    v.tags.push(super::ColTag::Range);
+                                    v.vals.push(idx);
+                                }
+                            }
+                            if coeff != 0 {
+                                let c = i128::from(coeff);
+                                let (from, to) = if c < 0 {
+                                    (iv.upper, iv.lower)
+                                } else {
+                                    (iv.lower, iv.upper)
+                                };
+                                expected = expected.and_then(|acc| {
+                                    let f = from.checked_mul_i128(c)?;
+                                    let t = to.checked_mul_i128(c)?;
+                                    Some(super::Interval {
+                                        lower: acc.lower.checked_add(f)?,
+                                        upper: acc.upper.checked_add(t)?,
+                                    })
+                                });
+                            }
+                        }
+                        let vars = [
+                            <crate::slot::Var as crate::index::Key>::from_slot(0),
+                            <crate::slot::Var as crate::index::Key>::from_slot(1),
+                        ];
+                        let row_coeffs = [ca, cb];
+                        let got = v
+                            .activity((&vars, &row_coeffs))
+                            .unwrap()
+                            .map(|act| match act {
+                                super::RowActivity::Whole(w) => {
+                                    let wide = wide::Wide::from_i128_shl128(w);
+                                    super::Interval {
+                                        lower: wide,
+                                        upper: wide,
+                                    }
+                                }
+                                super::RowActivity::Interval(iv) => iv,
+                            });
+                        assert_eq!(got, expected, "a={a} ca={ca} b={b} cb={cb}");
+                    }
+                }
+            }
         }
     }
 }

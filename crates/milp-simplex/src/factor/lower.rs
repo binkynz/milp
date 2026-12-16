@@ -86,41 +86,52 @@ impl Lower {
         }
 
         let missing = session::InvariantError { at: "lower::ftran" };
-        self.reach.start_explore();
+        let by_pivot = self.links.by_pivot_slice();
         let mut searched: u64 = 0;
-        for &row in x.keys_slice() {
-            if self.reach.mark_row(row)? {
-                if let Some(eta) = self.links.pivoted(row) {
-                    let slot = Lower::place(eta);
-                    self.reach.push_bfs_slot(eta.slot());
-                    self.reach.record_place(slot);
-                } else {
-                    searched = searched.saturating_add(1);
-                }
-            }
-        }
-        while let Some(eta_key) = self.reach.pop_row() {
-            let eta = slot::Eta::from_slot(u32::try_from(eta_key.slot()).unwrap_or(u32::MAX));
-            let rows = self.etas.eta_rows(eta).unwrap_or_default();
-            searched = searched.saturating_add(1 + rows.len() as u64);
-            for &succ in rows {
-                if self.reach.mark_row(succ)? {
-                    if let Some(next_eta) = self.links.pivoted(succ) {
-                        let slot = Lower::place(next_eta);
-                        self.reach.push_bfs_slot(next_eta.slot());
-                        self.reach.record_place(slot);
+        {
+            let (marks, generation, bfs, found) = self.reach.explore_parts_mut();
+            for &row in x.keys_slice() {
+                let mark = marks.get_mut(row.slot()).ok_or(missing)?;
+                if *mark != generation {
+                    *mark = generation;
+                    if let Some(&eta_slot) = by_pivot.get(row.slot())
+                        && eta_slot != Links::NONE
+                    {
+                        bfs.push(slot::Row::from_slot(eta_slot));
+                        found.push(eta_slot);
                     } else {
                         searched = searched.saturating_add(1);
                     }
                 }
             }
+            let mut head = 0_usize;
+            while let Some(&eta_key) = bfs.get(head) {
+                head += 1;
+                let eta = slot::Eta::from_slot(u32::try_from(eta_key.slot()).unwrap_or(u32::MAX));
+                let rows = self.etas.eta_rows(eta).unwrap_or_default();
+                searched = searched.saturating_add(1 + rows.len() as u64);
+                for &succ in rows {
+                    let mark = marks.get_mut(succ.slot()).ok_or(missing)?;
+                    if *mark != generation {
+                        *mark = generation;
+                        if let Some(&next_slot) = by_pivot.get(succ.slot())
+                            && next_slot != Links::NONE
+                        {
+                            bfs.push(slot::Row::from_slot(next_slot));
+                            found.push(next_slot);
+                        } else {
+                            searched = searched.saturating_add(1);
+                        }
+                    }
+                }
+            }
+            bfs.clear();
         }
         self.reach
             .sort(reach::Direction::Forward, self.etas.count())?;
 
         let reached = self.reach.places().map(slot::Eta::from_slot);
         let applied = self.etas.ftran_column_at(reached, x, route.mode())?;
-        let _ = missing;
         Ok(searched + applied)
     }
 
@@ -147,34 +158,68 @@ impl Lower {
         };
         queue.open(count, reach::Direction::Forward);
         let mut touched = x.count() as u64;
-        for &row in x.keys_slice() {
-            if let Some(eta) = self.links.pivoted(row) {
-                let slot = u32::try_from(eta.slot()).map_err(|_| missing)?;
-                queue.insert_forward(slot)?;
+        if queue.is_flat() {
+            for &row in x.keys_slice() {
+                if let Some(eta) = self.links.pivoted(row) {
+                    let slot = u32::try_from(eta.slot()).map_err(|_| missing)?;
+                    queue.insert_forward_flat(slot)?;
+                }
             }
-        }
-        let (x_values, x_member, x_index) = x.sparse_parts_mut();
-        while let Some(slot) = queue.pop_forward() {
-            let eta = slot::Eta::from_slot(slot);
-            let (pivot, rows, multipliers) = self.etas.eta_slices(eta).ok_or(missing)?;
-            let value = *x_values.get(pivot.slot()).ok_or(missing)?;
-            touched += 1;
-            if value == 0.0 {
-                continue;
-            }
-            let neg_value = -value;
-            touched += rows.len() as u64;
-            for (&row, &multiplier) in rows.iter().zip(multipliers) {
-                let row_slot = row.slot();
-                if x_member.insert(u32::try_from(row_slot).unwrap_or(u32::MAX)) {
-                    x_index.push(row);
-                    if let Some(next) = self.links.pivoted(row) {
-                        let next_slot = u32::try_from(next.slot()).map_err(|_| missing)?;
-                        queue.insert_forward(next_slot)?;
+            let (x_values, x_member, x_index) = x.sparse_parts_mut();
+            while let Some(slot) = queue.pop_forward_flat() {
+                let eta = slot::Eta::from_slot(slot);
+                let (pivot, rows, multipliers) = self.etas.eta_slices(eta).ok_or(missing)?;
+                let value = *x_values.get(pivot.slot()).ok_or(missing)?;
+                touched += 1;
+                if value == 0.0 {
+                    continue;
+                }
+                let neg_value = -value;
+                touched += rows.len() as u64;
+                for (&row, &multiplier) in rows.iter().zip(multipliers) {
+                    let row_slot = row.slot();
+                    if x_member.insert(u32::try_from(row_slot).unwrap_or(u32::MAX)) {
+                        x_index.push(row);
+                        if let Some(next) = self.links.pivoted(row) {
+                            let next_slot = u32::try_from(next.slot()).map_err(|_| missing)?;
+                            queue.insert_forward_flat(next_slot)?;
+                        }
+                    }
+                    if let Some(dst) = x_values.get_mut(row_slot) {
+                        *dst += multiplier * neg_value;
                     }
                 }
-                if let Some(dst) = x_values.get_mut(row_slot) {
-                    *dst += multiplier * neg_value;
+            }
+        } else {
+            for &row in x.keys_slice() {
+                if let Some(eta) = self.links.pivoted(row) {
+                    let slot = u32::try_from(eta.slot()).map_err(|_| missing)?;
+                    queue.insert_forward(slot)?;
+                }
+            }
+            let (x_values, x_member, x_index) = x.sparse_parts_mut();
+            while let Some(slot) = queue.pop_forward() {
+                let eta = slot::Eta::from_slot(slot);
+                let (pivot, rows, multipliers) = self.etas.eta_slices(eta).ok_or(missing)?;
+                let value = *x_values.get(pivot.slot()).ok_or(missing)?;
+                touched += 1;
+                if value == 0.0 {
+                    continue;
+                }
+                let neg_value = -value;
+                touched += rows.len() as u64;
+                for (&row, &multiplier) in rows.iter().zip(multipliers) {
+                    let row_slot = row.slot();
+                    if x_member.insert(u32::try_from(row_slot).unwrap_or(u32::MAX)) {
+                        x_index.push(row);
+                        if let Some(next) = self.links.pivoted(row) {
+                            let next_slot = u32::try_from(next.slot()).map_err(|_| missing)?;
+                            queue.insert_forward(next_slot)?;
+                        }
+                    }
+                    if let Some(dst) = x_values.get_mut(row_slot) {
+                        *dst += multiplier * neg_value;
+                    }
                 }
             }
         }
@@ -200,23 +245,40 @@ impl Lower {
         }
 
         let missing = session::InvariantError { at: "lower::btran" };
-        self.reach.start_explore();
-        for &row in x.keys_slice() {
-            if self.reach.try_mark(row)?
-                && let Some(eta) = self.links.pivoted(row)
-            {
-                self.reach.record_place(Lower::place(eta));
-            }
-        }
+        let by_pivot = self.links.by_pivot_slice();
         let mut searched: u64 = 0;
-        while let Some(row) = self.reach.pop_row() {
-            let containing = self.links.containing(row).ok_or(missing)?;
-            searched = searched.saturating_add(1 + containing.len() as u64);
-            for &(eta, pivot) in containing {
-                if self.reach.try_mark(pivot)? {
-                    self.reach.record_place(Lower::place(eta));
+        {
+            let (marks, generation, bfs, found) = self.reach.explore_parts_mut();
+            for &row in x.keys_slice() {
+                let mark = marks.get_mut(row.slot()).ok_or(missing)?;
+                if *mark != generation {
+                    *mark = generation;
+                    bfs.push(row);
+                    if let Some(&eta_slot) = by_pivot.get(row.slot())
+                        && eta_slot != Links::NONE
+                    {
+                        found.push(eta_slot);
+                    }
                 }
             }
+            let mut head = 0_usize;
+            while let Some(&row) = bfs.get(head) {
+                head += 1;
+                let Some(containing) = self.links.containing(row) else {
+                    bfs.clear();
+                    return Err(missing);
+                };
+                searched = searched.saturating_add(1 + containing.len() as u64);
+                for &(eta, pivot) in containing {
+                    let mark = marks.get_mut(pivot.slot()).ok_or(missing)?;
+                    if *mark != generation {
+                        *mark = generation;
+                        bfs.push(pivot);
+                        found.push(Lower::place(eta));
+                    }
+                }
+            }
+            bfs.clear();
         }
         self.reach
             .sort(reach::Direction::Backward, self.etas.count())?;
@@ -274,40 +336,79 @@ impl Lower {
         let mut overflow_slot = None;
         {
             let (x_values, x_member, x_index) = x.sparse_parts_mut();
-            while let Some(slot) = queue.pop_backward() {
-                let (pivot, rows, multipliers) = self
-                    .etas
-                    .eta_slices(slot::Eta::from_slot(slot))
-                    .ok_or(missing)?;
-                let mut sum = 0.0;
-                for (&row, &multiplier) in rows.iter().zip(multipliers) {
-                    if let Some(&v) = x_values.get(row.slot()) {
-                        sum += multiplier * v;
+            if queue.is_flat() {
+                while let Some(slot) = queue.pop_backward_flat() {
+                    let (pivot, rows, multipliers) = self
+                        .etas
+                        .eta_slices(slot::Eta::from_slot(slot))
+                        .ok_or(missing)?;
+                    let mut sum = 0.0;
+                    for (&row, &multiplier) in rows.iter().zip(multipliers) {
+                        if let Some(&v) = x_values.get(row.slot()) {
+                            sum += multiplier * v;
+                        }
+                    }
+                    touched += 1 + rows.len() as u64;
+                    if sum == 0.0 {
+                        continue;
+                    }
+                    let pivot_slot = pivot.slot();
+                    let added = x_member.insert(u32::try_from(pivot_slot).unwrap_or(u32::MAX));
+                    if added {
+                        x_index.push(pivot);
+                    }
+                    *x_values.get_mut(pivot_slot).ok_or(missing)? += -sum;
+                    if !added {
+                        continue;
+                    }
+                    let containing = self.links.containing(pivot).ok_or(missing)?;
+                    let more = containing.len() as u64;
+                    if links.saturating_add(more) > swept {
+                        overflow_slot = Some(slot);
+                        break;
+                    }
+                    links = links.saturating_add(more);
+                    for &(eta, _) in containing {
+                        let eta_slot = u32::try_from(eta.slot()).map_err(|_| missing)?;
+                        queue.insert_backward_flat(eta_slot)?;
                     }
                 }
-                touched += 1 + rows.len() as u64;
-                if sum == 0.0 {
-                    continue;
-                }
-                let pivot_slot = pivot.slot();
-                let added = x_member.insert(u32::try_from(pivot_slot).unwrap_or(u32::MAX));
-                if added {
-                    x_index.push(pivot);
-                }
-                *x_values.get_mut(pivot_slot).ok_or(missing)? += -sum;
-                if !added {
-                    continue;
-                }
-                let containing = self.links.containing(pivot).ok_or(missing)?;
-                let more = containing.len() as u64;
-                if links.saturating_add(more) > swept {
-                    overflow_slot = Some(slot);
-                    break;
-                }
-                links = links.saturating_add(more);
-                for &(eta, _) in containing {
-                    let eta_slot = u32::try_from(eta.slot()).map_err(|_| missing)?;
-                    queue.insert_backward(eta_slot)?;
+            } else {
+                while let Some(slot) = queue.pop_backward() {
+                    let (pivot, rows, multipliers) = self
+                        .etas
+                        .eta_slices(slot::Eta::from_slot(slot))
+                        .ok_or(missing)?;
+                    let mut sum = 0.0;
+                    for (&row, &multiplier) in rows.iter().zip(multipliers) {
+                        if let Some(&v) = x_values.get(row.slot()) {
+                            sum += multiplier * v;
+                        }
+                    }
+                    touched += 1 + rows.len() as u64;
+                    if sum == 0.0 {
+                        continue;
+                    }
+                    let pivot_slot = pivot.slot();
+                    let added = x_member.insert(u32::try_from(pivot_slot).unwrap_or(u32::MAX));
+                    if added {
+                        x_index.push(pivot);
+                    }
+                    *x_values.get_mut(pivot_slot).ok_or(missing)? += -sum;
+                    if !added {
+                        continue;
+                    }
+                    let containing = self.links.containing(pivot).ok_or(missing)?;
+                    let more = containing.len() as u64;
+                    if links.saturating_add(more) > swept {
+                        overflow_slot = Some(slot);
+                        break;
+                    }
+                    links = links.saturating_add(more);
+                    for &(eta, _) in containing {
+                        let eta_slot = u32::try_from(eta.slot()).map_err(|_| missing)?;
+                        queue.insert_backward(eta_slot)?;
+                    }
                 }
             }
         }
@@ -412,6 +513,11 @@ impl Links {
     fn pivoted(&self, row: slot::Row) -> Option<slot::Eta> {
         let slot = *self.by_pivot.get(row)?;
         (slot != Links::NONE).then(|| slot::Eta::from_slot(slot))
+    }
+
+    #[inline]
+    fn by_pivot_slice(&self) -> &[u32] {
+        self.by_pivot.values()
     }
 
     // The `(eta, pivot_row)` pairs with an entry in the row, in creation order.

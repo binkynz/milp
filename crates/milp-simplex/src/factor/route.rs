@@ -11,7 +11,7 @@
 //!   how to exploit it. Computational Optimization and Applications 32(3):259-283.
 
 use crate::crossover;
-use crate::index::{self, Key as _};
+use crate::index;
 use crate::sparse::{bitmap, scattered};
 use crate::{policy, session, slot};
 
@@ -622,61 +622,26 @@ impl Reach {
         self.bfs_head = 0;
     }
 
-    // Marks `row` in the current exploration without enqueuing; false if already marked.
+    // Begins an exploration and exposes disjoint mutable borrows of marks, generation, BFS
+    // queue, and discovered places so callers can hoist them out of tight graph-traversal loops.
     #[inline]
-    pub(crate) fn mark_row(&mut self, row: slot::Row) -> Result<bool, session::InvariantError> {
-        let mark = self
-            .mark
-            .get_mut(row)
-            .ok_or(session::InvariantError { at: "reach::visit" })?;
-        if *mark == self.generation {
-            return Ok(false);
-        }
-        *mark = self.generation;
-        Ok(true)
+    pub(crate) fn explore_parts_mut(
+        &mut self,
+    ) -> (&mut [u32], u32, &mut Vec<slot::Row>, &mut Vec<u32>) {
+        self.start_explore();
+        (
+            self.mark.values_mut(),
+            self.generation,
+            &mut self.bfs,
+            &mut self.found,
+        )
     }
 
-    // Marks `row` in the current exploration and enqueues it if not yet seen.
-    #[inline]
-    pub(crate) fn try_mark(&mut self, row: slot::Row) -> Result<bool, session::InvariantError> {
-        if !self.mark_row(row)? {
-            return Ok(false);
-        }
-        self.bfs.push(row);
-        Ok(true)
-    }
-
-    // Enqueues a raw slot key into the breadth-first queue.
-    #[inline]
-    pub(crate) fn push_bfs_slot(&mut self, slot: usize) {
-        self.bfs.push(slot::Row::from_slot(
-            u32::try_from(slot).unwrap_or(u32::MAX),
-        ));
-    }
-
-    // Records a reached factor-order slot for the row just marked.
+    // Records a reached factor-order slot for tests.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn record_place(&mut self, place: u32) {
         self.found.push(place);
-    }
-
-    // Next row to expand in the breadth-first exploration.
-    #[inline]
-    pub(crate) fn pop_row(&mut self) -> Option<slot::Row> {
-        let Some(&row) = self.bfs.get(self.bfs_head) else {
-            self.bfs.clear();
-            self.bfs_head = 0;
-            return None;
-        };
-        self.bfs_head += 1;
-        Some(row)
-    }
-
-    // Next raw slot key from the breadth-first queue.
-    #[inline]
-    pub(crate) fn pop_bfs_slot(&mut self) -> Option<u32> {
-        self.pop_row()
-            .map(|row| u32::try_from(row.slot()).unwrap_or(u32::MAX))
     }
 
     // Returns the rows and edges visited. `neighbour(row, i)` is the row's i-th successor, None

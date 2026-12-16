@@ -167,6 +167,7 @@ impl Upper {
                 y.set_lost();
                 let y_values = y.values_mut();
                 let mut dense_count = 0_usize;
+                let cols = self.entries.columns_view();
                 for &pivot in self.order.dense_slice().iter().rev() {
                     if pivot.is_hole() {
                         continue;
@@ -188,7 +189,7 @@ impl Upper {
                         dense_count += 1;
                     }
                     let neg_solved = -solved;
-                    let (rows, values) = self.entries.column(pivot.position).ok_or(missing)?;
+                    let (rows, values) = cols.line(pivot.position.slot()).ok_or(missing)?;
                     touched += 1 + rows.len() as u64;
                     for (&above, &entry) in rows.iter().zip(values) {
                         if let Some(dst) = y_values.get_mut(above.slot()) {
@@ -210,6 +211,8 @@ impl Upper {
             }
             route::Route::Walk => {
                 queue.open(self.order.ranks(), route::Direction::Backward);
+                let cols = self.entries.columns_view();
+                let seq = self.order.sequence_slice();
                 let order_ranks = self.order.rank_slice();
                 for &row in y.keys_slice() {
                     let rank = *order_ranks.get(row.slot()).ok_or(missing)?;
@@ -222,7 +225,8 @@ impl Upper {
                 let (x_values, x_index) = x.listed_parts_mut();
                 if queue.is_flat() {
                     while let Some(rank) = queue.pop_backward_flat() {
-                        let Some(pivot) = self.order.at(rank) else {
+                        let Some(pivot) = seq.get(rank as usize).copied().filter(|p| !p.is_hole())
+                        else {
                             return Err(missing);
                         };
                         let Some(y_slot) = y_bounded.get_mut(pivot.row.slot()) else {
@@ -242,7 +246,7 @@ impl Upper {
                             x_index.push(pivot.position);
                         }
                         let neg_solved = -solved;
-                        let Some((rows, values)) = self.entries.column(pivot.position) else {
+                        let Some((rows, values)) = cols.line(pivot.position.slot()) else {
                             return Err(missing);
                         };
                         touched += 1 + rows.len() as u64;
@@ -263,7 +267,8 @@ impl Upper {
                     }
                 } else {
                     while let Some(rank) = queue.pop_backward() {
-                        let Some(pivot) = self.order.at(rank) else {
+                        let Some(pivot) = seq.get(rank as usize).copied().filter(|p| !p.is_hole())
+                        else {
                             return Err(missing);
                         };
                         let Some(y_slot) = y_bounded.get_mut(pivot.row.slot()) else {
@@ -283,7 +288,7 @@ impl Upper {
                             x_index.push(pivot.position);
                         }
                         let neg_solved = -solved;
-                        let Some((rows, values)) = self.entries.column(pivot.position) else {
+                        let Some((rows, values)) = cols.line(pivot.position.slot()) else {
                             return Err(missing);
                         };
                         touched += 1 + rows.len() as u64;
@@ -309,39 +314,56 @@ impl Upper {
         }
 
         let by_row = self.pivots.by_row_slice();
-        self.reach.start_explore();
-        for &row in y.keys_slice() {
-            if self.reach.mark_row(row)? {
-                let &(position, rank) = by_row.get(row.slot()).ok_or(missing)?;
-                self.reach.push_bfs_slot(position.slot());
-                self.reach.record_place(rank);
-            }
-        }
-        let mut visited: u64 = 0;
-        while let Some(pos_slot) = self.reach.pop_bfs_slot() {
-            let Some(rows) = self
-                .entries
-                .column_keys(slot::Position::from_slot(pos_slot))
-            else {
-                return Err(missing);
-            };
-            visited = visited.saturating_add(1 + rows.len() as u64);
-            for &above in rows {
-                if self.reach.mark_row(above)?
-                    && let Some(&(next_pos, rank)) = by_row.get(above.slot())
-                {
-                    self.reach.push_bfs_slot(next_pos.slot());
-                    self.reach.record_place(rank);
+        let cols = self.entries.columns_view();
+        {
+            let (marks, generation, bfs, found) = self.reach.explore_parts_mut();
+            let limit = marks.len().min(by_row.len());
+            let marks = marks.get_mut(..limit).ok_or(missing)?;
+            let by_row = by_row.get(..limit).ok_or(missing)?;
+            for &row in y.keys_slice() {
+                let slot = row.slot();
+                let mark = marks.get_mut(slot).ok_or(missing)?;
+                if *mark != generation {
+                    *mark = generation;
+                    let &(position, rank) = by_row.get(slot).ok_or(missing)?;
+                    bfs.push(slot::Row::from_slot(
+                        u32::try_from(position.slot()).unwrap_or(u32::MAX),
+                    ));
+                    found.push(rank);
                 }
             }
+            let mut visited: u64 = 0;
+            let mut head = 0_usize;
+            while let Some(&node) = bfs.get(head) {
+                head += 1;
+                let Some(rows) = cols.keys(node.slot()) else {
+                    bfs.clear();
+                    return Err(missing);
+                };
+                visited = visited.saturating_add(1 + rows.len() as u64);
+                for &above in rows {
+                    let slot = above.slot();
+                    let mark = marks.get_mut(slot).ok_or(missing)?;
+                    if *mark != generation {
+                        *mark = generation;
+                        let &(next_pos, rank) = by_row.get(slot).ok_or(missing)?;
+                        bfs.push(slot::Row::from_slot(
+                            u32::try_from(next_pos.slot()).unwrap_or(u32::MAX),
+                        ));
+                        found.push(rank);
+                    }
+                }
+            }
+            bfs.clear();
+            touched += visited;
         }
-        touched += visited;
         self.reach
             .sort(route::Direction::Backward, self.order.ranks())?;
+        let seq = self.order.sequence_slice();
         let y_values = y.values_mut();
         let (x_values, x_index) = x.listed_parts_mut();
         for rank in self.reach.places() {
-            let Some(pivot) = self.order.at(rank) else {
+            let Some(pivot) = seq.get(rank as usize).copied().filter(|p| !p.is_hole()) else {
                 return Err(missing);
             };
             let Some(y_slot) = y_values.get_mut(pivot.row.slot()) else {
@@ -361,7 +383,7 @@ impl Upper {
                 x_index.push(pivot.position);
             }
             let neg_solved = -solved;
-            let Some((rows, values)) = self.entries.column(pivot.position) else {
+            let Some((rows, values)) = cols.line(pivot.position.slot()) else {
                 return Err(missing);
             };
             touched += 1 + rows.len() as u64;
@@ -394,6 +416,7 @@ impl Upper {
                 w.set_lost();
                 let w_values = w.values_mut();
                 let mut dense_count = 0_usize;
+                let rows_view = self.entries.rows_view();
                 for &pivot in self.order.dense_slice() {
                     if pivot.is_hole() {
                         continue;
@@ -415,7 +438,7 @@ impl Upper {
                         dense_count += 1;
                     }
                     let neg_solved = -solved;
-                    let (positions, values) = self.entries.row(pivot.row).ok_or(missing)?;
+                    let (positions, values) = rows_view.line(pivot.row.slot()).ok_or(missing)?;
                     touched += 1 + positions.len() as u64;
                     for (&after, &entry) in positions.iter().zip(values) {
                         if let Some(dst) = w_values.get_mut(after.slot()) {
@@ -443,6 +466,8 @@ impl Upper {
             }
             route::Route::Walk => {
                 queue.open(self.order.ranks(), route::Direction::Forward);
+                let rows_view = self.entries.rows_view();
+                let seq = self.order.sequence_slice();
                 let by_pos = self.pivots.by_position_slice();
                 for &position in w.keys_slice() {
                     let &(_, rank) = by_pos.get(position.slot()).ok_or(missing)?;
@@ -455,7 +480,8 @@ impl Upper {
                 let (z_values, z_member, z_index) = z.sparse_parts_mut();
                 if queue.is_flat() {
                     while let Some(rank) = queue.pop_forward_flat() {
-                        let Some(pivot) = self.order.at(rank) else {
+                        let Some(pivot) = seq.get(rank as usize).copied().filter(|p| !p.is_hole())
+                        else {
                             return Err(missing);
                         };
                         let Some(w_slot) = w_bounded.get_mut(pivot.position.slot()) else {
@@ -475,7 +501,7 @@ impl Upper {
                         z_member.insert(u32::try_from(row_slot).unwrap_or(u32::MAX));
                         z_index.push(pivot.row);
                         let neg_solved = -solved;
-                        let Some((positions, values)) = self.entries.row(pivot.row) else {
+                        let Some((positions, values)) = rows_view.line(row_slot) else {
                             return Err(missing);
                         };
                         touched += 1 + positions.len() as u64;
@@ -496,7 +522,8 @@ impl Upper {
                     }
                 } else {
                     while let Some(rank) = queue.pop_forward() {
-                        let Some(pivot) = self.order.at(rank) else {
+                        let Some(pivot) = seq.get(rank as usize).copied().filter(|p| !p.is_hole())
+                        else {
                             return Err(missing);
                         };
                         let Some(w_slot) = w_bounded.get_mut(pivot.position.slot()) else {
@@ -516,7 +543,7 @@ impl Upper {
                         z_member.insert(u32::try_from(row_slot).unwrap_or(u32::MAX));
                         z_index.push(pivot.row);
                         let neg_solved = -solved;
-                        let Some((positions, values)) = self.entries.row(pivot.row) else {
+                        let Some((positions, values)) = rows_view.line(row_slot) else {
                             return Err(missing);
                         };
                         touched += 1 + positions.len() as u64;
@@ -542,31 +569,51 @@ impl Upper {
         }
 
         let by_pos = self.pivots.by_position_slice();
-        self.reach.start_explore();
-        for &position in w.keys_slice() {
-            let &(row, rank) = by_pos.get(position.slot()).ok_or(missing)?;
-            if self.reach.try_mark(row)? {
-                self.reach.record_place(rank);
-            }
-        }
-        let mut visited: u64 = 0;
-        while let Some(row) = self.reach.pop_row() {
-            let positions = self.entries.row_keys(row).ok_or(missing)?;
-            visited = visited.saturating_add(1 + positions.len() as u64);
-            for &after in positions {
-                let &(next_row, rank) = by_pos.get(after.slot()).ok_or(missing)?;
-                if self.reach.try_mark(next_row)? {
-                    self.reach.record_place(rank);
+        let rows_view = self.entries.rows_view();
+        {
+            let (marks, generation, bfs, found) = self.reach.explore_parts_mut();
+            for &position in w.keys_slice() {
+                let &(row, rank) = by_pos.get(position.slot()).ok_or(missing)?;
+                let mark = marks.get_mut(row.slot()).ok_or(missing)?;
+                if *mark != generation {
+                    *mark = generation;
+                    bfs.push(row);
+                    found.push(rank);
                 }
             }
+            let mut visited: u64 = 0;
+            let mut head = 0_usize;
+            while let Some(&row) = bfs.get(head) {
+                head += 1;
+                let Some(positions) = rows_view.keys(row.slot()) else {
+                    bfs.clear();
+                    return Err(missing);
+                };
+                visited = visited.saturating_add(1 + positions.len() as u64);
+                for &after in positions {
+                    let &(next_row, rank) = by_pos.get(after.slot()).ok_or(missing)?;
+                    let mark = marks.get_mut(next_row.slot()).ok_or(missing)?;
+                    if *mark != generation {
+                        *mark = generation;
+                        bfs.push(next_row);
+                        found.push(rank);
+                    }
+                }
+            }
+            bfs.clear();
+            touched += visited;
         }
-        touched += visited;
         self.reach
             .sort(route::Direction::Forward, self.order.ranks())?;
+        let seq = self.order.sequence_slice();
         let w_values = w.values_mut();
         let (z_values, z_member, z_index) = z.sparse_parts_mut();
         for rank in self.reach.places() {
-            let pivot = self.order.at(rank).ok_or(missing)?;
+            let pivot = seq
+                .get(rank as usize)
+                .copied()
+                .filter(|p| !p.is_hole())
+                .ok_or(missing)?;
             let w_slot = w_values.get_mut(pivot.position.slot()).ok_or(missing)?;
             let value = *w_slot;
             if value.to_bits() != 0 {
@@ -582,7 +629,7 @@ impl Upper {
             z_index.push(pivot.row);
             *z_values.get_mut(row_slot).ok_or(missing)? = solved;
             let neg_solved = -solved;
-            let (positions, values) = self.entries.row(pivot.row).ok_or(missing)?;
+            let (positions, values) = rows_view.line(row_slot).ok_or(missing)?;
             touched += 1 + positions.len() as u64;
             for (&after, &entry) in positions.iter().zip(values) {
                 *w_values.get_mut(after.slot()).ok_or(missing)? += entry * neg_solved;
@@ -771,6 +818,7 @@ impl Upper {
         self.order.ensure_dense();
         let y_values = y.values_mut();
         let (x_values, x_index) = x.listed_parts_mut();
+        let cols = self.entries.columns_view();
         for &pivot in self.order.dense_slice().iter().rev() {
             if pivot.is_hole() {
                 continue;
@@ -794,7 +842,7 @@ impl Upper {
                 x_index.push(pivot.position);
             }
             let neg_solved = -solved;
-            let Some((rows, values)) = self.entries.column(pivot.position) else {
+            let Some((rows, values)) = cols.line(pivot.position.slot()) else {
                 return Err(missing);
             };
             touched += 1 + rows.len() as u64;
@@ -817,6 +865,7 @@ impl Upper {
         self.order.ensure_dense();
         let w_values = w.values_mut();
         let (z_values, z_member, z_index) = z.sparse_parts_mut();
+        let rows_view = self.entries.rows_view();
         for &pivot in self.order.dense_slice() {
             if pivot.is_hole() {
                 continue;
@@ -838,7 +887,7 @@ impl Upper {
             z_index.push(pivot.row);
             *z_values.get_mut(row_slot).ok_or(missing)? = solved;
             let neg_solved = -solved;
-            let (positions, values) = self.entries.row(pivot.row).ok_or(missing)?;
+            let (positions, values) = rows_view.line(row_slot).ok_or(missing)?;
             touched += 1 + positions.len() as u64;
             for (&after, &entry) in positions.iter().zip(values) {
                 if let Some(dst) = w_values.get_mut(after.slot()) {

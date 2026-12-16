@@ -133,6 +133,7 @@ impl Wide {
     }
 
     /// Checked addition, returning `None` on signed 384-bit overflow.
+    #[inline]
     pub fn checked_add(self, other: Wide) -> Option<Wide> {
         let mut limbs = [0; 6];
         let mut carry = false;
@@ -149,6 +150,7 @@ impl Wide {
     }
 
     /// Checked negation, returning `None` for `-2^383`.
+    #[inline]
     pub fn checked_neg(self) -> Option<Wide> {
         Wide {
             limbs: self.limbs.map(|limb| !limb),
@@ -157,6 +159,7 @@ impl Wide {
     }
 
     /// Checked subtraction, returning `None` on signed 384-bit overflow.
+    #[inline]
     pub fn checked_sub(self, other: Wide) -> Option<Wide> {
         let mut limbs = [0; 6];
         let mut borrow = false;
@@ -171,12 +174,93 @@ impl Wide {
         (!mixed || diff.is_negative() == self.is_negative()).then_some(diff)
     }
 
+    /// Computes `self + (-1)^negative * magnitude * 2^shift`, returning `None` if either the
+    /// shifted addend reaches `2^383` or the signed 384-bit sum overflows.
+    #[inline]
+    pub fn checked_add_u128_shl_signed(
+        self,
+        magnitude: u128,
+        shift: u32,
+        negative: bool,
+    ) -> Option<Wide> {
+        if magnitude == 0 {
+            return Some(self);
+        }
+        let sig_bits = u128::BITS - magnitude.leading_zeros();
+        if shift.saturating_add(sig_bits) > Wide::BITS - 1 {
+            return None;
+        }
+        let w = (shift / 64) as usize;
+        let r = shift % 64;
+        let lo = magnitude as u64;
+        let hi = (magnitude >> 64) as u64;
+        let (t0, t1, t2) = if r == 0 {
+            (lo, hi, 0)
+        } else {
+            (lo << r, (lo >> (64 - r)) | (hi << r), hi >> (64 - r))
+        };
+        let b_limbs = match w {
+            0 => [t0, t1, t2, 0, 0, 0],
+            1 => [0, t0, t1, t2, 0, 0],
+            2 => [0, 0, t0, t1, t2, 0],
+            3 => [0, 0, 0, t0, t1, t2],
+            4 => [0, 0, 0, 0, t0, t1],
+            _ => [0, 0, 0, 0, 0, t0],
+        };
+        let mut limbs = [0_u64; 6];
+        if negative {
+            let mut borrow = false;
+            for ((out, a), b) in limbs.iter_mut().zip(self.limbs).zip(b_limbs) {
+                let (diff, first) = a.overflowing_sub(b);
+                let (diff, second) = diff.overflowing_sub(u64::from(borrow));
+                *out = diff;
+                borrow = first || second;
+            }
+            let diff = Wide { limbs };
+            (!self.is_negative() || diff.is_negative()).then_some(diff)
+        } else {
+            let mut carry = false;
+            for ((out, a), b) in limbs.iter_mut().zip(self.limbs).zip(b_limbs) {
+                let (sum, first) = a.overflowing_add(b);
+                let (sum, second) = sum.overflowing_add(u64::from(carry));
+                *out = sum;
+                carry = first || second;
+            }
+            let sum = Wide { limbs };
+            (self.is_negative() || !sum.is_negative()).then_some(sum)
+        }
+    }
+
     /// Checked multiplication by an `i128` scalar, returning `None` on overflow.
+    #[inline]
     pub fn checked_mul_i128(self, factor: i128) -> Option<Wide> {
+        if factor == 0 {
+            return Some(Wide::ZERO);
+        }
+        if factor == 1 {
+            return (self.limbs != [0, 0, 0, 0, 0, 1_u64 << 63]).then_some(self);
+        }
+        if factor == -1 {
+            return self.checked_neg();
+        }
         let negative = self.is_negative() != (factor < 0);
         let magnitude = self.magnitude();
-        let factor = factor.unsigned_abs();
-        let factor = [factor as u64, (factor >> 64) as u64];
+        let factor_abs = factor.unsigned_abs();
+        if (factor_abs >> 64) == 0 {
+            let d = u128::from(factor_abs as u64);
+            let mut out = [0_u64; 6];
+            let mut carry = 0_u128;
+            for (dst, &limb) in out.iter_mut().zip(magnitude.iter()) {
+                let prod = u128::from(limb) * d + carry;
+                *dst = prod as u64;
+                carry = prod >> 64;
+            }
+            if carry != 0 {
+                return None;
+            }
+            return Wide::signed(out, negative);
+        }
+        let factor = [factor_abs as u64, (factor_abs >> 64) as u64];
         let used = magnitude
             .iter()
             .rposition(|&limb| limb != 0)

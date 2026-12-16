@@ -199,6 +199,33 @@ pub(crate) struct Paired<I, K, V> {
     reserved: usize,
 }
 
+// Borrowed slice view over a `Paired` arena for tight loops to hoist slice pointers out of
+// inner loops without re-chasing fields on `&Entries` or `&Upper`.
+#[derive(Clone, Copy)]
+pub(crate) struct LineView<'a, K, V> {
+    spans: &'a [Span],
+    keys: &'a [K],
+    values: &'a [V],
+}
+
+impl<'a, K, V> LineView<'a, K, V> {
+    #[inline]
+    pub(crate) fn line(&self, slot: usize) -> Option<(&'a [K], &'a [V])> {
+        let span = self.spans.get(slot)?;
+        let begin = span.start as usize;
+        let end = begin + span.length as usize;
+        Some((self.keys.get(begin..end)?, self.values.get(begin..end)?))
+    }
+
+    #[inline]
+    pub(crate) fn keys(&self, slot: usize) -> Option<&'a [K]> {
+        let span = self.spans.get(slot)?;
+        let begin = span.start as usize;
+        let end = begin + span.length as usize;
+        self.keys.get(begin..end)
+    }
+}
+
 impl<I: index::Key, K: Copy, V: Copy> Paired<I, K, V> {
     pub(crate) fn new() -> Paired<I, K, V> {
         Paired {
@@ -210,6 +237,15 @@ impl<I: index::Key, K: Copy, V: Copy> Paired<I, K, V> {
             scratch_values: Vec::new(),
             scratch_twins: Vec::new(),
             reserved: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn view(&self) -> LineView<'_, K, V> {
+        LineView {
+            spans: self.spans.values(),
+            keys: &self.keys,
+            values: &self.values,
         }
     }
 

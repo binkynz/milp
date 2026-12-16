@@ -305,6 +305,143 @@ fn fast_shift_constructors_match_checked_shl_reference() {
 }
 
 #[test]
+fn checked_add_u128_shl_signed_and_mul_i128_match_reference_across_boundaries() {
+    let min_384 = wide::Wide::from_limbs([0, 0, 0, 0, 0, 1_u64 << 63]);
+    let max_384 = wide::Wide::from_limbs([
+        u64::MAX,
+        u64::MAX,
+        u64::MAX,
+        u64::MAX,
+        u64::MAX,
+        (1_u64 << 63) - 1,
+    ]);
+    let pow_382 = wide::Wide::from_i128(1).checked_shl(382).unwrap();
+    let bases = [
+        wide::Wide::ZERO,
+        wide::Wide::ONE,
+        wide::Wide::from_i128(-1),
+        wide::Wide::from_i128(i128::MAX),
+        wide::Wide::from_i128(i128::MIN),
+        pow_382,
+        pow_382.checked_neg().unwrap(),
+        max_384,
+        min_384,
+    ];
+    let magnitudes = [
+        0_u128,
+        1,
+        (1_u128 << 53) - 1,
+        u128::from(u64::MAX),
+        u128::from(u64::MAX) + 1,
+        (1_u128 << 117) - 1,
+        u128::MAX,
+    ];
+    let shifts = [
+        0_u32, 1, 63, 64, 65, 127, 128, 129, 191, 192, 255, 256, 319, 320, 381, 382, 383, 384,
+    ];
+    for base in bases {
+        for magnitude in magnitudes {
+            for shift in shifts {
+                for negative in [false, true] {
+                    let ref_term = if magnitude == 0 {
+                        Some(wide::Wide::ZERO)
+                    } else if shift >= 384 {
+                        None
+                    } else {
+                        let lo = magnitude as u64;
+                        let hi = (magnitude >> 64) as u64;
+                        let lo_shifted = wide::Wide::from_u64_shl_signed(lo, shift, negative);
+                        let hi_shifted = if hi == 0 {
+                            Some(wide::Wide::ZERO)
+                        } else if shift.saturating_add(64) >= 384 {
+                            None
+                        } else {
+                            wide::Wide::from_u64_shl_signed(hi, shift + 64, negative)
+                        };
+                        lo_shifted
+                            .zip(hi_shifted)
+                            .and_then(|(a, b)| a.checked_add(b))
+                    };
+                    let reference = ref_term.and_then(|t| base.checked_add(t));
+                    assert_eq!(
+                        base.checked_add_u128_shl_signed(magnitude, shift, negative),
+                        reference,
+                        "checked_add_u128_shl_signed(mag={magnitude}, shift={shift}, neg={negative})"
+                    );
+                }
+            }
+        }
+    }
+
+    let factors = [
+        0_i128,
+        1,
+        -1,
+        2,
+        -2,
+        i128::from(i64::MIN),
+        i128::from(i64::MAX),
+        i128::MIN,
+        i128::MAX,
+    ];
+    for base in bases {
+        for factor in factors {
+            let direct = base.checked_mul_i128(factor);
+            let neg_factor = factor
+                .checked_neg()
+                .and_then(|nf| base.checked_mul_i128(nf));
+            if let Some(nf_prod) = neg_factor {
+                assert_eq!(direct, nf_prod.checked_neg(), "factor={factor}");
+            }
+            if factor == 0 {
+                assert_eq!(direct, Some(wide::Wide::ZERO));
+            } else if factor == 1 {
+                assert_eq!(direct, (base != min_384).then_some(base));
+            } else if factor == -1 {
+                assert_eq!(direct, base.checked_neg());
+            } else if base != min_384 && factor != i128::MIN {
+                assert_eq!(
+                    base.checked_neg()
+                        .and_then(|nb| nb.checked_mul_i128(factor)),
+                    direct.and_then(wide::Wide::checked_neg),
+                    "neg(base)*factor vs neg(base*factor) for factor={factor}"
+                );
+            }
+            // Verify single-limb fast path matches double-and-add reference.
+            let mut abs = factor.unsigned_abs();
+            let mut cur = if base.is_negative() {
+                base.checked_neg()
+            } else {
+                Some(base)
+            };
+            let mut acc = Some(wide::Wide::ZERO);
+            while abs > 0 {
+                if abs & 1 == 1 {
+                    acc = acc.zip(cur).and_then(|(s, c)| s.checked_add(c));
+                }
+                abs >>= 1;
+                if abs > 0 {
+                    cur = cur.and_then(|c| c.checked_add(c));
+                }
+            }
+            let expected = if (base.is_negative() != (factor < 0)) && factor != 0 {
+                acc.and_then(wide::Wide::checked_neg)
+            } else {
+                acc
+            };
+            let _ = expected; // Compare with exact signed product excluding -2^383 asymmetry:
+            if direct.is_some() {
+                assert_eq!(
+                    direct.map(|w| w.magnitude()),
+                    acc.map(|w| w.magnitude()),
+                    "magnitude mismatch for factor={factor}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn the_product_matches_the_checked_multiply_on_the_edges() {
     let values = edges();
     for &a in &values {

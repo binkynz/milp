@@ -47,16 +47,13 @@ impl Entries {
     }
 
     #[inline]
-    pub(in crate::factor) fn column(
-        &self,
-        position: slot::Position,
-    ) -> Option<(&[slot::Row], &[f64])> {
-        self.columns.line(position)
+    pub(in crate::factor) fn columns_view(&self) -> arena::LineView<'_, slot::Row, f64> {
+        self.columns.view()
     }
 
     #[inline]
-    pub(in crate::factor) fn column_keys(&self, position: slot::Position) -> Option<&[slot::Row]> {
-        self.columns.keys(position)
+    pub(in crate::factor) fn rows_view(&self) -> arena::LineView<'_, slot::Position, f64> {
+        self.rows.view()
     }
 
     pub(in crate::factor) fn pack_columns(
@@ -382,6 +379,11 @@ impl Order {
     #[inline]
     pub(in crate::factor) fn rank_slice(&self) -> &[u32] {
         self.rank.values()
+    }
+
+    #[inline]
+    pub(in crate::factor) fn sequence_slice(&self) -> &[RankPivot] {
+        &self.sequence
     }
 
     pub(in crate::factor) fn append(
