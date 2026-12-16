@@ -807,7 +807,7 @@ impl FrontierQueue {
         let pressure = self.queue_pressure();
         // Wide open gaps and absent incumbents explore deeply via plunging; narrowing gaps and
         // sustained dual-bound stalls progressively tighten back toward best-bound selection.
-        let base_tol = 0.40 + 0.50 * gap;
+        let base_tol = 0.08 + 0.82 * gap;
         let stall_tighten = 1.0 - 0.35 * stall * (1.0 - gap);
         let tightened = base_tol * stall_tighten;
         (tightened + (1.0 - tightened) * 0.85 * pressure).clamp(0.05, 0.98)
@@ -953,8 +953,27 @@ impl FrontierQueue {
         }
     }
 
+    fn best_bound_dip_period(&self) -> u64 {
+        if self.incumbent_state == IncumbentState::Absent {
+            return 4;
+        }
+        let gap = self.gap_fraction();
+        let stall = self.stall_factor();
+        let raw = 3.0 * gap * (1.0 - 0.5 * stall);
+        if !raw.is_finite() || raw >= 2.5 {
+            4
+        } else if raw >= 1.5 {
+            3
+        } else if raw >= 0.5 {
+            2
+        } else {
+            1
+        }
+    }
+
     fn pick_best_open(&self, reason: OpenPickReason) -> Option<space_node::NodeId> {
-        if self.dip_count.saturating_add(1).is_multiple_of(4) {
+        let dip_period = self.best_bound_dip_period();
+        if self.dip_count.saturating_add(1).is_multiple_of(dip_period) {
             return self.by_lower.first().map(|k| k.id);
         }
 
@@ -1820,5 +1839,58 @@ mod tests {
             assert_eq!(Some(q_pre.len()), usize::try_from(plunge_depth).ok());
             assert_eq!(q_pre.pop_next().expect("restart").id.sequence(), 2);
         }
+    }
+
+    #[test]
+    fn plunge_tolerance_and_best_bound_dip_tighten_continuously_as_gap_closes() {
+        let pol = policy::NodeSelectionPolicy::default();
+        let mut q = store::FrontierQueue::new(pol);
+        assert_eq!(q.best_bound_dip_period(), 4);
+
+        let mut prev_tol = f64::INFINITY;
+        let mut prev_period = 4_u64;
+        for best_lb in [0.0_f64, 50.0, 90.0, 99.0, 99.9] {
+            q.sync_selection_context(store::SelectionContext {
+                incumbent_obj: Some(100.0),
+                best_dual_bound: Some(best_lb),
+                nodes_processed: 100,
+                dual_stall_epochs: 0,
+            });
+            let tol = q.plunge_bound_tolerance();
+            let period = q.best_bound_dip_period();
+            assert!(tol <= prev_tol + 1e-12, "tol must tighten on lb={best_lb}");
+            assert!(
+                period <= prev_period,
+                "dip period must decrease monotonically on lb={best_lb}"
+            );
+            prev_tol = tol;
+            prev_period = period;
+            if best_lb >= 99.0 {
+                assert!(
+                    tol < 0.15,
+                    "tight-gap plunge tolerance must drop below 0.15 (lb={best_lb}, tol={tol})"
+                );
+                assert_eq!(
+                    period, 1,
+                    "tight-gap dip period must tighten to 1 (lb={best_lb})"
+                );
+            }
+        }
+
+        // Stall reduces dip period smoothly at moderate gaps too.
+        q.sync_selection_context(store::SelectionContext {
+            incumbent_obj: Some(100.0),
+            best_dual_bound: Some(40.0),
+            nodes_processed: 100,
+            dual_stall_epochs: 0,
+        });
+        let p_unstalled = q.best_bound_dip_period();
+        q.sync_selection_context(store::SelectionContext {
+            incumbent_obj: Some(100.0),
+            best_dual_bound: Some(40.0),
+            nodes_processed: 100,
+            dual_stall_epochs: 20,
+        });
+        assert!(q.best_bound_dip_period() <= p_unstalled);
     }
 }

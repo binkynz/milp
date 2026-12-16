@@ -15,6 +15,9 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Changed
 
+- **Gap-responsive post-incumbent plunge tolerance and adaptive best-bound dip cadence (`milp-mip`):**
+  - Tightened `FrontierQueue::plunge_bound_tolerance` in `branch::store` from `0.40 + 0.50 * gap` to `0.08 + 0.82 * gap` so tight-gap post-incumbent subtrees track close to the dual frontier while preserving wide-gap / absent-incumbent plunging (`0.90`).
+  - Replaced the fixed modulo-4 best-lower dip period in `FrontierQueue::pick_best_open` with `FrontierQueue::best_bound_dip_period`, scaling continuously with `(gap, stall_factor)` from `4` (absent or wide-gap) down to `1` on narrow-gap dual closure.
 - **Feasibility pump primal-basis preservation, objective normalization, cycle escape, and zero-objective sub-MIP search (`milp-mip`):**
   - Preserved primal simplex method (`Method::Primal` + `WarmMethod::Strict`) across consecutive feasibility-pump projection LP re-solves in `heur::pump_lp::ProjectionLp`, dropping temporarily to `Method::Auto` on column fixings and restoring `Method::Primal` on optimality while threading LP cost hints into `proj_work_wu`.
   - Updated `heur::pump` with Euclidean $\sqrt{n_I}$ objective normalization (immediate pure-$L_1$ projection when the objective is zero), smooth $0.9\times$ geometric $\alpha$ decay, frame-proportional stall patience, quadratic bimodal randomized rounding on stall/cycle iterations, and escalated cycle perturbations culminating in stochastic shift restarts.
