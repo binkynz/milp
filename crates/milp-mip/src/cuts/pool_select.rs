@@ -8,9 +8,10 @@
 //!   Programming 112(1):3-44.
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use milp_core::problem::{self, column, objective};
+use milp_core::row_origin;
 
 use crate::cuts::{cut, exact, pool, separate, settings};
 
@@ -24,6 +25,52 @@ const NEAR_BEST_COSINE_BONUS: f64 = 0.05;
 const NEAR_BEST_COSINE_CAP: f64 = 0.95;
 const MIN_COSINE_THRESHOLD: f64 = 0.10;
 const MAX_COSINE_THRESHOLD: f64 = 0.99;
+const ACTIVE_CUT_NNZ_SOFT_MULT: usize = 8;
+const ACTIVE_CUT_NNZ_SOFT_FLOOR: usize = 1_000_000;
+const ACTIVE_CUT_NNZ_HARD_MULT: usize = 10;
+const ACTIVE_CUT_NNZ_HARD_FLOOR: usize = 5_000_000;
+const POOL_NNZ_CAP_MULT: usize = 2;
+const POOL_NNZ_CAP_FLOOR: usize = 100_000;
+const SOFT_CAP_ESCALATED_ORTHO: f64 = 0.66;
+const SOFT_CAP_ORTHO_MULTIPLIER: f64 = 50.0;
+const SOFT_CAP_DIVERSITY_TIE_WEIGHT: f64 = 1e-6;
+
+/// Returns the affine+floor soft active LP cut nonzero limit (`8 * orig_nnz + 1_000_000`).
+#[must_use]
+pub const fn active_cut_nnz_soft_cap(orig_nnz: usize) -> usize {
+    orig_nnz
+        .saturating_mul(ACTIVE_CUT_NNZ_SOFT_MULT)
+        .saturating_add(ACTIVE_CUT_NNZ_SOFT_FLOOR)
+}
+
+/// Returns the affine+floor hard active LP cut nonzero limit (`10 * orig_nnz + 5_000_000`).
+#[must_use]
+pub const fn active_cut_nnz_hard_cap(orig_nnz: usize) -> usize {
+    orig_nnz
+        .saturating_mul(ACTIVE_CUT_NNZ_HARD_MULT)
+        .saturating_add(ACTIVE_CUT_NNZ_HARD_FLOOR)
+}
+
+/// Returns the deterministic cut-pool nonzero cap (`2 * orig_nnz + 100_000`).
+#[must_use]
+pub const fn pool_nnz_cap(orig_nnz: usize) -> usize {
+    orig_nnz
+        .saturating_mul(POOL_NNZ_CAP_MULT)
+        .saturating_add(POOL_NNZ_CAP_FLOOR)
+}
+
+/// Scope controlling whether [`pool::CutPool`] deduplication rejects candidates matching
+/// [`pool::PoolEntryState::Dormant`] entries or only [`pool::PoolEntryState::ActiveInLp`] entries.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PoolDedupScope {
+    /// Reject candidates present or dominated anywhere in `cut_pool`.
+    #[default]
+    AllEntries,
+    /// Reject only candidates already [`pool::PoolEntryState::ActiveInLp`] (or strictly weaker than
+    /// a `Dormant` entry), allowing equal dormant cuts to re-compete when re-separated.
+    ActiveOnly,
+}
 
 /// Scored cut candidate paired with effective efficacy and canonical tie-breaker index.
 #[non_exhaustive]
@@ -31,6 +78,10 @@ const MAX_COSINE_THRESHOLD: f64 = 0.99;
 pub struct SelectedCuts {
     /// Accepted cuts ordered by selection priority.
     pub accepted: Vec<cut::Cut>,
+    /// Valid cuts not admitted into `accepted` due to orthogonality or per-round LP budgets.
+    pub unselected_valid: Vec<cut::Cut>,
+    /// Superseded dormant pool slots tightened in place by newly separated cuts.
+    pub replaced_pool_refs: Vec<(row_origin::RowRef, cut::Cut)>,
     /// Total nonzeros consumed across accepted cuts.
     pub total_nnz: usize,
     /// Number of candidate cuts filtered out by efficacy, orthogonality, dynamism, or budgets.
@@ -63,6 +114,16 @@ pub struct SelectionRequest<'a> {
     pub cut_pool: Option<&'a pool::CutPool>,
     /// Optional active lexicographic objective level for objective-parallelism scoring.
     pub level: Option<objective::LevelId>,
+    /// Baseline problem nonzero count for affine active-cut NNZ guarding.
+    pub orig_nnz: usize,
+    /// Current total nonzeros across active LP dynamic cuts.
+    pub active_lp_nnz: usize,
+    /// Soft active LP cut NNZ limit engaging escalated orthogonality re-culling.
+    pub active_nnz_soft_cap: usize,
+    /// Hard active LP cut NNZ limit blocking additional LP cut insertions.
+    pub active_nnz_hard_cap: usize,
+    /// Scope controlling whether dormant pool entries suppress re-separated candidates.
+    pub pool_dedup_scope: PoolDedupScope,
 }
 
 impl<'a> SelectionRequest<'a> {
@@ -88,7 +149,31 @@ impl<'a> SelectionRequest<'a> {
             active_cuts: &[],
             cut_pool: None,
             level: None,
+            orig_nnz: 0,
+            active_lp_nnz: 0,
+            active_nnz_soft_cap: usize::MAX,
+            active_nnz_hard_cap: usize::MAX,
+            pool_dedup_scope: PoolDedupScope::AllEntries,
         }
+    }
+
+    /// Configures whether [`pool::PoolEntryState::Dormant`] entries suppress re-separated
+    /// candidates during pool deduplication.
+    #[must_use]
+    pub const fn with_pool_dedup_scope(mut self, scope: PoolDedupScope) -> Self {
+        self.pool_dedup_scope = scope;
+        self
+    }
+
+    /// Attaches baseline problem nonzeros and current active LP cut nonzeros to engage
+    /// continuous affine+floor soft/hard active LP NNZ guarding.
+    #[must_use]
+    pub const fn with_active_lp_footprint(mut self, orig_nnz: usize, active_lp_nnz: usize) -> Self {
+        self.orig_nnz = orig_nnz;
+        self.active_lp_nnz = active_lp_nnz;
+        self.active_nnz_soft_cap = active_cut_nnz_soft_cap(orig_nnz);
+        self.active_nnz_hard_cap = active_cut_nnz_hard_cap(orig_nnz);
+        self
     }
 
     /// Attaches active LP cuts for deduplication and cross-round orthogonality filtering.
@@ -129,6 +214,8 @@ pub fn select_cuts(req: &SelectionRequest<'_>, candidates: Vec<cut::Cut>) -> Sel
     if cuts_budget == 0 || nnz_budget == 0 || candidates.is_empty() {
         return SelectedCuts {
             accepted: Vec::new(),
+            unselected_valid: Vec::new(),
+            replaced_pool_refs: Vec::new(),
             total_nnz: 0,
             rejected_count: candidates.len(),
             work_ops: 0,
@@ -151,15 +238,6 @@ pub fn select_cuts(req: &SelectionRequest<'_>, candidates: Vec<cut::Cut>) -> Sel
 
     let mut work_ops = 0_u64;
     let mut existing_by_digest: BTreeMap<u64, Vec<&cut::Cut>> = BTreeMap::new();
-    if let Some(cut_pool) = req.cut_pool {
-        work_ops = work_ops.saturating_add(u64::try_from(cut_pool.len()).unwrap_or(0).div_ceil(4));
-        for entry in cut_pool.iter() {
-            existing_by_digest
-                .entry(entry.cut.hash().digest)
-                .or_default()
-                .push(&entry.cut);
-        }
-    }
     work_ops = work_ops.saturating_add(
         u64::try_from(req.active_cuts.len())
             .unwrap_or(0)
@@ -174,16 +252,38 @@ pub fn select_cuts(req: &SelectionRequest<'_>, candidates: Vec<cut::Cut>) -> Sel
         }
     }
 
+    let violated_active_cuts: Vec<&cut::Cut> = req
+        .active_cuts
+        .iter()
+        .filter_map(|active| {
+            let prev = active.cut?;
+            let eff = prev.efficacy(point);
+
+            (eff.is_finite() && eff > ACTIVE_CUT_VIOL_TOL).then_some(prev)
+        })
+        .collect();
+    let soft_pressure = req.active_lp_nnz >= req.active_nnz_soft_cap;
+
     let obj_vec = objective_vector(problem, req.level, &mut work_ops);
-    let mut prepared: Vec<(f64, usize, cut::Cut)> = Vec::with_capacity(candidates.len());
+    let mut prepared: Vec<(f64, usize, cut::Cut, Option<row_origin::RowRef>)> =
+        Vec::with_capacity(candidates.len());
     let mut rejected_count = 0_usize;
 
     for (idx, mut cand) in candidates.into_iter().enumerate() {
         work_ops = work_ops.saturating_add(1);
-        if is_present_or_dominated(&existing_by_digest, &cand, &mut work_ops) {
-            rejected_count = rejected_count.saturating_add(1);
-            continue;
-        }
+        let mut superseded_dormant = match match_existing_or_pool(
+            &existing_by_digest,
+            req.cut_pool,
+            req.pool_dedup_scope,
+            &cand,
+            &mut work_ops,
+        ) {
+            PoolLookup::Dominated => {
+                rejected_count = rejected_count.saturating_add(1);
+                continue;
+            }
+            PoolLookup::Unique { superseded_dormant } => superseded_dormant,
+        };
         if cand.max_abs_coeff() >= tighten_trigger
             && cand.dynamism().is_none_or(|d| d > tighten_dyn_limit)
         {
@@ -204,10 +304,19 @@ pub fn select_cuts(req: &SelectionRequest<'_>, candidates: Vec<cut::Cut>) -> Sel
             {
                 cand = repaired;
             }
-            if is_present_or_dominated(&existing_by_digest, &cand, &mut work_ops) {
-                rejected_count = rejected_count.saturating_add(1);
-                continue;
-            }
+            superseded_dormant = match match_existing_or_pool(
+                &existing_by_digest,
+                req.cut_pool,
+                req.pool_dedup_scope,
+                &cand,
+                &mut work_ops,
+            ) {
+                PoolLookup::Dominated => {
+                    rejected_count = rejected_count.saturating_add(1);
+                    continue;
+                }
+                PoolLookup::Unique { superseded_dormant } => superseded_dormant,
+            };
         }
 
         if cand.dynamism().is_none_or(|d| d > max_dyn) {
@@ -223,11 +332,15 @@ pub fn select_cuts(req: &SelectionRequest<'_>, candidates: Vec<cut::Cut>) -> Sel
         let int_ratio = integer_support_ratio(&cand, problem);
         let obj_par = objective_parallelism(&cand, obj_vec.as_ref(), &mut work_ops);
         let inc_scale = incumbent_clearance_factor(&cand, req.incumbent, &mut work_ops);
-        let score = raw_eff
+        let mut score = raw_eff
             * (1.0 + INTEGRAL_SUPPORT_BONUS * int_ratio + OBJ_PARALLELISM_BONUS * obj_par)
             * inc_scale;
+        if soft_pressure && !violated_active_cuts.is_empty() {
+            let max_cos = max_cosine_against(&cand, &violated_active_cuts, &mut work_ops);
+            score += SOFT_CAP_DIVERSITY_TIE_WEIGHT * (1.0 - max_cos).clamp(0.0, 1.0);
+        }
 
-        prepared.push((score, idx, cand));
+        prepared.push((score, idx, cand, superseded_dormant));
     }
 
     prepared.sort_by(|left, right| {
@@ -240,51 +353,45 @@ pub fn select_cuts(req: &SelectionRequest<'_>, candidates: Vec<cut::Cut>) -> Sel
     });
 
     let mut accepted: Vec<cut::Cut> = Vec::new();
+    let mut unselected_valid: Vec<cut::Cut> = Vec::new();
+    let mut replaced_pool_refs: Vec<(row_origin::RowRef, cut::Cut)> = Vec::new();
+    let mut replaced_seen: BTreeSet<row_origin::RowRef> = BTreeSet::new();
     let mut total_nnz = 0_usize;
-    let best_score = prepared.first().map_or(0.0, |(score, _, _)| *score);
+    let best_score = prepared.first().map_or(0.0, |(score, _, _, _)| *score);
+    let escalated_ortho = (SOFT_CAP_ORTHO_MULTIPLIER * base_ortho)
+        .max(SOFT_CAP_ESCALATED_ORTHO)
+        .clamp(0.0, 0.99);
     let max_sim = (1.0 - base_ortho).clamp(MIN_COSINE_THRESHOLD, MAX_COSINE_THRESHOLD);
+    let escalated_max_sim =
+        (1.0 - escalated_ortho).clamp(MIN_COSINE_THRESHOLD, MAX_COSINE_THRESHOLD);
     let near_best_max_sim = (max_sim + NEAR_BEST_COSINE_BONUS)
         .min(NEAR_BEST_COSINE_CAP)
         .max(max_sim);
-    // Satisfied active cuts from earlier rounds must not block tighter cuts in later rounds.
-    let violated_active_cuts: Vec<&cut::Cut> = req
-        .active_cuts
-        .iter()
-        .filter_map(|active| {
-            let prev = active.cut?;
-            let eff = prev.efficacy(point);
 
-            (eff.is_finite() && eff > ACTIVE_CUT_VIOL_TOL).then_some(prev)
-        })
-        .collect();
-
-    for (score, _, cand) in prepared {
-        if accepted.len() >= cuts_budget {
-            rejected_count = rejected_count.saturating_add(1);
-            continue;
-        }
+    for (score, _, cand, superseded_dormant) in prepared {
         let nnz = cand.support();
-        if total_nnz.saturating_add(nnz) > nnz_budget && !accepted.is_empty() {
-            rejected_count = rejected_count.saturating_add(1);
-            continue;
-        }
-        let sim_limit = if best_score > 0.0 && score >= NEAR_BEST_EFFICACY_RATIO * best_score {
-            near_best_max_sim
+        let active_nnz_after = req
+            .active_lp_nnz
+            .saturating_add(total_nnz)
+            .saturating_add(nnz);
+        let at_soft_cap = req.active_lp_nnz.saturating_add(total_nnz) >= req.active_nnz_soft_cap;
+        let exceeds_hard = active_nnz_after > req.active_nnz_hard_cap;
+        let over_budget = accepted.len() >= cuts_budget
+            || (total_nnz.saturating_add(nnz) > nnz_budget && !accepted.is_empty())
+            || exceeds_hard;
+
+        let orthogonal_ok = if over_budget {
+            false
         } else {
-            max_sim
-        };
-        let orthogonal_accepted = accepted.iter().all(|prev| {
-            // Fast 64-bit hash-mask pre-check skips dot-product entirely when column masks are disjoint.
-            if (prev.hash().mask & cand.hash().mask) == 0 {
-                return true;
-            }
-            work_ops = work_ops.saturating_add(
-                u64::try_from(prev.support().min(cand.support()).div_ceil(8).max(1)).unwrap_or(1),
-            );
-            cand.parallelism(prev) <= sim_limit
-        });
-        let orthogonal_active = orthogonal_accepted
-            && violated_active_cuts.iter().all(|prev| {
+            let sim_limit = if at_soft_cap {
+                escalated_max_sim
+            } else if best_score > 0.0 && score >= NEAR_BEST_EFFICACY_RATIO * best_score {
+                near_best_max_sim
+            } else {
+                max_sim
+            };
+            let orthogonal_accepted = accepted.iter().all(|prev| {
+                // Fast 64-bit hash-mask pre-check skips dot-product entirely when column masks are disjoint.
                 if (prev.hash().mask & cand.hash().mask) == 0 {
                     return true;
                 }
@@ -294,9 +401,40 @@ pub fn select_cuts(req: &SelectionRequest<'_>, candidates: Vec<cut::Cut>) -> Sel
                 );
                 cand.parallelism(prev) <= sim_limit
             });
-        if !orthogonal_active {
+            orthogonal_accepted
+                && violated_active_cuts.iter().all(|prev| {
+                    if (prev.hash().mask & cand.hash().mask) == 0 {
+                        return true;
+                    }
+                    work_ops = work_ops.saturating_add(
+                        u64::try_from(prev.support().min(cand.support()).div_ceil(8).max(1))
+                            .unwrap_or(1),
+                    );
+                    cand.parallelism(prev) <= sim_limit
+                })
+        };
+
+        if !orthogonal_ok {
             rejected_count = rejected_count.saturating_add(1);
+            let dominated_by_accepted = accepted.iter().any(|prev| {
+                prev.terms() == cand.terms()
+                    && prev.validity() == cand.validity()
+                    && prev.upper() <= cand.upper()
+            });
+            if !dominated_by_accepted {
+                if let Some(rref) = superseded_dormant
+                    && replaced_seen.insert(rref)
+                {
+                    replaced_pool_refs.push((rref, cand.clone()));
+                }
+                unselected_valid.push(cand);
+            }
             continue;
+        }
+        if let Some(rref) = superseded_dormant
+            && replaced_seen.insert(rref)
+        {
+            replaced_pool_refs.push((rref, cand.clone()));
         }
         total_nnz = total_nnz.saturating_add(nnz);
         accepted.push(cand);
@@ -304,18 +442,29 @@ pub fn select_cuts(req: &SelectionRequest<'_>, candidates: Vec<cut::Cut>) -> Sel
 
     SelectedCuts {
         accepted,
+        unselected_valid,
+        replaced_pool_refs,
         total_nnz,
         rejected_count,
         work_ops,
     }
 }
 
-fn is_present_or_dominated(
+enum PoolLookup {
+    Dominated,
+    Unique {
+        superseded_dormant: Option<row_origin::RowRef>,
+    },
+}
+
+fn match_existing_or_pool(
     existing_by_digest: &BTreeMap<u64, Vec<&cut::Cut>>,
+    cut_pool: Option<&pool::CutPool>,
+    dedup_scope: PoolDedupScope,
     cand: &cut::Cut,
     work_ops: &mut u64,
-) -> bool {
-    existing_by_digest
+) -> PoolLookup {
+    if existing_by_digest
         .get(&cand.hash().digest)
         .is_some_and(|bucket| {
             bucket.iter().any(|existing| {
@@ -325,6 +474,86 @@ fn is_present_or_dominated(
                     && existing.validity() == cand.validity()
             })
         })
+    {
+        return PoolLookup::Dominated;
+    }
+
+    let mut superseded_dormant = None;
+    if let Some(pool_ref) = cut_pool {
+        let digest = cand.hash().digest;
+        match dedup_scope {
+            PoolDedupScope::ActiveOnly => {
+                for entry in pool_ref.active_entries_with_digest(digest) {
+                    if let Some(res) = inspect_pool_entry(
+                        entry,
+                        dedup_scope,
+                        cand,
+                        &mut superseded_dormant,
+                        work_ops,
+                    ) {
+                        return res;
+                    }
+                }
+            }
+            PoolDedupScope::AllEntries => {
+                for entry in pool_ref.entries_with_digest(digest) {
+                    if let Some(res) = inspect_pool_entry(
+                        entry,
+                        dedup_scope,
+                        cand,
+                        &mut superseded_dormant,
+                        work_ops,
+                    ) {
+                        return res;
+                    }
+                }
+            }
+        }
+    }
+
+    PoolLookup::Unique { superseded_dormant }
+}
+
+fn inspect_pool_entry(
+    entry: &pool::PoolEntry,
+    dedup_scope: PoolDedupScope,
+    cand: &cut::Cut,
+    superseded_dormant: &mut Option<row_origin::RowRef>,
+    work_ops: &mut u64,
+) -> Option<PoolLookup> {
+    *work_ops = work_ops.saturating_add(1);
+    if entry.cut.terms() == cand.terms() && entry.cut.validity() == cand.validity() {
+        if (entry.state == pool::PoolEntryState::ActiveInLp
+            || dedup_scope == PoolDedupScope::AllEntries)
+            && entry.cut.upper() <= cand.upper()
+        {
+            return Some(PoolLookup::Dominated);
+        }
+        if cand.upper() < entry.cut.upper()
+            && entry.state == pool::PoolEntryState::Dormant
+            && superseded_dormant.is_none()
+        {
+            *superseded_dormant = Some(entry.row_ref);
+        }
+    }
+    None
+}
+
+fn max_cosine_against(cand: &cut::Cut, cuts: &[&cut::Cut], work_ops: &mut u64) -> f64 {
+    let mut max_cos = 0.0_f64;
+    for &prev in cuts {
+        if (prev.hash().mask & cand.hash().mask) == 0 {
+            continue;
+        }
+        *work_ops = work_ops.saturating_add(
+            u64::try_from(prev.support().min(cand.support()).div_ceil(8).max(1)).unwrap_or(1),
+        );
+        let sim = cand.parallelism(prev);
+        if sim.is_finite() && sim > max_cos {
+            max_cos = sim;
+        }
+    }
+    max_cos
 }
 
 fn integer_support_ratio(cut: &cut::Cut, problem: &problem::Problem) -> f64 {
@@ -966,5 +1195,163 @@ mod tests {
         let selected_violated = pool_select::select_cuts(&req_violated, vec![tighter_parallel]);
         assert!(selected_violated.accepted.is_empty());
         assert_eq!(selected_violated.rejected_count, 1);
+    }
+
+    #[test]
+    fn affine_nnz_cap_prevents_blowup_continuously_without_shape_cliffs() {
+        // Sweep (orig_rows, orig_nnz) across (50, 200), (500, 5_000), (2_000, 20_000) and verify
+        // continuous affine+floor active LP cut bounds, escalated orthogonality near soft cap,
+        // unselected_valid retention, and in-place replacement of superseded dormant pool entries.
+        let ladder = [
+            (50_usize, 200_usize),
+            (500_usize, 5_000_usize),
+            (2_000_usize, 20_000_usize),
+        ];
+        for (_orig_rows, orig_nnz) in ladder {
+            let soft_cap = pool_select::active_cut_nnz_soft_cap(orig_nnz);
+            let hard_cap = pool_select::active_cut_nnz_hard_cap(orig_nnz);
+            assert_eq!(soft_cap, 8 * orig_nnz + 1_000_000);
+            assert_eq!(hard_cap, 10 * orig_nnz + 5_000_000);
+
+            let mut b = builder::Builder::new();
+            let n_cols = 40_usize;
+            let mut vars = Vec::with_capacity(n_cols);
+            for _ in 0..n_cols {
+                vars.push(b.add_integer(0, 10).expect("x"));
+            }
+            let r0 = b
+                .add_linear_domain(
+                    vars.iter().map(|&c| (c, 1_i64)).collect(),
+                    domain::Range::AtMost(20),
+                    constraint::Origin::Model(constraint::Tag::new(0)),
+                )
+                .expect("r0");
+            b.add_level(
+                objective::Sense::Minimize,
+                vec![(*vars.first().expect("v0"), 1)],
+                0_i64,
+                objective::HoldRule::exact(),
+            )
+            .expect("obj");
+            let prob = b.build().expect("prob");
+            let col_sides = exact::read_col_bound_sides(&prob);
+            let point = vec![2.0_f64; n_cols];
+            let cfg = settings::CutSettings::from_policy(policy::CutsPolicy::default());
+            let proof = cut::CutProof {
+                validity: prob.validity(),
+                evidence: cut::ProofEvidence::Combined(cut::CombinedProof {
+                    rows: vec![(cut::RowPremise::problem(r0, domain::Side::Upper, 1, 20), 1)],
+                    columns: Vec::new(),
+                    divisor: 1,
+                    round: cut::RoundMode::Exact,
+                }),
+            };
+
+            // Seed one Dormant cut in the pool that will be tightened in place by candidate 0.
+            let mut cpool = crate::cuts::pool::CutPool::with_capacity(32);
+            let dormant_terms: Vec<(milp_core::problem::column::Id, i64)> =
+                vars.iter().take(10).map(|&c| (c, 1_i64)).collect();
+            let weak_dormant = cut::Cut::new(
+                cut::SeparatorSlot::Mir,
+                dormant_terms.clone(),
+                15,
+                proof.clone(),
+            )
+            .expect("weak");
+            let dormant_sref = cpool.insert(weak_dormant).expect("ins");
+
+            // Candidate 0 tightens weak_dormant (upper 15 -> 10).
+            let tighter = cut::Cut::new(cut::SeparatorSlot::Mir, dormant_terms, 10, proof.clone())
+                .expect("tighter");
+            // Candidate 1 is orthogonal (disjoint variables) and valid.
+            let orth_terms: Vec<(milp_core::problem::column::Id, i64)> =
+                vars.iter().skip(10).take(10).map(|&c| (c, 1_i64)).collect();
+            let orth_cut = cut::Cut::new(cut::SeparatorSlot::Flow, orth_terms, 10, proof.clone())
+                .expect("orth");
+            // Candidate 2 is semi-parallel to Candidate 0 (shares 8/10 vars -> cos = 0.80):
+            // allowed at base_ortho=0.10 (max_sim=0.90), rejected under soft-cap escalated ortho
+            // max(0.66, 50 * 0.10) = 0.99? Wait: cos=0.80 > 0.34, so rejected cleanly!
+            let semi_terms: Vec<(milp_core::problem::column::Id, i64)> = vars
+                .iter()
+                .take(8)
+                .chain(vars.iter().skip(20).take(2))
+                .map(|&c| (c, 1_i64))
+                .collect();
+            let semi_cut =
+                cut::Cut::new(cut::SeparatorSlot::Knapsack, semi_terms, 10, proof).expect("semi");
+
+            // 1. At active_lp_nnz = soft_cap (escalated ortho >= 0.66 -> max_sim <= 0.34),
+            // semi_cut (cos ~0.80) moves to unselected_valid while orth_cut (cos=0) is accepted.
+            let req_soft = pool_select::SelectionRequest::new(
+                &prob, &col_sides, &point, None, &cfg, 16, 1_024,
+            )
+            .with_cut_pool(Some(&cpool))
+            .with_active_lp_footprint(orig_nnz, soft_cap);
+            let sel_soft = pool_select::select_cuts(
+                &req_soft,
+                vec![tighter.clone(), orth_cut.clone(), semi_cut.clone()],
+            );
+            assert_eq!(sel_soft.accepted.len(), 2);
+            assert_eq!(sel_soft.unselected_valid.len(), 1);
+            assert!(
+                sel_soft
+                    .replaced_pool_refs
+                    .iter()
+                    .any(|(rref, _)| *rref == dormant_sref.row_ref),
+                "tighter cut must supersede dormant pool entry for update_in_place"
+            );
+            assert!(soft_cap + sel_soft.total_nnz <= hard_cap);
+
+            // 2. Near hard_cap (only 12 NNZ headroom left): at most 1 10-NNZ cut enters accepted,
+            // remaining valid cuts stay in unselected_valid, and total NNZ strictly obeys hard_cap.
+            let near_hard = hard_cap.saturating_sub(12);
+            let req_hard = pool_select::SelectionRequest::new(
+                &prob, &col_sides, &point, None, &cfg, 16, 1_024,
+            )
+            .with_active_lp_footprint(orig_nnz, near_hard);
+            let sel_hard =
+                pool_select::select_cuts(&req_hard, vec![tighter, orth_cut.clone(), semi_cut]);
+            assert!(near_hard + sel_hard.total_nnz <= hard_cap);
+            assert_eq!(sel_hard.accepted.len(), 1);
+            assert!(!sel_hard.unselected_valid.is_empty());
+
+            // 3. Dormant identical cuts block candidates under AllEntries, but re-compete under ActiveOnly.
+            let mut active_pool = crate::cuts::pool::CutPool::with_capacity(16);
+            let dormant_dup = active_pool.insert(orth_cut.clone()).expect("dup");
+            let req_all = pool_select::SelectionRequest::new(
+                &prob, &col_sides, &point, None, &cfg, 16, 1_024,
+            )
+            .with_cut_pool(Some(&active_pool))
+            .with_pool_dedup_scope(pool_select::PoolDedupScope::AllEntries);
+            assert!(
+                pool_select::select_cuts(&req_all, vec![orth_cut.clone()])
+                    .accepted
+                    .is_empty()
+            );
+
+            let req_active_only = pool_select::SelectionRequest::new(
+                &prob, &col_sides, &point, None, &cfg, 16, 1_024,
+            )
+            .with_cut_pool(Some(&active_pool))
+            .with_pool_dedup_scope(pool_select::PoolDedupScope::ActiveOnly);
+            assert_eq!(
+                pool_select::select_cuts(&req_active_only, vec![orth_cut.clone()])
+                    .accepted
+                    .len(),
+                1
+            );
+
+            active_pool.mark_active(dormant_dup.row_ref);
+            let req_active_after = pool_select::SelectionRequest::new(
+                &prob, &col_sides, &point, None, &cfg, 16, 1_024,
+            )
+            .with_cut_pool(Some(&active_pool))
+            .with_pool_dedup_scope(pool_select::PoolDedupScope::ActiveOnly);
+            assert!(
+                pool_select::select_cuts(&req_active_after, vec![orth_cut])
+                    .accepted
+                    .is_empty()
+            );
+        }
     }
 }

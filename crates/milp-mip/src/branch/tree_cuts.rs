@@ -10,7 +10,9 @@ use milp_exact::{number, value};
 use milp_simplex::solve as simplex_solve;
 
 use crate::branch::{self, candidate_lazy, eval, state, store, trail};
-use crate::cuts::{cut, gomory, pool, round, scheduler, separate, settings, tree_policy};
+use crate::cuts::{
+    cut, gomory, pool, pool_select, round, scheduler, separate, settings, tree_policy,
+};
 use crate::kernel::{metrics, regime, structure};
 use crate::lp_bridge::{basis, session};
 use crate::policy;
@@ -549,7 +551,7 @@ pub(super) fn run_node_cut_round_with_controller(
 
         let mut pool_scanned: u64 = 0;
         let active_entries: Vec<pool::PoolEntry> = cut_pool
-            .iter()
+            .active_iter()
             .filter(|entry| {
                 pool_scanned = pool_scanned.saturating_add(1);
                 structure::is_valid_at(
@@ -639,8 +641,12 @@ pub(super) fn run_node_cut_round_with_controller(
         let mapping = gomory::TableauRowMapping::new(mapping_rows);
 
         let setup_delta = clock.spent_sub_ticks().saturating_sub(sep_before);
+        let hard_nnz_cap = pool_select::active_cut_nnz_hard_cap(initial_nnz);
+        let hard_headroom = hard_nnz_cap.saturating_sub(dyn_rows_nnz);
+        let pass_nnz_cap = budget.nnz_remaining.min(hard_headroom);
         let mut round_budget = budget;
         round_budget.work_remaining = round_budget.work_remaining.saturating_sub(setup_delta);
+        round_budget.nnz_remaining = pass_nnz_cap;
 
         let cut_settings = settings::CutSettings::from_policy(req.cuts_policy);
         let round_input = round::CutRoundInput::new(
@@ -650,7 +656,8 @@ pub(super) fn run_node_cut_round_with_controller(
             round_budget,
             cut_settings,
         )
-        .with_certified(policy::CertifiedMode::Off);
+        .with_certified(policy::CertifiedMode::Off)
+        .with_lp_footprint(initial_nnz, dyn_rows_nnz);
 
         let round_out = round::CutRound::new(req.cuts_policy).run_with_controller(
             round_input,
@@ -695,7 +702,13 @@ pub(super) fn run_node_cut_round_with_controller(
             Vec::with_capacity(hit_entries.len().saturating_add(round_out.accepted.len()));
         let mut batch_rows =
             Vec::with_capacity(hit_entries.len().saturating_add(round_out.accepted.len()));
+        let mut batch_nnz_added = 0_usize;
         for (rref, hit_cut) in &hit_entries {
+            let nnz = hit_cut.support();
+            if batch_nnz_added.saturating_add(nnz) > pass_nnz_cap {
+                continue;
+            }
+            batch_nnz_added = batch_nnz_added.saturating_add(nnz);
             batch_meta.push(TreeBatchCut::Hit {
                 rref: *rref,
                 cut_ref: hit_cut,
@@ -703,6 +716,11 @@ pub(super) fn run_node_cut_round_with_controller(
             batch_rows.push((hit_cut.terms(), domain::Range::AtMost(hit_cut.upper())));
         }
         for (sref, acut) in round_out.pool_refs.iter().zip(round_out.accepted.iter()) {
+            let nnz = acut.support();
+            if batch_nnz_added.saturating_add(nnz) > pass_nnz_cap {
+                continue;
+            }
+            batch_nnz_added = batch_nnz_added.saturating_add(nnz);
             batch_meta.push(TreeBatchCut::New {
                 rref: sref.row_ref,
                 cut_ref: acut,
@@ -852,4 +870,249 @@ pub(super) fn run_node_cut_round_with_controller(
     }
 
     Ok((out, stats, pre_cut_basis))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use milp_core::problem::{builder, constraint, objective};
+    use milp_core::space::node as space_node;
+    use milp_core::{clock, domain};
+
+    use crate::branch::{eval, state, store, trail, tree_cuts};
+    use crate::cuts::{cut, pool, scheduler};
+    use crate::kernel::metrics;
+    use crate::lp_bridge::session;
+    use crate::policy;
+
+    #[test]
+    fn active_vs_dormant_pool_work_scales_with_active_not_total_pool() {
+        let mut mb = builder::Builder::new();
+        let x0 = mb.add_binary().expect("x0");
+        let x1 = mb.add_binary().expect("x1");
+        let r0 = mb
+            .add_linear_domain(
+                vec![(x0, 2), (x1, 2)],
+                domain::Range::AtLeast(3),
+                constraint::Origin::Model(constraint::Tag::new(0)),
+            )
+            .expect("r0");
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x0, 1), (x1, 2)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj");
+        let prob = Arc::new(mb.build().expect("prob"));
+        let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
+        let ctx = state::LevelContext::new(bundle, 0, None);
+        let mip = policy::MipPolicy::default();
+        let tr = trail::BranchTrail::from_problem(&ctx.problems.problem).expect("trail");
+
+        let proof = cut::CutProof::combined(
+            prob.validity(),
+            cut::CombinedProof::new(
+                vec![(cut::RowPremise::problem(r0, domain::Side::Lower, 1, 3), 1)],
+                Vec::new(),
+                1,
+                cut::RoundMode::Exact,
+            ),
+        );
+
+        let mut scan_ops_by_size = Vec::new();
+        let mut tree_ticks_by_size = Vec::new();
+
+        for dormant_count in [100_usize, 1_000, 10_000] {
+            let mut lp =
+                session::LpSession::from_problem(&ctx.problems.problem, mip.lp_bridge).expect("lp");
+            let mut cpool = pool::CutPool::with_capacity(12_000);
+
+            // Insert 10 ActiveInLp cuts.
+            for k in 0..10_i64 {
+                let c = cut::Cut::new(
+                    cut::SeparatorSlot::Mir,
+                    vec![(x0, k + 1), (x1, k + 2)],
+                    2 * k + 3,
+                    proof.clone(),
+                )
+                .expect("active");
+                let sref = cpool.insert(c).expect("ins_active");
+                cpool.mark_active(sref.row_ref);
+            }
+            // Insert `dormant_count` Dormant cuts (valid, non-violated at [0.5, 1.0]).
+            for k in 0..dormant_count {
+                let c_coeff = i64::try_from(k).unwrap_or(0).saturating_add(100);
+                let c = cut::Cut::new(
+                    cut::SeparatorSlot::Knapsack,
+                    vec![(x0, c_coeff), (x1, 1)],
+                    c_coeff.saturating_add(10),
+                    proof.clone(),
+                )
+                .expect("dormant");
+                let _ = cpool.insert(c).expect("ins_dormant");
+            }
+            assert_eq!(cpool.active_len(), 10);
+            assert_eq!(cpool.dormant_len(), dormant_count);
+
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+            let mut md = metrics::MetricsDelta::default();
+            let mut controller = tree_cuts::TreeCutController::default();
+            let mut sched = scheduler::CutSchedulerState::new(mip.cuts.strategy);
+            let mut node = store::StoredNode::root(space_node::NodeId::new(0, 1), 0);
+            node.tree.depth = 1;
+
+            let _ = eval::solve_relaxation_with_tree_cuts(
+                eval::RelaxSolveRequest {
+                    ctx: &ctx,
+                    node: &node,
+                    mip,
+                    tree_cuts_enabled: policy::Switch::On,
+                    incumbent_bound: None,
+                    lp_cutoff: None,
+                    cancel: None,
+                },
+                &tr,
+                &mut lp,
+                eval::RelaxSolveTargets {
+                    cut_pool: Some(&mut cpool),
+                    metrics: &mut md,
+                    emitted_cuts: &mut Vec::new(),
+                    applied_cut_refs: &mut Vec::new(),
+                },
+                &mut controller,
+                &mut sched,
+                &mut clk,
+            )
+            .expect("solve");
+
+            let tree_sub = md
+                .phase_sub_ticks
+                .get(metrics::Phase::TreeCuts.index())
+                .copied()
+                .unwrap_or(0);
+            let scan_ops = clk.stats().get(clock::CounterFamily::Scan);
+            tree_ticks_by_size.push(tree_sub);
+            scan_ops_by_size.push(scan_ops);
+        }
+
+        let scan_100 = scan_ops_by_size.first().copied().unwrap_or(0);
+        let scan_1k = scan_ops_by_size.get(1).copied().unwrap_or(0);
+        let scan_10k = scan_ops_by_size.get(2).copied().unwrap_or(0);
+        let ticks_1k = tree_ticks_by_size.get(1).copied().unwrap_or(0);
+        let ticks_10k = tree_ticks_by_size.get(2).copied().unwrap_or(0);
+
+        assert!(scan_100 > 0);
+        assert!(
+            scan_10k < 2_000,
+            "10k dormant pool must use bounded probe instead of scanning 10k entries: scan_10k={scan_10k}"
+        );
+        assert_eq!(
+            scan_1k, scan_10k,
+            "bounded dormant scan ops must stay invariant between 1k and 10k dormant entries"
+        );
+        assert!(
+            ticks_10k <= ticks_1k.saturating_mul(2).max(1),
+            "TreeCuts DetClock work must scale with active+bounded_probe, not total pool (1k={ticks_1k}, 10k={ticks_10k})"
+        );
+    }
+
+    #[test]
+    fn node_pass_nnz_cap_bounds_single_pass_dynamic_cut_additions() {
+        let mut mb = builder::Builder::new();
+        let n_cols = 900_usize;
+        let mut vars = Vec::with_capacity(n_cols);
+        for _ in 0..n_cols {
+            vars.push(mb.add_binary().expect("x"));
+        }
+        let r0 = mb
+            .add_linear_domain(
+                vars.iter().take(4).map(|&c| (c, 2_i64)).collect(),
+                domain::Range::AtLeast(3),
+                constraint::Origin::Model(constraint::Tag::new(0)),
+            )
+            .expect("r0");
+        mb.add_level(
+            objective::Sense::Minimize,
+            vars.iter().take(4).map(|&c| (c, 1_i64)),
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj");
+        let prob = Arc::new(mb.build().expect("prob"));
+        let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
+        let ctx = state::LevelContext::new(bundle, 0, None);
+        let mip = policy::MipPolicy::default();
+        let tr = trail::BranchTrail::from_problem(&ctx.problems.problem).expect("trail");
+        let mut lp =
+            session::LpSession::from_problem(&ctx.problems.problem, mip.lp_bridge).expect("lp");
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let session::LpOutcome::Optimal { primal, .. } = lp
+            .solve(
+                session::LpRequest::from_policy(&mip.lp_bridge),
+                None,
+                &mut clk,
+            )
+            .expect("solve")
+        else {
+            panic!("expected optimal");
+        };
+
+        let proof = cut::CutProof::combined(
+            prob.validity(),
+            cut::CombinedProof::new(
+                vec![(cut::RowPremise::problem(r0, domain::Side::Lower, 1, 3), 1)],
+                Vec::new(),
+                1,
+                cut::RoundMode::Exact,
+            ),
+        );
+        // Three 900-NNZ cuts (total 2_700 NNZ > NODE_PASS_NNZ_CAP = 2_000), all violated at primal.
+        let mut cpool = pool::CutPool::with_capacity(16);
+        for offset in 0..3_i64 {
+            let terms: Vec<(milp_core::problem::column::Id, i64)> = vars
+                .iter()
+                .enumerate()
+                .map(|(idx, &c)| (c, if idx == 0 { 10 + offset } else { 1 }))
+                .collect();
+            let c = cut::Cut::new(cut::SeparatorSlot::Mir, terms, 1, proof.clone()).expect("cut");
+            let _ = cpool.insert(c).expect("ins");
+        }
+        assert_eq!(cpool.dormant_len(), 3);
+
+        let mut node = store::StoredNode::root(space_node::NodeId::new(0, 1), 0);
+        node.tree.depth = 1;
+        let mut cuts_policy = mip.cuts;
+        cuts_policy.family_bits = 1_u32 << cut::SeparatorSlot::Mir.bit();
+        cuts_policy.budget_nnz_mult = policy::PositiveCount::const_new(2);
+        let expected_nnz_cap = (prob.constraints().linear_count().max(1) + prob.columns().len())
+            .saturating_mul(cuts_policy.budget_nnz_mult.get() as usize);
+        let mut md = metrics::MetricsDelta::default();
+        let res = tree_cuts::run_node_cut_round(
+            tree_cuts::NodeCutRoundRequest {
+                ctx: &ctx,
+                node: &node,
+                primals: &primal,
+                cuts_policy,
+                lp_cutoff: None,
+                cancel: None,
+            },
+            &tr,
+            &mut lp,
+            &mut cpool,
+            &mut md,
+            &mut clk,
+        )
+        .expect("round");
+        assert_eq!(res.applied_cut_refs.len(), 2);
+        assert_eq!(cpool.active_len(), 2);
+        assert!(cpool.dormant_len() >= 1);
+        let (_, dyn_nnz, _) = lp.dynamic_cut_footprint();
+        assert!(
+            dyn_nnz <= expected_nnz_cap,
+            "single pass added {dyn_nnz} NNZ > cap {expected_nnz_cap}"
+        );
+    }
 }

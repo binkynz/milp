@@ -15,6 +15,10 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Changed
 
+- **Active/dormant cut-pool residency, oversize efficacy scaling, affine LP nonzero guards, and end-of-root purge (`milp-mip`):**
+  - Split [`milp_mip::cuts::pool::CutPool`] into `PoolEntryState::{ActiveInLp, Dormant}` with dedicated `active_ids`, `dormant_ids`, `reusable_dormant_ids`, and `active_by_digest` indices plus `probe_violated_budgeted` prioritizing previously active/sticky dormant cuts before unselected dormant entries, eliminating `O(total_pool)` tree-node cut scans.
+  - Added affine+floor active-LP nonzero soft/hard guards (`8 * orig_nnz + 1_000_000` / `10 * orig_nnz + 5_000_000`) and pool nonzero capping (`2 * orig_nnz + 100_000`) in `cuts::pool_select` and `cuts::round`, with `PoolDedupScope::ActiveOnly` and in-place dormant tightening (`replaced_pool_refs`).
+  - Fixed `oversize_efficacy_mult` scaling in `search::root_cuts::apply_oversize_pool_filtering` and added unconditional end-of-root basic/stale cut purging (`purge_basic_and_slack_root_cuts_at_exit`) before branch-and-bound handoff even when `defer_purge_to_next_round` is enabled.
 - **Uniform amortised LP refactorization, in-session polish, and chunked-8 pricing (`milp-simplex`, `milp`):**
   - Removed the fixed `rows.len() <= 4_000` `RefactorTrigger::UpdateLimit` threshold in `milp::lp::{presolve, session}` so pure LP solves uniformly inherit `RefactorTrigger::Amortised`.
   - Added `PolishBackup`, `PolishBasisSource`, and `Session::{begin_polish, apply_polish_step, finish_polish, refine_primals_with_clock}` in `milp-simplex::session` for in-session iterative LP polishing without rebuilding fresh sessions per ladder rung while restoring caller policy, scaling, and pre-polish bases across failed and completed passes.

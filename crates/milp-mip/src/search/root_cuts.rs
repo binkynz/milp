@@ -6,7 +6,7 @@ use milp_core::{clock, domain, problem, row_origin, space};
 use milp_exact::number;
 
 use crate::branch::{candidate_lazy, eval, reduced_costs, state, store, trail};
-use crate::cuts::{cut, gomory, pool, round, scheduler, separate, settings};
+use crate::cuts::{cut, gomory, pool, pool_select, round, scheduler, separate, settings};
 use crate::kernel::{metrics, trail as kernel_trail};
 use crate::lp_bridge::{basis, session, verify};
 use crate::policy;
@@ -150,6 +150,8 @@ pub(crate) fn run_root_cut_loop(
     }
 
     let cut_settings = settings::CutSettings::from_policy(mip_policy.cuts);
+    let initial_rows = prob.constraints().linear_count().max(1);
+    let initial_nnz = ctx.problems.kernel_model.total_nnz().max(1);
     let max_lp_seed = clock::DetClock::work_units_to_sub_ticks(MAX_ROOT_LP_SEED_WU);
     let mut state = match req_in.resume_state {
         Some(existing) => existing,
@@ -172,8 +174,8 @@ pub(crate) fn run_root_cut_loop(
             let mut controller = scheduler::CutLoopController::new(
                 mip_policy.cuts,
                 scheduler::ContextMode::Root,
-                prob.constraints().len(),
-                prob.columns().len(),
+                initial_rows,
+                prob.columns().len().max(1),
                 root_lp_seed,
                 req_in.initial_node.bound.lower.clone(),
             )
@@ -235,13 +237,29 @@ pub(crate) fn run_root_cut_loop(
             && state.pending_deferred_purge
         {
             state.pending_deferred_purge = false;
-            let (deactivated_in_lp, compacted) = deactivate_stale_cuts_and_age_pool(
+            let (_, dyn_nnz_now, dyn_slots_now) = lp.dynamic_cut_footprint();
+            if dyn_slots_now > 0 {
+                det_clock.record(
+                    clock::CounterFamily::Scan,
+                    u64::try_from(dyn_slots_now).unwrap_or(u64::MAX),
+                );
+            }
+            let soft_nnz_cap = pool_select::active_cut_nnz_soft_cap(initial_nnz);
+            let lp_age_override = if dyn_nnz_now >= soft_nnz_cap {
+                Some(1_u32)
+            } else {
+                None
+            };
+            let (deactivated_in_lp, compacted) = deactivate_stale_cuts_and_age_pool_with_age(
                 mip_policy,
                 lp,
                 cut_pool,
-                &mut state.applied_dyn_rows,
-                &mut state.applied_order,
-                &mut state.slack_streaks,
+                (
+                    &mut state.applied_dyn_rows,
+                    &mut state.applied_order,
+                    &mut state.slack_streaks,
+                ),
+                lp_age_override,
                 det_clock,
             )?;
             if compacted {
@@ -440,20 +458,22 @@ pub(crate) fn run_root_cut_loop(
         };
 
         let t_cut = det_clock.spent_sub_ticks();
-        let mut eff_settings = cut_settings;
-        if cut_pool.len() >= mip_policy.search.cut_loop.oversize_pool_trigger.get() as usize {
-            eff_settings.policy.min_ortho_per_mille =
-                mip_policy.search.cut_loop.oversize_min_ortho_per_mille;
-            let base_eff = eff_settings.structural.min_efficacy.approximate();
-            let mult = f64::from(mip_policy.search.cut_loop.oversize_efficacy_mult.get()) / 1_000.0;
-            let scaled_num = ((base_eff * mult.max(1.0)) * 1_000.0).round() as i128;
-            if let Some(scaled) = problem::value::Value::ratio(scaled_num.max(1), 1_000) {
-                eff_settings.structural.min_efficacy = scaled;
-                eff_settings.knapsack.min_efficacy = scaled;
-                eff_settings.mir.min_efficacy = scaled;
-                eff_settings.gomory.min_efficacy = scaled;
-            }
+        let eff_settings = apply_oversize_pool_filtering(
+            cut_settings,
+            cut_pool.len(),
+            &mip_policy.search.cut_loop,
+        );
+        let (_, dyn_nnz_now, dyn_slots_now) = lp.dynamic_cut_footprint();
+        if dyn_slots_now > 0 {
+            det_clock.record(
+                clock::CounterFamily::Scan,
+                u64::try_from(dyn_slots_now).unwrap_or(u64::MAX),
+            );
         }
+        let hard_nnz_cap = pool_select::active_cut_nnz_hard_cap(initial_nnz);
+        let hard_nnz_headroom = hard_nnz_cap.saturating_sub(dyn_nnz_now);
+        let mut round_budget = budget;
+        round_budget.nnz_remaining = round_budget.nnz_remaining.min(hard_nnz_headroom);
 
         let col_sides = crate::cuts::exact::read_session_col_bound_sides(prob, lp);
         let row_sides = crate::cuts::exact::read_session_row_bound_sides(prob, lp);
@@ -495,9 +515,10 @@ pub(crate) fn run_root_cut_loop(
         let mapping = gomory::TableauRowMapping::new(mapping_rows);
 
         let cut_input =
-            round::CutRoundInput::new(model_ctx, relax_state, scope, budget, eff_settings)
+            round::CutRoundInput::new(model_ctx, relax_state, scope, round_budget, eff_settings)
                 .with_cancel(cancel)
-                .with_certified(mip_policy.cert.mode);
+                .with_certified(mip_policy.cert.mode)
+                .with_lp_footprint(initial_nnz, dyn_nnz_now);
         let round_out =
             if let Some(rem) = search::remaining_work_sub_ticks(mip_policy, global_clock) {
                 if rem == 0 {
@@ -564,8 +585,10 @@ pub(crate) fn run_root_cut_loop(
                     .entry(hit.row_ref)
                     .filter(|e| e.generation == hit.generation)
                     .map(|e| e.cut.clone())
+                && nnz_this_round.saturating_add(hit_cut.support()) <= hard_nnz_headroom
             {
                 active_rrefs.insert(hit.row_ref);
+                nnz_this_round = nnz_this_round.saturating_add(hit_cut.support());
                 batch_items.push((Some(hit.row_ref), hit_cut));
             }
         }
@@ -578,11 +601,16 @@ pub(crate) fn run_root_cut_loop(
             if pool_ref.is_some_and(|rref| active_rrefs.contains(&rref)) {
                 continue;
             }
+            if nnz_this_round.saturating_add(cut_obj.support()) > hard_nnz_headroom {
+                continue;
+            }
             if let Some(rref) = pool_ref {
                 active_rrefs.insert(rref);
             }
+            nnz_this_round = nnz_this_round.saturating_add(cut_obj.support());
             batch_items.push((pool_ref, cut_obj.clone()));
         }
+        nnz_this_round = 0;
         if !batch_items.is_empty() {
             let base_mark = lp.dynamic_cut_mark();
             let batch_rows: Vec<(&[(problem::column::Id, i64)], domain::Range)> = batch_items
@@ -1086,6 +1114,38 @@ pub(crate) fn run_root_cut_loop(
         }
     }
 
+    // Explicit end-of-root purge of Basic/stale root cuts before transitioning to B&B:
+    // preserves the 0-pivot basis when only Basic rows were dropped without compaction, and
+    // invokes resolve_after_purge cleanly only when non-basic cuts or compaction require it.
+    match purge_basic_and_slack_root_cuts_at_exit(
+        PurgeResolveEnv {
+            ctx,
+            mip_policy,
+            initial_incumbent,
+            has_frac_lazy,
+            cancel_atomic,
+        },
+        lp,
+        root_trail,
+        cut_pool,
+        &mut state,
+        (det_clock, global_clock, delta, cancel),
+    )? {
+        ExitPurgeOutcome::EarlyReturn(RootCutLoopOutcome::Stopped {
+            reason,
+            best_dual_bound,
+            ..
+        }) => {
+            return Ok(RootCutLoopOutcome::Stopped {
+                reason,
+                best_dual_bound,
+                state: resumable.then_some(state),
+            });
+        }
+        ExitPurgeOutcome::EarlyReturn(outcome) => return Ok(outcome),
+        ExitPurgeOutcome::Continue => {}
+    }
+
     Ok(RootCutLoopOutcome::ReadyForBranch(Box::new(
         BranchReadyState {
             root_node: state.root_node,
@@ -1103,6 +1163,130 @@ pub(crate) fn run_root_cut_loop(
             discovered_incumbent: None,
         },
     )))
+}
+
+enum ExitPurgeOutcome {
+    Continue,
+    EarlyReturn(RootCutLoopOutcome),
+}
+
+pub(crate) fn apply_oversize_pool_filtering(
+    base_settings: settings::CutSettings,
+    pool_len: usize,
+    cut_loop: &policy::CutLoopPolicy,
+) -> settings::CutSettings {
+    let mut eff_settings = base_settings;
+    if pool_len >= cut_loop.oversize_pool_trigger.get() as usize {
+        eff_settings.policy.min_ortho_per_mille = cut_loop.oversize_min_ortho_per_mille;
+        let base_eff = eff_settings
+            .structural
+            .min_efficacy
+            .approximate()
+            .max(eff_settings.knapsack.min_efficacy.approximate());
+        let mult = f64::from(cut_loop.oversize_efficacy_mult.get()).max(1.0);
+        let scaled_ppm = ((base_eff * mult) * 1_000_000.0).round() as i128;
+        if let Some(scaled) = problem::value::Value::ratio(scaled_ppm.max(1), 1_000_000) {
+            eff_settings.structural.min_efficacy = eff_settings.structural.min_efficacy.max(scaled);
+            eff_settings.knapsack.min_efficacy = eff_settings.knapsack.min_efficacy.max(scaled);
+            eff_settings.mir.min_efficacy = eff_settings.mir.min_efficacy.max(scaled);
+            eff_settings.gomory.min_efficacy = eff_settings.gomory.min_efficacy.max(scaled);
+            eff_settings.flow.min_efficacy = eff_settings.flow.min_efficacy.max(scaled);
+        }
+    }
+
+    eff_settings
+}
+
+fn purge_basic_and_slack_root_cuts_at_exit(
+    env: PurgeResolveEnv<'_>,
+    lp: &mut session::LpSession,
+    root_trail: &trail::BranchTrail,
+    cut_pool: &mut pool::CutPool,
+    state: &mut ResumableRootCutLoopState,
+    clock_ctx: (
+        &mut clock::DetClock,
+        &mut clock::GlobalClock,
+        &mut metrics::MetricsDelta,
+        Option<&clock::CancelToken>,
+    ),
+) -> Result<ExitPurgeOutcome, search::SearchError> {
+    if state.applied_order.is_empty() {
+        return Ok(ExitPurgeOutcome::Continue);
+    }
+    let (det_clock, global_clock, delta, cancel) = clock_ctx;
+    let lp_age = env.mip_policy.cuts.stagnation_rounds.get().max(4);
+    let dyn_statuses: BTreeMap<basis::DynamicRowId, basis::BasisStatus> =
+        lp.dynamic_row_statuses().into_iter().collect();
+    det_clock.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(state.applied_order.len().saturating_add(dyn_statuses.len()))
+            .unwrap_or(u64::MAX),
+    );
+
+    let mut purge_ids: Vec<(basis::DynamicRowId, row_origin::RowRef)> = Vec::new();
+    let mut kept_order = Vec::with_capacity(state.applied_order.len());
+    let mut all_basic_only = true;
+    for &(mark, dyn_id, rref) in &state.applied_order {
+        let status = dyn_statuses.get(&dyn_id).copied();
+        let is_basic = status == Some(basis::BasisStatus::Basic);
+        let is_stale = cut_pool.entry(rref).is_none()
+            || state.slack_streaks.get(&rref).copied().unwrap_or(0) >= lp_age;
+        if is_basic || is_stale {
+            if !is_basic {
+                all_basic_only = false;
+            }
+            purge_ids.push((dyn_id, rref));
+        } else {
+            kept_order.push((mark, dyn_id, rref));
+        }
+    }
+
+    if purge_ids.is_empty() {
+        return Ok(ExitPurgeOutcome::Continue);
+    }
+
+    let ids_only: Vec<basis::DynamicRowId> = purge_ids.iter().map(|&(id, _)| id).collect();
+    let mark_before = lp.dynamic_cut_mark();
+    lp.deactivate_dynamic_cuts(&ids_only)?;
+    let compacted = lp.dynamic_cut_mark() < mark_before;
+    state.applied_order = kept_order;
+    for (dyn_id, rref) in purge_ids {
+        state.applied_dyn_rows.remove(&dyn_id);
+        state.slack_streaks.remove(&rref);
+        cut_pool.mark_dormant(rref);
+    }
+    if compacted {
+        reapply_trail_fixings_to_lp(&env.ctx.problems.problem, root_trail, lp);
+        resync_applied_order_after_compaction(
+            lp,
+            cut_pool,
+            &mut state.applied_dyn_rows,
+            &mut state.applied_order,
+            det_clock,
+        );
+    }
+
+    if !all_basic_only || compacted || state.last_primals.is_none() {
+        state.last_primals = None;
+        match resolve_after_purge(
+            env,
+            lp,
+            &mut state.root_node,
+            (det_clock, global_clock, delta, cancel),
+        )? {
+            PurgeResolveResult::StopOrClose(outcome) => {
+                return Ok(ExitPurgeOutcome::EarlyReturn(outcome));
+            }
+            PurgeResolveResult::StopCutting => {}
+            PurgeResolveResult::Resolved { primals, .. } => {
+                if primals.is_some() {
+                    state.last_primals = primals;
+                }
+            }
+        }
+    }
+
+    Ok(ExitPurgeOutcome::Continue)
 }
 
 enum PurgeResolveResult {
@@ -1503,12 +1687,44 @@ fn deactivate_stale_cuts_and_age_pool(
     slack_streaks: &mut BTreeMap<row_origin::RowRef, u32>,
     det_clock: &mut clock::DetClock,
 ) -> Result<(usize, bool), search::SearchError> {
-    let lp_age = mip_policy.cuts.stagnation_rounds.get().max(4);
-    let pool_age = lp_age.saturating_mul(2).max(8);
+    deactivate_stale_cuts_and_age_pool_with_age(
+        mip_policy,
+        lp,
+        cut_pool,
+        (applied_dyn_rows, applied_order, slack_streaks),
+        None,
+        det_clock,
+    )
+}
+
+type RootCutTrackers<'a> = (
+    &'a mut BTreeMap<basis::DynamicRowId, row_origin::RowRef>,
+    &'a mut Vec<(usize, basis::DynamicRowId, row_origin::RowRef)>,
+    &'a mut BTreeMap<row_origin::RowRef, u32>,
+);
+
+fn deactivate_stale_cuts_and_age_pool_with_age(
+    mip_policy: &policy::MipPolicy,
+    lp: &mut session::LpSession,
+    cut_pool: &mut pool::CutPool,
+    trackers: RootCutTrackers<'_>,
+    lp_age_override: Option<u32>,
+    det_clock: &mut clock::DetClock,
+) -> Result<(usize, bool), search::SearchError> {
+    let (applied_dyn_rows, applied_order, slack_streaks) = trackers;
+    let base_lp_age = mip_policy.cuts.stagnation_rounds.get().max(4);
+    let lp_age = lp_age_override.map_or(base_lp_age, |ov| ov.min(base_lp_age).max(1));
+    let pool_age = base_lp_age.saturating_mul(2).max(8);
 
     det_clock.record(
         clock::CounterFamily::Scan,
-        u64::try_from(applied_order.len().saturating_add(cut_pool.len())).unwrap_or(u64::MAX),
+        u64::try_from(
+            applied_order
+                .len()
+                .saturating_add(cut_pool.active_len())
+                .saturating_add(cut_pool.reusable_dormant_len()),
+        )
+        .unwrap_or(u64::MAX),
     );
 
     let mut stale_ids = Vec::new();
@@ -1534,6 +1750,7 @@ fn deactivate_stale_cuts_and_age_pool(
         for (dyn_id, rref) in stale_ids {
             applied_dyn_rows.remove(&dyn_id);
             slack_streaks.remove(&rref);
+            cut_pool.mark_dormant(rref);
         }
     }
 
@@ -1548,7 +1765,7 @@ fn deactivate_stale_cuts_and_age_pool(
             cut_pool.mark_active(rref);
         }
     }
-    let _purged = cut_pool.age_and_purge(pool_age, |_| true);
+    let _purged = cut_pool.age_and_purge_reusable(pool_age);
 
     Ok((deactivated, compacted))
 }
@@ -1995,5 +2212,220 @@ mod tests {
         );
         assert_eq!(applied_order.len(), 1);
         assert_eq!(applied_dyn_rows.get(&local_id), Some(&r_local));
+    }
+
+    #[test]
+    fn oversize_efficacy_mult_scales_proportionally() {
+        use crate::cuts::{exact, pool_select, settings};
+
+        let mut mb = builder::Builder::new();
+        let x0 = mb.add_integer(0, 100).expect("x0");
+        let x1 = mb.add_integer(0, 100).expect("x1");
+        let r0 = mb
+            .add_linear_domain(
+                vec![(x0, 1), (x1, 1)],
+                domain::Range::AtLeast(1),
+                constraint::Origin::Model(constraint::Tag::new(0)),
+            )
+            .expect("r0");
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x0, 1), (x1, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj");
+        let prob = mb.build().expect("prob");
+        let col_sides = exact::read_col_bound_sides(&prob);
+        let base_cfg = settings::CutSettings::from_policy(policy::CutsPolicy::default());
+        let eff_floor = base_cfg.structural.min_efficacy.approximate();
+        assert!((eff_floor - 1e-4).abs() < 1e-12);
+
+        let proof = cut::CutProof::combined(
+            prob.validity(),
+            cut::CombinedProof::new(
+                vec![(cut::RowPremise::problem(r0, domain::Side::Lower, 1, 1), 1)],
+                Vec::new(),
+                1,
+                cut::RoundMode::Exact,
+            ),
+        );
+
+        let mut cut_pool = pool::CutPool::with_capacity(16);
+        for k in 0..4_i64 {
+            let c = sample_cut(prob.validity(), vec![(x0, k + 1), (x1, 1)], k + 2);
+            let _ = cut_pool.insert(c).expect("pool insert");
+        }
+
+        // Sweep oversize_efficacy_mult in {1, 10, 50} and verify threshold strictly equals
+        // mult * eff_floor (no collapse to 0.05 -> 1.0 or 0.001 rounding cliff).
+        for mult in [1_u32, 10, 50] {
+            let cut_loop = policy::CutLoopPolicy {
+                oversize_pool_trigger: policy::PositiveCount::const_new(4),
+                oversize_efficacy_mult: policy::PositiveCount::const_new(mult),
+                ..policy::CutLoopPolicy::default()
+            };
+            let eff_cfg = super::apply_oversize_pool_filtering(base_cfg, cut_pool.len(), &cut_loop);
+            let expected_floor = f64::from(mult) * eff_floor;
+            let actual_floor = eff_cfg.structural.min_efficacy.approximate();
+            assert!(
+                (actual_floor - expected_floor).abs() < 1e-9,
+                "mult={mult}: expected {expected_floor}, got {actual_floor}"
+            );
+
+            // Construct cuts straddling `expected_floor` using `x0 <= 1` with norm = 1.
+            // At point = [1.0 + expected_floor * 0.9, 0.0], efficacy is 0.9 * expected_floor (rejected).
+            // At point = [1.0 + expected_floor * 1.1, 0.0], efficacy is 1.1 * expected_floor (accepted).
+            let cand_cut = cut::Cut::new(cut::SeparatorSlot::Mir, vec![(x0, 1)], 1, proof.clone())
+                .expect("cand");
+
+            let below_pt = [1.0 + expected_floor * 0.9, 0.0];
+            let below_sel = pool_select::select_cuts(
+                &pool_select::SelectionRequest::new(
+                    &prob, &col_sides, &below_pt, None, &eff_cfg, 8, 1_024,
+                ),
+                vec![cand_cut.clone()],
+            );
+            assert!(
+                below_sel.accepted.is_empty(),
+                "mult={mult}: cut with 0.9 * mult * eff_floor must be rejected"
+            );
+
+            let above_pt = [1.0 + expected_floor * 1.1, 0.0];
+            let above_sel = pool_select::select_cuts(
+                &pool_select::SelectionRequest::new(
+                    &prob, &col_sides, &above_pt, None, &eff_cfg, 8, 1_024,
+                ),
+                vec![cand_cut],
+            );
+            assert_eq!(
+                above_sel.accepted.len(),
+                1,
+                "mult={mult}: cut with 1.1 * mult * eff_floor must be accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn end_of_root_purge_drops_basic_cuts_to_dormant_preserving_basis() {
+        use std::sync::Arc;
+
+        use crate::branch::{state, store};
+        use crate::kernel::metrics;
+
+        let mut mb = builder::Builder::new();
+        let x0 = mb.add_binary().expect("x0");
+        let x1 = mb.add_binary().expect("x1");
+        mb.add_linear_domain(
+            vec![(x0, 2), (x1, 2)],
+            domain::Range::AtLeast(1),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .expect("r0");
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x0, 3), (x1, 5)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj");
+        let prob = Arc::new(mb.build().expect("prob"));
+        let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
+        let ctx = state::LevelContext::new(bundle, 0, None);
+        let mip = policy::MipPolicy::default();
+        let mut lp =
+            session::LpSession::from_problem(&ctx.problems.problem, mip.lp_bridge).expect("lp");
+        let root_trail =
+            crate::branch::trail::BranchTrail::from_problem(&ctx.problems.problem).expect("trail");
+        let mut cut_pool = pool::CutPool::with_capacity(16);
+
+        // Slack cut `x0 + x1 <= 2` (will be Basic at optimal point [0.5, 0.0]) and
+        // tight active cut `-x0 <= -1` (i.e. `x0 >= 1`, binding at optimal point [1.0, 0.0]).
+        let basic_cut = sample_cut(prob.validity(), vec![(x0, 1), (x1, 1)], 2);
+        let tight_cut = sample_cut(prob.validity(), vec![(x0, -1)], -1);
+        let r_basic = cut_pool.insert(basic_cut.clone()).expect("ins_b").row_ref;
+        let r_tight = cut_pool.insert(tight_cut.clone()).expect("ins_t").row_ref;
+        cut_pool.mark_active(r_basic);
+        cut_pool.mark_active(r_tight);
+
+        let m_basic = lp.dynamic_cut_mark();
+        let d_basic = lp
+            .append_integer_row(basic_cut.terms(), domain::Range::AtMost(basic_cut.upper()))
+            .expect("d_basic");
+        lp.set_dynamic_cut_ref(d_basic, r_basic);
+        let m_tight = lp.dynamic_cut_mark();
+        let d_tight = lp
+            .append_integer_row(tight_cut.terms(), domain::Range::AtMost(tight_cut.upper()))
+            .expect("d_tight");
+        lp.set_dynamic_cut_ref(d_tight, r_tight);
+
+        let mut det_clock =
+            clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let mut global_clock = clock::GlobalClock::new(clock::FamilyWeights::default());
+        let mut delta = metrics::MetricsDelta::default();
+        let session::LpOutcome::Optimal { primal, .. } = lp
+            .solve(
+                session::LpRequest::from_policy(&mip.lp_bridge),
+                None,
+                &mut det_clock,
+            )
+            .expect("solve")
+        else {
+            panic!("expected optimal");
+        };
+
+        let mut root_state = super::ResumableRootCutLoopState {
+            root_node: store::StoredNode::root(milp_core::space::node::NodeId::new(0, 0), 0),
+            last_primals: Some(primal),
+            controller: crate::cuts::scheduler::CutLoopController::new(
+                mip.cuts,
+                crate::cuts::scheduler::ContextMode::Root,
+                1,
+                2,
+                1_000,
+                None,
+            ),
+            max_rounds: 4,
+            rounds_done: 1,
+            applied_refs_total: 2,
+            lazy_rounds_done: 0,
+            pending_deferred_purge: false,
+            pending_resync_after_compaction: false,
+            need_initial_lp_reseed: false,
+            best_reduced_costs: None,
+            applied_dyn_rows: BTreeMap::from([(d_basic, r_basic), (d_tight, r_tight)]),
+            applied_order: vec![(m_basic, d_basic, r_basic), (m_tight, d_tight, r_tight)],
+            slack_streaks: BTreeMap::from([(r_basic, 1), (r_tight, 0)]),
+            pending_purge_lp_work: 0,
+        };
+
+        let lp_solves_before = delta.lp_solves;
+        let outcome = super::purge_basic_and_slack_root_cuts_at_exit(
+            super::PurgeResolveEnv {
+                ctx: &ctx,
+                mip_policy: &mip,
+                initial_incumbent: None,
+                has_frac_lazy: false,
+                cancel_atomic: None,
+            },
+            &mut lp,
+            &root_trail,
+            &mut cut_pool,
+            &mut root_state,
+            (&mut det_clock, &mut global_clock, &mut delta, None),
+        )
+        .expect("exit purge");
+        assert!(matches!(outcome, super::ExitPurgeOutcome::Continue));
+        // Only Basic cut was deactivated without compaction -> 0 extra LP solves!
+        assert_eq!(delta.lp_solves, lp_solves_before);
+        assert_eq!(
+            cut_pool.entry(r_basic).map(|e| e.state),
+            Some(pool::PoolEntryState::Dormant)
+        );
+        assert_eq!(
+            cut_pool.entry(r_tight).map(|e| e.state),
+            Some(pool::PoolEntryState::ActiveInLp)
+        );
+        assert_eq!(lp.dynamic_cut_count(), 1);
     }
 }

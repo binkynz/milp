@@ -7,9 +7,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use milp_core::clock;
 use milp_core::problem::{self, column, objective};
 use milp_core::space::{node as space_node, validity};
+use milp_core::{clock, row_origin};
 use milp_exact::number;
 
 use crate::cuts::{
@@ -76,6 +76,10 @@ pub struct CutRoundInput<'a> {
     pub cancel: Option<&'a clock::CancelToken>,
     /// Certification mode controlling whether un-provable or relaxed steps are skipped.
     pub certified: policy::CertifiedMode,
+    /// Baseline problem nonzero count for affine active/pool NNZ guarding.
+    pub orig_nnz: usize,
+    /// Current total nonzeros across active LP dynamic cuts.
+    pub active_lp_nnz: usize,
 }
 
 impl<'a> CutRoundInput<'a> {
@@ -96,6 +100,8 @@ impl<'a> CutRoundInput<'a> {
             settings,
             cancel: None,
             certified: policy::CertifiedMode::Off,
+            orig_nnz: 0,
+            active_lp_nnz: 0,
         }
     }
 
@@ -110,6 +116,15 @@ impl<'a> CutRoundInput<'a> {
     #[must_use]
     pub const fn with_certified(mut self, certified: policy::CertifiedMode) -> Self {
         self.certified = certified;
+        self
+    }
+
+    /// Attaches baseline problem nonzeros and current active LP dynamic-cut nonzeros for
+    /// continuous affine+floor pool and active-LP NNZ guarding.
+    #[must_use]
+    pub const fn with_lp_footprint(mut self, orig_nnz: usize, active_lp_nnz: usize) -> Self {
+        self.orig_nnz = orig_nnz;
+        self.active_lp_nnz = active_lp_nnz;
         self
     }
 }
@@ -195,35 +210,6 @@ impl CutRound {
         controller: &mut scheduler::CutLoopController,
         clock: &mut clock::DetClock,
     ) -> CutRoundOutcome {
-        let mut work_spent = 0_u64;
-        let pool_scan_ops = cut_pool
-            .iter()
-            .map(|e| {
-                u64::try_from(e.cut.support())
-                    .unwrap_or(1)
-                    .div_ceil(4)
-                    .max(1)
-            })
-            .fold(0_u64, u64::saturating_add);
-        charge_round_work(
-            clock,
-            clock::CounterFamily::Scan,
-            pool_scan_ops,
-            &mut work_spent,
-        );
-        let min_pool_viol = input.settings.structural.min_violation.approximate();
-        let pool_hits: Vec<pool::StampedRowRef> = cut_pool
-            .collect_violated(
-                input.relaxation.point,
-                input.scope.level,
-                input.scope.lineage,
-                min_pool_viol,
-            )
-            .into_iter()
-            .take(input.budget.cuts_remaining)
-            .map(|(sref, _)| sref)
-            .collect();
-
         if self.policy.enabled.is_off()
             || input.settings.policy.enabled.is_off()
             || input.budget.exhausted()
@@ -237,8 +223,8 @@ impl CutRound {
             return CutRoundOutcome {
                 accepted: Vec::new(),
                 pool_refs: Vec::new(),
-                pool_hits,
-                work_spent,
+                pool_hits: Vec::new(),
+                work_spent: 0,
                 generated_by_family: BTreeMap::new(),
                 work_by_family: BTreeMap::new(),
                 structural_skipped_mask: 0,
@@ -246,10 +232,33 @@ impl CutRound {
             };
         }
 
+        let mut work_spent = 0_u64;
+        let scan_rate = u64::from(clock.weights().rate(clock::CounterFamily::Scan)).max(1);
+        let probe_sub_budget = if input.scope.lineage.is_some() {
+            (input.budget.work_remaining / 16).min(clock::DetClock::work_units_to_sub_ticks(16))
+        } else {
+            (input.budget.work_remaining / 8).min(clock::DetClock::work_units_to_sub_ticks(128))
+        };
+        let max_dormant_ops = (probe_sub_budget / scan_rate).max(1);
+        let min_pool_viol = input.settings.structural.min_violation.approximate();
+        let (pool_hits, pool_scan_ops) = cut_pool.probe_violated_budgeted(
+            input.relaxation.point,
+            input.scope.level,
+            input.scope.lineage,
+            min_pool_viol,
+            input.budget.cuts_remaining,
+            max_dormant_ops,
+        );
+        charge_round_work(
+            clock,
+            clock::CounterFamily::Scan,
+            pool_scan_ops,
+            &mut work_spent,
+        );
+
         let can_cache = input.scope.lineage.is_none();
         let prob_validity = input.model.problem.validity();
         let cut_rate = u64::from(clock.weights().rate(clock::CounterFamily::Cut)).max(1);
-        let scan_rate = u64::from(clock.weights().rate(clock::CounterFamily::Scan)).max(1);
         let proj_op_limit = (input.budget.work_remaining / scan_rate / 4).max(64);
         let proj_needed = input
             .settings
@@ -820,21 +829,23 @@ impl CutRound {
             .iter()
             .map(|c| u64::try_from(c.support()).unwrap_or(1).div_ceil(4).max(1))
             .fold(0_u64, u64::saturating_add);
-        let selected = pool_select::select_cuts(
-            &pool_select::SelectionRequest::new(
-                input.model.problem,
-                input.relaxation.col_sides,
-                input.relaxation.point,
-                input.relaxation.incumbent_point,
-                &sel_settings,
-                cuts_budget,
-                input.budget.nnz_remaining,
-            )
-            .with_level(input.scope.level)
-            .with_active_cuts(active_cuts)
-            .with_cut_pool(Some(cut_pool)),
-            raw_candidates,
-        );
+        let mut sel_req = pool_select::SelectionRequest::new(
+            input.model.problem,
+            input.relaxation.col_sides,
+            input.relaxation.point,
+            input.relaxation.incumbent_point,
+            &sel_settings,
+            cuts_budget,
+            input.budget.nnz_remaining,
+        )
+        .with_level(input.scope.level)
+        .with_active_cuts(active_cuts)
+        .with_cut_pool(Some(cut_pool))
+        .with_pool_dedup_scope(pool_select::PoolDedupScope::ActiveOnly);
+        if input.orig_nnz > 0 || input.active_lp_nnz > 0 {
+            sel_req = sel_req.with_active_lp_footprint(input.orig_nnz, input.active_lp_nnz);
+        }
+        let selected = pool_select::select_cuts(&sel_req, raw_candidates);
         let select_ops = cand_nnz_ops.saturating_add(selected.work_ops);
         charge_round_work(
             round_clock,
@@ -844,12 +855,40 @@ impl CutRound {
         );
         let _ = round_frame.finish();
 
+        for (old_rref, new_cut) in selected.replaced_pool_refs {
+            let _ = cut_pool.update_in_place(old_rref, new_cut);
+        }
+
         let mut accepted = Vec::with_capacity(selected.accepted.len());
         let mut pool_refs = Vec::with_capacity(selected.accepted.len());
+        let mut accepted_rrefs: BTreeSet<row_origin::RowRef> = BTreeSet::new();
         for c in selected.accepted {
             if let Some(sref) = cut_pool.insert(c.clone()) {
+                accepted_rrefs.insert(sref.row_ref);
                 pool_refs.push(sref);
                 accepted.push(c);
+            }
+        }
+        for c in selected.unselected_valid {
+            if cut_pool.len() >= cut_pool.capacity() {
+                break;
+            }
+            let _ = cut_pool.insert_dormant(c);
+        }
+        let nnz_cap = pool_select::pool_nnz_cap(input.orig_nnz);
+        if cut_pool.total_nnz() > nnz_cap {
+            let purge_ops = cut_pool.purge_dormant_to_nnz_cap(
+                nnz_cap,
+                Some(input.relaxation.point),
+                &accepted_rrefs,
+            );
+            if purge_ops > 0 {
+                charge_round_work(
+                    clock,
+                    clock::CounterFamily::Scan,
+                    purge_ops,
+                    &mut work_spent,
+                );
             }
         }
 
