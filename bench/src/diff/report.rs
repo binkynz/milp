@@ -67,6 +67,15 @@ pub(super) fn print_diff_summary(
         summary.gap.mean_base_gap,
         summary.gap.mean_cand_gap
     );
+    if summary.published_dual_gap.common > 0 {
+        println!(
+            "dual_gap_to_opt (shifted +0.01): {:.4}x (n={}, mean_base_gap={:.4}, mean_cand_gap={:.4})",
+            summary.published_dual_gap.geomean_ratio,
+            summary.published_dual_gap.common,
+            summary.published_dual_gap.mean_base_gap,
+            summary.published_dual_gap.mean_cand_gap
+        );
+    }
     let root_heur_str = summary
         .anytime
         .cand_mean_root_heur_pct

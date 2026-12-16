@@ -11,6 +11,7 @@ mod assign_cover;
 mod knapsack_wide;
 mod run;
 
+use std::num::NonZeroU64;
 use std::time::Duration;
 
 use milp::options;
@@ -200,6 +201,8 @@ pub struct MultilevelInstance {
 pub struct MultilevelRunRequest {
     /// Deterministic work-unit budget per instance.
     pub work_limit: u64,
+    /// Optional branch-and-bound node limit overriding work-unit budgets (`1` = root only).
+    pub node_limit: Option<NonZeroU64>,
     /// Number of parallel solver worker threads (`>= 1`).
     pub threads: u16,
     /// Base solver configuration.

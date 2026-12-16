@@ -14,6 +14,7 @@ pub mod netlib;
 pub mod runner;
 
 use std::fs;
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -134,7 +135,8 @@ pub struct FetchArgs {
     /// Override manifest TSV path (defaults to `bench/manifests/<suite>.tsv`).
     #[arg(long)]
     pub manifest: Option<PathBuf>,
-    /// Comma-separated list of instance names (or MIPLIB panel tag like `tight-gap`, `no-inc`, `proven`, `near-opt`) to fetch.
+    /// Comma-separated list of instance names or MIPLIB panel tags (`tight-gap`, `no-inc`,
+    /// `proven`, `near-opt`, `dev-core`, `cut-dev`, `feas-dev`) to fetch.
     #[arg(long)]
     pub only: Option<String>,
 }
@@ -173,9 +175,14 @@ pub struct RunExecArgs {
     /// Calibrated deterministic work budget multiplier for MIPLIB/multilevel/canary (default: 16).
     #[arg(long, default_value_t = 16)]
     pub budget: u32,
-    /// Direct deterministic work-unit limit per instance (conflicts with `--budget`).
-    #[arg(long, conflicts_with = "budget")]
+    /// Direct deterministic work-unit limit per instance (conflicts with `--budget` and
+    /// `--node-limit`).
+    #[arg(long, conflicts_with_all = ["budget", "node_limit"])]
     pub raw_work_limit: Option<u64>,
+    /// Optional branch-and-bound node limit per instance (conflicts with `--budget` and
+    /// `--raw-work-limit`; `--node-limit 1` stops after the root node).
+    #[arg(long, conflicts_with_all = ["budget", "raw_work_limit"])]
+    pub node_limit: Option<u64>,
     /// LP matrix scaling mode for Netlib (`equilibrated` or `none`).
     #[arg(long, value_enum, default_value_t = ScaleMode::Equilibrated)]
     pub scale: ScaleMode,
@@ -220,23 +227,28 @@ pub struct DiffArgs {
     /// Candidate benchmark TSV ledger.
     pub cand: PathBuf,
     /// Enforce Netlib regression gate (zero new wrong/unsolved, no loss in exact count).
-    #[arg(long, conflicts_with_all = ["gate_miplib", "gate_panel", "gate_low_budget", "max_inc_drop"])]
+    #[arg(long, conflicts_with_all = ["gate_miplib", "gate_panel", "gate_low_budget", "gate_dev", "max_inc_drop"])]
     pub gate_netlib: bool,
     /// Enforce MIPLIB regression gate (zero wrong, no loss in proven/bounded counts, incumbent
     /// drop bounded by `--max-inc-drop`, default 0).
-    #[arg(long, conflicts_with_all = ["gate_netlib", "gate_panel", "gate_low_budget"])]
+    #[arg(long, conflicts_with_all = ["gate_netlib", "gate_panel", "gate_low_budget", "gate_dev"])]
     pub gate_miplib: bool,
     /// Enforce panel regression gate (zero wrong, no loss in proven/bounded counts; allows up
     /// to `--max-inc-drop` lost incumbents, default 1, when `proven` strictly increases or
     /// `Dual W/L` wins > losses and `geomean_gap_ratio < 0.99`).
-    #[arg(long, conflicts_with_all = ["gate_netlib", "gate_miplib", "gate_low_budget"])]
+    #[arg(long, conflicts_with_all = ["gate_netlib", "gate_miplib", "gate_low_budget", "gate_dev"])]
     pub gate_panel: bool,
     /// Enforce smooth aggregate low-budget gate (zero wrong/timeout, no aggregate drop in
     /// `has_incumbent` or `levels_done` across permutations, non-regressing aggregate gap/work).
-    #[arg(long, conflicts_with_all = ["gate_netlib", "gate_miplib", "gate_panel", "max_inc_drop"])]
+    #[arg(long, conflicts_with_all = ["gate_netlib", "gate_miplib", "gate_panel", "gate_dev", "max_inc_drop"])]
     pub gate_low_budget: bool,
-    /// Maximum allowed incumbent count drop for `--gate-miplib` (default 0) or `--gate-panel`
-    /// (default 1).
+    /// Enforce statistical development gate for multi-permutation dev panels and root-only
+    /// sweeps (zero wrong/flips/bounded drops, compensated incumbent drop bounded by
+    /// `--max-inc-drop` or `max(1, base_inc / 100)`).
+    #[arg(long, conflicts_with_all = ["gate_netlib", "gate_miplib", "gate_panel", "gate_low_budget"])]
+    pub gate_dev: bool,
+    /// Maximum allowed incumbent count drop for `--gate-miplib` (default 0), `--gate-panel`
+    /// (default 1), or `--gate-dev` (default `max(1, base_inc / 100)`).
     #[arg(long, conflicts_with_all = ["gate_netlib", "gate_low_budget"])]
     pub max_inc_drop: Option<usize>,
     /// Optional calibrated work-budget multiplier used to flag work-budget overruns.
@@ -995,6 +1007,17 @@ pub fn resolve_work_limit(exec: &RunExecArgs) -> Result<u64, BenchError> {
     }
 
     Ok(work_unit_budget(exec.budget.max(1)))
+}
+
+/// Validates and resolves an optional `--node-limit` into a checked [`NonZeroU64`].
+pub fn resolve_node_limit(exec: &RunExecArgs) -> Result<Option<NonZeroU64>, BenchError> {
+    match exec.node_limit {
+        None => Ok(None),
+        Some(0) => Err(BenchError::InvalidArg(
+            "--node-limit must be at least 1".to_owned(),
+        )),
+        Some(n) => Ok(NonZeroU64::new(n)),
+    }
 }
 
 fn parse_effort(raw: &str) -> Result<options::Effort, BenchError> {

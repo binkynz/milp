@@ -30,13 +30,18 @@ pub(super) fn run_instance(
         }
     };
 
-    let Ok(work_units) = options::WorkUnits::new(req.work_limit.max(1)) else {
-        return error_row(
-            &permuted,
-            (rows, cols),
-            started,
-            format!("invalid work limit {}", req.work_limit),
-        );
+    let (budget_opt, work_budget_for_detail) = if let Some(nodes) = req.node_limit {
+        (options::Budget::Nodes(nodes), 0_u64)
+    } else {
+        let Ok(work_units) = options::WorkUnits::new(req.work_limit.max(1)) else {
+            return error_row(
+                &permuted,
+                (rows, cols),
+                started,
+                format!("invalid work limit {}", req.work_limit),
+            );
+        };
+        (options::Budget::Work(work_units), req.work_limit.max(1))
     };
     let parallelism = if req.threads <= 1 {
         options::Parallelism::Sequential
@@ -55,13 +60,15 @@ pub(super) fn run_instance(
     let mut opts = req
         .options
         .clone()
-        .with_budget(options::Budget::Work(work_units))
+        .with_budget(budget_opt)
         .with_parallelism(parallelism);
 
     for (spec_lvl, &lid) in permuted.spec.levels.iter().zip(&level_ids) {
-        if spec_lvl.work_limit.is_some() || spec_lvl.drop_hold_unsettled {
+        let apply_lvl_work = req.node_limit.is_none() && spec_lvl.work_limit.is_some();
+        if apply_lvl_work || spec_lvl.drop_hold_unsettled {
             let mut ov = options::LevelOptions::new();
-            if let Some(wl) = spec_lvl.work_limit
+            if apply_lvl_work
+                && let Some(wl) = spec_lvl.work_limit
                 && let Ok(wu) = options::WorkUnits::new(wl)
             {
                 ov = ov.with_budget(options::Budget::Work(wu));
@@ -128,7 +135,15 @@ pub(super) fn run_instance(
         .fold(0_u64, u64::saturating_add)
         .max(stats.work_units);
     let detail = if detail == "-" {
-        runner::stop_detail(&out, status, clock_work, req.work_limit.max(1))
+        let base_detail = runner::stop_detail(&out, status, clock_work, work_budget_for_detail);
+        if let Some(nodes) = req.node_limit
+            && matches!(status, "feasible" | "unknown")
+            && (base_detail == "-" || base_detail == "node_limit")
+        {
+            format!("node_limit:{}", nodes.get())
+        } else {
+            base_detail
+        }
     } else {
         detail
     };
@@ -527,6 +542,7 @@ mod tests {
 
         let req = multilevel::MultilevelRunRequest {
             work_limit: 500_000,
+            node_limit: None,
             threads: 1,
             options: options::Options::default(),
             timeout: None,

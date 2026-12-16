@@ -164,6 +164,10 @@ pub(super) struct PairAccumulator<'a> {
     pub(super) base_gap_sum: f64,
     pub(super) cand_gap_sum: f64,
     pub(super) gap_log_sum: f64,
+    pub(super) dual_gap_pairs: usize,
+    pub(super) base_dual_gap_sum: f64,
+    pub(super) cand_dual_gap_sum: f64,
+    pub(super) dual_gap_log_sum: f64,
     pub(super) base_work_sum: u128,
     pub(super) cand_work_sum: u128,
     pub(super) work_log_sum: f64,
@@ -242,6 +246,23 @@ pub(super) fn evaluate_diff_impl(
         }
     };
 
+    let published_dual_gap = if acc.dual_gap_pairs > 0 {
+        let n = acc.dual_gap_pairs as f64;
+        super::DualGapComparison {
+            common: acc.dual_gap_pairs,
+            mean_base_gap: acc.base_dual_gap_sum / n,
+            mean_cand_gap: acc.cand_dual_gap_sum / n,
+            geomean_ratio: (acc.dual_gap_log_sum / n).exp(),
+        }
+    } else {
+        super::DualGapComparison {
+            common: 0,
+            mean_base_gap: 0.0,
+            mean_cand_gap: 0.0,
+            geomean_ratio: 1.0,
+        }
+    };
+
     let has_multi_perm = acc.saw_perm_suffix || acc.perm_groups.values().any(|g| g.len() > 1);
     let permutation_summary = if has_multi_perm {
         build_permutation_summary(&acc.perm_groups)
@@ -284,15 +305,18 @@ pub(super) fn evaluate_diff_impl(
         .iter()
         .filter(|r| r.outcome.verdict == "timeout" || r.outcome.status == "timeout")
         .count();
-    let gate_failures = gate::evaluate_gate(
-        gate_kind,
-        &acc,
-        &base_counts,
-        &cand_counts,
-        &gap,
-        &anytime,
-        (all_cand_wrong, all_cand_timeout),
-    );
+    let gate_inputs = gate::GateInputs {
+        acc: &acc,
+        base_counts: &base_counts,
+        cand_counts: &cand_counts,
+        gap: &gap,
+        published_dual_gap: &published_dual_gap,
+        anytime: &anytime,
+        has_multi_perm: !permutation_summary.is_empty(),
+        all_cand_wrong,
+        all_cand_timeout,
+    };
+    let gate_failures = gate::evaluate_gate(gate_kind, &gate_inputs);
 
     Ok(super::DiffSummary {
         paired: base_counts.total,
@@ -308,6 +332,7 @@ pub(super) fn evaluate_diff_impl(
         dual_wl: acc.dual_wl,
         primal_wl: acc.primal_wl,
         gap,
+        published_dual_gap,
         anytime,
         permutation_summary,
         findings: super::DiffFindings {
@@ -364,6 +389,19 @@ impl<'a> PairAccumulator<'a> {
                 ComparisonOutcome::Win => self.dual_wl.wins += 1,
                 ComparisonOutcome::Loss => self.dual_wl.losses += 1,
                 ComparisonOutcome::Tie => {}
+            }
+            if let Some(opt_val) = parse_published_optimal(&b.outcome.published)
+                .or_else(|| parse_published_optimal(&c.outcome.published))
+            {
+                let denom = opt_val.abs().max(1.0);
+                let b_dgap = (opt_val - b_bnd).abs() / denom;
+                let c_dgap = (opt_val - c_bnd).abs() / denom;
+                if b_dgap.is_finite() && c_dgap.is_finite() {
+                    self.dual_gap_pairs += 1;
+                    self.base_dual_gap_sum += b_dgap;
+                    self.cand_dual_gap_sum += c_dgap;
+                    self.dual_gap_log_sum += ((c_dgap + 0.01) / (b_dgap + 0.01)).ln();
+                }
             }
         }
         if let (Some(b_obj), Some(c_obj)) = (
@@ -543,6 +581,10 @@ fn parse_row_number(raw: &str) -> Option<f64> {
         return val.is_finite().then_some(val);
     }
     trimmed.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+fn parse_published_optimal(raw: &str) -> Option<f64> {
+    raw.trim().strip_prefix("opt:").and_then(parse_row_number)
 }
 
 fn parse_published_number(raw: &str) -> Option<f64> {

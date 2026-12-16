@@ -1,6 +1,7 @@
 //! MIPLIB 2017 (185) calibrated benchmark runner executing through `milp::mps` with independent
 //! exact verification against [`milp::check::check_mps`], [`fmt_mps::Mps`], and published bounds.
 
+use std::num::NonZeroU64;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -50,6 +51,119 @@ pub const NEAR_OPT_PANEL: [&str; 30] = [
     "neos-911970",
 ];
 
+/// Curated 45-instance MIPLIB development panel (`--only dev-core`) balancing proven/borderline,
+/// tight-gap cut-closure, and feasibility-critical instances.
+pub const DEV_CORE_PANEL: [&str; 45] = [
+    // Proven / borderline (13)
+    "ex10",
+    "ex9",
+    "neos-1171448",
+    "nw04",
+    "irp",
+    "app1-1",
+    "neos-1122047",
+    "piperout-27",
+    "sp150x300d",
+    "neos8",
+    "neos-827175",
+    "neos-3004026-krka",
+    "decomp2",
+    // Tight-gap / cut & closure (18)
+    "radiationm40-10-02",
+    "gmu-35-40",
+    "neos-3083819-nubu",
+    "gmu-35-50",
+    "n2seq36q",
+    "nu25-pr12",
+    "mik-250-20-75-4",
+    "neos-2978193-inde",
+    "neos-3627168-kasai",
+    "fiball",
+    "gen-ip054",
+    "air05",
+    "gen-ip002",
+    "binkar10_1",
+    "sct2",
+    "icir97_tension",
+    "neos5",
+    "ic97_potential",
+    // Feasibility / no-incumbent / fragile (14)
+    "csched007",
+    "csched008",
+    "bnatt400",
+    "bnatt500",
+    "piperout-08",
+    "peg-solitaire-a3",
+    "fhnw-binpack4-4",
+    "neos859080",
+    "enlight_hard",
+    "roll3000",
+    "wachplan",
+    "co-100",
+    "neos-4387871-tavua",
+    "traininstance2",
+];
+
+/// Curated 26-instance MIPLIB cut-development panel (`--only cut-dev`) combining the 18 tight-gap
+/// targets with 8 cut-sensitive proven instances.
+pub const CUT_DEV_PANEL: [&str; 26] = [
+    // Tight-gap / cut & closure (18)
+    "radiationm40-10-02",
+    "gmu-35-40",
+    "neos-3083819-nubu",
+    "gmu-35-50",
+    "n2seq36q",
+    "nu25-pr12",
+    "mik-250-20-75-4",
+    "neos-2978193-inde",
+    "neos-3627168-kasai",
+    "fiball",
+    "gen-ip054",
+    "air05",
+    "gen-ip002",
+    "binkar10_1",
+    "sct2",
+    "icir97_tension",
+    "neos5",
+    "ic97_potential",
+    // Cut-sensitive proven (8)
+    "irp",
+    "nw04",
+    "neos-1171448",
+    "app1-1",
+    "neos-1122047",
+    "piperout-27",
+    "sp150x300d",
+    "neos8",
+];
+
+/// Curated 20-instance MIPLIB feasibility-development panel (`--only feas-dev`) combining the 14
+/// feasibility targets with 6 root-stuck no-incumbent instances.
+pub const FEAS_DEV_PANEL: [&str; 20] = [
+    // Feasibility / fragile (14)
+    "csched007",
+    "csched008",
+    "bnatt400",
+    "bnatt500",
+    "piperout-08",
+    "peg-solitaire-a3",
+    "fhnw-binpack4-4",
+    "neos859080",
+    "enlight_hard",
+    "roll3000",
+    "wachplan",
+    "co-100",
+    "neos-4387871-tavua",
+    "traininstance2",
+    // Root-stuck no-incumbent (6)
+    "neos-5049753-cuanza",
+    "bab6",
+    "irish-electricity",
+    "triptim1",
+    "academictimetablesmall",
+    "satellites2-40",
+];
+
 /// Request parameters for solving a single MIPLIB 2017 benchmark instance.
 #[non_exhaustive]
 #[derive(Clone, Debug)]
@@ -60,6 +174,8 @@ pub struct MiplibRunRequest<'a> {
     pub budget_multiple: u32,
     /// Optional direct deterministic work-unit limit overriding `budget_multiple`.
     pub raw_work_limit: Option<u64>,
+    /// Optional branch-and-bound node limit overriding work-unit budgets (`1` = root only).
+    pub node_limit: Option<NonZeroU64>,
     /// Number of parallel solver worker threads (`>= 1`).
     pub threads: u16,
     /// Base solver configuration.
@@ -200,19 +316,24 @@ pub fn run_instance(entry: &manifest::MiplibEntry, req: &MiplibRunRequest<'_>) -
         }
     };
 
-    let work_limit = req
-        .raw_work_limit
-        .unwrap_or_else(|| crate::work_unit_budget(req.budget_multiple));
-    let Ok(work_units) = options::WorkUnits::new(work_limit) else {
-        return error_row(
-            entry,
-            &group,
-            (rows, cols),
-            ("error", "error"),
-            &published_str,
-            started,
-            format!("invalid zero work limit {work_limit}"),
-        );
+    let (budget_opt, work_budget_for_metrics) = if let Some(nodes) = req.node_limit {
+        (options::Budget::Nodes(nodes), 0_u64)
+    } else {
+        let work_limit = req
+            .raw_work_limit
+            .unwrap_or_else(|| crate::work_unit_budget(req.budget_multiple));
+        let Ok(work_units) = options::WorkUnits::new(work_limit) else {
+            return error_row(
+                entry,
+                &group,
+                (rows, cols),
+                ("error", "error"),
+                &published_str,
+                started,
+                format!("invalid zero work limit {work_limit}"),
+            );
+        };
+        (options::Budget::Work(work_units), work_limit)
     };
     let parallelism = if req.threads <= 1 {
         options::Parallelism::Sequential
@@ -234,13 +355,13 @@ pub fn run_instance(entry: &manifest::MiplibEntry, req: &MiplibRunRequest<'_>) -
     let opts = req
         .options
         .clone()
-        .with_budget(options::Budget::Work(work_units))
+        .with_budget(budget_opt)
         .with_parallelism(parallelism);
 
     let mut recorder = RunRecorder {
         gap: integral::GapRecorder::new(
             reference_bound(entry, parsed.sense()),
-            integral::Horizon::from_budget(work_limit),
+            integral::Horizon::from_budget(work_budget_for_metrics),
         ),
         tree: estimate::TreeRecorder::new(),
         last_event_work: 0,
@@ -275,7 +396,8 @@ pub fn run_instance(entry: &manifest::MiplibEntry, req: &MiplibRunRequest<'_>) -
             raw_model: &raw_model,
             loaded: &loaded,
             published_str: &published_str,
-            budget: work_limit,
+            budget: work_budget_for_metrics,
+            node_limit: req.node_limit,
         },
         &out,
         timed_out,
@@ -343,6 +465,7 @@ struct MiplibEvalContext<'a> {
     loaded: &'a mps::LoadedMps,
     published_str: &'a str,
     budget: u64,
+    node_limit: Option<NonZeroU64>,
 }
 
 fn evaluate_miplib_outcome(
@@ -361,6 +484,7 @@ fn evaluate_miplib_outcome(
         loaded,
         published_str,
         budget,
+        node_limit,
     } = *ctx;
     let status = outcome_status_str(out, timed_out);
     let objective = out.objective().map(|r| r.to_big());
@@ -451,7 +575,15 @@ fn evaluate_miplib_outcome(
         .max(stats.work_units)
         .max(recorder.last_event_work);
     let detail = if detail == "-" {
-        runner::stop_detail(out, status, clock_work, budget)
+        let base_detail = runner::stop_detail(out, status, clock_work, budget);
+        if let Some(nodes) = node_limit
+            && matches!(status, "feasible" | "unknown")
+            && (base_detail == "-" || base_detail == "node_limit")
+        {
+            format!("node_limit:{}", nodes.get())
+        } else {
+            base_detail
+        }
     } else {
         detail
     };

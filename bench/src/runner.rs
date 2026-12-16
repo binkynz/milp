@@ -126,6 +126,15 @@ pub(crate) fn parse_miplib_filter(only: Option<&str>) -> Option<BTreeSet<String>
         if tokens.remove("near-opt") {
             tokens.extend(miplib::NEAR_OPT_PANEL.iter().map(|s| (*s).to_owned()));
         }
+        if tokens.remove("dev-core") {
+            tokens.extend(miplib::DEV_CORE_PANEL.iter().map(|s| (*s).to_owned()));
+        }
+        if tokens.remove("cut-dev") {
+            tokens.extend(miplib::CUT_DEV_PANEL.iter().map(|s| (*s).to_owned()));
+        }
+        if tokens.remove("feas-dev") {
+            tokens.extend(miplib::FEAS_DEV_PANEL.iter().map(|s| (*s).to_owned()));
+        }
         tokens
     })
 }
@@ -169,6 +178,12 @@ pub(crate) fn select_multilevel_instances(
 
 pub(crate) fn run_bench(args: crate::RunArgs) -> Result<ExitCode, crate::BenchError> {
     let work_limit = crate::resolve_work_limit(&args.exec)?;
+    let node_limit = crate::resolve_node_limit(&args.exec)?;
+    if node_limit.is_some() && args.target.suite == crate::SuiteKind::Netlib {
+        return Err(crate::BenchError::InvalidArg(
+            "--node-limit is not supported with --suite netlib".to_owned(),
+        ));
+    }
     let workers = args.exec.workers.max(1);
     if args.exec.threads == 0 {
         return Err(crate::BenchError::InvalidArg(
@@ -275,6 +290,7 @@ pub(crate) fn run_bench(args: crate::RunArgs) -> Result<ExitCode, crate::BenchEr
                         data_dir: &data_dir,
                         budget_multiple: budget,
                         raw_work_limit,
+                        node_limit,
                         threads,
                         options: base_options.clone(),
                         timeout,
@@ -292,6 +308,7 @@ pub(crate) fn run_bench(args: crate::RunArgs) -> Result<ExitCode, crate::BenchEr
                         data_dir: &data_dir,
                         budget_multiple: budget,
                         raw_work_limit,
+                        node_limit,
                         threads,
                         options: base_options.clone(),
                         timeout,
@@ -316,6 +333,7 @@ pub(crate) fn run_bench(args: crate::RunArgs) -> Result<ExitCode, crate::BenchEr
                 run_parallel(&selected, workers, |inst| {
                     let req = multilevel::MultilevelRunRequest {
                         work_limit,
+                        node_limit,
                         threads,
                         options: base_options.clone(),
                         timeout,
@@ -331,6 +349,7 @@ pub(crate) fn run_bench(args: crate::RunArgs) -> Result<ExitCode, crate::BenchEr
                 run_parallel(&tasks, workers, |(inst, perm_idx)| {
                     let req = multilevel::MultilevelRunRequest {
                         work_limit,
+                        node_limit,
                         threads,
                         options: base_options.clone(),
                         timeout,
@@ -355,6 +374,7 @@ pub(crate) fn run_bench(args: crate::RunArgs) -> Result<ExitCode, crate::BenchEr
                 work_limit,
                 budget_multiple: args.exec.budget.max(1),
                 raw_work_limit: args.exec.raw_work_limit,
+                node_limit,
                 workers,
                 threads: args.exec.threads,
                 scale: args.exec.scale,
@@ -630,6 +650,7 @@ mod tests {
             .expect("planted multilevel instance");
         let req = multilevel::MultilevelRunRequest {
             work_limit: 500_000,
+            node_limit: None,
             threads: 1,
             options: milp::options::Options::default(),
             timeout: None,
@@ -646,5 +667,158 @@ mod tests {
             formatted.lines().next().unwrap_or("").split('\t').count(),
             11 + 2 * runner::phases::PHASE_NAMES.len()
         );
+    }
+
+    #[test]
+    fn dev_panels_exist_in_manifest_with_zero_duplicates_and_expand_filters() {
+        let path = crate::resolve_manifest_path(crate::SuiteKind::Miplib, None).unwrap();
+        let entries = manifest::load_miplib(&path).unwrap();
+        let manifest_names: BTreeSet<String> = entries.iter().map(|e| e.name.clone()).collect();
+
+        for (tag, panel, expected_len) in [
+            ("dev-core", miplib::DEV_CORE_PANEL.as_slice(), 45_usize),
+            ("cut-dev", miplib::CUT_DEV_PANEL.as_slice(), 26_usize),
+            ("feas-dev", miplib::FEAS_DEV_PANEL.as_slice(), 20_usize),
+        ] {
+            assert_eq!(panel.len(), expected_len, "panel {tag} length mismatch");
+            let unique: BTreeSet<&str> = panel.iter().copied().collect();
+            assert_eq!(
+                unique.len(),
+                panel.len(),
+                "panel {tag} contains duplicate names"
+            );
+            for &name in panel {
+                assert!(
+                    manifest_names.contains(name),
+                    "panel {tag} references unknown MIPLIB instance '{name}'"
+                );
+            }
+            let selected = runner::select_miplib_entries(entries.clone(), Some(tag));
+            assert_eq!(
+                selected.len(),
+                expected_len,
+                "filter '{tag}' selected wrong count"
+            );
+            let got: BTreeSet<String> = selected.into_iter().map(|e| e.name).collect();
+            let expected: BTreeSet<String> = panel.iter().map(|s| (*s).to_owned()).collect();
+            assert_eq!(got, expected);
+        }
+
+        let union_expected: BTreeSet<&str> = miplib::CUT_DEV_PANEL
+            .iter()
+            .chain(miplib::FEAS_DEV_PANEL.iter())
+            .copied()
+            .collect();
+        let combined = runner::select_miplib_entries(entries, Some("cut-dev,feas-dev"));
+        assert_eq!(combined.len(), union_expected.len());
+    }
+
+    #[test]
+    fn node_limit_cli_parsing_validation_and_root_only_execution() {
+        use std::num::NonZeroU64;
+
+        use clap::Parser as _;
+
+        // Valid `--node-limit 1` parses without colliding with default `--budget`.
+        let parsed = crate::BenchCli::try_parse_from([
+            "milp-bench",
+            "run",
+            "--suite",
+            "miplib",
+            "--only",
+            "cut-dev",
+            "--node-limit",
+            "1",
+        ])
+        .expect("parses --node-limit 1");
+        let crate::BenchCommand::Run(run_args) = parsed.command else {
+            panic!("expected Run command");
+        };
+        assert_eq!(
+            crate::resolve_node_limit(&run_args.exec).unwrap(),
+            Some(NonZeroU64::MIN)
+        );
+
+        // Conflicts with `--budget` and `--raw-work-limit`.
+        assert!(
+            crate::BenchCli::try_parse_from([
+                "milp-bench",
+                "run",
+                "--suite",
+                "miplib",
+                "--node-limit",
+                "1",
+                "--budget",
+                "64",
+            ])
+            .is_err()
+        );
+        assert!(
+            crate::BenchCli::try_parse_from([
+                "milp-bench",
+                "run",
+                "--suite",
+                "miplib",
+                "--node-limit",
+                "1",
+                "--raw-work-limit",
+                "1000",
+            ])
+            .is_err()
+        );
+
+        // Zero node limit returns InvalidArg.
+        let parsed_zero = crate::BenchCli::try_parse_from([
+            "milp-bench",
+            "run",
+            "--suite",
+            "miplib",
+            "--node-limit",
+            "0",
+        ])
+        .expect("parses u64 zero");
+        let crate::BenchCommand::Run(zero_args) = parsed_zero.command else {
+            panic!("expected Run command");
+        };
+        assert!(matches!(
+            crate::resolve_node_limit(&zero_args.exec),
+            Err(crate::BenchError::InvalidArg(_))
+        ));
+
+        // Netlib rejects `--node-limit`.
+        let netlib_nl = crate::BenchCli::try_parse_from([
+            "milp-bench",
+            "run",
+            "--suite",
+            "netlib",
+            "--node-limit",
+            "1",
+        ])
+        .expect("parses netlib --node-limit");
+        let crate::BenchCommand::Run(netlib_args) = netlib_nl.command else {
+            panic!("expected Run command");
+        };
+        assert!(matches!(
+            runner::run_bench(netlib_args),
+            Err(crate::BenchError::InvalidArg(_))
+        ));
+
+        // Root-only multilevel solve honors `Budget::Nodes(1)`.
+        let all = multilevel::generate_suite();
+        let inst = all
+            .iter()
+            .find(|i| i.name == "sbs_01_pack_2l")
+            .expect("planted multilevel instance");
+        let req = multilevel::MultilevelRunRequest {
+            work_limit: 500_000,
+            node_limit: Some(NonZeroU64::MIN),
+            threads: 1,
+            options: milp::options::Options::default(),
+            timeout: None,
+            permutation: None,
+        };
+        let row = multilevel::run_instance(inst, &req);
+        assert_ne!(row.outcome.verdict, "wrong");
+        assert!(row.stats.nodes <= 2);
     }
 }

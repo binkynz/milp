@@ -126,6 +126,17 @@ pub enum Gate {
     },
     /// Enforce smooth aggregate low-budget regression gate across permutations.
     LowBudget,
+    /// Enforce statistical development gate for multi-permutation dev panels and root-only sweeps.
+    ///
+    /// Hard-fails on `wrong > 0`, status/objective flips, or `bnd` drops. Allows up to
+    /// `max_inc_drop` (default `max(1, base_inc / 100)`) lost incumbents only when compensated by
+    /// `proven`, `gap_integral`, `Dual W/L` + `geomean_gap_ratio`, or `published_dual_gap` gains,
+    /// and allows at most 1 proven drop on multi-permutation runs when both `gap_integral` and
+    /// `geomean_gap_ratio` improve by at least 1%.
+    Dev {
+        /// Optional override for maximum allowed incumbent count drop.
+        max_inc_drop: Option<usize>,
+    },
 }
 
 /// Wall-clock timing comparison over instances verified `exact` in both ledgers.
@@ -175,6 +186,21 @@ pub struct GapComparison {
     pub mean_cand_gap: f64,
     /// Shifted geometric mean gap ratio `(cand_gap + 0.01) / (base_gap + 0.01)` across common pairs.
     pub geomean_gap_ratio: f64,
+}
+
+/// Dual-bound gap to the published optimal value (`|opt - bound| / max(1.0, |opt|)`) across
+/// paired rows with a finite dual bound in both ledgers and a published `opt:<val>` reference.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DualGapComparison {
+    /// Number of paired rows with finite bounds in both ledgers and a published `opt:<val>`.
+    pub common: usize,
+    /// Arithmetic mean `|opt - bound| / max(1.0, |opt|)` across baseline pairs.
+    pub mean_base_gap: f64,
+    /// Arithmetic mean `|opt - bound| / max(1.0, |opt|)` across candidate pairs.
+    pub mean_cand_gap: f64,
+    /// Shifted geometric mean ratio `(cand_gap + 0.01) / (base_gap + 0.01)` across common pairs.
+    pub geomean_ratio: f64,
 }
 
 /// Paired comparison of an anytime integral (`gap_integral` or `primal_integral`) over `[0, 1]`.
@@ -317,6 +343,8 @@ pub struct DiffSummary {
     pub primal_wl: WinLossComparison,
     /// Relative gap comparison over rows with both objective and bound in both ledgers.
     pub gap: GapComparison,
+    /// Dual-bound gap to published `opt:<val>` over paired bounded rows.
+    pub published_dual_gap: DualGapComparison,
     /// Aggregate deterministic work, level-adjusted gap, and root phase-share telemetry.
     pub anytime: AnytimeComparison,
     /// Per-instance multi-permutation aggregation in sorted `(suite, instance)` order.
@@ -345,11 +373,11 @@ pub fn evaluate_diff_with_budget(
     eval::evaluate_diff_impl(base_rows, cand_rows, gate, budget)
 }
 
-/// Executes `milp-bench diff <base.tsv> <cand.tsv> [--gate-netlib|--gate-miplib|--gate-panel|--gate-low-budget]`.
+/// Executes `milp-bench diff <base.tsv> <cand.tsv> [--gate-netlib|--gate-miplib|--gate-panel|--gate-low-budget|--gate-dev]`.
 pub fn run_diff(args: crate::DiffArgs) -> Result<ExitCode, crate::BenchError> {
-    if args.max_inc_drop.is_some() && !args.gate_miplib && !args.gate_panel {
+    if args.max_inc_drop.is_some() && !args.gate_miplib && !args.gate_panel && !args.gate_dev {
         return Err(crate::BenchError::InvalidArg(
-            "--max-inc-drop requires --gate-miplib or --gate-panel".to_owned(),
+            "--max-inc-drop requires --gate-miplib, --gate-panel, or --gate-dev".to_owned(),
         ));
     }
     if args.raw_work_limit == Some(0) {
@@ -378,6 +406,10 @@ pub fn run_diff(args: crate::DiffArgs) -> Result<ExitCode, crate::BenchError> {
         }
     } else if args.gate_low_budget {
         Gate::LowBudget
+    } else if args.gate_dev {
+        Gate::Dev {
+            max_inc_drop: args.max_inc_drop,
+        }
     } else {
         Gate::None
     };
@@ -397,4 +429,517 @@ pub fn run_diff(args: crate::DiffArgs) -> Result<ExitCode, crate::BenchError> {
 
 pub(crate) fn compute_relative_gap_str(obj_str: &str, bnd_str: &str) -> Option<f64> {
     eval::compute_relative_gap_str(obj_str, bnd_str)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::diff;
+
+    fn make_row(
+        name: &str,
+        status: &str,
+        verdict: &str,
+        obj: &str,
+        bnd: &str,
+        published: &str,
+        gap_integral: Option<f64>,
+    ) -> crate::BenchRow {
+        crate::BenchRow {
+            id: crate::BenchIdentity {
+                suite: "miplib".to_owned(),
+                instance: name.to_owned(),
+                group: "mixed".to_owned(),
+                rows: 50,
+                cols: 100,
+            },
+            outcome: crate::BenchOutcome {
+                status: status.to_owned(),
+                verdict: verdict.to_owned(),
+                objective: obj.to_owned(),
+                bound: bnd.to_owned(),
+                published: published.to_owned(),
+                check: if obj == "-" { "none" } else { "met" }.to_owned(),
+                detail: "-".to_owned(),
+            },
+            stats: crate::BenchStats {
+                work: 10_000,
+                nodes: 1,
+                pivots: 100,
+                wall_ms: 50,
+            },
+            anytime: crate::BenchAnytime {
+                levels_done: usize::from(matches!(status, "optimal" | "infeasible" | "unbounded")),
+                has_incumbent: obj != "-",
+                root_heur_pct: Some(5.0),
+                root_lp_pct: Some(20.0),
+                rel_gap: None,
+                incumbent_trail: crate::BenchIncumbentTrail::default(),
+                gap_integral,
+                primal_integral: None,
+                tree_progress_final: None,
+                tree_estimate_error: None,
+            },
+            phases: None,
+        }
+    }
+
+    #[test]
+    fn published_dual_gap_computes_means_and_shifted_geomean_for_opt_rows() {
+        let base = vec![
+            // opt:100, base bnd=80 => 20/100 = 0.20; cand bnd=90 => 10/100 = 0.10 (NO_INC!)
+            make_row("no_inc_opt", "unknown", "open", "-", "80", "opt:100", None),
+            // opt:0, denom=max(1,0)=1; base bnd=-0.4 => 0.40; cand bnd=-0.1 => 0.10
+            make_row("zero_opt", "feasible", "open", "1", "-0.4", "opt:0", None),
+            // best:100 must be excluded from published_dual_gap
+            make_row("best_only", "unknown", "open", "-", "50", "best:100", None),
+            // inf must be excluded
+            make_row("inf_row", "unknown", "open", "-", "0", "inf", None),
+        ];
+        let cand = vec![
+            make_row("no_inc_opt", "unknown", "open", "-", "90", "opt:100", None),
+            make_row("zero_opt", "feasible", "open", "1", "-0.1", "opt:0", None),
+            make_row("best_only", "unknown", "open", "-", "95", "best:100", None),
+            make_row("inf_row", "unknown", "open", "-", "0", "inf", None),
+        ];
+
+        let summary = diff::evaluate_diff(&base, &cand, diff::Gate::None).unwrap();
+        let dg = summary.published_dual_gap;
+        assert_eq!(dg.common, 2);
+        assert!((dg.mean_base_gap - 0.30).abs() < 1e-12);
+        assert!((dg.mean_cand_gap - 0.10).abs() < 1e-12);
+        let expected_geo = (((0.10_f64 + 0.01) / (0.20 + 0.01)).ln()
+            + ((0.10_f64 + 0.01) / (0.40 + 0.01)).ln())
+            / 2.0;
+        assert!((dg.geomean_ratio - expected_geo.exp()).abs() < 1e-12);
+    }
+
+    #[test]
+    fn dev_gate_enforces_hard_invariants_and_statistical_compensation() {
+        let base = vec![
+            make_row(
+                "a#p0",
+                "optimal",
+                "pass",
+                "100",
+                "100",
+                "opt:100",
+                Some(0.05),
+            ),
+            make_row(
+                "a#p1",
+                "feasible",
+                "open",
+                "120",
+                "80",
+                "opt:100",
+                Some(0.40),
+            ),
+            make_row(
+                "b#p0",
+                "feasible",
+                "open",
+                "120",
+                "80",
+                "opt:100",
+                Some(0.40),
+            ),
+            make_row(
+                "b#p1",
+                "feasible",
+                "open",
+                "120",
+                "80",
+                "opt:100",
+                Some(0.40),
+            ),
+        ];
+
+        // 1. Multi-perm proven drop of 1 passes when gap_integral <= 0.99 AND geomean_gap_ratio <= 0.99.
+        let cand_proven_comp = vec![
+            make_row(
+                "a#p0",
+                "feasible",
+                "open",
+                "101",
+                "99",
+                "opt:100",
+                Some(0.06),
+            ),
+            make_row(
+                "a#p1",
+                "feasible",
+                "open",
+                "105",
+                "95",
+                "opt:100",
+                Some(0.20),
+            ),
+            make_row(
+                "b#p0",
+                "feasible",
+                "open",
+                "105",
+                "95",
+                "opt:100",
+                Some(0.20),
+            ),
+            make_row(
+                "b#p1",
+                "feasible",
+                "open",
+                "105",
+                "95",
+                "opt:100",
+                Some(0.20),
+            ),
+        ];
+        let r1 = diff::evaluate_diff(
+            &base,
+            &cand_proven_comp,
+            diff::Gate::Dev { max_inc_drop: None },
+        )
+        .unwrap();
+        assert!(
+            r1.findings.gate_failures.is_empty(),
+            "{:?}",
+            r1.findings.gate_failures
+        );
+
+        // 2. Single-perm proven drop of 1 MUST FAIL even with improved gaps.
+        let base_single = vec![
+            make_row("a", "optimal", "pass", "100", "100", "opt:100", Some(0.05)),
+            make_row("b", "feasible", "open", "120", "80", "opt:100", Some(0.40)),
+        ];
+        let cand_single = vec![
+            make_row("a", "feasible", "open", "101", "99", "opt:100", Some(0.06)),
+            make_row("b", "feasible", "open", "105", "95", "opt:100", Some(0.15)),
+        ];
+        let r2 = diff::evaluate_diff(
+            &base_single,
+            &cand_single,
+            diff::Gate::Dev { max_inc_drop: None },
+        )
+        .unwrap();
+        assert!(!r2.findings.gate_failures.is_empty());
+
+        // 3. Incumbent drop of 1 compensated by published_dual_gap < 0.98 passes.
+        let cand_inc_dual_gap = vec![
+            make_row(
+                "a#p0",
+                "optimal",
+                "pass",
+                "100",
+                "100",
+                "opt:100",
+                Some(0.05),
+            ),
+            make_row("a#p1", "unknown", "open", "-", "95", "opt:100", Some(0.90)),
+            make_row(
+                "b#p0",
+                "feasible",
+                "open",
+                "120",
+                "90",
+                "opt:100",
+                Some(0.40),
+            ),
+            make_row(
+                "b#p1",
+                "feasible",
+                "open",
+                "120",
+                "90",
+                "opt:100",
+                Some(0.40),
+            ),
+        ];
+        let r3 = diff::evaluate_diff(
+            &base,
+            &cand_inc_dual_gap,
+            diff::Gate::Dev { max_inc_drop: None },
+        )
+        .unwrap();
+        assert!(r3.published_dual_gap.geomean_ratio < 0.98);
+        assert!(
+            r3.findings.gate_failures.is_empty(),
+            "{:?}",
+            r3.findings.gate_failures
+        );
+
+        // 4. Uncompensated incumbent drop of 1 fails.
+        let cand_inc_uncomp = vec![
+            make_row(
+                "a#p0",
+                "optimal",
+                "pass",
+                "100",
+                "100",
+                "opt:100",
+                Some(0.05),
+            ),
+            make_row("a#p1", "unknown", "open", "-", "80", "opt:100", Some(0.90)),
+            make_row(
+                "b#p0",
+                "feasible",
+                "open",
+                "120",
+                "80",
+                "opt:100",
+                Some(0.40),
+            ),
+            make_row(
+                "b#p1",
+                "feasible",
+                "open",
+                "120",
+                "80",
+                "opt:100",
+                Some(0.40),
+            ),
+        ];
+        let r4 = diff::evaluate_diff(
+            &base,
+            &cand_inc_uncomp,
+            diff::Gate::Dev { max_inc_drop: None },
+        )
+        .unwrap();
+        assert!(!r4.findings.gate_failures.is_empty());
+
+        // 5. Incumbent drop exceeding allowed_inc_drop fails even if compensated.
+        let cand_inc_drop2 = vec![
+            make_row(
+                "a#p0",
+                "optimal",
+                "pass",
+                "100",
+                "100",
+                "opt:100",
+                Some(0.05),
+            ),
+            make_row("a#p1", "unknown", "open", "-", "98", "opt:100", Some(0.30)),
+            make_row("b#p0", "unknown", "open", "-", "98", "opt:100", Some(0.30)),
+            make_row(
+                "b#p1",
+                "optimal",
+                "pass",
+                "100",
+                "100",
+                "opt:100",
+                Some(0.05),
+            ),
+        ];
+        let r5 = diff::evaluate_diff(
+            &base,
+            &cand_inc_drop2,
+            diff::Gate::Dev { max_inc_drop: None },
+        )
+        .unwrap();
+        assert!(!r5.findings.gate_failures.is_empty());
+        let r5_override = diff::evaluate_diff(
+            &base,
+            &cand_inc_drop2,
+            diff::Gate::Dev {
+                max_inc_drop: Some(2),
+            },
+        )
+        .unwrap();
+        assert!(
+            r5_override.findings.gate_failures.is_empty(),
+            "{:?}",
+            r5_override.findings.gate_failures
+        );
+
+        // 6. Both gap_integral > 1.015 AND geomean_gap_ratio > 1.015 fails; only one passes.
+        let cand_both_regress = vec![
+            make_row(
+                "a#p0",
+                "optimal",
+                "pass",
+                "100",
+                "100",
+                "opt:100",
+                Some(0.05),
+            ),
+            make_row(
+                "a#p1",
+                "feasible",
+                "open",
+                "130",
+                "70",
+                "opt:100",
+                Some(0.55),
+            ),
+            make_row(
+                "b#p0",
+                "feasible",
+                "open",
+                "130",
+                "70",
+                "opt:100",
+                Some(0.55),
+            ),
+            make_row(
+                "b#p1",
+                "feasible",
+                "open",
+                "130",
+                "70",
+                "opt:100",
+                Some(0.55),
+            ),
+        ];
+        let r6 = diff::evaluate_diff(
+            &base,
+            &cand_both_regress,
+            diff::Gate::Dev { max_inc_drop: None },
+        )
+        .unwrap();
+        assert!(!r6.findings.gate_failures.is_empty());
+
+        let cand_one_regress = vec![
+            make_row(
+                "a#p0",
+                "optimal",
+                "pass",
+                "100",
+                "100",
+                "opt:100",
+                Some(0.05),
+            ),
+            make_row(
+                "a#p1",
+                "feasible",
+                "open",
+                "120",
+                "80",
+                "opt:100",
+                Some(0.45),
+            ),
+            make_row(
+                "b#p0",
+                "feasible",
+                "open",
+                "120",
+                "80",
+                "opt:100",
+                Some(0.45),
+            ),
+            make_row(
+                "b#p1",
+                "feasible",
+                "open",
+                "120",
+                "80",
+                "opt:100",
+                Some(0.45),
+            ),
+        ];
+        let r7 = diff::evaluate_diff(
+            &base,
+            &cand_one_regress,
+            diff::Gate::Dev { max_inc_drop: None },
+        )
+        .unwrap();
+        assert!(
+            r7.findings.gate_failures.is_empty(),
+            "{:?}",
+            r7.findings.gate_failures
+        );
+
+        // 7. Hard fail on wrong > 0 and bnd drop.
+        let cand_wrong = vec![
+            make_row(
+                "a#p0",
+                "optimal",
+                "wrong",
+                "100",
+                "100",
+                "opt:100",
+                Some(0.05),
+            ),
+            make_row(
+                "a#p1",
+                "feasible",
+                "open",
+                "120",
+                "80",
+                "opt:100",
+                Some(0.40),
+            ),
+            make_row(
+                "b#p0",
+                "feasible",
+                "open",
+                "120",
+                "80",
+                "opt:100",
+                Some(0.40),
+            ),
+            make_row(
+                "b#p1",
+                "feasible",
+                "open",
+                "120",
+                "80",
+                "opt:100",
+                Some(0.40),
+            ),
+        ];
+        assert!(
+            !diff::evaluate_diff(&base, &cand_wrong, diff::Gate::Dev { max_inc_drop: None })
+                .unwrap()
+                .findings
+                .gate_failures
+                .is_empty()
+        );
+        let cand_bnd_drop = vec![
+            make_row(
+                "a#p0",
+                "optimal",
+                "pass",
+                "100",
+                "100",
+                "opt:100",
+                Some(0.05),
+            ),
+            make_row(
+                "a#p1",
+                "feasible",
+                "open",
+                "120",
+                "-",
+                "opt:100",
+                Some(0.40),
+            ),
+            make_row(
+                "b#p0",
+                "feasible",
+                "open",
+                "120",
+                "80",
+                "opt:100",
+                Some(0.40),
+            ),
+            make_row(
+                "b#p1",
+                "feasible",
+                "open",
+                "120",
+                "80",
+                "opt:100",
+                Some(0.40),
+            ),
+        ];
+        assert!(
+            !diff::evaluate_diff(
+                &base,
+                &cand_bnd_drop,
+                diff::Gate::Dev { max_inc_drop: None },
+            )
+            .unwrap()
+            .findings
+            .gate_failures
+            .is_empty()
+        );
+    }
 }

@@ -6,6 +6,13 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ## [Unreleased]
 
+### Added
+
+- **Development benchmark panels, node-limit execution, published dual-gap reporting, and statistical dev gate (`milp-bench`):**
+  - Added curated MIPLIB development panels `DEV_CORE_PANEL` (`--only dev-core`, 45 instances), `CUT_DEV_PANEL` (`--only cut-dev`, 26 instances), and `FEAS_DEV_PANEL` (`--only feas-dev`, 20 instances) with filter expansion in `milp-bench run` and `milp-bench fetch`.
+  - Added `--node-limit <N>` to `milp-bench run` (mapping directly to `milp::options::Budget::Nodes`, with `--node-limit 1` for root-only evaluation and `Horizon::WorkUsed` integral normalization).
+  - Added `DualGapComparison` (`published_dual_gap` / `dual_gap_to_opt`) measuring `|opt - bound| / max(1.0, |opt|)` over paired bounded rows with published `opt:<val>` references, and added `--gate-dev` (`diff::Gate::Dev`) enforcing hard soundness/boundedness invariants with multi-permutation statistical compensation.
+
 ### Changed
 
 - **Uniform amortised LP refactorization, in-session polish, and chunked-8 pricing (`milp-simplex`, `milp`):**

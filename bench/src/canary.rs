@@ -3,6 +3,7 @@
 //! `--netlib-data` is provided).
 
 use std::collections::BTreeSet;
+use std::num::NonZeroU64;
 use std::path::Path;
 use std::time::Duration;
 
@@ -26,6 +27,8 @@ pub struct CanaryRequest<'a> {
     pub budget_multiple: u32,
     /// Optional explicit `--raw-work-limit`.
     pub raw_work_limit: Option<u64>,
+    /// Optional branch-and-bound node limit overriding work-unit budgets (`1` = root only).
+    pub node_limit: Option<NonZeroU64>,
     /// Outer parallel worker count (`>= 1`).
     pub workers: usize,
     /// Per-instance solver threads (`>= 1`).
@@ -185,6 +188,7 @@ fn execute_canary_item(
                 data_dir: dir,
                 budget_multiple: req.budget_multiple,
                 raw_work_limit: req.raw_work_limit,
+                node_limit: req.node_limit,
                 threads: req.threads,
                 options: req.options.clone(),
                 timeout: req.timeout,
@@ -195,6 +199,7 @@ fn execute_canary_item(
         CanaryTarget::Multilevel(inst) => {
             let mreq = multilevel::MultilevelRunRequest {
                 work_limit: req.work_limit,
+                node_limit: req.node_limit,
                 threads: req.threads,
                 options: req.options.clone(),
                 timeout: req.timeout,
