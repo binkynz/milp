@@ -13,16 +13,19 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use milp_core::{clock, problem, space};
+use milp_core::{clock, domain, problem, space};
 
 use crate::heur::{interval_sweep, pump_lp, row_eval, suite, verify, walk_sat};
 use crate::kernel::{model, propagation, structure, trail};
 use crate::lp_bridge::{basis, direct, session};
 use crate::{heur, policy};
 
-const PUMP_INITIAL_ALPHA_PPM: u32 = 500;
-const PUMP_ALPHA_DECAY_PER_MILLE: u32 = 700;
-const PUMP_MIN_PERTURBATION_FLIPS: usize = 8;
+const PUMP_INITIAL_ALPHA_PPM: u32 = 1_000;
+const PUMP_ALPHA_DECAY_PER_MILLE: u32 = 900;
+const PUMP_MIN_PERTURBATION_FLIPS: usize = 10;
+const PUMP_MAX_PERTURBATION_FLIPS: usize = 30;
+const PUMP_MIN_STALL_ROUNDS_BINARY: u32 = 16;
+const PUMP_MIN_STALL_ROUNDS_GENERAL: u32 = 32;
 
 /// Tuning parameters controlling [`run_feasibility_pump`].
 #[non_exhaustive]
@@ -211,7 +214,11 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
         || clock::DetClock::sub_ticks_to_work_units(lp_policy.node_work_cap.sub_ticks()),
         clock::DetClock::sub_ticks_to_work_units,
     );
-    let proj_work_wu = (frame_wu / 6).max(16_384);
+    let hint_wu = cfg
+        .lp_cost_hint_sub_ticks
+        .map_or(0, clock::DetClock::sub_ticks_to_work_units)
+        .min((frame_wu / 3).max(16_384));
+    let proj_work_wu = (frame_wu / 6).max(16_384).max(hint_wu);
     let proj_work_cap =
         clock::QuantizedCap::from_sub_ticks(clock::DetClock::work_units_to_sub_ticks(proj_work_wu))
             .min(lp_policy.node_work_cap.as_cap());
@@ -257,12 +264,19 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
 
     let obj_coeffs = verify::objective_coeffs_f64_at(km, opts.active_slot);
     let obj_i64 = verify::objective_coeffs_i64_at(km, opts.active_slot);
-    let obj_norm: f64 = obj_coeffs
+    let num_ints = km
+        .columns()
         .iter()
-        .map(|c| c * c)
-        .sum::<f64>()
-        .sqrt()
-        .max(1.0);
+        .filter(|s| s.integrality == problem::column::Integrality::Integer)
+        .count()
+        .max(1);
+    let raw_obj_norm: f64 = obj_coeffs.iter().map(|c| c * c).sum::<f64>().sqrt();
+    let has_nonzero_obj = raw_obj_norm > 1e-10;
+    let obj_norm = if has_nonzero_obj {
+        (raw_obj_norm / (num_ints as f64).sqrt()).max(1e-9)
+    } else {
+        1.0
+    };
 
     let has_binaries = km.columns().iter().any(|s| s.binary);
     let has_general_ints = km
@@ -403,11 +417,14 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
                 break;
             }
             let stall_work_budget = if binary_only || !has_general_ints {
-                clock::DetClock::work_units_to_sub_ticks(nnz_u64.saturating_mul(16).max(16_384))
-                    .min((frame_total_budget / 3).max(1))
+                (frame_total_budget / 2).max(1)
             } else {
-                clock::DetClock::work_units_to_sub_ticks(nnz_u64.saturating_mul(32).max(32_768))
-                    .min((frame_total_budget / 2).max(1))
+                (frame_total_budget.saturating_mul(2) / 3).max(1)
+            };
+            let min_stall_rounds = if binary_only || !has_general_ints {
+                PUMP_MIN_STALL_ROUNDS_BINARY
+            } else {
+                PUMP_MIN_STALL_ROUNDS_GENERAL
             };
             let mut last_dist_improve_sub = clock.spent_sub_ticks();
             let mut last_repair_sub = clock.spent_sub_ticks();
@@ -433,8 +450,13 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
 
             let stage_mark = lp_engine.mark();
             let mut visited_hashes: Vec<u64> = Vec::new();
-            let mut alpha_ppm = PUMP_INITIAL_ALPHA_PPM;
+            let mut alpha_ppm = if has_nonzero_obj {
+                PUMP_INITIAL_ALPHA_PPM
+            } else {
+                0
+            };
             let mut stall_rounds = 0_u32;
+            let mut consecutive_cycles = 0_u32;
             let mut best_dist: Option<f64> = None;
             let mut best_stage_target: Option<(usize, Vec<i64>)> = None;
             let mut rng = clock::DeterministicRng::new(
@@ -476,7 +498,23 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
                     });
                     let lp_v = cur_lp.get(c).copied().unwrap_or(0.0);
                     let frac_part = lp_v - lp_v.floor();
-                    let rounded = if (frac_part - 0.5).abs() <= 1e-6 {
+                    let rounded = if (stall_rounds > 0 || consecutive_cycles > 0)
+                        && frac_part > 1e-4
+                        && frac_part < 1.0 - 1e-4
+                    {
+                        let u = ((rng.next_u64() % 10_000) as f64) / 10_000.0;
+                        let up_prob = if frac_part < 0.5 {
+                            2.0 * frac_part * frac_part
+                        } else {
+                            1.0 - 2.0 * (1.0 - frac_part) * (1.0 - frac_part)
+                        };
+                        let cand = if u < up_prob {
+                            lp_v.ceil()
+                        } else {
+                            lp_v.floor()
+                        };
+                        verify::round_f64_in_box(cbox.lower, cbox.upper, cand)
+                    } else if (frac_part - 0.5).abs() <= 1e-6 {
                         let locks = st.locks.get(spec.id);
                         let cand = if locks.down < locks.up {
                             lp_v.floor()
@@ -776,21 +814,31 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
                     if let Err(pos) = visited_hashes.binary_search(&h) {
                         visited_hashes.insert(pos, h);
                     }
-                    let min_flips = PUMP_MIN_PERTURBATION_FLIPS;
+                    consecutive_cycles = consecutive_cycles.saturating_add(1);
+                    let full_restart = consecutive_cycles >= 3;
                     let mut perturb = PerturbContext {
                         km,
+                        trial_trail: &trial_trail,
                         cur_lp: &cur_lp,
                         active_mask: &active_mask,
-                        min_flips,
+                        min_flips: PUMP_MIN_PERTURBATION_FLIPS,
+                        max_flips: PUMP_MAX_PERTURBATION_FLIPS,
+                        full_restart,
                         target: &mut target,
                         rng: &mut rng,
                     };
                     perturb_cycling_target(&mut perturb, clock);
-                    if need_perturb {
+                    if full_restart {
+                        consecutive_cycles = 0;
+                        best_dist = None;
+                    } else if need_perturb {
                         best_dist = None;
                     }
-                } else if let Err(pos) = visited_hashes.binary_search(&h) {
-                    visited_hashes.insert(pos, h);
+                } else {
+                    consecutive_cycles = 0;
+                    if let Err(pos) = visited_hashes.binary_search(&h) {
+                        visited_hashes.insert(pos, h);
+                    }
                 }
 
                 let proj_ctx = ProjectionStep {
@@ -818,6 +866,7 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
                     stall_rounds = stall_rounds.saturating_add(1);
                     alpha_ppm = next_alpha_ppm(alpha_ppm, stall_rounds, PUMP_ALPHA_DECAY_PER_MILLE);
                     if alpha_ppm == 0
+                        && stall_rounds >= min_stall_rounds
                         && clock
                             .spent_sub_ticks()
                             .saturating_sub(last_dist_improve_sub)
@@ -825,12 +874,14 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
                     {
                         break;
                     }
-                    let min_flips = PUMP_MIN_PERTURBATION_FLIPS;
                     let mut perturb = PerturbContext {
                         km,
+                        trial_trail: &trial_trail,
                         cur_lp: &cur_lp,
                         active_mask: &active_mask,
-                        min_flips,
+                        min_flips: PUMP_MIN_PERTURBATION_FLIPS,
+                        max_flips: PUMP_MAX_PERTURBATION_FLIPS,
+                        full_restart: false,
                         target: &mut target,
                         rng: &mut rng,
                     };
@@ -856,6 +907,7 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
                 if best_dist.is_none_or(|b| dist < b * 0.9) {
                     best_dist = Some(dist);
                     stall_rounds = 0;
+                    consecutive_cycles = 0;
                     last_dist_improve_sub = clock.spent_sub_ticks();
                 } else {
                     stall_rounds = stall_rounds.saturating_add(1);
@@ -863,6 +915,7 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
                 alpha_ppm = next_alpha_ppm(alpha_ppm, stall_rounds, PUMP_ALPHA_DECAY_PER_MILLE);
                 cur_lp = next_lp;
                 if alpha_ppm == 0
+                    && stall_rounds >= min_stall_rounds
                     && clock
                         .spent_sub_ticks()
                         .saturating_sub(last_dist_improve_sub)
@@ -1559,17 +1612,84 @@ fn run_projection_step(
 
 struct PerturbContext<'a> {
     km: &'a model::Model,
+    trial_trail: &'a trail::Trail,
     cur_lp: &'a [f64],
     active_mask: &'a [bool],
     min_flips: usize,
+    max_flips: usize,
+    full_restart: bool,
     target: &'a mut [i64],
     rng: &'a mut clock::DeterministicRng,
 }
 
+fn shifted_neighbor_value(
+    lo: domain::Endpoint,
+    hi: domain::Endpoint,
+    cur_t: i64,
+    lp_v: f64,
+) -> i64 {
+    let raw_next = if lp_v > (cur_t as f64) + 1e-6 {
+        cur_t.saturating_add(1)
+    } else if lp_v < (cur_t as f64) - 1e-6 {
+        cur_t.saturating_sub(1)
+    } else {
+        match (lo.finite(), hi.finite()) {
+            (Some(l), Some(h)) if (cur_t - l) >= (h - cur_t) && cur_t > l => {
+                cur_t.saturating_sub(1)
+            }
+            (_, Some(h)) if cur_t < h => cur_t.saturating_add(1),
+            _ => cur_t.saturating_sub(1),
+        }
+    };
+    verify::clamp_i64_to_box(lo, hi, raw_next)
+}
+
 fn perturb_cycling_target(ctx: &mut PerturbContext<'_>, clock: &mut clock::DetClock) {
+    if ctx.full_restart {
+        let mut changed = false;
+        for (c, spec) in ctx.km.columns().iter().enumerate() {
+            if !ctx.active_mask.get(c).copied().unwrap_or(false) {
+                continue;
+            }
+            let cbox = ctx.trial_trail.box_of(spec.id).unwrap_or(trail::ColBox {
+                lower: spec.lower,
+                upper: spec.upper,
+                integrality: spec.integrality,
+            });
+            if cbox.fixed_value().is_some() {
+                continue;
+            }
+            clock.record(clock::CounterFamily::Polish, 1);
+            let lp_v = ctx.cur_lp.get(c).copied().unwrap_or(0.0);
+            let cur_t = ctx.target.get(c).copied().unwrap_or(0);
+            let p_shift = ((lp_v - (cur_t as f64)).abs() + 0.03).clamp(0.03, 1.0);
+            let u = ((ctx.rng.next_u64() % 10_000) as f64) / 10_000.0;
+            if u < p_shift {
+                let next = shifted_neighbor_value(cbox.lower, cbox.upper, cur_t, lp_v);
+                if next != cur_t
+                    && let Some(slot_ref) = ctx.target.get_mut(c)
+                {
+                    *slot_ref = next;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            return;
+        }
+    }
+
     let mut ranked: Vec<(f64, usize)> = Vec::new();
-    for (c, _spec) in ctx.km.columns().iter().enumerate() {
+    for (c, spec) in ctx.km.columns().iter().enumerate() {
         if !ctx.active_mask.get(c).copied().unwrap_or(false) {
+            continue;
+        }
+        let cbox = ctx.trial_trail.box_of(spec.id).unwrap_or(trail::ColBox {
+            lower: spec.lower,
+            upper: spec.upper,
+            integrality: spec.integrality,
+        });
+        if cbox.fixed_value().is_some() {
             continue;
         }
         clock.record(clock::CounterFamily::Polish, 1);
@@ -1588,8 +1708,12 @@ fn perturb_cycling_target(ctx: &mut PerturbContext<'_>, clock: &mut clock::DetCl
             if !ctx.active_mask.get(c).copied().unwrap_or(false) {
                 continue;
             }
-            if matches!((spec.lower.finite(), spec.upper.finite()), (Some(lo), Some(hi)) if lo >= hi)
-            {
+            let cbox = ctx.trial_trail.box_of(spec.id).unwrap_or(trail::ColBox {
+                lower: spec.lower,
+                upper: spec.upper,
+                integrality: spec.integrality,
+            });
+            if cbox.fixed_value().is_some() {
                 continue;
             }
             let jitter = ((ctx.rng.next_u64() % 1_000) as f64) * 1e-4;
@@ -1598,24 +1722,28 @@ fn perturb_cycling_target(ctx: &mut PerturbContext<'_>, clock: &mut clock::DetCl
     }
 
     ranked.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    let flips = ctx.min_flips.max(ranked.len() / 8).min(ranked.len());
+    let span = ctx
+        .max_flips
+        .saturating_sub(ctx.min_flips)
+        .saturating_add(1)
+        .max(1);
+    let target_flips = ctx.min_flips.saturating_add(
+        usize::try_from(ctx.rng.next_u64() % u64::try_from(span).unwrap_or(1)).unwrap_or(0),
+    );
+    let flips = target_flips.max(ranked.len() / 8).min(ranked.len());
 
     for &(_, c) in ranked.iter().take(flips) {
         let Some(spec) = ctx.km.columns().get(c) else {
             continue;
         };
+        let cbox = ctx.trial_trail.box_of(spec.id).unwrap_or(trail::ColBox {
+            lower: spec.lower,
+            upper: spec.upper,
+            integrality: spec.integrality,
+        });
         let lp_v = ctx.cur_lp.get(c).copied().unwrap_or(0.0);
         let cur_t = ctx.target.get(c).copied().unwrap_or(0);
-        let next = if lp_v > (cur_t as f64) + 1e-6 {
-            cur_t.saturating_add(1)
-        } else if lp_v < (cur_t as f64) - 1e-6 {
-            cur_t.saturating_sub(1)
-        } else if spec.upper.finite().is_none_or(|hi| cur_t < hi) {
-            cur_t.saturating_add(1)
-        } else {
-            cur_t.saturating_sub(1)
-        };
-        let clamped = verify::clamp_i64_to_box(spec.lower, spec.upper, next);
+        let clamped = shifted_neighbor_value(cbox.lower, cbox.upper, cur_t, lp_v);
         if let Some(slot_ref) = ctx.target.get_mut(c) {
             *slot_ref = clamped;
         }
@@ -1623,11 +1751,11 @@ fn perturb_cycling_target(ctx: &mut PerturbContext<'_>, clock: &mut clock::DetCl
 }
 
 fn next_alpha_ppm(alpha_ppm: u32, stall_rounds: u32, decay_per_mille: u32) -> u32 {
-    if alpha_ppm == 0 || stall_rounds >= 2 {
-        0
-    } else {
-        (alpha_ppm.saturating_mul(decay_per_mille)) / 1_000
+    if alpha_ppm == 0 || stall_rounds >= 8 {
+        return 0;
     }
+    let next = alpha_ppm.saturating_mul(decay_per_mille) / 1_000;
+    if next < 10 { 0 } else { next }
 }
 
 fn perturb_seed_primals(
@@ -1883,18 +2011,19 @@ mod tests {
     }
 
     #[test]
-    fn pump_alpha_schedule_zeroes_after_two_stalls_and_perturbs_seed() {
-        let a1 = super::next_alpha_ppm(
-            super::PUMP_INITIAL_ALPHA_PPM,
-            0,
-            super::PUMP_ALPHA_DECAY_PER_MILLE,
-        );
-        assert_eq!(a1, 350);
-        let a2 = super::next_alpha_ppm(a1, 1, super::PUMP_ALPHA_DECAY_PER_MILLE);
-        assert_eq!(a2, 245);
-        // After 2 stall rounds, alpha immediately drops to 0 (pure L1 feasibility).
+    fn pump_alpha_schedule_decays_smoothly_and_full_restart_escapes_cycles() {
+        let mut a = super::PUMP_INITIAL_ALPHA_PPM;
+        assert_eq!(a, 1_000);
+        a = super::next_alpha_ppm(a, 0, super::PUMP_ALPHA_DECAY_PER_MILLE);
+        assert_eq!(a, 900);
+        a = super::next_alpha_ppm(a, 1, super::PUMP_ALPHA_DECAY_PER_MILLE);
+        assert_eq!(a, 810);
+        for stall in 2..8 {
+            a = super::next_alpha_ppm(a, stall, super::PUMP_ALPHA_DECAY_PER_MILLE);
+            assert!(a > 0, "alpha must decay smoothly before stall {stall}");
+        }
         assert_eq!(
-            super::next_alpha_ppm(a2, 2, super::PUMP_ALPHA_DECAY_PER_MILLE),
+            super::next_alpha_ppm(a, 8, super::PUMP_ALPHA_DECAY_PER_MILLE),
             0
         );
         assert_eq!(
@@ -1902,31 +2031,69 @@ mod tests {
             0
         );
 
-        let mut b = problem::builder::Builder::new();
-        let x0 = b.add_binary().expect("x0");
-        let x1 = b.add_integer(0, 10).expect("x1");
-        let cont = b.add_continuous(0, 10).expect("cont");
-        b.add_linear(
-            [(x0, 1_i64), (x1, 1_i64), (cont, 1_i64)],
-            problem::scalar::LinearRange::ge(3_i64),
-            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
-        )
-        .expect("cov");
-        let prob = b.build().expect("prob");
-        let km = model::Model::from_problem(&prob).expect("km");
-        let tr = crate::kernel::trail::Trail::from_model(&km);
-        let seed = [0.5, 4.5, 1.0];
-        let mut rng1 = clock::DeterministicRng::new(7, 0, 0, clock::WorkerId::new(0));
-        let mut rng2 = clock::DeterministicRng::new(7, 0, 0, clock::WorkerId::new(0));
-        let p1 = super::perturb_seed_primals(&seed, &tr, &km, &mut rng1);
-        let p2 = super::perturb_seed_primals(&seed, &tr, &km, &mut rng2);
-        assert_eq!(p1, p2);
-        assert_eq!(p1.get(2).copied(), Some(1.0));
-        assert!(
-            p1.get(1)
-                .copied()
-                .is_some_and(|v| (0.0..=10.0).contains(&v))
-        );
+        for n in [4_usize, 8, 12] {
+            let mut b = problem::builder::Builder::new();
+            let xs: Vec<_> = (0..n).map(|_| b.add_integer(0, 5).expect("x")).collect();
+            let cont = b.add_continuous(0, 10).expect("cont");
+            let mut terms: Vec<_> = xs.iter().map(|&x| (x, 1_i64)).collect();
+            terms.push((cont, 1_i64));
+            b.add_linear(
+                terms,
+                problem::scalar::LinearRange::ge(3_i64),
+                problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+            )
+            .expect("cov");
+            let prob = b.build().expect("prob");
+            let km = model::Model::from_problem(&prob).expect("km");
+            let tr = crate::kernel::trail::Trail::from_model(&km);
+            let mut seed = vec![0.45_f64; n];
+            seed.push(1.0);
+            let mut rng1 = clock::DeterministicRng::new(7, 0, 0, clock::WorkerId::new(0));
+            let mut rng2 = clock::DeterministicRng::new(7, 0, 0, clock::WorkerId::new(0));
+            let p1 = super::perturb_seed_primals(&seed, &tr, &km, &mut rng1);
+            let p2 = super::perturb_seed_primals(&seed, &tr, &km, &mut rng2);
+            assert_eq!(p1, p2);
+            for slot in 0..n {
+                assert!(
+                    p1.get(slot)
+                        .copied()
+                        .is_some_and(|v| (0.0..=5.0).contains(&v)),
+                    "perturbed int bound check failed for n={n} slot={slot}"
+                );
+            }
+
+            let mask: Vec<bool> = (0..n).map(|_| true).chain(std::iter::once(false)).collect();
+            let initial_target: Vec<i64> = std::iter::repeat_n(0_i64, n + 1).collect();
+            let mut target = initial_target.clone();
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+            let mut prng = clock::DeterministicRng::new(11, 0, 0, clock::WorkerId::new(0));
+            let mut ctx = super::PerturbContext {
+                km: &km,
+                trial_trail: &tr,
+                cur_lp: &seed,
+                active_mask: &mask,
+                min_flips: super::PUMP_MIN_PERTURBATION_FLIPS,
+                max_flips: super::PUMP_MAX_PERTURBATION_FLIPS,
+                full_restart: true,
+                target: &mut target,
+                rng: &mut prng,
+            };
+            super::perturb_cycling_target(&mut ctx, &mut clk);
+            assert_ne!(
+                target, initial_target,
+                "full restart must escape stalled integer target on n={n}"
+            );
+            for slot in 0..n {
+                assert!(
+                    target
+                        .get(slot)
+                        .copied()
+                        .is_some_and(|v| (0..=5).contains(&v)),
+                    "full restart must stay within box on n={n}"
+                );
+            }
+        }
     }
 
     #[test]

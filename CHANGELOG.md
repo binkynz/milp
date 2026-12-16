@@ -15,6 +15,10 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Changed
 
+- **Feasibility pump primal-basis preservation, objective normalization, cycle escape, and zero-objective sub-MIP search (`milp-mip`):**
+  - Preserved primal simplex method (`Method::Primal` + `WarmMethod::Strict`) across consecutive feasibility-pump projection LP re-solves in `heur::pump_lp::ProjectionLp`, dropping temporarily to `Method::Auto` on column fixings and restoring `Method::Primal` on optimality while threading LP cost hints into `proj_work_wu`.
+  - Updated `heur::pump` with Euclidean $\sqrt{n_I}$ objective normalization (immediate pure-$L_1$ projection when the objective is zero), smooth $0.9\times$ geometric $\alpha$ decay, frame-proportional stall patience, quadratic bimodal randomized rounding on stall/cycle iterations, and escalated cycle perturbations culminating in stochastic shift restarts.
+  - Updated `heur::submip` so zero-objective auxiliary sub-MIPs skip uninformative strong-branching probes, order candidates by lock difficulty and fractional balance, and break equal-bound BFS ties deepest-first / fewest-fractionals.
 - **Root Gomory bound-range/precision handling and proportional root cut-loop pacing (`milp-mip`):**
   - Raised `BOUND_MAGNITUDE_LIMIT` in `cuts::gomory` from `2^30` to `2^50` so scaled integerized constraints with large RHS/bound magnitudes derive exact Gomory cuts via checked `i128` arithmetic instead of dropping silently.
   - Added a root-scoped two-stage multiplier precision fallback in `cuts::gomory::derive_gmi_cut` that tries default `min_weight`/`weight_range` conditioning first and retries with extended range (`1e-6` share, `1_000_000` range) only at global root scope when the tighter pass fails, `raw_rho` spans below the primary threshold, and `DetClock` budget remains — recovering wide-scaling root Gomory cuts without perturbing local tree-node conditioning.

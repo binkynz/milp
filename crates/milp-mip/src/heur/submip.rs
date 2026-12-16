@@ -191,6 +191,8 @@ struct ProjectedSubModel {
 struct SubNode {
     trail_state: trail::Trail,
     depth: u32,
+    frac_count: usize,
+    feasibility_first: bool,
     lower_bound: f64,
     estimate: f64,
     seq: u64,
@@ -273,12 +275,18 @@ impl PartialOrd for BestEstNode {
 
 impl Ord for BestEstNode {
     fn cmp(&self, other: &Self) -> Ordering {
-        other
+        let ord = other
             .0
             .estimate
             .total_cmp(&self.0.estimate)
-            .then_with(|| other.0.lower_bound.total_cmp(&self.0.lower_bound))
-            .then_with(|| other.0.seq.cmp(&self.0.seq))
+            .then_with(|| other.0.lower_bound.total_cmp(&self.0.lower_bound));
+        if self.0.feasibility_first && other.0.feasibility_first {
+            ord.then_with(|| self.0.depth.cmp(&other.0.depth))
+                .then_with(|| other.0.frac_count.cmp(&self.0.frac_count))
+                .then_with(|| other.0.seq.cmp(&self.0.seq))
+        } else {
+            ord.then_with(|| other.0.seq.cmp(&self.0.seq))
+        }
     }
 }
 
@@ -1277,6 +1285,7 @@ pub(crate) fn run_submip_with_extras(
         .with_cutoff(lp_cutoff);
 
     let sub_obj = verify::objective_coeffs_f64(&presolved_km);
+    let sub_obj_is_zero = sub_obj.iter().all(|&c| c.abs() <= 1e-12);
     let sub_obj_i64 = verify::objective_coeffs_i64(&presolved_km);
     frame.record(
         clock::CounterFamily::Scan,
@@ -1287,6 +1296,8 @@ pub(crate) fn run_submip_with_extras(
     let mut plunge_node = Some(SubNode {
         trail_state: root_trail,
         depth: 0,
+        frac_count: 0,
+        feasibility_first: sub_obj_is_zero,
         lower_bound: f64::NEG_INFINITY,
         estimate: f64::NEG_INFINITY,
         seq: 0,
@@ -1550,11 +1561,15 @@ pub(crate) fn run_submip_with_extras(
             primal: &primal,
             sub_obj: &sub_obj,
             parent_lb: objective_approx,
-            strong_branching: if lp_optimal && submip_pol.submip_strong_branching.is_on() {
+            strong_branching: if lp_optimal
+                && !sub_obj_is_zero
+                && submip_pol.submip_strong_branching.is_on()
+            {
                 policy::Switch::On
             } else {
                 policy::Switch::Off
             },
+            feasibility_first: sub_obj_is_zero,
             lp_req: base_lp_req,
             sb_grant: SbGrant {
                 slice_cap_sub_ticks: Some(sb_slice_cap),
@@ -1623,6 +1638,14 @@ pub(crate) fn run_submip_with_extras(
             false
         } else if prune_up && !prune_down {
             true
+        } else if sub_obj_is_zero {
+            if locks.down < locks.up {
+                true
+            } else if locks.up < locks.down {
+                false
+            } else {
+                down_frac <= up_frac
+            }
         } else {
             match d_down.total_cmp(&d_up) {
                 Ordering::Less => true,
@@ -1699,6 +1722,8 @@ pub(crate) fn run_submip_with_extras(
                 let child = SubNode {
                     trail_state: child_trail,
                     depth: node.depth.saturating_add(1),
+                    frac_count: frac_int_count,
+                    feasibility_first: sub_obj_is_zero,
                     lower_bound: lb_clean,
                     estimate: if est.is_finite() { est } else { est_base },
                     seq: next_seq,
@@ -2398,6 +2423,7 @@ struct BranchPickContext<'a> {
     sub_obj: &'a [f64],
     parent_lb: f64,
     strong_branching: policy::Switch,
+    feasibility_first: bool,
     lp_req: session::LpRequest,
     sb_grant: SbGrant,
     cancel: Option<&'a clock::CancelToken>,
@@ -2591,16 +2617,25 @@ fn pick_submip_branch(
             continue;
         }
         let locks = ctx.sub_st.locks.get(spec.id);
-        let obj_c = ctx.sub_obj.get(c).copied().unwrap_or(0.0).abs() + 1.0;
-        let lock_score = f64::from(locks.up.min(locks.down)) + 1.0;
-        let prior = (obj_c / lock_score).max(1e-3);
         let fl = verify::round_f64_in_box(cbox.lower, cbox.upper, x.floor());
         let ce = fl.saturating_add(1);
         let down_frac = (x - (fl as f64)).clamp(0.0, 1.0);
         let up_frac = ((ce as f64) - x).clamp(0.0, 1.0);
-        let d_down_prior = pcosts.expected_degradation(c, domain::Side::Upper, down_frac, prior);
-        let d_up_prior = pcosts.expected_degradation(c, domain::Side::Lower, up_frac, prior);
-        let priority = -(d_down_prior * d_up_prior);
+        let (priority, d_down_prior, d_up_prior) = if ctx.feasibility_first {
+            let lock_difficulty = f64::from(locks.up.min(locks.down))
+                + 0.25 * f64::from(locks.up.max(locks.down))
+                + 1.0;
+            let frac_balance = (4.0 * down_frac * up_frac).max(1e-3);
+            (-(lock_difficulty * frac_balance), down_frac, up_frac)
+        } else {
+            let obj_c = ctx.sub_obj.get(c).copied().unwrap_or(0.0).abs() + 1.0;
+            let lock_score = f64::from(locks.up.min(locks.down)) + 1.0;
+            let prior = (obj_c / lock_score).max(1e-3);
+            let d_down_prior =
+                pcosts.expected_degradation(c, domain::Side::Upper, down_frac, prior);
+            let d_up_prior = pcosts.expected_degradation(c, domain::Side::Lower, up_frac, prior);
+            (-(d_down_prior * d_up_prior), d_down_prior, d_up_prior)
+        };
         ranked.push(BranchCandidateEntry {
             col: c,
             x_val: x,
@@ -4059,6 +4094,7 @@ mod tests {
             sub_obj: &sub_obj,
             parent_lb: objective_approx,
             strong_branching: policy::Switch::On,
+            feasibility_first: false,
             lp_req,
             sb_grant: super::SbGrant {
                 slice_cap_sub_ticks: Some(wu(3_000)),
@@ -4329,5 +4365,84 @@ mod tests {
             out.presolve_infeasible,
             "Node-1 LP infeasibility must signal infeasible outcome for LNS retry"
         );
+    }
+
+    #[test]
+    fn zero_objective_submip_branches_feasibility_first_and_reoptimizes_continuous_cols() {
+        for n in [4_usize, 8, 12] {
+            let mut b = problem::builder::Builder::new();
+            let xs: Vec<_> = (0..n).map(|_| b.add_binary().expect("x")).collect();
+            let z = b.add_continuous(0_i64, 10_i64).expect("z");
+
+            let x0 = *xs.first().expect("x0");
+            let x1 = *xs.get(1).expect("x1");
+            let x2 = *xs.get(2).expect("x2");
+
+            // Coupled fractional root (2*(x0+x1) >= 3) plus continuous slack z >= 1.
+            b.add_linear(
+                [(x0, 2_i64), (x1, 2_i64)],
+                problem::scalar::LinearRange::ge(3_i64),
+                problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+            )
+            .expect("cover01");
+            b.add_linear(
+                [(z, 1_i64), (x2, 1_i64)],
+                problem::scalar::LinearRange::ge(2_i64),
+                problem::constraint::Origin::Model(problem::constraint::Tag::new(1)),
+            )
+            .expect("cont_link");
+            b.add_linear(
+                xs.iter().map(|&x| (x, 1_i64)).collect::<Vec<_>>(),
+                problem::scalar::LinearRange::ge(2_i64),
+                problem::constraint::Origin::Model(problem::constraint::Tag::new(2)),
+            )
+            .expect("global_min");
+
+            let mut obj_terms: Vec<_> = xs.iter().map(|&x| (x, 1_i64)).collect();
+            obj_terms.push((z, 7_i64));
+            b.add_level(
+                problem::objective::Sense::Minimize,
+                obj_terms,
+                0_i64,
+                problem::objective::HoldRule::Exact,
+            )
+            .expect("obj");
+
+            let prob = b.build().expect("prob");
+            let km = model::Model::from_problem(&prob).expect("km");
+            let heur_pol = policy::HeurPolicy::default();
+            let lp_pol = policy::LpBridgePolicy::default();
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+
+            let spec = super::SubMipSpec {
+                fixed_integers: Vec::new(),
+                tightened_bounds: Vec::new(),
+                extra_rows: Vec::new(),
+                override_objective: Some(Vec::new()),
+                cutoff_objective_upper: None,
+                source: heur::CandidateSource::Rens,
+                rule: Some(heur::RuleFamily::Rens),
+                active_slot: 0,
+                stop_mode: super::SubMipStopMode::StopOnFirst,
+            };
+            let out =
+                super::run_submip_detailed(&km, &spec, None, &heur_pol, &lp_pol, None, &mut clk)
+                    .expect("zero obj ok");
+            let cand = out
+                .candidate
+                .expect("zero-objective sub-MIP must find feasible point");
+            assert_eq!(cand.source, heur::CandidateSource::Rens);
+            assert_eq!(cand.rule, Some(heur::RuleFamily::Rens));
+            // Verify original objective continuous completion re-optimized z cleanly:
+            // once x2 in {0, 1} is fixed, z achieves its tightest lower bound (2 - x2 <= 2).
+            let z_val = cand.values.get(z.slot()).expect("z val");
+            let x2_val = cand.values.get(x2.slot()).expect("x2 val");
+            assert_eq!(
+                *z_val,
+                number::Rational::from(2_i64) - x2_val.clone(),
+                "continuous variable z must be re-optimized under original objective (n={n})"
+            );
+        }
     }
 }

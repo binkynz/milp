@@ -9,7 +9,9 @@ use std::sync::Arc;
 
 use milp_core::{clock, domain, problem};
 use milp_simplex::session::snapshot as simplex_snapshot;
-use milp_simplex::{model as simplex_model, session as simplex_session, solve};
+use milp_simplex::{
+    bound, model as simplex_model, policy as simplex_policy, session as simplex_session, solve,
+};
 
 use crate::heur::verify;
 use crate::kernel::{model, structure};
@@ -60,7 +62,7 @@ impl ProjectionLp {
     ) -> Self {
         let simplex = Box::new(simplex_session::Session::new(
             Arc::clone(&lowered.simplex_model),
-            lp_policy.to_simplex_policy(),
+            projection_simplex_policy(lp_policy, true),
         ));
 
         Self {
@@ -115,8 +117,15 @@ impl ProjectionLp {
     /// Fixes MIP column `col` permanently within the current mark scope.
     pub fn fix_column(&mut self, col: problem::column::Id, val: i64) {
         if let Some(&sid) = self.lowered.col_map.get(col.slot()) {
-            let _ = self.simplex.tighten(sid, domain::Side::Lower, val);
-            let _ = self.simplex.tighten(sid, domain::Side::Upper, val);
+            let low = self.simplex.tighten(sid, domain::Side::Lower, val);
+            let high = self.simplex.tighten(sid, domain::Side::Upper, val);
+            if matches!(low, Ok(bound::Tightened::Applied))
+                || matches!(high, Ok(bound::Tightened::Applied))
+            {
+                // Bound tightenings can introduce primal infeasibility, so let Auto/Strict
+                // recover via dual until the next optimal projection solve restores Primal.
+                self.simplex.set_method(simplex_policy::Method::Auto);
+            }
         }
         if let Some(ref mut interior) = self.interior
             && let Some(&sid) = interior.orig_col_map.get(col.slot())
@@ -341,7 +350,11 @@ impl ProjectionLp {
             .simplex
             .solve_with_clock(req, cancel_flag, clock)
             .map_err(direct::DirectError::from)?;
+        let is_opt = matches!(out, solve::Outcome::Optimal(_));
         let action = classify_outcome(&self.lowered.col_map, out);
+        if is_opt {
+            self.simplex.set_method(simplex_policy::Method::Primal);
+        }
 
         Ok(finish_primal_extract(
             &self.lowered.col_map,
@@ -349,6 +362,18 @@ impl ProjectionLp {
             action,
         ))
     }
+}
+
+fn projection_simplex_policy(
+    lp_policy: policy::LpBridgePolicy,
+    objective_only: bool,
+) -> simplex_policy::SimplexPolicy {
+    let mut simplex = lp_policy.to_simplex_policy();
+    simplex.warm_method = simplex_policy::WarmMethod::Strict;
+    if objective_only {
+        simplex.method = simplex_policy::Method::Primal;
+    }
+    simplex
 }
 
 fn is_one_sided_lock(locks: Option<&structure::LockTable>, id: problem::column::Id) -> bool {
@@ -583,8 +608,10 @@ fn build_interior_session(
     }
 
     let interior_model = Arc::new(ob.build());
-    let mut int_simplex =
-        simplex_session::Session::new(Arc::clone(&interior_model), lp_policy.to_simplex_policy());
+    let mut int_simplex = simplex_session::Session::new(
+        Arc::clone(&interior_model),
+        projection_simplex_policy(lp_policy, false),
+    );
 
     let base_snap = base_simplex.basis(simplex_snapshot::Weights::Drop);
     if usize::try_from(base_snap.columns()) == Ok(orig_col_map.len())
@@ -888,5 +915,85 @@ mod tests {
             proj.first().copied().unwrap_or(1.0) <= 1e-6,
             "one-sided lock x0 must not be pulled toward 1 by L1 penalty: {proj:?}"
         );
+    }
+
+    #[test]
+    fn projection_lp_preserves_primal_feasibility_across_repeated_replaces_and_sizes() {
+        for n in [4_usize, 16, 64] {
+            let mut b = problem::builder::Builder::new();
+            let cols: Vec<_> = (0..n).filter_map(|_| b.add_binary().ok()).collect();
+            let cover_terms: Vec<_> = cols.iter().map(|&c| (c, 1_i64)).collect();
+            let rhs = i64::try_from(n / 2).unwrap_or(1);
+            b.add_linear(
+                cover_terms,
+                problem::scalar::LinearRange::ge(rhs),
+                problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+            )
+            .expect("cover");
+            let obj_terms: Vec<_> = cols
+                .iter()
+                .enumerate()
+                .map(|(i, &c)| (c, i64::try_from(i + 1).unwrap_or(1)))
+                .collect();
+            let obj_coeffs: Vec<f64> = (1..=n).map(|i| i as f64).collect();
+            let obj_norm = obj_coeffs.iter().map(|c| c * c).sum::<f64>().sqrt();
+            b.add_level(
+                problem::objective::Sense::Minimize,
+                obj_terms,
+                0_i64,
+                problem::objective::HoldRule::Exact,
+            )
+            .expect("obj");
+
+            let prob = b.build().expect("prob");
+            let km = model::Model::from_problem(&prob).expect("km");
+            let st = crate::kernel::structure::Structure::extract_from_model(
+                &km,
+                &mut clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default()),
+            );
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+            let mut lp =
+                super::ProjectionLp::new(&km, policy::LpBridgePolicy::default()).expect("lp init");
+            let mut cur_lp = lp
+                .solve_original(512, None, &mut clk)
+                .expect("orig")
+                .expect("orig opt");
+            let active_mask = vec![true; n];
+
+            let high_target: Vec<i64> = (0..n).map(|i| i64::from(i >= n / 2)).collect();
+            let low_target: Vec<i64> = (0..n).map(|i| i64::from(i < n / 2)).collect();
+            for target in [&high_target, &low_target, &high_target] {
+                let proj = lp
+                    .solve_projection(
+                        super::ProjectionObjective {
+                            km: &km,
+                            target,
+                            prev_lp: &cur_lp,
+                            active_mask: &active_mask,
+                            locks: Some(&st.locks),
+                            alpha_ppm: 0,
+                            obj_coeffs: &obj_coeffs,
+                            obj_norm,
+                        },
+                        512,
+                        None,
+                        &mut clk,
+                    )
+                    .expect("proj ok")
+                    .expect("proj opt");
+                let sum: f64 = proj.iter().sum();
+                assert!(
+                    sum >= (rhs as f64) - 1e-5,
+                    "projection must stay primal feasible at n={n}: sum={sum} < {rhs}"
+                );
+                assert!(
+                    proj.iter()
+                        .all(|&v| v.is_finite() && (-1e-5..=1.0 + 1e-5).contains(&v)),
+                    "projection bounds violated at n={n}"
+                );
+                cur_lp = proj;
+            }
+        }
     }
 }
