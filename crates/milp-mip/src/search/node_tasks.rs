@@ -772,9 +772,9 @@ fn assignment_needs_local_boxes(
     view.mip_policy.heur.enabled.is_on()
         && view.mip_policy.cert.mode != policy::CertifiedMode::Vipr
         && (assignment.heur_mode == epoch::TreeHeurMode::DeferredRoot
-            || assignment
-                .tree_heur
-                .is_some_and(|r| r != heur::RuleFamily::Rens))
+            || assignment.tree_heur.is_some_and(|r| {
+                !matches!(r, heur::RuleFamily::Rens | heur::RuleFamily::Crossover)
+            }))
 }
 
 fn live_dive_regime(view: &EpochSharedView) -> regime::SearchRegime {
@@ -1465,7 +1465,10 @@ fn dispatch_worker_tree_heur(
     ) else {
         return Ok(empty_out);
     };
-    if heur_rule == heur::RuleFamily::Rens {
+    if matches!(
+        heur_rule,
+        heur::RuleFamily::Rens | heur::RuleFamily::Crossover
+    ) {
         node_ctx.local_boxes = None;
     }
 
@@ -3297,5 +3300,97 @@ mod tests {
             s8_spent,
             s1_zero.saturating_sub(wu(40_000))
         );
+    }
+
+    #[test]
+    fn tree_lns_assignments_do_not_inherit_local_boxes_while_standard_and_deferred_do() {
+        let mut b = problem::builder::Builder::new();
+        let x0 = b.add_binary().expect("x0");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            vec![(x0, 1)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+        let prob = Arc::new(b.build().expect("prob"));
+        let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
+        let ctx = Arc::new(state::LevelContext::new(bundle, 0, None));
+        let mip = policy::MipPolicy::default();
+        let view = super::EpochSharedView {
+            ctx,
+            mip_policy: mip,
+            shared_pool: Some(Arc::new(pool::CutPool::with_capacity(4))),
+            pool_rev: 1,
+            pool_last_writer: None,
+            shared_clauses: Some(Arc::new(conflict::ConflictStore::from_policy(&mip.kernel))),
+            clauses_rev: 1,
+            clauses_last_writer: None,
+            shared_pseudocosts: Some(Arc::new(super::branch::PseudocostTable::new(1))),
+            pseudocost_rev: 1,
+            pseudocost_last_writer: None,
+            global_fixings: Arc::new(Vec::<reduced_costs::GlobalFixing>::new()),
+            best_dual_bound: None,
+            incumbent_bound: None,
+            incumbent_kernel_pool: Arc::new(Vec::new()),
+            incumbent_rev: 0,
+            incumbent_rank: None,
+            held_limits: Arc::new(Vec::new()),
+            heur_scheduler: Arc::new(scheduler::HeurScheduler::default()),
+            search_regime: crate::kernel::regime::SearchRegime::default(),
+            topology: worker::ExecutionTopology::SingleWorker,
+            num_workers: 1,
+            remaining_work_sub_ticks: None,
+            root_primals: None,
+            frac_snapshot: None,
+            nodes_explored: 0,
+            epoch_index: 0,
+            metrics: metrics::Metrics::new(),
+            level_sub_ticks_at_epoch_start: 0,
+            cumulative_sub_ticks_at_epoch_start: 0,
+            #[cfg(feature = "vipr")]
+            vipr_snapshot: None,
+        };
+
+        let mk_assign = |heur_mode, tree_heur| super::epoch::WorkerEpochAssignment {
+            worker_id: clock::WorkerId::MAIN,
+            kind: crate::search::EpochTaskKind::NodeBatch,
+            node: None,
+            work_cap_sub_ticks: 1_000,
+            heur_mode,
+            tree_heur,
+            tree_heur_cap_sub_ticks: tree_heur.map(|_| 1_000),
+            apply_tree_cuts: false,
+        };
+
+        for global_lns in [
+            super::heur::RuleFamily::Rens,
+            super::heur::RuleFamily::Crossover,
+        ] {
+            let assign = mk_assign(super::epoch::TreeHeurMode::SingleSlot, Some(global_lns));
+            assert!(
+                !super::assignment_needs_local_boxes(&view, &assign),
+                "global LNS rule {global_lns:?} must ignore local node branching boxes"
+            );
+        }
+
+        for local_rule in [
+            super::heur::RuleFamily::Rins,
+            super::heur::RuleFamily::Dins,
+            super::heur::RuleFamily::LocalBranching,
+            super::heur::RuleFamily::Proximity,
+            super::heur::RuleFamily::Rounding,
+            super::heur::RuleFamily::Dive(super::heur::DiveArm::Fractional),
+            super::heur::RuleFamily::Shift,
+        ] {
+            let assign = mk_assign(super::epoch::TreeHeurMode::SingleSlot, Some(local_rule));
+            assert!(
+                super::assignment_needs_local_boxes(&view, &assign),
+                "local rule {local_rule:?} must retain local node boxes"
+            );
+        }
+
+        let deferred = mk_assign(super::epoch::TreeHeurMode::DeferredRoot, None);
+        assert!(super::assignment_needs_local_boxes(&view, &deferred));
     }
 }

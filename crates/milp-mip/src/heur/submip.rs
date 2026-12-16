@@ -2890,7 +2890,8 @@ fn compute_sub_lp_cutoff(
     if presolved_km.level_terms(0).is_empty() {
         return None;
     }
-    let (cutoff_upper, orig_offset, fixed_contrib) = if let Some(ref ovr) = spec.override_objective
+    let (cutoff_upper, orig_offset, fixed_contrib, require_strict_int) = if let Some(ref ovr) =
+        spec.override_objective
     {
         let ovr_upper = incumbent_upper?;
         let mut fixed_c: i128 = 0;
@@ -2899,7 +2900,7 @@ fn compute_sub_lp_cutoff(
                 fixed_c = fixed_c.checked_add(i128::from(coeff).checked_mul(i128::from(fv))?)?;
             }
         }
-        (ovr_upper, 0_i128, fixed_c)
+        (ovr_upper, 0_i128, fixed_c, false)
     } else {
         let orig_lvl = orig_km.levels().get(spec.active_slot)?;
         let upper = match (spec.cutoff_objective_upper.as_ref(), incumbent_upper) {
@@ -2914,14 +2915,22 @@ fn compute_sub_lp_cutoff(
             (None, Some(b)) => b,
             (None, None) => return None,
         };
+        let orig_terms = orig_km.level_terms(spec.active_slot);
+        let strict_int = orig_lvl.position == problem::objective::Position::Last
+            && orig_terms.iter().all(|t| {
+                orig_km
+                    .columns()
+                    .get(t.column.slot())
+                    .is_some_and(|c| c.integrality == problem::column::Integrality::Integer)
+            });
         let mut fixed_c: i128 = 0;
-        for term in orig_km.level_terms(spec.active_slot) {
+        for term in orig_terms {
             if let Some(fv) = proj.fixed_dense.get(term.column.slot()).copied().flatten() {
                 fixed_c =
                     fixed_c.checked_add(i128::from(term.coeff).checked_mul(i128::from(fv))?)?;
             }
         }
-        (upper, orig_lvl.offset, fixed_c)
+        (upper, orig_lvl.offset, fixed_c, strict_int)
     };
     let total_offset = orig_offset
         .checked_add(fixed_contrib)?
@@ -2932,8 +2941,13 @@ fn compute_sub_lp_cutoff(
     } else {
         i128::try_from(&shifted.ceil_bigint()).ok()?
     };
+    let bound_i128 = if require_strict_int {
+        ceil_i128.checked_sub(1)?
+    } else {
+        ceil_i128
+    };
 
-    i64::try_from(ceil_i128).ok()
+    i64::try_from(bound_i128).ok()
 }
 
 fn box_center_f64(cbox: &trail::ColBox) -> f64 {
@@ -4638,5 +4652,121 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn compute_sub_lp_cutoff_uses_strict_int_minus_one_only_on_pure_int_last_level() {
+        let mut pb = problem::builder::Builder::new();
+        let x0 = pb.add_binary().expect("x0");
+        let x1 = pb.add_integer(0_i64, 5_i64).expect("x1");
+        pb.add_level(
+            problem::objective::Sense::Minimize,
+            [(x0, 2_i64), (x1, 3_i64)],
+            5_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+        let prob = pb.build().expect("prob");
+        let km = model::Model::from_problem(&prob).expect("km");
+        let proj = super::ProjectedSubModel {
+            sub_prob: prob,
+            has_continuous: false,
+            fixed_dense: vec![Some(1), None],
+            new_to_old: vec![1],
+        };
+        let mut pb_pres = problem::builder::Builder::new();
+        let px1 = pb_pres.add_integer(0_i64, 5_i64).expect("px1");
+        pb_pres
+            .add_level(
+                problem::objective::Sense::Minimize,
+                [(px1, 3_i64)],
+                0_i64,
+                problem::objective::HoldRule::Exact,
+            )
+            .expect("pobj");
+        let p_km = model::Model::from_problem(&pb_pres.build().expect("pprob")).expect("pkm");
+        let mut spec = super::SubMipSpec {
+            fixed_integers: vec![(x0, 1)],
+            tightened_bounds: Vec::new(),
+            extra_rows: Vec::new(),
+            override_objective: None,
+            cutoff_objective_upper: Some(number::Rational::from(14_i64)),
+            source: heur::CandidateSource::Rins,
+            rule: Some(heur::RuleFamily::Rins),
+            active_slot: 0,
+            stop_mode: super::SubMipStopMode::ContinueImproving,
+        };
+        // orig_offset=5, fixed_contrib=2, cutoff=14 -> shifted=7 -> pure-int Last requires <= 6.
+        assert_eq!(
+            super::compute_sub_lp_cutoff(&km, &proj, &p_km, &spec, None),
+            Some(6)
+        );
+        // Override objective keeps ceil semantics instead of -1.
+        spec.override_objective = Some(vec![(x1, 1_i64)]);
+        assert_eq!(
+            super::compute_sub_lp_cutoff(
+                &km,
+                &proj,
+                &p_km,
+                &spec,
+                Some(&number::Rational::from(4_i64))
+            ),
+            Some(4)
+        );
+        spec.override_objective = None;
+
+        // Earlier lexicographic level keeps ceil semantics (<= allowed).
+        let mut eb = problem::builder::Builder::new();
+        let e0 = eb.add_binary().expect("e0");
+        eb.add_level(
+            problem::objective::Sense::Minimize,
+            [(e0, 2_i64)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("l0");
+        eb.add_level(
+            problem::objective::Sense::Minimize,
+            [(e0, 1_i64)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("l1");
+        let eprob = eb.build().expect("eprob");
+        let ekm = model::Model::from_problem(&eprob).expect("ekm");
+        let eproj = super::ProjectedSubModel {
+            sub_prob: eprob,
+            has_continuous: false,
+            fixed_dense: vec![None],
+            new_to_old: vec![0],
+        };
+        assert_eq!(
+            super::compute_sub_lp_cutoff(&ekm, &eproj, &ekm, &spec, None),
+            Some(14)
+        );
+
+        // Continuous column in active objective preserves ceil semantics.
+        let mut cb = problem::builder::Builder::new();
+        let cx = cb.add_binary().expect("cx");
+        let cz = cb.add_continuous(0_i64, 5_i64).expect("cz");
+        cb.add_level(
+            problem::objective::Sense::Minimize,
+            [(cx, 2_i64), (cz, 1_i64)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("cobj");
+        let cprob = cb.build().expect("cprob");
+        let ckm = model::Model::from_problem(&cprob).expect("ckm");
+        let cproj = super::ProjectedSubModel {
+            sub_prob: cprob,
+            has_continuous: true,
+            fixed_dense: vec![None, None],
+            new_to_old: vec![0, 1],
+        };
+        assert_eq!(
+            super::compute_sub_lp_cutoff(&ckm, &cproj, &ckm, &spec, None),
+            Some(14)
+        );
     }
 }

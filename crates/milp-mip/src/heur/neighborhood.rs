@@ -51,6 +51,134 @@ pub(crate) struct SubMipContext<'a> {
     pub(crate) incumbent_state: regime::IncumbentState,
 }
 
+fn compute_abs_costs(
+    km: &model::Model,
+    active_slot: usize,
+    clock: &mut clock::DetClock,
+) -> Vec<u64> {
+    let mut abs_costs = vec![0_u64; km.num_cols()];
+    clock.record(
+        clock::CounterFamily::Scan,
+        verify::objective_coeffs_ops(km, active_slot),
+    );
+    if km.levels().get(active_slot).is_some() {
+        for term in km.level_terms(active_slot) {
+            if let Some(cell) = abs_costs.get_mut(term.column.slot()) {
+                *cell = (*cell).max(term.coeff.unsigned_abs());
+            }
+        }
+    }
+
+    abs_costs
+}
+
+fn record_sort_ops(len: usize, clock: &mut clock::DetClock) {
+    if len > 1 {
+        let log_n = usize::try_from(len.ilog2().max(1)).unwrap_or(1);
+        clock.record(
+            clock::CounterFamily::Scan,
+            u64::try_from(len.saturating_mul(log_n).div_ceil(8).max(1)).unwrap_or(1),
+        );
+    }
+}
+
+fn sort_safety_cands(
+    cands: &mut [(bool, u32, u64, problem::column::Id, i64)],
+    clock: &mut clock::DetClock,
+) {
+    record_sort_ops(cands.len(), clock);
+    cands.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.3.cmp(&b.3))
+    });
+}
+
+const fn submip_proved_empty(out: &submip::SubMipOutcome) -> bool {
+    out.candidate.is_none()
+        && (out.presolve_infeasible
+            || matches!(
+                out.reach,
+                submip::SubMipReach::RootSolved { expired: false, .. }
+            ))
+}
+
+struct RelaxRetryBounds {
+    hard_fixed_len: usize,
+    zero_cost_hard_len: usize,
+}
+
+fn accumulate_retry_outcome(
+    prev: &submip::SubMipOutcome,
+    mut next: submip::SubMipOutcome,
+) -> submip::SubMipOutcome {
+    next.lp_solves = next.lp_solves.saturating_add(prev.lp_solves);
+    if next.reach == submip::SubMipReach::NotRun
+        || (next.candidate.is_none()
+            && next.reach == submip::SubMipReach::ExpiredBeforeRoot
+            && matches!(prev.reach, submip::SubMipReach::RootSolved { .. }))
+    {
+        next.reach = prev.reach;
+    }
+
+    next
+}
+
+fn relax_and_retry_submip(
+    km: &model::Model,
+    spec: &mut submip::SubMipSpec,
+    extras: submip::SubMipExtraInput<'_>,
+    ctx: &SubMipContext<'_>,
+    bounds: RelaxRetryBounds,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> Result<submip::SubMipOutcome, heur::HeurError> {
+    let mut out = submip::run_submip_with_extras(
+        km,
+        spec,
+        extras,
+        ctx.heur_policy,
+        ctx.lp_policy,
+        cancel,
+        clock,
+    )?;
+
+    while submip_proved_empty(&out)
+        && !clock.is_frame_expired()
+        && !clock::CancelToken::any_cancelled(cancel)
+    {
+        let next_len =
+            if bounds.hard_fixed_len > 0 && spec.fixed_integers.len() > bounds.hard_fixed_len {
+                bounds.hard_fixed_len
+            } else if bounds.zero_cost_hard_len > 0
+                && spec.fixed_integers.len() > bounds.zero_cost_hard_len
+            {
+                bounds.zero_cost_hard_len
+            } else if spec.fixed_integers.len() > 1 {
+                spec.fixed_integers.len() / 2
+            } else {
+                break;
+            };
+        if next_len == 0 || next_len >= spec.fixed_integers.len() {
+            break;
+        }
+        spec.fixed_integers.truncate(next_len);
+        let retry = submip::run_submip_with_extras(
+            km,
+            spec,
+            extras,
+            ctx.heur_policy,
+            ctx.lp_policy,
+            cancel,
+            clock,
+        )?;
+        out = accumulate_retry_outcome(&out, retry);
+    }
+
+    Ok(out)
+}
+
 fn append_local_box_tightenings(
     km: &model::Model,
     local_boxes: Option<&[trail::ColBox]>,
@@ -116,18 +244,7 @@ pub(crate) fn run_rens_with_context(
         return Ok(submip::SubMipOutcome::default());
     }
 
-    let mut abs_costs = vec![0_u64; km.num_cols()];
-    clock.record(
-        clock::CounterFamily::Scan,
-        verify::objective_coeffs_ops(km, ctx.active_slot),
-    );
-    if km.levels().get(ctx.active_slot).is_some() {
-        for term in km.level_terms(ctx.active_slot) {
-            if let Some(cell) = abs_costs.get_mut(term.column.slot()) {
-                *cell = (*cell).max(term.coeff.unsigned_abs());
-            }
-        }
-    }
+    let abs_costs = compute_abs_costs(km, ctx.active_slot, clock);
 
     let mut integral_cands: Vec<(bool, u32, u64, problem::column::Id, i64)> = Vec::new();
     let mut frac_cands: Vec<(f64, u64, problem::column::Id, i64, i64, i64)> = Vec::new();
@@ -258,28 +375,10 @@ pub(crate) fn run_rens_with_context(
         .div_ceil(1_000)
         .min(total_ints.saturating_sub(1));
 
-    if integral_cands.len() > 1 {
-        let log_n = usize::try_from(integral_cands.len().ilog2().max(1)).unwrap_or(1);
-        clock.record(
-            clock::CounterFamily::Scan,
-            u64::try_from(
-                integral_cands
-                    .len()
-                    .saturating_mul(log_n)
-                    .div_ceil(8)
-                    .max(1),
-            )
-            .unwrap_or(1),
-        );
-    }
     if discovery {
-        integral_cands.sort_by(|a, b| {
-            a.0.cmp(&b.0)
-                .then_with(|| a.1.cmp(&b.1))
-                .then_with(|| a.2.cmp(&b.2))
-                .then_with(|| a.3.cmp(&b.3))
-        });
+        sort_safety_cands(&mut integral_cands, clock);
     } else {
+        record_sort_ops(integral_cands.len(), clock);
         integral_cands.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.3.cmp(&b.3)));
     }
     let mut prop_ctx = TrialPropCtx {
@@ -703,14 +802,7 @@ pub(crate) fn run_rins_with_context(
     }
 
     if unfixed_tracker.free_ints() > 1 && fixed.len() < target {
-        if soft_pool.len() > 1 {
-            let log_n = usize::try_from(soft_pool.len().ilog2().max(1)).unwrap_or(1);
-            prop_ctx.clock.record(
-                clock::CounterFamily::Scan,
-                u64::try_from(soft_pool.len().saturating_mul(log_n).div_ceil(8).max(1))
-                    .unwrap_or(1),
-            );
-        }
+        record_sort_ops(soft_pool.len(), prop_ctx.clock);
         soft_pool.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         for (diff, col_id, inc_val) in soft_pool {
             if diff > MAX_COMPATIBLE_ROUND_DIFF
@@ -798,12 +890,27 @@ pub(crate) fn run_crossover_with_context(
     clock: &mut clock::DetClock,
 ) -> Result<submip::SubMipOutcome, heur::HeurError> {
     let heur_policy = ctx.heur_policy;
-    let lp_policy = ctx.lp_policy;
-    if clock.is_frame_expired() || heur_policy.submip.crossover_enabled == policy::Switch::Off {
+    if clock.is_frame_expired()
+        || clock::CancelToken::any_cancelled(cancel)
+        || heur_policy.submip.crossover_enabled == policy::Switch::Off
+    {
         return Ok(submip::SubMipOutcome::default());
     }
 
-    let mut fixed = Vec::new();
+    let abs_costs = compute_abs_costs(km, ctx.active_slot, clock);
+    let owned_st;
+    let st = match ctx.structure {
+        Some(existing) => existing,
+        None => {
+            owned_st = structure::Structure::extract_from_model(km, clock);
+            if clock.is_frame_expired() {
+                return Ok(submip::SubMipOutcome::default());
+            }
+            &owned_st
+        }
+    };
+
+    let mut agreed_cands: Vec<(bool, u32, u64, problem::column::Id, i64)> = Vec::new();
     let mut total_ints = 0_usize;
     clock.record(
         clock::CounterFamily::Scan,
@@ -830,24 +937,44 @@ pub(crate) fn run_crossover_with_context(
             continue;
         };
         if v1 == v2 {
-            fixed.push((spec.id, v1));
+            let cost = abs_costs.get(c).copied().unwrap_or(0);
+            let locks = restricting_locks(spec, v1, st.locks.get(spec.id));
+            agreed_cands.push((cost > 0, locks, cost, spec.id, v1));
         }
     }
 
     if !meets_fixing_ratio(
         total_ints,
-        fixed.len(),
+        agreed_cands.len(),
         heur_policy.submip.min_fixing_ratio_per_mille,
     ) {
         return Ok(submip::SubMipOutcome::default());
     }
+
+    sort_safety_cands(&mut agreed_cands, clock);
+    let init_len = if total_ints > 6 {
+        let max_initial_fixed = total_ints.saturating_sub((total_ints / 7).max(5)).max(1);
+        agreed_cands.len().min(max_initial_fixed)
+    } else {
+        agreed_cands.len()
+    };
+
+    let mut fixed = Vec::with_capacity(init_len);
+    let mut zero_cost_len = 0_usize;
+    for &(has_cost, _, _, col_id, val) in agreed_cands.iter().take(init_len) {
+        fixed.push((col_id, val));
+        if !has_cost {
+            zero_cost_len = fixed.len();
+        }
+    }
+    let hard_fixed_len = fixed.len();
 
     let best_obj = verify::evaluate_level_objective_exact(km, ctx.active_slot, best);
     let extra_rows = Vec::new();
     let mut tightened_bounds = Vec::new();
     append_local_box_tightenings(km, ctx.local_boxes, &mut tightened_bounds);
 
-    let spec = submip::SubMipSpec {
+    let mut spec = submip::SubMipSpec {
         fixed_integers: fixed,
         tightened_bounds,
         extra_rows,
@@ -859,12 +986,21 @@ pub(crate) fn run_crossover_with_context(
         stop_mode: submip::SubMipStopMode::ContinueImproving,
     };
 
-    submip::run_submip_detailed(
+    let submip_extras = submip::SubMipExtraInput {
+        extra_cols: &[],
+        warm_basis: ctx.warm_basis,
+        search_mode: submip::SubMipSearchMode::Optimality,
+    };
+
+    relax_and_retry_submip(
         km,
-        &spec,
-        ctx.warm_basis,
-        heur_policy,
-        lp_policy,
+        &mut spec,
+        submip_extras,
+        &ctx,
+        RelaxRetryBounds {
+            hard_fixed_len,
+            zero_cost_hard_len: zero_cost_len,
+        },
         cancel,
         clock,
     )
@@ -1054,7 +1190,7 @@ pub(crate) fn run_local_branching_with_context(
         clock::CounterFamily::Scan,
         u64::try_from(km.num_cols().div_ceil(16).max(1)).unwrap_or(1),
     );
-    let Some(mut dist) = collect_distance_slacks(km, ctx.local_boxes, incumbent) else {
+    let Some(dist) = collect_distance_slacks(km, ctx.local_boxes, incumbent) else {
         return Ok(submip::SubMipOutcome::default());
     };
     if dist.tracked_vars == 0 || dist.terms.is_empty() {
@@ -1062,18 +1198,11 @@ pub(crate) fn run_local_branching_with_context(
     }
 
     let inc_obj = verify::evaluate_level_objective_exact(km, ctx.active_slot, incumbent);
-    let mut extra_rows = build_strict_cutoff_rows(km, ctx.active_slot, &inc_obj);
+    let mut extra_rows = dist.extra_rows;
     clock.record(
         clock::CounterFamily::Scan,
-        u64::try_from(
-            dist.tracked_vars
-                .saturating_add(km.level_terms(ctx.active_slot).len())
-                .div_ceil(8)
-                .max(1),
-        )
-        .unwrap_or(1),
+        u64::try_from(dist.tracked_vars.div_ceil(8).max(1)).unwrap_or(1),
     );
-    extra_rows.append(&mut dist.extra_rows);
     let raw_radius = match radius {
         LocalBranchingRadius::Explicit(r) => r,
         LocalBranchingRadius::PolicyAuto(rel) => derive_local_branching_radius(
@@ -2663,5 +2792,104 @@ mod tests {
         if let Some(cand) = out.candidate {
             assert_eq!(cand.objective, number::Rational::from(3_i64));
         }
+    }
+
+    #[test]
+    fn crossover_leaves_free_core_and_relaxes_high_agreement_across_scales() {
+        let lp_pol = policy::LpBridgePolicy::default();
+        let heur_pol = policy::HeurPolicy::default();
+
+        for n in [8_usize, 16, 32] {
+            let mut b = problem::builder::Builder::new();
+            let xs: Vec<_> = (0..n).map(|_| b.add_binary().expect("x")).collect();
+            let y0 = b.add_binary().expect("y0");
+            let y1 = b.add_binary().expect("y1");
+            b.add_linear(
+                [(y0, 1_i64), (y1, 1_i64)],
+                problem::scalar::LinearRange::eq(1_i64),
+                problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+            )
+            .expect("pair");
+            let mut terms = vec![(y0, 3_i64), (y1, 3_i64)];
+            for (idx, &x) in xs.iter().enumerate() {
+                if idx + 1 == n {
+                    terms.push((x, 10_i64));
+                }
+            }
+            b.add_level(
+                problem::objective::Sense::Minimize,
+                terms,
+                0_i64,
+                problem::objective::HoldRule::Exact,
+            )
+            .expect("obj");
+            let prob = b.build().expect("prob");
+            let km = model::Model::from_problem(&prob).expect("km");
+
+            // best and partner agree on all xs (x_{n-1}=1 has obj 10) and differ on y0,y1 -> >90% agreed.
+            let mut best = vec![number::Rational::zero(); n];
+            *best.get_mut(n - 1).expect("last") = number::Rational::one();
+            best.extend_from_slice(&[number::Rational::one(), number::Rational::zero()]);
+
+            let mut partner = vec![number::Rational::zero(); n];
+            *partner.get_mut(n - 1).expect("last") = number::Rational::one();
+            partner.extend_from_slice(&[number::Rational::zero(), number::Rational::one()]);
+
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+            let cand =
+                super::run_crossover(&km, &best, &partner, &heur_pol, &lp_pol, None, &mut clk)
+                    .expect("crossover ok")
+                    .expect("Crossover must free high-cost agreed x_{n-1} to improve");
+            assert_eq!(cand.objective, number::Rational::from(3_i64));
+        }
+    }
+
+    #[test]
+    fn local_branching_improves_fractional_continuous_objective_without_cutoff_row() {
+        let mut b = problem::builder::Builder::new();
+        let x0 = b.add_binary().expect("x0");
+        let x1 = b.add_binary().expect("x1");
+        let z = b.add_continuous(0_i64, 10_i64).expect("z");
+
+        b.add_linear(
+            [(x0, 1_i64), (x1, 1_i64)],
+            problem::scalar::LinearRange::ge(1_i64),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .expect("cov");
+        b.add_linear(
+            [(z, 2_i64), (x1, -1_i64)],
+            problem::scalar::LinearRange::ge(0_i64),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(1)),
+        )
+        .expect("epi");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            [(x0, 5_i64), (x1, 4_i64), (z, 1_i64)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+        let prob = b.build().expect("prob");
+        let km = model::Model::from_problem(&prob).expect("km");
+        let heur_pol = policy::HeurPolicy::default();
+        let lp_pol = policy::LpBridgePolicy::default();
+        let mut clk =
+            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+
+        // Incumbent [1, 0, 0] has obj 5.0; optimal [0, 1, 0.5] has obj 4.5 (0.5 improvement < 1).
+        let inc = vec![
+            number::Rational::one(),
+            number::Rational::zero(),
+            number::Rational::zero(),
+        ];
+        let cand = super::run_local_branching(&km, &inc, 2, &heur_pol, &lp_pol, None, &mut clk)
+            .expect("lb ok")
+            .expect("LocalBranching must recover sub-unit continuous improvement");
+        assert_eq!(
+            cand.objective,
+            number::Rational::new(9_i128, 2_i128).expect("4.5")
+        );
     }
 }

@@ -15,6 +15,10 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Changed
 
+- **Global-bounds Crossover relaxation, native Local Branching cutoff, and exact integer sub-LP cutoff (`milp-mip`):**
+  - Updated `search::node_tasks` so tree `Crossover` and `Rens` execute against global bounds without inheriting conflicting node-local branching deltas, while local-neighborhood heuristics (`Rins`, `Dins`, `LocalBranching`, `Proximity`) retain node bounds.
+  - Updated `heur::neighborhood::run_crossover_with_context` to order agreements by zero-cost and restricting-lock safety, leave an unfixed free core on multi-integer problems, and smoothly halve fixings under `DetClock` when presolve or the sub-MIP proves empty.
+  - Removed the dense floored objective-cutoff constraint row from `heur::neighborhood::run_local_branching_with_context` (relying on native `cutoff_objective_upper` so fractional continuous improvements are preserved), and tightened `heur::submip::compute_sub_lp_cutoff` to `ceil(shifted) - 1` on pure-integer last-level objectives.
 - **Pre-incumbent feasibility-first RENS sub-MIP ordering and relaxation (`milp-mip`):**
   - Order pre-incumbent RENS integral fixings by zero-cost and restricting-lock safety with budget-bounded infeasibility relaxation, and run pre-incumbent RENS auxiliary sub-MIPs in feasibility-first mode until the first incumbent is discovered.
 - **256-bit split vertex accumulation and fast-path exact integer divisions (`milp-exact`, `milp-simplex`, `milp-mip`):**
