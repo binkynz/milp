@@ -147,12 +147,7 @@ pub(crate) fn try_solve_presolved(
     }
 
     let red_model = Arc::new(presolved.model().clone());
-    let mut red_policy = input.policy;
-    red_policy.refactor.trigger = if red_rows.len() > 4_000 {
-        simplex_policy::RefactorTrigger::Amortised
-    } else {
-        simplex_policy::RefactorTrigger::UpdateLimit
-    };
+    let red_policy = input.policy;
     let mut red_sess = simplex_session::Session::new(red_model, red_policy);
     let mut budget = match opts.pivot_limit {
         Some(p) => simplex_solve::Budget::new(simplex_solve::Pivots::new(p)),

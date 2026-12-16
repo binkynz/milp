@@ -6,7 +6,6 @@
 //! common-denominator `BigInt` arithmetic before accepting an iterate or triggering polishing.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use num_bigint::BigInt;
@@ -54,7 +53,6 @@ pub(crate) struct ReconstructedBasis {
 pub(crate) enum VerifiedBasis {
     Unbounded {
         ray: lp::LpRay,
-        extra_pivots: u64,
     },
     Optimal {
         reconstructed: Box<ReconstructedBasis>,
@@ -443,8 +441,7 @@ pub(crate) fn verify_or_polish_optimal(
         });
     }
 
-    let snap_with_weights = sess.basis(simplex_session::snapshot::Weights::Keep);
-    let model = Arc::new(sess.model().clone());
+    let _ = sess.refine_primals_with_clock(work_clock);
     let has_free_side = ctx
         .target
         .prime_bounds
@@ -487,17 +484,13 @@ pub(crate) fn verify_or_polish_optimal(
         } else {
             simplex_solve::Budget::new(simplex_solve::Pivots::new(POLISH_PIVOTS))
         };
-        let tight = pass.apply(ctx.base_policy);
-
-        let mut polish_sess = simplex_session::Session::new(Arc::clone(&model), tight);
-        if pass.start() == simplex_policy::PolishStart::Warm
-            && polish_sess.load(&snap_with_weights).is_err()
-        {
+        if sess.apply_polish_step(pass, ctx.base_policy).is_err() {
             continue;
         }
+        let before_pivots = sess.counters().pivots;
         let req = simplex_solve::Request::new(pass_budget)
             .with_bound(simplex_policy::BoundEvaluationPolicy::Asked);
-        let outcome = polish_sess.solve_with_clock(req, cancel, work_clock);
+        let outcome = sess.solve_with_clock(req, cancel, work_clock);
         let mut keep_optimal = false;
         let mut unbounded_ray = None;
         let mut stop_reason = None;
@@ -528,7 +521,8 @@ pub(crate) fn verify_or_polish_optimal(
             },
             _ => {}
         }
-        extra_pivots = extra_pivots.saturating_add(polish_sess.counters().pivots);
+        extra_pivots =
+            extra_pivots.saturating_add(sess.counters().pivots.saturating_sub(before_pivots));
         if let Some(reason) = stop_reason {
             return Ok(VerifiedBasis::Unsolved {
                 reason,
@@ -536,14 +530,13 @@ pub(crate) fn verify_or_polish_optimal(
             });
         }
         if keep_optimal {
-            let keep_snap = polish_sess.basis(simplex_session::snapshot::Weights::Keep);
+            let keep_snap = sess.basis(simplex_session::snapshot::Weights::Keep);
             if let Some(reconstructed) =
-                reconstruct_basis_exact(&ctx.target, &polish_sess, &keep_snap, cancel)
+                reconstruct_basis_exact(&ctx.target, sess, &keep_snap, cancel)
             {
                 if let Some(ray) = unbounded_ray {
-                    return Ok(VerifiedBasis::Unbounded { ray, extra_pivots });
+                    return Ok(VerifiedBasis::Unbounded { ray });
                 }
-                let _ = sess.load(&keep_snap);
                 return Ok(VerifiedBasis::Optimal {
                     reconstructed: Box::new(reconstructed),
                     basis_snap: keep_snap,
@@ -557,4 +550,118 @@ pub(crate) fn verify_or_polish_optimal(
         reason: outcome::StopReason::Aborted,
         extra_pivots,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use milp_core::clock;
+    use milp_exact::number;
+    use milp_simplex::{
+        model as simplex_model, policy as simplex_policy, session as simplex_session,
+        solve as simplex_solve,
+    };
+
+    use super as verify;
+    use crate::lp;
+    use crate::lp::verify_exact as ve;
+
+    #[test]
+    fn in_session_polish_repairs_unverified_basis_and_counts_pivots() {
+        let mut b = simplex_model::builder::Builder::new();
+        let x0 = b
+            .column(simplex_model::column::Bounds::new(0, 10).expect("x0 bounds"))
+            .expect("x0");
+        let x1 = b
+            .column(simplex_model::column::Bounds::new(0, 10).expect("x1 bounds"))
+            .expect("x1");
+        let r0 = b
+            .row(
+                simplex_model::term::Terms::from_values([(x0, 1), (x1, 2)]).expect("r0 terms"),
+                simplex_model::row::Range::AtLeast(4),
+            )
+            .expect("r0");
+        let r1 = b
+            .row(
+                simplex_model::term::Terms::from_values([(x0, 2), (x1, 1)]).expect("r1 terms"),
+                simplex_model::row::Range::AtLeast(4),
+            )
+            .expect("r1");
+        let (b, _) = b
+            .objective(
+                simplex_model::term::Terms::from_values([(x0, 3), (x1, 2)]).expect("obj terms"),
+            )
+            .expect("obj");
+        let model = Arc::new(b.build());
+        let base_policy = simplex_policy::SimplexPolicy::default();
+        let mut sess = simplex_session::Session::new(model, base_policy);
+
+        // Start from a 0-pivot unverified slack basis (`reconstruct_basis_exact` rejects it)
+        // so `verify_or_polish_optimal` must polish in-session to optimality.
+        let prime_bounds = vec![(Some(0), Some(10)), (Some(0), Some(10))];
+        let rows = vec![
+            lp::session::MirrorRow {
+                terms: vec![(0, 1), (1, 2)],
+                range: Some(simplex_model::row::Range::AtLeast(4)),
+                scale: number::Rational::one(),
+            },
+            lp::session::MirrorRow {
+                terms: vec![(0, 2), (1, 1)],
+                range: Some(simplex_model::row::Range::AtLeast(4)),
+                scale: number::Rational::one(),
+            },
+        ];
+        let col_ids = vec![x0, x1];
+        let row_ids = vec![Some(r0), Some(r1)];
+        let costs_min = vec![3_i64, 2];
+        let ctx = verify::PolishContext {
+            target: verify::VerifyTarget {
+                prime_bounds: &prime_bounds,
+                rows: &rows,
+                col_ids: &col_ids,
+                row_ids: &row_ids,
+                costs_min: &costs_min,
+                need_duals: ve::NeedDuals::Yes,
+            },
+            mirror: None,
+            base_policy,
+            budget: Some(simplex_solve::Budget::new(simplex_solve::Pivots::new(
+                10_000,
+            ))),
+        };
+        let mut work_clock =
+            clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let before_pivots = sess.counters().pivots;
+        let verified = verify::verify_or_polish_optimal(&ctx, &mut sess, None, &mut work_clock)
+            .expect("polish succeeds");
+        let verify::VerifiedBasis::Optimal {
+            reconstructed,
+            extra_pivots,
+            ..
+        } = verified
+        else {
+            panic!("expected VerifiedBasis::Optimal");
+        };
+        assert_eq!(
+            extra_pivots,
+            sess.counters().pivots.saturating_sub(before_pivots)
+        );
+        assert!(extra_pivots > 0);
+        // Min 3*x0 + 2*x1 s.t. x0 + 2*x1 >= 4, 2*x0 + x1 >= 4, x0,x1 in [0,10]:
+        // unique optimum is x0 = 4/3, x1 = 4/3, obj = 20/3.
+        let obj = match reconstructed.primal {
+            ve::PrimalCheck::Exact { objective_min, .. } => objective_min,
+            ve::PrimalCheck::Scaled {
+                objective_min_num,
+                common_den,
+                ..
+            } => ve::rational_from_owned_big_pair(objective_min_num, &common_den),
+        };
+        assert_eq!(
+            obj,
+            number::Rational::new(20, 3).expect("20/3"),
+            "unexpected polished optimum {obj}"
+        );
+    }
 }

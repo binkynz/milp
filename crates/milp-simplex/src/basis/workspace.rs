@@ -464,7 +464,16 @@ impl Workspace {
                     }
                     let (vars, values) = state.nonbasic().row_slices(row).ok_or(missing)?;
                     priced += vars.len() as u64;
-                    for (&var, &value) in vars.iter().zip(values) {
+                    let (var_chunks, var_rem) = vars.as_chunks::<8>();
+                    let (val_chunks, val_rem) = values.as_chunks::<8>();
+                    for (vc, valc) in var_chunks.iter().zip(val_chunks) {
+                        for (&var, &value) in vc.iter().zip(valc) {
+                            if let Some(target) = row_values.get_mut(var.slot()) {
+                                *target += rho * value;
+                            }
+                        }
+                    }
+                    for (&var, &value) in var_rem.iter().zip(val_rem) {
                         if let Some(target) = row_values.get_mut(var.slot()) {
                             *target += rho * value;
                         }
@@ -473,7 +482,16 @@ impl Workspace {
                     let line = u32::try_from(row.slot()).map_err(|_| missing)?;
                     let (vars, values) = scaling.by_row().line_slices(line).ok_or(missing)?;
                     priced += vars.len() as u64;
-                    for (&var, &value) in vars.iter().zip(values) {
+                    let (var_chunks, var_rem) = vars.as_chunks::<8>();
+                    let (val_chunks, val_rem) = values.as_chunks::<8>();
+                    for (vc, valc) in var_chunks.iter().zip(val_chunks) {
+                        for (&var, &value) in vc.iter().zip(valc) {
+                            if let Some(target) = row_values.get_mut(var.slot()) {
+                                *target += rho * value;
+                            }
+                        }
+                    }
+                    for (&var, &value) in var_rem.iter().zip(val_rem) {
                         if let Some(target) = row_values.get_mut(var.slot()) {
                             *target += rho * value;
                         }
@@ -488,7 +506,15 @@ impl Workspace {
             }
             let basics = partition.basic_slice();
             priced += basics.len() as u64;
-            for &basic in basics {
+            let (basic_chunks, basic_rem) = basics.as_chunks::<8>();
+            for chunk in basic_chunks {
+                for &basic in chunk {
+                    if let Some(target) = row_values.get_mut(basic.slot()) {
+                        *target = 0.0;
+                    }
+                }
+            }
+            for &basic in basic_rem {
                 if let Some(target) = row_values.get_mut(basic.slot()) {
                     *target = 0.0;
                 }
@@ -597,51 +623,42 @@ impl Workspace {
         let candidate_cols = scope
             .active_structurals()
             .unwrap_or_else(|| partition.nonbasic_structurals_slice());
-        let check_side = scope.active_structurals().is_some();
-        for &var in candidate_cols {
-            let slot = var.slot();
-            if slot >= structurals {
-                continue;
-            }
-            if (check_side && *sides.get(slot).ok_or(missing)? == 0)
-                || (matches!(scope, partition::ColumnScope::Mask(_))
-                    && !scope.allows(var, structurals_u32))
-            {
-                continue;
-            }
-            priced += 1;
-            let column = u32::try_from(slot).map_err(|_| missing)?;
-            let (rows, values) = by_col.line_slices(column).ok_or(missing)?;
-            priced += rows.len() as u64;
-            let mut sum = 0.0;
-            let mut hit = false;
-            if use_rho_bits {
-                for (&row, &value) in rows.iter().zip(values) {
-                    let row_slot = row.slot();
-                    let active = rho_bits
-                        .get(row_slot >> 6)
-                        .is_some_and(|&w| ((w >> (row_slot & 63)) & 1) != 0);
-                    if active
-                        && let Some(&rho) = rho_values.get(row_slot)
-                        && rho != 0.0
-                    {
-                        sum += rho * value;
-                        hit = true;
-                    }
+        if !scope.is_restricted() {
+            priced += Self::price_nonbasic_chunked8(
+                candidate_cols,
+                by_col,
+                rho_values,
+                use_rho_bits.then_some(rho_bits.as_slice()),
+                (row_values, row_index),
+                missing,
+            )?;
+        } else {
+            let check_side = scope.active_structurals().is_some();
+            for &var in candidate_cols {
+                let slot = var.slot();
+                if slot >= structurals {
+                    continue;
                 }
-            } else {
-                for (&row, &value) in rows.iter().zip(values) {
-                    if let Some(&rho) = rho_values.get(row.slot())
-                        && rho != 0.0
-                    {
-                        sum += rho * value;
-                        hit = true;
-                    }
+                if (check_side && *sides.get(slot).ok_or(missing)? == 0)
+                    || (matches!(scope, partition::ColumnScope::Mask(_))
+                        && !scope.allows(var, structurals_u32))
+                {
+                    continue;
                 }
-            }
-            if hit && (sum.abs() >= policy::ZERO || sum.is_nan()) {
-                *row_values.get_mut(slot).ok_or(missing)? = sum;
-                row_index.push(var);
+                priced += 1;
+                let column = u32::try_from(slot).map_err(|_| missing)?;
+                let (rows, values) = by_col.line_slices(column).ok_or(missing)?;
+                priced += rows.len() as u64;
+                let (sum, hit) = Self::dot_column(
+                    rows,
+                    values,
+                    rho_values,
+                    use_rho_bits.then_some(rho_bits.as_slice()),
+                );
+                if hit && (sum.abs() >= policy::ZERO || sum.is_nan()) {
+                    *row_values.get_mut(slot).ok_or(missing)? = sum;
+                    row_index.push(var);
+                }
             }
         }
 
@@ -665,6 +682,144 @@ impl Workspace {
         self.priced += priced;
         Ok(())
     }
+
+    #[inline]
+    fn dot_column(
+        rows: &[slot::Row],
+        values: &[f64],
+        rho_values: &[f64],
+        rho_bits: Option<&[u64]>,
+    ) -> (f64, bool) {
+        let mut sum = 0.0;
+        let mut hit = false;
+        if let Some(bits) = rho_bits {
+            for (&row, &value) in rows.iter().zip(values) {
+                let row_slot = row.slot();
+                let active = bits
+                    .get(row_slot >> 6)
+                    .is_some_and(|&w| ((w >> (row_slot & 63)) & 1) != 0);
+                if active
+                    && let Some(&rho) = rho_values.get(row_slot)
+                    && rho != 0.0
+                {
+                    sum += rho * value;
+                    hit = true;
+                }
+            }
+        } else {
+            for (&row, &value) in rows.iter().zip(values) {
+                if let Some(&rho) = rho_values.get(row.slot())
+                    && rho != 0.0
+                {
+                    sum += rho * value;
+                    hit = true;
+                }
+            }
+        }
+        (sum, hit)
+    }
+
+    fn price_nonbasic_chunked8(
+        candidate_cols: &[slot::Var],
+        by_col: &crate::sparse::Lines<slot::Row, f64>,
+        rho_values: &[f64],
+        rho_bits: Option<&[u64]>,
+        (row_values, row_index): (&mut [f64], &mut Vec<slot::Var>),
+        missing: session::InvariantError,
+    ) -> Result<u64, session::InvariantError> {
+        let mut priced = 0_u64;
+        let (col_chunks, col_rem) = candidate_cols.as_chunks::<8>();
+        for chunk in col_chunks {
+            let mut slices: [(&[slot::Row], &[f64]); 8] = [(&[], &[]); 8];
+            let mut sums = [0.0_f64; 8];
+            let mut hit_mask = 0_u8;
+            for (&var, dst) in chunk.iter().zip(slices.iter_mut()) {
+                let column = u32::try_from(var.slot()).map_err(|_| missing)?;
+                let pair = by_col.line_slices(column).ok_or(missing)?;
+                priced += 1 + pair.0.len() as u64;
+                *dst = pair;
+            }
+            for lane in 0..8 {
+                let Some(&(rows, values)) = slices.get(lane) else {
+                    return Err(missing);
+                };
+                let (sum, hit) = Self::dot_column(rows, values, rho_values, rho_bits);
+                if let Some(dst) = sums.get_mut(lane) {
+                    *dst = sum;
+                }
+                if hit && (sum.abs() >= policy::ZERO || sum.is_nan()) {
+                    hit_mask |= 1_u8 << lane;
+                }
+            }
+            while hit_mask != 0 {
+                let lane = hit_mask.trailing_zeros() as usize;
+                hit_mask &= hit_mask - 1;
+                let var = *chunk.get(lane).ok_or(missing)?;
+                let sum = *sums.get(lane).ok_or(missing)?;
+                *row_values.get_mut(var.slot()).ok_or(missing)? = sum;
+                row_index.push(var);
+            }
+        }
+        for &var in col_rem {
+            let slot = var.slot();
+            let column = u32::try_from(slot).map_err(|_| missing)?;
+            let (rows, values) = by_col.line_slices(column).ok_or(missing)?;
+            priced += 1 + rows.len() as u64;
+            let (sum, hit) = Self::dot_column(rows, values, rho_values, rho_bits);
+            if hit && (sum.abs() >= policy::ZERO || sum.is_nan()) {
+                *row_values.get_mut(slot).ok_or(missing)? = sum;
+                row_index.push(var);
+            }
+        }
+        Ok(priced)
+    }
+}
+
+/// Deterministic 8-lane reduction choosing the highest-scoring `(score, col)` pair with canonical
+/// `(score.total_cmp(&best_score), best_col.cmp(&col))` tie-breaking.
+#[inline]
+pub(crate) fn select_best_chunked8(scores: &[f64], cols: &[slot::Var]) -> Option<(f64, slot::Var)> {
+    let n = scores.len().min(cols.len());
+    let (scores, cols) = (scores.get(..n)?, cols.get(..n)?);
+    let mut lane_best: [Option<(f64, slot::Var)>; 8] = [None; 8];
+    let (score_chunks, score_rem) = scores.as_chunks::<8>();
+    let (col_chunks, col_rem) = cols.as_chunks::<8>();
+
+    let better = |cand_s: f64, cand_c: slot::Var, cur: Option<(f64, slot::Var)>| -> bool {
+        match cur {
+            None => true,
+            Some((best_s, best_c)) => cand_s
+                .total_cmp(&best_s)
+                .then_with(|| best_c.cmp(&cand_c))
+                .is_gt(),
+        }
+    };
+
+    for (s_chunk, c_chunk) in score_chunks.iter().zip(col_chunks) {
+        for lane in 0..8 {
+            if let (Some(&s), Some(&c), Some(acc)) = (
+                s_chunk.get(lane),
+                c_chunk.get(lane),
+                lane_best.get_mut(lane),
+            ) && better(s, c, *acc)
+            {
+                *acc = Some((s, c));
+            }
+        }
+    }
+
+    let mut overall: Option<(f64, slot::Var)> = None;
+    for candidate in lane_best.into_iter().flatten() {
+        if better(candidate.0, candidate.1, overall) {
+            overall = Some(candidate);
+        }
+    }
+    for (&s, &c) in score_rem.iter().zip(col_rem) {
+        if better(s, c, overall) {
+            overall = Some((s, c));
+        }
+    }
+    overall
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -778,6 +933,119 @@ mod tests {
             assert_ne!(ws_row.row().tracking(), scattered::Index::Lost);
             assert!(
                 ws_row.priced_total() <= (u64::from(cols) + scaling.by_column().nonzeros() as u64)
+            );
+        }
+    }
+
+    #[test]
+    fn price_columns_chunked8_matches_scalar_ties_bitwise() {
+        let scalar_best = |scores: &[f64], cols: &[slot::Var]| -> Option<(f64, slot::Var)> {
+            let mut best: Option<(f64, slot::Var)> = None;
+            for (&s, &c) in scores.iter().zip(cols) {
+                let replace = match best {
+                    None => true,
+                    Some((bs, bc)) => s.total_cmp(&bs).then_with(|| bc.cmp(&c)).is_gt(),
+                };
+                if replace {
+                    best = Some((s, c));
+                }
+            }
+            best
+        };
+
+        for n in [0_usize, 1, 7, 8, 9, 127, 256, 10_000] {
+            let mut state = 0x9E37_79B9_7F4A_7C15_u64 ^ u64::try_from(n).unwrap_or(0);
+            let mut scores = Vec::with_capacity(n);
+            let mut cols = Vec::with_capacity(n);
+            for i in 0..n {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let bucket = state & 7;
+                let s = match bucket {
+                    0 => -0.0_f64,
+                    1 => 0.0_f64,
+                    2 | 3 => 1.5_f64,
+                    4 => 1.5_f64 + f64::EPSILON,
+                    5 => -2.25_f64,
+                    _ => ((state >> 32) as f64) * 1e-9,
+                };
+                scores.push(s);
+                cols.push(slot::Var::from_slot(u32::try_from(i).unwrap()));
+            }
+            let got = workspace::select_best_chunked8(&scores, &cols);
+            let expected = scalar_best(&scores, &cols);
+            assert_eq!(
+                got.map(|(s, c)| (s.to_bits(), c)),
+                expected.map(|(s, c)| (s.to_bits(), c)),
+                "tie-break mismatch at width n={n}"
+            );
+
+            // Also verify `Workspace::price_columns` matches scalar `price_rows` bitwise across widths.
+            let cols_n = u32::try_from(n.max(2)).unwrap();
+            let rows_n = 4_u32;
+            let mut b = builder::Builder::new();
+            let vars: Vec<_> = (0..cols_n)
+                .map(|_| b.column(fixture::bounds(0, 10)).unwrap())
+                .collect();
+            for r in 0..rows_n {
+                let mut terms = Vec::new();
+                for idx in (usize::try_from(r).unwrap()..vars.len()).step_by(rows_n as usize) {
+                    if let Some(&v) = vars.get(idx) {
+                        terms.push((v, if idx % 2 == 0 { 3 } else { -3 }));
+                    }
+                }
+                if terms.is_empty()
+                    && let Some(&v0) = vars.first()
+                {
+                    terms.push((v0, 1));
+                }
+                b.row(fixture::terms(terms), row::Range::AtMost(100))
+                    .unwrap();
+            }
+            let (b, _) = b
+                .objective(fixture::terms([(*vars.first().unwrap(), 1)]))
+                .unwrap();
+            let model = b.build();
+            let scaling = scale::Scaling::new(&model);
+            let st = state::State::slack(&model, &scaling);
+            let mut ws_row = workspace::Workspace::new(&scaling);
+            let mut ws_col = workspace::Workspace::new(&scaling);
+            ws_row
+                .tableau
+                .rho
+                .add(slot::Row::from_slot(0), 1.25, scattered::Mode::Sparse)
+                .unwrap();
+            ws_row
+                .tableau
+                .rho
+                .add(slot::Row::from_slot(1), -0.75, scattered::Mode::Sparse)
+                .unwrap();
+            ws_row.tableau.rho.tidy();
+            ws_col.tableau.rho = ws_row.tableau.rho.clone();
+            ws_row.price(&scaling, &st).unwrap();
+            ws_col
+                .price_columns(
+                    &scaling,
+                    st.partition(),
+                    workspace::ColumnOutput::Listed,
+                    partition::ColumnScope::All,
+                )
+                .unwrap();
+            assert_eq!(
+                ws_row
+                    .row()
+                    .values()
+                    .iter()
+                    .map(|x| x.to_bits())
+                    .collect::<Vec<_>>(),
+                ws_col
+                    .row()
+                    .values()
+                    .iter()
+                    .map(|x| x.to_bits())
+                    .collect::<Vec<_>>(),
+                "price_columns chunked8 mismatch at width n={n}"
             );
         }
     }

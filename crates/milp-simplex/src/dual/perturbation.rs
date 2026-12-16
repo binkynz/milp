@@ -47,6 +47,10 @@ impl Perturbation {
         self.rule
     }
 
+    pub(crate) fn set_setting(&mut self, setting: policy::Perturbation) {
+        self.setting = setting;
+    }
+
     // A solve starts from the base spread.
     pub(crate) fn begin(&mut self) {
         *self = Perturbation {

@@ -11,7 +11,7 @@
 
 use milp_core::clock;
 
-use crate::basis::{self, verification};
+use crate::basis::{self, verification, workspace};
 use crate::index::Key as _;
 use crate::primal::{ratio, weights};
 use crate::sparse::bitmap;
@@ -344,25 +344,54 @@ impl Pricing {
 
         while self.sweep_remaining > 0 {
             let chunk = self.sweep_remaining.min(slice_len);
-            for _ in 0..chunk {
-                let slot = self.cursor;
-                self.cursor = if slot + 1 >= scope_len { 0 } else { slot + 1 };
-                self.sweep_remaining = self.sweep_remaining.saturating_sub(1);
-                self.scans.record(1);
+            let fast_contiguous = matches!(scope, partition::ColumnScope::All)
+                && table.retry_guard.is_none()
+                && table.fixed.1 == 0
+                && !self.has_tabu_cols()
+                && !table.domain.has_free_steered()
+                && self.cursor + chunk <= scope_len;
+            if fast_contiguous {
+                let start = self.cursor as usize;
+                let end = start + chunk as usize;
+                self.cursor = if self.cursor + chunk >= scope_len {
+                    0
+                } else {
+                    self.cursor + chunk
+                };
+                self.sweep_remaining = self.sweep_remaining.saturating_sub(chunk);
+                self.scans.record(u64::from(chunk));
+                scan_contiguous_chunk8(
+                    start,
+                    (
+                        table.sides.get(start..end).ok_or(missing)?,
+                        table.reduced.get(start..end).ok_or(missing)?,
+                        table.weights.get(start..end).ok_or(missing)?,
+                    ),
+                    env.dual_tol,
+                    &mut best,
+                    (&mut refreshed, &mut refreshed_scores, &mut refreshed_len),
+                )?;
+            } else {
+                for _ in 0..chunk {
+                    let slot = self.cursor;
+                    self.cursor = if slot + 1 >= scope_len { 0 } else { slot + 1 };
+                    self.sweep_remaining = self.sweep_remaining.saturating_sub(1);
+                    self.scans.record(1);
 
-                let var = scope.candidate_var(slot, env.structurals).ok_or(missing)?;
-                if !scope.allows(var, env.structurals) || self.is_tabu_col(var) {
-                    continue;
-                }
-                if let Some((cand, score)) = score_candidate(var, &table, env.dual_tol)? {
-                    update_best(&mut best, cand, score);
-                    insert_ranked(
-                        &mut refreshed,
-                        &mut refreshed_scores,
-                        &mut refreshed_len,
-                        var,
-                        score,
-                    );
+                    let var = scope.candidate_var(slot, env.structurals).ok_or(missing)?;
+                    if !scope.allows(var, env.structurals) || self.is_tabu_col(var) {
+                        continue;
+                    }
+                    if let Some((cand, score)) = score_candidate(var, &table, env.dual_tol)? {
+                        update_best(&mut best, cand, score);
+                        insert_ranked(
+                            &mut refreshed,
+                            &mut refreshed_scores,
+                            &mut refreshed_len,
+                            var,
+                            score,
+                        );
+                    }
                 }
             }
 
@@ -580,6 +609,106 @@ fn update_best(best: &mut Option<(Entering, f64)>, cand: Entering, score: f64) {
     if replace {
         *best = Some((cand, score));
     }
+}
+
+fn scan_contiguous_chunk8(
+    start: usize,
+    (sides, reduced, weights): (&[i8], &[f64], &[f64]),
+    dual_tol: f64,
+    best: &mut Option<(Entering, f64)>,
+    (refreshed, refreshed_scores, refreshed_len): (
+        &mut [slot::Var; SHORTLIST_CAP],
+        &mut [f64; SHORTLIST_CAP],
+        &mut usize,
+    ),
+) -> Result<(), session::InvariantError> {
+    let missing = session::InvariantError {
+        at: "primal_pricing::scan_contiguous_chunk8",
+    };
+    let (side_chunks, side_rem) = sides.as_chunks::<8>();
+    let (d_chunks, d_rem) = reduced.as_chunks::<8>();
+    let (w_chunks, w_rem) = weights.as_chunks::<8>();
+    let mut base = u32::try_from(start).map_err(|_| missing)?;
+
+    let make_entering = |slot_u32: u32, side_tag: i8, d: f64| {
+        let var = slot::Var::from_slot(slot_u32);
+        let (status, sign) = if side_tag > 0 {
+            (partition::Status::Lower, ratio::MovementSign::Increase)
+        } else {
+            (partition::Status::Upper, ratio::MovementSign::Decrease)
+        };
+        Entering {
+            var,
+            side: status,
+            sign,
+            reduced: d,
+        }
+    };
+
+    let mut chunk_scores = [0.0_f64; 8];
+    let mut chunk_vars = [slot::Var::from_slot(0); 8];
+    for ((sc, dc), wc) in side_chunks.iter().zip(d_chunks).zip(w_chunks) {
+        let mut active_mask = 0_u8;
+        for (lane, ((&s, &d), &w)) in sc.iter().zip(dc).zip(wc).enumerate() {
+            if !d.is_finite() {
+                return Err(missing);
+            }
+            let viol = if s == 0 { 0.0 } else { -f64::from(s) * d };
+            let active = s != 0 && viol > dual_tol;
+            active_mask |= u8::from(active) << lane;
+            if let (Some(dst_s), Some(dst_v)) =
+                (chunk_scores.get_mut(lane), chunk_vars.get_mut(lane))
+            {
+                *dst_s = if active {
+                    (viol * viol) / w.max(weights::WEIGHT_FLOOR)
+                } else {
+                    f64::NEG_INFINITY
+                };
+                *dst_v =
+                    slot::Var::from_slot(base.saturating_add(u32::try_from(lane).unwrap_or(0)));
+            }
+        }
+        if active_mask != 0 {
+            let mut m = active_mask;
+            while m != 0 {
+                let lane = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let s = *chunk_scores.get(lane).ok_or(missing)?;
+                let v = *chunk_vars.get(lane).ok_or(missing)?;
+                insert_ranked(refreshed, refreshed_scores, refreshed_len, v, s);
+            }
+            if let Some((win_score, win_var)) =
+                workspace::select_best_chunked8(&chunk_scores, &chunk_vars)
+                && win_score > f64::NEG_INFINITY
+            {
+                let lane = win_var.slot().saturating_sub(base as usize);
+                if (active_mask & (1_u8 << lane)) != 0 {
+                    let s = *sc.get(lane).ok_or(missing)?;
+                    let d = *dc.get(lane).ok_or(missing)?;
+                    update_best(
+                        best,
+                        make_entering(u32::try_from(win_var.slot()).map_err(|_| missing)?, s, d),
+                        win_score,
+                    );
+                }
+            }
+        }
+        base = base.saturating_add(8);
+    }
+    for (offset, ((&s, &d), &w)) in (0_u32..).zip(side_rem.iter().zip(d_rem).zip(w_rem)) {
+        if !d.is_finite() {
+            return Err(missing);
+        }
+        let viol = if s == 0 { 0.0 } else { -f64::from(s) * d };
+        if s != 0 && viol > dual_tol {
+            let slot_u32 = base.saturating_add(offset);
+            let score = (viol * viol) / w.max(weights::WEIGHT_FLOOR);
+            let cand = make_entering(slot_u32, s, d);
+            update_best(best, cand, score);
+            insert_ranked(refreshed, refreshed_scores, refreshed_len, cand.var, score);
+        }
+    }
+    Ok(())
 }
 
 fn insert_ranked(

@@ -5,11 +5,15 @@
 //! - Achim Koberstein (2005). The dual simplex method, techniques for a fast and stable implementation. Dissertation, Universität Paderborn.
 //! - Christian Schulte (1999). Comparing trailing and copying for constraint programming. In Proc. ICLP '99, MIT Press, pp. 275-289.
 
+use std::sync::Arc;
+
+use milp_core::clock;
+
 use crate::basis as shared_basis;
+use crate::bound::proof;
 use crate::model::{self, column, objective, row, term};
-use crate::policy;
-use crate::session::{self, driver, trail};
-use crate::{bound, slot};
+use crate::session::{self, driver, engine, snapshot, trail};
+use crate::{bound, policy, slot, state};
 
 impl session::Session {
     /// Returns the currently active finite [`column::Bounds`] of `target`, or `None` if `target`
@@ -232,6 +236,83 @@ impl session::Session {
         };
         self.engines.dual_mut().set_raise(raise);
         self.history.continuation = driver::Continuation::Fresh;
+    }
+
+    /// Refines basic primal values `x_B` in place on the current factored basis via compensated
+    /// residual FTRAN steps, recording touched linear-algebra operations onto `clock`.
+    pub fn refine_primals_with_clock(
+        &mut self,
+        clock: &mut clock::DetClock,
+    ) -> Result<bool, session::InvariantError> {
+        if self.basis.inverse().status() != shared_basis::inverse::Status::Factored {
+            return Ok(false);
+        }
+        self.basis
+            .refine_primals(self.spec.problem.scaling(), &mut self.state)?;
+        self.engines.dual_mut().invalidate_pricing();
+        let touched = self.basis.take_touched();
+        let ops = touched.solves().saturating_add(touched.passes.recomputed);
+        if ops > 0 {
+            clock.record(clock::CounterFamily::Engine, ops);
+        }
+        self.stats.counters.touched.absorb(touched);
+        Ok(true)
+    }
+
+    /// Applies one [`policy::Polish`] rung onto this session in place, keeping the live basis,
+    /// LU factorization, and steepest-edge weights warm whenever scaling and start mode permit.
+    pub fn apply_polish_step(
+        &mut self,
+        polish: policy::Polish,
+        base: policy::SimplexPolicy,
+    ) -> Result<(), session::InvariantError> {
+        let next = polish.apply(base);
+        let scaling_changed = next.scaling.mode != self.spec.problem.mode;
+        let cold = polish.start() == policy::PolishStart::Cold;
+
+        if !cold && !scaling_changed {
+            self.spec.settings = next;
+            self.basis.set_tolerances(next);
+            self.engines
+                .dual_mut()
+                .set_perturbation(next.perturbation.mode);
+            if self.state.costs().altered() && next.perturbation.mode == policy::Perturbation::Off {
+                self.state.restore_costs();
+            }
+            self.engines.dual_mut().invalidate_pricing();
+            self.basis.distrust();
+            self.history.continuation = driver::Continuation::Fresh;
+            self.conclude(shared_basis::Optimum::Lost);
+            return Ok(());
+        }
+
+        let warm_snap = (!cold).then(|| self.basis(snapshot::Weights::Keep));
+        if scaling_changed {
+            let model = Arc::clone(&self.spec.problem.model);
+            self.spec.problem =
+                session::Problem::new(model, next.scaling.mode, next.scaling.equilibration);
+        }
+        self.spec.settings = next;
+        let (model, scaling) = (self.spec.problem.model(), self.spec.problem.scaling());
+        let mut renewed = state::State::renewed(model, scaling, &self.state)?;
+        if next.method == policy::Method::Primal {
+            renewed.reposition_for_primal_cold(model);
+        }
+        self.proofs.proof.forget(&mut self.stats.counters);
+        let path = self.stats.diagnostics.trace.path;
+        self.stats.diagnostics.absorb(&self.proofs.proof.tallied());
+        self.stats.diagnostics.trace.path = path;
+        self.state = renewed;
+        self.basis = shared_basis::Basis::new(scaling, next);
+        self.engines = engine::EngineBank::new(scaling, next);
+        self.proofs.proof = proof::Proof::new(model.rows(), model.columns());
+        self.history.hot.forget();
+        self.history.continuation = driver::Continuation::Fresh;
+        self.conclude(shared_basis::Optimum::Lost);
+        if let Some(snap) = warm_snap {
+            let _ = self.load(&snap);
+        }
+        Ok(())
     }
 
     fn var(&self, target: bound::Target) -> Result<slot::Var, bound::Error> {

@@ -690,3 +690,70 @@ fn lp_solver_primal_and_auto_match_exact_rational_optima_infeasible_and_unbounde
         assert!(ray.step(rx) > 0);
     }
 }
+
+#[test]
+fn lp_in_session_polish_exact() {
+    let build_model = |k: usize| {
+        let mut lm = lp::LpModel::new();
+        let mut sub_vars = Vec::with_capacity(k);
+        let mut tail_vars = Vec::with_capacity(k + 1);
+        for _ in 0..k {
+            sub_vars.push(lm.real_var(1.0..=8.0).unwrap());
+        }
+        for _ in 0..=k {
+            tail_vars.push(lm.real_var(0.0..=10.0).unwrap());
+        }
+        let mut obj_terms = Vec::new();
+        let mut eqs = Vec::new();
+        for i in 0..k {
+            let bi = *sub_vars.get(i).unwrap();
+            let t0 = *tail_vars.get(i).unwrap();
+            let t1 = *tail_vars.get(i + 1).unwrap();
+            lm.add_eq([(bi, 2), (t0, 3), (t1, 1)], 16).unwrap();
+            lm.add_ge([(bi, 1), (t0, 1), (t1, 2)], 6).unwrap();
+            eqs.push((bi, t0, t1));
+            obj_terms.push((bi, 2 * (2 + i64::try_from(i % 3).unwrap())));
+        }
+        for (idx, &t) in tail_vars.iter().enumerate() {
+            obj_terms.push((t, 2 + i64::try_from(idx % 5).unwrap()));
+        }
+        lm.set_objective(model::Sense::Minimize, obj_terms).unwrap();
+        (lm.build().unwrap(), eqs)
+    };
+
+    for k in [2_usize, 3, 5] {
+        let (mut direct_solver, _) = build_model(k);
+        let (mut presolved_solver, eqs) = build_model(k);
+        let direct_sol = direct_solver
+            .solve_with(&lp::LpOptions::new().with_presolve(lp::LpPresolve::Off))
+            .unwrap();
+        let presolved_sol = presolved_solver
+            .solve_with(&lp::LpOptions::new().with_presolve(lp::LpPresolve::Auto))
+            .unwrap();
+        assert_eq!(direct_sol.status(), lp::Status::Optimal);
+        assert_eq!(presolved_sol.status(), lp::Status::Optimal);
+        assert_eq!(presolved_sol.objective(), direct_sol.objective());
+
+        // Verify exact rational feasibility with zero violation.
+        let two = exact::Rational::from(2);
+        let three = exact::Rational::from(3);
+        let sixteen = exact::Rational::from(16);
+        let six = exact::Rational::from(6);
+        let one = exact::Rational::from(1);
+        let eight = exact::Rational::from(8);
+        let ten = exact::Rational::from(10);
+        for &(bi, t0, t1) in &eqs {
+            let xb = &presolved_sol[bi];
+            let x0 = &presolved_sol[t0];
+            let x1 = &presolved_sol[t1];
+            assert!(xb >= &one && xb <= &eight);
+            assert!(!x0.is_negative() && x0 <= &ten);
+            assert!(!x1.is_negative() && x1 <= &ten);
+            assert_eq!(
+                (xb * &two + x0 * &three + x1) - &sixteen,
+                exact::Rational::zero()
+            );
+            assert!(xb + x0 + x1 * &two >= six);
+        }
+    }
+}

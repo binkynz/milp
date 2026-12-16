@@ -91,13 +91,8 @@ pub(crate) fn build_solver(
     rows: Vec<MirrorRow>,
     objective: MirrorObjective,
     col_scales: Vec<number::Rational>,
-    mut policy: simplex_policy::SimplexPolicy,
+    policy: simplex_policy::SimplexPolicy,
 ) -> Result<LpSolver, lp::LpError> {
-    policy.refactor.trigger = if rows.len() > 4_000 {
-        simplex_policy::RefactorTrigger::Amortised
-    } else {
-        simplex_policy::RefactorTrigger::UpdateLimit
-    };
     let (sess, col_ids, row_ids) =
         lp::build::rebuild_simplex_session(&prime_bounds, &rows, &objective, policy)?;
     let model_vars = col_ids.len();
@@ -973,9 +968,10 @@ impl LpSolver {
             .work_sub_ticks
             .saturating_add(polish_clock.spent_sub_ticks());
 
-        let (reconstructed, basis_snap, extra_pivots) = match verified {
-            lp::verify::VerifiedBasis::Unbounded { ray, extra_pivots } => {
-                self.pivots_offset = self.pivots_offset.saturating_add(extra_pivots);
+        // `verify_or_polish_optimal` mutates `self.session` directly, so its polish pivots are
+        // already counted inside `self.session.counters().pivots`.
+        let (reconstructed, basis_snap) = match verified {
+            lp::verify::VerifiedBasis::Unbounded { ray } => {
                 return Ok(lp::LpSolution {
                     status: lp::Status::Unbounded,
                     stop_reason: Some(outcome::StopReason::Completed),
@@ -991,11 +987,7 @@ impl LpSolver {
                     work_units: self.work_units(),
                 });
             }
-            lp::verify::VerifiedBasis::Unsolved {
-                reason,
-                extra_pivots,
-            } => {
-                self.pivots_offset = self.pivots_offset.saturating_add(extra_pivots);
+            lp::verify::VerifiedBasis::Unsolved { reason, .. } => {
                 return Ok(lp::LpSolution::unsolved_with_stop(
                     reason,
                     fallback_safe_bound,
@@ -1006,10 +998,9 @@ impl LpSolver {
             lp::verify::VerifiedBasis::Optimal {
                 reconstructed,
                 basis_snap,
-                extra_pivots,
-            } => (reconstructed, basis_snap, extra_pivots),
+                ..
+            } => (reconstructed, basis_snap),
         };
-        self.pivots_offset = self.pivots_offset.saturating_add(extra_pivots);
 
         let (scaled_primals, scaled_obj) = match reconstructed.primal {
             ve::PrimalCheck::Exact {
@@ -1256,8 +1247,13 @@ impl LpSolver {
                     .is_none()
             };
             if needs_polish {
-                let feas_snap = feas_sess.basis(simplex_session::snapshot::Weights::Keep);
-                let feas_model = std::sync::Arc::new(feas_sess.model().clone());
+                let mut p_clk =
+                    clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+                let _ = feas_sess.refine_primals_with_clock(&mut p_clk);
+                let refine_spent = p_clk.spent_sub_ticks();
+                call_budget.record_work(refine_spent);
+                self.work_sub_ticks = self.work_sub_ticks.saturating_add(refine_spent);
+
                 for pass in simplex_policy::Polish::LADDER {
                     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                         phase = FeasPhase::Stopped(outcome::StopReason::Cancelled);
@@ -1267,22 +1263,17 @@ impl LpSolver {
                         phase = FeasPhase::Stopped(outcome::StopReason::WorkLimit);
                         break;
                     };
-                    let mut p_sess = simplex_session::Session::new(
-                        std::sync::Arc::clone(&feas_model),
-                        pass.apply(self.policy),
-                    );
-                    if pass.start() == simplex_policy::PolishStart::Warm
-                        && p_sess.load(&feas_snap).is_err()
-                    {
+                    if feas_sess.apply_polish_step(pass, self.policy).is_err() {
                         continue;
                     }
+                    let before_pivots = feas_sess.counters().pivots;
                     let pass_req = simplex_solve::Request::new(pass_budget)
                         .with_bound(simplex_policy::BoundEvaluationPolicy::Direct);
                     let mut p_clk = clock::DetClock::new(
                         clock::WorkerId::MAIN,
                         clock::FamilyWeights::default(),
                     );
-                    let p_out = p_sess.solve_with_clock(pass_req, cancel, &mut p_clk);
+                    let p_out = feas_sess.solve_with_clock(pass_req, cancel, &mut p_clk);
                     let p_spent = p_clk.spent_sub_ticks();
                     call_budget.record_work(p_spent);
                     self.work_sub_ticks = self.work_sub_ticks.saturating_add(p_spent);
@@ -1300,10 +1291,11 @@ impl LpSolver {
                                 == simplex_solve::solution::VertexConfirmation::Confirmed;
                             let _ = pv;
                             if ok {
-                                let p_snap = p_sess.basis(simplex_session::snapshot::Weights::Drop);
+                                let p_snap =
+                                    feas_sess.basis(simplex_session::snapshot::Weights::Drop);
                                 if lp::verify::reconstruct_basis_exact(
                                     &verify_target,
-                                    &p_sess,
+                                    &feas_sess,
                                     &p_snap,
                                     cancel,
                                 )
@@ -1326,11 +1318,10 @@ impl LpSolver {
                         },
                         _ => {}
                     }
-                    let p_pivots = p_sess.counters().pivots;
+                    let p_pivots = feas_sess.counters().pivots.saturating_sub(before_pivots);
                     call_budget.record_pivots(p_pivots);
                     feas_pivots = feas_pivots.saturating_add(p_pivots);
                     if updated_optimal {
-                        feas_sess = p_sess;
                         phase = FeasPhase::ConfirmedOptimal;
                         break;
                     }
@@ -1952,6 +1943,8 @@ fn lp_shifted_point_feasible(
 
 #[cfg(test)]
 mod tests {
+    use milp_simplex::policy as simplex_policy;
+
     use crate::{exact, lp, model, options, outcome};
 
     #[test]
@@ -2024,6 +2017,69 @@ mod tests {
         ));
         if capped.status() == lp::Status::Unsolved {
             assert_eq!(capped.stop_reason(), Some(outcome::StopReason::WorkLimit));
+        }
+    }
+
+    #[test]
+    fn lp_refactor_policy_continuous_across_4000_row_boundary() {
+        let mut prev_pivots_per_row: Option<f64> = None;
+        for rows in [2_000_usize, 3_999, 4_001, 6_000] {
+            let mut lm = lp::LpModel::new();
+            let edge_count = rows * 2;
+            let mut vars = Vec::with_capacity(edge_count);
+            for _ in 0..edge_count {
+                vars.push(lm.real_var(0.0..=10.0).expect("var"));
+            }
+            let mut obj_terms = Vec::with_capacity(edge_count);
+            for (idx, &v) in vars.iter().enumerate() {
+                obj_terms.push((v, i64::try_from((idx % 7) + 1).expect("cost")));
+            }
+            lm.set_objective(model::Sense::Minimize, obj_terms)
+                .expect("obj");
+            let mut node_terms: Vec<Vec<(lp::Var, i64)>> = vec![Vec::new(); rows];
+            for r in 0..rows {
+                let next_a = (r + 1) % rows;
+                let next_b = (r + 7) % rows;
+                let va = vars.get(2 * r).copied().expect("va");
+                let vb = vars.get(2 * r + 1).copied().expect("vb");
+                node_terms.get_mut(r).expect("tail").push((va, 1));
+                node_terms.get_mut(next_a).expect("head a").push((va, -1));
+                node_terms.get_mut(r).expect("tail").push((vb, 1));
+                node_terms.get_mut(next_b).expect("head b").push((vb, -1));
+            }
+            for (r, terms) in node_terms.into_iter().enumerate() {
+                let demand = if r + 1 < rows && r.is_multiple_of(2) {
+                    1
+                } else if r.is_multiple_of(2) {
+                    0
+                } else {
+                    -1
+                };
+                lm.add_eq(terms, demand).expect("node balance");
+            }
+            let mut solver = lm.build().expect("build");
+            assert_eq!(
+                solver.session.policy().refactor.trigger,
+                simplex_policy::RefactorTrigger::Amortised,
+                "rows={rows} must inherit RefactorTrigger::Amortised without a 4000-row wall"
+            );
+            let sol = solver
+                .solve_with(&lp::LpOptions::new().with_presolve(lp::LpPresolve::Off))
+                .expect("solve");
+            assert_eq!(
+                sol.status(),
+                lp::Status::Optimal,
+                "rows={rows} stop={:?}",
+                sol.stop_reason()
+            );
+            let ratio = sol.pivots() as f64 / rows as f64;
+            if let Some(prev) = prev_pivots_per_row {
+                assert!(
+                    (ratio - prev).abs() <= 0.5,
+                    "unexpected discontinuity at rows={rows}: {prev} -> {ratio}"
+                );
+            }
+            prev_pivots_per_row = Some(ratio);
         }
     }
 }

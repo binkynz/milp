@@ -215,8 +215,16 @@ impl Dual {
         self.step.perturbation = self.step.perturbation.ruled(rule);
     }
 
+    pub(crate) fn set_perturbation(&mut self, setting: policy::Perturbation) {
+        self.step.perturbation.set_setting(setting);
+    }
+
     pub(crate) fn mark_unweighed(&mut self) {
         self.pricing.mark_unweighed();
+    }
+
+    pub(crate) fn invalidate_pricing(&mut self) {
+        self.pricing.invalidate();
     }
 
     #[cfg(test)]

@@ -426,6 +426,10 @@ impl Basis {
         )
     }
 
+    pub(crate) fn set_tolerances(&mut self, tolerances: policy::SimplexPolicy) {
+        self.tolerances = tolerances;
+    }
+
     /// Refines `x_B` on the factored basis using compensated full-residual FTRAN steps.
     pub(crate) fn refine_primals(
         &mut self,

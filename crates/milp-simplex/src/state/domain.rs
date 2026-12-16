@@ -217,6 +217,12 @@ impl Domain {
         var
     }
 
+    /// Returns `true` when any variable in the domain is doubly-steered.
+    #[inline]
+    pub(crate) const fn has_free_steered(&self) -> bool {
+        self.steered_both_count != 0
+    }
+
     /// Returns `true` when `var` is doubly-steered (`[-2^53, +2^53]`) and `value` lies strictly in
     /// its interior rather than resting on a stand-in endpoint.
     #[inline]

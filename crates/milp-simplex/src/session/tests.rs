@@ -7770,4 +7770,40 @@ pub(super) mod rebuilt {
             maintenance::CheckTrigger::FreshOrLoad
         );
     }
+
+    #[test]
+    fn apply_polish_step_covers_all_ladder_rungs_and_refine_primals() {
+        let mut b = builder::Builder::new();
+        let x0 = b.column(fixture::bounds(0, 10)).unwrap();
+        let x1 = b.column(fixture::bounds(0, 10)).unwrap();
+        b.row(fixture::terms([(x0, 1), (x1, 2)]), row::Range::AtLeast(4))
+            .unwrap();
+        b.row(fixture::terms([(x0, 2), (x1, 1)]), row::Range::AtLeast(4))
+            .unwrap();
+        let (b, _) = b.objective(fixture::terms([(x0, 3), (x1, 2)])).unwrap();
+        let model = Arc::new(b.build());
+        let base = policy::SimplexPolicy::default();
+        let mut sess = session::Session::new(model, base);
+        let req = solve::Request::new(solve::Budget::new(solve::Pivots::new(10_000)));
+        assert!(matches!(
+            sess.solve(req).unwrap(),
+            solve::Outcome::Optimal(_)
+        ));
+
+        let mut clk = milp_core::clock::DetClock::new(
+            milp_core::clock::WorkerId::MAIN,
+            milp_core::clock::FamilyWeights::default(),
+        );
+        assert!(sess.refine_primals_with_clock(&mut clk).unwrap());
+        let pivots_before = sess.counters().pivots;
+
+        for pass in policy::Polish::LADDER {
+            sess.apply_polish_step(pass, base).unwrap();
+            assert_eq!(sess.counters().pivots, pivots_before);
+            assert!(matches!(
+                sess.solve(req).unwrap(),
+                solve::Outcome::Optimal(_)
+            ));
+        }
+    }
 }
