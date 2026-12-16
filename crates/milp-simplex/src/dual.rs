@@ -89,8 +89,8 @@ enum BudgetTrust {
 enum WarmProbeMode {
     #[default]
     Standard,
-    /// Tier-1 1-iteration dual fast probe: skips upfront perturbation setup and pivot-1
-    /// weight re-normalization when warm dual feasibility already holds.
+    /// Warm dual probe mode: defers initial primal perturbation setup when warm dual
+    /// feasibility already holds on a fresh or freshly loaded basis.
     FastProbe,
 }
 

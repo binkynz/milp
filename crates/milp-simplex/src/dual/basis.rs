@@ -276,7 +276,7 @@ impl<'b> DualBasis<'b> {
             return Ok(iteration::Work::NONE);
         }
 
-        self.shared.distrust();
+        self.shared.distrust_for_cut();
         let Some(refactored) = self.refactor(
             state,
             scaling,
@@ -321,7 +321,7 @@ impl<'b> DualBasis<'b> {
             return Ok(passes);
         };
 
-        self.shared.distrust();
+        self.shared.distrust_for_cut();
         let owed = match charge {
             rowset::Charge::Batch => self.cuts_batch(state, scaling, counters, first, count)?,
             rowset::Charge::Rows => self.cuts_as_rows(state, scaling, counters, first, count)?,

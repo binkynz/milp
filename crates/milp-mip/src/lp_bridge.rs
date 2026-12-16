@@ -9,7 +9,20 @@
 
 pub mod basis;
 pub mod completion;
+mod completion_working;
 pub mod direct;
 pub mod row_scale;
 pub mod session;
+mod session_cuts;
+mod session_exact;
+mod session_warm;
 pub mod verify;
+
+#[cfg(test)]
+mod completion_tests;
+#[cfg(test)]
+mod session_exact_tests;
+#[cfg(test)]
+mod session_tests;
+#[cfg(test)]
+mod session_warm_tests;

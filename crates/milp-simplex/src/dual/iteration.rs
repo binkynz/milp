@@ -870,8 +870,8 @@ mod tests_cycle {
         );
     }
 
-    // The amortised trigger may rebuild the factor as often as the warmup floor allows, inside a
-    // cycle of 63 bases (< CYCLE_WINDOW = 64). Forced to fire at the floor, it rebuilds the factor
+    // The amortised trigger may rebuild the factor as often as the update floor allows, inside a
+    // cycle of twelve bases (< CYCLE_WINDOW = 64). Forced to fire at the floor, it rebuilds the factor
     // on its own reason every `UPDATE_LIMIT_MIN` updates; with the update limit forced to the
     // floor as well, the limit fires first.
     // Either way the kept window holds the whole ring, the return is counted and becomes a tabu

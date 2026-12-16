@@ -7669,4 +7669,105 @@ pub(super) mod rebuilt {
             }
         }
     }
+
+    #[test]
+    fn check_trigger_transitions_across_cut_and_warm_dual_recovery() {
+        use crate::basis::{inverse, maintenance};
+
+        let mut build = builder::Builder::new();
+        let cols: Vec<_> = (0..6)
+            .map(|_| build.column(fixture::bounds(0, 10)).unwrap())
+            .collect();
+        let r0 = fixture::terms(cols.iter().take(3).map(|&c| (c, 1)));
+        build.row(r0, row::Range::AtLeast(3)).unwrap();
+        let r1 = fixture::terms(cols.iter().skip(3).map(|&c| (c, 1)));
+        build.row(r1, row::Range::AtMost(12)).unwrap();
+        let costs = fixture::terms(
+            cols.iter()
+                .enumerate()
+                .map(|(i, &c)| (c, i64::try_from(i).unwrap() + 1)),
+        );
+        let (build, _) = build.objective(costs).unwrap();
+        let model = Arc::new(build.build());
+
+        let req = solve::Request {
+            budget: solve::Budget::new(solve::Pivots::new(10_000)),
+            cutoff: None,
+            bound: solve::Bound::Each,
+        };
+        let mut root = session::Session::new(Arc::clone(&model), policy::SimplexPolicy::default());
+        assert!(matches!(
+            root.solve(req).unwrap(),
+            solve::Outcome::Optimal(_)
+        ));
+        let snap = root.basis(snapshot::Weights::Keep);
+
+        let mut warm = session::Session::new(model, policy::SimplexPolicy::default());
+        warm.load(&snap).unwrap();
+        assert_eq!(
+            warm.shared_basis().trust().trigger(),
+            maintenance::CheckTrigger::FreshOrLoad
+        );
+
+        // Appending a cut transitions CheckTrigger to Cut so post-cut zero-update rebuilds are counted.
+        warm.append_row(
+            fixture::terms([(*cols.first().unwrap(), 1)]),
+            row::Range::AtMost(10),
+        )
+        .unwrap();
+        assert_eq!(
+            warm.shared_basis().trust().trigger(),
+            maintenance::CheckTrigger::Cut
+        );
+
+        let before_cut_solve = warm.counters();
+        assert!(matches!(
+            warm.solve(req).unwrap(),
+            solve::Outcome::Optimal(_)
+        ));
+        let after_cut_solve = warm.counters();
+        assert!(
+            after_cut_solve.rebuilds.verification.possibly_optimal
+                > before_cut_solve.rebuilds.verification.possibly_optimal
+        );
+        assert_eq!(
+            warm.shared_basis().trust().trigger(),
+            maintenance::CheckTrigger::FreshOrLoad
+        );
+
+        // Warm dual trouble triggers recovery without synthetic frame truncation and updates trigger.
+        let target = *cols.first().unwrap();
+        let _ = warm.tighten(target, crate::bound::Side::Upper, 1).unwrap();
+        warm.shared_basis_mut()
+            .inverse_mut()
+            .inject(inverse::Fault {
+                mismatch: inverse::FaultMismatch::Always,
+                ..inverse::Fault::default()
+            });
+        let troubled = warm.solve(req).unwrap();
+        assert!(matches!(
+            troubled,
+            solve::Outcome::Unsolved(solve::Unsolved {
+                cause: solve::Cause::Numerical(_),
+                ..
+            })
+        ));
+        assert_eq!(
+            warm.shared_basis().trust().trigger(),
+            maintenance::CheckTrigger::ResidualOrDrift
+        );
+
+        // Removing the fault lets warm solve recover cleanly to Optimal and FreshOrLoad standing.
+        warm.shared_basis_mut()
+            .inverse_mut()
+            .inject(inverse::Fault::default());
+        assert!(matches!(
+            warm.solve(req).unwrap(),
+            solve::Outcome::Optimal(_)
+        ));
+        assert_eq!(
+            warm.shared_basis().trust().trigger(),
+            maintenance::CheckTrigger::FreshOrLoad
+        );
+    }
 }

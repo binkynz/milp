@@ -1,0 +1,250 @@
+//! Bounded power-of-two scaled iterative refinement for factored basis primals and duals.
+//!
+//! Refines `x_B` and `(y, d)` using compensated residual sweeps on extreme-scale or borderline
+//! bases without altering the baseline [`super::recompute::Recompute::primal`] solve contract.
+//!
+//! # References
+//!
+//! - Nicholas J. Higham (2002). *Accuracy and Stability of Numerical Algorithms*. SIAM, Philadelphia.
+
+use crate::basis::{inverse, maintenance, recompute};
+use crate::factor::route;
+use crate::index::Key as _;
+use crate::sparse::scattered;
+use crate::state::{self, partition};
+use crate::{counter, scale, session, slot};
+
+impl recompute::Recompute {
+    /// Applies bounded compensated iterative refinement (`r = -([A −I] x)`, `dx_B = B⁻¹ r`,
+    /// `x_B += dx_B`) on the current clean factor so extreme-scale or borderline-conditioned
+    /// vertices satisfy strict unscaled activity bounds without disturbing [`recompute::Recompute::primal`].
+    pub(crate) fn refine_primals(
+        &mut self,
+        inverse: &mut inverse::Inverse,
+        scaling: &scale::Scaling,
+        state: &mut state::State,
+    ) -> Result<(), session::InvariantError> {
+        let missing = session::InvariantError {
+            at: "recompute::refine_primals",
+        };
+        let rows = scaling.rows();
+        let row_count = rows as usize;
+        for _ in 0..6 {
+            self.pass_over(scaling, state);
+            let _largest = self.accumulate_full_residual(scaling, state, -1.0)?;
+            let max_res = self
+                .rows
+                .values()
+                .iter()
+                .take(row_count)
+                .map(|v| v.abs())
+                .fold(0.0_f64, f64::max);
+            if max_res == 0.0 || !max_res.is_finite() {
+                self.rows.clear();
+                break;
+            }
+            let (shift, scale, inv_scale) = residual_power_shift(max_res);
+            if shift > 0 {
+                let row_values = self.rows.values_mut().get_mut(..row_count).ok_or(missing)?;
+                for v in row_values {
+                    if *v != 0.0 && v.is_finite() {
+                        *v *= scale;
+                    }
+                }
+            }
+            self.rows.tidy();
+            if self.rows.keys_slice().is_empty() {
+                self.rows.clear();
+                break;
+            }
+            inverse.ftran(&self.rows, &mut self.solved, route::Purpose::Primal)?;
+            let mut changed = false;
+            if self.solved.tracking() == scattered::Index::Lost {
+                for slot in 0..rows {
+                    let pos = slot::Position::from_slot(slot);
+                    let dx = self.solved.value(pos).unwrap_or(0.0) * inv_scale;
+                    if dx != 0.0 && dx.is_finite() {
+                        let basic = state.partition().basic_at(pos)?;
+                        let prev = state.primal().value(basic)?;
+                        state.primal_mut().add(basic, dx)?;
+                        if state.primal().value(basic)?.to_bits() != prev.to_bits() {
+                            changed = true;
+                        }
+                    }
+                }
+            } else {
+                for &pos in self.solved.keys_slice() {
+                    let dx = self.solved.value(pos).unwrap_or(0.0) * inv_scale;
+                    if dx != 0.0 && dx.is_finite() {
+                        let basic = state.partition().basic_at(pos)?;
+                        let prev = state.primal().value(basic)?;
+                        state.primal_mut().add(basic, dx)?;
+                        if state.primal().value(basic)?.to_bits() != prev.to_bits() {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if !changed {
+                self.rows.clear();
+                break;
+            }
+        }
+        self.rows.clear();
+        Ok(())
+    }
+
+    /// Applies bounded power-of-two scaled iterative refinement (`r_d = c_B - B^T y`,
+    /// `dy = B^-T r_d`, `y += dy`) on the current clean factor and refreshes `(y, d)` so
+    /// borderline-conditioned bases satisfy dual residual thresholds.
+    #[cfg(test)]
+    pub(crate) fn refine_duals(
+        &mut self,
+        inverse: &mut inverse::Inverse,
+        scaling: &scale::Scaling,
+        state: &mut state::State,
+        tolerance: f64,
+    ) -> Result<maintenance::Residual, session::InvariantError> {
+        self.refine_duals_scoped(
+            inverse,
+            scaling,
+            state,
+            tolerance,
+            partition::ColumnScope::All,
+        )
+    }
+
+    /// Recomputes `x`, iterative refinement `y = B^{-T} c_B`, and reduced costs `d` confined to `scope`.
+    pub(crate) fn refine_duals_scoped(
+        &mut self,
+        inverse: &mut inverse::Inverse,
+        scaling: &scale::Scaling,
+        state: &mut state::State,
+        tolerance: f64,
+        scope: partition::ColumnScope<'_>,
+    ) -> Result<maintenance::Residual, session::InvariantError> {
+        let missing = session::InvariantError {
+            at: "recompute::refine_duals",
+        };
+        let rows = scaling.rows();
+        let row_count = rows as usize;
+        let structurals = scaling.structurals() as usize;
+        let by_col = scaling.by_column();
+
+        for _ in 0..6 {
+            self.positions.clear();
+            self.positions.set_lost();
+            let pos_values = self.positions.values_mut();
+            if pos_values.len() < row_count {
+                return Err(missing);
+            }
+            let y_slice = state.price().y().values();
+            if y_slice.len() < row_count {
+                return Err(missing);
+            }
+
+            let mut max_res = 0.0_f64;
+            let mut basic_ops = 0_u64;
+            for (position, var) in state.partition().positions() {
+                let cost = state.costs().working(var)?;
+                let slot = var.slot();
+                let dot = if slot < structurals {
+                    let line = u32::try_from(slot).map_err(|_| missing)?;
+                    let (col_rows, col_vals) = by_col.line_slices(line).ok_or(missing)?;
+                    basic_ops = basic_ops.saturating_add(col_rows.len() as u64 + 1);
+                    recompute::dot_col_y(col_rows, col_vals, y_slice, missing)?
+                } else {
+                    basic_ops = basic_ops.saturating_add(1);
+                    -*y_slice
+                        .get(slot.saturating_sub(structurals))
+                        .ok_or(missing)?
+                };
+                let res = cost - dot;
+                *pos_values.get_mut(position.slot()).ok_or(missing)? = res;
+                max_res = recompute::Recompute::larger(max_res, res);
+            }
+            self.charge(counter::Pass::over(basic_ops));
+            if max_res == 0.0 || !max_res.is_finite() {
+                self.positions.clear();
+                break;
+            }
+            let (shift, scale, inv_scale) = residual_power_shift(max_res);
+            if shift > 0 {
+                let pos_values = self
+                    .positions
+                    .values_mut()
+                    .get_mut(..row_count)
+                    .ok_or(missing)?;
+                for v in pos_values {
+                    if *v != 0.0 && v.is_finite() {
+                        *v *= scale;
+                    }
+                }
+            }
+            self.positions.tidy();
+            if self.positions.keys_slice().is_empty() {
+                self.positions.clear();
+                break;
+            }
+            inverse.btran(&self.positions, &mut self.duals, route::Purpose::Dual)?;
+
+            let mut changed = false;
+            if self.duals.tracking() == scattered::Index::Lost {
+                for r_slot in 0..rows {
+                    let row = slot::Row::from_slot(r_slot);
+                    let dy = self.duals.value(row).unwrap_or(0.0) * inv_scale;
+                    if dy != 0.0 && dy.is_finite() {
+                        let prev = state.price().dual(row).ok_or(missing)?;
+                        state.add_dual(row, dy)?;
+                        if state.price().dual(row).ok_or(missing)?.to_bits() != prev.to_bits() {
+                            changed = true;
+                        }
+                    }
+                }
+            } else {
+                for &row in self.duals.keys_slice() {
+                    let dy = self.duals.value(row).unwrap_or(0.0) * inv_scale;
+                    if dy != 0.0 && dy.is_finite() {
+                        let prev = state.price().dual(row).ok_or(missing)?;
+                        state.add_dual(row, dy)?;
+                        if state.price().dual(row).ok_or(missing)?.to_bits() != prev.to_bits() {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if !changed {
+                self.positions.clear();
+                break;
+            }
+        }
+        self.positions.clear();
+        self.pass_over_scoped(scaling, state, scope);
+        self.duals.clear();
+        self.duals.set_lost();
+        let dual_vals = self
+            .duals
+            .values_mut()
+            .get_mut(..row_count)
+            .ok_or(missing)?;
+        let src_y = state.price().y().values().get(..row_count).ok_or(missing)?;
+        dual_vals.copy_from_slice(src_y);
+        let (residual, max_abs_dot) =
+            state.load_duals_compensated_scoped(&self.duals, scaling, scope)?;
+        self.duals.clear();
+        let mut largest = 0.0_f64;
+        for (_, var) in state.partition().positions() {
+            largest = recompute::Recompute::larger(largest, state.costs().working(var)?);
+        }
+        let limit = tolerance * (1.0 + largest) + (256.0 * f64::EPSILON) * max_abs_dot;
+        Ok(maintenance::Residual::of(residual, limit))
+    }
+}
+
+fn residual_power_shift(max_res: f64) -> (i32, f64, f64) {
+    // Power-of-two scaling preserves every mantissa bit while preventing sub-`ZERO` residuals on
+    // small-magnitude basic variables from being dropped by `tidy` or sparse `ftran`/`btran`.
+    let max_exp = max_res.log2().floor().clamp(-120.0, 20.0) as i32;
+    let shift = (10_i32.saturating_sub(max_exp)).clamp(0, 60);
+    (shift, 2.0_f64.powi(shift), 2.0_f64.powi(-shift))
+}

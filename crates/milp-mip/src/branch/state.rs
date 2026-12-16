@@ -235,6 +235,21 @@ impl ObjectiveState {
     ) -> Option<i64> {
         let can_prune_ties =
             self.position == objective::Position::Last && prob.tie().entries().is_empty();
+        self.safe_lp_cutoff_with_ties(can_prune_ties, incumbent)
+    }
+
+    /// Computes a conservative integer LP cutoff from `incumbent` without tightening for ties
+    /// (preserving tied objectives when lower lexicographic ranks or tie vectors remain open).
+    #[must_use]
+    pub fn safe_lp_cutoff_without_ties(&self, incumbent: &number::Rational) -> Option<i64> {
+        self.safe_lp_cutoff_with_ties(false, incumbent)
+    }
+
+    fn safe_lp_cutoff_with_ties(
+        &self,
+        can_prune_ties: bool,
+        incumbent: &number::Rational,
+    ) -> Option<i64> {
         let global_cut = if self.all_integer_objective
             && let Some(grid) = self.objective_grid.filter(|&g| g > 1)
         {

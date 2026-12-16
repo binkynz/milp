@@ -197,12 +197,14 @@ impl Residual {
     }
 }
 
-/// Reason [`Check::Every`] became active so fresh zero-update factorisations avoid paying
-/// repeated verification cost unless triggered by residual failure or drift exhaustion.
+/// Provenance of [`Check::Every`] or current basis standing so initial/loaded bases can defer
+/// zero-update candidate-optimum rebuild counters until refactorization, and warm dual probes can
+/// defer upfront perturbation safely.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum CheckTrigger {
     #[default]
     FreshOrLoad,
+    Cut,
     ResidualOrDrift,
 }
 
@@ -278,6 +280,11 @@ impl Trust {
     pub(crate) fn distrust_for_load(&mut self) {
         self.standing = Standing::Unverified;
         self.trigger = CheckTrigger::FreshOrLoad;
+    }
+
+    pub(crate) fn distrust_for_cut(&mut self) {
+        self.standing = Standing::Unverified;
+        self.trigger = CheckTrigger::Cut;
     }
 
     pub(crate) fn distrust_from_trouble(&mut self) {

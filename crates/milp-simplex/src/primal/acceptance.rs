@@ -96,7 +96,7 @@ pub(crate) struct VerifyContext<'a> {
     pub(crate) cancel: Option<&'a AtomicBool>,
 }
 
-/// Unperturbs, verifies residuals via [`basis::Basis::verify`], checks Phase I feasibility and
+/// Unperturbs, verifies residuals via [`basis::Basis::rebuild`], checks Phase I feasibility and
 /// unperturbed dual optimality before confirming Phase II optimality.
 pub(crate) fn verify_phase2_optimum(
     basis: &mut basis::Basis,

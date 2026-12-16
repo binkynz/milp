@@ -18,6 +18,7 @@ pub mod candidate;
 pub mod candidate_lazy;
 pub mod eval;
 pub mod explain;
+mod integral;
 pub mod learn;
 pub mod probe;
 pub mod pseudocost;
@@ -28,7 +29,15 @@ pub mod state;
 pub mod store;
 pub mod strong_cache;
 pub mod trail;
+mod tree_cuts;
 pub mod worker;
+
+#[cfg(test)]
+mod eval_tests;
+#[cfg(test)]
+mod integral_tests;
+#[cfg(test)]
+mod tree_cuts_tests;
 
 use std::collections::BTreeMap;
 

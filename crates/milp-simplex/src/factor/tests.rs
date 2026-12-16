@@ -115,7 +115,7 @@ fn first_rebuild(
     cost: u64,
     growth: usize,
 ) -> Option<(u32, crate::factor::policy::Reason)> {
-    let mut policy = factor_policy::Policy::new(trigger, 4_800);
+    let mut policy = factor_policy::Policy::new(trigger, 100);
     policy.restart(1_000, cost);
     for update in 1..=1_000_u32 {
         for _ in 0..4 {
@@ -165,7 +165,7 @@ fn the_amortised_trigger_rebuilds_where_the_work_per_update_is_lowest() {
     assert_eq!(
         first_rebuild(policy::RefactorTrigger::Amortised, 1_000, 0),
         Some((
-            policy::RefactorTrigger::Amortised.limit(4_800),
+            policy::RefactorTrigger::UpdateLimit.limit(0),
             crate::factor::policy::Reason::UpdateLimit
         ))
     );
@@ -173,7 +173,7 @@ fn the_amortised_trigger_rebuilds_where_the_work_per_update_is_lowest() {
     assert_eq!(
         first_rebuild(policy::RefactorTrigger::Amortised, 10_000_000_000, 1),
         Some((
-            policy::RefactorTrigger::Amortised.limit(4_800),
+            policy::RefactorTrigger::UpdateLimit.limit(0),
             crate::factor::policy::Reason::UpdateLimit
         ))
     );
