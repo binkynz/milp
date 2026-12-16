@@ -299,6 +299,12 @@ impl Snapshot {
         }
     }
 
+    pub(crate) fn statuses_match(&self, other: &Snapshot) -> bool {
+        self.columns == other.columns
+            && self.statuses == other.statuses
+            && self.lineage == other.lineage
+    }
+
     /// Returns the carried dual steepest-edge pricing weights in basic-variable order, if present.
     pub fn carried_weights(&self) -> Option<&[f64]> {
         self.weights.as_ref().map(Carried::weights)

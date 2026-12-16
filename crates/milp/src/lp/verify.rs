@@ -15,7 +15,7 @@ use num_traits::{One as _, Zero as _};
 use milp_core::clock;
 use milp_exact::{linear, number};
 use milp_simplex::{
-    bound as simplex_bound, model as simplex_model, policy as simplex_policy,
+    bound as simplex_bound, cert as simplex_cert, model as simplex_model, policy as simplex_policy,
     session as simplex_session, solve as simplex_solve,
 };
 
@@ -493,30 +493,11 @@ fn run_polish_ladder(
                 reason: outcome::StopReason::Cancelled,
             });
         }
-        let pass_budget = if let Some(b) = ctx.budget {
-            let max_pivots = b.pivots.get();
-            let rem_pivots = u64::from(max_pivots)
-                .saturating_sub(extra_pivots)
-                .min(u64::from(POLISH_PIVOTS));
-            let Some(piv_u32) = u32::try_from(rem_pivots).ok().filter(|&p| p > 0) else {
-                return Ok(VerifiedBasis::Unsolved {
-                    reason: outcome::StopReason::WorkLimit,
-                });
-            };
-            let mut next = simplex_solve::Budget::new(simplex_solve::Pivots::new(piv_u32));
-            if b.work != clock::QuantizedCap::UNBOUNDED {
-                let used = work_clock.spent_sub_ticks().saturating_sub(start_sub);
-                let rem_sub = b.work.sub_ticks().saturating_sub(used);
-                if rem_sub == 0 {
-                    return Ok(VerifiedBasis::Unsolved {
-                        reason: outcome::StopReason::WorkLimit,
-                    });
-                }
-                next = next.with_work(clock::QuantizedCap::from_sub_ticks(rem_sub));
-            }
-            next
-        } else {
-            simplex_solve::Budget::new(simplex_solve::Pivots::new(POLISH_PIVOTS))
+        let Some(pass_budget) = next_polish_budget(ctx.budget, extra_pivots, start_sub, work_clock)
+        else {
+            return Ok(VerifiedBasis::Unsolved {
+                reason: outcome::StopReason::WorkLimit,
+            });
         };
         let source = if rung_idx == 0 {
             simplex_session::PolishBasisSource::Live
@@ -586,6 +567,171 @@ fn run_polish_ladder(
     Ok(VerifiedBasis::Unsolved {
         reason: outcome::StopReason::Aborted,
     })
+}
+
+/// Result of in-session polishing for a feasibility surrogate session.
+pub(crate) enum FeasPolishOutcome {
+    Optimal {
+        pivots: u64,
+    },
+    Infeasible {
+        farkas: simplex_cert::Farkas,
+        pivots: u64,
+    },
+    Stopped {
+        reason: outcome::StopReason,
+        pivots: u64,
+    },
+}
+
+fn next_polish_budget(
+    budget: Option<simplex_solve::Budget>,
+    spent_pivots: u64,
+    start_sub: u64,
+    work_clock: &clock::DetClock,
+) -> Option<simplex_solve::Budget> {
+    let Some(b) = budget else {
+        return Some(simplex_solve::Budget::new(simplex_solve::Pivots::new(
+            POLISH_PIVOTS,
+        )));
+    };
+    let rem_pivots = u64::from(b.pivots.get())
+        .saturating_sub(spent_pivots)
+        .min(u64::from(POLISH_PIVOTS));
+    let piv_u32 = u32::try_from(rem_pivots).ok().filter(|&p| p > 0)?;
+    let mut next = simplex_solve::Budget::new(simplex_solve::Pivots::new(piv_u32));
+    if b.work != clock::QuantizedCap::UNBOUNDED {
+        let used = work_clock.spent_sub_ticks().saturating_sub(start_sub);
+        let rem_sub = b.work.sub_ticks().saturating_sub(used);
+        if rem_sub == 0 {
+            return None;
+        }
+        next = next.with_work(clock::QuantizedCap::from_sub_ticks(rem_sub));
+    }
+    Some(next)
+}
+
+/// Polishes a surrogate zero-cost feasibility session across [`simplex_policy::Polish::LADDER`]
+/// using [`simplex_session::Session::begin_polish`] / `apply_polish_step` / `finish_polish`,
+/// restoring `sess`'s pre-polish policy and basis cleanly on exit.
+pub(crate) fn polish_feasibility_session(
+    target: &VerifyTarget<'_>,
+    sess: &mut simplex_session::Session,
+    cancel: Option<&AtomicBool>,
+    budget: Option<simplex_solve::Budget>,
+    work_clock: &mut clock::DetClock,
+) -> Result<FeasPolishOutcome, lp::LpError> {
+    if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+        return Ok(FeasPolishOutcome::Stopped {
+            reason: outcome::StopReason::Cancelled,
+            pivots: 0,
+        });
+    }
+    let start_sub = work_clock.spent_sub_ticks();
+    if next_polish_budget(budget, 0, start_sub, work_clock).is_none() {
+        return Ok(FeasPolishOutcome::Stopped {
+            reason: outcome::StopReason::WorkLimit,
+            pivots: 0,
+        });
+    }
+
+    let mut backup = sess.begin_polish();
+    let _ = sess.refine_primals_with_clock(work_clock);
+    let mut winning_snap: Option<simplex_session::snapshot::Snapshot> = None;
+    let mut spent_pivots = 0_u64;
+    let mut final_outcome: Option<FeasPolishOutcome> = None;
+
+    for (rung_idx, pass) in simplex_policy::Polish::LADDER.into_iter().enumerate() {
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            final_outcome = Some(FeasPolishOutcome::Stopped {
+                reason: outcome::StopReason::Cancelled,
+                pivots: spent_pivots,
+            });
+            break;
+        }
+        let Some(pass_budget) = next_polish_budget(budget, spent_pivots, start_sub, work_clock)
+        else {
+            final_outcome = Some(FeasPolishOutcome::Stopped {
+                reason: outcome::StopReason::WorkLimit,
+                pivots: spent_pivots,
+            });
+            break;
+        };
+        let source = if rung_idx == 0 {
+            simplex_session::PolishBasisSource::Live
+        } else {
+            simplex_session::PolishBasisSource::RestoreInitial
+        };
+        if sess.apply_polish_step(pass, &mut backup, source).is_err() {
+            continue;
+        }
+        let before_pivots = sess.counters().pivots;
+        let pass_req = simplex_solve::Request::new(pass_budget)
+            .with_bound(simplex_policy::BoundEvaluationPolicy::Direct);
+        let p_out = sess.solve_with_clock(pass_req, cancel, work_clock);
+        let mut stop_loop = false;
+        let mut solved_optimal = false;
+        match p_out {
+            Ok(simplex_solve::Outcome::Infeasible(farkas)) => {
+                final_outcome = Some(FeasPolishOutcome::Infeasible { farkas, pivots: 0 });
+                stop_loop = true;
+            }
+            Ok(simplex_solve::Outcome::Optimal(pv)) => {
+                let confirmed = pv.vertex_confirmation()
+                    == simplex_solve::solution::VertexConfirmation::Confirmed;
+                let _ = pv;
+                solved_optimal = confirmed;
+            }
+            Ok(simplex_solve::Outcome::Unsolved(unsolved)) => match unsolved.cause {
+                simplex_solve::Cause::Cancelled => {
+                    final_outcome = Some(FeasPolishOutcome::Stopped {
+                        reason: outcome::StopReason::Cancelled,
+                        pivots: 0,
+                    });
+                    stop_loop = true;
+                }
+                simplex_solve::Cause::Budget => {
+                    final_outcome = Some(FeasPolishOutcome::Stopped {
+                        reason: outcome::StopReason::WorkLimit,
+                        pivots: 0,
+                    });
+                    stop_loop = true;
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        let delta = sess.counters().pivots.saturating_sub(before_pivots);
+        spent_pivots = spent_pivots.saturating_add(delta);
+
+        if let Some(
+            FeasPolishOutcome::Infeasible { pivots, .. }
+            | FeasPolishOutcome::Stopped { pivots, .. },
+        ) = &mut final_outcome
+        {
+            *pivots = spent_pivots;
+        }
+        if stop_loop {
+            break;
+        }
+        if solved_optimal {
+            let p_snap = sess.basis(simplex_session::snapshot::Weights::Keep);
+            if reconstruct_basis_exact(target, sess, &p_snap, cancel).is_some() {
+                winning_snap = Some(p_snap);
+                final_outcome = Some(FeasPolishOutcome::Optimal {
+                    pivots: spent_pivots,
+                });
+                break;
+            }
+        }
+    }
+
+    sess.finish_polish(backup, winning_snap.as_ref(), work_clock)
+        .map_err(lp::map_simplex_snapshot_err)?;
+    Ok(final_outcome.unwrap_or(FeasPolishOutcome::Stopped {
+        reason: outcome::StopReason::Aborted,
+        pivots: spent_pivots,
+    }))
 }
 
 #[cfg(test)]

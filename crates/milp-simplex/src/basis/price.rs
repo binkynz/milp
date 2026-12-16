@@ -543,15 +543,18 @@ mod tests {
                 .map(|_| b.column(fixture::bounds(0, 10)).unwrap())
                 .collect();
             for r in 0..rows {
-                let c0 = *vars.get((r as usize) % (cols as usize)).unwrap();
-                let c1 = *vars.get(((r as usize) * 3 + 1) % (cols as usize)).unwrap();
+                let r_usize = usize::try_from(r).unwrap();
+                let cols_usize = usize::try_from(cols).unwrap();
+                let rows_usize = usize::try_from(rows).unwrap();
+                let c0 = *vars.get(r_usize % cols_usize).unwrap();
+                let c1 = *vars.get((r_usize * 3 + 1) % cols_usize).unwrap();
                 let mut terms = vec![(c0, 3)];
                 if c1 != c0 {
                     terms.push((c1, -2));
                 }
                 if r == 0 || r == 1 {
                     let sign = if r == 0 { 1 } else { -1 };
-                    for &v in vars.iter().take((cols as usize).min(rows as usize * 4)) {
+                    for &v in vars.iter().take(cols_usize.min(rows_usize * 4)) {
                         if v != c0 && v != c1 {
                             terms.push((v, sign));
                         }
@@ -615,7 +618,8 @@ mod tests {
             );
             assert_ne!(ws_row.row().tracking(), scattered::Index::Lost);
             assert!(
-                ws_row.priced_total() <= (u64::from(cols) + scaling.by_column().nonzeros() as u64)
+                ws_row.priced_total()
+                    <= (u64::from(cols) + u64::try_from(scaling.by_column().nonzeros()).unwrap())
             );
         }
     }
@@ -651,7 +655,7 @@ mod tests {
                     2 | 3 => 1.5_f64,
                     4 => 1.5_f64 + f64::EPSILON,
                     5 => -2.25_f64,
-                    _ => ((state >> 32) as f64) * 1e-9,
+                    _ => f64::from(u32::try_from(state >> 32).unwrap()) * 1e-9,
                 };
                 scores.push(s);
                 cols.push(slot::Var::from_slot(u32::try_from(i).unwrap()));
@@ -673,7 +677,9 @@ mod tests {
                 .collect();
             for r in 0..rows_n {
                 let mut terms = Vec::new();
-                for idx in (usize::try_from(r).unwrap()..vars.len()).step_by(rows_n as usize) {
+                for idx in (usize::try_from(r).unwrap()..vars.len())
+                    .step_by(usize::try_from(rows_n).unwrap())
+                {
                     if let Some(&v) = vars.get(idx) {
                         terms.push((v, if idx % 2 == 0 { 3 } else { -3 }));
                     }

@@ -8,6 +8,11 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Changed
 
+- **Uniform amortised LP refactorization, in-session polish, and chunked-8 pricing (`milp-simplex`, `milp`):**
+  - Removed the fixed `rows.len() <= 4_000` `RefactorTrigger::UpdateLimit` threshold in `milp::lp::{presolve, session}` so pure LP solves uniformly inherit `RefactorTrigger::Amortised`.
+  - Added `PolishBackup`, `PolishBasisSource`, and `Session::{begin_polish, apply_polish_step, finish_polish, refine_primals_with_clock}` in `milp-simplex::session` for in-session iterative LP polishing without rebuilding fresh sessions per ladder rung while restoring caller policy, scaling, and pre-polish bases across failed and completed passes.
+  - Updated `State::reposition_for_primal_cold` in `milp-simplex::state` to compute effective steering via `column::Steering::in_force` against current reshaped `Domain` bounds.
+  - Extracted cache-friendly deterministic chunked-8 PRICE kernels (`basis::price::{select_best_chunked8, ...}`) out of `basis::workspace` and added contiguous chunked-8 `CHUZC` scoring (`scan_contiguous_chunk8`) in `primal::pricing`, preserving bit-identical IEEE 754 results and canonical tie-breaking.
 - **Pricing-weighted LU warmup, warm-dual fast probe, basis epochs, and integral-node early cutoff (`milp-simplex`, `milp-mip`, breaking):**
   - Tracked LU check origins via `CheckTrigger` (`FreshOrLoad`, `Cut`, `ResidualOrDrift`) in `milp-simplex::basis::maintenance` alongside cut-specific distrust (`distrust_for_cut`) and `Basis::rebuild` / `verify_primal` cadence, and decomposed `milp-simplex::basis` into sibling `basis::refine` and `basis::verify` modules.
   - Added `WarmProbeMode` (`arm_warm_probe`, `disarm_warm_probe`) in `milp-simplex::dual` and clean warm-dual recovery orchestration in `session::driver::SolveDriver::drive_warm_dual` preserving initial bounds across budget exits.

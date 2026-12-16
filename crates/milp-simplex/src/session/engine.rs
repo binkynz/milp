@@ -594,7 +594,6 @@ impl EngineBank {
             primal.invalidate_after_mutation(scaling);
         }
         if let Some(sifting) = &mut self.sifting {
-            sifting.set_policy(settings.sifting);
             sifting.invalidate(scaling);
         }
     }

@@ -132,7 +132,7 @@ impl State {
             if self.partition.is_basic(var).unwrap_or(true) {
                 continue;
             }
-            let steering = if slot < model.columns() {
+            let raw_steering = if slot < model.columns() {
                 model
                     .column_steering()
                     .get(var)
@@ -145,6 +145,13 @@ impl State {
                     .get(row)
                     .map_or(column::Steering::NONE, |c| c.steering())
             };
+            let Ok(now_bounds) = self.domain.bounds(var) else {
+                continue;
+            };
+            let steering = match model.bounds(var) {
+                Some(built) => raw_steering.in_force(built, now_bounds),
+                None => raw_steering,
+            };
             let side = match (steering.lower.is_steering(), steering.upper.is_steering()) {
                 (false, true) => partition::Status::Lower,
                 (true, false) => partition::Status::Upper,
@@ -153,10 +160,7 @@ impl State {
                     continue;
                 }
                 (false, false) => {
-                    let Ok(bounds) = self.domain.bounds(var) else {
-                        continue;
-                    };
-                    if bounds.lower().saturating_abs() <= bounds.upper().saturating_abs() {
+                    if now_bounds.lower().saturating_abs() <= now_bounds.upper().saturating_abs() {
                         partition::Status::Lower
                     } else {
                         partition::Status::Upper

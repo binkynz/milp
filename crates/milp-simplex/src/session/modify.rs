@@ -270,13 +270,17 @@ impl session::Session {
         self.basis
             .refine_primals(self.spec.problem.scaling(), &mut self.state)?;
         self.engines.dual_mut().invalidate_pricing();
+        self.flush_basis_touched_to_clock(clock);
+        Ok(true)
+    }
+
+    fn flush_basis_touched_to_clock(&mut self, clock: &mut clock::DetClock) {
         let touched = self.basis.take_touched();
         let ops = touched.solves().saturating_add(touched.passes.recomputed);
         if ops > 0 {
             clock.record(clock::CounterFamily::Engine, ops);
         }
         self.stats.counters.touched.absorb(touched);
-        Ok(true)
     }
 
     /// Captures the pre-polish policy and basis snapshot (with carried weights) before running
@@ -388,35 +392,38 @@ impl session::Session {
             return Ok(());
         }
 
-        match optimal_snap {
-            Some(_) => {
-                if self.state.costs().altered() {
-                    self.state.restore_costs();
-                    self.engines.dual_mut().reprice(
-                        &mut self.basis,
-                        &mut self.state,
-                        self.spec.problem.scaling(),
-                    )?;
-                }
-                self.spec.settings = base;
-                self.basis.set_tolerances(base);
-                self.engines.apply_policy(self.spec.problem.scaling(), base);
-                self.basis.distrust_for_load();
-                self.history.continuation = driver::Continuation::Fresh;
-                self.conclude(shared_basis::Optimum::Lost);
-                self.settle_copies(clock);
+        let target_matches_live = optimal_snap.is_some_and(|snap| {
+            self.basis.inverse().status() == shared_basis::inverse::Status::Factored
+                && self.basis(snapshot::Weights::Drop).statuses_match(snap)
+        });
+        if optimal_snap.is_some() && target_matches_live {
+            if self.state.costs().altered() {
+                self.state.restore_costs();
+                self.engines.dual_mut().reprice(
+                    &mut self.basis,
+                    &mut self.state,
+                    self.spec.problem.scaling(),
+                )?;
+                self.flush_basis_touched_to_clock(clock);
             }
-            None => {
-                if self.state.costs().altered() {
-                    self.state.restore_costs();
-                }
-                self.spec.settings = base;
-                self.basis.set_tolerances(base);
-                self.engines.apply_policy(self.spec.problem.scaling(), base);
-                self.load(&backup.init_snap)?;
-                self.settle_copies(clock);
-            }
+            self.spec.settings = base;
+            self.basis.set_tolerances(base);
+            self.engines.apply_policy(self.spec.problem.scaling(), base);
+            self.basis.distrust_for_load();
+            self.history.continuation = driver::Continuation::Fresh;
+            self.conclude(shared_basis::Optimum::Lost);
+            self.settle_copies(clock);
+            return Ok(());
         }
+
+        if self.state.costs().altered() {
+            self.state.restore_costs();
+        }
+        self.spec.settings = base;
+        self.basis.set_tolerances(base);
+        self.engines.apply_policy(self.spec.problem.scaling(), base);
+        self.load(optimal_snap.unwrap_or(&backup.init_snap))?;
+        self.settle_copies(clock);
         Ok(())
     }
 

@@ -1246,127 +1246,36 @@ impl LpSolver {
                     .is_none()
             };
             if needs_polish {
-                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                    phase = FeasPhase::Stopped(outcome::StopReason::Cancelled);
-                } else if call_budget.remaining_budget().is_none() {
-                    phase = FeasPhase::Stopped(outcome::StopReason::WorkLimit);
-                } else {
-                    let mut backup = feas_sess.begin_polish();
-                    let mut p_clk = clock::DetClock::new(
-                        clock::WorkerId::MAIN,
-                        clock::FamilyWeights::default(),
-                    );
-                    let _ = feas_sess.refine_primals_with_clock(&mut p_clk);
-                    let refine_spent = p_clk.spent_sub_ticks();
-                    call_budget.record_work(refine_spent);
-                    self.work_sub_ticks = self.work_sub_ticks.saturating_add(refine_spent);
-
-                    let mut winning_snap: Option<simplex_session::snapshot::Snapshot> = None;
-                    let mut terminated = false;
-                    for (rung_idx, pass) in simplex_policy::Polish::LADDER.into_iter().enumerate() {
-                        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                            phase = FeasPhase::Stopped(outcome::StopReason::Cancelled);
-                            terminated = true;
-                            break;
-                        }
-                        let Some(pass_budget) = call_budget.remaining_budget() else {
-                            phase = FeasPhase::Stopped(outcome::StopReason::WorkLimit);
-                            terminated = true;
-                            break;
-                        };
-                        let source = if rung_idx == 0 {
-                            simplex_session::PolishBasisSource::Live
-                        } else {
-                            simplex_session::PolishBasisSource::RestoreInitial
-                        };
-                        if feas_sess
-                            .apply_polish_step(pass, &mut backup, source)
-                            .is_err()
-                        {
-                            continue;
-                        }
-                        let before_pivots = feas_sess.counters().pivots;
-                        let pass_req = simplex_solve::Request::new(pass_budget)
-                            .with_bound(simplex_policy::BoundEvaluationPolicy::Direct);
-                        let mut p_clk = clock::DetClock::new(
-                            clock::WorkerId::MAIN,
-                            clock::FamilyWeights::default(),
-                        );
-                        let p_out = feas_sess.solve_with_clock(pass_req, cancel, &mut p_clk);
-                        let p_spent = p_clk.spent_sub_ticks();
-                        call_budget.record_work(p_spent);
-                        self.work_sub_ticks = self.work_sub_ticks.saturating_add(p_spent);
-                        let mut done = false;
-                        let mut updated_optimal = false;
-                        match p_out {
-                            Ok(simplex_solve::Outcome::Infeasible(farkas)) => {
-                                phase = FeasPhase::Infeasible(Box::new(
-                                    self.infeasible_solution(farkas, self.work_units()),
-                                ));
-                                done = true;
-                            }
-                            Ok(simplex_solve::Outcome::Optimal(pv)) => {
-                                let ok = pv.vertex_confirmation()
-                                    == simplex_solve::solution::VertexConfirmation::Confirmed;
-                                let _ = pv;
-                                if ok {
-                                    let p_snap =
-                                        feas_sess.basis(simplex_session::snapshot::Weights::Drop);
-                                    if lp::verify::reconstruct_basis_exact(
-                                        &verify_target,
-                                        &feas_sess,
-                                        &p_snap,
-                                        cancel,
-                                    )
-                                    .is_some()
-                                    {
-                                        updated_optimal = true;
-                                    }
-                                }
-                            }
-                            Ok(simplex_solve::Outcome::Unsolved(unsolved)) => {
-                                match unsolved.cause {
-                                    simplex_solve::Cause::Cancelled => {
-                                        phase = FeasPhase::Stopped(outcome::StopReason::Cancelled);
-                                        done = true;
-                                    }
-                                    simplex_solve::Cause::Budget => {
-                                        phase = FeasPhase::Stopped(outcome::StopReason::WorkLimit);
-                                        done = true;
-                                    }
-                                    _ => {}
-                                }
-                            }
-                            _ => {}
-                        }
-                        let p_pivots = feas_sess.counters().pivots.saturating_sub(before_pivots);
-                        call_budget.record_pivots(p_pivots);
-                        feas_pivots = feas_pivots.saturating_add(p_pivots);
-                        if updated_optimal {
-                            winning_snap =
-                                Some(feas_sess.basis(simplex_session::snapshot::Weights::Keep));
-                            phase = FeasPhase::ConfirmedOptimal;
-                            terminated = true;
-                            break;
-                        }
-                        if done {
-                            terminated = true;
-                            break;
-                        }
+                let mut polish_clock =
+                    clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+                let res = lp::verify::polish_feasibility_session(
+                    &verify_target,
+                    &mut feas_sess,
+                    cancel,
+                    call_budget.remaining_budget(),
+                    &mut polish_clock,
+                )?;
+                let spent = polish_clock.spent_sub_ticks();
+                call_budget.record_work(spent);
+                self.work_sub_ticks = self.work_sub_ticks.saturating_add(spent);
+                match res {
+                    lp::verify::FeasPolishOutcome::Optimal { pivots } => {
+                        call_budget.record_pivots(pivots);
+                        feas_pivots = feas_pivots.saturating_add(pivots);
+                        phase = FeasPhase::ConfirmedOptimal;
                     }
-                    if !terminated {
-                        phase = FeasPhase::Stopped(outcome::StopReason::Aborted);
+                    lp::verify::FeasPolishOutcome::Infeasible { farkas, pivots } => {
+                        call_budget.record_pivots(pivots);
+                        feas_pivots = feas_pivots.saturating_add(pivots);
+                        phase = FeasPhase::Infeasible(Box::new(
+                            self.infeasible_solution(farkas, self.work_units()),
+                        ));
                     }
-                    let mut f_clk = clock::DetClock::new(
-                        clock::WorkerId::MAIN,
-                        clock::FamilyWeights::default(),
-                    );
-                    feas_sess
-                        .finish_polish(backup, winning_snap.as_ref(), &mut f_clk)
-                        .map_err(lp::map_simplex_snapshot_err)?;
-                    let f_spent = f_clk.spent_sub_ticks();
-                    call_budget.record_work(f_spent);
-                    self.work_sub_ticks = self.work_sub_ticks.saturating_add(f_spent);
+                    lp::verify::FeasPolishOutcome::Stopped { reason, pivots } => {
+                        call_budget.record_pivots(pivots);
+                        feas_pivots = feas_pivots.saturating_add(pivots);
+                        phase = FeasPhase::Stopped(reason);
+                    }
                 }
             }
         }
@@ -2064,7 +1973,8 @@ mod tests {
                 "rows={rows} stop={:?}",
                 sol.stop_reason()
             );
-            let ratio = sol.pivots() as f64 / rows as f64;
+            let ratio = f64::from(u32::try_from(sol.pivots()).unwrap_or(u32::MAX))
+                / f64::from(u32::try_from(rows).expect("rows fit u32"));
             if let Some(prev) = prev_pivots_per_row {
                 assert!(
                     (ratio - prev).abs() <= 0.5,

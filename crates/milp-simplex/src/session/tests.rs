@@ -6954,6 +6954,7 @@ pub(super) mod rebuilt {
         self, column, row, {builder, fixture, generator},
     };
     use crate::session::{self, rebuilt, snapshot};
+    use crate::state::partition;
     use crate::{policy, slot, solve};
 
     const INSTANCES: [&str; 4] = [
@@ -7856,17 +7857,14 @@ pub(super) mod rebuilt {
             let slack_snap =
                 session::Session::new(Arc::clone(&model), base).basis(snapshot::Weights::Drop);
             assert_ne!(init_snap, slack_snap);
+            let [r0, r1, r2, _] = policy::Polish::LADDER;
             let mut fail_backup = sess.begin_polish();
-            sess.apply_polish_step(
-                policy::Polish::LADDER[0],
-                &mut fail_backup,
-                session::PolishBasisSource::Live,
-            )
-            .unwrap();
+            sess.apply_polish_step(r0, &mut fail_backup, session::PolishBasisSource::Live)
+                .unwrap();
             sess.load(&slack_snap).unwrap();
             assert_eq!(sess.basis(snapshot::Weights::Drop), slack_snap);
             sess.apply_polish_step(
-                policy::Polish::LADDER[1],
+                r1,
                 &mut fail_backup,
                 session::PolishBasisSource::RestoreInitial,
             )
@@ -7875,7 +7873,7 @@ pub(super) mod rebuilt {
 
             // Switch to `BoxRow` via `LADDER[2]`, then finish with `None` (all rungs failed).
             sess.apply_polish_step(
-                policy::Polish::LADDER[2],
+                r2,
                 &mut fail_backup,
                 session::PolishBasisSource::RestoreInitial,
             )
@@ -7883,6 +7881,89 @@ pub(super) mod rebuilt {
             sess.finish_polish(fail_backup, None, &mut fin_clk).unwrap();
             assert_eq!(sess.policy(), base);
             assert_eq!(sess.basis(snapshot::Weights::Drop), init_snap);
+        }
+    }
+
+    #[test]
+    fn cold_polish_reposition_respects_narrowed_free_bounds_on_column_and_row() {
+        let mut b = builder::Builder::new();
+        let x_free_col = b
+            .steered(
+                column::Bounds::steered(
+                    milp_core::domain::Endpoint::Free,
+                    milp_core::domain::Endpoint::Free,
+                )
+                .unwrap(),
+                column::Steering::BOTH,
+            )
+            .unwrap();
+        let x_pos = b.column(fixture::bounds(0, 100)).unwrap();
+        let r_free = b
+            .row(
+                fixture::terms([(x_free_col, 1), (x_pos, 1)]),
+                row::Range::AtLeast(-50),
+            )
+            .unwrap();
+        let (b, _) = b
+            .objective(fixture::terms([(x_free_col, -1), (x_pos, 1)]))
+            .unwrap();
+        let model = Arc::new(b.build());
+        let req = solve::Request::new(solve::Budget::new(solve::Pivots::new(10_000)));
+        let [_, _, _, cold_rung] = policy::Polish::LADDER;
+
+        for method in [policy::Method::Primal, policy::Method::Sifting] {
+            let base = policy::SimplexPolicy {
+                method,
+                crash: policy::Crash::Off,
+                ..policy::SimplexPolicy::default()
+            };
+            let mut sess = session::Session::new(Arc::clone(&model), base);
+            assert_eq!(
+                sess.tighten(x_free_col, crate::bound::Side::Upper, -10)
+                    .unwrap(),
+                crate::bound::Tightened::Applied
+            );
+            assert_eq!(
+                sess.restrict(r_free, crate::bound::Side::Upper, -5)
+                    .unwrap(),
+                crate::bound::Tightened::Applied
+            );
+
+            let mut backup = sess.begin_polish();
+            sess.apply_polish_step(
+                cold_rung,
+                &mut backup,
+                session::PolishBasisSource::RestoreInitial,
+            )
+            .unwrap();
+
+            // `x_free_col` was narrowed to `<= -10`, so cold Primal/Sifting repositioning must
+            // place it at `Upper` (`-10 * scale`), never on the dummy `-2^53` steering stand-in.
+            let col_var = slot::Var::from(x_free_col);
+            assert_eq!(
+                sess.state().partition().status(col_var).unwrap(),
+                partition::Status::Upper
+            );
+            assert_eq!(
+                sess.state().primal().value(col_var).unwrap(),
+                sess.state()
+                    .domain()
+                    .rest(col_var, partition::Status::Upper)
+                    .unwrap()
+                    .unwrap()
+            );
+
+            assert!(matches!(
+                sess.solve(req).unwrap(),
+                solve::Outcome::Optimal(_)
+            ));
+            let opt_snap = sess.basis(snapshot::Weights::Keep);
+            let mut fin_clk = milp_core::clock::DetClock::new(
+                milp_core::clock::WorkerId::MAIN,
+                milp_core::clock::FamilyWeights::default(),
+            );
+            sess.finish_polish(backup, Some(&opt_snap), &mut fin_clk)
+                .unwrap();
         }
     }
 }
