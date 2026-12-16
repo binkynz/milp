@@ -17,7 +17,7 @@ use milp_core::{clock, domain, problem, space};
 use milp_exact::number;
 
 use crate::heur::{pool, submip, verify};
-use crate::kernel::{model, propagation, structure, trail};
+use crate::kernel::{model, propagation, regime, structure, trail};
 use crate::{heur, policy};
 
 pub(crate) use crate::heur::submip::SubMipStopMode;
@@ -30,6 +30,16 @@ enum RensFractionalMode {
     LeaveOpen,
 }
 
+fn restricting_locks(spec: &model::ColumnSpec, val: i64, locks: structure::LockCounts) -> u32 {
+    let at_lo = spec.lower.finite() == Some(val);
+    let at_hi = spec.upper.finite() == Some(val);
+    match (at_lo, at_hi) {
+        (true, false) => locks.down,
+        (false, true) => locks.up,
+        _ => locks.down.saturating_add(locks.up),
+    }
+}
+
 pub(crate) struct SubMipContext<'a> {
     pub(crate) shared_model: Option<&'a Arc<model::Model>>,
     pub(crate) structure: Option<&'a structure::Structure>,
@@ -38,6 +48,7 @@ pub(crate) struct SubMipContext<'a> {
     pub(crate) active_slot: usize,
     pub(crate) heur_policy: &'a policy::HeurPolicy,
     pub(crate) lp_policy: &'a policy::LpBridgePolicy,
+    pub(crate) incumbent_state: regime::IncumbentState,
 }
 
 fn append_local_box_tightenings(
@@ -82,6 +93,7 @@ pub fn run_rens(
         active_slot: 0,
         heur_policy,
         lp_policy,
+        incumbent_state: regime::IncumbentState::Absent,
     };
     let out = run_rens_with_context(km, relaxation, ctx, cancel, clock)?;
 
@@ -117,7 +129,7 @@ pub(crate) fn run_rens_with_context(
         }
     }
 
-    let mut integral_cands: Vec<(u64, problem::column::Id, i64)> = Vec::new();
+    let mut integral_cands: Vec<(bool, u32, u64, problem::column::Id, i64)> = Vec::new();
     let mut frac_cands: Vec<(f64, u64, problem::column::Id, i64, i64, i64)> = Vec::new();
     let mut total_ints = 0_usize;
     clock.record(
@@ -144,7 +156,7 @@ pub(crate) fn run_rens_with_context(
         let rounded_val = verify::round_f64_in_box(spec.lower, spec.upper, rounded);
         let cost = abs_costs.get(spec.id.slot()).copied().unwrap_or(0);
         if diff <= 1e-6 {
-            integral_cands.push((cost, spec.id, rounded_val));
+            integral_cands.push((cost > 0, 0, cost, spec.id, rounded_val));
         } else {
             let fl = verify::round_f64_in_box(spec.lower, spec.upper, rx.floor());
             let ce = verify::round_f64_in_box(spec.lower, spec.upper, rx.ceil()).max(fl);
@@ -167,6 +179,15 @@ pub(crate) fn run_rens_with_context(
             &owned_st
         }
     };
+
+    let discovery = ctx.incumbent_state.is_absent();
+    if discovery {
+        for cand in &mut integral_cands {
+            if let Some(spec) = km.columns().get(cand.3.slot()) {
+                cand.1 = restricting_locks(spec, cand.4, st.locks.get(cand.3));
+            }
+        }
+    }
 
     if !verify::setup_fits_frame(
         clock,
@@ -251,7 +272,16 @@ pub(crate) fn run_rens_with_context(
             .unwrap_or(1),
         );
     }
-    integral_cands.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    if discovery {
+        integral_cands.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| a.3.cmp(&b.3))
+        });
+    } else {
+        integral_cands.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.3.cmp(&b.3)));
+    }
     let mut prop_ctx = TrialPropCtx {
         trial_trail: &mut trial_trail,
         prop: &mut prop,
@@ -264,7 +294,8 @@ pub(crate) fn run_rens_with_context(
     };
 
     let mut scan_ops = 0_usize;
-    for (_, col_id, val) in integral_cands {
+    let mut zero_cost_hard_len = 0_usize;
+    for (has_cost, _, _, col_id, val) in integral_cands {
         if clock::CancelToken::any_cancelled(cancel) {
             return Ok(submip::SubMipOutcome::default());
         }
@@ -280,6 +311,9 @@ pub(crate) fn run_rens_with_context(
         if let Some(committed) = try_commit_fixing(&mut prop_ctx, col_id, val) {
             if committed {
                 fixed.push((col_id, val));
+                if !has_cost {
+                    zero_cost_hard_len = fixed.len();
+                }
             }
             unfixed_tracker.advance(km, prop_ctx.trial_trail, prev_entries);
         }
@@ -394,10 +428,19 @@ pub(crate) fn run_rens_with_context(
         stop_mode: submip::SubMipStopMode::ContinueImproving,
     };
 
-    let mut out = submip::run_submip_detailed(
+    let submip_extras = submip::SubMipExtraInput {
+        extra_cols: &[],
+        warm_basis: ctx.warm_basis,
+        search_mode: if discovery {
+            submip::SubMipSearchMode::FeasibilityFirst
+        } else {
+            submip::SubMipSearchMode::Optimality
+        },
+    };
+    let mut out = submip::run_submip_with_extras(
         km,
         &spec,
-        ctx.warm_basis,
+        submip_extras,
         heur_policy,
         lp_policy,
         cancel,
@@ -405,7 +448,8 @@ pub(crate) fn run_rens_with_context(
     )?;
 
     let mut frac_mode = RensFractionalMode::Tighten;
-    for _ in 0..2 {
+    let max_retries = if discovery { usize::MAX } else { 2_usize };
+    for _ in 0..max_retries {
         if out.candidate.is_some()
             || !out.presolve_infeasible
             || clock.is_frame_expired()
@@ -416,6 +460,13 @@ pub(crate) fn run_rens_with_context(
         let relaxed = match frac_mode {
             _ if spec.fixed_integers.len() > hard_fixed_len => {
                 spec.fixed_integers.truncate(hard_fixed_len);
+                !spec.fixed_integers.is_empty() || !spec.tightened_bounds.is_empty()
+            }
+            _ if discovery
+                && zero_cost_hard_len > 0
+                && spec.fixed_integers.len() > zero_cost_hard_len =>
+            {
+                spec.fixed_integers.truncate(zero_cost_hard_len);
                 !spec.fixed_integers.is_empty() || !spec.tightened_bounds.is_empty()
             }
             RensFractionalMode::Tighten if spec.tightened_bounds.len() > base_tightened_len => {
@@ -433,10 +484,10 @@ pub(crate) fn run_rens_with_context(
         if !relaxed {
             break;
         }
-        let mut retry = submip::run_submip_detailed(
+        let mut retry = submip::run_submip_with_extras(
             km,
             &spec,
-            ctx.warm_basis,
+            submip_extras,
             heur_policy,
             lp_policy,
             cancel,
@@ -469,6 +520,7 @@ pub fn run_rins(
         active_slot: 0,
         heur_policy,
         lp_policy,
+        incumbent_state: regime::IncumbentState::Present,
     };
     let out = run_rins_with_context(km, relaxation, incumbent, ctx, cancel, clock)?;
 
@@ -730,6 +782,7 @@ pub fn run_crossover(
         active_slot: 0,
         heur_policy,
         lp_policy,
+        incumbent_state: regime::IncumbentState::Present,
     };
     let out = run_crossover_with_context(km, best, partner, ctx, cancel, clock)?;
 
@@ -837,6 +890,7 @@ pub fn run_dins(
         active_slot: 0,
         heur_policy,
         lp_policy,
+        incumbent_state: regime::IncumbentState::Present,
     };
     let out = run_dins_with_context(km, relaxation, pool, ctx, cancel, clock)?;
 
@@ -967,6 +1021,7 @@ pub fn run_local_branching(
         active_slot: 0,
         heur_policy,
         lp_policy,
+        incumbent_state: regime::IncumbentState::Present,
     };
     let out = run_local_branching_with_context(
         km,
@@ -1067,6 +1122,7 @@ pub(crate) fn run_local_branching_with_context(
         submip::SubMipExtraInput {
             extra_cols: &dist.extra_cols,
             warm_basis: ctx.warm_basis,
+            search_mode: submip::SubMipSearchMode::Optimality,
         },
         heur_policy,
         lp_policy,
@@ -1093,6 +1149,7 @@ pub fn run_proximity(
         active_slot: 0,
         heur_policy,
         lp_policy,
+        incumbent_state: regime::IncumbentState::Present,
     };
     let out = run_proximity_with_context(km, incumbent, ctx, cancel, clock)?;
 
@@ -1162,6 +1219,7 @@ pub(crate) fn run_proximity_with_context(
         submip::SubMipExtraInput {
             extra_cols: &dist.extra_cols,
             warm_basis: ctx.warm_basis,
+            search_mode: submip::SubMipSearchMode::Optimality,
         },
         heur_policy,
         lp_policy,
@@ -2127,6 +2185,7 @@ mod tests {
             active_slot: 0,
             heur_policy: &heur_pol,
             lp_policy: &lp_pol,
+            incumbent_state: crate::kernel::regime::IncumbentState::Absent,
         };
         let mut mclk =
             clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
@@ -2327,6 +2386,7 @@ mod tests {
             active_slot: 0,
             heur_policy: &heur_pol,
             lp_policy: &lp_pol,
+            incumbent_state: crate::kernel::regime::IncumbentState::Present,
         };
         let out =
             super::run_rins_with_context(&km, &rel, &inc, ctx, None, &mut clk).expect("rins ok");
@@ -2432,5 +2492,176 @@ mod tests {
             *y_val >= number::Rational::from(2_i64) && *y_val <= number::Rational::from(3_i64),
             "Retry 1 must preserve [fl, ce] interval tightening on y (got {y_val})"
         );
+    }
+
+    #[test]
+    fn rens_unfixes_objective_bound_column_before_giving_up_across_scales() {
+        let lp_pol = policy::LpBridgePolicy::default();
+        let heur_pol = policy::HeurPolicy::default();
+
+        for n in [6_usize, 12, 24] {
+            let mut b = problem::builder::Builder::new();
+            let xs: Vec<_> = (0..n).map(|_| b.add_binary().expect("x")).collect();
+            let w0 = b.add_binary().expect("w0");
+            let w1 = b.add_binary().expect("w1");
+            let w2 = b.add_binary().expect("w2");
+            let z = b.add_integer(0_i64, 4_i64).expect("z");
+
+            for &x in &xs {
+                b.add_linear(
+                    [(x, 1_i64), (z, -1_i64)],
+                    problem::scalar::LinearRange::le(1_i64),
+                    problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+                )
+                .expect("x_bound");
+            }
+            for (a, c) in [(w0, w1), (w1, w2), (w0, w2)] {
+                b.add_linear(
+                    [(a, 1_i64), (c, 1_i64)],
+                    problem::scalar::LinearRange::ge(1_i64),
+                    problem::constraint::Origin::Model(problem::constraint::Tag::new(1)),
+                )
+                .expect("tri");
+            }
+            b.add_linear(
+                [(w0, 2_i64), (w1, 2_i64), (w2, 2_i64), (z, -3_i64)],
+                problem::scalar::LinearRange::le(3_i64),
+                problem::constraint::Origin::Model(problem::constraint::Tag::new(2)),
+            )
+            .expect("epi");
+            b.add_level(
+                problem::objective::Sense::Minimize,
+                [(z, 1_i64)],
+                0_i64,
+                problem::objective::HoldRule::Exact,
+            )
+            .expect("obj");
+
+            let prob = b.build().expect("prob");
+            let km = model::Model::from_problem(&prob).expect("km");
+            let mut rel_vals = vec![0.0_f64; n];
+            rel_vals.extend_from_slice(&[0.5_f64, 0.5_f64, 0.5_f64, 0.0_f64]);
+            let rel = space::Relaxed::new(rel_vals);
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+            let cand =
+                super::run_rens(&km, &rel, &heur_pol, &lp_pol, None, &mut clk).expect("rens ok");
+            assert!(
+                cand.is_some(),
+                "RENS must unfix objective-bearing z=0 and find solution for n={n}"
+            );
+            if let Some(c) = cand {
+                let z_val = c.values.get(z.slot()).expect("z value");
+                assert!(
+                    *z_val >= number::Rational::from(1_i64),
+                    "feasible solution must have z >= 1 for n={n} (got {z_val})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rens_halves_past_two_infeasible_retries_under_clock_budget() {
+        let mut b = problem::builder::Builder::new();
+        let n = 16_usize;
+        let xs: Vec<_> = (0..n).map(|_| b.add_binary().expect("x")).collect();
+        let w0 = b.add_binary().expect("w0");
+        let w1 = b.add_binary().expect("w1");
+        let w2 = b.add_binary().expect("w2");
+        let s = b.add_binary().expect("s");
+        let obj = b.add_binary().expect("obj");
+
+        for (idx, &x) in xs.iter().enumerate() {
+            for _ in 0..=idx {
+                b.add_linear(
+                    [(x, 1_i64), (s, 1_i64)],
+                    problem::scalar::LinearRange::le(2_i64),
+                    problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+                )
+                .expect("lock_pad");
+            }
+        }
+        let blocker = *xs.get(2).expect("x2");
+        for (a, c) in [(w0, w1), (w1, w2), (w0, w2)] {
+            b.add_linear(
+                [(a, 1_i64), (c, 1_i64)],
+                problem::scalar::LinearRange::ge(1_i64),
+                problem::constraint::Origin::Model(problem::constraint::Tag::new(1)),
+            )
+            .expect("tri");
+        }
+        b.add_linear(
+            [(w0, 2_i64), (w1, 2_i64), (w2, 2_i64), (blocker, 1_i64)],
+            problem::scalar::LinearRange::le(4_i64),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(2)),
+        )
+        .expect("couple");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            [(obj, 1_i64)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+
+        let prob = b.build().expect("prob");
+        let km = model::Model::from_problem(&prob).expect("km");
+        let heur_pol = policy::HeurPolicy::default();
+        let lp_pol = policy::LpBridgePolicy::default();
+        let mut clk =
+            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+        let mut rel_vals = vec![1.0_f64; n];
+        rel_vals.extend_from_slice(&[0.5_f64, 0.5_f64, 0.5_f64, 0.0_f64, 0.5_f64]);
+        let rel = space::Relaxed::new(rel_vals);
+
+        let cand = super::run_rens(&km, &rel, &heur_pol, &lp_pol, None, &mut clk)
+            .expect("rens ok")
+            .expect("RENS must halve past 2 infeasible retries to drop blocker x2");
+        let x2_val = cand.values.get(blocker.slot()).expect("x2 value");
+        assert_eq!(*x2_val, number::Rational::zero());
+    }
+
+    #[test]
+    fn rens_present_incumbent_mode_preserves_optimality_and_recovers_optimum() {
+        let mut b = problem::builder::Builder::new();
+        let x0 = b.add_binary().expect("x0");
+        let x1 = b.add_binary().expect("x1");
+        let x2 = b.add_binary().expect("x2");
+        let x3 = b.add_binary().expect("x3");
+        b.add_linear(
+            [(x0, 1_i64), (x1, 1_i64), (x2, 1_i64), (x3, 1_i64)],
+            problem::scalar::LinearRange::ge(2_i64),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .expect("cov");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            [(x0, 1_i64), (x1, 2_i64), (x2, 5_i64), (x3, 7_i64)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+        let prob = b.build().expect("prob");
+        let km = model::Model::from_problem(&prob).expect("km");
+        let heur_pol = policy::HeurPolicy::default();
+        let lp_pol = policy::LpBridgePolicy::default();
+        let rel = space::Relaxed::new(vec![1.0_f64, 0.5_f64, 0.5_f64, 0.0_f64]);
+        let ctx = super::SubMipContext {
+            shared_model: None,
+            structure: None,
+            warm_basis: None,
+            local_boxes: None,
+            active_slot: 0,
+            heur_policy: &heur_pol,
+            lp_policy: &lp_pol,
+            incumbent_state: crate::kernel::regime::IncumbentState::Present,
+        };
+        let mut clk =
+            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+        let out = super::run_rens_with_context(&km, &rel, ctx, None, &mut clk).expect("rens ok");
+        assert!(out.candidate.is_some());
+        if let Some(cand) = out.candidate {
+            assert_eq!(cand.objective, number::Rational::from(3_i64));
+        }
     }
 }

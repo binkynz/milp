@@ -639,6 +639,14 @@ impl HeurSuite {
             let mut frame = clock.push_frame(allowance.as_cap());
             let rule_adapter = adapter::RuleAdapter::new(rule, self.lp_policy);
             let inc_slice = self.pool.best().map(|b| b.candidate.values.as_slice());
+            let cur_incumbent_state = if inc_slice.is_some()
+                || (req.stage == heur::ExecutionStage::Tree
+                    && req.regime.incumbent_state().is_present())
+            {
+                regime::IncumbentState::Present
+            } else {
+                regime::IncumbentState::Absent
+            };
             let rule_heur_policy = if rule.lns_class() == heur::LnsClass::Lns {
                 adapter::cap_submip_policy(self.heur_policy, allowance.sub_ticks())
             } else {
@@ -681,6 +689,7 @@ impl HeurSuite {
                     lp_cost_hint_sub_ticks: self.lp_cost_hint_sub_ticks,
                     defer_completion: rule_defer_completion,
                     active_slot: req.active_slot,
+                    incumbent_state: cur_incumbent_state,
                 },
                 req.cancel,
                 frame.clock_mut(),
@@ -1036,6 +1045,7 @@ impl HeurSuite {
                             lp_cost_hint_sub_ticks: self.lp_cost_hint_sub_ticks,
                             defer_completion: false,
                             active_slot: req.active_slot,
+                            incumbent_state: regime::IncumbentState::Present,
                         },
                         req.cancel,
                         jump_frame.clock_mut(),

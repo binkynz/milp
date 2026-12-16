@@ -15,6 +15,8 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Changed
 
+- **Pre-incumbent feasibility-first RENS sub-MIP ordering and relaxation (`milp-mip`):**
+  - Order pre-incumbent RENS integral fixings by zero-cost and restricting-lock safety with budget-bounded infeasibility relaxation, and run pre-incumbent RENS auxiliary sub-MIPs in feasibility-first mode until the first incumbent is discovered.
 - **256-bit split vertex accumulation and fast-path exact integer divisions (`milp-exact`, `milp-simplex`, `milp-mip`):**
   - Added `Wide::from_split` in `milp_exact::wide` and extended `milp_simplex::bound::vertex::Vertex` with direct `(whole: i128, frac: u128)` column classification and 256-bit activity accumulation for `shift < 128` dyadic coordinates, `trunc`-free `exact_i64` classification, and zero-value scaling short-circuits.
   - Added `i64` / unit-denominator Euclidean division fast paths with checked `i128` fallbacks in `milp_mip::heur::walk_sat`, `milp_mip::heur::interval_sweep`, and `milp_mip::kernel::propagation`, reused `JumpScratch` buffers across `JumpScores::reland`, and specialized `IncrementalRows::{delta_weighted_violation, update_column}` in `milp_mip::heur::row_eval` with hoisted slices and unchanged-row short circuits.

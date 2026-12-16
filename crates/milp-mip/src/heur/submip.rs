@@ -80,10 +80,21 @@ pub(crate) struct WarmBasisHint<'a> {
     pub(crate) parent_lowered: Option<&'a direct::LoweredModel>,
 }
 
+/// Node-ordering and branching objective priority for auxiliary sub-MIPs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SubMipSearchMode {
+    /// Optimize the sub-MIP objective from the root using pseudocosts and strong branching.
+    #[default]
+    Optimality,
+    /// Prioritize deepest, least-fractional nodes until the first sub-incumbent is found.
+    FeasibilityFirst,
+}
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct SubMipExtraInput<'a> {
     pub(crate) extra_cols: &'a [problem::column::Column],
     pub(crate) warm_basis: Option<WarmBasisHint<'a>>,
+    pub(crate) search_mode: SubMipSearchMode,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -275,18 +286,27 @@ impl PartialOrd for BestEstNode {
 
 impl Ord for BestEstNode {
     fn cmp(&self, other: &Self) -> Ordering {
-        let ord = other
+        other
             .0
-            .estimate
-            .total_cmp(&self.0.estimate)
-            .then_with(|| other.0.lower_bound.total_cmp(&self.0.lower_bound));
-        if self.0.feasibility_first && other.0.feasibility_first {
-            ord.then_with(|| self.0.depth.cmp(&other.0.depth))
-                .then_with(|| other.0.frac_count.cmp(&self.0.frac_count))
-                .then_with(|| other.0.seq.cmp(&self.0.seq))
-        } else {
-            ord.then_with(|| other.0.seq.cmp(&self.0.seq))
-        }
+            .feasibility_first
+            .cmp(&self.0.feasibility_first)
+            .then_with(|| {
+                let ord = other
+                    .0
+                    .estimate
+                    .total_cmp(&self.0.estimate)
+                    .then_with(|| other.0.lower_bound.total_cmp(&self.0.lower_bound));
+                if self.0.feasibility_first {
+                    self.0
+                        .depth
+                        .cmp(&other.0.depth)
+                        .then_with(|| other.0.frac_count.cmp(&self.0.frac_count))
+                        .then(ord)
+                        .then_with(|| other.0.seq.cmp(&self.0.seq))
+                } else {
+                    ord.then_with(|| other.0.seq.cmp(&self.0.seq))
+                }
+            })
     }
 }
 
@@ -1032,6 +1052,7 @@ pub(crate) fn run_submip_detailed(
         SubMipExtraInput {
             extra_cols: &[],
             warm_basis,
+            search_mode: SubMipSearchMode::Optimality,
         },
         heur_policy,
         lp_policy,
@@ -1292,12 +1313,13 @@ pub(crate) fn run_submip_with_extras(
         verify::objective_coeffs_ops(&presolved_km, 0).saturating_mul(2),
     );
 
+    let want_feas_first = extras.search_mode == SubMipSearchMode::FeasibilityFirst;
     let mut next_seq = 1_u64;
     let mut plunge_node = Some(SubNode {
         trail_state: root_trail,
         depth: 0,
         frac_count: 0,
-        feasibility_first: sub_obj_is_zero,
+        feasibility_first: sub_obj_is_zero || want_feas_first,
         lower_bound: f64::NEG_INFINITY,
         estimate: f64::NEG_INFINITY,
         seq: 0,
@@ -1521,7 +1543,8 @@ pub(crate) fn run_submip_with_extras(
             {
                 best_active_obj = Some(cand_active_obj.clone());
                 best_cand = Some(cand);
-                if first_leaf_sub_ticks.is_none() {
+                let was_first_leaf = first_leaf_sub_ticks.is_none();
+                if was_first_leaf {
                     first_leaf_sub_ticks = Some(frame.elapsed_sub_ticks());
                 }
                 if spec.stop_mode == SubMipStopMode::StopOnFirst {
@@ -1540,6 +1563,18 @@ pub(crate) fn run_submip_with_extras(
                         .retain(|n| !n.0.lower_bound.is_finite() || n.0.lower_bound <= cutoff_f64);
                     frame.record(clock::CounterFamily::Scan, open_bounds.rebuild(&open_heap));
                 }
+                if was_first_leaf && !sub_obj_is_zero && want_feas_first && !open_heap.is_empty() {
+                    let transitioned: Vec<BestEstNode> = open_heap
+                        .drain()
+                        .map(|mut n| {
+                            n.0.feasibility_first = false;
+                            n
+                        })
+                        .collect();
+                    let rebuild_ops = u64::try_from(transitioned.len().max(1)).unwrap_or(u64::MAX);
+                    open_heap = BinaryHeap::from(transitioned);
+                    frame.record(clock::CounterFamily::Scan, rebuild_ops);
+                }
             }
         }
 
@@ -1551,6 +1586,7 @@ pub(crate) fn run_submip_with_extras(
         }
 
         // Choose branching fractional integer variable cleanly under remaining DetClock budget.
+        let feasibility_first = sub_obj_is_zero || (want_feas_first && best_cand.is_none());
         let frame_rem = total_cap_sub_ticks.saturating_sub(frame.elapsed_sub_ticks());
         let sb_rem_budget = (total_cap_sub_ticks / 4).saturating_sub(sb_work_used);
         let sb_slice_cap = sb_rem_budget.min(frame_rem / 4);
@@ -1562,14 +1598,14 @@ pub(crate) fn run_submip_with_extras(
             sub_obj: &sub_obj,
             parent_lb: objective_approx,
             strong_branching: if lp_optimal
-                && !sub_obj_is_zero
+                && !feasibility_first
                 && submip_pol.submip_strong_branching.is_on()
             {
                 policy::Switch::On
             } else {
                 policy::Switch::Off
             },
-            feasibility_first: sub_obj_is_zero,
+            feasibility_first,
             lp_req: base_lp_req,
             sb_grant: SbGrant {
                 slice_cap_sub_ticks: Some(sb_slice_cap),
@@ -1638,7 +1674,7 @@ pub(crate) fn run_submip_with_extras(
             false
         } else if prune_up && !prune_down {
             true
-        } else if sub_obj_is_zero {
+        } else if feasibility_first {
             if locks.down < locks.up {
                 true
             } else if locks.up < locks.down {
@@ -1723,7 +1759,7 @@ pub(crate) fn run_submip_with_extras(
                     trail_state: child_trail,
                     depth: node.depth.saturating_add(1),
                     frac_count: frac_int_count,
-                    feasibility_first: sub_obj_is_zero,
+                    feasibility_first,
                     lower_bound: lb_clean,
                     estimate: if est.is_finite() { est } else { est_base },
                     seq: next_seq,
@@ -3004,10 +3040,12 @@ fn pick_unfixed_integer_fallback(
 
 #[cfg(test)]
 mod tests {
+    use std::cmp::Ordering;
+
     use milp_core::{clock, domain, problem};
     use milp_exact::number;
 
-    use crate::kernel::model;
+    use crate::kernel::{model, trail};
     use crate::{heur, policy};
 
     #[test]
@@ -4443,6 +4481,162 @@ mod tests {
                 number::Rational::from(2_i64) - x2_val.clone(),
                 "continuous variable z must be re-optimized under original objective (n={n})"
             );
+        }
+    }
+
+    #[test]
+    fn best_est_node_cmp_is_strict_total_order_and_prefers_depth_when_feasibility_first() {
+        let mut b = problem::builder::Builder::new();
+        let x0 = b.add_binary().expect("x0");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            [(x0, 1_i64)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+        let prob = b.build().expect("prob");
+        let km = model::Model::from_problem(&prob).expect("km");
+        let empty_trail = trail::Trail::from_model(&km);
+
+        let mk = |ff: bool, depth: u32, frac: usize, est: f64, lb: f64, seq: u64| {
+            super::BestEstNode(super::SubNode {
+                trail_state: empty_trail.clone(),
+                depth,
+                frac_count: frac,
+                feasibility_first: ff,
+                lower_bound: lb,
+                estimate: est,
+                seq,
+                parent_branch: None,
+                basis: None,
+            })
+        };
+
+        let nodes = [
+            mk(false, 1, 5, 10.0, 5.0, 1),
+            mk(false, 4, 2, 12.0, 4.0, 2),
+            mk(false, 4, 1, 10.0, 6.0, 3),
+            mk(false, 2, 3, 10.0, 6.0, 4),
+            mk(true, 1, 5, 2.0, 1.0, 5),
+            mk(true, 3, 4, 50.0, 40.0, 6),
+            mk(true, 3, 2, 99.0, 90.0, 7),
+            mk(true, 5, 6, 100.0, 80.0, 8),
+        ];
+
+        for (i, a) in nodes.iter().enumerate() {
+            assert_eq!(a.cmp(a), Ordering::Equal);
+            for (j, b_node) in nodes.iter().enumerate() {
+                assert_eq!(a.cmp(b_node), b_node.cmp(a).reverse(), "antisym ({i},{j})");
+                for (k, c) in nodes.iter().enumerate() {
+                    if a.cmp(b_node) == Ordering::Less && b_node.cmp(c) == Ordering::Less {
+                        assert_eq!(a.cmp(c), Ordering::Less, "trans ({i},{j},{k})");
+                    }
+                    if a.cmp(b_node) == Ordering::Greater && b_node.cmp(c) == Ordering::Greater {
+                        assert_eq!(a.cmp(c), Ordering::Greater, "trans_gt ({i},{j},{k})");
+                    }
+                }
+            }
+        }
+
+        // Among feasibility_first = true nodes, deeper depth=5 wins over shallower depth=3
+        // despite worse estimate (100 vs 50), and equal depth prefers fewer fractionals (2 < 4).
+        let ff_shallow = mk(true, 3, 4, 50.0, 40.0, 10);
+        let ff_fewer_frac = mk(true, 3, 2, 99.0, 90.0, 11);
+        let ff_deeper = mk(true, 5, 6, 100.0, 80.0, 12);
+        assert!(ff_fewer_frac > ff_shallow);
+        assert!(ff_deeper > ff_fewer_frac);
+    }
+
+    #[test]
+    fn pre_incumbent_nonzero_obj_submip_uses_feasibility_first_and_recovers_across_scales() {
+        let lp_pol = policy::LpBridgePolicy::default();
+        let heur_pol = policy::HeurPolicy::default();
+
+        for n in [6_usize, 12, 24] {
+            let mut b = problem::builder::Builder::new();
+            let xs: Vec<_> = (0..n).map(|_| b.add_binary().expect("x")).collect();
+            let z = b.add_continuous(0_i64, 20_i64).expect("z");
+
+            let x0 = *xs.first().expect("x0");
+            let x1 = *xs.get(1).expect("x1");
+            let x2 = *xs.get(2).expect("x2");
+
+            b.add_linear(
+                [(x0, 2_i64), (x1, 2_i64)],
+                problem::scalar::LinearRange::ge(3_i64),
+                problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+            )
+            .expect("pair01");
+            b.add_linear(
+                [(z, 1_i64), (x2, 1_i64)],
+                problem::scalar::LinearRange::ge(2_i64),
+                problem::constraint::Origin::Model(problem::constraint::Tag::new(1)),
+            )
+            .expect("cont_link");
+            b.add_linear(
+                xs.iter().map(|&x| (x, 1_i64)).collect::<Vec<_>>(),
+                problem::scalar::LinearRange::ge(n as i64 / 2),
+                problem::constraint::Origin::Model(problem::constraint::Tag::new(2)),
+            )
+            .expect("global_min");
+
+            let mut obj_terms: Vec<_> = xs
+                .iter()
+                .enumerate()
+                .map(|(i, &x)| (x, i64::try_from((i % 3) + 1).unwrap_or(1)))
+                .collect();
+            obj_terms.push((z, 5_i64));
+            b.add_level(
+                problem::objective::Sense::Minimize,
+                obj_terms,
+                0_i64,
+                problem::objective::HoldRule::Exact,
+            )
+            .expect("obj");
+
+            let prob = b.build().expect("prob");
+            let km = model::Model::from_problem(&prob).expect("km");
+
+            let spec = super::SubMipSpec {
+                fixed_integers: Vec::new(),
+                tightened_bounds: Vec::new(),
+                extra_rows: Vec::new(),
+                override_objective: None,
+                cutoff_objective_upper: None,
+                source: heur::CandidateSource::Rens,
+                rule: Some(heur::RuleFamily::Rens),
+                active_slot: 0,
+                stop_mode: super::SubMipStopMode::ContinueImproving,
+            };
+            for mode in [
+                super::SubMipSearchMode::FeasibilityFirst,
+                super::SubMipSearchMode::Optimality,
+            ] {
+                let mut mclk =
+                    clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+                let extras = super::SubMipExtraInput {
+                    search_mode: mode,
+                    ..Default::default()
+                };
+                let out = super::run_submip_with_extras(
+                    &km, &spec, extras, &heur_pol, &lp_pol, None, &mut mclk,
+                )
+                .expect("submip ok");
+                assert!(
+                    out.candidate.is_some(),
+                    "pre-incumbent nonzero-obj submip ({mode:?}) must recover solution for n={n}"
+                );
+                if let Some(cand) = out.candidate {
+                    let z_val = cand.values.get(z.slot()).expect("z val");
+                    let x2_val = cand.values.get(x2.slot()).expect("x2 val");
+                    assert_eq!(
+                        *z_val,
+                        number::Rational::from(2_i64) - x2_val.clone(),
+                        "continuous z must re-optimize for n={n} ({mode:?})"
+                    );
+                }
+            }
         }
     }
 }

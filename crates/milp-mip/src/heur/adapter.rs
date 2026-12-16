@@ -20,7 +20,7 @@ use crate::heur::{
     dep_graph, dive, interval_sweep, lock_fixing, neighborhood, polish, pool, pump, rapid_clique,
     rounding, set_cover, shift, submip, verify, walk_sat,
 };
-use crate::kernel::{metrics, model, structure, trail};
+use crate::kernel::{metrics, model, regime, structure, trail};
 use crate::lp_bridge::{basis, direct, session};
 use crate::{branch, heur, policy};
 
@@ -37,6 +37,7 @@ pub(crate) struct SharedLpArtifacts<'a> {
     pub(crate) lp_cost_hint_sub_ticks: Option<u64>,
     pub(crate) defer_completion: bool,
     pub(crate) active_slot: usize,
+    pub(crate) incumbent_state: regime::IncumbentState,
 }
 
 pub(crate) struct LockFixingPartialFixing {
@@ -245,6 +246,11 @@ impl RuleAdapter {
                 lp_cost_hint_sub_ticks: None,
                 defer_completion: false,
                 active_slot: 0,
+                incumbent_state: if input.incumbent.is_some() {
+                    regime::IncumbentState::Present
+                } else {
+                    regime::IncumbentState::Absent
+                },
             },
             cancel,
             clock,
@@ -299,6 +305,7 @@ impl RuleAdapter {
             heur_policy: &sub_heur_policy,
             lp_policy: &self.lp_policy,
             active_slot: artifacts.active_slot,
+            incumbent_state: artifacts.incumbent_state,
         };
         let mut skeletons: Vec<verify::PendingSkeleton> = Vec::new();
         let mut lock_fixing_partial: Option<LockFixingPartialFixing> = None;
