@@ -9,7 +9,7 @@
 use milp_exact::wide;
 
 use crate::index::Key as _;
-use crate::state::{self, partition};
+use crate::state;
 use crate::{model, scale, slot};
 use crate::{policy, session};
 
@@ -133,19 +133,56 @@ impl Vertex {
         self.tags.reserve(n_cols);
         self.vals.reserve(n_cols);
 
+        let primal_vals = state.primal().values();
+        let domain_boxes = state.domain().boxes_slice();
+        let sides = state.partition().side_slice();
+        let col_exps = scaling.column_exponents_slice();
+        let col_steering = model.column_steering().values();
+        let built_boxes = model.boxes().values();
+        let row_exps = scaling.row_exponents_slice();
+        let row_raw_exps = scaling.row_raw_exponents_slice();
+        let row_ranges = model.ranges().values();
+        let steered = model.steered();
+        let has_free = state.domain().has_free_steered();
+
         for slot in 0..model.columns() {
+            let slot_u = slot as usize;
             let var = slot::Var::from_slot(slot);
-            let raw_value = state.primal().value(var)?;
-            let value = raw_value * scaling.column_factor(var);
+            let raw_value = *primal_vals.get(slot_u).ok_or(missing)?;
+            let col_exp = col_exps.get(slot_u).copied().unwrap_or(0);
+            let value = raw_value * scale::Scaling::power(col_exp);
+            let bounds = *domain_boxes.get(slot_u).ok_or(missing)?;
+            let side = *sides.get(slot_u).ok_or(missing)?;
+            let (bound_sides, lower, upper) = if !steered {
+                Vertex::bound_window_unsteered(bounds, side)
+            } else {
+                let st = match (col_steering.get(slot_u), built_boxes.get(slot_u)) {
+                    (Some(&s), Some(&built)) => s.in_force(built, bounds),
+                    (Some(&s), None) => s,
+                    _ => model::column::Steering::NONE,
+                };
+                let free = has_free && state.domain().is_free_interior(var, raw_value);
+                Vertex::bound_window_steered(bounds, side, st, free)
+            };
+            let primal_exp = policy::VERTEX_EXPONENT + col_exp.min(policy::STRICT_COLUMN_LIMIT);
             if value == 0.0 {
-                if Vertex::fits_whole(model, scaling, state, var, raw_value, 0)? == Fit::Outside {
+                if bound_sides != BoundSides::None
+                    && Vertex::fits_whole_direct(bound_sides, lower, upper, primal_exp, 0)
+                        == Fit::Outside
+                {
                     return Ok(Fit::Outside);
                 }
                 self.tags.push(ColTag::Zero);
                 self.vals.push(0);
             } else if let Some(iv) = Vertex::exact_i64(value) {
-                if Vertex::fits_whole(model, scaling, state, var, raw_value, i128::from(iv))?
-                    == Fit::Outside
+                if bound_sides != BoundSides::None
+                    && Vertex::fits_whole_direct(
+                        bound_sides,
+                        lower,
+                        upper,
+                        primal_exp,
+                        i128::from(iv),
+                    ) == Fit::Outside
                 {
                     return Ok(Fit::Outside);
                 }
@@ -157,8 +194,13 @@ impl Vertex {
                 };
                 match classified {
                     ClassifiedGrid::Exact { interval, point } => {
-                        if Vertex::fits(model, scaling, state, var, raw_value, interval)?
-                            == Fit::Outside
+                        if bound_sides != BoundSides::None
+                            && Vertex::fits_interval(
+                                (lower, upper),
+                                bound_sides,
+                                primal_exp,
+                                interval,
+                            ) == Fit::Outside
                         {
                             return Ok(Fit::Outside);
                         }
@@ -168,8 +210,9 @@ impl Vertex {
                         self.vals.push(i64::from(idx));
                     }
                     ClassifiedGrid::Range(grid) => {
-                        if Vertex::fits(model, scaling, state, var, raw_value, grid)?
-                            == Fit::Outside
+                        if bound_sides != BoundSides::None
+                            && Vertex::fits_interval((lower, upper), bound_sides, primal_exp, grid)
+                                == Fit::Outside
                         {
                             return Ok(Fit::Outside);
                         }
@@ -182,21 +225,44 @@ impl Vertex {
             }
         }
 
+        let by_row = model.by_row();
         for slot in 0..model.rows() {
-            let line = model.by_row().line_slices(slot).ok_or(missing)?;
+            let line = by_row.line_slices(slot).ok_or(missing)?;
             let Some(activity) = self.activity(line)? else {
                 return Ok(Fit::Outside);
             };
-            let logical = scaling
-                .logical_of(slot::Row::from_slot(slot))
-                .ok_or(missing)?;
-            let raw_value = state.primal().value(logical)?;
+            let row_u = slot as usize;
+            let logical_u = n_cols.checked_add(row_u).ok_or(missing)?;
+            let logical = slot::Var::from_slot(u32::try_from(logical_u).map_err(|_| missing)?);
+            let raw_value = *primal_vals.get(logical_u).ok_or(missing)?;
+            let bounds = *domain_boxes.get(logical_u).ok_or(missing)?;
+            let side = *sides.get(logical_u).ok_or(missing)?;
+            let (bound_sides, lower, upper) = if !steered {
+                Vertex::bound_window_unsteered(bounds, side)
+            } else {
+                let st = row_ranges
+                    .get(row_u)
+                    .map_or(model::column::Steering::NONE, |r| r.steering());
+                let free = has_free && state.domain().is_free_interior(logical, raw_value);
+                Vertex::bound_window_steered(bounds, side, st, free)
+            };
+            if bound_sides == BoundSides::None {
+                continue;
+            }
+            let primal_exp = policy::VERTEX_EXPONENT
+                + row_exps.get(row_u).copied().unwrap_or(0).min(
+                    row_raw_exps
+                        .get(row_u)
+                        .copied()
+                        .unwrap_or(0)
+                        .saturating_add(policy::STRICT_COLUMN_LIMIT),
+                );
             let fit = match activity {
                 RowActivity::Whole(whole) => {
-                    Vertex::fits_whole(model, scaling, state, logical, raw_value, whole)?
+                    Vertex::fits_whole_direct(bound_sides, lower, upper, primal_exp, whole)
                 }
                 RowActivity::Interval(interval) => {
-                    Vertex::fits(model, scaling, state, logical, raw_value, interval)?
+                    Vertex::fits_interval((lower, upper), bound_sides, primal_exp, interval)
                 }
             };
             if fit == Fit::Outside {
@@ -221,15 +287,19 @@ impl Vertex {
         let mut low = wide::Wide::ZERO;
         let mut high = wide::Wide::ZERO;
 
+        let limit = self.tags.len().min(self.vals.len());
+        let tags = self.tags.get(..limit).ok_or(missing)?;
+        let vals = self.vals.get(..limit).ok_or(missing)?;
+
         for (&var, &coefficient) in vars.iter().zip(coeffs) {
             let slot = var.slot();
-            let Some(&tag) = self.tags.get(slot) else {
+            let Some(&tag) = tags.get(slot) else {
                 return Err(missing);
             };
             if matches!(tag, ColTag::Zero) || coefficient == 0 {
                 continue;
             }
-            let raw_val = self.vals.get(slot).copied().ok_or(missing)?;
+            let raw_val = *vals.get(slot).ok_or(missing)?;
             let coeff = i128::from(coefficient);
             match tag {
                 ColTag::Zero => continue,
@@ -342,42 +412,39 @@ impl Vertex {
     }
 
     #[inline]
-    fn bound_window(
-        model: &model::Model,
-        state: &state::State,
-        var: slot::Var,
-        raw_value: f64,
-    ) -> Result<(BoundSides, i64, i64), session::InvariantError> {
-        let bounds = state.domain().bounds(var)?;
-        let status = state.partition().status(var)?;
-        let steering = match model.bounds(var) {
-            Some(built) => model.steering_of(var).in_force(built, bounds),
-            None => model.steering_of(var),
-        };
-        let free_interior = state.domain().is_free_interior(var, raw_value);
-        Ok(match status {
-            partition::Status::Basic(_) => {
-                (BoundSides::owned(steering), bounds.lower(), bounds.upper())
-            }
-            partition::Status::Lower => (
+    fn bound_window_unsteered(bounds: model::column::Bounds, side: i8) -> (BoundSides, i64, i64) {
+        if side == 0 {
+            (BoundSides::Both, bounds.lower(), bounds.upper())
+        } else if side > 0 {
+            (BoundSides::Both, bounds.lower(), bounds.lower())
+        } else {
+            (BoundSides::Both, bounds.upper(), bounds.upper())
+        }
+    }
+
+    #[inline]
+    fn bound_window_steered(
+        bounds: model::column::Bounds,
+        side: i8,
+        steering: model::column::Steering,
+        free_interior: bool,
+    ) -> (BoundSides, i64, i64) {
+        if side == 0 {
+            (BoundSides::owned(steering), bounds.lower(), bounds.upper())
+        } else {
+            let sides =
                 if free_interior && steering.lower.is_steering() && steering.upper.is_steering() {
                     BoundSides::None
                 } else {
                     BoundSides::Both
-                },
-                bounds.lower(),
-                bounds.lower(),
-            ),
-            partition::Status::Upper => (
-                if free_interior && steering.lower.is_steering() && steering.upper.is_steering() {
-                    BoundSides::None
-                } else {
-                    BoundSides::Both
-                },
-                bounds.upper(),
-                bounds.upper(),
-            ),
-        })
+                };
+            let rest = if side > 0 {
+                bounds.lower()
+            } else {
+                bounds.upper()
+            };
+            (sides, rest, rest)
+        }
     }
 
     #[inline]
@@ -397,30 +464,27 @@ impl Vertex {
     }
 
     #[inline]
-    fn fits_whole(
-        model: &model::Model,
-        scaling: &scale::Scaling,
-        state: &state::State,
-        var: slot::Var,
-        raw_value: f64,
+    fn fits_whole_direct(
+        sides: BoundSides,
+        lower: i64,
+        upper: i64,
+        exponent: i32,
         whole: i128,
-    ) -> Result<Fit, session::InvariantError> {
-        let (sides, lower, upper) = Vertex::bound_window(model, state, var, raw_value)?;
+    ) -> Fit {
         if sides == BoundSides::None {
-            return Ok(Fit::Within);
+            return Fit::Within;
         }
-        let exponent = policy::VERTEX_EXPONENT + scaling.primal_exponent(var);
         if Vertex::GRID == 128 {
             if (-128..0).contains(&exponent) {
                 let low_ok = !matches!(sides, BoundSides::Both | BoundSides::LowerOnly)
                     || whole >= i128::from(lower);
                 let high_ok = !matches!(sides, BoundSides::Both | BoundSides::UpperOnly)
                     || whole <= i128::from(upper);
-                return Ok(if low_ok && high_ok {
+                return if low_ok && high_ok {
                     Fit::Within
                 } else {
                     Fit::Outside
-                });
+                };
             }
             if (0..=125).contains(&exponent)
                 && let Ok(shift) = u32::try_from(exponent)
@@ -430,46 +494,20 @@ impl Vertex {
                     || whole >= i128::from(lower) - tol;
                 let high_ok = !matches!(sides, BoundSides::Both | BoundSides::UpperOnly)
                     || whole <= i128::from(upper) + tol;
-                return Ok(if low_ok && high_ok {
+                return if low_ok && high_ok {
                     Fit::Within
                 } else {
                     Fit::Outside
-                });
+                };
             }
         }
         let w = wide::Wide::from_i128_shl128(whole);
-        Ok(Vertex::fits_interval(
+        Vertex::fits_interval(
             (lower, upper),
             sides,
             exponent,
             Interval { lower: w, upper: w },
-        ))
-    }
-
-    // Both ends of a value within the variable's owned box, or within the tolerance of the
-    // bound a nonbasic rests at, which lies in its box. Basic variables with an active
-    // `SideRole::Steering` stand-in (and doubly-steered free nonbasics held at interior zero)
-    // have no true model bound on that side.
-    #[inline]
-    fn fits(
-        model: &model::Model,
-        scaling: &scale::Scaling,
-        state: &state::State,
-        var: slot::Var,
-        raw_value: f64,
-        interval: Interval,
-    ) -> Result<Fit, session::InvariantError> {
-        let (sides, lower, upper) = Vertex::bound_window(model, state, var, raw_value)?;
-        if sides == BoundSides::None {
-            return Ok(Fit::Within);
-        }
-        let exponent = policy::VERTEX_EXPONENT + scaling.primal_exponent(var);
-        Ok(Vertex::fits_interval(
-            (lower, upper),
-            sides,
-            exponent,
-            interval,
-        ))
+        )
     }
 
     fn far_sides(

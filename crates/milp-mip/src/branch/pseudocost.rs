@@ -107,7 +107,7 @@ impl SideRecord {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct SteeringColumn {
+pub(crate) struct SteeringColumn {
     down: SideRecord,
     up: SideRecord,
     conflict: f64,
@@ -360,26 +360,38 @@ impl SteeringTable {
         }
     }
 
-    /// Returns normalized conflict activity in `[0.0, 1.0]` for `col`.
-    #[must_use]
-    pub fn conflict_norm(&self, col: column::Id) -> f64 {
+    /// Returns normalized conflict activity in `[0.0, 1.0]` for pre-fetched `col_rec`.
+    #[inline]
+    pub(crate) fn conflict_norm_of(&self, col_rec: Option<&SteeringColumn>) -> f64 {
         if self.conflict_max <= 0.0 || !self.conflict_max.is_finite() {
             return 0.0;
         }
-        let val = self.columns.get(&col).map_or(0.0, |c| c.conflict);
+        let val = col_rec.map_or(0.0, |c| c.conflict);
 
         (val / self.conflict_max).clamp(0.0, 1.0)
+    }
+
+    /// Returns normalized conflict activity in `[0.0, 1.0]` for `col`.
+    #[must_use]
+    pub fn conflict_norm(&self, col: column::Id) -> f64 {
+        self.conflict_norm_of(self.columns.get(&col))
+    }
+
+    /// Returns normalized inference activity in `[0.0, 1.0]` for pre-fetched `col_rec`.
+    #[inline]
+    pub(crate) fn inference_norm_of(&self, col_rec: Option<&SteeringColumn>) -> f64 {
+        if self.inference_max <= 0.0 || !self.inference_max.is_finite() {
+            return 0.0;
+        }
+        let val = col_rec.map_or(0.0, |c| c.inference);
+
+        (val / self.inference_max).clamp(0.0, 1.0)
     }
 
     /// Returns normalized inference activity in `[0.0, 1.0]` for `col`.
     #[must_use]
     pub fn inference_norm(&self, col: column::Id) -> f64 {
-        if self.inference_max <= 0.0 || !self.inference_max.is_finite() {
-            return 0.0;
-        }
-        let val = self.columns.get(&col).map_or(0.0, |c| c.inference);
-
-        (val / self.inference_max).clamp(0.0, 1.0)
+        self.inference_norm_of(self.columns.get(&col))
     }
 
     /// Returns `true` when any finite positive conflict bump has been recorded.
@@ -394,12 +406,24 @@ impl SteeringTable {
         self.inference_max > 0.0 && self.inference_max.is_finite()
     }
 
+    /// Returns pre-fetched [`SteeringColumn`] record for `col`, if present.
+    #[inline]
+    pub(crate) fn column(&self, col: column::Id) -> Option<&SteeringColumn> {
+        self.columns.get(&col)
+    }
+
+    /// Returns saturating strong-branching closure bonus for pre-fetched `col_rec`.
+    #[inline]
+    pub(crate) fn closure_bonus_of(col_rec: Option<&SteeringColumn>) -> f64 {
+        let hits = f64::from(col_rec.map_or(0, |c| c.closure_hits));
+
+        hits / (1.0 + hits)
+    }
+
     /// Returns saturating strong-branching closure bonus `hits / (1.0 + hits)` in `[0.0, 1.0)`.
     #[must_use]
     pub fn closure_bonus(&self, col: column::Id) -> f64 {
-        let hits = f64::from(self.columns.get(&col).map_or(0, |c| c.closure_hits));
-
-        hits / (1.0 + hits)
+        Self::closure_bonus_of(self.columns.get(&col))
     }
 
     /// Returns raw strong-branching closure counter for `col`.
@@ -408,16 +432,25 @@ impl SteeringTable {
         self.columns.get(&col).map_or(0, |c| c.closure_hits)
     }
 
-    /// Returns `(mean, count)` for `col` in `dir` when at least one observation was recorded.
-    #[must_use]
-    pub fn side_mean(&self, col: column::Id, dir: branch::BranchDirection) -> Option<(f64, u32)> {
-        let entry = self.columns.get(&col)?;
+    /// Returns `(mean, count)` for pre-fetched `col_rec` in `dir` when `count > 0`.
+    #[inline]
+    pub(crate) fn side_mean_of(
+        col_rec: Option<&SteeringColumn>,
+        dir: branch::BranchDirection,
+    ) -> Option<(f64, u32)> {
+        let entry = col_rec?;
         let rec = match dir {
             branch::BranchDirection::Down => entry.down,
             branch::BranchDirection::Up => entry.up,
         };
 
         rec.mean().map(|m| (m, rec.count))
+    }
+
+    /// Returns `(mean, count)` for `col` in `dir` when at least one observation was recorded.
+    #[must_use]
+    pub fn side_mean(&self, col: column::Id, dir: branch::BranchDirection) -> Option<(f64, u32)> {
+        Self::side_mean_of(self.columns.get(&col), dir)
     }
 
     /// Returns global `(mean, count)` in `dir` across all columns.
@@ -665,6 +698,64 @@ pub fn compute_unit_gain_ppm(
     float_to_clamped_ppm(unit)
 }
 
+/// Pre-resolved global `(down_prior, up_prior)` unit pseudocost priors using [`SteeringTable`]
+/// first when populated and falling back to [`branch::PseudocostTable`] or `1.0`.
+#[inline]
+pub(crate) fn resolved_global_priors(
+    table: &branch::PseudocostTable,
+    steering: Option<&SteeringTable>,
+) -> (f64, f64) {
+    let floor = GLOBAL_FALLBACK_FLOOR;
+    let global_down = steering
+        .and_then(|st| st.global_mean(branch::BranchDirection::Down))
+        .map(|(m, _)| m.max(floor))
+        .or_else(|| {
+            table
+                .global_down_mean_ppm()
+                .map(|p| ((p as f64) / PPM_SCALE).max(floor))
+        })
+        .unwrap_or_else(|| 1.0_f64.max(floor));
+    let global_up = steering
+        .and_then(|st| st.global_mean(branch::BranchDirection::Up))
+        .map(|(m, _)| m.max(floor))
+        .or_else(|| {
+            table
+                .global_up_mean_ppm()
+                .map(|p| ((p as f64) / PPM_SCALE).max(floor))
+        })
+        .unwrap_or_else(|| 1.0_f64.max(floor));
+    (global_down, global_up)
+}
+
+/// Estimates objective gain for branching in `dir` over `distance` from pre-fetched column entries
+/// and global directional prior, matching [`estimate`] bit-for-bit.
+#[inline]
+pub(crate) fn estimate_with_entries(
+    entry: Option<&branch::PseudocostEntry>,
+    st_col: Option<&SteeringColumn>,
+    global_prior: f64,
+    dir: branch::BranchDirection,
+    distance: f64,
+) -> f64 {
+    if !distance.is_finite() || distance <= 0.0 {
+        return 0.0;
+    }
+    let per_unit = SteeringTable::side_mean_of(st_col, dir)
+        .filter(|&(_, cnt)| cnt > 0)
+        .map(|(m, _)| m)
+        .or_else(|| match dir {
+            branch::BranchDirection::Down => entry
+                .filter(|e| e.down_obs > 0)
+                .map(|e| (e.down_ema_ppm as f64) / PPM_SCALE),
+            branch::BranchDirection::Up => entry
+                .filter(|e| e.up_obs > 0)
+                .map(|e| (e.up_ema_ppm as f64) / PPM_SCALE),
+        })
+        .unwrap_or(global_prior);
+
+    (per_unit * distance).max(0.0)
+}
+
 /// Estimates objective gain for branching `col` in `dir` over `distance`, consulting
 /// full-precision [`SteeringTable`] records first whenever `count > 0` and enforcing a positive
 /// floor on global per-direction fallback averages.
@@ -681,48 +772,32 @@ pub fn estimate(
     }
     let floor = GLOBAL_FALLBACK_FLOOR;
     let entry = table.entry(col);
-    let per_unit = match dir {
-        branch::BranchDirection::Down => steering
-            .and_then(|st| st.side_mean(col, dir))
-            .filter(|&(_, cnt)| cnt > 0)
-            .map(|(m, _)| m)
-            .or_else(|| {
-                entry
-                    .filter(|e| e.down_obs > 0)
-                    .map(|e| (e.down_ema_ppm as f64) / PPM_SCALE)
-            })
-            .or_else(|| {
-                steering
-                    .and_then(|st| st.global_mean(dir))
-                    .map(|(m, _)| m.max(floor))
-            })
-            .or_else(|| {
-                table
-                    .global_down_mean_ppm()
-                    .map(|p| ((p as f64) / PPM_SCALE).max(floor))
-            })
-            .unwrap_or_else(|| 1.0_f64.max(floor)),
-        branch::BranchDirection::Up => steering
-            .and_then(|st| st.side_mean(col, dir))
-            .filter(|&(_, cnt)| cnt > 0)
-            .map(|(m, _)| m)
-            .or_else(|| {
-                entry
-                    .filter(|e| e.up_obs > 0)
-                    .map(|e| (e.up_ema_ppm as f64) / PPM_SCALE)
-            })
-            .or_else(|| {
-                steering
-                    .and_then(|st| st.global_mean(dir))
-                    .map(|(m, _)| m.max(floor))
-            })
-            .or_else(|| {
-                table
-                    .global_up_mean_ppm()
-                    .map(|p| ((p as f64) / PPM_SCALE).max(floor))
-            })
-            .unwrap_or_else(|| 1.0_f64.max(floor)),
-    };
+    let st_col = steering.and_then(|st| st.column(col));
+    let per_unit = SteeringTable::side_mean_of(st_col, dir)
+        .filter(|&(_, cnt)| cnt > 0)
+        .map(|(m, _)| m)
+        .or_else(|| match dir {
+            branch::BranchDirection::Down => entry
+                .filter(|e| e.down_obs > 0)
+                .map(|e| (e.down_ema_ppm as f64) / PPM_SCALE),
+            branch::BranchDirection::Up => entry
+                .filter(|e| e.up_obs > 0)
+                .map(|e| (e.up_ema_ppm as f64) / PPM_SCALE),
+        })
+        .or_else(|| {
+            steering
+                .and_then(|st| st.global_mean(dir))
+                .map(|(m, _)| m.max(floor))
+        })
+        .or_else(|| match dir {
+            branch::BranchDirection::Down => table
+                .global_down_mean_ppm()
+                .map(|p| ((p as f64) / PPM_SCALE).max(floor)),
+            branch::BranchDirection::Up => table
+                .global_up_mean_ppm()
+                .map(|p| ((p as f64) / PPM_SCALE).max(floor)),
+        })
+        .unwrap_or_else(|| 1.0_f64.max(floor));
 
     (per_unit * distance).max(0.0)
 }
@@ -804,13 +879,14 @@ pub fn score_candidate(
 }
 
 /// Computes full-precision product score `d.max(1e-6) * u.max(1e-6)` plus additive normalized
-/// auxiliary tie-break from explicit `(down_gain, up_gain)` estimates.
-#[must_use]
-pub fn score_from_gains(
+/// auxiliary tie-break from explicit `(down_gain, up_gain)` estimates using a pre-fetched column
+/// steering record when available.
+#[inline]
+pub(crate) fn score_from_gains_with_col(
     cand: &branch::BranchCandidate,
     down_gain: f64,
     up_gain: f64,
-    steering: Option<&SteeringTable>,
+    steering: Option<(&SteeringTable, Option<&SteeringColumn>)>,
     scoring: &policy::BranchScoringPolicy,
 ) -> f64 {
     let d = if down_gain.is_finite() && down_gain > 0.0 {
@@ -830,13 +906,16 @@ pub fn score_from_gains(
         policy::HybridBranchMode::ReliabilityConflictInference => {
             let cand_conflict = (cand.conflict_score_ppm as f64 / PPM_SCALE).clamp(0.0, 1.0);
             let conflict_norm = match steering {
-                Some(st) if st.has_conflicts() => st.conflict_norm(cand.col),
+                Some((st, col_rec)) if st.has_conflicts() => st.conflict_norm_of(col_rec),
                 _ => cand_conflict,
             };
-            let closure_bonus = steering.map_or(0.0, |st| st.closure_bonus(cand.col));
+            let closure_bonus =
+                steering.map_or(0.0, |(_, col_rec)| SteeringTable::closure_bonus_of(col_rec));
             let cand_infer = (cand.inference_gain_ppm as f64 / PPM_SCALE).clamp(0.0, 1.0);
             let inference_norm = match steering {
-                Some(st) if st.has_inferences() => st.inference_norm(cand.col).max(cand_infer),
+                Some((st, col_rec)) if st.has_inferences() => {
+                    st.inference_norm_of(col_rec).max(cand_infer)
+                }
                 _ => cand_infer,
             };
             let frac = fractional_step(cand.lp_value, branch::BranchDirection::Down)
@@ -853,6 +932,21 @@ pub fn score_from_gains(
             base * (1.0 + AUX_REL_SCALE * aux) + AUX_SCORE_SCALE * aux
         }
     }
+}
+
+/// Computes full-precision product score `d.max(1e-6) * u.max(1e-6)` plus additive normalized
+/// auxiliary tie-break from explicit `(down_gain, up_gain)` estimates.
+#[must_use]
+pub fn score_from_gains(
+    cand: &branch::BranchCandidate,
+    down_gain: f64,
+    up_gain: f64,
+    steering: Option<&SteeringTable>,
+    scoring: &policy::BranchScoringPolicy,
+) -> f64 {
+    let steering_with_col = steering.map(|st| (st, st.column(cand.col)));
+
+    score_from_gains_with_col(cand, down_gain, up_gain, steering_with_col, scoring)
 }
 
 /// Computes canonical product score in parts-per-million using observed directional means
@@ -1463,5 +1557,96 @@ mod tests {
             pseudocost::EFFECTIVE_SAMPLE_CAP
         );
         assert!(t_deep.entry(c0).unwrap().down_ema_ppm < 1_050_000);
+    }
+
+    #[test]
+    fn prefetched_column_scoring_and_estimate_match_full_lookups_bit_for_bit() {
+        let mut table = branch::PseudocostTable::new(11);
+        let mut steering = pseudocost::SteeringTable::new();
+        let scoring = policy::BranchScoringPolicy::default();
+        let backoff = policy::SbBackoffPolicy::default();
+        let c_both = column::Id::new(0);
+        let c_down_only = column::Id::new(1);
+        let c_none = column::Id::new(2);
+
+        let mut pending = pseudocost::PendingPseudocostUpdates::new();
+        for (c, dir, ppm) in [
+            (c_both, branch::BranchDirection::Down, 2_500_000_u64),
+            (c_both, branch::BranchDirection::Up, 4_000_000_u64),
+            (c_down_only, branch::BranchDirection::Down, 1_250_000_u64),
+        ] {
+            pending
+                .observations
+                .push(pseudocost::PseudocostObservation {
+                    col: c,
+                    dir,
+                    unit_gain_ppm: ppm,
+                    probe_work_sub_ticks: 10,
+                });
+            steering.observe_per_unit(c, dir, (ppm as f64) / 1_000_000.0);
+        }
+        pending.flush_into(&mut table, scoring, backoff);
+        steering.bump_conflict(c_both, 2.5);
+        steering.record_inference(c_down_only, 3.0);
+        steering.record_closure(c_both);
+
+        let (gd, gu) = pseudocost::resolved_global_priors(&table, Some(&steering));
+        let distances = [0.0_f64, 0.25, 0.5, 0.75, 1.0];
+        for c in [c_both, c_down_only, c_none] {
+            let entry = table.entry(c);
+            let st_col = steering.column(c);
+            for &dist in &distances {
+                let d_fast = pseudocost::estimate_with_entries(
+                    entry,
+                    st_col,
+                    gd,
+                    branch::BranchDirection::Down,
+                    dist,
+                );
+                let d_ref = pseudocost::estimate(
+                    &table,
+                    Some(&steering),
+                    c,
+                    branch::BranchDirection::Down,
+                    dist,
+                );
+                assert_eq!(d_fast.to_bits(), d_ref.to_bits());
+
+                let u_fast = pseudocost::estimate_with_entries(
+                    entry,
+                    st_col,
+                    gu,
+                    branch::BranchDirection::Up,
+                    1.0 - dist,
+                );
+                let u_ref = pseudocost::estimate(
+                    &table,
+                    Some(&steering),
+                    c,
+                    branch::BranchDirection::Up,
+                    1.0 - dist,
+                );
+                assert_eq!(u_fast.to_bits(), u_ref.to_bits());
+
+                let cand = branch::BranchCandidate {
+                    col: c,
+                    lp_value: 0.35,
+                    current_bounds: domain::Bounds::new(0, 1).unwrap(),
+                    conflict_score_ppm: 100_000,
+                    inference_gain_ppm: 200_000,
+                    priority_class: metadata::PriorityClass::new(0),
+                };
+                let fast_score = pseudocost::score_from_gains_with_col(
+                    &cand,
+                    d_fast,
+                    u_fast,
+                    Some((&steering, st_col)),
+                    &scoring,
+                );
+                let ref_score =
+                    pseudocost::score_from_gains(&cand, d_ref, u_ref, Some(&steering), &scoring);
+                assert_eq!(fast_score.to_bits(), ref_score.to_bits());
+            }
+        }
     }
 }

@@ -385,6 +385,21 @@ impl Scaling {
         Scaling::power(self.columns.exponent(var))
     }
 
+    #[inline]
+    pub(crate) fn column_exponents_slice(&self) -> &[i32] {
+        self.columns.exponents.values()
+    }
+
+    #[inline]
+    pub(crate) fn row_exponents_slice(&self) -> &[i32] {
+        self.rows.exponents.values()
+    }
+
+    #[inline]
+    pub(crate) fn row_raw_exponents_slice(&self) -> &[i32] {
+        self.rows.raw.values()
+    }
+
     // A scaling whose least exponent reads `least`, as a scaling with an exponent below zero would.
     #[cfg(test)]
     pub(crate) fn with_least(mut self, least: i32) -> Scaling {

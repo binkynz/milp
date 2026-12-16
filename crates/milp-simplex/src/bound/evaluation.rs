@@ -460,12 +460,16 @@ impl Evaluation {
             let shift = u32::try_from(i64::from(common) - i64::from(exponent))
                 .ok()
                 .filter(|&shift| shift <= Evaluation::LARGEST_SHIFT)?;
-            let value = i128::from(rounded).checked_mul(1_i128 << shift)?;
             let logical = u32::try_from(row.slot())
                 .ok()?
                 .checked_add(model.columns())
                 .map(slot::Var::from_slot)?;
             let &bounds = boxes.get(logical)?;
+            if rounded == 0 {
+                *scaled = 0;
+                continue;
+            }
+            let value = i128::from(rounded).checked_mul(1_i128 << shift)?;
 
             Evaluation::add(&mut total, value, bounds)?;
             *scaled = value;
@@ -478,11 +482,17 @@ impl Evaluation {
     // common path.
     #[inline(always)]
     fn add(total: &mut wide::Total, value: i128, bounds: column::Bounds) -> Option<()> {
+        if value == 0 {
+            return Some(());
+        }
         let bound = if value < 0 {
             bounds.upper()
         } else {
             bounds.lower()
         };
+        if bound == 0 {
+            return Some(());
+        }
 
         match wide::Narrow::product(bound, value) {
             Some(product) => total.add(product),
@@ -498,13 +508,18 @@ impl Evaluation {
     }
 
     // R_j = 2^E c_j − Σ_i a_ij Y_i in i128, or none when a product or a partial sum leaves it.
+    #[inline]
     fn narrow_reduced_cost(
         cost: i64,
         unit: i128,
         (rows, coeffs): (&[slot::Row], &[i64]),
         scaled: &[i128],
     ) -> Option<i128> {
-        let mut sum = i128::from(cost).checked_mul(unit)?;
+        let mut sum = if cost == 0 {
+            0_i128
+        } else {
+            i128::from(cost).checked_mul(unit)?
+        };
         for (&row, &value) in rows.iter().zip(coeffs) {
             let y = *scaled.get(row.slot())?;
             if y == 0 {

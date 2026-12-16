@@ -429,12 +429,13 @@ impl ReliabilitySelector {
         let primal_urgency = self.search_regime.steering().primal_urgency;
         let pseudo_cap = self.pseudo_cutoff_cap(lp_ctx.parent_obj, lp_ctx.cutoff);
 
-        let global_priors = self.table.global_directional_means_ppm();
+        let global_priors = pseudocost::resolved_global_priors(&self.table, Some(&self.steering));
         let mut ranked_all: Vec<RankedCandidate<'_>> = eligible
             .iter()
             .copied()
             .map(|c| {
                 let entry = self.table.entry(c.col);
+                let st_col = self.steering.column(c.col);
                 let reliability = match entry {
                     Some(e) if e.is_reliable(min_obs) => CandidateReliability::Reliable,
                     Some(e) if e.down_obs > 0 && e.up_obs > 0 => {
@@ -445,9 +446,9 @@ impl ReliabilitySelector {
                 let s = score_unprobed_conditioned(
                     c,
                     entry,
-                    global_priors,
+                    st_col,
                     UnprobedScoreEnv {
-                        table: &self.table,
+                        global_priors,
                         steering: &self.steering,
                         scoring: &eff_scoring,
                         inc_presence,
@@ -1130,7 +1131,7 @@ struct CandidateSelectionEnv<'a> {
 
 #[derive(Clone, Copy)]
 struct UnprobedScoreEnv<'a> {
-    table: &'a branch::PseudocostTable,
+    global_priors: (f64, f64),
     steering: &'a pseudocost::SteeringTable,
     scoring: &'a policy::BranchScoringPolicy,
     inc_presence: IncumbentPresence,
@@ -1331,12 +1332,18 @@ fn evaluate_probe_arms(
         tables,
         ctx,
     );
-    let base_score =
-        pseudocost::score_from_gains(cand, d_gain, u_gain, Some(tables.1), ctx.scoring);
+    let st_col = tables.1.column(cand.col);
+    let base_score = pseudocost::score_from_gains_with_col(
+        cand,
+        d_gain,
+        u_gain,
+        Some((tables.1, st_col)),
+        ctx.scoring,
+    );
     let conditioned_score = apply_pre_incumbent_nudge(
         base_score,
         cand,
-        Some(tables.1),
+        Some((tables.1, st_col)),
         ctx.scoring.mode,
         ctx.inc_presence,
         ctx.primal_urgency,
@@ -1406,56 +1413,56 @@ fn conditioned_cached_arm_gain(
 fn score_unprobed_conditioned(
     cand: &branch::BranchCandidate,
     entry: Option<&branch::PseudocostEntry>,
-    global_priors: (Option<u64>, Option<u64>),
+    st_col: Option<&pseudocost::SteeringColumn>,
     env: UnprobedScoreEnv<'_>,
 ) -> (f64, branch::BranchScoreOrigin) {
     let has_own = entry.is_some_and(|e| e.down_obs > 0 || e.up_obs > 0)
-        || env
-            .steering
-            .side_mean(cand.col, branch::BranchDirection::Down)
-            .is_some()
-        || env
-            .steering
-            .side_mean(cand.col, branch::BranchDirection::Up)
-            .is_some();
+        || pseudocost::SteeringTable::side_mean_of(st_col, branch::BranchDirection::Down).is_some()
+        || pseudocost::SteeringTable::side_mean_of(st_col, branch::BranchDirection::Up).is_some();
     let origin = if has_own {
         branch::BranchScoreOrigin::PseudocostEstimate
     } else {
         branch::BranchScoreOrigin::ConflictInferenceHybrid
     };
+    let d_step = pseudocost::fractional_step(cand.lp_value, branch::BranchDirection::Down);
+    let u_step = pseudocost::fractional_step(cand.lp_value, branch::BranchDirection::Up);
+    let d_raw = pseudocost::estimate_with_entries(
+        entry,
+        st_col,
+        env.global_priors.0,
+        branch::BranchDirection::Down,
+        d_step,
+    );
+    let u_raw = pseudocost::estimate_with_entries(
+        entry,
+        st_col,
+        env.global_priors.1,
+        branch::BranchDirection::Up,
+        u_step,
+    );
     if env.pseudo_cap.is_none() {
-        let (s, _) = pseudocost::score_candidate(
+        let s = pseudocost::score_from_gains_with_col(
             cand,
-            entry,
-            global_priors,
-            Some(env.steering),
+            d_raw,
+            u_raw,
+            Some((env.steering, st_col)),
             env.scoring,
         );
         return (s, origin);
     }
-    let d_step = pseudocost::fractional_step(cand.lp_value, branch::BranchDirection::Down);
-    let u_step = pseudocost::fractional_step(cand.lp_value, branch::BranchDirection::Up);
-    let d_raw = pseudocost::estimate(
-        env.table,
-        Some(env.steering),
-        cand.col,
-        branch::BranchDirection::Down,
-        d_step,
-    );
-    let u_raw = pseudocost::estimate(
-        env.table,
-        Some(env.steering),
-        cand.col,
-        branch::BranchDirection::Up,
-        u_step,
-    );
     let d_cond = condition_pre_incumbent_gain(d_raw, env.pseudo_cap);
     let u_cond = condition_pre_incumbent_gain(u_raw, env.pseudo_cap);
-    let base = pseudocost::score_from_gains(cand, d_cond, u_cond, Some(env.steering), env.scoring);
+    let base = pseudocost::score_from_gains_with_col(
+        cand,
+        d_cond,
+        u_cond,
+        Some((env.steering, st_col)),
+        env.scoring,
+    );
     let score = apply_pre_incumbent_nudge(
         base,
         cand,
-        Some(env.steering),
+        Some((env.steering, st_col)),
         env.scoring.mode,
         env.inc_presence,
         env.primal_urgency,
@@ -1467,7 +1474,10 @@ fn score_unprobed_conditioned(
 fn apply_pre_incumbent_nudge(
     base_score: f64,
     cand: &branch::BranchCandidate,
-    steering: Option<&pseudocost::SteeringTable>,
+    steering: Option<(
+        &pseudocost::SteeringTable,
+        Option<&pseudocost::SteeringColumn>,
+    )>,
     scoring_mode: policy::HybridBranchMode,
     inc_presence: IncumbentPresence,
     primal_urgency: f64,
@@ -1486,7 +1496,9 @@ fn apply_pre_incumbent_nudge(
             let frac_bal = (d_frac.min(u_frac) / 0.5).clamp(0.0, 1.0);
             let cand_infer = (cand.inference_gain_ppm as f64 / PPM_SCALE as f64).clamp(0.0, 1.0);
             let infer_norm = match steering {
-                Some(st) if st.has_inferences() => st.inference_norm(cand.col).max(cand_infer),
+                Some((st, st_col)) if st.has_inferences() => {
+                    st.inference_norm_of(st_col).max(cand_infer)
+                }
                 _ => cand_infer,
             };
             let urgency = if primal_urgency.is_finite() {
@@ -1519,7 +1531,7 @@ fn select_near_best_candidate<'a>(
     if candidates.is_empty() {
         return None;
     }
-    let global_priors = env.table.global_directional_means_ppm();
+    let global_priors = pseudocost::resolved_global_priors(env.table, Some(env.steering));
     let mut probe_cursor = FirstIndexCursor::new(probed_scores.iter().map(|ep| ep.col));
     let mut max_lock = 0_u64;
     for &c in candidates {
@@ -1529,6 +1541,7 @@ fn select_near_best_candidate<'a>(
     let mut evaluated: Vec<SelectedCandidate<'a>> = Vec::with_capacity(candidates.len());
     for &c in candidates {
         let probe_idx = probe_cursor.seek(c.col);
+        let st_col = env.steering.column(c.col);
         let (raw_score, origin) = if let Some(ep) = probe_idx.and_then(|i| probed_scores.get(i)) {
             (
                 ep.conditioned_score,
@@ -1538,9 +1551,9 @@ fn select_near_best_candidate<'a>(
             score_unprobed_conditioned(
                 c,
                 env.table.entry(c.col),
-                global_priors,
+                st_col,
                 UnprobedScoreEnv {
-                    table: env.table,
+                    global_priors,
                     steering: env.steering,
                     scoring: env.scoring,
                     inc_presence: env.inc_presence,
@@ -1550,7 +1563,7 @@ fn select_near_best_candidate<'a>(
             )
         };
 
-        let tie_score = compute_near_best_tie_score(c, &env, max_lock);
+        let tie_score = compute_near_best_tie_score(c, st_col, &env, max_lock);
         evaluated.push(SelectedCandidate {
             cand: c,
             raw_score,
@@ -1585,6 +1598,7 @@ fn select_near_best_candidate<'a>(
 
 fn compute_near_best_tie_score(
     cand: &branch::BranchCandidate,
+    st_col: Option<&pseudocost::SteeringColumn>,
     env: &CandidateSelectionEnv<'_>,
     max_lock: u64,
 ) -> f64 {
@@ -1593,13 +1607,13 @@ fn compute_near_best_tie_score(
     }
     let cand_infer = (cand.inference_gain_ppm as f64 / PPM_SCALE as f64).clamp(0.0, 1.0);
     let infer_norm = if env.steering.has_inferences() {
-        env.steering.inference_norm(cand.col).max(cand_infer)
+        env.steering.inference_norm_of(st_col).max(cand_infer)
     } else {
         cand_infer
     };
     let cand_conflict = (cand.conflict_score_ppm as f64 / PPM_SCALE as f64).clamp(0.0, 1.0);
     let conflict_norm = if env.steering.has_conflicts() {
-        env.steering.conflict_norm(cand.col).max(cand_conflict)
+        env.steering.conflict_norm_of(st_col).max(cand_conflict)
     } else {
         cand_conflict
     };

@@ -15,6 +15,9 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Changed
 
+- **Single-lookup branch candidate scoring and slice-hoisted simplex optimality/bound verification (`milp-simplex`, `milp-mip`):**
+  - Precomputed global directional pseudocost priors once per node and pre-fetched `PseudocostTable` / `SteeringTable` column records once per candidate in `milp_mip::branch::select` (`pseudocost::{resolved_global_priors, estimate_with_entries, score_from_gains_with_col}`), eliminating redundant per-candidate `BTreeMap` lookups and `u128` global-mean divisions.
+  - Added slice accessors on `Domain` and `Scaling` (`Domain::boxes_slice`, `Scaling::{column_exponents_slice, row_exponents_slice, row_raw_exponents_slice}`) and specialized `Vertex::check`, `Unscaled` (`Finding::of`), `Evaluation`, and `Multipliers::round` with hoisted slice reads, early non-violated sign skips, and zero-multiplier/zero-bound short circuits.
 - **Direct dyadic vertex accumulation, single-limb 384-bit multiply fast path, and hoisted LU factor solve views (`milp-exact`, `milp-simplex`):**
   - Added `Wide::checked_add_u128_shl_signed` and single-limb / unit fast paths in `Wide::checked_mul_i128` in `milp-exact::wide`.
   - Replaced 48-byte `Wide` entries for exact dyadic vertex coordinates in `milp_simplex::bound::vertex::Vertex` with compact `(mantissa, shift, negative)` descriptors accumulated via `checked_add_u128_shl_signed`, alongside unit-coefficient fast paths on rounded interval terms.

@@ -285,18 +285,35 @@ impl Finding {
             ..Finding::default()
         };
 
-        for slot in 0..partition.vars() {
-            let var = slot::Var::from_slot(slot);
-            let status = partition.status(var)?;
-            if matches!(status, partition::Status::Basic(_)) || domain.fixed(var)? {
+        let sides = partition.side_slice();
+        let reduced = price.reduced_slice();
+        let has_free = domain.has_free_steered();
+        let total = usize::try_from(partition.vars()).unwrap_or(0);
+        let missing = session::InvariantError { at: "finding::of" };
+
+        for slot_u in 0..total {
+            let side = *sides.get(slot_u).ok_or(missing)?;
+            if side == 0 {
                 continue;
             }
-            let scaled = price.reduced(var)?;
+            let scaled = *reduced.get(slot_u).ok_or(missing)?;
+            if tolerance >= 0.0
+                && ((!has_free && ((side > 0 && scaled >= 0.0) || (side < 0 && scaled <= 0.0)))
+                    || (scaled.to_bits() << 1) == 0)
+            {
+                continue;
+            }
+            let slot = u32::try_from(slot_u).map_err(|_| missing)?;
+            let var = slot::Var::from_slot(slot);
+            if domain.fixed(var)? {
+                continue;
+            }
+            let status = partition.status(var)?;
             let factor = scaling.box_factor(var);
             let hiding = power * factor;
             let d = scaled * hiding;
             let x = primal.value(var)?;
-            let failing = if domain.is_free_interior(var, x) {
+            let failing = if has_free && domain.is_free_interior(var, x) {
                 d.abs() > tolerance
             } else {
                 match status {

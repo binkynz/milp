@@ -132,6 +132,11 @@ impl Domain {
         self.scaled.values()
     }
 
+    #[inline]
+    pub(crate) fn boxes_slice(&self) -> &[column::Bounds] {
+        self.boxes.values()
+    }
+
     pub(crate) fn fixed_bitmap(&self) -> (&bitmap::Bitmap, u32) {
         (&self.fixed, self.fixed_count)
     }

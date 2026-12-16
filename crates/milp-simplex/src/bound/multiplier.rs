@@ -81,6 +81,7 @@ impl Multipliers {
         let shift = policy::SAFE_SHIFT - coarsening;
         let grid = scale::Scaling::power(shift);
         let reach = policy::SAFE_MULTIPLIER_LIMIT * scale::Scaling::power(coarsening);
+        let row_exps = scaling.row_exponents_slice();
         let mut duals = duals;
 
         for ((row, rounded), exponent) in self
@@ -90,23 +91,16 @@ impl Multipliers {
             .enumerate()
             .zip(self.exponents.values_mut())
         {
-            let row =
-                slot::Row::from_slot(u32::try_from(row).map_err(|_| session::InvariantError {
-                    at: "multiplier::round",
-                })?);
+            let row_exp = *row_exps.get(row).ok_or(session::InvariantError {
+                at: "multiplier::round",
+            })?;
             let dual = duals.next().unwrap_or(0.0);
-            let clamped = if dual.is_nan() {
-                0.0
+            *rounded = if (dual.to_bits() << 1) == 0 || dual.is_nan() {
+                0
             } else {
-                dual.clamp(-reach, reach)
+                (dual.clamp(-reach, reach) * grid).round_ties_even() as i64
             };
-
-            *rounded = (clamped * grid).round_ties_even() as i64;
-            *exponent = shift
-                + scaling.exponent(row).ok_or(session::InvariantError {
-                    at: "multiplier::round",
-                })?
-                - objective_exponent;
+            *exponent = shift + row_exp - objective_exponent;
         }
 
         self.list()
