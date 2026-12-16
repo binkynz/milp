@@ -29,9 +29,68 @@ pub const fn has_continuous_columns(km: &model::Model) -> bool {
     km.has_continuous_columns()
 }
 
+const fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
+    while b != 0 {
+        let rem = a % b;
+        a = b;
+        b = rem;
+    }
+    a
+}
+
+fn push_int_term(int_acc: &mut i128, big_int_acc: &mut Option<BigInt>, a: i128, b: i128) {
+    if big_int_acc.is_none()
+        && let Some(prod) = a.checked_mul(b)
+        && let Some(sum) = int_acc.checked_add(prod)
+    {
+        *int_acc = sum;
+        return;
+    }
+    let acc = big_int_acc.get_or_insert_with(|| {
+        let base = *int_acc;
+        *int_acc = 0;
+        BigInt::from(base)
+    });
+    *acc += BigInt::from(a) * BigInt::from(b);
+}
+
+fn try_merge_ratio_i128(
+    common_num: &mut i128,
+    common_den: &mut i128,
+    num: i128,
+    den: i128,
+) -> bool {
+    if den <= 0 || *common_den <= 0 {
+        return false;
+    }
+    if den == *common_den {
+        if let Some(sum) = common_num.checked_add(num) {
+            *common_num = sum;
+            return true;
+        }
+        return false;
+    }
+    let g = gcd_u128((*common_den).unsigned_abs(), den.unsigned_abs());
+    let Ok(g_i) = i128::try_from(g) else {
+        return false;
+    };
+    let left_scale = den / g_i;
+    let right_scale = *common_den / g_i;
+    if let Some(new_den) = common_den.checked_mul(left_scale)
+        && let Some(left) = common_num.checked_mul(left_scale)
+        && let Some(right) = num.checked_mul(right_scale)
+        && let Some(sum) = left.checked_add(right)
+    {
+        *common_num = sum;
+        *common_den = new_den;
+        return true;
+    }
+    false
+}
+
 /// Evaluates the exact [`number::Rational`] value of objective level `level_slot`
-/// at `values`, using arbitrary-precision [`BigRational`] intermediates to prevent
-/// `i128` overflow.
+/// at `values`, accelerating zero, integer, and common-denominator `i128` terms and
+/// summing remaining arbitrary-precision rationals via a balanced pairwise tree.
 #[must_use]
 pub fn evaluate_level_objective_exact(
     km: &model::Model,
@@ -42,15 +101,88 @@ pub fn evaluate_level_objective_exact(
         return number::Rational::zero();
     };
 
-    let mut acc = BigRational::from_integer(BigInt::from(spec.offset));
+    let mut int_acc = spec.offset;
+    let mut big_int_acc: Option<BigInt> = None;
+    let mut common_num: i128 = 0;
+    let mut common_den: i128 = 1;
+    let mut frac_terms: Vec<BigRational> = Vec::new();
+
     for term in km.level_terms(level_slot) {
-        if let Some(val) = values.get(term.column.slot()) {
-            let term_val = val.to_big_rational() * BigInt::from(term.coeff);
-            acc += term_val;
+        if term.coeff == 0 {
+            continue;
+        }
+        let Some(val) = values.get(term.column.slot()) else {
+            continue;
+        };
+        if val.is_zero() {
+            continue;
+        }
+        if let Some(iv) = val.as_i128() {
+            push_int_term(&mut int_acc, &mut big_int_acc, i128::from(term.coeff), iv);
+        } else if let Some((num, den)) = val.as_ratio_i128() {
+            let g = gcd_u128(u128::from(term.coeff.unsigned_abs()), den.unsigned_abs());
+            let g_i = i128::try_from(g).unwrap_or(1).max(1);
+            let c_red = i128::from(term.coeff) / g_i;
+            let d_red = den / g_i;
+            if d_red == 1 {
+                push_int_term(&mut int_acc, &mut big_int_acc, c_red, num);
+            } else if let Some(scaled_num) = c_red.checked_mul(num)
+                && try_merge_ratio_i128(&mut common_num, &mut common_den, scaled_num, d_red)
+            {
+            } else {
+                frac_terms.push(BigRational::new(
+                    BigInt::from(c_red) * BigInt::from(num),
+                    BigInt::from(d_red),
+                ));
+            }
+        } else {
+            frac_terms.push(val.to_big_rational() * BigInt::from(term.coeff));
         }
     }
 
-    number::Rational::from_big(acc)
+    if big_int_acc.is_none() && common_num == 0 && frac_terms.is_empty() {
+        return number::Rational::from(int_acc);
+    }
+    if big_int_acc.is_none()
+        && frac_terms.is_empty()
+        && let Some(scaled) = int_acc.checked_mul(common_den)
+        && let Some(total_num) = scaled.checked_add(common_num)
+        && let Ok(exact) = number::Rational::new(total_num, common_den)
+    {
+        return exact;
+    }
+
+    if common_num != 0 {
+        frac_terms.push(BigRational::new(
+            BigInt::from(common_num),
+            BigInt::from(common_den),
+        ));
+    }
+    while frac_terms.len() > 1 {
+        let mut next = Vec::with_capacity(frac_terms.len().div_ceil(2));
+        let mut iter = frac_terms.into_iter();
+        while let Some(left) = iter.next() {
+            if let Some(right) = iter.next() {
+                next.push(left + right);
+            } else {
+                next.push(left);
+            }
+        }
+        frac_terms = next;
+    }
+
+    let mut total = frac_terms
+        .into_iter()
+        .next()
+        .unwrap_or_else(BigRational::zero);
+    if int_acc != 0 {
+        total += BigRational::from_integer(BigInt::from(int_acc));
+    }
+    if let Some(big) = big_int_acc {
+        total += BigRational::from_integer(big);
+    }
+
+    number::Rational::from_big(total)
 }
 
 /// Evaluates exact objective values across all canonical lexicographic levels of `km`.
@@ -1933,6 +2065,69 @@ mod tests {
                 "{attempts} attempts"
             );
             assert_eq!(acct.grant_sub_ticks(seed, 0), total.max(seed));
+        }
+    }
+
+    #[test]
+    fn evaluate_level_objective_exact_matches_naive_across_mixed_rational_scales() {
+        let primes = [
+            3_i128, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79,
+            83, 89, 97, 101, 103, 107, 109, 113, 127, 131, 137,
+        ];
+        for n in [8_usize, 32, 128] {
+            let mut b = problem::builder::Builder::new();
+            let mut cols = Vec::with_capacity(n);
+            let mut terms = Vec::with_capacity(n);
+            let mut vals = Vec::with_capacity(n);
+            for i in 0..n {
+                let col = b
+                    .add_continuous(-1_000_000_000_i64, 1_000_000_000_i64)
+                    .expect("col");
+                cols.push(col);
+                let coeff = match i % 5 {
+                    0 => 0_i64,
+                    1 => -1_000_000_007_i64,
+                    2 => 99_999_989_i64,
+                    3 => i64::try_from((i % 29) + 2).expect("coeff"),
+                    _ => -7_i64,
+                };
+                if coeff != 0 {
+                    terms.push((col, coeff));
+                }
+                let val = match i % 6 {
+                    0 => number::Rational::zero(),
+                    1 => number::Rational::from(i64::try_from(i * 1_000_003).expect("int")),
+                    2 => number::Rational::new(1_000_000_000_000_000_i128, 1).expect("big_int"),
+                    3 => {
+                        let p = primes.get(i % primes.len()).copied().unwrap_or(3);
+                        let p2 = primes.get((i + 7) % primes.len()).copied().unwrap_or(5);
+                        number::Rational::new(i128::from(coeff.max(1)) * 17 + 1, p * p2)
+                            .expect("prime_rat")
+                    }
+                    4 => number::Rational::new(1_i128 << 50, 11 * 13).expect("wide_rat"),
+                    _ => number::Rational::new(7, 19).expect("small_rat"),
+                };
+                vals.push(val);
+            }
+            b.add_level(
+                problem::objective::Sense::Minimize,
+                terms,
+                -12_345_678_901_i64,
+                problem::objective::HoldRule::Exact,
+            )
+            .expect("obj");
+            let prob = b.build().expect("prob");
+            let km = model::Model::from_problem(&prob).expect("km");
+
+            let spec = km.levels().first().expect("lvl");
+            let mut expected = super::BigRational::from_integer(super::BigInt::from(spec.offset));
+            for term in km.level_terms(0) {
+                if let Some(val) = vals.get(term.column.slot()) {
+                    expected += val.to_big_rational() * super::BigInt::from(term.coeff);
+                }
+            }
+            let got = super::evaluate_level_objective_exact(&km, 0, &vals);
+            assert_eq!(got, number::Rational::from_big(expected), "n={n}");
         }
     }
 }

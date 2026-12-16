@@ -13,6 +13,20 @@ use crate::state::{self, partition};
 use crate::{model, scale, slot};
 use crate::{policy, session};
 
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ColTag {
+    Zero,
+    Int,
+    Point,
+    Range,
+}
+
+enum RowActivity {
+    Whole(i128),
+    Interval(Interval),
+}
+
 // The exact check of an optimum's vertex. Every structural's value x_j = x̃_j·2^k_j is a dyadic
 // f64, so it and every row's activity Σ a_ij·x_j are evaluated exactly on a grid of 2^-GRID,
 // each value rounded down and up, and both ends are held to the box in force, or for a nonbasic
@@ -22,8 +36,10 @@ use crate::{policy, session};
 // scales pass that cap, about 2^-7 units at the wide LP's 2^16 and hundreds of units at 2^32.
 #[derive(Debug)]
 pub(crate) struct Vertex {
-    // Each structural's value on the grid, rounded down and up.
-    columns: Vec<Interval>,
+    tags: Vec<ColTag>,
+    vals: Vec<i64>,
+    points: Vec<wide::Wide>,
+    ranges: Vec<Interval>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,8 +83,22 @@ impl Vertex {
 
     pub(crate) fn new() -> Vertex {
         Vertex {
-            columns: Vec::new(),
+            tags: Vec::new(),
+            vals: Vec::new(),
+            points: Vec::new(),
+            ranges: Vec::new(),
         }
+    }
+
+    #[inline]
+    fn exact_i64(value: f64) -> Option<i64> {
+        if value.is_finite() && value.abs() <= 9_007_199_254_740_992.0 && value.fract() == 0.0 {
+            let iv = value as i64;
+            if (iv as f64) == value {
+                return Some(iv);
+            }
+        }
+        None
     }
 
     pub(crate) fn check(
@@ -80,21 +110,51 @@ impl Vertex {
         let missing = session::InvariantError {
             at: "vertex::check",
         };
+        let n_cols = usize::try_from(model.columns()).unwrap_or(0);
+        self.tags.clear();
+        self.vals.clear();
+        self.points.clear();
+        self.ranges.clear();
+        self.tags.reserve(n_cols);
+        self.vals.reserve(n_cols);
 
-        self.columns.clear();
-        self.columns
-            .reserve(usize::try_from(model.columns()).unwrap_or(0));
         for slot in 0..model.columns() {
             let var = slot::Var::from_slot(slot);
             let raw_value = state.primal().value(var)?;
             let value = raw_value * scaling.column_factor(var);
-            let Some(grid) = Vertex::grid(value) else {
-                return Ok(Fit::Outside);
-            };
-            if Vertex::fits(model, scaling, state, var, raw_value, grid)? == Fit::Outside {
-                return Ok(Fit::Outside);
+            if value == 0.0 {
+                if Vertex::fits_whole(model, scaling, state, var, raw_value, 0)? == Fit::Outside {
+                    return Ok(Fit::Outside);
+                }
+                self.tags.push(ColTag::Zero);
+                self.vals.push(0);
+            } else if let Some(iv) = Vertex::exact_i64(value) {
+                if Vertex::fits_whole(model, scaling, state, var, raw_value, i128::from(iv))?
+                    == Fit::Outside
+                {
+                    return Ok(Fit::Outside);
+                }
+                self.tags.push(ColTag::Int);
+                self.vals.push(iv);
+            } else {
+                let Some(grid) = Vertex::grid(value) else {
+                    return Ok(Fit::Outside);
+                };
+                if Vertex::fits(model, scaling, state, var, raw_value, grid)? == Fit::Outside {
+                    return Ok(Fit::Outside);
+                }
+                if grid.lower == grid.upper {
+                    let idx = u32::try_from(self.points.len()).map_err(|_| missing)?;
+                    self.points.push(grid.lower);
+                    self.tags.push(ColTag::Point);
+                    self.vals.push(i64::from(idx));
+                } else {
+                    let idx = u32::try_from(self.ranges.len()).map_err(|_| missing)?;
+                    self.ranges.push(grid);
+                    self.tags.push(ColTag::Range);
+                    self.vals.push(i64::from(idx));
+                }
             }
-            self.columns.push(grid);
         }
 
         for slot in 0..model.rows() {
@@ -106,7 +166,15 @@ impl Vertex {
                 .logical_of(slot::Row::from_slot(slot))
                 .ok_or(missing)?;
             let raw_value = state.primal().value(logical)?;
-            if Vertex::fits(model, scaling, state, logical, raw_value, activity)? == Fit::Outside {
+            let fit = match activity {
+                RowActivity::Whole(whole) => {
+                    Vertex::fits_whole(model, scaling, state, logical, raw_value, whole)?
+                }
+                RowActivity::Interval(interval) => {
+                    Vertex::fits(model, scaling, state, logical, raw_value, interval)?
+                }
+            };
+            if fit == Fit::Outside {
                 return Ok(Fit::Outside);
             }
         }
@@ -117,55 +185,144 @@ impl Vertex {
     fn activity(
         &self,
         line: impl Iterator<Item = (slot::Var, i64)>,
-    ) -> Result<Option<Interval>, session::InvariantError> {
+    ) -> Result<Option<RowActivity>, session::InvariantError> {
+        let missing = session::InvariantError {
+            at: "vertex::activity",
+        };
+        let mut int_sum = 0_i128;
+        let mut has_point = false;
+        let mut point_sum = wide::Wide::ZERO;
+        let mut has_range = false;
         let mut low = wide::Wide::ZERO;
         let mut high = wide::Wide::ZERO;
 
         for (var, coefficient) in line {
-            let interval =
-                self.columns
-                    .get(var.slot())
-                    .copied()
-                    .ok_or(session::InvariantError {
-                        at: "vertex::activity",
-                    })?;
-            if interval.lower == wide::Wide::ZERO && interval.upper == wide::Wide::ZERO {
+            let slot = var.slot();
+            let Some(&tag) = self.tags.get(slot) else {
+                return Err(missing);
+            };
+            if matches!(tag, ColTag::Zero) || coefficient == 0 {
                 continue;
             }
-            let coefficient = i128::from(coefficient);
-            let (from, to) = if coefficient < 0 {
-                (interval.upper, interval.lower)
-            } else {
-                (interval.lower, interval.upper)
-            };
-            let terms = from
-                .checked_mul_i128(coefficient)
-                .zip(to.checked_mul_i128(coefficient));
-            let Some(sums) =
-                terms.and_then(|(from, to)| low.checked_add(from).zip(high.checked_add(to)))
-            else {
+            let raw_val = self.vals.get(slot).copied().ok_or(missing)?;
+            let coeff = i128::from(coefficient);
+            match tag {
+                ColTag::Zero => continue,
+                ColTag::Int => {
+                    let prod = i128::from(raw_val).checked_mul(coeff);
+                    if !has_point
+                        && !has_range
+                        && let Some(p) = prod
+                        && let Some(next_sum) = int_sum.checked_add(p)
+                    {
+                        int_sum = next_sum;
+                        continue;
+                    }
+                    if int_sum != 0 {
+                        let Some(flushed) = wide::Wide::from_i128(int_sum).checked_shl(128) else {
+                            return Ok(None);
+                        };
+                        let Some(sum) = point_sum.checked_add(flushed) else {
+                            return Ok(None);
+                        };
+                        point_sum = sum;
+                        int_sum = 0;
+                    }
+                    let term = if let Some(p) = prod {
+                        wide::Wide::from_i128(p).checked_shl(128)
+                    } else {
+                        wide::Wide::from_i128(i128::from(raw_val))
+                            .checked_shl(128)
+                            .and_then(|w| w.checked_mul_i128(coeff))
+                    };
+                    let Some(term_w) = term else {
+                        return Ok(None);
+                    };
+                    let Some(next_pt) = point_sum.checked_add(term_w) else {
+                        return Ok(None);
+                    };
+                    point_sum = next_pt;
+                    has_point = true;
+                }
+                ColTag::Point => {
+                    let pt = usize::try_from(raw_val)
+                        .ok()
+                        .and_then(|i| self.points.get(i))
+                        .copied()
+                        .ok_or(missing)?;
+                    let Some(term_w) = pt.checked_mul_i128(coeff) else {
+                        return Ok(None);
+                    };
+                    let Some(next_pt) = point_sum.checked_add(term_w) else {
+                        return Ok(None);
+                    };
+                    point_sum = next_pt;
+                    has_point = true;
+                }
+                ColTag::Range => {
+                    let interval = usize::try_from(raw_val)
+                        .ok()
+                        .and_then(|i| self.ranges.get(i))
+                        .copied()
+                        .ok_or(missing)?;
+                    let (from, to) = if coeff < 0 {
+                        (interval.upper, interval.lower)
+                    } else {
+                        (interval.lower, interval.upper)
+                    };
+                    let Some(sums) = from
+                        .checked_mul_i128(coeff)
+                        .zip(to.checked_mul_i128(coeff))
+                        .and_then(|(f, t)| low.checked_add(f).zip(high.checked_add(t)))
+                    else {
+                        return Ok(None);
+                    };
+                    (low, high) = sums;
+                    has_range = true;
+                }
+            }
+        }
+
+        if !has_point && !has_range {
+            return Ok(Some(RowActivity::Whole(int_sum)));
+        }
+
+        let mut total_lo = wide::Wide::ZERO;
+        if int_sum != 0 {
+            let Some(flushed) = wide::Wide::from_i128(int_sum).checked_shl(128) else {
                 return Ok(None);
             };
-            (low, high) = sums;
+            total_lo = flushed;
         }
-        Ok(Some(Interval {
-            lower: low,
-            upper: high,
-        }))
+        if has_point {
+            let Some(sum) = total_lo.checked_add(point_sum) else {
+                return Ok(None);
+            };
+            total_lo = sum;
+        }
+        let mut total_hi = total_lo;
+        if has_range {
+            let Some(l) = total_lo.checked_add(low) else {
+                return Ok(None);
+            };
+            let Some(h) = total_hi.checked_add(high) else {
+                return Ok(None);
+            };
+            total_lo = l;
+            total_hi = h;
+        }
+        Ok(Some(RowActivity::Interval(Interval {
+            lower: total_lo,
+            upper: total_hi,
+        })))
     }
 
-    // Both ends of a value within the variable's owned box, or within the tolerance of the
-    // bound a nonbasic rests at, which lies in its box. Basic variables with an active
-    // `SideRole::Steering` stand-in (and doubly-steered free nonbasics held at interior zero)
-    // have no true model bound on that side.
-    fn fits(
+    fn bound_window(
         model: &model::Model,
-        scaling: &scale::Scaling,
         state: &state::State,
         var: slot::Var,
         raw_value: f64,
-        interval: Interval,
-    ) -> Result<Fit, session::InvariantError> {
+    ) -> Result<(BoundSides, i64, i64), session::InvariantError> {
         let bounds = state.domain().bounds(var)?;
         let status = state.partition().status(var)?;
         let steering = match model.bounds(var) {
@@ -173,7 +330,7 @@ impl Vertex {
             None => model.steering_of(var),
         };
         let free_interior = state.domain().is_free_interior(var, raw_value);
-        let (sides, lower, upper) = match status {
+        Ok(match status {
             partition::Status::Basic(_) => {
                 (BoundSides::owned(steering), bounds.lower(), bounds.upper())
             }
@@ -195,18 +352,82 @@ impl Vertex {
                 bounds.upper(),
                 bounds.upper(),
             ),
-        };
+        })
+    }
+
+    fn fits_interval(
+        (lower, upper): (i64, i64),
+        sides: BoundSides,
+        exponent: i32,
+        interval: Interval,
+    ) -> Fit {
+        if sides == BoundSides::Both {
+            if let Some(fit) = Vertex::near(interval, (lower, upper), exponent) {
+                return fit;
+            }
+            return Vertex::far(interval, (lower, upper), exponent);
+        }
+        Vertex::far_sides(interval, (lower, upper), sides, exponent)
+    }
+
+    fn fits_whole(
+        model: &model::Model,
+        scaling: &scale::Scaling,
+        state: &state::State,
+        var: slot::Var,
+        raw_value: f64,
+        whole: i128,
+    ) -> Result<Fit, session::InvariantError> {
+        let (sides, lower, upper) = Vertex::bound_window(model, state, var, raw_value)?;
         if sides == BoundSides::None {
             return Ok(Fit::Within);
         }
         let exponent = policy::VERTEX_EXPONENT + scaling.primal_exponent(var);
-        if sides == BoundSides::Both {
-            if let Some(fit) = Vertex::near(interval, (lower, upper), exponent) {
-                return Ok(fit);
-            }
-            return Ok(Vertex::far(interval, (lower, upper), exponent));
+        if Vertex::GRID == 128 && (-128..0).contains(&exponent) {
+            let low_ok = !matches!(sides, BoundSides::Both | BoundSides::LowerOnly)
+                || whole >= i128::from(lower);
+            let high_ok = !matches!(sides, BoundSides::Both | BoundSides::UpperOnly)
+                || whole <= i128::from(upper);
+            return Ok(if low_ok && high_ok {
+                Fit::Within
+            } else {
+                Fit::Outside
+            });
         }
-        Ok(Vertex::far_sides(interval, (lower, upper), sides, exponent))
+        let Some(w) = wide::Wide::from_i128(whole).checked_shl(128) else {
+            return Ok(Fit::Outside);
+        };
+        Ok(Vertex::fits_interval(
+            (lower, upper),
+            sides,
+            exponent,
+            Interval { lower: w, upper: w },
+        ))
+    }
+
+    // Both ends of a value within the variable's owned box, or within the tolerance of the
+    // bound a nonbasic rests at, which lies in its box. Basic variables with an active
+    // `SideRole::Steering` stand-in (and doubly-steered free nonbasics held at interior zero)
+    // have no true model bound on that side.
+    fn fits(
+        model: &model::Model,
+        scaling: &scale::Scaling,
+        state: &state::State,
+        var: slot::Var,
+        raw_value: f64,
+        interval: Interval,
+    ) -> Result<Fit, session::InvariantError> {
+        let (sides, lower, upper) = Vertex::bound_window(model, state, var, raw_value)?;
+        if sides == BoundSides::None {
+            return Ok(Fit::Within);
+        }
+        let exponent = policy::VERTEX_EXPONENT + scaling.primal_exponent(var);
+        Ok(Vertex::fits_interval(
+            (lower, upper),
+            sides,
+            exponent,
+            interval,
+        ))
     }
 
     fn far_sides(
@@ -621,5 +842,104 @@ mod tests {
                 .unwrap(),
             vertex::Fit::Outside
         );
+    }
+
+    #[test]
+    fn specialized_vertex_check_matches_reference_grid_across_row_widths() {
+        for width in [4_usize, 16, 64] {
+            let mut b = builder::Builder::new();
+            let mut vars = Vec::with_capacity(width);
+            let mut terms = Vec::with_capacity(width);
+            for i in 0..width {
+                let v = b
+                    .steered(
+                        crate::model::column::Bounds::new(-10_000, 10_000).unwrap(),
+                        crate::model::column::Steering::of(
+                            crate::model::column::SideRole::Steering,
+                            crate::model::column::SideRole::Steering,
+                        ),
+                    )
+                    .unwrap();
+                let coeff = if i % 2 == 0 { 3 } else { -2 };
+                vars.push((v, coeff));
+                terms.push((v, coeff));
+            }
+            // Compute exact reference row sum for mix of zero, integer, point, and tiny range values.
+            let mut vals = Vec::with_capacity(width);
+            let tiny = scale::Scaling::power(-150);
+            for i in 0..width {
+                let val = match i % 4 {
+                    0 => 0.0,
+                    1 => 7.0,
+                    2 => -3.25,
+                    _ => tiny,
+                };
+                vals.push(val);
+            }
+            let ref_intervals: Vec<_> = vals
+                .iter()
+                .map(|&v| vertex::Vertex::grid(v).unwrap())
+                .collect();
+            let mut ref_lo = wide::Wide::ZERO;
+            let mut ref_hi = wide::Wide::ZERO;
+            for (&(_, coeff), &iv) in vars.iter().zip(ref_intervals.iter()) {
+                let c = i128::from(coeff);
+                let (from, to) = if c < 0 {
+                    (iv.upper, iv.lower)
+                } else {
+                    (iv.lower, iv.upper)
+                };
+                ref_lo = ref_lo
+                    .checked_add(from.checked_mul_i128(c).unwrap())
+                    .unwrap();
+                ref_hi = ref_hi.checked_add(to.checked_mul_i128(c).unwrap()).unwrap();
+            }
+            let (whole_lo, _) = ref_lo.split().unwrap();
+            let (whole_hi, frac_hi) = ref_hi.split().unwrap();
+            let lo_bound = i64::try_from(whole_lo).unwrap();
+            let hi_bound = i64::try_from(whole_hi + i128::from(frac_hi > 0)).unwrap();
+
+            b.row(fixture::terms(terms), fixture::between(lo_bound, hi_bound))
+                .unwrap();
+            let first = vars.first().expect("v0").0;
+            let (b, _) = b.objective(fixture::terms([(first, 1)])).unwrap();
+            let model = b.build();
+            let scaling = scale::Scaling::new(&model);
+            let mut state = state::State::slack(&model, &scaling);
+            for (&(var, _), &v) in vars.iter().zip(vals.iter()) {
+                let svar: crate::slot::Var = var.into();
+                state
+                    .primal_mut()
+                    .set(svar, v / scaling.column_factor(svar))
+                    .unwrap();
+            }
+            assert_eq!(
+                vertex::Vertex::new()
+                    .check(&model, &scaling, &state)
+                    .unwrap(),
+                vertex::Fit::Within,
+                "width={width}"
+            );
+
+            // Shifting an integer column so the row exceeds hi_bound by 1 unit must fail.
+            let second = vars.get(1).expect("v1").0;
+            let s1: crate::slot::Var = second.into();
+            state
+                .primal_mut()
+                .set(
+                    s1,
+                    (vals.get(1).copied().unwrap_or(0.0)
+                        - ((lo_bound.abs() + hi_bound.abs() + 100) as f64))
+                        / scaling.column_factor(s1),
+                )
+                .unwrap();
+            assert_eq!(
+                vertex::Vertex::new()
+                    .check(&model, &scaling, &state)
+                    .unwrap(),
+                vertex::Fit::Outside,
+                "width={width}"
+            );
+        }
     }
 }

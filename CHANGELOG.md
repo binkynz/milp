@@ -15,6 +15,9 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Changed
 
+- **Compact integer/point exact vertex verification and balanced rational objective evaluation (`milp-simplex`, `milp-mip`):**
+  - Replaced dense 96-byte `Wide` interval vectors in `milp_simplex::bound::vertex::Vertex::check` with compact L1-friendly column tags (`Zero`, `Int`, `Point`, `Range`) and checked `i128` whole-unit activity/fit paths matching the full 384-bit interval check.
+  - Updated `heur::verify::evaluate_level_objective_exact` with zero-skipping, `i128` integer and common-denominator fast paths, and balanced pairwise `BigRational` reduction over remaining arbitrary-precision terms.
 - **Per-row exact rational verification and warm strict integral-node polish (`milp-mip`):**
   - Replaced global whole-vector LCM denominator scaling in `lp_bridge::verify::verify_exact_rational_candidate` with per-row local denominators (`i128` fast path over row nonzeros with per-row `BigInt` fallback), preventing cross-row denominator explosion on scaled rational completions.
   - Added in-place warm strict tolerance polish (`LpSession::solve_warm_strict` in `lp_bridge::session_warm`) inside `complete_on_working_lp_with_cutoff` and on rejected integral nodes in `branch::worker::handle_optimal_node`, settling borderline relaxed solutions warmly without falling through to repeated cold completion LPs.
