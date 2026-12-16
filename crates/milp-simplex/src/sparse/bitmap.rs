@@ -246,6 +246,32 @@ impl HierBitmap {
         !held
     }
 
+    pub(crate) fn clear(&mut self) {
+        if self.min_summary <= self.max_summary {
+            let start = self.min_summary;
+            let end = self.max_summary.saturating_add(1).min(self.summary.len());
+            if let Some(summary_slice) = self.summary.get_mut(start..end) {
+                for (offset, s_slot) in summary_slice.iter_mut().enumerate() {
+                    let mut sm = *s_slot;
+                    if sm == 0 {
+                        continue;
+                    }
+                    *s_slot = 0;
+                    let s_base = (start + offset) << 6;
+                    while sm != 0 {
+                        let sw_bit = sm.trailing_zeros() as usize;
+                        sm &= sm - 1;
+                        if let Some(w_slot) = self.words.get_mut(s_base + sw_bit) {
+                            *w_slot = 0;
+                        }
+                    }
+                }
+            }
+        }
+        self.min_summary = usize::MAX;
+        self.max_summary = 0;
+    }
+
     pub(crate) fn drain(&mut self, direction: reach::Direction, mut each: impl FnMut(u32)) {
         if self.min_summary > self.max_summary {
             return;

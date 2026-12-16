@@ -15,6 +15,10 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Changed
 
+- **Exact shift constructors, extended integer/one-sided vertex bounds checks, and flat-queue `Upper` walks (`milp-exact`, `milp-simplex`):**
+  - Added direct 384-bit shift constructors `Wide::from_i128_shl128` and `Wide::from_u64_shl_signed` in `milp-exact::wide`.
+  - Extended `milp_simplex::bound::vertex::Vertex` exact `i128` fast paths (`fits_whole`, `near_sides`) to exponents `0..=125` and one-sided bounds, kept `ColTag::Int` terms accumulated in `i128` across mixed rows using direct slice iteration, and specialized `Evaluation::narrow_reduced_cost` to skip zero multipliers and `+1`/`-1` coefficients.
+  - Added `HierBitmap::clear` to reuse allocation across LU refactorisations and specialized `Upper::ftran`/`btran` `Route::Walk` flat-queue loops with bitwise zero checks and bounds-aligned slices.
 - **Compact integer/point exact vertex verification and balanced rational objective evaluation (`milp-simplex`, `milp-mip`):**
   - Replaced dense 96-byte `Wide` interval vectors in `milp_simplex::bound::vertex::Vertex::check` with compact L1-friendly column tags (`Zero`, `Int`, `Point`, `Range`) and checked `i128` whole-unit activity/fit paths matching the full 384-bit interval check.
   - Updated `heur::verify::evaluate_level_objective_exact` with zero-skipping, `i128` integer and common-denominator fast paths, and balanced pairwise `BigRational` reduction over remaining arbitrary-precision terms.

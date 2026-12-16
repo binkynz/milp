@@ -216,42 +216,89 @@ impl Upper {
                     queue.insert_backward(rank)?;
                 }
                 let y_values = y.values_mut();
+                let limit = y_values.len().min(order_ranks.len());
+                let y_bounded = y_values.get_mut(..limit).ok_or(missing)?;
+                let ranks_bounded = order_ranks.get(..limit).ok_or(missing)?;
                 let (x_values, x_index) = x.listed_parts_mut();
-                while let Some(rank) = queue.pop_backward() {
-                    let Some(pivot) = self.order.at(rank) else {
-                        return Err(missing);
-                    };
-                    let Some(y_slot) = y_values.get_mut(pivot.row.slot()) else {
-                        return Err(missing);
-                    };
-                    let value = *y_slot;
-                    if value.to_bits() != 0 {
-                        *y_slot = 0.0;
+                if queue.is_flat() {
+                    while let Some(rank) = queue.pop_backward_flat() {
+                        let Some(pivot) = self.order.at(rank) else {
+                            return Err(missing);
+                        };
+                        let Some(y_slot) = y_bounded.get_mut(pivot.row.slot()) else {
+                            return Err(missing);
+                        };
+                        let value = *y_slot;
+                        if value.to_bits() != 0 {
+                            *y_slot = 0.0;
+                        }
+                        if value.abs() < policy::ZERO {
+                            touched += 1;
+                            continue;
+                        }
+                        let solved = value / pivot.diagonal;
+                        if solved.abs() >= policy::ZERO || solved.is_nan() {
+                            *x_values.get_mut(pivot.position.slot()).ok_or(missing)? = solved;
+                            x_index.push(pivot.position);
+                        }
+                        let neg_solved = -solved;
+                        let Some((rows, values)) = self.entries.column(pivot.position) else {
+                            return Err(missing);
+                        };
+                        touched += 1 + rows.len() as u64;
+                        for (&above, &entry) in rows.iter().zip(values) {
+                            let above_slot = above.slot();
+                            if let Some(dst) = y_bounded.get_mut(above_slot) {
+                                let prev = *dst;
+                                let next = prev + entry * neg_solved;
+                                *dst = next;
+                                if (prev.to_bits() << 1) == 0
+                                    && (next.to_bits() << 1) != 0
+                                    && let Some(&above_rank) = ranks_bounded.get(above_slot)
+                                {
+                                    queue.insert_backward_flat(above_rank)?;
+                                }
+                            }
+                        }
                     }
-                    if value.abs() < policy::ZERO {
-                        touched += 1;
-                        continue;
-                    }
-                    let solved = value / pivot.diagonal;
-                    if solved.abs() >= policy::ZERO || solved.is_nan() {
-                        *x_values.get_mut(pivot.position.slot()).ok_or(missing)? = solved;
-                        x_index.push(pivot.position);
-                    }
-                    let neg_solved = -solved;
-                    let Some((rows, values)) = self.entries.column(pivot.position) else {
-                        return Err(missing);
-                    };
-                    touched += 1 + rows.len() as u64;
-                    for (&above, &entry) in rows.iter().zip(values) {
-                        let above_slot = above.slot();
-                        if let Some(dst) = y_values.get_mut(above_slot) {
-                            let was_zero = *dst == 0.0;
-                            *dst += entry * neg_solved;
-                            if was_zero
-                                && *dst != 0.0
-                                && let Some(&above_rank) = order_ranks.get(above_slot)
-                            {
-                                queue.insert_backward(above_rank)?;
+                } else {
+                    while let Some(rank) = queue.pop_backward() {
+                        let Some(pivot) = self.order.at(rank) else {
+                            return Err(missing);
+                        };
+                        let Some(y_slot) = y_bounded.get_mut(pivot.row.slot()) else {
+                            return Err(missing);
+                        };
+                        let value = *y_slot;
+                        if value.to_bits() != 0 {
+                            *y_slot = 0.0;
+                        }
+                        if value.abs() < policy::ZERO {
+                            touched += 1;
+                            continue;
+                        }
+                        let solved = value / pivot.diagonal;
+                        if solved.abs() >= policy::ZERO || solved.is_nan() {
+                            *x_values.get_mut(pivot.position.slot()).ok_or(missing)? = solved;
+                            x_index.push(pivot.position);
+                        }
+                        let neg_solved = -solved;
+                        let Some((rows, values)) = self.entries.column(pivot.position) else {
+                            return Err(missing);
+                        };
+                        touched += 1 + rows.len() as u64;
+                        for (&above, &entry) in rows.iter().zip(values) {
+                            let above_slot = above.slot();
+                            if let Some(dst) = y_bounded.get_mut(above_slot) {
+                                let prev = *dst;
+                                let next = prev + entry * neg_solved;
+                                *dst = next;
+                                if (prev.to_bits() << 1) == 0
+                                    && (next.to_bits() << 1) != 0
+                                    && let Some(&above_rank) = ranks_bounded.get(above_slot)
+                                {
+                                    queue.insert_backward(above_rank)?;
+                                }
                             }
                         }
                     }
@@ -402,42 +449,89 @@ impl Upper {
                     queue.insert_forward(rank)?;
                 }
                 let w_values = w.values_mut();
+                let limit = w_values.len().min(by_pos.len());
+                let w_bounded = w_values.get_mut(..limit).ok_or(missing)?;
+                let pos_bounded = by_pos.get(..limit).ok_or(missing)?;
                 let (z_values, z_member, z_index) = z.sparse_parts_mut();
-                while let Some(rank) = queue.pop_forward() {
-                    let Some(pivot) = self.order.at(rank) else {
-                        return Err(missing);
-                    };
-                    let Some(w_slot) = w_values.get_mut(pivot.position.slot()) else {
-                        return Err(missing);
-                    };
-                    let value = *w_slot;
-                    if value.to_bits() != 0 {
-                        *w_slot = 0.0;
+                if queue.is_flat() {
+                    while let Some(rank) = queue.pop_forward_flat() {
+                        let Some(pivot) = self.order.at(rank) else {
+                            return Err(missing);
+                        };
+                        let Some(w_slot) = w_bounded.get_mut(pivot.position.slot()) else {
+                            return Err(missing);
+                        };
+                        let value = *w_slot;
+                        if value.to_bits() != 0 {
+                            *w_slot = 0.0;
+                        }
+                        if value.abs() < policy::ZERO {
+                            touched += 1;
+                            continue;
+                        }
+                        let solved = value / pivot.diagonal;
+                        let row_slot = pivot.row.slot();
+                        *z_values.get_mut(row_slot).ok_or(missing)? = solved;
+                        z_member.insert(u32::try_from(row_slot).unwrap_or(u32::MAX));
+                        z_index.push(pivot.row);
+                        let neg_solved = -solved;
+                        let Some((positions, values)) = self.entries.row(pivot.row) else {
+                            return Err(missing);
+                        };
+                        touched += 1 + positions.len() as u64;
+                        for (&after, &entry) in positions.iter().zip(values) {
+                            let after_slot = after.slot();
+                            if let Some(dst) = w_bounded.get_mut(after_slot) {
+                                let prev = *dst;
+                                let next = prev + entry * neg_solved;
+                                *dst = next;
+                                if (prev.to_bits() << 1) == 0
+                                    && (next.to_bits() << 1) != 0
+                                    && let Some(&(_, after_rank)) = pos_bounded.get(after_slot)
+                                {
+                                    queue.insert_forward_flat(after_rank)?;
+                                }
+                            }
+                        }
                     }
-                    if value.abs() < policy::ZERO {
-                        touched += 1;
-                        continue;
-                    }
-                    let solved = value / pivot.diagonal;
-                    let row_slot = pivot.row.slot();
-                    *z_values.get_mut(row_slot).ok_or(missing)? = solved;
-                    z_member.insert(u32::try_from(row_slot).unwrap_or(u32::MAX));
-                    z_index.push(pivot.row);
-                    let neg_solved = -solved;
-                    let Some((positions, values)) = self.entries.row(pivot.row) else {
-                        return Err(missing);
-                    };
-                    touched += 1 + positions.len() as u64;
-                    for (&after, &entry) in positions.iter().zip(values) {
-                        let after_slot = after.slot();
-                        if let Some(dst) = w_values.get_mut(after_slot) {
-                            let was_zero = *dst == 0.0;
-                            *dst += entry * neg_solved;
-                            if was_zero
-                                && *dst != 0.0
-                                && let Some(&(_, after_rank)) = by_pos.get(after_slot)
-                            {
-                                queue.insert_forward(after_rank)?;
+                } else {
+                    while let Some(rank) = queue.pop_forward() {
+                        let Some(pivot) = self.order.at(rank) else {
+                            return Err(missing);
+                        };
+                        let Some(w_slot) = w_bounded.get_mut(pivot.position.slot()) else {
+                            return Err(missing);
+                        };
+                        let value = *w_slot;
+                        if value.to_bits() != 0 {
+                            *w_slot = 0.0;
+                        }
+                        if value.abs() < policy::ZERO {
+                            touched += 1;
+                            continue;
+                        }
+                        let solved = value / pivot.diagonal;
+                        let row_slot = pivot.row.slot();
+                        *z_values.get_mut(row_slot).ok_or(missing)? = solved;
+                        z_member.insert(u32::try_from(row_slot).unwrap_or(u32::MAX));
+                        z_index.push(pivot.row);
+                        let neg_solved = -solved;
+                        let Some((positions, values)) = self.entries.row(pivot.row) else {
+                            return Err(missing);
+                        };
+                        touched += 1 + positions.len() as u64;
+                        for (&after, &entry) in positions.iter().zip(values) {
+                            let after_slot = after.slot();
+                            if let Some(dst) = w_bounded.get_mut(after_slot) {
+                                let prev = *dst;
+                                let next = prev + entry * neg_solved;
+                                *dst = next;
+                                if (prev.to_bits() << 1) == 0
+                                    && (next.to_bits() << 1) != 0
+                                    && let Some(&(_, after_rank)) = pos_bounded.get(after_slot)
+                                {
+                                    queue.insert_forward(after_rank)?;
+                                }
                             }
                         }
                     }

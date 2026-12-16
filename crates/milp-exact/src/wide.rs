@@ -37,6 +37,7 @@ impl Wide {
     const BITS: u32 = 384;
 
     /// Converts a signed 128-bit integer to 384 bits by sign extension.
+    #[inline]
     pub fn from_i128(value: i128) -> Wide {
         let fill = if value < 0 { u64::MAX } else { 0 };
         let bits = value as u128;
@@ -46,12 +47,57 @@ impl Wide {
         }
     }
 
+    /// Constructs `value * 2^128` exactly in 384 bits by sign extension.
+    #[inline]
+    pub const fn from_i128_shl128(value: i128) -> Wide {
+        let fill = if value < 0 { u64::MAX } else { 0 };
+        let bits = value as u128;
+
+        Wide {
+            limbs: [0, 0, bits as u64, (bits >> 64) as u64, fill, fill],
+        }
+    }
+
+    /// Constructs `(−1)^negative * magnitude * 2^bits`, returning `None` on signed 384-bit overflow.
+    #[inline]
+    pub fn from_u64_shl_signed(magnitude: u64, bits: u32, negative: bool) -> Option<Wide> {
+        if magnitude == 0 {
+            return Some(Wide::ZERO);
+        }
+        let sig_bits = u64::BITS - magnitude.leading_zeros();
+        let high_bit = bits.saturating_add(sig_bits);
+        if high_bit > Wide::BITS - 1 {
+            // Note: `-2^383` would fit in signed two's complement iff `negative` and exact power of two,
+            // matching `Wide::from_i128(magnitude).checked_shl(bits)` returning `None` first because
+            // `checked_shl` checks signed positive capacity `< 2^383`.
+            return None;
+        }
+        let mut limbs = [0_u64; 6];
+        let w = (bits / 64) as usize;
+        let r = bits % 64;
+        if let Some(slot) = limbs.get_mut(w) {
+            *slot = magnitude << r;
+        }
+        if r != 0
+            && let Some(slot) = limbs.get_mut(w + 1)
+        {
+            *slot = magnitude >> (64 - r);
+        }
+        let value = Wide { limbs };
+        if negative {
+            value.checked_neg()
+        } else {
+            Some(value)
+        }
+    }
+
     /// Constructs a `Wide` from raw little-endian two's-complement 64-bit limbs.
     pub fn from_limbs(limbs: [u64; 6]) -> Wide {
         Wide { limbs }
     }
 
     /// Returns `true` if `self < 0`.
+    #[inline]
     pub fn is_negative(self) -> bool {
         self.limbs[5] >> 63 == 1
     }
@@ -77,6 +123,7 @@ impl Wide {
 
     /// Splits `self = whole * 2^128 + fraction` with `0 <= fraction < 2^128`, returning `None` if
     /// `whole` does not fit in `i128`.
+    #[inline]
     pub fn split(self) -> Option<(i128, u128)> {
         let fraction = u128::from(self.limbs[0]) | (u128::from(self.limbs[1]) << 64);
         let whole = (u128::from(self.limbs[2]) | (u128::from(self.limbs[3]) << 64)) as i128;

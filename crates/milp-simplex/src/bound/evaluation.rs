@@ -244,11 +244,13 @@ impl Evaluation {
         let mut reduced = index::Vec::new();
         for (column, &cost) in (0_u32..).zip(self.costs.values()) {
             effort.passed(Evaluation::visited(columns.length(column)?));
-            let entries = columns.line(column)?;
+            let entries = columns.line_slices(column)?;
             reduced.push(
-                match Evaluation::narrow_reduced_cost(cost, unit, entries.clone(), &scaled) {
+                match Evaluation::narrow_reduced_cost(cost, unit, entries, scaled.values()) {
                     Some(value) => wide::Wide::from_i128(value),
-                    None => Evaluation::wide_reduced_cost(cost, unit, entries, &scaled)?,
+                    None => {
+                        Evaluation::wide_reduced_cost(cost, unit, columns.line(column)?, &scaled)?
+                    }
                 },
             );
         }
@@ -333,11 +335,16 @@ impl Evaluation {
             }
             let column = u32::try_from(column).ok()?;
             effort.passed(Evaluation::visited(columns.length(column)?));
-            let entries = columns.line(column)?;
+            let entries = columns.line_slices(column)?;
             *reduced =
-                match Evaluation::narrow_reduced_cost(cost, unit, entries.clone(), &self.scaled) {
+                match Evaluation::narrow_reduced_cost(cost, unit, entries, self.scaled.values()) {
                     Some(value) => wide::Wide::from_i128(value),
-                    None => Evaluation::wide_reduced_cost(cost, unit, entries, &self.scaled)?,
+                    None => Evaluation::wide_reduced_cost(
+                        cost,
+                        unit,
+                        columns.line(column)?,
+                        &self.scaled,
+                    )?,
                 };
         }
         Some(())
@@ -385,8 +392,8 @@ impl Evaluation {
             .zip(boxes.values())
         {
             let slot = u32::try_from(column).ok()?;
-            let entries = columns.line(slot)?;
-            match Evaluation::narrow_reduced_cost(cost, unit, entries.clone(), &self.scaled) {
+            let entries = columns.line_slices(slot)?;
+            match Evaluation::narrow_reduced_cost(cost, unit, entries, self.scaled.values()) {
                 Some(value) => {
                     *reduced = wide::Wide::from_i128(value);
                     if steered && Evaluation::unbounded(built, (slot, bounds), value.cmp(&0)) {
@@ -395,7 +402,12 @@ impl Evaluation {
                     Evaluation::add(&mut total, value, bounds)?;
                 }
                 None => {
-                    *reduced = Evaluation::wide_reduced_cost(cost, unit, entries, &self.scaled)?;
+                    *reduced = Evaluation::wide_reduced_cost(
+                        cost,
+                        unit,
+                        columns.line(slot)?,
+                        &self.scaled,
+                    )?;
                     if steered && Evaluation::unbounded(built, (slot, bounds), reduced.signum()) {
                         return Some(Reading::Unbounded);
                     }
@@ -489,14 +501,22 @@ impl Evaluation {
     fn narrow_reduced_cost(
         cost: i64,
         unit: i128,
-        entries: impl Iterator<Item = (slot::Row, i64)>,
-        scaled: &index::Vec<slot::Row, i128>,
+        (rows, coeffs): (&[slot::Row], &[i64]),
+        scaled: &[i128],
     ) -> Option<i128> {
-        i128::from(cost).checked_mul(unit).and_then(|start| {
-            entries.into_iter().try_fold(start, |sum, (row, value)| {
-                sum.checked_sub(wide::Narrow::product(value, *scaled.get(row)?)?)
-            })
-        })
+        let mut sum = i128::from(cost).checked_mul(unit)?;
+        for (&row, &value) in rows.iter().zip(coeffs) {
+            let y = *scaled.get(row.slot())?;
+            if y == 0 {
+                continue;
+            }
+            sum = match value {
+                1 => sum.checked_sub(y)?,
+                -1 => sum.checked_add(y)?,
+                _ => sum.checked_sub(wide::Narrow::product(value, y)?)?,
+            };
+        }
+        Some(sum)
     }
 
     // The same R_j in 384 bits, for a column whose sum leaves i128.

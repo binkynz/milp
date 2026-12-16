@@ -158,7 +158,7 @@ impl Vertex {
         }
 
         for slot in 0..model.rows() {
-            let line = model.by_row().line(slot).ok_or(missing)?;
+            let line = model.by_row().line_slices(slot).ok_or(missing)?;
             let Some(activity) = self.activity(line)? else {
                 return Ok(Fit::Outside);
             };
@@ -184,7 +184,7 @@ impl Vertex {
     // Σ a_ij·x_j rounded down and up; None if it leaves the wide range.
     fn activity(
         &self,
-        line: impl Iterator<Item = (slot::Var, i64)>,
+        (vars, coeffs): (&[slot::Var], &[i64]),
     ) -> Result<Option<RowActivity>, session::InvariantError> {
         let missing = session::InvariantError {
             at: "vertex::activity",
@@ -196,7 +196,7 @@ impl Vertex {
         let mut low = wide::Wide::ZERO;
         let mut high = wide::Wide::ZERO;
 
-        for (var, coefficient) in line {
+        for (&var, &coefficient) in vars.iter().zip(coeffs) {
             let slot = var.slot();
             let Some(&tag) = self.tags.get(slot) else {
                 return Err(missing);
@@ -210,18 +210,14 @@ impl Vertex {
                 ColTag::Zero => continue,
                 ColTag::Int => {
                     let prod = i128::from(raw_val).checked_mul(coeff);
-                    if !has_point
-                        && !has_range
-                        && let Some(p) = prod
+                    if let Some(p) = prod
                         && let Some(next_sum) = int_sum.checked_add(p)
                     {
                         int_sum = next_sum;
                         continue;
                     }
                     if int_sum != 0 {
-                        let Some(flushed) = wide::Wide::from_i128(int_sum).checked_shl(128) else {
-                            return Ok(None);
-                        };
+                        let flushed = wide::Wide::from_i128_shl128(int_sum);
                         let Some(sum) = point_sum.checked_add(flushed) else {
                             return Ok(None);
                         };
@@ -229,11 +225,9 @@ impl Vertex {
                         int_sum = 0;
                     }
                     let term = if let Some(p) = prod {
-                        wide::Wide::from_i128(p).checked_shl(128)
+                        Some(wide::Wide::from_i128_shl128(p))
                     } else {
-                        wide::Wide::from_i128(i128::from(raw_val))
-                            .checked_shl(128)
-                            .and_then(|w| w.checked_mul_i128(coeff))
+                        wide::Wide::from_i128_shl128(i128::from(raw_val)).checked_mul_i128(coeff)
                     };
                     let Some(term_w) = term else {
                         return Ok(None);
@@ -289,10 +283,7 @@ impl Vertex {
 
         let mut total_lo = wide::Wide::ZERO;
         if int_sum != 0 {
-            let Some(flushed) = wide::Wide::from_i128(int_sum).checked_shl(128) else {
-                return Ok(None);
-            };
-            total_lo = flushed;
+            total_lo = wide::Wide::from_i128_shl128(int_sum);
         }
         if has_point {
             let Some(sum) = total_lo.checked_add(point_sum) else {
@@ -317,6 +308,7 @@ impl Vertex {
         })))
     }
 
+    #[inline]
     fn bound_window(
         model: &model::Model,
         state: &state::State,
@@ -355,21 +347,23 @@ impl Vertex {
         })
     }
 
+    #[inline]
     fn fits_interval(
         (lower, upper): (i64, i64),
         sides: BoundSides,
         exponent: i32,
         interval: Interval,
     ) -> Fit {
+        if let Some(fit) = Vertex::near_sides(interval, (lower, upper), sides, exponent) {
+            return fit;
+        }
         if sides == BoundSides::Both {
-            if let Some(fit) = Vertex::near(interval, (lower, upper), exponent) {
-                return fit;
-            }
             return Vertex::far(interval, (lower, upper), exponent);
         }
         Vertex::far_sides(interval, (lower, upper), sides, exponent)
     }
 
+    #[inline]
     fn fits_whole(
         model: &model::Model,
         scaling: &scale::Scaling,
@@ -383,20 +377,34 @@ impl Vertex {
             return Ok(Fit::Within);
         }
         let exponent = policy::VERTEX_EXPONENT + scaling.primal_exponent(var);
-        if Vertex::GRID == 128 && (-128..0).contains(&exponent) {
-            let low_ok = !matches!(sides, BoundSides::Both | BoundSides::LowerOnly)
-                || whole >= i128::from(lower);
-            let high_ok = !matches!(sides, BoundSides::Both | BoundSides::UpperOnly)
-                || whole <= i128::from(upper);
-            return Ok(if low_ok && high_ok {
-                Fit::Within
-            } else {
-                Fit::Outside
-            });
+        if Vertex::GRID == 128 {
+            if (-128..0).contains(&exponent) {
+                let low_ok = !matches!(sides, BoundSides::Both | BoundSides::LowerOnly)
+                    || whole >= i128::from(lower);
+                let high_ok = !matches!(sides, BoundSides::Both | BoundSides::UpperOnly)
+                    || whole <= i128::from(upper);
+                return Ok(if low_ok && high_ok {
+                    Fit::Within
+                } else {
+                    Fit::Outside
+                });
+            }
+            if (0..=125).contains(&exponent)
+                && let Ok(shift) = u32::try_from(exponent)
+            {
+                let tol = 1_i128 << shift;
+                let low_ok = !matches!(sides, BoundSides::Both | BoundSides::LowerOnly)
+                    || whole >= i128::from(lower) - tol;
+                let high_ok = !matches!(sides, BoundSides::Both | BoundSides::UpperOnly)
+                    || whole <= i128::from(upper) + tol;
+                return Ok(if low_ok && high_ok {
+                    Fit::Within
+                } else {
+                    Fit::Outside
+                });
+            }
         }
-        let Some(w) = wide::Wide::from_i128(whole).checked_shl(128) else {
-            return Ok(Fit::Outside);
-        };
+        let w = wide::Wide::from_i128_shl128(whole);
         Ok(Vertex::fits_interval(
             (lower, upper),
             sides,
@@ -409,6 +417,7 @@ impl Vertex {
     // bound a nonbasic rests at, which lies in its box. Basic variables with an active
     // `SideRole::Steering` stand-in (and doubly-steered free nonbasics held at interior zero)
     // have no true model bound on that side.
+    #[inline]
     fn fits(
         model: &model::Model,
         scaling: &scale::Scaling,
@@ -462,25 +471,58 @@ impl Vertex {
         Fit::Within
     }
 
-    // The fit read on whole parts and fractions in i128, where the tolerance is finer than a unit
-    // and both ends' whole parts fit, as it is on nearly every variable: the same comparison as
-    // `far`'s, without building the ends on the grid. On the 2^-128 grid the ends are
-    // (lower − 1)·2^128 + (2^128 − 2^shift) and upper·2^128 + 2^shift, and a value split into its
-    // whole part and fraction compares with them as the pair does, in order.
-    fn near(interval: Interval, (lower, upper): (i64, i64), exponent: i32) -> Option<Fit> {
-        if Vertex::GRID != 128 {
+    // The fit read on whole parts and fractions in i128, where both ends' whole parts fit and
+    // the tolerance lies within `[-128, 125]`: the exact same comparison as `far` / `far_sides`,
+    // without building the grid endpoints in 384 bits.
+    #[inline]
+    fn near_sides(
+        interval: Interval,
+        (lower, upper): (i64, i64),
+        sides: BoundSides,
+        exponent: i32,
+    ) -> Option<Fit> {
+        if Vertex::GRID != 128 || sides == BoundSides::None {
             return None;
         }
-        let shift = u32::try_from(Vertex::GRID.checked_add(exponent)?).ok()?;
-        let step = 1_u128.checked_shl(shift)?;
-        let (low, high) = (interval.lower.split()?, interval.upper.split()?);
-
-        let floor = (i128::from(lower) - 1, 0_u128.wrapping_sub(step));
-        let ceiling = (i128::from(upper), step);
-        Some(match low >= floor && high <= ceiling {
-            true => Fit::Within,
-            false => Fit::Outside,
-        })
+        let check_low = matches!(sides, BoundSides::Both | BoundSides::LowerOnly);
+        let check_high = matches!(sides, BoundSides::Both | BoundSides::UpperOnly);
+        let low = interval.lower.split()?;
+        let high = interval.upper.split()?;
+        if (-128..0).contains(&exponent) {
+            let shift = u32::try_from(Vertex::GRID.checked_add(exponent)?).ok()?;
+            let step = 1_u128.checked_shl(shift)?;
+            let low_ok = !check_low || {
+                let floor = (i128::from(lower) - 1, 0_u128.wrapping_sub(step));
+                low >= floor
+            };
+            let high_ok = !check_high || {
+                let ceiling = (i128::from(upper), step);
+                high <= ceiling
+            };
+            return Some(if low_ok && high_ok {
+                Fit::Within
+            } else {
+                Fit::Outside
+            });
+        }
+        if (0..=125).contains(&exponent) {
+            let shift = u32::try_from(exponent).ok()?;
+            let tol = 1_i128 << shift;
+            let low_ok = !check_low || {
+                let floor = (i128::from(lower) - tol, 0_u128);
+                low >= floor
+            };
+            let high_ok = !check_high || {
+                let ceiling = (i128::from(upper) + tol, 0_u128);
+                high <= ceiling
+            };
+            return Some(if low_ok && high_ok {
+                Fit::Within
+            } else {
+                Fit::Outside
+            });
+        }
+        None
     }
 
     // The fit with both ends built on the grid.
@@ -525,20 +567,22 @@ impl Vertex {
             0 => (fraction, -1074),
             _ => (fraction | (1 << 52), biased - 1075),
         };
-        let magnitude = wide::Wide::from_i128(i128::from(mantissa));
-        let signed = if value.is_sign_negative() {
-            magnitude.checked_neg()?
-        } else {
-            magnitude
-        };
-
         let shift = exponent.checked_add(Vertex::GRID)?;
+        let negative = value.is_sign_negative();
         match u32::try_from(shift) {
-            Ok(left) => signed.checked_shl(left).map(|exact| Interval {
-                lower: exact,
-                upper: exact,
-            }),
+            Ok(left) => {
+                wide::Wide::from_u64_shl_signed(mantissa, left, negative).map(|exact| Interval {
+                    lower: exact,
+                    upper: exact,
+                })
+            }
             Err(_) => {
+                let magnitude = wide::Wide::from_i128(i128::from(mantissa));
+                let signed = if negative {
+                    magnitude.checked_neg()?
+                } else {
+                    magnitude
+                };
                 let right = shift.unsigned_abs();
                 let lower = signed.floor_shr(right);
                 let upper = signed.checked_neg()?.floor_shr(right).checked_neg()?;
@@ -694,7 +738,12 @@ mod tests {
                 upper: high,
             };
             let far = vertex::Vertex::far(interval, (lower, upper), exponent);
-            if let Some(fit) = vertex::Vertex::near(interval, (lower, upper), exponent) {
+            if let Some(fit) = vertex::Vertex::near_sides(
+                interval,
+                (lower, upper),
+                super::BoundSides::Both,
+                exponent,
+            ) {
                 assert_eq!(fit, far, "{lower} {upper} {exponent} {lw} {lf} {hw} {hf}");
                 near += 1;
                 within += usize::from(fit == vertex::Fit::Within);
@@ -940,6 +989,187 @@ mod tests {
                 vertex::Fit::Outside,
                 "width={width}"
             );
+        }
+    }
+
+    #[test]
+    fn near_sides_and_fits_interval_match_far_across_exponents_and_sides() {
+        let exponents = [-129, -128, -64, -1, 0, 1, 16, 63, 125, 126];
+        let side_cases = [
+            super::BoundSides::Both,
+            super::BoundSides::LowerOnly,
+            super::BoundSides::UpperOnly,
+        ];
+        let bound_pairs = [(-10_i64, 10_i64), (i64::MIN, i64::MAX), (0, 0)];
+        let tiny = scale::Scaling::power(-130);
+        let sample_vals = [
+            -10.0 - tiny,
+            -10.0,
+            -10.0 + tiny,
+            -1e18,
+            0.0,
+            10.0 - tiny,
+            10.0,
+            10.0 + tiny,
+            1e18,
+        ];
+        for &(lower, upper) in &bound_pairs {
+            for &exponent in &exponents {
+                for &sides in &side_cases {
+                    for &val in &sample_vals {
+                        let Some(iv) = vertex::Vertex::grid(val) else {
+                            continue;
+                        };
+                        let reference = match sides {
+                            super::BoundSides::Both => {
+                                vertex::Vertex::far(iv, (lower, upper), exponent)
+                            }
+                            super::BoundSides::LowerOnly | super::BoundSides::UpperOnly => {
+                                vertex::Vertex::far_sides(iv, (lower, upper), sides, exponent)
+                            }
+                            super::BoundSides::None => vertex::Fit::Within,
+                        };
+                        if let Some(near) =
+                            vertex::Vertex::near_sides(iv, (lower, upper), sides, exponent)
+                        {
+                            assert_eq!(
+                                near, reference,
+                                "near_sides mismatch: bounds=({lower},{upper}) exp={exponent} sides={sides:?} val={val}"
+                            );
+                        }
+                        assert_eq!(
+                            vertex::Vertex::fits_interval((lower, upper), sides, exponent, iv),
+                            reference,
+                            "fits_interval mismatch: bounds=({lower},{upper}) exp={exponent} sides={sides:?} val={val}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn activity_handles_mixed_int_point_range_and_overflow_fallback() {
+        for width in [6_usize, 18] {
+            let mut b = builder::Builder::new();
+            let mut terms = Vec::with_capacity(width);
+            for i in 0..width {
+                let v = b
+                    .steered(
+                        crate::model::column::Bounds::new(-10_000_000, 10_000_000).unwrap(),
+                        crate::model::column::Steering::of(
+                            crate::model::column::SideRole::Steering,
+                            crate::model::column::SideRole::Steering,
+                        ),
+                    )
+                    .unwrap();
+                let coeff = if i % 3 == 0 && i > 0 {
+                    if (i / 3) % 2 == 1 {
+                        5_000_000_000_i64
+                    } else {
+                        -5_000_000_000_i64
+                    }
+                } else if i % 2 == 0 {
+                    -3
+                } else {
+                    7
+                };
+                terms.push((v, coeff));
+            }
+            let tiny = scale::Scaling::power(-140);
+            let mut vals = Vec::with_capacity(width);
+            for i in 0..width {
+                let val = match i {
+                    0 => 0.0,
+                    1 => tiny,
+                    2 => -2.25,
+                    _ if i % 3 == 0 => 1_000_000.0,
+                    _ => 11.0,
+                };
+                vals.push(val);
+            }
+            let mut ref_lo = wide::Wide::ZERO;
+            let mut ref_hi = wide::Wide::ZERO;
+            for (&(_, coeff), &v) in terms.iter().zip(vals.iter()) {
+                let iv = vertex::Vertex::grid(v).unwrap();
+                let c = i128::from(coeff);
+                let (from, to) = if c < 0 {
+                    (iv.upper, iv.lower)
+                } else {
+                    (iv.lower, iv.upper)
+                };
+                ref_lo = ref_lo
+                    .checked_add(from.checked_mul_i128(c).unwrap())
+                    .unwrap();
+                ref_hi = ref_hi.checked_add(to.checked_mul_i128(c).unwrap()).unwrap();
+            }
+            let (whole_lo, _) = ref_lo.split().unwrap();
+            let (whole_hi, frac_hi) = ref_hi.split().unwrap();
+            let lo_bound = i64::try_from(whole_lo).unwrap();
+            let hi_bound = i64::try_from(whole_hi + i128::from(frac_hi > 0)).unwrap();
+
+            let row_terms = terms.clone();
+            b.row(
+                fixture::terms(row_terms),
+                fixture::between(lo_bound, hi_bound),
+            )
+            .unwrap();
+            let first = terms.first().expect("t0").0;
+            let (b, _) = b.objective(fixture::terms([(first, 1)])).unwrap();
+            let model = b.build();
+            let scaling = scale::Scaling::new(&model);
+            let mut state = state::State::slack(&model, &scaling);
+            for (&(var, _), &v) in terms.iter().zip(vals.iter()) {
+                let svar: crate::slot::Var = var.into();
+                state
+                    .primal_mut()
+                    .set(svar, v / scaling.column_factor(svar))
+                    .unwrap();
+            }
+            assert_eq!(
+                vertex::Vertex::new()
+                    .check(&model, &scaling, &state)
+                    .unwrap(),
+                vertex::Fit::Within
+            );
+        }
+
+        // Exercise `i128` overflow flushing inside `Vertex::activity` (`ColTag::Int` + fallback).
+        let n_large = 5_000_usize;
+        let v = vertex::Vertex {
+            tags: vec![super::ColTag::Int, super::ColTag::Int, super::ColTag::Point],
+            vals: vec![1_i64 << 52, -(1_i64 << 52), 0],
+            points: vec![
+                wide::Wide::from_i128_shl128(1)
+                    .checked_add(wide::Wide::ONE)
+                    .unwrap(),
+            ],
+            ranges: Vec::new(),
+        };
+        let mut vars = Vec::with_capacity(n_large + 1);
+        let mut coeffs = Vec::with_capacity(n_large + 1);
+        for _ in 0..n_large {
+            vars.push(<crate::slot::Var as crate::index::Key>::from_slot(0));
+            coeffs.push(1_i64 << 62);
+        }
+        for _ in 0..n_large {
+            vars.push(<crate::slot::Var as crate::index::Key>::from_slot(1));
+            coeffs.push(1_i64 << 62);
+        }
+        vars.push(<crate::slot::Var as crate::index::Key>::from_slot(2));
+        coeffs.push(1);
+        let act = v.activity((&vars, &coeffs)).unwrap().unwrap();
+        match act {
+            super::RowActivity::Interval(iv) => {
+                assert_eq!(
+                    iv.lower,
+                    wide::Wide::from_i128_shl128(1)
+                        .checked_add(wide::Wide::ONE)
+                        .unwrap()
+                );
+                assert_eq!(iv.upper, iv.lower);
+            }
+            super::RowActivity::Whole(_) => panic!("expected Interval due to Point term"),
         }
     }
 }

@@ -605,7 +605,7 @@ impl Reach {
         self.bfs.clear();
         self.bfs_head = 0;
         self.found.clear();
-        self.order = bitmap::HierBitmap::default();
+        self.order.clear();
     }
 
     // Every mark cleared, as `reset` leaves them for the rows there are.
@@ -895,6 +895,112 @@ impl Queue {
         self.cursor = 0;
         self.started = false;
         self.last = None;
+    }
+
+    #[inline]
+    pub(crate) fn is_flat(&self) -> bool {
+        self.index == QueueIndex::Flat
+    }
+
+    #[inline]
+    fn set_slot_flat(&mut self, slot: u32) -> Result<(), session::InvariantError> {
+        let misplaced = session::InvariantError {
+            at: "queue::insert",
+        };
+        let w = (slot / Queue::BITS) as usize;
+        if w >= self.active_len {
+            return Err(misplaced);
+        }
+        let word = self.words.get_mut(w).ok_or(misplaced)?;
+        *word |= 1_u64 << (slot % Queue::BITS);
+        if w < self.min_word {
+            self.min_word = w;
+        }
+        if w > self.max_word {
+            self.max_word = w;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn insert_forward_flat(&mut self, slot: u32) -> Result<(), session::InvariantError> {
+        if self.last.is_some_and(|last| slot <= last) {
+            return Err(session::InvariantError {
+                at: "queue::insert",
+            });
+        }
+        self.set_slot_flat(slot)
+    }
+
+    #[inline]
+    pub(crate) fn insert_backward_flat(
+        &mut self,
+        slot: u32,
+    ) -> Result<(), session::InvariantError> {
+        if self.last.is_some_and(|last| slot >= last) {
+            return Err(session::InvariantError {
+                at: "queue::insert",
+            });
+        }
+        self.set_slot_flat(slot)
+    }
+
+    #[inline]
+    pub(crate) fn pop_forward_flat(&mut self) -> Option<u32> {
+        if self.min_word > self.max_word {
+            return None;
+        }
+        if !self.started {
+            self.cursor = self.min_word;
+            self.started = true;
+        }
+        while self.cursor <= self.max_word {
+            let word = self.words.get_mut(self.cursor)?;
+            let bits = *word;
+            if bits == 0 {
+                self.cursor += 1;
+                continue;
+            }
+            let bit = bits.trailing_zeros();
+            *word = bits & (bits - 1);
+            let slot = u32::try_from(self.cursor).ok()?.checked_mul(Queue::BITS)? + bit;
+            self.last = Some(slot);
+            return Some(slot);
+        }
+        self.min_word = usize::MAX;
+        self.max_word = 0;
+        self.started = false;
+        None
+    }
+
+    #[inline]
+    pub(crate) fn pop_backward_flat(&mut self) -> Option<u32> {
+        if self.min_word > self.max_word {
+            return None;
+        }
+        if !self.started {
+            self.cursor = self.max_word;
+            self.started = true;
+        }
+        loop {
+            let word = self.words.get_mut(self.cursor)?;
+            let bits = *word;
+            if bits == 0 {
+                if self.cursor <= self.min_word {
+                    self.min_word = usize::MAX;
+                    self.max_word = 0;
+                    self.started = false;
+                    return None;
+                }
+                self.cursor -= 1;
+                continue;
+            }
+            let bit = Queue::BITS - 1 - bits.leading_zeros();
+            *word = bits & !(1_u64 << bit);
+            let slot = u32::try_from(self.cursor).ok()?.checked_mul(Queue::BITS)? + bit;
+            self.last = Some(slot);
+            return Some(slot);
+        }
     }
 
     #[inline]

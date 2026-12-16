@@ -248,6 +248,63 @@ fn many_small_terms_carry_past_i128() {
 }
 
 #[test]
+fn fast_shift_constructors_match_checked_shl_reference() {
+    let shl128_values = [
+        0_i128,
+        1,
+        -1,
+        7,
+        -7,
+        i128::from(i64::MAX),
+        i128::from(i64::MIN),
+        i128::MAX,
+        i128::MIN,
+        i128::MAX >> 1,
+        i128::MIN >> 1,
+    ];
+    for value in shl128_values {
+        assert_eq!(
+            Some(wide::Wide::from_i128_shl128(value)),
+            wide::Wide::from_i128(value).checked_shl(128),
+            "from_i128_shl128({value})"
+        );
+    }
+
+    let magnitudes = [
+        0_u64,
+        1,
+        2,
+        1_u64 << 52,
+        (1_u64 << 53) - 1,
+        i64::MAX as u64,
+        u64::MAX,
+    ];
+    let shifts = [
+        0_u32, 1, 63, 64, 65, 127, 128, 319, 320, 330, 331, 382, 383, 384,
+    ];
+    for magnitude in magnitudes {
+        for shift in shifts {
+            for negative in [false, true] {
+                let reference = {
+                    let base = wide::Wide::from_i128(i128::from(magnitude));
+                    let signed = if negative {
+                        base.checked_neg()
+                    } else {
+                        Some(base)
+                    };
+                    signed.and_then(|w| w.checked_shl(shift))
+                };
+                assert_eq!(
+                    wide::Wide::from_u64_shl_signed(magnitude, shift, negative),
+                    reference,
+                    "from_u64_shl_signed({magnitude}, {shift}, {negative})"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn the_product_matches_the_checked_multiply_on_the_edges() {
     let values = edges();
     for &a in &values {
