@@ -24,6 +24,7 @@ enum ColTag {
 
 enum RowActivity {
     Whole(i128),
+    Split(i128, u128),
     Interval(Interval),
 }
 
@@ -35,6 +36,11 @@ struct DyadicPoint {
 }
 
 enum ClassifiedGrid {
+    Split {
+        point: DyadicPoint,
+        whole: i128,
+        frac: u128,
+    },
     Exact {
         interval: Interval,
         point: DyadicPoint,
@@ -107,7 +113,7 @@ impl Vertex {
 
     #[inline]
     fn exact_i64(value: f64) -> Option<i64> {
-        if value.is_finite() && value.abs() <= 9_007_199_254_740_992.0 && value.fract() == 0.0 {
+        if value.abs() <= 9_007_199_254_740_992.0 {
             let iv = value as i64;
             if (iv as f64) == value {
                 return Some(iv);
@@ -150,7 +156,13 @@ impl Vertex {
             let var = slot::Var::from_slot(slot);
             let raw_value = *primal_vals.get(slot_u).ok_or(missing)?;
             let col_exp = col_exps.get(slot_u).copied().unwrap_or(0);
-            let value = raw_value * scale::Scaling::power(col_exp);
+            let value = if raw_value == 0.0 {
+                0.0
+            } else if col_exp == 0 {
+                raw_value
+            } else {
+                raw_value * scale::Scaling::power(col_exp)
+            };
             let bounds = *domain_boxes.get(slot_u).ok_or(missing)?;
             let side = *sides.get(slot_u).ok_or(missing)?;
             let (bound_sides, lower, upper) = if !steered {
@@ -193,6 +205,23 @@ impl Vertex {
                     return Ok(Fit::Outside);
                 };
                 match classified {
+                    ClassifiedGrid::Split { point, whole, frac } => {
+                        if bound_sides != BoundSides::None
+                            && Vertex::fits_split(
+                                (lower, upper),
+                                bound_sides,
+                                primal_exp,
+                                whole,
+                                frac,
+                            ) == Fit::Outside
+                        {
+                            return Ok(Fit::Outside);
+                        }
+                        let idx = u32::try_from(self.points.len()).map_err(|_| missing)?;
+                        self.points.push(point);
+                        self.tags.push(ColTag::Point);
+                        self.vals.push(i64::from(idx));
+                    }
                     ClassifiedGrid::Exact { interval, point } => {
                         if bound_sides != BoundSides::None
                             && Vertex::fits_interval(
@@ -261,6 +290,9 @@ impl Vertex {
                 RowActivity::Whole(whole) => {
                     Vertex::fits_whole_direct(bound_sides, lower, upper, primal_exp, whole)
                 }
+                RowActivity::Split(whole, frac) => {
+                    Vertex::fits_split((lower, upper), bound_sides, primal_exp, whole, frac)
+                }
                 RowActivity::Interval(interval) => {
                     Vertex::fits_interval((lower, upper), bound_sides, primal_exp, interval)
                 }
@@ -280,8 +312,9 @@ impl Vertex {
         let missing = session::InvariantError {
             at: "vertex::activity",
         };
-        let mut int_sum = 0_i128;
-        let mut has_point = false;
+        let mut whole = 0_i128;
+        let mut frac = 0_u128;
+        let mut has_wide = false;
         let mut point_sum = wide::Wide::ZERO;
         let mut has_range = false;
         let mut low = wide::Wide::ZERO;
@@ -306,18 +339,19 @@ impl Vertex {
                 ColTag::Int => {
                     let prod = i128::from(raw_val).checked_mul(coeff);
                     if let Some(p) = prod
-                        && let Some(next_sum) = int_sum.checked_add(p)
+                        && let Some(next_whole) = whole.checked_add(p)
                     {
-                        int_sum = next_sum;
+                        whole = next_whole;
                         continue;
                     }
-                    if int_sum != 0 {
-                        let flushed = wide::Wide::from_i128_shl128(int_sum);
+                    if whole != 0 || frac != 0 {
+                        let flushed = wide::Wide::from_split(whole, frac);
                         let Some(sum) = point_sum.checked_add(flushed) else {
                             return Ok(None);
                         };
                         point_sum = sum;
-                        int_sum = 0;
+                        whole = 0;
+                        frac = 0;
                     }
                     let term = if let Some(p) = prod {
                         Some(wide::Wide::from_i128_shl128(p))
@@ -331,7 +365,7 @@ impl Vertex {
                         return Ok(None);
                     };
                     point_sum = next_pt;
-                    has_point = true;
+                    has_wide = true;
                 }
                 ColTag::Point => {
                     let pt = usize::try_from(raw_val)
@@ -341,13 +375,54 @@ impl Vertex {
                         .ok_or(missing)?;
                     let mag = u128::from(pt.mantissa) * u128::from(coefficient.unsigned_abs());
                     let neg = pt.negative != (coefficient < 0);
+                    if pt.shift < 128 {
+                        let shift = u32::from(pt.shift);
+                        let f_add = mag << shift;
+                        let w_add = if shift == 0 {
+                            0_u128
+                        } else {
+                            mag >> (128 - shift)
+                        };
+                        if neg {
+                            let (nf, borrow) = frac.overflowing_sub(f_add);
+                            if let Some(w_tot) = w_add
+                                .checked_add(u128::from(borrow))
+                                .and_then(|w| i128::try_from(w).ok())
+                                && let Some(nw) = whole.checked_sub(w_tot)
+                            {
+                                whole = nw;
+                                frac = nf;
+                                continue;
+                            }
+                        } else {
+                            let (nf, carry) = frac.overflowing_add(f_add);
+                            if let Some(w_tot) = w_add
+                                .checked_add(u128::from(carry))
+                                .and_then(|w| i128::try_from(w).ok())
+                                && let Some(nw) = whole.checked_add(w_tot)
+                            {
+                                whole = nw;
+                                frac = nf;
+                                continue;
+                            }
+                        }
+                    }
+                    if whole != 0 || frac != 0 {
+                        let flushed = wide::Wide::from_split(whole, frac);
+                        let Some(sum) = point_sum.checked_add(flushed) else {
+                            return Ok(None);
+                        };
+                        point_sum = sum;
+                        whole = 0;
+                        frac = 0;
+                    }
                     let Some(next_pt) =
                         point_sum.checked_add_u128_shl_signed(mag, u32::from(pt.shift), neg)
                     else {
                         return Ok(None);
                     };
                     point_sum = next_pt;
-                    has_point = true;
+                    has_wide = true;
                 }
                 ColTag::Range => {
                     let interval = usize::try_from(raw_val)
@@ -380,15 +455,19 @@ impl Vertex {
             }
         }
 
-        if !has_point && !has_range {
-            return Ok(Some(RowActivity::Whole(int_sum)));
+        if !has_wide && !has_range {
+            if frac == 0 {
+                return Ok(Some(RowActivity::Whole(whole)));
+            }
+            return Ok(Some(RowActivity::Split(whole, frac)));
         }
 
-        let mut total_lo = wide::Wide::ZERO;
-        if int_sum != 0 {
-            total_lo = wide::Wide::from_i128_shl128(int_sum);
-        }
-        if has_point {
+        let mut total_lo = if whole != 0 || frac != 0 {
+            wide::Wide::from_split(whole, frac)
+        } else {
+            wide::Wide::ZERO
+        };
+        if has_wide {
             let Some(sum) = total_lo.checked_add(point_sum) else {
                 return Ok(None);
             };
@@ -555,10 +634,24 @@ impl Vertex {
         if Vertex::GRID != 128 || sides == BoundSides::None {
             return None;
         }
-        let check_low = matches!(sides, BoundSides::Both | BoundSides::LowerOnly);
-        let check_high = matches!(sides, BoundSides::Both | BoundSides::UpperOnly);
         let low = interval.lower.split()?;
         let high = interval.upper.split()?;
+        Vertex::fits_split_bounds(low, high, (lower, upper), sides, exponent)
+    }
+
+    #[inline]
+    fn fits_split_bounds(
+        low: (i128, u128),
+        high: (i128, u128),
+        (lower, upper): (i64, i64),
+        sides: BoundSides,
+        exponent: i32,
+    ) -> Option<Fit> {
+        if Vertex::GRID != 128 || sides == BoundSides::None {
+            return None;
+        }
+        let check_low = matches!(sides, BoundSides::Both | BoundSides::LowerOnly);
+        let check_high = matches!(sides, BoundSides::Both | BoundSides::UpperOnly);
         if (-128..0).contains(&exponent) {
             let shift = u32::try_from(Vertex::GRID.checked_add(exponent)?).ok()?;
             let step = 1_u128.checked_shl(shift)?;
@@ -596,6 +689,28 @@ impl Vertex {
         None
     }
 
+    #[inline]
+    fn fits_split(
+        bounds: (i64, i64),
+        sides: BoundSides,
+        exponent: i32,
+        whole: i128,
+        frac: u128,
+    ) -> Fit {
+        if sides == BoundSides::None {
+            return Fit::Within;
+        }
+        let point = (whole, frac);
+        if let Some(fit) = Vertex::fits_split_bounds(point, point, bounds, sides, exponent) {
+            return fit;
+        }
+        let w = wide::Wide::from_split(whole, frac);
+        if sides == BoundSides::Both {
+            return Vertex::far(Interval { lower: w, upper: w }, bounds, exponent);
+        }
+        Vertex::far_sides(Interval { lower: w, upper: w }, bounds, sides, exponent)
+    }
+
     // The fit with both ends built on the grid.
     fn far(interval: Interval, (lower, upper): (i64, i64), exponent: i32) -> Fit {
         let ends = Vertex::point(1, exponent).and_then(|tolerance| {
@@ -631,16 +746,14 @@ impl Vertex {
         let fraction = bits & ((1 << 52) - 1);
         // Zero, of either sign, is most of a vertex's values: it is on the grid as it stands.
         if biased == 0 && fraction == 0 {
-            return Some(ClassifiedGrid::Exact {
-                interval: Interval {
-                    lower: wide::Wide::ZERO,
-                    upper: wide::Wide::ZERO,
-                },
+            return Some(ClassifiedGrid::Split {
                 point: DyadicPoint {
                     mantissa: 0,
                     shift: 0,
                     negative: false,
                 },
+                whole: 0,
+                frac: 0,
             });
         }
         let (mantissa, exponent) = match biased {
@@ -650,6 +763,31 @@ impl Vertex {
         let shift = exponent.checked_add(Vertex::GRID)?;
         let negative = value.is_sign_negative();
         match u32::try_from(shift) {
+            Ok(left) if left < 128 => {
+                let mag = u128::from(mantissa);
+                let f = mag << left;
+                let w = if left == 0 {
+                    0_u128
+                } else {
+                    mag >> (128 - left)
+                };
+                let (whole, frac) = if negative {
+                    let (nf, borrow) = 0_u128.overflowing_sub(f);
+                    (-(w as i128) - i128::from(borrow), nf)
+                } else {
+                    (w as i128, f)
+                };
+                let shift_u16 = u16::try_from(left).ok()?;
+                Some(ClassifiedGrid::Split {
+                    point: DyadicPoint {
+                        mantissa,
+                        shift: shift_u16,
+                        negative,
+                    },
+                    whole,
+                    frac,
+                })
+            }
             Ok(left) => {
                 let exact = wide::Wide::from_u64_shl_signed(mantissa, left, negative)?;
                 let shift_u16 = u16::try_from(left).ok()?;
@@ -669,17 +807,21 @@ impl Vertex {
                 let right = shift.unsigned_abs();
                 if right <= mantissa.trailing_zeros() {
                     let shrunk = mantissa >> right;
-                    let exact = wide::Wide::from_u64_shl_signed(shrunk, 0, negative)?;
-                    return Some(ClassifiedGrid::Exact {
-                        interval: Interval {
-                            lower: exact,
-                            upper: exact,
-                        },
+                    let f = u128::from(shrunk);
+                    let (whole, frac) = if negative {
+                        let (nf, borrow) = 0_u128.overflowing_sub(f);
+                        (-i128::from(borrow), nf)
+                    } else {
+                        (0_i128, f)
+                    };
+                    return Some(ClassifiedGrid::Split {
                         point: DyadicPoint {
                             mantissa: shrunk,
                             shift: 0,
                             negative,
                         },
+                        whole,
+                        frac,
                     });
                 }
                 let magnitude = wide::Wide::from_i128(i128::from(mantissa));
@@ -699,6 +841,13 @@ impl Vertex {
     #[cfg(test)]
     fn grid(value: f64) -> Option<Interval> {
         Vertex::grid_classified(value).map(|c| match c {
+            ClassifiedGrid::Split { whole, frac, .. } => {
+                let wide = wide::Wide::from_split(whole, frac);
+                Interval {
+                    lower: wide,
+                    upper: wide,
+                }
+            }
             ClassifiedGrid::Exact { interval, .. } => interval,
             ClassifiedGrid::Range(interval) => interval,
         })
@@ -1278,8 +1427,63 @@ mod tests {
                 assert_eq!(iv.lower, expected_point);
                 assert_eq!(iv.upper, iv.lower);
             }
-            super::RowActivity::Whole(_) => panic!("expected Interval due to Point term"),
+            super::RowActivity::Split(w, f) => {
+                assert_eq!(wide::Wide::from_split(w, f), expected_point);
+            }
+            super::RowActivity::Whole(_) => panic!("expected Interval or Split due to Point term"),
         }
+    }
+
+    #[test]
+    fn exact_i64_and_split_accumulation_match_wide_reference() {
+        let two_53 = 9_007_199_254_740_992.0_f64;
+        assert_eq!(vertex::Vertex::exact_i64(0.0), Some(0));
+        assert_eq!(vertex::Vertex::exact_i64(-0.0), Some(0));
+        assert_eq!(vertex::Vertex::exact_i64(two_53), Some(1_i64 << 53));
+        assert_eq!(vertex::Vertex::exact_i64(-two_53), Some(-(1_i64 << 53)));
+        assert_eq!(vertex::Vertex::exact_i64(1.5), None);
+        assert_eq!(vertex::Vertex::exact_i64(-1.5), None);
+        assert_eq!(vertex::Vertex::exact_i64(f64::NAN), None);
+        assert_eq!(vertex::Vertex::exact_i64(f64::INFINITY), None);
+        assert_eq!(vertex::Vertex::exact_i64(f64::NEG_INFINITY), None);
+
+        // Borrow/carry across `frac` boundary and mixed `Int` + `Point` returning `Split`.
+        let mut v = vertex::Vertex::new();
+        v.tags.push(super::ColTag::Int);
+        v.vals.push(3);
+        for val in [0.75_f64, -1.25_f64, 0.25_f64, scale::Scaling::power(-128)] {
+            match vertex::Vertex::grid_classified(val).unwrap() {
+                super::ClassifiedGrid::Split { point, .. }
+                | super::ClassifiedGrid::Exact { point, .. } => {
+                    let idx = i64::try_from(v.points.len()).unwrap();
+                    v.points.push(point);
+                    v.tags.push(super::ColTag::Point);
+                    v.vals.push(idx);
+                }
+                super::ClassifiedGrid::Range(_) => panic!("expected exact dyadic"),
+            }
+        }
+        let vars: Vec<_> = (0..5_u32)
+            .map(<crate::slot::Var as crate::index::Key>::from_slot)
+            .collect();
+        let coeffs = [2_i64, -3, -2, 5, -7];
+        let act = v.activity((&vars, &coeffs)).unwrap().unwrap();
+        let super::RowActivity::Split(w, f) = act else {
+            panic!("expected Split row activity");
+        };
+        let mut expected = wide::Wide::from_i128_shl128(6);
+        for (&val, &c) in [0.75_f64, -1.25_f64, 0.25_f64, scale::Scaling::power(-128)]
+            .iter()
+            .zip(&coeffs[1..])
+        {
+            let term = vertex::Vertex::grid(val)
+                .unwrap()
+                .lower
+                .checked_mul_i128(i128::from(c))
+                .unwrap();
+            expected = expected.checked_add(term).unwrap();
+        }
+        assert_eq!(wide::Wide::from_split(w, f), expected);
     }
 
     #[test]
@@ -1307,7 +1511,8 @@ mod tests {
                             let iv = vertex::Vertex::grid(val).unwrap();
                             let classified = vertex::Vertex::grid_classified(val).unwrap();
                             match classified {
-                                super::ClassifiedGrid::Exact { point, .. } => {
+                                super::ClassifiedGrid::Split { point, .. }
+                                | super::ClassifiedGrid::Exact { point, .. } => {
                                     let idx = i64::try_from(v.points.len()).unwrap();
                                     v.points.push(point);
                                     v.tags.push(super::ColTag::Point);
@@ -1348,6 +1553,13 @@ mod tests {
                             .map(|act| match act {
                                 super::RowActivity::Whole(w) => {
                                     let wide = wide::Wide::from_i128_shl128(w);
+                                    super::Interval {
+                                        lower: wide,
+                                        upper: wide,
+                                    }
+                                }
+                                super::RowActivity::Split(w, f) => {
+                                    let wide = wide::Wide::from_split(w, f);
                                     super::Interval {
                                         lower: wide,
                                         upper: wide,

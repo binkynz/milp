@@ -98,11 +98,41 @@ fn divide_interval(a: i128, min_rhs: i128, max_rhs: i128) -> (i128, i128) {
     }
 }
 
+#[inline]
 fn floor_div_i128(num: i128, den: i128) -> i128 {
+    if den == 1 {
+        return num;
+    }
+    if den == -1 && num != i128::MIN {
+        return -num;
+    }
+    if let (Ok(n), Ok(d)) = (i64::try_from(num), i64::try_from(den)) {
+        let q = n / d;
+        let r = n % d;
+        if r < 0 {
+            return i128::from(if d > 0 { q - 1 } else { q + 1 });
+        }
+        return i128::from(q);
+    }
     num.div_euclid(den)
 }
 
+#[inline]
 fn ceil_div_i128(num: i128, den: i128) -> i128 {
+    if den == 1 {
+        return num;
+    }
+    if den == -1 && num != i128::MIN {
+        return -num;
+    }
+    if let (Ok(n), Ok(d)) = (i64::try_from(num), i64::try_from(den)) {
+        let q = n / d;
+        let r = n % d;
+        if r > 0 {
+            return i128::from(if d > 0 { q + 1 } else { q - 1 });
+        }
+        return i128::from(q);
+    }
     let q = num.div_euclid(den);
     let r = num.rem_euclid(den);
     if r == 0 {
@@ -454,5 +484,52 @@ mod tests {
         .expect("ok");
         let _ = frame.finish();
         assert!(res.is_some());
+    }
+
+    #[test]
+    fn floor_and_ceil_div_i128_match_euclid_for_both_signs() {
+        let nums = [
+            0_i128,
+            1,
+            -1,
+            6,
+            -6,
+            7,
+            -7,
+            i128::from(i64::MIN),
+            i128::from(i64::MIN) + 1,
+            i128::from(i64::MAX),
+            i128::from(i64::MIN) - 3,
+            i128::from(i64::MAX) + 3,
+        ];
+        let dens = [
+            1_i128,
+            -1,
+            2,
+            -2,
+            3,
+            -3,
+            5,
+            -5,
+            i128::from(i64::MAX),
+            i128::from(i64::MIN),
+            i128::from(i64::MAX) + 7,
+            i128::from(i64::MIN) - 7,
+        ];
+        for &n in &nums {
+            for &d in &dens {
+                let q = n.div_euclid(d);
+                let r = n.rem_euclid(d);
+                let ref_ceil = if r == 0 {
+                    q
+                } else if d > 0 {
+                    q + 1
+                } else {
+                    q - 1
+                };
+                assert_eq!(super::floor_div_i128(n, d), q, "floor {n}/{d}");
+                assert_eq!(super::ceil_div_i128(n, d), ref_ceil, "ceil {n}/{d}");
+            }
+        }
     }
 }

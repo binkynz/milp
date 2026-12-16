@@ -1868,17 +1868,35 @@ fn accept_candidate_bound(lit: trail::Literal, cbox: trail::ColBox) -> bool {
     }
 }
 
+#[inline]
 fn div_floor_i128(num: i128, den: i128) -> Option<i128> {
     if den <= 0 {
         return None;
+    }
+    if den == 1 {
+        return Some(num);
+    }
+    if let (Ok(n), Ok(d)) = (i64::try_from(num), i64::try_from(den)) {
+        let q = n / d;
+        let r = n % d;
+        return Some(i128::from(if r < 0 { q - 1 } else { q }));
     }
 
     Some(num.div_euclid(den))
 }
 
+#[inline]
 fn div_ceil_i128(num: i128, den: i128) -> Option<i128> {
     if den <= 0 {
         return None;
+    }
+    if den == 1 {
+        return Some(num);
+    }
+    if let (Ok(n), Ok(d)) = (i64::try_from(num), i64::try_from(den)) {
+        let q = n / d;
+        let r = n % d;
+        return Some(i128::from(if r > 0 { q + 1 } else { q }));
     }
     let q = num.div_euclid(den);
     let r = num.rem_euclid(den);
@@ -3491,5 +3509,44 @@ mod tests {
         prop.rollback_to(mark_after);
         assert!(!prop.has_pending_work());
         assert!(!prop.is_objective_cutoff_clean(0, &inc, false));
+    }
+
+    #[test]
+    fn div_floor_and_ceil_i128_match_euclid_reference() {
+        let nums = [
+            0_i128,
+            1,
+            -1,
+            6,
+            -6,
+            7,
+            -7,
+            i128::from(i64::MIN),
+            i128::from(i64::MIN) + 1,
+            i128::from(i64::MAX),
+            i128::from(i64::MIN) - 11,
+            i128::from(i64::MAX) + 11,
+        ];
+        for &n in &nums {
+            assert_eq!(super::div_floor_i128(n, 0), None);
+            assert_eq!(super::div_ceil_i128(n, -2), None);
+            for d in [
+                1_i128,
+                2,
+                3,
+                9,
+                i128::from(i64::MAX),
+                i128::from(i64::MAX) + 5,
+            ] {
+                let q = n.div_euclid(d);
+                let c = if n.rem_euclid(d) == 0 {
+                    Some(q)
+                } else {
+                    q.checked_add(1)
+                };
+                assert_eq!(super::div_floor_i128(n, d), Some(q), "floor {n}/{d}");
+                assert_eq!(super::div_ceil_i128(n, d), c, "ceil {n}/{d}");
+            }
+        }
     }
 }

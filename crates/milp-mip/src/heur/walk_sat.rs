@@ -304,6 +304,12 @@ impl WalkRows {
     }
 }
 
+#[derive(Default)]
+struct JumpScratch {
+    events: Vec<(i128, i128, i128)>,
+    candidates: Vec<i128>,
+}
+
 struct JumpScores {
     movable: Vec<bool>,
     movable_count: usize,
@@ -312,6 +318,7 @@ struct JumpScores {
     scores: Vec<i128>,
     good_cols: Vec<usize>,
     good_pos: Vec<Option<usize>>,
+    scratch: JumpScratch,
 }
 
 impl JumpScores {
@@ -368,6 +375,7 @@ impl JumpScores {
             scores: vec![0; ncols],
             good_cols: Vec::new(),
             good_pos: vec![None; ncols],
+            scratch: JumpScratch::default(),
         }
     }
 
@@ -434,7 +442,8 @@ impl JumpScores {
         cur_val: i64,
         cbox: &trail::ColBox,
     ) -> u64 {
-        let (landing, score, work) = compute_best_jump(ctx, slot, cur_val, cbox);
+        let (landing, score, work) =
+            compute_best_jump_with_scratch(ctx, slot, cur_val, cbox, &mut self.scratch);
         self.set_score(slot, landing, score);
 
         work
@@ -449,14 +458,33 @@ struct ScoreView<'a> {
     cutoff: Option<CutoffRow>,
 }
 
-const fn exact_interval_floor(num: i128, pos_den: i128) -> i128 {
-    match num.checked_div_euclid(pos_den) {
-        Some(q) => q,
-        None => 0,
+#[inline]
+fn exact_interval_floor(num: i128, pos_den: i128) -> i128 {
+    if pos_den == 1 {
+        return num;
     }
+    if pos_den > 0
+        && let (Ok(n), Ok(d)) = (i64::try_from(num), i64::try_from(pos_den))
+    {
+        let q = n / d;
+        let r = n % d;
+        return i128::from(if r < 0 { q - 1 } else { q });
+    }
+    num.checked_div_euclid(pos_den).unwrap_or_default()
 }
 
-const fn exact_interval_ceil(num: i128, pos_den: i128) -> i128 {
+#[inline]
+fn exact_interval_ceil(num: i128, pos_den: i128) -> i128 {
+    if pos_den == 1 {
+        return num;
+    }
+    if pos_den > 0
+        && let (Ok(n), Ok(d)) = (i64::try_from(num), i64::try_from(pos_den))
+    {
+        let q = n / d;
+        let r = n % d;
+        return i128::from(if r > 0 { q + 1 } else { q });
+    }
     let floor = exact_interval_floor(num, pos_den);
     match num.checked_rem_euclid(pos_den) {
         Some(0) | None => floor,
@@ -585,11 +613,23 @@ fn linear_row_saving(
 /// sorted piecewise-linear sweep, plus `touches + 1` per candidate on the exact-evaluation
 /// path (indicator/cardinality incidences or skipped rows), which re-prices every candidate
 /// with an `O(touches)` delta evaluation.
+#[cfg(test)]
 fn compute_best_jump(
     ctx: &ScoreView<'_>,
     col: usize,
     cur_val: i64,
     cbox: &trail::ColBox,
+) -> (Option<i128>, i128, u64) {
+    let mut scratch = JumpScratch::default();
+    compute_best_jump_with_scratch(ctx, col, cur_val, cbox, &mut scratch)
+}
+
+fn compute_best_jump_with_scratch(
+    ctx: &ScoreView<'_>,
+    col: usize,
+    cur_val: i64,
+    cbox: &trail::ColBox,
+    scratch: &mut JumpScratch,
 ) -> (Option<i128>, i128, u64) {
     let Some(spec) = ctx.km.columns().get(col) else {
         return (None, 0, 1);
@@ -609,8 +649,10 @@ fn compute_best_jump(
         .saturating_add(u64::from(has_cutoff_term))
         .saturating_mul(3)
         .saturating_add(1);
-    let mut events = Vec::with_capacity(entries.len().saturating_mul(2).saturating_add(2));
-    let mut candidates = Vec::with_capacity(entries.len().saturating_mul(4).saturating_add(6));
+    let events = &mut scratch.events;
+    events.clear();
+    let candidates = &mut scratch.candidates;
+    candidates.clear();
     candidates.extend([least, most, -1, 1, -i128::from(cur_val)]);
 
     let mut cur_viol_sum = 0_i128;
@@ -618,8 +660,8 @@ fn compute_best_jump(
     let mut accum = SweepAccum {
         start: 0,
         slope: 0,
-        events: &mut events,
-        candidates: &mut candidates,
+        events,
+        candidates,
     };
 
     for entry in entries {
@@ -693,7 +735,7 @@ fn compute_best_jump(
             .saturating_mul(column_touches(ctx.km, col).saturating_add(1));
         let work = sweep_work.saturating_add(exact_work);
         let mut best: Option<(i128, i128)> = None;
-        for &s in &candidates {
+        for &s in candidates.iter() {
             let Some(s_i64) = i64::try_from(s).ok() else {
                 continue;
             };
@@ -731,7 +773,7 @@ fn compute_best_jump(
     let mut next_idx = 0_usize;
     let mut best: Option<(i128, i128)> = None;
 
-    for &shift in &candidates {
+    for &shift in candidates.iter() {
         while let Some(&(at, d_start, d_slope)) = events.get(next_idx) {
             if at > shift {
                 break;
@@ -6289,6 +6331,51 @@ mod tests {
             work.add_failed_guard(u64::MAX);
             work.add_moves(u64::MAX);
             assert!(work.guard_affordable(), "saturates without wrapping");
+        }
+    }
+
+    #[test]
+    fn exact_interval_floor_and_ceil_match_euclid_reference() {
+        let nums = [
+            0_i128,
+            1,
+            -1,
+            2,
+            -2,
+            7,
+            -7,
+            17,
+            -17,
+            i128::from(i64::MIN),
+            i128::from(i64::MIN) + 1,
+            i128::from(i64::MAX),
+            i128::from(i64::MIN) - 5,
+            i128::from(i64::MAX) + 5,
+        ];
+        let dens = [
+            1_i128,
+            2,
+            3,
+            5,
+            16,
+            i128::from(i64::MAX),
+            i128::from(i64::MAX) + 7,
+        ];
+        for &n in &nums {
+            for &d in &dens {
+                let ref_floor = n.div_euclid(d);
+                let ref_ceil = if n.rem_euclid(d) == 0 {
+                    ref_floor
+                } else {
+                    ref_floor + 1
+                };
+                assert_eq!(
+                    super::exact_interval_floor(n, d),
+                    ref_floor,
+                    "floor {n}/{d}"
+                );
+                assert_eq!(super::exact_interval_ceil(n, d), ref_ceil, "ceil {n}/{d}");
+            }
         }
     }
 }

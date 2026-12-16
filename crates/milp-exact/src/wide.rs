@@ -58,6 +58,24 @@ impl Wide {
         }
     }
 
+    /// Constructs `whole * 2^128 + fraction` exactly in 384 bits.
+    #[inline]
+    pub const fn from_split(whole: i128, fraction: u128) -> Wide {
+        let fill = if whole < 0 { u64::MAX } else { 0 };
+        let bits = whole as u128;
+
+        Wide {
+            limbs: [
+                fraction as u64,
+                (fraction >> 64) as u64,
+                bits as u64,
+                (bits >> 64) as u64,
+                fill,
+                fill,
+            ],
+        }
+    }
+
     /// Constructs `(−1)^negative * magnitude * 2^bits`, returning `None` on signed 384-bit overflow.
     #[inline]
     pub fn from_u64_shl_signed(magnitude: u64, bits: u32, negative: bool) -> Option<Wide> {

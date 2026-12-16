@@ -15,6 +15,9 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Changed
 
+- **256-bit split vertex accumulation and fast-path exact integer divisions (`milp-exact`, `milp-simplex`, `milp-mip`):**
+  - Added `Wide::from_split` in `milp_exact::wide` and extended `milp_simplex::bound::vertex::Vertex` with direct `(whole: i128, frac: u128)` column classification and 256-bit activity accumulation for `shift < 128` dyadic coordinates, `trunc`-free `exact_i64` classification, and zero-value scaling short-circuits.
+  - Added `i64` / unit-denominator Euclidean division fast paths with checked `i128` fallbacks in `milp_mip::heur::walk_sat`, `milp_mip::heur::interval_sweep`, and `milp_mip::kernel::propagation`, reused `JumpScratch` buffers across `JumpScores::reland`, and specialized `IncrementalRows::{delta_weighted_violation, update_column}` in `milp_mip::heur::row_eval` with hoisted slices and unchanged-row short circuits.
 - **Single-lookup branch candidate scoring and slice-hoisted simplex optimality/bound verification (`milp-simplex`, `milp-mip`):**
   - Precomputed global directional pseudocost priors once per node and pre-fetched `PseudocostTable` / `SteeringTable` column records once per candidate in `milp_mip::branch::select` (`pseudocost::{resolved_global_priors, estimate_with_entries, score_from_gains_with_col}`), eliminating redundant per-candidate `BTreeMap` lookups and `u128` global-mean divisions.
   - Added slice accessors on `Domain` and `Scaling` (`Domain::boxes_slice`, `Scaling::{column_exponents_slice, row_exponents_slice, row_raw_exponents_slice}`) and specialized `Vertex::check`, `Unscaled` (`Finding::of`), `Evaluation`, and `Multipliers::round` with hoisted slice reads, early non-violated sign skips, and zero-multiplier/zero-bound short circuits.

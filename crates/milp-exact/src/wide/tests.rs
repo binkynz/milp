@@ -478,3 +478,19 @@ proptest! {
         prop_assert_eq!(wide::Narrow::product(a, small), i128::from(a).checked_mul(small));
     }
 }
+
+#[test]
+fn from_split_round_trips_and_matches_wide_sum() {
+    let wholes = [0_i128, 1, -1, 42, -42, i128::MIN, i128::MAX];
+    let fracs = [0_u128, 1, u128::from(u64::MAX), 1_u128 << 127, u128::MAX];
+    for &w in &wholes {
+        for &f in &fracs {
+            let wide = wide::Wide::from_split(w, f);
+            assert_eq!(wide.split(), Some((w, f)));
+            let expected = wide::Wide::from_i128_shl128(w)
+                .checked_add_u128_shl_signed(f, 0, false)
+                .unwrap();
+            assert_eq!(wide, expected);
+        }
+    }
+}

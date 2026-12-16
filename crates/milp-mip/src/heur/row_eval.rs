@@ -453,12 +453,14 @@ impl IncrementalRows {
             u64::try_from(touches).unwrap_or(1),
         );
 
+        let filter_active = self.mode == RowFilterMode::PureIntegerRows;
+        let active_linear = self.active_linear.as_slice();
         for entry in lin_entries {
             let r = entry.row_slot;
-            if !self.is_linear_active(r) {
+            if filter_active && !active_linear.get(r).copied().unwrap_or(false) {
                 continue;
             }
-            if self.overflowed.get(r).copied().unwrap_or(false) {
+            let viol = if self.overflowed.get(r).copied().unwrap_or(false) {
                 let row_terms = km.linear_terms(r);
                 frame.record(
                     clock::CounterFamily::Polish,
@@ -475,6 +477,10 @@ impl IncrementalRows {
                 if let Some(o) = self.overflowed.get_mut(r) {
                     *o = ovf;
                 }
+                ovf || range_exact_violation_i128(
+                    self.ranges.get(r).copied().unwrap_or((None, None)),
+                    exact,
+                ) > 0
             } else if let Some(d_act) = i128::from(entry.coeff).checked_mul(delta)
                 && let Some(cur) = self.acts.get(r).copied()
                 && let Some(next) = cur.checked_add(d_act)
@@ -482,11 +488,17 @@ impl IncrementalRows {
                 if let Some(a) = self.acts.get_mut(r) {
                     *a = next;
                 }
-            } else if let Some(o) = self.overflowed.get_mut(r) {
-                *o = true;
-            }
+                range_exact_violation_i128(
+                    self.ranges.get(r).copied().unwrap_or((None, None)),
+                    next,
+                ) > 0
+            } else {
+                if let Some(o) = self.overflowed.get_mut(r) {
+                    *o = true;
+                }
+                true
+            };
 
-            let viol = self.linear_row_violation(r) > 0;
             Self::set_violated(
                 &mut self.violated_linear,
                 &mut self.violated_linear_pos,
@@ -619,32 +631,45 @@ impl IncrementalRows {
         let col_id = spec.id;
         let mut net: i128 = 0;
 
+        let filter_active = self.mode == RowFilterMode::PureIntegerRows;
+        let active_linear = self.active_linear.as_slice();
+        let overflowed = self.overflowed.as_slice();
+        let acts = self.acts.as_slice();
+        let ranges = self.ranges.as_slice();
+
         for entry in km.col_linear_entries(col_id) {
             let r = entry.row_slot;
-            if !self.is_linear_active(r) {
+            if filter_active && !active_linear.get(r).copied().unwrap_or(false) {
                 continue;
             }
-            let w = i128::from(lin_weights.get(r).copied().unwrap_or(1));
-            let old_v = self.linear_row_violation(r);
-            let new_v = if self.overflowed.get(r).copied().unwrap_or(true) {
-                1
-            } else if let Some(d_act) = i128::from(entry.coeff).checked_mul(delta)
-                && let Some(new_act) = self
-                    .acts
-                    .get(r)
-                    .copied()
-                    .and_then(|cur| cur.checked_add(d_act))
+            if overflowed.get(r).copied().unwrap_or(true) {
+                continue;
+            }
+            let cur = acts.get(r).copied().unwrap_or(0);
+            let range = ranges.get(r).copied().unwrap_or((None, None));
+            let old_v = range_exact_violation_i128(range, cur);
+            let new_v = if let Some(d_act) = i128::from(entry.coeff).checked_mul(delta)
+                && let Some(new_act) = cur.checked_add(d_act)
             {
-                range_exact_violation_i128(self.linear_range(r), new_act)
+                range_exact_violation_i128(range, new_act)
             } else {
                 1
             };
+            if new_v == old_v {
+                continue;
+            }
             let signed_diff = if new_v >= old_v {
                 i128::try_from(new_v - old_v).unwrap_or(i128::MAX / 4)
             } else {
                 -i128::try_from(old_v - new_v).unwrap_or(i128::MAX / 4)
             };
-            net = net.saturating_add(w.saturating_mul(signed_diff));
+            let w = lin_weights.get(r).copied().unwrap_or(1);
+            let weighted = if w == 1 {
+                signed_diff
+            } else {
+                i128::from(w).saturating_mul(signed_diff)
+            };
+            net = net.saturating_add(weighted);
         }
 
         for &ind_slot in km.literal_indicator_slots(col_id) {
