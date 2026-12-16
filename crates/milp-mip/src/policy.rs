@@ -1014,7 +1014,7 @@ impl Default for CutsPolicy {
             strategy: CutStrategy::Balanced,
             family_bits: 0x0ff,
             root_fixing: Switch::On,
-            root_rounds: BoundCount::const_new(16),
+            root_rounds: BoundCount::const_new(24),
             node_rounds: BoundCount::const_new(1),
             min_ortho_per_mille: PerMille::const_clamped(100),
             tail_off_mode: CutTailOffMode::ScaleAwareRelative,
@@ -1790,7 +1790,7 @@ pub struct CutLoopPolicy {
 impl Default for CutLoopPolicy {
     fn default() -> Self {
         Self {
-            adaptive_root_pass_base: PositiveCount::const_new(16),
+            adaptive_root_pass_base: PositiveCount::const_new(24),
             regime_eq_ratio_per_mille: PerMille::const_clamped(900),
             regime_int_ratio_per_mille: PerMille::const_clamped(300),
             regime_nonfrac_mult: PositiveCount::const_new(1),

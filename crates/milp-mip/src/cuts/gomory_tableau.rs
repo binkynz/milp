@@ -394,6 +394,7 @@ fn find_vub_substitution(
 #[cfg(test)]
 mod tests {
     use milp_core::problem::{builder, constraint, objective};
+    use milp_core::space::{node as space_node, validity};
     use milp_core::{clock, domain};
 
     use crate::cuts::{exact, gomory, gomory_tableau, separate};
@@ -570,5 +571,141 @@ mod tests {
             );
             assert_eq!(shift, Some(exact::Shift::Upper(2)));
         }
+    }
+
+    #[test]
+    fn gomory_derives_cut_for_scaled_bounds_above_2_to_30() {
+        let mut b = builder::Builder::new();
+        // Scaled integerized constraint with RHS = 2 * 10^10 + 1 (> 2^30, < 2^50).
+        let huge_ub = 20_000_000_000_i64;
+        let x0 = b.add_integer(0, huge_ub).expect("x0");
+        let x1 = b.add_integer(0, huge_ub).expect("x1");
+        let rhs = 20_000_000_001_i64;
+        let r0 = b
+            .add_linear_domain(
+                vec![(x0, 2), (x1, 2)],
+                domain::Range::AtMost(rhs),
+                constraint::Origin::Model(constraint::Tag::new(0)),
+            )
+            .expect("r0");
+        b.add_level(
+            objective::Sense::Maximize,
+            [(x0, 1), (x1, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj");
+        let prob = b.build().expect("prob");
+        let st = structure::Structure::new();
+        let col_sides = exact::read_col_bound_sides(&prob);
+        let row_sides = exact::read_row_bound_sides(&prob);
+        let point = [10_000_000_000.5_f64, 0.0_f64];
+        let env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &st),
+            separate::RelaxationState::new(&col_sides, &row_sides, &point),
+            separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
+        );
+        let col_statuses = [
+            Some(basis::BasisStatus::Basic),
+            Some(basis::BasisStatus::Lower),
+        ];
+        let row_statuses = [Some(basis::BasisStatus::Upper)];
+        let cut = gomory::separate_explicit_row(
+            &env,
+            gomory_tableau::TableauVar::Column(x0),
+            &[(gomory_tableau::TableauRowOrigin::Problem(r0), 0.5)],
+            &col_statuses,
+            &row_statuses,
+            &[],
+        )
+        .expect("Gomory cut must handle scaled RHS above 2^30");
+        assert!(cut.efficacy(&point) > 0.0);
+    }
+
+    #[test]
+    fn gomory_extended_precision_fallback_fires_at_root_only() {
+        let mut b = builder::Builder::new();
+        let x0 = b.add_integer(0, 100).expect("x0");
+        let x1 = b.add_integer(0, 100).expect("x1");
+        let y = b.add_integer(0, 100).expect("y");
+        // Row 0 defines 2*x0 + 2*x1 <= 5 (needs multiplier 0.5 on x0, scaled down to 2e-5 relative
+        // to Row 1's 1.0 multiplier). Row 1 has huge coefficients so 1.0*r1 + 2e-5*r0 cancels y
+        // and leaves a clean violated GMI row on x0 when extended precision keeps the 2e-5 term.
+        let r0 = b
+            .add_linear_domain(
+                vec![(x0, 2), (x1, 2), (y, 50_000)],
+                domain::Range::AtMost(5),
+                constraint::Origin::Model(constraint::Tag::new(0)),
+            )
+            .expect("r0");
+        let r1 = b
+            .add_linear_domain(
+                vec![(y, 1)],
+                domain::Range::AtMost(0),
+                constraint::Origin::Model(constraint::Tag::new(1)),
+            )
+            .expect("r1");
+        b.add_level(
+            objective::Sense::Maximize,
+            [(x0, 1), (x1, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj");
+        let prob = b.build().expect("prob");
+        let st = structure::Structure::new();
+        let col_sides = exact::read_col_bound_sides(&prob);
+        let row_sides = exact::read_row_bound_sides(&prob);
+        let point = [2.5_f64, 0.0_f64, 0.0_f64];
+        let col_statuses = [
+            Some(basis::BasisStatus::Basic),
+            Some(basis::BasisStatus::Lower),
+            Some(basis::BasisStatus::Lower),
+        ];
+        let row_statuses = [
+            Some(basis::BasisStatus::Upper),
+            Some(basis::BasisStatus::Upper),
+        ];
+        // Ratio between r0 (2e-5) and r1 (-1.0) is 50_000 > default weight_range (10_000) and
+        // 2e-5 < default min_weight (100 ppm = 1e-4), so the primary tight pass drops r0 (`own_coeff == 0`).
+        let raw_rho = [
+            (gomory_tableau::TableauRowOrigin::Problem(r0), 2e-5),
+            (gomory_tableau::TableauRowOrigin::Problem(r1), -1.0),
+        ];
+
+        let root_env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &st),
+            separate::RelaxationState::new(&col_sides, &row_sides, &point),
+            separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
+        );
+        let root_cut = gomory::separate_explicit_row(
+            &root_env,
+            gomory_tableau::TableauVar::Column(x0),
+            &raw_rho,
+            &col_statuses,
+            &row_statuses,
+            &[],
+        )
+        .expect("global root scope must recover wide-range Gomory cut via extended fallback");
+        assert!(root_cut.efficacy(&point) > 0.0);
+
+        let local_val = validity::Validity::below(space_node::NodeId::new(0, 7));
+        let local_env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &st),
+            separate::RelaxationState::new(&col_sides, &row_sides, &point),
+            separate::SeparationScope::root(local_val, objective::LevelId::new(0)),
+        );
+        let local_cut = gomory::separate_explicit_row(
+            &local_env,
+            gomory_tableau::TableauVar::Column(x0),
+            &raw_rho,
+            &col_statuses,
+            &row_statuses,
+            &[],
+        );
+        assert!(
+            local_cut.is_none(),
+            "local tree-node scope must keep tight conditioning without extended fallback"
+        );
     }
 }

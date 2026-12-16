@@ -711,7 +711,14 @@ impl CutLoopController {
         }
         let base_cuts = u64::from(self.cfg.policy.budget_cuts_cap.get());
         let cuts_scaled = match self.mode {
-            ContextMode::Root => usize::try_from(base_cuts).unwrap_or(64),
+            ContextMode::Root => {
+                // Allow up to ~1.5% (`rows / 64`) of LP rows per root round, floored at
+                // `base_cuts` and capped at `2 * base_cuts` so large LPs tighten smoothly
+                // without bloating small or medium models.
+                let prop = u64::try_from(self.row_count / 64).unwrap_or(u64::MAX);
+                let root_target = prop.clamp(base_cuts, base_cuts.saturating_mul(2));
+                usize::try_from(root_target).unwrap_or(128).max(1)
+            }
             ContextMode::TreeNode { .. } => {
                 let scaled = base_cuts.saturating_mul(self.roi_factor_ppm) / 1_000_000;
                 usize::try_from(scaled).unwrap_or(64).max(1)
@@ -1135,6 +1142,7 @@ impl CutLoopController {
         let dom_lp_share = (self.cumulative_lp_work.saturating_mul(5) / 8).max(TINY_WORK_FLOOR);
         let cut_dominated = self.mode == ContextMode::Root
             && tail_eval.tail_off
+            && !tail_eval.strict_positive_gain
             && self.state.total_work_spent > dom_lp_share;
         if cut_dominated {
             return CutLoopDecision::Stop(self.finish(StopReason::BudgetExhausted));
@@ -1714,7 +1722,7 @@ mod tests {
         );
         let r0 = ctrl.next_round_budget();
         // Round 0 converts `lp_anchor` using the 5/32 Cut-rate ratio plus ROOT_BASE_FLOOR
-        // (100_000 * 5 / 32 + 10_240 = 25_865 WU) and keeps unshrunk root `budget_cuts_cap` (64).
+        // (100_000 * 5 / 32 + 10_240 = 25_865 WU) and keeps `budget_cuts_cap` (64) for 1_000 rows.
         assert_eq!(r0.cuts_remaining, 64);
         assert_eq!(
             r0.work_remaining,
@@ -1906,7 +1914,7 @@ mod tests {
         );
 
         // Real dual-bound progress above `tail_off_rel_ppm` keeps `stagnant_rounds == 0`,
-        // and large-row root rounds keep full `budget_cuts_cap` (64) while scaling LP anchor by 5/32.
+        // and large-row root rounds keep full `budget_cuts_cap` (128) while scaling LP anchor by 5/32.
         let mut large_ctrl = scheduler::CutLoopController::new(
             pol,
             scheduler::ContextMode::Root,
@@ -1916,7 +1924,7 @@ mod tests {
             Some(number::Rational::from(10_000_i64)),
         );
         let large_budget = large_ctrl.next_round_budget();
-        assert_eq!(large_budget.cuts_remaining, 64);
+        assert_eq!(large_budget.cuts_remaining, 128);
         assert_eq!(
             large_budget.work_remaining,
             clock::DetClock::work_units_to_sub_ticks(92_160)
@@ -2497,12 +2505,26 @@ mod tests {
                 "strong bound progress must continue even past 5/8 LP work share on round {step}"
             );
         }
-        // Now cumulative sep_work = 100_000 > 62_500 and bound stalls (`tail_off == true`) -> stops.
+        // Slow strictly-positive bound progress (`tail_off == true && strict_positive_gain == true`)
+        // must NOT stop as `cut_dominated`; once bound gain drops to zero (`140 -> 140`), it stops.
+        let slow_gain = number::Rational::new(140_001_i128, 1_000_i128).expect("slow gain");
+        let dec_slow = dom_ctrl.record_round_with_roi_work(
+            16,
+            64,
+            (dom_sep, dom_sep),
+            Some(&slow_gain),
+            None,
+            false,
+        );
+        assert!(
+            matches!(dec_slow, scheduler::CutLoopDecision::Continue { .. }),
+            "strictly positive bound progress must not trigger cut_dominated stop"
+        );
         let dec_dom = dom_ctrl.record_round_with_roi_work(
             16,
             64,
             (dom_sep, dom_sep),
-            Some(&number::Rational::from(140_i64)),
+            Some(&slow_gain),
             None,
             false,
         );
@@ -2589,6 +2611,48 @@ mod tests {
             w_1999.saturating_sub(w_2001) <= w_1999 / 500,
             "unexpected cliff around 2_000 rows: {w_1999} vs {w_2001}"
         );
+    }
+
+    #[test]
+    fn root_cuts_cap_scales_proportionally_with_row_count_without_changing_tree_nodes() {
+        let pol = policy::CutsPolicy::default();
+        let root_lp = clock::DetClock::work_units_to_sub_ticks(100_000);
+        let ladder = [
+            (40_usize, 64_usize),
+            (1_000, 64),
+            (4_096, 64),
+            (5_120, 80),
+            (6_400, 100),
+            (8_192, 128),
+            (20_000, 128),
+        ];
+        for (rows, expected_root_cuts) in ladder {
+            let root_ctrl = scheduler::CutLoopController::new(
+                pol,
+                scheduler::ContextMode::Root,
+                rows,
+                rows,
+                root_lp,
+                None,
+            );
+            assert_eq!(
+                root_ctrl.next_round_budget().cuts_remaining,
+                expected_root_cuts,
+                "root cuts cap mismatch at rows={rows}"
+            );
+            let node_ctrl = scheduler::CutLoopController::new(
+                pol,
+                scheduler::ContextMode::TreeNode { depth: 4 },
+                rows,
+                rows,
+                root_lp,
+                None,
+            );
+            assert!(
+                node_ctrl.next_round_budget().cuts_remaining <= 64,
+                "tree-node cuts cap must not inherit root proportional scaling at rows={rows}"
+            );
+        }
     }
 
     #[test]

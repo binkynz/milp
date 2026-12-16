@@ -26,7 +26,7 @@ use crate::cuts::{cut, exact, gomory_tableau, separate, settings};
 use crate::kernel::structure;
 use crate::lp_bridge::{basis, session};
 
-const BOUND_MAGNITUDE_LIMIT: i64 = 1 << 30;
+const BOUND_MAGNITUDE_LIMIT: i64 = 1_i64 << 50;
 
 /// Smooth row-count taper for extra Gomory cut support allowance above `max_support`.
 struct SupportBudgetPolicy {
@@ -334,9 +334,6 @@ pub fn separate_session(
         if env.is_cancelled() {
             return separate::SeparationResult::cancelled(cuts, work);
         }
-        if work >= env.control.budget && !cuts.is_empty() {
-            break;
-        }
         if let Some(c) = derive_gmi_cut(&ctx, cand, &raw_rho, bound_sides, &mut work) {
             cuts.push(c);
         }
@@ -433,6 +430,16 @@ fn level_bound_sides(
     )
 }
 
+#[derive(Clone, Copy)]
+struct MultiplierPrecision {
+    max_abs_rho: f64,
+    min_share: f64,
+    weight_range: u64,
+}
+
+const EXTENDED_MIN_SHARE: f64 = 1e-6;
+const EXTENDED_WEIGHT_RANGE: u64 = 1_000_000;
+
 fn derive_gmi_cut(
     ctx: &gomory_tableau::GomoryContext<'_>,
     cand: CandidateRow,
@@ -450,7 +457,57 @@ fn derive_gmi_cut(
         return None;
     }
     let range_inv = 1.0 / (cfg.weight_range.max(1) as f64);
-    let min_share = cfg.min_weight.approximate().min(range_inv);
+    let primary = MultiplierPrecision {
+        max_abs_rho,
+        min_share: cfg.min_weight.approximate().min(range_inv),
+        weight_range: cfg.weight_range,
+    };
+    if let Some(cut) = derive_gmi_cut_with_precision(ctx, cand, raw_rho, bound_sides, primary, work)
+    {
+        return Some(cut);
+    }
+
+    // Only retry with extended multiplier precision at global root scope when the tighter pass
+    // failed and `raw_rho` spans below `primary.min_share` while budget remains. Well-conditioned
+    // rows and local tree-node passes keep the tighter conditioning without burning node budget.
+    let is_root_scope = ctx.env.scope.validity.region() == validity::Region::Global
+        && ctx.env.scope.lineage.is_none();
+    if !is_root_scope
+        || *work >= ctx.env.control.budget
+        || (primary.min_share <= EXTENDED_MIN_SHARE
+            && primary.weight_range >= EXTENDED_WEIGHT_RANGE)
+    {
+        return None;
+    }
+    let extended_min_share = primary.min_share.min(EXTENDED_MIN_SHARE);
+    let has_tail_entries = raw_rho.iter().any(|&(_, val)| {
+        let abs_v = val.abs();
+        abs_v.is_finite()
+            && abs_v >= extended_min_share * max_abs_rho
+            && abs_v < primary.min_share * max_abs_rho
+    });
+    if !has_tail_entries {
+        return None;
+    }
+    let extended = MultiplierPrecision {
+        max_abs_rho,
+        min_share: extended_min_share,
+        weight_range: primary.weight_range.max(EXTENDED_WEIGHT_RANGE),
+    };
+    derive_gmi_cut_with_precision(ctx, cand, raw_rho, bound_sides, extended, work)
+}
+
+fn derive_gmi_cut_with_precision(
+    ctx: &gomory_tableau::GomoryContext<'_>,
+    cand: CandidateRow,
+    raw_rho: &[(gomory_tableau::TableauRowOrigin, f64)],
+    bound_sides: &[exact::BoundSides],
+    precision: MultiplierPrecision,
+    work: &mut u64,
+) -> Option<cut::Cut> {
+    let cfg = ctx.env.control.settings.gomory;
+    let max_abs_rho = precision.max_abs_rho;
+    let min_share = precision.min_share;
     let mut min_sig_rho = max_abs_rho;
     for &(_, val) in raw_rho {
         let abs_v = val.abs();
@@ -492,7 +549,7 @@ fn derive_gmi_cut(
     }
     if multipliers.is_empty()
         || min_int_mult == u64::MAX
-        || max_int_mult > min_int_mult.saturating_mul(cfg.weight_range)
+        || max_int_mult > min_int_mult.saturating_mul(precision.weight_range)
     {
         return None;
     }

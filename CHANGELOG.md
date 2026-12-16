@@ -15,6 +15,10 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Changed
 
+- **Root Gomory bound-range/precision handling and proportional root cut-loop pacing (`milp-mip`):**
+  - Raised `BOUND_MAGNITUDE_LIMIT` in `cuts::gomory` from `2^30` to `2^50` so scaled integerized constraints with large RHS/bound magnitudes derive exact Gomory cuts via checked `i128` arithmetic instead of dropping silently.
+  - Added a root-scoped two-stage multiplier precision fallback in `cuts::gomory::derive_gmi_cut` that tries default `min_weight`/`weight_range` conditioning first and retries with extended range (`1e-6` share, `1_000_000` range) only at global root scope when the tighter pass fails, `raw_rho` spans below the primary threshold, and `DetClock` budget remains — recovering wide-scaling root Gomory cuts without perturbing local tree-node conditioning.
+  - Guarded `CutLoopController`'s root `cut_dominated` early stop on `!tail_eval.strict_positive_gain` so strictly climbing root dual bounds continue under `resolve_stall_cap` while zero-gain flat rounds still exit promptly, scaled root per-round cut caps proportionally (`(row_count / 64).clamp(base_cuts, 2 * base_cuts)`) without modifying tree-node caps, and raised default root pass allowance (`CutsPolicy::root_rounds`, `CutLoopPolicy::adaptive_root_pass_base`) from `16` to `24`.
 - **Active/dormant cut-pool residency, oversize efficacy scaling, affine LP nonzero guards, and end-of-root purge (`milp-mip`):**
   - Split [`milp_mip::cuts::pool::CutPool`] into `PoolEntryState::{ActiveInLp, Dormant}` with dedicated `active_ids`, `dormant_ids`, `reusable_dormant_ids`, and `active_by_digest` indices plus `probe_violated_budgeted` prioritizing previously active/sticky dormant cuts before unselected dormant entries, eliminating `O(total_pool)` tree-node cut scans.
   - Added affine+floor active-LP nonzero soft/hard guards (`8 * orig_nnz + 1_000_000` / `10 * orig_nnz + 5_000_000`) and pool nonzero capping (`2 * orig_nnz + 100_000`) in `cuts::pool_select` and `cuts::round`, with `PoolDedupScope::ActiveOnly` and in-place dormant tightening (`replaced_pool_refs`).
