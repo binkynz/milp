@@ -8,6 +8,12 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Changed
 
+- **Pricing-weighted LU warmup, warm-dual fast probe, basis epochs, and integral-node early cutoff (`milp-simplex`, `milp-mip`, breaking):**
+  - Tracked LU check origins via `CheckTrigger` (`FreshOrLoad`, `Cut`, `ResidualOrDrift`) in `milp-simplex::basis::maintenance` alongside cut-specific distrust (`distrust_for_cut`) and `Basis::rebuild` / `verify_primal` cadence, and decomposed `milp-simplex::basis` into sibling `basis::refine` and `basis::verify` modules.
+  - Added `WarmProbeMode` (`arm_warm_probe`, `disarm_warm_probe`) in `milp-simplex::dual` and clean warm-dual recovery orchestration in `session::driver::SolveDriver::drive_warm_dual` preserving initial bounds across budget exits.
+  - Added `BasisEpoch`, `StructureEpoch`, and `LpSession::{basis_epoch, structure_epoch, has_loaded_basis}` in `milp-mip::lp_bridge::session`, and replaced bare boolean weight-capture flags in `BasisState::capture` and `LpSession::capture_basis` with `CaptureWeights`.
+  - Added `CompletionCutoff` (`complete_on_working_lp_with_cutoff`), `ObjectiveState::safe_lp_cutoff_without_ties`, `Model::{num_continuous_cols, check_candidate_counted}`, partial integer objective lower bounds, and pure-integer fast-path checks in `branch::integral::evaluate_integral_node` while guarding `IntegralNodeDisposition::CutoffRejected` on full trail fixity (`Rejected` when integer columns remain unfixed).
+  - Extracted 2-level sibling modules `lp_bridge::{completion_working, session_cuts, session_exact, session_warm}` and `branch::{integral, tree_cuts}` cleanly.
 - **Cap LNS useful-call admission & budget gates consistently at `submip_work_cap` (`milp-mip`):**
   - Updated `search::root::{lns_useful_need_sub_ticks, stage4_role_rules}` and `heur::suite::{HeurSuite::run_rules_with_live_lp, SuiteTreeCostModel}` (both budgeted and unbudgeted paths) to bound LNS useful-call costs with `heur::scheduler::capped_lns_useful`, matching `search::epoch::tree_lns_need_sub_ticks` instead of using uncapped `setup + 2 * RootLp` or `ExpiredBeforeRoot` estimates.
   - Updated `heur::scheduler::capped_lns_useful` and Stage-4 rule filtering to return `0` / omit disabled or zero-capped sub-MIP roles (`heur.submip.enabled == Off || submip_work_cap == 0`) instead of starving sibling Stage-4 passes.
