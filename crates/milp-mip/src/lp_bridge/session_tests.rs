@@ -710,3 +710,49 @@ fn row_duals_extracts_linear_row_multipliers_in_model_order() {
     assert!((d0.abs() - 2.0).abs() < 1e-6, "unexpected row 0 dual: {d0}");
     assert!(d1.abs() < 1e-6, "unexpected row 1 dual: {d1}");
 }
+
+#[test]
+fn solve_warm_strict_restores_base_policy_after_optimal_and_infeasible_solves() {
+    let mut mb = builder::Builder::new();
+    let x0 = mb
+        .add_column(column::Column::bounded(0, 10, column::Integrality::Continuous).unwrap())
+        .unwrap();
+    let x1 = mb
+        .add_column(column::Column::bounded(0, 10, column::Integrality::Continuous).unwrap())
+        .unwrap();
+    mb.add_linear_domain(
+        vec![(x0, 1), (x1, 1)],
+        domain::Range::AtLeast(3),
+        constraint::Origin::Model(constraint::Tag::new(0)),
+    )
+    .unwrap();
+    mb.add_level(
+        objective::Sense::Minimize,
+        vec![(x0, 2), (x1, 5)],
+        0_i64,
+        objective::HoldRule::exact(),
+    )
+    .unwrap();
+    let prob = mb.build().unwrap();
+
+    let lp_pol = policy::LpBridgePolicy::default();
+    let mut lp = session::LpSession::from_problem(&prob, lp_pol).unwrap();
+    let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+    let req = session::LpRequest::from_policy(&lp_pol);
+
+    let out_opt = lp.solve_warm_strict(req, None, &mut clk).unwrap();
+    assert!(matches!(out_opt, session::LpOutcome::Optimal { .. }));
+    assert_eq!(lp.policy(), lp_pol);
+
+    let mark = lp.mark();
+    let _ = lp.tighten_column(x0, domain::Side::Upper, 1).unwrap();
+    let _ = lp.tighten_column(x1, domain::Side::Upper, 1).unwrap();
+    let out_inf = lp.solve_warm_strict(req, None, &mut clk).unwrap();
+    assert!(matches!(
+        out_inf,
+        session::LpOutcome::Infeasible { verified: true, .. }
+    ));
+    assert_eq!(lp.policy(), lp_pol);
+    lp.undo(mark).unwrap();
+    assert_eq!(lp.policy(), lp_pol);
+}

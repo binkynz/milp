@@ -15,6 +15,46 @@ use crate::lp_bridge::{basis, direct, session};
 use crate::policy;
 
 impl session::LpSession {
+    /// Re-solves from the current basis under unperturbed strict feasibility tolerances
+    /// (`Polish::LADDER[0]`), then unconditionally restores the base simplex policy.
+    pub(crate) fn solve_warm_strict(
+        &mut self,
+        request: session::LpRequest,
+        cancel: Option<&AtomicBool>,
+        clock: &mut clock::DetClock,
+    ) -> Result<session::LpOutcome, session::SessionError> {
+        let mut backup = self.simplex.begin_polish();
+        let Some(&strict_rung) = simplex_policy::Polish::LADDER.first() else {
+            return self.solve(request, cancel, clock);
+        };
+        if self
+            .simplex
+            .apply_polish_step(
+                strict_rung,
+                &mut backup,
+                simplex_session::PolishBasisSource::Live,
+            )
+            .is_err()
+        {
+            let _ = self.simplex.finish_polish(backup, None, clock);
+            return Ok(session::LpOutcome::Unsolved {
+                cause: solve::Cause::Numerical(solve::Trouble::Residual),
+                bound: None,
+            });
+        }
+        let outcome = self.solve(request, cancel, clock);
+        let opt_snap = if matches!(outcome, Ok(session::LpOutcome::Optimal { .. })) {
+            Some(self.simplex.basis(simplex_snapshot::Weights::Keep))
+        } else {
+            None
+        };
+        self.basis_epoch.advance();
+        self.loaded_basis = None;
+        self.held_basis = None;
+        let _ = self.simplex.finish_polish(backup, opt_snap.as_ref(), clock);
+        outcome
+    }
+
     /// Rebuilds the simplex engine for the re-solve `pass`, keeping the active objective and, for
     /// a warm pass, loading `warm_snapshot` (or the session's current basis when `None`). Returns
     /// `false`, leaving the session unchanged, when that basis does not load. Only for a session

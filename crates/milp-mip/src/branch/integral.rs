@@ -658,6 +658,60 @@ pub fn fallback_branch_rejected_integral(
         }
     }
 
+    clock.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(prob.columns().len().max(1)).unwrap_or(u64::MAX),
+    );
+    let mut best_frac: Option<(f64, column::Id)> = None;
+    for (col_id, col_def) in prob.columns().iter() {
+        if col_def.integrality() != column::Integrality::Integer {
+            continue;
+        }
+        let Some(cbox) = trail.box_of(col_id) else {
+            continue;
+        };
+        let is_unfixed = match (cbox.lower.finite(), cbox.upper.finite()) {
+            (Some(l), Some(h)) => l < h,
+            _ => true,
+        };
+        if !is_unfixed {
+            continue;
+        }
+        let Some(&val) = primals.get(col_id.slot()) else {
+            continue;
+        };
+        if !val.is_finite() {
+            continue;
+        }
+        let frac = (val - val.round()).abs();
+        if frac > 0.0
+            && best_frac.is_none_or(|(best_f, best_id)| match frac.total_cmp(&best_f) {
+                std::cmp::Ordering::Greater => true,
+                std::cmp::Ordering::Equal => col_id < best_id,
+                std::cmp::Ordering::Less => false,
+            })
+        {
+            best_frac = Some((frac, col_id));
+        }
+    }
+    if let Some((_, best_col)) = best_frac {
+        let frac_req = spawn::FallbackBranchRequest {
+            primals_approx: Some(primals),
+            ..fb_req
+        };
+        if let Some(children) = spawn::split_column_children(
+            best_col,
+            frac_req,
+            req.node,
+            Some(&parent_basis),
+            node_allocator,
+            clock,
+        ) {
+            let step = spawn::fallback_branch_step(&children, req.node_lower.cloned());
+            return Some((Box::new(step), children));
+        }
+    }
+
     let children = spawn::fallback_branch_children(
         fb_req,
         req.node,

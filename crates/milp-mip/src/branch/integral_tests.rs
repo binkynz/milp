@@ -918,3 +918,67 @@ fn integral_node_rounded_unfixed_held_limits_and_rank_ties_guard() {
         "incumbent_rank tie must not be pruned by tightened lp_cutoff: got {disp_tie:?}"
     );
 }
+
+#[test]
+fn fallback_branch_rejected_integral_picks_largest_tiny_fractionality() {
+    use milp_core::clock;
+
+    use crate::branch::trail;
+    use crate::lp_bridge::session;
+    use crate::policy;
+
+    let mut mb = builder::Builder::new();
+    let x0 = mb.add_binary().unwrap();
+    let x1 = mb.add_binary().unwrap();
+    let x2 = mb.add_binary().unwrap();
+    mb.add_linear_domain(
+        vec![(x0, 1), (x1, 1), (x2, 1)],
+        domain::Range::AtLeast(1),
+        constraint::Origin::Model(constraint::Tag::new(0)),
+    )
+    .unwrap();
+    mb.add_level(
+        objective::Sense::Minimize,
+        vec![(x0, 1), (x1, 2), (x2, 3)],
+        0_i64,
+        objective::HoldRule::exact(),
+    )
+    .unwrap();
+    let prob = Arc::new(mb.build().unwrap());
+    let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).unwrap();
+    let ctx = state::LevelContext::new(bundle, 0, None);
+    let lp_pol = policy::LpBridgePolicy::default();
+    let mut lp = session::LpSession::from_kernel_model(&ctx.problems.kernel_model, lp_pol).unwrap();
+    let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+    let _ = lp
+        .solve(session::LpRequest::from_policy(&lp_pol), None, &mut clk)
+        .unwrap();
+    let node = store::StoredNode::root(space_node::NodeId::new(0, 20), 0);
+    let br_trail = trail::BranchTrail::from_problem(&prob).unwrap();
+    let mut alloc = store::NodeAllocator::new(0, 2);
+    let req = eval::IntegralNodeRequest {
+        ctx: &ctx,
+        node: &node,
+        lp_policy: lp_pol,
+        incumbent_bound: None,
+        incumbent_rank: None,
+        held_limits: &[],
+        node_lower: None,
+        own_lower_proven: eval::LeafClosureProof::Proven,
+        objective_approx: 0.0,
+        cancel: None,
+    };
+
+    // x0 is exact 0.0, x1 has 1e-8 residual, x2 has larger 5e-7 residual: must branch on x2.
+    let (step, children) = eval::fallback_branch_rejected_integral(
+        req,
+        &[0.0, 1e-8, 5e-7],
+        &br_trail,
+        &mut lp,
+        &mut alloc,
+        &mut clk,
+    )
+    .expect("fallback branch children");
+    assert_eq!(children.len(), 2);
+    assert_eq!(step.selected_col, x2);
+}

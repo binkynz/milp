@@ -15,6 +15,10 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Changed
 
+- **Per-row exact rational verification and warm strict integral-node polish (`milp-mip`):**
+  - Replaced global whole-vector LCM denominator scaling in `lp_bridge::verify::verify_exact_rational_candidate` with per-row local denominators (`i128` fast path over row nonzeros with per-row `BigInt` fallback), preventing cross-row denominator explosion on scaled rational completions.
+  - Added in-place warm strict tolerance polish (`LpSession::solve_warm_strict` in `lp_bridge::session_warm`) inside `complete_on_working_lp_with_cutoff` and on rejected integral nodes in `branch::worker::handle_optimal_node`, settling borderline relaxed solutions warmly without falling through to repeated cold completion LPs.
+  - Updated `branch::integral::fallback_branch_rejected_integral` to pass node primals and branch on the unfixed integer column with largest strictly positive residual fractionality rather than fixed column-index order.
 - **Gap-responsive post-incumbent plunge tolerance and adaptive best-bound dip cadence (`milp-mip`):**
   - Tightened `FrontierQueue::plunge_bound_tolerance` in `branch::store` from `0.40 + 0.50 * gap` to `0.08 + 0.82 * gap` so tight-gap post-incumbent subtrees track close to the dual frontier while preserving wide-gap / absent-incumbent plunging (`0.90`).
   - Replaced the fixed modulo-4 best-lower dip period in `FrontierQueue::pick_best_open` with `FrontierQueue::best_bound_dip_period`, scaling continuously with `(gap, stall_factor)` from `4` (absent or wide-gap) down to `1` on narrow-gap dual closure.

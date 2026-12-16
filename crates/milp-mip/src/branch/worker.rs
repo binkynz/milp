@@ -1926,23 +1926,11 @@ fn build_propagate_state<'a>(
     }
 }
 
-fn handle_optimal_node(
+fn collect_optimal_candidates(
     spec: &NodeRunSpec<'_>,
-    node: &mut store::StoredNode,
     worker: &mut WorkerState,
-    tables: &mut NodeStepTables<'_>,
-    view: (
-        f64,
-        Option<number::Rational>,
-        eval::LeafClosureProof,
-        &[f64],
-        Option<i64>,
-    ),
-    resolve_pass: usize,
-    artifacts: &mut StepArtifacts,
-) -> Result<OptimalDisposition, branch::BranchError> {
-    let (objective_approx, node_lb, own_lower_proven, primals, lp_cutoff) = view;
-    worker.sync_pending_conflicts_to_steering();
+    primals: &[f64],
+) -> Vec<branch::BranchCandidate> {
     // Candidate collection needs only the <= m basic columns when rows < cols because nonbasics
     // at an optimal simplex vertex sit at exact integer bounds.
     let num_rows = worker.relaxation.lp.basic_row_count();
@@ -2001,38 +1989,69 @@ fn handle_optimal_node(
         &mut worker.runtime.clock,
     );
 
+    cands
+}
+
+fn handle_optimal_node(
+    spec: &NodeRunSpec<'_>,
+    node: &mut store::StoredNode,
+    worker: &mut WorkerState,
+    tables: &mut NodeStepTables<'_>,
+    view: (
+        f64,
+        Option<number::Rational>,
+        eval::LeafClosureProof,
+        &[f64],
+        Option<i64>,
+    ),
+    resolve_pass: usize,
+    artifacts: &mut StepArtifacts,
+) -> Result<OptimalDisposition, branch::BranchError> {
+    let (mut objective_approx, mut node_lb, own_lower_proven, orig_primals, lp_cutoff) = view;
+    let strict_primal_storage: Option<Vec<f64>>;
+    let mut active_primals: &[f64] = orig_primals;
+    worker.sync_pending_conflicts_to_steering();
+    let mut cands = collect_optimal_candidates(spec, worker, active_primals);
+
     if cands.is_empty() {
-        let int_req = eval::IntegralNodeRequest {
-            ctx: spec.ctx,
-            node,
-            lp_policy: worker.policies.mip.lp_bridge,
-            incumbent_bound: spec.incumbent_bound,
-            incumbent_rank: spec.incumbent_rank,
-            held_limits: spec.held_limits,
-            node_lower: node_lb.as_ref(),
-            own_lower_proven,
-            objective_approx,
-            cancel: tables.cancel,
+        let lp_policy = worker.policies.mip.lp_bridge;
+        let disp = {
+            let int_req = eval::IntegralNodeRequest {
+                ctx: spec.ctx,
+                node,
+                lp_policy,
+                incumbent_bound: spec.incumbent_bound,
+                incumbent_rank: spec.incumbent_rank,
+                held_limits: spec.held_limits,
+                node_lower: node_lb.as_ref(),
+                own_lower_proven,
+                objective_approx,
+                cancel: tables.cancel,
+            };
+            eval::evaluate_integral_node(
+                int_req,
+                active_primals,
+                &worker.relaxation.trail,
+                &mut worker.relaxation.lp,
+                tables.cut_pool.as_deref_mut(),
+                &mut worker.runtime.node_allocator,
+                &mut worker.runtime.clock,
+            )?
         };
-        let disp = eval::evaluate_integral_node(
-            int_req,
-            primals,
-            &worker.relaxation.trail,
-            &mut worker.relaxation.lp,
-            tables.cut_pool.as_deref_mut(),
-            &mut worker.runtime.node_allocator,
-            &mut worker.runtime.clock,
-        )?;
-        let step_kind = match disp {
+        match disp {
             eval::IntegralNodeDisposition::Accepted {
                 incumbent,
                 children,
                 closure_proof,
-            } => NodeStepKind::IntegralAccepted {
-                incumbent,
-                children,
-                closure_proof,
-            },
+            } => {
+                return Ok(OptimalDisposition::Finished(Box::new(
+                    NodeStepKind::IntegralAccepted {
+                        incumbent,
+                        children,
+                        closure_proof,
+                    },
+                )));
+            }
             eval::IntegralNodeDisposition::LazyReenqueue {
                 child,
                 applied_cut_refs,
@@ -2040,23 +2059,9 @@ fn handle_optimal_node(
             } => {
                 artifacts.applied_cut_refs.extend(applied_cut_refs);
                 artifacts.emitted_cuts.extend(emitted_cuts);
-                NodeStepKind::LazyReenqueue { child: *child }
-            }
-            eval::IntegralNodeDisposition::Rejected => {
-                if let Some((step, children)) = eval::fallback_branch_rejected_integral(
-                    int_req,
-                    primals,
-                    &worker.relaxation.trail,
-                    &mut worker.relaxation.lp,
-                    &mut worker.runtime.node_allocator,
-                    &mut worker.runtime.clock,
-                ) {
-                    NodeStepKind::Branched { step, children }
-                } else {
-                    NodeStepKind::IntegralRejected {
-                        closure_proof: eval::LeafClosureProof::Unproved,
-                    }
-                }
+                return Ok(OptimalDisposition::Finished(Box::new(
+                    NodeStepKind::LazyReenqueue { child: *child },
+                )));
             }
             eval::IntegralNodeDisposition::Paused {
                 cancelled,
@@ -2069,26 +2074,146 @@ fn handle_optimal_node(
                 let split = if cancelled || resume_basis.is_some() {
                     None
                 } else {
+                    let fb_req = eval::IntegralNodeRequest {
+                        ctx: spec.ctx,
+                        node,
+                        lp_policy,
+                        incumbent_bound: spec.incumbent_bound,
+                        incumbent_rank: spec.incumbent_rank,
+                        held_limits: spec.held_limits,
+                        node_lower: node_lb.as_ref(),
+                        own_lower_proven,
+                        objective_approx,
+                        cancel: tables.cancel,
+                    };
                     eval::fallback_branch_rejected_integral(
-                        int_req,
-                        primals,
+                        fb_req,
+                        active_primals,
                         &worker.relaxation.trail,
                         &mut worker.relaxation.lp,
                         &mut worker.runtime.node_allocator,
                         &mut worker.runtime.clock,
                     )
                 };
-                match split {
+                let kind = match split {
                     Some((step, children)) => NodeStepKind::Branched { step, children },
                     None => build_paused_step_kind(node, worker, node_lb.as_ref(), resume_basis),
-                }
+                };
+                return Ok(OptimalDisposition::Finished(Box::new(kind)));
             }
             eval::IntegralNodeDisposition::CutoffRejected { closure_proof } => {
-                NodeStepKind::IntegralRejected { closure_proof }
+                return Ok(OptimalDisposition::Finished(Box::new(
+                    NodeStepKind::IntegralRejected { closure_proof },
+                )));
             }
-        };
-
-        return Ok(OptimalDisposition::Finished(Box::new(step_kind)));
+            eval::IntegralNodeDisposition::Rejected => {
+                if resolve_pass == 0
+                    && spec.ctx.problems.kernel_model.indicators().is_empty()
+                    && !clock::CancelToken::flag_cancelled(tables.cancel)
+                    && !worker.runtime.clock.is_frame_expired()
+                {
+                    let strict_t0 = worker.runtime.clock.spent_sub_ticks();
+                    let strict_req =
+                        session::LpRequest::from_policy(&worker.policies.mip.lp_bridge)
+                            .with_cutoff(lp_cutoff);
+                    let strict_out = worker.relaxation.lp.solve_warm_strict(
+                        strict_req,
+                        tables.cancel,
+                        &mut worker.runtime.clock,
+                    )?;
+                    let strict_delta = worker
+                        .runtime
+                        .clock
+                        .spent_sub_ticks()
+                        .saturating_sub(strict_t0);
+                    worker.pending.metrics.lp_solves =
+                        worker.pending.metrics.lp_solves.saturating_add(1);
+                    worker.pending.metrics.simplex_pivots = worker
+                        .pending
+                        .metrics
+                        .simplex_pivots
+                        .saturating_add(worker.relaxation.lp.last_solve_pivots());
+                    worker
+                        .pending
+                        .metrics
+                        .add_phase_sub_ticks(metrics::Phase::NodeLp, strict_delta);
+                    worker.pending.metrics.node_lp_sub_ticks = worker
+                        .pending
+                        .metrics
+                        .node_lp_sub_ticks
+                        .saturating_add(strict_delta);
+                    match strict_out {
+                        session::LpOutcome::Infeasible { verified: true, .. } => {
+                            return Ok(OptimalDisposition::Finished(Box::new(
+                                NodeStepKind::ClosedInfeasible,
+                            )));
+                        }
+                        session::LpOutcome::Cutoff { .. } => {
+                            return Ok(OptimalDisposition::Finished(Box::new(
+                                NodeStepKind::ClosedCutoff,
+                            )));
+                        }
+                        session::LpOutcome::Optimal {
+                            objective_approx: strict_obj,
+                            safe_bound: strict_sb,
+                            primal: strict_primal,
+                            ..
+                        } => {
+                            let strict_own_lb =
+                                strict_sb.map(|sb| spec.ctx.objective.bound_from_safe(sb.value()));
+                            node_lb = node_lb.max(strict_own_lb);
+                            if eval::is_bound_dominated(
+                                &spec.ctx.problems.problem,
+                                spec.ctx.objective.position,
+                                node_lb.as_ref(),
+                                spec.incumbent_bound,
+                            ) {
+                                return Ok(OptimalDisposition::Finished(Box::new(
+                                    NodeStepKind::ClosedDominated,
+                                )));
+                            }
+                            objective_approx = strict_obj;
+                            strict_primal_storage = Some(strict_primal);
+                            if let Some(sp) = strict_primal_storage.as_deref() {
+                                active_primals = sp;
+                            }
+                            cands = collect_optimal_candidates(spec, worker, active_primals);
+                        }
+                        _ => {}
+                    }
+                }
+                if cands.is_empty() {
+                    let fb_req = eval::IntegralNodeRequest {
+                        ctx: spec.ctx,
+                        node,
+                        lp_policy,
+                        incumbent_bound: spec.incumbent_bound,
+                        incumbent_rank: spec.incumbent_rank,
+                        held_limits: spec.held_limits,
+                        node_lower: node_lb.as_ref(),
+                        own_lower_proven,
+                        objective_approx,
+                        cancel: tables.cancel,
+                    };
+                    let kind = if let Some((step, children)) =
+                        eval::fallback_branch_rejected_integral(
+                            fb_req,
+                            active_primals,
+                            &worker.relaxation.trail,
+                            &mut worker.relaxation.lp,
+                            &mut worker.runtime.node_allocator,
+                            &mut worker.runtime.clock,
+                        ) {
+                        NodeStepKind::Branched { step, children }
+                    } else {
+                        NodeStepKind::IntegralRejected {
+                            closure_proof: eval::LeafClosureProof::Unproved,
+                        }
+                    };
+                    return Ok(OptimalDisposition::Finished(Box::new(kind)));
+                }
+            }
+        }
     }
 
     let br_before = worker.runtime.clock.spent_sub_ticks();
@@ -2224,7 +2349,7 @@ fn handle_optimal_node(
             let cand_ref = cands.iter().find(|c| c.col == step.selected_col);
             let branch_lp_value = cand_ref
                 .map(|c| c.lp_value)
-                .or_else(|| primals.get(step.selected_col.slot()).copied())
+                .or_else(|| active_primals.get(step.selected_col.slot()).copied())
                 .filter(|v| v.is_finite());
             let plunge_dir = plunge_direction(
                 &worker.policies.branch_selector,

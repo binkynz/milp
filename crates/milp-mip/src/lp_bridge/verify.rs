@@ -452,7 +452,6 @@ pub fn verify_exact_rational_candidate(
     }
 
     let mut integer_vals: Vec<i128> = Vec::with_capacity(values.len());
-    let mut common_den = BigInt::one();
     for (col_spec, q) in km.columns().iter().zip(values.iter()) {
         clock.record(clock::CounterFamily::Propagation, 1);
         if col_spec.integrality == column::Integrality::Integer {
@@ -463,19 +462,6 @@ pub fn verify_exact_rational_candidate(
                 return Err(VerifyError::RationalCandidateInvalid);
             };
             integer_vals.push(v);
-        } else if !q.is_zero() && !q.is_integer() {
-            if let Some((_, d)) = q.as_ratio_i128() {
-                let d_big = BigInt::from(d);
-                if !(&common_den % &d_big).is_zero() {
-                    common_den = rational::Rational::lcm(&common_den, &d_big);
-                }
-            } else {
-                let r = q.to_big_rational();
-                let d = r.denom();
-                if !(&common_den % d).is_zero() {
-                    common_den = rational::Rational::lcm(&common_den, d);
-                }
-            }
         }
         if let Some(x_i128) = q.as_i128() {
             if let domain::Endpoint::Finite(lo) = col_spec.lower
@@ -552,46 +538,13 @@ pub fn verify_exact_rational_candidate(
             }
         }
     } else {
-        let scaled: Vec<BigInt> = values
-            .iter()
-            .map(|q| {
-                if q.is_zero() {
-                    BigInt::zero()
-                } else if let Some(n) = q.as_i128() {
-                    &common_den * n
-                } else if let Some((n, d)) = q.as_ratio_i128() {
-                    (&common_den / d) * n
-                } else {
-                    let r = q.to_big_rational();
-                    (&common_den / r.denom()) * r.numer()
-                }
-            })
-            .collect();
-
         for (row_slot, row_spec) in km.linear_rows().iter().enumerate() {
             let terms = km.linear_terms(row_slot);
             clock.record(
                 clock::CounterFamily::Propagation,
                 u64::try_from(terms.len().max(1)).unwrap_or(u64::MAX),
             );
-            let mut acc = BigInt::zero();
-            for term in terms {
-                let Some(sx) = scaled.get(term.column.slot()) else {
-                    return Err(VerifyError::RationalCandidateInvalid);
-                };
-                if !sx.is_zero() && term.coeff != 0 {
-                    acc += sx * term.coeff;
-                }
-            }
-            let (lo, hi) = row_spec.range.bounds();
-            if let Some(l) = lo
-                && acc < &common_den * l
-            {
-                return Err(VerifyError::RationalCandidateInvalid);
-            }
-            if let Some(h) = hi
-                && acc > &common_den * h
-            {
+            if !verify_linear_row_rational(terms, row_spec.range, values) {
                 return Err(VerifyError::RationalCandidateInvalid);
             }
         }
@@ -602,6 +555,137 @@ pub fn verify_exact_rational_candidate(
     }
 
     Ok(())
+}
+
+fn checked_lcm_i128(a: i128, b: i128) -> Option<i128> {
+    let mut x = a.checked_abs()?;
+    let mut y = b.checked_abs()?;
+    if x == 0 || y == 0 {
+        return Some(0);
+    }
+    if x == 1 {
+        return Some(y);
+    }
+    if y == 1 || x == y {
+        return Some(x);
+    }
+    let orig_x = x;
+    let orig_y = y;
+    while y != 0 {
+        let r = x % y;
+        x = y;
+        y = r;
+    }
+    (orig_x / x).checked_mul(orig_y)
+}
+
+fn verify_linear_row_rational_i128(
+    terms: &[model::CsrTerm],
+    range: domain::Range,
+    values: &[number::Rational],
+) -> Option<bool> {
+    let mut row_den = 1_i128;
+    for term in terms {
+        let q = values.get(term.column.slot())?;
+        if term.coeff == 0 || q.is_zero() || q.is_integer() {
+            continue;
+        }
+        let (_, d) = q.as_ratio_i128()?;
+        row_den = checked_lcm_i128(row_den, d)?;
+    }
+
+    let mut acc = 0_i128;
+    for term in terms {
+        let q = values.get(term.column.slot())?;
+        if term.coeff == 0 || q.is_zero() {
+            continue;
+        }
+        let (n, d) = q.as_ratio_i128()?;
+        let factor = row_den / d;
+        let scaled = factor.checked_mul(n)?.checked_mul(i128::from(term.coeff))?;
+        acc = acc.checked_add(scaled)?;
+    }
+
+    let (lo, hi) = range.bounds();
+    if let Some(l) = lo {
+        let scaled_lo = row_den.checked_mul(i128::from(l))?;
+        if acc < scaled_lo {
+            return Some(false);
+        }
+    }
+    if let Some(h) = hi {
+        let scaled_hi = row_den.checked_mul(i128::from(h))?;
+        if acc > scaled_hi {
+            return Some(false);
+        }
+    }
+
+    Some(true)
+}
+
+fn verify_linear_row_rational(
+    terms: &[model::CsrTerm],
+    range: domain::Range,
+    values: &[number::Rational],
+) -> bool {
+    if let Some(ok) = verify_linear_row_rational_i128(terms, range, values) {
+        return ok;
+    }
+
+    let mut row_den = BigInt::one();
+    for term in terms {
+        let Some(q) = values.get(term.column.slot()) else {
+            return false;
+        };
+        if term.coeff == 0 || q.is_zero() || q.is_integer() {
+            continue;
+        }
+        if let Some((_, d)) = q.as_ratio_i128() {
+            let d_big = BigInt::from(d);
+            if !(&row_den % &d_big).is_zero() {
+                row_den = rational::Rational::lcm(&row_den, &d_big);
+            }
+        } else {
+            let r = q.to_big_rational();
+            let d = r.denom();
+            if !(&row_den % d).is_zero() {
+                row_den = rational::Rational::lcm(&row_den, d);
+            }
+        }
+    }
+
+    let mut acc = BigInt::zero();
+    for term in terms {
+        let Some(q) = values.get(term.column.slot()) else {
+            return false;
+        };
+        if term.coeff == 0 || q.is_zero() {
+            continue;
+        }
+        let scaled_q = if let Some(n) = q.as_i128() {
+            &row_den * n
+        } else if let Some((n, d)) = q.as_ratio_i128() {
+            (&row_den / d) * n
+        } else {
+            let r = q.to_big_rational();
+            (&row_den / r.denom()) * r.numer()
+        };
+        acc += scaled_q * term.coeff;
+    }
+
+    let (lo, hi) = range.bounds();
+    if let Some(l) = lo
+        && acc < &row_den * l
+    {
+        return false;
+    }
+    if let Some(h) = hi
+        && acc > &row_den * h
+    {
+        return false;
+    }
+
+    true
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1275,6 +1359,80 @@ mod tests {
         assert_eq!(
             verify::ReducedCostMagnitude::from_positive_value(value::Value::from_i128(8)),
             verify::ReducedCostMagnitude::from_rational(number::Rational::from(8_i64)),
+        );
+    }
+
+    #[test]
+    fn per_row_rational_verification_handles_global_lcm_overflow_and_bigint_fallback() {
+        let primes: [i64; 36] = [
+            2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83,
+            89, 97, 101, 103, 107, 109, 113, 127, 131, 137, 139, 149, 151,
+        ];
+        let mut mb = builder::Builder::new();
+        let mut cols = Vec::with_capacity(primes.len() + 3);
+        for _ in 0..(primes.len() + 3) {
+            cols.push(
+                mb.add_column(
+                    column::Column::bounded(0, 10, column::Integrality::Continuous).unwrap(),
+                )
+                .unwrap(),
+            );
+        }
+        // Small disjoint rows whose per-row LCM fits easily in `i128` while global LCM overflows.
+        for pair in cols.get(..primes.len()).unwrap_or(&[]).chunks(2) {
+            if let [c0, c1] = pair {
+                mb.add_linear_domain(
+                    vec![(*c0, 1), (*c1, 1)],
+                    domain::Range::AtMost(2),
+                    constraint::Origin::Model(constraint::Tag::new(0)),
+                )
+                .unwrap();
+            }
+        }
+        // One row with 3 large prime denominators whose product overflows `i128` (~10^39),
+        // exercising the per-row BigInt fallback.
+        let wide_start = primes.len();
+        let wide_cols = [
+            *cols.get(wide_start).unwrap(),
+            *cols.get(wide_start + 1).unwrap(),
+            *cols.get(wide_start + 2).unwrap(),
+        ];
+        mb.add_linear_domain(
+            vec![(wide_cols[0], 1), (wide_cols[1], 1), (wide_cols[2], 1)],
+            domain::Range::AtMost(1),
+            constraint::Origin::Model(constraint::Tag::new(1)),
+        )
+        .unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(*cols.first().unwrap(), 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = mb.build().unwrap();
+        let km = model::Model::from_problem(&prob).unwrap();
+
+        let big_primes: [i128; 3] = [1_000_000_000_039, 1_000_000_000_061, 1_000_000_000_063];
+        let mut valid_vals: Vec<number::Rational> = primes
+            .iter()
+            .map(|&p| number::Rational::new(1_i128, i128::from(p)).unwrap())
+            .collect();
+        for bp in big_primes {
+            valid_vals.push(number::Rational::new(1_i128, bp).unwrap());
+        }
+
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        assert!(verify::verify_exact_rational_candidate(&km, &valid_vals, &mut clk).is_ok());
+
+        // Violate the wide-denominator row (1 + 1/p1 + 1/p2 > 1).
+        let mut invalid_vals = valid_vals.clone();
+        if let Some(slot) = invalid_vals.get_mut(wide_start) {
+            *slot = number::Rational::from(1_i64);
+        }
+        assert_eq!(
+            verify::verify_exact_rational_candidate(&km, &invalid_vals, &mut clk),
+            Err(verify::VerifyError::RationalCandidateInvalid)
         );
     }
 }

@@ -8,7 +8,7 @@ use num_traits::Zero as _;
 
 use milp_core::{clock, domain, problem};
 use milp_exact::{linear, number, value};
-use milp_simplex::{session as simplex_session, solve};
+use milp_simplex::{policy as simplex_policy, session as simplex_session, solve};
 
 use crate::kernel::model;
 use crate::lp_bridge::{basis, completion, session, verify};
@@ -258,43 +258,120 @@ fn fix_and_resolve(
         let mut solve_frame = clock.push_frame_sub_ticks(solve_sub);
         lp.solve(request, cancel, solve_frame.clock_mut())?
     };
-    match outcome {
-        session::LpOutcome::Cutoff { .. } => Ok(WorkingCompletion {
-            status: completion::CompletionStatus::Undecided,
-            resume_basis: None,
-            cutoff_dominated: true,
-        }),
-        session::LpOutcome::Optimal { safe_bound, .. } => {
-            if let (Some(cutoff), Some(sb)) = (options.cutoff, safe_bound)
-                && cutoff.dominates_raw_lp_bound(&number::Rational::from_value(sb.value()))
-            {
-                return Ok(WorkingCompletion {
-                    status: completion::CompletionStatus::Undecided,
-                    resume_basis: None,
-                    cutoff_dominated: true,
-                });
-            }
-            Ok(WorkingCompletion {
-                status: certify_lp_vertex(lp, km, cancel, clock),
+    let (primary, try_strict) =
+        evaluate_working_solve_outcome(lp, km, options.cutoff, &outcome, cancel, clock);
+    if !try_strict || clock::CancelToken::flag_cancelled(cancel) || clock.is_frame_expired() {
+        return Ok(primary);
+    }
+
+    let strict_sub = clock
+        .frame_budget_remaining_sub_ticks()
+        .unwrap_or(u64::MAX)
+        .saturating_sub(options.restore_sub);
+    if strict_sub == 0 {
+        return Ok(primary);
+    }
+    let Some(&strict_rung) = simplex_policy::Polish::LADDER.first() else {
+        return Ok(primary);
+    };
+
+    let mut backup = lp.simplex.begin_polish();
+    let strict_applied = lp.simplex.apply_polish_step(
+        strict_rung,
+        &mut backup,
+        simplex_session::PolishBasisSource::Live,
+    );
+    let strict_res = if strict_applied.is_ok() {
+        let strict_req = request.with_budget(
+            lp_policy.max_node_pivots,
+            policy::DetBudget::from_sub_ticks(strict_sub),
+        );
+        let strict_out = {
+            let mut solve_frame = clock.push_frame_sub_ticks(strict_sub);
+            lp.solve(strict_req, cancel, solve_frame.clock_mut())
+        };
+        match strict_out {
+            Ok(session::LpOutcome::Infeasible { .. }) => Ok(WorkingCompletion {
+                status: completion::CompletionStatus::Infeasible,
                 resume_basis: None,
                 cutoff_dominated: false,
-            })
+            }),
+            Ok(ref out) => {
+                Ok(evaluate_working_solve_outcome(lp, km, options.cutoff, out, cancel, clock).0)
+            }
+            Err(err) => Err(err),
         }
-        session::LpOutcome::Infeasible { verified: true, .. } => Ok(WorkingCompletion {
-            status: completion::CompletionStatus::Infeasible,
-            resume_basis: None,
-            cutoff_dominated: false,
-        }),
-        outcome @ session::LpOutcome::Unsolved { .. } if outcome.is_budget_pause() => {
-            Ok(WorkingCompletion {
+    } else {
+        Ok(primary)
+    };
+    let _ = lp.simplex.finish_polish(backup, None, clock);
+    strict_res
+}
+
+fn evaluate_working_solve_outcome(
+    lp: &mut session::LpSession,
+    km: &model::Model,
+    cutoff: Option<&CompletionCutoff<'_>>,
+    outcome: &session::LpOutcome,
+    cancel: Option<&AtomicBool>,
+    clock: &mut clock::DetClock,
+) -> (WorkingCompletion, bool) {
+    match outcome {
+        session::LpOutcome::Cutoff { .. } => (
+            WorkingCompletion {
+                status: completion::CompletionStatus::Undecided,
+                resume_basis: None,
+                cutoff_dominated: true,
+            },
+            false,
+        ),
+        session::LpOutcome::Optimal { safe_bound, .. } => {
+            if let (Some(c), Some(sb)) = (cutoff, safe_bound)
+                && c.dominates_raw_lp_bound(&number::Rational::from_value(sb.value()))
+            {
+                return (
+                    WorkingCompletion {
+                        status: completion::CompletionStatus::Undecided,
+                        resume_basis: None,
+                        cutoff_dominated: true,
+                    },
+                    false,
+                );
+            }
+            let status = certify_lp_vertex(lp, km, cancel, clock);
+            let try_strict = matches!(status, completion::CompletionStatus::Undecided);
+            (
+                WorkingCompletion {
+                    status,
+                    resume_basis: None,
+                    cutoff_dominated: false,
+                },
+                try_strict,
+            )
+        }
+        session::LpOutcome::Infeasible { verified: true, .. } => (
+            WorkingCompletion {
+                status: completion::CompletionStatus::Infeasible,
+                resume_basis: None,
+                cutoff_dominated: false,
+            },
+            false,
+        ),
+        session::LpOutcome::Infeasible {
+            verified: false, ..
+        } => (WorkingCompletion::undecided(), true),
+        out @ session::LpOutcome::Unsolved { .. } if out.is_budget_pause() => (
+            WorkingCompletion {
                 status: completion::CompletionStatus::Undecided,
                 resume_basis: Some(lp.capture_basis(basis::CaptureWeights::Include)),
                 cutoff_dominated: false,
-            })
-        }
-        session::LpOutcome::Infeasible { .. } | session::LpOutcome::Unsolved { .. } => {
-            Ok(WorkingCompletion::undecided())
-        }
+            },
+            false,
+        ),
+        session::LpOutcome::Unsolved { cause, .. } => (
+            WorkingCompletion::undecided(),
+            matches!(cause, solve::Cause::Numerical(_)),
+        ),
     }
 }
 
