@@ -722,7 +722,7 @@ fn lp_in_session_polish_exact() {
     };
 
     for k in [2_usize, 3, 5] {
-        let (mut direct_solver, _) = build_model(k);
+        let (mut direct_solver, eqs_direct) = build_model(k);
         let (mut presolved_solver, eqs) = build_model(k);
         let direct_sol = direct_solver
             .solve_with(&lp::LpOptions::new().with_presolve(lp::LpPresolve::Off))
@@ -755,5 +755,58 @@ fn lp_in_session_polish_exact() {
             );
             assert!(xb + x0 + x1 * &two >= six);
         }
+
+        // Incremental post-polish cut and bound tightening preserve exact optimality.
+        if let Some(&(bi, t0, t1)) = eqs_direct.first() {
+            direct_solver
+                .add_le([(t0, 1), (t1, 1)], 4)
+                .expect("incremental cut");
+            let mk = direct_solver.mark();
+            assert_eq!(
+                direct_solver.tighten_upper(bi, 6).expect("tighten upper"),
+                lp::Tightened::Applied
+            );
+            let inc_sol = direct_solver
+                .solve_with(&lp::LpOptions::new().with_presolve(lp::LpPresolve::Off))
+                .unwrap();
+            assert_eq!(inc_sol.status(), lp::Status::Optimal);
+            assert_eq!(
+                (&inc_sol[bi] * &two + &inc_sol[t0] * &three + &inc_sol[t1]) - &sixteen,
+                exact::Rational::zero()
+            );
+            assert!(&inc_sol[t0] + &inc_sol[t1] <= exact::Rational::from(4));
+            direct_solver.undo(mk).expect("undo");
+            let undone_sol = direct_solver
+                .solve_with(&lp::LpOptions::new().with_presolve(lp::LpPresolve::Off))
+                .unwrap();
+            assert_eq!(undone_sol.status(), lp::Status::Optimal);
+        }
     }
+
+    // Stiff LP whose initial float solve triggers tight-tolerance polishing, followed by
+    // incremental tighten + resolve to verify policy/scaling/basis restoration.
+    let mut stiff = lp::LpModel::new();
+    let sx = stiff.real_var(0.0..=1_000_000.0).unwrap();
+    let sy = stiff.real_var(0.0..=1_000_000.0).unwrap();
+    stiff.add_ge([(sx, 1_000_000), (sy, 1)], 1_000_001).unwrap();
+    stiff.add_ge([(sx, 1), (sy, 1_000_000)], 1_000_001).unwrap();
+    stiff
+        .set_objective(model::Sense::Minimize, [(sx, 1), (sy, 1)])
+        .unwrap();
+    let mut stiff_solver = stiff.build().unwrap();
+    let stiff_sol = stiff_solver
+        .solve_with(&lp::LpOptions::new().with_presolve(lp::LpPresolve::Off))
+        .unwrap();
+    assert_eq!(stiff_sol.status(), lp::Status::Optimal);
+    assert_eq!(stiff_sol[sx], exact::Rational::from(1));
+    assert_eq!(stiff_sol[sy], exact::Rational::from(1));
+
+    stiff_solver
+        .tighten_lower(sx, 2)
+        .expect("tighten lower post-polish");
+    let shifted_sol = stiff_solver
+        .solve_with(&lp::LpOptions::new().with_presolve(lp::LpPresolve::Off))
+        .unwrap();
+    assert_eq!(shifted_sol.status(), lp::Status::Optimal);
+    assert!(shifted_sol[sx] >= exact::Rational::from(2));
 }

@@ -290,6 +290,15 @@ impl Snapshot {
         self.weights.as_ref()
     }
 
+    pub(crate) fn without_weights(&self) -> Snapshot {
+        Snapshot {
+            lineage: self.lineage.clone(),
+            columns: self.columns,
+            statuses: self.statuses.clone(),
+            weights: None,
+        }
+    }
+
     /// Returns the carried dual steepest-edge pricing weights in basic-variable order, if present.
     pub fn carried_weights(&self) -> Option<&[f64]> {
         self.weights.as_ref().map(Carried::weights)

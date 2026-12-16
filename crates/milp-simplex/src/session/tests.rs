@@ -7782,28 +7782,107 @@ pub(super) mod rebuilt {
             .unwrap();
         let (b, _) = b.objective(fixture::terms([(x0, 3), (x1, 2)])).unwrap();
         let model = Arc::new(b.build());
-        let base = policy::SimplexPolicy::default();
-        let mut sess = session::Session::new(model, base);
         let req = solve::Request::new(solve::Budget::new(solve::Pivots::new(10_000)));
-        assert!(matches!(
-            sess.solve(req).unwrap(),
-            solve::Outcome::Optimal(_)
-        ));
 
-        let mut clk = milp_core::clock::DetClock::new(
-            milp_core::clock::WorkerId::MAIN,
-            milp_core::clock::FamilyWeights::default(),
-        );
-        assert!(sess.refine_primals_with_clock(&mut clk).unwrap());
-        let pivots_before = sess.counters().pivots;
-
-        for pass in policy::Polish::LADDER {
-            sess.apply_polish_step(pass, base).unwrap();
-            assert_eq!(sess.counters().pivots, pivots_before);
+        // Exercise `Equilibrated` (`LADDER[2]` switches to `BoxRow` and `finish_polish` restores it),
+        // plus `Dual`, `Primal`, `Sifting`, and `Auto` engines.
+        for method in [
+            policy::Method::Dual,
+            policy::Method::Primal,
+            policy::Method::Sifting,
+            policy::Method::Auto,
+        ] {
+            let base = policy::SimplexPolicy {
+                method,
+                scaling: policy::ScalingPolicy {
+                    mode: policy::Scaling::Equilibrated,
+                    ..policy::ScalingPolicy::default()
+                },
+                ..policy::SimplexPolicy::default()
+            };
+            let mut sess = session::Session::new(Arc::clone(&model), base);
             assert!(matches!(
                 sess.solve(req).unwrap(),
                 solve::Outcome::Optimal(_)
             ));
+
+            let mut clk = milp_core::clock::DetClock::new(
+                milp_core::clock::WorkerId::MAIN,
+                milp_core::clock::FamilyWeights::default(),
+            );
+            assert!(sess.refine_primals_with_clock(&mut clk).unwrap());
+            let pivots_before = sess.counters().pivots;
+            let init_snap = sess.basis(snapshot::Weights::Drop);
+            let mut backup = sess.begin_polish();
+
+            for (idx, pass) in policy::Polish::LADDER.into_iter().enumerate() {
+                let source = if idx == 0 {
+                    session::PolishBasisSource::Live
+                } else {
+                    session::PolishBasisSource::RestoreInitial
+                };
+                sess.apply_polish_step(pass, &mut backup, source).unwrap();
+                assert_eq!(sess.counters().pivots, pivots_before);
+                if pass.start() == policy::PolishStart::Cold {
+                    // Cold rebuild must charge non-zero copied setup debt onto DetClock.
+                    assert!(sess.pending_copies() > 0);
+                }
+                let mut rung_clk = milp_core::clock::DetClock::new(
+                    milp_core::clock::WorkerId::MAIN,
+                    milp_core::clock::FamilyWeights::default(),
+                );
+                assert!(matches!(
+                    sess.solve_with_clock(req, None, &mut rung_clk).unwrap(),
+                    solve::Outcome::Optimal(_)
+                ));
+                assert!(rung_clk.spent_sub_ticks() > 0);
+            }
+
+            let opt_snap = sess.basis(snapshot::Weights::Keep);
+            let mut fin_clk = milp_core::clock::DetClock::new(
+                milp_core::clock::WorkerId::MAIN,
+                milp_core::clock::FamilyWeights::default(),
+            );
+            sess.finish_polish(backup, Some(&opt_snap), &mut fin_clk)
+                .unwrap();
+            assert_eq!(sess.policy(), base);
+            assert!(matches!(
+                sess.solve(req).unwrap(),
+                solve::Outcome::Optimal(_)
+            ));
+
+            // Verify failed-rung Warm recovery restores `init_snap` rather than keeping a degraded basis,
+            // and `finish_polish(..., None, ...)` restores `base` + `init_snap` on all-rung failure.
+            let slack_snap =
+                session::Session::new(Arc::clone(&model), base).basis(snapshot::Weights::Drop);
+            assert_ne!(init_snap, slack_snap);
+            let mut fail_backup = sess.begin_polish();
+            sess.apply_polish_step(
+                policy::Polish::LADDER[0],
+                &mut fail_backup,
+                session::PolishBasisSource::Live,
+            )
+            .unwrap();
+            sess.load(&slack_snap).unwrap();
+            assert_eq!(sess.basis(snapshot::Weights::Drop), slack_snap);
+            sess.apply_polish_step(
+                policy::Polish::LADDER[1],
+                &mut fail_backup,
+                session::PolishBasisSource::RestoreInitial,
+            )
+            .unwrap();
+            assert_eq!(sess.basis(snapshot::Weights::Drop), init_snap);
+
+            // Switch to `BoxRow` via `LADDER[2]`, then finish with `None` (all rungs failed).
+            sess.apply_polish_step(
+                policy::Polish::LADDER[2],
+                &mut fail_backup,
+                session::PolishBasisSource::RestoreInitial,
+            )
+            .unwrap();
+            sess.finish_polish(fail_backup, None, &mut fin_clk).unwrap();
+            assert_eq!(sess.policy(), base);
+            assert_eq!(sess.basis(snapshot::Weights::Drop), init_snap);
         }
     }
 }

@@ -582,6 +582,23 @@ impl EngineBank {
         }
     }
 
+    pub(in crate::session) fn apply_policy(
+        &mut self,
+        scaling: &scale::Scaling,
+        settings: policy::SimplexPolicy,
+    ) {
+        self.dual.set_perturbation(settings.perturbation.mode);
+        self.dual.invalidate_pricing();
+        if let Some(primal) = &mut self.primal {
+            primal.set_perturbation(settings.perturbation.mode);
+            primal.invalidate_after_mutation(scaling);
+        }
+        if let Some(sifting) = &mut self.sifting {
+            sifting.set_policy(settings.sifting);
+            sifting.invalidate(scaling);
+        }
+    }
+
     pub(in crate::session) fn invalidate_sifting_stage(&mut self) {
         if let Some(sifting) = &mut self.sifting {
             sifting.invalidate_stage();

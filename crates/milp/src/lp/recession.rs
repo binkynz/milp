@@ -76,7 +76,6 @@ pub(crate) fn ray(
             need_duals: ve::NeedDuals::ScaledOnly,
         },
         mirror: None,
-        base_policy: policy,
         budget: Some(budget),
     };
     let lp::verify::VerifiedBasis::Optimal { reconstructed, .. } =

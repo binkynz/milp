@@ -182,6 +182,10 @@ impl Primal {
         self.populate_stage = PopulateStage::SeedWeights { next_idx: 0 };
     }
 
+    pub(crate) fn set_perturbation(&mut self, setting: policy::Perturbation) {
+        self.perturbation.set_setting(setting);
+    }
+
     pub(crate) fn reset_populate(&mut self) {
         self.populate_stage = PopulateStage::SeedWeights { next_idx: 0 };
     }

@@ -11,7 +11,7 @@
 
 use milp_core::clock;
 
-use crate::basis::{self, verification, workspace};
+use crate::basis::{self, price, verification};
 use crate::index::Key as _;
 use crate::primal::{ratio, weights};
 use crate::sparse::bitmap;
@@ -152,6 +152,11 @@ impl Pricing {
         self.shortlist.clear();
         self.shortlist_age = 0;
         self.reset_sweep(vars);
+    }
+
+    #[cfg(test)]
+    pub(super) fn sweep_remaining(&self) -> u32 {
+        self.sweep_remaining
     }
 
     pub(crate) fn mark_tabu_col(&mut self, var: slot::Var) {
@@ -344,20 +349,17 @@ impl Pricing {
 
         while self.sweep_remaining > 0 {
             let chunk = self.sweep_remaining.min(slice_len);
+            let next_cursor = self.cursor.checked_add(chunk);
             let fast_contiguous = matches!(scope, partition::ColumnScope::All)
                 && table.retry_guard.is_none()
                 && table.fixed.1 == 0
                 && !self.has_tabu_cols()
                 && !table.domain.has_free_steered()
-                && self.cursor + chunk <= scope_len;
-            if fast_contiguous {
-                let start = self.cursor as usize;
-                let end = start + chunk as usize;
-                self.cursor = if self.cursor + chunk >= scope_len {
-                    0
-                } else {
-                    self.cursor + chunk
-                };
+                && next_cursor.is_some_and(|end_u32| end_u32 <= scope_len);
+            if fast_contiguous && let Some(end_u32) = next_cursor {
+                let start = usize::try_from(self.cursor).map_err(|_| missing)?;
+                let end = usize::try_from(end_u32).map_err(|_| missing)?;
+                self.cursor = if end_u32 >= scope_len { 0 } else { end_u32 };
                 self.sweep_remaining = self.sweep_remaining.saturating_sub(chunk);
                 self.scans.record(u64::from(chunk));
                 scan_contiguous_chunk8(
@@ -650,11 +652,22 @@ fn scan_contiguous_chunk8(
     for ((sc, dc), wc) in side_chunks.iter().zip(d_chunks).zip(w_chunks) {
         let mut active_mask = 0_u8;
         for (lane, ((&s, &d), &w)) in sc.iter().zip(dc).zip(wc).enumerate() {
+            let lane_u32 = u32::try_from(lane).unwrap_or(0);
+            let var = slot::Var::from_slot(base.saturating_add(lane_u32));
+            if s == 0 {
+                if let (Some(dst_s), Some(dst_v)) =
+                    (chunk_scores.get_mut(lane), chunk_vars.get_mut(lane))
+                {
+                    *dst_s = f64::NEG_INFINITY;
+                    *dst_v = var;
+                }
+                continue;
+            }
             if !d.is_finite() {
                 return Err(missing);
             }
-            let viol = if s == 0 { 0.0 } else { -f64::from(s) * d };
-            let active = s != 0 && viol > dual_tol;
+            let viol = -f64::from(s) * d;
+            let active = viol > dual_tol;
             active_mask |= u8::from(active) << lane;
             if let (Some(dst_s), Some(dst_v)) =
                 (chunk_scores.get_mut(lane), chunk_vars.get_mut(lane))
@@ -664,25 +677,24 @@ fn scan_contiguous_chunk8(
                 } else {
                     f64::NEG_INFINITY
                 };
-                *dst_v =
-                    slot::Var::from_slot(base.saturating_add(u32::try_from(lane).unwrap_or(0)));
+                *dst_v = var;
             }
         }
         if active_mask != 0 {
             let mut m = active_mask;
             while m != 0 {
-                let lane = m.trailing_zeros() as usize;
+                let lane = usize::from(u8::try_from(m.trailing_zeros()).unwrap_or(0));
                 m &= m - 1;
                 let s = *chunk_scores.get(lane).ok_or(missing)?;
                 let v = *chunk_vars.get(lane).ok_or(missing)?;
                 insert_ranked(refreshed, refreshed_scores, refreshed_len, v, s);
             }
             if let Some((win_score, win_var)) =
-                workspace::select_best_chunked8(&chunk_scores, &chunk_vars)
-                && win_score > f64::NEG_INFINITY
+                price::select_best_chunked8(&chunk_scores, &chunk_vars)
             {
-                let lane = win_var.slot().saturating_sub(base as usize);
-                if (active_mask & (1_u8 << lane)) != 0 {
+                let base_usize = usize::try_from(base).map_err(|_| missing)?;
+                let lane = win_var.slot().saturating_sub(base_usize);
+                if lane < 8 && (active_mask & (1_u8 << lane)) != 0 {
                     let s = *sc.get(lane).ok_or(missing)?;
                     let d = *dc.get(lane).ok_or(missing)?;
                     update_best(
@@ -696,11 +708,14 @@ fn scan_contiguous_chunk8(
         base = base.saturating_add(8);
     }
     for (offset, ((&s, &d), &w)) in (0_u32..).zip(side_rem.iter().zip(d_rem).zip(w_rem)) {
+        if s == 0 {
+            continue;
+        }
         if !d.is_finite() {
             return Err(missing);
         }
-        let viol = if s == 0 { 0.0 } else { -f64::from(s) * d };
-        if s != 0 && viol > dual_tol {
+        let viol = -f64::from(s) * d;
+        if viol > dual_tol {
             let slot_u32 = base.saturating_add(offset);
             let score = (viol * viol) / w.max(weights::WEIGHT_FLOOR);
             let cand = make_entering(slot_u32, s, d);
@@ -752,257 +767,5 @@ fn insert_ranked(
             *dst_v = var;
             *dst_s = score;
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use milp_core::clock;
-
-    use crate::index::Key as _;
-    use crate::model::{builder, fixture, row};
-    use crate::primal::{acceptance, pricing, ratio};
-    use crate::state::partition;
-    use crate::{basis, counter, policy, scale, slot, state};
-
-    #[test]
-    fn pse_updates_match_direct_recomputation_and_active_mask_excludes_columns() {
-        let mut b = builder::Builder::new();
-        let x0 = b.column(fixture::bounds(0, 10)).unwrap();
-        let x1 = b.column(fixture::bounds(0, 10)).unwrap();
-        let x2 = b.column(fixture::bounds(0, 10)).unwrap();
-        b.row(
-            fixture::terms([(x0, 1), (x1, 2), (x2, 3)]),
-            row::Range::AtMost(10),
-        )
-        .unwrap();
-        b.row(
-            fixture::terms([(x0, 2), (x1, 1), (x2, 4)]),
-            row::Range::AtMost(10),
-        )
-        .unwrap();
-        let (b, _) = b
-            .objective(fixture::terms([(x0, -3), (x1, -10), (x2, -20)]))
-            .unwrap();
-        let model = Arc::new(b.build());
-        let scaling = scale::Scaling::new(&model);
-        let mut st = state::State::slack(&model, &scaling);
-        let mut bs = basis::Basis::new(&scaling, policy::SimplexPolicy::default());
-        let mut cnt = counter::Counters::default();
-        let vars = st.partition().vars();
-        let mut pr = pricing::Pricing::new(vars, policy::PrimalPricing::SteepestEdge);
-        let mut adapter = acceptance::PricingAdapter::new(&mut pr, vars);
-        assert!(
-            bs.refactor(&mut st, &scaling, &mut cnt, &mut adapter, None, None)
-                .unwrap()
-                .is_some()
-        );
-        let flips: Vec<slot::Var> = [x0, x1, x2]
-            .into_iter()
-            .map(slot::Var::from)
-            .filter(|&v| st.partition().status(v).ok() == Some(partition::Status::Upper))
-            .collect();
-        if !flips.is_empty() {
-            bs.ftran_flip(&scaling, &st, &flips).unwrap();
-            let _ = st.placement().flip(&flips, bs.workspace().flip()).unwrap();
-        }
-        bs.recompute_primals(&scaling, &mut st).unwrap();
-        let _ = bs.recompute_duals(&mut st, &scaling).unwrap();
-
-        pr.seed_weights_scoped(&scaling, &st, partition::ColumnScope::All)
-            .unwrap();
-        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
-
-        // Mask out x2 so only x0 or x1 can be chosen.
-        let mask = [true, true, false];
-        let pick = pr
-            .pick_entering(
-                pricing::PickEnv {
-                    state: &st,
-                    structurals: scaling.structurals(),
-                    dual_tol: 1e-7,
-                    polish: ratio::PolishMode::Standard,
-                    retry_guard: None,
-                },
-                partition::ColumnScope::Mask(&mask),
-                &mut clk,
-                |_| false,
-            )
-            .unwrap();
-        let pricing::PickOutcome::Found(entering) = pick else {
-            panic!("expected Found candidate, got {pick:?}");
-        };
-        assert_ne!(entering.var, slot::Var::from(x2));
-
-        let pos0 = slot::Position::from_slot(0);
-        let leaving = st.partition().basic_at(pos0).unwrap();
-        bs.ftran_column(&scaling, entering.var).unwrap();
-        let alpha_p = bs.workspace().column().value(pos0).unwrap();
-        bs.btran_unit(pos0).unwrap();
-        bs.price_indexed(&scaling, &st).unwrap();
-        st.placement()
-            .pivot(
-                pos0,
-                entering.var,
-                bs.workspace().column(),
-                partition::Status::Upper,
-            )
-            .unwrap();
-        let theta_d = entering.reduced / alpha_p;
-        {
-            let ws = bs.workspace();
-            st.step_duals_primal(theta_d, ws.rho(), ws.row(), (entering.var, leaving))
-                .unwrap();
-        }
-        pr.update_after_pivot_scoped(
-            &mut bs,
-            &scaling,
-            &st,
-            entering.var,
-            (pos0, leaving, alpha_p),
-            partition::ColumnScope::All,
-        )
-        .unwrap();
-        let _ = bs.primal_exchange(pos0, entering.var).unwrap();
-
-        for slot in 0..vars {
-            let var = slot::Var::from_slot(slot);
-            if st.partition().status(var).unwrap() == partition::Status::Basic(pos0)
-                || st.partition().status(var).unwrap()
-                    == partition::Status::Basic(slot::Position::from_slot(1))
-            {
-                continue;
-            }
-            bs.ftran_column(&scaling, var).unwrap();
-            let norm_sq: f64 = bs.workspace().column().entries().map(|(_, a)| a * a).sum();
-            let expected = (1.0 + norm_sq).max(1.0);
-            let stored = *pr.weights_ref().values().get(var.slot()).unwrap();
-            assert!(
-                (stored - expected).abs() <= 1e-9 * expected,
-                "weight mismatch on {var:?}: stored={stored}, expected={expected}"
-            );
-        }
-    }
-
-    #[test]
-    fn pick_entering_flushes_scans_and_honors_mid_sweep_det_clock_budget() {
-        // Construct >256 columns so cyclic pricing scans slice-by-slice.
-        // Only the last column has negative reduced cost; slice 0 scans non-improving columns
-        // and must flush to DetClock and stop with `PickOutcome::Budget` mid-sweep.
-        let mut b = builder::Builder::new();
-        let cols: Vec<_> = (0..1024)
-            .map(|_| b.column(fixture::bounds(0, 10)).unwrap())
-            .collect();
-        b.row(
-            fixture::terms(cols.iter().map(|&c| (c, 1))),
-            row::Range::AtMost(100),
-        )
-        .unwrap();
-        let last = *cols.last().unwrap();
-        let mut terms: Vec<_> = cols
-            .iter()
-            .take(cols.len().saturating_sub(1))
-            .map(|&c| (c, 1_i64))
-            .collect();
-        terms.push((last, -1));
-        let (b, _) = b.objective(fixture::terms(terms)).unwrap();
-        let model = Arc::new(b.build());
-        let scaling = scale::Scaling::new(&model);
-        let mut st = state::State::slack(&model, &scaling);
-        let vars = st.partition().vars();
-        for slot in 0..cols.len() {
-            let var = slot::Var::from_slot(u32::try_from(slot).unwrap());
-            st.set_reduced(var, if slot + 1 == cols.len() { -1.0 } else { 1.0 })
-                .unwrap();
-        }
-        let mut pr = pricing::Pricing::new(vars, policy::PrimalPricing::Devex);
-        let weights = clock::FamilyWeights::default()
-            .with(clock::CounterFamily::Engine, 4096)
-            .with(clock::CounterFamily::Scan, 4096);
-        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, weights);
-        let mut frame = clk.push_frame(clock::QuantizedCap::from_ticks(1));
-
-        let pick = pr
-            .pick_entering(
-                pricing::PickEnv {
-                    state: &st,
-                    structurals: scaling.structurals(),
-                    dual_tol: 1e-7,
-                    polish: ratio::PolishMode::Standard,
-                    retry_guard: None,
-                },
-                partition::ColumnScope::All,
-                frame.clock_mut(),
-                |c| c.is_frame_expired(),
-            )
-            .unwrap();
-        assert!(matches!(pick, pricing::PickOutcome::Budget));
-        assert!(frame.clock_mut().is_frame_expired());
-        assert!(pr.sweep_remaining > 0 && pr.sweep_remaining < vars);
-    }
-
-    #[test]
-    fn tabu_cols_bitmap_filters_and_resets_cleanly() {
-        let mut b = builder::Builder::new();
-        let x0 = b.column(fixture::bounds(0, 10)).unwrap();
-        let x1 = b.column(fixture::bounds(0, 10)).unwrap();
-        b.row(fixture::terms([(x0, 1), (x1, 1)]), row::Range::AtMost(10))
-            .unwrap();
-        let (b, _) = b.objective(fixture::terms([(x0, -10), (x1, -2)])).unwrap();
-        let model = b.build();
-        let scaling = scale::Scaling::new(&model);
-        let mut st = state::State::slack(&model, &scaling);
-        let x0_var = slot::Var::from(x0);
-        let x1_var = slot::Var::from(x1);
-        st.set_reduced(x0_var, -10.0).unwrap();
-        st.set_reduced(x1_var, -2.0).unwrap();
-
-        let vars = st.partition().vars();
-        let mut pr = pricing::Pricing::new(vars, policy::PrimalPricing::Devex);
-        pr.mark_tabu_col(x0_var);
-        assert!(pr.has_tabu_cols());
-        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
-        let first = pr
-            .pick_entering(
-                pricing::PickEnv {
-                    state: &st,
-                    structurals: scaling.structurals(),
-                    dual_tol: 1e-7,
-                    polish: ratio::PolishMode::Standard,
-                    retry_guard: None,
-                },
-                partition::ColumnScope::All,
-                &mut clk,
-                |_| false,
-            )
-            .unwrap();
-        let pricing::PickOutcome::Found(cand1) = first else {
-            panic!("expected x1 candidate");
-        };
-        assert_eq!(cand1.var, x1_var);
-
-        pr.clear_tabu_cols();
-        assert!(!pr.has_tabu_cols());
-        pr.invalidate_shortlist(vars);
-        let second = pr
-            .pick_entering(
-                pricing::PickEnv {
-                    state: &st,
-                    structurals: scaling.structurals(),
-                    dual_tol: 1e-7,
-                    polish: ratio::PolishMode::Standard,
-                    retry_guard: None,
-                },
-                partition::ColumnScope::All,
-                &mut clk,
-                |_| false,
-            )
-            .unwrap();
-        let pricing::PickOutcome::Found(cand2) = second else {
-            panic!("expected x0 candidate after clearing tabu");
-        };
-        assert_eq!(cand2.var, x0_var);
     }
 }

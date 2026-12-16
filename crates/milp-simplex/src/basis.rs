@@ -22,6 +22,7 @@ use crate::{policy, scale, session, slot, state};
 
 pub(crate) mod inverse;
 pub(crate) mod maintenance;
+pub(crate) mod price;
 pub(crate) mod recompute;
 pub(crate) mod recovery;
 pub(crate) mod refine;

@@ -282,7 +282,6 @@ pub(crate) fn try_solve_presolved(
                     need_duals: ve::NeedDuals::ScaledOnly,
                 },
                 mirror: None,
-                base_policy: red_policy,
                 budget: None,
             };
             let (red_primal_nums, red_obj_num, common_den) =

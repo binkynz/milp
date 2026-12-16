@@ -14,7 +14,7 @@ use crate::index::Key as _;
 use crate::model::{self, column, objective, row};
 use crate::session::{self, rowset};
 use crate::sparse::{self, scattered};
-use crate::{bound, counter, factor, scale, slot};
+use crate::{bound, counter, factor, policy, scale, slot};
 
 // The engine's iterate. Each part keeps its own invariants; the methods here are the operations
 // that must change several parts together, such as a nonbasic's status and its value.
@@ -216,10 +216,25 @@ impl State {
         scaling: &scale::Scaling,
         old: &State,
     ) -> Result<State, session::InvariantError> {
-        let mut state = State {
-            rows: old.rows.clone(),
-            ..State::slack(model, scaling)
+        let (state, _) = State::renewed_with_crash(model, scaling, old, policy::Crash::Off)?;
+        Ok(state)
+    }
+
+    pub(crate) fn renewed_with_crash(
+        model: &model::Model,
+        scaling: &scale::Scaling,
+        old: &State,
+        crash: policy::Crash,
+    ) -> Result<(State, bool), session::InvariantError> {
+        let has_deactivated =
+            (0..model.rows()).any(|r| old.rows.deactivated(slot::Row::from_slot(r)));
+        let mut state = match crash {
+            policy::Crash::Off => State::slack(model, scaling),
+            _ if has_deactivated => State::slack(model, scaling),
+            policy::Crash::Triangular => State::crash(model, scaling),
+            policy::Crash::Auto => State::crash_auto(model, scaling),
         };
+        state.rows = old.rows.clone();
         if !state.activate(model, scaling, old.costs.objective()) {
             return Err(session::InvariantError {
                 at: "state::renewed objective",
@@ -231,7 +246,8 @@ impl State {
                 state.placement().reshape(var, bounds, scaling)?;
             }
         }
-        Ok(state)
+        let crashed = state.partition.has_structurals(model.columns());
+        Ok((state, crashed))
     }
 
     pub(crate) fn domain(&self) -> &domain::Domain {

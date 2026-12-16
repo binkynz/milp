@@ -105,6 +105,10 @@ impl Perturbation {
         self.polish_reentries = 0;
     }
 
+    pub(crate) fn set_setting(&mut self, setting: policy::Perturbation) {
+        self.rule = setting;
+    }
+
     pub(crate) fn is_active(&self) -> bool {
         self.rhs_shift == RhsShift::Applied
     }

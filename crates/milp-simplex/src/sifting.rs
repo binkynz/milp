@@ -163,6 +163,10 @@ impl Sifting {
         self.invalidate_stage();
     }
 
+    pub(crate) fn set_policy(&mut self, policy: policy::SiftingPolicy) {
+        self.policy = policy;
+    }
+
     pub(crate) fn invalidate_stage(&mut self) {
         self.stage = SiftStage::Idle;
         self.dual_sub = None;

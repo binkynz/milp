@@ -19,6 +19,8 @@ pub mod solve;
 mod suite;
 pub mod trail;
 
+pub use modify::{PolishBackup, PolishBasisSource};
+
 use std::sync::Arc;
 
 use milp_core::clock;

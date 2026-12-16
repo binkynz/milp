@@ -38,7 +38,6 @@ pub(crate) struct VerifyTarget<'a> {
 pub(crate) struct PolishContext<'a> {
     pub(crate) target: VerifyTarget<'a>,
     pub(crate) mirror: Option<&'a lp::session::MirrorView<'a>>,
-    pub(crate) base_policy: simplex_policy::SimplexPolicy,
     pub(crate) budget: Option<simplex_solve::Budget>,
 }
 
@@ -61,7 +60,6 @@ pub(crate) enum VerifiedBasis {
     },
     Unsolved {
         reason: outcome::StopReason,
-        extra_pivots: u64,
     },
 }
 
@@ -441,7 +439,47 @@ pub(crate) fn verify_or_polish_optimal(
         });
     }
 
+    if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+        return Ok(VerifiedBasis::Unsolved {
+            reason: outcome::StopReason::Cancelled,
+        });
+    }
+    let start_sub = work_clock.spent_sub_ticks();
+    if let Some(b) = ctx.budget {
+        let work_empty = b.work != clock::QuantizedCap::UNBOUNDED && b.work.sub_ticks() == 0;
+        if b.pivots.get() == 0 || work_empty {
+            return Ok(VerifiedBasis::Unsolved {
+                reason: outcome::StopReason::WorkLimit,
+            });
+        }
+    }
+
+    let mut backup = sess.begin_polish();
     let _ = sess.refine_primals_with_clock(work_clock);
+    let mut winning_snap: Option<simplex_session::snapshot::Snapshot> = None;
+    let outcome = run_polish_ladder(
+        ctx,
+        sess,
+        &mut backup,
+        &mut winning_snap,
+        cancel,
+        start_sub,
+        work_clock,
+    );
+    sess.finish_polish(backup, winning_snap.as_ref(), work_clock)
+        .map_err(lp::map_simplex_snapshot_err)?;
+    outcome
+}
+
+fn run_polish_ladder(
+    ctx: &PolishContext<'_>,
+    sess: &mut simplex_session::Session,
+    backup: &mut simplex_session::PolishBackup,
+    winning_snap: &mut Option<simplex_session::snapshot::Snapshot>,
+    cancel: Option<&AtomicBool>,
+    start_sub: u64,
+    work_clock: &mut clock::DetClock,
+) -> Result<VerifiedBasis, lp::LpError> {
     let has_free_side = ctx
         .target
         .prime_bounds
@@ -449,12 +487,10 @@ pub(crate) fn verify_or_polish_optimal(
         .any(|&(lo, hi)| lo.is_none() || hi.is_none());
 
     let mut extra_pivots = 0_u64;
-    let start_sub = work_clock.spent_sub_ticks();
-    for pass in simplex_policy::Polish::LADDER {
+    for (rung_idx, pass) in simplex_policy::Polish::LADDER.into_iter().enumerate() {
         if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
             return Ok(VerifiedBasis::Unsolved {
                 reason: outcome::StopReason::Cancelled,
-                extra_pivots,
             });
         }
         let pass_budget = if let Some(b) = ctx.budget {
@@ -465,7 +501,6 @@ pub(crate) fn verify_or_polish_optimal(
             let Some(piv_u32) = u32::try_from(rem_pivots).ok().filter(|&p| p > 0) else {
                 return Ok(VerifiedBasis::Unsolved {
                     reason: outcome::StopReason::WorkLimit,
-                    extra_pivots,
                 });
             };
             let mut next = simplex_solve::Budget::new(simplex_solve::Pivots::new(piv_u32));
@@ -475,7 +510,6 @@ pub(crate) fn verify_or_polish_optimal(
                 if rem_sub == 0 {
                     return Ok(VerifiedBasis::Unsolved {
                         reason: outcome::StopReason::WorkLimit,
-                        extra_pivots,
                     });
                 }
                 next = next.with_work(clock::QuantizedCap::from_sub_ticks(rem_sub));
@@ -484,7 +518,12 @@ pub(crate) fn verify_or_polish_optimal(
         } else {
             simplex_solve::Budget::new(simplex_solve::Pivots::new(POLISH_PIVOTS))
         };
-        if sess.apply_polish_step(pass, ctx.base_policy).is_err() {
+        let source = if rung_idx == 0 {
+            simplex_session::PolishBasisSource::Live
+        } else {
+            simplex_session::PolishBasisSource::RestoreInitial
+        };
+        if sess.apply_polish_step(pass, backup, source).is_err() {
             continue;
         }
         let before_pivots = sess.counters().pivots;
@@ -524,16 +563,14 @@ pub(crate) fn verify_or_polish_optimal(
         extra_pivots =
             extra_pivots.saturating_add(sess.counters().pivots.saturating_sub(before_pivots));
         if let Some(reason) = stop_reason {
-            return Ok(VerifiedBasis::Unsolved {
-                reason,
-                extra_pivots,
-            });
+            return Ok(VerifiedBasis::Unsolved { reason });
         }
         if keep_optimal {
             let keep_snap = sess.basis(simplex_session::snapshot::Weights::Keep);
             if let Some(reconstructed) =
                 reconstruct_basis_exact(&ctx.target, sess, &keep_snap, cancel)
             {
+                *winning_snap = Some(keep_snap.clone());
                 if let Some(ray) = unbounded_ray {
                     return Ok(VerifiedBasis::Unbounded { ray });
                 }
@@ -548,7 +585,6 @@ pub(crate) fn verify_or_polish_optimal(
 
     Ok(VerifiedBasis::Unsolved {
         reason: outcome::StopReason::Aborted,
-        extra_pivots,
     })
 }
 
@@ -625,7 +661,6 @@ mod tests {
                 need_duals: ve::NeedDuals::Yes,
             },
             mirror: None,
-            base_policy,
             budget: Some(simplex_solve::Budget::new(simplex_solve::Pivots::new(
                 10_000,
             ))),
@@ -662,6 +697,41 @@ mod tests {
             obj,
             number::Rational::new(20, 3).expect("20/3"),
             "unexpected polished optimum {obj}"
+        );
+        assert_eq!(sess.policy(), base_policy);
+
+        // Also verify Equilibrated session under a zero-pivot budget restores `base_policy` and
+        // initial basis on WorkLimit without running `refine_primals_with_clock`.
+        let eq_policy = simplex_policy::SimplexPolicy {
+            scaling: simplex_policy::ScalingPolicy {
+                mode: simplex_policy::Scaling::Equilibrated,
+                ..simplex_policy::ScalingPolicy::default()
+            },
+            ..base_policy
+        };
+        let mut eq_sess = simplex_session::Session::new(Arc::new(sess.model().clone()), eq_policy);
+        let eq_init = eq_sess.basis(simplex_session::snapshot::Weights::Drop);
+        let zero_ctx = verify::PolishContext {
+            target: ctx.target,
+            mirror: None,
+            budget: Some(simplex_solve::Budget::new(simplex_solve::Pivots::new(0))),
+        };
+        let mut zero_clk =
+            clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let zero_out =
+            verify::verify_or_polish_optimal(&zero_ctx, &mut eq_sess, None, &mut zero_clk)
+                .expect("zero budget returns Unsolved");
+        assert!(matches!(
+            zero_out,
+            verify::VerifiedBasis::Unsolved {
+                reason: crate::outcome::StopReason::WorkLimit,
+            }
+        ));
+        assert_eq!(zero_clk.spent_sub_ticks(), 0);
+        assert_eq!(eq_sess.policy(), eq_policy);
+        assert_eq!(
+            eq_sess.basis(simplex_session::snapshot::Weights::Drop),
+            eq_init
         );
     }
 }

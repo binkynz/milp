@@ -887,6 +887,12 @@ pub(crate) fn map_simplex_solve_err(err: simplex_solve::Error) -> LpError {
     }
 }
 
+pub(crate) fn map_simplex_snapshot_err(err: simplex_session::snapshot::Error) -> LpError {
+    LpError::Simplex {
+        detail: err.to_string(),
+    }
+}
+
 pub(crate) fn multiplier_to_rational(
     mult: simplex_cert::Farkas,
 ) -> (
