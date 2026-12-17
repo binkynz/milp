@@ -15,6 +15,10 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Changed
 
+- **Routine refactor fast path on perturbed bases, bounded DSE renewal, and zero-cost dual perturbation (`milp-simplex`):**
+  - Enabled `Basis::health` routine refactors (`UpdateLimit`, `Amortised`, `FillGrowth`) with altered working costs to use `Recompute::check_routine`'s `O(nnz(B))` basic residual check (falling back to full `primal_residual` only if exceeded) rather than forcing full matrix residual scans on every perturbed routine refactor.
+  - Bounded `Weights::renew` under `DSE_INIT_WORK_BUDGET` instead of running an unbounded synchronous `O(m)` BTRAN sweep when recalling steepest edge from Devex on large bases, keeping finite weights as `Provenance::Unweighed` for lazy per-pivot exact BTRAN refresh.
+  - Floored the cost magnitude scale in `Perturbation::apply` at `1.0` (`state.costs().largest().max(1.0)`) so zero-objective feasibility models receive non-zero anti-degeneracy perturbation.
 - **Exact c-MIR sub-divisors and scaled divisor deduplication (`milp-mip`):**
   - Extended `cuts::mir::collect_candidate_divisors` to include exact integer sub-divisors (`a / 2`, `a / 4`) alongside full interior integer coefficients, and deduplicated scaled candidate divisors in `cuts::mir::select_divisor_steering` with a deterministic `BTreeSet<i128>` to avoid redundant work across overlapping scale multiples.
 - **Global-bounds Crossover relaxation, native Local Branching cutoff, and exact integer sub-LP cutoff (`milp-mip`):**

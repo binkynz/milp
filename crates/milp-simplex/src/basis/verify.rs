@@ -402,8 +402,7 @@ impl super::Basis {
                         | factor_policy::Reason::Amortised
                         | factor_policy::Reason::FillGrowth
                 )
-            )
-            && state.costs().altered_count() == 0;
+            );
         let recompute = &mut self.maintenance.recompute;
         let (health, flipped) = match attempt {
             Attempt::Carried(_) => {
@@ -577,5 +576,75 @@ mod tests {
             maintenance::CheckTrigger::FreshOrLoad
         );
         let _ = verify::Moved::Kept;
+    }
+
+    #[test]
+    fn routine_refactor_with_altered_costs_uses_check_routine_fast_path() {
+        use crate::index::Key as _;
+
+        let mut build = builder::Builder::new();
+        let x0 = build.column(fixture::bounds(1, 5)).unwrap();
+        let x1 = build.column(fixture::bounds(1, 5)).unwrap();
+        build
+            .row(fixture::terms([(x0, 2), (x1, 3)]), row::Range::AtLeast(5))
+            .unwrap();
+        let (build, _) = build.objective(fixture::terms([(x0, 1), (x1, 2)])).unwrap();
+        let model = build.build();
+        let scaling = scale::Scaling::new(&model);
+        let policy = policy::SimplexPolicy::default();
+
+        let run = |perturb: bool, reason: factor_policy::Reason| {
+            let mut st = state::State::slack(&model, &scaling);
+            if perturb {
+                st.perturb(slot::Var::from_slot(0), 0.25).unwrap();
+                st.perturb(slot::Var::from_slot(1), 0.5).unwrap();
+                assert_eq!(st.costs().altered_count(), 2);
+            }
+            let mut basis = basis::Basis::new(&scaling, policy);
+            let mut counters = counter::Counters::default();
+            let mut pricing = DummyPricing(vec![1.0]);
+            basis
+                .factorise(
+                    &mut st,
+                    &scaling,
+                    &mut counters,
+                    &mut pricing,
+                    Some(factor_policy::Reason::Load),
+                    None,
+                )
+                .unwrap();
+            basis.begin();
+            let _ = basis.maintenance.recompute.take_passed();
+            let mut budget = basis::Budget::new(solve::Pivots::new(64), basis::Work::NONE);
+            let verified = basis
+                .rebuild(
+                    verify::VerifyEnv {
+                        state: &mut st,
+                        scaling: &scaling,
+                        counters: &mut counters,
+                        cancel: None,
+                    },
+                    &mut pricing,
+                    &mut budget,
+                    reason,
+                )
+                .unwrap();
+            (verified, basis.maintenance.recompute.take_passed())
+        };
+
+        let (v_unperturbed, passes_unperturbed) = run(false, factor_policy::Reason::UpdateLimit);
+        let (v_perturbed, passes_perturbed) = run(true, factor_policy::Reason::UpdateLimit);
+        let (v_cut, passes_cut) = run(true, factor_policy::Reason::Cut);
+        assert_eq!(
+            v_unperturbed,
+            verify::Verified::Trusted(verify::Moved::Refactored)
+        );
+        assert_eq!(
+            v_perturbed,
+            verify::Verified::Trusted(verify::Moved::Refactored)
+        );
+        assert_eq!(v_cut, verify::Verified::Trusted(verify::Moved::Refactored));
+        assert_eq!(passes_perturbed, passes_unperturbed);
+        assert!(passes_perturbed < passes_cut);
     }
 }

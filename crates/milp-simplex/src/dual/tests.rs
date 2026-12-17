@@ -1248,6 +1248,72 @@ mod remedies {
         assert_eq!(dual.pricing().weights().values(), &[1.0, 1.0]);
     }
 
+    #[test]
+    fn renew_skips_unbounded_btran_sweep_above_init_budget_and_keeps_finite_unweighed_weights() {
+        let rows = 3_600_usize;
+        let mut build = builder::Builder::new();
+        let col = build.column(fixture::bounds(0, 1)).unwrap();
+        for _ in 0..rows {
+            build
+                .row(fixture::terms([(col, 1)]), row::Range::AtLeast(0))
+                .unwrap();
+        }
+        let (build, _) = build.objective(fixture::terms([(col, 1)])).unwrap();
+        let model = build.build();
+        let scaling = scale::Scaling::new(&model);
+        let mut state = state::State::slack(&model, &scaling);
+        let settings = policy::SimplexPolicy {
+            pricing: policy::PricingPolicy {
+                devex: policy::Devex::Account,
+                ..policy::PricingPolicy::default()
+            },
+            ..policy::SimplexPolicy::default()
+        };
+        let mut basis = basis::Basis::new(&scaling, settings);
+        let mut dual = dual::Dual::new(&scaling, settings);
+        let mut counters = counter::Counters::default();
+        dual.begin(&mut basis, crate::solve::Pivots::new(1_000), None);
+        dual.start(
+            &mut basis,
+            &mut state,
+            &scaling,
+            &mut counters,
+            None,
+            &mut clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default()),
+        )
+        .unwrap();
+
+        assert!(
+            policy::estimated_dse_init_work(scaling.rows(), basis.inverse.factor_nonzeros(),)
+                > policy::DSE_INIT_WORK_BUDGET
+        );
+
+        let initial_weights = vec![3.5_f64; rows];
+        let weights = dual.pricing_mut();
+        weights.switch(pricing::Mode::Devex);
+        weights
+            .restore((&initial_weights, weight::Provenance::Reference))
+            .unwrap();
+        weights.recall();
+        assert_eq!(dual.pricing().mode(), pricing::Mode::Dse);
+
+        assert_eq!(
+            dual.dual_basis(&mut basis).pivoting().renew().unwrap(),
+            iteration::Work::NONE
+        );
+        assert_ne!(
+            dual.pricing().weights().provenance(),
+            weight::Provenance::Exact
+        );
+        assert!(
+            dual.pricing()
+                .weights()
+                .values()
+                .iter()
+                .all(|w| w.is_finite())
+        );
+    }
+
     // Nonbasics stranded on a single steering stand-in side with dual-feasible opposite reduced cost
     // retreat to their finite bound once when strict tolerances still fail exact vertex confirmation,
     // but caller-tightened bounds are not treated as steering sides and a second failure still stops.

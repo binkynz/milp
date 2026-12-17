@@ -212,8 +212,9 @@ impl Weights {
         Ok((Refresh::Keep, drift))
     }
 
-    // Weighs every position exactly where steepest edge was recalled from Devex weights, whose
-    // guard has weighed the cost.
+    // Weighs every position within `DSE_INIT_WORK_BUDGET` when steepest edge is recalled from Devex
+    // weights; large bases whose full BTRAN sweep exceeds the budget keep finite carried weights
+    // as `Provenance::Unweighed` and let per-pivot exact BTRAN refreshes refine them lazily.
     pub(crate) fn renew(
         &mut self,
         inverse: &mut inverse::Inverse,
@@ -226,9 +227,16 @@ impl Weights {
                 inverse,
                 workspace,
                 tolerances.dse_weight_floor,
-                None,
+                Some(policy::DSE_INIT_WORK_BUDGET),
             )? {
-                ReweighOutcome::Complete(work) | ReweighOutcome::BudgetExhausted(work) => Ok(work),
+                ReweighOutcome::Complete(work) => Ok(work),
+                ReweighOutcome::BudgetExhausted(work) => {
+                    if self.provenance == Provenance::Exact {
+                        self.provenance = Provenance::Unweighed;
+                        self.devex.adopt(Provenance::Unweighed, self.count());
+                    }
+                    Ok(work)
+                }
             };
         }
         Ok(iteration::Work::NONE)

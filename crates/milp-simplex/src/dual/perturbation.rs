@@ -87,7 +87,7 @@ impl Perturbation {
             return Ok(counter::Pass::NONE);
         }
 
-        let largest = state.costs().largest();
+        let largest = state.costs().largest().max(1.0);
         // Large costs are damped by a fourth root so the spread stays near the dual tolerance.
         // IEEE square roots are correctly rounded, so this is as deterministic as the scaling.
         let damped = if largest > Perturbation::LARGE_COST {
@@ -442,5 +442,52 @@ mod tests {
         }
 
         assert_eq!(watched.unwrap_err().at, "price::ensure_feasible");
+    }
+
+    #[test]
+    fn zero_objective_applies_nonzero_feasible_perturbation_and_raises_on_stall() {
+        use crate::index::Key as _;
+        use crate::model::{
+            row, {builder, fixture},
+        };
+        use crate::{scale, slot, state};
+
+        let mut build = builder::Builder::new();
+        let x0 = build.column(fixture::bounds(0, 5)).unwrap();
+        let x1 = build.column(fixture::bounds(0, 5)).unwrap();
+        build
+            .row(fixture::terms([(x0, 1), (x1, 1)]), row::Range::AtLeast(1))
+            .unwrap();
+        let (build, _) = build.objective(fixture::terms([])).unwrap();
+        let model = build.build();
+        let scaling = scale::Scaling::new(&model);
+        let mut state = state::State::slack(&model, &scaling);
+        let v1 = slot::Var::from_slot(1);
+        state
+            .placement()
+            .set_side_preserving_value(v1, state::partition::Status::Upper)
+            .expect("x1 upper bound is finite");
+
+        let spread = policy::PerturbationPolicy::default();
+        let mut perturbation = started();
+        let pass = perturbation.apply(&mut state, &scaling, spread).unwrap();
+        assert!(pass.count() > 0);
+        assert_eq!(state.costs().altered_count(), 2);
+
+        let w0 = state.costs().working(slot::Var::from_slot(0)).unwrap();
+        let w1 = state.costs().working(v1).unwrap();
+        assert!(
+            w0 > 0.0,
+            "lower-bound structural must receive positive perturbation, got {w0}"
+        );
+        assert!(
+            w1 < 0.0,
+            "upper-bound structural must receive negative perturbation, got {w1}"
+        );
+
+        let raised = perturbation.respond(&mut state, &scaling, spread).unwrap();
+        assert!(matches!(raised, perturbation::Response::Raised(_)));
+        let w0_raised = state.costs().working(slot::Var::from_slot(0)).unwrap();
+        assert!((w0_raised - 10.0 * w0).abs() <= 1e-12 * w0_raised.abs().max(1.0));
     }
 }
