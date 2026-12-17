@@ -229,6 +229,10 @@ impl EdgeWeights {
         self.pending_reset = WeightReset::Pending;
     }
 
+    pub(crate) fn has_pending_reset(&self) -> bool {
+        self.pending_reset == WeightReset::Pending
+    }
+
     pub(crate) fn take_work_ops(&mut self) -> (u64, u64) {
         (
             std::mem::take(&mut self.update_ops),

@@ -73,6 +73,16 @@ pub(crate) enum PopulateStage {
     Complete,
 }
 
+/// How the next [`Primal::begin`] initializes startup population stages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StartupPopulate {
+    /// Full startup: reseed edge weights and repopulate primals, phase, and duals.
+    Full,
+    /// Pure objective replacement on an unchanged factored basis: preserve edge weights and
+    /// resume startup population at the given [`PopulateStage`].
+    PreserveWeights(PopulateStage),
+}
+
 /// Top-level primal simplex engine state carried across chunk resumes and hot-start holds.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Primal {
@@ -102,6 +112,7 @@ pub(crate) struct Primal {
     pub(super) unperturbed_stall_pivots: u32,
     pub(super) unperturbed_best_obj: f64,
     populate_stage: PopulateStage,
+    startup_populate: StartupPopulate,
 }
 
 /// Lean snapshot of the primal solver state restored by a hold, omitting ratio scratch,
@@ -163,6 +174,7 @@ impl Primal {
             unperturbed_stall_pivots: 0,
             unperturbed_best_obj: f64::INFINITY,
             populate_stage: PopulateStage::SeedWeights { next_idx: 0 },
+            startup_populate: StartupPopulate::Full,
         }
     }
 
@@ -170,6 +182,8 @@ impl Primal {
         let total_vars = scaling.structurals().saturating_add(scaling.rows());
         self.phase.grow(scaling.rows());
         self.pricing.grow(total_vars);
+        self.populate_stage = PopulateStage::SeedWeights { next_idx: 0 };
+        self.startup_populate = StartupPopulate::Full;
     }
 
     pub(crate) fn invalidate_after_mutation(&mut self, scaling: &scale::Scaling) {
@@ -180,6 +194,59 @@ impl Primal {
         self.perturbation.begin();
         self.previous_basis_fingerprint = state::partition::Fingerprint::default();
         self.populate_stage = PopulateStage::SeedWeights { next_idx: 0 };
+        self.startup_populate = StartupPopulate::Full;
+    }
+
+    /// Prepares primal pricing/search state for a pure objective replacement on an unchanged
+    /// factored basis, preserving initialized edge weights when valid.
+    pub(crate) fn prepare_for_objective_replace(&mut self, scaling: &scale::Scaling) {
+        let vars = scaling.structurals().saturating_add(scaling.rows());
+        if self.pricing.vars_len() != vars as usize
+            || matches!(self.populate_stage, PopulateStage::SeedWeights { .. })
+            || self.pricing.has_pending_weight_reset()
+        {
+            self.invalidate_after_mutation(scaling);
+            return;
+        }
+        self.pricing.reset_for_objective_replace(vars);
+        self.previous_basis_fingerprint = state::partition::Fingerprint::default();
+        let resume_stage =
+            if self.perturbation.is_active() || self.populate_stage == PopulateStage::Primals {
+                self.phase.set_phase_ii();
+                PopulateStage::Primals
+            } else if self.phase.mode() == phase::PhaseMode::PhaseI
+                || self.populate_stage != PopulateStage::Complete
+            {
+                PopulateStage::PhaseAndDuals
+            } else {
+                PopulateStage::Perturbation
+            };
+        self.startup_populate = StartupPopulate::PreserveWeights(resume_stage);
+    }
+
+    /// Marks basic primals and phase state stale after bound or row-activation mutations while
+    /// preserving knowledge that edge weights were already seeded for the current basis.
+    pub(crate) fn invalidate_primals_for_box_change(&mut self) {
+        self.startup_populate = StartupPopulate::Full;
+        if !matches!(self.populate_stage, PopulateStage::SeedWeights { .. }) {
+            self.populate_stage = PopulateStage::Primals;
+        }
+    }
+
+    /// Clears objective-replacement warmth after a peer engine (`Dual` or `Sifting`) ran and may
+    /// have altered the basis partition.
+    pub(crate) fn invalidate_from_peer_engine(&mut self) {
+        self.reset_populate();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn edge_weights(&self) -> &[f64] {
+        self.pricing.weights_ref().values()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn preserves_weights_next_begin(&self) -> bool {
+        matches!(self.startup_populate, StartupPopulate::PreserveWeights(_))
     }
 
     pub(crate) fn set_perturbation(&mut self, setting: policy::Perturbation) {
@@ -188,6 +255,7 @@ impl Primal {
 
     pub(crate) fn reset_populate(&mut self) {
         self.populate_stage = PopulateStage::SeedWeights { next_idx: 0 };
+        self.startup_populate = StartupPopulate::Full;
     }
 
     pub(crate) fn footprint(&self) -> u64 {
@@ -254,6 +322,7 @@ impl Primal {
         self.degen_unperturbed_streak = held.degen_unperturbed_streak;
         self.unperturbed_stall_pivots = held.unperturbed_stall_pivots;
         self.unperturbed_best_obj = held.unperturbed_best_obj;
+        self.reset_populate();
     }
 
     pub(crate) fn carry(&mut self, old: &Primal) {
@@ -308,7 +377,11 @@ impl Primal {
         self.degen_unperturbed_streak = 0;
         self.unperturbed_stall_pivots = 0;
         self.unperturbed_best_obj = f64::INFINITY;
-        self.populate_stage = PopulateStage::SeedWeights { next_idx: 0 };
+        self.populate_stage = match self.startup_populate {
+            StartupPopulate::Full => PopulateStage::SeedWeights { next_idx: 0 },
+            StartupPopulate::PreserveWeights(stage) => stage,
+        };
+        self.startup_populate = StartupPopulate::Full;
     }
 
     pub(crate) fn proceed(

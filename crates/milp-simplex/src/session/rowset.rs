@@ -169,6 +169,7 @@ impl super::Session {
         self.proofs.proof.unbind();
         self.history.hot.forget();
         self.history.version = self.history.version.following();
+        self.engines.invalidate_primal_primals_for_box_change();
     }
 }
 

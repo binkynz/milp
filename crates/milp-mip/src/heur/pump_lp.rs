@@ -236,9 +236,8 @@ impl ProjectionLp {
                 };
                 let orig_c = proj.obj_coeffs.get(col_slot).copied().unwrap_or(0.0);
                 let mut coeff_f = alpha * (orig_c / safe_norm) * PROJ_WEIGHT_SCALE;
-                let is_active_int = spec.integrality == problem::column::Integrality::Integer
-                    && proj.active_mask.get(col_slot).copied().unwrap_or(false)
-                    && !is_one_sided_lock(proj.locks, spec.id);
+                let active = proj.active_mask.get(col_slot).copied().unwrap_or(false);
+                let is_active_int = is_l1_active_int(spec, active, proj.locks, dist_w);
                 let t_v = verify::clamp_i64_to_box(
                     spec.lower,
                     spec.upper,
@@ -258,7 +257,7 @@ impl ProjectionLp {
                         let _ = interior.simplex.undo(mark);
                         return Ok(None);
                     }
-                    if is_active_int && dist_w > 0.0 {
+                    if is_active_int {
                         match (spec.lower.finite(), spec.upper.finite()) {
                             (Some(lo), Some(hi)) if lo >= hi => {}
                             (Some(lo), _) if t_v <= lo => {
@@ -322,9 +321,8 @@ impl ProjectionLp {
             let orig_c = proj.obj_coeffs.get(col_slot).copied().unwrap_or(0.0);
             let mut coeff_f = alpha * (orig_c / safe_norm) * PROJ_WEIGHT_SCALE;
 
-            let is_active_int = spec.integrality == problem::column::Integrality::Integer
-                && proj.active_mask.get(col_slot).copied().unwrap_or(false)
-                && !is_one_sided_lock(proj.locks, spec.id);
+            let active = proj.active_mask.get(col_slot).copied().unwrap_or(false);
+            let is_active_int = is_l1_active_int(spec, active, proj.locks, dist_w);
             if is_active_int {
                 let t_v = proj.target.get(col_slot).copied().unwrap_or(0);
                 coeff_f += dist_w
@@ -374,6 +372,18 @@ fn projection_simplex_policy(
         simplex.method = simplex_policy::Method::Primal;
     }
     simplex
+}
+
+fn is_l1_active_int(
+    spec: &model::ColumnSpec,
+    active: bool,
+    locks: Option<&structure::LockTable>,
+    dist_w: f64,
+) -> bool {
+    spec.integrality == problem::column::Integrality::Integer
+        && active
+        && dist_w > 0.0
+        && (spec.binary || !is_one_sided_lock(locks, spec.id))
 }
 
 fn is_one_sided_lock(locks: Option<&structure::LockTable>, id: problem::column::Id) -> bool {
@@ -855,9 +865,9 @@ mod tests {
     }
 
     #[test]
-    fn one_sided_lock_variables_are_excluded_from_l1_objective() {
+    fn one_sided_lock_non_binary_variables_are_excluded_from_l1_objective() {
         let mut b = problem::builder::Builder::new();
-        let x0 = b.add_binary().expect("x0");
+        let x0 = b.add_integer(0, 10).expect("x0");
         let x1 = b.add_binary().expect("x1");
         b.add_linear(
             [(x0, 1_i64), (x1, 1_i64)],
@@ -891,13 +901,13 @@ mod tests {
             .expect("orig")
             .expect("opt");
 
-        // Target [1, 0], alpha = 950‰: x0 has one-sided lock (down=1, up=0), so L1 does NOT pull
-        // x0 -> 1; instead blended original obj (10*x0 + x1) keeps x0 = 0, x1 = 1.
+        // Target [5, 0], alpha = 950‰: non-binary integer x0 has one-sided lock (down=1, up=0),
+        // so L1 does NOT pull x0 -> 5; blended original obj (10*x0 + x1) keeps x0 = 0, x1 = 1.
         let proj = lp
             .solve_projection(
                 super::ProjectionObjective {
                     km: &km,
-                    target: &[1, 0],
+                    target: &[5, 0],
                     prev_lp: &[0.0, 1.0],
                     active_mask: &[true, true],
                     locks: Some(&st.locks),
@@ -913,8 +923,132 @@ mod tests {
             .expect("proj opt");
         assert!(
             proj.first().copied().unwrap_or(1.0) <= 1e-6,
-            "one-sided lock x0 must not be pulled toward 1 by L1 penalty: {proj:?}"
+            "one-sided lock non-binary x0 must not be pulled toward 5 by L1 penalty: {proj:?}"
         );
+    }
+
+    #[test]
+    fn one_sided_lock_binary_variables_receive_l1_penalty_when_dist_w_positive() {
+        for with_interior_int in [false, true] {
+            let mut b = problem::builder::Builder::new();
+            let x0 = b.add_binary().expect("x0");
+            let x1 = b.add_binary().expect("x1");
+            let x2 = with_interior_int.then(|| b.add_integer(0, 10).expect("x2"));
+            b.add_linear(
+                [(x0, 1_i64), (x1, 1_i64)],
+                problem::scalar::LinearRange::ge(1_i64),
+                problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+            )
+            .expect("cover");
+            b.add_linear(
+                [(x1, 1_i64)],
+                problem::scalar::LinearRange::le(1_i64),
+                problem::constraint::Origin::Model(problem::constraint::Tag::new(1)),
+            )
+            .expect("ub_x1");
+            let mut obj_terms = vec![(x0, 10_i64), (x1, 1_i64)];
+            if let Some(z) = x2 {
+                b.add_linear(
+                    [(z, 1_i64)],
+                    problem::scalar::LinearRange::ge(2_i64),
+                    problem::constraint::Origin::Model(problem::constraint::Tag::new(2)),
+                )
+                .expect("lb_x2");
+                b.add_linear(
+                    [(z, 1_i64)],
+                    problem::scalar::LinearRange::le(8_i64),
+                    problem::constraint::Origin::Model(problem::constraint::Tag::new(3)),
+                )
+                .expect("ub_x2");
+                obj_terms.push((z, 1_i64));
+            }
+            b.add_level(
+                problem::objective::Sense::Minimize,
+                obj_terms,
+                0_i64,
+                problem::objective::HoldRule::Exact,
+            )
+            .expect("obj");
+
+            let prob = b.build().expect("prob");
+            let km = model::Model::from_problem(&prob).expect("km");
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+            let st = crate::kernel::structure::Structure::extract_from_model(&km, &mut clk);
+            let mut lp =
+                super::ProjectionLp::new(&km, policy::LpBridgePolicy::default()).expect("lp init");
+            let _orig = lp
+                .solve_original(64, None, &mut clk)
+                .expect("orig")
+                .expect("opt");
+
+            let target = if with_interior_int {
+                vec![1_i64, 0, 5]
+            } else {
+                vec![1_i64, 0]
+            };
+            let prev_lp = if with_interior_int {
+                vec![0.0_f64, 1.0, 4.5]
+            } else {
+                vec![0.0_f64, 1.0]
+            };
+            let active_mask = vec![true; km.num_cols()];
+            let obj_coeffs = if with_interior_int {
+                vec![10.0_f64, 1.0, 1.0]
+            } else {
+                vec![10.0_f64, 1.0]
+            };
+            let obj_norm = obj_coeffs.iter().map(|c| c * c).sum::<f64>().sqrt();
+
+            // Pure L1 projection (alpha = 0, dist_w = 1.0): x0 has a one-sided down lock,
+            // yet as a binary variable it must still be penalized and pulled to target[0] = 1.
+            let proj_l1 = lp
+                .solve_projection(
+                    super::ProjectionObjective {
+                        km: &km,
+                        target: &target,
+                        prev_lp: &prev_lp,
+                        active_mask: &active_mask,
+                        locks: Some(&st.locks),
+                        alpha_ppm: 0,
+                        obj_coeffs: &obj_coeffs,
+                        obj_norm,
+                    },
+                    64,
+                    None,
+                    &mut clk,
+                )
+                .expect("proj")
+                .expect("proj opt");
+            assert!(
+                proj_l1.first().copied().unwrap_or(0.0) >= 1.0 - 1e-6,
+                "one-sided lock binary x0 must be pulled toward target 1 when dist_w > 0 (interior={with_interior_int}): {proj_l1:?}"
+            );
+
+            // Pure original objective (alpha = 1000, dist_w = 0.0): no L1 term applies, so x0 = 0.
+            let proj_orig = lp
+                .solve_projection(
+                    super::ProjectionObjective {
+                        km: &km,
+                        target: &target,
+                        prev_lp: &prev_lp,
+                        active_mask: &active_mask,
+                        locks: Some(&st.locks),
+                        alpha_ppm: 1_000,
+                        obj_coeffs: &obj_coeffs,
+                        obj_norm,
+                    },
+                    64,
+                    None,
+                    &mut clk,
+                )
+                .expect("proj orig")
+                .expect("proj orig opt");
+            assert!(
+                proj_orig.first().copied().unwrap_or(1.0) <= 1e-6,
+                "when dist_w == 0.0, original objective must keep x0 = 0 (interior={with_interior_int}): {proj_orig:?}"
+            );
+        }
     }
 
     #[test]

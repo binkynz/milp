@@ -174,9 +174,11 @@ impl session::Session {
         ) || (self.spec.settings.method == policy::Method::Auto
             && self.spec.settings.warm_method == policy::WarmMethod::Strict
             && was_optimal);
+        let basis_factored =
+            self.basis.inverse().status() == shared_basis::inverse::Status::Factored;
         if keep_primal_feasibility {
             self.basis.distrust();
-            if self.basis.inverse().status() == shared_basis::inverse::Status::Factored {
+            if basis_factored {
                 let _ = self
                     .basis
                     .recompute_duals(&mut self.state, self.spec.problem.scaling())?;
@@ -188,8 +190,16 @@ impl session::Session {
                 self.spec.problem.scaling(),
             )?;
         }
-        self.engines
-            .invalidate_non_dual(self.spec.problem.scaling());
+        if keep_primal_feasibility
+            && basis_factored
+            && self.last_engine == super::ActiveEngine::Primal
+        {
+            self.engines
+                .preserve_primal_for_objective_replace(self.spec.problem.scaling());
+        } else {
+            self.engines
+                .invalidate_non_dual(self.spec.problem.scaling());
+        }
         self.tally();
         Ok(())
     }
@@ -546,6 +556,7 @@ impl session::Session {
         self.state
             .placement()
             .reshape(var, next, self.spec.problem.scaling())?;
+        self.engines.invalidate_primal_primals_for_box_change();
         self.history.trail.push(trail::Entry::Box { var, previous });
         Ok(())
     }
@@ -570,9 +581,11 @@ impl session::Session {
         ) || (self.spec.settings.method == policy::Method::Auto
             && self.spec.settings.warm_method == policy::WarmMethod::Strict
             && was_optimal);
+        let basis_factored =
+            self.basis.inverse().status() == shared_basis::inverse::Status::Factored;
         if keep_primal_feasibility {
             self.basis.distrust();
-            if self.basis.inverse().status() == shared_basis::inverse::Status::Factored {
+            if basis_factored {
                 let _ = self
                     .basis
                     .recompute_duals(&mut self.state, self.spec.problem.scaling())?;
@@ -584,8 +597,16 @@ impl session::Session {
                 self.spec.problem.scaling(),
             )?;
         }
-        self.engines
-            .invalidate_non_dual(self.spec.problem.scaling());
+        if keep_primal_feasibility
+            && basis_factored
+            && self.last_engine == super::ActiveEngine::Primal
+        {
+            self.engines
+                .preserve_primal_for_objective_replace(self.spec.problem.scaling());
+        } else {
+            self.engines
+                .invalidate_non_dual(self.spec.problem.scaling());
+        }
         self.tally();
         Ok(())
     }

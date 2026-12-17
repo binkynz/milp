@@ -196,10 +196,26 @@ impl Pricing {
         self.weights.mark_weights_for_reset();
     }
 
-    pub(crate) fn reset_after_mutation(&mut self, vars: u32) {
+    pub(crate) fn has_pending_weight_reset(&self) -> bool {
+        self.weights.has_pending_reset()
+    }
+
+    pub(crate) fn vars_len(&self) -> usize {
+        self.weights.values().len()
+    }
+
+    fn clear_search_state(&mut self, vars: u32) {
         self.clear_tabu_cols();
         self.cursor = 0;
         self.invalidate_shortlist(vars);
+    }
+
+    pub(crate) fn reset_for_objective_replace(&mut self, vars: u32) {
+        self.clear_search_state(vars);
+    }
+
+    pub(crate) fn reset_after_mutation(&mut self, vars: u32) {
+        self.clear_search_state(vars);
         self.mark_weights_for_reset();
     }
 

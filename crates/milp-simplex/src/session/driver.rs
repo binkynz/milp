@@ -171,6 +171,7 @@ impl SolveDriver {
         }
 
         let binding = cert::Binding::new(session.history.trail.mark(), session.history.version);
+        session.engines.invalidate_primal_from_peer();
         let mut ended = {
             let mut ctx = engine::EngineCtx {
                 model: session.spec.problem.model(),
@@ -244,6 +245,9 @@ impl SolveDriver {
         let prev_effective = session.effective_last_engine();
         let active = session.select_engine(clock)?;
         let fresh = continuation == Continuation::Fresh;
+        if fresh && active != session::ActiveEngine::Primal {
+            session.engines.invalidate_primal_from_peer();
+        }
         let switching_engine = fresh && active != prev_engine && active != prev_effective;
         if switching_engine {
             session.basis.distrust();
@@ -353,6 +357,9 @@ impl SolveDriver {
         // safe dual bound is tighter.
         session.flush_effective_touched(clock);
         let complement = active.other();
+        if complement != session::ActiveEngine::Primal {
+            session.engines.invalidate_primal_from_peer();
+        }
         session.engines.invalidate_sifting_stage();
         session.last_engine = complement;
         session.history.continuation = Continuation::Fresh;

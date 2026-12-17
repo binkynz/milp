@@ -582,6 +582,30 @@ impl EngineBank {
         }
     }
 
+    pub(in crate::session) fn preserve_primal_for_objective_replace(
+        &mut self,
+        scaling: &scale::Scaling,
+    ) {
+        if let Some(primal) = &mut self.primal {
+            primal.prepare_for_objective_replace(scaling);
+        }
+        if let Some(sifting) = &mut self.sifting {
+            sifting.invalidate(scaling);
+        }
+    }
+
+    pub(in crate::session) fn invalidate_primal_primals_for_box_change(&mut self) {
+        if let Some(primal) = &mut self.primal {
+            primal.invalidate_primals_for_box_change();
+        }
+    }
+
+    pub(in crate::session) fn invalidate_primal_from_peer(&mut self) {
+        if let Some(primal) = &mut self.primal {
+            primal.invalidate_from_peer_engine();
+        }
+    }
+
     pub(in crate::session) fn apply_policy(
         &mut self,
         scaling: &scale::Scaling,

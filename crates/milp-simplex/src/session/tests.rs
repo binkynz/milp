@@ -7966,4 +7966,195 @@ pub(super) mod rebuilt {
                 .unwrap();
         }
     }
+
+    #[test]
+    fn replace_objective_preserves_primal_weights_and_factored_basis() {
+        let mut b = builder::Builder::new();
+        let x0 = b.column(fixture::bounds(0, 10)).unwrap();
+        let x1 = b.column(fixture::bounds(0, 10)).unwrap();
+        let x2 = b.column(fixture::bounds(0, 10)).unwrap();
+        let x3 = b.column(fixture::bounds(0, 10)).unwrap();
+        b.row(
+            fixture::terms([(x0, 2), (x1, 1), (x2, 1)]),
+            row::Range::AtMost(12),
+        )
+        .unwrap();
+        b.row(
+            fixture::terms([(x0, 1), (x1, 3), (x3, 1)]),
+            row::Range::AtMost(15),
+        )
+        .unwrap();
+        b.row(
+            fixture::terms([(x0, 1), (x1, 1), (x2, 2), (x3, 2)]),
+            row::Range::AtLeast(6),
+        )
+        .unwrap();
+        let (b, _) = b
+            .objective(fixture::terms([(x0, -5), (x1, -4), (x2, -2), (x3, -1)]))
+            .unwrap();
+        let model = Arc::new(b.build());
+        let req = solve::Request::new(solve::Budget::new(solve::Pivots::new(10_000)));
+
+        for (method, pricing) in [
+            (policy::Method::Primal, policy::PrimalPricing::SteepestEdge),
+            (policy::Method::Primal, policy::PrimalPricing::Devex),
+            (policy::Method::Primal, policy::PrimalPricing::Auto),
+            (policy::Method::Auto, policy::PrimalPricing::SteepestEdge),
+        ] {
+            let settings = policy::SimplexPolicy {
+                method,
+                warm_method: policy::WarmMethod::Strict,
+                primal_pricing: pricing,
+                crash: policy::Crash::Off,
+                ..policy::SimplexPolicy::default()
+            };
+            let mut sess = session::Session::new(Arc::clone(&model), settings);
+            assert!(matches!(
+                sess.solve(req).unwrap(),
+                solve::Outcome::Optimal(_)
+            ));
+            // For Method::Auto on this cold LP, force Primal to own the warm basis first when Dual ran cold.
+            if sess.last_engine() != session::ActiveEngine::Primal {
+                sess.set_method(policy::Method::Primal);
+                let same_obj = fixture::terms([(x0, -5), (x1, -4), (x2, -2), (x3, -1)]);
+                sess.replace_objective(same_obj).unwrap();
+                assert!(matches!(
+                    sess.solve(req).unwrap(),
+                    solve::Outcome::Optimal(_)
+                ));
+                sess.set_method(method);
+            }
+
+            let weights_before = sess
+                .engines
+                .primal()
+                .expect("primal engine active")
+                .edge_weights()
+                .to_vec();
+            let pivots_before = sess.counters().pivots;
+
+            // Pure scalar-multiple objective replacement keeps the same optimal basis and 0 pivots:
+            // Primal edge weights and factored basis must be preserved bit-for-bit.
+            let scaled_obj = fixture::terms([(x0, -10), (x1, -8), (x2, -4), (x3, -2)]);
+            sess.replace_objective(scaled_obj).unwrap();
+            assert!(
+                sess.engines
+                    .primal()
+                    .expect("primal engine active")
+                    .preserves_weights_next_begin()
+            );
+            assert_eq!(
+                sess.shared_basis().inverse().status(),
+                crate::basis::inverse::Status::Factored
+            );
+            assert!(matches!(
+                sess.solve(req).unwrap(),
+                solve::Outcome::Optimal(_)
+            ));
+            assert_eq!(sess.counters().pivots, pivots_before);
+            assert_eq!(
+                sess.engines
+                    .primal()
+                    .expect("primal engine active")
+                    .edge_weights(),
+                weights_before.as_slice()
+            );
+
+            // Flipping the objective forces pivots to a different optimal vertex while staying sound.
+            let flipped_obj = fixture::terms([(x0, 3), (x1, 2), (x2, -6), (x3, -5)]);
+            sess.replace_objective(flipped_obj.clone()).unwrap();
+            assert_eq!(
+                sess.shared_basis().inverse().status(),
+                crate::basis::inverse::Status::Factored
+            );
+            let warm_val = match sess.solve(req).unwrap() {
+                solve::Outcome::Optimal(view) => {
+                    view.safe().unwrap().unwrap().value().approximate()
+                }
+                other => {
+                    panic!("warm Primal solve failed for ({method:?}, {pricing:?}): {other:?}")
+                }
+            };
+
+            let mut cold = session::Session::new(
+                Arc::new(sess.model().clone()),
+                policy::SimplexPolicy::default(),
+            );
+            let cold_val = match cold.solve(req).unwrap() {
+                solve::Outcome::Optimal(view) => {
+                    view.safe().unwrap().unwrap().value().approximate()
+                }
+                other => panic!("cold oracle failed: {other:?}"),
+            };
+            assert!(
+                (warm_val - cold_val).abs() <= 1e-8 * (1.0 + cold_val.abs()),
+                "mismatch for ({method:?}, {pricing:?}): warm={warm_val}, cold={cold_val}"
+            );
+        }
+    }
+
+    #[test]
+    fn replace_objective_after_bound_or_dual_switch_stays_sound() {
+        let mut b = builder::Builder::new();
+        let x0 = b.column(fixture::bounds(0, 10)).unwrap();
+        let x1 = b.column(fixture::bounds(0, 10)).unwrap();
+        b.row(fixture::terms([(x0, 1), (x1, 2)]), row::Range::AtLeast(4))
+            .unwrap();
+        b.row(fixture::terms([(x0, 2), (x1, 1)]), row::Range::AtMost(14))
+            .unwrap();
+        let (b, _) = b.objective(fixture::terms([(x0, 3), (x1, 2)])).unwrap();
+        let model = Arc::new(b.build());
+        let req = solve::Request::new(solve::Budget::new(solve::Pivots::new(10_000)));
+
+        let mut sess = session::Session::new(
+            Arc::clone(&model),
+            policy::SimplexPolicy {
+                method: policy::Method::Primal,
+                crash: policy::Crash::Off,
+                ..policy::SimplexPolicy::default()
+            },
+        );
+        assert!(matches!(
+            sess.solve(req).unwrap(),
+            solve::Outcome::Optimal(_)
+        ));
+
+        // Bound tightening before replace_objective must still recompute x_B and Phase I/II.
+        assert_eq!(
+            sess.tighten(x1, crate::bound::Side::Upper, 1).unwrap(),
+            crate::bound::Tightened::Applied
+        );
+        sess.replace_objective(fixture::terms([(x0, 1), (x1, 5)]))
+            .unwrap();
+        let opt_after_tighten = match sess.solve(req).unwrap() {
+            solve::Outcome::Optimal(view) => view.safe().unwrap().unwrap().value().approximate(),
+            other => panic!("post-tighten replace_objective solve failed: {other:?}"),
+        };
+        assert!(
+            (opt_after_tighten - 4.0).abs() <= 1e-8,
+            "expected optimal value 4.0 at x0=4,x1=0; got {opt_after_tighten}"
+        );
+
+        // Switching to Dual and altering bounds/basis before returning to Primal must reseed weights.
+        sess.set_method(policy::Method::Dual);
+        assert_eq!(
+            sess.tighten(x0, crate::bound::Side::Lower, 3).unwrap(),
+            crate::bound::Tightened::Applied
+        );
+        assert!(matches!(
+            sess.solve(req).unwrap(),
+            solve::Outcome::Optimal(_)
+        ));
+        sess.set_method(policy::Method::Primal);
+        sess.replace_objective(fixture::terms([(x0, 2), (x1, 3)]))
+            .unwrap();
+        let opt_after_dual = match sess.solve(req).unwrap() {
+            solve::Outcome::Optimal(view) => view.safe().unwrap().unwrap().value().approximate(),
+            other => panic!("post-Dual replace_objective solve failed: {other:?}"),
+        };
+        assert!(
+            (opt_after_dual - 7.5).abs() <= 1e-8,
+            "expected optimal value 7.5 at x0=3,x1=0.5; got {opt_after_dual}"
+        );
+    }
 }

@@ -15,6 +15,8 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Changed
 
+- **Preserved Primal simplex edge weights across objective replacement and L1 projection penalties for one-sided-locked binaries (`milp-simplex`, `milp-mip`):**
+  - Preserved initialized Primal steepest-edge/Devex weights and factored basis across pure `Session::replace_objective` updates (`Method::Primal` / `Method::Auto` with `WarmMethod::Strict`), and retained L1 distance penalties on one-sided-locked binary columns in `heur::pump_lp::ProjectionLp::solve_projection`.
 - **Persistent reduced LP presolve warm-start across root steering checkpoints (`milp-mip`):**
   - Preserved paused `PresolveWarmState::Pending` reduced LP sessions across single-thread root steering heuristics in `lp_bridge::session_warm` and `search::par_root` so Pass 2 resumes the reduced LP in-place with live LU factorization and dual weights before uncrushing once, while uncrushing pending steering primals, certifying lifted emergency bounds, and invalidating pending warm-start on session mutations.
 - **Ranked branch-candidate reuse and single-lookup steering updates (`milp-mip`):**
