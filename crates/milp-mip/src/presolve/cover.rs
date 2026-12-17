@@ -20,6 +20,15 @@ use milp_core::{clock, domain, problem};
 use super::{disjunctive, disjunctive_eval, math, record, working};
 use crate::{kernel, policy};
 
+/// Cardinality sense of a [`CoveringGroup`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum GroupSense {
+    /// At most `budget_k` switches can be active (`sum y_s <= K`).
+    AtMost,
+    /// Exactly one switch must be active (`sum y_s == 1`, `budget_k == 1`).
+    ExactlyOne,
+}
+
 /// Cardinality covering group `sum_{i=0..k} literal_i <= budget_k` (`budget_k >= 1`).
 #[derive(Clone, Debug)]
 pub struct CoveringGroup {
@@ -27,6 +36,8 @@ pub struct CoveringGroup {
     pub literals: Vec<(u32, i64)>,
     /// Maximum number of active switches allowed simultaneously (`K >= 1`).
     pub budget_k: u32,
+    /// Cardinality sense (`AtMost` vs `ExactlyOne`).
+    pub sense: GroupSense,
     /// Optional witness constraint id.
     pub source: Option<problem::constraint::Id>,
 }
@@ -87,9 +98,21 @@ pub fn extract_covering_groups(ws: &working::Working) -> Vec<CoveringGroup> {
             .map(|&s| (s, 1_i64))
             .collect();
         if literals.len() >= 3 && literals.len() > card.rhs as usize {
+            let sense = if matches!(card.sense, problem::constraint::CardinalitySense::Equal)
+                && card.rhs == 1
+                && card
+                    .columns
+                    .iter()
+                    .all(|&s| ws.is_binary(s) || ws.fixed_value(s) == Some(0))
+            {
+                GroupSense::ExactlyOne
+            } else {
+                GroupSense::AtMost
+            };
             groups.push(CoveringGroup {
                 literals,
                 budget_k: card.rhs,
+                sense,
                 source: card.orig_id,
             });
         }
@@ -107,6 +130,7 @@ pub fn extract_covering_groups(ws: &working::Working) -> Vec<CoveringGroup> {
         a.budget_k
             .cmp(&b.budget_k)
             .then_with(|| a.literals.len().cmp(&b.literals.len()))
+            .then_with(|| a.sense.cmp(&b.sense))
             .then_with(|| a.literals.cmp(&b.literals))
     });
 
@@ -256,9 +280,16 @@ fn extract_linear_covering_group(
         return None;
     }
 
+    let sense = if budget_k == 1 && row.lower == Some(u) {
+        GroupSense::ExactlyOne
+    } else {
+        GroupSense::AtMost
+    };
+
     Some(CoveringGroup {
         literals,
         budget_k,
+        sense,
         source: row.orig_id,
     })
 }
@@ -955,8 +986,12 @@ pub(crate) fn run_cardinality_covering_refutations(
         }
 
         // Probe inactive (`1 - trigger_val`) and active (`trigger_val`) branches for all switches.
+        if group.sense == GroupSense::ExactlyOne {
+            prober.begin_group(&group.literals);
+        }
         let mut off_maps: Vec<BTreeMap<u32, (i64, i64)>> = vec![BTreeMap::new(); k];
         let mut on_maps: Vec<BTreeMap<u32, (i64, i64)>> = vec![BTreeMap::new(); k];
+        let mut non_group_on_counts: Vec<usize> = vec![0; k];
         let mut active_switches = Vec::with_capacity(k);
         let mut complete = true;
 
@@ -965,6 +1000,25 @@ pub(crate) fn run_cardinality_covering_refutations(
                 return Ok(progress);
             }
             if !ws.is_binary(col) {
+                if group.sense == GroupSense::ExactlyOne {
+                    match ws.fixed_value(col) {
+                        Some(v) if v == trig => {
+                            if budget == 0 {
+                                let c = record::Contradiction::Column {
+                                    column: problem::column::Id::new(col),
+                                    row: group.source,
+                                };
+                                ws.record_contradiction(c.clone());
+                                return Err(c);
+                            }
+                            budget -= 1;
+                        }
+                        Some(v) if v == 1 - trig => {}
+                        _ => {
+                            complete = false;
+                        }
+                    }
+                }
                 continue;
             }
             // The refutation needs every switch; abandon a group that cannot finish.
@@ -1002,7 +1056,7 @@ pub(crate) fn run_cardinality_covering_refutations(
                 }
                 (
                     disjunctive::BranchOutcome::Infeasible { witness },
-                    disjunctive::BranchOutcome::Feasible { .. },
+                    disjunctive::BranchOutcome::Feasible { changes: c_on },
                 ) => {
                     if budget == 0 {
                         let c = record::Contradiction::Column {
@@ -1028,6 +1082,31 @@ pub(crate) fn run_cardinality_covering_refutations(
                             prober.invalidate_base_spans(ws);
                         }
                         working::BoundUpdate::Unchanged => {}
+                    }
+                    if group.sense == GroupSense::ExactlyOne && !c_on.is_empty() {
+                        clock.record(
+                            clock::CounterFamily::Propagation,
+                            u64::try_from(c_on.len().div_ceil(8).max(1)).unwrap_or(1),
+                        );
+                        let mut applied = false;
+                        for ch in c_on {
+                            if ch.col == col {
+                                continue;
+                            }
+                            if tighten_column_interval(
+                                ws,
+                                ch.col,
+                                ch.lower,
+                                ch.upper,
+                                witness.or(group.source),
+                            )? {
+                                progress = true;
+                                applied = true;
+                            }
+                        }
+                        if applied {
+                            prober.invalidate_base_spans(ws);
+                        }
                     }
                     continue;
                 }
@@ -1062,7 +1141,11 @@ pub(crate) fn run_cardinality_covering_refutations(
                         map_off.insert(ch.col, (ch.lower, ch.upper));
                     }
                     let mut map_on = BTreeMap::new();
+                    let mut non_group_on = 0_usize;
                     for ch in c_on {
+                        if group.sense == GroupSense::ExactlyOne && !prober.is_group_col(ch.col) {
+                            non_group_on = non_group_on.saturating_add(1);
+                        }
                         map_on.insert(ch.col, (ch.lower, ch.upper));
                     }
                     if let Some(dst) = off_maps.get_mut(s_idx) {
@@ -1071,8 +1154,55 @@ pub(crate) fn run_cardinality_covering_refutations(
                     if let Some(dst) = on_maps.get_mut(s_idx) {
                         *dst = map_on;
                     }
+                    if let Some(cnt) = non_group_on_counts.get_mut(s_idx) {
+                        *cnt = non_group_on;
+                    }
                     active_switches.push((s_idx, col, trig));
                 }
+            }
+        }
+
+        if complete && group.sense == GroupSense::ExactlyOne && budget == 1 {
+            if active_switches.is_empty() {
+                let c = record::Contradiction::DisjunctiveCover {
+                    row: group
+                        .source
+                        .unwrap_or_else(|| problem::constraint::Id::new(0)),
+                    budget_k: 1,
+                    reachable_bound: 0,
+                };
+                ws.record_contradiction(c.clone());
+                return Err(c);
+            }
+            if let [(_, sole_col, sole_trig)] = active_switches.as_slice() {
+                match ws.fix_column(*sole_col, *sole_trig, record::Fixing::Probed, group.source) {
+                    working::BoundUpdate::Infeasible => {
+                        return Err(ws.contradiction.clone().unwrap_or(
+                            record::Contradiction::Column {
+                                column: problem::column::Id::new(*sole_col),
+                                row: group.source,
+                            },
+                        ));
+                    }
+                    working::BoundUpdate::Updated => {
+                        ws.counts.probing_fixings = ws.counts.probing_fixings.saturating_add(1);
+                        progress = true;
+                        prober.invalidate_base_spans(ws);
+                    }
+                    working::BoundUpdate::Unchanged => {}
+                }
+            }
+            if harvest_exactly_one_bounds(
+                ws,
+                &prober,
+                &active_switches,
+                &on_maps,
+                &non_group_on_counts,
+                group.source,
+                clock,
+            )? {
+                progress = true;
+                prober.invalidate_base_spans(ws);
             }
         }
 
@@ -1132,6 +1262,110 @@ pub(crate) fn run_cardinality_covering_refutations(
     }
 
     Ok(progress)
+}
+
+fn harvest_exactly_one_bounds(
+    ws: &mut working::Working,
+    prober: &SwitchProber,
+    active_switches: &[(usize, u32, i64)],
+    on_maps: &[BTreeMap<u32, (i64, i64)>],
+    non_group_on_counts: &[usize],
+    witness: Option<problem::constraint::Id>,
+    clock: &mut clock::DetClock,
+) -> Result<bool, record::Contradiction> {
+    let Some((min_s_idx, min_non_group)) = active_switches
+        .iter()
+        .filter_map(|&(s_idx, _, _)| non_group_on_counts.get(s_idx).map(|&cnt| (s_idx, cnt)))
+        .min_by_key(|&(_, cnt)| cnt)
+    else {
+        return Ok(false);
+    };
+    if min_non_group == 0 {
+        return Ok(false);
+    }
+    let Some(base_map) = on_maps.get(min_s_idx) else {
+        return Ok(false);
+    };
+
+    let mut progress = false;
+    let mut ops = 0_usize;
+    for (&col, &(base_lo, base_hi)) in base_map {
+        if prober.is_group_col(col) {
+            continue;
+        }
+        let idx = col as usize;
+        let (Some(&cur_box), Some(&cur_open)) = (ws.boxes.get(idx), ws.opens.get(idx)) else {
+            continue;
+        };
+        ops = ops.saturating_add(1);
+        let mut common_lo = base_lo;
+        let mut common_hi = base_hi;
+        let mut present_in_all = true;
+        for &(s_idx, _, _) in active_switches {
+            if s_idx == min_s_idx {
+                continue;
+            }
+            ops = ops.saturating_add(1);
+            let Some(&(lo, hi)) = on_maps.get(s_idx).and_then(|mp| mp.get(&col)) else {
+                present_in_all = false;
+                break;
+            };
+            common_lo = common_lo.min(lo);
+            common_hi = common_hi.max(hi);
+            if !cur_open.lower_open
+                && common_lo <= cur_box.lower()
+                && !cur_open.upper_open
+                && common_hi >= cur_box.upper()
+            {
+                present_in_all = false;
+                break;
+            }
+        }
+        if !present_in_all {
+            continue;
+        }
+        if tighten_column_interval(ws, col, common_lo, common_hi, witness)? {
+            progress = true;
+        }
+    }
+    if ops > 0 {
+        clock.record(
+            clock::CounterFamily::Propagation,
+            u64::try_from(ops.div_ceil(8).max(1)).unwrap_or(1),
+        );
+    }
+
+    Ok(progress)
+}
+
+fn tighten_column_interval(
+    ws: &mut working::Working,
+    col: u32,
+    lo: i64,
+    hi: i64,
+    witness: Option<problem::constraint::Id>,
+) -> Result<bool, record::Contradiction> {
+    let mut updated = false;
+    for (side, val) in [(domain::Side::Lower, lo), (domain::Side::Upper, hi)] {
+        match ws.tighten_bound(col, side, val, record::Fixing::Probed, witness) {
+            working::BoundUpdate::Infeasible => {
+                return Err(ws
+                    .contradiction
+                    .clone()
+                    .unwrap_or(record::Contradiction::Column {
+                        column: problem::column::Id::new(col),
+                        row: witness,
+                    }));
+            }
+            working::BoundUpdate::Updated => {
+                ws.counts.probing_fixings = ws.counts.probing_fixings.saturating_add(1);
+                updated = true;
+            }
+            working::BoundUpdate::Unchanged => {}
+        }
+    }
+
+    Ok(updated)
 }
 
 #[derive(Clone, Copy)]
@@ -1471,6 +1705,8 @@ struct SwitchProber {
     flushed_lo_open: Vec<bool>,
     flushed_hi_open: Vec<bool>,
     implied_buf: Vec<(u32, domain::Side, i64)>,
+    group_col_stamp: Vec<u32>,
+    cur_group_stamp: u32,
 }
 
 impl SwitchProber {
@@ -1503,7 +1739,26 @@ impl SwitchProber {
             flushed_lo_open: vec![false; num_cols],
             flushed_hi_open: vec![false; num_cols],
             implied_buf: Vec::new(),
+            group_col_stamp: vec![0; num_cols],
+            cur_group_stamp: 0,
         }
+    }
+
+    fn begin_group(&mut self, literals: &[(u32, i64)]) {
+        if self.cur_group_stamp >= u32::MAX - 2 {
+            self.group_col_stamp.fill(0);
+            self.cur_group_stamp = 0;
+        }
+        self.cur_group_stamp = self.cur_group_stamp.saturating_add(1);
+        for &(col, _) in literals {
+            if let Some(st) = self.group_col_stamp.get_mut(col as usize) {
+                *st = self.cur_group_stamp;
+            }
+        }
+    }
+
+    fn is_group_col(&self, col: u32) -> bool {
+        self.group_col_stamp.get(col as usize).copied() == Some(self.cur_group_stamp)
     }
 
     fn invalidate_base_spans(&mut self, ws: &working::Working) {
@@ -2149,7 +2404,8 @@ mod tests {
     use milp_core::problem::{builder, constraint, objective};
     use milp_core::{clock, domain};
 
-    use crate::presolve::{cover, working};
+    use crate::presolve::{cover, record, replay, working};
+    use crate::{kernel, policy};
 
     #[test]
     fn probe_cost_declines_units_projected_past_the_frame_budget() {
@@ -2249,5 +2505,386 @@ mod tests {
         .expect("rev summary");
         assert_eq!(at_least.overall_reachable, 12);
         assert!(at_least.overall_reachable >= 1);
+    }
+
+    #[test]
+    fn exactly_one_disjunctive_bounds_parametric_and_replay_sound() {
+        for k in [3_usize, 4, 5] {
+            for use_linear_eq in [false, true] {
+                for use_exactly_one in [true, false] {
+                    if use_linear_eq && !use_exactly_one {
+                        continue;
+                    }
+                    let mut mb = builder::Builder::new();
+                    let tag = constraint::Tag::new(0);
+                    let mut ys = Vec::with_capacity(k);
+                    for _ in 0..k {
+                        ys.push(mb.add_binary().unwrap());
+                    }
+                    let z = mb.add_integer(0, 100).unwrap();
+                    let partial_z = mb.add_integer(0, 100).unwrap();
+
+                    if use_linear_eq {
+                        // `-y0 + y1 + ... + y_{k-1} == 0` -> `(1 - y0) + sum_{s>=1} y_s == 1`.
+                        let terms: Vec<_> = ys
+                            .iter()
+                            .enumerate()
+                            .map(|(i, &y)| (y, if i == 0 { -1_i64 } else { 1_i64 }))
+                            .collect();
+                        mb.add_linear_domain(
+                            terms,
+                            domain::Range::Equal(0),
+                            constraint::Origin::Model(tag),
+                        )
+                        .unwrap();
+                    } else {
+                        let sense = if use_exactly_one {
+                            constraint::CardinalitySense::Equal
+                        } else {
+                            constraint::CardinalitySense::AtMost
+                        };
+                        mb.add_cardinality(ys.clone(), sense, 1, constraint::Origin::Model(tag))
+                            .unwrap();
+                    }
+
+                    // Each active branch constrains `z`:
+                    // branch s: z >= 10 + s and z <= 80 - s -> global intersection [10, 80].
+                    // `partial_z` is only tightened on switches 1..k, leaving switch 0 untightened.
+                    for (s, &y) in ys.iter().enumerate() {
+                        let lo_s = 10_i64 + i64::try_from(s).unwrap();
+                        let hi_s = 80_i64 - i64::try_from(s).unwrap();
+                        let trig_is_zero = use_linear_eq && s == 0;
+                        if trig_is_zero {
+                            // Active when y == 0: z + lo_s * y >= lo_s; z - (100 - hi_s) * y <= hi_s.
+                            mb.add_linear_domain(
+                                vec![(z, 1), (y, lo_s)],
+                                domain::Range::AtLeast(lo_s),
+                                constraint::Origin::Model(tag),
+                            )
+                            .unwrap();
+                            mb.add_linear_domain(
+                                vec![(z, 1), (y, -(100 - hi_s))],
+                                domain::Range::AtMost(hi_s),
+                                constraint::Origin::Model(tag),
+                            )
+                            .unwrap();
+                        } else {
+                            mb.add_linear_domain(
+                                vec![(z, 1), (y, -lo_s)],
+                                domain::Range::AtLeast(0),
+                                constraint::Origin::Model(tag),
+                            )
+                            .unwrap();
+                            mb.add_linear_domain(
+                                vec![(z, 1), (y, 100 - hi_s)],
+                                domain::Range::AtMost(100),
+                                constraint::Origin::Model(tag),
+                            )
+                            .unwrap();
+                            if s > 0 {
+                                mb.add_linear_domain(
+                                    vec![(partial_z, 1), (y, -25)],
+                                    domain::Range::AtLeast(0),
+                                    constraint::Origin::Model(tag),
+                                )
+                                .unwrap();
+                            }
+                        }
+                    }
+
+                    mb.add_level(
+                        objective::Sense::Minimize,
+                        vec![(z, 1), (partial_z, 1)],
+                        0_i64,
+                        objective::HoldRule::exact(),
+                    )
+                    .unwrap();
+                    let prob = mb.build().unwrap();
+                    let mut clk = clock::DetClock::new(
+                        clock::WorkerId::MAIN,
+                        clock::FamilyWeights::uniform(),
+                    );
+                    let mut ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
+                    let imp = kernel::structure::ImplicationTable::new();
+                    let groups = cover::extract_covering_groups(&ws);
+                    assert_eq!(groups.len(), 1);
+                    let expected_sense = if use_exactly_one {
+                        cover::GroupSense::ExactlyOne
+                    } else {
+                        cover::GroupSense::AtMost
+                    };
+                    assert_eq!(groups.first().map(|g| g.sense), Some(expected_sense));
+
+                    let mut cost = cover::ProbeCost::default();
+                    let progressed = cover::run_cardinality_covering_refutations(
+                        &mut ws,
+                        &imp,
+                        &groups,
+                        &mut cost,
+                        policy::Switch::On,
+                        None,
+                        &mut clk,
+                    )
+                    .unwrap();
+
+                    let z_box = *ws.boxes.get(z.slot()).unwrap();
+                    let p_box = *ws.boxes.get(partial_z.slot()).unwrap();
+                    if use_exactly_one {
+                        assert!(progressed, "k={k} linear={use_linear_eq}");
+                        assert_eq!((z_box.lower(), z_box.upper()), (10, 80));
+                        assert_eq!((p_box.lower(), p_box.upper()), (0, 100));
+                        let mut rclk = clock::DetClock::new(
+                            clock::WorkerId::MAIN,
+                            clock::FamilyWeights::uniform(),
+                        );
+                        let rep = replay::verify_replay(&prob, &ws.records, None, &mut rclk)
+                            .expect("replay verify");
+                        assert_eq!(rep.records_checked, ws.records.len());
+                    } else {
+                        assert!(!progressed);
+                        assert_eq!((z_box.lower(), z_box.upper()), (0, 100));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn exactly_one_sole_survivor_and_all_infeasible_parametric() {
+        for k in [3_usize, 4, 5] {
+            for survive_idx in [None, Some(0), Some(k - 1)] {
+                let mut mb = builder::Builder::new();
+                let tag = constraint::Tag::new(0);
+                let mut ys = Vec::with_capacity(k);
+                for _ in 0..k {
+                    ys.push(mb.add_binary().unwrap());
+                }
+                let conflict_z = mb.add_integer(0, 10).unwrap();
+                let payload_z = mb.add_integer(0, 100).unwrap();
+
+                mb.add_cardinality(
+                    ys.clone(),
+                    constraint::CardinalitySense::Equal,
+                    1,
+                    constraint::Origin::Model(tag),
+                )
+                .unwrap();
+
+                for (s, &y) in ys.iter().enumerate() {
+                    if survive_idx == Some(s) {
+                        // Sole survivor sets payload_z in [17, 42].
+                        mb.add_linear_domain(
+                            vec![(payload_z, 1), (y, -17)],
+                            domain::Range::AtLeast(0),
+                            constraint::Origin::Model(tag),
+                        )
+                        .unwrap();
+                        mb.add_linear_domain(
+                            vec![(payload_z, 1), (y, 58)],
+                            domain::Range::AtMost(100),
+                            constraint::Origin::Model(tag),
+                        )
+                        .unwrap();
+                    } else {
+                        // When y == 1: conflict_z >= 6 and conflict_z <= 3 -> infeasible.
+                        mb.add_linear_domain(
+                            vec![(conflict_z, 1), (y, -6)],
+                            domain::Range::AtLeast(0),
+                            constraint::Origin::Model(tag),
+                        )
+                        .unwrap();
+                        mb.add_linear_domain(
+                            vec![(conflict_z, 1), (y, 7)],
+                            domain::Range::AtMost(10),
+                            constraint::Origin::Model(tag),
+                        )
+                        .unwrap();
+                    }
+                }
+
+                mb.add_level(
+                    objective::Sense::Minimize,
+                    vec![(payload_z, 1)],
+                    0_i64,
+                    objective::HoldRule::exact(),
+                )
+                .unwrap();
+                let prob = mb.build().unwrap();
+                let mut clk =
+                    clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+                let mut ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
+                let imp = kernel::structure::ImplicationTable::new();
+                let groups = cover::extract_covering_groups(&ws);
+                assert_eq!(groups.len(), 1);
+                assert_eq!(
+                    groups.first().map(|g| g.sense),
+                    Some(cover::GroupSense::ExactlyOne)
+                );
+
+                let mut cost = cover::ProbeCost::default();
+                let res = cover::run_cardinality_covering_refutations(
+                    &mut ws,
+                    &imp,
+                    &groups,
+                    &mut cost,
+                    policy::Switch::On,
+                    None,
+                    &mut clk,
+                );
+
+                let mut rclk =
+                    clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+                if let Some(winner) = survive_idx {
+                    assert!(res.unwrap());
+                    for (s, &y) in ys.iter().enumerate() {
+                        assert_eq!(
+                            ws.fixed_value(u32::try_from(y.slot()).unwrap()),
+                            Some(i64::from(s == winner))
+                        );
+                    }
+                    let pz = *ws.boxes.get(payload_z.slot()).unwrap();
+                    assert_eq!((pz.lower(), pz.upper()), (17, 42));
+                    let rep = replay::verify_replay(&prob, &ws.records, None, &mut rclk)
+                        .expect("sole survivor replay");
+                    assert_eq!(rep.records_checked, ws.records.len());
+                } else {
+                    let err = res.expect_err("all switches infeasible must refute ExactlyOne");
+                    assert!(matches!(
+                        err,
+                        record::Contradiction::ProbeBothInfeasible { .. }
+                            | record::Contradiction::DisjunctiveCover {
+                                budget_k: 1,
+                                reachable_bound: 0,
+                                ..
+                            }
+                    ));
+                    let rep = replay::verify_replay(&prob, &ws.records, Some(&err), &mut rclk)
+                        .expect("all-infeasible replay");
+                    assert!(rep.contradiction_confirmed);
+
+                    // Also exercise the direct `active_switches.is_empty()` `DisjunctiveCover` branch.
+                    let mut clk2 = clock::DetClock::new(
+                        clock::WorkerId::MAIN,
+                        clock::FamilyWeights::uniform(),
+                    );
+                    let mut ws2 = working::Working::from_problem(&prob, None, &mut clk2).unwrap();
+                    let groups2 = cover::extract_covering_groups(&ws2);
+                    for &y in &ys {
+                        let _ = ws2.fix_column(
+                            u32::try_from(y.slot()).unwrap(),
+                            0,
+                            record::Fixing::Probed,
+                            None,
+                        );
+                    }
+                    let mut cost2 = cover::ProbeCost::default();
+                    let err2 = cover::run_cardinality_covering_refutations(
+                        &mut ws2,
+                        &imp,
+                        &groups2,
+                        &mut cost2,
+                        policy::Switch::On,
+                        None,
+                        &mut clk2,
+                    )
+                    .expect_err("all switches fixed off must emit DisjunctiveCover");
+                    assert!(matches!(
+                        err2,
+                        record::Contradiction::DisjunctiveCover {
+                            budget_k: 1,
+                            reachable_bound: 0,
+                            ..
+                        }
+                    ));
+                    let mut rclk2 = clock::DetClock::new(
+                        clock::WorkerId::MAIN,
+                        clock::FamilyWeights::uniform(),
+                    );
+                    let rep2 = replay::verify_replay(&prob, &ws2.records, Some(&err2), &mut rclk2)
+                        .expect("direct DisjunctiveCover replay");
+                    assert!(rep2.contradiction_confirmed);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn exactly_one_does_not_misclassify_prefixed_one_or_incomplete_budget() {
+        // Case 1: y0 is forced to 1 (y0 = 0 infeasible), so remaining switches have budget 0
+        // and must NOT be treated as an infeasible ExactlyOne when active_switches is empty.
+        let mut mb = builder::Builder::new();
+        let tag = constraint::Tag::new(0);
+        let y0 = mb.add_binary().unwrap();
+        let y1 = mb.add_binary().unwrap();
+        let y2 = mb.add_binary().unwrap();
+        let aux = mb.add_integer(0, 10).unwrap();
+        mb.add_cardinality(
+            [y0, y1, y2],
+            constraint::CardinalitySense::Equal,
+            1,
+            constraint::Origin::Model(tag),
+        )
+        .unwrap();
+        // Force y0 = 0 infeasible: aux >= 6 - 6*y0 and aux <= 3 + 7*y0.
+        mb.add_linear_domain(
+            vec![(aux, 1), (y0, 6)],
+            domain::Range::AtLeast(6),
+            constraint::Origin::Model(tag),
+        )
+        .unwrap();
+        mb.add_linear_domain(
+            vec![(aux, 1), (y0, -7)],
+            domain::Range::AtMost(3),
+            constraint::Origin::Model(tag),
+        )
+        .unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(y0, 1), (y1, 1), (y2, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = mb.build().unwrap();
+
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let mut ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
+        let imp = kernel::structure::ImplicationTable::new();
+        let groups = cover::extract_covering_groups(&ws);
+        let mut cost = cover::ProbeCost::default();
+        let progressed = cover::run_cardinality_covering_refutations(
+            &mut ws,
+            &imp,
+            &groups,
+            &mut cost,
+            policy::Switch::On,
+            None,
+            &mut clk,
+        )
+        .expect("forced y0 = 1 must stay feasible");
+        assert!(progressed);
+        assert_eq!(ws.fixed_value(u32::try_from(y0.slot()).unwrap()), Some(1));
+        assert_eq!(ws.fixed_value(u32::try_from(y1.slot()).unwrap()), Some(0));
+        assert_eq!(ws.fixed_value(u32::try_from(y2.slot()).unwrap()), Some(0));
+
+        // Case 2: tight budget abandons mid-group (`!complete`) -> must NOT falsely refute.
+        let mut clk_tight =
+            clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let mut ws_tight = working::Working::from_problem(&prob, None, &mut clk_tight).unwrap();
+        let mut cost_tight = cover::ProbeCost::default();
+        cost_tight.record(100);
+        let mut frame = clk_tight.push_frame_sub_ticks(150);
+        let res = cover::run_cardinality_covering_refutations(
+            &mut ws_tight,
+            &imp,
+            &groups,
+            &mut cost_tight,
+            policy::Switch::On,
+            None,
+            frame.clock_mut(),
+        )
+        .expect("tight budget must skip cleanly");
+        let _ = frame.finish();
+        assert!(!res);
     }
 }

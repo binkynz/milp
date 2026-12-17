@@ -15,6 +15,8 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Changed
 
+- **Disjunctive bound harvesting and sole-survivor fixings for `ExactlyOne` covering groups (`milp-mip`):**
+  - Classified exact `== 1` binary covering groups as `GroupSense::ExactlyOne` in `presolve::cover`, tightening non-group columns to the intersection of active branch intervals across all surviving switches (`harvest_exactly_one_bounds`), fixing sole surviving switches, and applying forced-branch implications with `DetClock` propagation accounting.
 - **Preserved Primal simplex edge weights across objective replacement and L1 projection penalties for one-sided-locked binaries (`milp-simplex`, `milp-mip`):**
   - Preserved initialized Primal steepest-edge/Devex weights and factored basis across pure `Session::replace_objective` updates (`Method::Primal` / `Method::Auto` with `WarmMethod::Strict`), and retained L1 distance penalties on one-sided-locked binary columns in `heur::pump_lp::ProjectionLp::solve_projection`.
 - **Persistent reduced LP presolve warm-start across root steering checkpoints (`milp-mip`):**
