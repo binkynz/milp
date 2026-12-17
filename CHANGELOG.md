@@ -15,6 +15,8 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Changed
 
+- **Ranked branch-candidate reuse and single-lookup steering updates (`milp-mip`):**
+  - Added `branch::select::select_near_best_from_ranked` to reuse pre-scored `ranked_all` candidates and early-stop at `band_threshold` when `probes_done == 0`, and deduplicated `SteeringTable::{bump_conflict, record_inference}` `BTreeMap` lookups on the non-rescaling fast path with identical `DetClock` accounting and tie-breaking.
 - **Direct entering-column FTRAN loading and Sweep spike extraction (`milp-simplex`):**
   - Added `scattered::Scattered::{load_sorted_column_for_mode, extract_tidy_entries_into}` and `factor::Factor::ftran_entering` (forwarded through `Inverse` and `Workspace`) to load sorted logical/structural entering columns directly into factor scratch without intermediate `rhs` scatter/tidy passes and extract Sweep spikes without redundant bitmap/index population.
 - **Failure-gated single-variable complementation rescue in Strong-CG separation (`milp-mip`):**

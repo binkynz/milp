@@ -245,21 +245,19 @@ impl SteeringTable {
         if !(weight > 0.0 && weight.is_finite()) {
             return;
         }
-        let delta = self.conflict_bump * weight;
-        if !delta.is_finite() {
-            self.rescale_conflicts();
-        }
-        let delta = self.conflict_bump * weight;
-        let current = self.columns.get(&col).map_or(0.0, |c| c.conflict);
-        let next = current + delta;
-        if !next.is_finite() || next >= RESCALE_LIMIT {
-            self.columns.entry(col).or_default().conflict = next;
-            self.rescale_conflicts();
+        let delta = if (self.conflict_bump * weight).is_finite() {
+            self.conflict_bump * weight
         } else {
-            self.columns.entry(col).or_default().conflict = next;
-            if next > self.conflict_max {
-                self.conflict_max = next;
-            }
+            self.rescale_conflicts();
+            self.conflict_bump * weight
+        };
+        let slot = self.columns.entry(col).or_default();
+        let next = slot.conflict + delta;
+        slot.conflict = next;
+        if !next.is_finite() || next >= RESCALE_LIMIT {
+            self.rescale_conflicts();
+        } else if next > self.conflict_max {
+            self.conflict_max = next;
         }
     }
 
@@ -284,14 +282,19 @@ impl SteeringTable {
         if !(count > 0.0 && count.is_finite()) {
             return;
         }
-        let current = self.columns.get(&col).map_or(0.0, |c| c.inference);
-        let next = current + count;
-        if !next.is_finite() || next >= RESCALE_LIMIT {
-            for entry in self.columns.values_mut() {
-                entry.inference *= RESCALE_FACTOR;
+        let slot = self.columns.entry(col).or_default();
+        let next = slot.inference + count;
+        if next.is_finite() && next < RESCALE_LIMIT {
+            slot.inference = next;
+            if next > self.inference_max {
+                self.inference_max = next;
             }
-            self.inference_max *= RESCALE_FACTOR;
+            return;
         }
+        for entry in self.columns.values_mut() {
+            entry.inference *= RESCALE_FACTOR;
+        }
+        self.inference_max *= RESCALE_FACTOR;
         let slot = self.columns.entry(col).or_default();
         let updated = slot.inference + count;
         if updated.is_finite() {
@@ -1648,5 +1651,41 @@ mod tests {
                 assert_eq!(fast_score.to_bits(), ref_score.to_bits());
             }
         }
+    }
+
+    #[test]
+    fn bump_conflict_and_record_inference_single_lookup_preserve_rescaling() {
+        let mut st = pseudocost::SteeringTable::new();
+        let c0 = column::Id::new(0);
+        let c1 = column::Id::new(1);
+        let c2 = column::Id::new(2);
+
+        // Non-positive and non-finite updates are ignored without inserting entries.
+        for bad in [0.0_f64, -1.0, f64::NAN, f64::INFINITY] {
+            st.bump_conflict(c0, bad);
+            st.record_inference(c0, bad);
+        }
+        assert!(st.column(c0).is_none());
+        assert!(!st.has_conflicts());
+        assert!(!st.has_inferences());
+
+        // Normal updates + rescale on `>= RESCALE_LIMIT` preserve ratios and fresh-column updates.
+        st.bump_conflict(c0, 2.0);
+        st.bump_conflict(c0, 2.0);
+        assert!((st.conflict_norm(c0) - 1.0).abs() < 1e-12);
+        st.bump_conflict(c1, 5e99);
+        st.bump_conflict(c1, 6e99);
+        assert!(st.has_conflicts());
+        assert!((st.conflict_norm(c1) - 1.0).abs() < 1e-12);
+        assert!(st.conflict_norm(c0) < 1e-12);
+
+        st.record_inference(c0, 3.0);
+        st.record_inference(c0, 1.0);
+        assert!((st.inference_norm(c0) - 1.0).abs() < 1e-12);
+        st.record_inference(c2, 5e99);
+        st.record_inference(c2, 6e99);
+        assert!(st.has_inferences());
+        assert!((st.inference_norm(c2) - 1.0).abs() < 1e-12);
+        assert!(st.inference_norm(c0) < 1e-12);
     }
 }
