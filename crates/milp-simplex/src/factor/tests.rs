@@ -2305,3 +2305,116 @@ fn factor_policy_amortised_warmup_continuity() {
         Some(factor_policy::Reason::FillGrowth)
     );
 }
+
+#[test]
+fn ftran_entering_matches_ftran_bitwise_across_routes_and_column_kinds() {
+    let problem = Problem::generated().into_iter().next().unwrap();
+    let mut rng = Rng(42);
+    let mut basic = problem.walk(&mut rng, problem.rows / 2);
+
+    for density in [0.0, 0.2, 1.0] {
+        let mut via_rhs = problem.factor();
+        let mut via_direct = problem.factor();
+        let mut basic_rhs = basic.clone();
+        via_rhs.factorise(&mut basic_rhs, &problem.matrix).unwrap();
+        let mut basic_direct = basic.clone();
+        via_direct
+            .factorise(&mut basic_direct, &problem.matrix)
+            .unwrap();
+
+        // Advance both factors with two updates so row etas (FTRAN row updates) are active too.
+        for _ in 0..2 {
+            let entering = problem.nonbasic(&mut rng, &basic_rhs);
+            let rhs_col = problem.column(entering);
+            let mut out_a = scattered::Scattered::new(problem.rows);
+            let mut out_b = scattered::Scattered::new(problem.rows);
+            via_rhs
+                .ftran(&rhs_col, &mut out_a, route::Purpose::Entering)
+                .unwrap();
+            let direct_col = if entering.slot() >= problem.structurals as usize {
+                factor::EnteringColumn::Logical(slot::Row::from_slot(
+                    u32::try_from(entering.slot()).unwrap() - problem.structurals,
+                ))
+            } else {
+                let (rows, vals) = problem
+                    .matrix
+                    .line_slices(u32::try_from(entering.slot()).unwrap())
+                    .unwrap();
+                factor::EnteringColumn::Structural(rows, vals)
+            };
+            via_direct.ftran_entering(direct_col, &mut out_b).unwrap();
+            let entries: Vec<_> = out_a.entries().collect();
+            if let Some(leaving) = Problem::leaving(&mut rng, &entries) {
+                via_rhs.update(leaving).unwrap();
+                via_direct.update(leaving).unwrap();
+                *basic_rhs.get_mut(leaving).unwrap() = entering;
+                *basic_direct.get_mut(leaving).unwrap() = entering;
+            }
+        }
+        basic = basic_rhs.clone();
+
+        via_rhs.schedule.density.force(density);
+        via_direct.schedule.density.force(density);
+
+        // Test both structural and logical entering columns.
+        let structural_var = (0..problem.structurals)
+            .map(|s| problem.var(s))
+            .find(|v| !basic_rhs.iter().any(|(_, b)| b == v))
+            .unwrap();
+        let logical_row = (0..problem.rows)
+            .find(|&r| {
+                let v = problem.var(problem.structurals + r);
+                !basic_rhs.iter().any(|(_, b)| b == &v)
+            })
+            .map(slot::Row::from_slot)
+            .unwrap();
+
+        for (rhs_col, direct_col) in [
+            (problem.column(structural_var), {
+                let (rows, vals) = problem
+                    .matrix
+                    .line_slices(u32::try_from(structural_var.slot()).unwrap())
+                    .unwrap();
+                factor::EnteringColumn::Structural(rows, vals)
+            }),
+            (
+                problem.column(problem.var(problem.structurals + logical_row.slot() as u32)),
+                factor::EnteringColumn::Logical(logical_row),
+            ),
+        ] {
+            let mut out_rhs = scattered::Scattered::new(problem.rows);
+            let mut out_direct = scattered::Scattered::new(problem.rows);
+            via_rhs
+                .ftran(&rhs_col, &mut out_rhs, route::Purpose::Entering)
+                .unwrap();
+            via_direct
+                .ftran_entering(direct_col, &mut out_direct)
+                .unwrap();
+
+            assert_eq!(out_direct.keys_slice(), out_rhs.keys_slice());
+            assert_eq!(bits(out_direct.values()), bits(out_rhs.values()));
+            assert_eq!(
+                via_direct.workspace.scratch.spike.len(),
+                via_rhs.workspace.scratch.spike.len()
+            );
+            assert_eq!(
+                via_direct
+                    .workspace
+                    .scratch
+                    .spike
+                    .iter()
+                    .map(|&(r, v)| (r, v.to_bits()))
+                    .collect::<Vec<_>>(),
+                via_rhs
+                    .workspace
+                    .scratch
+                    .spike
+                    .iter()
+                    .map(|&(r, v)| (r, v.to_bits()))
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(via_direct.stats, via_rhs.stats);
+            assert_eq!(via_direct.schedule, via_rhs.schedule);
+        }
+    }
+}

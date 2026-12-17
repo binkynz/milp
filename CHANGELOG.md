@@ -15,6 +15,8 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Changed
 
+- **Direct entering-column FTRAN loading and Sweep spike extraction (`milp-simplex`):**
+  - Added `scattered::Scattered::{load_sorted_column_for_mode, extract_tidy_entries_into}` and `factor::Factor::ftran_entering` (forwarded through `Inverse` and `Workspace`) to load sorted logical/structural entering columns directly into factor scratch without intermediate `rhs` scatter/tidy passes and extract Sweep spikes without redundant bitmap/index population.
 - **Failure-gated single-variable complementation rescue in Strong-CG separation (`milp-mip`):**
   - Added a budget-bounded single-variable complementation rescue pass in `cuts::strong_cg::separate_pure_row` using an O(1) `has_valid_remainder` pre-check whenever uncomplemented divisors yield no cut, seeding multi-variable complementation without altering uncomplemented-success `DetClock` trajectories.
 - **Variable lower bound substitution in Gomory tableau cuts (`milp-mip`):**

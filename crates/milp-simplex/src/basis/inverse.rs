@@ -328,6 +328,14 @@ impl Inverse {
         self.factor.ftran(rhs, result, purpose)
     }
 
+    pub(crate) fn ftran_entering(
+        &mut self,
+        entering: factor::EnteringColumn<'_>,
+        result: &mut scattered::Scattered<slot::Position>,
+    ) -> Result<(), session::InvariantError> {
+        self.factor.ftran_entering(entering, result)
+    }
+
     pub(crate) fn btran(
         &mut self,
         rhs: &scattered::Scattered<slot::Position>,

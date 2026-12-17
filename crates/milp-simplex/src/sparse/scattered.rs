@@ -63,6 +63,13 @@ pub(crate) enum Mode {
     Dense,
 }
 
+// Sorted input column to load directly into a cleared `Scattered` vector.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum SortedColumn<'a, I> {
+    Single(I, f64),
+    Slice(&'a [I], &'a [f64]),
+}
+
 fn visit_summary_words(
     summary: &mut [u64],
     min_s: usize,
@@ -459,6 +466,67 @@ impl<I: crate::index::Key + Ord> Scattered<I> {
                         let value = *other.value.get(slot).ok_or(missing)?;
                         self.member.insert(Scattered::<I>::bit(key));
                         *self.value.get_mut(slot).ok_or(missing)? = value;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // Loads a column whose keys are unique and in strictly ascending slot order, writing directly
+    // into `Exact` + `Tidy` in `Mode::Sparse` or `Lost` in `Mode::Dense`.
+    pub(crate) fn load_sorted_column_for_mode(
+        &mut self,
+        column: SortedColumn<'_, I>,
+        mode: Mode,
+    ) -> Result<(), session::InvariantError> {
+        let missing = session::InvariantError {
+            at: "scattered::load_sorted_column_for_mode",
+        };
+        if let SortedColumn::Slice(keys, values) = column
+            && keys.len() != values.len()
+        {
+            return Err(missing);
+        }
+        self.clear();
+        if mode == Mode::Dense {
+            self.set_lost();
+        }
+        match column {
+            SortedColumn::Single(key, value) => {
+                let slot = self.value.get_mut(key.slot()).ok_or(missing)?;
+                if value.abs() >= policy::ZERO || value.is_nan() {
+                    *slot = value;
+                    if mode == Mode::Sparse {
+                        self.member.insert(Self::bit(key));
+                        self.member_state = MemberBitmap::Populated;
+                        self.index.push(key);
+                    }
+                }
+            }
+            SortedColumn::Slice(keys, values) => {
+                debug_assert!(keys.windows(2).all(|pair| pair.first() < pair.last()));
+                match mode {
+                    Mode::Dense => {
+                        for (&key, &value) in keys.iter().zip(values) {
+                            let slot = self.value.get_mut(key.slot()).ok_or(missing)?;
+                            if value.abs() >= policy::ZERO || value.is_nan() {
+                                *slot = value;
+                            }
+                        }
+                    }
+                    Mode::Sparse => {
+                        for (&key, &value) in keys.iter().zip(values) {
+                            let slot = self.value.get_mut(key.slot()).ok_or(missing)?;
+                            if value.abs() >= policy::ZERO || value.is_nan() {
+                                *slot = value;
+                                self.member.insert(Self::bit(key));
+                                self.index.push(key);
+                            }
+                        }
+                        if !self.index.is_empty() {
+                            self.member_state = MemberBitmap::Populated;
+                        }
                     }
                 }
             }
@@ -900,6 +968,36 @@ impl<I: index::Key + Ord> Scattered<I> {
         self.dense_count = count;
         self.tracking = Index::Lost;
         self.pattern = Pattern::Tidy;
+    }
+
+    // Zeroes sub-tolerance entries in `self.value` and pushes kept `(key, value)` pairs in
+    // ascending slot order into `out` without touching `self.member` or `self.index`.
+    pub(crate) fn extract_tidy_entries_into(&mut self, out: &mut Vec<(I, f64)>) {
+        let zero_bits = policy::ZERO.to_bits();
+        out.clear();
+        let mut base = 0_u32;
+        let (chunks, rem) = self.value.as_chunks_mut::<8>();
+        for sub in chunks {
+            let mut kept = Self::tidy_chunk8(sub, zero_bits);
+            while kept != 0 {
+                let offset = kept.trailing_zeros();
+                kept &= kept - 1;
+                if let Some(&val) = sub.get(offset as usize) {
+                    out.push((I::from_slot(base.saturating_add(offset)), val));
+                }
+            }
+            base = base.saturating_add(8);
+        }
+        if !rem.is_empty() {
+            let mut kept = Self::tidy_subchunk_mask(rem, zero_bits);
+            while kept != 0 {
+                let offset = kept.trailing_zeros();
+                kept &= kept - 1;
+                if let Some(&val) = rem.get(offset as usize) {
+                    out.push((I::from_slot(base.saturating_add(offset)), val));
+                }
+            }
+        }
     }
 
     #[inline]
@@ -1862,5 +1960,147 @@ mod tests {
         a.tidy();
         assert_eq!(a.count(), 1);
         assert!(a.sort_summary.iter().all(|&w| w == 0));
+    }
+
+    #[test]
+    fn load_sorted_column_for_mode_matches_add_tidy_and_load_for_mode() {
+        let rows = 20_u32;
+        let keys = [
+            slot::Row::from_slot(1),
+            slot::Row::from_slot(4),
+            slot::Row::from_slot(9),
+            slot::Row::from_slot(12),
+            slot::Row::from_slot(18),
+        ];
+        let values = [2.5, -0.0, 1e-16, -3.0, f64::NAN];
+
+        for mode in [scattered::Mode::Sparse, scattered::Mode::Dense] {
+            let mut via_rhs = scattered::Scattered::new(rows);
+            for (&k, &v) in keys.iter().zip(&values) {
+                via_rhs.add(k, v, scattered::Mode::Sparse).unwrap();
+            }
+            via_rhs.tidy();
+            let mut expected = scattered::Scattered::new(rows);
+            expected.load_for_mode(&via_rhs, mode).unwrap();
+
+            let mut direct = scattered::Scattered::new(rows);
+            direct
+                .load_sorted_column_for_mode(scattered::SortedColumn::Slice(&keys, &values), mode)
+                .unwrap();
+
+            assert_eq!(direct.tracking(), expected.tracking());
+            assert_eq!(
+                direct
+                    .values()
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+                expected
+                    .values()
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(direct.keys_slice(), expected.keys_slice());
+            if mode == scattered::Mode::Sparse {
+                assert_eq!(direct.pattern(), scattered::Pattern::Tidy);
+                assert_eq!(direct.member_state, scattered::MemberBitmap::Populated);
+            }
+
+            // Single-entry logical variant (-1.0) matches as well.
+            let single_key = slot::Row::from_slot(7);
+            let mut via_single_rhs = scattered::Scattered::new(rows);
+            via_single_rhs
+                .add(single_key, -1.0, scattered::Mode::Sparse)
+                .unwrap();
+            via_single_rhs.tidy();
+            let mut expected_single = scattered::Scattered::new(rows);
+            expected_single
+                .load_for_mode(&via_single_rhs, mode)
+                .unwrap();
+
+            let mut direct_single = scattered::Scattered::new(rows);
+            direct_single
+                .load_sorted_column_for_mode(
+                    scattered::SortedColumn::Single(single_key, -1.0),
+                    mode,
+                )
+                .unwrap();
+
+            assert_eq!(direct_single.tracking(), expected_single.tracking());
+            assert_eq!(
+                direct_single
+                    .values()
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+                expected_single
+                    .values()
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(direct_single.keys_slice(), expected_single.keys_slice());
+        }
+    }
+
+    #[test]
+    fn extract_tidy_entries_into_matches_tidy_without_touching_member_or_index() {
+        for size in [5_u32, 8, 13, 19] {
+            let mut direct = scattered::Scattered::<slot::Row>::new(size);
+            let mut ref_vec = scattered::Scattered::<slot::Row>::new(size);
+            direct.set_lost();
+            ref_vec.set_lost();
+            for slot in 0..size {
+                let v = match slot % 5 {
+                    0 => 0.0,
+                    1 => -0.0,
+                    2 => 1e-16,
+                    3 => f64::from(slot) + 1.5,
+                    _ => -f64::from(slot) - 0.25,
+                };
+                *direct.values_mut().get_mut(slot as usize).unwrap() = v;
+                *ref_vec.values_mut().get_mut(slot as usize).unwrap() = v;
+            }
+            if size >= 12 {
+                *direct.values_mut().get_mut(11).unwrap() = f64::NAN;
+                *ref_vec.values_mut().get_mut(11).unwrap() = f64::NAN;
+            }
+
+            let mut direct_out = vec![(slot::Row::from_slot(0), 99.0)];
+            direct.extract_tidy_entries_into(&mut direct_out);
+
+            ref_vec.tidy();
+            let mut expected_out = Vec::new();
+            ref_vec.copy_entries_into(&mut expected_out).unwrap();
+
+            assert_eq!(direct.tracking(), scattered::Index::Lost);
+            assert_eq!(direct.member_state, scattered::MemberBitmap::Clear);
+            assert!(direct.keys_slice().is_empty());
+            assert!(direct.member.words_slice().iter().all(|&w| w == 0));
+
+            assert_eq!(
+                direct_out
+                    .iter()
+                    .map(|&(r, v)| (r, v.to_bits()))
+                    .collect::<Vec<_>>(),
+                expected_out
+                    .iter()
+                    .map(|&(r, v)| (r, v.to_bits()))
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                direct
+                    .values()
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+                ref_vec
+                    .values()
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>()
+            );
+        }
     }
 }

@@ -74,6 +74,14 @@ pub(crate) enum Factorised {
     Cancelled,
 }
 
+// Entering variable's scaled column before basis transformation: `-e_row` for a logical, or
+// sorted `(rows, values)` slices for a structural variable.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum EnteringColumn<'a> {
+    Logical(slot::Row),
+    Structural(&'a [slot::Row], &'a [f64]),
+}
+
 impl Factor {
     pub(crate) fn new(
         rows: u32,
@@ -214,6 +222,35 @@ impl Factor {
             .scratch
             .rows()
             .load_for_mode(rhs, route.mode())?;
+        self.ftran_with_loaded(result, purpose, route)
+    }
+
+    pub(crate) fn ftran_entering(
+        &mut self,
+        entering: EnteringColumn<'_>,
+        result: &mut scattered::Scattered<slot::Position>,
+    ) -> Result<(), session::InvariantError> {
+        let purpose = route::Purpose::Entering;
+        let route = self.schedule.density.route(purpose);
+        let column = match entering {
+            EnteringColumn::Logical(row) => scattered::SortedColumn::Single(row, -1.0),
+            EnteringColumn::Structural(rows, values) => {
+                scattered::SortedColumn::Slice(rows, values)
+            }
+        };
+        self.workspace
+            .scratch
+            .rows()
+            .load_sorted_column_for_mode(column, route.mode())?;
+        self.ftran_with_loaded(result, purpose, route)
+    }
+
+    fn ftran_with_loaded(
+        &mut self,
+        result: &mut scattered::Scattered<slot::Position>,
+        purpose: route::Purpose,
+        route: route::Route,
+    ) -> Result<(), session::InvariantError> {
         let input_index = self.workspace.scratch.rows().tracking();
         let mut touched = self.factors.lower.ftran(
             self.workspace.scratch.rows(),
@@ -226,7 +263,7 @@ impl Factor {
             .ftran_row(self.workspace.scratch.rows(), route.mode())?;
 
         if purpose == route::Purpose::Entering {
-            self.workspace.scratch.keep_spike()?;
+            self.workspace.scratch.keep_spike_for(route)?;
         }
 
         result.clear();
@@ -666,9 +703,14 @@ impl Scratch {
     }
 
     // Only the latest FTRAN's spike may be used, and only once.
-    fn keep_spike(&mut self) -> Result<(), session::InvariantError> {
-        self.rows.tidy();
-        self.rows.copy_entries_into(&mut self.spike)?;
+    fn keep_spike_for(&mut self, route: route::Route) -> Result<(), session::InvariantError> {
+        if matches!(route, route::Route::Sweep(_)) && self.rows.tracking() == scattered::Index::Lost
+        {
+            self.rows.extract_tidy_entries_into(&mut self.spike);
+        } else {
+            self.rows.tidy();
+            self.rows.copy_entries_into(&mut self.spike)?;
+        }
         self.held = Held::Spike;
         Ok(())
     }

@@ -12,6 +12,7 @@
 //! - Achim Koberstein (2005). The dual simplex method, techniques for a fast and stable implementation. Dissertation, Universität Paderborn.
 
 use crate::basis::{inverse, price};
+use crate::index::Key as _;
 use crate::sparse::scattered;
 use crate::state::{self, partition};
 use crate::{factor, scale, session, slot};
@@ -270,14 +271,22 @@ impl Workspace {
         scaling: &scale::Scaling,
         entering: slot::Var,
     ) -> Result<(), session::InvariantError> {
-        self.basis.rhs.clear();
-        scaling.add_column(entering, 1.0, &mut self.basis.rhs)?;
-        self.basis.rhs.tidy();
-        inverse.ftran(
-            &self.basis.rhs,
-            &mut self.tableau.column,
-            factor::route::Purpose::Entering,
-        )
+        let entering = if let Some(row) = scaling.logical(entering) {
+            factor::EnteringColumn::Logical(row)
+        } else {
+            let column = u32::try_from(entering.slot()).map_err(|_| session::InvariantError {
+                at: "scale::entries",
+            })?;
+            let (rows, values) =
+                scaling
+                    .by_column()
+                    .line_slices(column)
+                    .ok_or(session::InvariantError {
+                        at: "scale::entries",
+                    })?;
+            factor::EnteringColumn::Structural(rows, values)
+        };
+        inverse.ftran_entering(entering, &mut self.tableau.column)
     }
 
     pub(crate) fn ftran_tau(
