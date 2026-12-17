@@ -15,6 +15,8 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Changed
 
+- **Exact c-MIR sub-divisors and scaled divisor deduplication (`milp-mip`):**
+  - Extended `cuts::mir::collect_candidate_divisors` to include exact integer sub-divisors (`a / 2`, `a / 4`) alongside full interior integer coefficients, and deduplicated scaled candidate divisors in `cuts::mir::select_divisor_steering` with a deterministic `BTreeSet<i128>` to avoid redundant work across overlapping scale multiples.
 - **Global-bounds Crossover relaxation, native Local Branching cutoff, and exact integer sub-LP cutoff (`milp-mip`):**
   - Updated `search::node_tasks` so tree `Crossover` and `Rens` execute against global bounds without inheriting conflicting node-local branching deltas, while local-neighborhood heuristics (`Rins`, `Dins`, `LocalBranching`, `Proximity`) retain node bounds.
   - Updated `heur::neighborhood::run_crossover_with_context` to order agreements by zero-cost and restricting-lock safety, leave an unfixed free core on multi-integer problems, and smoothly halve fixings under `DetClock` when presolve or the sub-MIP proves empty.

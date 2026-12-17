@@ -800,13 +800,19 @@ pub fn collect_candidate_divisors_from_coeffs(coeffs: &[i128], max_divisors: usi
 }
 
 fn collect_candidate_divisors(transformed: &MirTransformed) -> Vec<i128> {
-    let mut divisors: Vec<i128> = transformed
-        .integers
-        .iter()
-        .filter(|v| v.interior())
-        .map(|v| v.coeff.abs())
-        .filter(|&a| a > 0)
-        .collect();
+    let mut divisors: Vec<i128> = Vec::new();
+    for v in transformed.integers.iter().filter(|v| v.interior()) {
+        let a = v.coeff.abs();
+        if a > 0 {
+            divisors.push(a);
+            if a > 2 && a % 2 == 0 {
+                divisors.push(a / 2);
+            }
+            if a > 4 && a % 4 == 0 {
+                divisors.push(a / 4);
+            }
+        }
+    }
     divisors.sort_unstable_by(|l, r| r.cmp(l));
     divisors.dedup();
 
@@ -887,6 +893,7 @@ pub(super) fn select_divisor_steering(
 
     let eval_ops = u64::try_from(steering.ints.len().div_ceil(4).max(1)).unwrap_or(1);
     let mut scored: Vec<(f64, i128, Option<usize>)> = Vec::new();
+    let mut seen_divisors: BTreeSet<i128> = BTreeSet::new();
     'outer: for d in divisors {
         for &m in scales {
             if env.is_cancelled() || *work >= budget {
@@ -896,6 +903,9 @@ pub(super) fn select_divisor_steering(
                 *work = work.saturating_add(1);
                 continue;
             };
+            if !seen_divisors.insert(divisor) {
+                continue;
+            }
             let r_0 = steering.b_tilde.rem_euclid(divisor);
             let f_0 = (r_0 as f64) / (divisor as f64);
             if (RESCUE_AWAY_FRAC..=1.0 - RESCUE_AWAY_FRAC).contains(&f_0) {
@@ -1056,7 +1066,10 @@ fn separate_transformed(
 
 #[cfg(test)]
 mod tests {
-    use milp_core::problem::{builder, constraint, objective};
+    use std::collections::BTreeSet;
+
+    use milp_core::problem::{builder, column, constraint, objective};
+    use milp_core::space::{node as space_node, validity};
     use milp_core::{clock, domain};
 
     use crate::cuts::{exact, mir, separate, settings};
@@ -1310,6 +1323,139 @@ mod tests {
             let tight_env = env.with_control(separate::PassControl::new(cfg, 100, None));
             let tight_res = mir::separate(&tight_env, &bases);
             assert!(tight_res.work > 0);
+        }
+    }
+
+    #[test]
+    fn collect_candidate_divisors_includes_exact_sub_divisors_across_ladder() {
+        for a in [2_i128, 4, 8, 12] {
+            let x = column::Id::new(0);
+            let transformed = super::MirTransformed {
+                integers: vec![super::MirIntVar {
+                    col: x,
+                    lower: Some(0),
+                    upper: Some(10),
+                    coeff: a,
+                    shift: exact::Shift::Lower(0),
+                    val: 0.5,
+                }],
+                slacks: Vec::new(),
+                row_premises: Vec::new(),
+                col_premises: Vec::new(),
+                upper: 1,
+                validity: validity::Validity::below(space_node::NodeId::new(0, 0)),
+            };
+            let divisors = super::collect_candidate_divisors(&transformed);
+            assert!(divisors.contains(&a));
+            if a > 2 && a % 2 == 0 {
+                assert!(divisors.contains(&(a / 2)), "missing {a}/2 in {divisors:?}");
+            }
+            if a > 4 && a % 4 == 0 {
+                assert!(divisors.contains(&(a / 4)), "missing {a}/4 in {divisors:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn select_divisor_steering_deduplicates_scaled_divisors() {
+        for a in [4_i128, 8, 12] {
+            let mut b = builder::Builder::new();
+            let x = b.add_integer(0, 10).expect("x");
+            let y = b.add_integer(0, 10).expect("y");
+            b.add_linear_domain(
+                vec![
+                    (x, i64::try_from(a).expect("a")),
+                    (y, i64::try_from(a / 2).expect("half")),
+                ],
+                domain::Range::AtMost(5),
+                constraint::Origin::Model(constraint::Tag::new(0)),
+            )
+            .expect("row");
+            b.add_level(
+                objective::Sense::Minimize,
+                [(x, 1)],
+                0_i64,
+                objective::HoldRule::exact(),
+            )
+            .expect("obj");
+            let prob = b.build().expect("prob");
+            let km = model::Model::from_problem(&prob).expect("km");
+            let mut det =
+                clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+            let st = structure::Structure::extract_from_model(&km, &mut det);
+            let col_sides = exact::read_col_bound_sides(&prob);
+            let row_sides = exact::read_row_bound_sides(&prob);
+            let point = vec![0.375_f64, 0.5_f64];
+            let cfg = settings::CutSettings::default();
+            let env = separate::SeparationEnv::new(
+                separate::ModelContext::new(&prob, &st),
+                separate::RelaxationState::new(&col_sides, &row_sides, &point),
+                separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
+            )
+            .with_control(separate::PassControl::new(cfg, 50_000, None));
+
+            let transformed = super::MirTransformed {
+                integers: vec![
+                    super::MirIntVar {
+                        col: x,
+                        lower: Some(0),
+                        upper: Some(10),
+                        coeff: a,
+                        shift: exact::Shift::Lower(0),
+                        val: 0.375_f64,
+                    },
+                    super::MirIntVar {
+                        col: y,
+                        lower: Some(0),
+                        upper: Some(10),
+                        coeff: a / 2,
+                        shift: exact::Shift::Lower(0),
+                        val: 0.5_f64,
+                    },
+                ],
+                slacks: Vec::new(),
+                row_premises: Vec::new(),
+                col_premises: Vec::new(),
+                upper: 5,
+                validity: prob.validity(),
+            };
+            let steering =
+                super::MirSteering::from_transformed(&transformed, &point).expect("steering");
+            let raw_divisors = super::collect_candidate_divisors(&transformed);
+            let mut expected_unique: BTreeSet<i128> = BTreeSet::new();
+            for &d in &raw_divisors {
+                for &m in &super::DIVISOR_SCALES {
+                    expected_unique.insert(d * m);
+                }
+            }
+            let total_pairs =
+                u64::try_from(raw_divisors.len() * super::DIVISOR_SCALES.len()).expect("pairs");
+            assert!(
+                u64::try_from(expected_unique.len()).expect("uniq") < total_pairs,
+                "expected overlapping divisor scales for a={a}"
+            );
+
+            let mut work = 0_u64;
+            let scored = super::select_divisor_steering(
+                &env,
+                &transformed,
+                &steering,
+                &super::DIVISOR_SCALES,
+                &mut work,
+                50_000,
+            );
+            let scored_divisors: BTreeSet<i128> = scored.iter().map(|&(_, d, _)| d).collect();
+            assert_eq!(
+                scored_divisors.len(),
+                scored.len(),
+                "duplicate divisor scored for a={a}: {scored:?}"
+            );
+            let unique_cnt = u64::try_from(expected_unique.len()).expect("uniq");
+            let per_unique_max = u64::try_from(steering.ints.len().div_ceil(4).max(1))
+                .expect("ops")
+                + u64::try_from(steering.ints.len()).expect("rescue")
+                + 1;
+            assert!(work > 0 && work <= unique_cnt * per_unique_max);
         }
     }
 }
