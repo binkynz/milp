@@ -15,6 +15,8 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Changed
 
+- **Zero-allocation 1-UIP conflict resolution and in-place disjunction normalization (`milp-mip`):**
+  - Added `kernel::trail::normalize_disjunction_into` (sorting and coalescing adjacent `(column, side)` pairs in place without `BTreeMap`), exposed read-only `clause_slice` borrows on `ConflictStore`/`WatchArena`, and reused hoisted scratch buffers (`combined`, `next_resolvent`, `depths`, sorted `seen_resolvents`, and in-place LBD depth counting) in `ConflictStore::resolve_1uip` with identical `DetClock` accounting and learned clauses.
 - **Two-level bitset propagation queues and O(1) objective-cutoff term lookup (`milp-mip`):**
   - Replaced the `BTreeSet` linear, indicator, cardinality, and column-structure dirty queues in `kernel::propagation::Propagation` with a two-level `BitQueue` (`words` + `summary` with `trailing_zeros()` minimum-index popping and summary-driven clearing), and added a dense `col_to_term` lookup table to `ObjectiveCutoffCache` while preserving identical `DetClock` accounting and propagation ordering.
 - **Sub-MIP reliability-filtered strong branching and lookahead probe bounds (`milp-mip`):**

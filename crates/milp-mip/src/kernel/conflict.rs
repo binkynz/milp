@@ -14,7 +14,7 @@
 //! Marques-Silva, J. P. & Sakallah, K. A. (1999). GRASP: A search algorithm for
 //! propositional satisfiability. IEEE Transactions on Computers.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use milp_core::clock;
 use milp_core::domain;
@@ -132,14 +132,18 @@ impl ConflictStore {
         self.arena.live_count()
     }
 
+    fn clause_slice(&self, id: trail::ClauseId) -> Option<&[trail::Literal]> {
+        if let Some(u) = self.unit_by_id(id) {
+            return Some(std::slice::from_ref(&u.literal));
+        }
+
+        self.arena.clause_slice(id)
+    }
+
     /// Returns stored literals for `id`, searching both `units` and multi-literal clauses.
     #[must_use]
     pub fn clause_literals(&self, id: trail::ClauseId) -> Vec<trail::Literal> {
-        if let Some(u) = self.unit_by_id(id) {
-            return vec![u.literal];
-        }
-
-        self.arena.clause_literals(id)
+        self.clause_slice(id).unwrap_or(&[]).to_vec()
     }
 
     /// Returns stored validity scope for `id`, if present.
@@ -356,11 +360,14 @@ impl ConflictStore {
             });
         }
 
-        let mut depths = falsified_depths(&resolvent, trail);
+        let mut depths = Vec::with_capacity(resolvent.len());
+        fill_falsified_depths(&resolvent, trail, &mut depths);
         *work_ops = work_ops.saturating_add(len_u64(resolvent.len()));
         let mut current_level_count = count_at_depth(&depths, current_depth);
-        let mut seen_resolvents: BTreeSet<trail::Literal> = BTreeSet::new();
+        let mut seen_resolvents: Vec<trail::Literal> = Vec::new();
         let mut resolved_clauses: Vec<trail::ClauseId> = Vec::new();
+        let mut combined: Vec<trail::Literal> = Vec::new();
+        let mut next_resolvent: Vec<trail::Literal> = Vec::new();
         for entry in trail.entries().iter().rev() {
             if entry.depth < current_depth || current_level_count <= 1 {
                 break;
@@ -400,50 +407,51 @@ impl ConflictStore {
             if !falsified_at_entry {
                 continue;
             }
-            if !seen_resolvents.insert(matched_lit) {
-                continue;
+            match seen_resolvents.binary_search(&matched_lit) {
+                Ok(_) => continue,
+                Err(insert_pos) => seen_resolvents.insert(insert_pos, matched_lit),
             }
 
             let (used_clause_id, antecedent) = match entry.reason {
-                trail::TrailReason::Clause { id } => {
-                    let clause = self.clause_literals(id);
-                    if clause.is_empty() {
-                        (
-                            None,
-                            extra_reason(entry.column, entry.side, entry.applied, entry.reason),
-                        )
-                    } else {
-                        (Some(id), Some(clause))
+                trail::TrailReason::Clause { id } => match self.clause_slice(id) {
+                    Some(clause) if !clause.is_empty() => {
+                        (Some(id), Some(Premise::Borrowed(clause)))
                     }
-                }
+                    _ => (
+                        None,
+                        extra_reason(entry.column, entry.side, entry.applied, entry.reason)
+                            .map(Premise::Owned),
+                    ),
+                },
                 other => (
                     None,
-                    extra_reason(entry.column, entry.side, entry.applied, other),
+                    extra_reason(entry.column, entry.side, entry.applied, other)
+                        .map(Premise::Owned),
                 ),
             };
             let Some(premise) = antecedent else {
                 continue;
             };
 
-            let mut combined = Vec::with_capacity(resolvent.len().saturating_add(premise.len()));
+            combined.clear();
             for &lit in &resolvent {
                 if lit != matched_lit {
                     combined.push(lit);
                 }
             }
-            for lit in premise {
+            for &lit in premise.as_slice() {
                 if lit != derived_lit {
                     combined.push(lit);
                 }
             }
             *work_ops = work_ops.saturating_add(len_u64(combined.len()));
-            let normalized = trail::normalize_disjunction(&combined);
-            if !normalized.is_empty() && normalized.len() <= self.max_width {
+            trail::normalize_disjunction_into(&combined, &mut next_resolvent);
+            if !next_resolvent.is_empty() && next_resolvent.len() <= self.max_width {
                 if let Some(cid) = used_clause_id {
                     resolved_clauses.push(cid);
                 }
-                resolvent = normalized;
-                depths = falsified_depths(&resolvent, trail);
+                std::mem::swap(&mut resolvent, &mut next_resolvent);
+                fill_falsified_depths(&resolvent, trail, &mut depths);
                 *work_ops = work_ops.saturating_add(len_u64(resolvent.len()));
                 current_level_count = count_at_depth(&depths, current_depth);
             }
@@ -456,17 +464,17 @@ impl ConflictStore {
         }
         let asserting = *resolvent.first()?;
 
-        let mut levels = BTreeSet::new();
-        let mut max_other_depth = 0_u32;
-        for (idx, &d) in depths.iter().enumerate() {
-            if d > 0 {
-                levels.insert(d);
-            }
-            if idx > 0 {
-                max_other_depth = max_other_depth.max(d);
-            }
-        }
-        let lbd = u16::try_from(levels.len().max(1)).unwrap_or(u16::MAX);
+        let max_other_depth = depths
+            .get(1..)
+            .unwrap_or(&[])
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(0);
+        depths.retain(|&d| d > 0);
+        depths.sort_unstable();
+        depths.dedup();
+        let lbd = u16::try_from(depths.len().max(1)).unwrap_or(u16::MAX);
 
         Some(LearnedClause {
             literals: resolvent,
@@ -549,11 +557,27 @@ fn literal_falsified_depth(lit: trail::Literal, trail: &trail::Trail) -> u32 {
     trail.falsified_depth(lit)
 }
 
-fn falsified_depths(resolvent: &[trail::Literal], trail: &trail::Trail) -> Vec<u32> {
-    resolvent
-        .iter()
-        .map(|&lit| literal_falsified_depth(lit, trail))
-        .collect()
+enum Premise<'a> {
+    Borrowed(&'a [trail::Literal]),
+    Owned(Vec<trail::Literal>),
+}
+
+impl Premise<'_> {
+    fn as_slice(&self) -> &[trail::Literal] {
+        match self {
+            Self::Borrowed(slice) => slice,
+            Self::Owned(vec) => vec,
+        }
+    }
+}
+
+fn fill_falsified_depths(resolvent: &[trail::Literal], trail: &trail::Trail, out: &mut Vec<u32>) {
+    out.clear();
+    out.extend(
+        resolvent
+            .iter()
+            .map(|&lit| literal_falsified_depth(lit, trail)),
+    );
 }
 
 fn len_u64(len: usize) -> u64 {
@@ -1029,5 +1053,117 @@ mod tests {
             learned.literals,
             vec![trail::Literal::upper(x1, 3), trail::Literal::upper(x0, 0)]
         );
+    }
+
+    #[test]
+    fn resolve_1uip_computes_exact_lbd_and_clause_slice_parity_across_depths() {
+        let mut mb = builder::Builder::new();
+        let x0 = mb.add_binary().unwrap();
+        let x1 = mb.add_binary().unwrap();
+        let x2 = mb.add_binary().unwrap();
+        let x3 = mb.add_binary().unwrap();
+        let x4 = mb.add_binary().unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x0, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = mb.build().unwrap();
+        let km = model::Model::from_problem(&prob).unwrap();
+
+        let mut store = conflict::ConflictStore::with_limits(64, 16);
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let level0 = objective::LevelId::new(0);
+        let global = structure::global_validity();
+        let unit_id = store
+            .insert_with_lbd(
+                &[trail::Literal::upper(x0, 0)],
+                global,
+                1,
+                level0,
+                None,
+                &mut clk,
+            )
+            .unwrap();
+        let multi_id = store
+            .insert_with_lbd(
+                &[
+                    trail::Literal::upper(x1, 0),
+                    trail::Literal::upper(x2, 0),
+                    trail::Literal::lower(x3, 1),
+                ],
+                global,
+                2,
+                level0,
+                None,
+                &mut clk,
+            )
+            .unwrap();
+        let missing_id = trail::ClauseId::new(999);
+        assert_eq!(
+            store.clause_literals(unit_id),
+            vec![trail::Literal::upper(x0, 0)]
+        );
+        assert_eq!(
+            store.clause_literals(multi_id),
+            vec![
+                trail::Literal::upper(x1, 0),
+                trail::Literal::upper(x2, 0),
+                trail::Literal::lower(x3, 1),
+            ]
+        );
+        assert!(store.clause_literals(missing_id).is_empty());
+
+        let mut tr = trail::Trail::from_model(&km);
+        let _ = tr.push_decision(trail::Literal::lower(x1, 1)).unwrap(); // depth 1
+        let _ = tr.push_decision(trail::Literal::lower(x2, 1)).unwrap(); // depth 2
+        let _ = tr
+            .propagate(
+                trail::Literal::lower(x3, 1),
+                trail::TrailReason::Clause { id: multi_id },
+            )
+            .unwrap(); // depth 2
+        let _ = tr
+            .propagate(
+                trail::Literal::lower(x4, 1),
+                trail::TrailReason::Implication { trigger: x3 },
+            )
+            .unwrap(); // depth 2
+
+        let conflict_lits = vec![
+            trail::Literal::upper(x1, 0),
+            trail::Literal::upper(x3, 0),
+            trail::Literal::upper(x4, 0),
+            trail::Literal::upper(x4, 0),
+        ];
+        let mut work_ops = 0_u64;
+        let learned = store
+            .resolve_1uip(
+                &conflict_lits,
+                &km,
+                &tr,
+                |col, _side, applied, reason| match reason {
+                    trail::TrailReason::Implication { trigger } if trigger == x3 && col == x4 => {
+                        Some(vec![
+                            trail::Literal::upper(x2, 0),
+                            trail::Literal::lower(x4, applied),
+                        ])
+                    }
+                    _ => None,
+                },
+                &mut work_ops,
+            )
+            .expect("1-UIP learned clause");
+        assert_eq!(learned.asserting, trail::Literal::upper(x2, 0));
+        assert_eq!(learned.backtrack_level, 1);
+        assert_eq!(learned.lbd, 2);
+        assert_eq!(learned.resolved_clauses, vec![multi_id]);
+        assert_eq!(
+            learned.literals,
+            vec![trail::Literal::upper(x2, 0), trail::Literal::upper(x1, 0)]
+        );
+        assert_eq!(work_ops, 21);
     }
 }

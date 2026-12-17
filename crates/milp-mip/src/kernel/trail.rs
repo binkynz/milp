@@ -11,7 +11,6 @@
 //! Every entry also carries a never-reused [`Serial`], so a cache synchronized against an
 //! earlier trail history can find the prefix it still shares after rollbacks and regrowth.
 
-use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use thiserror::Error;
@@ -782,25 +781,50 @@ impl Trail {
     }
 }
 
+/// Deduplicates a disjunction of integer bound literals into `out`, keeping the
+/// weakest threshold per `(column, side)` sorted canonically by `(column, side)`
+/// so the resulting clause stays maximally strong.
+pub fn normalize_disjunction_into(lits: &[Literal], out: &mut Vec<Literal>) {
+    out.clear();
+    if lits.is_empty() {
+        return;
+    }
+    out.extend_from_slice(lits);
+    out.sort_unstable_by_key(|l| (l.column, l.side));
+    let mut write = 0_usize;
+    for read in 1..out.len() {
+        let Some(&next) = out.get(read) else {
+            continue;
+        };
+        if let Some(cur) = out.get_mut(write)
+            && cur.column == next.column
+            && cur.side == next.side
+        {
+            match cur.side {
+                // `x >= a OR x >= b` weakens to `x >= min(a, b)`.
+                domain::Side::Lower => cur.value = cur.value.min(next.value),
+                // `x <= a OR x <= b` weakens to `x <= max(a, b)`.
+                domain::Side::Upper => cur.value = cur.value.max(next.value),
+            }
+        } else {
+            write = write.saturating_add(1);
+            if write != read
+                && let Some(dst) = out.get_mut(write)
+            {
+                *dst = next;
+            }
+        }
+    }
+    out.truncate(write.saturating_add(1));
+}
+
 /// Deduplicates a disjunction of integer bound literals keeping the weakest
 /// threshold per `(column, side)` so the resulting clause stays maximally strong.
 #[must_use]
 pub fn normalize_disjunction(lits: &[Literal]) -> Vec<Literal> {
-    let mut best: BTreeMap<(column::Id, domain::Side), i64> = BTreeMap::new();
-    for &lit in lits {
-        best.entry((lit.column, lit.side))
-            .and_modify(|cur| match lit.side {
-                // `x >= a OR x >= b` weakens to `x >= min(a, b)`.
-                domain::Side::Lower => *cur = (*cur).min(lit.value),
-                // `x <= a OR x <= b` weakens to `x <= max(a, b)`.
-                domain::Side::Upper => *cur = (*cur).max(lit.value),
-            })
-            .or_insert(lit.value);
-    }
-
-    best.into_iter()
-        .map(|((column, side), value)| Literal::new(column, side, value))
-        .collect()
+    let mut out = Vec::with_capacity(lits.len());
+    normalize_disjunction_into(lits, &mut out);
+    out
 }
 
 #[cfg(test)]
@@ -1066,5 +1090,61 @@ mod tests {
             out,
             vec![trail::Literal::lower(c0, 2), trail::Literal::upper(c0, 8)]
         );
+    }
+
+    #[test]
+    fn normalize_disjunction_into_matches_btree_oracle_and_reuses_buffer() {
+        use std::collections::BTreeMap;
+
+        fn reference_normalize(lits: &[trail::Literal]) -> Vec<trail::Literal> {
+            let mut best: BTreeMap<(column::Id, domain::Side), i64> = BTreeMap::new();
+            for &lit in lits {
+                best.entry((lit.column, lit.side))
+                    .and_modify(|cur| match lit.side {
+                        domain::Side::Lower => *cur = (*cur).min(lit.value),
+                        domain::Side::Upper => *cur = (*cur).max(lit.value),
+                    })
+                    .or_insert(lit.value);
+            }
+            best.into_iter()
+                .map(|((col, side), value)| trail::Literal::new(col, side, value))
+                .collect()
+        }
+
+        let mut buf = vec![trail::Literal::lower(column::Id::new(99), 123)];
+        trail::normalize_disjunction_into(&[], &mut buf);
+        assert!(buf.is_empty());
+
+        let c0 = column::Id::new(0);
+        let c1 = column::Id::new(1);
+        let extremes = [
+            trail::Literal::lower(c1, i64::MAX),
+            trail::Literal::lower(c1, i64::MIN),
+            trail::Literal::upper(c0, i64::MIN),
+            trail::Literal::upper(c0, i64::MAX),
+        ];
+        trail::normalize_disjunction_into(&extremes, &mut buf);
+        assert_eq!(buf, reference_normalize(&extremes));
+
+        let mut rng = Lcg(0x5eed_cafe_1234_u64);
+        for num_cols in [1_usize, 4, 12] {
+            for len in [0_usize, 1, 2, 5, 16, 48] {
+                let mut lits = Vec::with_capacity(len);
+                for _ in 0..len {
+                    let col = column::Id::new(
+                        u32::try_from(rng.draw(u64::try_from(num_cols).unwrap())).unwrap(),
+                    );
+                    let side = if rng.draw(2) == 0 {
+                        domain::Side::Lower
+                    } else {
+                        domain::Side::Upper
+                    };
+                    let val = i64::try_from(rng.draw(25)).unwrap() - 12;
+                    lits.push(trail::Literal::new(col, side, val));
+                }
+                trail::normalize_disjunction_into(&lits, &mut buf);
+                assert_eq!(buf, reference_normalize(&lits));
+            }
+        }
     }
 }

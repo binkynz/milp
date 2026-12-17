@@ -124,20 +124,16 @@ impl WatchArena {
         self.live_clauses
     }
 
-    pub(super) fn clause_literals(&self, id: trail::ClauseId) -> Vec<trail::Literal> {
-        let Some(slot) = self.slot_of_id(id) else {
-            return Vec::new();
-        };
-        let Some(hdr) = self.headers.get(slot) else {
-            return Vec::new();
-        };
+    pub(super) fn clause_slice(&self, id: trail::ClauseId) -> Option<&[trail::Literal]> {
+        let slot = self.slot_of_id(id)?;
+        let hdr = self.headers.get(slot)?;
         if hdr.state == ClauseState::Tombstone {
-            return Vec::new();
+            return None;
         }
         let start = usize::try_from(hdr.offset).unwrap_or(usize::MAX);
         let end = start.saturating_add(usize::from(hdr.len));
 
-        self.lits.get(start..end).unwrap_or(&[]).to_vec()
+        self.lits.get(start..end)
     }
 
     pub(super) fn clause_validity(&self, id: trail::ClauseId) -> Option<validity::Validity> {
