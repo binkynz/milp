@@ -343,6 +343,18 @@ pub struct LpSession {
     pub(super) unrecorded_captures: u64,
 }
 
+/// Terminal or paused status of the reduced presolved LP solve.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum PresolveWarmStatus {
+    /// Reduced LP solve did not settle or pause on budget.
+    #[default]
+    NotSettled,
+    /// Reduced LP reached optimality or proved infeasibility.
+    Settled,
+    /// Reduced LP stopped on `Cause::Budget` with a paused iterate available.
+    BudgetPaused,
+}
+
 /// Outcome of attempting a bounded LP presolve warm start on [`LpSession`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct PresolveWarmOutcome {
@@ -352,6 +364,8 @@ pub(crate) struct PresolveWarmOutcome {
     pub(crate) red_pivots: u64,
     /// Deterministic work sub-ticks spent inside LP presolve (`Phase::Presolve`).
     pub(crate) presolve_sub_ticks: u64,
+    /// Terminal or budget-paused status of the reduced presolved LP solve.
+    pub(crate) status: PresolveWarmStatus,
 }
 
 impl LpSession {

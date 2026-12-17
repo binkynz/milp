@@ -15,6 +15,8 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Changed
 
+- **Pass-2 reduced LP budget retention and budget-pause bound certification (`milp-mip`):**
+  - Allocated `total_sub - min(total_sub / 16, 2_048 ticks)` to resumed presolved LP sessions in `search::par_root` and tracked `PresolveWarmStatus` in `lp_bridge::session_warm` so `Cause::Budget` pauses uncrush the basis/primals and certify a lifted exact dual bound via `certify_pending_presolve_bound` before dropping `Pending` instead of cold-factorizing the unpresolved LP.
 - **Disjunctive bound harvesting and sole-survivor fixings for `ExactlyOne` covering groups (`milp-mip`):**
   - Classified exact `== 1` binary covering groups as `GroupSense::ExactlyOne` in `presolve::cover`, tightening non-group columns to the intersection of active branch intervals across all surviving switches (`harvest_exactly_one_bounds`), fixing sole surviving switches, and applying forced-branch implications with `DetClock` propagation accounting.
 - **Preserved Primal simplex edge weights across objective replacement and L1 projection penalties for one-sided-locked binaries (`milp-simplex`, `milp-mip`):**

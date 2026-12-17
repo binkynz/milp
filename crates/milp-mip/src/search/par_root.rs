@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use milp_core::{clock, exec, proof, space};
-use milp_exact::number;
+use milp_exact::{number, value};
 
 use crate::branch::{reduced_costs, state};
 use crate::cuts::pool;
@@ -484,7 +484,7 @@ pub(crate) fn run_par_root(
             let t1 = det_clock.spent_sub_ticks();
             let rem_after = search::remaining_work_sub_ticks(mip_policy, global_clock);
             let req2 = root_cuts::root_lp_request(mip_policy, prob.constraints().len(), rem_after);
-            let (out2, pass2_mode) = solve_pass2_with_optional_presolve_resume(
+            let pass2 = solve_pass2_with_optional_presolve_resume(
                 primary_lp,
                 req2,
                 rem_after,
@@ -492,6 +492,9 @@ pub(crate) fn run_par_root(
                 det_clock,
                 delta,
             )?;
+            let out2 = pass2.outcome;
+            let pass2_mode = pass2.mode;
+            let pass2_primals = pass2.steering_primals;
             let lp_delta = det_clock.spent_sub_ticks().saturating_sub(t1);
             delta.add_phase_sub_ticks(metrics::Phase::RootLp, lp_delta);
             delta.node_lp_sub_ticks = delta.node_lp_sub_ticks.saturating_add(lp_delta);
@@ -611,10 +614,13 @@ pub(crate) fn run_par_root(
                         Pass2ResumeOutcome::ResumedActive => {
                             search::remaining_work_sub_ticks(mip_policy, global_clock) != Some(0)
                         }
-                        Pass2ResumeOutcome::ResumedExpired => false,
+                        Pass2ResumeOutcome::ResumedBudget(_)
+                        | Pass2ResumeOutcome::ResumedExpired => false,
                     };
-                    let effective_bound = if bound.is_some() {
-                        bound
+                    let effective_bound = if let Some(sb) = bound {
+                        Some(sb.value())
+                    } else if let Pass2ResumeOutcome::ResumedBudget(lifted) = pass2_mode {
+                        lifted
                     } else if allow_post_cert
                         && cause != milp_simplex::solve::Cause::Cancelled
                         && best_safe_bound.is_none()
@@ -630,12 +636,12 @@ pub(crate) fn run_par_root(
                                 delta.node_lp_sub_ticks.saturating_add(cert_sub);
                             global_clock.merge_deltas([cert_clk]);
                         }
-                        sb
+                        sb.map(|s| s.value())
                     } else {
                         None
                     };
-                    if let Some(sb) = effective_bound {
-                        let r = ctx.objective.bound_from_safe(sb.value());
+                    if let Some(sb_val) = effective_bound {
+                        let r = ctx.objective.bound_from_safe(sb_val);
                         if best_safe_bound.as_ref().is_none_or(|old| r > *old) {
                             best_safe_bound = Some(r);
                             if cause != milp_simplex::solve::Cause::Cancelled
@@ -662,7 +668,9 @@ pub(crate) fn run_par_root(
                             candidate_ray,
                         });
                     }
-                    steering_primals = primary_lp.primal_iterate().or(steering_primals);
+                    steering_primals = pass2_primals
+                        .or_else(|| primary_lp.primal_iterate())
+                        .or(steering_primals);
                     last_lp_outcome = Some(session::LpOutcome::Unsolved { cause, bound });
                 }
             }
@@ -1258,7 +1266,14 @@ pub(crate) fn run_par_root(
 enum Pass2ResumeOutcome {
     Standard,
     ResumedActive,
+    ResumedBudget(Option<value::Value>),
     ResumedExpired,
+}
+
+struct Pass2Solve {
+    outcome: session::LpOutcome,
+    mode: Pass2ResumeOutcome,
+    steering_primals: Option<Vec<f64>>,
 }
 
 fn solve_pass2_with_optional_presolve_resume(
@@ -1268,8 +1283,9 @@ fn solve_pass2_with_optional_presolve_resume(
     cancel_atomic: Option<&AtomicBool>,
     det_clock: &mut clock::DetClock,
     delta: &mut metrics::MetricsDelta,
-) -> Result<(session::LpOutcome, Pass2ResumeOutcome), search::SearchError> {
+) -> Result<Pass2Solve, search::SearchError> {
     let mut mode = Pass2ResumeOutcome::Standard;
+    let mut resumed_primals: Option<Vec<f64>> = None;
     let out = search::with_optional_stop_frame(
         det_clock,
         rem_after,
@@ -1277,8 +1293,10 @@ fn solve_pass2_with_optional_presolve_resume(
             if primary_lp.has_pending_presolve_warm() {
                 let t_res = active_clk.spent_sub_ticks();
                 let total_sub = req2.work.sub_ticks().max(1);
+                let reserve =
+                    (total_sub / 16).min(policy::DetBudget::from_ticks(2_048).sub_ticks());
                 let red_budget =
-                    policy::DetBudget::from_sub_ticks((total_sub / 4).saturating_mul(3).max(1));
+                    policy::DetBudget::from_sub_ticks(total_sub.saturating_sub(reserve).max(1));
                 let res_out = primary_lp.resume_presolve_warm(
                     req2.pivots,
                     red_budget,
@@ -1287,6 +1305,7 @@ fn solve_pass2_with_optional_presolve_resume(
                 )?;
                 delta.simplex_pivots = delta.simplex_pivots.saturating_add(res_out.red_pivots);
                 if clock::CancelToken::flag_cancelled(cancel_atomic) {
+                    primary_lp.discard_pending_presolve_warm();
                     mode = Pass2ResumeOutcome::ResumedExpired;
                     return Ok(session::LpOutcome::Unsolved {
                         cause: milp_simplex::solve::Cause::Cancelled,
@@ -1294,7 +1313,22 @@ fn solve_pass2_with_optional_presolve_resume(
                     });
                 }
                 if active_clk.is_frame_expired() {
+                    if res_out.status == session::PresolveWarmStatus::BudgetPaused {
+                        resumed_primals = primary_lp.primal_iterate();
+                    }
+                    primary_lp.discard_pending_presolve_warm();
                     mode = Pass2ResumeOutcome::ResumedExpired;
+                    return Ok(session::LpOutcome::Unsolved {
+                        cause: milp_simplex::solve::Cause::Budget,
+                        bound: None,
+                    });
+                }
+                if res_out.status == session::PresolveWarmStatus::BudgetPaused {
+                    let lifted_bound =
+                        primary_lp.certify_pending_presolve_bound(cancel_atomic, active_clk)?;
+                    resumed_primals = primary_lp.primal_iterate();
+                    primary_lp.discard_pending_presolve_warm();
+                    mode = Pass2ResumeOutcome::ResumedBudget(lifted_bound);
                     return Ok(session::LpOutcome::Unsolved {
                         cause: milp_simplex::solve::Cause::Budget,
                         bound: None,
@@ -1323,7 +1357,11 @@ fn solve_pass2_with_optional_presolve_resume(
             }
         },
     )?;
-    Ok((out, mode))
+    Ok(Pass2Solve {
+        outcome: out,
+        mode,
+        steering_primals: resumed_primals,
+    })
 }
 
 fn outcome_safe_bound(out: &session::LpOutcome) -> Option<milp_simplex::bound::Safe> {
@@ -2567,7 +2605,7 @@ mod tests {
     }
 
     #[test]
-    fn pass2_presolve_resume_allocates_three_quarters_to_reduced_and_never_touches_expired_clock() {
+    fn pass2_presolve_resume_reserves_tail_certifies_budget_stop_and_never_touches_expired_clock() {
         use milp_core::problem::column;
 
         for blocks in [6_usize, 10, 14] {
@@ -2695,8 +2733,9 @@ mod tests {
                     continue;
                 }
                 found_pending = true;
+                let t_pass2_ok = clk_ok.spent_sub_ticks();
                 let mut delta_ok = metrics::MetricsDelta::new();
-                let (out_ok, mode_ok) = super::solve_pass2_with_optional_presolve_resume(
+                let pass2_ok = super::solve_pass2_with_optional_presolve_resume(
                     &mut lp_ok,
                     full_req,
                     None,
@@ -2705,11 +2744,49 @@ mod tests {
                     &mut delta_ok,
                 )
                 .expect("pass2 ok");
-                assert_eq!(mode_ok, super::Pass2ResumeOutcome::ResumedActive);
-                assert!(matches!(out_ok, session::LpOutcome::Optimal { .. }));
+                assert_eq!(pass2_ok.mode, super::Pass2ResumeOutcome::ResumedActive);
+                let session::LpOutcome::Optimal {
+                    safe_bound: Some(opt_sb),
+                    ..
+                } = pass2_ok.outcome
+                else {
+                    panic!("expected optimal Pass-2 outcome");
+                };
                 assert!(!lp_ok.has_pending_presolve_warm());
+                let pass2_ok_spent = clk_ok.spent_sub_ticks().saturating_sub(t_pass2_ok);
 
-                // (b) Tiny `rem_after = 1` expires `active_clk` inside resume; Pass 2 must return
+                // (b) Zero `DetClock` drift when `red_sess` already finishes within `3/4 * req2.work`.
+                let mut lp_3q =
+                    session::LpSession::from_problem(&prob, mip_pol.lp_bridge).expect("lp");
+                let mut clk_3q =
+                    clock::DetClock::new(clock::WorkerId::MAIN, mip_pol.execution.family_weights());
+                let _ = lp_3q
+                    .presolve_warm_start(tight_req, 0, None, &mut clk_3q)
+                    .expect("warm");
+                assert!(lp_3q.has_pending_presolve_warm());
+                let req_3q = session::LpRequest {
+                    work: policy::DetBudget::from_sub_ticks(
+                        pass2_ok_spent.saturating_mul(2).max(1),
+                    ),
+                    ..full_req
+                };
+                let mut delta_3q = metrics::MetricsDelta::new();
+                let pass2_3q = super::solve_pass2_with_optional_presolve_resume(
+                    &mut lp_3q,
+                    req_3q,
+                    None,
+                    None,
+                    &mut clk_3q,
+                    &mut delta_3q,
+                )
+                .expect("pass2 3q");
+                assert_eq!(pass2_3q.mode, pass2_ok.mode);
+                assert_eq!(pass2_3q.outcome, pass2_ok.outcome);
+                assert_eq!(clk_3q.spent_sub_ticks(), clk_ok.spent_sub_ticks());
+                assert_eq!(delta_3q.simplex_pivots, delta_ok.simplex_pivots);
+                assert_eq!(delta_3q.lp_solves, delta_ok.lp_solves);
+
+                // (c) Tiny `rem_after = 1` expires `active_clk` inside resume; Pass 2 must return
                 // `ResumedExpired` without calling `primary_lp.solve` (`lp_solves == 0`).
                 let mut lp_exp =
                     session::LpSession::from_problem(&prob, mip_pol.lp_bridge).expect("lp");
@@ -2722,7 +2799,7 @@ mod tests {
                 let req_tiny =
                     root_cuts::root_lp_request(&mip_pol, prob.constraints().len(), Some(1));
                 let mut delta_exp = metrics::MetricsDelta::new();
-                let (out_exp, mode_exp) = super::solve_pass2_with_optional_presolve_resume(
+                let pass2_exp = super::solve_pass2_with_optional_presolve_resume(
                     &mut lp_exp,
                     req_tiny,
                     Some(1),
@@ -2731,16 +2808,110 @@ mod tests {
                     &mut delta_exp,
                 )
                 .expect("pass2 exp");
-                assert_eq!(mode_exp, super::Pass2ResumeOutcome::ResumedExpired);
+                assert_eq!(pass2_exp.mode, super::Pass2ResumeOutcome::ResumedExpired);
                 assert_eq!(delta_exp.lp_solves, 0);
                 assert!(matches!(
-                    out_exp,
+                    pass2_exp.outcome,
                     session::LpOutcome::Unsolved {
                         cause: milp_simplex::solve::Cause::Budget,
                         bound: None,
                     }
                 ));
                 assert!(!lp_exp.has_pending_presolve_warm());
+
+                // (d) Pass-2 `Cause::Budget` (pivot- and work-limited) skips redundant unpresolved
+                // polish (`lp_solves == 0`) while certifying the lifted exact bound before dropping
+                // `Pending`.
+                let mut lp_piv =
+                    session::LpSession::from_problem(&prob, mip_pol.lp_bridge).expect("lp");
+                let mut clk_piv =
+                    clock::DetClock::new(clock::WorkerId::MAIN, mip_pol.execution.family_weights());
+                let _ = lp_piv
+                    .presolve_warm_start(tight_req, 0, None, &mut clk_piv)
+                    .expect("warm");
+                assert!(lp_piv.has_pending_presolve_warm());
+                let req_piv1 = session::LpRequest {
+                    pivots: policy::PositiveCount::const_new(1),
+                    ..full_req
+                };
+                let mut delta_piv = metrics::MetricsDelta::new();
+                let pass2_piv = super::solve_pass2_with_optional_presolve_resume(
+                    &mut lp_piv,
+                    req_piv1,
+                    None,
+                    None,
+                    &mut clk_piv,
+                    &mut delta_piv,
+                )
+                .expect("pass2 piv1");
+                assert_eq!(delta_piv.lp_solves, 0);
+                assert_eq!(delta_piv.simplex_pivots, 1);
+                assert!(!lp_piv.has_pending_presolve_warm());
+                assert!(pass2_piv.steering_primals.is_some());
+                assert!(matches!(
+                    pass2_piv.outcome,
+                    session::LpOutcome::Unsolved {
+                        cause: milp_simplex::solve::Cause::Budget,
+                        bound: None,
+                    }
+                ));
+                let super::Pass2ResumeOutcome::ResumedBudget(Some(lifted_piv)) = pass2_piv.mode
+                else {
+                    panic!(
+                        "expected ResumedBudget(Some(..)) on pivot-limited resume, got {:?}",
+                        pass2_piv.mode
+                    );
+                };
+                assert!(matches!(
+                    lifted_piv.compare(&opt_sb.value()),
+                    Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
+                ));
+
+                // Work-budget `Cause::Budget` within a stop frame reserves tail budget for lifted
+                // exact certification without triggering cold-factorized full-LP polish.
+                let mut lp_work =
+                    session::LpSession::from_problem(&prob, mip_pol.lp_bridge).expect("lp");
+                let mut clk_work =
+                    clock::DetClock::new(clock::WorkerId::MAIN, mip_pol.execution.family_weights());
+                let _ = lp_work
+                    .presolve_warm_start(tight_req, 0, None, &mut clk_work)
+                    .expect("warm");
+                assert!(lp_work.has_pending_presolve_warm());
+                let work_cap = (pass2_ok_spent / 2).max(16);
+                let req_work =
+                    root_cuts::root_lp_request(&mip_pol, prob.constraints().len(), Some(work_cap));
+                let mut delta_work = metrics::MetricsDelta::new();
+                let pass2_work = super::solve_pass2_with_optional_presolve_resume(
+                    &mut lp_work,
+                    req_work,
+                    Some(work_cap),
+                    None,
+                    &mut clk_work,
+                    &mut delta_work,
+                )
+                .expect("pass2 work");
+                assert_eq!(delta_work.lp_solves, 0);
+                assert!(!lp_work.has_pending_presolve_warm());
+                assert!(matches!(
+                    pass2_work.outcome,
+                    session::LpOutcome::Unsolved {
+                        cause: milp_simplex::solve::Cause::Budget,
+                        bound: None,
+                    }
+                ));
+                if let super::Pass2ResumeOutcome::ResumedBudget(Some(lifted_work)) = pass2_work.mode
+                {
+                    assert!(matches!(
+                        lifted_work.compare(&opt_sb.value()),
+                        Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
+                    ));
+                } else {
+                    assert!(matches!(
+                        pass2_work.mode,
+                        super::Pass2ResumeOutcome::ResumedBudget(None)
+                            | super::Pass2ResumeOutcome::ResumedExpired
+                    ));
+                }
                 break;
             }
             assert!(found_pending, "blocks={blocks} never hit pending warm");

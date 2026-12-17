@@ -715,6 +715,11 @@ fn presolve_warm_start_persists_pending_resumes_uncrushes_primals_and_invalidate
                     .resume_presolve_warm(full_req.pivots, full_req.work, None, &mut clk)
                     .unwrap();
                 assert!(resume_out.applied_warm, "blocks={blocks}");
+                assert_eq!(
+                    resume_out.status,
+                    session::PresolveWarmStatus::Settled,
+                    "blocks={blocks}"
+                );
                 assert!(!lp.has_pending_presolve_warm(), "blocks={blocks}");
 
                 let session::LpOutcome::Optimal {
@@ -746,6 +751,35 @@ fn presolve_warm_start_persists_pending_resumes_uncrushes_primals_and_invalidate
             assert!(lp.has_pending_presolve_warm());
             (lp, clk)
         };
+
+        // Budget-paused resume uncrushes basis while retaining `Pending` for bound certification.
+        let (mut lp_budget, mut clk_budget) = make_pending();
+        let budget_out = lp_budget
+            .resume_presolve_warm(
+                policy::PositiveCount::const_new(1),
+                full_req.work,
+                None,
+                &mut clk_budget,
+            )
+            .unwrap();
+        assert!(budget_out.applied_warm, "blocks={blocks}");
+        assert_eq!(budget_out.red_pivots, 1, "blocks={blocks}");
+        assert_eq!(
+            budget_out.status,
+            session::PresolveWarmStatus::BudgetPaused,
+            "blocks={blocks}"
+        );
+        assert!(lp_budget.has_pending_presolve_warm(), "blocks={blocks}");
+        let budget_sb = lp_budget
+            .certify_pending_presolve_bound(None, &mut clk_budget)
+            .unwrap()
+            .expect("lifted bound after budget-paused resume");
+        assert!(matches!(
+            budget_sb.compare(&ref_sb.value()),
+            Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
+        ));
+        lp_budget.discard_pending_presolve_warm();
+        assert!(!lp_budget.has_pending_presolve_warm());
 
         // Invalidation via solve (without resuming), activate_objective, tighten, restrict, undo,
         // resume, load_basis, load_basis_or_adapt, reseat, and cut append/deactivate.

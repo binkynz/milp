@@ -169,6 +169,7 @@ impl session::LpSession {
                     applied_warm: false,
                     red_pivots: 0,
                     presolve_sub_ticks: pre_spent,
+                    status: session::PresolveWarmStatus::NotSettled,
                 });
             }
         };
@@ -184,6 +185,7 @@ impl session::LpSession {
                 applied_warm: false,
                 red_pivots: 0,
                 presolve_sub_ticks: pre_spent,
+                status: session::PresolveWarmStatus::NotSettled,
             });
         }
 
@@ -194,6 +196,7 @@ impl session::LpSession {
                     applied_warm: false,
                     red_pivots: 0,
                     presolve_sub_ticks: pre_spent,
+                    status: session::PresolveWarmStatus::NotSettled,
                 });
             };
             let empty_primals = Vec::new();
@@ -203,6 +206,7 @@ impl session::LpSession {
                 applied_warm,
                 red_pivots: 0,
                 presolve_sub_ticks: pre_spent,
+                status: session::PresolveWarmStatus::Settled,
             });
         }
 
@@ -214,6 +218,7 @@ impl session::LpSession {
                 applied_warm: false,
                 red_pivots: 0,
                 presolve_sub_ticks: pre_spent,
+                status: session::PresolveWarmStatus::NotSettled,
             });
         }
         let rem_sub = (avail_sub.saturating_mul(3) / 4).max(1);
@@ -249,6 +254,7 @@ impl session::LpSession {
                     applied_warm: false,
                     red_pivots: red_sess.counters().pivots,
                     presolve_sub_ticks: pre_spent,
+                    status: session::PresolveWarmStatus::NotSettled,
                 });
             }
         };
@@ -277,6 +283,7 @@ impl session::LpSession {
                 applied_warm,
                 red_pivots,
                 presolve_sub_ticks: pre_spent,
+                status: session::PresolveWarmStatus::Settled,
             });
         }
         if hit_budget {
@@ -292,18 +299,24 @@ impl session::LpSession {
                 applied_warm: red_pivots > 0,
                 red_pivots,
                 presolve_sub_ticks: pre_spent,
+                status: session::PresolveWarmStatus::BudgetPaused,
             });
         }
         Ok(session::PresolveWarmOutcome {
             applied_warm: false,
             red_pivots,
             presolve_sub_ticks: pre_spent,
+            status: session::PresolveWarmStatus::NotSettled,
         })
     }
 
     /// Resumes an in-progress reduced presolve LP session paused at `Cause::Budget`, continuing
     /// directly on the smaller presolved model with live LU and dual weights before uncrushing once
     /// onto `self.simplex`.
+    ///
+    /// When the reduced solve stops again on `Cause::Budget`, the uncrushed basis is applied to
+    /// `self.simplex` and `Pending` stays live so the caller can certify a lifted exact bound via
+    /// [`Self::certify_pending_presolve_bound`] before dropping `Pending`.
     pub(crate) fn resume_presolve_warm(
         &mut self,
         pivots: policy::PositiveCount,
@@ -333,55 +346,56 @@ impl session::LpSession {
         .with_bound(solve::Bound::SteeringOnly);
         let red_outcome = pending.red_sess.solve_with_clock(red_req, cancel, clock);
         let red_model = pending.presolved.model();
-        let (primals, usable) = match red_outcome {
+        let (primals, status) = match red_outcome {
             Ok(solve::Outcome::Optimal(view)) => {
                 let vals = extract_reduced_primals(red_model, |cid| view.value(cid));
-                (Some(vals), true)
+                (Some(vals), session::PresolveWarmStatus::Settled)
             }
-            Ok(solve::Outcome::Infeasible(_)) => (None, true),
+            Ok(solve::Outcome::Infeasible(_)) => (None, session::PresolveWarmStatus::Settled),
             Ok(solve::Outcome::Unsolved(unsolved)) if unsolved.cause == solve::Cause::Budget => {
-                (None, true)
+                (None, session::PresolveWarmStatus::BudgetPaused)
             }
-            _ => (None, false),
+            _ => (None, session::PresolveWarmStatus::NotSettled),
         };
         let red_pivots = pending
             .red_sess
             .counters()
             .pivots
             .saturating_sub(pivots_before);
-        if !usable {
+        if status == session::PresolveWarmStatus::NotSettled {
             return Ok(session::PresolveWarmOutcome {
                 applied_warm: false,
                 red_pivots,
                 presolve_sub_ticks: 0,
+                status,
             });
         }
-        if primals.is_none() && pending.red_sess.counters().pivots == 0 {
-            return Ok(session::PresolveWarmOutcome {
-                applied_warm: false,
-                red_pivots,
-                presolve_sub_ticks: 0,
+        let applied_warm = if primals.is_none() && pending.red_sess.counters().pivots == 0 {
+            false
+        } else {
+            let final_primals = primals.or_else(|| {
+                pending
+                    .red_sess
+                    .iterate()
+                    .map(|it| extract_reduced_primals(red_model, |cid| it.value(cid)))
             });
+            let snap = pending.red_sess.basis(simplex_snapshot::Weights::Drop);
+            let red_baseline_scale = pending.red_sess.last_solve_baseline_scale();
+            self.apply_uncrushed_basis(
+                &pending.presolved,
+                &snap,
+                final_primals.as_deref(),
+                red_baseline_scale,
+            )
+        };
+        if status == session::PresolveWarmStatus::BudgetPaused {
+            self.presolve_warm_state = session::PresolveWarmState::Pending(pending);
         }
-        let final_primals = primals.or_else(|| {
-            pending
-                .red_sess
-                .iterate()
-                .map(|it| extract_reduced_primals(red_model, |cid| it.value(cid)))
-        });
-
-        let snap = pending.red_sess.basis(simplex_snapshot::Weights::Drop);
-        let red_baseline_scale = pending.red_sess.last_solve_baseline_scale();
-        let applied_warm = self.apply_uncrushed_basis(
-            &pending.presolved,
-            &snap,
-            final_primals.as_deref(),
-            red_baseline_scale,
-        );
         Ok(session::PresolveWarmOutcome {
             applied_warm,
             red_pivots,
             presolve_sub_ticks: 0,
+            status,
         })
     }
 
