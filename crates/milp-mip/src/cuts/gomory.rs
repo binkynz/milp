@@ -784,6 +784,7 @@ fn derive_gmi_cut_from_multipliers(
 
     struct VubSlackTerm {
         col: column::Id,
+        kind: gomory_tableau::VarBoundKind,
         vub: structure::VubEntry,
         signed_coeff: i128,
         row_premises: Vec<(cut::RowPremise, i128)>,
@@ -827,6 +828,7 @@ fn derive_gmi_cut_from_multipliers(
                 *entry = entry.checked_add(bin_delta)?;
                 vub_slacks.push(VubSlackTerm {
                     col: sub.col,
+                    kind: sub.kind,
                     vub: sub.vub,
                     signed_coeff,
                     row_premises: sub.row_premises,
@@ -1003,43 +1005,44 @@ fn derive_gmi_cut_from_multipliers(
             continue;
         }
         for vs in &vub_slacks {
-            let Some(vub_weight) = vs.signed_coeff.checked_mul(k).and_then(i128::checked_abs)
-            else {
-                ok = false;
-                break;
-            };
-            for &(rp, w) in &vs.row_premises {
-                let Some(rw) = vub_weight.checked_mul(w) else {
-                    ok = false;
-                    break;
-                };
-                local_row_premises.push((rp, rw));
-            }
-            if !ok {
-                break;
-            }
-            for &(cp, w) in &vs.col_premises {
-                let Some(cw) = vub_weight.checked_mul(w) else {
-                    ok = false;
-                    break;
-                };
-                col_premises.push((cp, cw));
-            }
-            if !ok {
-                break;
-            }
-            let Some(scaled_s) = vs.signed_coeff.checked_neg().and_then(|v| v.checked_mul(k))
-            else {
+            let Some(scaled_s) = (match vs.kind {
+                gomory_tableau::VarBoundKind::Vub => {
+                    vs.signed_coeff.checked_neg().and_then(|v| v.checked_mul(k))
+                }
+                gomory_tableau::VarBoundKind::Vlb => vs.signed_coeff.checked_mul(k),
+            }) else {
                 ok = false;
                 break;
             };
             let rounded_s = rounding.continuous_coeff(scaled_s);
-            if rounded_s != 0 {
-                let Some(by) = rounded_s.checked_mul(vs.vub.factor) else {
+            if rounded_s == 0 {
+                let Some(vub_weight) = vs.signed_coeff.checked_mul(k).and_then(i128::checked_abs)
+                else {
                     ok = false;
                     break;
                 };
-                let Some(neg_x) = rounded_s.checked_neg() else {
+                for &(rp, w) in &vs.row_premises {
+                    let Some(rw) = vub_weight.checked_mul(w) else {
+                        ok = false;
+                        break;
+                    };
+                    local_row_premises.push((rp, rw));
+                }
+                if !ok {
+                    break;
+                }
+                for &(cp, w) in &vs.col_premises {
+                    let Some(cw) = vub_weight.checked_mul(w) else {
+                        ok = false;
+                        break;
+                    };
+                    col_premises.push((cp, cw));
+                }
+                if !ok {
+                    break;
+                }
+            } else {
+                let Some(by) = rounded_s.checked_mul(vs.vub.factor) else {
                     ok = false;
                     break;
                 };
@@ -1047,13 +1050,20 @@ fn derive_gmi_cut_from_multipliers(
                     ok = false;
                     break;
                 };
-                let Some(next_rhs) = rhs.checked_sub(constant) else {
+                let (Some(x_coeff), Some(y_coeff), Some(next_rhs)) = (match vs.kind {
+                    gomory_tableau::VarBoundKind::Vub => {
+                        (rounded_s.checked_neg(), Some(by), rhs.checked_sub(constant))
+                    }
+                    gomory_tableau::VarBoundKind::Vlb => {
+                        (Some(rounded_s), by.checked_neg(), rhs.checked_add(constant))
+                    }
+                }) else {
                     ok = false;
                     break;
                 };
                 rhs = next_rhs;
-                x_terms.push((vs.col, neg_x));
-                x_terms.push((vs.vub.binary, by));
+                x_terms.push((vs.col, x_coeff));
+                x_terms.push((vs.vub.binary, y_coeff));
             }
         }
         if !ok {

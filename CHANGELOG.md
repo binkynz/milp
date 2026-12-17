@@ -15,6 +15,8 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Changed
 
+- **Variable lower bound substitution in Gomory tableau cuts (`milp-mip`):**
+  - Parameterized `cuts::gomory_tableau::find_vub_substitution` and `cuts::gomory::derive_gmi_cut_from_multipliers` over `VarBoundKind::{Vub, Vlb}` so continuous tableau columns without tighter box or VUB slacks substitute against `DerivedVubIndex` VLBs (`s_vlb >= 0`) with exact row/binary proof premises.
 - **Zero-allocation 1-UIP conflict resolution and in-place disjunction normalization (`milp-mip`):**
   - Added `kernel::trail::normalize_disjunction_into` (sorting and coalescing adjacent `(column, side)` pairs in place without `BTreeMap`), exposed read-only `clause_slice` borrows on `ConflictStore`/`WatchArena`, and reused hoisted scratch buffers (`combined`, `next_resolvent`, `depths`, sorted `seen_resolvents`, and in-place LBD depth counting) in `ConflictStore::resolve_1uip` with identical `DetClock` accounting and learned clauses.
 - **Two-level bitset propagation queues and O(1) objective-cutoff term lookup (`milp-mip`):**
