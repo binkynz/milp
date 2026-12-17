@@ -2,7 +2,6 @@
 //! propagation over linear rows, native indicators, cardinalities, cliques,
 //! and binary implications.
 
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use num_traits::ToPrimitive as _;
@@ -282,6 +281,7 @@ pub enum PropagateOutcome {
 struct ObjectiveCutoffCache {
     level_slot: usize,
     terms: Vec<model::CsrTerm>,
+    col_to_term: Vec<u32>,
     act: RowActivity,
     max_spread: Option<i128>,
     coalesce_overflow: bool,
@@ -295,6 +295,7 @@ impl ObjectiveCutoffCache {
             return Self {
                 level_slot,
                 terms: Vec::new(),
+                col_to_term: Vec::new(),
                 act: RowActivity::default(),
                 max_spread: None,
                 coalesce_overflow: true,
@@ -304,10 +305,20 @@ impl ObjectiveCutoffCache {
         };
         let act = RowActivity::compute(&terms, boxes_cache);
         let max_spread = compute_root_max_spread(&terms, model.columns());
+        let mut col_to_term = vec![u32::MAX; model.num_cols()];
+        for (idx, term) in terms.iter().enumerate() {
+            if let (Ok(idx_u32), Some(slot_cell)) =
+                (u32::try_from(idx), col_to_term.get_mut(term.column.slot()))
+                && idx_u32 != u32::MAX
+            {
+                *slot_cell = idx_u32;
+            }
+        }
 
         Self {
             level_slot,
             terms,
+            col_to_term,
             act,
             max_spread,
             coalesce_overflow: false,
@@ -316,6 +327,181 @@ impl ObjectiveCutoffCache {
         }
     }
 }
+
+/// Two-level bitset priority queue yielding the smallest queued `usize` slot in `O(1)` amortized time.
+///
+/// Invariant: bit `b` of `summary[s]` is `1` iff `words[s * 64 + b] != 0`, `len` equals the exact
+/// number of set bits across `words`, and `summary[..min_summary]` are all zero.
+#[derive(Clone, Debug)]
+struct BitQueue {
+    words: Vec<u64>,
+    summary: Vec<u64>,
+    len: usize,
+    min_summary: usize,
+}
+
+impl BitQueue {
+    fn new_empty(slots: usize) -> Self {
+        let num_words = slots.div_ceil(64);
+        let num_summary = num_words.div_ceil(64);
+        Self {
+            words: vec![0; num_words],
+            summary: vec![0; num_summary],
+            len: 0,
+            min_summary: num_summary,
+        }
+    }
+
+    fn fill_prefix(&mut self, slots: usize) {
+        self.clear();
+        if slots == 0 {
+            return;
+        }
+        let needed_words = slots.div_ceil(64);
+        let needed_summary = needed_words.div_ceil(64);
+        if self.words.len() < needed_words {
+            self.words.resize(needed_words, 0);
+        }
+        if self.summary.len() < needed_summary {
+            self.summary.resize(needed_summary, 0);
+        }
+        let full_words = slots / 64;
+        let rem_bits = slots % 64;
+        for w in self.words.get_mut(..full_words).unwrap_or_default() {
+            *w = u64::MAX;
+        }
+        if rem_bits > 0
+            && let Some(w) = self.words.get_mut(full_words)
+        {
+            *w = (1_u64 << rem_bits).wrapping_sub(1);
+        }
+        let full_sum = needed_words / 64;
+        let rem_sum = needed_words % 64;
+        for s in self.summary.get_mut(..full_sum).unwrap_or_default() {
+            *s = u64::MAX;
+        }
+        if rem_sum > 0
+            && let Some(s) = self.summary.get_mut(full_sum)
+        {
+            *s = (1_u64 << rem_sum).wrapping_sub(1);
+        }
+        self.len = slots;
+        self.min_summary = 0;
+    }
+
+    const fn len(&self) -> usize {
+        self.len
+    }
+
+    const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn insert(&mut self, slot: usize) {
+        let word_idx = slot / 64;
+        let bit_idx = slot % 64;
+        let sum_idx = word_idx / 64;
+        let sum_bit = word_idx % 64;
+        if word_idx >= self.words.len() {
+            let new_words = word_idx.saturating_add(1);
+            self.words.resize(new_words, 0);
+            let new_summary = new_words.div_ceil(64);
+            if self.summary.len() < new_summary {
+                self.summary.resize(new_summary, 0);
+            }
+        }
+        let Some(word) = self.words.get_mut(word_idx) else {
+            return;
+        };
+        let mask = 1_u64 << bit_idx;
+        if (*word & mask) != 0 {
+            return;
+        }
+        *word |= mask;
+        self.len = self.len.saturating_add(1);
+        if let Some(sum_cell) = self.summary.get_mut(sum_idx) {
+            *sum_cell |= 1_u64 << sum_bit;
+        }
+        if sum_idx < self.min_summary {
+            self.min_summary = sum_idx;
+        }
+    }
+
+    fn pop_first(&mut self) -> Option<usize> {
+        if self.len == 0 {
+            return None;
+        }
+        let tail = self.summary.get(self.min_summary..)?;
+        let rel = tail.iter().position(|&w| w != 0)?;
+        let sum_idx = self.min_summary.saturating_add(rel);
+        self.min_summary = sum_idx;
+        let sum_word = *self.summary.get(sum_idx)?;
+        let sum_bit = usize::from(u8::try_from(sum_word.trailing_zeros()).ok()?);
+        let word_idx = sum_idx.saturating_mul(64).saturating_add(sum_bit);
+        let word_cell = self.words.get_mut(word_idx)?;
+        let word = *word_cell;
+        debug_assert_ne!(word, 0);
+        let bit_idx = usize::from(u8::try_from(word.trailing_zeros()).ok()?);
+        let new_word = word & word.wrapping_sub(1);
+        *word_cell = new_word;
+        self.len = self.len.saturating_sub(1);
+        if new_word == 0
+            && let Some(sum_cell) = self.summary.get_mut(sum_idx)
+        {
+            *sum_cell &= !(1_u64 << sum_bit);
+            if *sum_cell == 0 {
+                self.min_summary = sum_idx.saturating_add(1);
+            }
+        }
+        Some(word_idx.saturating_mul(64).saturating_add(bit_idx))
+    }
+
+    fn clear(&mut self) {
+        if self.len == 0 {
+            return;
+        }
+        for sum_idx in self.min_summary..self.summary.len() {
+            let Some(sum_cell) = self.summary.get_mut(sum_idx) else {
+                break;
+            };
+            let mut sw = *sum_cell;
+            if sw == 0 {
+                continue;
+            }
+            *sum_cell = 0;
+            let base_word = sum_idx.saturating_mul(64);
+            while sw != 0 {
+                let bit = usize::from(u8::try_from(sw.trailing_zeros()).unwrap_or(0));
+                sw &= sw.wrapping_sub(1);
+                if let Some(w) = self.words.get_mut(base_word.saturating_add(bit)) {
+                    *w = 0;
+                }
+            }
+        }
+        self.len = 0;
+        self.min_summary = self.summary.len();
+    }
+}
+
+impl PartialEq for BitQueue {
+    fn eq(&self, other: &Self) -> bool {
+        if self.len != other.len {
+            return false;
+        }
+        if self.len == 0 {
+            return true;
+        }
+        if self.words.len() == other.words.len() {
+            return self.words == other.words;
+        }
+        let max_words = self.words.len().max(other.words.len());
+        (0..max_words).all(|i| {
+            self.words.get(i).copied().unwrap_or(0) == other.words.get(i).copied().unwrap_or(0)
+        })
+    }
+}
+
+impl Eq for BitQueue {}
 
 /// A cached column box replaced at or after trail position `tag`.
 #[derive(Clone, Copy, Debug)]
@@ -364,10 +550,10 @@ pub struct Propagation {
     linear_max_spreads: Vec<Option<i128>>,
     ind_act: Vec<RowActivity>,
     card_act: Vec<CardActivity>,
-    linear_queue: BTreeSet<usize>,
-    ind_queue: BTreeSet<usize>,
-    card_queue: BTreeSet<usize>,
-    col_struct_queue: BTreeSet<column::Id>,
+    linear_queue: BitQueue,
+    ind_queue: BitQueue,
+    card_queue: BitQueue,
+    col_struct_queue: BitQueue,
     objective_cache: Option<ObjectiveCutoffCache>,
     /// Two watched member positions per exactly-one clique index; hints only.
     clique_watches: Vec<[usize; 2]>,
@@ -382,10 +568,17 @@ impl Propagation {
     #[must_use]
     pub fn new(model: Arc<model::Model>) -> Self {
         let mut prop = Self::new_idle(model);
-        prop.linear_queue = (0..prop.model.num_linear()).collect();
-        prop.ind_queue = (0..prop.model.num_indicators()).collect();
-        prop.card_queue = (0..prop.model.num_cardinalities()).collect();
-        prop.col_struct_queue = prop.model.columns().iter().map(|c| c.id).collect();
+        prop.linear_queue.fill_prefix(prop.model.num_linear());
+        prop.ind_queue.fill_prefix(prop.model.num_indicators());
+        prop.card_queue.fill_prefix(prop.model.num_cardinalities());
+        debug_assert!(
+            prop.model
+                .columns()
+                .iter()
+                .enumerate()
+                .all(|(i, c)| c.id.slot() == i)
+        );
+        prop.col_struct_queue.fill_prefix(prop.model.num_cols());
         prop.setup_ops = prop.setup_ops.saturating_add(usize_ops(prop.queued_len()));
         prop
     }
@@ -432,6 +625,11 @@ impl Propagation {
             })
             .collect::<Vec<_>>();
 
+        let linear_queue = BitQueue::new_empty(model.num_linear());
+        let ind_queue = BitQueue::new_empty(model.num_indicators());
+        let card_queue = BitQueue::new_empty(model.num_cardinalities());
+        let col_struct_queue = BitQueue::new_empty(model.num_cols());
+
         Self {
             model,
             boxes_cache,
@@ -443,10 +641,10 @@ impl Propagation {
             linear_max_spreads,
             ind_act,
             card_act,
-            linear_queue: BTreeSet::new(),
-            ind_queue: BTreeSet::new(),
-            card_queue: BTreeSet::new(),
-            col_struct_queue: BTreeSet::new(),
+            linear_queue,
+            ind_queue,
+            card_queue,
+            col_struct_queue,
             objective_cache: None,
             clique_watches: Vec::new(),
             setup_ops: usize_ops(touched),
@@ -773,7 +971,7 @@ impl Propagation {
     }
 
     /// Dequeues dirty rows, indicators, cardinalities, and structure columns until fixpoint,
-    /// conflict, or frame expiry. Each dequeue is one Propagation op (the B-tree pop plus the
+    /// conflict, or frame expiry. Each dequeue is one Propagation op (the queue pop plus the
     /// residual test that decides whether the entry needs a term scan), recorded at the top of
     /// the next iteration so frame expiry sees it.
     fn drain_queues(
@@ -827,7 +1025,10 @@ impl Propagation {
                 continue;
             }
 
-            if let Some(col) = self.col_struct_queue.pop_first() {
+            if let Some(col_slot) = self.col_struct_queue.pop_first()
+                && let Ok(slot_u32) = u32::try_from(col_slot)
+            {
+                let col = column::Id::new(slot_u32);
                 match self.propagate_structure_col(col, trail, st, level, lineage, clock) {
                     StepOutcome::Ok(added) => applied = applied.saturating_add(added),
                     StepOutcome::Conflict(cid) => {
@@ -1121,15 +1322,18 @@ impl Propagation {
 
         if enqueue {
             touched = touched.saturating_add(1);
-            self.col_struct_queue.insert(col);
+            self.col_struct_queue.insert(slot);
         }
 
         if let Some(cache) = self.objective_cache.as_mut()
             && !cache.coalesce_overflow
         {
             touched = touched.saturating_add(1);
-            if let Ok(idx) = cache.terms.binary_search_by_key(&col, |t| t.column)
-                && let Some(&term) = cache.terms.get(idx)
+            if let Some(&term_idx) = cache.col_to_term.get(slot)
+                && term_idx != u32::MAX
+                && let Some(&term) = cache
+                    .terms
+                    .get(usize::try_from(term_idx).unwrap_or(usize::MAX))
             {
                 if !cache.act.try_adjust_term(term.coeff, old_box, new_box) {
                     touched = touched.saturating_add(cache.terms.len());
@@ -3548,5 +3752,132 @@ mod tests {
                 assert_eq!(super::div_ceil_i128(n, d), c, "ceil {n}/{d}");
             }
         }
+    }
+
+    #[test]
+    fn bit_queue_matches_btreeset_across_word_and_summary_boundaries() {
+        use std::collections::BTreeSet;
+
+        for &cap in &[0_usize, 1, 64, 65, 4096, 4097, 8192] {
+            let mut q = super::BitQueue::new_empty(cap);
+            let mut ref_set = BTreeSet::new();
+            assert!(q.is_empty());
+            assert_eq!(q.len(), 0);
+            assert_eq!(q.pop_first(), None);
+
+            if cap > 0 {
+                q.fill_prefix(cap);
+                ref_set.extend(0..cap);
+                assert_eq!(q.len(), ref_set.len());
+                // Pop a prefix, then clear and verify empty.
+                for _ in 0..cap.min(70) {
+                    assert_eq!(q.pop_first(), ref_set.pop_first());
+                    assert_eq!(q.len(), ref_set.len());
+                }
+                q.clear();
+                ref_set.clear();
+                assert!(q.is_empty());
+                assert_eq!(q.pop_first(), None);
+            }
+
+            // Deterministic pseudo-random insert/pop/clear across boundary indices and growth.
+            let mut state = 0x9e37_79b9_7f4a_7c15_u64 ^ u64::try_from(cap).unwrap_or(0);
+            let mut next_u64 = || {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1);
+                state
+            };
+            let probes = [
+                0_usize,
+                1,
+                63,
+                64,
+                65,
+                4095,
+                4096,
+                4097,
+                8192,
+                cap.saturating_add(129),
+            ];
+            for step in 0..400_usize {
+                let r = next_u64();
+                if r % 19 == 0 {
+                    q.clear();
+                    ref_set.clear();
+                } else if r % 3 == 0 {
+                    assert_eq!(q.pop_first(), ref_set.pop_first(), "cap={cap} step={step}");
+                } else {
+                    let r_usize = usize::try_from(r).unwrap_or(usize::MAX);
+                    let slot = if r % 5 == 0 {
+                        probes.get(r_usize % probes.len()).copied().unwrap_or(0)
+                    } else {
+                        r_usize % (cap.max(64).saturating_add(200))
+                    };
+                    q.insert(slot);
+                    ref_set.insert(slot);
+                }
+                assert_eq!(q.len(), ref_set.len(), "cap={cap} step={step}");
+                assert_eq!(q.is_empty(), ref_set.is_empty(), "cap={cap} step={step}");
+            }
+            while !ref_set.is_empty() {
+                assert_eq!(q.pop_first(), ref_set.pop_first());
+            }
+            assert_eq!(q.pop_first(), None);
+            assert!(q.is_empty());
+        }
+    }
+
+    #[test]
+    fn objective_cutoff_cache_col_to_term_lut_tracks_coalesced_and_absent_columns() {
+        let mut mb = builder::Builder::new();
+        let x0 = mb.add_binary().unwrap();
+        let x1 = mb.add_binary().unwrap();
+        let x2 = mb.add_binary().unwrap();
+        let x3 = mb.add_binary().unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x2, 5), (x0, 2), (x0, 1), (x3, 4), (x3, -4)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = mb.build().unwrap();
+        let km = Arc::new(model::Model::from_problem(&prob).unwrap());
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let mut tr = trail::Trail::from_model(&km);
+        let mut prop = propagation::Propagation::new_idle(Arc::clone(&km));
+        prop.sync_root_boxes_idle(&tr);
+
+        let cutoff = number::Rational::from(10_i128);
+        assert!(matches!(
+            prop.propagate_objective_cutoff(0, &cutoff, false, &mut tr, &mut clk),
+            propagation::PropagateOutcome::Consistent { applied: 0 }
+        ));
+        let cache = prop.objective_cache.as_ref().expect("cache built");
+        assert_eq!(cache.terms.len(), 2);
+        assert_eq!(cache.col_to_term.len(), km.num_cols());
+        assert_eq!(cache.col_to_term.get(x0.slot()).copied(), Some(0));
+        assert_eq!(cache.col_to_term.get(x1.slot()).copied(), Some(u32::MAX));
+        assert_eq!(cache.col_to_term.get(x2.slot()).copied(), Some(1));
+        assert_eq!(cache.col_to_term.get(x3.slot()).copied(), Some(u32::MAX));
+        assert!(prop.is_objective_cutoff_clean(0, &cutoff, false));
+
+        // Tightening absent column x1 keeps cache clean; tightening x0 marks dirty and updates min.
+        assert_eq!(
+            tr.push_decision(trail::Literal::lower(x1, 1)).unwrap(),
+            trail::TightenOutcome::Tightened
+        );
+        prop.sync_from_trail(&tr);
+        assert!(prop.is_objective_cutoff_clean(0, &cutoff, false));
+
+        assert_eq!(
+            tr.push_decision(trail::Literal::lower(x0, 1)).unwrap(),
+            trail::TightenOutcome::Tightened
+        );
+        prop.sync_from_trail(&tr);
+        assert!(!prop.is_objective_cutoff_clean(0, &cutoff, false));
+        let updated = prop.objective_cache.as_ref().expect("cache present");
+        assert_eq!(updated.act.min_finite, 3);
     }
 }

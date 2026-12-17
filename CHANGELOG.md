@@ -15,6 +15,8 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Changed
 
+- **Two-level bitset propagation queues and O(1) objective-cutoff term lookup (`milp-mip`):**
+  - Replaced the `BTreeSet` linear, indicator, cardinality, and column-structure dirty queues in `kernel::propagation::Propagation` with a two-level `BitQueue` (`words` + `summary` with `trailing_zeros()` minimum-index popping and summary-driven clearing), and added a dense `col_to_term` lookup table to `ObjectiveCutoffCache` while preserving identical `DetClock` accounting and propagation ordering.
 - **Sub-MIP reliability-filtered strong branching and lookahead probe bounds (`milp-mip`):**
   - Updated `heur::submip::pick_submip_branch` with `SubPseudocosts::is_reliable`, skipping redundant strong-branching probes on reliable variables while retaining their pseudocost scores, skipping probe setup entirely when all candidates are reliable, and bounding unreliable probing by consecutive non-improving lookahead stalls (`4`) and per-node probe count (`8`).
 - **Global-root scale-aware Gomory multiplier fallback (`milp-mip`):**
