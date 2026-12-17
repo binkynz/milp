@@ -1,6 +1,7 @@
 //! Deterministic parallel Node 0 portfolio, initial sequential LP gate, and AuxSettlement adoption.
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use milp_core::{clock, exec, proof, space};
 use milp_exact::number;
@@ -167,6 +168,7 @@ pub(crate) fn run_par_root(
             if let clock::CheckOutcome::Stop(reason) =
                 search::check_budget(mip_policy, global_clock, cancel)
             {
+                primary_lp.discard_pending_presolve_warm();
                 return Ok(ParRootOutcome::Stopped {
                     reason,
                     best_dual_bound: best_safe_bound,
@@ -175,50 +177,27 @@ pub(crate) fn run_par_root(
                 });
             }
         }
-        let polish_cap = burst_cap.map(|cap| {
-            let rem = cap.saturating_sub(warm_spent);
-            let floor = if warm_out.applied_warm {
-                policy::DetBudget::from_ticks(256).sub_ticks()
+        let single_thread_steering =
+            (par_pol.enabled.is_off() || effective_workers <= 1) && best_incumbent.is_none();
+        if primary_lp.has_pending_presolve_warm() && single_thread_steering {
+            let rem_after_warm = global_rem.map(|g| g.saturating_sub(warm_spent).max(1));
+            let t_cert = det_clock.spent_sub_ticks();
+            let sb = if clock::CancelToken::flag_cancelled(cancel_atomic) {
+                None
             } else {
-                1
+                search::with_optional_stop_frame(det_clock, rem_after_warm, |active_clk| {
+                    primary_lp.certify_pending_presolve_bound(cancel_atomic, active_clk)
+                })?
             };
-            rem.max(floor)
-        });
-        let polish_req =
-            root_cuts::root_lp_request(mip_policy, prob.constraints().len(), polish_cap);
-        let t_polish = det_clock.spent_sub_ticks();
-        let out = if let Some(rem) = global_rem.map(|g| g.saturating_sub(warm_spent).max(1)) {
-            let mut stop_guard = det_clock.push_stop_frame_sub_ticks(rem);
-            primary_lp.solve(polish_req, cancel_atomic, stop_guard.clock_mut())?
-        } else {
-            primary_lp.solve(polish_req, cancel_atomic, det_clock)?
-        };
-        delta.lp_solves = delta.lp_solves.saturating_add(1);
-        delta.simplex_pivots = delta
-            .simplex_pivots
-            .saturating_add(primary_lp.last_solve_pivots());
-        let lp_delta = det_clock.spent_sub_ticks().saturating_sub(t_polish);
-        let root_lp_delta = lp_delta.saturating_add(red_lp_spent);
-        delta.add_phase_sub_ticks(metrics::Phase::Presolve, warm_out.presolve_sub_ticks);
-        delta.add_phase_sub_ticks(metrics::Phase::RootLp, root_lp_delta);
-        delta.node_lp_sub_ticks = delta.node_lp_sub_ticks.saturating_add(root_lp_delta);
-        let lp_clk = det_clock.take_delta();
-        global_clock.merge_deltas([lp_clk]);
-        best_basis = Some(primary_lp.capture_basis(basis::CaptureWeights::from(
-            mip_policy.search.lex_hold.carry_warm_basis,
-        )));
-
-        match out {
-            session::LpOutcome::Infeasible { verified: true, .. } => {
-                return Ok(ParRootOutcome::Infeasible);
-            }
-            session::LpOutcome::Infeasible {
-                verified: false, ..
-            } => {
-                last_lp_outcome = Some(out);
-            }
-            session::LpOutcome::Cutoff { safe_bound } => {
-                let lb = ctx.objective.bound_from_safe(safe_bound.value());
+            let cert_delta = det_clock.spent_sub_ticks().saturating_sub(t_cert);
+            let root_lp_delta = red_lp_spent.saturating_add(cert_delta);
+            delta.add_phase_sub_ticks(metrics::Phase::Presolve, warm_out.presolve_sub_ticks);
+            delta.add_phase_sub_ticks(metrics::Phase::RootLp, root_lp_delta);
+            delta.node_lp_sub_ticks = delta.node_lp_sub_ticks.saturating_add(root_lp_delta);
+            let lp_clk = det_clock.take_delta();
+            global_clock.merge_deltas([lp_clk]);
+            if let Some(sb_val) = sb {
+                let lb = ctx.objective.bound_from_safe(sb_val);
                 if best_safe_bound.as_ref().is_none_or(|old| lb > *old) {
                     best_safe_bound = Some(lb);
                     if matches!(
@@ -234,126 +213,74 @@ pub(crate) fn run_par_root(
                         );
                     }
                 }
-                last_lp_outcome = Some(out);
             }
-            session::LpOutcome::Optimal {
-                ref safe_bound,
-                ref primal,
-                ..
-            } => {
-                if let Some(sb) = safe_bound {
-                    best_safe_bound = Some(ctx.objective.bound_from_safe(sb.value()));
-                    if matches!(
-                        search::check_budget(mip_policy, global_clock, cancel),
-                        clock::CheckOutcome::Continue
-                    ) {
-                        search::report_dual_bound(
-                            observer,
-                            ctx.objective.active_level,
-                            best_safe_bound.as_ref(),
-                            best_incumbent.as_ref().map(|i| &i.point.objective),
-                            global_clock.cumulative_sub_ticks(),
-                        );
-                    }
-                } else if !prob.boxed()
-                    && let Some(ray) = {
-                        let ray_rem = search::remaining_work_sub_ticks(mip_policy, global_clock);
-                        if ray_rem == Some(0) {
-                            None
-                        } else {
-                            let res = search::with_optional_stop_frame(
-                                det_clock,
-                                ray_rem,
-                                |active_clk| {
-                                    pure_lp::detect_unbounded_ray_with_held_levels(
-                                        prob,
-                                        ctx.objective.active_level,
-                                        req_in.held_levels,
-                                        primary_lp.lowered(),
-                                        mip_policy,
-                                        cancel,
-                                        active_clk,
-                                    )
-                                },
-                            );
-                            let ray_clk = det_clock.take_delta();
-                            if ray_clk.sub_ticks() > 0 {
-                                global_clock.merge_deltas([ray_clk]);
-                            }
-                            res
-                        }
-                    }
-                {
-                    if best_incumbent.is_some() {
-                        if let Some(rc) = primary_lp.take_reduced_costs() {
-                            best_reduced_costs = Some(rc);
-                        }
-                        return Ok(ParRootOutcome::Unbounded {
-                            ray: Some(ray.clone()),
-                            incumbent: best_incumbent.clone(),
-                            continuation: Box::new(ParRootContinuation {
-                                primals: Some(primal.clone()),
-                                steering_primals: Some(primal.clone()),
-                                basis: best_basis,
-                                safe_bound: best_safe_bound,
-                                reduced_costs: best_reduced_costs,
-                                incumbent: best_incumbent,
-                                candidate_ray: Some(ray),
-                            }),
-                        });
-                    }
-                    candidate_ray = Some(ray);
-                }
-                if let Some(rc) = primary_lp.take_reduced_costs() {
-                    best_reduced_costs = Some(rc);
-                }
-                settled_primals = Some(primal.clone());
-                steering_primals = Some(primal.clone());
-                if par_pol.enabled.is_off() || effective_workers == 1 {
-                    return Ok(ParRootOutcome::ContinueToCuts(Box::new(
-                        ParRootContinuation {
-                            primals: settled_primals,
-                            steering_primals,
-                            basis: best_basis,
-                            safe_bound: best_safe_bound,
-                            reduced_costs: best_reduced_costs,
-                            incumbent: best_incumbent,
-                            candidate_ray,
-                        },
-                    )));
-                }
-                last_lp_outcome = Some(out);
+            if let clock::CheckOutcome::Stop(reason) =
+                search::check_budget(mip_policy, global_clock, cancel)
+            {
+                primary_lp.discard_pending_presolve_warm();
+                return Ok(ParRootOutcome::Stopped {
+                    reason,
+                    best_dual_bound: best_safe_bound,
+                    incumbent: best_incumbent,
+                    candidate_ray,
+                });
             }
-            session::LpOutcome::Unsolved { cause, bound } => {
-                let effective_bound = if bound.is_some() {
-                    bound
-                } else if cause != milp_simplex::solve::Cause::Cancelled
-                    && best_safe_bound.is_none()
-                {
-                    let cert_rem = search::remaining_work_sub_ticks(mip_policy, global_clock);
-                    let sb =
-                        primary_lp.certify_stopped_bound(cert_rem, cancel_atomic, det_clock)?;
-                    let cert_clk = det_clock.take_delta();
-                    let cert_sub = cert_clk.sub_ticks();
-                    if cert_sub > 0 {
-                        delta.add_phase_sub_ticks(metrics::Phase::RootLp, cert_sub);
-                        delta.node_lp_sub_ticks = delta.node_lp_sub_ticks.saturating_add(cert_sub);
-                        global_clock.merge_deltas([cert_clk]);
-                    }
-                    sb
+            steering_primals = primary_lp.primal_iterate();
+            last_lp_outcome = Some(session::LpOutcome::Unsolved {
+                cause: milp_simplex::solve::Cause::Budget,
+                bound: None,
+            });
+        } else {
+            let polish_cap = burst_cap.map(|cap| {
+                let rem = cap.saturating_sub(warm_spent);
+                let floor = if warm_out.applied_warm {
+                    policy::DetBudget::from_ticks(256).sub_ticks()
                 } else {
-                    None
+                    1
                 };
-                if let Some(sb) = effective_bound {
-                    let r = ctx.objective.bound_from_safe(sb.value());
-                    if best_safe_bound.as_ref().is_none_or(|old| r > *old) {
-                        best_safe_bound = Some(r);
-                        if cause != milp_simplex::solve::Cause::Cancelled
-                            && matches!(
-                                search::check_budget(mip_policy, global_clock, cancel),
-                                clock::CheckOutcome::Continue
-                            )
-                        {
+                rem.max(floor)
+            });
+            let polish_req =
+                root_cuts::root_lp_request(mip_policy, prob.constraints().len(), polish_cap);
+            let t_polish = det_clock.spent_sub_ticks();
+            let out = if let Some(rem) = global_rem.map(|g| g.saturating_sub(warm_spent).max(1)) {
+                let mut stop_guard = det_clock.push_stop_frame_sub_ticks(rem);
+                primary_lp.solve(polish_req, cancel_atomic, stop_guard.clock_mut())?
+            } else {
+                primary_lp.solve(polish_req, cancel_atomic, det_clock)?
+            };
+            delta.lp_solves = delta.lp_solves.saturating_add(1);
+            delta.simplex_pivots = delta
+                .simplex_pivots
+                .saturating_add(primary_lp.last_solve_pivots());
+            let lp_delta = det_clock.spent_sub_ticks().saturating_sub(t_polish);
+            let root_lp_delta = lp_delta.saturating_add(red_lp_spent);
+            delta.add_phase_sub_ticks(metrics::Phase::Presolve, warm_out.presolve_sub_ticks);
+            delta.add_phase_sub_ticks(metrics::Phase::RootLp, root_lp_delta);
+            delta.node_lp_sub_ticks = delta.node_lp_sub_ticks.saturating_add(root_lp_delta);
+            let lp_clk = det_clock.take_delta();
+            global_clock.merge_deltas([lp_clk]);
+            best_basis = Some(primary_lp.capture_basis(basis::CaptureWeights::from(
+                mip_policy.search.lex_hold.carry_warm_basis,
+            )));
+
+            match out {
+                session::LpOutcome::Infeasible { verified: true, .. } => {
+                    return Ok(ParRootOutcome::Infeasible);
+                }
+                session::LpOutcome::Infeasible {
+                    verified: false, ..
+                } => {
+                    last_lp_outcome = Some(out);
+                }
+                session::LpOutcome::Cutoff { safe_bound } => {
+                    let lb = ctx.objective.bound_from_safe(safe_bound.value());
+                    if best_safe_bound.as_ref().is_none_or(|old| lb > *old) {
+                        best_safe_bound = Some(lb);
+                        if matches!(
+                            search::check_budget(mip_policy, global_clock, cancel),
+                            clock::CheckOutcome::Continue
+                        ) {
                             search::report_dual_bound(
                                 observer,
                                 ctx.objective.active_level,
@@ -363,255 +290,391 @@ pub(crate) fn run_par_root(
                             );
                         }
                     }
+                    last_lp_outcome = Some(out);
                 }
-                if cause == milp_simplex::solve::Cause::Cancelled {
-                    return Ok(ParRootOutcome::Stopped {
-                        reason: clock::StopReason::Cancelled,
-                        best_dual_bound: best_safe_bound,
-                        incumbent: best_incumbent,
-                        candidate_ray,
-                    });
-                }
-                if steering_primals.is_none() {
-                    steering_primals = primary_lp.primal_iterate();
-                }
-                last_lp_outcome = Some(session::LpOutcome::Unsolved { cause, bound });
-
-                // In single-thread mode, when initial root LP needs > burst ticks on a large/hard
-                // relaxation, run a bounded inline heuristic checkpoint on the current primal
-                // iterate before resuming the root LP so slow LPs never starve anytime feasibility.
-                if (par_pol.enabled.is_off() || effective_workers == 1) && best_incumbent.is_none()
-                {
-                    if let clock::CheckOutcome::Stop(reason) =
-                        search::check_budget(mip_policy, global_clock, cancel)
-                    {
-                        return Ok(ParRootOutcome::Stopped {
-                            reason,
-                            best_dual_bound: best_safe_bound,
-                            incumbent: best_incumbent,
-                            candidate_ray: candidate_ray.clone(),
-                        });
-                    }
-                    best_incumbent = run_single_thread_steering_heuristics(
-                        req_in.ctx,
-                        mip_policy,
-                        steering_primals.as_deref(),
-                        best_incumbent,
-                        req_in.exact_held,
-                        cancel,
-                        (
-                            det_clock,
-                            global_clock,
-                            delta,
-                            heur_scheduler,
-                            heur_delta,
-                            &mut *observer,
-                        ),
-                    )?;
-
-                    if let clock::CheckOutcome::Stop(reason) =
-                        search::check_budget(mip_policy, global_clock, cancel)
-                    {
-                        return Ok(ParRootOutcome::Stopped {
-                            reason,
-                            best_dual_bound: best_safe_bound,
-                            incumbent: best_incumbent,
-                            candidate_ray: candidate_ray.clone(),
-                        });
-                    }
-                    let t1 = det_clock.spent_sub_ticks();
-                    let rem_after = search::remaining_work_sub_ticks(mip_policy, global_clock);
-                    let req2 =
-                        root_cuts::root_lp_request(mip_policy, prob.constraints().len(), rem_after);
-                    let out2 =
-                        search::with_optional_stop_frame(det_clock, rem_after, |active_clk| {
-                            primary_lp.solve(req2, cancel_atomic, active_clk)
-                        })?;
-                    delta.lp_solves = delta.lp_solves.saturating_add(1);
-                    delta.simplex_pivots = delta
-                        .simplex_pivots
-                        .saturating_add(primary_lp.last_solve_pivots());
-                    let lp_delta = det_clock.spent_sub_ticks().saturating_sub(t1);
-                    delta.add_phase_sub_ticks(metrics::Phase::RootLp, lp_delta);
-                    delta.node_lp_sub_ticks = delta.node_lp_sub_ticks.saturating_add(lp_delta);
-                    let lp_clk2 = det_clock.take_delta();
-                    global_clock.merge_deltas([lp_clk2]);
-                    best_basis = Some(primary_lp.capture_basis(basis::CaptureWeights::from(
-                        mip_policy.search.lex_hold.carry_warm_basis,
-                    )));
-                    match out2 {
-                        session::LpOutcome::Infeasible { verified: true, .. } => {
-                            return Ok(ParRootOutcome::Infeasible);
+                session::LpOutcome::Optimal {
+                    ref safe_bound,
+                    ref primal,
+                    ..
+                } => {
+                    if let Some(sb) = safe_bound {
+                        best_safe_bound = Some(ctx.objective.bound_from_safe(sb.value()));
+                        if matches!(
+                            search::check_budget(mip_policy, global_clock, cancel),
+                            clock::CheckOutcome::Continue
+                        ) {
+                            search::report_dual_bound(
+                                observer,
+                                ctx.objective.active_level,
+                                best_safe_bound.as_ref(),
+                                best_incumbent.as_ref().map(|i| &i.point.objective),
+                                global_clock.cumulative_sub_ticks(),
+                            );
                         }
-                        session::LpOutcome::Infeasible {
-                            verified: false, ..
-                        } => {
-                            last_lp_outcome = Some(out2);
-                        }
-                        session::LpOutcome::Cutoff { safe_bound } => {
-                            let lb = ctx.objective.bound_from_safe(safe_bound.value());
-                            if best_safe_bound.as_ref().is_none_or(|old| lb > *old) {
-                                best_safe_bound = Some(lb);
-                                if matches!(
-                                    search::check_budget(mip_policy, global_clock, cancel),
-                                    clock::CheckOutcome::Continue
-                                ) {
-                                    search::report_dual_bound(
-                                        observer,
-                                        ctx.objective.active_level,
-                                        best_safe_bound.as_ref(),
-                                        best_incumbent.as_ref().map(|i| &i.point.objective),
-                                        global_clock.cumulative_sub_ticks(),
-                                    );
+                    } else if !prob.boxed()
+                        && let Some(ray) = {
+                            let ray_rem =
+                                search::remaining_work_sub_ticks(mip_policy, global_clock);
+                            if ray_rem == Some(0) {
+                                None
+                            } else {
+                                let res = search::with_optional_stop_frame(
+                                    det_clock,
+                                    ray_rem,
+                                    |active_clk| {
+                                        pure_lp::detect_unbounded_ray_with_held_levels(
+                                            prob,
+                                            ctx.objective.active_level,
+                                            req_in.held_levels,
+                                            primary_lp.lowered(),
+                                            mip_policy,
+                                            cancel,
+                                            active_clk,
+                                        )
+                                    },
+                                );
+                                let ray_clk = det_clock.take_delta();
+                                if ray_clk.sub_ticks() > 0 {
+                                    global_clock.merge_deltas([ray_clk]);
                                 }
+                                res
                             }
-                            last_lp_outcome = Some(out2);
                         }
-                        session::LpOutcome::Optimal {
-                            ref safe_bound,
-                            ref primal,
-                            ..
-                        } => {
-                            if let Some(sb) = safe_bound {
-                                best_safe_bound = Some(ctx.objective.bound_from_safe(sb.value()));
-                                if matches!(
-                                    search::check_budget(mip_policy, global_clock, cancel),
-                                    clock::CheckOutcome::Continue
-                                ) {
-                                    search::report_dual_bound(
-                                        observer,
-                                        ctx.objective.active_level,
-                                        best_safe_bound.as_ref(),
-                                        best_incumbent.as_ref().map(|i| &i.point.objective),
-                                        global_clock.cumulative_sub_ticks(),
-                                    );
-                                }
-                            } else if !prob.boxed()
-                                && candidate_ray.is_none()
-                                && let Some(ray) = {
-                                    let ray_rem =
-                                        search::remaining_work_sub_ticks(mip_policy, global_clock);
-                                    if ray_rem == Some(0) {
-                                        None
-                                    } else {
-                                        let res = search::with_optional_stop_frame(
-                                            det_clock,
-                                            ray_rem,
-                                            |active_clk| {
-                                                pure_lp::detect_unbounded_ray_with_held_levels(
-                                                    prob,
-                                                    ctx.objective.active_level,
-                                                    req_in.held_levels,
-                                                    primary_lp.lowered(),
-                                                    mip_policy,
-                                                    cancel,
-                                                    active_clk,
-                                                )
-                                            },
-                                        );
-                                        let ray_clk = det_clock.take_delta();
-                                        if ray_clk.sub_ticks() > 0 {
-                                            global_clock.merge_deltas([ray_clk]);
-                                        }
-                                        res
-                                    }
-                                }
-                            {
-                                if best_incumbent.is_some() {
-                                    if let Some(rc) = primary_lp.take_reduced_costs() {
-                                        best_reduced_costs = Some(rc);
-                                    }
-                                    return Ok(ParRootOutcome::Unbounded {
-                                        ray: Some(ray.clone()),
-                                        incumbent: best_incumbent.clone(),
-                                        continuation: Box::new(ParRootContinuation {
-                                            primals: Some(primal.clone()),
-                                            steering_primals: Some(primal.clone()),
-                                            basis: best_basis,
-                                            safe_bound: best_safe_bound,
-                                            reduced_costs: best_reduced_costs,
-                                            incumbent: best_incumbent,
-                                            candidate_ray: Some(ray),
-                                        }),
-                                    });
-                                }
-                                candidate_ray = Some(ray);
-                            }
+                    {
+                        if best_incumbent.is_some() {
                             if let Some(rc) = primary_lp.take_reduced_costs() {
                                 best_reduced_costs = Some(rc);
                             }
-                            settled_primals = Some(primal.clone());
-                            steering_primals = Some(primal.clone());
-                            last_lp_outcome = Some(out2);
-                        }
-                        session::LpOutcome::Unsolved { cause, bound } => {
-                            let effective_bound = if bound.is_some() {
-                                bound
-                            } else if cause != milp_simplex::solve::Cause::Cancelled
-                                && best_safe_bound.is_none()
-                            {
-                                let cert_rem =
-                                    search::remaining_work_sub_ticks(mip_policy, global_clock);
-                                let sb = primary_lp.certify_stopped_bound(
-                                    cert_rem,
-                                    cancel_atomic,
-                                    det_clock,
-                                )?;
-                                let cert_clk = det_clock.take_delta();
-                                let cert_sub = cert_clk.sub_ticks();
-                                if cert_sub > 0 {
-                                    delta.add_phase_sub_ticks(metrics::Phase::RootLp, cert_sub);
-                                    delta.node_lp_sub_ticks =
-                                        delta.node_lp_sub_ticks.saturating_add(cert_sub);
-                                    global_clock.merge_deltas([cert_clk]);
-                                }
-                                sb
-                            } else {
-                                None
-                            };
-                            if let Some(sb) = effective_bound {
-                                let r = ctx.objective.bound_from_safe(sb.value());
-                                if best_safe_bound.as_ref().is_none_or(|old| r > *old) {
-                                    best_safe_bound = Some(r);
-                                    if cause != milp_simplex::solve::Cause::Cancelled
-                                        && matches!(
-                                            search::check_budget(mip_policy, global_clock, cancel),
-                                            clock::CheckOutcome::Continue
-                                        )
-                                    {
-                                        search::report_dual_bound(
-                                            observer,
-                                            ctx.objective.active_level,
-                                            best_safe_bound.as_ref(),
-                                            best_incumbent.as_ref().map(|i| &i.point.objective),
-                                            global_clock.cumulative_sub_ticks(),
-                                        );
-                                    }
-                                }
-                            }
-                            if cause == milp_simplex::solve::Cause::Cancelled {
-                                return Ok(ParRootOutcome::Stopped {
-                                    reason: clock::StopReason::Cancelled,
-                                    best_dual_bound: best_safe_bound,
+                            return Ok(ParRootOutcome::Unbounded {
+                                ray: Some(ray.clone()),
+                                incumbent: best_incumbent.clone(),
+                                continuation: Box::new(ParRootContinuation {
+                                    primals: Some(primal.clone()),
+                                    steering_primals: Some(primal.clone()),
+                                    basis: best_basis,
+                                    safe_bound: best_safe_bound,
+                                    reduced_costs: best_reduced_costs,
                                     incumbent: best_incumbent,
-                                    candidate_ray,
-                                });
+                                    candidate_ray: Some(ray),
+                                }),
+                            });
+                        }
+                        candidate_ray = Some(ray);
+                    }
+                    if let Some(rc) = primary_lp.take_reduced_costs() {
+                        best_reduced_costs = Some(rc);
+                    }
+                    settled_primals = Some(primal.clone());
+                    steering_primals = Some(primal.clone());
+                    if par_pol.enabled.is_off() || effective_workers == 1 {
+                        return Ok(ParRootOutcome::ContinueToCuts(Box::new(
+                            ParRootContinuation {
+                                primals: settled_primals,
+                                steering_primals,
+                                basis: best_basis,
+                                safe_bound: best_safe_bound,
+                                reduced_costs: best_reduced_costs,
+                                incumbent: best_incumbent,
+                                candidate_ray,
+                            },
+                        )));
+                    }
+                    last_lp_outcome = Some(out);
+                }
+                session::LpOutcome::Unsolved { cause, bound } => {
+                    let effective_bound = if bound.is_some() {
+                        bound
+                    } else if cause != milp_simplex::solve::Cause::Cancelled
+                        && best_safe_bound.is_none()
+                    {
+                        let cert_rem = search::remaining_work_sub_ticks(mip_policy, global_clock);
+                        let sb =
+                            primary_lp.certify_stopped_bound(cert_rem, cancel_atomic, det_clock)?;
+                        let cert_clk = det_clock.take_delta();
+                        let cert_sub = cert_clk.sub_ticks();
+                        if cert_sub > 0 {
+                            delta.add_phase_sub_ticks(metrics::Phase::RootLp, cert_sub);
+                            delta.node_lp_sub_ticks =
+                                delta.node_lp_sub_ticks.saturating_add(cert_sub);
+                            global_clock.merge_deltas([cert_clk]);
+                        }
+                        sb
+                    } else {
+                        None
+                    };
+                    if let Some(sb) = effective_bound {
+                        let r = ctx.objective.bound_from_safe(sb.value());
+                        if best_safe_bound.as_ref().is_none_or(|old| r > *old) {
+                            best_safe_bound = Some(r);
+                            if cause != milp_simplex::solve::Cause::Cancelled
+                                && matches!(
+                                    search::check_budget(mip_policy, global_clock, cancel),
+                                    clock::CheckOutcome::Continue
+                                )
+                            {
+                                search::report_dual_bound(
+                                    observer,
+                                    ctx.objective.active_level,
+                                    best_safe_bound.as_ref(),
+                                    best_incumbent.as_ref().map(|i| &i.point.objective),
+                                    global_clock.cumulative_sub_ticks(),
+                                );
                             }
-                            steering_primals = primary_lp.primal_iterate().or(steering_primals);
-                            last_lp_outcome = Some(session::LpOutcome::Unsolved { cause, bound });
                         }
                     }
-                    if let clock::CheckOutcome::Stop(reason) =
-                        search::check_budget(mip_policy, global_clock, cancel)
-                    {
+                    if cause == milp_simplex::solve::Cause::Cancelled {
                         return Ok(ParRootOutcome::Stopped {
-                            reason,
+                            reason: clock::StopReason::Cancelled,
                             best_dual_bound: best_safe_bound,
                             incumbent: best_incumbent,
-                            candidate_ray: candidate_ray.clone(),
+                            candidate_ray,
                         });
                     }
+                    if steering_primals.is_none() {
+                        steering_primals = primary_lp.primal_iterate();
+                    }
+                    last_lp_outcome = Some(session::LpOutcome::Unsolved { cause, bound });
                 }
+            }
+        }
+
+        if matches!(last_lp_outcome, Some(session::LpOutcome::Unsolved { .. }))
+            && (par_pol.enabled.is_off() || effective_workers == 1)
+            && best_incumbent.is_none()
+        {
+            if let clock::CheckOutcome::Stop(reason) =
+                search::check_budget(mip_policy, global_clock, cancel)
+            {
+                primary_lp.discard_pending_presolve_warm();
+                return Ok(ParRootOutcome::Stopped {
+                    reason,
+                    best_dual_bound: best_safe_bound,
+                    incumbent: best_incumbent,
+                    candidate_ray: candidate_ray.clone(),
+                });
+            }
+            best_incumbent = run_single_thread_steering_heuristics(
+                req_in.ctx,
+                mip_policy,
+                steering_primals.as_deref(),
+                best_incumbent,
+                req_in.exact_held,
+                cancel,
+                (
+                    det_clock,
+                    global_clock,
+                    delta,
+                    heur_scheduler,
+                    heur_delta,
+                    &mut *observer,
+                ),
+            )?;
+
+            if let clock::CheckOutcome::Stop(reason) =
+                search::check_budget(mip_policy, global_clock, cancel)
+            {
+                primary_lp.discard_pending_presolve_warm();
+                return Ok(ParRootOutcome::Stopped {
+                    reason,
+                    best_dual_bound: best_safe_bound,
+                    incumbent: best_incumbent,
+                    candidate_ray: candidate_ray.clone(),
+                });
+            }
+            let t1 = det_clock.spent_sub_ticks();
+            let rem_after = search::remaining_work_sub_ticks(mip_policy, global_clock);
+            let req2 = root_cuts::root_lp_request(mip_policy, prob.constraints().len(), rem_after);
+            let (out2, pass2_mode) = solve_pass2_with_optional_presolve_resume(
+                primary_lp,
+                req2,
+                rem_after,
+                cancel_atomic,
+                det_clock,
+                delta,
+            )?;
+            let lp_delta = det_clock.spent_sub_ticks().saturating_sub(t1);
+            delta.add_phase_sub_ticks(metrics::Phase::RootLp, lp_delta);
+            delta.node_lp_sub_ticks = delta.node_lp_sub_ticks.saturating_add(lp_delta);
+            let lp_clk2 = det_clock.take_delta();
+            global_clock.merge_deltas([lp_clk2]);
+            best_basis = Some(primary_lp.capture_basis(basis::CaptureWeights::from(
+                mip_policy.search.lex_hold.carry_warm_basis,
+            )));
+            match out2 {
+                session::LpOutcome::Infeasible { verified: true, .. } => {
+                    return Ok(ParRootOutcome::Infeasible);
+                }
+                session::LpOutcome::Infeasible {
+                    verified: false, ..
+                } => {
+                    last_lp_outcome = Some(out2);
+                }
+                session::LpOutcome::Cutoff { safe_bound } => {
+                    let lb = ctx.objective.bound_from_safe(safe_bound.value());
+                    if best_safe_bound.as_ref().is_none_or(|old| lb > *old) {
+                        best_safe_bound = Some(lb);
+                        if matches!(
+                            search::check_budget(mip_policy, global_clock, cancel),
+                            clock::CheckOutcome::Continue
+                        ) {
+                            search::report_dual_bound(
+                                observer,
+                                ctx.objective.active_level,
+                                best_safe_bound.as_ref(),
+                                best_incumbent.as_ref().map(|i| &i.point.objective),
+                                global_clock.cumulative_sub_ticks(),
+                            );
+                        }
+                    }
+                    last_lp_outcome = Some(out2);
+                }
+                session::LpOutcome::Optimal {
+                    ref safe_bound,
+                    ref primal,
+                    ..
+                } => {
+                    if let Some(sb) = safe_bound {
+                        best_safe_bound = Some(ctx.objective.bound_from_safe(sb.value()));
+                        if matches!(
+                            search::check_budget(mip_policy, global_clock, cancel),
+                            clock::CheckOutcome::Continue
+                        ) {
+                            search::report_dual_bound(
+                                observer,
+                                ctx.objective.active_level,
+                                best_safe_bound.as_ref(),
+                                best_incumbent.as_ref().map(|i| &i.point.objective),
+                                global_clock.cumulative_sub_ticks(),
+                            );
+                        }
+                    } else if !prob.boxed()
+                        && candidate_ray.is_none()
+                        && let Some(ray) = {
+                            let ray_rem =
+                                search::remaining_work_sub_ticks(mip_policy, global_clock);
+                            if ray_rem == Some(0) {
+                                None
+                            } else {
+                                let res = search::with_optional_stop_frame(
+                                    det_clock,
+                                    ray_rem,
+                                    |active_clk| {
+                                        pure_lp::detect_unbounded_ray_with_held_levels(
+                                            prob,
+                                            ctx.objective.active_level,
+                                            req_in.held_levels,
+                                            primary_lp.lowered(),
+                                            mip_policy,
+                                            cancel,
+                                            active_clk,
+                                        )
+                                    },
+                                );
+                                let ray_clk = det_clock.take_delta();
+                                if ray_clk.sub_ticks() > 0 {
+                                    global_clock.merge_deltas([ray_clk]);
+                                }
+                                res
+                            }
+                        }
+                    {
+                        if best_incumbent.is_some() {
+                            if let Some(rc) = primary_lp.take_reduced_costs() {
+                                best_reduced_costs = Some(rc);
+                            }
+                            return Ok(ParRootOutcome::Unbounded {
+                                ray: Some(ray.clone()),
+                                incumbent: best_incumbent.clone(),
+                                continuation: Box::new(ParRootContinuation {
+                                    primals: Some(primal.clone()),
+                                    steering_primals: Some(primal.clone()),
+                                    basis: best_basis,
+                                    safe_bound: best_safe_bound,
+                                    reduced_costs: best_reduced_costs,
+                                    incumbent: best_incumbent,
+                                    candidate_ray: Some(ray),
+                                }),
+                            });
+                        }
+                        candidate_ray = Some(ray);
+                    }
+                    if let Some(rc) = primary_lp.take_reduced_costs() {
+                        best_reduced_costs = Some(rc);
+                    }
+                    settled_primals = Some(primal.clone());
+                    steering_primals = Some(primal.clone());
+                    last_lp_outcome = Some(out2);
+                }
+                session::LpOutcome::Unsolved { cause, bound } => {
+                    let allow_post_cert = match pass2_mode {
+                        Pass2ResumeOutcome::Standard => true,
+                        Pass2ResumeOutcome::ResumedActive => {
+                            search::remaining_work_sub_ticks(mip_policy, global_clock) != Some(0)
+                        }
+                        Pass2ResumeOutcome::ResumedExpired => false,
+                    };
+                    let effective_bound = if bound.is_some() {
+                        bound
+                    } else if allow_post_cert
+                        && cause != milp_simplex::solve::Cause::Cancelled
+                        && best_safe_bound.is_none()
+                    {
+                        let cert_rem = search::remaining_work_sub_ticks(mip_policy, global_clock);
+                        let sb =
+                            primary_lp.certify_stopped_bound(cert_rem, cancel_atomic, det_clock)?;
+                        let cert_clk = det_clock.take_delta();
+                        let cert_sub = cert_clk.sub_ticks();
+                        if cert_sub > 0 {
+                            delta.add_phase_sub_ticks(metrics::Phase::RootLp, cert_sub);
+                            delta.node_lp_sub_ticks =
+                                delta.node_lp_sub_ticks.saturating_add(cert_sub);
+                            global_clock.merge_deltas([cert_clk]);
+                        }
+                        sb
+                    } else {
+                        None
+                    };
+                    if let Some(sb) = effective_bound {
+                        let r = ctx.objective.bound_from_safe(sb.value());
+                        if best_safe_bound.as_ref().is_none_or(|old| r > *old) {
+                            best_safe_bound = Some(r);
+                            if cause != milp_simplex::solve::Cause::Cancelled
+                                && matches!(
+                                    search::check_budget(mip_policy, global_clock, cancel),
+                                    clock::CheckOutcome::Continue
+                                )
+                            {
+                                search::report_dual_bound(
+                                    observer,
+                                    ctx.objective.active_level,
+                                    best_safe_bound.as_ref(),
+                                    best_incumbent.as_ref().map(|i| &i.point.objective),
+                                    global_clock.cumulative_sub_ticks(),
+                                );
+                            }
+                        }
+                    }
+                    if cause == milp_simplex::solve::Cause::Cancelled {
+                        return Ok(ParRootOutcome::Stopped {
+                            reason: clock::StopReason::Cancelled,
+                            best_dual_bound: best_safe_bound,
+                            incumbent: best_incumbent,
+                            candidate_ray,
+                        });
+                    }
+                    steering_primals = primary_lp.primal_iterate().or(steering_primals);
+                    last_lp_outcome = Some(session::LpOutcome::Unsolved { cause, bound });
+                }
+            }
+            if let clock::CheckOutcome::Stop(reason) =
+                search::check_budget(mip_policy, global_clock, cancel)
+            {
+                return Ok(ParRootOutcome::Stopped {
+                    reason,
+                    best_dual_bound: best_safe_bound,
+                    incumbent: best_incumbent,
+                    candidate_ray: candidate_ray.clone(),
+                });
             }
         }
     }
@@ -619,6 +682,7 @@ pub(crate) fn run_par_root(
     if let clock::CheckOutcome::Stop(reason) =
         search::check_budget(mip_policy, global_clock, cancel)
     {
+        primary_lp.discard_pending_presolve_warm();
         return Ok(ParRootOutcome::Stopped {
             reason,
             best_dual_bound: best_safe_bound,
@@ -627,6 +691,7 @@ pub(crate) fn run_par_root(
         });
     }
 
+    primary_lp.discard_pending_presolve_warm();
     if par_pol.enabled.is_off() || effective_workers <= 1 {
         return Ok(ParRootOutcome::ContinueToCuts(Box::new(
             ParRootContinuation {
@@ -1189,6 +1254,78 @@ pub(crate) fn run_par_root(
     )))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pass2ResumeOutcome {
+    Standard,
+    ResumedActive,
+    ResumedExpired,
+}
+
+fn solve_pass2_with_optional_presolve_resume(
+    primary_lp: &mut session::LpSession,
+    req2: session::LpRequest,
+    rem_after: Option<u64>,
+    cancel_atomic: Option<&AtomicBool>,
+    det_clock: &mut clock::DetClock,
+    delta: &mut metrics::MetricsDelta,
+) -> Result<(session::LpOutcome, Pass2ResumeOutcome), search::SearchError> {
+    let mut mode = Pass2ResumeOutcome::Standard;
+    let out = search::with_optional_stop_frame(
+        det_clock,
+        rem_after,
+        |active_clk| -> Result<session::LpOutcome, session::SessionError> {
+            if primary_lp.has_pending_presolve_warm() {
+                let t_res = active_clk.spent_sub_ticks();
+                let total_sub = req2.work.sub_ticks().max(1);
+                let red_budget =
+                    policy::DetBudget::from_sub_ticks((total_sub / 4).saturating_mul(3).max(1));
+                let res_out = primary_lp.resume_presolve_warm(
+                    req2.pivots,
+                    red_budget,
+                    cancel_atomic,
+                    active_clk,
+                )?;
+                delta.simplex_pivots = delta.simplex_pivots.saturating_add(res_out.red_pivots);
+                if clock::CancelToken::flag_cancelled(cancel_atomic) {
+                    mode = Pass2ResumeOutcome::ResumedExpired;
+                    return Ok(session::LpOutcome::Unsolved {
+                        cause: milp_simplex::solve::Cause::Cancelled,
+                        bound: None,
+                    });
+                }
+                if active_clk.is_frame_expired() {
+                    mode = Pass2ResumeOutcome::ResumedExpired;
+                    return Ok(session::LpOutcome::Unsolved {
+                        cause: milp_simplex::solve::Cause::Budget,
+                        bound: None,
+                    });
+                }
+                mode = Pass2ResumeOutcome::ResumedActive;
+                let res_spent = active_clk.spent_sub_ticks().saturating_sub(t_res);
+                let polish_sub = req2.work.sub_ticks().saturating_sub(res_spent).max(1);
+                let polish_req2 = session::LpRequest {
+                    work: policy::DetBudget::from_sub_ticks(polish_sub),
+                    ..req2
+                };
+                let out = primary_lp.solve(polish_req2, cancel_atomic, active_clk)?;
+                delta.lp_solves = delta.lp_solves.saturating_add(1);
+                delta.simplex_pivots = delta
+                    .simplex_pivots
+                    .saturating_add(primary_lp.last_solve_pivots());
+                Ok(out)
+            } else {
+                let out = primary_lp.solve(req2, cancel_atomic, active_clk)?;
+                delta.lp_solves = delta.lp_solves.saturating_add(1);
+                delta.simplex_pivots = delta
+                    .simplex_pivots
+                    .saturating_add(primary_lp.last_solve_pivots());
+                Ok(out)
+            }
+        },
+    )?;
+    Ok((out, mode))
+}
+
 fn outcome_safe_bound(out: &session::LpOutcome) -> Option<milp_simplex::bound::Safe> {
     match out {
         session::LpOutcome::Optimal { safe_bound, .. } => *safe_bound,
@@ -1489,7 +1626,7 @@ mod tests {
     use crate::kernel::metrics;
     use crate::lp_bridge::{direct, session};
     use crate::policy;
-    use crate::search;
+    use crate::search::{self, root_cuts};
 
     #[test]
     fn par_root_transfers_worker0_live_lp_when_cut_loop_settles() {
@@ -2427,5 +2564,186 @@ mod tests {
                 && rec_u.incumbents.starts_with(&rec_2l.incumbents),
             "2*L events must be an exact prefix of unlimited events"
         );
+    }
+
+    #[test]
+    fn pass2_presolve_resume_allocates_three_quarters_to_reduced_and_never_touches_expired_clock() {
+        use milp_core::problem::column;
+
+        for blocks in [6_usize, 10, 14] {
+            let mut mb = builder::Builder::new();
+            let mut obj = Vec::new();
+            let mut coupling = Vec::new();
+            let mut xs = Vec::new();
+            let mut ys = Vec::new();
+
+            for b_idx in 0..blocks {
+                let x = mb
+                    .add_column(
+                        column::Column::bounded(0, 10, column::Integrality::Continuous).expect("x"),
+                    )
+                    .expect("x");
+                let y = mb
+                    .add_column(
+                        column::Column::bounded(0, 10, column::Integrality::Continuous).expect("y"),
+                    )
+                    .expect("y");
+                let p1 = mb
+                    .add_column(
+                        column::Column::bounded(0, 4, column::Integrality::Continuous).expect("p1"),
+                    )
+                    .expect("p1");
+                let p2 = mb
+                    .add_column(
+                        column::Column::bounded(0, 4, column::Integrality::Continuous).expect("p2"),
+                    )
+                    .expect("p2");
+                let free_s = mb
+                    .add_column(
+                        column::Column::bounded(-50, 50, column::Integrality::Continuous)
+                            .expect("f"),
+                    )
+                    .expect("f");
+
+                mb.add_linear_domain(
+                    vec![(x, 2)],
+                    domain::Range::AtMost(14),
+                    constraint::Origin::Model(constraint::Tag::new(0)),
+                )
+                .expect("r0");
+                mb.add_linear_domain(
+                    vec![(free_s, 1), (x, 1)],
+                    domain::Range::Equal(8),
+                    constraint::Origin::Model(constraint::Tag::new(1)),
+                )
+                .expect("r1");
+                mb.add_linear_domain(
+                    vec![(x, 1), (p1, 1), (p2, 1)],
+                    domain::Range::AtLeast(5),
+                    constraint::Origin::Model(constraint::Tag::new(2)),
+                )
+                .expect("r2");
+                mb.add_linear_domain(
+                    vec![(y, 1), (p1, 2), (p2, 2)],
+                    domain::Range::AtLeast(7),
+                    constraint::Origin::Model(constraint::Tag::new(3)),
+                )
+                .expect("r3");
+                let w = i64::try_from(b_idx + 1).unwrap_or(1);
+                obj.extend([(x, 3 + w), (y, 5), (p1, 2), (p2, 2), (free_s, 1)]);
+                coupling.push((x, 1));
+                coupling.push((y, 1));
+                xs.push(x);
+                ys.push(y);
+            }
+            for win in xs.windows(2).chain(ys.windows(2)) {
+                if let [a, b] = *win {
+                    mb.add_linear_domain(
+                        vec![(a, 1), (b, 1)],
+                        domain::Range::AtLeast(5),
+                        constraint::Origin::Model(constraint::Tag::new(4)),
+                    )
+                    .expect("w");
+                }
+            }
+            mb.add_linear_domain(
+                coupling,
+                domain::Range::AtLeast(i64::try_from(blocks * 4).unwrap_or(1)),
+                constraint::Origin::Model(constraint::Tag::new(5)),
+            )
+            .expect("c");
+            mb.add_level(
+                objective::Sense::Minimize,
+                obj,
+                0_i64,
+                objective::HoldRule::exact(),
+            )
+            .expect("obj");
+            let prob = mb.build().expect("prob");
+            let mip_pol = policy::MipPolicy::default();
+            let full_req = root_cuts::root_lp_request(&mip_pol, prob.constraints().len(), None);
+
+            let mut fw_lp = session::LpSession::from_problem(&prob, mip_pol.lp_bridge).expect("lp");
+            let mut fw_clk =
+                clock::DetClock::new(clock::WorkerId::MAIN, mip_pol.execution.family_weights());
+            let fw_out = fw_lp
+                .presolve_warm_start(full_req, 0, None, &mut fw_clk)
+                .expect("warm");
+            let red_ticks = fw_clk
+                .spent_sub_ticks()
+                .saturating_sub(fw_out.presolve_sub_ticks);
+
+            let mut found_pending = false;
+            for num in [1_u64, 2, 3] {
+                let tight_sub = fw_out
+                    .presolve_sub_ticks
+                    .saturating_add((red_ticks.saturating_mul(num) / 4).max(1));
+                let tight_req = session::LpRequest {
+                    work: policy::DetBudget::from_sub_ticks(tight_sub),
+                    ..full_req
+                };
+
+                // (a) Ample remaining Pass-2 budget completes reduced LP and polishes full LP.
+                let mut lp_ok =
+                    session::LpSession::from_problem(&prob, mip_pol.lp_bridge).expect("lp");
+                let mut clk_ok =
+                    clock::DetClock::new(clock::WorkerId::MAIN, mip_pol.execution.family_weights());
+                let _ = lp_ok
+                    .presolve_warm_start(tight_req, 0, None, &mut clk_ok)
+                    .expect("warm");
+                if !lp_ok.has_pending_presolve_warm() {
+                    continue;
+                }
+                found_pending = true;
+                let mut delta_ok = metrics::MetricsDelta::new();
+                let (out_ok, mode_ok) = super::solve_pass2_with_optional_presolve_resume(
+                    &mut lp_ok,
+                    full_req,
+                    None,
+                    None,
+                    &mut clk_ok,
+                    &mut delta_ok,
+                )
+                .expect("pass2 ok");
+                assert_eq!(mode_ok, super::Pass2ResumeOutcome::ResumedActive);
+                assert!(matches!(out_ok, session::LpOutcome::Optimal { .. }));
+                assert!(!lp_ok.has_pending_presolve_warm());
+
+                // (b) Tiny `rem_after = 1` expires `active_clk` inside resume; Pass 2 must return
+                // `ResumedExpired` without calling `primary_lp.solve` (`lp_solves == 0`).
+                let mut lp_exp =
+                    session::LpSession::from_problem(&prob, mip_pol.lp_bridge).expect("lp");
+                let mut clk_exp =
+                    clock::DetClock::new(clock::WorkerId::MAIN, mip_pol.execution.family_weights());
+                let _ = lp_exp
+                    .presolve_warm_start(tight_req, 0, None, &mut clk_exp)
+                    .expect("warm");
+                assert!(lp_exp.has_pending_presolve_warm());
+                let req_tiny =
+                    root_cuts::root_lp_request(&mip_pol, prob.constraints().len(), Some(1));
+                let mut delta_exp = metrics::MetricsDelta::new();
+                let (out_exp, mode_exp) = super::solve_pass2_with_optional_presolve_resume(
+                    &mut lp_exp,
+                    req_tiny,
+                    Some(1),
+                    None,
+                    &mut clk_exp,
+                    &mut delta_exp,
+                )
+                .expect("pass2 exp");
+                assert_eq!(mode_exp, super::Pass2ResumeOutcome::ResumedExpired);
+                assert_eq!(delta_exp.lp_solves, 0);
+                assert!(matches!(
+                    out_exp,
+                    session::LpOutcome::Unsolved {
+                        cause: milp_simplex::solve::Cause::Budget,
+                        bound: None,
+                    }
+                ));
+                assert!(!lp_exp.has_pending_presolve_warm());
+                break;
+            }
+            assert!(found_pending, "blocks={blocks} never hit pending warm");
+        }
     }
 }

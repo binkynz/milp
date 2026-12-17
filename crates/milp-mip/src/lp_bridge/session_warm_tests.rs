@@ -4,7 +4,7 @@ use milp_core::clock;
 use milp_core::domain;
 use milp_core::problem::{builder, column, constraint, objective};
 
-use crate::lp_bridge::session;
+use crate::lp_bridge::{basis, session};
 use crate::policy;
 
 #[test]
@@ -552,5 +552,266 @@ fn certify_stopped_bound_enforces_aux_cap_and_prefix_invariance_across_ladder() 
             spent_1 <= aux_cap.saturating_add(slack),
             "n={n}: certify_stopped_bound spent {spent_1} above 256-tick cap {aux_cap} + slack {slack}"
         );
+    }
+}
+
+#[test]
+fn presolve_warm_start_persists_pending_resumes_uncrushes_primals_and_invalidates_ladder() {
+    for blocks in [6_usize, 10, 14] {
+        let mut mb = builder::Builder::new();
+        let mut obj0 = Vec::new();
+        let mut obj1 = Vec::new();
+        let mut coupling = Vec::new();
+        let mut xs = Vec::new();
+        let mut ys = Vec::new();
+
+        for b_idx in 0..blocks {
+            let x = mb
+                .add_column(
+                    column::Column::bounded(0, 10, column::Integrality::Continuous).unwrap(),
+                )
+                .unwrap();
+            let y = mb
+                .add_column(
+                    column::Column::bounded(0, 10, column::Integrality::Continuous).unwrap(),
+                )
+                .unwrap();
+            let p1 = mb
+                .add_column(column::Column::bounded(0, 4, column::Integrality::Continuous).unwrap())
+                .unwrap();
+            let p2 = mb
+                .add_column(column::Column::bounded(0, 4, column::Integrality::Continuous).unwrap())
+                .unwrap();
+            let free_s = mb
+                .add_column(
+                    column::Column::bounded(-50, 50, column::Integrality::Continuous).unwrap(),
+                )
+                .unwrap();
+
+            mb.add_linear_domain(
+                vec![(x, 2)],
+                domain::Range::AtMost(14),
+                constraint::Origin::Model(constraint::Tag::new(0)),
+            )
+            .unwrap();
+            mb.add_linear_domain(
+                vec![(free_s, 1), (x, 1)],
+                domain::Range::Equal(8),
+                constraint::Origin::Model(constraint::Tag::new(1)),
+            )
+            .unwrap();
+            mb.add_linear_domain(
+                vec![(x, 1), (p1, 1), (p2, 1)],
+                domain::Range::AtLeast(5),
+                constraint::Origin::Model(constraint::Tag::new(2)),
+            )
+            .unwrap();
+            mb.add_linear_domain(
+                vec![(y, 1), (p1, 2), (p2, 2)],
+                domain::Range::AtLeast(7),
+                constraint::Origin::Model(constraint::Tag::new(3)),
+            )
+            .unwrap();
+            let w = i64::try_from(b_idx + 1).unwrap();
+            obj0.extend([(x, 3 + w), (y, 5), (p1, 2), (p2, 2), (free_s, 1)]);
+            obj1.extend([(x, 2), (y, 7 + w), (p1, 4), (p2, 4), (free_s, 1)]);
+            coupling.push((x, 1));
+            coupling.push((y, 1));
+            xs.push(x);
+            ys.push(y);
+        }
+        for win in xs.windows(2).chain(ys.windows(2)) {
+            if let [a, b] = *win {
+                mb.add_linear_domain(
+                    vec![(a, 1), (b, 1)],
+                    domain::Range::AtLeast(5),
+                    constraint::Origin::Model(constraint::Tag::new(4)),
+                )
+                .unwrap();
+            }
+        }
+        mb.add_linear_domain(
+            coupling,
+            domain::Range::AtLeast(i64::try_from(blocks * 4).unwrap()),
+            constraint::Origin::Model(constraint::Tag::new(5)),
+        )
+        .unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            obj0,
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            obj1,
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = mb.build().unwrap();
+
+        let lp_pol = policy::LpBridgePolicy::default();
+        let full_req = session::LpRequest::from_policy(&lp_pol);
+        let mut ref_lp = session::LpSession::from_problem(&prob, lp_pol).unwrap();
+        ref_lp.activate_objective(1).unwrap();
+        let mut ref_clk =
+            clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let session::LpOutcome::Optimal {
+            safe_bound: Some(ref_sb),
+            ..
+        } = ref_lp.solve(full_req, None, &mut ref_clk).unwrap()
+        else {
+            panic!("expected optimal reference LP for blocks={blocks}");
+        };
+
+        let mut fw_lp = session::LpSession::from_problem(&prob, lp_pol).unwrap();
+        fw_lp.activate_objective(1).unwrap();
+        let mut fw_clk =
+            clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let fw_out = fw_lp
+            .presolve_warm_start(full_req, 1, None, &mut fw_clk)
+            .unwrap();
+        assert!(fw_out.applied_warm && fw_out.red_pivots >= 2);
+        assert!(!fw_lp.has_pending_presolve_warm());
+        let red_ticks = fw_clk
+            .spent_sub_ticks()
+            .saturating_sub(fw_out.presolve_sub_ticks);
+
+        let mut observed_pending_resume = false;
+        let mut pending_req = None;
+        for num in [1_u64, 2, 3] {
+            let tight_sub = fw_out
+                .presolve_sub_ticks
+                .saturating_add((red_ticks.saturating_mul(num) / 4).max(1));
+            let tight_req = session::LpRequest {
+                work: policy::DetBudget::from_sub_ticks(tight_sub),
+                ..full_req
+            };
+            let mut lp = session::LpSession::from_problem(&prob, lp_pol).unwrap();
+            lp.activate_objective(1).unwrap();
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+            let warm_out = lp
+                .presolve_warm_start(tight_req, 1, None, &mut clk)
+                .unwrap();
+            if lp.has_pending_presolve_warm() {
+                observed_pending_resume = true;
+                pending_req = Some(tight_req);
+                assert!(warm_out.red_pivots < fw_out.red_pivots);
+
+                // Uncrushed primals and emergency bound are available before full-model solve.
+                let primals = lp.primal_iterate().expect("uncrushed steering primals");
+                assert_eq!(primals.len(), prob.columns().len());
+                if let Some(em_sb) = lp.certify_pending_presolve_bound(None, &mut clk).unwrap() {
+                    assert!(matches!(
+                        em_sb.compare(&ref_sb.value()),
+                        Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
+                    ));
+                }
+
+                let resume_out = lp
+                    .resume_presolve_warm(full_req.pivots, full_req.work, None, &mut clk)
+                    .unwrap();
+                assert!(resume_out.applied_warm, "blocks={blocks}");
+                assert!(!lp.has_pending_presolve_warm(), "blocks={blocks}");
+
+                let session::LpOutcome::Optimal {
+                    safe_bound: Some(resumed_sb),
+                    ..
+                } = lp.solve(full_req, None, &mut clk).unwrap()
+                else {
+                    panic!("expected optimal resumed LP for blocks={blocks}");
+                };
+                assert_eq!(resumed_sb.value(), ref_sb.value(), "blocks={blocks}");
+                assert!(lp.last_solve_pivots() <= 2);
+                break;
+            }
+        }
+        assert!(
+            observed_pending_resume,
+            "blocks={blocks}: expected partial warm solve to retain PendingPresolveWarm"
+        );
+        let tight_req = pending_req.expect("pending tight_req");
+
+        let make_pending = || {
+            let mut lp = session::LpSession::from_problem(&prob, lp_pol).unwrap();
+            lp.activate_objective(1).unwrap();
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+            let _ = lp
+                .presolve_warm_start(tight_req, 1, None, &mut clk)
+                .unwrap();
+            assert!(lp.has_pending_presolve_warm());
+            (lp, clk)
+        };
+
+        // Invalidation via solve (without resuming), activate_objective, tighten, restrict, undo,
+        // resume, load_basis, load_basis_or_adapt, reseat, and cut append/deactivate.
+        let (mut lp_solve, mut clk_solve) = make_pending();
+        let session::LpOutcome::Optimal {
+            safe_bound: Some(direct_sb),
+            ..
+        } = lp_solve.solve(full_req, None, &mut clk_solve).unwrap()
+        else {
+            panic!("expected solve after pending warm");
+        };
+        assert_eq!(direct_sb.value(), ref_sb.value());
+        assert!(!lp_solve.has_pending_presolve_warm());
+
+        let (mut lp_obj, _) = make_pending();
+        lp_obj.activate_objective(0).unwrap();
+        assert!(!lp_obj.has_pending_presolve_warm());
+
+        let (mut lp_tight, _) = make_pending();
+        let _ = lp_tight
+            .tighten_column(*xs.first().unwrap(), domain::Side::Upper, 9)
+            .unwrap();
+        assert!(!lp_tight.has_pending_presolve_warm());
+
+        let (mut lp_rest, _) = make_pending();
+        let _ = lp_rest
+            .restrict_linear_row(0, domain::Side::Upper, 12)
+            .unwrap();
+        assert!(!lp_rest.has_pending_presolve_warm());
+
+        let (mut lp_undo, _) = make_pending();
+        let mk = lp_undo.mark();
+        lp_undo.undo(mk).unwrap();
+        assert!(!lp_undo.has_pending_presolve_warm());
+
+        let (mut lp_hold, _) = make_pending();
+        let h = lp_hold.hold();
+        lp_hold.resume(&h).unwrap();
+        assert!(!lp_hold.has_pending_presolve_warm());
+
+        let (mut lp_load, _) = make_pending();
+        let mut peer =
+            session::LpSession::from_lowered(std::sync::Arc::clone(lp_load.lowered()), lp_pol);
+        let bas = peer.capture_basis(basis::CaptureWeights::Include);
+        lp_load.load_basis(&bas).unwrap();
+        assert!(!lp_load.has_pending_presolve_warm());
+
+        let (mut lp_adapt, _) = make_pending();
+        lp_adapt.load_basis_or_adapt(&bas).unwrap();
+        assert!(!lp_adapt.has_pending_presolve_warm());
+
+        let (mut lp_reseat, _) = make_pending();
+        assert!(
+            lp_reseat
+                .reseat(milp_simplex::policy::Polish::LADDER[0], None)
+                .unwrap()
+        );
+        assert!(!lp_reseat.has_pending_presolve_warm());
+
+        let (mut lp_cut, _) = make_pending();
+        let col_x = *xs.first().unwrap();
+        let cut_id = lp_cut
+            .append_integer_row(&[(col_x, 1)], domain::Range::AtLeast(1))
+            .unwrap();
+        assert!(!lp_cut.has_pending_presolve_warm());
+        lp_cut.deactivate_dynamic_cuts(&[cut_id]).unwrap();
+        assert!(!lp_cut.has_pending_presolve_warm());
     }
 }

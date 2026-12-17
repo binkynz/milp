@@ -187,6 +187,7 @@ impl session::LpSession {
         });
         self.dynamic_cut_index.insert(rid, idx);
         self.structure_epoch.advance();
+        self.discard_pending_presolve_warm();
         self.loaded_basis = None;
         self.held_basis = None;
         self.last_farkas_ray = None;
@@ -285,6 +286,7 @@ impl session::LpSession {
             }
         }
         self.structure_epoch.advance();
+        self.discard_pending_presolve_warm();
         self.loaded_basis = None;
         self.held_basis = None;
         self.last_farkas_ray = None;
@@ -543,6 +545,7 @@ impl session::LpSession {
         to_deactivate: &[simplex_model::row::Id],
         start_idx: usize,
     ) -> Result<(), session::SessionError> {
+        self.discard_pending_presolve_warm();
         if !to_deactivate.is_empty() {
             match self.simplex.deactivate(to_deactivate) {
                 Ok(_) => {
@@ -592,6 +595,7 @@ impl session::LpSession {
         extra_drop: &[simplex_model::row::Id],
         drop_start_idx: usize,
     ) -> Result<(), session::SessionError> {
+        self.discard_pending_presolve_warm();
         let active_obj = self.simplex.active_objective();
         let dropped: BTreeSet<simplex_model::row::Id> = extra_drop.iter().copied().collect();
         let cut_scan = u64::try_from(self.dynamic_cuts.len()).unwrap_or(u64::MAX);

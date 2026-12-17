@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use milp_core::clock;
+use milp_exact::value;
 use milp_simplex::session::snapshot as simplex_snapshot;
 use milp_simplex::{
     bound, model as simplex_model, policy as simplex_policy, presolve as simplex_presolve,
@@ -23,6 +24,7 @@ impl session::LpSession {
         cancel: Option<&AtomicBool>,
         clock: &mut clock::DetClock,
     ) -> Result<session::LpOutcome, session::SessionError> {
+        self.discard_pending_presolve_warm();
         let mut backup = self.simplex.begin_polish();
         let Some(&strict_rung) = simplex_policy::Polish::LADDER.first() else {
             return self.solve(request, cancel, clock);
@@ -134,8 +136,10 @@ impl session::LpSession {
         cancel: Option<&AtomicBool>,
         clock: &mut clock::DetClock,
     ) -> Result<session::PresolveWarmOutcome, session::SessionError> {
-        if self.presolve_warm_state == session::PresolveWarmState::Attempted
-            || self.loaded_basis.is_some()
+        if !matches!(
+            self.presolve_warm_state,
+            session::PresolveWarmState::Untried
+        ) || self.loaded_basis.is_some()
             || !self.dynamic_cuts.is_empty()
             || self.restricted_base_rows
             || self.simplex.is_optimal()
@@ -184,9 +188,7 @@ impl session::LpSession {
         }
 
         let red_model = presolved.model();
-        let (red_snap, red_primals, red_pivots, red_baseline_scale) = if red_model.columns() == 0
-            && red_model.rows() == 0
-        {
+        if red_model.columns() == 0 && red_model.rows() == 0 {
             let Ok(snap) = simplex_snapshot::Snapshot::from_statuses(red_model, &[]) else {
                 return Ok(session::PresolveWarmOutcome {
                     applied_warm: false,
@@ -194,113 +196,257 @@ impl session::LpSession {
                     presolve_sub_ticks: pre_spent,
                 });
             };
-            (snap, Some(Vec::new()), 0_u64, 1.0_f64)
-        } else {
-            // Reserve 25% of the remaining prefix-invariant warm-start budget so `primary_lp.solve`
-            // can certify exact `Safe` bounds (or emit a partial safe bound if reduced LP hits budget).
-            let avail_sub = warm_budget_sub.saturating_sub(pre_spent);
-            if avail_sub == 0 {
-                return Ok(session::PresolveWarmOutcome {
-                    applied_warm: false,
-                    red_pivots: 0,
-                    presolve_sub_ticks: pre_spent,
-                });
-            }
-            let rem_sub = (avail_sub.saturating_mul(3) / 4).max(1);
-            let rem_cap = clock::QuantizedCap::from_sub_ticks(rem_sub);
-            let mut red_sess = simplex_session::Session::new(
-                Arc::new(red_model.clone()),
-                self.policy.to_simplex_policy(),
-            );
-            if active_obj_slot > 0 {
-                let oid = self
-                    .lowered
-                    .objective_ids
-                    .get(active_obj_slot)
-                    .copied()
-                    .ok_or(session::SessionError::InvalidObjective {
-                        slot: active_obj_slot,
-                    })?;
-                red_sess
-                    .activate(oid)
-                    .map_err(|_| session::SessionError::InvalidObjective {
-                        slot: active_obj_slot,
-                    })?;
-            }
-            let red_req = solve::Request::new(
-                solve::Budget::new(solve::Pivots::new(request.pivots.get())).with_work(rem_cap),
-            )
-            .with_bound(solve::Bound::SteeringOnly);
+            let empty_primals = Vec::new();
+            let applied_warm =
+                self.apply_uncrushed_basis(&presolved, &snap, Some(&empty_primals), 1.0);
+            return Ok(session::PresolveWarmOutcome {
+                applied_warm,
+                red_pivots: 0,
+                presolve_sub_ticks: pre_spent,
+            });
+        }
 
-            let red_outcome =
-                match red_sess.solve_with_clock(red_req, cancel, warm_frame.clock_mut()) {
-                    Ok(out) => out,
-                    Err(_) => {
-                        return Ok(session::PresolveWarmOutcome {
-                            applied_warm: false,
-                            red_pivots: red_sess.counters().pivots,
-                            presolve_sub_ticks: pre_spent,
-                        });
-                    }
-                };
-            let (primals, usable) = match red_outcome {
-                solve::Outcome::Optimal(view) => {
-                    let vals: Vec<f64> = (0..red_model.columns())
-                        .map(|c| {
-                            red_model
-                                .column_id(c)
-                                .and_then(|cid| view.value(cid))
-                                .unwrap_or(0.0)
-                        })
-                        .collect();
-                    (Some(vals), true)
-                }
-                solve::Outcome::Unsolved(unsolved) if unsolved.cause == solve::Cause::Budget => {
-                    let pivots_done = red_sess.counters().pivots;
-                    let vals = red_sess.iterate().map(|it| {
-                        (0..red_model.columns())
-                            .map(|c| {
-                                red_model
-                                    .column_id(c)
-                                    .and_then(|cid| it.value(cid))
-                                    .unwrap_or(0.0)
-                            })
-                            .collect()
-                    });
-                    (vals, pivots_done > 0)
-                }
-                _ => (None, false),
-            };
-            let red_pivots = red_sess.counters().pivots;
-            let red_baseline_scale = red_sess.last_solve_baseline_scale();
-            if !usable {
+        // Reserve 25% of the remaining prefix-invariant warm-start budget so `primary_lp.solve`
+        // can certify exact `Safe` bounds (or emit a partial safe bound if reduced LP hits budget).
+        let avail_sub = warm_budget_sub.saturating_sub(pre_spent);
+        if avail_sub == 0 {
+            return Ok(session::PresolveWarmOutcome {
+                applied_warm: false,
+                red_pivots: 0,
+                presolve_sub_ticks: pre_spent,
+            });
+        }
+        let rem_sub = (avail_sub.saturating_mul(3) / 4).max(1);
+        let rem_cap = clock::QuantizedCap::from_sub_ticks(rem_sub);
+        let mut red_sess = simplex_session::Session::new(
+            Arc::new(red_model.clone()),
+            self.policy.to_simplex_policy(),
+        );
+        if active_obj_slot > 0 {
+            let oid = self
+                .lowered
+                .objective_ids
+                .get(active_obj_slot)
+                .copied()
+                .ok_or(session::SessionError::InvalidObjective {
+                    slot: active_obj_slot,
+                })?;
+            red_sess
+                .activate(oid)
+                .map_err(|_| session::SessionError::InvalidObjective {
+                    slot: active_obj_slot,
+                })?;
+        }
+        let red_req = solve::Request::new(
+            solve::Budget::new(solve::Pivots::new(request.pivots.get())).with_work(rem_cap),
+        )
+        .with_bound(solve::Bound::SteeringOnly);
+
+        let red_outcome = match red_sess.solve_with_clock(red_req, cancel, warm_frame.clock_mut()) {
+            Ok(out) => out,
+            Err(_) => {
                 return Ok(session::PresolveWarmOutcome {
                     applied_warm: false,
-                    red_pivots,
+                    red_pivots: red_sess.counters().pivots,
                     presolve_sub_ticks: pre_spent,
                 });
             }
-            let snap = red_sess.basis(simplex_snapshot::Weights::Drop);
-            (snap, primals, red_pivots, red_baseline_scale)
         };
 
+        let (primals, is_optimal, hit_budget) = match red_outcome {
+            solve::Outcome::Optimal(view) => {
+                let vals = extract_reduced_primals(red_model, |cid| view.value(cid));
+                (Some(vals), true, false)
+            }
+            solve::Outcome::Unsolved(unsolved) if unsolved.cause == solve::Cause::Budget => {
+                (None, false, true)
+            }
+            _ => (None, false, false),
+        };
+        let red_pivots = red_sess.counters().pivots;
+        if is_optimal {
+            let snap = red_sess.basis(simplex_snapshot::Weights::Drop);
+            let red_baseline_scale = red_sess.last_solve_baseline_scale();
+            let applied_warm = self.apply_uncrushed_basis(
+                &presolved,
+                &snap,
+                primals.as_deref(),
+                red_baseline_scale,
+            );
+            return Ok(session::PresolveWarmOutcome {
+                applied_warm,
+                red_pivots,
+                presolve_sub_ticks: pre_spent,
+            });
+        }
+        if hit_budget {
+            if !clock::CancelToken::flag_cancelled(cancel) {
+                self.presolve_warm_state =
+                    session::PresolveWarmState::Pending(Box::new(session::PendingPresolveWarm {
+                        presolved,
+                        red_sess,
+                        active_obj_slot,
+                    }));
+            }
+            return Ok(session::PresolveWarmOutcome {
+                applied_warm: red_pivots > 0,
+                red_pivots,
+                presolve_sub_ticks: pre_spent,
+            });
+        }
+        Ok(session::PresolveWarmOutcome {
+            applied_warm: false,
+            red_pivots,
+            presolve_sub_ticks: pre_spent,
+        })
+    }
+
+    /// Resumes an in-progress reduced presolve LP session paused at `Cause::Budget`, continuing
+    /// directly on the smaller presolved model with live LU and dual weights before uncrushing once
+    /// onto `self.simplex`.
+    pub(crate) fn resume_presolve_warm(
+        &mut self,
+        pivots: policy::PositiveCount,
+        work: policy::DetBudget,
+        cancel: Option<&AtomicBool>,
+        clock: &mut clock::DetClock,
+    ) -> Result<session::PresolveWarmOutcome, session::SessionError> {
+        let session::PresolveWarmState::Pending(mut pending) = std::mem::replace(
+            &mut self.presolve_warm_state,
+            session::PresolveWarmState::Attempted,
+        ) else {
+            return Ok(session::PresolveWarmOutcome::default());
+        };
+        if !self.dynamic_cuts.is_empty()
+            || self.restricted_base_rows
+            || self.simplex.is_optimal()
+            || clock::CancelToken::flag_cancelled(cancel)
+            || clock.is_frame_expired()
+        {
+            return Ok(session::PresolveWarmOutcome::default());
+        }
+
+        let pivots_before = pending.red_sess.counters().pivots;
+        let red_req = solve::Request::new(
+            solve::Budget::new(solve::Pivots::new(pivots.get())).with_work(work.as_cap()),
+        )
+        .with_bound(solve::Bound::SteeringOnly);
+        let red_outcome = pending.red_sess.solve_with_clock(red_req, cancel, clock);
+        let red_model = pending.presolved.model();
+        let (primals, usable) = match red_outcome {
+            Ok(solve::Outcome::Optimal(view)) => {
+                let vals = extract_reduced_primals(red_model, |cid| view.value(cid));
+                (Some(vals), true)
+            }
+            Ok(solve::Outcome::Infeasible(_)) => (None, true),
+            Ok(solve::Outcome::Unsolved(unsolved)) if unsolved.cause == solve::Cause::Budget => {
+                (None, true)
+            }
+            _ => (None, false),
+        };
+        let red_pivots = pending
+            .red_sess
+            .counters()
+            .pivots
+            .saturating_sub(pivots_before);
+        if !usable {
+            return Ok(session::PresolveWarmOutcome {
+                applied_warm: false,
+                red_pivots,
+                presolve_sub_ticks: 0,
+            });
+        }
+        if primals.is_none() && pending.red_sess.counters().pivots == 0 {
+            return Ok(session::PresolveWarmOutcome {
+                applied_warm: false,
+                red_pivots,
+                presolve_sub_ticks: 0,
+            });
+        }
+        let final_primals = primals.or_else(|| {
+            pending
+                .red_sess
+                .iterate()
+                .map(|it| extract_reduced_primals(red_model, |cid| it.value(cid)))
+        });
+
+        let snap = pending.red_sess.basis(simplex_snapshot::Weights::Drop);
+        let red_baseline_scale = pending.red_sess.last_solve_baseline_scale();
+        let applied_warm = self.apply_uncrushed_basis(
+            &pending.presolved,
+            &snap,
+            final_primals.as_deref(),
+            red_baseline_scale,
+        );
+        Ok(session::PresolveWarmOutcome {
+            applied_warm,
+            red_pivots,
+            presolve_sub_ticks: 0,
+        })
+    }
+
+    /// Certifies an exact lifted emergency dual lower bound directly from the paused reduced
+    /// presolved LP iterate when Pass-1 full-model polish is skipped before steering heuristics.
+    pub(crate) fn certify_pending_presolve_bound(
+        &mut self,
+        cancel: Option<&AtomicBool>,
+        clock: &mut clock::DetClock,
+    ) -> Result<Option<value::Value>, session::SessionError> {
+        if clock::CancelToken::flag_cancelled(cancel) || clock.is_frame_expired() {
+            return Ok(None);
+        }
+        let session::PresolveWarmState::Pending(ref mut pending) = self.presolve_warm_state else {
+            return Ok(None);
+        };
+        if pending.red_sess.iterate().is_none() {
+            return Ok(None);
+        }
+        let Some(sb) = pending
+            .red_sess
+            .bound_direct_with_clock(clock)
+            .map_err(direct::DirectError::from)?
+        else {
+            return Ok(None);
+        };
+        Ok(lift_presolved_bound(
+            pending.presolved.stack(),
+            pending.active_obj_slot,
+            sb,
+        ))
+    }
+
+    pub(super) fn apply_pending_partial_basis(&mut self, pending: &session::PendingPresolveWarm) {
+        let red_model = pending.presolved.model();
+        let red_primals = pending
+            .red_sess
+            .iterate()
+            .map(|it| extract_reduced_primals(red_model, |cid| it.value(cid)));
+        let snap = pending.red_sess.basis(simplex_snapshot::Weights::Drop);
+        let red_baseline_scale = pending.red_sess.last_solve_baseline_scale();
+        let _ = self.apply_uncrushed_basis(
+            &pending.presolved,
+            &snap,
+            red_primals.as_deref(),
+            red_baseline_scale,
+        );
+    }
+
+    fn apply_uncrushed_basis(
+        &mut self,
+        presolved: &simplex_presolve::Presolved,
+        red_snap: &simplex_snapshot::Snapshot,
+        red_primals: Option<&[f64]>,
+        red_baseline_scale: f64,
+    ) -> bool {
         let Ok(uncrushed) = presolved.stack().restore_basis(
             self.lowered.simplex_model.as_ref(),
-            &red_snap,
-            red_primals.as_deref(),
+            red_snap,
+            red_primals,
         ) else {
-            return Ok(session::PresolveWarmOutcome {
-                applied_warm: false,
-                red_pivots,
-                presolve_sub_ticks: pre_spent,
-            });
+            return false;
         };
         if self.simplex.load(&uncrushed).is_err() {
-            return Ok(session::PresolveWarmOutcome {
-                applied_warm: false,
-                red_pivots,
-                presolve_sub_ticks: pre_spent,
-            });
+            return false;
         }
 
         let (statuses_fp, weights_fp) = uncrushed.footprint();
@@ -314,11 +460,7 @@ impl session::LpSession {
         self.last_vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
         self.last_presolve_baseline_scale = red_baseline_scale;
 
-        Ok(session::PresolveWarmOutcome {
-            applied_warm: true,
-            red_pivots,
-            presolve_sub_ticks: pre_spent,
-        })
+        true
     }
 
     /// Certifies an exact safe dual lower bound from the current stopped iterate on `self.simplex`,
@@ -398,6 +540,7 @@ impl session::LpSession {
     pub fn load_basis(&mut self, state: &basis::BasisState) -> Result<(), session::SessionError> {
         self.last_farkas_ray = None;
         self.last_vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
+        self.discard_pending_presolve_warm();
         if self.loaded_basis.as_ref().is_some_and(|cur| {
             cur.alignment == session::BasisAlignment::Aligned && cur.state.ptr_eq(state)
         }) {
@@ -424,6 +567,7 @@ impl session::LpSession {
     ) -> Result<(), session::SessionError> {
         self.last_farkas_ray = None;
         self.last_vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
+        self.discard_pending_presolve_warm();
         if self.loaded_basis.as_ref().is_some_and(|cur| {
             cur.alignment == session::BasisAlignment::Aligned && cur.state.ptr_eq(state)
         }) {
@@ -498,6 +642,204 @@ impl session::LpSession {
             work_sub_ticks,
         ))
     }
+}
+
+/// Extracts a dense primal iterate vector in reduced-model column order from a simplex view/iterate.
+fn extract_reduced_primals(
+    red_model: &simplex_model::Model,
+    lookup: impl Fn(simplex_model::column::Id) -> Option<f64>,
+) -> Vec<f64> {
+    (0..red_model.columns())
+        .map(|c| red_model.column_id(c).and_then(&lookup).unwrap_or(0.0))
+        .collect()
+}
+
+/// Reconstructs original-model steering primals in `col_map` order directly from a paused
+/// reduced LP session iterate without mutating or loading `self.simplex`.
+pub(super) fn uncrush_pending_iterate_primals(
+    pending: &session::PendingPresolveWarm,
+    col_map: &[simplex_model::column::Id],
+) -> Option<Vec<f64>> {
+    let red_iter = pending.red_sess.iterate()?;
+    let stack = pending.presolved.stack();
+    let orig_cols = usize::try_from(stack.orig_columns()).ok()?;
+    let mut primals = vec![0.0_f64; orig_cols];
+    let mut statuses = vec![simplex_snapshot::Status::Lower; orig_cols];
+
+    for (orig_slot, mapped) in stack.col_map().iter().enumerate() {
+        if let Some(red_col) = mapped {
+            *primals.get_mut(orig_slot)? = red_iter.value(*red_col).unwrap_or(0.0);
+            *statuses.get_mut(orig_slot)? = red_iter
+                .status(*red_col)
+                .unwrap_or(simplex_snapshot::Status::Lower);
+        }
+    }
+
+    for step in stack.steps().iter().rev() {
+        match step {
+            simplex_presolve::Reduction::FixedVar { col, value }
+            | simplex_presolve::Reduction::ParallelFixed { col, value, .. } => {
+                let slot = usize::try_from(col.get()).ok()?;
+                *primals.get_mut(slot)? = *value as f64;
+            }
+            simplex_presolve::Reduction::SubstitutedCol {
+                col,
+                coeff,
+                rhs,
+                terms,
+                ..
+            } => {
+                uncrush_substituted_primal(
+                    *col,
+                    coeff.as_i64() as f64,
+                    *rhs,
+                    terms,
+                    &mut primals,
+                    &mut statuses,
+                )?;
+            }
+            simplex_presolve::Reduction::SubstitutedScaledCol {
+                col,
+                coeff,
+                rhs,
+                terms,
+                ..
+            } => {
+                uncrush_substituted_primal(
+                    *col,
+                    *coeff as f64,
+                    *rhs,
+                    terms,
+                    &mut primals,
+                    &mut statuses,
+                )?;
+            }
+            simplex_presolve::Reduction::ParallelMerged {
+                col,
+                partner,
+                partner_bounds,
+                col_bounds,
+            } => {
+                uncrush_parallel_primal(
+                    *col,
+                    *partner,
+                    *partner_bounds,
+                    *col_bounds,
+                    1.0,
+                    &mut primals,
+                    &mut statuses,
+                )?;
+            }
+            simplex_presolve::Reduction::ParallelScaledMerged {
+                col,
+                partner,
+                partner_bounds,
+                col_bounds,
+                scale,
+            } => {
+                uncrush_parallel_primal(
+                    *col,
+                    *partner,
+                    *partner_bounds,
+                    *col_bounds,
+                    scale.get() as f64,
+                    &mut primals,
+                    &mut statuses,
+                )?;
+            }
+            simplex_presolve::Reduction::ParallelRowMerged { .. } | _ => {}
+        }
+    }
+
+    let mut out = Vec::with_capacity(col_map.len());
+    for &cid in col_map {
+        let slot = usize::try_from(cid.get()).ok()?;
+        out.push(*primals.get(slot)?);
+    }
+    Some(out)
+}
+
+fn uncrush_substituted_primal(
+    col: simplex_model::column::Id,
+    divisor: f64,
+    rhs: i64,
+    terms: &[(simplex_model::column::Id, simplex_model::term::Coefficient)],
+    primals: &mut [f64],
+    statuses: &mut [simplex_snapshot::Status],
+) -> Option<()> {
+    if divisor == 0.0 {
+        return None;
+    }
+    let col_slot = usize::try_from(col.get()).ok()?;
+    let mut acc = rhs as f64;
+    for &(other, coeff) in terms {
+        let other_slot = usize::try_from(other.get()).ok()?;
+        acc -= (*primals.get(other_slot)?) * (coeff.get() as f64);
+    }
+    *primals.get_mut(col_slot)? = acc / divisor;
+    *statuses.get_mut(col_slot)? = simplex_snapshot::Status::Basic;
+    Some(())
+}
+
+fn uncrush_parallel_primal(
+    col: simplex_model::column::Id,
+    partner: simplex_model::column::Id,
+    partner_bounds: simplex_model::column::Bounds,
+    col_bounds: simplex_model::column::Bounds,
+    scale_f: f64,
+    primals: &mut [f64],
+    statuses: &mut [simplex_snapshot::Status],
+) -> Option<()> {
+    let partner_slot = usize::try_from(partner.get()).ok()?;
+    let col_slot = usize::try_from(col.get()).ok()?;
+    let partner_status = *statuses.get(partner_slot)?;
+    match partner_status {
+        simplex_snapshot::Status::Lower | simplex_snapshot::Status::Upper => {
+            *statuses.get_mut(col_slot)? = partner_status;
+            let (x_part, x_col) = if partner_status == simplex_snapshot::Status::Lower {
+                (partner_bounds.lower() as f64, col_bounds.lower() as f64)
+            } else {
+                (partner_bounds.upper() as f64, col_bounds.upper() as f64)
+            };
+            *primals.get_mut(partner_slot)? = x_part;
+            *primals.get_mut(col_slot)? = x_col;
+        }
+        simplex_snapshot::Status::Basic => {
+            let sum_val = *primals.get(partner_slot)?;
+            let col_lo = col_bounds.lower() as f64;
+            let part_lo = partner_bounds.lower() as f64;
+            let part_hi = partner_bounds.upper() as f64;
+            let cand_partner = sum_val - scale_f * col_lo;
+            if cand_partner <= part_hi + 1e-9 {
+                *statuses.get_mut(col_slot)? = simplex_snapshot::Status::Lower;
+                *primals.get_mut(col_slot)? = col_lo;
+                *primals.get_mut(partner_slot)? = cand_partner.max(part_lo);
+            } else {
+                *statuses.get_mut(partner_slot)? = simplex_snapshot::Status::Upper;
+                *statuses.get_mut(col_slot)? = simplex_snapshot::Status::Basic;
+                *primals.get_mut(partner_slot)? = part_hi;
+                *primals.get_mut(col_slot)? = (sum_val - part_hi) / scale_f;
+            }
+        }
+    }
+    Some(())
+}
+
+/// Lifts an exact reduced-LP safe dual lower bound back to original-model minimization units.
+fn lift_presolved_bound(
+    stack: &simplex_presolve::PostsolveStack,
+    active_obj_slot: usize,
+    red_safe: bound::Safe,
+) -> Option<value::Value> {
+    let gcd = *stack.objective_gcds().get(active_obj_slot)?;
+    let offset = *stack.objective_offsets().get(active_obj_slot)?;
+    if gcd <= 0 {
+        return None;
+    }
+    red_safe
+        .value()
+        .checked_mul_i128(gcd)?
+        .checked_add(value::Value::from_i128(offset))
 }
 
 /// Returns `true` when LP presolve shrunk rows, columns, or nonzeros by at least 5%,

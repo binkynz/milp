@@ -10,7 +10,10 @@ use thiserror::Error;
 use milp_core::{clock, domain, problem, row_origin};
 use milp_exact::{number, value};
 use milp_simplex::session::snapshot as simplex_snapshot;
-use milp_simplex::{bound, counter, model as simplex_model, session as simplex_session, solve};
+use milp_simplex::{
+    bound, counter, model as simplex_model, presolve as simplex_presolve,
+    session as simplex_session, solve,
+};
 
 use crate::kernel::model;
 use crate::lp_bridge::{basis, direct, row_scale, verify};
@@ -249,11 +252,20 @@ pub(super) struct DynamicCutRow {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LpHold(simplex_session::hold::Hold);
 
-/// Tracks whether bounded LP presolve warm-start has already been attempted on this session.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Reduced LP session paused at `Cause::Budget` during the initial warm-start burst,
+/// ready to resume in place with its live LU factorization and dual weights intact.
+pub(super) struct PendingPresolveWarm {
+    pub(super) presolved: Box<simplex_presolve::Presolved>,
+    pub(super) red_sess: simplex_session::Session,
+    pub(super) active_obj_slot: usize,
+}
+
+/// Tracks whether bounded LP presolve warm-start is untried, paused mid-solve, or finished.
+#[derive(Default)]
 pub(super) enum PresolveWarmState {
     #[default]
     Untried,
+    Pending(Box<PendingPresolveWarm>),
     Attempted,
 }
 
@@ -412,13 +424,36 @@ impl LpSession {
     /// Current column primal iterate values from the latest factored or stopped LP solve, if any.
     #[must_use]
     pub fn primal_iterate(&self) -> Option<Vec<f64>> {
-        let iter = self.simplex.iterate()?;
-        let mut primal = Vec::with_capacity(self.lowered.col_map.len());
-        for &cid in &self.lowered.col_map {
-            primal.push(iter.value(cid).unwrap_or(0.0));
+        if let Some(iter) = self.simplex.iterate() {
+            let mut primal = Vec::with_capacity(self.lowered.col_map.len());
+            for &cid in &self.lowered.col_map {
+                primal.push(iter.value(cid).unwrap_or(0.0));
+            }
+
+            return Some(primal);
         }
 
-        Some(primal)
+        if let PresolveWarmState::Pending(ref pending) = self.presolve_warm_state {
+            return super::session_warm::uncrush_pending_iterate_primals(
+                pending,
+                &self.lowered.col_map,
+            );
+        }
+
+        None
+    }
+
+    /// Returns `true` when an in-progress reduced presolve LP session is waiting to resume.
+    #[must_use]
+    pub(crate) fn has_pending_presolve_warm(&self) -> bool {
+        matches!(self.presolve_warm_state, PresolveWarmState::Pending(_))
+    }
+
+    /// Discards any paused presolved LP session, marking warm-start as attempted.
+    pub(crate) fn discard_pending_presolve_warm(&mut self) {
+        if matches!(self.presolve_warm_state, PresolveWarmState::Pending(_)) {
+            self.presolve_warm_state = PresolveWarmState::Attempted;
+        }
     }
 
     /// Cumulative internal simplex performance counters.
@@ -430,6 +465,7 @@ impl LpSession {
     pub fn activate_objective(&mut self, obj_slot: usize) -> Result<(), SessionError> {
         self.last_farkas_ray = None;
         self.last_vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
+        self.discard_pending_presolve_warm();
         let oid = self
             .lowered
             .objective_ids
@@ -536,6 +572,18 @@ impl LpSession {
         self.last_farkas_ray = None;
         self.last_vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
         self.last_solve_pivots = 0;
+
+        if let PresolveWarmState::Pending(pending) =
+            std::mem::replace(&mut self.presolve_warm_state, PresolveWarmState::Attempted)
+            && pending.red_sess.counters().pivots > 0
+            && self.loaded_basis.is_none()
+            && self.dynamic_cuts.is_empty()
+            && !self.restricted_base_rows
+            && !self.simplex.is_optimal()
+            && self.simplex.counters().pivots == 0
+        {
+            self.apply_pending_partial_basis(&pending);
+        }
 
         let captured = std::mem::take(&mut self.unrecorded_captures);
         if captured > 0 {
@@ -654,6 +702,7 @@ impl LpSession {
         self.last_farkas_ray = None;
         self.last_reduced_costs = None;
         self.last_vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
+        self.discard_pending_presolve_warm();
         self.simplex.undo(mark)?;
 
         Ok(())
@@ -701,6 +750,7 @@ impl LpSession {
     pub fn resume(&mut self, hold: &LpHold) -> Result<(), SessionError> {
         self.last_farkas_ray = None;
         self.last_vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
+        self.discard_pending_presolve_warm();
         self.simplex.resume(&hold.0)?;
         self.loaded_basis = self.held_basis.clone();
         self.basis_epoch = self.held_basis_epoch;
@@ -718,6 +768,7 @@ impl LpSession {
         self.last_farkas_ray = None;
         self.last_reduced_costs = None;
         self.last_vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
+        self.discard_pending_presolve_warm();
         let sid = self
             .lowered
             .col_map
@@ -739,6 +790,7 @@ impl LpSession {
         self.last_farkas_ray = None;
         self.last_reduced_costs = None;
         self.last_vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
+        self.discard_pending_presolve_warm();
         let rid = self
             .lowered
             .linear_row_map

@@ -15,6 +15,8 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Changed
 
+- **Persistent reduced LP presolve warm-start across root steering checkpoints (`milp-mip`):**
+  - Preserved paused `PresolveWarmState::Pending` reduced LP sessions across single-thread root steering heuristics in `lp_bridge::session_warm` and `search::par_root` so Pass 2 resumes the reduced LP in-place with live LU factorization and dual weights before uncrushing once, while uncrushing pending steering primals, certifying lifted emergency bounds, and invalidating pending warm-start on session mutations.
 - **Ranked branch-candidate reuse and single-lookup steering updates (`milp-mip`):**
   - Added `branch::select::select_near_best_from_ranked` to reuse pre-scored `ranked_all` candidates and early-stop at `band_threshold` when `probes_done == 0`, and deduplicated `SteeringTable::{bump_conflict, record_inference}` `BTreeMap` lookups on the non-rescaling fast path with identical `DetClock` accounting and tie-breaking.
 - **Direct entering-column FTRAN loading and Sweep spike extraction (`milp-simplex`):**
