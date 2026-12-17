@@ -708,4 +708,93 @@ mod tests {
             "local tree-node scope must keep tight conditioning without extended fallback"
         );
     }
+
+    #[test]
+    fn scale_aware_rho_preserves_high_scale_rows_across_ladder() {
+        for &scale in &[1_i64, 10_000_i64, 100_000_000_i64] {
+            let mut b = builder::Builder::new();
+            let x0 = b.add_integer(0, 10).expect("x0");
+            let x1 = b.add_integer(0, 10).expect("x1");
+            b.add_linear_domain(
+                vec![(x0, 1), (x1, 1)],
+                domain::Range::AtMost(1),
+                constraint::Origin::Model(constraint::Tag::new(0)),
+            )
+            .expect("r0");
+            b.add_linear_domain(
+                vec![(x0, scale), (x1, -scale)],
+                domain::Range::AtMost(0),
+                constraint::Origin::Model(constraint::Tag::new(1)),
+            )
+            .expect("r1");
+            b.add_level(
+                objective::Sense::Maximize,
+                [(x0, 1)],
+                0_i64,
+                objective::HoldRule::exact(),
+            )
+            .expect("obj");
+            let prob = b.build().expect("prob");
+            let km = model::Model::from_problem(&prob).expect("km");
+            let mut det =
+                clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+            let st = structure::Structure::extract_from_model(&km, &mut det);
+            let col_sides: Vec<_> = prob
+                .columns()
+                .iter()
+                .map(|(_, c)| exact::BoundSides::from_column(c))
+                .collect();
+            let row_sides: Vec<_> = prob
+                .constraints()
+                .iter()
+                .filter_map(|(_, c)| c.as_linear())
+                .map(exact::BoundSides::from_linear_constraint)
+                .collect();
+            let point = [0.5_f64, 0.5_f64];
+            let env = separate::SeparationEnv::new(
+                separate::ModelContext::new(&prob, &st),
+                separate::RelaxationState::new(&col_sides, &row_sides, &point),
+                separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
+            );
+            let col_statuses = [
+                Some(basis::BasisStatus::Basic),
+                Some(basis::BasisStatus::Basic),
+            ];
+            let row_statuses = [
+                Some(basis::BasisStatus::Upper),
+                Some(basis::BasisStatus::Upper),
+            ];
+            let raw_rho = [
+                (
+                    gomory_tableau::TableauRowOrigin::Problem(constraint::Id::new(0)),
+                    0.5,
+                ),
+                (
+                    gomory_tableau::TableauRowOrigin::Problem(constraint::Id::new(1)),
+                    0.5 / (scale as f64),
+                ),
+            ];
+            let cut = gomory::separate_explicit_row(
+                &env,
+                gomory_tableau::TableauVar::Column(x0),
+                &raw_rho,
+                &col_statuses,
+                &row_statuses,
+                &[],
+            )
+            .expect("scale-aware rho must emit a GMI cut across ladder");
+            assert!(cut.efficacy(&point) > 0.0);
+            for feas in [[0_i128, 0_i128], [0_i128, 1_i128]] {
+                let lhs: i128 = cut
+                    .terms()
+                    .iter()
+                    .filter_map(|&(c, a)| feas.get(c.slot()).map(|&v| i128::from(a) * v))
+                    .sum();
+                assert!(
+                    lhs <= i128::from(cut.upper()),
+                    "cut must be valid at {feas:?}"
+                );
+            }
+        }
+    }
 }

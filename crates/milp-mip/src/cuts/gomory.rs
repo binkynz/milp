@@ -330,11 +330,14 @@ pub fn separate_session(
     let bound_sides = level_sides.as_deref().unwrap_or(env.relaxation.col_sides);
 
     let mut cuts = Vec::new();
+    let mut row_norms: BTreeMap<gomory_tableau::TableauRowOrigin, u64> = BTreeMap::new();
     for (cand, raw_rho) in inv_rows {
         if env.is_cancelled() {
             return separate::SeparationResult::cancelled(cuts, work);
         }
-        if let Some(c) = derive_gmi_cut(&ctx, cand, &raw_rho, bound_sides, &mut work) {
+        if let Some(c) =
+            derive_gmi_cut(&ctx, cand, &raw_rho, bound_sides, &mut row_norms, &mut work)
+        {
             cuts.push(c);
         }
         if work >= env.control.budget {
@@ -396,6 +399,7 @@ pub fn separate_explicit_row(
     let mut work = 0_u64;
     let level_sides = level_bound_sides(env, &mut work);
     let bound_sides = level_sides.as_deref().unwrap_or(env.relaxation.col_sides);
+    let mut row_norms: BTreeMap<gomory_tableau::TableauRowOrigin, u64> = BTreeMap::new();
     derive_gmi_cut(
         &ctx,
         CandidateRow {
@@ -405,6 +409,7 @@ pub fn separate_explicit_row(
         },
         raw_rho,
         bound_sides,
+        &mut row_norms,
         &mut work,
     )
 }
@@ -439,12 +444,58 @@ struct MultiplierPrecision {
 
 const EXTENDED_MIN_SHARE: f64 = 1e-6;
 const EXTENDED_WEIGHT_RANGE: u64 = 1_000_000;
+const MAX_SCALE_AWARE_BITS: u32 = 52;
+
+fn row_inf_norm(
+    ctx: &gomory_tableau::GomoryContext<'_>,
+    origin: gomory_tableau::TableauRowOrigin,
+    cache: &mut BTreeMap<gomory_tableau::TableauRowOrigin, u64>,
+    work: &mut u64,
+) -> u64 {
+    if let Some(&norm) = cache.get(&origin) {
+        return norm;
+    }
+    let (norm, ops) = match origin {
+        gomory_tableau::TableauRowOrigin::Problem(cid) => ctx
+            .env
+            .model
+            .problem
+            .constraints()
+            .get(cid)
+            .map_or((1, 1), |con| match con.kind() {
+                constraint::ConstraintKind::Linear(lin) => {
+                    let terms = lin.terms();
+                    let m = terms
+                        .iter()
+                        .map(|&(_, c)| c.unsigned_abs())
+                        .max()
+                        .unwrap_or(1)
+                        .max(1);
+                    let ops = u64::try_from(terms.len().div_ceil(8).max(1)).unwrap_or(1);
+                    (m, ops)
+                }
+                _ => (1, 1),
+            }),
+        gomory_tableau::TableauRowOrigin::Cut(rref) => (
+            ctx.statuses
+                .active_cuts
+                .get(&rref)
+                .and_then(|ac| ac.cut)
+                .map_or(1, |c| c.max_abs_coeff().max(1)),
+            1,
+        ),
+    };
+    *work = work.saturating_add(ops);
+    cache.insert(origin, norm);
+    norm
+}
 
 fn derive_gmi_cut(
     ctx: &gomory_tableau::GomoryContext<'_>,
     cand: CandidateRow,
     raw_rho: &[(gomory_tableau::TableauRowOrigin, f64)],
     bound_sides: &[exact::BoundSides],
+    row_norms: &mut BTreeMap<gomory_tableau::TableauRowOrigin, u64>,
     work: &mut u64,
 ) -> Option<cut::Cut> {
     let cfg = ctx.env.control.settings.gomory;
@@ -467,34 +518,47 @@ fn derive_gmi_cut(
         return Some(cut);
     }
 
-    // Only retry with extended multiplier precision at global root scope when the tighter pass
-    // failed and `raw_rho` spans below `primary.min_share` while budget remains. Well-conditioned
-    // rows and local tree-node passes keep the tighter conditioning without burning node budget.
+    // Only retry with extended multiplier precision or scale-aware row normalization at global
+    // root scope when the tighter raw pass failed while budget remains. Local tree-node passes
+    // keep the tighter conditioning without burning node budget.
     let is_root_scope = ctx.env.scope.validity.region() == validity::Region::Global
         && ctx.env.scope.lineage.is_none();
-    if !is_root_scope
-        || *work >= ctx.env.control.budget
-        || (primary.min_share <= EXTENDED_MIN_SHARE
-            && primary.weight_range >= EXTENDED_WEIGHT_RANGE)
-    {
+    if !is_root_scope || *work >= ctx.env.control.budget {
         return None;
     }
+
     let extended_min_share = primary.min_share.min(EXTENDED_MIN_SHARE);
-    let has_tail_entries = raw_rho.iter().any(|&(_, val)| {
-        let abs_v = val.abs();
-        abs_v.is_finite()
-            && abs_v >= extended_min_share * max_abs_rho
-            && abs_v < primary.min_share * max_abs_rho
-    });
-    if !has_tail_entries {
-        return None;
+    if !(primary.min_share <= EXTENDED_MIN_SHARE && primary.weight_range >= EXTENDED_WEIGHT_RANGE) {
+        let has_tail_entries = raw_rho.iter().any(|&(_, val)| {
+            let abs_v = val.abs();
+            abs_v.is_finite()
+                && abs_v >= extended_min_share * max_abs_rho
+                && abs_v < primary.min_share * max_abs_rho
+        });
+        if has_tail_entries {
+            let extended = MultiplierPrecision {
+                max_abs_rho,
+                min_share: extended_min_share,
+                weight_range: primary.weight_range.max(EXTENDED_WEIGHT_RANGE),
+            };
+            if let Some(cut) =
+                derive_gmi_cut_with_precision(ctx, cand, raw_rho, bound_sides, extended, work)
+            {
+                return Some(cut);
+            }
+        }
     }
-    let extended = MultiplierPrecision {
-        max_abs_rho,
-        min_share: extended_min_share,
-        weight_range: primary.weight_range.max(EXTENDED_WEIGHT_RANGE),
-    };
-    derive_gmi_cut_with_precision(ctx, cand, raw_rho, bound_sides, extended, work)
+
+    let deep_cutoff = extended_min_share * max_abs_rho;
+    let has_deep_dropped = raw_rho.iter().any(|&(_, val)| {
+        let abs_v = val.abs();
+        abs_v.is_finite() && abs_v > 0.0 && abs_v < deep_cutoff
+    });
+    if *work < ctx.env.control.budget && has_deep_dropped {
+        return derive_gmi_cut_scale_aware(ctx, cand, raw_rho, bound_sides, row_norms, work);
+    }
+
+    None
 }
 
 fn derive_gmi_cut_with_precision(
@@ -554,6 +618,108 @@ fn derive_gmi_cut_with_precision(
         return None;
     }
 
+    derive_gmi_cut_from_multipliers(ctx, cand, multipliers, bound_sides, work)
+}
+
+fn derive_gmi_cut_scale_aware(
+    ctx: &gomory_tableau::GomoryContext<'_>,
+    cand: CandidateRow,
+    raw_rho: &[(gomory_tableau::TableauRowOrigin, f64)],
+    bound_sides: &[exact::BoundSides],
+    row_norms: &mut BTreeMap<gomory_tableau::TableauRowOrigin, u64>,
+    work: &mut u64,
+) -> Option<cut::Cut> {
+    let cfg = ctx.env.control.settings.gomory;
+    let mut scaled_rho: Vec<(gomory_tableau::TableauRowOrigin, f64, f64)> =
+        Vec::with_capacity(raw_rho.len());
+    let mut max_contrib = 0.0_f64;
+    for &(origin, val) in raw_rho {
+        if !val.is_finite() || val == 0.0 {
+            continue;
+        }
+        let contrib = val.abs() * (row_inf_norm(ctx, origin, row_norms, work) as f64);
+        if !contrib.is_finite() || contrib == 0.0 {
+            continue;
+        }
+        max_contrib = max_contrib.max(contrib);
+        scaled_rho.push((origin, val, contrib));
+    }
+    if max_contrib <= 1e-12 || !max_contrib.is_finite() {
+        return None;
+    }
+    let range_inv = 1.0 / (cfg.weight_range.max(1) as f64);
+    let min_share = cfg.min_weight.approximate().min(range_inv);
+    let mut min_kept_rho = f64::INFINITY;
+    let mut max_kept_rho = 0.0_f64;
+    for &(_, val, contrib) in &scaled_rho {
+        if contrib >= min_share * max_contrib {
+            let abs_v = val.abs();
+            min_kept_rho = min_kept_rho.min(abs_v);
+            max_kept_rho = max_kept_rho.max(abs_v);
+        }
+    }
+    if !min_kept_rho.is_finite() || max_kept_rho <= 0.0 || min_kept_rho > max_kept_rho {
+        return None;
+    }
+    let rho_ratio = max_kept_rho / min_kept_rho.max(1e-30);
+    let needed_bits = if rho_ratio > 1.0 {
+        rho_ratio.log2().ceil().max(0.0) as u32
+    } else {
+        0
+    };
+    let eff_bits = needed_bits
+        .saturating_add(cfg.multiplier_bits.min(16))
+        .max(cfg.multiplier_bits)
+        .min(MAX_SCALE_AWARE_BITS);
+    let target_scale = (1_u64 << eff_bits) as f64 / max_kept_rho;
+
+    let mut multipliers: Vec<(gomory_tableau::TableauRowOrigin, i64)> = Vec::new();
+    let mut min_kept_contrib = f64::INFINITY;
+    let mut max_kept_contrib = 0.0_f64;
+    let mut mult_gcd = 0_u64;
+    for &(origin, val, contrib) in &scaled_rho {
+        if contrib < min_share * max_contrib {
+            continue;
+        }
+        let scaled = (val * target_scale).round();
+        if !scaled.is_finite() || scaled.abs() > (i64::MAX as f64) / 4.0 {
+            return None;
+        }
+        let mult = scaled as i64;
+        if mult == 0 {
+            continue;
+        }
+        min_kept_contrib = min_kept_contrib.min(contrib);
+        max_kept_contrib = max_kept_contrib.max(contrib);
+        mult_gcd = integer::gcd_u64(mult_gcd, mult.unsigned_abs());
+        multipliers.push((origin, mult));
+    }
+    if multipliers.is_empty()
+        || !min_kept_contrib.is_finite()
+        || min_kept_contrib <= 0.0
+        || max_kept_contrib > min_kept_contrib * (cfg.weight_range as f64) * (1.0 + 1e-9)
+    {
+        return None;
+    }
+    if let Ok(g_i64) = i64::try_from(mult_gcd)
+        && g_i64 > 1
+    {
+        for (_, m) in &mut multipliers {
+            *m /= g_i64;
+        }
+    }
+
+    derive_gmi_cut_from_multipliers(ctx, cand, multipliers, bound_sides, work)
+}
+
+fn derive_gmi_cut_from_multipliers(
+    ctx: &gomory_tableau::GomoryContext<'_>,
+    cand: CandidateRow,
+    multipliers: Vec<(gomory_tableau::TableauRowOrigin, i64)>,
+    bound_sides: &[exact::BoundSides],
+    work: &mut u64,
+) -> Option<cut::Cut> {
+    let cfg = ctx.env.control.settings.gomory;
     let mut terms: BTreeMap<gomory_tableau::TableauVar, i128> = BTreeMap::new();
     let mut activities: BTreeMap<
         gomory_tableau::TableauRowOrigin,

@@ -15,6 +15,8 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Changed
 
+- **Global-root scale-aware Gomory multiplier fallback (`milp-mip`):**
+  - Added a global-root fallback pass in `cuts::gomory` that weights `B^{-1}` tableau multipliers by row infinity norm, scales up to 52-bit precision, and reduces integer multipliers by `gcd_u64` whenever raw truncation drops deeply scaled entries below the extended share, recovering cuts on mixed-scale constraints without altering well-scaled or tree-node trajectories.
 - **Routine refactor fast path on perturbed bases, bounded DSE renewal, and zero-cost dual perturbation (`milp-simplex`):**
   - Enabled `Basis::health` routine refactors (`UpdateLimit`, `Amortised`, `FillGrowth`) with altered working costs to use `Recompute::check_routine`'s `O(nnz(B))` basic residual check (falling back to full `primal_residual` only if exceeded) rather than forcing full matrix residual scans on every perturbed routine refactor.
   - Bounded `Weights::renew` under `DSE_INIT_WORK_BUDGET` instead of running an unbounded synchronous `O(m)` BTRAN sweep when recalling steepest edge from Devex on large bases, keeping finite weights as `Provenance::Unweighed` for lazy per-pivot exact BTRAN refresh.
