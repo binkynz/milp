@@ -211,6 +211,13 @@ struct SubNode {
     basis: Option<basis::BasisState>,
 }
 
+/// Minimum down and up observations before a sub-MIP column skips strong-branching probes.
+const SUBMIP_SB_RELIABILITY_OBS: u32 = 4;
+/// Maximum consecutive non-improving strong-branching probes before lookahead stops.
+const SUBMIP_SB_LOOKAHEAD: usize = 4;
+/// Maximum unreliable candidates strong-branched at one sub-MIP node.
+const SUBMIP_SB_MAX_PROBES: usize = 8;
+
 struct SubPseudocosts {
     down_sum: Vec<f64>,
     down_cnt: Vec<u32>,
@@ -243,6 +250,12 @@ impl SubPseudocosts {
         if let Some(c) = cnts.get_mut(col) {
             *c = c.saturating_add(1);
         }
+    }
+
+    fn is_reliable(&self, col: usize, min_obs: u32) -> bool {
+        let down = self.down_cnt.get(col).copied().unwrap_or(0);
+        let up = self.up_cnt.get(col).copied().unwrap_or(0);
+        down >= min_obs && up >= min_obs
     }
 
     fn expected_degradation(
@@ -2619,6 +2632,30 @@ fn probe_submip_arm(
     }
 }
 
+fn update_best_sb(
+    best_sb: &mut Option<(f64, usize, f64)>,
+    prod_score: f64,
+    col: usize,
+    x_val: f64,
+) {
+    let take = best_sb.is_none_or(|(bs, bc, _)| {
+        prod_score.total_cmp(&bs).is_gt() || (prod_score.total_cmp(&bs).is_eq() && col < bc)
+    });
+    if take {
+        *best_sb = Some((prod_score, col, x_val));
+    }
+}
+
+fn sb_score_improved(best_probe_score: Option<f64>, prod_score: f64) -> bool {
+    best_probe_score.is_none_or(|prev| {
+        if prev == 0.0 {
+            prod_score > prev + 1e-15
+        } else {
+            prod_score > prev * (1.0 + 1e-6)
+        }
+    })
+}
+
 fn pick_submip_branch(
     ctx: &BranchPickContext<'_>,
     pcosts: &mut SubPseudocosts,
@@ -2733,6 +2770,30 @@ fn pick_submip_branch(
             .then_with(|| a.col.cmp(&b.col))
     });
 
+    // Score reliable candidates from observed pseudocosts; skip probing entirely when none are unreliable.
+    frame.record(clock::CounterFamily::Scan, ranked_len);
+    let mut has_unreliable = false;
+    let mut best_sb: Option<(f64, usize, f64)> = None;
+    for cand in &ranked {
+        if pcosts.is_reliable(cand.col, SUBMIP_SB_RELIABILITY_OBS) {
+            let prod_score = cand.d_down_prior.max(1e-3) * cand.d_up_prior.max(1e-3);
+            update_best_sb(&mut best_sb, prod_score, cand.col, cand.x_val);
+        } else {
+            has_unreliable = true;
+        }
+    }
+    if !has_unreliable && let Some((_, col, x_val)) = best_sb {
+        return (
+            BranchPickDecision::Branch {
+                col,
+                x_val,
+                prune_down: false,
+                prune_up: false,
+            },
+            0,
+        );
+    }
+
     let probe_req = ctx.lp_req.with_budget(ctx.lp_req.pivots, probe_work);
     let sb_sub_cap = ctx
         .sb_grant
@@ -2743,16 +2804,26 @@ fn pick_submip_branch(
     let hold = lp.hold();
     let mut sb_frame = frame.push_frame_sub_ticks(sb_sub_cap);
     let mut probe_solves = 0_u64;
+    let mut probes_done = 0_usize;
+    let mut fails = 0_usize;
+    let mut best_probe_score: Option<f64> = None;
     let mut best_forced: Option<(f64, usize, f64, bool, bool)> = None;
-    let mut best_sb: Option<(f64, usize, f64)> = None;
 
     for cand in &ranked {
-        if sb_frame.is_expired() || clock::CancelToken::any_cancelled(ctx.cancel) {
+        if pcosts.is_reliable(cand.col, SUBMIP_SB_RELIABILITY_OBS) {
+            continue;
+        }
+        if probes_done >= SUBMIP_SB_MAX_PROBES
+            || fails >= SUBMIP_SB_LOOKAHEAD
+            || sb_frame.is_expired()
+            || clock::CancelToken::any_cancelled(ctx.cancel)
+        {
             break;
         }
         let Some(col_spec) = ctx.sub_km.columns().get(cand.col) else {
             continue;
         };
+        probes_done = probes_done.saturating_add(1);
         let cbox = ctx.sub_trail.box_of(col_spec.id).unwrap_or(trail::ColBox {
             lower: col_spec.lower,
             upper: col_spec.upper,
@@ -2819,19 +2890,25 @@ fn pick_submip_branch(
             });
             if take {
                 best_forced = Some((surv_gain, cand.col, cand.x_val, down_infeas, up_infeas));
+                fails = 0;
+            } else {
+                fails = fails.saturating_add(1);
             }
             continue;
         }
 
+        let both_unsolved = down_gain.is_none() && up_gain.is_none();
         let dg = down_gain.unwrap_or(cand.d_down_prior).max(1e-3);
         let ug = up_gain.unwrap_or(cand.d_up_prior).max(1e-3);
         let prod_score = dg * ug;
-        let take = best_sb.is_none_or(|(bs, bc, _)| {
-            prod_score.total_cmp(&bs).is_gt()
-                || (prod_score.total_cmp(&bs).is_eq() && cand.col < bc)
-        });
-        if take {
-            best_sb = Some((prod_score, cand.col, cand.x_val));
+        update_best_sb(&mut best_sb, prod_score, cand.col, cand.x_val);
+        if both_unsolved {
+            fails = fails.saturating_add(1);
+        } else if sb_score_improved(best_probe_score, prod_score) {
+            best_probe_score = Some(prod_score);
+            fails = 0;
+        } else {
+            fails = fails.saturating_add(1);
         }
     }
 
@@ -4767,6 +4844,274 @@ mod tests {
         assert_eq!(
             super::compute_sub_lp_cutoff(&ckm, &cproj, &ckm, &spec, None),
             Some(14)
+        );
+    }
+
+    #[test]
+    fn submip_pseudocost_reliability_and_lookahead_probe_limits() {
+        // 1. SubPseudocosts::is_reliable requires min_obs on BOTH sides.
+        let mut pcosts = super::SubPseudocosts::new(2);
+        assert!(!pcosts.is_reliable(0, super::SUBMIP_SB_RELIABILITY_OBS));
+        assert!(!pcosts.is_reliable(99, super::SUBMIP_SB_RELIABILITY_OBS));
+        for _ in 0..5 {
+            pcosts.observe(0, domain::Side::Upper, 0.5, 2.0);
+        }
+        for _ in 0..3 {
+            pcosts.observe(0, domain::Side::Lower, 0.5, 2.0);
+        }
+        assert!(!pcosts.is_reliable(0, super::SUBMIP_SB_RELIABILITY_OBS));
+        pcosts.observe(0, domain::Side::Lower, 0.5, 2.0);
+        assert!(pcosts.is_reliable(0, super::SUBMIP_SB_RELIABILITY_OBS));
+
+        // 2. Scaling ladder of independent fractional pairs (x_k, z_k):
+        //    2*x_k + 2*z_k >= 1, x_k binary (cost 2), z_k continuous in [0, 1] (cost 10*(k+1)).
+        //    Root LP has x_k = 0.5, z_k = 0.0; branching x_k <= 0 yields gain 5*(k+1)-1,
+        //    branching x_k >= 1 yields gain 1.
+        for n in [6_usize, 10, 14] {
+            let mut b = problem::builder::Builder::new();
+            let mut xs = Vec::with_capacity(n);
+            let mut zs = Vec::with_capacity(n);
+            let mut obj_terms = Vec::with_capacity(n.saturating_mul(2));
+            let mut sub_obj = Vec::with_capacity(n.saturating_mul(2));
+            for k in 0..n {
+                let x = b.add_binary().expect("x");
+                let z = b.add_continuous(0_i64, 1_i64).expect("z");
+                let tag = u32::try_from(k).expect("tag");
+                b.add_linear(
+                    [(x, 2_i64), (z, 2_i64)],
+                    problem::scalar::LinearRange::ge(1_i64),
+                    problem::constraint::Origin::Model(problem::constraint::Tag::new(tag)),
+                )
+                .expect("pair");
+                let z_cost = 10_i64.saturating_mul(i64::try_from(k).expect("k") + 1);
+                obj_terms.push((x, 2_i64));
+                obj_terms.push((z, z_cost));
+                sub_obj.push(2.0_f64);
+                sub_obj.push(z_cost as f64);
+                xs.push(x);
+                zs.push(z);
+            }
+            b.add_level(
+                problem::objective::Sense::Minimize,
+                obj_terms,
+                0_i64,
+                problem::objective::HoldRule::Exact,
+            )
+            .expect("obj");
+            let prob = b.build().expect("prob");
+            let km = model::Model::from_problem(&prob).expect("km");
+            let lp_pol = policy::LpBridgePolicy::default();
+            let mut lp = super::open_sub_lp_session(&km, lp_pol)
+                .expect("lp ok")
+                .expect("lp session");
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+            let mut frame = clk.push_frame(clock::QuantizedCap::from_ticks(4_096));
+            let lp_req = crate::lp_bridge::session::LpRequest::from_policy(&lp_pol)
+                .with_bound_mode(policy::BoundEvalMode::SteeringOnly);
+            let root_out = lp.solve(lp_req, None, frame.clock_mut()).expect("solve ok");
+            let crate::lp_bridge::session::LpOutcome::Optimal {
+                objective_approx,
+                primal,
+                ..
+            } = root_out
+            else {
+                panic!("expected Optimal root LP");
+            };
+            let st =
+                crate::kernel::structure::Structure::extract_from_model(&km, frame.clock_mut());
+            let sub_trail = crate::kernel::trail::Trail::from_model(&km);
+            let wu = clock::DetClock::work_units_to_sub_ticks;
+            let mut reopt = super::ReoptCost::default();
+            reopt.observe_node_lp(wu(500), false, true);
+            let ctx = super::BranchPickContext {
+                sub_km: &km,
+                sub_st: &st,
+                sub_trail: &sub_trail,
+                primal: &primal,
+                sub_obj: &sub_obj,
+                parent_lb: objective_approx,
+                strong_branching: policy::Switch::On,
+                feasibility_first: false,
+                lp_req,
+                sb_grant: super::SbGrant {
+                    slice_cap_sub_ticks: None,
+                    frame_rem_sub_ticks: wu(10_000_000),
+                },
+                cancel: None,
+            };
+
+            // (a) Strictly improving unreliable candidates stop at max_probes = 8.
+            // Give each x_k 1 prior observation decreasing with k so ranked visits k = 0, 1, ...
+            let mut improving_pcosts = super::SubPseudocosts::new(km.columns().len());
+            for (k, x) in xs.iter().enumerate() {
+                let c = x.slot();
+                let seed_gain = ((n.saturating_sub(k)) as f64) * 100.0;
+                improving_pcosts.observe(c, domain::Side::Upper, 0.5, seed_gain);
+                improving_pcosts.observe(c, domain::Side::Lower, 0.5, 1.0);
+            }
+            let (dec_cap, solves_cap) = super::pick_submip_branch(
+                &ctx,
+                &mut improving_pcosts,
+                &mut reopt,
+                &mut lp,
+                &mut frame,
+            );
+            let expected_probes = n.min(super::SUBMIP_SB_MAX_PROBES);
+            assert_eq!(
+                solves_cap,
+                u64::try_from(expected_probes.saturating_mul(2)).expect("u64"),
+                "n={n}: max_probes must cap strong branching at 8 candidates"
+            );
+            let expected_best_col = xs
+                .get(expected_probes.saturating_sub(1))
+                .expect("best x")
+                .slot();
+            match dec_cap {
+                super::BranchPickDecision::Branch { col, .. } => {
+                    assert_eq!(col, expected_best_col);
+                }
+                other => panic!("expected Branch decision, got {other:?}"),
+            }
+
+            // (b) When all candidates are reliable, SB probing is skipped (0 solves) and the
+            //     highest pseudocost candidate is picked.
+            let mut all_rel_pcosts = super::SubPseudocosts::new(km.columns().len());
+            for (k, x) in xs.iter().enumerate() {
+                let c = x.slot();
+                let gain = ((k + 1) as f64) * 5.0;
+                for _ in 0..super::SUBMIP_SB_RELIABILITY_OBS {
+                    all_rel_pcosts.observe(c, domain::Side::Upper, 0.5, gain);
+                    all_rel_pcosts.observe(c, domain::Side::Lower, 0.5, gain);
+                }
+            }
+            let (dec_rel, solves_rel) = super::pick_submip_branch(
+                &ctx,
+                &mut all_rel_pcosts,
+                &mut reopt,
+                &mut lp,
+                &mut frame,
+            );
+            assert_eq!(
+                solves_rel, 0,
+                "n={n}: all-reliable pool must skip SB probing"
+            );
+            let last_x_col = xs.last().expect("last x").slot();
+            match dec_rel {
+                super::BranchPickDecision::Branch { col, .. } => {
+                    assert_eq!(col, last_x_col);
+                }
+                other => panic!("expected Branch decision, got {other:?}"),
+            }
+
+            // (c) Mixed reliable + unreliable: reliable column is not probed and wins when its
+            //     pseudocost exceeds probed unreliable candidates.
+            let mut mixed_pcosts = super::SubPseudocosts::new(km.columns().len());
+            let rel_x_col = xs.first().expect("first x").slot();
+            for _ in 0..super::SUBMIP_SB_RELIABILITY_OBS {
+                mixed_pcosts.observe(rel_x_col, domain::Side::Upper, 0.5, 1_000.0);
+                mixed_pcosts.observe(rel_x_col, domain::Side::Lower, 0.5, 1_000.0);
+            }
+            let (dec_mixed, solves_mixed) =
+                super::pick_submip_branch(&ctx, &mut mixed_pcosts, &mut reopt, &mut lp, &mut frame);
+            assert!(
+                solves_mixed > 0 && solves_mixed <= 16,
+                "n={n}: mixed pool must probe unreliable candidates up to cap, got {solves_mixed}"
+            );
+            assert_eq!(
+                mixed_pcosts.down_cnt.get(rel_x_col).copied(),
+                Some(super::SUBMIP_SB_RELIABILITY_OBS),
+                "reliable candidate must not receive extra SB probes"
+            );
+            match dec_mixed {
+                super::BranchPickDecision::Branch { col, .. } => {
+                    assert_eq!(col, rel_x_col);
+                }
+                other => panic!("expected reliable column to win, got {other:?}"),
+            }
+            let _ = frame.finish();
+        }
+
+        // 3. Lookahead stall limit (fails >= 4): equal-gain fractional pairs stop after
+        //    1 initial + 4 non-improving probes = 5 candidates (10 LP solves) on n = 10 pairs.
+        let n_pairs = 10_usize;
+        let mut lb = problem::builder::Builder::new();
+        let mut pair_obj = Vec::with_capacity(n_pairs.saturating_mul(2));
+        let mut pair_sub_obj = Vec::with_capacity(n_pairs.saturating_mul(2));
+        let mut pair_primal = Vec::with_capacity(n_pairs.saturating_mul(2));
+        for k in 0..n_pairs {
+            let x = lb.add_binary().expect("x");
+            let y = lb.add_binary().expect("y");
+            let tag = u32::try_from(k).expect("tag");
+            lb.add_linear(
+                [(x, 1_i64), (y, 1_i64)],
+                problem::scalar::LinearRange::ge(1_i64),
+                problem::constraint::Origin::Model(problem::constraint::Tag::new(tag)),
+            )
+            .expect("pair");
+            pair_obj.push((x, 1_i64));
+            pair_obj.push((y, 1_i64));
+            pair_sub_obj.push(1.0_f64);
+            pair_sub_obj.push(1.0_f64);
+            pair_primal.push(0.5_f64);
+            pair_primal.push(0.5_f64);
+        }
+        lb.add_level(
+            problem::objective::Sense::Minimize,
+            pair_obj,
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+        let lprob = lb.build().expect("lprob");
+        let lkm = model::Model::from_problem(&lprob).expect("lkm");
+        let lp_pol = policy::LpBridgePolicy::default();
+        let mut llp = super::open_sub_lp_session(&lkm, lp_pol)
+            .expect("lp ok")
+            .expect("lp session");
+        let mut clk =
+            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+        let mut frame = clk.push_frame(clock::QuantizedCap::from_ticks(4_096));
+        let lp_req = crate::lp_bridge::session::LpRequest::from_policy(&lp_pol)
+            .with_bound_mode(policy::BoundEvalMode::SteeringOnly);
+        let root_out = llp
+            .solve(lp_req, None, frame.clock_mut())
+            .expect("solve ok");
+        let crate::lp_bridge::session::LpOutcome::Optimal {
+            objective_approx, ..
+        } = root_out
+        else {
+            panic!("expected Optimal LP");
+        };
+        let lst = crate::kernel::structure::Structure::extract_from_model(&lkm, frame.clock_mut());
+        let ltrail = crate::kernel::trail::Trail::from_model(&lkm);
+        let wu = clock::DetClock::work_units_to_sub_ticks;
+        let mut reopt = super::ReoptCost::default();
+        reopt.observe_node_lp(wu(500), false, true);
+        let mut lpcosts = super::SubPseudocosts::new(lkm.columns().len());
+        let lctx = super::BranchPickContext {
+            sub_km: &lkm,
+            sub_st: &lst,
+            sub_trail: &ltrail,
+            primal: &pair_primal,
+            sub_obj: &pair_sub_obj,
+            parent_lb: objective_approx,
+            strong_branching: policy::Switch::On,
+            feasibility_first: false,
+            lp_req,
+            sb_grant: super::SbGrant {
+                slice_cap_sub_ticks: None,
+                frame_rem_sub_ticks: wu(10_000_000),
+            },
+            cancel: None,
+        };
+        let (_, stall_solves) =
+            super::pick_submip_branch(&lctx, &mut lpcosts, &mut reopt, &mut llp, &mut frame);
+        let _ = frame.finish();
+        assert_eq!(
+            stall_solves,
+            u64::try_from((1 + super::SUBMIP_SB_LOOKAHEAD).saturating_mul(2)).expect("u64"),
+            "lookahead must stop after 1 initial + 4 consecutive non-improving probes"
         );
     }
 }

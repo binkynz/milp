@@ -15,6 +15,8 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Changed
 
+- **Sub-MIP reliability-filtered strong branching and lookahead probe bounds (`milp-mip`):**
+  - Updated `heur::submip::pick_submip_branch` with `SubPseudocosts::is_reliable`, skipping redundant strong-branching probes on reliable variables while retaining their pseudocost scores, skipping probe setup entirely when all candidates are reliable, and bounding unreliable probing by consecutive non-improving lookahead stalls (`4`) and per-node probe count (`8`).
 - **Global-root scale-aware Gomory multiplier fallback (`milp-mip`):**
   - Added a global-root fallback pass in `cuts::gomory` that weights `B^{-1}` tableau multipliers by row infinity norm, scales up to 52-bit precision, and reduces integer multipliers by `gcd_u64` whenever raw truncation drops deeply scaled entries below the extended share, recovering cuts on mixed-scale constraints without altering well-scaled or tree-node trajectories.
 - **Routine refactor fast path on perturbed bases, bounded DSE renewal, and zero-cost dual perturbation (`milp-simplex`):**
