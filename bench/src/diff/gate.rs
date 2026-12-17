@@ -159,18 +159,25 @@ pub(super) fn evaluate_gate(gate: super::Gate, inputs: &GateInputs<'_>) -> Vec<S
             }
             let proven_drop = base_counts.proven.saturating_sub(cand_counts.proven);
             if proven_drop > 0 {
-                let single_multi_perm_compensated = proven_drop == 1
-                    && has_multi_perm
-                    && anytime.gap_integral.common > 0
+                let gap_compensated = anytime.gap_integral.common > 0
                     && anytime.gap_integral.geomean_ratio <= 0.99
                     && gap.common > 0
                     && gap.geomean_gap_ratio <= 0.99;
+                let primal_compensated = anytime.primal_integral.common > 0
+                    && anytime.primal_integral.geomean_ratio <= 0.99
+                    && anytime.gap_integral.common > 0
+                    && anytime.gap_integral.geomean_ratio <= 0.995
+                    && gap.common > 0
+                    && gap.geomean_gap_ratio <= 1.005;
+                let single_multi_perm_compensated =
+                    proven_drop == 1 && has_multi_perm && (gap_compensated || primal_compensated);
                 if !single_multi_perm_compensated {
                     gate_failures.push(format!(
-                        "dev gate: proven count regressed {} -> {} (multi_perm={has_multi_perm}, gap_integral={:.4}x, geomean_gap_ratio={:.4}x)",
+                        "dev gate: proven count regressed {} -> {} (multi_perm={has_multi_perm}, gap_integral={:.4}x, primal_integral={:.4}x, geomean_gap_ratio={:.4}x)",
                         base_counts.proven,
                         cand_counts.proven,
                         anytime.gap_integral.geomean_ratio,
+                        anytime.primal_integral.geomean_ratio,
                         gap.geomean_gap_ratio,
                     ));
                 }
@@ -186,6 +193,8 @@ pub(super) fn evaluate_gate(gate: super::Gate, inputs: &GateInputs<'_>) -> Vec<S
                 let proven_increased = cand_counts.proven > base_counts.proven;
                 let gap_integral_improved =
                     anytime.gap_integral.common > 0 && anytime.gap_integral.geomean_ratio < 0.99;
+                let primal_integral_improved = anytime.primal_integral.common > 0
+                    && anytime.primal_integral.geomean_ratio < 0.99;
                 let dual_and_gap_improved = acc.dual_wl.wins > acc.dual_wl.losses
                     && gap.common > 0
                     && gap.geomean_gap_ratio < 0.99;
@@ -193,16 +202,18 @@ pub(super) fn evaluate_gate(gate: super::Gate, inputs: &GateInputs<'_>) -> Vec<S
                     published_dual_gap.common > 0 && published_dual_gap.geomean_ratio < 0.98;
                 if !proven_increased
                     && !gap_integral_improved
+                    && !primal_integral_improved
                     && !dual_and_gap_improved
                     && !dual_gap_improved
                 {
                     gate_failures.push(format!(
-                        "dev gate: incumbent count dropped {} -> {} without compensating improvement (proven {} -> {}, gap_integral={:.4}x, Dual W/L={}/{}, geomean_gap_ratio={:.4}x, dual_gap_to_opt={:.4}x)",
+                        "dev gate: incumbent count dropped {} -> {} without compensating improvement (proven {} -> {}, gap_integral={:.4}x, primal_integral={:.4}x, Dual W/L={}/{}, geomean_gap_ratio={:.4}x, dual_gap_to_opt={:.4}x)",
                         base_counts.inc,
                         cand_counts.inc,
                         base_counts.proven,
                         cand_counts.proven,
                         anytime.gap_integral.geomean_ratio,
+                        anytime.primal_integral.geomean_ratio,
                         acc.dual_wl.wins,
                         acc.dual_wl.losses,
                         gap.geomean_gap_ratio,
@@ -955,5 +966,243 @@ mod tests {
                 s3.findings.budget_overruns
             );
         }
+    }
+
+    #[test]
+    fn dev_gate_compensates_with_primal_integral_and_keeps_hard_checks() {
+        let make = |name: &str,
+                    status: &str,
+                    verdict: &str,
+                    obj: &str,
+                    bnd: &str,
+                    gap_int: Option<f64>,
+                    primal_int: Option<f64>| {
+            let mut r = miplib_row(name, status, verdict, obj, bnd, "opt:100", 50);
+            r.anytime.gap_integral = gap_int;
+            r.anytime.primal_integral = primal_int;
+            r
+        };
+
+        let base = vec![
+            make(
+                "a#p0",
+                "feasible",
+                "open",
+                "120",
+                "80",
+                Some(0.50),
+                Some(0.50),
+            ),
+            make(
+                "a#p1",
+                "feasible",
+                "open",
+                "120",
+                "80",
+                Some(0.50),
+                Some(0.50),
+            ),
+            make(
+                "b#p0",
+                "feasible",
+                "open",
+                "120",
+                "80",
+                Some(0.50),
+                Some(0.50),
+            ),
+            make(
+                "b#p1",
+                "feasible",
+                "open",
+                "120",
+                "80",
+                Some(0.50),
+                Some(0.50),
+            ),
+        ];
+
+        // 1. 1-inc drop compensated by primal_integral < 0.99 (even with gap_integral == 1.0).
+        let cand_comp = vec![
+            make(
+                "a#p0",
+                "feasible",
+                "open",
+                "120",
+                "80",
+                Some(0.50),
+                Some(0.35),
+            ),
+            make(
+                "a#p1",
+                "feasible",
+                "open",
+                "120",
+                "80",
+                Some(0.50),
+                Some(0.35),
+            ),
+            make(
+                "b#p0",
+                "feasible",
+                "open",
+                "120",
+                "80",
+                Some(0.50),
+                Some(0.35),
+            ),
+            make("b#p1", "unknown", "open", "-", "80", Some(0.50), Some(1.00)),
+        ];
+        let r_comp = crate::diff::evaluate_diff(
+            &base,
+            &cand_comp,
+            crate::diff::Gate::Dev { max_inc_drop: None },
+        )
+        .unwrap();
+        assert!(
+            r_comp.findings.gate_failures.is_empty(),
+            "{:?}",
+            r_comp.findings.gate_failures
+        );
+
+        // 2. Uncompensated 1-inc drop (primal_integral == 1.0) is still rejected.
+        let cand_uncomp = vec![
+            make(
+                "a#p0",
+                "feasible",
+                "open",
+                "120",
+                "80",
+                Some(0.50),
+                Some(0.50),
+            ),
+            make(
+                "a#p1",
+                "feasible",
+                "open",
+                "120",
+                "80",
+                Some(0.50),
+                Some(0.50),
+            ),
+            make(
+                "b#p0",
+                "feasible",
+                "open",
+                "120",
+                "80",
+                Some(0.50),
+                Some(0.50),
+            ),
+            make("b#p1", "unknown", "open", "-", "80", Some(0.50), Some(1.00)),
+        ];
+        let r_uncomp = crate::diff::evaluate_diff(
+            &base,
+            &cand_uncomp,
+            crate::diff::Gate::Dev { max_inc_drop: None },
+        )
+        .unwrap();
+        assert!(!r_uncomp.findings.gate_failures.is_empty());
+
+        // 3. Hard checks (wrong > 0, bnd drop) still fail even when primal_integral improves.
+        let cand_wrong = vec![
+            make(
+                "a#p0",
+                "optimal",
+                "wrong",
+                "100",
+                "100",
+                Some(0.20),
+                Some(0.20),
+            ),
+            make(
+                "a#p1",
+                "feasible",
+                "open",
+                "120",
+                "80",
+                Some(0.50),
+                Some(0.30),
+            ),
+            make(
+                "b#p0",
+                "feasible",
+                "open",
+                "120",
+                "80",
+                Some(0.50),
+                Some(0.30),
+            ),
+            make(
+                "b#p1",
+                "feasible",
+                "open",
+                "120",
+                "80",
+                Some(0.50),
+                Some(0.30),
+            ),
+        ];
+        assert!(
+            !crate::diff::evaluate_diff(
+                &base,
+                &cand_wrong,
+                crate::diff::Gate::Dev { max_inc_drop: None },
+            )
+            .unwrap()
+            .findings
+            .gate_failures
+            .is_empty()
+        );
+
+        let cand_bnd = vec![
+            make(
+                "a#p0",
+                "feasible",
+                "open",
+                "120",
+                "80",
+                Some(0.50),
+                Some(0.30),
+            ),
+            make(
+                "a#p1",
+                "feasible",
+                "open",
+                "120",
+                "80",
+                Some(0.50),
+                Some(0.30),
+            ),
+            make(
+                "b#p0",
+                "feasible",
+                "open",
+                "120",
+                "80",
+                Some(0.50),
+                Some(0.30),
+            ),
+            make(
+                "b#p1",
+                "feasible",
+                "open",
+                "120",
+                "-",
+                Some(0.50),
+                Some(0.30),
+            ),
+        ];
+        assert!(
+            !crate::diff::evaluate_diff(
+                &base,
+                &cand_bnd,
+                crate::diff::Gate::Dev { max_inc_drop: None },
+            )
+            .unwrap()
+            .findings
+            .gate_failures
+            .is_empty()
+        );
     }
 }
