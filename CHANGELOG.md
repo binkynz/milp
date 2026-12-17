@@ -15,6 +15,8 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Changed
 
+- **Failure-gated single-variable complementation rescue in Strong-CG separation (`milp-mip`):**
+  - Added a budget-bounded single-variable complementation rescue pass in `cuts::strong_cg::separate_pure_row` using an O(1) `has_valid_remainder` pre-check whenever uncomplemented divisors yield no cut, seeding multi-variable complementation without altering uncomplemented-success `DetClock` trajectories.
 - **Variable lower bound substitution in Gomory tableau cuts (`milp-mip`):**
   - Parameterized `cuts::gomory_tableau::find_vub_substitution` and `cuts::gomory::derive_gmi_cut_from_multipliers` over `VarBoundKind::{Vub, Vlb}` so continuous tableau columns without tighter box or VUB slacks substitute against `DerivedVubIndex` VLBs (`s_vlb >= 0`) with exact row/binary proof premises.
 - **Zero-allocation 1-UIP conflict resolution and in-place disjunction normalization (`milp-mip`):**

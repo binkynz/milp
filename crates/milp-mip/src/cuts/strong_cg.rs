@@ -240,6 +240,28 @@ impl PureRow {
         })
     }
 
+    fn step_ops(&self) -> u64 {
+        u64::try_from(self.integers.len().div_ceil(4).max(1)).unwrap_or(1)
+    }
+
+    fn shifted_upper(&self) -> Option<i128> {
+        let mut upper = self.upper;
+        for v in &self.integers {
+            let (_, constant) = v.shift.apply(v.coeff)?;
+            upper = upper.checked_sub(constant)?;
+        }
+        Some(upper)
+    }
+
+    fn shifted_upper_complemented(base_shifted_upper: i128, cand: &PureIntVar) -> Option<i128> {
+        let (_, old_const) = cand.shift.apply(cand.coeff)?;
+        let flipped_var = (*cand).complemented()?;
+        let (_, new_const) = flipped_var.shift.apply(flipped_var.coeff)?;
+        base_shifted_upper
+            .checked_add(old_const)?
+            .checked_sub(new_const)
+    }
+
     fn complemented(&self, target: column::Id) -> Option<Self> {
         let mut changed = false;
         let integers = self
@@ -284,22 +306,12 @@ impl PureRow {
             shifted.push((v, s_coeff));
         }
 
-        let remainder = upper.rem_euclid(divisor);
-        if remainder <= 0 {
-            return None;
-        }
-        let keep = divisor.checked_sub(remainder)?;
-        if remainder.checked_mul(REMAINDER_DENOM)? < divisor
-            || keep.checked_mul(REMAINDER_DENOM)? < divisor
-        {
-            return None;
-        }
-        let quotient = upper.div_euclid(divisor);
-        let k = divisor.checked_sub(1)?.checked_div(remainder)?;
-        if k < 2 {
-            return None;
-        }
-        let scale = k.checked_add(1)?;
+        let params = strengthen_remainder_params(upper, divisor)?;
+        let remainder = params.remainder;
+        let keep = params.keep;
+        let quotient = params.quotient;
+        let k = params.k;
+        let scale = params.scale;
 
         let vipr = env.is_certified_vipr();
         let eff_scale = if vipr { 1 } else { scale };
@@ -619,6 +631,110 @@ pub fn separate(
     }
 }
 
+struct RemainderParams {
+    remainder: i128,
+    keep: i128,
+    quotient: i128,
+    k: i128,
+    scale: i128,
+}
+
+fn strengthen_remainder_params(upper: i128, divisor: i128) -> Option<RemainderParams> {
+    if divisor <= 1 {
+        return None;
+    }
+    let remainder = upper.rem_euclid(divisor);
+    if remainder <= 0 {
+        return None;
+    }
+    let keep = divisor.checked_sub(remainder)?;
+    if remainder.checked_mul(REMAINDER_DENOM)? < divisor
+        || keep.checked_mul(REMAINDER_DENOM)? < divisor
+    {
+        return None;
+    }
+    let quotient = upper.div_euclid(divisor);
+    let k = divisor.checked_sub(1)?.checked_div(remainder)?;
+    if k < 2 {
+        return None;
+    }
+    let scale = k.checked_add(1)?;
+    Some(RemainderParams {
+        remainder,
+        keep,
+        quotient,
+        k,
+        scale,
+    })
+}
+
+fn has_valid_remainder(upper: i128, divisor: i128) -> bool {
+    strengthen_remainder_params(upper, divisor).is_some()
+}
+
+struct RescueSeed {
+    row: PureRow,
+    complemented_col: column::Id,
+    divisor: i128,
+    cut: cut::Cut,
+    efficacy: f64,
+}
+
+fn rescue_single_complement(
+    env: &separate::SeparationEnv<'_>,
+    bases: &[separate::BaseInequality],
+    row: &PureRow,
+    comp_cands: &[&PureIntVar],
+    divisors: &[i128],
+    work: &mut u64,
+) -> Option<RescueSeed> {
+    let base_shifted_upper = row.shifted_upper()?;
+    let step_ops = row.step_ops();
+    for &cand in comp_cands {
+        if env.is_cancelled() || *work >= env.control.budget {
+            break;
+        }
+        let Some(flipped_upper) = PureRow::shifted_upper_complemented(base_shifted_upper, cand)
+        else {
+            continue;
+        };
+        let mut flipped_row: Option<PureRow> = None;
+        for &d in divisors {
+            if env.is_cancelled() || *work >= env.control.budget {
+                break;
+            }
+            *work = work.saturating_add(1);
+            if !has_valid_remainder(flipped_upper, d) {
+                continue;
+            }
+            if env.is_cancelled() || *work >= env.control.budget {
+                break;
+            }
+            *work = work.saturating_add(step_ops);
+            let flipped = match flipped_row.as_ref() {
+                Some(r) => r,
+                None => {
+                    let Some(r) = row.complemented(cand.col) else {
+                        break;
+                    };
+                    flipped_row.insert(r)
+                }
+            };
+            if let Some(cand_cut) = flipped.strengthen(env, bases, d) {
+                let eff = cand_cut.efficacy(env.relaxation.point);
+                return Some(RescueSeed {
+                    row: flipped.clone(),
+                    complemented_col: cand.col,
+                    divisor: d,
+                    cut: cand_cut,
+                    efficacy: eff,
+                });
+            }
+        }
+    }
+    None
+}
+
 fn separate_pure_row(
     env: &separate::SeparationEnv<'_>,
     bases: &[separate::BaseInequality],
@@ -627,10 +743,13 @@ fn separate_pure_row(
 ) -> Option<cut::Cut> {
     let min_eff = env.control.settings.strong_cg.min_efficacy.approximate();
     let divisors = prioritize_divisors(row);
-    let step_ops = u64::try_from(row.integers.len().div_ceil(4).max(1)).unwrap_or(1);
+    if divisors.is_empty() {
+        return None;
+    }
+    let step_ops = row.step_ops();
 
     let mut best: Option<(i128, cut::Cut, f64)> = None;
-    for d in divisors {
+    for &d in &divisors {
         if env.is_cancelled() || *work >= env.control.budget {
             break;
         }
@@ -646,7 +765,9 @@ fn separate_pure_row(
             }
         }
     }
-    let (best_divisor, mut best_cut, mut best_eff) = best?;
+    if best.is_none() && (env.is_cancelled() || *work >= env.control.budget) {
+        return None;
+    }
 
     let mut comp_cands: Vec<&PureIntVar> = row
         .integers
@@ -660,8 +781,24 @@ fn separate_pure_row(
             .then_with(|| l.col.cmp(&r.col))
     });
 
-    let mut current = row.clone();
+    let (best_divisor, mut best_cut, mut best_eff, mut current, rescue_col) = match best {
+        Some((d, cut_obj, eff)) => (d, cut_obj, eff, row.clone(), None),
+        None => {
+            let seed = rescue_single_complement(env, bases, row, &comp_cands, &divisors, work)?;
+            (
+                seed.divisor,
+                seed.cut,
+                seed.efficacy,
+                seed.row,
+                Some(seed.complemented_col),
+            )
+        }
+    };
+
     for cand in comp_cands {
+        if rescue_col == Some(cand.col) {
+            continue;
+        }
         if env.is_cancelled() || *work >= env.control.budget {
             break;
         }
@@ -1112,5 +1249,102 @@ mod tests {
             !res_dyn.cuts.is_empty(),
             "strong_cg.max_dynamism = 2_000_000 must not be clamped to 1_000_000"
         );
+    }
+
+    #[test]
+    fn strong_cg_complement_rescue_recovers_cut_across_dimension_ladder() {
+        let stores = structure::Structure::new();
+        for n_z in 1_usize..=4 {
+            let mut pb = builder::Builder::new();
+            let mut zs = Vec::with_capacity(n_z);
+            for _ in 0..n_z {
+                zs.push(pb.add_integer(0, 2).unwrap());
+            }
+            let w = pb.add_binary().unwrap();
+            let mut terms: Vec<_> = zs.iter().map(|&z| (z, 3_i64)).collect();
+            terms.push((w, 7));
+            pb.add_linear_domain(
+                terms,
+                domain::Range::AtMost(7),
+                constraint::Origin::Model(constraint::Tag::new(0)),
+            )
+            .unwrap();
+            let first_z = *zs.first().unwrap();
+            let lvl = pb
+                .add_level(
+                    objective::Sense::Minimize,
+                    [(first_z, 1)],
+                    0_i64,
+                    objective::HoldRule::exact(),
+                )
+                .unwrap();
+            let prob = pb.build().unwrap();
+            let col_sides = exact::read_col_bound_sides(&prob);
+            let row_sides = exact::read_row_bound_sides(&prob);
+            let bases = separate::collect_base_inequalities(&prob, &row_sides, prob.validity());
+
+            let z_val = 0.91_f64 / (n_z as f64);
+            let mut point = vec![z_val; n_z];
+            point.push(0.61_f64);
+
+            let env = separate::SeparationEnv::new(
+                separate::ModelContext::new(&prob, &stores),
+                separate::RelaxationState::new(&col_sides, &row_sides, &point),
+                separate::SeparationScope::root(prob.validity(), lvl),
+            );
+            let pure = super::PureRow::from_base(&env, bases.first().unwrap()).unwrap();
+            let uncomp_upper = pure.shifted_upper().unwrap();
+            assert_eq!(uncomp_upper, 0);
+            for d in super::prioritize_divisors(&pure) {
+                assert!(!super::has_valid_remainder(uncomp_upper, d));
+                assert!(pure.strengthen(&env, &bases, d).is_none());
+            }
+
+            let res = strong_cg::separate(&env, &bases);
+            assert!(
+                !res.cuts.is_empty(),
+                "complement rescue must recover cut for n_z={n_z}"
+            );
+            for c in &res.cuts {
+                assert!(c.efficacy(&point) > 0.01);
+                let comb = c.proof().as_combined().expect("combined proof");
+                assert!(
+                    comb.columns.iter().any(|(p, _)| {
+                        p.column == w && p.side == domain::Side::Lower && p.value == 0
+                    }),
+                    "expected complemented Lower(0) premise on w: {:?}",
+                    comb.columns
+                );
+                // Verify exact validity over integer grid in [0..=2]^n_z x {0, 1}.
+                let total_z_states = 3_usize.pow(u32::try_from(n_z).unwrap());
+                for mask in 0..total_z_states {
+                    let mut rem = mask;
+                    let mut z_sum = 0_i128;
+                    let mut pt = Vec::with_capacity(n_z + 1);
+                    for _ in 0..n_z {
+                        let v = i128::try_from(rem % 3).unwrap();
+                        rem /= 3;
+                        z_sum += v;
+                        pt.push(v);
+                    }
+                    for vw in [0_i128, 1] {
+                        if 3 * z_sum + 7 * vw <= 7 {
+                            let mut full = pt.clone();
+                            full.push(vw);
+                            assert!(c.satisfies_exact(&full), "cut violated feasible {full:?}");
+                        }
+                    }
+                }
+            }
+
+            // Tight DetClock budget stops rescue cleanly without exceeding budget + step_ops.
+            let tight_env = env.with_control(separate::PassControl::new(
+                crate::cuts::settings::CutSettings::default(),
+                1,
+                None,
+            ));
+            let tight_res = strong_cg::separate(&tight_env, &bases);
+            assert!(tight_res.cuts.is_empty());
+        }
     }
 }
