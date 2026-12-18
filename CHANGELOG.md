@@ -15,6 +15,8 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Changed
 
+- **Prefix packing/partitioning & `S_2` orbitopes and sound dynamic orbital isolation (`milp-mip`):**
+  - Partitioned orbitope rows into `[part_rows..., pack_rows..., other_rows...]` (`staircase_rows`, `partitioning_rows`) with negated unit-row (`coeff == -1`) packing/partitioning extraction and multi-row `S_2` (`k == 2`) alignment in `symmetry::orbitope` and `symmetry::orbitope_fix`, and isolated `symmetry::propagate::propagate_orbital_group` from orbitope-covered generators while checking non-branch-path `bounds[src] == bounds[dst]` and recording orbit-fixed members in `stabilized_set`.
 - **Complemented `AtLeast` linear and cardinality covering groups (`milp-mip`):**
   - Extended `presolve::cover::extract_covering_groups` to complement `CardinalitySense::AtLeast` constraints into `GroupSense::AtMost` switch budgets (`sum (1 - x_i) <= n - eff_rhs`) and refactored `extract_linear_covering_group` around a shared `extract_linear_covering_side` polarity helper falling back from `Upper` to `Lower` bounds (including ranged rows with loose upper and tight lower bounds).
 - **Ordered knapsack cover lifting (`N \ C \ F0 \ F1 -> F1 -> F0`) and distinct plain + GUB cut emission (`milp-mip`):**

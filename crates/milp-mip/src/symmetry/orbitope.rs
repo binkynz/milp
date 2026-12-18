@@ -12,8 +12,8 @@
 //! - Volker Kaibel, Matthias Peinhardt, and Marc E. Pfetsch (2011). Orbitopal fixing.
 //!   Discrete Optimization 8(4):595-610.
 
-use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 
 use milp_core::{clock, problem};
 
@@ -40,6 +40,10 @@ pub struct OrbitopalSpec {
     pub rows: usize,
     /// Number of columns `k >= 2` permuted by `S_k`.
     pub cols: usize,
+    /// Number of leading rows in `matrix` forming a packing/partitioning staircase prefix (`<= rows`).
+    pub staircase_rows: usize,
+    /// Number of leading rows in `matrix` with exact partitioning (`== 1`) row sums (`<= staircase_rows`).
+    pub partitioning_rows: usize,
     /// Orbitope constraint classification.
     pub kind: OrbitopeKind,
 }
@@ -56,7 +60,7 @@ pub fn extract_orbitopes(
     }
 
     let binary_flags = binary_column_flags(problem);
-    let (packing_sets, partitioning_sets) = extract_row_packings(problem, &binary_flags);
+    let (packing_sets, partitioning_sets) = extract_row_packings(problem, &binary_flags, clock);
 
     let components = split_generator_components(generators);
     let mut specs = Vec::new();
@@ -98,14 +102,19 @@ fn binary_column_flags(problem: &problem::Problem) -> Vec<bool> {
 fn extract_row_packings(
     problem: &problem::Problem,
     binary_flags: &[bool],
-) -> (Vec<Vec<u32>>, Vec<Vec<u32>>) {
-    let mut packing = Vec::new();
-    let mut partitioning = Vec::new();
+    clock: &mut clock::DetClock,
+) -> (BTreeSet<Vec<u32>>, BTreeSet<Vec<u32>>) {
+    let mut packing = BTreeSet::new();
+    let mut partitioning = BTreeSet::new();
+    let mut scan_ops = 0_u64;
 
     for (_, con) in problem.constraints().iter() {
+        scan_ops = scan_ops.saturating_add(1);
         match con.kind() {
             problem::constraint::ConstraintKind::Cardinality(card) => {
                 if card.rhs() == 1 {
+                    scan_ops =
+                        scan_ops.saturating_add(u64::try_from(card.columns().len()).unwrap_or(0));
                     let cols: Vec<u32> = card
                         .columns()
                         .iter()
@@ -117,10 +126,10 @@ fn extract_row_packings(
                         sorted.sort_unstable();
                         match card.sense() {
                             problem::constraint::CardinalitySense::AtMost => {
-                                packing.push(sorted);
+                                packing.insert(sorted);
                             }
                             problem::constraint::CardinalitySense::Equal => {
-                                partitioning.push(sorted);
+                                partitioning.insert(sorted);
                             }
                             problem::constraint::CardinalitySense::AtLeast => {}
                         }
@@ -129,11 +138,17 @@ fn extract_row_packings(
             }
             problem::constraint::ConstraintKind::Linear(row) => {
                 let (lo, hi) = row.range().bounds();
+                scan_ops = scan_ops.saturating_add(u64::try_from(row.terms().len()).unwrap_or(0));
                 let all_unit_pos = !row.terms().is_empty()
                     && row.terms().iter().all(|&(col, coeff)| {
                         coeff == 1 && binary_flags.get(col.slot()).copied().unwrap_or(false)
                     });
-                if !all_unit_pos {
+                let all_unit_neg = !all_unit_pos
+                    && !row.terms().is_empty()
+                    && row.terms().iter().all(|&(col, coeff)| {
+                        coeff == -1 && binary_flags.get(col.slot()).copied().unwrap_or(false)
+                    });
+                if !all_unit_pos && !all_unit_neg {
                     continue;
                 }
                 let mut cols: Vec<u32> = row
@@ -145,15 +160,32 @@ fn extract_row_packings(
                 if cols.len() < 2 {
                     continue;
                 }
-                match (lo, hi) {
-                    (Some(1), Some(1)) => partitioning.push(cols),
-                    (None | Some(0), Some(1)) => packing.push(cols),
-                    _ => {}
+                if all_unit_pos {
+                    match (lo, hi) {
+                        (Some(1), Some(1)) => {
+                            partitioning.insert(cols);
+                        }
+                        (lo_b, Some(1)) if lo_b.is_none_or(|l| l <= 0) => {
+                            packing.insert(cols);
+                        }
+                        _ => {}
+                    }
+                } else {
+                    match (lo, hi) {
+                        (Some(-1), Some(-1)) => {
+                            partitioning.insert(cols);
+                        }
+                        (Some(-1), hi_b) if hi_b.is_none_or(|h| h >= 0) => {
+                            packing.insert(cols);
+                        }
+                        _ => {}
+                    }
                 }
             }
             problem::constraint::ConstraintKind::Indicator(_) | _ => {}
         }
     }
+    clock.record(clock::CounterFamily::Detection, scan_ops);
 
     (packing, partitioning)
 }
@@ -227,8 +259,8 @@ fn uf_union(parent: &mut [usize], a: usize, b: usize) {
 fn try_extract_component_orbitope(
     comp_gens: &[verify::Permutation],
     binary_flags: &[bool],
-    packing_sets: &[Vec<u32>],
-    partitioning_sets: &[Vec<u32>],
+    packing_sets: &BTreeSet<Vec<u32>>,
+    partitioning_sets: &BTreeSet<Vec<u32>>,
 ) -> Option<OrbitopalSpec> {
     if comp_gens.is_empty() {
         return None;
@@ -283,13 +315,16 @@ fn try_extract_component_orbitope(
     // Align rows `r = 0..m-1` onto the column ordering of row `0` via orbit action of generators:
     // verify an adjacent/pairwise transposition generator group induces consistent bijections on every row.
     let aligned = align_matrix_by_transpositions(comp_gens, &orbits)?;
-    let kind = classify_orbitope_kind(&aligned, packing_sets, partitioning_sets);
+    let reordered = classify_and_reorder_matrix(aligned, packing_sets, partitioning_sets);
+    let rows = reordered.matrix.len();
 
     Some(OrbitopalSpec {
-        rows: aligned.len(),
+        matrix: reordered.matrix,
+        rows,
         cols: k,
-        matrix: aligned,
-        kind,
+        staircase_rows: reordered.staircase_rows,
+        partitioning_rows: reordered.partitioning_rows,
+        kind: reordered.kind,
     })
 }
 
@@ -300,6 +335,7 @@ fn align_matrix_by_transpositions(
     let row0 = orbits.first()?;
     let k = row0.len();
     let anchor = *row0.first()?;
+    let stab_gens = subgroup_stabilizing(comp_gens, anchor);
     let mut matrix = Vec::with_capacity(orbits.len());
     matrix.push(row0.clone());
 
@@ -307,14 +343,14 @@ fn align_matrix_by_transpositions(
         let mut aligned_row = vec![u32::MAX; k];
         let mut col0_to_row: BTreeMap<u32, u32> = BTreeMap::new();
 
-        let stab_gens = subgroup_stabilizing(comp_gens, anchor);
         let mut candidates = Vec::new();
         for &cand in row {
             if stab_gens.iter().all(|g| g.image_of(cand) == cand) {
                 candidates.push(cand);
             }
         }
-        if candidates.len() != 1 {
+        let allow_s2_pair = k == 2 && stab_gens.is_empty() && candidates.len() == 2;
+        if candidates.len() != 1 && !allow_s2_pair {
             return None;
         }
         let anchor_r = *candidates.first()?;
@@ -350,6 +386,11 @@ fn align_matrix_by_transpositions(
             }
         }
         if aligned_row.contains(&u32::MAX) {
+            return None;
+        }
+        let mut sorted_aligned = aligned_row.clone();
+        sorted_aligned.sort_unstable();
+        if sorted_aligned != *row {
             return None;
         }
         matrix.push(aligned_row);
@@ -481,36 +522,53 @@ fn verify_full_symmetric_action(gens: &[verify::Permutation], row0: &[u32]) -> b
     adj_swaps_seen.into_iter().all(|f| f)
 }
 
-fn classify_orbitope_kind(
-    matrix: &[Vec<u32>],
-    packing_sets: &[Vec<u32>],
-    partitioning_sets: &[Vec<u32>],
-) -> OrbitopeKind {
-    if matrix.is_empty() {
-        return OrbitopeKind::Full;
-    }
-    let mut all_partitioning = true;
-    let mut all_packing = true;
+struct ReorderedOrbitope {
+    matrix: Vec<Vec<u32>>,
+    kind: OrbitopeKind,
+    staircase_rows: usize,
+    partitioning_rows: usize,
+}
+
+fn classify_and_reorder_matrix(
+    matrix: Vec<Vec<u32>>,
+    packing_sets: &BTreeSet<Vec<u32>>,
+    partitioning_sets: &BTreeSet<Vec<u32>>,
+) -> ReorderedOrbitope {
+    let mut part_rows = Vec::new();
+    let mut pack_rows = Vec::new();
+    let mut other_rows = Vec::new();
 
     for row in matrix {
         let mut sorted = row.clone();
         sorted.sort_unstable();
-        let is_part = partitioning_sets.iter().any(|p| p == &sorted);
-        let is_pack = is_part || packing_sets.iter().any(|p| p == &sorted);
-        if !is_part {
-            all_partitioning = false;
-        }
-        if !is_pack {
-            all_packing = false;
-            break;
+        if partitioning_sets.contains(&sorted) {
+            part_rows.push(row);
+        } else if packing_sets.contains(&sorted) {
+            pack_rows.push(row);
+        } else {
+            other_rows.push(row);
         }
     }
 
-    if all_partitioning {
+    let partitioning_rows = part_rows.len();
+    let staircase_rows = partitioning_rows.saturating_add(pack_rows.len());
+    let kind = if pack_rows.is_empty() && other_rows.is_empty() && partitioning_rows > 0 {
         OrbitopeKind::Partitioning
-    } else if all_packing {
+    } else if other_rows.is_empty() && staircase_rows > 0 {
         OrbitopeKind::Packing
     } else {
         OrbitopeKind::Full
+    };
+
+    let mut reordered = Vec::with_capacity(staircase_rows.saturating_add(other_rows.len()));
+    reordered.extend(part_rows);
+    reordered.extend(pack_rows);
+    reordered.extend(other_rows);
+
+    ReorderedOrbitope {
+        matrix: reordered,
+        kind,
+        staircase_rows,
+        partitioning_rows,
     }
 }

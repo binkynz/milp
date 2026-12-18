@@ -8,12 +8,16 @@ pub(super) fn propagate_packing_staircase(
     fixings: &mut Vec<propagate::SymmetryFixing>,
     changed: &mut bool,
 ) -> bool {
-    let m = spec.rows;
+    let m = spec.staircase_rows.min(spec.rows).min(spec.matrix.len());
+    if m == 0 {
+        return true;
+    }
     let k = spec.cols;
     let is_partitioning = matches!(spec.kind, orbitope::OrbitopeKind::Partitioning);
 
     // 1. Row-level packing (`<= 1`) and partitioning (`== 1`) propagation.
-    for row in &spec.matrix {
+    for (r_idx, row) in spec.matrix.iter().take(m).enumerate() {
+        let row_is_partitioning = is_partitioning || r_idx < spec.partitioning_rows;
         let mut fixed_ones = 0_usize;
         let mut free_col: Option<u32> = None;
         let mut cand_count = 0_usize;
@@ -32,7 +36,7 @@ pub(super) fn propagate_packing_staircase(
                 free_col = Some(col);
             }
         }
-        if fixed_ones > 1 || (is_partitioning && cand_count == 0) {
+        if fixed_ones > 1 || (row_is_partitioning && cand_count == 0) {
             return false;
         }
         if fixed_ones == 1 {
@@ -53,7 +57,7 @@ pub(super) fn propagate_packing_staircase(
                     return false;
                 }
             }
-        } else if is_partitioning
+        } else if row_is_partitioning
             && cand_count == 1
             && let Some(c) = free_col
             && !propagate::fix_bound(
@@ -98,7 +102,7 @@ pub(super) fn propagate_packing_staircase(
         prev_min_row = found;
     }
 
-    for (r, row) in spec.matrix.iter().enumerate() {
+    for (r, row) in spec.matrix.iter().take(m).enumerate() {
         for (c, &col) in row.iter().enumerate() {
             let allowed_from = if c == 0 {
                 0_usize
@@ -137,11 +141,9 @@ pub(super) fn propagate_packing_staircase(
         }) else {
             continue;
         };
-        let min_prev = earliest
-            .get(c.saturating_sub(1))
-            .copied()
-            .flatten()
-            .unwrap_or(0);
+        let Some(min_prev) = earliest.get(c.saturating_sub(1)).copied().flatten() else {
+            return false;
+        };
         if min_prev >= first_c_one {
             return false;
         }

@@ -193,6 +193,8 @@ pub struct SymmetryPropagator {
     pub structure: factors::SymmetryStructure,
     /// Columns appearing in any symmetry structure (for fast node-level skip when untouched).
     active_cols: BTreeSet<problem::column::Id>,
+    /// Per-generator mask indicating generators covered by extracted orbitopes.
+    orbitope_gen_covered: Vec<bool>,
     /// Exponential zero-yield backoff state for dynamic orbital traversal.
     pub backoff: SymmetryBackoff,
 }
@@ -215,6 +217,26 @@ impl SymmetryPropagator {
                 }
             }
         }
+        let orbitope_gen_covered = if let Some(group) = &structure.orbital_group {
+            let mut scan_ops = 0_u64;
+            let covered: Vec<bool> = group
+                .generators
+                .iter()
+                .map(|perm| {
+                    scan_ops = scan_ops
+                        .saturating_add(u64::try_from(perm.support.len()).unwrap_or(u64::MAX));
+                    !perm.support.is_empty()
+                        && perm
+                            .support
+                            .iter()
+                            .all(|&(c, _)| active_cols.contains(&problem::column::Id::new(c)))
+                })
+                .collect();
+            clock.record(clock::CounterFamily::Detection, scan_ops);
+            covered
+        } else {
+            Vec::new()
+        };
         for lex in &structure.lex_factors {
             for &slot in &lex.omega {
                 active_cols.insert(problem::column::Id::new(slot));
@@ -231,6 +253,7 @@ impl SymmetryPropagator {
             orbitopes,
             structure,
             active_cols,
+            orbitope_gen_covered,
             backoff: SymmetryBackoff::new(),
         }
     }
@@ -304,8 +327,21 @@ impl SymmetryPropagator {
             return PropagationOutcome::Stopped { fixings };
         }
 
+        let excluded_gens = policy
+            .orbitopal
+            .is_on()
+            .then_some(self.orbitope_gen_covered.as_slice());
+        let has_uncovered_orbital_gens = |group: &factors::OrbitalGroup| -> bool {
+            if let Some(excl) = excluded_gens {
+                (0..group.generators.len()).any(|gid| !excl.get(gid).copied().unwrap_or(false))
+            } else {
+                !group.generators.is_empty()
+            }
+        };
+
         let orbital_status = if policy.orbital.is_on()
             && let Some(group) = &self.structure.orbital_group
+            && has_uncovered_orbital_gens(group)
         {
             let gate_open = match policy.orbital_gate {
                 policy::SymmetryGate::Always => true,
@@ -329,8 +365,9 @@ impl SymmetryPropagator {
                 OrbitalStatus::Cooldown
             } else {
                 let before = fixings.len();
-                if !propagate_orbital_group(
+                if !propagate_orbital_group_masked(
                     group,
+                    excluded_gens,
                     bounds,
                     search.branch_path,
                     &mut fixings,
@@ -462,10 +499,8 @@ pub fn tighten_orbitope_boxes(
             u64::try_from(spec.rows.saturating_mul(spec.cols)).unwrap_or(u64::MAX),
         );
 
-        if matches!(
-            spec.kind,
-            orbitope::OrbitopeKind::Packing | orbitope::OrbitopeKind::Partitioning
-        ) && !orbitope_fix::propagate_packing_staircase(spec, bounds, fixings, &mut changed)
+        if spec.staircase_rows > 0
+            && !orbitope_fix::propagate_packing_staircase(spec, bounds, fixings, &mut changed)
         {
             return false;
         }
@@ -593,18 +628,69 @@ pub fn propagate_orbital_group(
     fixings: &mut Vec<SymmetryFixing>,
     clock: &mut clock::DetClock,
 ) -> bool {
+    propagate_orbital_group_masked(group, None, bounds, branch_path, fixings, clock)
+}
+
+fn propagate_orbital_group_masked(
+    group: &factors::OrbitalGroup,
+    excluded_gens: Option<&[bool]>,
+    bounds: &mut [(i64, i64)],
+    branch_path: &[BranchDecision],
+    fixings: &mut Vec<SymmetryFixing>,
+    clock: &mut clock::DetClock,
+) -> bool {
     if branch_path.is_empty() || group.generators.is_empty() {
         return true;
     }
 
     let num_gens = group.generators.len();
     let mut gen_active = vec![true; num_gens];
+    if let Some(excl) = excluded_gens {
+        for (gid, active) in gen_active.iter_mut().enumerate() {
+            if excl.get(gid).copied().unwrap_or(false) {
+                *active = false;
+            }
+        }
+    }
+
+    let branch_cols: BTreeSet<u32> = branch_path.iter().map(|step| step.column).collect();
+    let mut init_scan_ops = 0_u64;
+    for (gid, active) in gen_active.iter_mut().enumerate() {
+        if !*active {
+            continue;
+        }
+        let (Some(&g_start), Some(&g_end)) = (
+            group.gen_offsets.get(gid),
+            group.gen_offsets.get(gid.saturating_add(1)),
+        ) else {
+            continue;
+        };
+        let Some(moved) = group.gen_moved_cols.get(g_start..g_end) else {
+            continue;
+        };
+        init_scan_ops =
+            init_scan_ops.saturating_add(u64::try_from(moved.len()).unwrap_or(u64::MAX));
+        let bounds_ok = moved.iter().all(|&(src, dst)| {
+            branch_cols.contains(&src)
+                || branch_cols.contains(&dst)
+                || bounds.get(src as usize) == bounds.get(dst as usize)
+        });
+        if !bounds_ok {
+            *active = false;
+        }
+    }
+    if init_scan_ops > 0 {
+        clock.record(clock::CounterFamily::Propagation, init_scan_ops);
+    }
+
     let mut stabilized_set: BTreeMap<u32, i64> = BTreeMap::new();
     let mut visited_cols = vec![false; bounds.len()];
     let mut queue = Vec::new();
+    let mut newly_stabilized = Vec::new();
     let mut changed = false;
 
     for step in branch_path {
+        newly_stabilized.clear();
         if step.sibling_explored {
             let target_val = step.branched_val;
             if let Some(&(lo, hi)) = bounds.get(step.column as usize) {
@@ -635,14 +721,47 @@ pub fn propagate_orbital_group(
             if !stabilize_and_fix_orbit(group, step.column, target_val, &mut scratch, clock) {
                 return false;
             }
+            for &member in &queue {
+                let m_idx = member as usize;
+                if !group.binary_cols.get(m_idx).copied().unwrap_or(false) {
+                    continue;
+                }
+                if let Some(&prev) = stabilized_set.get(&member)
+                    && prev != target_val
+                {
+                    return false;
+                }
+                if stabilized_set.insert(member, target_val).is_none() {
+                    newly_stabilized.push(member);
+                }
+            }
         }
 
         // Update stabilizer generators for subsequent deeper decisions `t' > t`:
         // generator `g` remains in the setwise stabilizer of stabilized assignments iff
         // for every moved pair `(c, img)`, any stabilized column `c` only maps into a column
-        // fixed to the same stabilized value (or stabilized in the same equivalence class).
-        stabilized_set.insert(step.column, step.branched_val);
-        update_stabilizer_mask(group, step.column, &stabilized_set, &mut gen_active, clock);
+        // fixed to the same stabilized value (and non-branch-path columns preserve bounds).
+        if let Some(&prev) = stabilized_set.get(&step.column)
+            && prev != step.branched_val
+        {
+            return false;
+        }
+        if stabilized_set
+            .insert(step.column, step.branched_val)
+            .is_none()
+        {
+            newly_stabilized.push(step.column);
+        }
+
+        let mask_ctx = StabilizerMaskCtx {
+            group,
+            stabilized_set: &stabilized_set,
+            branch_cols: &branch_cols,
+            bounds,
+        };
+        for &stab_col in &newly_stabilized {
+            update_stabilizer_mask(&mask_ctx, stab_col, &mut gen_active, clock);
+        }
     }
 
     true
@@ -735,21 +854,27 @@ fn stabilize_and_fix_orbit(
     true
 }
 
+struct StabilizerMaskCtx<'a> {
+    group: &'a factors::OrbitalGroup,
+    stabilized_set: &'a BTreeMap<u32, i64>,
+    branch_cols: &'a BTreeSet<u32>,
+    bounds: &'a [(i64, i64)],
+}
+
 fn update_stabilizer_mask(
-    group: &factors::OrbitalGroup,
+    ctx: &StabilizerMaskCtx<'_>,
     col: u32,
-    stabilized_set: &BTreeMap<u32, i64>,
     gen_active: &mut [bool],
     clock: &mut clock::DetClock,
 ) {
     let c_idx = col as usize;
     let (Some(&start), Some(&end)) = (
-        group.col_gen_offsets.get(c_idx),
-        group.col_gen_offsets.get(c_idx.saturating_add(1)),
+        ctx.group.col_gen_offsets.get(c_idx),
+        ctx.group.col_gen_offsets.get(c_idx.saturating_add(1)),
     ) else {
         return;
     };
-    let Some(gen_slice) = group.col_gen_indices.get(start..end) else {
+    let Some(gen_slice) = ctx.group.col_gen_indices.get(start..end) else {
         return;
     };
     clock.record(
@@ -760,21 +885,28 @@ fn update_stabilizer_mask(
         if !gen_active.get(gid).copied().unwrap_or(false) {
             continue;
         }
-        let Some(&g_start) = group.gen_offsets.get(gid) else {
+        let Some(&g_start) = ctx.group.gen_offsets.get(gid) else {
             continue;
         };
-        let Some(&g_end) = group.gen_offsets.get(gid.saturating_add(1)) else {
+        let Some(&g_end) = ctx.group.gen_offsets.get(gid.saturating_add(1)) else {
             continue;
         };
-        let Some(moved) = group.gen_moved_cols.get(g_start..g_end) else {
+        let Some(moved) = ctx.group.gen_moved_cols.get(g_start..g_end) else {
             continue;
         };
-        // Setwise stabilizer check over stabilized set: every member mapped must land on a member
-        // stabilized to the SAME value (if any column moves out of its value-class, drop generator).
+        // Setwise stabilizer check over stabilized set and non-branch-path bounds: every
+        // moved pair must map stabilized members to the same stabilized value and preserve
+        // bounds on columns outside the branch path.
         let preserves = moved.iter().all(|&(src, dst)| {
-            let val_src = stabilized_set.get(&src);
-            let val_dst = stabilized_set.get(&dst);
-            val_src == val_dst
+            let val_src = ctx.stabilized_set.get(&src);
+            let val_dst = ctx.stabilized_set.get(&dst);
+            if val_src.is_some() || val_dst.is_some() {
+                val_src == val_dst
+            } else if !ctx.branch_cols.contains(&src) && !ctx.branch_cols.contains(&dst) {
+                ctx.bounds.get(src as usize) == ctx.bounds.get(dst as usize)
+            } else {
+                true
+            }
         });
         if !preserves && let Some(flag) = gen_active.get_mut(gid) {
             *flag = false;
