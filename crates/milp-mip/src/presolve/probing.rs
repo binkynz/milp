@@ -14,7 +14,7 @@
 //!   Weninger (2020). Presolve reductions in mixed integer programming. INFORMS
 //!   Journal on Computing 32(2):473-506.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use milp_core::{clock, domain, problem, space};
 
@@ -86,13 +86,7 @@ pub(crate) fn run_with_policy(
         probing_rank::rank_binary_probe_candidates_metered(ws, cancel, Some(clock));
     let root_val = kernel::structure::global_validity();
     let cond_cover_base = eff_nnz.saturating_mul(2_048).max(4_194_304);
-    let mut loop_state = ProbeLoopState {
-        cond_cover_base,
-        cond_cover_rem: cond_cover_base,
-        cond_cover_fruitless_streak: 0,
-        progress: false,
-        cost: cover::ProbeCost::default(),
-    };
+    let mut loop_state = ProbeLoopState::new(cond_cover_base);
     let slice_opts = ProbeLoopOpts {
         acceptance,
         root_val,
@@ -174,6 +168,20 @@ struct ProbeLoopState {
     cond_cover_fruitless_streak: u32,
     progress: bool,
     cost: cover::ProbeCost,
+    emitted_equiv_pairs: BTreeSet<(u32, u32)>,
+}
+
+impl ProbeLoopState {
+    fn new(cond_cover_base: u64) -> Self {
+        Self {
+            cond_cover_base,
+            cond_cover_rem: cond_cover_base,
+            cond_cover_fruitless_streak: 0,
+            progress: false,
+            cost: cover::ProbeCost::default(),
+            emitted_equiv_pairs: BTreeSet::new(),
+        }
+    }
 }
 
 fn probe_candidate_slice(
@@ -288,8 +296,15 @@ fn probe_candidate_slice(
                 let _obs1 =
                     record_feasible_probe(ws, implications, col_slot, 1, &c1, opts.root_val);
 
-                let harvest_out =
-                    harvest_common_and_equiv(ws, col_slot, &c0, &c1, opts.acceptance, clock)?;
+                let harvest_out = harvest_common_and_equiv(
+                    ws,
+                    col_slot,
+                    &c0,
+                    &c1,
+                    opts.acceptance,
+                    &mut state.emitted_equiv_pairs,
+                    clock,
+                )?;
                 if harvest_out.reductions > 0 {
                     slice_reductions = slice_reductions.saturating_add(harvest_out.reductions);
                     state.progress = true;
@@ -524,6 +539,7 @@ fn harvest_common_and_equiv(
     c0: &[disjunctive::BranchChange],
     c1: &[disjunctive::BranchChange],
     acceptance: space::Acceptance,
+    emitted_equiv_pairs: &mut BTreeSet<(u32, u32)>,
     clock: &mut clock::DetClock,
 ) -> Result<HarvestOutcome, record::Contradiction> {
     let mut map0: BTreeMap<u32, (i64, i64)> = BTreeMap::new();
@@ -606,17 +622,31 @@ fn harvest_common_and_equiv(
 
         // Binary equivalence harvesting (`x_target == probe_col` or `1 - probe_col`).
         if ws.is_binary(ch1.col) {
-            if ch1.col > probe_col
-                && ws.col_guards.get(ch1.col as usize).copied() == Some(working::Guard::Open)
+            let ch1_open =
+                ws.col_guards.get(ch1.col as usize).copied() == Some(working::Guard::Open);
+            let probe_open =
+                ws.col_guards.get(probe_col as usize).copied() == Some(working::Guard::Open);
+            let pair = (probe_col.min(ch1.col), probe_col.max(ch1.col));
+            if ch1.col != probe_col && (ch1_open || probe_open) && emitted_equiv_pairs.insert(pair)
             {
+                let (target_col, source_col) = if ch1_open {
+                    (ch1.col, probe_col)
+                } else {
+                    (probe_col, ch1.col)
+                };
                 let same = lo0 == 0 && ch1.lower == 1;
-                let (probe_coeff, rhs_val) = if same {
+                let (source_coeff, rhs_val) = if same {
                     (-1_i64, 0_i128)
                 } else {
                     (1_i64, 1_i128)
                 };
+                let terms = if target_col < source_col {
+                    vec![(target_col, 1_i64), (source_col, source_coeff)]
+                } else {
+                    vec![(source_col, source_coeff), (target_col, 1_i64)]
+                };
                 let eq_row = working::WorkingRow {
-                    terms: vec![(probe_col, probe_coeff), (ch1.col, 1)],
+                    terms,
                     lower: Some(rhs_val),
                     upper: Some(rhs_val),
                     live: true,
@@ -627,8 +657,8 @@ fn harvest_common_and_equiv(
                 };
                 ws.push_linear_row(eq_row);
                 ws.records.push(record::Record::BinaryEquivalent {
-                    target: problem::column::Id::new(ch1.col),
-                    source: problem::column::Id::new(probe_col),
+                    target: problem::column::Id::new(target_col),
+                    source: problem::column::Id::new(source_col),
                     relation: if same {
                         record::Relation::Equal
                     } else {
@@ -1336,13 +1366,7 @@ mod tests {
         let (inds, rest) =
             super::probing_rank::rank_binary_probe_candidates_metered(&ws, None, Some(fclk));
         let all_candidates: Vec<u32> = inds.into_iter().chain(rest).collect();
-        let mut state = super::ProbeLoopState {
-            cond_cover_base: 4_194_304,
-            cond_cover_rem: 4_194_304,
-            cond_cover_fruitless_streak: 0,
-            progress: false,
-            cost: super::cover::ProbeCost::default(),
-        };
+        let mut state = super::ProbeLoopState::new(4_194_304);
         let opts = super::ProbeLoopOpts {
             acceptance: space::Acceptance::Every,
             root_val: crate::kernel::structure::global_validity(),
@@ -1410,13 +1434,7 @@ mod tests {
         let (inds, rest) =
             super::probing_rank::rank_binary_probe_candidates_metered(&ws, None, Some(&mut clk));
         let candidates: Vec<u32> = inds.into_iter().chain(rest).collect();
-        let mut state = super::ProbeLoopState {
-            cond_cover_base: 4_194_304,
-            cond_cover_rem: 4_194_304,
-            cond_cover_fruitless_streak: 0,
-            progress: false,
-            cost: super::cover::ProbeCost::default(),
-        };
+        let mut state = super::ProbeLoopState::new(4_194_304);
         let opts = super::ProbeLoopOpts {
             acceptance: space::Acceptance::Every,
             root_val: crate::kernel::structure::global_validity(),
@@ -1688,13 +1706,7 @@ mod tests {
                 .expect("ws1");
             let mut imp1 = crate::kernel::structure::ImplicationTable::new();
             let mut eng1 = super::disjunctive::SparseBranchEngine::new(&ws1, &mut clk1);
-            let mut state1 = super::ProbeLoopState {
-                cond_cover_base: 4_194_304,
-                cond_cover_rem: 4_194_304,
-                cond_cover_fruitless_streak: 0,
-                progress: false,
-                cost: super::cover::ProbeCost::default(),
-            };
+            let mut state1 = super::ProbeLoopState::new(4_194_304);
             let opts1 = super::ProbeLoopOpts {
                 acceptance: space::Acceptance::Every,
                 root_val: crate::kernel::structure::global_validity(),
@@ -1753,13 +1765,7 @@ mod tests {
                 .expect("ws2");
             let mut imp2 = crate::kernel::structure::ImplicationTable::new();
             let mut eng2 = super::disjunctive::SparseBranchEngine::new(&ws2, &mut clk2);
-            let mut state2 = super::ProbeLoopState {
-                cond_cover_base: 4_194_304,
-                cond_cover_rem: 4_194_304,
-                cond_cover_fruitless_streak: 0,
-                progress: false,
-                cost: super::cover::ProbeCost::default(),
-            };
+            let mut state2 = super::ProbeLoopState::new(4_194_304);
             let y2_slot = u32::try_from(y2.slot()).expect("y2_slot");
             let red2 = super::probe_candidate_slice(
                 &mut ws2,
@@ -1836,13 +1842,7 @@ mod tests {
             crate::presolve::working::Working::from_problem(&prob, None, &mut clk).expect("ws");
         let mut imp = crate::kernel::structure::ImplicationTable::new();
         let mut eng = super::disjunctive::SparseBranchEngine::new(&ws, &mut clk);
-        let mut state = super::ProbeLoopState {
-            cond_cover_base: 4_194_304,
-            cond_cover_rem: 4_194_304,
-            cond_cover_fruitless_streak: 0,
-            progress: false,
-            cost: super::cover::ProbeCost::default(),
-        };
+        let mut state = super::ProbeLoopState::new(4_194_304);
         let opts = super::ProbeLoopOpts {
             acceptance: space::Acceptance::Every,
             root_val: crate::kernel::structure::global_validity(),
@@ -1869,5 +1869,435 @@ mod tests {
             "expected ROI gate to continue past 24 probes when 24 BinaryEquivalent deductions cover work budget, probed {}",
             ws.counts.columns_probed
         );
+    }
+
+    #[test]
+    fn harvest_binary_equiv_one_way_if_trigger_with_lower_open_col() {
+        let mut b = problem::builder::Builder::new();
+        let tag = problem::constraint::Tag::new(0);
+        // `x` (slot 0, Open) is added before indicator trigger `t` (slot 1, Protected) and
+        // indicator payloads `z1`, `z2` (Protected). Two one-way `If` triggers on `t` jointly
+        // force `x = 1` when `t = 1`, while `x = 0` (`z1 + z2 <= 1`) cannot refute either `If`
+        // individually, so probing `x` alone cannot deduce `t == x`.
+        let x = b.add_binary().expect("x");
+        let t = b.add_binary().expect("t");
+        let z1 = b.add_binary().expect("z1");
+        let z2 = b.add_binary().expect("z2");
+        let w = b.add_binary().expect("w");
+        b.add_indicator(
+            t,
+            problem::constraint::ActiveOn::One,
+            problem::constraint::IndicatorMode::If,
+            [(z1, 1_i64)],
+            problem::scalar::LinearRange::ge(1_i64),
+            problem::constraint::Origin::Model(tag),
+        )
+        .expect("ind1");
+        b.add_indicator(
+            t,
+            problem::constraint::ActiveOn::One,
+            problem::constraint::IndicatorMode::If,
+            [(z2, 1_i64)],
+            problem::scalar::LinearRange::ge(1_i64),
+            problem::constraint::Origin::Model(tag),
+        )
+        .expect("ind2");
+        b.add_linear(
+            [(z1, 1_i64), (z2, 1_i64), (x, -1_i64)],
+            problem::scalar::LinearRange::le(1_i64),
+            problem::constraint::Origin::Model(tag),
+        )
+        .expect("z12_le_x");
+        b.add_linear(
+            [(x, 1_i64), (t, -1_i64)],
+            problem::scalar::LinearRange::le(0_i64),
+            problem::constraint::Origin::Model(tag),
+        )
+        .expect("x_le_t");
+        b.add_linear(
+            [(x, 1_i64), (w, 1_i64)],
+            problem::scalar::LinearRange::ge(1_i64),
+            problem::constraint::Origin::Model(tag),
+        )
+        .expect("xw_ge");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            vec![(x, 2_i64), (t, 3_i64), (z1, 1_i64), (z2, 1_i64), (w, 1_i64)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("lvl");
+        let prob = b.build().expect("prob");
+
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let mut ws =
+            crate::presolve::working::Working::from_problem(&prob, None, &mut clk).expect("ws");
+        // Mark `t`, `z1`, `z2` Protected so `x` (slot 0 < t slot 1) is the sole Open equiv col.
+        for col in [t, z1, z2] {
+            if let Some(g) = ws.col_guards.get_mut(col.slot()) {
+                *g = super::working::Guard::Protected;
+            }
+        }
+
+        // Probing `x` alone cannot deduce `x == t` because `x = 0` leaves each `If` feasible.
+        {
+            let mut clk_x =
+                clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+            let mut ws_only_x =
+                crate::presolve::working::Working::from_problem(&prob, None, &mut clk_x)
+                    .expect("ws_x");
+            for col in [t, z1, z2] {
+                if let Some(g) = ws_only_x.col_guards.get_mut(col.slot()) {
+                    *g = super::working::Guard::Protected;
+                }
+            }
+            let mut imp_x = crate::kernel::structure::ImplicationTable::new();
+            let mut eng_x = super::disjunctive::SparseBranchEngine::new(&ws_only_x, &mut clk_x);
+            let mut state_x = super::ProbeLoopState::new(4_194_304);
+            let opts_x = super::ProbeLoopOpts {
+                acceptance: space::Acceptance::Every,
+                root_val: crate::kernel::structure::global_validity(),
+                probing_roi: policy::Switch::On,
+                cancel: None,
+            };
+            let x_slot = u32::try_from(x.slot()).expect("x_slot");
+            let red_x = super::probe_candidate_slice(
+                &mut ws_only_x,
+                &mut eng_x,
+                &mut imp_x,
+                &[x_slot],
+                opts_x,
+                &mut state_x,
+                &mut clk_x,
+            )
+            .expect("x slice ok");
+            assert_eq!(red_x, 0, "one-way If prevents probing x from deducing t");
+        }
+
+        let mut imp = crate::kernel::structure::ImplicationTable::new();
+        let progressed = super::run(&mut ws, &mut imp, space::Acceptance::Every, None, &mut clk)
+            .expect("probing ok");
+        assert!(progressed);
+
+        let equivs: Vec<_> = ws
+            .records
+            .iter()
+            .filter_map(|r| match r {
+                record::Record::BinaryEquivalent {
+                    target,
+                    source,
+                    relation,
+                } => Some((*target, *source, *relation)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            equivs,
+            vec![(x, t, record::Relation::Equal)],
+            "expected one BinaryEquivalent targeting Open column x (< t): {equivs:?}"
+        );
+        let syn_r_idx = ws.synthetic_row_map.first().copied().expect("syn row");
+        let syn_row = ws.rows.get(syn_r_idx).expect("row");
+        assert_eq!(
+            syn_row.terms,
+            vec![
+                (u32::try_from(x.slot()).expect("x"), 1),
+                (u32::try_from(t.slot()).expect("t"), -1),
+            ],
+            "synthesized row must keep canonical sorted column order"
+        );
+
+        let agg_prog = crate::presolve::aggregate::substitute_equalities_with_policy(
+            &mut ws,
+            space::Acceptance::Every,
+            policy::PerMille::const_clamped(500),
+            policy::PositiveU64::const_new(1_000_000),
+            None,
+            &mut clk,
+        )
+        .expect("aggregate ok");
+        assert!(agg_prog);
+        assert!(
+            ws.records.iter().any(|r| matches!(
+                r,
+                record::Record::SyntheticSubstituted { column, .. } if *column == x
+            )),
+            "expected Open column x to be substituted via synthesized row"
+        );
+
+        let mut rclk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        crate::presolve::replay::verify_replay(&prob, &ws.records, None, &mut rclk)
+            .expect("replay ok");
+
+        let emitted = crate::presolve::emit::emit_reduced(&ws, &prob, None, &mut clk)
+            .expect("emit reduced ok");
+        let fates = emitted.postsolve.column_fates().expect("fates");
+        let kept_slot = |col: problem::column::Id| match fates.get(col.slot()) {
+            Some(crate::presolve::postsolve::Fate::Kept(rc)) => rc.slot(),
+            other => panic!("expected {col:?} kept, got {other:?}"),
+        };
+        let t_red = kept_slot(t);
+        let z1_red = kept_slot(z1);
+        let z2_red = kept_slot(z2);
+        let w_red = kept_slot(w);
+        for tv in [0_i64, 1_i64] {
+            let mut red_vals = vec![0_i64; emitted.problem.columns().len()];
+            if let Some(slot) = red_vals.get_mut(t_red) {
+                *slot = tv;
+            }
+            if let Some(slot) = red_vals.get_mut(z1_red) {
+                *slot = tv;
+            }
+            if let Some(slot) = red_vals.get_mut(z2_red) {
+                *slot = tv;
+            }
+            if let Some(slot) = red_vals.get_mut(w_red) {
+                *slot = 1;
+            }
+            let orig_pt = emitted
+                .postsolve
+                .try_uncrush(&space::Point::new(red_vals))
+                .expect("uncrush ok");
+            assert_eq!(orig_pt.values().get(x.slot()).copied(), Some(tv));
+        }
+    }
+
+    #[test]
+    fn harvest_binary_equiv_open_probe_with_protected_ch1_and_deduplication() {
+        for open_first in [true, false] {
+            let mut b = problem::builder::Builder::new();
+            let tag = problem::constraint::Tag::new(0);
+            let (x, p) = if open_first {
+                let x = b.add_binary().expect("x");
+                let p = b.add_binary().expect("p");
+                (x, p)
+            } else {
+                let p = b.add_binary().expect("p");
+                let x = b.add_binary().expect("x");
+                (x, p)
+            };
+            let q = b.add_binary().expect("q");
+            // Protect `p` via a cardinality constraint (`p + q <= 1`), leaving `x` Open.
+            b.add_cardinality(
+                [p, q],
+                problem::constraint::CardinalitySense::AtMost,
+                1,
+                problem::constraint::Origin::Model(tag),
+            )
+            .expect("card");
+            // Complement relation: `x + p <= 1` and `x + p >= 1` (`x == 1 - p`).
+            b.add_linear(
+                [(x, 1_i64), (p, 1_i64)],
+                problem::scalar::LinearRange::le(1_i64),
+                problem::constraint::Origin::Model(tag),
+            )
+            .expect("xp_le");
+            b.add_linear(
+                [(x, 1_i64), (p, 1_i64)],
+                problem::scalar::LinearRange::ge(1_i64),
+                problem::constraint::Origin::Model(tag),
+            )
+            .expect("xp_ge");
+            b.add_level(
+                problem::objective::Sense::Minimize,
+                vec![(x, 1_i64), (p, 2_i64), (q, 1_i64)],
+                0_i64,
+                problem::objective::HoldRule::Exact,
+            )
+            .expect("lvl");
+            let prob = b.build().expect("prob");
+
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+            let mut ws =
+                crate::presolve::working::Working::from_problem(&prob, None, &mut clk).expect("ws");
+            if let Some(g) = ws.col_guards.get_mut(p.slot()) {
+                *g = super::working::Guard::Protected;
+            }
+            let mut imp = crate::kernel::structure::ImplicationTable::new();
+            let mut eng = super::disjunctive::SparseBranchEngine::new(&ws, &mut clk);
+            let mut state = super::ProbeLoopState::new(4_194_304);
+            let opts = super::ProbeLoopOpts {
+                acceptance: space::Acceptance::Every,
+                root_val: crate::kernel::structure::global_validity(),
+                probing_roi: policy::Switch::On,
+                cancel: None,
+            };
+            let x_slot = u32::try_from(x.slot()).expect("x_slot");
+            let p_slot = u32::try_from(p.slot()).expect("p_slot");
+            // Probe Open `x` first, then Protected `p`: must emit exactly once with target = `x`.
+            let red = super::probe_candidate_slice(
+                &mut ws,
+                &mut eng,
+                &mut imp,
+                &[x_slot, p_slot],
+                opts,
+                &mut state,
+                &mut clk,
+            )
+            .expect("slice ok");
+            assert_eq!(red, 1);
+
+            let equivs: Vec<_> = ws
+                .records
+                .iter()
+                .filter_map(|r| match r {
+                    record::Record::BinaryEquivalent {
+                        target,
+                        source,
+                        relation,
+                    } => Some((*target, *source, *relation)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                equivs,
+                vec![(x, p, record::Relation::Complement)],
+                "open_first={open_first}: target must always be Open column x and deduplicated"
+            );
+            let syn_r_idx = ws.synthetic_row_map.first().copied().expect("syn row");
+            let syn_row = ws.rows.get(syn_r_idx).expect("row");
+            let expected_terms = if x_slot < p_slot {
+                vec![(x_slot, 1), (p_slot, 1)]
+            } else {
+                vec![(p_slot, 1), (x_slot, 1)]
+            };
+            assert_eq!(syn_row.terms, expected_terms);
+
+            let mut rclk =
+                clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+            crate::presolve::replay::verify_replay(&prob, &ws.records, None, &mut rclk)
+                .expect("replay ok");
+
+            let agg_prog = crate::presolve::aggregate::substitute_equalities_with_policy(
+                &mut ws,
+                space::Acceptance::Every,
+                policy::PerMille::const_clamped(500),
+                policy::PositiveU64::const_new(1_000_000),
+                None,
+                &mut clk,
+            )
+            .expect("aggregate ok");
+            assert!(agg_prog);
+            let emitted = crate::presolve::emit::emit_reduced(&ws, &prob, None, &mut clk)
+                .expect("emit reduced ok");
+            let fates = emitted.postsolve.column_fates().expect("fates");
+            let p_red = match fates.get(p.slot()) {
+                Some(crate::presolve::postsolve::Fate::Kept(rc)) => rc.slot(),
+                other => panic!("expected p kept, got {other:?}"),
+            };
+            for pv in [0_i64, 1_i64] {
+                let mut red_vals = vec![0_i64; emitted.problem.columns().len()];
+                if let Some(slot) = red_vals.get_mut(p_red) {
+                    *slot = pv;
+                }
+                let orig_pt = emitted
+                    .postsolve
+                    .try_uncrush(&space::Point::new(red_vals))
+                    .expect("uncrush ok");
+                assert_eq!(orig_pt.values().get(x.slot()).copied(), Some(1 - pv));
+            }
+        }
+    }
+
+    #[test]
+    fn harvest_binary_equiv_deduplicates_open_reverse_order_and_skips_protected_pairs() {
+        let mut b = problem::builder::Builder::new();
+        let tag = problem::constraint::Tag::new(0);
+        let a = b.add_binary().expect("a");
+        let b_var = b.add_binary().expect("b_var");
+        let p0 = b.add_binary().expect("p0");
+        let p1 = b.add_binary().expect("p1");
+        b.add_linear(
+            [(a, 1_i64), (b_var, -1_i64)],
+            problem::scalar::LinearRange::le(0_i64),
+            problem::constraint::Origin::Model(tag),
+        )
+        .expect("ab_le");
+        b.add_linear(
+            [(b_var, 1_i64), (a, -1_i64)],
+            problem::scalar::LinearRange::le(0_i64),
+            problem::constraint::Origin::Model(tag),
+        )
+        .expect("ba_le");
+        b.add_cardinality(
+            [p0, p1],
+            problem::constraint::CardinalitySense::AtMost,
+            2,
+            problem::constraint::Origin::Model(tag),
+        )
+        .expect("card");
+        b.add_linear(
+            [(p0, 1_i64), (p1, -1_i64)],
+            problem::scalar::LinearRange::le(0_i64),
+            problem::constraint::Origin::Model(tag),
+        )
+        .expect("p01_le");
+        b.add_linear(
+            [(p1, 1_i64), (p0, -1_i64)],
+            problem::scalar::LinearRange::le(0_i64),
+            problem::constraint::Origin::Model(tag),
+        )
+        .expect("p10_le");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            vec![(a, 1_i64), (b_var, 1_i64), (p0, 1_i64), (p1, 1_i64)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("lvl");
+        let prob = b.build().expect("prob");
+
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let mut ws =
+            crate::presolve::working::Working::from_problem(&prob, None, &mut clk).expect("ws");
+        if let Some(g) = ws.col_guards.get_mut(p0.slot()) {
+            *g = super::working::Guard::Protected;
+        }
+        if let Some(g) = ws.col_guards.get_mut(p1.slot()) {
+            *g = super::working::Guard::Protected;
+        }
+        let mut imp = crate::kernel::structure::ImplicationTable::new();
+        let mut eng = super::disjunctive::SparseBranchEngine::new(&ws, &mut clk);
+        let mut state = super::ProbeLoopState::new(4_194_304);
+        let opts = super::ProbeLoopOpts {
+            acceptance: space::Acceptance::Every,
+            root_val: crate::kernel::structure::global_validity(),
+            probing_roi: policy::Switch::On,
+            cancel: None,
+        };
+        let a_slot = u32::try_from(a.slot()).expect("a_slot");
+        let b_slot = u32::try_from(b_var.slot()).expect("b_slot");
+        let p0_slot = u32::try_from(p0.slot()).expect("p0_slot");
+        let p1_slot = u32::try_from(p1.slot()).expect("p1_slot");
+        let red = super::probe_candidate_slice(
+            &mut ws,
+            &mut eng,
+            &mut imp,
+            &[b_slot, a_slot, p0_slot, p1_slot],
+            opts,
+            &mut state,
+            &mut clk,
+        )
+        .expect("slice ok");
+        assert_eq!(red, 1);
+
+        let equivs: Vec<_> = ws
+            .records
+            .iter()
+            .filter_map(|r| match r {
+                record::Record::BinaryEquivalent {
+                    target,
+                    source,
+                    relation,
+                } => Some((*target, *source, *relation)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(equivs, vec![(a, b_var, record::Relation::Equal)]);
+
+        let mut rclk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        crate::presolve::replay::verify_replay(&prob, &ws.records, None, &mut rclk)
+            .expect("replay ok");
     }
 }

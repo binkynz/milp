@@ -15,6 +15,8 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Changed
 
+- **Bidirectional binary equivalence harvesting in probing (`milp-mip`):**
+  - Removed the `ch1.col > probe_col` asymmetry in `presolve::probing::harvest_common_and_equiv` by deduplicating `(min, max)` pairs via `BTreeSet<(u32, u32)>` on `ProbeLoopState`, allowing `(Open, Protected)` pairs with `BinaryEquivalent.target` assigned to the `Open` column (`ch1.col` preferred when both are `Open`) and canonical slot-sorted equality rows.
 - **Prefix packing/partitioning & `S_2` orbitopes and sound dynamic orbital isolation (`milp-mip`):**
   - Partitioned orbitope rows into `[part_rows..., pack_rows..., other_rows...]` (`staircase_rows`, `partitioning_rows`) with negated unit-row (`coeff == -1`) packing/partitioning extraction and multi-row `S_2` (`k == 2`) alignment in `symmetry::orbitope` and `symmetry::orbitope_fix`, and isolated `symmetry::propagate::propagate_orbital_group` from orbitope-covered generators while checking non-branch-path `bounds[src] == bounds[dst]` and recording orbit-fixed members in `stabilized_set`.
 - **Complemented `AtLeast` linear and cardinality covering groups (`milp-mip`):**
