@@ -102,7 +102,7 @@ pub(crate) fn run_with_policy(
 
     if !ind_triggers.is_empty() {
         let mut slice_frame = clock.push_frame_sub_ticks(slice_cap_sub);
-        probe_candidate_slice(
+        let _slice_red = probe_candidate_slice(
             ws,
             &mut engine,
             implications,
@@ -145,7 +145,7 @@ pub(crate) fn run_with_policy(
 
     if !rest_candidates.is_empty() {
         let mut slice_frame = clock.push_frame_sub_ticks(slice_cap_sub);
-        probe_candidate_slice(
+        let _slice_red = probe_candidate_slice(
             ws,
             &mut engine,
             implications,
@@ -184,7 +184,7 @@ fn probe_candidate_slice(
     opts: ProbeLoopOpts<'_>,
     state: &mut ProbeLoopState,
     clock: &mut clock::DetClock,
-) -> Result<(), record::Contradiction> {
+) -> Result<u64, record::Contradiction> {
     let cancel = opts.cancel;
     let slice_start_sub = clock.spent_sub_ticks();
     let mut slice_probes = 0_u64;
@@ -192,7 +192,7 @@ fn probe_candidate_slice(
 
     for &col_slot in candidates {
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
-            return Ok(());
+            return Ok(slice_reductions);
         }
         let spent_wu = clock::DetClock::sub_ticks_to_work_units(
             clock.spent_sub_ticks().saturating_sub(slice_start_sub),
@@ -209,7 +209,7 @@ fn probe_candidate_slice(
             continue;
         }
         if !state.cost.fits(1, clock) {
-            return Ok(());
+            return Ok(slice_reductions);
         }
         ws.counts.columns_probed = ws.counts.columns_probed.saturating_add(1);
         slice_probes = slice_probes.saturating_add(1);
@@ -244,7 +244,7 @@ fn probe_candidate_slice(
 
         match (out_0, out_1) {
             (disjunctive::BranchOutcome::Interrupted, _)
-            | (_, disjunctive::BranchOutcome::Interrupted) => return Ok(()),
+            | (_, disjunctive::BranchOutcome::Interrupted) => return Ok(slice_reductions),
             (
                 disjunctive::BranchOutcome::Infeasible { witness: w0 },
                 disjunctive::BranchOutcome::Infeasible { witness: w1 },
@@ -261,34 +261,22 @@ fn probe_candidate_slice(
                 disjunctive::BranchOutcome::Infeasible { witness },
                 disjunctive::BranchOutcome::Feasible { changes },
             ) => {
-                let prev_fixings = ws.counts.probing_fixings;
-                if apply_implied_branch_fixing(ws, col_slot, 1, 0, witness, &changes)? {
-                    let gained = ws
-                        .counts
-                        .probing_fixings
-                        .saturating_sub(prev_fixings)
-                        .max(1);
-                    slice_reductions =
-                        slice_reductions.saturating_add(u64::try_from(gained).unwrap_or(1));
+                let fix_out = apply_implied_branch_fixing(ws, col_slot, 1, 0, witness, &changes)?;
+                if fix_out.reductions > 0 {
+                    slice_reductions = slice_reductions.saturating_add(fix_out.reductions);
                     state.progress = true;
-                    engine.refresh_base(ws, clock);
+                    engine.refresh_changed_cols(ws, &fix_out.changed_cols, clock);
                 }
             }
             (
                 disjunctive::BranchOutcome::Feasible { changes },
                 disjunctive::BranchOutcome::Infeasible { witness },
             ) => {
-                let prev_fixings = ws.counts.probing_fixings;
-                if apply_implied_branch_fixing(ws, col_slot, 0, 1, witness, &changes)? {
-                    let gained = ws
-                        .counts
-                        .probing_fixings
-                        .saturating_sub(prev_fixings)
-                        .max(1);
-                    slice_reductions =
-                        slice_reductions.saturating_add(u64::try_from(gained).unwrap_or(1));
+                let fix_out = apply_implied_branch_fixing(ws, col_slot, 0, 1, witness, &changes)?;
+                if fix_out.reductions > 0 {
+                    slice_reductions = slice_reductions.saturating_add(fix_out.reductions);
                     state.progress = true;
-                    engine.refresh_base(ws, clock);
+                    engine.refresh_changed_cols(ws, &fix_out.changed_cols, clock);
                 }
             }
             (
@@ -300,18 +288,17 @@ fn probe_candidate_slice(
                 let _obs1 =
                     record_feasible_probe(ws, implications, col_slot, 1, &c1, opts.root_val);
 
-                let prev_fixings = ws.counts.probing_fixings;
-                let prev_subs = ws.substitutions.len();
-                let harvested =
+                let harvest_out =
                     harvest_common_and_equiv(ws, col_slot, &c0, &c1, opts.acceptance, clock)?;
-                if harvested {
-                    let fix_gain = ws.counts.probing_fixings.saturating_sub(prev_fixings);
-                    let agg_gain = ws.substitutions.len().saturating_sub(prev_subs);
-                    let total_strong = fix_gain.saturating_add(agg_gain).max(1);
-                    slice_reductions =
-                        slice_reductions.saturating_add(u64::try_from(total_strong).unwrap_or(1));
+                if harvest_out.reductions > 0 {
+                    slice_reductions = slice_reductions.saturating_add(harvest_out.reductions);
                     state.progress = true;
-                    engine.refresh_base(ws, clock);
+                    engine.refresh_incremental(
+                        ws,
+                        &harvest_out.changed_cols,
+                        &harvest_out.rewritten_cols,
+                        clock,
+                    );
                 }
             }
         }
@@ -321,7 +308,7 @@ fn probe_candidate_slice(
             .record(clock.spent_sub_ticks().saturating_sub(probe_start));
     }
 
-    Ok(())
+    Ok(slice_reductions)
 }
 
 struct RefuteEnv<'a> {
@@ -380,6 +367,17 @@ fn maybe_refute_branch(
     Ok(())
 }
 
+struct BranchFixOutcome {
+    reductions: u64,
+    changed_cols: Vec<u32>,
+}
+
+struct HarvestOutcome {
+    reductions: u64,
+    changed_cols: Vec<u32>,
+    rewritten_cols: Vec<u32>,
+}
+
 fn apply_implied_branch_fixing(
     ws: &mut working::Working,
     col_slot: u32,
@@ -387,14 +385,15 @@ fn apply_implied_branch_fixing(
     infeasible_val: i64,
     witness: Option<problem::constraint::Id>,
     changes: &[disjunctive::BranchChange],
-) -> Result<bool, record::Contradiction> {
+) -> Result<BranchFixOutcome, record::Contradiction> {
     ws.probe_observations.push(record::ProbeObservation {
         column: col_slot,
         value: infeasible_val,
         verdict: record::ProbeVerdict::Infeasible,
         implied: Vec::new(),
     });
-    let mut updated = false;
+    let mut reductions = 0_u64;
+    let mut changed_cols = Vec::new();
     match ws.fix_column(col_slot, fixed_val, record::Fixing::Probed, witness) {
         working::BoundUpdate::Infeasible => {
             return Err(ws
@@ -407,7 +406,8 @@ fn apply_implied_branch_fixing(
         }
         working::BoundUpdate::Updated => {
             ws.counts.probing_fixings = ws.counts.probing_fixings.saturating_add(1);
-            updated = true;
+            reductions = reductions.saturating_add(1);
+            changed_cols.push(col_slot);
         }
         working::BoundUpdate::Unchanged => {}
     }
@@ -415,6 +415,7 @@ fn apply_implied_branch_fixing(
         if ch.col == col_slot {
             continue;
         }
+        let mut col_changed = false;
         for (side, val) in [
             (domain::Side::Lower, ch.lower),
             (domain::Side::Upper, ch.upper),
@@ -429,14 +430,21 @@ fn apply_implied_branch_fixing(
                     ));
                 }
                 working::BoundUpdate::Updated => {
-                    updated = true;
+                    reductions = reductions.saturating_add(1);
+                    col_changed = true;
                 }
                 working::BoundUpdate::Unchanged => {}
             }
         }
+        if col_changed {
+            changed_cols.push(ch.col);
+        }
     }
 
-    Ok(updated)
+    Ok(BranchFixOutcome {
+        reductions,
+        changed_cols,
+    })
 }
 
 fn record_feasible_probe(
@@ -517,13 +525,15 @@ fn harvest_common_and_equiv(
     c1: &[disjunctive::BranchChange],
     acceptance: space::Acceptance,
     clock: &mut clock::DetClock,
-) -> Result<bool, record::Contradiction> {
+) -> Result<HarvestOutcome, record::Contradiction> {
     let mut map0: BTreeMap<u32, (i64, i64)> = BTreeMap::new();
     for ch in c0 {
         map0.insert(ch.col, (ch.lower, ch.upper));
     }
 
-    let mut progress = false;
+    let mut reductions = 0_u64;
+    let mut changed_cols = Vec::new();
+    let mut rewritten_cols = Vec::new();
     for ch1 in c1 {
         if ch1.col == probe_col {
             continue;
@@ -535,6 +545,7 @@ fn harvest_common_and_equiv(
         let common_lo = lo0.min(ch1.lower);
         let common_hi = hi0.max(ch1.upper);
 
+        let mut col_changed = false;
         match ws.tighten_bound(
             ch1.col,
             domain::Side::Lower,
@@ -553,7 +564,8 @@ fn harvest_common_and_equiv(
             }
             working::BoundUpdate::Updated => {
                 ws.counts.probing_fixings = ws.counts.probing_fixings.saturating_add(1);
-                progress = true;
+                reductions = reductions.saturating_add(1);
+                col_changed = true;
             }
             working::BoundUpdate::Unchanged => {}
         }
@@ -575,9 +587,13 @@ fn harvest_common_and_equiv(
             }
             working::BoundUpdate::Updated => {
                 ws.counts.probing_fixings = ws.counts.probing_fixings.saturating_add(1);
-                progress = true;
+                reductions = reductions.saturating_add(1);
+                col_changed = true;
             }
             working::BoundUpdate::Unchanged => {}
+        }
+        if col_changed {
+            changed_cols.push(ch1.col);
         }
 
         if matches!(acceptance, space::Acceptance::Refusing)
@@ -619,18 +635,23 @@ fn harvest_common_and_equiv(
                         record::Relation::Complement
                     },
                 });
-                progress = true;
+                reductions = reductions.saturating_add(1);
             }
             continue;
         }
 
         // Non-binary affine probing aggregation: `x_target = at_zero + (at_one - at_zero) * probe_col`.
         if apply_probing_aggregation(ws, ch1.col, probe_col, lo0, ch1.lower, clock) {
-            progress = true;
+            reductions = reductions.saturating_add(1);
+            rewritten_cols.push(ch1.col);
         }
     }
 
-    Ok(progress)
+    Ok(HarvestOutcome {
+        reductions,
+        changed_cols,
+        rewritten_cols,
+    })
 }
 
 fn apply_probing_aggregation(
@@ -1486,6 +1507,7 @@ mod tests {
         let tag = problem::constraint::Tag::new(0);
         let n_sw = 120_usize;
         let mut obj = Vec::new();
+        let mut shared_x = Vec::with_capacity(n_sw);
         for _ in 0..n_sw {
             let sw = b.add_binary().expect("sw");
             let x = b.add_continuous(0, 10).expect("x");
@@ -1501,8 +1523,17 @@ mod tests {
                 problem::constraint::Origin::Model(tag),
             )
             .expect("vub1");
+            shared_x.push((x, 1_i64));
             obj.push((x, 1_i64));
         }
+        // Coupling row scanned on each switch's `x` tightening so the trigger slice hits
+        // `slice_cap_sub` cleanly via O(deg) propagation rather than relying on O(nnz) refresh.
+        b.add_linear(
+            shared_x,
+            problem::scalar::LinearRange::le(10_000_i64),
+            problem::constraint::Origin::Model(tag),
+        )
+        .expect("shared_x");
         let y0 = b.add_binary().expect("y0");
         let y1 = b.add_binary().expect("y1");
         let y2 = b.add_binary().expect("y2");
@@ -1592,6 +1623,251 @@ mod tests {
             emitted.problem.constraints().len(),
             1,
             "emit_reduced must never drop an infeasible empty row"
+        );
+    }
+
+    #[test]
+    fn slice_reductions_count_all_implied_tightenings_and_binary_equivalences() {
+        for k in [1_usize, 4, 8] {
+            // 1) Infeasible y = 1 branch + k implied two-sided integer tightenings on y = 0.
+            let mut b1 = problem::builder::Builder::new();
+            let tag = problem::constraint::Tag::new(0);
+            let y = b1.add_binary().expect("y");
+            let a = b1.add_binary().expect("a");
+            let b_var = b1.add_binary().expect("b_var");
+            b1.add_linear(
+                [(y, 1_i64), (a, 1_i64)],
+                problem::scalar::LinearRange::le(1_i64),
+                problem::constraint::Origin::Model(tag),
+            )
+            .expect("ya");
+            b1.add_linear(
+                [(y, 1_i64), (b_var, 1_i64)],
+                problem::scalar::LinearRange::le(1_i64),
+                problem::constraint::Origin::Model(tag),
+            )
+            .expect("yb");
+            b1.add_linear(
+                [(a, 1_i64), (b_var, 1_i64)],
+                problem::scalar::LinearRange::ge(1_i64),
+                problem::constraint::Origin::Model(tag),
+            )
+            .expect("ab");
+
+            let mut obj1 = vec![(y, 1_i64)];
+            for _ in 0..k {
+                let x = b1.add_integer(0, 10).expect("x");
+                // x + 10*y <= 4 => when y = 0, x <= 4.
+                b1.add_linear(
+                    [(x, 1_i64), (y, 10_i64)],
+                    problem::scalar::LinearRange::le(4_i64),
+                    problem::constraint::Origin::Model(tag),
+                )
+                .expect("x_ub");
+                // x + 3*y >= 3 => when y = 0, x >= 3.
+                b1.add_linear(
+                    [(x, 1_i64), (y, 3_i64)],
+                    problem::scalar::LinearRange::ge(3_i64),
+                    problem::constraint::Origin::Model(tag),
+                )
+                .expect("x_lb");
+                obj1.push((x, 1_i64));
+            }
+            b1.add_level(
+                problem::objective::Sense::Minimize,
+                obj1,
+                0_i64,
+                problem::objective::HoldRule::Exact,
+            )
+            .expect("lvl1");
+            let prob1 = b1.build().expect("prob1");
+
+            let mut clk1 =
+                clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+            let mut ws1 = crate::presolve::working::Working::from_problem(&prob1, None, &mut clk1)
+                .expect("ws1");
+            let mut imp1 = crate::kernel::structure::ImplicationTable::new();
+            let mut eng1 = super::disjunctive::SparseBranchEngine::new(&ws1, &mut clk1);
+            let mut state1 = super::ProbeLoopState {
+                cond_cover_base: 4_194_304,
+                cond_cover_rem: 4_194_304,
+                cond_cover_fruitless_streak: 0,
+                progress: false,
+                cost: super::cover::ProbeCost::default(),
+            };
+            let opts1 = super::ProbeLoopOpts {
+                acceptance: space::Acceptance::Every,
+                root_val: crate::kernel::structure::global_validity(),
+                probing_roi: policy::Switch::On,
+                cancel: None,
+            };
+            let y_slot = u32::try_from(y.slot()).expect("y_slot");
+            let red1 = super::probe_candidate_slice(
+                &mut ws1,
+                &mut eng1,
+                &mut imp1,
+                &[y_slot],
+                opts1,
+                &mut state1,
+                &mut clk1,
+            )
+            .expect("slice1");
+            assert_eq!(
+                red1,
+                u64::try_from(1 + 2 * k).expect("k"),
+                "expected 1 fixing + 2*{k} implied bound tightenings in slice_reductions"
+            );
+
+            // 2) Binary equivalence harvesting: y == z_0 .. z_{k-1}.
+            let mut b2 = problem::builder::Builder::new();
+            let y2 = b2.add_binary().expect("y2");
+            let mut obj2 = vec![(y2, 1_i64)];
+            for _ in 0..k {
+                let z = b2.add_binary().expect("z");
+                b2.add_linear(
+                    [(z, 1_i64), (y2, -1_i64)],
+                    problem::scalar::LinearRange::le(0_i64),
+                    problem::constraint::Origin::Model(tag),
+                )
+                .expect("zy_le");
+                b2.add_linear(
+                    [(y2, 1_i64), (z, -1_i64)],
+                    problem::scalar::LinearRange::le(0_i64),
+                    problem::constraint::Origin::Model(tag),
+                )
+                .expect("yz_le");
+                obj2.push((z, 1_i64));
+            }
+            b2.add_level(
+                problem::objective::Sense::Minimize,
+                obj2,
+                0_i64,
+                problem::objective::HoldRule::Exact,
+            )
+            .expect("lvl2");
+            let prob2 = b2.build().expect("prob2");
+
+            let mut clk2 =
+                clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+            let mut ws2 = crate::presolve::working::Working::from_problem(&prob2, None, &mut clk2)
+                .expect("ws2");
+            let mut imp2 = crate::kernel::structure::ImplicationTable::new();
+            let mut eng2 = super::disjunctive::SparseBranchEngine::new(&ws2, &mut clk2);
+            let mut state2 = super::ProbeLoopState {
+                cond_cover_base: 4_194_304,
+                cond_cover_rem: 4_194_304,
+                cond_cover_fruitless_streak: 0,
+                progress: false,
+                cost: super::cover::ProbeCost::default(),
+            };
+            let y2_slot = u32::try_from(y2.slot()).expect("y2_slot");
+            let red2 = super::probe_candidate_slice(
+                &mut ws2,
+                &mut eng2,
+                &mut imp2,
+                &[y2_slot],
+                opts1,
+                &mut state2,
+                &mut clk2,
+            )
+            .expect("slice2");
+            let equiv_count = ws2
+                .records
+                .iter()
+                .filter(|r| matches!(r, record::Record::BinaryEquivalent { .. }))
+                .count();
+            assert_eq!(equiv_count, k);
+            assert_eq!(
+                red2,
+                u64::try_from(k).expect("k"),
+                "expected {k} BinaryEquivalent deductions counted in slice_reductions"
+            );
+        }
+    }
+
+    #[test]
+    fn roi_gate_continues_when_binary_equivalences_cover_work_budget() {
+        let mut b = problem::builder::Builder::new();
+        let tag = problem::constraint::Tag::new(0);
+        let y0 = b.add_binary().expect("y0");
+        let mut obj = vec![(y0, 1_i64)];
+        // 24 binary equivalences to y0 -> slice_reductions = 24, supporting up to 12,000 WU.
+        for _ in 0..24 {
+            let z = b.add_binary().expect("z");
+            b.add_linear(
+                [(z, 1_i64), (y0, -1_i64)],
+                problem::scalar::LinearRange::le(0_i64),
+                problem::constraint::Origin::Model(tag),
+            )
+            .expect("zy_le");
+            b.add_linear(
+                [(y0, 1_i64), (z, -1_i64)],
+                problem::scalar::LinearRange::le(0_i64),
+                problem::constraint::Origin::Model(tag),
+            )
+            .expect("yz_le");
+            obj.push((z, 1_i64));
+        }
+        // Plus 40 unyielding switches probed after y0.
+        let mut unyielding = Vec::new();
+        for _ in 0..40 {
+            let u = b.add_binary().expect("u");
+            let x = b.add_continuous(0, 100).expect("x");
+            b.add_linear(
+                [(x, 1_i64), (u, -90_i64)],
+                problem::scalar::LinearRange::le(10_i64),
+                problem::constraint::Origin::Model(tag),
+            )
+            .expect("ux");
+            unyielding.push(u);
+            obj.push((x, 1_i64));
+        }
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            obj,
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("lvl");
+        let prob = b.build().expect("prob");
+
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let mut ws =
+            crate::presolve::working::Working::from_problem(&prob, None, &mut clk).expect("ws");
+        let mut imp = crate::kernel::structure::ImplicationTable::new();
+        let mut eng = super::disjunctive::SparseBranchEngine::new(&ws, &mut clk);
+        let mut state = super::ProbeLoopState {
+            cond_cover_base: 4_194_304,
+            cond_cover_rem: 4_194_304,
+            cond_cover_fruitless_streak: 0,
+            progress: false,
+            cost: super::cover::ProbeCost::default(),
+        };
+        let opts = super::ProbeLoopOpts {
+            acceptance: space::Acceptance::Every,
+            root_val: crate::kernel::structure::global_validity(),
+            probing_roi: policy::Switch::On,
+            cancel: None,
+        };
+        let mut candidates = vec![u32::try_from(y0.slot()).expect("y0_slot")];
+        for u in unyielding {
+            candidates.push(u32::try_from(u.slot()).expect("u_slot"));
+        }
+        let red = super::probe_candidate_slice(
+            &mut ws,
+            &mut eng,
+            &mut imp,
+            &candidates,
+            opts,
+            &mut state,
+            &mut clk,
+        )
+        .expect("slice ok");
+        assert_eq!(red, 24);
+        assert!(
+            ws.counts.columns_probed > 24,
+            "expected ROI gate to continue past 24 probes when 24 BinaryEquivalent deductions cover work budget, probed {}",
+            ws.counts.columns_probed
         );
     }
 }

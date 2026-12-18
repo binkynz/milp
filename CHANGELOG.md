@@ -15,6 +15,8 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Changed
 
+- **Incremental probing span refresh and full reduction accounting (`milp-mip`):**
+  - Replaced per-fixing full `O(nnz)` span rescans in `presolve::disjunctive::SparseBranchEngine` with `O(sum deg(c))` incremental updates (`refresh_changed_cols` / `refresh_incremental`) and counted all implied bound tightenings and `BinaryEquivalent` deductions toward `slice_reductions` in `presolve::probing::probe_candidate_slice`.
 - **Closed-subtree and dead-on-arrival local conflict-clause pruning (`milp-mip`):**
   - Tracked exact `local_units` / `local_clauses` counters in `kernel::conflict::ConflictStore` and `WatchArena` for O(1) Global-only fast-path pruning, added `prune_closed_node` and `retain_for_open_lineage{,s}` with `Below(_)`-before-`Global` capacity eviction, and pruned dead `Below(node_id)` clauses immediately on node closure in `branch::worker` and on sibling/batch completion in `search::node_tasks`.
 - **Pass-2 reduced LP budget retention and budget-pause bound certification (`milp-mip`):**
