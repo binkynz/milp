@@ -256,6 +256,13 @@ impl Price {
             y_slice.copy_from_slice(src);
         }
 
+        if let (partition::ColumnScope::All, DotMode::Plain, CostSource::Working(working)) =
+            (scope, mode, costs)
+        {
+            let residual = self.load_all_plain_working(scaling, working, partition)?;
+            return Ok((residual, 0, 0.0));
+        }
+
         let y_values = self.y.values();
         let sides = partition.side_slice();
         let d_values = self.d.values_mut();
@@ -370,6 +377,82 @@ impl Price {
             }
         }
         Ok((residual, scanned, max_basic_abs))
+    }
+
+    fn load_all_plain_working(
+        &mut self,
+        scaling: &scale::Scaling,
+        working: &[f64],
+        partition: &partition::Partition,
+    ) -> Result<f64, session::InvariantError> {
+        let missing = session::InvariantError { at: "price::load" };
+        let y_values = self.y.values();
+        let sides = partition.side_slice();
+        let d_values = self.d.values_mut();
+        let structurals = scaling.structurals() as usize;
+        let rows = scaling.rows() as usize;
+        let total_vars = structurals.checked_add(rows).ok_or(missing)?;
+        if y_values.len() < rows
+            || sides.len() < total_vars
+            || d_values.len() < total_vars
+            || working.len() < total_vars
+        {
+            return Err(missing);
+        }
+
+        let by_col = scaling.by_column();
+        let mut residual: f64 = 0.0;
+
+        if let (Some(struct_sides), Some(struct_working), Some(struct_d)) = (
+            sides.get(..structurals),
+            working.get(..structurals),
+            d_values.get_mut(..structurals),
+        ) {
+            for (col, ((&side, &cost), reduced)) in
+                (0_u32..).zip(struct_sides.iter().zip(struct_working).zip(struct_d))
+            {
+                let (col_rows, col_values) = by_col.line_slices(col).ok_or(missing)?;
+                let mut dot = 0.0;
+                for (&row, &value) in col_rows.iter().zip(col_values) {
+                    if let Some(&y) = y_values.get(row.slot()) {
+                        dot += value * y;
+                    }
+                }
+                let d = cost - dot;
+                if side == 0 {
+                    if d.is_nan() || d.abs() > residual {
+                        residual = d.abs();
+                    }
+                    *reduced = 0.0;
+                } else {
+                    *reduced = d;
+                }
+            }
+        }
+
+        if let (Some(log_y), Some(log_sides), Some(log_working), Some(log_d)) = (
+            y_values.get(..rows),
+            sides.get(structurals..total_vars),
+            working.get(structurals..total_vars),
+            d_values.get_mut(structurals..total_vars),
+        ) {
+            for (((&y, &side), &cost), reduced) in
+                log_y.iter().zip(log_sides).zip(log_working).zip(log_d)
+            {
+                let dot = -y;
+                let d = cost - dot;
+                if side == 0 {
+                    if d.is_nan() || d.abs() > residual {
+                        residual = d.abs();
+                    }
+                    *reduced = 0.0;
+                } else {
+                    *reduced = d;
+                }
+            }
+        }
+
+        Ok(residual)
     }
 
     // The dual step y += θρ_r with d_j −= θα_rj over the nonbasic entries of the pivot row. The

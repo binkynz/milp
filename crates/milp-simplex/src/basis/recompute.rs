@@ -32,6 +32,43 @@ enum SettleKind {
     PreserveFree,
 }
 
+/// Element-wise sign convention when accumulating a scaled structural column into `rows`.
+#[derive(Clone, Copy)]
+enum ColScaleOp {
+    AddScaled,
+    SubScaled,
+}
+
+#[inline]
+fn apply_scaled_col(
+    rows: &[slot::Row],
+    values: &[f64],
+    scale: f64,
+    op: ColScaleOp,
+    row_values: &mut [f64],
+) {
+    let (row_chunks, row_rem) = rows.as_chunks::<8>();
+    let (val_chunks, val_rem) = values.as_chunks::<8>();
+    for (rc, vc) in row_chunks.iter().zip(val_chunks) {
+        for (&row, &entry) in rc.iter().zip(vc) {
+            if let Some(dst) = row_values.get_mut(row.slot()) {
+                match op {
+                    ColScaleOp::AddScaled => *dst += entry * scale,
+                    ColScaleOp::SubScaled => *dst -= entry * scale,
+                }
+            }
+        }
+    }
+    for (&row, &entry) in row_rem.iter().zip(val_rem) {
+        if let Some(dst) = row_values.get_mut(row.slot()) {
+            match op {
+                ColScaleOp::AddScaled => *dst += entry * scale,
+                ColScaleOp::SubScaled => *dst -= entry * scale,
+            }
+        }
+    }
+}
+
 /// Recomputes `x`, `y` and `d` from scratch on the factored basis and measures how far the result
 /// is from solving the system it claims to. Every check folds with a comparison that a NaN fails,
 /// so a non-finite value anywhere fails the check instead of slipping past it.
@@ -189,6 +226,7 @@ impl Recompute {
         let values = state.primal().values();
         let structurals = scaling.structurals() as usize;
         let rows = scaling.rows() as usize;
+        let total_vars = structurals.checked_add(rows).ok_or(missing)?;
         let by_col = scaling.by_column();
         let compensated =
             scaling.width() == scale::Width::Wide || settle == SettleKind::PreserveFree;
@@ -197,61 +235,78 @@ impl Recompute {
             self.comp.fill(0.0);
         }
         let row_values = self.rows.values_mut();
-        if row_values.len() < rows {
+        if row_values.len() < rows || (compensated && self.comp.len() < rows) {
             return Err(missing);
         }
-        for col in 0..structurals {
-            if *sides.get(col).ok_or(missing)? == 0 {
+        let (Some(struct_sides), Some(struct_values), Some(log_sides), Some(log_values)) = (
+            sides.get(..structurals),
+            values.get(..structurals),
+            sides.get(structurals..total_vars),
+            values.get(structurals..total_vars),
+        ) else {
+            return Err(missing);
+        };
+        if let Some(shifts) = rhs_shift
+            && shifts.len() < rows
+        {
+            return Err(missing);
+        }
+        for (col, (&side, &value)) in (0_u32..).zip(struct_sides.iter().zip(struct_values)) {
+            if side == 0 || value == 0.0 {
                 continue;
             }
-            let value = *values.get(col).ok_or(missing)?;
-            if value != 0.0 {
-                let line = u32::try_from(col).map_err(|_| missing)?;
-                let (col_rows, col_vals) = by_col.line_slices(line).ok_or(missing)?;
-                let times = -value;
-                if compensated {
-                    for (&row, &entry) in col_rows.iter().zip(col_vals) {
-                        let slot = row.slot();
-                        let sum = row_values.get_mut(slot).ok_or(missing)?;
-                        let comp = self.comp.get_mut(slot).ok_or(missing)?;
+            let (col_rows, col_vals) = by_col.line_slices(col).ok_or(missing)?;
+            let times = -value;
+            if compensated {
+                for (&row, &entry) in col_rows.iter().zip(col_vals) {
+                    let slot = row.slot();
+                    if let (Some(sum), Some(comp)) =
+                        (row_values.get_mut(slot), self.comp.get_mut(slot))
+                    {
                         neumaier_add(sum, comp, entry * times);
                     }
-                } else {
-                    for (&row, &entry) in col_rows.iter().zip(col_vals) {
-                        *row_values.get_mut(row.slot()).ok_or(missing)? += entry * times;
-                    }
                 }
+            } else {
+                apply_scaled_col(col_rows, col_vals, times, ColScaleOp::AddScaled, row_values);
             }
         }
-        for row in 0..rows {
-            let slot = structurals.saturating_add(row);
-            if *sides.get(slot).ok_or(missing)? == 0 {
-                continue;
-            }
-            let value = *values.get(slot).ok_or(missing)?;
-            if value != 0.0 {
-                let term = (-1.0) * (-value);
-                if compensated {
-                    let sum = row_values.get_mut(row).ok_or(missing)?;
-                    let comp = self.comp.get_mut(row).ok_or(missing)?;
+        if compensated {
+            for (((&side, &value), sum), comp) in log_sides
+                .iter()
+                .zip(log_values)
+                .zip(row_values.iter_mut())
+                .zip(self.comp.iter_mut())
+            {
+                if side != 0 && value != 0.0 {
+                    let term = (-1.0) * (-value);
                     neumaier_add(sum, comp, term);
-                } else {
-                    *row_values.get_mut(row).ok_or(missing)? += term;
+                }
+            }
+        } else {
+            for ((&side, &value), dst) in
+                log_sides.iter().zip(log_values).zip(row_values.iter_mut())
+            {
+                if side != 0 && value != 0.0 {
+                    *dst += (-1.0) * (-value);
                 }
             }
         }
         if let Some(shifts) = rhs_shift {
-            if shifts.len() < rows {
-                return Err(missing);
-            }
-            for (row, &shift) in shifts.iter().take(rows).enumerate() {
-                if shift != 0.0 {
-                    if compensated {
-                        let sum = row_values.get_mut(row).ok_or(missing)?;
-                        let comp = self.comp.get_mut(row).ok_or(missing)?;
+            if compensated {
+                for ((&shift, sum), comp) in shifts
+                    .iter()
+                    .take(rows)
+                    .zip(row_values.iter_mut())
+                    .zip(self.comp.iter_mut())
+                {
+                    if shift != 0.0 {
                         neumaier_add(sum, comp, shift);
-                    } else {
-                        *row_values.get_mut(row).ok_or(missing)? += shift;
+                    }
+                }
+            } else {
+                for (&shift, dst) in shifts.iter().take(rows).zip(row_values.iter_mut()) {
+                    if shift != 0.0 {
+                        *dst += shift;
                     }
                 }
             }
@@ -450,7 +505,7 @@ impl Recompute {
             self.comp.fill(0.0);
         }
         let row_values = self.rows.values_mut();
-        if row_values.len() < rows {
+        if row_values.len() < rows || (compensated && self.comp.len() < rows) {
             return Err(missing);
         }
         let mut largest: f64 = 0.0;
@@ -467,24 +522,32 @@ impl Recompute {
                     if compensated {
                         for (&row, &entry) in col_rows.iter().zip(col_vals) {
                             let row_slot = row.slot();
-                            let sum = row_values.get_mut(row_slot).ok_or(missing)?;
-                            let comp = self.comp.get_mut(row_slot).ok_or(missing)?;
-                            neumaier_add(sum, comp, -(entry * value));
+                            if let (Some(sum), Some(comp)) =
+                                (row_values.get_mut(row_slot), self.comp.get_mut(row_slot))
+                            {
+                                neumaier_add(sum, comp, -(entry * value));
+                            }
                         }
                     } else {
-                        for (&row, &entry) in col_rows.iter().zip(col_vals) {
-                            *row_values.get_mut(row.slot()).ok_or(missing)? -= entry * value;
-                        }
+                        apply_scaled_col(
+                            col_rows,
+                            col_vals,
+                            value,
+                            ColScaleOp::SubScaled,
+                            row_values,
+                        );
                     }
                 } else {
                     let row_slot = slot.saturating_sub(structurals);
                     touched = touched.saturating_add(1);
                     if compensated {
-                        let sum = row_values.get_mut(row_slot).ok_or(missing)?;
-                        let comp = self.comp.get_mut(row_slot).ok_or(missing)?;
-                        neumaier_add(sum, comp, value);
-                    } else {
-                        *row_values.get_mut(row_slot).ok_or(missing)? += value;
+                        if let (Some(sum), Some(comp)) =
+                            (row_values.get_mut(row_slot), self.comp.get_mut(row_slot))
+                        {
+                            neumaier_add(sum, comp, value);
+                        }
+                    } else if let Some(dst) = row_values.get_mut(row_slot) {
+                        *dst += value;
                     }
                 }
             }
@@ -771,4 +834,292 @@ pub(in crate::basis) fn dot_col_y(
         neumaier_add(&mut sum, &mut comp, a * yv);
     }
     Ok(sum + comp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super as recompute;
+    use crate::basis::{inverse, maintenance};
+    use crate::factor::route;
+    use crate::index::Key as _;
+    use crate::model::{builder, fixture};
+    use crate::sparse::scattered;
+    use crate::state::{self, partition};
+    use crate::{policy, scale, slot};
+
+    fn build_scaled_problem(rows: u32, cols: u32, wide: bool) -> (scale::Scaling, state::State) {
+        let mut b = builder::Builder::new();
+        let mut vars = Vec::new();
+        for c in 0..cols {
+            let hi = if wide && c == 0 { 1_i64 << 48 } else { 6 };
+            vars.push(b.column(fixture::bounds(0, hi)).unwrap());
+        }
+        for r in 0..rows {
+            let mut terms = Vec::new();
+            for (c, &v) in vars.iter().enumerate() {
+                let c_u32 = u32::try_from(c).unwrap();
+                if (c_u32 + r) % 2 == 0 || c_u32 == r % cols {
+                    let coeff = if (c_u32 + r) % 3 == 0 { -2 } else { 3 };
+                    terms.push((v, coeff));
+                }
+            }
+            b.row(fixture::terms(terms), fixture::between(-4, 18))
+                .unwrap();
+        }
+        let obj = vars
+            .iter()
+            .enumerate()
+            .map(|(c, &v)| (v, if c % 2 == 0 { 1 } else { -2 }));
+        let (b, _) = b.objective(fixture::terms(obj)).unwrap();
+        let model = b.build();
+        let scaling = scale::Scaling::new(&model);
+        let st = state::State::slack(&model, &scaling);
+        (scaling, st)
+    }
+
+    fn expected_rhs_and_residual(
+        scaling: &scale::Scaling,
+        st: &state::State,
+        compensated: bool,
+        rhs_shift: Option<&[f64]>,
+    ) -> Vec<f64> {
+        let rows = scaling.rows() as usize;
+        let structurals = scaling.structurals() as usize;
+        let by_col = scaling.by_column();
+        let sides = st.partition().side_slice();
+        let values = st.primal().values();
+        let mut rhs = vec![0.0_f64; rows];
+        let mut comp = vec![0.0_f64; rows];
+
+        for col in 0..structurals {
+            if *sides.get(col).unwrap() == 0 {
+                continue;
+            }
+            let val = *values.get(col).unwrap();
+            if val == 0.0 {
+                continue;
+            }
+            let (col_rows, col_vals) = by_col.line_slices(u32::try_from(col).unwrap()).unwrap();
+            let times = -val;
+            for (&r, &entry) in col_rows.iter().zip(col_vals) {
+                let s = r.slot();
+                if compensated {
+                    recompute::neumaier_add(
+                        rhs.get_mut(s).unwrap(),
+                        comp.get_mut(s).unwrap(),
+                        entry * times,
+                    );
+                } else {
+                    *rhs.get_mut(s).unwrap() += entry * times;
+                }
+            }
+        }
+        for row in 0..rows {
+            let slot = structurals + row;
+            if *sides.get(slot).unwrap() == 0 {
+                continue;
+            }
+            let val = *values.get(slot).unwrap();
+            if val != 0.0 {
+                let term = (-1.0) * (-val);
+                if compensated {
+                    recompute::neumaier_add(
+                        rhs.get_mut(row).unwrap(),
+                        comp.get_mut(row).unwrap(),
+                        term,
+                    );
+                } else {
+                    *rhs.get_mut(row).unwrap() += term;
+                }
+            }
+        }
+        if let Some(shifts) = rhs_shift {
+            for (row, &shift) in shifts.iter().take(rows).enumerate() {
+                if shift != 0.0 {
+                    if compensated {
+                        recompute::neumaier_add(
+                            rhs.get_mut(row).unwrap(),
+                            comp.get_mut(row).unwrap(),
+                            shift,
+                        );
+                    } else {
+                        *rhs.get_mut(row).unwrap() += shift;
+                    }
+                }
+            }
+        }
+        if compensated {
+            for (sum, c) in rhs.iter_mut().zip(comp.iter().copied()) {
+                *sum += c;
+            }
+        }
+        rhs
+    }
+
+    #[test]
+    fn primal_and_basic_residual_match_scalar_reference_bit_for_bit() {
+        for &(rows, cols, wide) in &[
+            (1_u32, 3_u32, false),
+            (8, 12, false),
+            (17, 24, false),
+            (17, 24, true),
+        ] {
+            let (scaling, mut st) = build_scaled_problem(rows, cols, wide);
+            let mut inv = inverse::Inverse::new(&scaling, policy::SimplexPolicy::default());
+            inv.refactor(&mut st, &scaling, None).unwrap();
+
+            for c in 0..cols.min(rows) / 2 {
+                let v = slot::Var::from_slot(c);
+                let pos = slot::Position::from_slot(c);
+                let side = if c % 2 == 0 {
+                    partition::Status::Lower
+                } else {
+                    partition::Status::Upper
+                };
+                let mut col_rhs = scattered::Scattered::new(rows);
+                scaling.add_column(v, 1.0, &mut col_rhs).unwrap();
+                col_rhs.tidy();
+                let mut col_tab = scattered::Scattered::new(rows);
+                inv.ftran(&col_rhs, &mut col_tab, route::Purpose::Primal)
+                    .unwrap();
+                if col_tab.value(pos).unwrap_or(0.0).abs() > 1e-3 {
+                    st.placement().pivot(pos, v, &col_tab, side).unwrap();
+                    inv.refactor(&mut st, &scaling, None).unwrap();
+                }
+            }
+            for c in 0..cols {
+                let v = slot::Var::from_slot(c);
+                if !st.partition().is_basic(v).unwrap() && c % 2 == 1 {
+                    st.placement().rest(v, partition::Status::Upper).unwrap();
+                }
+            }
+            for r in 0..rows {
+                let logical = slot::Var::from_slot(cols + r);
+                if !st.partition().is_basic(logical).unwrap() {
+                    let status = if r % 2 == 0 {
+                        partition::Status::Lower
+                    } else {
+                        partition::Status::Upper
+                    };
+                    st.placement().rest(logical, status).unwrap();
+                }
+            }
+
+            let mut recompute = recompute::Recompute::new(rows);
+            recompute.primal(&mut inv, &scaling, &mut st).unwrap();
+            let primal_work = recompute.take_passed();
+            let expected_primal_work =
+                u64::from(st.partition().vars()) + scaling.by_column().nonzeros() as u64;
+            assert_eq!(primal_work, expected_primal_work);
+
+            let compensated = scaling.width() == scale::Width::Wide;
+            let mut ref_res = expected_rhs_and_residual(&scaling, &st, compensated, None);
+            let mut ref_rhs = scattered::Scattered::new(rows);
+            for (r, &v) in ref_res.iter().enumerate() {
+                if v != 0.0 {
+                    ref_rhs
+                        .add(
+                            slot::Row::from_slot(u32::try_from(r).unwrap()),
+                            v,
+                            scattered::Mode::Dense,
+                        )
+                        .unwrap();
+                }
+            }
+            ref_rhs.tidy();
+            let mut ref_solved = scattered::Scattered::new(rows);
+            inv.ftran(&ref_rhs, &mut ref_solved, route::Purpose::Primal)
+                .unwrap();
+            for (pos, var) in st.partition().positions() {
+                assert_eq!(
+                    st.primal().value(var).unwrap().to_bits(),
+                    ref_solved.value(pos).unwrap().to_bits(),
+                    "primal rows={rows}, wide={wide}, pos={}",
+                    pos.slot()
+                );
+            }
+
+            // Check basic_residual against expected residual vector.
+            let tol = policy::SimplexPolicy::default().acceptance.residual;
+            let verdict = recompute.basic_residual(&scaling, &st, tol).unwrap();
+            assert_eq!(verdict, maintenance::Residual::Within);
+            let residual_work = recompute.take_passed();
+
+            let mut touched = 0_u64;
+            let mut ref_comp = vec![0.0_f64; rows as usize];
+            if compensated {
+                ref_comp.fill(0.0);
+            }
+            for &var in st.partition().basic_slice() {
+                let slot = var.slot();
+                let val = *st.primal().values().get(slot).unwrap();
+                if val != 0.0 {
+                    if slot < cols as usize {
+                        let (col_rows, col_vals) = scaling
+                            .by_column()
+                            .line_slices(u32::try_from(slot).unwrap())
+                            .unwrap();
+                        touched += col_rows.len() as u64;
+                        for (&r, &entry) in col_rows.iter().zip(col_vals) {
+                            if compensated {
+                                recompute::neumaier_add(
+                                    ref_res.get_mut(r.slot()).unwrap(),
+                                    ref_comp.get_mut(r.slot()).unwrap(),
+                                    -(entry * val),
+                                );
+                            } else {
+                                *ref_res.get_mut(r.slot()).unwrap() -= entry * val;
+                            }
+                        }
+                    } else {
+                        let r = slot - cols as usize;
+                        touched += 1;
+                        if compensated {
+                            recompute::neumaier_add(
+                                ref_res.get_mut(r).unwrap(),
+                                ref_comp.get_mut(r).unwrap(),
+                                val,
+                            );
+                        } else {
+                            *ref_res.get_mut(r).unwrap() += val;
+                        }
+                    }
+                }
+            }
+            assert_eq!(residual_work, u64::from(rows) + touched);
+
+            // Also test shifted preserve-free primal recompute.
+            let shifts: Vec<f64> = (0..rows)
+                .map(|r| if r % 3 == 0 { 0.25 } else { 0.0 })
+                .collect();
+            recompute
+                .primal_preserving_free_shifted(&mut inv, &scaling, &mut st, &shifts)
+                .unwrap();
+            let shifted_rhs = expected_rhs_and_residual(&scaling, &st, true, Some(&shifts));
+            let mut shifted_solved = scattered::Scattered::new(rows);
+            let mut rhs_scattered = scattered::Scattered::new(rows);
+            for (r, &v) in shifted_rhs.iter().enumerate() {
+                if v != 0.0 {
+                    rhs_scattered
+                        .add(
+                            slot::Row::from_slot(u32::try_from(r).unwrap()),
+                            v,
+                            scattered::Mode::Dense,
+                        )
+                        .unwrap();
+                }
+            }
+            rhs_scattered.tidy();
+            inv.ftran(&rhs_scattered, &mut shifted_solved, route::Purpose::Primal)
+                .unwrap();
+            for (pos, var) in st.partition().positions() {
+                assert_eq!(
+                    st.primal().value(var).unwrap().to_bits(),
+                    shifted_solved.value(pos).unwrap().to_bits(),
+                    "rows={rows}, wide={wide}, pos={}",
+                    pos.slot()
+                );
+            }
+        }
+    }
 }

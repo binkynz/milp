@@ -15,6 +15,8 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Changed
 
+- **Zero-drift simplex price-loading and primal/residual recomputation loops (`milp-simplex`):**
+  - Specialized `state::price::Price::load_with_costs` for `(ColumnScope::All, DotMode::Plain, CostSource::Working)` with upfront slice validation and added `if let Some` chunked column accumulation in `basis::recompute::Recompute::{primal_with_settle, basic_residual}` with identical IEEE 754 evaluation order and work-unit accounting.
 - **Clean-refactor update-window recovery (`milp-simplex`):**
   - Tracked consecutive clean routine LU refactorizations (`CLEAN_LIMIT_RECOVERY_STREAK = 8`) in `factor::policy::Policy` and `basis::verify::Basis::run_verification`, doubling halved update limits back toward the row-scaled ceiling without lowering `thresholds.base` or `current` and with zero drift when singularity halving never fired.
 - **Incremental probing span refresh and full reduction accounting (`milp-mip`):**

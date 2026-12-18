@@ -651,3 +651,132 @@ fn all_lower_structural_price_step_matches_general_path() {
         sparse_state.crossed(tol).unwrap()
     );
 }
+
+#[test]
+fn load_all_plain_working_matches_general_mask_path_bit_for_bit() {
+    for &(rows, cols) in &[(1_u32, 4_u32), (8, 15), (17, 33)] {
+        let mut builder = builder::Builder::new();
+        let mut vars = Vec::new();
+        for c in 0..cols {
+            let hi = if c % 3 == 0 { 7 } else { 5 };
+            vars.push(builder.column(fixture::bounds(0, hi)).unwrap());
+        }
+        for r in 0..rows {
+            let mut terms = Vec::new();
+            for (c, &v) in vars.iter().enumerate() {
+                let c_u32 = u32::try_from(c).unwrap();
+                if (c_u32 + r) % 3 == 0 || c_u32 == r % cols {
+                    let coeff = if (c_u32 + r) % 2 == 0 { 2 } else { -3 };
+                    terms.push((v, coeff));
+                }
+            }
+            builder
+                .row(fixture::terms(terms), fixture::between(0, 25))
+                .unwrap();
+        }
+        let obj_terms = vars.iter().enumerate().filter_map(|(c, &v)| {
+            let coeff = match c % 4 {
+                0 => 3,
+                1 => -5,
+                2 => return None,
+                _ => 7,
+            };
+            Some((v, coeff))
+        });
+        let (builder, _) = builder.objective(fixture::terms(obj_terms)).unwrap();
+        let model = builder.build();
+        let scaling = scale::Scaling::new(&model);
+
+        let mut fast_state = state::State::slack(&model, &scaling);
+        let mut ref_state = state::State::slack(&model, &scaling);
+
+        let mut solved = scattered::Scattered::new(rows);
+        for r in 0..rows {
+            let val = match r % 4 {
+                0 => 1.25,
+                1 => -0.75,
+                2 => -0.0,
+                _ => 0.375,
+            };
+            if val != 0.0 || r % 4 == 2 {
+                solved
+                    .add(slot::Row::from_slot(r), val, scattered::Mode::Dense)
+                    .unwrap();
+            }
+        }
+        solved.tidy_dense();
+
+        let basic_count = rows.min(cols) / 2;
+        for st in [&mut fast_state, &mut ref_state] {
+            for pos in 0..basic_count {
+                let leave_side = if pos % 2 == 0 {
+                    partition::Status::Lower
+                } else {
+                    partition::Status::Upper
+                };
+                st.partition
+                    .exchange(slot::Position::from_slot(pos), var(pos), leave_side)
+                    .unwrap();
+            }
+            for c in basic_count..cols {
+                if c % 2 == 1 {
+                    st.placement()
+                        .rest(var(c), partition::Status::Upper)
+                        .unwrap();
+                }
+            }
+            for r in 0..rows {
+                let logical = var(cols + r);
+                if st.partition().status(logical).unwrap()
+                    != partition::Status::Basic(slot::Position::from_slot(r))
+                    && r % 2 == 0
+                {
+                    st.placement()
+                        .rest(logical, partition::Status::Lower)
+                        .unwrap();
+                }
+            }
+            st.perturb(var(0), 0.125).unwrap();
+            if cols > 2 {
+                st.perturb(var(cols - 1), -0.375).unwrap();
+            }
+        }
+
+        let all_mask = vec![true; cols as usize];
+        let fast_res = fast_state
+            .load_duals_scoped(&solved, &scaling, partition::ColumnScope::All)
+            .unwrap();
+        let ref_res = ref_state
+            .load_duals_scoped(&solved, &scaling, partition::ColumnScope::Mask(&all_mask))
+            .unwrap();
+
+        assert_eq!(
+            fast_res.to_bits(),
+            ref_res.to_bits(),
+            "rows={rows}, cols={cols}"
+        );
+        for r in 0..rows {
+            let row = slot::Row::from_slot(r);
+            assert_eq!(
+                fast_state.price().dual(row).unwrap().to_bits(),
+                ref_state.price().dual(row).unwrap().to_bits(),
+                "dual row={r}, rows={rows}"
+            );
+        }
+        for slot in 0..(cols + rows) {
+            let v = var(slot);
+            assert_eq!(
+                fast_state.price().reduced(v).unwrap().to_bits(),
+                ref_state.price().reduced(v).unwrap().to_bits(),
+                "reduced var={slot}, rows={rows}, cols={cols}"
+            );
+        }
+
+        let short_solved = scattered::Scattered::new(rows - 1);
+        assert!(
+            fast_state
+                .load_duals_scoped(&short_solved, &scaling, partition::ColumnScope::All)
+                .is_err()
+        );
+    }
+}
