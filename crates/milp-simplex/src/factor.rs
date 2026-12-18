@@ -539,6 +539,16 @@ impl Factor {
     }
 
     #[cfg(test)]
+    pub(crate) fn clean_streak(&self) -> u32 {
+        self.schedule.policy.clean_streak()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn base_threshold(&self) -> f64 {
+        self.schedule.policy.base_threshold()
+    }
+
+    #[cfg(test)]
     pub(crate) fn force_update_limit(&mut self, limit: u32) {
         self.schedule.policy.force_limit(limit);
     }
@@ -550,6 +560,16 @@ impl Factor {
 
     pub(crate) fn halve_limit(&mut self) -> policy::Limit {
         self.schedule.policy.halve()
+    }
+
+    pub(crate) fn record_clean_refactor(&mut self) {
+        self.schedule
+            .policy
+            .record_clean_refactor(self.workspace.elimination.rows());
+    }
+
+    pub(crate) fn reset_clean_streak(&mut self) {
+        self.schedule.policy.reset_clean_streak();
     }
 
     // Scales one pivot of U, so solves with the factor go wrong until the next refactorisation.

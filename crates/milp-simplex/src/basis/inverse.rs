@@ -212,6 +212,14 @@ impl Inverse {
         self.factor.halve_limit()
     }
 
+    pub(crate) fn record_clean_refactor(&mut self) {
+        self.factor.record_clean_refactor();
+    }
+
+    pub(crate) fn reset_clean_streak(&mut self) {
+        self.factor.reset_clean_streak();
+    }
+
     /// How well `alpha_rq` from the pivot row and `alpha_q[r]` from the column solve agree.
     pub(crate) fn agreement(&self, priced: f64, solved: f64) -> policy::Agreement {
         let agreement = self.mismatch.agreement(priced, solved);
@@ -234,6 +242,16 @@ impl Inverse {
             self.pivot_tolerance(),
             self.factor.update_limit(),
         )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clean_streak(&self) -> u32 {
+        self.factor.clean_streak()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn base_threshold(&self) -> f64 {
+        self.factor.base_threshold()
     }
 
     #[cfg(test)]

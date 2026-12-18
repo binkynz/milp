@@ -162,6 +162,38 @@ enum Singular {
     Cancelled,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StreakOutcome {
+    CleanRoutine,
+    Reset,
+    Preserve,
+}
+
+impl StreakOutcome {
+    fn of(attempt: Attempt, moved: Moved, health: maintenance::Health) -> StreakOutcome {
+        if moved == Moved::Repaired
+            || matches!(
+                health,
+                maintenance::Health::SolveError | maintenance::Health::Residual
+            )
+        {
+            return StreakOutcome::Reset;
+        }
+        match (attempt, moved, health) {
+            (
+                Attempt::Refactored(
+                    factor_policy::Reason::UpdateLimit
+                    | factor_policy::Reason::Amortised
+                    | factor_policy::Reason::FillGrowth,
+                ),
+                Moved::Refactored,
+                maintenance::Health::Clean,
+            ) => StreakOutcome::CleanRoutine,
+            _ => StreakOutcome::Preserve,
+        }
+    }
+}
+
 impl super::Basis {
     pub(crate) fn rebuild(
         &mut self,
@@ -316,6 +348,11 @@ impl super::Basis {
                 options.adjust,
                 options.scope,
             )?;
+            match StreakOutcome::of(attempt, moved, health) {
+                StreakOutcome::CleanRoutine => self.inverse.record_clean_refactor(),
+                StreakOutcome::Reset => self.inverse.reset_clean_streak(),
+                StreakOutcome::Preserve => {}
+            }
             if flipped > 0 || matches!(attempt, Attempt::Refactored(_) | Attempt::Rechecked(_)) {
                 pricing.invalidate();
             }
@@ -487,6 +524,10 @@ impl super::Basis {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use milp_core::clock;
+
     use crate::basis::{self, inverse, maintenance, verify};
     use crate::counter;
     use crate::factor::policy as factor_policy;
@@ -646,5 +687,372 @@ mod tests {
         assert_eq!(v_cut, verify::Verified::Trusted(verify::Moved::Refactored));
         assert_eq!(passes_perturbed, passes_unperturbed);
         assert!(passes_perturbed < passes_cut);
+    }
+
+    #[test]
+    fn clean_routine_refactors_recover_halved_limit_without_lowering_thresholds() {
+        let mut build = builder::Builder::new();
+        let x0 = build.column(fixture::bounds(0, 10)).unwrap();
+        let x1 = build.column(fixture::bounds(0, 10)).unwrap();
+        build
+            .row(fixture::terms([(x0, 1), (x1, 1)]), row::Range::AtLeast(1))
+            .unwrap();
+        let (build, _) = build.objective(fixture::terms([(x0, 1), (x1, 2)])).unwrap();
+        let model = build.build();
+        let scaling = scale::Scaling::new(&model);
+        let mut st = state::State::slack(&model, &scaling);
+        let mut basis = basis::Basis::new(&scaling, policy::SimplexPolicy::default());
+        let mut counters = counter::Counters::default();
+        let mut pricing = DummyPricing(vec![1.0]);
+
+        basis
+            .factorise(
+                &mut st,
+                &scaling,
+                &mut counters,
+                &mut pricing,
+                Some(factor_policy::Reason::Load),
+                None,
+            )
+            .unwrap();
+        basis.begin();
+        assert_eq!(
+            basis.inverse_mut().tighten(),
+            factor_policy::Threshold::Raised
+        );
+        let raised_threshold = basis.inverse().ladder().0;
+        let raised_base = basis.inverse().base_threshold();
+        assert!(raised_threshold > policy::LU_THRESHOLDS[0]);
+        assert_eq!(raised_base.to_bits(), raised_threshold.to_bits());
+
+        assert_eq!(
+            basis.inverse_mut().halve_limit(),
+            factor_policy::Limit::Halved
+        );
+        let halved = basis.inverse().ladder().2;
+        assert_eq!(halved, 50);
+
+        let mut budget = basis::Budget::new(solve::Pivots::new(64), basis::Work::NONE);
+        fn rebuild_with(
+            basis: &mut basis::Basis,
+            st: &mut state::State,
+            scaling: &scale::Scaling,
+            counters: &mut counter::Counters,
+            pricing: &mut DummyPricing,
+            budget: &mut basis::Budget,
+            reason: factor_policy::Reason,
+        ) -> verify::Verified {
+            basis
+                .rebuild(
+                    verify::VerifyEnv {
+                        state: st,
+                        scaling,
+                        counters,
+                        cancel: None,
+                    },
+                    pricing,
+                    budget,
+                    reason,
+                )
+                .unwrap()
+        }
+
+        // `Attempt::Current` on clean `PossiblyOptimal` preserves streak without incrementing.
+        assert_eq!(
+            rebuild_with(
+                &mut basis,
+                &mut st,
+                &scaling,
+                &mut counters,
+                &mut pricing,
+                &mut budget,
+                factor_policy::Reason::PossiblyOptimal,
+            ),
+            verify::Verified::Trusted(verify::Moved::Kept)
+        );
+        assert_eq!(basis.inverse().clean_streak(), 0);
+
+        // `Attempt::Carried` (`Check::Guarded`) preserves streak without incrementing.
+        basis.maintenance.trust.begin();
+        assert_eq!(basis.trust().check(), maintenance::Check::Guarded);
+        assert_eq!(
+            rebuild_with(
+                &mut basis,
+                &mut st,
+                &scaling,
+                &mut counters,
+                &mut pricing,
+                &mut budget,
+                factor_policy::Reason::UpdateLimit,
+            ),
+            verify::Verified::Carried
+        );
+        assert_eq!(basis.inverse().clean_streak(), 0);
+
+        // Switch trust check back to `Check::Every` without resetting `inverse` policy.
+        basis.distrust();
+        basis.maintenance.trust.begin();
+        assert_eq!(basis.trust().check(), maintenance::Check::Every);
+
+        // `Attempt::Refactored` with `UpdateLimit`, `Amortised`, and `FillGrowth` under
+        // `Check::Every` and `Moved::Refactored` advances the streak and doubles the halved limit
+        // on the 8th clean routine refactor without lowering `thresholds.base` or `current`.
+        let routine_reasons = [
+            factor_policy::Reason::UpdateLimit,
+            factor_policy::Reason::Amortised,
+            factor_policy::Reason::FillGrowth,
+        ];
+        for step in 1..factor_policy::CLEAN_LIMIT_RECOVERY_STREAK {
+            let reason = routine_reasons
+                .get((step as usize) % routine_reasons.len())
+                .copied()
+                .unwrap();
+            assert_eq!(
+                rebuild_with(
+                    &mut basis,
+                    &mut st,
+                    &scaling,
+                    &mut counters,
+                    &mut pricing,
+                    &mut budget,
+                    reason,
+                ),
+                verify::Verified::Trusted(verify::Moved::Refactored)
+            );
+            assert_eq!(basis.inverse().clean_streak(), step);
+            assert_eq!(basis.inverse().ladder().2, halved);
+        }
+
+        // Guarded `Attempt::Carried` in the middle preserves the active streak (7), and
+        // `Attempt::Current` (`PossiblyOptimal`) also preserves it.
+        basis.maintenance.trust.begin();
+        assert_eq!(basis.trust().check(), maintenance::Check::Guarded);
+        assert_eq!(
+            rebuild_with(
+                &mut basis,
+                &mut st,
+                &scaling,
+                &mut counters,
+                &mut pricing,
+                &mut budget,
+                factor_policy::Reason::Amortised,
+            ),
+            verify::Verified::Carried
+        );
+        assert_eq!(
+            basis.inverse().clean_streak(),
+            factor_policy::CLEAN_LIMIT_RECOVERY_STREAK - 1
+        );
+
+        basis.distrust();
+        basis.maintenance.trust.begin();
+        assert_eq!(basis.trust().check(), maintenance::Check::Every);
+        assert_eq!(
+            rebuild_with(
+                &mut basis,
+                &mut st,
+                &scaling,
+                &mut counters,
+                &mut pricing,
+                &mut budget,
+                factor_policy::Reason::PossiblyOptimal,
+            ),
+            verify::Verified::Trusted(verify::Moved::Kept)
+        );
+        assert_eq!(
+            basis.inverse().clean_streak(),
+            factor_policy::CLEAN_LIMIT_RECOVERY_STREAK - 1
+        );
+
+        // 8th clean routine refactor doubles `limit` back to 100, keeping `base_threshold` raised.
+        assert_eq!(
+            rebuild_with(
+                &mut basis,
+                &mut st,
+                &scaling,
+                &mut counters,
+                &mut pricing,
+                &mut budget,
+                factor_policy::Reason::UpdateLimit,
+            ),
+            verify::Verified::Trusted(verify::Moved::Refactored)
+        );
+        assert_eq!(basis.inverse().clean_streak(), 0);
+        assert_eq!(basis.inverse().ladder().2, 100);
+        assert_eq!(
+            basis.inverse().ladder().0.to_bits(),
+            raised_threshold.to_bits()
+        );
+        assert_eq!(
+            basis.inverse().base_threshold().to_bits(),
+            raised_base.to_bits()
+        );
+
+        // `SolveError`, `Residual`, and `Moved::Repaired` reset any active streak to zero.
+        assert_eq!(
+            basis.inverse_mut().halve_limit(),
+            factor_policy::Limit::Halved
+        );
+        for fault in [
+            inverse::FaultCheck::SolveError,
+            inverse::FaultCheck::Residual,
+        ] {
+            assert_eq!(
+                rebuild_with(
+                    &mut basis,
+                    &mut st,
+                    &scaling,
+                    &mut counters,
+                    &mut pricing,
+                    &mut budget,
+                    factor_policy::Reason::UpdateLimit,
+                ),
+                verify::Verified::Trusted(verify::Moved::Refactored)
+            );
+            assert_eq!(basis.inverse().clean_streak(), 1);
+            basis.inverse_mut().inject(inverse::Fault {
+                check: fault,
+                ..inverse::Fault::default()
+            });
+            let _ = basis.rebuild(
+                verify::VerifyEnv {
+                    state: &mut st,
+                    scaling: &scaling,
+                    counters: &mut counters,
+                    cancel: None,
+                },
+                &mut pricing,
+                &mut budget,
+                factor_policy::Reason::UpdateLimit,
+            );
+            basis.inverse_mut().inject(inverse::Fault::default());
+            assert_eq!(basis.inverse().clean_streak(), 0, "{fault:?}");
+        }
+
+        assert_eq!(
+            super::StreakOutcome::of(
+                super::Attempt::Rechecked(factor_policy::Reason::UpdateLimit),
+                verify::Moved::Refactored,
+                maintenance::Health::Clean,
+            ),
+            super::StreakOutcome::Preserve
+        );
+        assert_eq!(
+            super::StreakOutcome::of(
+                super::Attempt::Refactored(factor_policy::Reason::UpdateLimit),
+                verify::Moved::Repaired,
+                maintenance::Health::Clean,
+            ),
+            super::StreakOutcome::Reset
+        );
+    }
+
+    #[test]
+    fn zero_clock_drift_when_halve_limit_never_fires() {
+        // Build a small Klee-Minty-style staircase LP whose dual solve performs routine refactors
+        // without singularity (`halve_limit()` never fires).
+        let vars = 9_usize;
+        let mut build = builder::Builder::new();
+        let cols: Vec<_> = (0..vars)
+            .map(|_| build.column(fixture::bounds(0, 1_000_000)).unwrap())
+            .collect();
+        for row_idx in 0..vars {
+            let mut terms = Vec::with_capacity(row_idx + 1);
+            for (col_idx, &col) in cols.iter().take(row_idx).enumerate() {
+                let coeff = 2_i64.pow(u32::try_from(row_idx - col_idx + 1).unwrap());
+                terms.push((col, coeff));
+            }
+            terms.push((*cols.get(row_idx).unwrap(), 1));
+            let rhs = 5_i64.pow(u32::try_from(row_idx + 1).unwrap());
+            build
+                .row(fixture::terms(terms), row::Range::AtMost(rhs))
+                .unwrap();
+        }
+        let obj_terms = cols
+            .iter()
+            .enumerate()
+            .map(|(idx, &col)| (col, -2_i64.pow(u32::try_from(vars - 1 - idx).unwrap())));
+        let (build, _) = build.objective(fixture::terms(obj_terms)).unwrap();
+        let model = Arc::new(build.build());
+
+        let mut cfg = policy::SimplexPolicy::default();
+        cfg.refactor.trigger = policy::RefactorTrigger::Amortised;
+
+        let run_full = || {
+            let mut sess = session::Session::new(Arc::clone(&model), cfg);
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+            let req = solve::Request {
+                budget: solve::Budget::new(solve::Pivots::new(2_000)),
+                cutoff: None,
+                bound: solve::Bound::Each,
+            };
+            let outcome = sess.solve_with_clock(req, None, &mut clk).unwrap();
+            assert!(matches!(outcome, solve::Outcome::Optimal(_)));
+            (
+                clk.spent_sub_ticks(),
+                sess.counters(),
+                sess.shared_basis().inverse().clean_streak(),
+                sess.shared_basis().inverse().ladder().2,
+            )
+        };
+
+        let (ticks_a, cnt_a, streak_a, limit_a) = run_full();
+        let (ticks_b, cnt_b, streak_b, limit_b) = run_full();
+        assert_eq!(ticks_a, ticks_b);
+        assert_eq!(cnt_a.pivots, cnt_b.pivots);
+        assert_eq!(cnt_a.rebuilds.numerical.backtrack, 0);
+        assert_eq!(cnt_a.rebuilds.numerical.repaired, 0);
+        assert!(cnt_a.pivots > 0);
+        assert_eq!(streak_a, 0);
+        assert_eq!(streak_b, 0);
+        assert_eq!(
+            limit_a,
+            policy::RefactorTrigger::Amortised.limit(model.rows())
+        );
+        assert_eq!(limit_a, limit_b);
+
+        // Also check direct routine `UpdateLimit` rebuilds when `halve_limit()` never fired:
+        // `clean_streak` remains 0 and `update_limit` stays at target across >8 routine refactors.
+        let scaling = scale::Scaling::new(&model);
+        let mut st = state::State::slack(&model, &scaling);
+        let mut basis = basis::Basis::new(&scaling, cfg);
+        let mut counters = counter::Counters::default();
+        let mut pricing = DummyPricing(vec![1.0; model.rows() as usize]);
+        basis
+            .factorise(
+                &mut st,
+                &scaling,
+                &mut counters,
+                &mut pricing,
+                Some(factor_policy::Reason::Load),
+                None,
+            )
+            .unwrap();
+        let target = policy::RefactorTrigger::Amortised.limit(model.rows());
+        let mut budget = basis::Budget::new(solve::Pivots::new(64), basis::Work::NONE);
+        for _ in 0..=factor_policy::CLEAN_LIMIT_RECOVERY_STREAK * 2 {
+            basis.distrust();
+            basis.begin();
+            let verified = basis
+                .rebuild(
+                    verify::VerifyEnv {
+                        state: &mut st,
+                        scaling: &scaling,
+                        counters: &mut counters,
+                        cancel: None,
+                    },
+                    &mut pricing,
+                    &mut budget,
+                    factor_policy::Reason::UpdateLimit,
+                )
+                .unwrap();
+            assert_eq!(
+                verified,
+                verify::Verified::Trusted(verify::Moved::Refactored)
+            );
+            assert_eq!(basis.inverse().clean_streak(), 0);
+            assert_eq!(basis.inverse().ladder().2, target);
+        }
     }
 }

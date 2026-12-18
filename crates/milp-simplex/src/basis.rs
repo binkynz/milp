@@ -321,6 +321,7 @@ impl Basis {
             return Ok(factorised);
         };
         counters.rebuilds.repaired();
+        self.inverse.reset_clean_streak();
         for &(position, _) in replacements {
             pricing.reset_position(position)?;
         }

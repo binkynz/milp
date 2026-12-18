@@ -8,6 +8,10 @@
 
 use crate::policy as simplex_policy;
 
+// Consecutive clean routine refactorisations required to double a halved update limit back toward
+// its row-scaled target.
+pub(crate) const CLEAN_LIMIT_RECOVERY_STREAK: u32 = 8;
+
 // When the factor should be rebuilt and how strictly it pivots: the LU threshold of the next
 // factorisation and the one the solve's routine refactorisations return to, the update count
 // against its limit, the nonzeros right after factorisation that fill is measured by, and the
@@ -65,6 +69,7 @@ impl Policy {
                 limit: trigger.limit(rows),
                 factorised: 0,
                 trigger,
+                clean_streak: 0,
             },
             amortised: AmortisedWork {
                 cost: 0,
@@ -95,6 +100,16 @@ impl Policy {
         self.window.factorised
     }
 
+    #[cfg(test)]
+    pub(crate) fn clean_streak(&self) -> u32 {
+        self.window.clean_streak
+    }
+
+    #[cfg(test)]
+    pub(crate) fn base_threshold(&self) -> f64 {
+        self.thresholds.base
+    }
+
     // Each solve climbs the LU thresholds and halves the update limit from the start: the
     // trouble that raised them belonged to the solve that met it. The limit follows the rows the
     // basis has now, which a cut may have added to.
@@ -106,6 +121,7 @@ impl Policy {
             factorisations: 0,
         };
         self.window.limit = self.window.trigger.limit(rows);
+        self.window.clean_streak = 0;
         #[cfg(test)]
         if let Some(forced) = self.overrides.forced {
             self.window.limit = forced;
@@ -129,6 +145,7 @@ impl Policy {
     pub(crate) fn carry(&mut self, old: &Policy) {
         self.thresholds = old.thresholds;
         self.window.limit = old.window.limit;
+        self.window.clean_streak = 0;
         #[cfg(test)]
         {
             self.overrides = old.overrides;
@@ -143,12 +160,37 @@ impl Policy {
 
     // After a singular refactorisation the factor is rebuilt twice as often, down to the floor.
     pub(crate) fn halve(&mut self) -> Limit {
+        self.window.clean_streak = 0;
         if self.window.limit <= simplex_policy::UPDATE_LIMIT_MIN {
             return Limit::Minimum;
         }
 
         self.window.limit = (self.window.limit / 2).max(simplex_policy::UPDATE_LIMIT_MIN);
         Limit::Halved
+    }
+
+    // Resets the streak of clean routine refactorisations without changing `window.limit` or
+    // `thresholds`.
+    pub(crate) fn reset_clean_streak(&mut self) {
+        self.window.clean_streak = 0;
+    }
+
+    // Counts a clean routine refactorisation and doubles a halved `window.limit` back toward
+    // `trigger.limit(rows)` every `CLEAN_LIMIT_RECOVERY_STREAK` clean rebuilds without lowering
+    // `thresholds.base` or `thresholds.current`.
+    pub(crate) fn record_clean_refactor(&mut self, rows: u32) {
+        let target = self.window.trigger.limit(rows);
+        #[cfg(test)]
+        let target = self.overrides.forced.unwrap_or(target);
+        if self.window.limit >= target {
+            self.window.clean_streak = 0;
+            return;
+        }
+        self.window.clean_streak = self.window.clean_streak.saturating_add(1);
+        if self.window.clean_streak >= CLEAN_LIMIT_RECOVERY_STREAK {
+            self.window.clean_streak = 0;
+            self.window.limit = self.window.limit.saturating_mul(2).min(target);
+        }
     }
 
     // A factorisation begins, and its cost is summed over the attempts its repairs take.
@@ -205,6 +247,7 @@ impl Policy {
     // Moves to the next of `LU_THRESHOLDS` for the rest of the solve: the pivots or the iterate
     // showed the factor was not stable enough.
     pub(crate) fn raise(&mut self) -> Threshold {
+        self.window.clean_streak = 0;
         let raised = self.raise_once();
 
         self.thresholds.base = self.thresholds.current;
@@ -220,6 +263,7 @@ impl Policy {
     // later bases need stricter pivots. Kept for the solve, a raise taken on one bad basis made
     // every later factorisation pay for it.
     pub(crate) fn raise_once(&mut self) -> Threshold {
+        self.window.clean_streak = 0;
         self.thresholds.solve_errors = self.thresholds.solve_errors.saturating_add(1);
         let next = simplex_policy::LU_THRESHOLDS
             .iter()
@@ -289,6 +333,7 @@ struct UpdateWindow {
     limit: u32,
     factorised: usize,
     trigger: simplex_policy::RefactorTrigger,
+    clean_streak: u32,
 }
 
 // Factorisation, verification, and solve growth work tracked by the amortised refactorisation trigger.
@@ -311,4 +356,142 @@ struct AmortisedWork {
 struct TestOverrides {
     forced: Option<u32>,
     eager: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super as factor_policy;
+    use crate::policy as simplex_policy;
+
+    #[test]
+    fn clean_refactor_recovers_halved_limit_without_lowering_thresholds() {
+        let rows = 6_000;
+        let target = simplex_policy::RefactorTrigger::Amortised.limit(rows);
+        assert_eq!(target, 250);
+
+        let mut pol = factor_policy::Policy::new(simplex_policy::RefactorTrigger::Amortised, rows);
+        assert_eq!(pol.limit(), target);
+        assert_eq!(pol.clean_streak(), 0);
+
+        // If `halve()` never fired, routine clean refactors never accumulate a streak or alter
+        // the update window.
+        for _ in 0..factor_policy::CLEAN_LIMIT_RECOVERY_STREAK * 2 {
+            pol.record_clean_refactor(rows);
+            assert_eq!(pol.limit(), target);
+            assert_eq!(pol.clean_streak(), 0);
+        }
+
+        // Raise both `current` and `base` LU thresholds, then halve the update window twice.
+        assert_eq!(pol.raise(), factor_policy::Threshold::Raised);
+        let raised = pol.threshold();
+        assert!(raised > simplex_policy::LU_THRESHOLDS[0]);
+        assert_eq!(pol.base_threshold(), raised);
+        assert_eq!(pol.halve(), factor_policy::Limit::Halved);
+        assert_eq!(pol.limit(), 125);
+        assert_eq!(pol.halve(), factor_policy::Limit::Halved);
+        assert_eq!(pol.limit(), 62);
+        assert_eq!(pol.clean_streak(), 0);
+
+        // Seven clean refactors advance the streak without changing the limit; the eighth doubles
+        // `limit` to 124 while leaving `thresholds.current` and `thresholds.base` untouched.
+        for step in 1..factor_policy::CLEAN_LIMIT_RECOVERY_STREAK {
+            pol.record_clean_refactor(rows);
+            assert_eq!(pol.limit(), 62);
+            assert_eq!(pol.clean_streak(), step);
+        }
+        pol.record_clean_refactor(rows);
+        assert_eq!(pol.limit(), 124);
+        assert_eq!(pol.clean_streak(), 0);
+        assert_eq!(pol.threshold().to_bits(), raised.to_bits());
+        assert_eq!(pol.base_threshold().to_bits(), raised.to_bits());
+
+        // Settle keeps `base_threshold`; subsequent recovery doubles 124 -> 248 -> 250 (clamped).
+        pol.settle();
+        assert_eq!(pol.threshold().to_bits(), raised.to_bits());
+        for _ in 0..factor_policy::CLEAN_LIMIT_RECOVERY_STREAK {
+            pol.record_clean_refactor(rows);
+        }
+        assert_eq!(pol.limit(), 248);
+        for _ in 0..factor_policy::CLEAN_LIMIT_RECOVERY_STREAK {
+            pol.record_clean_refactor(rows);
+        }
+        assert_eq!(pol.limit(), target);
+        assert_eq!(pol.clean_streak(), 0);
+        assert_eq!(pol.base_threshold().to_bits(), raised.to_bits());
+    }
+
+    #[test]
+    fn clean_streak_resets_on_begin_carry_halve_raise_and_explicit_reset() {
+        let rows = 6_000;
+        let mut pol = factor_policy::Policy::new(simplex_policy::RefactorTrigger::Amortised, rows);
+        assert_eq!(pol.halve(), factor_policy::Limit::Halved);
+
+        // Explicit reset
+        pol.record_clean_refactor(rows);
+        pol.record_clean_refactor(rows);
+        assert_eq!(pol.clean_streak(), 2);
+        pol.reset_clean_streak();
+        assert_eq!(pol.clean_streak(), 0);
+
+        // `halve` resets streak (both when halving and at floor)
+        pol.record_clean_refactor(rows);
+        assert_eq!(pol.clean_streak(), 1);
+        assert_eq!(pol.halve(), factor_policy::Limit::Halved);
+        assert_eq!(pol.clean_streak(), 0);
+
+        // `raise_once` and `raise` reset streak
+        pol.record_clean_refactor(rows);
+        assert_eq!(pol.clean_streak(), 1);
+        assert_eq!(pol.raise_once(), factor_policy::Threshold::Raised);
+        assert_eq!(pol.clean_streak(), 0);
+
+        pol.record_clean_refactor(rows);
+        assert_eq!(pol.clean_streak(), 1);
+        assert_eq!(pol.raise(), factor_policy::Threshold::Raised);
+        assert_eq!(pol.clean_streak(), 0);
+
+        // `carry` resets streak while preserving halved limit and elevated thresholds
+        pol.record_clean_refactor(rows);
+        assert_eq!(pol.clean_streak(), 1);
+        let mut carried =
+            factor_policy::Policy::new(simplex_policy::RefactorTrigger::Amortised, rows);
+        carried.carry(&pol);
+        assert_eq!(carried.clean_streak(), 0);
+        assert_eq!(carried.limit(), pol.limit());
+        assert_eq!(
+            carried.base_threshold().to_bits(),
+            pol.base_threshold().to_bits()
+        );
+
+        // `begin` resets streak and restores row-scaled limit
+        pol.record_clean_refactor(rows);
+        assert_eq!(pol.clean_streak(), 2);
+        pol.begin(rows);
+        assert_eq!(pol.clean_streak(), 0);
+        assert_eq!(
+            pol.limit(),
+            simplex_policy::RefactorTrigger::Amortised.limit(rows)
+        );
+    }
+
+    #[test]
+    fn clean_refactor_recovery_is_continuous_across_row_scales() {
+        for rows in [100_u32, 1_000, 6_000, 12_000] {
+            let target = simplex_policy::RefactorTrigger::Amortised.limit(rows);
+            let mut pol =
+                factor_policy::Policy::new(simplex_policy::RefactorTrigger::Amortised, rows);
+            assert_eq!(pol.halve(), factor_policy::Limit::Halved);
+            let halved = pol.limit();
+            assert!(halved < target, "rows={rows}");
+
+            for _ in 0..factor_policy::CLEAN_LIMIT_RECOVERY_STREAK {
+                pol.record_clean_refactor(rows);
+            }
+            assert_eq!(
+                pol.limit(),
+                halved.saturating_mul(2).min(target),
+                "rows={rows}"
+            );
+        }
+    }
 }
