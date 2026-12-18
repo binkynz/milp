@@ -135,10 +135,13 @@ pub fn separate(
                 .unwrap_or(0)
                 .saturating_mul(4),
         );
-        if let Some(knapsack) = extract_knapsack(env, base, bound_sub_on)
-            && let Some(cut) = separate_knapsack(env, &mut base_lookup, &knapsack, &mut work)
-        {
-            cuts.push(cut);
+        if let Some(knapsack) = extract_knapsack(env, base, bound_sub_on) {
+            cuts.extend(separate_knapsack(
+                env,
+                &mut base_lookup,
+                &knapsack,
+                &mut work,
+            ));
         }
         if env.is_cancelled() {
             return separate::SeparationResult::cancelled(cuts, work);
@@ -412,12 +415,59 @@ fn select_var_bound(
     best.map(|(_, _, vb)| vb)
 }
 
+fn consider_knapsack_cut(
+    env: &separate::SeparationEnv<'_>,
+    fix_tol: f64,
+    min_efficacy: f64,
+    best: &mut Option<(f64, i128, cut::Cut)>,
+    candidate: Option<cut::Cut>,
+) {
+    let Some(cut) = candidate else {
+        return;
+    };
+    let violation = cut.activity(env.relaxation.point) - (cut.upper() as f64);
+    let eff = cut.efficacy(env.relaxation.point);
+    if !violation.is_finite() || !eff.is_finite() || eff <= min_efficacy {
+        return;
+    }
+    let active_norm = cut
+        .terms()
+        .iter()
+        .filter(|&&(col, _)| {
+            env.relaxation
+                .point
+                .get(col.slot())
+                .copied()
+                .unwrap_or(0.0)
+                .abs()
+                >= fix_tol
+        })
+        .map(|&(_, coeff)| (coeff as f64).powi(2))
+        .sum::<f64>()
+        .sqrt()
+        .max(1.0);
+    let score = violation / active_norm;
+    let strength: i128 = cut.terms().iter().fold(0_i128, |acc, &(_, c)| {
+        acc.saturating_add(i128::from(c).abs())
+    });
+    let better = best.as_ref().is_none_or(|(best_score, best_strength, _)| {
+        match score.total_cmp(best_score) {
+            Ordering::Greater => true,
+            Ordering::Equal => strength > *best_strength,
+            Ordering::Less => false,
+        }
+    });
+    if better {
+        *best = Some((score, strength, cut));
+    }
+}
+
 fn separate_knapsack(
     env: &separate::SeparationEnv<'_>,
     base_lookup: &mut separate::SupportBaseLookup<'_>,
     knapsack: &BinaryKnapsack,
     work: &mut u64,
-) -> Option<cut::Cut> {
+) -> Vec<cut::Cut> {
     let cfg = env.control.settings.knapsack;
     let fix_tol = cfg.fix_tol.approximate();
     let min_efficacy = cfg.min_efficacy.approximate();
@@ -448,47 +498,7 @@ fn separate_knapsack(
         }
     }
 
-    let mut best: Option<(f64, i128, cut::Cut)> = None;
-    let mut consider = |candidate: Option<cut::Cut>| {
-        let Some(cut) = candidate else {
-            return;
-        };
-        let violation = cut.activity(env.relaxation.point) - (cut.upper() as f64);
-        let eff = cut.efficacy(env.relaxation.point);
-        if !violation.is_finite() || !eff.is_finite() || eff <= min_efficacy {
-            return;
-        }
-        let active_norm = cut
-            .terms()
-            .iter()
-            .filter(|&&(col, _)| {
-                env.relaxation
-                    .point
-                    .get(col.slot())
-                    .copied()
-                    .unwrap_or(0.0)
-                    .abs()
-                    >= fix_tol
-            })
-            .map(|&(_, coeff)| (coeff as f64).powi(2))
-            .sum::<f64>()
-            .sqrt()
-            .max(1.0);
-        let score = violation / active_norm;
-        let strength: i128 = cut.terms().iter().fold(0_i128, |acc, &(_, c)| {
-            acc.saturating_add(i128::from(c).abs())
-        });
-        let better = best.as_ref().is_none_or(|(best_score, best_strength, _)| {
-            match score.total_cmp(best_score) {
-                Ordering::Greater => true,
-                Ordering::Equal => strength > *best_strength,
-                Ordering::Less => false,
-            }
-        });
-        if better {
-            best = Some((score, strength, cut));
-        }
-    };
+    let mut best_plain: Option<(f64, i128, cut::Cut)> = None;
 
     if !f1_cand.is_empty() && !frac.is_empty() {
         for fix_order in [FixOrder::AscendingWeight, FixOrder::DescendingRatio] {
@@ -541,7 +551,7 @@ fn separate_knapsack(
                         order,
                         work,
                     );
-                    consider(cand_cut);
+                    consider_knapsack_cut(env, fix_tol, min_efficacy, &mut best_plain, cand_cut);
                 }
             }
         }
@@ -567,20 +577,86 @@ fn separate_knapsack(
                 order,
                 work,
             );
-            consider(cand_cut);
+            consider_knapsack_cut(env, fix_tol, min_efficacy, &mut best_plain, cand_cut);
         }
     }
 
+    let mut best_gub: Option<(f64, i128, cut::Cut)> = None;
     knapsack_gub::separate_gub_knapsack(
         env,
         base_lookup,
         knapsack,
         &scaled_weights,
         capacity,
-        &mut consider,
+        &mut |cand_cut| consider_knapsack_cut(env, fix_tol, min_efficacy, &mut best_gub, cand_cut),
     );
 
-    best.map(|(_, _, cut)| cut)
+    match (best_plain, best_gub) {
+        (Some((ps, pstr, plain)), Some((gs, gstr, gub))) => {
+            if gub.terms() == plain.terms() && gub.upper() == plain.upper() {
+                vec![plain]
+            } else if gs.total_cmp(&ps) == Ordering::Greater
+                || (gs.total_cmp(&ps) == Ordering::Equal && gstr > pstr)
+            {
+                vec![gub, plain]
+            } else {
+                vec![plain, gub]
+            }
+        }
+        (Some((_, _, plain)), None) => vec![plain],
+        (None, Some((_, _, gub))) => vec![gub],
+        (None, None) => Vec::new(),
+    }
+}
+
+struct DpLiftState {
+    dp: Vec<Option<i128>>,
+    dp_len: usize,
+    rhs: i128,
+    cap_cur: i128,
+    lifted: Vec<(structure::BinaryLiteral, i128)>,
+}
+
+enum UpLiftStatus {
+    Completed,
+    BudgetExhausted,
+    CancelledOrOverflow,
+}
+
+fn up_lift_slice(
+    env: &separate::SeparationEnv<'_>,
+    state: &mut DpLiftState,
+    items: &[(structure::BinaryLiteral, i128)],
+    work: &mut u64,
+) -> UpLiftStatus {
+    for &(lit, w) in items {
+        if env.is_cancelled() {
+            return UpLiftStatus::CancelledOrOverflow;
+        }
+        if *work >= env.control.budget {
+            return UpLiftStatus::BudgetExhausted;
+        }
+        let lift_cost = usize::try_from(state.rhs)
+            .unwrap_or(state.dp_len)
+            .min(state.dp_len)
+            .div_ceil(8)
+            .max(1);
+        *work = work.saturating_add(u64::try_from(lift_cost).unwrap_or(1));
+        let Some(alpha) = dp_up_lift(&state.dp, state.rhs, state.cap_cur, w) else {
+            return UpLiftStatus::CancelledOrOverflow;
+        };
+        if alpha > 0 {
+            state.lifted.push((lit, alpha));
+            if let Ok(step) = usize::try_from(alpha) {
+                if *work >= env.control.budget {
+                    return UpLiftStatus::BudgetExhausted;
+                }
+                *work = work.saturating_add(dp_insert_grow(&mut state.dp, state.dp_len, step, w));
+            }
+        }
+    }
+
+    UpLiftStatus::Completed
 }
 
 fn lift_cover(
@@ -652,7 +728,7 @@ fn lift_cover(
 
     let mut lifted: Vec<(structure::BinaryLiteral, i128)> =
         minimal.iter().map(|&(lit, _)| (lit, 1_i128)).collect();
-    let mut cap_cur = capacity;
+    let cap_cur = capacity;
 
     let max_dp_cover = cfg.max_dp_cover.as_usize();
     let max_dp_rhs = cfg.max_dp_rhs.as_usize();
@@ -667,62 +743,72 @@ fn lift_cover(
         && f1.len() <= max_f1
         && (f1.is_empty() || minimal.len() < dp_len)
     {
-        // The table holds only the reachable lifted-activity range (`<= dp_len`), so an insert
-        // costs its live length rather than the configured cap.
-        let mut dp: Vec<Option<i128>> = vec![Some(0); dp_len.min(1)];
+        // Follow the classic `N \ C \ F0 \ F1 -> F1 -> F0` lifting order so `dp` avoids
+        // `F0` inflation before `F1` down-lifting.
+        let mut state = DpLiftState {
+            dp: vec![Some(0); dp_len.min(1)],
+            dp_len,
+            rhs,
+            cap_cur,
+            lifted,
+        };
         for &(_, w) in &minimal {
             if env.is_cancelled() || *work >= env.control.budget {
                 return None;
             }
-            *work = work.saturating_add(dp_insert_grow(&mut dp, dp_len, 1, w));
+            *work = work.saturating_add(dp_insert_grow(&mut state.dp, state.dp_len, 1, w));
         }
-        for (lit, w) in rem_cand.into_iter().chain(f0_sorted) {
-            if env.is_cancelled() {
-                return None;
-            }
-            if *work >= env.control.budget {
-                break;
-            }
-            let lift_cost = usize::try_from(rhs)
-                .unwrap_or(dp_len)
-                .min(dp_len)
-                .div_ceil(8)
-                .max(1);
-            *work = work.saturating_add(u64::try_from(lift_cost).unwrap_or(1));
-            let alpha = dp_up_lift(&dp, rhs, cap_cur, w)?;
-            if alpha > 0 {
-                lifted.push((lit, alpha));
-                if let Ok(step) = usize::try_from(alpha) {
-                    if *work >= env.control.budget {
-                        break;
-                    }
-                    *work = work.saturating_add(dp_insert_grow(&mut dp, dp_len, step, w));
-                }
-            }
+        if matches!(
+            up_lift_slice(env, &mut state, &rem_cand, work),
+            UpLiftStatus::CancelledOrOverflow
+        ) {
+            return None;
         }
         for &(lit, w) in f1 {
             if env.is_cancelled() || *work >= env.control.budget {
                 return None;
             }
-            *work = work.saturating_add(dp_scan_ops(dp.len()));
-            cap_cur = cap_cur.checked_add(w)?;
-            if dp.len() == dp_len && dp.last().copied().flatten().is_some_and(|dw| dw <= cap_cur) {
+            *work = work.saturating_add(dp_scan_ops(state.dp.len()));
+            state.cap_cur = state.cap_cur.checked_add(w)?;
+            if state.dp.len() == state.dp_len
+                && state
+                    .dp
+                    .last()
+                    .copied()
+                    .flatten()
+                    .is_some_and(|dw| dw <= state.cap_cur)
+            {
                 return None;
             }
-            let m_max = (0..dp.len())
-                .rfind(|&k| dp.get(k).copied().flatten().is_some_and(|dw| dw <= cap_cur))?;
-            let beta = i128::try_from(m_max).ok()?.saturating_sub(rhs).max(0);
-            rhs = rhs.checked_add(beta)?;
+            let m_max = (0..state.dp.len()).rfind(|&k| {
+                state
+                    .dp
+                    .get(k)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|dw| dw <= state.cap_cur)
+            })?;
+            let beta = i128::try_from(m_max).ok()?.saturating_sub(state.rhs).max(0);
+            state.rhs = state.rhs.checked_add(beta)?;
             if beta > 0 {
-                lifted.push((lit, beta));
+                state.lifted.push((lit, beta));
                 if let Ok(step) = usize::try_from(beta) {
                     if *work >= env.control.budget {
                         return None;
                     }
-                    *work = work.saturating_add(dp_insert_grow(&mut dp, dp_len, step, w));
+                    *work =
+                        work.saturating_add(dp_insert_grow(&mut state.dp, state.dp_len, step, w));
                 }
             }
         }
+        if matches!(
+            up_lift_slice(env, &mut state, &f0_sorted, work),
+            UpLiftStatus::CancelledOrOverflow
+        ) {
+            return None;
+        }
+        rhs = state.rhs;
+        lifted = state.lifted;
     } else {
         if !f1.is_empty() {
             return None;

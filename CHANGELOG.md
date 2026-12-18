@@ -15,6 +15,8 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Changed
 
+- **Ordered knapsack cover lifting (`N \ C \ F0 \ F1 -> F1 -> F0`) and distinct plain + GUB cut emission (`milp-mip`):**
+  - Reordered DP lifting in `cuts::knapsack::lift_cover` and `cuts::knapsack_gub::lift_gub_cover` to down-lift `F1` variables before up-lifting `F0` variables (avoiding `F0` table inflation before `F1` down-lifting), and retained both the best plain cover cut and the best GUB-lifted cover cut per row in `cuts::knapsack::separate_knapsack` when GUB produces a distinct inequality.
 - **Non-linear kernel conflict learning, `TrailReason::Clique`, and mixed-row 1-UIP explanation (`milp-mip`):**
   - Added `kernel::trail::TrailReason::Clique` for cliques without a direct constraint support identifier (including `ExactlyOne` propagation when `members.len() >= 3` and `non_false == 1`) and `kernel::propagation::ConflictWitness` on `PropagateOutcome::Conflict`.
   - Extended `branch::explain::{run_kernel_propagation_pass, explain_propagation_conflict, explain_trail_bound}` to resolve `Cardinality`, `Indicator`, `Clique`, and `Implication` conflicts in `O(1)` via `Model::constraint_slot` and omit continuous columns sitting at un-steered global root bounds in `explain_linear_terms`.

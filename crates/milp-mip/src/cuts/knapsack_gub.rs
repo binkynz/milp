@@ -266,6 +266,59 @@ fn build_gub_groups(
     Some(groups)
 }
 
+struct GubLiftWindow {
+    rhs: i128,
+    cap_cur: i128,
+    dp_len: usize,
+    dp_len_i128: i128,
+    has_f1: bool,
+}
+
+fn up_lift_group_items(
+    dp: &[Option<i128>],
+    window: &GubLiftWindow,
+    items: &[(structure::BinaryLiteral, i128)],
+    out: &mut Vec<(structure::BinaryLiteral, i128, i128)>,
+) -> Option<bool> {
+    let mut added = false;
+    for &(lit, w) in items {
+        let alpha = knapsack::dp_up_lift(dp, window.rhs, window.cap_cur, w)?;
+        if window.has_f1 && alpha >= window.dp_len_i128 {
+            return None;
+        }
+        if alpha > 0 {
+            out.push((lit, alpha, w));
+            added = true;
+        }
+    }
+
+    Some(added)
+}
+
+fn rebuild_dp_without_group(
+    dp_len: usize,
+    exclude_g_idx: usize,
+    lifted_map: &BTreeMap<usize, Vec<(structure::BinaryLiteral, i128, i128)>>,
+    f1_lifted: &[(structure::BinaryLiteral, i128, i128)],
+) -> Vec<Option<i128>> {
+    let mut dp_without_g: Vec<Option<i128>> = vec![None; dp_len];
+    if let Some(zero) = dp_without_g.first_mut() {
+        *zero = Some(0);
+    }
+    for (&h_idx, entries) in lifted_map {
+        if h_idx != exclude_g_idx {
+            gub_dp_insert(&mut dp_without_g, entries);
+        }
+    }
+    for &(_, beta, weight) in f1_lifted {
+        if let Ok(step) = usize::try_from(beta) {
+            knapsack::dp_insert(&mut dp_without_g, step, weight);
+        }
+    }
+
+    dp_without_g
+}
+
 fn lift_gub_cover(
     env: &separate::SeparationEnv<'_>,
     base_lookup: &mut separate::SupportBaseLookup<'_>,
@@ -375,7 +428,7 @@ fn lift_gub_cover(
         return None;
     }
     let size = i128::try_from(minimal.len()).ok()?;
-    let mut rhs = size.checked_sub(1)?;
+    let rhs = size.checked_sub(1)?;
     let dp_len = if input.f1.is_empty() {
         minimal.len()
     } else {
@@ -399,7 +452,13 @@ fn lift_gub_cover(
         knapsack::dp_insert(&mut dp, 1, c.rep_w);
     }
 
-    let mut cap_cur = input.capacity;
+    let mut window = GubLiftWindow {
+        rhs,
+        cap_cur: input.capacity,
+        dp_len,
+        dp_len_i128,
+        has_f1: !input.f1.is_empty(),
+    };
     let sort_items_desc = |items: &mut [(structure::BinaryLiteral, i128)]| {
         items.sort_by(|l, r| {
             separate::literal_value(r.0, env.relaxation.point)
@@ -428,6 +487,7 @@ fn lift_gub_cover(
         .collect();
     cover_with_rem.sort_by(|l, r| r.0.total_cmp(&l.0).then_with(|| l.1.g_idx.cmp(&r.1.g_idx)));
 
+    let mut deferred_group_f0: Vec<(usize, Vec<(structure::BinaryLiteral, i128)>)> = Vec::new();
     for (_, c) in cover_with_rem {
         let group = groups.get(c.g_idx)?;
         let mut rem_items: Vec<(structure::BinaryLiteral, i128)> = group
@@ -438,26 +498,25 @@ fn lift_gub_cover(
             .collect();
         sort_items_desc(&mut rem_items);
 
-        let mut dp_without_g: Vec<Option<i128>> = vec![None; dp_len];
-        if let Some(zero) = dp_without_g.first_mut() {
-            *zero = Some(0);
-        }
-        for (&h_idx, entries) in &lifted_map {
-            if h_idx != c.g_idx {
-                gub_dp_insert(&mut dp_without_g, entries);
+        let lift_now = if window.has_f1 {
+            let (active_rem, f0_rem): (Vec<_>, Vec<_>) =
+                rem_items.into_iter().partition(|&(lit, _)| {
+                    separate::literal_value(lit, env.relaxation.point) >= fix_tol
+                });
+            if !f0_rem.is_empty() {
+                deferred_group_f0.push((c.g_idx, f0_rem));
             }
-        }
+            active_rem
+        } else {
+            rem_items
+        };
 
-        let mut new_entries = lifted_map.get(&c.g_idx)?.clone();
-        for (lit, w) in rem_items {
-            let alpha = knapsack::dp_up_lift(&dp_without_g, rhs, cap_cur, w)?;
-            if !input.f1.is_empty() && alpha >= dp_len_i128 {
-                return None;
-            }
-            if alpha > 0 {
-                new_entries.push((lit, alpha, w));
-            }
+        if lift_now.is_empty() {
+            continue;
         }
+        let mut dp_without_g = rebuild_dp_without_group(dp_len, c.g_idx, &lifted_map, &[]);
+        let mut new_entries = lifted_map.get(&c.g_idx)?.clone();
+        up_lift_group_items(&dp_without_g, &window, &lift_now, &mut new_entries)?;
         gub_dp_insert(&mut dp_without_g, &new_entries);
         dp = dp_without_g;
         lifted_map.insert(c.g_idx, new_entries);
@@ -480,41 +539,94 @@ fn lift_gub_cover(
         .collect();
     external_groups.sort_by(|l, r| r.0.total_cmp(&l.0).then_with(|| l.1.cmp(&r.1)));
 
-    for (_, g_idx) in external_groups {
+    let (active_external, f0_external): (Vec<_>, Vec<_>) = external_groups
+        .into_iter()
+        .partition(|&(max_lp, _)| max_lp >= fix_tol);
+
+    for (_, g_idx) in active_external {
         let group = groups.get(g_idx)?;
         let mut items = group.items.clone();
         sort_items_desc(&mut items);
-        let mut new_entries: Vec<(structure::BinaryLiteral, i128, i128)> = Vec::new();
-        for (lit, w) in items {
-            let alpha = knapsack::dp_up_lift(&dp, rhs, cap_cur, w)?;
-            if !input.f1.is_empty() && alpha >= dp_len_i128 {
-                return None;
+        let lift_now = if window.has_f1 {
+            let (active_items, f0_items): (Vec<_>, Vec<_>) =
+                items.into_iter().partition(|&(lit, _)| {
+                    separate::literal_value(lit, env.relaxation.point) >= fix_tol
+                });
+            if !f0_items.is_empty() {
+                deferred_group_f0.push((g_idx, f0_items));
             }
-            if alpha > 0 {
-                new_entries.push((lit, alpha, w));
-            }
+            active_items
+        } else {
+            items
+        };
+        if lift_now.is_empty() {
+            continue;
         }
-        if !new_entries.is_empty() {
+        let mut new_entries: Vec<(structure::BinaryLiteral, i128, i128)> = Vec::new();
+        if up_lift_group_items(&dp, &window, &lift_now, &mut new_entries)? {
             gub_dp_insert(&mut dp, &new_entries);
             lifted_map.insert(g_idx, new_entries);
         }
     }
 
-    let mut f1_lifted: Vec<(structure::BinaryLiteral, i128)> = Vec::new();
+    // Down-lift `F1` variables before `F0` up-lifting so `dp` avoids `F0` inflation.
+    let mut f1_lifted: Vec<(structure::BinaryLiteral, i128, i128)> = Vec::new();
     for &(lit, w) in input.f1 {
-        cap_cur = cap_cur.checked_add(w)?;
-        if dp.last().copied().flatten().is_some_and(|dw| dw <= cap_cur) {
+        window.cap_cur = window.cap_cur.checked_add(w)?;
+        if dp
+            .last()
+            .copied()
+            .flatten()
+            .is_some_and(|dw| dw <= window.cap_cur)
+        {
             return None;
         }
-        let m_max =
-            (0..dp_len).rfind(|&k| dp.get(k).copied().flatten().is_some_and(|dw| dw <= cap_cur))?;
-        let beta = i128::try_from(m_max).ok()?.saturating_sub(rhs).max(0);
-        rhs = rhs.checked_add(beta)?;
+        let m_max = (0..window.dp_len).rfind(|&k| {
+            dp.get(k)
+                .copied()
+                .flatten()
+                .is_some_and(|dw| dw <= window.cap_cur)
+        })?;
+        let beta = i128::try_from(m_max)
+            .ok()?
+            .saturating_sub(window.rhs)
+            .max(0);
+        window.rhs = window.rhs.checked_add(beta)?;
         if beta > 0 {
-            f1_lifted.push((lit, beta));
+            f1_lifted.push((lit, beta, w));
             if let Ok(step) = usize::try_from(beta) {
                 knapsack::dp_insert(&mut dp, step, w);
             }
+        }
+    }
+
+    for (g_idx, f0_items) in deferred_group_f0 {
+        if let Some(existing) = lifted_map.get(&g_idx).cloned() {
+            let mut dp_without_g =
+                rebuild_dp_without_group(window.dp_len, g_idx, &lifted_map, &f1_lifted);
+            let mut new_entries = existing;
+            if up_lift_group_items(&dp_without_g, &window, &f0_items, &mut new_entries)? {
+                gub_dp_insert(&mut dp_without_g, &new_entries);
+                dp = dp_without_g;
+                lifted_map.insert(g_idx, new_entries);
+            }
+        } else {
+            let mut new_entries = Vec::new();
+            if up_lift_group_items(&dp, &window, &f0_items, &mut new_entries)? {
+                gub_dp_insert(&mut dp, &new_entries);
+                lifted_map.insert(g_idx, new_entries);
+            }
+        }
+    }
+
+    for (_, g_idx) in f0_external {
+        let group = groups.get(g_idx)?;
+        let mut items = group.items.clone();
+        sort_items_desc(&mut items);
+        let mut new_entries: Vec<(structure::BinaryLiteral, i128, i128)> = Vec::new();
+        if up_lift_group_items(&dp, &window, &items, &mut new_entries)? {
+            gub_dp_insert(&mut dp, &new_entries);
+            lifted_map.insert(g_idx, new_entries);
         }
     }
 
@@ -540,7 +652,9 @@ fn lift_gub_cover(
             final_lifted.push((lit, alpha));
         }
     }
-    final_lifted.extend(f1_lifted);
+    for (lit, beta, _) in f1_lifted {
+        final_lifted.push((lit, beta));
+    }
 
     knapsack::build_knapsack_cut(
         env,
@@ -548,7 +662,7 @@ fn lift_gub_cover(
         &knapsack_data.bound_premises,
         validity,
         final_lifted,
-        rhs,
+        window.rhs,
     )
 }
 

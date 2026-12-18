@@ -1255,3 +1255,186 @@ fn tree_cut_policy_density_headroom_and_regime_work_share_scale_continuously() {
     assert!(c.work_share_ppm < b.work_share_ppm && b.work_share_ppm < a.work_share_ppm);
     assert!(c.backoff_scale < b.backoff_scale && b.backoff_scale < a.backoff_scale);
 }
+
+#[test]
+fn knapsack_f1_before_f0_avoids_f0_dp_inflation_and_tightens_cut() {
+    let mut dummy_clk = make_clock();
+    let _guard = dummy_clk.enter_dummy();
+    let lvl = objective::LevelId::new(0);
+    let scope = separate::SeparationScope::root(structure::global_validity(), lvl);
+
+    // 6 x0 + 6 x1 + 6 x2 + 11 x3 + 13 y <= 23 at (0.6, 0.6, 0.6, 0.0, 1.0):
+    // Lifting F0 (x3) before F1 (y) inflates `dp[4] = 23 <= 23` (aborting at max_dp_rhs=5 or
+    // forcing beta_y = 3, rhs = 4). Lifting `rem_cand -> F1 -> F0` yields the tighter cut
+    // `x0 + x1 + x2 + x3 + 2 y <= 3` even when `max_dp_rhs = 5`.
+    let mut mb = builder::Builder::new();
+    let x0 = mb.add_binary().unwrap();
+    let x1 = mb.add_binary().unwrap();
+    let x2 = mb.add_binary().unwrap();
+    let x3 = mb.add_binary().unwrap();
+    let y = mb.add_binary().unwrap();
+    mb.add_linear_domain(
+        vec![(x0, 6), (x1, 6), (x2, 6), (x3, 11), (y, 13)],
+        domain::Range::AtMost(23),
+        constraint::Origin::Model(constraint::Tag::new(0)),
+    )
+    .unwrap();
+    let prob = mb.build().unwrap();
+    let (st, col_sides, row_sides, bases) = build_bases_and_sides(&prob);
+    let lp = [0.6, 0.6, 0.6, 0.0, 1.0];
+
+    let mut cfg = settings::CutSettings::default();
+    cfg.knapsack.max_dp_rhs = settings::PositiveCount::new(5);
+    let env = separate::SeparationEnv::new(
+        separate::ModelContext::new(&prob, &st),
+        separate::RelaxationState::new(&col_sides, &row_sides, &lp),
+        scope,
+    )
+    .with_control(separate::PassControl::new(cfg, u64::MAX, None));
+
+    let res = knapsack::separate(&env, &bases);
+    let mut feasible = Vec::new();
+    for mask in 0..(1_usize << 5) {
+        let pt: Vec<i64> = (0..5).map(|i| i64::from(((mask >> i) & 1) != 0)).collect();
+        if problem_satisfied_exactly(&prob, &pt) {
+            feasible.push(pt);
+        }
+    }
+    verify_cuts_exact("knapsack", &prob, &res.cuts, &lp, &feasible);
+    assert!(
+        res.cuts
+            .iter()
+            .any(|c| c.upper() == 3 && c.terms() == [(x0, 1), (x1, 1), (x2, 1), (x3, 1), (y, 2)]),
+        "expected tightened F1-before-F0 cut `x0+x1+x2+x3+2y <= 3`, got {:?}",
+        res.cuts
+            .iter()
+            .map(|c| (c.terms(), c.upper()))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn knapsack_gub_f1_before_f0_tightens_both_cover_rem_and_external_f0() {
+    let mut dummy_clk = make_clock();
+    let _guard = dummy_clk.enter_dummy();
+    let lvl = objective::LevelId::new(0);
+    let scope = separate::SeparationScope::root(structure::global_validity(), lvl);
+
+    // GUB pair {x0, x4} (`x0 + x4 <= 1`) plus `6 x0 + 6 x1 + 6 x2 + 11 x3 + 11 x4 + 13 y <= 23`
+    // at (0.6, 0.6, 0.6, 0.0, 0.0, 1.0) with `max_dp_rhs = 5`. Both `x4` (cover rem F0) and
+    // `x3` (external F0) must be deferred until after `y` (F1) down-lifting.
+    let mut mb = builder::Builder::new();
+    let x0 = mb.add_binary().unwrap();
+    let x1 = mb.add_binary().unwrap();
+    let x2 = mb.add_binary().unwrap();
+    let x3 = mb.add_binary().unwrap();
+    let x4 = mb.add_binary().unwrap();
+    let y = mb.add_binary().unwrap();
+    mb.add_linear_domain(
+        vec![(x0, 1), (x4, 1)],
+        domain::Range::AtMost(1),
+        constraint::Origin::Model(constraint::Tag::new(0)),
+    )
+    .unwrap();
+    mb.add_linear_domain(
+        vec![(x0, 6), (x1, 6), (x2, 6), (x3, 11), (x4, 11), (y, 13)],
+        domain::Range::AtMost(23),
+        constraint::Origin::Model(constraint::Tag::new(1)),
+    )
+    .unwrap();
+    let prob = mb.build().unwrap();
+    let (st, col_sides, row_sides, bases) = build_bases_and_sides(&prob);
+    let lp = [0.6, 0.6, 0.6, 0.0, 0.0, 1.0];
+
+    let mut cfg = settings::CutSettings::default();
+    cfg.knapsack.max_dp_rhs = settings::PositiveCount::new(5);
+    let env = separate::SeparationEnv::new(
+        separate::ModelContext::new(&prob, &st),
+        separate::RelaxationState::new(&col_sides, &row_sides, &lp),
+        scope,
+    )
+    .with_control(separate::PassControl::new(cfg, u64::MAX, None));
+
+    let res = knapsack::separate(&env, &bases);
+    let mut feasible = Vec::new();
+    for mask in 0..(1_usize << 6) {
+        let pt: Vec<i64> = (0..6).map(|i| i64::from(((mask >> i) & 1) != 0)).collect();
+        if problem_satisfied_exactly(&prob, &pt) {
+            feasible.push(pt);
+        }
+    }
+    verify_cuts_exact("knapsack_gub", &prob, &res.cuts, &lp, &feasible);
+    assert!(
+        res.cuts.iter().any(|c| c.upper() == 3
+            && c.terms() == [(x0, 1), (x1, 1), (x2, 1), (x3, 1), (x4, 1), (y, 2)]),
+        "expected GUB F1-before-F0 cut `x0+x1+x2+x3+x4+2y <= 3`, got {:?}",
+        res.cuts
+            .iter()
+            .map(|c| (c.terms(), c.upper()))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn knapsack_emits_distinct_plain_and_gub_cuts_for_same_row() {
+    let mut dummy_clk = make_clock();
+    let _guard = dummy_clk.enter_dummy();
+    let lvl = objective::LevelId::new(0);
+    let scope = separate::SeparationScope::root(structure::global_validity(), lvl);
+
+    // Clique `x0 + y0 <= 1` and knapsack `4 x0 + 4 y0 + 8 x1 <= 11` at (0.5, 0.5, 0.7):
+    // - Plain cover lifts {x0, x1} -> `x0 + x1 <= 1` (y0 gets alpha = 0 since 11 - 4 >= 4).
+    // - GUB cover lifts {G0={x0, y0}, x1} -> `x0 + y0 + x1 <= 1` (y0 lifted excluding x0).
+    // Both distinct valid cuts must be emitted for the single knapsack row.
+    let mut mb = builder::Builder::new();
+    let x0 = mb.add_binary().unwrap();
+    let y0 = mb.add_binary().unwrap();
+    let x1 = mb.add_binary().unwrap();
+    mb.add_linear_domain(
+        vec![(x0, 1), (y0, 1)],
+        domain::Range::AtMost(1),
+        constraint::Origin::Model(constraint::Tag::new(0)),
+    )
+    .unwrap();
+    mb.add_linear_domain(
+        vec![(x0, 4), (y0, 4), (x1, 8)],
+        domain::Range::AtMost(11),
+        constraint::Origin::Model(constraint::Tag::new(1)),
+    )
+    .unwrap();
+    let prob = mb.build().unwrap();
+    let (st, col_sides, row_sides, bases) = build_bases_and_sides(&prob);
+    let lp = [0.5, 0.5, 0.7];
+    let env = separate::SeparationEnv::new(
+        separate::ModelContext::new(&prob, &st),
+        separate::RelaxationState::new(&col_sides, &row_sides, &lp),
+        scope,
+    );
+
+    let res = knapsack::separate(&env, &bases);
+    let mut feasible = Vec::new();
+    for mask in 0..(1_usize << 3) {
+        let pt: Vec<i64> = (0..3).map(|i| i64::from(((mask >> i) & 1) != 0)).collect();
+        if problem_satisfied_exactly(&prob, &pt) {
+            feasible.push(pt);
+        }
+    }
+    verify_cuts_exact("knapsack_dual", &prob, &res.cuts, &lp, &feasible);
+    assert_eq!(res.cuts.len(), 2, "expected both plain and GUB cuts");
+    let has_plain = res
+        .cuts
+        .iter()
+        .any(|c| c.upper() == 1 && c.terms() == [(x0, 1), (x1, 1)]);
+    let has_gub = res
+        .cuts
+        .iter()
+        .any(|c| c.upper() == 1 && c.terms() == [(x0, 1), (y0, 1), (x1, 1)]);
+    assert!(
+        has_plain && has_gub,
+        "expected both `x0+x1<=1` and `x0+y0+x1<=1`, got {:?}",
+        res.cuts
+            .iter()
+            .map(|c| (c.terms(), c.upper()))
+            .collect::<Vec<_>>()
+    );
+}
