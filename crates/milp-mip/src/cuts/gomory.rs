@@ -442,6 +442,13 @@ struct MultiplierPrecision {
     weight_range: u64,
 }
 
+#[derive(Clone, Copy)]
+struct ContribPrecision {
+    max_contrib: f64,
+    min_share: f64,
+    weight_range: u64,
+}
+
 const EXTENDED_MIN_SHARE: f64 = 1e-6;
 const EXTENDED_WEIGHT_RANGE: u64 = 1_000_000;
 const MAX_SCALE_AWARE_BITS: u32 = 52;
@@ -549,12 +556,7 @@ fn derive_gmi_cut(
         }
     }
 
-    let deep_cutoff = extended_min_share * max_abs_rho;
-    let has_deep_dropped = raw_rho.iter().any(|&(_, val)| {
-        let abs_v = val.abs();
-        abs_v.is_finite() && abs_v > 0.0 && abs_v < deep_cutoff
-    });
-    if *work < ctx.env.control.budget && has_deep_dropped {
+    if *work < ctx.env.control.budget {
         return derive_gmi_cut_scale_aware(ctx, cand, raw_rho, bound_sides, row_norms, work);
     }
 
@@ -647,12 +649,61 @@ fn derive_gmi_cut_scale_aware(
     if max_contrib <= 1e-12 || !max_contrib.is_finite() {
         return None;
     }
-    let range_inv = 1.0 / (cfg.weight_range.max(1) as f64);
-    let min_share = cfg.min_weight.approximate().min(range_inv);
+    let primary_range_inv = 1.0 / (cfg.weight_range.max(1) as f64);
+    let primary = ContribPrecision {
+        max_contrib,
+        min_share: cfg.min_weight.approximate().min(primary_range_inv),
+        weight_range: cfg.weight_range,
+    };
+    if let Some(cut) = derive_gmi_cut_scale_aware_with_precision(
+        ctx,
+        cand,
+        &scaled_rho,
+        bound_sides,
+        primary,
+        work,
+    ) {
+        return Some(cut);
+    }
+
+    if *work >= ctx.env.control.budget {
+        return None;
+    }
+    let ext_weight_range = cfg.weight_range.max(EXTENDED_WEIGHT_RANGE);
+    let ext_range_inv = 1.0 / (ext_weight_range.max(1) as f64);
+    let ext_min_share = primary.min_share.min(EXTENDED_MIN_SHARE).min(ext_range_inv);
+    if ext_weight_range <= primary.weight_range && ext_min_share >= primary.min_share {
+        return None;
+    }
+    let has_extended_candidates = primary.min_share < primary_range_inv
+        || scaled_rho.iter().any(|&(_, _, contrib)| {
+            contrib >= ext_min_share * max_contrib && contrib < primary.min_share * max_contrib
+        });
+    if !has_extended_candidates {
+        return None;
+    }
+    let extended = ContribPrecision {
+        max_contrib,
+        min_share: ext_min_share,
+        weight_range: ext_weight_range,
+    };
+    derive_gmi_cut_scale_aware_with_precision(ctx, cand, &scaled_rho, bound_sides, extended, work)
+}
+
+fn derive_gmi_cut_scale_aware_with_precision(
+    ctx: &gomory_tableau::GomoryContext<'_>,
+    cand: CandidateRow,
+    scaled_rho: &[(gomory_tableau::TableauRowOrigin, f64, f64)],
+    bound_sides: &[exact::BoundSides],
+    precision: ContribPrecision,
+    work: &mut u64,
+) -> Option<cut::Cut> {
+    let cfg = ctx.env.control.settings.gomory;
+    let contrib_cutoff = precision.min_share * precision.max_contrib;
     let mut min_kept_rho = f64::INFINITY;
     let mut max_kept_rho = 0.0_f64;
-    for &(_, val, contrib) in &scaled_rho {
-        if contrib >= min_share * max_contrib {
+    for &(_, val, contrib) in scaled_rho {
+        if contrib >= contrib_cutoff {
             let abs_v = val.abs();
             min_kept_rho = min_kept_rho.min(abs_v);
             max_kept_rho = max_kept_rho.max(abs_v);
@@ -677,8 +728,8 @@ fn derive_gmi_cut_scale_aware(
     let mut min_kept_contrib = f64::INFINITY;
     let mut max_kept_contrib = 0.0_f64;
     let mut mult_gcd = 0_u64;
-    for &(origin, val, contrib) in &scaled_rho {
-        if contrib < min_share * max_contrib {
+    for &(origin, val, contrib) in scaled_rho {
+        if contrib < contrib_cutoff {
             continue;
         }
         let scaled = (val * target_scale).round();
@@ -697,7 +748,7 @@ fn derive_gmi_cut_scale_aware(
     if multipliers.is_empty()
         || !min_kept_contrib.is_finite()
         || min_kept_contrib <= 0.0
-        || max_kept_contrib > min_kept_contrib * (cfg.weight_range as f64) * (1.0 + 1e-9)
+        || max_kept_contrib > min_kept_contrib * (precision.weight_range as f64) * (1.0 + 1e-9)
     {
         return None;
     }
@@ -1204,7 +1255,17 @@ fn derive_gmi_cut_from_multipliers(
 
 #[cfg(test)]
 mod tests {
-    use crate::cuts::gomory;
+    use std::collections::BTreeMap;
+
+    use milp_core::domain;
+    use milp_core::problem::{builder, constraint, objective};
+    use milp_core::space::{node as space_node, validity};
+
+    #[cfg(feature = "vipr")]
+    use crate::cert::{basis as cert_basis, dag};
+    use crate::cuts::{exact, gomory, gomory_tableau, separate};
+    use crate::kernel::structure;
+    use crate::lp_bridge::basis;
 
     #[test]
     fn support_budget_policy_scales_smoothly_with_columns_without_truncation_cliff() {
@@ -1225,5 +1286,286 @@ mod tests {
 
         let large_rows_wider_cols = gomory::SupportBudgetPolicy::DEFAULT.bonus(2_048, 40_000);
         assert_eq!(large_rows_wider_cols, 10_000);
+    }
+
+    #[test]
+    fn scale_aware_root_fallback_rescues_30bit_quantization_without_deep_drops() {
+        // Test both cases without deep drops (`|rho| >= 1e-6`):
+        // 1) `rho_1 = 2e-4` (`>= 1e-4`): primary 20-bit quantization leaves excessive dynamism on `y`
+        //    and extended 30-bit pass does not trigger (`has_tail_entries == false`).
+        // 2) `rho_1 = 2e-6` (`>= 1e-6`): extended 24-bit quantization leaves excessive dynamism on `y`
+        //    while 35-bit scale-aware quantization eliminates/bounds `y` cleanly.
+        for &(y_scale_r0, y_scale_r1, rho1) in &[
+            (1_000_000_i64, -5_000_000_000_i64, 2e-4_f64),
+            (1_000_i64, -500_000_000_i64, 2e-6_f64),
+        ] {
+            let mut b = builder::Builder::new();
+            let x0 = b.add_integer(0, 10).expect("x0");
+            let x1 = b.add_integer(0, 10).expect("x1");
+            let y = b.add_continuous(0, 1_000).expect("y");
+            let r0 = b
+                .add_linear_domain(
+                    vec![(y, y_scale_r0)],
+                    domain::Range::AtMost(0),
+                    constraint::Origin::Model(constraint::Tag::new(0)),
+                )
+                .expect("r0");
+            let r1 = b
+                .add_linear_domain(
+                    vec![(x0, 2), (x1, 2), (y, y_scale_r1)],
+                    domain::Range::AtMost(5),
+                    constraint::Origin::Model(constraint::Tag::new(1)),
+                )
+                .expect("r1");
+            b.add_level(
+                objective::Sense::Maximize,
+                [(x0, 1), (x1, 1)],
+                0_i64,
+                objective::HoldRule::exact(),
+            )
+            .expect("obj");
+            let prob = b.build().expect("prob");
+            let st = structure::Structure::new();
+            let col_sides = exact::read_col_bound_sides(&prob);
+            let row_sides = exact::read_row_bound_sides(&prob);
+            let point = [2.5_f64, 0.0_f64, 0.0_f64];
+            let col_statuses = [
+                Some(basis::BasisStatus::Basic),
+                Some(basis::BasisStatus::Lower),
+                Some(basis::BasisStatus::Lower),
+            ];
+            let row_statuses = [
+                Some(basis::BasisStatus::Upper),
+                Some(basis::BasisStatus::Upper),
+            ];
+            let raw_rho = [
+                (gomory_tableau::TableauRowOrigin::Problem(r0), 1.0_f64),
+                (gomory_tableau::TableauRowOrigin::Problem(r1), rho1),
+            ];
+
+            let root_env = separate::SeparationEnv::new(
+                separate::ModelContext::new(&prob, &st),
+                separate::RelaxationState::new(&col_sides, &row_sides, &point),
+                separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
+            );
+            let cut = gomory::separate_explicit_row(
+                &root_env,
+                gomory_tableau::TableauVar::Column(x0),
+                &raw_rho,
+                &col_statuses,
+                &row_statuses,
+                &[],
+            )
+            .expect("global root scale-aware fallback must rescue 30-bit quantization failure");
+            assert!(cut.efficacy(&point) > 0.0);
+
+            #[cfg(feature = "vipr")]
+            {
+                let mut proof_dag = dag::ProofDag::from_problem(&prob, objective::LevelId::new(0))
+                    .expect("proof dag");
+                let active = cert_basis::NodeActiveBounds::from_dag(&proof_dag);
+                proof_dag
+                    .record_cut(&cut, &active, dag::StepScope::Global)
+                    .expect("VIPR ProofDag must certify rescued scale-aware GMI cut");
+            }
+
+            for feas in [[0_i128, 0, 0], [2, 0, 0], [0, 2, 0], [1, 1, 0]] {
+                let lhs: i128 = cut
+                    .terms()
+                    .iter()
+                    .filter_map(|&(c, a)| feas.get(c.slot()).map(|&v| i128::from(a) * v))
+                    .sum();
+                assert!(
+                    lhs <= i128::from(cut.upper()),
+                    "rescued cut must be valid at {feas:?}"
+                );
+            }
+
+            let local_val = validity::Validity::below(space_node::NodeId::new(0, 7));
+            let local_env = separate::SeparationEnv::new(
+                separate::ModelContext::new(&prob, &st),
+                separate::RelaxationState::new(&col_sides, &row_sides, &point),
+                separate::SeparationScope::root(local_val, objective::LevelId::new(0)),
+            );
+            assert!(
+                gomory::separate_explicit_row(
+                    &local_env,
+                    gomory_tableau::TableauVar::Column(x0),
+                    &raw_rho,
+                    &col_statuses,
+                    &row_statuses,
+                    &[],
+                )
+                .is_none(),
+                "local scope must not enter root-only scale-aware fallback"
+            );
+        }
+    }
+
+    #[test]
+    fn scale_aware_extended_weight_range_rescues_wide_row_norm_disparity() {
+        let mut b = builder::Builder::new();
+        let x0 = b.add_integer(0, 10).expect("x0");
+        let x1 = b.add_integer(0, 10).expect("x1");
+        let y = b.add_continuous(0, 1_000).expect("y");
+        let z = b.add_continuous(0, 1_000).expect("z");
+        // `r0` norm is 1e11 while `r1` norm is 1e10; with rho = [1.0, 1e-4], contrib ratio is
+        // `100_000 > cfg.weight_range (10_000)` and `<= EXTENDED_WEIGHT_RANGE (1_000_000)`.
+        let r0 = b
+            .add_linear_domain(
+                vec![(z, 100_000_000_000), (y, 1_000_000)],
+                domain::Range::AtMost(0),
+                constraint::Origin::Model(constraint::Tag::new(0)),
+            )
+            .expect("r0");
+        let r1 = b
+            .add_linear_domain(
+                vec![(x0, 2), (x1, 2), (y, -10_000_000_000)],
+                domain::Range::AtMost(5),
+                constraint::Origin::Model(constraint::Tag::new(1)),
+            )
+            .expect("r1");
+        b.add_level(
+            objective::Sense::Maximize,
+            [(x0, 1), (x1, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj");
+        let prob = b.build().expect("prob");
+        let st = structure::Structure::new();
+        let col_sides = exact::read_col_bound_sides(&prob);
+        let row_sides = exact::read_row_bound_sides(&prob);
+        let point = [2.5_f64, 0.0_f64, 0.0_f64, 0.0_f64];
+        let col_statuses = [
+            Some(basis::BasisStatus::Basic),
+            Some(basis::BasisStatus::Lower),
+            Some(basis::BasisStatus::Lower),
+            Some(basis::BasisStatus::Lower),
+        ];
+        let row_statuses = [
+            Some(basis::BasisStatus::Upper),
+            Some(basis::BasisStatus::Upper),
+        ];
+        let raw_rho = [
+            (gomory_tableau::TableauRowOrigin::Problem(r0), 1.0_f64),
+            (gomory_tableau::TableauRowOrigin::Problem(r1), 1e-4_f64),
+        ];
+        let env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &st),
+            separate::RelaxationState::new(&col_sides, &row_sides, &point),
+            separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
+        );
+
+        let cut = gomory::separate_explicit_row(
+            &env,
+            gomory_tableau::TableauVar::Column(x0),
+            &raw_rho,
+            &col_statuses,
+            &row_statuses,
+            &[],
+        )
+        .expect(
+            "EXTENDED_WEIGHT_RANGE must rescue wide row-norm disparity in scale-aware fallback",
+        );
+        assert!(cut.efficacy(&point) > 0.0);
+
+        #[cfg(feature = "vipr")]
+        {
+            let mut proof_dag =
+                dag::ProofDag::from_problem(&prob, objective::LevelId::new(0)).expect("proof dag");
+            let active = cert_basis::NodeActiveBounds::from_dag(&proof_dag);
+            proof_dag
+                .record_cut(&cut, &active, dag::StepScope::Global)
+                .expect("VIPR ProofDag must certify wide-norm disparity GMI cut");
+        }
+
+        for feas in [[0_i128, 0, 0, 0], [2, 0, 0, 0], [0, 2, 0, 0], [1, 1, 0, 0]] {
+            let lhs: i128 = cut
+                .terms()
+                .iter()
+                .filter_map(|&(c, a)| feas.get(c.slot()).map(|&v| i128::from(a) * v))
+                .sum();
+            assert!(
+                lhs <= i128::from(cut.upper()),
+                "wide-norm cut must be valid at {feas:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn derive_gmi_cut_preserves_zero_work_when_primary_succeeds() {
+        let mut b = builder::Builder::new();
+        let x0 = b.add_integer(0, 10).expect("x0");
+        let x1 = b.add_integer(0, 10).expect("x1");
+        let r0 = b
+            .add_linear_domain(
+                vec![(x0, 2), (x1, 2)],
+                domain::Range::AtMost(5),
+                constraint::Origin::Model(constraint::Tag::new(0)),
+            )
+            .expect("r0");
+        b.add_level(
+            objective::Sense::Maximize,
+            [(x0, 1), (x1, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj");
+        let prob = b.build().expect("prob");
+        let st = structure::Structure::new();
+        let col_sides = exact::read_col_bound_sides(&prob);
+        let row_sides = exact::read_row_bound_sides(&prob);
+        let point = [2.5_f64, 0.0_f64];
+        let env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &st),
+            separate::RelaxationState::new(&col_sides, &row_sides, &point),
+            separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
+        );
+        let active_cuts = BTreeMap::new();
+        let cut_statuses = BTreeMap::new();
+        let col_statuses = [
+            Some(basis::BasisStatus::Basic),
+            Some(basis::BasisStatus::Lower),
+        ];
+        let row_statuses = [Some(basis::BasisStatus::Upper)];
+        let ctx = gomory_tableau::GomoryContext {
+            env: &env,
+            statuses: gomory_tableau::TableauStatuses {
+                active_cuts: &active_cuts,
+                col_statuses: &col_statuses,
+                row_statuses: &row_statuses,
+                cut_statuses: &cut_statuses,
+            },
+            limits: gomory_tableau::GomoryLimits {
+                away_rhs: 1e-2,
+                min_eff: 1e-6,
+                max_support: 100,
+                max_range: 1_000_000,
+            },
+        };
+        let raw_rho = [(gomory_tableau::TableauRowOrigin::Problem(r0), 0.5_f64)];
+        let cand = gomory::CandidateRow {
+            position_slot: 0,
+            var: gomory_tableau::TableauVar::Column(x0),
+            score: 1.0,
+        };
+        let mut row_norms = BTreeMap::new();
+        let mut work_via_derive = 0_u64;
+        let cut = gomory::derive_gmi_cut(
+            &ctx,
+            cand,
+            &raw_rho,
+            &col_sides,
+            &mut row_norms,
+            &mut work_via_derive,
+        )
+        .expect("primary cut");
+        assert!(
+            row_norms.is_empty(),
+            "primary success must not inspect row norms"
+        );
+        assert!(cut.efficacy(&point) > 0.0);
+        assert!(work_via_derive > 0);
     }
 }

@@ -15,6 +15,8 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Changed
 
+- **Unconditional global-root scale-aware Gomory multiplier fallback with extended contribution range (`milp-mip`):**
+  - Removed the deep-drop gate in `cuts::gomory::derive_gmi_cut` so the global-root 52-bit scale-aware multiplier fallback runs whenever primary and extended 30-bit quantization passes fail within budget, and permitted `EXTENDED_WEIGHT_RANGE` (`1_000_000`) inside `derive_gmi_cut_scale_aware` when tight `weight_range` rejects wide row-norm disparities.
 - **Superadditive VUB lifting for positive offset gaps in generalized flow covers (`milp-mip`):**
   - Enabled superadditive variable upper bound lifting in `cuts::flow::separate_cover` when `group.offset_gap > 0`, accounting for `group.u0_shift`, group flow terms, `-alpha * group.literal`, and exact `RoundMode::Exact` row/column proof premises with parametric validity tests.
 - **Zero-drift simplex price-loading and primal/residual recomputation loops (`milp-simplex`):**
