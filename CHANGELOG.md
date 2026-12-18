@@ -15,6 +15,8 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Changed
 
+- **Complemented `AtLeast` linear and cardinality covering groups (`milp-mip`):**
+  - Extended `presolve::cover::extract_covering_groups` to complement `CardinalitySense::AtLeast` constraints into `GroupSense::AtMost` switch budgets (`sum (1 - x_i) <= n - eff_rhs`) and refactored `extract_linear_covering_group` around a shared `extract_linear_covering_side` polarity helper falling back from `Upper` to `Lower` bounds (including ranged rows with loose upper and tight lower bounds).
 - **Ordered knapsack cover lifting (`N \ C \ F0 \ F1 -> F1 -> F0`) and distinct plain + GUB cut emission (`milp-mip`):**
   - Reordered DP lifting in `cuts::knapsack::lift_cover` and `cuts::knapsack_gub::lift_gub_cover` to down-lift `F1` variables before up-lifting `F0` variables (avoiding `F0` table inflation before `F1` down-lifting), and retained both the best plain cover cut and the best GUB-lifted cover cut per row in `cuts::knapsack::separate_knapsack` when GUB produces a distinct inequality.
 - **Non-linear kernel conflict learning, `TrailReason::Clique`, and mixed-row 1-UIP explanation (`milp-mip`):**

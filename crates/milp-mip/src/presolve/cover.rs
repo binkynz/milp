@@ -1,7 +1,7 @@
 //! Generalized `O(k log k)` conditional cardinality covering refutation.
 //!
 //! Evaluates switch budgets `sum_{s in S} y_s <= K` (`K >= 1`) derived from both
-//! native cardinality constraints (`AtMost`, `Equal`) and unit binary linear rows,
+//! native cardinality constraints (`AtMost`, `AtLeast`, `Equal`) and unit binary linear rows,
 //! propagating each branch with [`disjunctive::SparseBranchEngine`] and checking exact
 //! `i128` top-`K` activity margins across arbitrary linear row lengths.
 //!
@@ -75,7 +75,7 @@ impl ProbeCost {
 }
 
 /// Collects all cardinality switch budgets `sum_{i} y_i <= K` (`K >= 1`) from BOTH
-/// native cardinalities (`AtMost`, `Equal`) and normalized linear binary rows.
+/// native cardinalities (`AtMost`, `AtLeast`, `Equal`) and normalized linear binary rows.
 #[must_use]
 pub fn extract_covering_groups(ws: &working::Working) -> Vec<CoveringGroup> {
     let mut groups = Vec::new();
@@ -84,37 +84,69 @@ pub fn extract_covering_groups(ws: &working::Working) -> Vec<CoveringGroup> {
         if !card.live || card.rhs == 0 || card.columns.len() < 2 {
             continue;
         }
-        if !matches!(
-            card.sense,
+        match card.sense {
             problem::constraint::CardinalitySense::AtMost
-                | problem::constraint::CardinalitySense::Equal
-        ) {
-            continue;
-        }
-        let literals: Vec<(u32, i64)> = card
-            .columns
-            .iter()
-            .filter(|&&s| ws.is_binary(s))
-            .map(|&s| (s, 1_i64))
-            .collect();
-        if literals.len() >= 3 && literals.len() > card.rhs as usize {
-            let sense = if matches!(card.sense, problem::constraint::CardinalitySense::Equal)
-                && card.rhs == 1
-                && card
+            | problem::constraint::CardinalitySense::Equal => {
+                let Ok(rhs_usize) = usize::try_from(card.rhs) else {
+                    continue;
+                };
+                let literals: Vec<(u32, i64)> = card
                     .columns
                     .iter()
-                    .all(|&s| ws.is_binary(s) || ws.fixed_value(s) == Some(0))
-            {
-                GroupSense::ExactlyOne
-            } else {
-                GroupSense::AtMost
-            };
-            groups.push(CoveringGroup {
-                literals,
-                budget_k: card.rhs,
-                sense,
-                source: card.orig_id,
-            });
+                    .filter(|&&s| ws.is_binary(s))
+                    .map(|&s| (s, 1_i64))
+                    .collect();
+                if literals.len() >= 3 && literals.len() > rhs_usize {
+                    let sense =
+                        if matches!(card.sense, problem::constraint::CardinalitySense::Equal)
+                            && card.rhs == 1
+                            && card
+                                .columns
+                                .iter()
+                                .all(|&s| ws.is_binary(s) || ws.fixed_value(s) == Some(0))
+                        {
+                            GroupSense::ExactlyOne
+                        } else {
+                            GroupSense::AtMost
+                        };
+                    groups.push(CoveringGroup {
+                        literals,
+                        budget_k: card.rhs,
+                        sense,
+                        source: card.orig_id,
+                    });
+                }
+            }
+            problem::constraint::CardinalitySense::AtLeast => {
+                let mut literals = Vec::new();
+                let mut fixed_ones = 0_u32;
+                let mut valid = true;
+                for &s in &card.columns {
+                    if ws.is_binary(s) {
+                        literals.push((s, 0_i64));
+                    } else if ws.fixed_value(s) == Some(1) {
+                        fixed_ones = fixed_ones.saturating_add(1);
+                    } else if ws.fixed_value(s) != Some(0) {
+                        valid = false;
+                        break;
+                    }
+                }
+                let eff_rhs = card.rhs.saturating_sub(fixed_ones);
+                if valid
+                    && eff_rhs >= 1
+                    && let Ok(rhs_usize) = usize::try_from(eff_rhs)
+                    && literals.len() >= 3
+                    && literals.len() > rhs_usize
+                    && let Ok(budget_k) = u32::try_from(literals.len() - rhs_usize)
+                {
+                    groups.push(CoveringGroup {
+                        literals,
+                        budget_k,
+                        sense: GroupSense::AtMost,
+                        source: card.orig_id,
+                    });
+                }
+            }
         }
     }
 
@@ -233,8 +265,26 @@ fn extract_linear_covering_group(
     if !row.live || row.terms.len() < 2 || row.shadow_of_indicator.is_some() {
         return None;
     }
-    let u = row.upper?;
-    let mut rhs_adj = u;
+
+    extract_linear_covering_side(ws, row, overrides, domain::Side::Upper)
+        .or_else(|| extract_linear_covering_side(ws, row, overrides, domain::Side::Lower))
+}
+
+fn extract_linear_covering_side(
+    ws: &working::Working,
+    row: &working::WorkingRow,
+    overrides: Option<&BTreeMap<u32, (i64, i64)>>,
+    side: domain::Side,
+) -> Option<CoveringGroup> {
+    let (raw_rhs, negate) = match side {
+        domain::Side::Upper => (row.upper?, false),
+        domain::Side::Lower => (row.lower?, true),
+    };
+    let mut rhs_adj = if negate {
+        raw_rhs.checked_neg()?
+    } else {
+        raw_rhs
+    };
     let mut neg_count = 0_i128;
     let mut literals = Vec::new();
     let mut has_new_fixing = overrides.is_none();
@@ -255,20 +305,26 @@ fn extract_linear_covering_group(
             }
             None => (b.lower(), b.upper(), o.both_bounded()),
         };
+        let eff_a = if negate {
+            i128::from(a).checked_neg()?
+        } else {
+            i128::from(a)
+        };
         if closed && eff_lo == eff_hi && overrides.is_some() {
             if !(o.both_bounded() && b.is_fixed()) {
                 has_new_fixing = true;
             }
-            rhs_adj = rhs_adj.checked_sub(i128::from(a).checked_mul(i128::from(eff_lo))?)?;
+            rhs_adj = rhs_adj.checked_sub(eff_a.checked_mul(i128::from(eff_lo))?)?;
             continue;
         }
         if !ws.is_binary(s) || a.unsigned_abs() != 1 {
             return None;
         }
-        if a < 0 {
+        if eff_a < 0 {
             neg_count = neg_count.checked_add(1)?;
         }
-        literals.push((s, if a > 0 { 1 } else { 0 }));
+        let trig = if eff_a > 0 { 1 } else { 0 };
+        literals.push((s, trig));
     }
     if !has_new_fixing {
         return None;
@@ -276,14 +332,16 @@ fn extract_linear_covering_group(
 
     let rhs_i128 = rhs_adj.checked_add(neg_count)?;
     let budget_k = u32::try_from(rhs_i128).ok()?;
-    if budget_k == 0 || literals.len() <= budget_k as usize {
+    let budget_usize = usize::try_from(budget_k).ok()?;
+    if budget_k == 0 || literals.len() <= budget_usize {
         return None;
     }
 
-    let sense = if budget_k == 1 && row.lower == Some(u) {
-        GroupSense::ExactlyOne
-    } else {
-        GroupSense::AtMost
+    let sense = match side {
+        domain::Side::Upper if budget_k == 1 && row.lower == Some(raw_rhs) => {
+            GroupSense::ExactlyOne
+        }
+        domain::Side::Upper | domain::Side::Lower => GroupSense::AtMost,
     };
 
     Some(CoveringGroup {
@@ -2402,9 +2460,10 @@ mod tests {
     use std::collections::BTreeMap;
 
     use milp_core::problem::{builder, constraint, objective};
-    use milp_core::{clock, domain};
+    use milp_core::{check, clock, domain, space};
+    use milp_exact::number;
 
-    use crate::presolve::{cover, record, replay, working};
+    use crate::presolve::{cover, emit, postsolve, record, replay, working};
     use crate::{kernel, policy};
 
     #[test]
@@ -2886,5 +2945,370 @@ mod tests {
         .expect("tight budget must skip cleanly");
         let _ = frame.finish();
         assert!(!res);
+    }
+
+    #[test]
+    fn at_least_cardinality_and_linear_complemented_covering_parametric_and_replay_sound() {
+        #[derive(Clone, Copy)]
+        enum Variant {
+            NativeCard,
+            LinearAtLeast,
+            LinearMixedSign,
+            LinearRangedLooseUpper,
+        }
+
+        for k in [3_usize, 4, 5] {
+            for variant in [
+                Variant::NativeCard,
+                Variant::LinearAtLeast,
+                Variant::LinearMixedSign,
+                Variant::LinearRangedLooseUpper,
+            ] {
+                let mut mb = builder::Builder::new();
+                let tag = constraint::Tag::new(0);
+                let n_vars = k + 1;
+                let mut xs = Vec::with_capacity(n_vars);
+                for _ in 0..n_vars {
+                    xs.push(mb.add_binary().unwrap());
+                }
+
+                // `n_vars = k + 1` binaries with `rhs = k - 1` => complemented `budget_k = 2` (`<= 2`):
+                // `sum_{s=0..n_vars} y_s <= 2` where `y_s == 1` iff `x_s == trig_s`.
+                // With `budget_k = 2`, fixing any single switch never forces another switch in
+                // `SwitchProber`, so forcing `y_0 == 1` exercises `evaluate_cover_side` directly.
+                let mixed_flipped = matches!(variant, Variant::LinearMixedSign);
+                match variant {
+                    Variant::NativeCard => {
+                        mb.add_cardinality(
+                            xs.clone(),
+                            constraint::CardinalitySense::AtLeast,
+                            u32::try_from(k - 1).unwrap(),
+                            constraint::Origin::Model(tag),
+                        )
+                        .unwrap();
+                    }
+                    Variant::LinearAtLeast => {
+                        let terms: Vec<_> = xs.iter().map(|&x| (x, 1_i64)).collect();
+                        mb.add_linear_domain(
+                            terms,
+                            domain::Range::AtLeast(i64::try_from(k - 1).unwrap()),
+                            constraint::Origin::Model(tag),
+                        )
+                        .unwrap();
+                    }
+                    Variant::LinearMixedSign => {
+                        let terms: Vec<_> = xs
+                            .iter()
+                            .enumerate()
+                            .map(|(i, &x)| (x, if i == 1 { -1_i64 } else { 1_i64 }))
+                            .collect();
+                        mb.add_linear_domain(
+                            terms,
+                            domain::Range::AtLeast(i64::try_from(k - 2).unwrap()),
+                            constraint::Origin::Model(tag),
+                        )
+                        .unwrap();
+                    }
+                    Variant::LinearRangedLooseUpper => {
+                        let terms: Vec<_> = xs.iter().map(|&x| (x, 1_i64)).collect();
+                        mb.add_linear_domain(
+                            terms,
+                            domain::Range::Between(
+                                domain::Between::new(
+                                    i64::try_from(k - 1).unwrap(),
+                                    i64::try_from(n_vars + 2).unwrap(),
+                                )
+                                .unwrap(),
+                            ),
+                            constraint::Origin::Model(tag),
+                        )
+                        .unwrap();
+                    }
+                }
+
+                // Couple `x_s` to `zs`:
+                // `y_0 == 0` -> `z_0 >= 10` (`on`: `z_0 >= 0`, delta = 10);
+                // `y_s == 0` (`s >= 1`) -> `z_s >= 10` (`on`: `z_s >= 4`, delta = 6).
+                // With `sum zs <= 10*(k - 1) + 7`:
+                // - If `y_0 == 0`, top-2 deltas among `s >= 1` give `6 + 6 = 12`, so min reachable
+                //   sum is `10*(k + 1) - 12 = 10*(k - 1) + 8 > 10*(k - 1) + 7` -> forces `y_0 == 1`.
+                // - With `y_0 == 1` and `y_1 == 1`, sum is `10*(k - 1) + 4 <= 10*(k - 1) + 7`.
+                let mut zs = Vec::with_capacity(n_vars);
+                let mut sum_terms = Vec::with_capacity(n_vars);
+                for (s, &x) in xs.iter().enumerate() {
+                    let zs_col = mb.add_integer(0, 10).unwrap();
+                    zs.push(zs_col);
+                    sum_terms.push((zs_col, 1_i64));
+                    let off_is_one = !(mixed_flipped && s == 1);
+                    let on_floor = if s == 0 { 0_i64 } else { 4_i64 };
+                    if off_is_one {
+                        mb.add_linear_domain(
+                            vec![(zs_col, 1), (x, -(10 - on_floor))],
+                            domain::Range::AtLeast(on_floor),
+                            constraint::Origin::Model(tag),
+                        )
+                        .unwrap();
+                    } else {
+                        mb.add_linear_domain(
+                            vec![(zs_col, 1), (x, 10 - on_floor)],
+                            domain::Range::AtLeast(10),
+                            constraint::Origin::Model(tag),
+                        )
+                        .unwrap();
+                    }
+                }
+                mb.add_linear_domain(
+                    sum_terms,
+                    domain::Range::AtMost(i64::try_from(10 * (k - 1) + 7).unwrap()),
+                    constraint::Origin::Model(tag),
+                )
+                .unwrap();
+
+                let obj_terms: Vec<_> = xs.iter().map(|&x| (x, 1_i64)).collect();
+                mb.add_level(
+                    objective::Sense::Minimize,
+                    obj_terms,
+                    0_i64,
+                    objective::HoldRule::exact(),
+                )
+                .unwrap();
+                let prob = mb.build().unwrap();
+
+                let mut clk =
+                    clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+                let mut ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
+                let imp = kernel::structure::ImplicationTable::new();
+                let groups = cover::extract_covering_groups(&ws);
+                assert_eq!(groups.len(), 1);
+                let g = groups.first().unwrap();
+                assert_eq!(g.budget_k, 2);
+                assert_eq!(g.sense, cover::GroupSense::AtMost);
+                for (i, &(_, trig)) in g.literals.iter().enumerate() {
+                    let expected_trig = i64::from(mixed_flipped && i == 1);
+                    assert_eq!(trig, expected_trig);
+                }
+
+                let mut cost = cover::ProbeCost::default();
+                let progressed = cover::run_cardinality_covering_refutations(
+                    &mut ws,
+                    &imp,
+                    &groups,
+                    &mut cost,
+                    policy::Switch::On,
+                    None,
+                    &mut clk,
+                )
+                .unwrap();
+                let x0 = *xs.first().unwrap();
+                assert!(progressed);
+                assert_eq!(ws.fixed_value(u32::try_from(x0.slot()).unwrap()), Some(0));
+
+                // Verify replay soundness and Postsolve emission/uncrushing.
+                let mut rclk =
+                    clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+                let rep = replay::verify_replay(&prob, &ws.records, None, &mut rclk)
+                    .expect("replay verify");
+                assert_eq!(rep.records_checked, ws.records.len());
+
+                let mut eclk =
+                    clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+                let emitted = emit::emit_reduced(&ws, &prob, None, &mut eclk).expect("emit");
+                let fates = emitted.postsolve.column_fates().unwrap();
+                let mut red_vals = vec![0_i64; emitted.problem.columns().len()];
+                match fates.get(x0.slot()) {
+                    Some(postsolve::Fate::Fixed { value: 0, .. }) => {}
+                    Some(postsolve::Fate::Kept(rc)) => {
+                        let col = emitted.problem.columns().get(*rc).unwrap();
+                        assert_eq!((col.bounds().lower(), col.bounds().upper()), (0, 0));
+                        if let Some(slot) = red_vals.get_mut(rc.slot()) {
+                            *slot = 0;
+                        }
+                    }
+                    other => panic!("unexpected fate for x0: {other:?}"),
+                }
+                for (s, (&x_s, &z_s)) in xs.iter().zip(zs.iter()).enumerate().skip(1) {
+                    let off_val = i64::from(!(mixed_flipped && s == 1));
+                    let on_val = 1 - off_val;
+                    // Set `y_1 == 1` (`s == 1` active) and `y_s == 0` for `s >= 2` so `sum x >= k - 1`
+                    // and `sum zs = 10*(k - 1) + 4 <= 10*(k - 1) + 7`.
+                    let x_val = if s == 1 { on_val } else { off_val };
+                    let z_val = if s == 1 { 4 } else { 10 };
+                    if let Some(postsolve::Fate::Kept(rc)) = fates.get(x_s.slot())
+                        && let Some(slot) = red_vals.get_mut(rc.slot())
+                    {
+                        *slot = x_val;
+                    }
+                    if let Some(postsolve::Fate::Kept(rc)) = fates.get(z_s.slot())
+                        && let Some(slot) = red_vals.get_mut(rc.slot())
+                    {
+                        *slot = z_val;
+                    }
+                }
+                if let Some(&z0) = zs.first()
+                    && let Some(postsolve::Fate::Kept(rc)) = fates.get(z0.slot())
+                    && let Some(slot) = red_vals.get_mut(rc.slot())
+                {
+                    *slot = 0;
+                }
+                let red_pt = space::Point::new(red_vals);
+                let orig_pt = emitted.postsolve.try_uncrush(&red_pt).expect("uncrush");
+                assert_eq!(orig_pt.values().get(x0.slot()).copied(), Some(0));
+                let rats: Vec<number::Rational> = orig_pt
+                    .values()
+                    .iter()
+                    .map(|&v| number::Rational::from(v))
+                    .collect();
+                check::check_problem(&prob, &rats, check::CheckMode::Integral).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn at_least_cardinality_accounts_for_prefixed_ones_and_complemented_budget_k_gt_1() {
+        for k in [3_usize, 4, 5] {
+            // `x0 + ... + x_{k} >= k - 1` with `x_{k}` pre-fixed to 1 reduces to
+            // `x0 + ... + x_{k-1} >= k - 2` => `sum_{i=0..k} (1 - x_i) <= 2`.
+            let mut mb = builder::Builder::new();
+            let tag = constraint::Tag::new(0);
+            let mut xs = Vec::with_capacity(k + 1);
+            for _ in 0..=k {
+                xs.push(mb.add_binary().unwrap());
+            }
+            mb.add_cardinality(
+                xs.clone(),
+                constraint::CardinalitySense::AtLeast,
+                u32::try_from(k - 1).unwrap(),
+                constraint::Origin::Model(tag),
+            )
+            .unwrap();
+            let x0 = *xs.first().unwrap();
+            let xk = *xs.last().unwrap();
+            mb.add_level(
+                objective::Sense::Minimize,
+                vec![(x0, 1)],
+                0_i64,
+                objective::HoldRule::exact(),
+            )
+            .unwrap();
+            let prob = mb.build().unwrap();
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+            let mut ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
+            let _ = ws.fix_column(
+                u32::try_from(xk.slot()).unwrap(),
+                1,
+                record::Fixing::Probed,
+                None,
+            );
+
+            let groups = cover::extract_covering_groups(&ws);
+            assert_eq!(groups.len(), 1);
+            let g = groups.first().unwrap();
+            assert_eq!(g.literals.len(), k);
+            assert_eq!(g.budget_k, 2);
+            assert_eq!(g.sense, cover::GroupSense::AtMost);
+            assert!(g.literals.iter().all(|&(_, trig)| trig == 0));
+        }
+    }
+
+    #[test]
+    fn conditional_linear_at_least_and_ranged_covering_refutation_parametric() {
+        for k in [3_usize, 4, 5] {
+            for use_ranged in [false, true] {
+                let mut mb = builder::Builder::new();
+                let tag = constraint::Tag::new(0);
+                let trigger = mb.add_binary().unwrap();
+                let gate = mb.add_integer(0, 5).unwrap();
+                let mut xs = Vec::with_capacity(k);
+                let mut zs = Vec::with_capacity(k);
+                for _ in 0..k {
+                    xs.push(mb.add_binary().unwrap());
+                    zs.push(mb.add_integer(0, 10).unwrap());
+                }
+
+                // When `trigger == 1`, `gate == 0` is implied; otherwise `gate in [0, 5]` keeps
+                // the row non-binary so unconditional extraction returns `None`.
+                mb.add_linear_domain(
+                    vec![(gate, 1), (trigger, 5)],
+                    domain::Range::AtMost(5),
+                    constraint::Origin::Model(tag),
+                )
+                .unwrap();
+
+                let mut row_terms: Vec<_> = xs.iter().map(|&x| (x, 1_i64)).collect();
+                row_terms.push((gate, 1_i64));
+                let range = if use_ranged {
+                    domain::Range::Between(
+                        domain::Between::new(
+                            i64::try_from(k - 1).unwrap(),
+                            i64::try_from(k + 5).unwrap(),
+                        )
+                        .unwrap(),
+                    )
+                } else {
+                    domain::Range::AtLeast(i64::try_from(k - 1).unwrap())
+                };
+                mb.add_linear_domain(row_terms, range, constraint::Origin::Model(tag))
+                    .unwrap();
+
+                // Under `gate == 0`: `sum_{s=0..k} (1 - x_s) <= 1`, so at least `k - 1` of `x_s`
+                // must equal `1`. Each `x_s == 1` forces `z_s >= 10`, contradicting `sum z_s <= 10*(k-1)-1`.
+                let mut sum_terms = Vec::with_capacity(k);
+                for (&x_s, &z_s) in xs.iter().zip(zs.iter()) {
+                    mb.add_linear_domain(
+                        vec![(z_s, 1), (x_s, -10)],
+                        domain::Range::AtLeast(0),
+                        constraint::Origin::Model(tag),
+                    )
+                    .unwrap();
+                    sum_terms.push((z_s, 1_i64));
+                }
+                mb.add_linear_domain(
+                    sum_terms,
+                    domain::Range::AtMost(i64::try_from(10 * (k - 1) - 1).unwrap()),
+                    constraint::Origin::Model(tag),
+                )
+                .unwrap();
+
+                mb.add_level(
+                    objective::Sense::Minimize,
+                    vec![(trigger, 1)],
+                    0_i64,
+                    objective::HoldRule::exact(),
+                )
+                .unwrap();
+                let prob = mb.build().unwrap();
+
+                let mut clk =
+                    clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+                let ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
+                assert!(cover::extract_covering_groups(&ws).is_empty());
+
+                let imp = kernel::structure::ImplicationTable::new();
+                let mut eng = crate::presolve::disjunctive::SparseBranchEngine::new(&ws, &mut clk);
+                let t_slot = u32::try_from(trigger.slot()).unwrap();
+                let out = eng.probe_branch(&ws, &imp, t_slot, 1, None, &mut clk);
+                let crate::presolve::disjunctive::BranchOutcome::Feasible { changes } = out else {
+                    panic!("expected feasible probe before conditional covering refutation");
+                };
+                let ref_res = cover::check_conditional_covering_refutation(
+                    &ws,
+                    &mut eng,
+                    &imp,
+                    cover::ProbeRefutationContext {
+                        probe_col: t_slot,
+                        probe_val: 1,
+                        changes: &changes,
+                    },
+                    None,
+                    &mut clk,
+                )
+                .expect("cond cover ok");
+                assert!(
+                    ref_res.is_some(),
+                    "expected conditional covering refutation for k={k} use_ranged={use_ranged}"
+                );
+            }
+        }
     }
 }
