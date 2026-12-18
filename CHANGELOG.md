@@ -15,6 +15,9 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Changed
 
+- **Non-linear kernel conflict learning, `TrailReason::Clique`, and mixed-row 1-UIP explanation (`milp-mip`):**
+  - Added `kernel::trail::TrailReason::Clique` for cliques without a direct constraint support identifier (including `ExactlyOne` propagation when `members.len() >= 3` and `non_false == 1`) and `kernel::propagation::ConflictWitness` on `PropagateOutcome::Conflict`.
+  - Extended `branch::explain::{run_kernel_propagation_pass, explain_propagation_conflict, explain_trail_bound}` to resolve `Cardinality`, `Indicator`, `Clique`, and `Implication` conflicts in `O(1)` via `Model::constraint_slot` and omit continuous columns sitting at un-steered global root bounds in `explain_linear_terms`.
 - **Unconditional global-root scale-aware Gomory multiplier fallback with extended contribution range (`milp-mip`):**
   - Removed the deep-drop gate in `cuts::gomory::derive_gmi_cut` so the global-root 52-bit scale-aware multiplier fallback runs whenever primary and extended 30-bit quantization passes fail within budget, and permitted `EXTENDED_WEIGHT_RANGE` (`1_000_000`) inside `derive_gmi_cut_scale_aware` when tight `weight_range` rejects wide row-norm disparities.
 - **Superadditive VUB lifting for positive offset gaps in generalized flow covers (`milp-mip`):**

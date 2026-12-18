@@ -301,6 +301,11 @@ pub enum TrailReason {
         /// Trigger column identifier.
         trigger: column::Id,
     },
+    /// Implied by an active binary clique without a direct constraint identifier.
+    Clique {
+        /// Clique index in [`crate::kernel::structure::CliqueTable`].
+        index: usize,
+    },
     /// Exact lexicographic objective-cutoff tightening.
     ObjectiveCutoff {
         /// Level identifier.

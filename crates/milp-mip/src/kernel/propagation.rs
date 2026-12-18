@@ -255,6 +255,27 @@ impl CardActivity {
     }
 }
 
+/// Specific constraint or structural witness that detected a propagation conflict.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConflictWitness {
+    /// Model constraint (`Linear`, `Indicator`, or `Cardinality`) identified by `id`.
+    Constraint {
+        /// Conflicting constraint identifier.
+        id: constraint::Id,
+    },
+    /// Structural binary implication edge in [`structure::ImplicationTable`].
+    Implication {
+        /// Edge index in [`structure::ImplicationTable::edges`].
+        edge_index: usize,
+    },
+    /// Structural binary clique in [`structure::CliqueTable`].
+    Clique {
+        /// Clique index in [`structure::CliqueTable::records`].
+        clique_index: usize,
+    },
+}
+
 /// Outcome of running deterministic constraint propagation on [`trail::Trail`].
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -265,10 +286,12 @@ pub enum PropagateOutcome {
         /// Number of bound tightenings added to the trail.
         applied: usize,
     },
-    /// Domain contradiction detected by `constraint`.
+    /// Domain contradiction detected by `constraint` or a structural `witness`.
     Conflict {
         /// Constraint identifier witnessing emptiness, if directly attributable.
         constraint: Option<constraint::Id>,
+        /// Direct constraint or structural witness for conflict explanation.
+        witness: Option<ConflictWitness>,
     },
     /// Propagation stopped cleanly upon reaching the active [`clock::DetClock`] frame limit.
     BudgetExpired {
@@ -998,8 +1021,14 @@ impl Propagation {
             if let Some(row_slot) = self.linear_queue.pop_first() {
                 match self.propagate_linear_row(row_slot, trail, clock) {
                     StepOutcome::Ok(added) => applied = applied.saturating_add(added),
-                    StepOutcome::Conflict(cid) => {
-                        return PropagateOutcome::Conflict { constraint: cid };
+                    StepOutcome::Conflict {
+                        constraint,
+                        witness,
+                    } => {
+                        return PropagateOutcome::Conflict {
+                            constraint,
+                            witness,
+                        };
                     }
                 }
                 continue;
@@ -1008,8 +1037,14 @@ impl Propagation {
             if let Some(ind_slot) = self.ind_queue.pop_first() {
                 match self.propagate_indicator(ind_slot, trail, clock) {
                     StepOutcome::Ok(added) => applied = applied.saturating_add(added),
-                    StepOutcome::Conflict(cid) => {
-                        return PropagateOutcome::Conflict { constraint: cid };
+                    StepOutcome::Conflict {
+                        constraint,
+                        witness,
+                    } => {
+                        return PropagateOutcome::Conflict {
+                            constraint,
+                            witness,
+                        };
                     }
                 }
                 continue;
@@ -1018,8 +1053,14 @@ impl Propagation {
             if let Some(card_slot) = self.card_queue.pop_first() {
                 match self.propagate_cardinality(card_slot, trail, clock) {
                     StepOutcome::Ok(added) => applied = applied.saturating_add(added),
-                    StepOutcome::Conflict(cid) => {
-                        return PropagateOutcome::Conflict { constraint: cid };
+                    StepOutcome::Conflict {
+                        constraint,
+                        witness,
+                    } => {
+                        return PropagateOutcome::Conflict {
+                            constraint,
+                            witness,
+                        };
                     }
                 }
                 continue;
@@ -1031,8 +1072,14 @@ impl Propagation {
                 let col = column::Id::new(slot_u32);
                 match self.propagate_structure_col(col, trail, st, level, lineage, clock) {
                     StepOutcome::Ok(added) => applied = applied.saturating_add(added),
-                    StepOutcome::Conflict(cid) => {
-                        return PropagateOutcome::Conflict { constraint: cid };
+                    StepOutcome::Conflict {
+                        constraint,
+                        witness,
+                    } => {
+                        return PropagateOutcome::Conflict {
+                            constraint,
+                            witness,
+                        };
                     }
                 }
             }
@@ -1122,7 +1169,10 @@ impl Propagation {
         }
         if act.free_min == 0 && act.min_finite > int_rhs {
             clock.record(clock::CounterFamily::Propagation, 1);
-            return PropagateOutcome::Conflict { constraint: None };
+            return PropagateOutcome::Conflict {
+                constraint: None,
+                witness: None,
+            };
         }
         if act.free_min > 1
             || (act.free_max == 0 && act.max_finite <= int_rhs)
@@ -1190,11 +1240,19 @@ impl Propagation {
                             && next_act.free_min == 0
                             && next_act.min_finite > int_rhs
                         {
-                            return PropagateOutcome::Conflict { constraint: None };
+                            return PropagateOutcome::Conflict {
+                                constraint: None,
+                                witness: None,
+                            };
                         }
                     }
                 }
-                Err(()) => return PropagateOutcome::Conflict { constraint: None },
+                Err(()) => {
+                    return PropagateOutcome::Conflict {
+                        constraint: None,
+                        witness: None,
+                    };
+                }
             }
         }
 
@@ -1388,7 +1446,7 @@ impl Propagation {
             return StepOutcome::Ok(0);
         }
         if act.is_infeasible(spec.range) {
-            return StepOutcome::Conflict(Some(spec.id));
+            return StepOutcome::constraint_conflict(spec.id);
         }
         let (row_lo, row_hi) = spec.range.bounds();
         let max_sp = self.linear_max_spreads.get(row_slot).copied().flatten();
@@ -1434,7 +1492,7 @@ impl Propagation {
                     clock,
                 ) {
                     Ok(n) => added = added.saturating_add(n),
-                    Err(()) => return StepOutcome::Conflict(Some(spec.id)),
+                    Err(()) => return StepOutcome::constraint_conflict(spec.id),
                 }
             }
             let after = self.boxes_cache.get(term.column.slot()).copied();
@@ -1487,7 +1545,7 @@ impl Propagation {
                 clock,
             ) {
                 Ok(n) => added = added.saturating_add(n),
-                Err(()) => return StepOutcome::Conflict(Some(ind.id)),
+                Err(()) => return StepOutcome::constraint_conflict(ind.id),
             }
         }
 
@@ -1499,13 +1557,13 @@ impl Propagation {
                 clock,
             ) {
                 Ok(n) => added = added.saturating_add(n),
-                Err(()) => return StepOutcome::Conflict(Some(ind.id)),
+                Err(()) => return StepOutcome::constraint_conflict(ind.id),
             }
         }
 
         if lit_is_active && ind.mode.includes_if() {
             if payload_infeasible {
-                return StepOutcome::Conflict(Some(ind.id));
+                return StepOutcome::constraint_conflict(ind.id);
             }
             for idx in 0..ind.len {
                 let Some(&term) = self.model.indicator_terms(ind_slot).get(idx) else {
@@ -1525,7 +1583,7 @@ impl Propagation {
                         clock,
                     ) {
                         Ok(n) => added = added.saturating_add(n),
-                        Err(()) => return StepOutcome::Conflict(Some(ind.id)),
+                        Err(()) => return StepOutcome::constraint_conflict(ind.id),
                     }
                 }
             }
@@ -1533,7 +1591,7 @@ impl Propagation {
 
         if lit_is_inactive && ind.mode.includes_only_if() {
             if payload_guaranteed {
-                return StepOutcome::Conflict(Some(ind.id));
+                return StepOutcome::constraint_conflict(ind.id);
             }
             let terms = self.model.indicator_terms(ind_slot);
             let all_int = terms.iter().all(|t| {
@@ -1571,7 +1629,7 @@ impl Propagation {
                             clock,
                         ) {
                             Ok(n) => added = added.saturating_add(n),
-                            Err(()) => return StepOutcome::Conflict(Some(ind.id)),
+                            Err(()) => return StepOutcome::constraint_conflict(ind.id),
                         }
                     }
                 }
@@ -1608,10 +1666,10 @@ impl Propagation {
         );
 
         if needs_at_most && ca.fixed_ones > card.rhs {
-            return StepOutcome::Conflict(Some(card.id));
+            return StepOutcome::constraint_conflict(card.id);
         }
         if needs_at_least && ca.max_possible_ones < card.rhs {
-            return StepOutcome::Conflict(Some(card.id));
+            return StepOutcome::constraint_conflict(card.id);
         }
 
         let mut added = 0_usize;
@@ -1631,7 +1689,7 @@ impl Propagation {
                         clock,
                     ) {
                         Ok(n) => added = added.saturating_add(n),
-                        Err(()) => return StepOutcome::Conflict(Some(card.id)),
+                        Err(()) => return StepOutcome::constraint_conflict(card.id),
                     }
                 }
             }
@@ -1653,7 +1711,7 @@ impl Propagation {
                         clock,
                     ) {
                         Ok(n) => added = added.saturating_add(n),
-                        Err(()) => return StepOutcome::Conflict(Some(card.id)),
+                        Err(()) => return StepOutcome::constraint_conflict(card.id),
                     }
                 }
             }
@@ -1695,7 +1753,7 @@ impl Propagation {
                     clock,
                 ) {
                     Ok(n) => added = added.saturating_add(n),
-                    Err(()) => return StepOutcome::Conflict(edge.support),
+                    Err(()) => return StepOutcome::implication_conflict(edge.support, edge_idx),
                 }
             }
         }
@@ -1770,22 +1828,24 @@ impl Propagation {
                     self.set_clique_watches(clique_idx, [w0, w1]);
                 }
                 if true_count > 1 {
-                    return StepOutcome::Conflict(rec.support);
+                    return StepOutcome::clique_conflict(rec.support, clique_idx);
                 }
                 if rec.sense == structure::CliqueSense::ExactlyOne {
                     if non_false == 0 {
-                        return StepOutcome::Conflict(rec.support);
+                        return StepOutcome::clique_conflict(rec.support, clique_idx);
                     }
                     if non_false == 1
                         && let Some(only) = unique_non_false
                     {
                         let reason = match rec.support {
                             Some(id) => trail::TrailReason::Constraint { id },
-                            None => trail::TrailReason::Implication { trigger: col },
+                            None => trail::TrailReason::Clique { index: clique_idx },
                         };
                         match self.apply_literal(trail, only.to_trail_literal(), reason, clock) {
                             Ok(n) => added = added.saturating_add(n),
-                            Err(()) => return StepOutcome::Conflict(rec.support),
+                            Err(()) => {
+                                return StepOutcome::clique_conflict(rec.support, clique_idx);
+                            }
                         }
                     }
                 }
@@ -1799,11 +1859,13 @@ impl Propagation {
                             let neg = member.negated().to_trail_literal();
                             let reason = match rec.support {
                                 Some(id) => trail::TrailReason::Constraint { id },
-                                None => trail::TrailReason::Implication { trigger: col },
+                                None => trail::TrailReason::Clique { index: clique_idx },
                             };
                             match self.apply_literal(trail, neg, reason, clock) {
                                 Ok(n) => added = added.saturating_add(n),
-                                Err(()) => return StepOutcome::Conflict(rec.support),
+                                Err(()) => {
+                                    return StepOutcome::clique_conflict(rec.support, clique_idx);
+                                }
                             }
                         }
                     }
@@ -1933,7 +1995,33 @@ fn max_spread_bound(a: Option<i128>, b: Option<i128>) -> Option<i128> {
 
 enum StepOutcome {
     Ok(usize),
-    Conflict(Option<constraint::Id>),
+    Conflict {
+        constraint: Option<constraint::Id>,
+        witness: Option<ConflictWitness>,
+    },
+}
+
+impl StepOutcome {
+    const fn constraint_conflict(id: constraint::Id) -> Self {
+        Self::Conflict {
+            constraint: Some(id),
+            witness: Some(ConflictWitness::Constraint { id }),
+        }
+    }
+
+    const fn implication_conflict(support: Option<constraint::Id>, edge_index: usize) -> Self {
+        Self::Conflict {
+            constraint: support,
+            witness: Some(ConflictWitness::Implication { edge_index }),
+        }
+    }
+
+    const fn clique_conflict(support: Option<constraint::Id>, clique_index: usize) -> Self {
+        Self::Conflict {
+            constraint: support,
+            witness: Some(ConflictWitness::Clique { clique_index }),
+        }
+    }
 }
 
 /// Converts an element count into clock ops, saturating on (theoretical) overflow.
@@ -3052,7 +3140,10 @@ mod tests {
         let conf = prop.propagate_objective_cutoff(0, &inc2, true, &mut tr, &mut clk);
         assert!(matches!(
             conf,
-            propagation::PropagateOutcome::Conflict { constraint: None }
+            propagation::PropagateOutcome::Conflict {
+                constraint: None,
+                ..
+            }
         ));
     }
 

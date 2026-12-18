@@ -2525,7 +2525,8 @@ fn record_trail_inference_bumps(
                 branch_selector.record_inference_bump(entry.column, 1.0);
             }
             kernel_trail::TrailReason::Constraint { .. }
-            | kernel_trail::TrailReason::Clause { .. } => {
+            | kernel_trail::TrailReason::Clause { .. }
+            | kernel_trail::TrailReason::Clique { .. } => {
                 inferred = inferred.saturating_add(1);
                 bump_dense_inference(inference_scores, inference_max, entry.column);
                 pending.inference_bumps.push((entry.column, 1));
