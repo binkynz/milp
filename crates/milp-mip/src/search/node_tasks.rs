@@ -344,8 +344,22 @@ pub(crate) fn execute_worker_assignment(
                 let mut first_node_in_batch = true;
                 let mut tree_heur_ran = false;
                 let mut live_sched = build_worker_live_scheduler(slot, view);
+                let mut prev_node_id: Option<space::node::NodeId> = None;
 
                 while let Some(mut node) = local_queue.pop() {
+                    if slot.local_clauses.has_local_clauses()
+                        && (prev_node_id.is_none() || node.tree.parent != prev_node_id)
+                    {
+                        let mut lineages: Vec<&space::node::Lineage> =
+                            Vec::with_capacity(local_queue.len().saturating_add(1));
+                        lineages.push(&node.tree.lineage);
+                        for queued in &local_queue {
+                            lineages.push(&queued.tree.lineage);
+                        }
+                        slot.local_clauses
+                            .retain_for_open_lineages(view.ctx.objective.active_level, &lineages);
+                    }
+                    prev_node_id = Some(node.id);
                     let cuts_on_node = view.mip_policy.cuts.enabled.is_on()
                         && view.mip_policy.cuts.node_rounds.get() > 0
                         && view.mip_policy.cert.mode != policy::CertifiedMode::Vipr
@@ -686,6 +700,21 @@ pub(crate) fn execute_worker_assignment(
                     {
                         break;
                     }
+                }
+                if slot.local_clauses.has_local_clauses() {
+                    let mut lineages: Vec<&space::node::Lineage> = Vec::with_capacity(
+                        local_queue
+                            .len()
+                            .saturating_add(usize::from(paused_task.is_some())),
+                    );
+                    for queued in &local_queue {
+                        lineages.push(&queued.tree.lineage);
+                    }
+                    if let Some(ref paused) = paused_task {
+                        lineages.push(&paused.node.tree.lineage);
+                    }
+                    slot.local_clauses
+                        .retain_for_open_lineages(view.ctx.objective.active_level, &lineages);
                 }
                 spawned.extend(local_queue.into_iter().rev());
             }
@@ -3392,5 +3421,154 @@ mod tests {
 
         let deferred = mk_assign(super::epoch::TreeHeurMode::DeferredRoot, None);
         assert!(super::assignment_needs_local_boxes(&view, &deferred));
+    }
+
+    #[test]
+    fn worker_assignment_prunes_dead_below_clauses_and_preserves_global_clauses() {
+        use milp_core::space::{self, validity};
+        use milp_exact::number;
+
+        let mut b = problem::builder::Builder::new();
+        let x0 = b.add_binary().expect("x0");
+        let x1 = b.add_binary().expect("x1");
+        let x2 = b.add_binary().expect("x2");
+        b.add_linear_domain(
+            vec![(x0, 1), (x1, 1)],
+            domain::Range::AtMost(1),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .expect("row0");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            vec![(x0, 1), (x1, 1), (x2, 1)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+        let prob = Arc::new(b.build().expect("prob"));
+        let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
+        let ctx = Arc::new(state::LevelContext::new(bundle, 0, None));
+        let mip = policy::MipPolicy::default();
+
+        let mut slot = super::WorkerSlot::new(clock::WorkerId::MAIN, &ctx, &mip, 0).expect("slot");
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let level0 = problem::objective::LevelId::new(0);
+        let global = structure::global_validity();
+        let stale_node = space::node::NodeId::new(0, 99);
+        let stale_lin = space::node::Lineage::root(stale_node);
+        let root_id = space::node::NodeId::new(0, 0);
+        let node_id = space::node::NodeId::new(0, 1);
+        let node_lin = space::node::Lineage::root(root_id).child(node_id);
+
+        let g_id = slot
+            .local_clauses
+            .insert_with_lbd(
+                &[trail::Literal::upper(x1, 0), trail::Literal::lower(x2, 1)],
+                global,
+                2,
+                level0,
+                None,
+                &mut clk,
+            )
+            .expect("global");
+        let stale_id = slot
+            .local_clauses
+            .insert_with_lbd(
+                &[trail::Literal::lower(x2, 1)],
+                validity::Validity::below(stale_node),
+                1,
+                level0,
+                Some(&stale_lin),
+                &mut clk,
+            )
+            .expect("stale");
+        let node_local_id = slot
+            .local_clauses
+            .insert_with_lbd(
+                &[trail::Literal::upper(x0, 0), trail::Literal::lower(x1, 1)],
+                validity::Validity::below(node_id),
+                2,
+                level0,
+                Some(&node_lin),
+                &mut clk,
+            )
+            .expect("node_local");
+        slot.synced_clauses_rev = 1;
+        assert_eq!(slot.local_clauses.local_unit_count(), 1);
+        assert_eq!(slot.local_clauses.local_multi_count(), 1);
+
+        let node = super::store::StoredNode::new(
+            node_id,
+            super::store::NodeTreeMeta {
+                depth: 1,
+                generation: 0,
+                lineage: node_lin,
+                parent: Some(root_id),
+                last_branch_col: Some(x0),
+            },
+            super::store::NodeBoundMeta {
+                lower: None,
+                estimate: number::Rational::zero(),
+                parent_lp_obj: None,
+            },
+            vec![branch::trail::PendingBoundDelta::new(
+                x0,
+                domain::Side::Lower,
+                1,
+                branch::trail::BoxOrigin::Exact,
+            )],
+        );
+        let view = super::EpochSharedView {
+            ctx,
+            mip_policy: mip,
+            shared_pool: None,
+            pool_rev: 1,
+            pool_last_writer: None,
+            shared_clauses: None,
+            clauses_rev: 1,
+            clauses_last_writer: Some((clock::WorkerId::MAIN, 1)),
+            shared_pseudocosts: None,
+            pseudocost_rev: 1,
+            pseudocost_last_writer: None,
+            global_fixings: Arc::new(Vec::<reduced_costs::GlobalFixing>::new()),
+            best_dual_bound: None,
+            incumbent_bound: None,
+            incumbent_kernel_pool: Arc::new(Vec::new()),
+            incumbent_rev: 0,
+            incumbent_rank: None,
+            held_limits: Arc::new(Vec::new()),
+            heur_scheduler: Arc::new(scheduler::HeurScheduler::default()),
+            search_regime: crate::kernel::regime::SearchRegime::default(),
+            topology: worker::ExecutionTopology::SingleWorker,
+            num_workers: 1,
+            remaining_work_sub_ticks: None,
+            root_primals: None,
+            frac_snapshot: None,
+            nodes_explored: 0,
+            epoch_index: 0,
+            metrics: metrics::Metrics::new(),
+            level_sub_ticks_at_epoch_start: 0,
+            cumulative_sub_ticks_at_epoch_start: 0,
+            #[cfg(feature = "vipr")]
+            vipr_snapshot: None,
+        };
+        let assign = super::epoch::WorkerEpochAssignment {
+            worker_id: clock::WorkerId::MAIN,
+            kind: crate::search::EpochTaskKind::NodeBatch,
+            node: Some(node),
+            work_cap_sub_ticks: 100_000,
+            heur_mode: super::epoch::TreeHeurMode::SingleSlot,
+            tree_heur: None,
+            tree_heur_cap_sub_ticks: None,
+            apply_tree_cuts: false,
+        };
+
+        let res = super::execute_worker_assignment(&mut slot, &assign, &view, None)
+            .expect("worker assignment");
+        assert!(res.spawned.is_empty());
+        assert!(!slot.local_clauses.has_local_clauses());
+        assert!(slot.local_clauses.clause_validity(stale_id).is_none());
+        assert!(slot.local_clauses.clause_validity(node_local_id).is_none());
+        assert_eq!(slot.local_clauses.clause_validity(g_id), Some(global));
     }
 }

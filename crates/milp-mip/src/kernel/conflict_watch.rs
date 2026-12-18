@@ -102,6 +102,7 @@ pub(super) struct WatchArena {
     watches: Vec<ColumnWatches>,
     pending_sync: Vec<u32>,
     live_clauses: usize,
+    local_clauses: usize,
     tombstones: usize,
     dead_lits: usize,
 }
@@ -115,6 +116,7 @@ impl WatchArena {
             watches: Vec::new(),
             pending_sync: Vec::new(),
             live_clauses: 0,
+            local_clauses: 0,
             tombstones: 0,
             dead_lits: 0,
         }
@@ -122,6 +124,10 @@ impl WatchArena {
 
     pub(super) const fn live_count(&self) -> usize {
         self.live_clauses
+    }
+
+    pub(super) const fn local_count(&self) -> usize {
+        self.local_clauses
     }
 
     pub(super) fn clause_slice(&self, id: trail::ClauseId) -> Option<&[trail::Literal]> {
@@ -157,10 +163,17 @@ impl WatchArena {
         if let Some(slot) = self.slot_of_id(existing_id)
             && let Some(hdr) = self.headers.get_mut(slot)
         {
+            let was_local = matches!(hdr.validity.region(), validity::Region::Below(_));
             hdr.lbd = hdr.lbd.min(lbd);
             hdr.activity = hdr.activity.saturating_add(1);
             hdr.age = age;
             hdr.validity = promote_validity(hdr.validity, validity);
+            let is_local = matches!(hdr.validity.region(), validity::Region::Below(_));
+            if was_local && !is_local {
+                self.local_clauses = self.local_clauses.saturating_sub(1);
+            } else if !was_local && is_local {
+                self.local_clauses = self.local_clauses.saturating_add(1);
+            }
         }
 
         Some(existing_id)
@@ -194,6 +207,9 @@ impl WatchArena {
             state: ClauseState::Live,
         });
         self.live_clauses = self.live_clauses.saturating_add(1);
+        if matches!(validity.region(), validity::Region::Below(_)) {
+            self.local_clauses = self.local_clauses.saturating_add(1);
+        }
         self.insert_dedup(norm, id);
         self.add_watch(w0, WatchEntry { slot, blocker: w1 });
         self.add_watch(w1, WatchEntry { slot, blocker: w0 });
@@ -203,11 +219,34 @@ impl WatchArena {
     }
 
     pub(super) fn retain_valid(&mut self, scope: EvalScope<'_>) {
+        self.retain_where(|v| is_clause_valid(v, scope));
+    }
+
+    pub(super) fn prune_closed_node(&mut self, node_id: space_node::NodeId) {
+        if self.local_clauses == 0 {
+            return;
+        }
+        self.retain_where(|v| v.region() != validity::Region::Below(node_id));
+    }
+
+    pub(super) fn retain_for_open_lineages(
+        &mut self,
+        level: objective::LevelId,
+        lineages: &[&space_node::Lineage],
+    ) {
+        if self.local_clauses == 0 {
+            return;
+        }
+        self.retain_where(|v| is_clause_valid_for_any_lineage(v, level, lineages));
+    }
+
+    fn retain_where(&mut self, mut keep_fn: impl FnMut(validity::Validity) -> bool) {
         let len = self.headers.len();
         for slot in 0..len {
-            let keep = self.headers.get(slot).is_none_or(|h| {
-                h.state == ClauseState::Tombstone || is_clause_valid(h.validity, scope)
-            });
+            let keep = self
+                .headers
+                .get(slot)
+                .is_none_or(|h| h.state == ClauseState::Tombstone || keep_fn(h.validity));
             if !keep {
                 self.mark_tombstone(slot);
             }
@@ -230,8 +269,11 @@ impl WatchArena {
             .filter(|(_, h)| h.state == ClauseState::Live)
             .collect();
         removable.sort_by(|(_, a), (_, b)| {
-            b.lbd
-                .cmp(&a.lbd)
+            let a_global = a.validity.region() == validity::Region::Global;
+            let b_global = b.validity.region() == validity::Region::Global;
+            a_global
+                .cmp(&b_global)
+                .then_with(|| b.lbd.cmp(&a.lbd))
                 .then_with(|| a.activity.cmp(&b.activity))
                 .then_with(|| a.age.cmp(&b.age))
                 .then_with(|| a.id.cmp(&b.id))
@@ -585,12 +627,16 @@ impl WatchArena {
             return;
         }
         hdr.state = ClauseState::Tombstone;
+        let is_local = matches!(hdr.validity.region(), validity::Region::Below(_));
         let id = hdr.id;
         let start = usize::try_from(hdr.offset).unwrap_or(usize::MAX);
         let len = usize::from(hdr.len);
         let end = start.saturating_add(len);
         let hash_opt = self.lits.get(start..end).map(hash_literals);
         self.live_clauses = self.live_clauses.saturating_sub(1);
+        if is_local {
+            self.local_clauses = self.local_clauses.saturating_sub(1);
+        }
         self.tombstones = self.tombstones.saturating_add(1);
         self.dead_lits = self.dead_lits.saturating_add(len);
         if let Some(h) = hash_opt {
@@ -627,6 +673,7 @@ impl WatchArena {
         if self.live_clauses == 0 {
             self.headers.clear();
             self.lits.clear();
+            self.local_clauses = 0;
             self.tombstones = 0;
             self.dead_lits = 0;
             return;
@@ -635,6 +682,7 @@ impl WatchArena {
         let old_headers = std::mem::take(&mut self.headers);
         let mut new_lits = Vec::with_capacity(old_lits.len().saturating_sub(self.dead_lits));
         let mut new_headers = Vec::with_capacity(self.live_clauses);
+        let mut new_local = 0_usize;
 
         for mut hdr in old_headers {
             if hdr.state == ClauseState::Tombstone {
@@ -664,6 +712,9 @@ impl WatchArena {
             hdr.offset = new_offset;
             hdr.watch0 = 0;
             hdr.watch1 = 1;
+            if matches!(hdr.validity.region(), validity::Region::Below(_)) {
+                new_local = new_local.saturating_add(1);
+            }
             new_headers.push(hdr);
             self.add_watch(
                 lit0,
@@ -684,6 +735,7 @@ impl WatchArena {
 
         self.lits = new_lits;
         self.live_clauses = new_headers.len();
+        self.local_clauses = new_local;
         self.headers = new_headers;
         self.tombstones = 0;
         self.dead_lits = 0;
@@ -709,6 +761,21 @@ pub(super) fn is_clause_valid(v: validity::Validity, scope: EvalScope<'_>) -> bo
     match v.region() {
         validity::Region::Global => true,
         validity::Region::Below(node) => scope.lineage.is_some_and(|lin| lin.holds(node)),
+    }
+}
+
+pub(super) fn is_clause_valid_for_any_lineage(
+    v: validity::Validity,
+    level: objective::LevelId,
+    lineages: &[&space_node::Lineage],
+) -> bool {
+    if !v.reach().holds_at(level) {
+        return false;
+    }
+
+    match v.region() {
+        validity::Region::Global => true,
+        validity::Region::Below(node) => lineages.iter().any(|lin| lin.holds(node)),
     }
 }
 

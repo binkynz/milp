@@ -1457,6 +1457,9 @@ fn run_node_step_inner(
         )? {
             worker.pending.metrics.nodes_processed =
                 worker.pending.metrics.nodes_processed.saturating_add(1);
+            if let Some(clauses) = tables.clauses.as_deref_mut() {
+                clauses.prune_closed_node(node.id);
+            }
             let kind = if node.tree.depth == 0 {
                 NodeStepKind::DomainCrossed
             } else {
@@ -1487,6 +1490,9 @@ fn run_node_step_inner(
     if !propagated_ok {
         worker.pending.metrics.nodes_processed =
             worker.pending.metrics.nodes_processed.saturating_add(1);
+        if let Some(clauses) = tables.clauses.as_deref_mut() {
+            clauses.prune_closed_node(node.id);
+        }
         let kind = if node.tree.depth == 0 {
             NodeStepKind::DomainCrossed
         } else {
@@ -1874,6 +1880,12 @@ fn run_node_step_inner(
         worker
             .active_path
             .push_frame(spec, incoming_global, node, checkpoint);
+    }
+    if !spawns_children
+        && !matches!(kind, NodeStepKind::Paused { .. })
+        && let Some(clauses) = tables.clauses.as_deref_mut()
+    {
+        clauses.prune_closed_node(node.id);
     }
 
     worker.pending.metrics.nodes_processed =
@@ -3928,5 +3940,115 @@ mod tests {
             w.relaxation.trail.all_finite_bounds(),
             fresh_w.relaxation.trail.all_finite_bounds()
         );
+    }
+
+    #[test]
+    fn closed_node_immediately_prunes_below_clauses_and_keeps_global_clauses() {
+        use milp_core::space::validity;
+
+        use crate::branch::trail;
+        use crate::kernel::{structure, trail as kernel_trail};
+
+        let mut mb = builder::Builder::new();
+        let x0 = mb.add_binary().unwrap();
+        let x1 = mb.add_binary().unwrap();
+        let x2 = mb.add_binary().unwrap();
+        let x3 = mb.add_binary().unwrap();
+        mb.add_linear_domain(
+            vec![(x0, 1), (x1, 1)],
+            domain::Range::AtMost(1),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x0, 1), (x1, 1), (x2, 1), (x3, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = Arc::new(mb.build().unwrap());
+        let bundle = state::ProblemBundle::unreduced(prob).unwrap();
+        let ctx = state::LevelContext::new(bundle, 0, None);
+        let mip = policy::MipPolicy::default();
+        let mut w =
+            worker::WorkerState::from_context(&ctx, mip, clock::WorkerId::MAIN, 1, 0).unwrap();
+        let mut clauses = conflict::ConflictStore::from_policy(&mip.kernel);
+        let level0 = objective::LevelId::new(0);
+        let global = structure::global_validity();
+        let root_id = space_node::NodeId::new(0, 0);
+        let nid = space_node::NodeId::new(0, 5);
+        let lin = space_node::Lineage::root(root_id).child(nid);
+
+        let g_id = clauses
+            .insert_with_lbd(
+                &[
+                    kernel_trail::Literal::upper(x2, 0),
+                    kernel_trail::Literal::lower(x3, 1),
+                ],
+                global,
+                2,
+                level0,
+                None,
+                &mut w.runtime.clock,
+            )
+            .unwrap();
+        let _local_id = clauses
+            .insert_with_lbd(
+                &[
+                    kernel_trail::Literal::upper(x0, 0),
+                    kernel_trail::Literal::lower(x1, 1),
+                ],
+                validity::Validity::below(nid),
+                2,
+                level0,
+                Some(&lin),
+                &mut w.runtime.clock,
+            )
+            .unwrap();
+        assert_eq!(clauses.local_multi_count(), 1);
+
+        let mut node = store::StoredNode::new(
+            nid,
+            store::NodeTreeMeta {
+                depth: 1,
+                generation: 0,
+                lineage: lin,
+                parent: Some(root_id),
+                last_branch_col: Some(x0),
+            },
+            store::NodeBoundMeta {
+                lower: None,
+                estimate: number::Rational::zero(),
+                parent_lp_obj: None,
+            },
+            vec![trail::PendingBoundDelta::new(
+                x0,
+                domain::Side::Lower,
+                1,
+                trail::BoxOrigin::Exact,
+            )],
+        );
+        let spec = worker::NodeRunSpec {
+            ctx: &ctx,
+            global_fixings: &[],
+            incumbent_bound: None,
+            incumbent_rank: None,
+            held_limits: &[],
+            topology: worker::ExecutionTopology::SingleWorker,
+            tree_cuts_enabled: policy::Switch::Off,
+            metrics: None,
+        };
+        let mut tables = worker::NodeStepTables {
+            clauses: Some(&mut clauses),
+            cut_pool: None,
+            cancel: None,
+        };
+        let res = worker::run_node_step(&spec, &mut node, &mut w, &mut tables).unwrap();
+        assert!(matches!(res.kind, worker::NodeStepKind::Narrowed));
+        assert_eq!(clauses.local_unit_count(), 0);
+        assert_eq!(clauses.local_multi_count(), 0);
+        assert!(!clauses.has_local_clauses());
+        assert_eq!(clauses.clause_validity(g_id), Some(global));
     }
 }

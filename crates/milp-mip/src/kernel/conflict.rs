@@ -87,6 +87,7 @@ pub struct ConflictStore {
     max_width: usize,
     next_clause_id: u32,
     units: Vec<UnitClause>,
+    local_units: usize,
     unit_index: BTreeMap<trail::Literal, usize>,
     arena: conflict_watch::WatchArena,
 }
@@ -109,6 +110,7 @@ impl ConflictStore {
             max_width: max_width.max(2),
             next_clause_id: 0,
             units: Vec::new(),
+            local_units: 0,
             unit_index: BTreeMap::new(),
             arena: conflict_watch::WatchArena::new(),
         }
@@ -118,6 +120,12 @@ impl ConflictStore {
     #[must_use]
     pub fn unit_count(&self) -> usize {
         self.units.len()
+    }
+
+    /// Number of stored unit clauses scoped to [`validity::Region::Below`].
+    #[must_use]
+    pub const fn local_unit_count(&self) -> usize {
+        self.local_units
     }
 
     /// Active stored unit clauses slice.
@@ -130,6 +138,19 @@ impl ConflictStore {
     #[must_use]
     pub const fn live_multi_count(&self) -> usize {
         self.arena.live_count()
+    }
+
+    /// Number of live multi-literal clauses scoped to [`validity::Region::Below`].
+    #[must_use]
+    pub const fn local_multi_count(&self) -> usize {
+        self.arena.local_count()
+    }
+
+    /// Returns `true` when any subtree-local [`validity::Region::Below`] unit or multi-literal
+    /// clause is currently stored.
+    #[must_use]
+    pub const fn has_local_clauses(&self) -> bool {
+        self.local_units > 0 || self.arena.local_count() > 0
     }
 
     fn clause_slice(&self, id: trail::ClauseId) -> Option<&[trail::Literal]> {
@@ -196,9 +217,16 @@ impl ConflictStore {
             if let Some(&existing_idx) = self.unit_index.get(&lit)
                 && let Some(existing) = self.units.get_mut(existing_idx)
             {
+                let was_local = matches!(existing.validity.region(), validity::Region::Below(_));
                 existing.lbd = existing.lbd.min(lbd);
                 existing.age = age;
                 existing.validity = conflict_watch::promote_validity(existing.validity, validity);
+                let is_local = matches!(existing.validity.region(), validity::Region::Below(_));
+                if was_local && !is_local {
+                    self.local_units = self.local_units.saturating_sub(1);
+                } else if !was_local && is_local {
+                    self.local_units = self.local_units.saturating_add(1);
+                }
                 return Some(existing.id);
             }
 
@@ -218,6 +246,9 @@ impl ConflictStore {
                 lbd,
                 age,
             });
+            if matches!(validity.region(), validity::Region::Below(_)) {
+                self.local_units = self.local_units.saturating_add(1);
+            }
             self.unit_index.insert(lit, slot);
             return Some(id);
         }
@@ -250,10 +281,68 @@ impl ConflictStore {
         lineage: Option<&space_node::Lineage>,
     ) {
         let scope = conflict_watch::EvalScope { level, lineage };
+        let before = self.units.len();
         self.units
             .retain(|u| conflict_watch::is_clause_valid(u.validity, scope));
-        self.rebuild_unit_index();
+        if self.units.len() != before {
+            self.rebuild_unit_index();
+        }
         self.arena.retain_valid(scope);
+    }
+
+    /// Immediately drops any subtree-local clauses scoped `Below(node_id)` when `node_id` closes.
+    ///
+    /// Returns in `O(1)` when no subtree-local clauses are stored.
+    pub fn prune_closed_node(&mut self, node_id: space_node::NodeId) {
+        if !self.has_local_clauses() {
+            return;
+        }
+        if self.local_units > 0 {
+            let before = self.units.len();
+            self.units
+                .retain(|u| u.validity.region() != validity::Region::Below(node_id));
+            if self.units.len() != before {
+                self.rebuild_unit_index();
+            }
+        }
+        self.arena.prune_closed_node(node_id);
+    }
+
+    /// Drops subtree-local `Below(_)` clauses invalid on `lineage` (or at `level`) without
+    /// scanning storage when no subtree-local clauses exist and without dropping valid `Global`
+    /// clauses.
+    pub fn retain_for_open_lineage(
+        &mut self,
+        level: objective::LevelId,
+        lineage: Option<&space_node::Lineage>,
+    ) {
+        match lineage {
+            Some(lin) => self.retain_for_open_lineages(level, &[lin]),
+            None => self.retain_for_open_lineages(level, &[]),
+        }
+    }
+
+    /// Drops subtree-local `Below(_)` clauses invalid on every lineage in `lineages` (or at
+    /// `level`) while returning in `O(1)` when no subtree-local clauses exist and leaving valid
+    /// `Global` clauses intact.
+    pub fn retain_for_open_lineages(
+        &mut self,
+        level: objective::LevelId,
+        lineages: &[&space_node::Lineage],
+    ) {
+        if !self.has_local_clauses() {
+            return;
+        }
+        if self.local_units > 0 {
+            let before = self.units.len();
+            self.units.retain(|u| {
+                conflict_watch::is_clause_valid_for_any_lineage(u.validity, level, lineages)
+            });
+            if self.units.len() != before {
+                self.rebuild_unit_index();
+            }
+        }
+        self.arena.retain_for_open_lineages(level, lineages);
     }
 
     /// Propagates valid unit and 2-watched clauses over `trail` while charging `clock`.
@@ -518,9 +607,14 @@ impl ConflictStore {
 
     fn rebuild_unit_index(&mut self) {
         self.unit_index.clear();
+        let mut local_units = 0_usize;
         for (idx, u) in self.units.iter().enumerate() {
             self.unit_index.insert(u.literal, idx);
+            if matches!(u.validity.region(), validity::Region::Below(_)) {
+                local_units = local_units.saturating_add(1);
+            }
         }
+        self.local_units = local_units;
     }
 
     fn allocate_id(&mut self) -> Option<trail::ClauseId> {
@@ -1165,5 +1259,332 @@ mod tests {
             vec![trail::Literal::upper(x2, 0), trail::Literal::upper(x1, 0)]
         );
         assert_eq!(work_ops, 21);
+    }
+
+    #[test]
+    fn global_only_pruning_fast_path_and_promotion_keep_counters_exact_and_propagate() {
+        let mut mb = builder::Builder::new();
+        let x0 = mb.add_binary().unwrap();
+        let x1 = mb.add_binary().unwrap();
+        let x2 = mb.add_binary().unwrap();
+        let x3 = mb.add_binary().unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x0, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = mb.build().unwrap();
+        let km = model::Model::from_problem(&prob).unwrap();
+
+        let mut store = conflict::ConflictStore::with_limits(16, 16);
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let level0 = objective::LevelId::new(0);
+        let global = structure::global_validity();
+        let node_a = space_node::NodeId::new(0, 1);
+        let node_b = space_node::NodeId::new(0, 2);
+        let lin_a = space_node::Lineage::root(node_a);
+
+        // Global unit + Global multi-literal clause -> zero Below counters.
+        let _ = store
+            .insert_with_lbd(
+                &[trail::Literal::lower(x0, 1)],
+                global,
+                1,
+                level0,
+                None,
+                &mut clk,
+            )
+            .unwrap();
+        let _ = store
+            .insert_with_lbd(
+                &[trail::Literal::upper(x1, 0), trail::Literal::lower(x2, 1)],
+                global,
+                2,
+                level0,
+                None,
+                &mut clk,
+            )
+            .unwrap();
+        assert_eq!(store.local_unit_count(), 0);
+        assert_eq!(store.local_multi_count(), 0);
+        assert!(!store.has_local_clauses());
+
+        // Fast-path pruning with zero local clauses leaves Global clauses intact.
+        store.prune_closed_node(node_a);
+        store.retain_for_open_lineage(level0, None);
+        assert_eq!(store.unit_count(), 1);
+        assert_eq!(store.live_multi_count(), 1);
+
+        // Local unit + local multi-literal clause increment counters, then promotion to Global clears them.
+        let _ = store
+            .insert_with_lbd(
+                &[trail::Literal::lower(x3, 1)],
+                validity::Validity::below(node_a),
+                1,
+                level0,
+                Some(&lin_a),
+                &mut clk,
+            )
+            .unwrap();
+        let _ = store
+            .insert_with_lbd(
+                &[trail::Literal::upper(x0, 0), trail::Literal::lower(x3, 1)],
+                validity::Validity::below(node_a),
+                2,
+                level0,
+                Some(&lin_a),
+                &mut clk,
+            )
+            .unwrap();
+        assert_eq!(store.local_unit_count(), 1);
+        assert_eq!(store.local_multi_count(), 1);
+        assert!(store.has_local_clauses());
+
+        let _ = store
+            .insert_with_lbd(
+                &[trail::Literal::lower(x3, 1)],
+                global,
+                1,
+                level0,
+                Some(&lin_a),
+                &mut clk,
+            )
+            .unwrap();
+        let _ = store
+            .insert_with_lbd(
+                &[trail::Literal::upper(x0, 0), trail::Literal::lower(x3, 1)],
+                global,
+                2,
+                level0,
+                Some(&lin_a),
+                &mut clk,
+            )
+            .unwrap();
+        assert_eq!(store.local_unit_count(), 0);
+        assert_eq!(store.local_multi_count(), 0);
+        assert!(!store.has_local_clauses());
+
+        // Pruning under disjoint/empty lineage must not disturb Global propagation.
+        store.prune_closed_node(node_b);
+        store.retain_for_open_lineage(level0, None);
+        let mut tr = trail::Trail::from_model(&km);
+        let _ = tr.push_decision(trail::Literal::lower(x1, 1)).unwrap();
+        let out = store.propagate(&mut tr, level0, None, &mut clk);
+        assert_eq!(
+            out,
+            conflict::ConflictPropOutcome::Consistent { applied: 3 }
+        );
+        assert_eq!(tr.box_of(x0).unwrap().lower.finite(), Some(1));
+        assert_eq!(tr.box_of(x2).unwrap().lower.finite(), Some(1));
+        assert_eq!(tr.box_of(x3).unwrap().lower.finite(), Some(1));
+    }
+
+    #[test]
+    fn prune_closed_node_and_open_lineage_drop_dead_below_clauses_and_keep_global_propagation() {
+        let mut mb = builder::Builder::new();
+        let x0 = mb.add_binary().unwrap();
+        let x1 = mb.add_binary().unwrap();
+        let x2 = mb.add_binary().unwrap();
+        let x3 = mb.add_binary().unwrap();
+        let x4 = mb.add_binary().unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x0, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = mb.build().unwrap();
+        let km = model::Model::from_problem(&prob).unwrap();
+
+        let mut store = conflict::ConflictStore::with_limits(32, 16);
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let level0 = objective::LevelId::new(0);
+        let global = structure::global_validity();
+        let root = space_node::NodeId::new(0, 1);
+        let left = space_node::NodeId::new(0, 2);
+        let right = space_node::NodeId::new(0, 3);
+        let lin_root = space_node::Lineage::root(root);
+        let lin_left = lin_root.child(left);
+        let lin_right = lin_root.child(right);
+
+        let g_unit = store
+            .insert_with_lbd(
+                &[trail::Literal::lower(x0, 1)],
+                global,
+                1,
+                level0,
+                None,
+                &mut clk,
+            )
+            .unwrap();
+        let g_multi = store
+            .insert_with_lbd(
+                &[trail::Literal::upper(x1, 0), trail::Literal::lower(x2, 1)],
+                global,
+                2,
+                level0,
+                None,
+                &mut clk,
+            )
+            .unwrap();
+        let r_unit = store
+            .insert_with_lbd(
+                &[trail::Literal::lower(x3, 1)],
+                validity::Validity::below(root),
+                1,
+                level0,
+                Some(&lin_root),
+                &mut clk,
+            )
+            .unwrap();
+        let l_unit = store
+            .insert_with_lbd(
+                &[trail::Literal::upper(x4, 0)],
+                validity::Validity::below(left),
+                1,
+                level0,
+                Some(&lin_left),
+                &mut clk,
+            )
+            .unwrap();
+        let l_multi = store
+            .insert_with_lbd(
+                &[trail::Literal::upper(x0, 0), trail::Literal::upper(x3, 0)],
+                validity::Validity::below(left),
+                2,
+                level0,
+                Some(&lin_left),
+                &mut clk,
+            )
+            .unwrap();
+        let ri_multi = store
+            .insert_with_lbd(
+                &[trail::Literal::lower(x1, 1), trail::Literal::upper(x4, 0)],
+                validity::Validity::below(right),
+                2,
+                level0,
+                Some(&lin_right),
+                &mut clk,
+            )
+            .unwrap();
+        assert_eq!(store.local_unit_count(), 2);
+        assert_eq!(store.local_multi_count(), 2);
+
+        // Immediately prune closed `left`: drops `l_unit` & `l_multi`, preserves `root`, `right`, and Global.
+        store.prune_closed_node(left);
+        assert_eq!(store.local_unit_count(), 1);
+        assert_eq!(store.local_multi_count(), 1);
+        assert!(store.clause_validity(l_unit).is_none());
+        assert!(store.clause_validity(l_multi).is_none());
+        assert_eq!(
+            store.clause_validity(r_unit),
+            Some(validity::Validity::below(root))
+        );
+        assert_eq!(
+            store.clause_validity(ri_multi),
+            Some(validity::Validity::below(right))
+        );
+
+        // Retain for `lin_left` (without `right`): drops `ri_multi`, keeps `r_unit` (ancestor) and Global.
+        store.retain_for_open_lineage(level0, Some(&lin_left));
+        assert_eq!(store.local_unit_count(), 1);
+        assert_eq!(store.local_multi_count(), 0);
+        assert!(store.clause_validity(ri_multi).is_none());
+        assert!(store.clause_validity(r_unit).is_some());
+        assert_eq!(store.clause_validity(g_unit), Some(global));
+        assert_eq!(store.clause_validity(g_multi), Some(global));
+
+        // Retain for empty open lineage: drops remaining `r_unit` while Global remains intact and propagates.
+        store.retain_for_open_lineages(level0, &[]);
+        assert_eq!(store.local_unit_count(), 0);
+        assert_eq!(store.local_multi_count(), 0);
+        assert!(!store.has_local_clauses());
+        assert!(store.clause_validity(r_unit).is_none());
+
+        let mut tr = trail::Trail::from_model(&km);
+        let _ = tr.push_decision(trail::Literal::lower(x1, 1)).unwrap();
+        let out = store.propagate(&mut tr, level0, None, &mut clk);
+        assert_eq!(
+            out,
+            conflict::ConflictPropOutcome::Consistent { applied: 2 }
+        );
+        assert_eq!(tr.box_of(x0).unwrap().lower.finite(), Some(1));
+        assert_eq!(tr.box_of(x2).unwrap().lower.finite(), Some(1));
+    }
+
+    #[test]
+    fn capacity_prune_evicts_below_multi_clauses_before_global() {
+        let mut store = conflict::ConflictStore::with_limits(4, 16);
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let level0 = objective::LevelId::new(0);
+        let global = structure::global_validity();
+        let node_a = space_node::NodeId::new(0, 1);
+        let lin_a = space_node::Lineage::root(node_a);
+
+        // 2 Global clauses with high LBD (worse raw LBD than the local clauses).
+        let mut global_ids = Vec::new();
+        for i in 0_u32..2 {
+            let c0 = column::Id::new(i * 2);
+            let c1 = column::Id::new(i * 2 + 1);
+            let id = store
+                .insert_with_lbd(
+                    &[trail::Literal::upper(c0, 0), trail::Literal::upper(c1, 0)],
+                    global,
+                    8,
+                    level0,
+                    None,
+                    &mut clk,
+                )
+                .unwrap();
+            global_ids.push(id);
+        }
+
+        // 2 Below(node_a) clauses with low LBD = 1.
+        let mut local_ids = Vec::new();
+        for i in 2_u32..4 {
+            let c0 = column::Id::new(i * 2);
+            let c1 = column::Id::new(i * 2 + 1);
+            let id = store
+                .insert_with_lbd(
+                    &[trail::Literal::upper(c0, 0), trail::Literal::upper(c1, 0)],
+                    validity::Validity::below(node_a),
+                    1,
+                    level0,
+                    Some(&lin_a),
+                    &mut clk,
+                )
+                .unwrap();
+            local_ids.push(id);
+        }
+        assert_eq!(store.live_multi_count(), 4);
+        assert_eq!(store.local_multi_count(), 2);
+
+        // Inserting a 5th Global clause hits max_clauses=4 -> target=2, so both Below clauses
+        // must be evicted before either Global clause!
+        let g3 = store
+            .insert_with_lbd(
+                &[
+                    trail::Literal::upper(column::Id::new(10), 0),
+                    trail::Literal::upper(column::Id::new(11), 0),
+                ],
+                global,
+                5,
+                level0,
+                None,
+                &mut clk,
+            )
+            .unwrap();
+        assert_eq!(store.live_multi_count(), 3);
+        assert_eq!(store.local_multi_count(), 0);
+        for gid in global_ids {
+            assert!(store.clause_validity(gid).is_some());
+        }
+        assert!(store.clause_validity(g3).is_some());
+        for lid in local_ids {
+            assert!(store.clause_validity(lid).is_none());
+        }
     }
 }

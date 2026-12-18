@@ -15,6 +15,8 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Changed
 
+- **Closed-subtree and dead-on-arrival local conflict-clause pruning (`milp-mip`):**
+  - Tracked exact `local_units` / `local_clauses` counters in `kernel::conflict::ConflictStore` and `WatchArena` for O(1) Global-only fast-path pruning, added `prune_closed_node` and `retain_for_open_lineage{,s}` with `Below(_)`-before-`Global` capacity eviction, and pruned dead `Below(node_id)` clauses immediately on node closure in `branch::worker` and on sibling/batch completion in `search::node_tasks`.
 - **Pass-2 reduced LP budget retention and budget-pause bound certification (`milp-mip`):**
   - Allocated `total_sub - min(total_sub / 16, 2_048 ticks)` to resumed presolved LP sessions in `search::par_root` and tracked `PresolveWarmStatus` in `lp_bridge::session_warm` so `Cause::Budget` pauses uncrush the basis/primals and certify a lifted exact dual bound via `certify_pending_presolve_bound` before dropping `Pending` instead of cold-factorizing the unpresolved LP.
 - **Disjunctive bound harvesting and sole-survivor fixings for `ExactlyOne` covering groups (`milp-mip`):**
