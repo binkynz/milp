@@ -15,6 +15,8 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Changed
 
+- **Superadditive VUB lifting for positive offset gaps in generalized flow covers (`milp-mip`):**
+  - Enabled superadditive variable upper bound lifting in `cuts::flow::separate_cover` when `group.offset_gap > 0`, accounting for `group.u0_shift`, group flow terms, `-alpha * group.literal`, and exact `RoundMode::Exact` row/column proof premises with parametric validity tests.
 - **Zero-drift simplex price-loading and primal/residual recomputation loops (`milp-simplex`):**
   - Specialized `state::price::Price::load_with_costs` for `(ColumnScope::All, DotMode::Plain, CostSource::Working)` with upfront slice validation and added `if let Some` chunked column accumulation in `basis::recompute::Recompute::{primal_with_settle, basic_residual}` with identical IEEE 754 evaluation order and work-unit accounting.
 - **Clean-refactor update-window recovery (`milp-simplex`):**

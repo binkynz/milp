@@ -292,7 +292,7 @@ fn separate_cover(
                 0
             };
             let lift_vlb_val = (vlb_phi as f64) * group.y_star;
-            if group.offset_gap == 0 && lift_vub_val > frac_tol && lift_vub_val >= lift_vlb_val {
+            if lift_vub_val > frac_tol && lift_vub_val >= lift_vlb_val {
                 upper = upper.checked_add(group.u0_shift)?;
                 push_group_terms(group, 1, &mut raw_terms, &mut literal_terms)?;
                 if alpha != 0 {
@@ -663,5 +663,338 @@ mod tests {
             !res.cuts.is_empty(),
             "2-arc continuous flow constraint x0+x1<=5 must emit lifted flow cover cut"
         );
+    }
+
+    fn verify_exact_feasibility_over_grid(
+        prob: &milp_core::problem::Problem,
+        cut_obj: &crate::cuts::cut::Cut,
+        bounds: &[(i64, i64)],
+    ) -> usize {
+        fn rec(
+            idx: usize,
+            bounds: &[(i64, i64)],
+            cur: &mut Vec<i64>,
+            prob: &milp_core::problem::Problem,
+            cut_obj: &crate::cuts::cut::Cut,
+            checked: &mut usize,
+        ) {
+            if let Some(&(lo, hi)) = bounds.get(idx) {
+                for v in lo..=hi {
+                    cur.push(v);
+                    rec(idx + 1, bounds, cur, prob, cut_obj, checked);
+                    cur.pop();
+                }
+                return;
+            }
+            let feasible = prob.constraints().iter().all(|(_, con)| {
+                let Some(lin) = con.as_linear() else {
+                    return true;
+                };
+                let lhs: i128 = lin
+                    .terms()
+                    .iter()
+                    .map(|&(col, coeff)| {
+                        let val = cur.get(col.slot()).copied().unwrap_or(0);
+                        i128::from(coeff) * i128::from(val)
+                    })
+                    .sum();
+                lin.range().contains(lhs)
+            });
+            if feasible {
+                *checked += 1;
+                let pt_i128: Vec<i128> = cur.iter().copied().map(i128::from).collect();
+                assert!(
+                    cut_obj.satisfies_exact(&pt_i128),
+                    "flow cut {:?} <= {} violated feasible point {cur:?}",
+                    cut_obj.terms(),
+                    cut_obj.upper()
+                );
+            }
+        }
+
+        let mut cur = Vec::with_capacity(bounds.len());
+        let mut checked = 0_usize;
+        rec(0, bounds, &mut cur, prob, cut_obj, &mut checked);
+        assert!(checked > 0);
+        checked
+    }
+
+    #[test]
+    fn lifted_vub_handles_nonzero_offset_gap_across_scales() {
+        use crate::cuts::cut;
+        let tag = |i| constraint::Origin::Model(constraint::Tag::new(i));
+
+        // Parametric across positive offset_gap values (u0 - l0 = 1, 2, 3) and lower shift l0 = 0, 1.
+        for (l0, u0) in [
+            (0_i64, 1_i64),
+            (0_i64, 2_i64),
+            (1_i64, 3_i64),
+            (1_i64, 4_i64),
+        ] {
+            let cap_c = 4_i64;
+            let u1 = u0 + cap_c;
+            let rhs = 6_i64 + l0;
+
+            let mut b = builder::Builder::new();
+            let y0 = b.add_binary().expect("y0");
+            let y1 = b.add_binary().expect("y1");
+            let y2 = b.add_binary().expect("y2");
+            let x0 = b.add_integer(0, 4).expect("x0");
+            let x1 = b.add_integer(0, 4).expect("x1");
+            let x2 = b.add_integer(l0, u1).expect("x2");
+
+            // Base flow row: x0 + x1 + x2 <= 6 + l0 (after shifting l0, cover rhs = 6, lambda = 8 - 6 = 2).
+            let c_base = b
+                .add_linear_domain(
+                    vec![(x0, 1), (x1, 1), (x2, 1)],
+                    domain::Range::AtMost(rhs),
+                    tag(0),
+                )
+                .expect("base");
+            let c_vub0 = b
+                .add_linear_domain(vec![(x0, 1), (y0, -4)], domain::Range::AtMost(0), tag(1))
+                .expect("vub0");
+            let c_vub1 = b
+                .add_linear_domain(vec![(x1, 1), (y1, -4)], domain::Range::AtMost(0), tag(2))
+                .expect("vub1");
+            let c_vub2 = b
+                .add_linear_domain(
+                    vec![(x2, 1), (y2, -cap_c)],
+                    domain::Range::AtMost(u0),
+                    tag(3),
+                )
+                .expect("vub2");
+            b.add_level(
+                objective::Sense::Minimize,
+                [(y0, 1), (y1, 1), (y2, 1)],
+                0_i64,
+                objective::HoldRule::exact(),
+            )
+            .expect("obj");
+
+            let prob = b.build().expect("prob");
+            let km = model::Model::from_problem(&prob).expect("km");
+            let mut det =
+                clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+            let st = structure::Structure::extract_from_model(&km, &mut det);
+            let col_sides: Vec<_> = prob
+                .columns()
+                .iter()
+                .map(|(_, c)| exact::BoundSides::from_column(c))
+                .collect();
+            let row_sides: Vec<_> = prob
+                .constraints()
+                .iter()
+                .filter_map(|(_, c)| c.as_linear())
+                .map(exact::BoundSides::from_linear_constraint)
+                .collect();
+
+            // LP point: y0=0.5, y1=0.5, y2=0.25, x0=2, x1=2, x2=u0+1 (total = 5 + u0 <= 6 + l0 only
+            // when u0-l0=1; for larger offset_gap, scale x0,x1 down to 4+l0-u0? Wait: x0=2, x1=2-(u0-l0-1)
+            // keeps x2=u0+1 feasible in base row while lift_vub_val = (u0+1 - u0) - 2*0.25 = 0.5 > 0!).
+            let slack_gap = (u0 - l0 - 1) as f64;
+            let x1_val = (2.0_f64 - slack_gap).max(0.0);
+            let y1_val = (x1_val / 4.0).max(0.25);
+            let x0_val = (4.0_f64 + (l0 as f64) - (u0 as f64) - x1_val + 1.0).max(0.0);
+            let y0_val = (x0_val / 4.0).max(0.25);
+            let point = vec![y0_val, y1_val, 0.25_f64, x0_val, x1_val, (u0 as f64) + 1.0];
+            let bases = separate::collect_base_inequalities(&prob, &row_sides, prob.validity());
+            let mut env = separate::SeparationEnv::new(
+                separate::ModelContext::new(&prob, &st),
+                separate::RelaxationState::new(&col_sides, &row_sides, &point),
+                separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
+            )
+            .with_control(separate::PassControl::new(
+                settings::CutSettings::default(),
+                10_000,
+                None,
+            ));
+
+            let res = flow::separate(&env, &bases);
+            assert!(res.work > 0, "flow separation must charge DetClock work");
+            let res_repeat = flow::separate(&env, &bases);
+            assert_eq!(res, res_repeat, "flow separation must be deterministic");
+
+            // At least when u0 - l0 == 1 (x0=2, x1=2, x2=u0+1), the lifted cut x0+x1+x2-2y0-2y1-2y2 <= 3+u0
+            // is violated by 0.5 at the fractional point.
+            if u0 - l0 == 1 {
+                assert!(
+                    !res.cuts.is_empty(),
+                    "offset_gap={} must emit lifted flow cover cut",
+                    u0 - l0
+                );
+                let has_x2_lifted = res.cuts.iter().any(|c| {
+                    c.terms()
+                        .iter()
+                        .any(|&(col, coeff)| col == x2 && coeff != 0)
+                });
+                assert!(
+                    has_x2_lifted,
+                    "lifted cut must include non-cover inflow column x2 when offset_gap > 0"
+                );
+            }
+
+            for cut_obj in &res.cuts {
+                assert!(cut_obj.efficacy(&point) > 0.0);
+                verify_exact_feasibility_over_grid(
+                    &prob,
+                    cut_obj,
+                    &[(0, 1), (0, 1), (0, 1), (0, 4), (0, 4), (l0, u1)],
+                );
+                match &cut_obj.proof().evidence {
+                    cut::ProofEvidence::Combined(comb) => {
+                        assert_eq!(comb.divisor, 1);
+                        assert_eq!(comb.round, cut::RoundMode::Exact);
+                        assert!(comb.rows.iter().any(|(rp, w)| matches!(
+                            rp,
+                            cut::RowPremise::Problem { constraint, .. } if *constraint == c_base
+                        ) && *w == 1));
+                        assert!(comb.rows.iter().any(|(rp, w)| matches!(
+                            rp,
+                            cut::RowPremise::Problem { constraint, .. } if *constraint == c_vub0
+                        ) && *w == 1));
+                        assert!(comb.rows.iter().any(|(rp, w)| matches!(
+                            rp,
+                            cut::RowPremise::Problem { constraint, .. } if *constraint == c_vub1
+                        ) && *w == 1));
+                        assert!(comb.rows.iter().any(|(rp, w)| matches!(
+                            rp,
+                            cut::RowPremise::Problem { constraint, .. } if *constraint == c_vub2
+                        ) && *w == 1));
+                        if l0 > 0 {
+                            assert!(comb.columns.iter().any(|(cp, w)| {
+                                cp.column == x2
+                                    && cp.side == domain::Side::Lower
+                                    && cp.value == l0
+                                    && *w == 1
+                            }));
+                        }
+                    }
+                    other => panic!("expected Combined Exact proof, got {other:?}"),
+                }
+                let meta = cut_obj.vipr_metadata();
+                assert!(matches!(
+                    meta.kind,
+                    cut::ViprDerivationKind::LinearOrRounded {
+                        rounded: false,
+                        divisor: 1,
+                        ..
+                    }
+                ));
+            }
+
+            // Also verify budget exhaustion halts deterministically and accounts partial work.
+            env.control.budget = 1;
+            let budgeted = flow::separate(&env, &bases);
+            assert!(budgeted.work >= 1);
+        }
+    }
+
+    #[test]
+    fn lifted_vub_with_offset_gap_zero_polarity_and_outflow_is_exact() {
+        use crate::cuts::cut;
+        let tag = |i| constraint::Origin::Model(constraint::Tag::new(i));
+
+        // Zero-polarity VUB on lifted inflow x2: x2 <= 5 - 4*b2  <=>  x2 <= 1 + 4*(1 - b2),
+        // with x2 >= 0 (offset_gap = 1), plus outflow x3 <= 2*y3.
+        let mut b = builder::Builder::new();
+        let y0 = b.add_binary().expect("y0");
+        let y1 = b.add_binary().expect("y1");
+        let b2 = b.add_binary().expect("b2");
+        let y3 = b.add_binary().expect("y3");
+        let x0 = b.add_integer(0, 4).expect("x0");
+        let x1 = b.add_integer(0, 4).expect("x1");
+        let x2 = b.add_integer(0, 5).expect("x2");
+        let x3 = b.add_integer(0, 2).expect("x3");
+
+        // Base row: x0 + x1 + x2 - x3 <= 4
+        b.add_linear_domain(
+            vec![(x0, 1), (x1, 1), (x2, 1), (x3, -1)],
+            domain::Range::AtMost(4),
+            tag(0),
+        )
+        .expect("base");
+        b.add_linear_domain(vec![(x0, 1), (y0, -4)], domain::Range::AtMost(0), tag(1))
+            .expect("vub0");
+        b.add_linear_domain(vec![(x1, 1), (y1, -4)], domain::Range::AtMost(0), tag(2))
+            .expect("vub1");
+        // x2 + 4*b2 <= 5 => x2 <= 1 + 4*(1 - b2) with offset_gap = 1
+        let c_vub2 = b
+            .add_linear_domain(vec![(x2, 1), (b2, 4)], domain::Range::AtMost(5), tag(3))
+            .expect("vub2");
+        b.add_linear_domain(vec![(x3, 1), (y3, -2)], domain::Range::AtMost(0), tag(4))
+            .expect("vub3");
+        b.add_level(
+            objective::Sense::Minimize,
+            [(y0, 1), (y1, 1), (b2, -1), (y3, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj");
+
+        let prob = b.build().expect("prob");
+        let km = model::Model::from_problem(&prob).expect("km");
+        let mut det = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let st = structure::Structure::extract_from_model(&km, &mut det);
+        let col_sides: Vec<_> = prob
+            .columns()
+            .iter()
+            .map(|(_, c)| exact::BoundSides::from_column(c))
+            .collect();
+        let row_sides: Vec<_> = prob
+            .constraints()
+            .iter()
+            .filter_map(|(_, c)| c.as_linear())
+            .map(exact::BoundSides::from_linear_constraint)
+            .collect();
+        // Fractional point: y0=0.5, y1=0.5, b2=0.75 (lit 1-b2=0.25), y3=1.0,
+        // x0=2, x1=2, x2=2 (from_u0=1, lift_vub=1 - 2*0.25 = 0.5), x3=2 (total LHS = 2+2+2-2 = 4).
+        let point = vec![0.5_f64, 0.5, 0.75, 1.0, 2.0, 2.0, 2.0, 2.0];
+        let bases = separate::collect_base_inequalities(&prob, &row_sides, prob.validity());
+        let env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &st),
+            separate::RelaxationState::new(&col_sides, &row_sides, &point),
+            separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
+        )
+        .with_control(separate::PassControl::new(
+            settings::CutSettings::default(),
+            10_000,
+            None,
+        ));
+
+        let res = flow::separate(&env, &bases);
+        assert!(
+            !res.cuts.is_empty(),
+            "zero-polarity offset_gap > 0 VUB with outflow must emit violated flow cut"
+        );
+        for cut_obj in &res.cuts {
+            assert!(cut_obj.efficacy(&point) > 0.0);
+            verify_exact_feasibility_over_grid(
+                &prob,
+                cut_obj,
+                &[
+                    (0, 1),
+                    (0, 1),
+                    (0, 1),
+                    (0, 1),
+                    (0, 4),
+                    (0, 4),
+                    (0, 5),
+                    (0, 2),
+                ],
+            );
+            if let cut::ProofEvidence::Combined(comb) = &cut_obj.proof().evidence {
+                assert_eq!(comb.round, cut::RoundMode::Exact);
+                assert!(comb.rows.iter().any(|(rp, _)| matches!(
+                    rp,
+                    cut::RowPremise::Problem { constraint, .. } if *constraint == c_vub2
+                )));
+                assert!(comb.columns.iter().any(|(cp, _)| {
+                    cp.column == b2 && cp.side == domain::Side::Upper && cp.value == 1
+                }));
+            } else {
+                panic!("expected Combined Exact proof");
+            }
+        }
     }
 }
