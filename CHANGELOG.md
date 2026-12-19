@@ -15,6 +15,8 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Changed
 
+- **Selective stale-cut DSE reweighing and crossover restoration on adapted basis loads (`milp-simplex`, `milp-mip`):**
+  - Added `Snapshot::from_statuses_and_adapted_weights` in `milp_simplex::session::snapshot` and updated `lp_bridge::basis::apply_or_adapt_tracked` to preserve carried weight provenance while marking only newly inserted unmatched basic cut positions as stale when `basic_count == nrows`, and to restore `state.crossover` when present.
 - **Fixed-binary substitution and general weighted packings in clique separation (`milp-mip`):**
   - Extended `cuts::clique::extract_binary_packing` to fold `0`/`1`-fixed columns out of base inequalities with exact `ColumnPremise` and node-validity tracking, admit general weighted binary packings (`min_w > 0`, `min_w <= rhs < 2 * min_w`) with rank-1 `divisor = min_w` Chvátal-Gomory proofs in Pass 1 and linear `rhs == min_w` row divisors for Pass 2/3 conflict edges, and isolate rounded `rhs > min_w` edges under `CertifiedMode::Vipr`.
 - **Bidirectional binary equivalence harvesting in probing (`milp-mip`):**

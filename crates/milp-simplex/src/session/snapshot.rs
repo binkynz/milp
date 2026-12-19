@@ -2,6 +2,7 @@
 
 use crate::dual::devex_weight as weight;
 use crate::dual::pricing;
+use crate::index::Key as _;
 use crate::model::{self, column, row};
 use crate::session;
 use crate::state::partition;
@@ -94,8 +95,9 @@ pub enum Weights {
 /// weights.
 ///
 /// Captured via [`crate::session::Session::basis`] or constructed via
-/// [`Snapshot::from_statuses`] / [`Snapshot::from_statuses_and_weights`], and restored onto
-/// the same model (or an extension with appended cuts) via [`crate::session::Session::load`].
+/// [`Snapshot::from_statuses`], [`Snapshot::from_statuses_and_weights`], or
+/// [`Snapshot::from_statuses_and_adapted_weights`], and restored onto the same model (or an
+/// extension with appended cuts) via [`crate::session::Session::load`].
 #[must_use]
 #[derive(Clone, Debug, PartialEq)]
 pub struct Snapshot {
@@ -184,6 +186,61 @@ impl Snapshot {
         statuses: &[Status],
         weights: &[f64],
     ) -> Result<Snapshot, Error> {
+        Snapshot::from_statuses_weights_carried(
+            model,
+            statuses,
+            weights,
+            weight::Provenance::Unweighed,
+            Box::default(),
+        )
+    }
+
+    /// Builds a basis snapshot from adapted `statuses`, `weights`, and zero-based basic-position
+    /// indices `stale_positions` whose steepest-edge norms must be recomputed via BTRAN upon load.
+    ///
+    /// When `source` carries weights, the constructed snapshot preserves `source`'s weight
+    /// provenance (such as exact steepest-edge norms on surviving basics) while marking only
+    /// `stale_positions` for selective reweighing on load; otherwise weights are treated as
+    /// unweighed estimates. Fails with [`Error::Statuses`], [`Error::Basics`], [`Error::Weights`],
+    /// [`Error::Weight`], or [`Error::Invariant`] if any stale position is out of range
+    /// (`>= model.rows()`).
+    pub fn from_statuses_and_adapted_weights(
+        model: &model::Model,
+        statuses: &[Status],
+        weights: &[f64],
+        stale_positions: &[u32],
+        source: Option<&Snapshot>,
+    ) -> Result<Snapshot, Error> {
+        let mut stale = Vec::with_capacity(stale_positions.len());
+        for &pos in stale_positions {
+            if pos >= model.rows() {
+                return Err(Error::Invariant(session::InvariantError {
+                    at: "snapshot::stale_position",
+                }));
+            }
+            stale.push(slot::Position::from_slot(pos));
+        }
+        let provenance = match source.and_then(Snapshot::weights).map(Carried::provenance) {
+            Some(weight::Provenance::Exact) => weight::Provenance::Exact,
+            _ => weight::Provenance::Unweighed,
+        };
+
+        Snapshot::from_statuses_weights_carried(
+            model,
+            statuses,
+            weights,
+            provenance,
+            stale.into_boxed_slice(),
+        )
+    }
+
+    fn from_statuses_weights_carried(
+        model: &model::Model,
+        statuses: &[Status],
+        weights: &[f64],
+        provenance: weight::Provenance,
+        stale: Box<[slot::Position]>,
+    ) -> Result<Snapshot, Error> {
         let snapshot = Snapshot::from_statuses(model, statuses)?;
         let given = u64::try_from(weights.len()).unwrap_or(u64::MAX);
         if given != u64::from(model.rows()) {
@@ -201,7 +258,7 @@ impl Snapshot {
         }
 
         Ok(Snapshot {
-            weights: Some(Carried::new(weights.into(), weight::Provenance::Unweighed)),
+            weights: Some(Carried::listed(weights.into(), provenance, stale)),
             ..snapshot
         })
     }
@@ -490,5 +547,142 @@ mod tests {
             carried += 1;
         }
         assert!(carried > 0);
+    }
+
+    #[test]
+    fn adapted_weights_reweigh_only_stale_positions_and_preserve_provenance() {
+        use crate::dual::{devex_weight as weight, iteration};
+        use crate::model::{row, term};
+
+        let instance = generator::Job {
+            items: 8,
+            sources: 16,
+            stocked_percent: 30,
+        }
+        .instance();
+        let base_model = Arc::new(fixture::model(&instance));
+        let mut engine =
+            session::Session::new(Arc::clone(&base_model), policy::SimplexPolicy::default());
+        assert!(matches!(
+            engine
+                .solve(solve::Request {
+                    budget: solve::Budget::new(solve::Pivots::new(100_000)),
+                    cutoff: None,
+                    bound: solve::Bound::Each,
+                })
+                .unwrap(),
+            solve::Outcome::Optimal(_)
+        ));
+        let src_snap = engine.basis(snapshot::Weights::Keep);
+        let src_weights = src_snap.carried_weights().unwrap();
+        assert_eq!(
+            engine.dual().pricing().weights().provenance(),
+            weight::Provenance::Exact
+        );
+
+        let col0 = base_model.column_id(0).unwrap();
+        let col1 = base_model.column_id(1).unwrap();
+        for extra_cuts in [1_u32, 2, 4] {
+            let mut target =
+                session::Session::new(Arc::clone(&base_model), policy::SimplexPolicy::default());
+            for k in 0..extra_cuts {
+                let c0 = term::Coefficient::new(i64::from(k) + 2).unwrap();
+                let c1 = term::Coefficient::new(1).unwrap();
+                let terms = term::Terms::new([(col0, c0), (col1, c1)]).unwrap();
+                let range = row::Range::between(0, 100).unwrap();
+                let _ = target.append_row(terms, range).unwrap();
+            }
+
+            let ext_model = target.model().clone();
+            let ext_rows = ext_model.rows();
+            let mut statuses: Vec<snapshot::Status> = (0..ext_model.columns())
+                .map(|c| src_snap.column_status_at(c).unwrap())
+                .chain((0..base_model.rows()).map(|r| src_snap.row_status_at(r).unwrap()))
+                .collect();
+            statuses.resize(
+                usize::try_from(ext_model.columns() + ext_rows).unwrap(),
+                snapshot::Status::Basic,
+            );
+
+            let mut adapted_weights = src_weights.to_vec();
+            let first_stale = u32::try_from(adapted_weights.len()).unwrap();
+            let stale_positions: Vec<u32> = (0..extra_cuts).map(|k| first_stale + k).collect();
+            adapted_weights.resize(usize::try_from(ext_rows).unwrap(), 1.0);
+
+            assert!(matches!(
+                snapshot::Snapshot::from_statuses_and_adapted_weights(
+                    &ext_model,
+                    &statuses,
+                    &adapted_weights,
+                    &[ext_rows],
+                    Some(&src_snap),
+                ),
+                Err(snapshot::Error::Invariant(_))
+            ));
+
+            let adapted = snapshot::Snapshot::from_statuses_and_adapted_weights(
+                &ext_model,
+                &statuses,
+                &adapted_weights,
+                &stale_positions,
+                Some(&src_snap),
+            )
+            .unwrap();
+            target.load(&adapted).unwrap();
+
+            assert_eq!(
+                target.dual().pricing().weights().provenance(),
+                weight::Provenance::Exact,
+                "extra_cuts={extra_cuts}"
+            );
+            let mut expected_debt = iteration::Debt::default();
+            expected_debt.owe(
+                iteration::Work::refactor(ext_rows).plus(iteration::Work::reweigh(extra_cuts)),
+            );
+            assert_eq!(
+                target.dual().debt(),
+                expected_debt,
+                "extra_cuts={extra_cuts}"
+            );
+
+            let mut reference = session::Session::new(
+                Arc::new(ext_model.clone()),
+                policy::SimplexPolicy::default(),
+            );
+            let no_weights = snapshot::Snapshot::from_statuses(&ext_model, &statuses).unwrap();
+            reference.load(&no_weights).unwrap();
+            for (slot, (&ours, &exact)) in target
+                .dual()
+                .pricing()
+                .weights()
+                .values()
+                .iter()
+                .zip(reference.dual().pricing().weights().values())
+                .enumerate()
+            {
+                assert!(
+                    (ours - exact).abs() <= 1e-9 * exact.abs().max(1.0),
+                    "extra_cuts={extra_cuts} slot {slot}: {ours} vs {exact}"
+                );
+            }
+
+            let unweighed_adapted = snapshot::Snapshot::from_statuses_and_adapted_weights(
+                &ext_model,
+                &statuses,
+                &adapted_weights,
+                &stale_positions,
+                None,
+            )
+            .unwrap();
+            target.load(&unweighed_adapted).unwrap();
+            assert_eq!(
+                target.dual().pricing().weights().provenance(),
+                weight::Provenance::Unweighed
+            );
+            expected_debt.owe(
+                iteration::Work::refactor(ext_rows).plus(iteration::Work::reweigh(extra_cuts)),
+            );
+            assert_eq!(target.dual().debt(), expected_debt);
+        }
     }
 }

@@ -369,6 +369,7 @@ pub(crate) fn apply_or_adapt_tracked(
         .filter(|&&st| st == simplex_snapshot::Status::Basic)
         .count();
 
+    let balanced = basic_count == nrows;
     if basic_count > nrows {
         balance_excess_basics(
             model,
@@ -383,9 +384,22 @@ pub(crate) fn apply_or_adapt_tracked(
     }
 
     let adapted = match adapt_dse_weights(state, &statuses, ncols, nrows, &matched_src_row) {
-        Some(weights) => {
-            match simplex_snapshot::Snapshot::from_statuses_and_weights(model, &statuses, &weights)
-            {
+        Some(AdaptedDseWeights {
+            weights,
+            stale_positions,
+        }) => {
+            let built = if balanced {
+                simplex_snapshot::Snapshot::from_statuses_and_adapted_weights(
+                    model,
+                    &statuses,
+                    &weights,
+                    &stale_positions,
+                    Some(&state.snapshot),
+                )
+            } else {
+                simplex_snapshot::Snapshot::from_statuses_and_weights(model, &statuses, &weights)
+            };
+            match built {
                 Ok(snapshot) => snapshot,
                 Err(_) => simplex_snapshot::Snapshot::from_statuses(model, &statuses)?,
             }
@@ -393,6 +407,9 @@ pub(crate) fn apply_or_adapt_tracked(
         None => simplex_snapshot::Snapshot::from_statuses(model, &statuses)?,
     };
     session.load(&adapted)?;
+    if let Some(cross) = &state.crossover {
+        session.restore_crossover(cross);
+    }
 
     Ok(false)
 }
@@ -546,13 +563,18 @@ fn sanitize_dse_weight(weight: f64) -> f64 {
     }
 }
 
+struct AdaptedDseWeights {
+    weights: Vec<f64>,
+    stale_positions: Vec<u32>,
+}
+
 fn adapt_dse_weights(
     state: &BasisState,
     statuses: &[simplex_snapshot::Status],
     ncols: usize,
     nrows: usize,
     matched_src_row: &[Option<usize>],
-) -> Option<Vec<f64>> {
+) -> Option<AdaptedDseWeights> {
     let src_weights = state.snapshot.carried_weights()?;
     let src_rows = usize::try_from(state.snapshot.rows()).ok()?;
     if src_weights.len() != src_rows {
@@ -560,6 +582,7 @@ fn adapt_dse_weights(
     }
 
     let mut adapted = Vec::with_capacity(nrows);
+    let mut stale_positions = Vec::new();
     let mut src_basic_idx = 0_usize;
 
     for slot in 0..ncols {
@@ -597,16 +620,22 @@ fn adapt_dse_weights(
         if statuses.get(ncols.saturating_add(r_slot)).copied()
             == Some(simplex_snapshot::Status::Basic)
         {
-            let src_weight = matched_src_row
-                .get(r_slot)
-                .copied()
-                .flatten()
-                .and_then(|src_r| src_row_weights.get(src_r).copied().flatten());
+            let matched = matched_src_row.get(r_slot).copied().flatten();
+            let src_weight =
+                matched.and_then(|src_r| src_row_weights.get(src_r).copied().flatten());
+            if matched.is_none()
+                && let Ok(pos) = u32::try_from(adapted.len())
+            {
+                stale_positions.push(pos);
+            }
             adapted.push(sanitize_dse_weight(src_weight.unwrap_or(1.0)));
         }
     }
 
-    (adapted.len() == nrows).then_some(adapted)
+    (adapted.len() == nrows).then_some(AdaptedDseWeights {
+        weights: adapted,
+        stale_positions,
+    })
 }
 
 /// Terminal dual outcome carried by a settled auxiliary LP solve.
@@ -917,5 +946,240 @@ mod tests {
             shrunk.column_basis_status(lp3.lowered(), x1),
             Some(basis::BasisStatus::Basic)
         );
+    }
+
+    #[test]
+    fn apply_or_adapt_reweighs_only_new_cut_slots_and_restores_crossover() {
+        let mut mb = builder::Builder::new();
+        let x0 = mb
+            .add_column(column::Column::bounded(0, 10, column::Integrality::Integer).unwrap())
+            .unwrap();
+        let x1 = mb
+            .add_column(column::Column::bounded(0, 10, column::Integrality::Integer).unwrap())
+            .unwrap();
+        let x2 = mb
+            .add_column(column::Column::bounded(0, 10, column::Integrality::Integer).unwrap())
+            .unwrap();
+        mb.add_linear_domain(
+            vec![(x0, 2), (x1, 1), (x2, 1)],
+            domain::Range::AtLeast(4),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .unwrap();
+        mb.add_linear_domain(
+            vec![(x0, 1), (x1, 3)],
+            domain::Range::AtLeast(3),
+            constraint::Origin::Model(constraint::Tag::new(1)),
+        )
+        .unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x0, 1), (x1, 2), (x2, 5)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = mb.build().unwrap();
+
+        let lp_pol = policy::LpBridgePolicy::default();
+        let req = session::LpRequest::from_policy(&lp_pol);
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let r_keep = row_origin::RowRef::Pool(row_origin::PoolRef::new(1));
+        let r_drop = row_origin::RowRef::Pool(row_origin::PoolRef::new(2));
+
+        let mut lp_src = session::LpSession::from_problem(&prob, lp_pol).unwrap();
+        let src_ids = lp_src
+            .append_integer_rows(&[
+                (&[(x0, 1), (x1, 1)], domain::Range::AtLeast(3)),
+                (&[(x0, 1), (x2, 1)], domain::Range::AtLeast(1)),
+            ])
+            .unwrap();
+        lp_src.set_dynamic_cut_ref(src_ids.first().copied().flatten().unwrap(), r_keep);
+        lp_src.set_dynamic_cut_ref(src_ids.get(1).copied().flatten().unwrap(), r_drop);
+        assert!(matches!(
+            lp_src.solve(req, None, &mut clk).unwrap(),
+            session::LpOutcome::Optimal { .. }
+        ));
+        let src_basis = lp_src.capture_basis(basis::CaptureWeights::Include);
+        let src_weights = src_basis.snapshot.carried_weights().unwrap();
+
+        // Across a ladder of added cut counts, only newly inserted unmatched basic cuts are
+        // BTRAN-reweighed while surviving basic weights stay identical and non-unit.
+        for new_cuts in [1_usize, 2, 4] {
+            let mut lp_dst = session::LpSession::from_problem(&prob, lp_pol).unwrap();
+            let keep_id = lp_dst
+                .append_integer_rows(&[(&[(x0, 1), (x1, 1)], domain::Range::AtLeast(3))])
+                .unwrap()
+                .first()
+                .copied()
+                .flatten()
+                .unwrap();
+            lp_dst.set_dynamic_cut_ref(keep_id, r_keep);
+            for k in 0..new_cuts {
+                let c0 = i64::try_from(k).unwrap() + 2;
+                let cut_id = lp_dst
+                    .append_integer_rows(&[(&[(x0, c0), (x1, 1)], domain::Range::AtLeast(0))])
+                    .unwrap()
+                    .first()
+                    .copied()
+                    .flatten()
+                    .unwrap();
+                let r_new = row_origin::RowRef::Pool(row_origin::PoolRef::new(
+                    100 + u32::try_from(k).unwrap(),
+                ));
+                lp_dst.set_dynamic_cut_ref(cut_id, r_new);
+            }
+
+            let btran_before = lp_dst.counters().touched.linear.by_purpose.btran.unit;
+            lp_dst.load_basis_or_adapt(&src_basis).unwrap();
+            let adapted_btran_delta = lp_dst
+                .counters()
+                .touched
+                .linear
+                .by_purpose
+                .btran
+                .unit
+                .saturating_sub(btran_before);
+            assert!(adapted_btran_delta > 0, "new_cuts={new_cuts}");
+
+            // Compare against adapting the same partition without carried weights (full BTRAN sweep).
+            let mut lp_full = session::LpSession::from_problem(&prob, lp_pol).unwrap();
+            let full_keep_id = lp_full
+                .append_integer_rows(&[(&[(x0, 1), (x1, 1)], domain::Range::AtLeast(3))])
+                .unwrap()
+                .first()
+                .copied()
+                .flatten()
+                .unwrap();
+            lp_full.set_dynamic_cut_ref(full_keep_id, r_keep);
+            for k in 0..new_cuts {
+                let c0 = i64::try_from(k).unwrap() + 2;
+                let cut_id = lp_full
+                    .append_integer_rows(&[(&[(x0, c0), (x1, 1)], domain::Range::AtLeast(0))])
+                    .unwrap()
+                    .first()
+                    .copied()
+                    .flatten()
+                    .unwrap();
+                let r_new = row_origin::RowRef::Pool(row_origin::PoolRef::new(
+                    100 + u32::try_from(k).unwrap(),
+                ));
+                lp_full.set_dynamic_cut_ref(cut_id, r_new);
+            }
+            let src_omitted = lp_src.capture_basis(basis::CaptureWeights::Omit);
+            let full_before = lp_full.counters().touched.linear.by_purpose.btran.unit;
+            lp_full.load_basis_or_adapt(&src_omitted).unwrap();
+            let full_btran_delta = lp_full
+                .counters()
+                .touched
+                .linear
+                .by_purpose
+                .btran
+                .unit
+                .saturating_sub(full_before);
+            assert!(
+                adapted_btran_delta < full_btran_delta,
+                "new_cuts={new_cuts}: adapted={adapted_btran_delta} vs full={full_btran_delta}"
+            );
+
+            let adapted = lp_dst.capture_basis(basis::CaptureWeights::Include);
+            let adapted_weights = adapted.snapshot.carried_weights().unwrap();
+            let exact_weights = lp_full
+                .capture_basis(basis::CaptureWeights::Include)
+                .snapshot
+                .carried_weights()
+                .unwrap()
+                .to_vec();
+            let surviving = src_weights.len().saturating_sub(1);
+            assert_eq!(
+                adapted_weights.get(..surviving).unwrap(),
+                src_weights.get(..surviving).unwrap(),
+                "new_cuts={new_cuts}"
+            );
+            for (slot, (&ours, &exact)) in adapted_weights.iter().zip(&exact_weights).enumerate() {
+                assert!(
+                    (ours - exact).abs() <= 1e-9 * exact.abs().max(1.0),
+                    "new_cuts={new_cuts} slot {slot}: {ours} vs {exact}"
+                );
+            }
+            for &new_w in adapted_weights.get(surviving..).unwrap() {
+                assert!(
+                    new_w > 1.0,
+                    "new_cuts={new_cuts} expected non-unit cut norm, got {new_w}"
+                );
+            }
+            assert!(matches!(
+                lp_dst.solve(req, None, &mut clk).unwrap(),
+                session::LpOutcome::Optimal { .. }
+            ));
+        }
+
+        // Verify crossover preservation when adapting onto a session with changed dynamic cuts.
+        let lowered = direct::lower_problem(&prob).unwrap();
+        let mut cross_src = milp_simplex::session::Session::new(
+            std::sync::Arc::clone(&lowered.simplex_model),
+            lp_pol.to_simplex_policy(),
+        );
+        let c1 = milp_simplex::model::term::Coefficient::new(1).unwrap();
+        let c2 = milp_simplex::model::term::Coefficient::new(2).unwrap();
+        let _ = cross_src
+            .append_row(
+                milp_simplex::model::term::Terms::new([
+                    (lowered.col_map.first().copied().unwrap(), c1),
+                    (lowered.col_map.get(1).copied().unwrap(), c1),
+                ])
+                .unwrap(),
+                milp_simplex::model::row::Range::AtLeast(3),
+            )
+            .unwrap();
+        let _ = cross_src
+            .solve(milp_simplex::solve::Request::new(
+                milp_simplex::solve::Budget::new(milp_simplex::solve::Pivots::new(100)),
+            ))
+            .unwrap();
+        let with_cross = basis::BasisState::capture_with_crossover(
+            &cross_src,
+            basis::CaptureWeights::Include,
+            policy::Switch::On,
+        )
+        .with_cut_refs(vec![Some(r_keep)]);
+        let expected_cross = **with_cross.crossover.as_ref().unwrap();
+
+        let mut cross_dst = milp_simplex::session::Session::new(
+            std::sync::Arc::clone(&lowered.simplex_model),
+            lp_pol.to_simplex_policy(),
+        );
+        let r_extra = row_origin::RowRef::Pool(row_origin::PoolRef::new(999));
+        let _ = cross_dst
+            .append_row(
+                milp_simplex::model::term::Terms::new([
+                    (lowered.col_map.first().copied().unwrap(), c2),
+                    (lowered.col_map.get(1).copied().unwrap(), c1),
+                ])
+                .unwrap(),
+                milp_simplex::model::row::Range::between(0, 100).unwrap(),
+            )
+            .unwrap();
+        let _ = cross_dst
+            .append_row(
+                milp_simplex::model::term::Terms::new([
+                    (lowered.col_map.first().copied().unwrap(), c1),
+                    (lowered.col_map.get(1).copied().unwrap(), c2),
+                ])
+                .unwrap(),
+                milp_simplex::model::row::Range::between(0, 100).unwrap(),
+            )
+            .unwrap();
+        assert_ne!(cross_dst.crossover_snapshot(), expected_cross);
+        assert!(
+            !basis::apply_or_adapt_tracked(
+                &with_cross,
+                &lowered,
+                &mut cross_dst,
+                &[Some(r_keep), Some(r_extra)],
+            )
+            .unwrap()
+        );
+        assert_eq!(cross_dst.crossover_snapshot(), expected_cross);
     }
 }
