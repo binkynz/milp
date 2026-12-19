@@ -13,8 +13,8 @@ use milp_core::{clock, row_origin};
 use milp_exact::number;
 
 use crate::cuts::{
-    cglp, clique, cut, exact, flow, gomory, implied, knapsack, mir, pool, pool_select, scheduler,
-    separate, settings, strong_cg, zerohalf,
+    cglp, clique, cut, exact, flow, gomory, implied, knapsack, mir, mir_aggr, pool, pool_select,
+    scheduler, separate, settings, strong_cg, zerohalf,
 };
 use crate::lp_bridge::{basis, session};
 use crate::policy;
@@ -306,6 +306,7 @@ impl CutRound {
                 controller.round_cache.combined_sig = (0, 0);
                 controller.round_cache.derived_vub_sig = None;
                 controller.round_cache.derived_vubs = None;
+                controller.round_cache.cons_presence = None;
             }
 
             if proj_needed && !clock.is_frame_expired() {
@@ -635,6 +636,70 @@ impl CutRound {
             input.budget.work_remaining,
             int_ratio_ppm,
         );
+        let cons_needed = input.scope.lineage.is_none()
+            && has_non_binary_unfixed
+            && controller.round_cache.cons_presence
+                != Some(scheduler::ConservationPresence::Absent)
+            && (eff_families.contains(cut::SeparatorSlot::Knapsack)
+                || eff_families.contains(cut::SeparatorSlot::Mir)
+                || eff_families.contains(cut::SeparatorSlot::StrongCg))
+            && !clock::CancelToken::any_cancelled(input.cancel)
+            && !clock.is_frame_expired();
+        let bases_with_conservation = if cons_needed {
+            let cons_sub_budget = input.budget.work_remaining / 8;
+            let cons_op_budget = cons_sub_budget / scan_rate;
+            if cons_op_budget > 0 {
+                let mut cons_frame = clock.push_frame_sub_ticks(input.budget.work_remaining);
+                let mut cons_env =
+                    separate::SeparationEnv::new(input.model, input.relaxation, input.scope)
+                        .with_control(separate::PassControl::new(
+                            input.settings,
+                            cons_op_budget,
+                            input.cancel,
+                        ))
+                        .with_certified(input.certified);
+                if let Some(derived) = derived_vubs_ref {
+                    cons_env = cons_env.with_derived_vubs(derived);
+                }
+                let mut cons_ops = 0_u64;
+                let cons_res = mir_aggr::collect_conservation_chain_bases(
+                    &cons_env,
+                    bases,
+                    &mut cons_ops,
+                    cons_op_budget,
+                );
+                if can_cache && cons_res.presence.is_some() {
+                    controller.round_cache.cons_presence = cons_res.presence;
+                }
+                charge_round_work(
+                    cons_frame.clock_mut(),
+                    clock::CounterFamily::Scan,
+                    cons_ops,
+                    &mut work_spent,
+                );
+                let out = (!cons_res.bases.is_empty()).then(|| {
+                    let copy_ops = base_copy_ops(bases).max(1);
+                    charge_round_work(
+                        cons_frame.clock_mut(),
+                        clock::CounterFamily::Scan,
+                        copy_ops,
+                        &mut work_spent,
+                    );
+                    let mut combined =
+                        Vec::with_capacity(cons_res.bases.len().saturating_add(bases.len()));
+                    combined.extend(cons_res.bases);
+                    combined.extend(bases.iter().cloned());
+                    combined
+                });
+                let _ = cons_frame.finish();
+                out
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let mut remaining_families = eff_families;
         let mut starved_families = settings::FamilyMask::new(0);
         let mut sep_work_spent = 0_u64;
@@ -740,6 +805,11 @@ impl CutRound {
             }
             let sep_bases = match slot {
                 cut::SeparatorSlot::ZeroHalf => bases_with_cuts.as_deref().unwrap_or(bases),
+                cut::SeparatorSlot::Knapsack
+                | cut::SeparatorSlot::Mir
+                | cut::SeparatorSlot::StrongCg => {
+                    bases_with_conservation.as_deref().unwrap_or(bases)
+                }
                 _ => bases,
             };
 

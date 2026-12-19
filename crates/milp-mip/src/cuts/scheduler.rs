@@ -257,6 +257,15 @@ impl DensityControl {
 }
 
 /// Cross-round cache of static formulation inequalities, facility projections, and `DerivedVubIndex`.
+/// Whether static problem equalities contain any candidate degree-2 linking column.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConservationPresence {
+    /// Equality topology contains no candidate degree-2 linking columns.
+    Absent,
+    /// Equality topology contains at least one candidate degree-2 linking column.
+    Present,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RoundStaticCache {
     pub(crate) row_sides: Vec<exact::BoundSides>,
@@ -270,6 +279,7 @@ pub(crate) struct RoundStaticCache {
     pub(crate) proj_ran: bool,
     pub(crate) derived_vub_sig: Option<(usize, u64)>,
     pub(crate) derived_vubs: Option<separate::DerivedVubIndex>,
+    pub(crate) cons_presence: Option<ConservationPresence>,
 }
 
 /// Shared cross-round state tracking cumulative ROI, zero-cut stagnation, and budget ledger.

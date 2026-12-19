@@ -15,6 +15,8 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Changed
 
+- **Degree-2 conservation-chain telescoping into knapsack and MIR bases (`milp-mip`):**
+  - Added budgeted `cuts::mir_aggr::collect_conservation_chain_bases` with cycle guards, exact `i128` cancellation, finite-bound endpoint `ColumnPremise` substitution, and lazy zero-objective filtering for implied-integer linking columns, cached across rounds via `cuts::scheduler::ConservationPresence` and fed to `Knapsack`, `Mir`, and `StrongCg` in `cuts::round`.
 - **Selective stale-cut DSE reweighing and crossover restoration on adapted basis loads (`milp-simplex`, `milp-mip`):**
   - Added `Snapshot::from_statuses_and_adapted_weights` in `milp_simplex::session::snapshot` and updated `lp_bridge::basis::apply_or_adapt_tracked` to preserve carried weight provenance while marking only newly inserted unmatched basic cut positions as stale when `basic_count == nrows`, and to restore `state.crossover` when present.
 - **Fixed-binary substitution and general weighted packings in clique separation (`milp-mip`):**
