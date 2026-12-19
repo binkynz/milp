@@ -13,8 +13,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use milp_core::domain;
-use milp_core::problem::column;
-use milp_core::space::validity;
+use milp_core::problem::{column, objective};
+use milp_core::space::{node as space_node, validity};
 
 use crate::cuts::{cut, exact, mir_aggr, separate};
 use crate::kernel::structure;
@@ -101,6 +101,10 @@ enum SlackOrigin {
         col: column::Id,
         vub: structure::VubEntry,
     },
+    Vlb {
+        col: column::Id,
+        vlb: structure::VubEntry,
+    },
 }
 
 struct RestoredSlack {
@@ -130,6 +134,15 @@ impl SlackOrigin {
                     premise: None,
                 })
             }
+            Self::Vlb { col, vlb } => {
+                let by = coeff.checked_mul(vlb.factor)?.checked_neg()?;
+                let constant = coeff.checked_mul(vlb.offset)?.checked_neg()?;
+                Some(RestoredSlack {
+                    terms: vec![(col, coeff), (vlb.binary, by)],
+                    constant,
+                    premise: None,
+                })
+            }
         }
     }
 }
@@ -150,13 +163,209 @@ pub(super) enum PremiseMode {
     SteeringOnly,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VlbUsage {
+    Disabled,
+    Fallback,
+}
+
+enum BaseTransformOutcome {
+    Transformed(MirTransformed),
+    NeedsVlbRescue,
+    Failed,
+}
+
+impl BaseTransformOutcome {
+    fn into_transformed(self) -> Option<MirTransformed> {
+        match self {
+            Self::Transformed(transformed) => Some(transformed),
+            Self::NeedsVlbRescue | Self::Failed => None,
+        }
+    }
+}
+
+struct ContinuousTerm {
+    col: column::Id,
+    coeff: i128,
+    val: f64,
+    bound_room: f64,
+}
+
+struct ResolvedVlb {
+    entry: structure::VubEntry,
+    validity: validity::Validity,
+    row_premises: Vec<(cut::RowPremise, i128)>,
+    bin_delta: i128,
+    off_delta: i128,
+}
+
+fn ranked_vlbs_of_col<'a>(
+    vlbs: &'a structure::VubTable,
+    col: column::Id,
+    point: &[f64],
+    level: objective::LevelId,
+    lineage: Option<&space_node::Lineage>,
+) -> Vec<&'a structure::VubEntry> {
+    let entries = vlbs.entries_of(col);
+    if entries.is_empty() {
+        return Vec::new();
+    }
+    let x_val = point.get(col.slot()).copied().unwrap_or(0.0);
+    let mut ranked: Vec<(
+        u8,
+        f64,
+        column::Id,
+        u128,
+        i128,
+        usize,
+        &'a structure::VubEntry,
+    )> = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| {
+            v.variable == col
+                && v.binary != col
+                && v.factor != 0
+                && structure::is_valid_at(v.validity, level, lineage)
+        })
+        .map(|(idx, v)| {
+            let y_val = point.get(v.binary.slot()).copied().unwrap_or(0.0);
+            let slack = x_val - ((v.factor as f64) * y_val + (v.offset as f64));
+            let (tier, key_slack) = if !slack.is_finite() {
+                (2_u8, f64::INFINITY)
+            } else if slack < -1e-6 {
+                (1_u8, -slack)
+            } else {
+                (0_u8, slack.max(0.0))
+            };
+            (
+                tier,
+                key_slack,
+                v.binary,
+                v.factor.unsigned_abs(),
+                v.offset,
+                idx,
+                v,
+            )
+        })
+        .collect();
+
+    ranked.sort_by(|l, r| {
+        l.0.cmp(&r.0)
+            .then_with(|| l.1.total_cmp(&r.1))
+            .then_with(|| l.2.cmp(&r.2))
+            .then_with(|| l.3.cmp(&r.3))
+            .then_with(|| l.4.cmp(&r.4))
+            .then_with(|| l.5.cmp(&r.5))
+    });
+
+    ranked.into_iter().map(|entry| entry.6).collect()
+}
+
+fn try_resolve_vlb(
+    env: &separate::SeparationEnv<'_>,
+    term: ContinuousTerm,
+    mode: PremiseMode,
+    validity: validity::Validity,
+) -> Option<ResolvedVlb> {
+    let vlbs = env.vlbs()?;
+    let candidates = ranked_vlbs_of_col(
+        vlbs,
+        term.col,
+        env.relaxation.point,
+        env.scope.level,
+        env.scope.lineage,
+    );
+    for vlb in candidates {
+        if !separate::is_binary_column(env.model.problem, env.relaxation.col_sides, vlb.binary) {
+            continue;
+        }
+        let y_val = env
+            .relaxation
+            .point
+            .get(vlb.binary.slot())
+            .copied()
+            .unwrap_or(0.0);
+        // Works uniformly for both `factor > 0` (`y`) and `factor < 0` (`1 - y`).
+        let room = term.val - ((vlb.factor as f64) * y_val + (vlb.offset as f64));
+        if !room.is_finite() || room < -1e-6 || room.max(0.0) >= term.bound_room {
+            continue;
+        }
+        let Some(next_val) = separate::join_validity(validity, vlb.validity, env.scope.lineage)
+        else {
+            continue;
+        };
+        let (Some(bin_delta), Some(off_delta)) = (
+            term.coeff.checked_mul(vlb.factor),
+            term.coeff.checked_mul(vlb.offset),
+        ) else {
+            continue;
+        };
+        if mode == PremiseMode::Exact {
+            let Some(abs_coeff) = term.coeff.checked_abs() else {
+                continue;
+            };
+            if let Some((vlb_rows, row_val)) = env.derived_vlb_premise(*vlb)
+                && !vlb_rows.is_empty()
+            {
+                let Some(joined) = separate::join_validity(next_val, row_val, env.scope.lineage)
+                else {
+                    continue;
+                };
+                let Some(scaled_rows) = vlb_rows
+                    .into_iter()
+                    .map(|(rp, w)| abs_coeff.checked_mul(w).map(|sw| (rp, sw)))
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    continue;
+                };
+                return Some(ResolvedVlb {
+                    entry: *vlb,
+                    validity: joined,
+                    row_premises: scaled_rows,
+                    bin_delta,
+                    off_delta,
+                });
+            }
+            if !env.is_certified_vipr() {
+                return Some(ResolvedVlb {
+                    entry: *vlb,
+                    validity: next_val,
+                    row_premises: Vec::new(),
+                    bin_delta,
+                    off_delta,
+                });
+            }
+            continue;
+        }
+        return Some(ResolvedVlb {
+            entry: *vlb,
+            validity: next_val,
+            row_premises: Vec::new(),
+            bin_delta,
+            off_delta,
+        });
+    }
+
+    None
+}
+
 impl MirTransformed {
-    fn from_base(
+    fn from_base_outcome(
+        env: &separate::SeparationEnv<'_>,
+        bases: &[separate::BaseInequality],
+        base: &separate::BaseInequality,
+    ) -> BaseTransformOutcome {
+        Self::from_base_with_mode_inner(env, bases, base, PremiseMode::Exact, VlbUsage::Disabled)
+    }
+
+    fn from_base_with_vlb(
         env: &separate::SeparationEnv<'_>,
         bases: &[separate::BaseInequality],
         base: &separate::BaseInequality,
     ) -> Option<Self> {
-        Self::from_base_with_mode(env, bases, base, PremiseMode::Exact)
+        Self::from_base_with_mode_inner(env, bases, base, PremiseMode::Exact, VlbUsage::Fallback)
+            .into_transformed()
     }
 
     pub(super) fn from_base_with_mode(
@@ -165,6 +374,17 @@ impl MirTransformed {
         base: &separate::BaseInequality,
         mode: PremiseMode,
     ) -> Option<Self> {
+        Self::from_base_with_mode_inner(env, bases, base, mode, VlbUsage::Disabled)
+            .into_transformed()
+    }
+
+    fn from_base_with_mode_inner(
+        env: &separate::SeparationEnv<'_>,
+        bases: &[separate::BaseInequality],
+        base: &separate::BaseInequality,
+        mode: PremiseMode,
+        vlb_usage: VlbUsage,
+    ) -> BaseTransformOutcome {
         let mut integers: BTreeMap<column::Id, i128> = BTreeMap::new();
         let mut slacks = Vec::new();
         let mut row_premises = if mode == PremiseMode::Exact {
@@ -174,12 +394,19 @@ impl MirTransformed {
         };
         let mut col_premises = Vec::new();
         let mut upper = base.derivation.upper();
-        let mut validity =
-            separate::join_validity(base.validity, env.scope.validity, env.scope.lineage)?;
+        let Some(mut validity) =
+            separate::join_validity(base.validity, env.scope.validity, env.scope.lineage)
+        else {
+            return BaseTransformOutcome::Failed;
+        };
 
         for (col, coeff) in base.derivation.terms() {
-            let info = env.model.problem.columns().get(col)?;
-            let sides = env.relaxation.col_sides.get(col.slot())?;
+            let Some(info) = env.model.problem.columns().get(col) else {
+                return BaseTransformOutcome::Failed;
+            };
+            let Some(sides) = env.relaxation.col_sides.get(col.slot()) else {
+                return BaseTransformOutcome::Failed;
+            };
             let val = env.relaxation.point.get(col.slot()).copied().unwrap_or(0.0);
 
             let bound_room = match (sides.exact_lower(), sides.exact_upper()) {
@@ -279,8 +506,12 @@ impl MirTransformed {
                 if mode == PremiseMode::Exact
                     && !separate::is_global_binary_column(env.model.problem, vub.binary)
                 {
-                    let abs_coeff = coeff.checked_abs()?;
-                    let bin_weight = abs_coeff.checked_mul(vub.factor.abs())?;
+                    let Some(abs_coeff) = coeff.checked_abs() else {
+                        return BaseTransformOutcome::Failed;
+                    };
+                    let Some(bin_weight) = abs_coeff.checked_mul(vub.factor.abs()) else {
+                        return BaseTransformOutcome::Failed;
+                    };
                     separate::push_local_binary_premises(
                         env.model.problem,
                         vub.binary,
@@ -295,7 +526,10 @@ impl MirTransformed {
                     col_premises.extend(extra_cols);
                 }
                 let binary_entry = integers.entry(vub.binary).or_insert(0);
-                *binary_entry = binary_entry.checked_add(bin_delta)?;
+                let Some(sum_bin) = binary_entry.checked_add(bin_delta) else {
+                    return BaseTransformOutcome::Failed;
+                };
+                *binary_entry = sum_bin;
                 upper = next_upper;
                 if coeff > 0 {
                     slacks.push((-coeff, SlackOrigin::Vub { col, vub: *vub }));
@@ -303,20 +537,94 @@ impl MirTransformed {
                 continue;
             }
 
+            if vlb_usage == VlbUsage::Fallback
+                && info.integrality() == column::Integrality::Continuous
+                && let Some(resolved) = try_resolve_vlb(
+                    env,
+                    ContinuousTerm {
+                        col,
+                        coeff,
+                        val,
+                        bound_room,
+                    },
+                    mode,
+                    validity,
+                )
+            {
+                let Some(next_upper) = upper.checked_sub(resolved.off_delta) else {
+                    return BaseTransformOutcome::Failed;
+                };
+                if mode == PremiseMode::Exact
+                    && !separate::is_global_binary_column(env.model.problem, resolved.entry.binary)
+                {
+                    let Some(abs_coeff) = coeff.checked_abs() else {
+                        return BaseTransformOutcome::Failed;
+                    };
+                    let Some(bin_weight) = abs_coeff.checked_mul(resolved.entry.factor.abs())
+                    else {
+                        return BaseTransformOutcome::Failed;
+                    };
+                    separate::push_local_binary_premises(
+                        env.model.problem,
+                        resolved.entry.binary,
+                        resolved.entry.factor < 0,
+                        bin_weight,
+                        &mut col_premises,
+                    );
+                }
+                validity = resolved.validity;
+                if mode == PremiseMode::Exact {
+                    row_premises.extend(resolved.row_premises);
+                }
+                let binary_entry = integers.entry(resolved.entry.binary).or_insert(0);
+                let Some(sum_bin) = binary_entry.checked_add(resolved.bin_delta) else {
+                    return BaseTransformOutcome::Failed;
+                };
+                *binary_entry = sum_bin;
+                upper = next_upper;
+                if coeff < 0 {
+                    slacks.push((
+                        coeff,
+                        SlackOrigin::Vlb {
+                            col,
+                            vlb: resolved.entry,
+                        },
+                    ));
+                }
+                continue;
+            }
+
             match info.integrality() {
                 column::Integrality::Integer => {
                     let entry = integers.entry(col).or_insert(0);
-                    *entry = entry.checked_add(coeff)?;
+                    let Some(sum_int) = entry.checked_add(coeff) else {
+                        return BaseTransformOutcome::Failed;
+                    };
+                    *entry = sum_int;
                 }
                 column::Integrality::Continuous => {
                     let shift = match (sides.exact_lower(), sides.exact_upper()) {
                         (Some(lo), Some(hi)) => exact::Shift::nearer(lo, hi, val),
                         (Some(lo), None) => exact::Shift::Lower(lo),
                         (None, Some(hi)) => exact::Shift::Upper(hi),
-                        (None, None) => return None,
+                        (None, None) => {
+                            if vlb_usage == VlbUsage::Disabled
+                                && env
+                                    .vlbs()
+                                    .is_some_and(|vlbs| !vlbs.entries_of(col).is_empty())
+                            {
+                                return BaseTransformOutcome::NeedsVlbRescue;
+                            }
+                            return BaseTransformOutcome::Failed;
+                        }
                     };
-                    let (shifted, constant) = shift.apply(coeff)?;
-                    upper = upper.checked_sub(constant)?;
+                    let Some((shifted, constant)) = shift.apply(coeff) else {
+                        return BaseTransformOutcome::Failed;
+                    };
+                    let Some(next_upper) = upper.checked_sub(constant) else {
+                        return BaseTransformOutcome::Failed;
+                    };
+                    upper = next_upper;
                     if shifted < 0 {
                         slacks.push((shifted, SlackOrigin::Bound { col, shift }));
                     } else if shifted > 0 && mode == PremiseMode::Exact {
@@ -326,7 +634,7 @@ impl MirTransformed {
             }
         }
 
-        let int_vars: Vec<MirIntVar> = integers
+        let Some(int_vars) = integers
             .into_iter()
             .filter(|&(_, c)| c != 0)
             .map(|(col, coeff)| {
@@ -334,13 +642,25 @@ impl MirTransformed {
                 let val = env.relaxation.point.get(col.slot()).copied().unwrap_or(0.0);
                 MirIntVar::new(col, sides.exact_lower(), sides.exact_upper(), coeff, val)
             })
-            .collect::<Option<Vec<_>>>()?;
+            .collect::<Option<Vec<_>>>()
+        else {
+            return BaseTransformOutcome::Failed;
+        };
 
         if int_vars.is_empty() {
-            return None;
+            if vlb_usage == VlbUsage::Disabled
+                && env.vlbs().is_some_and(|vlbs| {
+                    base.derivation
+                        .terms()
+                        .any(|(c, _)| !vlbs.entries_of(c).is_empty())
+                })
+            {
+                return BaseTransformOutcome::NeedsVlbRescue;
+            }
+            return BaseTransformOutcome::Failed;
         }
 
-        Some(Self {
+        BaseTransformOutcome::Transformed(Self {
             integers: int_vars,
             slacks,
             row_premises,
@@ -552,6 +872,11 @@ impl MirSteering {
                     let y_val = point.get(vub.binary.slot()).copied().unwrap_or(0.0);
                     ((vub.factor as f64) * y_val + (vub.offset as f64) - x_val).max(0.0)
                 }
+                SlackOrigin::Vlb { col, vlb } => {
+                    let x_val = point.get(col.slot()).copied().unwrap_or(0.0);
+                    let y_val = point.get(vlb.binary.slot()).copied().unwrap_or(0.0);
+                    (x_val - ((vlb.factor as f64) * y_val + (vlb.offset as f64))).max(0.0)
+                }
             };
             sigma += (s_coeff.abs() as f64) * s_val;
             slack_norm_sq += (s_coeff as f64).powi(2);
@@ -666,6 +991,39 @@ impl MirSteering {
     }
 }
 
+fn process_base_row(
+    env: &separate::SeparationEnv<'_>,
+    bases: &[separate::BaseInequality],
+    base: &separate::BaseInequality,
+    work: &mut u64,
+    budget: u64,
+    cuts: &mut Vec<cut::Cut>,
+) {
+    let base_len = u64::try_from(base.derivation.len()).unwrap_or(0).max(1);
+    *work = work.saturating_add(base_len);
+    match MirTransformed::from_base_outcome(env, bases, base) {
+        BaseTransformOutcome::Transformed(transformed) => {
+            *work = work.saturating_add(base_len.saturating_mul(5));
+            if let Some(cut) = separate_transformed(env, bases, &transformed, work, budget) {
+                cuts.push(cut);
+            }
+        }
+        BaseTransformOutcome::NeedsVlbRescue => {
+            if *work >= budget {
+                return;
+            }
+            *work = work.saturating_add(base_len);
+            if let Some(transformed) = MirTransformed::from_base_with_vlb(env, bases, base) {
+                *work = work.saturating_add(base_len.saturating_mul(5));
+                if let Some(cut) = separate_transformed(env, bases, &transformed, work, budget) {
+                    cuts.push(cut);
+                }
+            }
+        }
+        BaseTransformOutcome::Failed => {}
+    }
+}
+
 /// Separates complemented mixed-integer rounding (c-MIR) cuts over single-row and aggregated bases.
 #[must_use]
 pub fn separate(
@@ -746,16 +1104,7 @@ pub fn separate(
         if work >= direct_budget {
             break;
         }
-        let base_len = u64::try_from(base.derivation.len()).unwrap_or(0).max(1);
-        work = work.saturating_add(base_len);
-        if let Some(transformed) = MirTransformed::from_base(env, bases, base) {
-            work = work.saturating_add(base_len.saturating_mul(5));
-            if let Some(cut) =
-                separate_transformed(env, bases, &transformed, &mut work, direct_budget)
-            {
-                cuts.push(cut);
-            }
-        }
+        process_base_row(env, bases, base, &mut work, direct_budget, &mut cuts);
         if work >= direct_budget {
             break;
         }
@@ -770,16 +1119,7 @@ pub fn separate(
             if work >= env.control.budget {
                 break;
             }
-            let base_len = u64::try_from(base.derivation.len()).unwrap_or(0).max(1);
-            work = work.saturating_add(base_len);
-            if let Some(transformed) = MirTransformed::from_base(env, bases, base) {
-                work = work.saturating_add(base_len.saturating_mul(5));
-                if let Some(cut) =
-                    separate_transformed(env, bases, &transformed, &mut work, env.control.budget)
-                {
-                    cuts.push(cut);
-                }
-            }
+            process_base_row(env, bases, base, &mut work, env.control.budget, &mut cuts);
         }
     }
 
@@ -1456,6 +1796,373 @@ mod tests {
                 + u64::try_from(steering.ints.len()).expect("rescue")
                 + 1;
             assert!(work > 0 && work <= unique_cnt * per_unique_max);
+        }
+    }
+
+    #[test]
+    fn mir_failure_gated_vlb_rescues_unbounded_continuous_and_preserves_primary_zero_drift() {
+        // Part 1: Unbounded continuous `x` with `coeff < 0` is discarded by primary
+        // `from_base_with_mode`, then rescued via `from_base_with_vlb` across scales and
+        // both uncomplemented (`factor > 0`) and complemented (`factor < 0`) VLBs.
+        for factor_mag in [3_i64, 5] {
+            for complemented in [false, true] {
+                let mut b = builder::Builder::new();
+                let y = b.add_binary().expect("y");
+                let x = b
+                    .add_column(
+                        column::Column::sided(
+                            column::Side::Free,
+                            column::Side::Free,
+                            column::Integrality::Continuous,
+                        )
+                        .expect("x"),
+                    )
+                    .expect("x_col");
+                let vlb_terms = if complemented {
+                    vec![(x, 1), (y, factor_mag)]
+                } else {
+                    vec![(x, 1), (y, -factor_mag)]
+                };
+                let vlb_rhs = if complemented { factor_mag + 2 } else { 2 };
+                b.add_linear_domain(
+                    vlb_terms,
+                    domain::Range::AtLeast(vlb_rhs),
+                    constraint::Origin::Model(constraint::Tag::new(0)),
+                )
+                .expect("vlb");
+                // Main row: `(factor_mag + 2)*y - x <= -1` (uncomplemented) or
+                // `-(factor_mag + 2)*y - x <= -(factor_mag + 3)` (complemented) so
+                // substituting `x` yields `2*y - s_vlb <= 1` (or `-2*y - s_vlb <= -1`).
+                let (main_y_coeff, main_rhs) = if complemented {
+                    (-(factor_mag + 2), -(factor_mag + 3))
+                } else {
+                    (factor_mag + 2, -1)
+                };
+                b.add_linear_domain(
+                    vec![(y, main_y_coeff), (x, -1)],
+                    domain::Range::AtMost(main_rhs),
+                    constraint::Origin::Model(constraint::Tag::new(1)),
+                )
+                .expect("main");
+                b.add_level(
+                    objective::Sense::Minimize,
+                    [(y, 1)],
+                    0_i64,
+                    objective::HoldRule::exact(),
+                )
+                .expect("obj");
+                let prob = b.build().expect("prob");
+                let st = structure::Structure::new();
+                let col_sides = exact::read_col_bound_sides(&prob);
+                let row_sides = exact::read_row_bound_sides(&prob);
+                let x_pt = 0.5_f64 * (factor_mag as f64) + 2.0_f64;
+                let point = [0.5_f64, x_pt];
+                let bases = separate::collect_base_inequalities(&prob, &row_sides, prob.validity());
+                let derived = separate::DerivedVubIndex::from_bases(
+                    &prob,
+                    &col_sides,
+                    prob.validity(),
+                    None,
+                    &bases,
+                );
+                let cfg = settings::CutSettings::default();
+                let env = separate::SeparationEnv::new(
+                    separate::ModelContext::new(&prob, &st),
+                    separate::RelaxationState::new(&col_sides, &row_sides, &point),
+                    separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
+                )
+                .with_control(separate::PassControl::new(cfg, 10_000, None))
+                .with_derived_vubs(&derived);
+
+                let main_base = bases
+                    .iter()
+                    .find(|base| {
+                        base.derivation
+                            .terms()
+                            .any(|(c, a)| c == y && a == i128::from(main_y_coeff))
+                    })
+                    .expect("main base");
+                assert!(
+                    super::MirTransformed::from_base_with_mode(
+                        &env,
+                        &bases,
+                        main_base,
+                        super::PremiseMode::Exact,
+                    )
+                    .is_none(),
+                    "primary from_base_with_mode must stay unchanged and return None"
+                );
+
+                let res = mir::separate(&env, &bases);
+                assert!(
+                    !res.cuts.is_empty(),
+                    "VLB rescue must separate cut for factor={factor_mag}, complemented={complemented}"
+                );
+                assert!(
+                    res.cuts.iter().any(|c| c.efficacy(&point) > 1e-4),
+                    "expected violated VLB-rescued MIR cut"
+                );
+                for y_val in [0_i128, 1] {
+                    let x_vlb = if complemented {
+                        i128::from(factor_mag) * (1 - y_val) + 2
+                    } else {
+                        i128::from(factor_mag) * y_val + 2
+                    };
+                    let x_main = i128::from(main_y_coeff) * y_val - i128::from(main_rhs);
+                    let x_min = x_vlb.max(x_main);
+                    for x_val in [x_min, x_min + 3] {
+                        let feas = [y_val, x_val];
+                        for c in &res.cuts {
+                            let lhs: i128 = c
+                                .terms()
+                                .iter()
+                                .filter_map(|&(col, a)| {
+                                    feas.get(col.slot()).map(|&v| i128::from(a) * v)
+                                })
+                                .sum();
+                            assert!(
+                                lhs <= i128::from(c.upper()),
+                                "VLB-rescued cut invalid at y={y_val}, x={x_val}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Part 2: Primary-transformed row with static bound keeps exact 0 DetClock/work drift
+        // even when a strictly tighter VLB exists.
+        let mut b = builder::Builder::new();
+        let y = b.add_binary().expect("y");
+        let x = b.add_continuous(0, 100).expect("x");
+        b.add_linear_domain(
+            vec![(x, 1), (y, -10)],
+            domain::Range::AtLeast(0),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .expect("vlb");
+        b.add_linear_domain(
+            vec![(y, 12), (x, -1)],
+            domain::Range::AtMost(1),
+            constraint::Origin::Model(constraint::Tag::new(1)),
+        )
+        .expect("main");
+        b.add_level(
+            objective::Sense::Minimize,
+            [(y, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj");
+        let prob = b.build().expect("prob");
+        let st = structure::Structure::new();
+        let col_sides = exact::read_col_bound_sides(&prob);
+        let row_sides = exact::read_row_bound_sides(&prob);
+        let point = [0.5_f64, 5.0_f64];
+        let bases = separate::collect_base_inequalities(&prob, &row_sides, prob.validity());
+        let with_vlbs =
+            separate::DerivedVubIndex::from_bases(&prob, &col_sides, prob.validity(), None, &bases);
+        let without_vlbs = separate::DerivedVubIndex::default();
+        let cfg = settings::CutSettings::default();
+        let base_env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &st),
+            separate::RelaxationState::new(&col_sides, &row_sides, &point),
+            separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
+        )
+        .with_control(separate::PassControl::new(cfg, 10_000, None));
+        let res_with = mir::separate(&base_env.with_derived_vubs(&with_vlbs), &bases);
+        let res_without = mir::separate(&base_env.with_derived_vubs(&without_vlbs), &bases);
+        assert_eq!(res_with.cuts, res_without.cuts);
+        assert_eq!(res_with.work, res_without.work);
+    }
+
+    #[test]
+    fn mir_vlb_skips_unproven_vlb_in_vipr_and_certifies_rescued_cut() {
+        // 1. Unproven VLB entry in `vlb_table` (lacking `vlb_premises`) must be skipped in
+        // `CertifiedMode::Vipr` while still admitted in `CertifiedMode::Off`.
+        let mut b = builder::Builder::new();
+        let y = b.add_binary().expect("y");
+        let x = b
+            .add_column(
+                column::Column::sided(
+                    column::Side::Free,
+                    column::Side::Free,
+                    column::Integrality::Continuous,
+                )
+                .expect("x"),
+            )
+            .expect("x_col");
+        b.add_linear_domain(
+            vec![(y, 5), (x, -1)],
+            domain::Range::AtMost(-1),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .expect("main");
+        b.add_level(
+            objective::Sense::Minimize,
+            [(y, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj");
+        let prob = b.build().expect("prob");
+        let st = structure::Structure::new();
+        let col_sides = exact::read_col_bound_sides(&prob);
+        let row_sides = exact::read_row_bound_sides(&prob);
+        let point = [0.5_f64, 3.5_f64];
+        let bases = separate::collect_base_inequalities(&prob, &row_sides, prob.validity());
+        let mut derived = separate::DerivedVubIndex::default();
+        derived.vlb_table.insert(structure::VubEntry {
+            variable: x,
+            binary: y,
+            factor: 3,
+            offset: 2,
+            validity: prob.validity(),
+        });
+        let cfg = settings::CutSettings::default();
+        let env_vipr = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &st),
+            separate::RelaxationState::new(&col_sides, &row_sides, &point),
+            separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
+        )
+        .with_control(separate::PassControl::new(cfg, 10_000, None))
+        .with_derived_vubs(&derived)
+        .with_certified(crate::policy::CertifiedMode::Vipr);
+
+        let res_vipr = mir::separate(&env_vipr, &bases);
+        assert!(
+            res_vipr.cuts.is_empty(),
+            "CertifiedMode::Vipr must reject VLB without row premise"
+        );
+        let res_off = mir::separate(
+            &env_vipr.with_certified(crate::policy::CertifiedMode::Off),
+            &bases,
+        );
+        assert!(
+            !res_off.cuts.is_empty(),
+            "CertifiedMode::Off admits VLB without row premise"
+        );
+
+        // 2. Backed VLB-rescued row in `CertifiedMode::Vipr` passes `ProofDag` and VIPR checker.
+        #[cfg(feature = "vipr")]
+        {
+            use milp_format::vipr as format_vipr;
+
+            use crate::cert::{self, basis as cert_basis, dag, leaf as cert_leaf};
+            use crate::policy;
+
+            for complemented in [false, true] {
+                let mut vb = builder::Builder::new();
+                let vy = vb.add_binary().expect("vy");
+                let vz = vb.add_integer(0, 10).expect("vz");
+                let vx = vb
+                    .add_column(
+                        column::Column::sided(
+                            column::Side::Free,
+                            column::Side::Free,
+                            column::Integrality::Continuous,
+                        )
+                        .expect("vx"),
+                    )
+                    .expect("vx_col");
+                let vlb_terms = if complemented {
+                    vec![(vx, 1), (vy, 2)]
+                } else {
+                    vec![(vx, 1), (vy, -2)]
+                };
+                let vlb_rhs = if complemented { 2 } else { 0 };
+                vb.add_linear_domain(
+                    vlb_terms,
+                    domain::Range::AtLeast(vlb_rhs),
+                    constraint::Origin::Model(constraint::Tag::new(0)),
+                )
+                .expect("vlb");
+                vb.add_linear_domain(
+                    vec![(vz, 2), (vx, 1)],
+                    domain::Range::AtMost(3),
+                    constraint::Origin::Model(constraint::Tag::new(1)),
+                )
+                .expect("main");
+                let lvl = vb
+                    .add_level(
+                        objective::Sense::Maximize,
+                        if complemented {
+                            vec![(vz, 1), (vy, -1)]
+                        } else {
+                            vec![(vz, 1), (vy, 1)]
+                        },
+                        0_i64,
+                        objective::HoldRule::exact(),
+                    )
+                    .expect("obj");
+                let vprob = vb.build().expect("vprob");
+                let vst = structure::Structure::new();
+                let vcs = exact::read_col_bound_sides(&vprob);
+                let vrs = exact::read_row_bound_sides(&vprob);
+                let vpt = [0.5_f64, 1.0_f64, 1.0_f64];
+                let vbases = separate::collect_base_inequalities(&vprob, &vrs, vprob.validity());
+                let vderived = separate::DerivedVubIndex::from_bases(
+                    &vprob,
+                    &vcs,
+                    vprob.validity(),
+                    None,
+                    &vbases,
+                );
+                let venv = separate::SeparationEnv::new(
+                    separate::ModelContext::new(&vprob, &vst),
+                    separate::RelaxationState::new(&vcs, &vrs, &vpt),
+                    separate::SeparationScope::root(vprob.validity(), lvl),
+                )
+                .with_control(separate::PassControl::new(cfg, 10_000, None))
+                .with_derived_vubs(&vderived)
+                .with_certified(policy::CertifiedMode::Vipr);
+
+                let vres = mir::separate(&venv, &vbases);
+                assert!(
+                    !vres.cuts.is_empty(),
+                    "expected VIPR-certified VLB-rescued MIR cut (complemented={complemented})"
+                );
+
+                let mut proof_dag = dag::ProofDag::from_problem(&vprob, lvl).expect("proof dag");
+                let active = cert_basis::NodeActiveBounds::from_dag(&proof_dag);
+                for c in &vres.cuts {
+                    proof_dag
+                        .record_cut(c, &active, dag::StepScope::Global)
+                        .unwrap_or_else(|e| {
+                            panic!("ProofDag must certify VLB-rescued MIR cut {c:?}: {e:?}")
+                        });
+                }
+
+                let mip_pol = policy::MipPolicy::default();
+                let lp_pol = policy::LpBridgePolicy::default();
+                let mut recorder =
+                    cert::ViprRecorder::new(&vprob, lvl, &mip_pol, 1 << 20).expect("recorder");
+                let r_id = cert::root_node_id();
+                let snap = recorder
+                    .snapshot_for_nodes(&[(clock::WorkerId::new(0), Some(r_id))])
+                    .expect("snap");
+                let mut frag = snap.start_builder(clock::WorkerId::new(0), Some(r_id));
+                for c in &vres.cuts {
+                    let _ = frag.record_cut(r_id, c).expect("record_cut");
+                }
+                let mut det =
+                    clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+                let claim = cert_leaf::derive_exact_leaf_with_hint_into_fragment(
+                    &mut frag, &vprob, r_id, lvl, &lp_pol, None, &mut det,
+                )
+                .expect("derive leaf");
+                frag.set_leaf_claim(r_id, claim).expect("leaf claim");
+                recorder
+                    .stitch_fragments(vec![frag.finish()])
+                    .expect("stitch");
+                let emitted = recorder.finish_and_emit(None, None, None).expect("emit");
+                let text = String::from_utf8(emitted.bytes).expect("utf8");
+                assert_eq!(
+                    format_vipr::checker::Checker::new(&text).check(),
+                    format_vipr::checker::Verdict::Accepted,
+                    "VIPR checker rejected VLB-rescued MIR cut proof:\n{text}"
+                );
+            }
         }
     }
 }

@@ -15,6 +15,7 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Changed
 
+- **Failure-gated VLB substitution rescue in c-MIR separation (`milp-mip`):** When primary `MirTransformed::from_base_with_mode` fails on an unbounded continuous column or pure-continuous row with available `env.vlbs()` entries, retry with VLB substitution (`x = vlb.factor * y + vlb.offset + s_vlb`), handling `SlackOrigin::Vlb` restoration, steering, and `derived_vlb_premise` validation for `CertifiedMode::Vipr` while preserving zero `DetClock` drift on rows already transformed by the primary path.
 - **Static pairwise binary lexicographic cuts for non-orbitope symmetric component factors (`milp-mip`):** Extracted canonical `y_{follower} - y_{leader} <= 0` ordering pairs from single-binary-orbit non-orbitope `S_2`/`S_k` components (preserving continuous shadows and avoiding double-breaking in dynamic orbital fixing), emitting sticky global LP cuts and 2-literal clauses at `FirstBranch` while skipping under `CertifiedMode::Vipr`.
 - **Degree-2 conservation-chain telescoping into knapsack and MIR bases (`milp-mip`):**
   - Added budgeted `cuts::mir_aggr::collect_conservation_chain_bases` with cycle guards, exact `i128` cancellation, finite-bound endpoint `ColumnPremise` substitution, and lazy zero-objective filtering for implied-integer linking columns, cached across rounds via `cuts::scheduler::ConservationPresence` and fed to `Knapsack`, `Mir`, and `StrongCg` in `cuts::round`.
