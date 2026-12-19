@@ -67,9 +67,12 @@ fn check_dual_sub_eligibility(
 
     let mut ops = 0_u64;
     let col_steering = model.column_steering().values();
-    for s in col_steering {
+    let sides = state.partition().side_slice();
+    for (slot, s) in col_steering.iter().enumerate() {
         ops = ops.saturating_add(1);
-        if s.any() {
+        let is_free = s.lower.is_steering() && s.upper.is_steering();
+        let side = sides.get(slot).copied().unwrap_or(1);
+        if is_free || (side > 0 && s.lower.is_steering()) || (side < 0 && s.upper.is_steering()) {
             return (false, ops);
         }
     }
@@ -211,6 +214,8 @@ pub(crate) struct DualSub {
     sub_session: Option<Box<session::Session>>,
     cum_pivots: u64,
     cum_flips: u64,
+    primal_pivots: u64,
+    has_feasible_primal_basis: bool,
 }
 
 impl std::fmt::Debug for DualSub {
@@ -230,6 +235,8 @@ impl PartialEq for DualSub {
             && self.parent_statuses == other.parent_statuses
             && self.cum_pivots == other.cum_pivots
             && self.cum_flips == other.cum_flips
+            && self.primal_pivots == other.primal_pivots
+            && self.has_feasible_primal_basis == other.has_feasible_primal_basis
     }
 }
 
@@ -244,6 +251,8 @@ impl Clone for DualSub {
             sub_session: None,
             cum_pivots: self.cum_pivots,
             cum_flips: self.cum_flips,
+            primal_pivots: self.primal_pivots,
+            has_feasible_primal_basis: self.has_feasible_primal_basis,
         }
     }
 }
@@ -283,6 +292,8 @@ impl DualSub {
             sub_session: None,
             cum_pivots: 0,
             cum_flips: 0,
+            primal_pivots: 0,
+            has_feasible_primal_basis: false,
         };
         if !ds.rebuild_submodel(model, state, working_set, clock)? {
             return Ok(None);
@@ -352,6 +363,9 @@ impl DualSub {
         }
         if ops > 0 {
             clock.record(clock::CounterFamily::Scan, ops);
+        }
+        if self.has_feasible_primal_basis {
+            self.policy.method = policy::Method::Primal;
         }
         self.rebuild_submodel(model, state, working_set, clock)
     }
@@ -509,11 +523,19 @@ impl DualSub {
         self.cum_pivots = self.cum_pivots.saturating_add(d_piv);
         self.cum_flips = self.cum_flips.saturating_add(d_flips);
 
+        let primal_bail = if self.policy.method == policy::Method::Primal {
+            self.primal_pivots = self.primal_pivots.saturating_add(d_piv);
+            let primal_cap = u64::from(rows).saturating_mul(2).max(512);
+            after.search.deferred_perturbations > 0 || self.primal_pivots > primal_cap
+        } else {
+            false
+        };
         let flip_cap = u64::from(rows)
             .saturating_mul(4)
             .max(self.cum_pivots.saturating_mul(3))
             .max(512);
-        if self.cum_flips > flip_cap {
+        if (self.policy.method == policy::Method::Dual && self.cum_flips > flip_cap) || primal_bail
+        {
             self.sub_session = None;
             return Ok(DualSubOutcome::BailOut);
         }
@@ -527,6 +549,7 @@ impl DualSub {
             }),
             3_u8 => {
                 self.capture_sub_solution(parent_model, parent_scaling, parent_state, clock)?;
+                self.has_feasible_primal_basis = true;
                 self.sub_session = None;
                 Ok(DualSubOutcome::SubOptimal)
             }

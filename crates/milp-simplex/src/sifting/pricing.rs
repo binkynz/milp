@@ -202,7 +202,8 @@ impl OuterPriceCursor {
 
                 if viol > tol {
                     let norm = working_set.norm_of(var).max(1.0);
-                    let steepness = viol / norm;
+                    let col_scale = (col_rows.len().max(1) as f64).sqrt();
+                    let steepness = viol / (norm * col_scale);
                     if steepness.is_finite() {
                         let cand = PricedCandidate {
                             steepness,

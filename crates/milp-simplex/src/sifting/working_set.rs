@@ -261,11 +261,15 @@ impl WorkingSet {
             let cost = *costs.get(col as usize).ok_or(missing)?;
             let x = *primals.get(col as usize).ok_or(missing)?;
             let norm = self.norm_of(var).max(1.0);
+            let (col_rows, col_vals) = by_col.line_slices(col).ok_or(missing)?;
+            ops = ops.saturating_add(col_rows.len() as u64);
+            let col_scale = (col_rows.len().max(1) as f64).sqrt();
+            let denom = norm * col_scale;
             let is_free = domain.is_free_interior(var, x);
             let desire = if is_free {
-                cost.abs() / norm
+                cost.abs() / denom
             } else {
-                -f64::from(side) * cost / norm
+                -f64::from(side) * cost / denom
             };
             if !desire.is_finite() {
                 continue;
@@ -283,11 +287,9 @@ impl WorkingSet {
                 }
             }
 
-            let (col_rows, col_vals) = by_col.line_slices(col).ok_or(missing)?;
-            ops = ops.saturating_add(col_rows.len() as u64);
-            let row_cost = cost / norm;
+            let row_cost = cost / denom;
             let prefer = if is_free {
-                -cost.abs() / norm
+                -cost.abs() / denom
             } else {
                 row_cost
             };

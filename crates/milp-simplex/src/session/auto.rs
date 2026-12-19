@@ -165,8 +165,8 @@ impl ColdSiftShape {
         let est_work_direct = (piv_dir * (self.lu_op + self.price_dir)) / self.s_scan;
 
         let sift_d0_pen = 1.0 / dual_easy;
-        // Any steered/free structural column disqualifies `DualSub`, forcing `PrimalSub`, whose
-        // Phase-I basis-fill cost and higher break-even bar scale smoothly with `p_frac`.
+        // Any steered/free structural column forces the Phase-I basis-fill cost scaling with
+        // `p_frac`, while two-sided boxed models only pay `dual_viol_weight`.
         let primal_mode_weight = if any_col_steered {
             1.0
         } else {

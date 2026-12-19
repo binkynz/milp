@@ -24,6 +24,7 @@ pub(crate) struct Perturbation {
 impl Perturbation {
     const LARGE_COST: f64 = 100.0;
     const RAISE: f64 = 10.0;
+    const MAX_RAISES: u8 = 3;
     // The entries perturbing one variable writes: its perturbation, its working cost, its
     // listing among the altered costs and its reduced cost.
     const PERTURBED_ENTRIES: u64 = 4;
@@ -34,7 +35,7 @@ impl Perturbation {
             rule,
             mode: Mode::Stopped,
             multiplier: 1.0,
-            raise: Raise::None,
+            raise: Raise::INITIAL,
         }
     }
 
@@ -151,7 +152,7 @@ impl Perturbation {
             }
             Mode::Active => {
                 self.multiplier *= Perturbation::RAISE;
-                self.raise = Raise::Spent;
+                self.raise = self.raise.advance();
                 Ok(Response::Raised(self.apply(state, scaling, tolerances)?))
             }
         }
@@ -249,16 +250,19 @@ impl From<policy::Perturbation> for Mode {
     }
 }
 
-// Whether this solve has raised its spread after a stall, which it does once at most.
+// Bounded ladder of tenfold spread raises after repeated dual degeneracy stalls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Raise {
-    None,
-    Spent,
-}
+struct Raise(u8);
 
 impl Raise {
+    const INITIAL: Raise = Raise(0);
+
     fn spent(self) -> bool {
-        self == Raise::Spent
+        self.0 >= Perturbation::MAX_RAISES
+    }
+
+    fn advance(self) -> Raise {
+        Raise(self.0.saturating_add(1).min(Perturbation::MAX_RAISES))
     }
 }
 
@@ -277,7 +281,7 @@ mod tests {
         perturbation
     }
 
-    // A solve raises its spread once and never again.
+    // A solve raises its spread at most `MAX_RAISES` times and then stops raising.
     #[test]
     fn the_default_rule_raises_once() {
         let (mut state, scaling) = core::covering();
@@ -288,11 +292,13 @@ mod tests {
             perturbation.stall(spread),
             perturbation::Stall::Steps(spread.stall_pivots)
         );
-        let first = perturbation.respond(&mut state, &scaling, spread).unwrap();
-        let second = perturbation.respond(&mut state, &scaling, spread).unwrap();
+        for _ in 0..perturbation::Perturbation::MAX_RAISES {
+            let raised = perturbation.respond(&mut state, &scaling, spread).unwrap();
+            assert!(matches!(raised, perturbation::Response::Raised(_)));
+        }
+        let exhausted = perturbation.respond(&mut state, &scaling, spread).unwrap();
 
-        assert!(matches!(first, perturbation::Response::Raised(_)));
-        assert_eq!(second, perturbation::Response::Unchanged);
+        assert_eq!(exhausted, perturbation::Response::Unchanged);
         assert_eq!(perturbation.stall(spread), perturbation::Stall::Never);
     }
 
@@ -342,9 +348,21 @@ mod tests {
         // The spread reads 3 structurals and writes 4 entries for each of the 3 it perturbs.
         assert_eq!(counters.search.perturbation_raises, 1);
         assert_eq!(counters.touched.passes.recomputed, 3 + 3 * 4 + 4);
+        for _ in 1..perturbation::Perturbation::MAX_RAISES {
+            for _ in 0..limit {
+                assert_eq!(watch(&mut counters, 0.0), None);
+            }
+        }
+        let after_max = counters;
         assert_eq!(watch(&mut counters, 0.0), None);
-        assert_eq!(counters.search.perturbation_raises, 1);
-        assert_eq!(counters.touched.passes.recomputed, 3 + 3 * 4 + 4);
+        assert_eq!(
+            counters.search.perturbation_raises,
+            u64::from(perturbation::Perturbation::MAX_RAISES)
+        );
+        assert_eq!(
+            counters.touched.passes.recomputed,
+            after_max.touched.passes.recomputed
+        );
         assert_eq!(
             perturbation.stall(tolerances.perturbation),
             perturbation::Stall::Never
@@ -399,12 +417,21 @@ mod tests {
             per_pivot_reads + 3 + 3 * 4 + 4
         );
 
-        // Once raised, further pivots neither raise again nor read the working objective.
+        // Exhaust remaining raises, after which further pivots neither raise nor read objective.
+        for _ in 1..perturbation::Perturbation::MAX_RAISES {
+            for _ in 0..limit {
+                assert_eq!(watch(&mut counters), None);
+            }
+        }
+        let after_max = counters;
         assert_eq!(watch(&mut counters), None);
-        assert_eq!(counters.search.perturbation_raises, 1);
+        assert_eq!(
+            counters.search.perturbation_raises,
+            u64::from(perturbation::Perturbation::MAX_RAISES)
+        );
         assert_eq!(
             counters.touched.passes.recomputed,
-            per_pivot_reads + 3 + 3 * 4 + 4
+            after_max.touched.passes.recomputed
         );
         assert_eq!(
             objective.stall(tolerances.perturbation),
