@@ -481,9 +481,9 @@ impl RuleAdapter {
                     local_boxes: artifacts.local_boxes,
                     defer_completion: artifacts.defer_completion,
                     active_slot: artifacts.active_slot,
+                    pre_lp_seed: artifacts.pre_lp_seed,
                 };
-                let outcome = if input.stage == heur::ExecutionStage::PreLp
-                    && input.relaxation.is_none()
+                let outcome = if input.relaxation.is_none()
                     && let Some(seed) = artifacts.pre_lp_seed
                 {
                     walk_sat::run_walk_sat_from_seed_in_suite(
@@ -557,6 +557,7 @@ impl RuleAdapter {
                         local_boxes: artifacts.local_boxes,
                         defer_completion: artifacts.defer_completion,
                         active_slot: artifacts.active_slot,
+                        pre_lp_seed: None,
                     },
                     cancel,
                     frame.clock_mut(),

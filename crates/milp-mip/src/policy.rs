@@ -1563,10 +1563,10 @@ pub struct BeforeLpGatePolicy {
     /// work units).
     ///
     /// When the unscaled early stages (root propagation, box repair, fix-and-propagate, and
-    /// constructive search) exceed `60%` of this ceiling, `BeforeLpGate::decide` scales the
-    /// early stages proportionally to fit within that `60%` share while capping root
+    /// constructive search) exceed `75%` of this ceiling, `BeforeLpGate::decide` scales the
+    /// early stages proportionally to fit within that `75%` share while capping root
     /// propagation at `1/8` of the early share, and `BeforeLpGate::execute` reserves the
-    /// remaining `40%` floor for `WalkRepair` (while letting unused early slack flow forward
+    /// remaining `25%` floor for `WalkRepair` (while letting unused early slack flow forward
     /// to `WalkRepair`). Total pre-LP spend never exceeds this ceiling so large-nonzero models
     /// retain ample root LP budget.
     pub total_work_cap: DetBudget,
@@ -1748,10 +1748,10 @@ pub struct RootRolePolicy {
 impl Default for RootRolePolicy {
     fn default() -> Self {
         Self {
-            constructive: RootRoleShare::new(120, 320, 320),
-            jump: RootRoleShare::new(160, 1_536, 512),
+            constructive: RootRoleShare::new(220, 320, 320),
+            jump: RootRoleShare::new(400, 16_384, 512),
             dive_fractional: RootRoleShare::new(180, 768, 768),
-            pump: RootRoleShare::new(240, 3_072, 512),
+            pump: RootRoleShare::new(180, 3_072, 512),
             lns_weight_per_mille: PerMille::const_clamped(120),
             dive_secondary: RootRoleShare::new(60, 384, 384),
             crossover_weight_per_mille: PerMille::const_clamped(50),

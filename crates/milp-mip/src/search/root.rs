@@ -389,107 +389,122 @@ pub(crate) fn run_root_stage(
                     )
                 }
                 par_or_fresh => {
-                    let (before_lp_fixings, resumed_lowered, resumed_basis, resumed_lb, prior_heur) =
-                        match par_or_fresh {
-                            Some(RootResumePoint::ParRoot {
-                                before_lp_fixings,
-                                lowered,
-                                root_basis,
-                                root_lb,
-                                root_heur_spent: prior_heur,
-                            }) => (before_lp_fixings, lowered, root_basis, root_lb, prior_heur),
-                            _ => {
-                                let mut blf: Vec<(problem::column::Id, bool, i64)> = Vec::new();
-                                let mut blf_heur_spent = 0_u64;
-                                // Stage 1: BeforeLpGate (implied-fixing propagation + staged
-                                // no-incumbent primal pipeline, skipped when an incumbent exists).
-                                let gate_decision = before_lp::BeforeLpGate::decide(
-                                    &mip_policy.search.before_lp_gate,
-                                    &mip_policy.heur,
-                                    km,
-                                    best_incumbent.is_some(),
-                                    usize::from(execution.workers().get()),
-                                );
-                                if !matches!(gate_decision, before_lp::GateDecision::Skip) {
-                                    observer.on_event(&search::SearchEvent::StageEntered {
-                                        stage: search::DriverStage::BeforeLpGate,
-                                        level: active_level,
-                                    });
-                                    let gate_out = before_lp::BeforeLpGate::execute(
-                                        before_lp::BeforeLpExecRequest {
-                                            ctx,
-                                            mip_policy,
-                                            execution,
-                                            decision: gate_decision,
-                                            exact_held: req_in.exact_held,
-                                            outer_cap_sub_ticks: req_in
-                                                .pre_lp_cap
-                                                .map(|cap| cap.sub_ticks().max(1)),
-                                            cancel,
-                                        },
-                                        global_clock,
-                                    )?;
-                                    blf_heur_spent = blf_heur_spent
-                                        .saturating_add(delta_root_heur_spent(&gate_out.delta));
-                                    global_metrics.merge_delta(&gate_out.delta);
-                                    heur_scheduler.merge_delta(&gate_out.heur_delta);
-                                    heur_delta.merge(&gate_out.heur_delta);
-                                    blf = gate_out.implied_fixings;
-                                    if gate_out.proved_infeasible {
-                                        return Ok(RootStageOutcome::Infeasible);
-                                    }
-                                    if let Some(inc) = gate_out.best_candidate
-                                        && matches!(
-                                            search::check_budget(mip_policy, global_clock, cancel),
-                                            clock::CheckOutcome::Continue
-                                        )
-                                    {
-                                        record_verified_incumbent(
-                                            &mut verified_incumbents,
-                                            inc.clone(),
-                                        );
-                                        if is_better_incumbent(ctx, &inc, best_incumbent.as_ref()) {
-                                            observer.on_event(
-                                                &search::SearchEvent::IncumbentAccepted {
-                                                    level: active_level,
-                                                    objective: inc.point.objective.clone(),
-                                                    source: inc.point.source,
-                                                    cumulative_sub_ticks: global_clock
-                                                        .cumulative_sub_ticks(),
-                                                },
-                                            );
-                                            search::adopt_incumbent(&mut best_incumbent, inc);
-                                        }
-                                    }
+                    let (
+                        before_lp_fixings,
+                        resumed_lowered,
+                        resumed_basis,
+                        resumed_lb,
+                        prior_heur,
+                        pre_lp_seed,
+                    ) = match par_or_fresh {
+                        Some(RootResumePoint::ParRoot {
+                            before_lp_fixings,
+                            lowered,
+                            root_basis,
+                            root_lb,
+                            root_heur_spent: prior_heur,
+                        }) => (
+                            before_lp_fixings,
+                            lowered,
+                            root_basis,
+                            root_lb,
+                            prior_heur,
+                            None,
+                        ),
+                        _ => {
+                            let mut blf: Vec<(problem::column::Id, bool, i64)> = Vec::new();
+                            let mut blf_heur_spent = 0_u64;
+                            let mut blf_seed: Option<Vec<i64>> = None;
+                            // Stage 1: BeforeLpGate (implied-fixing propagation + staged
+                            // no-incumbent primal pipeline, skipped when an incumbent exists).
+                            let gate_decision = before_lp::BeforeLpGate::decide(
+                                &mip_policy.search.before_lp_gate,
+                                &mip_policy.heur,
+                                km,
+                                best_incumbent.is_some(),
+                                usize::from(execution.workers().get()),
+                            );
+                            if !matches!(gate_decision, before_lp::GateDecision::Skip) {
+                                observer.on_event(&search::SearchEvent::StageEntered {
+                                    stage: search::DriverStage::BeforeLpGate,
+                                    level: active_level,
+                                });
+                                let gate_out = before_lp::BeforeLpGate::execute(
+                                    before_lp::BeforeLpExecRequest {
+                                        ctx,
+                                        mip_policy,
+                                        execution,
+                                        decision: gate_decision,
+                                        exact_held: req_in.exact_held,
+                                        outer_cap_sub_ticks: req_in
+                                            .pre_lp_cap
+                                            .map(|cap| cap.sub_ticks().max(1)),
+                                        cancel,
+                                    },
+                                    global_clock,
+                                )?;
+                                blf_heur_spent = blf_heur_spent
+                                    .saturating_add(delta_root_heur_spent(&gate_out.delta));
+                                global_metrics.merge_delta(&gate_out.delta);
+                                heur_scheduler.merge_delta(&gate_out.heur_delta);
+                                heur_delta.merge(&gate_out.heur_delta);
+                                blf = gate_out.implied_fixings;
+                                blf_seed = gate_out.pre_lp_seed;
+                                if gate_out.proved_infeasible {
+                                    return Ok(RootStageOutcome::Infeasible);
                                 }
-
-                                if let clock::CheckOutcome::Stop(reason) =
-                                    search::check_budget(mip_policy, global_clock, cancel)
+                                if let Some(inc) = gate_out.best_candidate
+                                    && matches!(
+                                        search::check_budget(mip_policy, global_clock, cancel),
+                                        clock::CheckOutcome::Continue
+                                    )
                                 {
-                                    let suspended = Some(Box::new(SuspendedRootStage {
-                                        point: RootResumePoint::ParRoot {
-                                            before_lp_fixings: blf,
-                                            lowered: None,
-                                            root_basis: None,
-                                            root_lb: None,
-                                            root_heur_spent: blf_heur_spent,
-                                        },
-                                        incumbent: best_incumbent.clone(),
-                                        completion: std::mem::take(&mut resumed_completion),
-                                        candidate_ray: candidate_ray.clone(),
-                                    }));
-                                    return Ok(RootStageOutcome::Stopped {
-                                        reason,
-                                        best_dual_bound: None,
-                                        incumbent: best_incumbent,
-                                        root_reduced_costs: None,
-                                        suspended,
-                                        candidate_ray,
-                                    });
+                                    record_verified_incumbent(
+                                        &mut verified_incumbents,
+                                        inc.clone(),
+                                    );
+                                    if is_better_incumbent(ctx, &inc, best_incumbent.as_ref()) {
+                                        observer.on_event(
+                                            &search::SearchEvent::IncumbentAccepted {
+                                                level: active_level,
+                                                objective: inc.point.objective.clone(),
+                                                source: inc.point.source,
+                                                cumulative_sub_ticks: global_clock
+                                                    .cumulative_sub_ticks(),
+                                            },
+                                        );
+                                        search::adopt_incumbent(&mut best_incumbent, inc);
+                                    }
                                 }
-                                (blf, None, None, None, blf_heur_spent)
                             }
-                        };
+
+                            if let clock::CheckOutcome::Stop(reason) =
+                                search::check_budget(mip_policy, global_clock, cancel)
+                            {
+                                let suspended = Some(Box::new(SuspendedRootStage {
+                                    point: RootResumePoint::ParRoot {
+                                        before_lp_fixings: blf,
+                                        lowered: None,
+                                        root_basis: None,
+                                        root_lb: None,
+                                        root_heur_spent: blf_heur_spent,
+                                    },
+                                    incumbent: best_incumbent.clone(),
+                                    completion: std::mem::take(&mut resumed_completion),
+                                    candidate_ray: candidate_ray.clone(),
+                                }));
+                                return Ok(RootStageOutcome::Stopped {
+                                    reason,
+                                    best_dual_bound: None,
+                                    incumbent: best_incumbent,
+                                    root_reduced_costs: None,
+                                    suspended,
+                                    candidate_ray,
+                                });
+                            }
+                            (blf, None, None, None, blf_heur_spent, blf_seed)
+                        }
+                    };
                     root_heur_spent = root_heur_spent.saturating_add(prior_heur);
 
                     // Stage 2: Build Root LP session + run ParRoot portfolio.
@@ -519,7 +534,7 @@ pub(crate) fn run_root_stage(
                         let _ = primary_lp.load_basis_or_adapt(bas);
                     }
 
-                    let par_out = par_root::run_par_root(
+                    let par_out = par_root::run_par_root_with_pre_lp_seed(
                         par_root::ParRootRequest {
                             ctx,
                             mip_policy,
@@ -540,6 +555,7 @@ pub(crate) fn run_root_stage(
                             heur_delta,
                             observer: &mut *observer,
                         },
+                        pre_lp_seed.as_deref(),
                     )?;
 
                     let clk_delta = main_clk.take_delta();
@@ -881,11 +897,29 @@ pub(crate) fn run_root_stage(
                         }
                     }
 
+                    if req_in.cut_schedule != RootCutSchedule::DeferToNextSlice
+                        && !has_frac_lazy
+                        && let (Some(lb), Some(inc)) = (&root_lb, &best_incumbent)
+                        && *lb >= inc.point.objective
+                    {
+                        return Ok(RootStageOutcome::Optimal {
+                            dual_bound: inc.point.objective.clone(),
+                            incumbent: inc.clone(),
+                            root_reduced_costs: build_safe_reduced_cost_table(
+                                ctx,
+                                root_rc_raw.as_ref(),
+                                fixings,
+                                &before_lp_fixings,
+                            ),
+                        });
+                    }
+
                     let mut suite_driver =
                         suite::HeurSuite::new_boxed(mip_policy.heur, mip_policy.lp_bridge);
                     suite_driver.set_shared_model(Some(Arc::clone(&ctx.problems.kernel_model)));
                     suite_driver.set_lowered_model(Some(Arc::clone(&lowered)));
                     suite_driver.set_warm_basis(root_basis.clone());
+                    suite_driver.set_pre_lp_seed(pre_lp_seed);
                     suite_driver
                         .set_root_point(lp_primals.clone().or_else(|| steering_primals.clone()));
                     if let Some(ref inc) = best_incumbent
@@ -1457,13 +1491,13 @@ pub(crate) fn run_root_stage(
                         .phase_sub_ticks(metrics::Phase::RootLp)
                         .max(budgets.w_ref),
                 );
-                let scaled_min_floor =
-                    ((budgets.min_stage_floor as f64) * (gap_scale / 0.20).min(1.0)).round() as u64;
-                let raw_phase_cap = (((budgets.base_phase_cap as f64) * gap_scale).round() as u64)
-                    .max(scaled_min_floor);
-                let unclipped_phase_cap = raw_phase_cap.saturating_sub(root_heur_spent);
-                let phase_cap =
-                    remaining_root_cap.map_or(unclipped_phase_cap, |c| unclipped_phase_cap.min(c));
+                let phase_cap = effective_stage4_phase_cap(
+                    &budgets,
+                    gap_scale,
+                    best_incumbent.is_some(),
+                    root_heur_spent,
+                    remaining_root_cap,
+                );
                 // Completion work shares half of the phase, bounded by `lp_comp_cap` so giant root
                 // LPs cannot let completion LP solves starve tree search or node-1 dual bounds.
                 let max_stage4_comp = stage4_completion_cap_sub(phase_cap, lp_comp_cap);
@@ -1644,16 +1678,13 @@ pub(crate) fn run_root_stage(
                         let post_p0_scale = smooth_gap_scale_from_ratio(post_p0_gap);
                         let post_p0_budgets =
                             compute_stage4_budgets(root_lp_ref, remaining_root_cap);
-                        let post_p0_floor = ((post_p0_budgets.min_stage_floor as f64)
-                            * (post_p0_scale / 0.20).min(1.0))
-                        .round() as u64;
-                        let post_p0_raw_cap = (((post_p0_budgets.base_phase_cap as f64)
-                            * post_p0_scale)
-                            .round() as u64)
-                            .max(post_p0_floor)
-                            .saturating_sub(root_heur_spent);
-                        let post_p0_phase_cap =
-                            remaining_root_cap.map_or(post_p0_raw_cap, |c| post_p0_raw_cap.min(c));
+                        let post_p0_phase_cap = effective_stage4_phase_cap(
+                            &post_p0_budgets,
+                            post_p0_scale,
+                            best_incumbent.is_some(),
+                            root_heur_spent,
+                            remaining_root_cap,
+                        );
                         let rem_after_p0 = post_p0_phase_cap.saturating_sub(stage_used);
                         if closed_after_p0 || rem_after_p0 == 0 {
                             break;
@@ -2759,6 +2790,31 @@ fn compute_stage4_budgets(root_lp_sub: u64, remaining_root_cap: Option<u64>) -> 
     }
 }
 
+/// Computes the effective Stage-4 root-heuristic phase cap.
+///
+/// While an incumbent exists, prior pre-LP heuristic spend counts against the scaled 4-LP ceiling
+/// so already-incumbent models avoid redundant root work. While no incumbent is known, pre-LP
+/// spend is not subtracted so compact pre-LP passes cannot zero out Stage-4 on models with small
+/// root LPs, subject only to the remaining root-stage cap.
+fn effective_stage4_phase_cap(
+    budgets: &Stage4Budgets,
+    gap_scale: f64,
+    has_incumbent: bool,
+    root_heur_spent: u64,
+    remaining_root_cap: Option<u64>,
+) -> u64 {
+    let scaled_min_floor =
+        ((budgets.min_stage_floor as f64) * (gap_scale / 0.20).min(1.0)).round() as u64;
+    let raw_phase_cap =
+        (((budgets.base_phase_cap as f64) * gap_scale).round() as u64).max(scaled_min_floor);
+    let unclipped_phase_cap = if has_incumbent {
+        raw_phase_cap.saturating_sub(root_heur_spent)
+    } else {
+        raw_phase_cap
+    };
+    remaining_root_cap.map_or(unclipped_phase_cap, |cap| unclipped_phase_cap.min(cap))
+}
+
 /// Root skeleton-completion headroom ceiling derived from [`policy::LpBridgePolicy`]
 /// (independent of `heur.submip` so disabling sub-MIPs never disables LP completions).
 const fn root_completion_cap_sub(lp_bridge: &policy::LpBridgePolicy) -> u64 {
@@ -3390,6 +3446,22 @@ mod tests {
                 );
             }
             prev = Some((root_lp, b));
+        }
+    }
+
+    #[test]
+    fn effective_stage4_phase_cap_subtracts_prior_heur_only_with_incumbent() {
+        let wu = clock::DetClock::work_units_to_sub_ticks;
+        for lp in [wu(64_000), wu(2_000_000), wu(8_000_000)] {
+            let budgets = super::compute_stage4_budgets(lp, None);
+            let prior = wu(4_700_000);
+            let absent = super::effective_stage4_phase_cap(&budgets, 1.0, false, prior, None);
+            assert_eq!(absent, budgets.base_phase_cap);
+            let present = super::effective_stage4_phase_cap(&budgets, 1.0, true, prior, None);
+            assert_eq!(present, budgets.base_phase_cap.saturating_sub(prior));
+            let clipped =
+                super::effective_stage4_phase_cap(&budgets, 1.0, false, prior, Some(wu(500_000)));
+            assert_eq!(clipped, wu(500_000).min(budgets.base_phase_cap));
         }
     }
 

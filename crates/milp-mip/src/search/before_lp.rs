@@ -55,7 +55,7 @@ use crate::search::node_tasks;
 /// Share of [`policy::BeforeLpGatePolicy::total_work_cap`] available to the combined early
 /// stages (root propagation, box repair, fix-and-propagate, and constructive search); the
 /// remaining `40%` is reserved as a guaranteed floor for [`PreLpStage::WalkRepair`].
-const EARLY_CAP_PERCENT: u64 = 60;
+const EARLY_CAP_PERCENT: u64 = 75;
 
 const fn early_stage_cap_sub_ticks(total_cap_sub_ticks: u64) -> u64 {
     let scaled = total_cap_sub_ticks.saturating_mul(EARLY_CAP_PERCENT) / 100;
@@ -106,6 +106,17 @@ impl PreLpStage {
             Self::WalkRepair => gate_policy.walk_repair,
         }
     }
+    /// Weight of this early stage when proportional clipping to `early_stages_cap` engages.
+    ///
+    /// Prioritizes fast O(nnz) rounding/repair over expensive constructive search so compact
+    /// pre-LP caps do not starve cheap rounding hits.
+    const fn early_clip_weight(self) -> u64 {
+        match self {
+            Self::BoxRepair => 4,
+            Self::FixPropagate | Self::Constructive => 2,
+            Self::WalkRepair => 1,
+        }
+    }
 }
 
 /// Size-relative work limit assigned to one stage.
@@ -117,10 +128,27 @@ pub(crate) struct PreLpStagePlan {
 
 impl PreLpStagePlan {
     /// Equal per-job share of the stage limit.
+    #[cfg(test)]
     pub(crate) fn job_budget_sub_ticks(self) -> u64 {
         let jobs = u64::try_from(self.stage.jobs().len()).unwrap_or(1).max(1);
 
         (self.limit_sub_ticks / jobs).max(1)
+    }
+
+    /// Fractional `(numerator, denominator)` share of the stage budget for `job_index`.
+    pub(crate) fn job_weight_fraction(self, job_index: usize) -> (u64, u64) {
+        let jobs = self.stage.jobs().len();
+        if self.stage == PreLpStage::BoxRepair && jobs == 2 {
+            let num = if job_index == 0 { 3_u64 } else { 1_u64 };
+            return (num, 4);
+        }
+        (1, u64::try_from(jobs).unwrap_or(1).max(1))
+    }
+
+    /// Job-specific share of the stage limit using [`Self::job_weight_fraction`].
+    pub(crate) fn job_budget_for_index(self, job_index: usize) -> u64 {
+        let (num, den) = self.job_weight_fraction(job_index);
+        (self.limit_sub_ticks.saturating_mul(num) / den).max(1)
     }
 }
 
@@ -149,6 +177,7 @@ pub(crate) struct BeforeLpOutcome {
     pub(crate) delta: metrics::MetricsDelta,
     pub(crate) implied_fixings: Vec<(problem::column::Id, bool, i64)>,
     pub(crate) proved_infeasible: bool,
+    pub(crate) pre_lp_seed: Option<Vec<i64>>,
 }
 
 impl BeforeLpOutcome {
@@ -163,6 +192,7 @@ impl BeforeLpOutcome {
             delta,
             implied_fixings,
             proved_infeasible: false,
+            pre_lp_seed: None,
         }
     }
 }
@@ -212,14 +242,24 @@ impl BeforeLpGate {
             .fold(0_u64, u64::saturating_add);
         let policy_cap_sub_ticks = gate_policy.total_work_cap.sub_ticks().max(1);
         let early_cap_sub_ticks = early_stage_cap_sub_ticks(policy_cap_sub_ticks);
-        let raw_early_stages = [
+        let early_stages = [
             PreLpStage::BoxRepair,
             PreLpStage::FixPropagate,
             PreLpStage::Constructive,
-        ]
-        .into_iter()
-        .map(|s| s.limit(gate_policy).sub_ticks(nnz, integers).max(1))
-        .fold(0_u64, u64::saturating_add);
+        ];
+        let raw_weighted_early_sum = early_stages
+            .into_iter()
+            .map(|s| {
+                s.limit(gate_policy)
+                    .sub_ticks(nnz, integers)
+                    .max(1)
+                    .saturating_mul(s.early_clip_weight())
+            })
+            .fold(0_u64, u64::saturating_add);
+        let raw_early_stages = early_stages
+            .into_iter()
+            .map(|s| s.limit(gate_policy).sub_ticks(nnz, integers).max(1))
+            .fold(0_u64, u64::saturating_add);
         let raw_early_sum = raw_prop.saturating_add(raw_early_stages);
         let raw_walk = PreLpStage::WalkRepair
             .limit(gate_policy)
@@ -253,8 +293,9 @@ impl BeforeLpGate {
                         raw
                     } else {
                         u64::try_from(
-                            u128::from(raw).saturating_mul(u128::from(early_stages_cap))
-                                / u128::from(raw_early_stages.max(1)),
+                            u128::from(raw.saturating_mul(stage.early_clip_weight()))
+                                .saturating_mul(u128::from(early_stages_cap))
+                                / u128::from(raw_weighted_early_sum.max(1)),
                         )
                         .unwrap_or(1)
                         .max(1)
@@ -421,7 +462,10 @@ impl BeforeLpGate {
             }
         }
 
-        Ok(BeforeLpOutcome::empty(heur_delta, delta, implied_fixings))
+        Ok(BeforeLpOutcome {
+            pre_lp_seed: seed.map(|s| s.to_vec()),
+            ..BeforeLpOutcome::empty(heur_delta, delta, implied_fixings)
+        })
     }
 }
 
@@ -468,23 +512,28 @@ fn run_stage(
     let (heur_scheduler, heur_delta, delta, pipeline_spent) = accounting;
     let km = &req.ctx.problems.kernel_model;
     let jobs = req.stage_plan.stage.jobs();
-    let job_budget = req.stage_plan.job_budget_sub_ticks();
-    let completion_headroom = if km.has_continuous_columns() {
-        let floor = clock::DetClock::work_units_to_sub_ticks(suite::SIBLING_COMPLETION_MIN_WU);
-        suite::sibling_completion_cap_for_policy(
+    let stage_plan = req.stage_plan;
+    let has_cont = km.has_continuous_columns();
+    let sibling_floor = clock::DetClock::work_units_to_sub_ticks(suite::SIBLING_COMPLETION_MIN_WU);
+    let sibling_cap = if has_cont {
+        Some(suite::sibling_completion_cap_for_policy(
             km,
             &metrics::Metrics::new(),
             &req.mip_policy.lp_bridge,
             None,
-        )
-        .min(job_budget.max(floor))
+        ))
     } else {
-        0
+        None
     };
-    let job_spec = JobSpec {
-        stage: req.stage_plan.stage,
-        budget_sub_ticks: job_budget,
-        frame_sub_ticks: job_budget.saturating_add(completion_headroom),
+    let job_spec_for = move |job_index: usize| {
+        let job_budget = stage_plan.job_budget_for_index(job_index);
+        let completion_headroom =
+            sibling_cap.map_or(0, |cap| cap.min(job_budget.max(sibling_floor)));
+        JobSpec {
+            stage: stage_plan.stage,
+            budget_sub_ticks: job_budget,
+            frame_sub_ticks: job_budget.saturating_add(completion_headroom),
+        }
     };
     let mut out = StageRunOutput {
         incumbent: None,
@@ -492,42 +541,42 @@ fn run_stage(
     };
 
     // Every job's budget frame is fixed at stage start from the stage plan and the stage's
-    // equal split of the remaining outer pipeline cap, so sequential execution never under-sizes
+    // allocation of the remaining outer pipeline cap, so sequential execution never under-sizes
     // early stages against late fallback limits while `total_cap_sub_ticks` strictly bounds total
     // pipeline spend. Neither input depends on the global work limit: that limit only enters as a
     // stop frame (invisible to every planning decision inside the job) and as the post-job check
     // below, so what a job does before the limit is identical under any larger limit.
-    let job_count_u64 = u64::try_from(jobs.len()).unwrap_or(1).max(1);
     let stage_outer_rem = outer_remaining(req.outer_cap_sub_ticks, *pipeline_spent).map(|rem| {
-        let rem_limits = req
-            .stage_plan
+        let rem_limits = stage_plan
             .limit_sub_ticks
             .saturating_add(req.later_reserved_sub_ticks);
         if rem >= rem_limits {
             rem.saturating_sub(req.later_reserved_sub_ticks)
         } else {
             u64::try_from(
-                u128::from(rem).saturating_mul(u128::from(req.stage_plan.limit_sub_ticks))
+                u128::from(rem).saturating_mul(u128::from(stage_plan.limit_sub_ticks))
                     / u128::from(rem_limits.max(1)),
             )
             .unwrap_or(rem)
             .max(1)
         }
     });
-    let frame_cap = clip_to_budget(
-        job_spec.frame_sub_ticks,
-        stage_outer_rem.map(|rem| rem / job_count_u64),
-    );
+    let frame_cap_for = move |job_spec: JobSpec, job_index: usize| {
+        let (num, den) = stage_plan.job_weight_fraction(job_index);
+        let share = stage_outer_rem.map(|rem| (rem.saturating_mul(num) / den).max(1));
+        clip_to_budget(job_spec.frame_sub_ticks, share)
+    };
 
     if req.plan.race_workers <= 1 || jobs.len() <= 1 {
         for job_index in 0..jobs.len() {
             if clock::CancelToken::any_cancelled(req.cancel) {
                 break;
             }
+            let job_spec = job_spec_for(job_index);
             let job_out = run_pre_lp_job(JobRequest {
                 job_index,
                 spec: job_spec,
-                frame_cap_sub_ticks: frame_cap,
+                frame_cap_sub_ticks: frame_cap_for(job_spec, job_index),
                 stop_sub_ticks: search::remaining_work_sub_ticks(req.mip_policy, global_clock),
                 km,
                 structure: &req.ctx.problems.structure,
@@ -580,10 +629,11 @@ fn run_stage(
             if job_stop == Some(0) {
                 break;
             }
+            let job_spec = job_spec_for(job_index);
             let job_out = run_pre_lp_job(JobRequest {
                 job_index,
                 spec: job_spec,
-                frame_cap_sub_ticks: frame_cap,
+                frame_cap_sub_ticks: frame_cap_for(job_spec, job_index),
                 stop_sub_ticks: job_stop,
                 km: &km_arc,
                 structure: &struct_arc,
@@ -1844,8 +1894,8 @@ mod tests {
         let km = &ctx.problems.kernel_model;
 
         let wu = clock::DetClock::work_units_to_sub_ticks;
-        let limit_l = policy::DetBudget::from_sub_ticks(wu(16_384));
-        let limit_2l = policy::DetBudget::from_sub_ticks(wu(32_768));
+        let limit_l = policy::DetBudget::from_sub_ticks(wu(34_816));
+        let limit_2l = policy::DetBudget::from_sub_ticks(wu(69_632));
 
         let mut plans = Vec::new();
         let mut outcomes = Vec::new();

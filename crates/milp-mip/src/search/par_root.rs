@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use milp_core::{clock, exec, proof, space};
+use milp_core::{clock, exec, problem, proof, space};
 use milp_exact::{number, value};
 
 use crate::branch::{reduced_costs, state};
@@ -15,7 +15,7 @@ use crate::policy;
 use crate::search;
 use crate::search::{commit, node_tasks, pure_lp, root_cuts, root_tasks};
 
-/// Bundled inputs calling [`run_par_root`].
+/// Bundled inputs calling [`run_par_root_with_pre_lp_seed`].
 pub(crate) struct ParRootRequest<'a> {
     pub(crate) ctx: &'a Arc<state::LevelContext>,
     pub(crate) mip_policy: &'a policy::MipPolicy,
@@ -26,7 +26,7 @@ pub(crate) struct ParRootRequest<'a> {
     pub(crate) cancel: Option<&'a clock::CancelToken>,
 }
 
-/// Mutable targets updated during [`run_par_root`].
+/// Mutable targets updated during [`run_par_root_with_pre_lp_seed`].
 pub(crate) struct ParRootTargets<'a> {
     pub(crate) primary_lp: &'a mut session::LpSession,
     pub(crate) cut_pool: &'a mut pool::CutPool,
@@ -75,9 +75,19 @@ pub(crate) enum ParRootOutcome {
 /// Runs sequential opening root LP (when configured or single-worker) followed by deterministic
 /// parallel root portfolio rounds (`CutLoop`, `AuxLp`, `DiveWorker`), adopting settled auxiliary
 /// LP outcomes (`aux_settle_adopt_settled`) and merging strictly in canonical `WorkerId` order.
+#[cfg(test)]
 pub(crate) fn run_par_root(
     req_in: ParRootRequest<'_>,
     targets: ParRootTargets<'_>,
+) -> Result<ParRootOutcome, search::SearchError> {
+    run_par_root_with_pre_lp_seed(req_in, targets, None)
+}
+
+/// Runs the opening LP and parallel root portfolio carrying an optional pre-LP integer seed.
+pub(crate) fn run_par_root_with_pre_lp_seed(
+    req_in: ParRootRequest<'_>,
+    targets: ParRootTargets<'_>,
+    pre_lp_seed: Option<&[i64]>,
 ) -> Result<ParRootOutcome, search::SearchError> {
     let ctx = req_in.ctx;
     let mip_policy = req_in.mip_policy;
@@ -456,13 +466,30 @@ pub(crate) fn run_par_root(
                     candidate_ray: candidate_ray.clone(),
                 });
             }
+            if can_short_circuit_to_cuts(prob, best_safe_bound.as_ref(), best_incumbent.as_ref()) {
+                primary_lp.discard_pending_presolve_warm();
+                return Ok(ParRootOutcome::ContinueToCuts(Box::new(
+                    ParRootContinuation {
+                        primals: settled_primals,
+                        steering_primals,
+                        basis: best_basis,
+                        safe_bound: best_safe_bound,
+                        reduced_costs: best_reduced_costs,
+                        incumbent: best_incumbent,
+                        candidate_ray,
+                    },
+                )));
+            }
             best_incumbent = run_single_thread_steering_heuristics(
-                req_in.ctx,
-                mip_policy,
-                steering_primals.as_deref(),
-                best_incumbent,
-                req_in.exact_held,
-                cancel,
+                SteeringRequest {
+                    ctx: req_in.ctx,
+                    mip_policy,
+                    steering_primals: steering_primals.as_deref(),
+                    pre_lp_seed,
+                    best_incumbent,
+                    exact_held: req_in.exact_held,
+                    cancel,
+                },
                 (
                     det_clock,
                     global_clock,
@@ -483,6 +510,20 @@ pub(crate) fn run_par_root(
                     incumbent: best_incumbent,
                     candidate_ray: candidate_ray.clone(),
                 });
+            }
+            if can_short_circuit_to_cuts(prob, best_safe_bound.as_ref(), best_incumbent.as_ref()) {
+                primary_lp.discard_pending_presolve_warm();
+                return Ok(ParRootOutcome::ContinueToCuts(Box::new(
+                    ParRootContinuation {
+                        primals: settled_primals,
+                        steering_primals,
+                        basis: best_basis,
+                        safe_bound: best_safe_bound,
+                        reduced_costs: best_reduced_costs,
+                        incumbent: best_incumbent,
+                        candidate_ray,
+                    },
+                )));
             }
             let t1 = det_clock.spent_sub_ticks();
             let rem_after = search::remaining_work_sub_ticks(mip_policy, global_clock);
@@ -1382,10 +1423,21 @@ const ROOT_PARALLEL_THRESHOLD_TICKS: u64 = 2_048;
 const ROOT_ROUND_LP_BASE_TICKS: u64 = 512;
 /// Deterministic `DetClock` initial single-thread LP burst (in ticks) before steering heuristics.
 const SINGLE_THREAD_LP_BURST_TICKS: u64 = 4_096;
-/// Lightweight per-pass steering caps (in ticks) when single-thread initial root LP hits the burst.
-const STEERING_JUMP_CAP_TICKS: u64 = 256;
-const STEERING_CONSTRUCTIVE_CAP_TICKS: u64 = 128;
-const STEERING_DIVE_CAP_TICKS: u64 = 192;
+/// Reference work scale for sizing single-thread LP-pause steering passes (in ticks).
+const STEERING_PHASE_REF_TICKS: u64 = 49_152;
+/// Per-pass steering caps (in ticks) when single-thread initial root LP hits the burst without an
+/// incumbent, allowing LP-free and LP-steered discovery to run before committing a full root LP.
+const STEERING_CLIQUE_CAP_TICKS: u64 = 5_120;
+const STEERING_JUMP_CAP_TICKS: u64 = 7_680;
+const STEERING_BEFORE_SEED_JUMP_CAP_TICKS: u64 = 9_216;
+const STEERING_CONSTRUCTIVE_CAP_TICKS: u64 = 512;
+const STEERING_DIVE_CAP_TICKS: u64 = 384;
+const STEERING_LOCK_SEED_CAP_TICKS: u64 = 3_072;
+const STEERING_SEEDED_JUMP_CAP_TICKS: u64 = 8_192;
+/// Total cumulative budget across one single-thread LP-pause steering episode (in ticks).
+const STEERING_TOTAL_CAP_TICKS: u64 = 32_768;
+/// Shared continuous sibling-completion headroom ceiling across one steering episode (in ticks).
+const STEERING_COMP_CAP_TICKS: u64 = 4_096;
 
 const fn par_root_round_lp_cap_sub_ticks(
     round_idx: u32,
@@ -1405,7 +1457,7 @@ const fn par_root_round_lp_cap_sub_ticks(
     }
 }
 
-const fn single_thread_steering_pass_cap(
+fn single_thread_steering_pass_cap(
     share: policy::RootRoleShare,
     has_incumbent: bool,
     max_ticks: u64,
@@ -1418,18 +1470,31 @@ const fn single_thread_steering_pass_cap(
     if share.weight_per_mille.get() == 0 || role_cap == 0 {
         return 0;
     }
-    let burst_ref = policy::DetBudget::from_ticks(SINGLE_THREAD_LP_BURST_TICKS).sub_ticks();
+    let phase_ref = policy::DetBudget::from_ticks(STEERING_PHASE_REF_TICKS).sub_ticks();
     let cap = policy::DetBudget::from_ticks(max_ticks).sub_ticks();
-    let shared = share.share_sub_ticks(burst_ref, has_incumbent);
+    let scaled = phase_ref.saturating_mul(u64::from(share.weight_per_mille.get())) / 1_000;
+    let shared = if has_incumbent {
+        scaled.min(role_cap)
+    } else {
+        scaled
+    };
     let bounded = if shared < cap { shared } else { cap };
     if bounded == 0 { 1 } else { bounded }
 }
 
-const fn single_thread_steering_passes(
+fn single_thread_steering_passes(
     roles: &policy::RootRolePolicy,
     has_incumbent: bool,
-) -> [(u64, &'static [heur::RuleFamily]); 3] {
+) -> [(u64, &'static [heur::RuleFamily]); 4] {
     [
+        (
+            single_thread_steering_pass_cap(
+                roles.constructive,
+                has_incumbent,
+                STEERING_CLIQUE_CAP_TICKS,
+            ),
+            &[heur::RuleFamily::RapidClique],
+        ),
         (
             single_thread_steering_pass_cap(roles.jump, has_incumbent, STEERING_JUMP_CAP_TICKS),
             &[heur::RuleFamily::FeasibilityJump],
@@ -1457,13 +1522,31 @@ const fn single_thread_steering_passes(
     ]
 }
 
+fn can_short_circuit_to_cuts(
+    prob: &problem::Problem,
+    safe_bound: Option<&number::Rational>,
+    incumbent: Option<&search::IncumbentRecord>,
+) -> bool {
+    let has_frac_lazy = prob
+        .families()
+        .iter()
+        .any(|f| f.capabilities() == space::lazy::Capabilities::Fractional);
+    !has_frac_lazy
+        && matches!((safe_bound, incumbent), (Some(lb), Some(inc)) if *lb >= inc.point.objective)
+}
+
+struct SteeringRequest<'a> {
+    ctx: &'a Arc<state::LevelContext>,
+    mip_policy: &'a policy::MipPolicy,
+    steering_primals: Option<&'a [f64]>,
+    pre_lp_seed: Option<&'a [i64]>,
+    best_incumbent: Option<search::IncumbentRecord>,
+    exact_held: &'a [number::Rational],
+    cancel: Option<&'a clock::CancelToken>,
+}
+
 fn run_single_thread_steering_heuristics(
-    ctx: &Arc<state::LevelContext>,
-    mip_policy: &policy::MipPolicy,
-    steering_primals: Option<&[f64]>,
-    mut best_incumbent: Option<search::IncumbentRecord>,
-    exact_held: &[number::Rational],
-    cancel: Option<&clock::CancelToken>,
+    req: SteeringRequest<'_>,
     targets: (
         &mut clock::DetClock,
         &mut clock::GlobalClock,
@@ -1473,6 +1556,15 @@ fn run_single_thread_steering_heuristics(
         &mut dyn search::SearchObserver,
     ),
 ) -> Result<Option<search::IncumbentRecord>, search::SearchError> {
+    let SteeringRequest {
+        ctx,
+        mip_policy,
+        steering_primals,
+        pre_lp_seed,
+        mut best_incumbent,
+        exact_held,
+        cancel,
+    } = req;
     let (det_clock, global_clock, delta, heur_scheduler, heur_delta, observer) = targets;
     if mip_policy.heur.enabled.is_off() || best_incumbent.is_some() {
         return Ok(best_incumbent);
@@ -1482,6 +1574,8 @@ fn run_single_thread_steering_heuristics(
     let relaxed = steering_primals.map(|p| space::Relaxed::new(p.to_vec()));
     let mut suite_driver = suite::HeurSuite::new_boxed(mip_policy.heur, mip_policy.lp_bridge);
     suite_driver.set_shared_model(Some(Arc::clone(&ctx.problems.kernel_model)));
+    let before_lp_seed = pre_lp_seed.map(<[i64]>::to_vec);
+    let mut par_lock_seed: Option<Vec<i64>> = None;
 
     let roles = &mip_policy.search.root_roles;
     let has_incumbent = best_incumbent.is_some();
@@ -1497,27 +1591,112 @@ fn run_single_thread_steering_heuristics(
 
     let setup_sub =
         search::root::lp_role_setup_sub_ticks(&mip_policy.execution.family_weights(), km);
-    for (search_cap, rules) in passes {
-        if search_cap == 0 || best_incumbent.is_some() {
+    #[derive(Clone, Copy)]
+    enum SeedSource {
+        None,
+        BeforeLp,
+        ParLockFixing,
+    }
+    let before_seed_jump_cap = if before_lp_seed.is_some() {
+        single_thread_steering_pass_cap(
+            roles.jump,
+            has_incumbent,
+            STEERING_BEFORE_SEED_JUMP_CAP_TICKS,
+        )
+    } else {
+        0
+    };
+    let lock_seed_cap = single_thread_steering_pass_cap(
+        roles.constructive,
+        has_incumbent,
+        STEERING_LOCK_SEED_CAP_TICKS,
+    );
+    let seeded_jump_cap =
+        single_thread_steering_pass_cap(roles.jump, has_incumbent, STEERING_SEEDED_JUMP_CAP_TICKS);
+    // Run RapidClique, LP-steered FeasibilityJump, any preserved pre-LP partial seed, then
+    // refresh LockFixing and retry FeasibilityJump with the LP-guided lock seed.
+    let [p_clique, p_jump, p_cons, p_dive] = passes;
+    let lock_rules: &[heur::RuleFamily] = &[heur::RuleFamily::LockFixing];
+    let jump_rules: &[heur::RuleFamily] = &[heur::RuleFamily::FeasibilityJump];
+    let schedule = [
+        (p_clique.0, p_clique.1, true, SeedSource::None),
+        (p_jump.0, p_jump.1, true, SeedSource::None),
+        (
+            before_seed_jump_cap,
+            jump_rules,
+            false,
+            SeedSource::BeforeLp,
+        ),
+        (lock_seed_cap, lock_rules, true, SeedSource::None),
+        (
+            seeded_jump_cap,
+            jump_rules,
+            false,
+            SeedSource::ParLockFixing,
+        ),
+        (p_cons.0, p_cons.1, true, SeedSource::None),
+        (p_dive.0, p_dive.1, true, SeedSource::None),
+    ];
+    let mut steering_rem = policy::DetBudget::from_ticks(STEERING_TOTAL_CAP_TICKS).sub_ticks();
+    let mut comp_rem = if km.has_continuous_columns() {
+        suite::sibling_completion_cap_for_policy(km, &m_snap, &mip_policy.lp_bridge, None)
+            .min(policy::DetBudget::from_ticks(STEERING_COMP_CAP_TICKS).sub_ticks())
+    } else {
+        0
+    };
+    for (search_cap, rules, use_relaxation, seed_source) in schedule {
+        if search_cap == 0 || steering_rem == 0 || best_incumbent.is_some() {
             continue;
         }
+        match seed_source {
+            SeedSource::None => {
+                let _ = suite_driver.take_pre_lp_seed();
+            }
+            SeedSource::BeforeLp => {
+                let Some(ref seed) = before_lp_seed else {
+                    continue;
+                };
+                suite_driver.set_pre_lp_seed(Some(seed.clone()));
+            }
+            SeedSource::ParLockFixing => {
+                if par_lock_seed.is_none() {
+                    par_lock_seed = suite_driver.take_pre_lp_seed();
+                }
+                let Some(ref seed) = par_lock_seed else {
+                    continue;
+                };
+                if before_lp_seed.as_ref().is_some_and(|b| b == seed) {
+                    continue;
+                }
+                suite_driver.set_pre_lp_seed(Some(seed.clone()));
+            }
+        }
+        let pass_relaxation = if use_relaxation {
+            relaxed.as_ref()
+        } else {
+            None
+        };
         let setup_rules = rules
             .iter()
             .filter(|rule| **rule != heur::RuleFamily::FeasibilityJump)
             .count();
-        let base_cap = search_cap.saturating_add(
-            setup_sub.saturating_mul(u64::try_from(setup_rules).unwrap_or(u64::MAX)),
-        );
+        let base_cap = search_cap
+            .saturating_add(
+                setup_sub.saturating_mul(u64::try_from(setup_rules).unwrap_or(u64::MAX)),
+            )
+            .min(steering_rem);
         let rem_opt = search::remaining_work_sub_ticks(mip_policy, global_clock);
         if rem_opt == Some(0) {
             break;
         }
         let t_h = det_clock.spent_sub_ticks();
-        let mut h_frame = det_clock.push_bounded_frame_sub_ticks(base_cap.max(1), rem_opt);
+        let comp_headroom = comp_rem.min(steering_rem.saturating_sub(base_cap));
+        let mut h_frame = det_clock
+            .push_bounded_frame_sub_ticks(base_cap.saturating_add(comp_headroom).max(1), rem_opt);
         let req = suite::SuiteStageRequest {
             stage: heur::ExecutionStage::Root,
             model: km,
-            relaxation: relaxed.as_ref(),
+            relaxation: pass_relaxation,
             structure: Some(st),
             regime: regime::SearchRegime::default(),
             metrics: &m_snap,
@@ -1532,7 +1711,13 @@ fn run_single_thread_steering_heuristics(
         heur_scheduler.merge_delta(&stage_delta);
         heur_delta.merge(&stage_delta);
         let spent_h = det_clock.spent_sub_ticks().saturating_sub(t_h);
+        if rules == lock_rules && par_lock_seed.is_none() {
+            par_lock_seed = suite_driver.take_pre_lp_seed();
+        }
         let sw = suite_driver.last_stage_work();
+        steering_rem = steering_rem.saturating_sub(spent_h);
+        let comp_used = sw.heur_lp_sub_ticks.max(spent_h.saturating_sub(base_cap));
+        comp_rem = comp_rem.saturating_sub(comp_used);
         delta.add_phase_sub_ticks(metrics::Phase::RootHeuristics, spent_h);
         delta.heur_lp_sub_ticks = delta.heur_lp_sub_ticks.saturating_add(sw.heur_lp_sub_ticks);
         let h_clk = det_clock.take_delta();
@@ -2019,12 +2204,15 @@ mod tests {
         let mut h_scheduler = scheduler::HeurScheduler::from_heur_policy(&mip_policy.heur);
         let mut h_heur_delta = scheduler::SchedulerDelta::new();
         let _ = super::run_single_thread_steering_heuristics(
-            &ctx,
-            &mip_policy,
-            None,
-            None,
-            &[],
-            None,
+            super::SteeringRequest {
+                ctx: &ctx,
+                mip_policy: &mip_policy,
+                steering_primals: None,
+                pre_lp_seed: None,
+                best_incumbent: None,
+                exact_held: &[],
+                cancel: None,
+            },
             (
                 &mut h_det,
                 &mut h_global,
@@ -2420,8 +2608,9 @@ mod tests {
         let ticks = |t: u64| policy::DetBudget::from_ticks(t).sub_ticks();
         let default_roles = policy::RootRolePolicy::default();
         for has_inc in [false, true] {
-            let [(jump_cap, _), (cons_cap, _), (dive_cap, _)] =
+            let [(clique_cap, _), (jump_cap, _), (cons_cap, _), (dive_cap, _)] =
                 super::single_thread_steering_passes(&default_roles, has_inc);
+            assert!(clique_cap > 0 && clique_cap <= ticks(super::STEERING_CLIQUE_CAP_TICKS));
             assert!(jump_cap > 0 && jump_cap <= ticks(super::STEERING_JUMP_CAP_TICKS));
             assert!(cons_cap > 0 && cons_cap <= ticks(super::STEERING_CONSTRUCTIVE_CAP_TICKS));
             assert!(dive_cap > 0 && dive_cap <= ticks(super::STEERING_DIVE_CAP_TICKS));
@@ -2431,8 +2620,9 @@ mod tests {
         boosted.jump = policy::RootRoleShare::new(1_000, 100_000, 100_000);
         boosted.constructive = policy::RootRoleShare::new(1_000, 100_000, 100_000);
         boosted.dive_secondary = policy::RootRoleShare::new(1_000, 100_000, 100_000);
-        let [(jump_cap, _), (cons_cap, _), (dive_cap, _)] =
+        let [(clique_cap, _), (jump_cap, _), (cons_cap, _), (dive_cap, _)] =
             super::single_thread_steering_passes(&boosted, false);
+        assert_eq!(clique_cap, ticks(super::STEERING_CLIQUE_CAP_TICKS));
         assert_eq!(jump_cap, ticks(super::STEERING_JUMP_CAP_TICKS));
         assert_eq!(cons_cap, ticks(super::STEERING_CONSTRUCTIVE_CAP_TICKS));
         assert_eq!(dive_cap, ticks(super::STEERING_DIVE_CAP_TICKS));
@@ -2441,8 +2631,9 @@ mod tests {
         zeroed.jump = policy::RootRoleShare::new(0, 1_000, 1_000);
         zeroed.constructive = policy::RootRoleShare::new(0, 1_000, 1_000);
         zeroed.dive_secondary = policy::RootRoleShare::new(0, 1_000, 1_000);
-        let [(jump_cap, _), (cons_cap, _), (dive_cap, _)] =
+        let [(clique_cap, _), (jump_cap, _), (cons_cap, _), (dive_cap, _)] =
             super::single_thread_steering_passes(&zeroed, false);
+        assert_eq!(clique_cap, 0);
         assert_eq!(jump_cap, 0);
         assert_eq!(cons_cap, 0);
         assert_eq!(dive_cap, 0);
@@ -2451,16 +2642,19 @@ mod tests {
         zero_cap.jump = policy::RootRoleShare::new(140, 0, 1_000);
         zero_cap.constructive = policy::RootRoleShare::new(120, 0, 0);
         zero_cap.dive_secondary = policy::RootRoleShare::new(60, 1_000, 0);
-        let [(z_jump, _), (z_cons, _), (z_dive, _)] =
+        let [(z_clique, _), (z_jump, _), (z_cons, _), (z_dive, _)] =
             super::single_thread_steering_passes(&zero_cap, false);
+        assert_eq!(z_clique, 0);
         assert_eq!(z_jump, 0);
         assert_eq!(z_cons, 0);
         assert!(z_dive > 0);
-        let [(zi_jump, _), (zi_cons, _), (zi_dive, _)] =
+        let [(zi_clique, _), (zi_jump, _), (zi_cons, _), (zi_dive, _)] =
             super::single_thread_steering_passes(&zero_cap, true);
+        assert_eq!(zi_clique, 0);
         assert!(zi_jump > 0);
         assert_eq!(zi_cons, 0);
         assert_eq!(zi_dive, 0);
+        const { assert!(super::STEERING_TOTAL_CAP_TICKS >= super::STEERING_COMP_CAP_TICKS) };
     }
 
     #[test]

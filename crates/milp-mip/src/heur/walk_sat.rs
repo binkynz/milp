@@ -46,6 +46,7 @@ pub(crate) struct WalkSatSuiteOpts<'a> {
     pub(crate) local_boxes: Option<&'a [trail::ColBox]>,
     pub(crate) defer_completion: bool,
     pub(crate) active_slot: usize,
+    pub(crate) pre_lp_seed: Option<&'a [i64]>,
 }
 
 /// Configuration parameters controlling [`run_walk_sat`].
@@ -3102,6 +3103,7 @@ pub fn run_walk_sat(
         local_boxes: None,
         defer_completion: false,
         active_slot: 0,
+        pre_lp_seed: None,
     };
     match run_walk_sat_in_suite(km, st_opt, relaxation, lp_policy, opts, cancel, clock)? {
         verify::RuleOutcome::Candidate(c) => Ok(Some(c)),
@@ -3247,6 +3249,7 @@ fn run_walk_sat_inner(
     };
     let has_completion_reserve = completion_reserve.is_some() || opts.defer_completion;
 
+    let has_lp_relaxation = matches!(seed, WalkSatSeed::Relaxation(Some(_)));
     let seed_vals = match seed {
         WalkSatSeed::Explicit(explicit) if explicit.len() == ncols => explicit
             .into_iter()
@@ -3300,12 +3303,50 @@ fn run_walk_sat_inner(
 
     let is_mixed_feas = is_mixed && matches!(mode, WalkSatMode::Feasibility);
     let is_feas = matches!(mode, WalkSatMode::Feasibility);
-    // Each pass gets the unspent search budget and ends on its idle rule; the first candidate
-    // stops the schedule. Mixed feasibility runs walk (a) widened rows from the seed, (b) all
-    // rows from the zero seed, and (c) pure-integer rows, LP completion deciding the rest. A
-    // failed completion of a widened point shows the widened rows miss the joint continuous
-    // feasibility, so pass (a) then hands its budget to (b), which models it exactly.
-    let schedule: &[(WalkRowMode, PassSeed, u64, FailedCompletion)] = if is_mixed_feas {
+    let relaxed_schedule: &[(WalkRowMode, PassSeed, u64, FailedCompletion)] = if is_mixed_feas {
+        &[
+            (
+                WalkRowMode::WidenedContinuous,
+                PassSeed::Walk,
+                0,
+                FailedCompletion::EndPass,
+            ),
+            (
+                WalkRowMode::WidenedContinuous,
+                PassSeed::LpFree,
+                0x0001_0001,
+                FailedCompletion::EndPass,
+            ),
+            (
+                WalkRowMode::UnwidenedAllColumns,
+                PassSeed::Zero,
+                0x0002_0002,
+                FailedCompletion::Perturb,
+            ),
+            (
+                WalkRowMode::PureIntegerRows,
+                PassSeed::Walk,
+                0x0003_0003,
+                FailedCompletion::Perturb,
+            ),
+        ]
+    } else {
+        &[
+            (
+                WalkRowMode::WidenedContinuous,
+                PassSeed::Walk,
+                0,
+                FailedCompletion::Perturb,
+            ),
+            (
+                WalkRowMode::WidenedContinuous,
+                PassSeed::LpFree,
+                0x0001_0001,
+                FailedCompletion::Perturb,
+            ),
+        ]
+    };
+    let lp_free_schedule: &[(WalkRowMode, PassSeed, u64, FailedCompletion)] = if is_mixed_feas {
         &[
             (
                 WalkRowMode::WidenedContinuous,
@@ -3334,21 +3375,64 @@ fn run_walk_sat_inner(
             FailedCompletion::Perturb,
         )]
     };
+    // Each pass gets the unspent search budget and ends on its idle rule; the first candidate
+    // stops the schedule. When an LP relaxation seeds the first feasibility pass, reserve at
+    // least two-thirds of `search_cap_sub_ticks` so an inaccurate or partial LP iterate cannot trap
+    // the walk without trying the LP-free box/lock seed.
+    let schedule = if is_feas && has_lp_relaxation {
+        relaxed_schedule
+    } else {
+        lp_free_schedule
+    };
 
     let mut pending_skeletons: Vec<verify::PendingSkeleton> = Vec::new();
     let mut memo = RunMemo::default();
-    for &(row_mode, pass_seed, rng_salt, on_failed_completion) in schedule {
+    for (pass_idx, &(row_mode, pass_seed, rng_salt, on_failed_completion)) in
+        schedule.iter().enumerate()
+    {
         if clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel) {
             break;
         }
-        let pass_cap_sub_ticks =
-            match remaining_search_budget(search_cap_sub_ticks, frame_start, clock) {
-                Some(0) => break,
-                Some(rem) => rem,
-                None => u64::MAX / 4,
-            };
+        let rem_search = match remaining_search_budget(search_cap_sub_ticks, frame_start, clock) {
+            Some(0) => break,
+            Some(rem) => rem,
+            None => u64::MAX / 4,
+        };
+        let pass_cap_sub_ticks = if is_feas && has_lp_relaxation && pass_idx == 0 {
+            search_cap_sub_ticks.map_or(rem_search, |cap| rem_search.min((cap / 3).max(1)))
+        } else {
+            rem_search
+        };
         let pass_vals = match pass_seed {
             PassSeed::Walk => seed_vals.clone(),
+            PassSeed::LpFree => {
+                if let Some(pre) = opts.pre_lp_seed.filter(|s| s.len() == ncols)
+                    && pre != seed_vals.as_slice()
+                {
+                    pre.to_vec()
+                } else {
+                    let unrelaxed = verify::relaxation_values(km, None);
+                    let mut sframe = clock.push_frame_sub_ticks(rem_search.max(1));
+                    sframe.record(
+                        clock::CounterFamily::Scan,
+                        u64::try_from(ncols.div_ceil(16).max(1)).unwrap_or(1),
+                    );
+                    let lp_free = choose_best_seed(
+                        km,
+                        st,
+                        &boxes,
+                        &obj_coeffs,
+                        &unrelaxed,
+                        false,
+                        &mut sframe,
+                    );
+                    let _ = sframe.finish();
+                    if clock.is_frame_expired() || lp_free == seed_vals {
+                        continue;
+                    }
+                    lp_free
+                }
+            }
             PassSeed::Zero => {
                 charge_clock_dense_scan(clock, ncols);
                 boxes
@@ -3396,7 +3480,15 @@ fn run_walk_sat_inner(
             }
             WalkPassOutcome::Skeleton(_) | WalkPassOutcome::None => {}
         }
-        if !is_mixed_feas && !pending_skeletons.is_empty() {
+        if !pending_skeletons.is_empty() {
+            if is_mixed_feas {
+                verify::rank_skeletons_by_int_obj(
+                    km,
+                    opts.active_slot,
+                    &mut pending_skeletons,
+                    clock,
+                );
+            }
             return Ok(verify::RuleOutcome::PendingSkeletons(pending_skeletons));
         }
     }
@@ -3462,6 +3554,8 @@ fn first_try(
 enum PassSeed {
     /// The call's seed (explicit, relaxation-rounded, or box/lock seed).
     Walk,
+    /// LP-free box/lock/cost seed fallback when an LP-steered pass fails to find feasibility.
+    LpFree,
     /// Every column at the value of its box closest to zero.
     Zero,
 }
@@ -4977,6 +5071,7 @@ mod tests {
                 local_boxes: None,
                 defer_completion: true,
                 active_slot: 0,
+                pre_lp_seed: None,
             },
             None,
             frame.clock_mut(),
