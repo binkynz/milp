@@ -849,3 +849,174 @@ fn presolve_warm_start_persists_pending_resumes_uncrushes_primals_and_invalidate
         assert!(!lp_cut.has_pending_presolve_warm());
     }
 }
+
+#[test]
+fn presolve_warm_start_carries_adapted_dse_weights_across_settled_resume_and_partial_apply() {
+    for blocks in [6_usize, 10, 14] {
+        let mut mb = builder::Builder::new();
+        let mut obj = Vec::new();
+        let mut coupling = Vec::new();
+        let mut xs = Vec::new();
+        let mut ys = Vec::new();
+
+        for b_idx in 0..blocks {
+            let x = mb
+                .add_column(
+                    column::Column::bounded(0, 10, column::Integrality::Continuous).unwrap(),
+                )
+                .unwrap();
+            let y = mb
+                .add_column(
+                    column::Column::bounded(0, 10, column::Integrality::Continuous).unwrap(),
+                )
+                .unwrap();
+            let p1 = mb
+                .add_column(column::Column::bounded(0, 4, column::Integrality::Continuous).unwrap())
+                .unwrap();
+            let p2 = mb
+                .add_column(column::Column::bounded(0, 4, column::Integrality::Continuous).unwrap())
+                .unwrap();
+            let free_s = mb
+                .add_column(
+                    column::Column::bounded(-50, 50, column::Integrality::Continuous).unwrap(),
+                )
+                .unwrap();
+
+            mb.add_linear_domain(
+                vec![(x, 2)],
+                domain::Range::AtMost(14),
+                constraint::Origin::Model(constraint::Tag::new(0)),
+            )
+            .unwrap();
+            mb.add_linear_domain(
+                vec![(free_s, 1), (x, 1)],
+                domain::Range::Equal(8),
+                constraint::Origin::Model(constraint::Tag::new(1)),
+            )
+            .unwrap();
+            mb.add_linear_domain(
+                vec![(x, 1), (p1, 1), (p2, 1)],
+                domain::Range::AtLeast(5),
+                constraint::Origin::Model(constraint::Tag::new(2)),
+            )
+            .unwrap();
+            mb.add_linear_domain(
+                vec![(y, 1), (p1, 2), (p2, 2)],
+                domain::Range::AtLeast(7),
+                constraint::Origin::Model(constraint::Tag::new(3)),
+            )
+            .unwrap();
+            let w = i64::try_from(b_idx + 1).unwrap();
+            obj.extend([(x, 3 + w), (y, 5), (p1, 2), (p2, 2), (free_s, 1)]);
+            coupling.push((x, 1));
+            coupling.push((y, 1));
+            xs.push(x);
+            ys.push(y);
+        }
+        for win in xs.windows(2).chain(ys.windows(2)) {
+            if let [a, b] = *win {
+                mb.add_linear_domain(
+                    vec![(a, 1), (b, 1)],
+                    domain::Range::AtLeast(5),
+                    constraint::Origin::Model(constraint::Tag::new(4)),
+                )
+                .unwrap();
+            }
+        }
+        mb.add_linear_domain(
+            coupling,
+            domain::Range::AtLeast(i64::try_from(blocks * 4).unwrap()),
+            constraint::Origin::Model(constraint::Tag::new(5)),
+        )
+        .unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            obj,
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = mb.build().unwrap();
+
+        let lp_pol = policy::LpBridgePolicy::default();
+        let full_req = session::LpRequest::from_policy(&lp_pol);
+        let mut fw_lp = session::LpSession::from_problem(&prob, lp_pol).unwrap();
+        let mut fw_clk =
+            clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let fw_out = fw_lp
+            .presolve_warm_start(full_req, 0, None, &mut fw_clk)
+            .unwrap();
+        assert_eq!(fw_out.status, session::PresolveWarmStatus::Settled);
+        assert!(fw_out.applied_warm);
+        assert!(
+            fw_lp.snapshot().carried_weights().is_some(),
+            "blocks={blocks}: settled presolve warm should carry DSE weights"
+        );
+        let red_ticks = fw_clk
+            .spent_sub_ticks()
+            .saturating_sub(fw_out.presolve_sub_ticks);
+
+        let mut verified_partial = false;
+        for num in [1_u64, 2, 3] {
+            let tight_sub = fw_out
+                .presolve_sub_ticks
+                .saturating_add((red_ticks.saturating_mul(num) / 4).max(1));
+            let tight_req = session::LpRequest {
+                work: policy::DetBudget::from_sub_ticks(tight_sub),
+                ..full_req
+            };
+            let mut lp = session::LpSession::from_problem(&prob, lp_pol).unwrap();
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+            let warm_out = lp
+                .presolve_warm_start(tight_req, 0, None, &mut clk)
+                .unwrap();
+            if warm_out.status == session::PresolveWarmStatus::BudgetPaused
+                && warm_out.red_pivots > 0
+            {
+                verified_partial = true;
+                assert!(lp.apply_pending_presolve_warm(), "blocks={blocks}");
+                assert!(!lp.has_pending_presolve_warm(), "blocks={blocks}");
+                assert!(
+                    lp.snapshot().carried_weights().is_some(),
+                    "blocks={blocks}: partial pending warm should carry DSE weights"
+                );
+                let session::LpOutcome::Optimal {
+                    safe_bound: Some(part_sb),
+                    ..
+                } = lp.solve(full_req, None, &mut clk).unwrap()
+                else {
+                    panic!("expected optimal after partial warm apply");
+                };
+
+                let mut lp_res = session::LpSession::from_problem(&prob, lp_pol).unwrap();
+                let mut clk_res =
+                    clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+                let _ = lp_res
+                    .presolve_warm_start(tight_req, 0, None, &mut clk_res)
+                    .unwrap();
+                let res_out = lp_res
+                    .resume_presolve_warm(full_req.pivots, full_req.work, None, &mut clk_res)
+                    .unwrap();
+                assert_eq!(res_out.status, session::PresolveWarmStatus::Settled);
+                assert!(
+                    lp_res.snapshot().carried_weights().is_some(),
+                    "blocks={blocks}: resumed presolve warm should carry DSE weights"
+                );
+                let session::LpOutcome::Optimal {
+                    safe_bound: Some(res_sb),
+                    ..
+                } = lp_res.solve(full_req, None, &mut clk_res).unwrap()
+                else {
+                    panic!("expected optimal after resumed warm");
+                };
+                assert_eq!(part_sb.value(), res_sb.value(), "blocks={blocks}");
+                break;
+            }
+        }
+        assert!(
+            verified_partial,
+            "blocks={blocks}: expected BudgetPaused with red_pivots > 0"
+        );
+    }
+}

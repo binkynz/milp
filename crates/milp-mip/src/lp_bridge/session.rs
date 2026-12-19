@@ -587,17 +587,7 @@ impl LpSession {
         self.last_vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
         self.last_solve_pivots = 0;
 
-        if let PresolveWarmState::Pending(pending) =
-            std::mem::replace(&mut self.presolve_warm_state, PresolveWarmState::Attempted)
-            && pending.red_sess.counters().pivots > 0
-            && self.loaded_basis.is_none()
-            && self.dynamic_cuts.is_empty()
-            && !self.restricted_base_rows
-            && !self.simplex.is_optimal()
-            && self.simplex.counters().pivots == 0
-        {
-            self.apply_pending_partial_basis(&pending);
-        }
+        let _ = self.apply_pending_presolve_warm();
 
         let captured = std::mem::take(&mut self.unrecorded_captures);
         if captured > 0 {

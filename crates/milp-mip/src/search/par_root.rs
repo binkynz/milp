@@ -231,6 +231,9 @@ pub(crate) fn run_par_root(
                 bound: None,
             });
         } else {
+            if warm_out.status == session::PresolveWarmStatus::BudgetPaused {
+                let _ = primary_lp.apply_pending_presolve_warm();
+            }
             let polish_cap = burst_cap.map(|cap| {
                 let rem = cap.saturating_sub(warm_spent);
                 let floor = if warm_out.applied_warm {
@@ -2915,6 +2918,163 @@ mod tests {
                 break;
             }
             assert!(found_pending, "blocks={blocks} never hit pending warm");
+        }
+    }
+
+    #[test]
+    fn par_root_budget_paused_without_single_thread_steering_applies_partial_basis_before_pass1() {
+        use milp_core::problem::column;
+
+        for blocks in [6_usize, 10] {
+            let mut mb = builder::Builder::new();
+            let mut obj = Vec::new();
+            let mut coupling = Vec::new();
+            let mut xs = Vec::new();
+            let mut ys = Vec::new();
+
+            for b_idx in 0..blocks {
+                let x = mb
+                    .add_column(
+                        column::Column::bounded(0, 10, column::Integrality::Continuous).expect("x"),
+                    )
+                    .expect("x");
+                let y = mb
+                    .add_column(
+                        column::Column::bounded(0, 10, column::Integrality::Continuous).expect("y"),
+                    )
+                    .expect("y");
+                let p1 = mb
+                    .add_column(
+                        column::Column::bounded(0, 4, column::Integrality::Continuous).expect("p1"),
+                    )
+                    .expect("p1");
+                let p2 = mb
+                    .add_column(
+                        column::Column::bounded(0, 4, column::Integrality::Continuous).expect("p2"),
+                    )
+                    .expect("p2");
+                let free_s = mb
+                    .add_column(
+                        column::Column::bounded(-50, 50, column::Integrality::Continuous)
+                            .expect("free"),
+                    )
+                    .expect("free");
+
+                mb.add_linear_domain(
+                    vec![(x, 2)],
+                    domain::Range::AtMost(14),
+                    constraint::Origin::Model(constraint::Tag::new(0)),
+                )
+                .expect("r0");
+                mb.add_linear_domain(
+                    vec![(free_s, 1), (x, 1)],
+                    domain::Range::Equal(8),
+                    constraint::Origin::Model(constraint::Tag::new(1)),
+                )
+                .expect("r1");
+                mb.add_linear_domain(
+                    vec![(x, 1), (p1, 1), (p2, 1)],
+                    domain::Range::AtLeast(5),
+                    constraint::Origin::Model(constraint::Tag::new(2)),
+                )
+                .expect("r2");
+                mb.add_linear_domain(
+                    vec![(y, 1), (p1, 2), (p2, 2)],
+                    domain::Range::AtLeast(7),
+                    constraint::Origin::Model(constraint::Tag::new(3)),
+                )
+                .expect("r3");
+                let w = i64::try_from(b_idx + 1).unwrap_or(1);
+                obj.extend([(x, 3 + w), (y, 5), (p1, 2), (p2, 2), (free_s, 1)]);
+                coupling.push((x, 1));
+                coupling.push((y, 1));
+                xs.push(x);
+                ys.push(y);
+            }
+            for win in xs.windows(2).chain(ys.windows(2)) {
+                if let [a, b] = *win {
+                    mb.add_linear_domain(
+                        vec![(a, 1), (b, 1)],
+                        domain::Range::AtLeast(5),
+                        constraint::Origin::Model(constraint::Tag::new(4)),
+                    )
+                    .expect("w");
+                }
+            }
+            mb.add_linear_domain(
+                coupling,
+                domain::Range::AtLeast(i64::try_from(blocks * 4).unwrap_or(1)),
+                constraint::Origin::Model(constraint::Tag::new(5)),
+            )
+            .expect("c");
+            mb.add_level(
+                objective::Sense::Minimize,
+                obj,
+                0_i64,
+                objective::HoldRule::exact(),
+            )
+            .expect("obj");
+            let prob = Arc::new(mb.build().expect("prob"));
+            let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
+            let ctx = Arc::new(state::LevelContext::new(bundle, 0, None));
+
+            let mut mip_policy = policy::MipPolicy::default();
+            mip_policy.lp_bridge.pivot_floor = policy::PositiveCount::const_new(2);
+            mip_policy.lp_bridge.max_node_pivots = policy::PositiveCount::const_new(2);
+            mip_policy.search.par_root.max_rounds = policy::PositiveCount::const_new(1);
+
+            let lowered =
+                Arc::new(direct::lower_kernel_model(&ctx.problems.kernel_model).expect("low"));
+            let mut primary_lp = session::LpSession::from_lowered(lowered, mip_policy.lp_bridge);
+            let mut cut_pool = pool::CutPool::with_capacity(16);
+            let mut fixings = reduced_costs::GlobalFixingTable::new();
+            let mut global_clock = clock::GlobalClock::new(mip_policy.execution.family_weights());
+            let mut det_clock =
+                clock::DetClock::new(clock::WorkerId::MAIN, mip_policy.execution.family_weights());
+            let mut delta = metrics::MetricsDelta::new();
+            let mut heur_scheduler = scheduler::HeurScheduler::from_heur_policy(&mip_policy.heur);
+            let mut heur_delta = scheduler::SchedulerDelta::new();
+            let execution = exec::Execution::Dedicated(exec::WorkerCount::new(2).expect("2"));
+
+            let out = super::run_par_root(
+                super::ParRootRequest {
+                    ctx: &ctx,
+                    mip_policy: &mip_policy,
+                    execution: &execution,
+                    carried_incumbent: None,
+                    exact_held: &[],
+                    held_levels: milp_core::proof::HeldLevels::AllEarlier,
+                    cancel: None,
+                },
+                super::ParRootTargets {
+                    primary_lp: &mut primary_lp,
+                    cut_pool: &mut cut_pool,
+                    fixings: &mut fixings,
+                    global_clock: &mut global_clock,
+                    det_clock: &mut det_clock,
+                    delta: &mut delta,
+                    heur_scheduler: &mut heur_scheduler,
+                    heur_delta: &mut heur_delta,
+                    observer: &mut search::NullObserver,
+                },
+            )
+            .expect("par_root");
+            assert!(matches!(out, super::ParRootOutcome::ContinueToCuts(_)));
+            assert!(!primary_lp.has_pending_presolve_warm());
+            assert!(
+                primary_lp.snapshot().carried_weights().is_some(),
+                "blocks={blocks}: Pass-1 polish after BudgetPaused must preserve DSE weights"
+            );
+            assert!(
+                delta.lp_solves >= 1,
+                "blocks={blocks}: expected Pass-1 polish LP solve"
+            );
+            // Total pivots (2 reduced + up to 2 polish) must match the bounded Pass-1 execution.
+            assert!(
+                delta.simplex_pivots >= 3,
+                "blocks={blocks}: expected reduced + Pass-1 polish pivots, got {}",
+                delta.simplex_pivots
+            );
         }
     }
 }

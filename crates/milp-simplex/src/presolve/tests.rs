@@ -1769,3 +1769,275 @@ fn aggregator_allows_unit_pivots_across_heterogeneous_scales_and_solves_exactly(
         );
     }
 }
+
+#[test]
+fn restore_basis_carries_adapted_weights_and_reweighs_only_unmapped_basics_across_ladder() {
+    use crate::dual::{devex_weight as weight, iteration};
+
+    for k in [1_usize, 2, 3] {
+        let mut b = builder::Builder::new();
+        let mut obj_terms = Vec::new();
+        let mut link_terms = Vec::new();
+
+        for idx in 0..k {
+            let fixed = b.column(fixture::bounds(2, 2)).unwrap();
+            let free = b
+                .steered(fixture::bounds(-1000, 1000), column::Steering::BOTH)
+                .unwrap();
+            let x = b.column(fixture::bounds(0, 10)).unwrap();
+            let y = b.column(fixture::bounds(1, 20)).unwrap();
+            let p1 = b.column(fixture::bounds(0, 3)).unwrap();
+            let p2 = b.column(fixture::bounds(0, 3)).unwrap();
+            let s1 = b.column(fixture::bounds(0, 2)).unwrap();
+            let s2 = b.column(fixture::bounds(0, 4)).unwrap();
+            let z = b.column(fixture::bounds(0, 8)).unwrap();
+
+            b.row(fixture::terms([(z, 2)]), row::Range::AtMost(14))
+                .unwrap();
+            b.row(fixture::terms([(y, 1), (z, 1)]), row::Range::AtMost(500))
+                .unwrap();
+            b.row(
+                fixture::terms([(free, 1), (x, 1), (fixed, 1)]),
+                row::Range::Equal(10),
+            )
+            .unwrap();
+            b.row(fixture::terms([(y, 1), (x, -1)]), row::Range::Equal(3))
+                .unwrap();
+            b.row(
+                fixture::terms([(p1, 1), (p2, 1), (s1, 1), (s2, 2), (y, 1)]),
+                row::Range::AtLeast(9),
+            )
+            .unwrap();
+            b.row(
+                fixture::terms([(p1, -1), (p2, -1), (s1, 2), (s2, 4), (z, 1)]),
+                row::Range::AtLeast(1),
+            )
+            .unwrap();
+
+            let w = i64::try_from(idx + 1).unwrap();
+            obj_terms.extend([
+                (fixed, 5),
+                (free, 2),
+                (x, 3 + w),
+                (y, 1),
+                (p1, 4),
+                (p2, 4),
+                (s1, 3),
+                (s2, 6),
+                (z, 7 + w),
+            ]);
+            link_terms.push((z, 1));
+            link_terms.push((x, 1));
+        }
+        b.row(
+            fixture::terms(link_terms),
+            row::Range::AtLeast(i64::try_from(k * 2).unwrap()),
+        )
+        .unwrap();
+
+        let (b, _) = b.objective(fixture::terms(obj_terms)).unwrap();
+        let orig = Arc::new(b.build());
+
+        let presolve::Outcome::Presolved(presolved) = presolve::presolve(&orig) else {
+            panic!("expected presolved for k={k}");
+        };
+        let red_model = Arc::new(presolved.model().clone());
+        let req = solve::Request::new(solve::Budget::new(solve::Pivots::new(5_000)));
+        let mut red_eng =
+            session::Session::new(Arc::clone(&red_model), policy::SimplexPolicy::default());
+        let solve::Outcome::Optimal(red_view) = red_eng.solve(req).unwrap() else {
+            panic!("expected reduced optimal for k={k}");
+        };
+        let red_primals: Vec<f64> = (0..red_model.columns())
+            .map(|c| {
+                red_model
+                    .column_id(c)
+                    .and_then(|cid| red_view.value(cid))
+                    .unwrap_or(0.0)
+            })
+            .collect();
+
+        let red_snap = red_eng.basis(snapshot::Weights::Keep);
+        let red_weights = red_snap.carried_weights().expect("kept DSE weights");
+        assert_eq!(
+            red_eng.dual().pricing().weights().provenance(),
+            weight::Provenance::Exact
+        );
+
+        let uncrushed = presolved
+            .stack()
+            .restore_basis(&orig, &red_snap, Some(&red_primals))
+            .unwrap();
+        let carried = uncrushed
+            .carried_weights()
+            .expect("uncrushed carried weights");
+        assert_eq!(carried.len(), usize::try_from(orig.rows()).unwrap());
+
+        let uncrushed_drop = presolved
+            .stack()
+            .restore_basis(
+                &orig,
+                &red_eng.basis(snapshot::Weights::Drop),
+                Some(&red_primals),
+            )
+            .unwrap();
+        assert!(uncrushed_drop.carried_weights().is_none());
+
+        // Count surviving bijective basic positions and verify exact weight placement.
+        let mut red_col_weights = vec![None; usize::try_from(red_model.columns()).unwrap()];
+        let mut red_row_weights = vec![None; usize::try_from(red_model.rows()).unwrap()];
+        let mut r_idx = 0_usize;
+        for c in 0..red_model.columns() {
+            if red_snap.column_status_at(c) == Some(snapshot::Status::Basic) {
+                if let Some(slot) = usize::try_from(c)
+                    .ok()
+                    .and_then(|s| red_col_weights.get_mut(s))
+                {
+                    *slot = red_weights.get(r_idx).copied();
+                }
+                r_idx += 1;
+            }
+        }
+        for r in 0..red_model.rows() {
+            if red_snap.row_status_at(r) == Some(snapshot::Status::Basic) {
+                if let Some(slot) = usize::try_from(r)
+                    .ok()
+                    .and_then(|s| red_row_weights.get_mut(s))
+                {
+                    *slot = red_weights.get(r_idx).copied();
+                }
+                r_idx += 1;
+            }
+        }
+
+        let mut basic_pos = 0_usize;
+        let mut mapped_count = 0_u32;
+        let mut stale_count = 0_u32;
+        for c in 0..orig.columns() {
+            if uncrushed.column_status_at(c) == Some(snapshot::Status::Basic) {
+                let mapped = presolved
+                    .stack()
+                    .col_map()
+                    .get(usize::try_from(c).unwrap())
+                    .and_then(|m| *m)
+                    .and_then(|rc| usize::try_from(rc.get()).ok())
+                    .and_then(|rs| red_col_weights.get(rs).copied().flatten());
+                let got = *carried.get(basic_pos).unwrap();
+                if let Some(w) = mapped {
+                    mapped_count += 1;
+                    assert_eq!(
+                        got,
+                        w.clamp(policy::DSE_WEIGHT_FLOOR, policy::WEIGHT_CEILING)
+                    );
+                } else {
+                    stale_count += 1;
+                    assert_eq!(got, 1.0);
+                }
+                basic_pos += 1;
+            }
+        }
+        for r in 0..orig.rows() {
+            if uncrushed.row_status_at(r) == Some(snapshot::Status::Basic) {
+                let mapped = presolved
+                    .stack()
+                    .row_map()
+                    .get(usize::try_from(r).unwrap())
+                    .and_then(|m| *m)
+                    .and_then(|rr| usize::try_from(rr.get()).ok())
+                    .and_then(|rs| red_row_weights.get(rs).copied().flatten());
+                let got = *carried.get(basic_pos).unwrap();
+                if let Some(w) = mapped {
+                    mapped_count += 1;
+                    assert_eq!(
+                        got,
+                        w.clamp(policy::DSE_WEIGHT_FLOOR, policy::WEIGHT_CEILING)
+                    );
+                } else {
+                    stale_count += 1;
+                    assert_eq!(got, 1.0);
+                }
+                basic_pos += 1;
+            }
+        }
+        assert!(mapped_count > 0, "k={k}: expected surviving mapped basics");
+        assert!(
+            stale_count > 0,
+            "k={k}: expected unmapped/substituted basics"
+        );
+        assert!(
+            stale_count < orig.rows(),
+            "k={k}: expected fewer reweighs than orig.rows()"
+        );
+
+        let mut warm_eng =
+            session::Session::new(Arc::clone(&orig), policy::SimplexPolicy::default());
+        warm_eng.load(&uncrushed).unwrap();
+        assert_eq!(
+            warm_eng.dual().pricing().weights().provenance(),
+            weight::Provenance::Exact
+        );
+        let mut expected_debt = iteration::Debt::default();
+        expected_debt.owe(
+            iteration::Work::refactor(orig.rows()).plus(iteration::Work::reweigh(stale_count)),
+        );
+        assert_eq!(warm_eng.dual().debt(), expected_debt, "k={k}");
+
+        // Verify stale positions match an exact from-scratch reweigh on `orig`, and solving reaches
+        // the exact optimum.
+        let mut ref_eng =
+            session::Session::new(Arc::clone(&orig), policy::SimplexPolicy::default());
+        ref_eng.load(&uncrushed_drop).unwrap();
+        let warm_vals = warm_eng.dual().pricing().weights().values();
+        let ref_vals = ref_eng.dual().pricing().weights().values();
+        let mut check_pos = 0_usize;
+        for c in 0..orig.columns() {
+            if uncrushed.column_status_at(c) == Some(snapshot::Status::Basic) {
+                let is_mapped = presolved
+                    .stack()
+                    .col_map()
+                    .get(usize::try_from(c).unwrap())
+                    .and_then(|m| *m)
+                    .and_then(|rc| usize::try_from(rc.get()).ok())
+                    .and_then(|rs| red_col_weights.get(rs).copied().flatten())
+                    .is_some();
+                if !is_mapped {
+                    let ours = *warm_vals.get(check_pos).unwrap();
+                    let exact = *ref_vals.get(check_pos).unwrap();
+                    assert!((ours - exact).abs() <= 1e-9 * exact.abs().max(1.0));
+                }
+                check_pos += 1;
+            }
+        }
+        for r in 0..orig.rows() {
+            if uncrushed.row_status_at(r) == Some(snapshot::Status::Basic) {
+                let is_mapped = presolved
+                    .stack()
+                    .row_map()
+                    .get(usize::try_from(r).unwrap())
+                    .and_then(|m| *m)
+                    .and_then(|rr| usize::try_from(rr.get()).ok())
+                    .and_then(|rs| red_row_weights.get(rs).copied().flatten())
+                    .is_some();
+                if !is_mapped {
+                    let ours = *warm_vals.get(check_pos).unwrap();
+                    let exact = *ref_vals.get(check_pos).unwrap();
+                    assert!((ours - exact).abs() <= 1e-9 * exact.abs().max(1.0));
+                }
+                check_pos += 1;
+            }
+        }
+
+        let solve::Outcome::Optimal(warm_view) = warm_eng.solve(req).unwrap() else {
+            panic!("expected warm optimal for k={k}");
+        };
+        let mut direct_eng =
+            session::Session::new(Arc::clone(&orig), policy::SimplexPolicy::default());
+        let solve::Outcome::Optimal(direct_view) = direct_eng.solve(req).unwrap() else {
+            panic!("expected direct optimal for k={k}");
+        };
+        assert_eq!(
+            warm_view.safe().unwrap().unwrap().value(),
+            direct_view.safe().unwrap().unwrap().value()
+        );
+    }
+}

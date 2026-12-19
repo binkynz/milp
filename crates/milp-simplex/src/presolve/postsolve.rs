@@ -16,7 +16,7 @@ use crate::index::Key as _;
 use crate::model::{self, column, row, term};
 use crate::presolve::working;
 use crate::session::snapshot;
-use crate::slot;
+use crate::{policy, slot};
 
 /// Ordered log of reductions used to reconstruct original-model primal values and bases.
 #[non_exhaustive]
@@ -272,7 +272,9 @@ impl PostsolveStack {
     /// default to `Basic`, substituted column-singleton/doubleton pairs restore the eliminated
     /// structural as `Basic` and its row logical at the tight `row_side`, fixed columns restore
     /// nonbasic at their fixed bound, and parallel-merged pairs split via `reduced_primals` bound
-    /// clamping when the partner is basic.
+    /// clamping when the partner is basic. When `reduced` carries steepest-edge weights, surviving
+    /// mapped basic variables keep their clamped weights while non-bijective or newly basic
+    /// positions are marked stale for selective reweighing.
     pub fn restore_basis(
         &self,
         orig_model: &model::Model,
@@ -477,11 +479,117 @@ impl PostsolveStack {
             }
         }
 
+        let adapted = build_adapted_weights(self, reduced, &col_statuses, &row_statuses)?;
         let mut all = Vec::with_capacity(col_statuses.len().saturating_add(row_statuses.len()));
         all.extend(col_statuses);
         all.extend(row_statuses);
-        snapshot::Snapshot::from_statuses(orig_model, &all)
-            .map_err(|_| PostsolveError::InvalidIndex)
+        match adapted {
+            Some(adapted) => snapshot::Snapshot::from_statuses_and_adapted_weights(
+                orig_model,
+                &all,
+                &adapted.weights,
+                &adapted.stale_positions,
+                Some(reduced),
+            )
+            .map_err(|_| PostsolveError::InvalidIndex),
+            None => snapshot::Snapshot::from_statuses(orig_model, &all)
+                .map_err(|_| PostsolveError::InvalidIndex),
+        }
+    }
+}
+
+struct AdaptedWeights {
+    weights: Vec<f64>,
+    stale_positions: Vec<u32>,
+}
+
+fn build_adapted_weights(
+    stack: &PostsolveStack,
+    reduced: &snapshot::Snapshot,
+    col_statuses: &[snapshot::Status],
+    row_statuses: &[snapshot::Status],
+) -> Result<Option<AdaptedWeights>, PostsolveError> {
+    let Some(red_weights) = reduced.carried_weights() else {
+        return Ok(None);
+    };
+    let red_cols = usize::try_from(reduced.columns()).map_err(|_| PostsolveError::InvalidIndex)?;
+    let red_rows = usize::try_from(reduced.rows()).map_err(|_| PostsolveError::InvalidIndex)?;
+    if red_weights.len() != red_rows {
+        return Err(PostsolveError::InvalidIndex);
+    }
+
+    let mut red_col_weights = vec![None; red_cols];
+    let mut red_row_weights = vec![None; red_rows];
+    let mut red_basic_idx = 0_usize;
+
+    for (c_slot, dst) in red_col_weights.iter_mut().enumerate() {
+        let col_slot = u32::try_from(c_slot).map_err(|_| PostsolveError::InvalidIndex)?;
+        if reduced.column_status_at(col_slot) == Some(snapshot::Status::Basic) {
+            *dst = red_weights.get(red_basic_idx).copied();
+            red_basic_idx = red_basic_idx.saturating_add(1);
+        }
+    }
+    for (r_slot, dst) in red_row_weights.iter_mut().enumerate() {
+        let row_slot = u32::try_from(r_slot).map_err(|_| PostsolveError::InvalidIndex)?;
+        if reduced.row_status_at(row_slot) == Some(snapshot::Status::Basic) {
+            *dst = red_weights.get(red_basic_idx).copied();
+            red_basic_idx = red_basic_idx.saturating_add(1);
+        }
+    }
+    if red_basic_idx != red_weights.len() {
+        return Err(PostsolveError::InvalidIndex);
+    }
+
+    let mut adapted = Vec::with_capacity(row_statuses.len());
+    let mut stale_positions = Vec::new();
+
+    for (orig_c_slot, &status) in col_statuses.iter().enumerate() {
+        if status != snapshot::Status::Basic {
+            continue;
+        }
+        let pos = u32::try_from(adapted.len()).map_err(|_| PostsolveError::InvalidIndex)?;
+        let mapped = stack
+            .col_map
+            .get(orig_c_slot)
+            .and_then(|entry| *entry)
+            .and_then(|red_col| usize::try_from(red_col.get()).ok())
+            .and_then(|red_c_slot| red_col_weights.get(red_c_slot).copied().flatten());
+        push_adapted_weight(mapped, pos, &mut adapted, &mut stale_positions);
+    }
+
+    for (orig_r_slot, &status) in row_statuses.iter().enumerate() {
+        if status != snapshot::Status::Basic {
+            continue;
+        }
+        let pos = u32::try_from(adapted.len()).map_err(|_| PostsolveError::InvalidIndex)?;
+        let mapped = stack
+            .row_map
+            .get(orig_r_slot)
+            .and_then(|entry| *entry)
+            .and_then(|red_row| usize::try_from(red_row.get()).ok())
+            .and_then(|red_r_slot| red_row_weights.get(red_r_slot).copied().flatten());
+        push_adapted_weight(mapped, pos, &mut adapted, &mut stale_positions);
+    }
+
+    Ok(Some(AdaptedWeights {
+        weights: adapted,
+        stale_positions,
+    }))
+}
+
+fn push_adapted_weight(
+    mapped: Option<f64>,
+    pos: u32,
+    adapted: &mut Vec<f64>,
+    stale_positions: &mut Vec<u32>,
+) {
+    if let Some(weight) = mapped
+        && weight.is_finite()
+    {
+        adapted.push(weight.clamp(policy::DSE_WEIGHT_FLOOR, policy::WEIGHT_CEILING));
+    } else {
+        stale_positions.push(pos);
+        adapted.push(1.0);
     }
 }
 

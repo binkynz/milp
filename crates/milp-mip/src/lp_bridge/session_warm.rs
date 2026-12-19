@@ -271,7 +271,7 @@ impl session::LpSession {
         };
         let red_pivots = red_sess.counters().pivots;
         if is_optimal {
-            let snap = red_sess.basis(simplex_snapshot::Weights::Drop);
+            let snap = red_sess.basis(simplex_snapshot::Weights::Keep);
             let red_baseline_scale = red_sess.last_solve_baseline_scale();
             let applied_warm = self.apply_uncrushed_basis(
                 &presolved,
@@ -379,7 +379,7 @@ impl session::LpSession {
                     .iterate()
                     .map(|it| extract_reduced_primals(red_model, |cid| it.value(cid)))
             });
-            let snap = pending.red_sess.basis(simplex_snapshot::Weights::Drop);
+            let snap = pending.red_sess.basis(simplex_snapshot::Weights::Keep);
             let red_baseline_scale = pending.red_sess.last_solve_baseline_scale();
             self.apply_uncrushed_basis(
                 &pending.presolved,
@@ -429,20 +429,46 @@ impl session::LpSession {
         ))
     }
 
-    pub(super) fn apply_pending_partial_basis(&mut self, pending: &session::PendingPresolveWarm) {
+    /// Uncrushes and loads a budget-paused reduced presolve LP basis (with adapted pricing weights)
+    /// onto `self.simplex` when the reduced session has pivoted and `self.simplex` is still cold
+    /// and unmodified, returning `true` if the basis was applied.
+    pub(crate) fn apply_pending_presolve_warm(&mut self) -> bool {
+        let session::PresolveWarmState::Pending(pending) = std::mem::replace(
+            &mut self.presolve_warm_state,
+            session::PresolveWarmState::Attempted,
+        ) else {
+            return false;
+        };
+        if pending.red_sess.counters().pivots > 0
+            && self.loaded_basis.is_none()
+            && self.dynamic_cuts.is_empty()
+            && !self.restricted_base_rows
+            && !self.simplex.is_optimal()
+            && self.simplex.counters().pivots == 0
+        {
+            return self.apply_pending_partial_basis(&pending);
+        }
+
+        false
+    }
+
+    pub(super) fn apply_pending_partial_basis(
+        &mut self,
+        pending: &session::PendingPresolveWarm,
+    ) -> bool {
         let red_model = pending.presolved.model();
         let red_primals = pending
             .red_sess
             .iterate()
             .map(|it| extract_reduced_primals(red_model, |cid| it.value(cid)));
-        let snap = pending.red_sess.basis(simplex_snapshot::Weights::Drop);
+        let snap = pending.red_sess.basis(simplex_snapshot::Weights::Keep);
         let red_baseline_scale = pending.red_sess.last_solve_baseline_scale();
-        let _ = self.apply_uncrushed_basis(
+        self.apply_uncrushed_basis(
             &pending.presolved,
             &snap,
             red_primals.as_deref(),
             red_baseline_scale,
-        );
+        )
     }
 
     fn apply_uncrushed_basis(
