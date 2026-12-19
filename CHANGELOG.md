@@ -15,6 +15,8 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Changed
 
+- **Fixed-binary substitution and general weighted packings in clique separation (`milp-mip`):**
+  - Extended `cuts::clique::extract_binary_packing` to fold `0`/`1`-fixed columns out of base inequalities with exact `ColumnPremise` and node-validity tracking, admit general weighted binary packings (`min_w > 0`, `min_w <= rhs < 2 * min_w`) with rank-1 `divisor = min_w` Chvátal-Gomory proofs in Pass 1 and linear `rhs == min_w` row divisors for Pass 2/3 conflict edges, and isolate rounded `rhs > min_w` edges under `CertifiedMode::Vipr`.
 - **Bidirectional binary equivalence harvesting in probing (`milp-mip`):**
   - Removed the `ch1.col > probe_col` asymmetry in `presolve::probing::harvest_common_and_equiv` by deduplicating `(min, max)` pairs via `BTreeSet<(u32, u32)>` on `ProbeLoopState`, allowing `(Open, Protected)` pairs with `BinaryEquivalent.target` assigned to the `Open` column (`ch1.col` preferred when both are `Open`) and canonical slot-sorted equality rows.
 - **Prefix packing/partitioning & `S_2` orbitopes and sound dynamic orbital isolation (`milp-mip`):**

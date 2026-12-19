@@ -30,6 +30,9 @@ struct ConflictEdge {
 struct IndexedClique {
     members: Vec<structure::BinaryLiteral>,
     rows: Vec<(cut::RowPremise, i128)>,
+    linear_rows: Vec<(cut::RowPremise, i128)>,
+    col_premises: Vec<(cut::ColumnPremise, i128)>,
+    divisor: i128,
     validity: validity::Validity,
 }
 
@@ -102,8 +105,9 @@ impl ConflictAdj {
             out.add_clique(valid_members, rows, scope, work);
         }
 
-        // 2. Extract packing cliques (`len >= 2`) from unit-coefficient binary bases before
-        //    implication ingestion so base packing structure is never starved.
+        // 2. Extract packing cliques (`len >= 2`) from binary bases (stripping fixed binaries and
+        //    admitting weighted packings) before implication ingestion so base packing structure
+        //    is never starved.
         for base in bases {
             if env.is_cancelled() {
                 return None;
@@ -114,9 +118,8 @@ impl ConflictAdj {
             if base.derivation.len() < 2 {
                 continue;
             }
-            *work = work.saturating_add(1);
-            if let Some(indexed) = extract_binary_packing(env, base) {
-                out.add_clique(indexed.members, indexed.rows, indexed.validity, work);
+            if let Some(indexed) = extract_binary_packing(env, base, work) {
+                out.push_indexed_clique(indexed, work);
             }
         }
 
@@ -204,33 +207,45 @@ impl ConflictAdj {
     fn edge_rows(&self, edge: ConflictEdge) -> &[(cut::RowPremise, i128)] {
         self.cliques
             .get(usize::try_from(edge.clique_idx).unwrap_or(usize::MAX))
-            .map_or(&[], |c| c.rows.as_slice())
+            .map_or(&[], |c| c.linear_rows.as_slice())
     }
 
     fn add_clique(
         &mut self,
-        mut members: Vec<structure::BinaryLiteral>,
+        members: Vec<structure::BinaryLiteral>,
         rows: Vec<(cut::RowPremise, i128)>,
         scope: validity::Validity,
         work: &mut u64,
     ) {
-        members.sort();
-        members.dedup();
-        if members.len() < 2 {
+        let linear_rows = rows.clone();
+        self.push_indexed_clique(
+            IndexedClique {
+                members,
+                rows,
+                linear_rows,
+                col_premises: Vec::new(),
+                divisor: 1,
+                validity: scope,
+            },
+            work,
+        );
+    }
+
+    fn push_indexed_clique(&mut self, mut indexed: IndexedClique, work: &mut u64) {
+        indexed.members.sort();
+        indexed.members.dedup();
+        if indexed.members.len() < 2 {
             return;
         }
         let Ok(clique_idx) = u32::try_from(self.cliques.len()) else {
             return;
         };
-        *work = work.saturating_add(u64::try_from(members.len().div_ceil(8).max(1)).unwrap_or(1));
-        for &lit in &members {
+        *work = work
+            .saturating_add(u64::try_from(indexed.members.len().div_ceil(8).max(1)).unwrap_or(1));
+        for &lit in &indexed.members {
             self.lit_to_cliques.entry(lit).or_default().push(clique_idx);
         }
-        self.cliques.push(IndexedClique {
-            members,
-            rows,
-            validity: scope,
-        });
+        self.cliques.push(indexed);
     }
 
     fn edge_between(
@@ -252,7 +267,7 @@ impl ConflictAdj {
                 Ordering::Greater => j = j.saturating_add(1),
                 Ordering::Equal => {
                     if let Some(clique) = self.cliques.get(ci as usize) {
-                        if !clique.rows.is_empty() {
+                        if !clique.linear_rows.is_empty() {
                             return Some(ConflictEdge {
                                 clique_idx: ci,
                                 validity: clique.validity,
@@ -328,17 +343,22 @@ pub fn separate(
             .map(|&lit| separate::literal_value(lit, env.relaxation.point))
             .sum();
         if sum > 1.0 + min_viol {
-            let sorted = entry.members.clone();
-            if seen_cuts.insert((sorted.clone(), 1))
+            let key = (entry.members.clone(), 1_i128);
+            if !seen_cuts.contains(&key)
                 && let Some(cut_obj) = build_clique_cut(
                     env,
-                    &sorted,
-                    &entry.rows,
-                    scope,
+                    &key.0,
+                    CliqueProofSpec {
+                        rows: &entry.rows,
+                        col_premises: &entry.col_premises,
+                        divisor: entry.divisor,
+                        validity: scope,
+                        round_mode: cut::RoundMode::IntegerRounded,
+                    },
                     min_eff,
-                    cut::RoundMode::IntegerRounded,
                 )
             {
+                seen_cuts.insert(key);
                 cuts.push(cut_obj);
             }
         }
@@ -452,10 +472,14 @@ pub fn separate(
                     if let Some(cut_obj) = build_clique_cut(
                         env,
                         &clique,
-                        &common_rows,
-                        scope,
+                        CliqueProofSpec {
+                            rows: &common_rows,
+                            col_premises: &[],
+                            divisor: 1,
+                            validity: scope,
+                            round_mode: cut::RoundMode::IntegerRounded,
+                        },
                         min_eff,
-                        cut::RoundMode::IntegerRounded,
                     ) {
                         cuts.push(cut_obj);
                     }
@@ -468,10 +492,14 @@ pub fn separate(
                     && let Some(cut_obj) = build_clique_cut(
                         env,
                         &clique,
-                        &[],
-                        scope,
+                        CliqueProofSpec {
+                            rows: &[],
+                            col_premises: &[],
+                            divisor: 1,
+                            validity: scope,
+                            round_mode: cut::RoundMode::IntegerRounded,
+                        },
                         min_eff,
-                        cut::RoundMode::IntegerRounded,
                     )
                 {
                     cuts.push(cut_obj);
@@ -766,19 +794,28 @@ fn build_triangle_clique_cut(
     (eff.is_finite() && eff >= min_eff).then_some(cut_obj)
 }
 
+struct CliqueProofSpec<'a> {
+    rows: &'a [(cut::RowPremise, i128)],
+    col_premises: &'a [(cut::ColumnPremise, i128)],
+    divisor: i128,
+    validity: validity::Validity,
+    round_mode: cut::RoundMode,
+}
+
 fn build_clique_cut(
     env: &separate::SeparationEnv<'_>,
     members: &[structure::BinaryLiteral],
-    support_rows: &[(cut::RowPremise, i128)],
-    validity: validity::Validity,
+    proof_spec: CliqueProofSpec<'_>,
     min_eff: f64,
-    round_mode: cut::RoundMode,
 ) -> Option<cut::Cut> {
-    if members.len() < 2 || (env.is_certified_vipr() && support_rows.is_empty()) {
+    if members.len() < 2
+        || proof_spec.divisor <= 0
+        || (env.is_certified_vipr() && proof_spec.rows.is_empty())
+    {
         return None;
     }
     let mut raw_terms = Vec::with_capacity(members.len());
-    let mut col_premises = Vec::new();
+    let mut col_premises = proof_spec.col_premises.to_vec();
     let mut upper = 1_i128;
 
     for &lit in members {
@@ -789,16 +826,30 @@ fn build_clique_cut(
         raw_terms.push((col, coeff));
         upper = upper.checked_sub(cnst)?;
         let is_neg = lit.polarity == structure::BinaryPolarity::Zero;
-        if is_neg {
-            col_premises.push((cut::ColumnPremise::new(col, domain::Side::Upper, 1), 1));
+        if is_neg && proof_spec.col_premises.is_empty() {
+            col_premises.push((
+                cut::ColumnPremise::new(col, domain::Side::Upper, 1),
+                proof_spec.divisor,
+            ));
         }
-        separate::push_local_binary_premises(env.model.problem, col, true, 1, &mut col_premises);
+        separate::push_local_binary_premises(
+            env.model.problem,
+            col,
+            true,
+            proof_spec.divisor,
+            &mut col_premises,
+        );
     }
 
     let deriv = exact::Derivation::new(raw_terms, upper)?;
     let proof = cut::CutProof::combined(
-        validity,
-        cut::CombinedProof::new(support_rows.to_vec(), col_premises, 1, round_mode),
+        proof_spec.validity,
+        cut::CombinedProof::new(
+            proof_spec.rows.to_vec(),
+            col_premises,
+            proof_spec.divisor,
+            proof_spec.round_mode,
+        ),
     );
     let cut_obj =
         separate::finalize_cut_with_fallback(&deriv, cut::SeparatorSlot::Clique, env, &[], proof)?;
@@ -860,42 +911,115 @@ fn build_odd_cycle_cut(
 fn extract_binary_packing(
     env: &separate::SeparationEnv<'_>,
     base: &separate::BaseInequality,
+    work: &mut u64,
 ) -> Option<IndexedClique> {
     if base.derivation.len() < 2 {
         return None;
     }
-    let mut lits = Vec::with_capacity(base.derivation.len());
+    let mut terms = Vec::with_capacity(base.derivation.len());
+    let mut col_premises = Vec::new();
     let mut rhs = base.derivation.upper();
     let mut scope = base.validity;
-    for (col, coeff) in base.derivation.terms() {
+    let mut min_w = i128::MAX;
+
+    for (idx, (col, coeff)) in base.derivation.terms().enumerate() {
+        if idx.is_multiple_of(16) {
+            *work = work.saturating_add(1);
+        }
+        let sides = env.relaxation.col_sides.get(col.slot())?;
+        if let (Some(lo), Some(hi)) = (sides.exact_lower(), sides.exact_upper())
+            && lo == hi
+            && (lo == 0 || lo == 1)
+        {
+            if lo == 1 {
+                rhs = rhs.checked_sub(coeff)?;
+            }
+            let (needed_side, weight) = if coeff > 0 {
+                (domain::Side::Lower, coeff)
+            } else {
+                (domain::Side::Upper, coeff.checked_neg()?)
+            };
+            if !separate::column_bound_is_global(env.model.problem, col, needed_side, lo) {
+                scope = separate::join_validity(scope, env.scope.validity, env.scope.lineage)?;
+            }
+            col_premises.push((cut::ColumnPremise::new(col, needed_side, lo), weight));
+            continue;
+        }
+
         if !separate::is_binary_column(env.model.problem, env.relaxation.col_sides, col) {
             return None;
         }
         if !separate::is_global_binary_column(env.model.problem, col) {
             scope = separate::join_validity(scope, env.scope.validity, env.scope.lineage)?;
         }
-        if coeff == 1 {
-            lits.push(structure::BinaryLiteral::new(
-                col,
-                structure::BinaryPolarity::One,
-            ));
-        } else if coeff == -1 {
-            rhs = rhs.checked_add(1)?;
-            lits.push(structure::BinaryLiteral::new(
-                col,
-                structure::BinaryPolarity::Zero,
-            ));
+        let (lit, w) = if coeff > 0 {
+            (
+                structure::BinaryLiteral::new(col, structure::BinaryPolarity::One),
+                coeff,
+            )
         } else {
-            return None;
-        }
+            let abs_c = coeff.checked_neg()?;
+            rhs = rhs.checked_add(abs_c)?;
+            (
+                structure::BinaryLiteral::new(col, structure::BinaryPolarity::Zero),
+                abs_c,
+            )
+        };
+        min_w = min_w.min(w);
+        terms.push((lit, w));
     }
-    if rhs != 1 {
+
+    if terms.len() < 2 || min_w <= 0 || rhs < min_w {
+        return None;
+    }
+    if rhs.checked_sub(min_w).is_none_or(|rem| rem >= min_w) {
         return None;
     }
 
+    let mut members = Vec::with_capacity(terms.len());
+    for (lit, w) in terms {
+        members.push(lit);
+        if w > min_w {
+            let excess = w - min_w;
+            let (side, val) = match lit.polarity {
+                structure::BinaryPolarity::One => (domain::Side::Lower, 0),
+                structure::BinaryPolarity::Zero => (domain::Side::Upper, 1),
+            };
+            col_premises.push((cut::ColumnPremise::new(lit.column, side, val), excess));
+        }
+    }
+
+    let needs_rounding = rhs > min_w;
+    let linear_rows = if !needs_rounding {
+        if min_w == 1 {
+            base.rows.clone()
+        } else if let [
+            (
+                cut::RowPremise::Problem {
+                    constraint,
+                    side,
+                    divisor: 1,
+                    ..
+                },
+                1,
+            ),
+        ] = base.rows.as_slice()
+            && let Ok(div_i64) = i64::try_from(min_w)
+        {
+            vec![(cut::RowPremise::problem(*constraint, *side, div_i64, 1), 1)]
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+
     Some(IndexedClique {
-        members: lits,
+        members,
         rows: base.rows.clone(),
+        linear_rows,
+        col_premises,
+        divisor: min_w,
         validity: scope,
     })
 }
@@ -1257,6 +1381,684 @@ mod tests {
                 .iter()
                 .any(|c| c.terms().len() == 80 && c.upper() == 1),
             "expected 80-member clique cut via O(|C|) incidence indexing"
+        );
+    }
+
+    #[test]
+    fn clique_strips_fixed_binaries_across_all_signs_and_values() {
+        // Test all 4 (v, coeff_sign) cases on a fixed column x_f alongside unfixed binaries x0, x1:
+        // Case A: v = 0, coeff = +3 -> 3*x_f + x0 + x1 <= 1 (needs Lower(0) wt 3 -> global)
+        // Case B: v = 0, coeff = -3 -> -3*x_f + x0 + x1 <= 1 (needs Upper(0) wt 3 -> local)
+        // Case C: v = 1, coeff = +3 -> 3*x_f + x0 + x1 <= 4 (needs Lower(1) wt 3 -> local)
+        // Case D: v = 1, coeff = -3 -> -3*x_f + x0 + x1 <= -2 (needs Upper(1) wt 3 -> global)
+        let cases = [
+            (0_i64, 3_i64, 1_i64, domain::Side::Lower),
+            (0_i64, -3_i64, 1_i64, domain::Side::Upper),
+            (1_i64, 3_i64, 4_i64, domain::Side::Lower),
+            (1_i64, -3_i64, -2_i64, domain::Side::Upper),
+        ];
+
+        let bin_bounds = domain::Bounds::new(0, 1).unwrap();
+        let bin_side = exact::BoundSides::new(
+            bin_bounds,
+            exact::SideAuthority::Exact,
+            exact::SideAuthority::Exact,
+        );
+        let node_scope = validity::Validity::below(space_node::NodeId::new(0, 4));
+        let root_lin = space_node::Lineage::root(space_node::NodeId::new(0, 0));
+        let lin = space_node::Lineage::below(&root_lin, space_node::NodeId::new(0, 4));
+
+        for (fix_val, fix_coeff, rhs, expected_side) in cases {
+            let mut pb = builder::Builder::new();
+            let xf = pb.add_binary().unwrap();
+            let x0 = pb.add_binary().unwrap();
+            let x1 = pb.add_binary().unwrap();
+            pb.add_linear_domain(
+                vec![(xf, fix_coeff), (x0, 1), (x1, 1)],
+                domain::Range::AtMost(rhs),
+                constraint::Origin::Model(constraint::Tag::new(0)),
+            )
+            .unwrap();
+            let lvl = pb
+                .add_level(
+                    objective::Sense::Minimize,
+                    [(x0, 1)],
+                    0_i64,
+                    objective::HoldRule::exact(),
+                )
+                .unwrap();
+            let prob = pb.build().unwrap();
+            let stores = structure::Structure::new();
+
+            let fix_bounds = domain::Bounds::new(fix_val, fix_val).unwrap();
+            let fix_side = exact::BoundSides::new(
+                fix_bounds,
+                exact::SideAuthority::Exact,
+                exact::SideAuthority::Exact,
+            );
+            let col_sides = vec![fix_side, bin_side, bin_side];
+            let row_sides = exact::read_row_bound_sides(&prob);
+            let point = [fix_val as f64, 0.7_f64, 0.7_f64];
+            let scope = separate::SeparationScope::root(node_scope, lvl).with_lineage(Some(&lin));
+            let env = separate::SeparationEnv::new(
+                separate::ModelContext::new(&prob, &stores),
+                separate::RelaxationState::new(&col_sides, &row_sides, &point),
+                scope,
+            );
+            let bases = separate::collect_base_inequalities(&prob, &row_sides, prob.validity());
+            let res = clique::separate(&env, &bases);
+            assert_eq!(
+                res.cuts.len(),
+                1,
+                "expected 1 packing cut for (v={fix_val}, c={fix_coeff})"
+            );
+            let c = res.cuts.first().unwrap();
+            assert_eq!(c.terms(), &[(x0, 1), (x1, 1)]);
+            assert_eq!(c.upper(), 1);
+            assert_eq!(c.validity(), node_scope);
+            let comb = c.proof().as_combined().unwrap();
+            assert_eq!(comb.divisor, 1);
+            assert!(
+                comb.columns.iter().any(|&(p, w)| {
+                    p.column == xf && p.side == expected_side && p.value == fix_val && w == 3
+                }),
+                "missing expected premise ({expected_side:?}, {fix_val}, 3) in {:?}",
+                comb.columns
+            );
+        }
+    }
+
+    #[test]
+    fn clique_extracts_weighted_and_equal_coeff_packings_across_k_2_3_4() {
+        for k in 2_usize..=4 {
+            // Equal-coeff rounded packing: 2 * sum x_j <= 3 (K = 2, 3, 4) -> sum x_j <= 1.
+            let mut pb_eq = builder::Builder::new();
+            let vars_eq: Vec<column::Id> = (0..k).map(|_| pb_eq.add_binary().unwrap()).collect();
+            pb_eq
+                .add_linear_domain(
+                    vars_eq.iter().map(|&c| (c, 2)).collect(),
+                    domain::Range::AtMost(3),
+                    constraint::Origin::Model(constraint::Tag::new(0)),
+                )
+                .unwrap();
+            let lvl_eq = pb_eq
+                .add_level(
+                    objective::Sense::Minimize,
+                    [(*vars_eq.first().unwrap(), 1)],
+                    0_i64,
+                    objective::HoldRule::exact(),
+                )
+                .unwrap();
+            let prob_eq = pb_eq.build().unwrap();
+            let stores_eq = structure::Structure::new();
+            let col_sides_eq = exact::read_col_bound_sides(&prob_eq);
+            let row_sides_eq = exact::read_row_bound_sides(&prob_eq);
+            let point_eq = vec![0.7_f64; k];
+            let env_eq = separate::SeparationEnv::new(
+                separate::ModelContext::new(&prob_eq, &stores_eq),
+                separate::RelaxationState::new(&col_sides_eq, &row_sides_eq, &point_eq),
+                separate::SeparationScope::root(prob_eq.validity(), lvl_eq),
+            );
+            let bases_eq =
+                separate::collect_base_inequalities(&prob_eq, &row_sides_eq, prob_eq.validity());
+            let res_eq = clique::separate(&env_eq, &bases_eq);
+            let eq_cut = res_eq
+                .cuts
+                .iter()
+                .find(|c| c.terms().len() == k && c.upper() == 1)
+                .expect("expected equal-coeff rounded packing cut");
+            assert_eq!(eq_cut.proof().as_combined().unwrap().divisor, 2);
+
+            // Unequal-weight packing with negative term:
+            // 3*x0 - 4*x1 + 5*x2 + ... <= 1 (normalized: 3*x0 + 4*(1-x1) + 5*x2 + ... <= 5, min_w=3, 3 <= 5 < 6)
+            // -> x0 + (1 - x1) + x2 + ... <= 1 => x0 - x1 + x2 + ... <= 0.
+            let mut pb_wt = builder::Builder::new();
+            let vars_wt: Vec<column::Id> = (0..k).map(|_| pb_wt.add_binary().unwrap()).collect();
+            let mut row_terms = Vec::with_capacity(k);
+            let mut pt_wt = Vec::with_capacity(k);
+            for (idx, &col) in vars_wt.iter().enumerate() {
+                let mag = i64::try_from(idx + 3).unwrap();
+                if idx == 1 {
+                    row_terms.push((col, -mag));
+                    pt_wt.push(0.2_f64);
+                } else {
+                    row_terms.push((col, mag));
+                    pt_wt.push(0.8_f64);
+                }
+            }
+            pb_wt
+                .add_linear_domain(
+                    row_terms,
+                    domain::Range::AtMost(1),
+                    constraint::Origin::Model(constraint::Tag::new(0)),
+                )
+                .unwrap();
+            let lvl_wt = pb_wt
+                .add_level(
+                    objective::Sense::Minimize,
+                    [(*vars_wt.first().unwrap(), 1)],
+                    0_i64,
+                    objective::HoldRule::exact(),
+                )
+                .unwrap();
+            let prob_wt = pb_wt.build().unwrap();
+            let stores_wt = structure::Structure::new();
+            let col_sides_wt = exact::read_col_bound_sides(&prob_wt);
+            let row_sides_wt = exact::read_row_bound_sides(&prob_wt);
+            let env_wt = separate::SeparationEnv::new(
+                separate::ModelContext::new(&prob_wt, &stores_wt),
+                separate::RelaxationState::new(&col_sides_wt, &row_sides_wt, &pt_wt),
+                separate::SeparationScope::root(prob_wt.validity(), lvl_wt),
+            );
+            let bases_wt =
+                separate::collect_base_inequalities(&prob_wt, &row_sides_wt, prob_wt.validity());
+            let res_wt = clique::separate(&env_wt, &bases_wt);
+            let wt_cut = res_wt
+                .cuts
+                .iter()
+                .find(|c| c.terms().len() == k && c.upper() == 0)
+                .expect("expected weighted complemented packing cut");
+            assert_eq!(wt_cut.proof().as_combined().unwrap().divisor, 3);
+        }
+
+        // Rejection check: rhs == 2 * min_w (2*x0 + 3*x1 <= 4) is not a valid clique (x0=1, x1=0.. wait 2*x0+2*x1<=4 is feasible at (1,1)).
+        let mut pb_rej = builder::Builder::new();
+        let x0 = pb_rej.add_binary().unwrap();
+        let x1 = pb_rej.add_binary().unwrap();
+        pb_rej
+            .add_linear_domain(
+                vec![(x0, 2), (x1, 2)],
+                domain::Range::AtMost(4),
+                constraint::Origin::Model(constraint::Tag::new(0)),
+            )
+            .unwrap();
+        let lvl_rej = pb_rej
+            .add_level(
+                objective::Sense::Minimize,
+                [(x0, 1)],
+                0_i64,
+                objective::HoldRule::exact(),
+            )
+            .unwrap();
+        let prob_rej = pb_rej.build().unwrap();
+        let stores_rej = structure::Structure::new();
+        let col_sides_rej = exact::read_col_bound_sides(&prob_rej);
+        let row_sides_rej = exact::read_row_bound_sides(&prob_rej);
+        let pt_rej = [0.9_f64, 0.9_f64];
+        let env_rej = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob_rej, &stores_rej),
+            separate::RelaxationState::new(&col_sides_rej, &row_sides_rej, &pt_rej),
+            separate::SeparationScope::root(prob_rej.validity(), lvl_rej),
+        );
+        let bases_rej =
+            separate::collect_base_inequalities(&prob_rej, &row_sides_rej, prob_rej.validity());
+        let res_rej = clique::separate(&env_rej, &bases_rej);
+        assert!(res_rej.cuts.is_empty());
+    }
+
+    #[cfg(feature = "vipr")]
+    #[test]
+    fn vipr_tree_fixed_binary_and_weighted_packings_pass_checker() {
+        use milp_core::clock;
+        use milp_exact::number;
+        use milp_format::vipr as format_vipr;
+
+        use crate::cert::{self, leaf as cert_leaf};
+        use crate::policy;
+
+        // 1. Tree-node fixed binaries (v=0 with coeff<0 on one branch, v=1 with coeff>0 on the other)
+        // plus weighted packing cuts on both nodes, verified by VIPR checker.
+        // min x0 + x1 + x2
+        // s.t.
+        //   r0: -3*xf + 2*x0 + 3*x1 <= 3   (at xf = 0 -> 2*x0 + 3*x1 <= 3 -> x0 + x1 <= 1;
+        //                                   at xf = 1 -> 2*x0 + 3*x1 <= 6, not packing)
+        //   r1:  3*xf + 2*x0 + 3*x1 <= 6   (at xf = 1 -> 2*x0 + 3*x1 <= 3 -> x0 + x1 <= 1)
+        //   r2:  x0 + x1 + x2 >= 2
+        let mut pb = builder::Builder::new();
+        let xf = pb.add_binary().unwrap();
+        let x0 = pb.add_binary().unwrap();
+        let x1 = pb.add_binary().unwrap();
+        let x2 = pb.add_binary().unwrap();
+        let r0 = pb
+            .add_linear_domain(
+                vec![(xf, -3), (x0, 2), (x1, 3)],
+                domain::Range::AtMost(3),
+                constraint::Origin::Model(constraint::Tag::new(0)),
+            )
+            .unwrap();
+        let r1 = pb
+            .add_linear_domain(
+                vec![(xf, 3), (x0, 2), (x1, 3)],
+                domain::Range::AtMost(6),
+                constraint::Origin::Model(constraint::Tag::new(1)),
+            )
+            .unwrap();
+        let r2 = pb
+            .add_linear_domain(
+                vec![(x0, 1), (x1, 1), (x2, 1)],
+                domain::Range::AtLeast(2),
+                constraint::Origin::Model(constraint::Tag::new(2)),
+            )
+            .unwrap();
+        let lvl = pb
+            .add_level(
+                objective::Sense::Minimize,
+                [(x0, 1), (x1, 1), (x2, 1)],
+                0_i64,
+                objective::HoldRule::exact(),
+            )
+            .unwrap();
+        let prob = pb.build().unwrap();
+        let stores = structure::Structure::new();
+        let row_sides = exact::read_row_bound_sides(&prob);
+        let bases = separate::collect_base_inequalities(&prob, &row_sides, prob.validity());
+
+        let mip_pol = policy::MipPolicy::default();
+        let lp_pol = policy::LpBridgePolicy::default();
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let mut recorder = cert::ViprRecorder::new(&prob, lvl, &mip_pol, 1 << 20).unwrap();
+        let r_id = cert::root_node_id();
+        let n_lo = space_node::NodeId::new(0, 1);
+        let n_hi = space_node::NodeId::new(0, 2);
+        let root_lin = space_node::Lineage::root(r_id);
+        let lin_lo = space_node::Lineage::below(&root_lin, n_lo);
+        let lin_hi = space_node::Lineage::below(&root_lin, n_hi);
+
+        let inc_val = number::Rational::new(2, 1).unwrap();
+        recorder.assume_gridded_cutoff(&inc_val).unwrap();
+        recorder.record_branch(r_id, xf, 0, n_lo, n_hi).unwrap();
+        let snapshot = recorder
+            .snapshot_for_nodes(&[
+                (clock::WorkerId::new(0), Some(n_lo)),
+                (clock::WorkerId::new(1), Some(n_hi)),
+            ])
+            .unwrap();
+
+        let bin_side = exact::BoundSides::new(
+            domain::Bounds::new(0, 1).unwrap(),
+            exact::SideAuthority::Exact,
+            exact::SideAuthority::Exact,
+        );
+
+        // Node n_lo (xf == 0): separate cut from r0 (-3*xf + 2*x0 + 3*x1 <= 3).
+        let lo_fix = exact::BoundSides::new(
+            domain::Bounds::new(0, 0).unwrap(),
+            exact::SideAuthority::Exact,
+            exact::SideAuthority::Exact,
+        );
+        let col_sides_lo = vec![lo_fix, bin_side, bin_side, bin_side];
+        let pt_lo = [0.0, 0.7, 0.7, 0.6];
+        let scope_lo = separate::SeparationScope::root(validity::Validity::below(n_lo), lvl)
+            .with_lineage(Some(&lin_lo));
+        let env_lo = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &stores),
+            separate::RelaxationState::new(&col_sides_lo, &row_sides, &pt_lo),
+            scope_lo,
+        )
+        .with_certified(policy::CertifiedMode::Vipr);
+        let cuts_lo = clique::separate(&env_lo, &bases).cuts;
+        assert_eq!(cuts_lo.len(), 1);
+        let cut_lo = cuts_lo.first().unwrap();
+        assert_eq!(cut_lo.terms(), &[(x0, 1), (x1, 1)]);
+        assert_eq!(cut_lo.upper(), 1);
+
+        let mut frag_lo = snapshot.start_builder(clock::WorkerId::new(0), Some(n_lo));
+        let cut_step_lo = frag_lo.record_cut(n_lo, cut_lo).unwrap();
+        let _ = (r0, r1, cut_step_lo);
+        let claim_lo = cert_leaf::derive_exact_leaf_with_hint_into_fragment(
+            &mut frag_lo,
+            &prob,
+            n_lo,
+            lvl,
+            &lp_pol,
+            None,
+            &mut clk,
+        )
+        .unwrap();
+        frag_lo.set_leaf_claim(n_lo, claim_lo).unwrap();
+
+        // Node n_hi (xf == 1): separate cut from r1 (3*xf + 2*x0 + 3*x1 <= 6).
+        let hi_fix = exact::BoundSides::new(
+            domain::Bounds::new(1, 1).unwrap(),
+            exact::SideAuthority::Exact,
+            exact::SideAuthority::Exact,
+        );
+        let col_sides_hi = vec![hi_fix, bin_side, bin_side, bin_side];
+        let pt_hi = [1.0, 0.7, 0.7, 0.6];
+        let scope_hi = separate::SeparationScope::root(validity::Validity::below(n_hi), lvl)
+            .with_lineage(Some(&lin_hi));
+        let env_hi = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &stores),
+            separate::RelaxationState::new(&col_sides_hi, &row_sides, &pt_hi),
+            scope_hi,
+        )
+        .with_certified(policy::CertifiedMode::Vipr);
+        let cuts_hi = clique::separate(&env_hi, &bases).cuts;
+        assert_eq!(cuts_hi.len(), 1);
+        let cut_hi = cuts_hi.first().unwrap();
+        assert_eq!(cut_hi.terms(), &[(x0, 1), (x1, 1)]);
+        assert_eq!(cut_hi.upper(), 1);
+
+        let mut frag_hi = snapshot.start_builder(clock::WorkerId::new(1), Some(n_hi));
+        let _cut_step_hi = frag_hi.record_cut(n_hi, cut_hi).unwrap();
+        let claim_hi = cert_leaf::derive_exact_leaf_with_hint_into_fragment(
+            &mut frag_hi,
+            &prob,
+            n_hi,
+            lvl,
+            &lp_pol,
+            None,
+            &mut clk,
+        )
+        .unwrap();
+        frag_hi.set_leaf_claim(n_hi, claim_hi).unwrap();
+        let _ = r2;
+
+        recorder
+            .stitch_fragments(vec![frag_lo.finish(), frag_hi.finish()])
+            .unwrap();
+        let incumbent = [
+            number::Rational::zero(),
+            number::Rational::one(),
+            number::Rational::zero(),
+            number::Rational::one(),
+        ];
+        let emitted = recorder
+            .finish_and_emit(Some(&incumbent), Some(&inc_val), None)
+            .unwrap();
+        let text = String::from_utf8(emitted.bytes).unwrap();
+        assert_eq!(
+            format_vipr::checker::Checker::new(&text).check(),
+            format_vipr::checker::Verdict::Accepted,
+            "VIPR checker rejected fixed-binary weighted packing proof:\n{text}"
+        );
+    }
+
+    #[cfg(feature = "vipr")]
+    #[test]
+    fn vipr_weighted_packings_across_k_2_3_4_and_triangle_pass_checker() {
+        use milp_format::vipr as format_vipr;
+
+        use crate::cert::{self, dag};
+        use crate::policy;
+
+        // K = 2, 3, 4 weighted & equal-coeff packings (including negative coefficients and
+        // unrounded min_w > 1 triangle) checked directly via ProofDag::record_cut + emit_vipr_bytes.
+        for k in 2_usize..=4 {
+            let mut pb = builder::Builder::new();
+            let vars: Vec<column::Id> = (0..k).map(|_| pb.add_binary().unwrap()).collect();
+            // Equal-coeff rounded: 2*sum x_j <= 3 (K >= 2)
+            pb.add_linear_domain(
+                vars.iter().map(|&c| (c, 2)).collect(),
+                domain::Range::AtMost(3),
+                constraint::Origin::Model(constraint::Tag::new(0)),
+            )
+            .unwrap();
+            // Unequal weighted with negative coeff: 3*x0 - 5*x1 + 4*x2 + ... <= -1
+            let mut wt_terms = Vec::with_capacity(k);
+            let mut point = Vec::with_capacity(k);
+            let mut lb_terms = Vec::with_capacity(k);
+            for (idx, &col) in vars.iter().enumerate() {
+                if idx == 1 {
+                    wt_terms.push((col, -5));
+                    lb_terms.push((col, -1));
+                    point.push(0.45_f64);
+                } else {
+                    wt_terms.push((col, i64::try_from(idx + 3).unwrap()));
+                    lb_terms.push((col, 1));
+                    point.push(0.75_f64);
+                }
+            }
+            pb.add_linear_domain(
+                wt_terms,
+                domain::Range::AtMost(-1),
+                constraint::Origin::Model(constraint::Tag::new(1)),
+            )
+            .unwrap();
+            // Infeasibility partner: sum l_j >= 2 (i.e. x0 - x1 + x2 + ... >= 1)
+            let lb_row = pb
+                .add_linear_domain(
+                    lb_terms,
+                    domain::Range::AtLeast(1),
+                    constraint::Origin::Model(constraint::Tag::new(2)),
+                )
+                .unwrap();
+            let lvl = pb
+                .add_level(
+                    objective::Sense::Minimize,
+                    vars.iter().map(|&c| (c, 1)),
+                    0_i64,
+                    objective::HoldRule::exact(),
+                )
+                .unwrap();
+            let prob = pb.build().unwrap();
+            let stores = structure::Structure::new();
+            let col_sides = exact::read_col_bound_sides(&prob);
+            let row_sides = exact::read_row_bound_sides(&prob);
+            let bases = separate::collect_base_inequalities(&prob, &row_sides, prob.validity());
+            let env = separate::SeparationEnv::new(
+                separate::ModelContext::new(&prob, &stores),
+                separate::RelaxationState::new(&col_sides, &row_sides, &point),
+                separate::SeparationScope::root(prob.validity(), lvl),
+            )
+            .with_certified(policy::CertifiedMode::Vipr);
+            let res = clique::separate(&env, &bases);
+            assert!(
+                res.cuts.len() >= 2,
+                "expected both equal-coeff and weighted packing cuts for K={k}, got {:?}",
+                res.cuts
+            );
+
+            let wt_cut = res
+                .cuts
+                .iter()
+                .find(|c| c.terms().len() == k && c.upper() == 0)
+                .expect("expected complemented weighted packing cut");
+            let mut root_dag = dag::ProofDag::from_problem(&prob, lvl).unwrap();
+            let bounds = cert::basis::NodeActiveBounds::from_dag(&root_dag);
+            for c in &res.cuts {
+                root_dag
+                    .record_cut(c, &bounds, dag::StepScope::Global)
+                    .unwrap();
+            }
+            let wt_step = root_dag
+                .record_cut(wt_cut, &bounds, dag::StepScope::Global)
+                .unwrap();
+            let lb_step = root_dag
+                .basis()
+                .pick_row_axiom_for_side(lb_row.slot(), domain::Side::Lower)
+                .unwrap()
+                .0;
+            let absurd = cert::basis::ProofSink::push_linear(
+                &mut root_dag,
+                cert::basis::ViprConstraintSpec::absurd(),
+                vec![
+                    (wt_step, num_rational::BigRational::from_integer(1.into())),
+                    (
+                        lb_step,
+                        num_rational::BigRational::from_integer((-1).into()),
+                    ),
+                ],
+            )
+            .unwrap();
+            let emitted = cert::emit::emit_vipr_bytes(
+                &root_dag,
+                Some(&cert::basis::ProvedClaim::Absurd(absurd)),
+                None,
+                1 << 20,
+            )
+            .unwrap();
+            let text = String::from_utf8(emitted).unwrap();
+            assert_eq!(
+                format_vipr::checker::Checker::new(&text).check(),
+                format_vipr::checker::Verdict::Accepted,
+                "VIPR checker rejected K={k} weighted packing proof:\n{text}"
+            );
+        }
+
+        // Also test Pass 2 triangle combining an unrounded min_w=2 edge (2*x0 + 2*x1 <= 2) with
+        // unit edges (x0 + x2 <= 1, x1 + x2 <= 1) vs skipping rounded edge (2*x0 + 2*x1 <= 3) in VIPR.
+        let mut pb = builder::Builder::new();
+        let x0 = pb.add_binary().unwrap();
+        let x1 = pb.add_binary().unwrap();
+        let x2 = pb.add_binary().unwrap();
+        let r_ab = pb
+            .add_linear_domain(
+                vec![(x0, 2), (x1, 2)],
+                domain::Range::AtMost(2),
+                constraint::Origin::Model(constraint::Tag::new(0)),
+            )
+            .unwrap();
+        let r_ac = pb
+            .add_linear_domain(
+                vec![(x0, 1), (x2, 1)],
+                domain::Range::AtMost(1),
+                constraint::Origin::Model(constraint::Tag::new(1)),
+            )
+            .unwrap();
+        let r_bc = pb
+            .add_linear_domain(
+                vec![(x1, 1), (x2, 1)],
+                domain::Range::AtMost(1),
+                constraint::Origin::Model(constraint::Tag::new(2)),
+            )
+            .unwrap();
+        let _r_obj_lb = pb
+            .add_linear_domain(
+                vec![(x0, 1), (x1, 1), (x2, 1)],
+                domain::Range::AtLeast(2),
+                constraint::Origin::Model(constraint::Tag::new(3)),
+            )
+            .unwrap();
+        let lvl = pb
+            .add_level(
+                objective::Sense::Minimize,
+                [(x0, 1), (x1, 1), (x2, 1)],
+                0_i64,
+                objective::HoldRule::exact(),
+            )
+            .unwrap();
+        let prob = pb.build().unwrap();
+        let stores = structure::Structure::new();
+        let col_sides = exact::read_col_bound_sides(&prob);
+        let row_sides = exact::read_row_bound_sides(&prob);
+        let bases = separate::collect_base_inequalities(&prob, &row_sides, prob.validity());
+        let pt = [0.45_f64, 0.45_f64, 0.45_f64];
+        let env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &stores),
+            separate::RelaxationState::new(&col_sides, &row_sides, &pt),
+            separate::SeparationScope::root(prob.validity(), lvl),
+        )
+        .with_certified(policy::CertifiedMode::Vipr);
+        let res = clique::separate(&env, &bases);
+        let tri_cut = res
+            .cuts
+            .iter()
+            .find(|c| c.terms().len() == 3 && c.upper() == 1)
+            .expect("expected Pass 2 triangle cut from 2*x0+2*x1<=2 + unit edges");
+        let _ = (r_ab, r_ac, r_bc);
+
+        let mut dag_check = dag::ProofDag::from_problem(&prob, lvl).unwrap();
+        let b_check = cert::basis::NodeActiveBounds::from_dag(&dag_check);
+        let c_step = dag_check
+            .record_cut(tri_cut, &b_check, dag::StepScope::Global)
+            .unwrap();
+        let obj_row_step = dag_check
+            .basis()
+            .pick_row_axiom_for_side(_r_obj_lb.slot(), domain::Side::Lower)
+            .unwrap()
+            .0;
+        let absurd = cert::basis::ProofSink::push_linear(
+            &mut dag_check,
+            cert::basis::ViprConstraintSpec::absurd(),
+            vec![
+                (c_step, num_rational::BigRational::from_integer(1.into())),
+                (
+                    obj_row_step,
+                    num_rational::BigRational::from_integer((-1).into()),
+                ),
+            ],
+        )
+        .unwrap();
+        let emitted = cert::emit::emit_vipr_bytes(
+            &dag_check,
+            Some(&cert::basis::ProvedClaim::Absurd(absurd)),
+            None,
+            1 << 20,
+        )
+        .unwrap();
+        let text = String::from_utf8(emitted).unwrap();
+        assert_eq!(
+            format_vipr::checker::Checker::new(&text).check(),
+            format_vipr::checker::Verdict::Accepted,
+            "VIPR checker rejected triangle weighted-packing proof:\n{text}"
+        );
+
+        // Verify a rounded edge (2*x0 + 2*x1 <= 3) is NOT used to emit an unsound rank-2 triangle
+        // in CertifiedMode::Vipr, while still working in CertifiedMode::Off.
+        let mut pb_rnd = builder::Builder::new();
+        let rx0 = pb_rnd.add_binary().unwrap();
+        let rx1 = pb_rnd.add_binary().unwrap();
+        let rx2 = pb_rnd.add_binary().unwrap();
+        pb_rnd
+            .add_linear_domain(
+                vec![(rx0, 2), (rx1, 2)],
+                domain::Range::AtMost(3),
+                constraint::Origin::Model(constraint::Tag::new(0)),
+            )
+            .unwrap();
+        pb_rnd
+            .add_linear_domain(
+                vec![(rx0, 1), (rx2, 1)],
+                domain::Range::AtMost(1),
+                constraint::Origin::Model(constraint::Tag::new(1)),
+            )
+            .unwrap();
+        pb_rnd
+            .add_linear_domain(
+                vec![(rx1, 1), (rx2, 1)],
+                domain::Range::AtMost(1),
+                constraint::Origin::Model(constraint::Tag::new(2)),
+            )
+            .unwrap();
+        let lvl_rnd = pb_rnd
+            .add_level(
+                objective::Sense::Minimize,
+                [(rx0, 1), (rx1, 1), (rx2, 1)],
+                0_i64,
+                objective::HoldRule::exact(),
+            )
+            .unwrap();
+        let prob_rnd = pb_rnd.build().unwrap();
+        let stores_rnd = structure::Structure::new();
+        let col_sides_rnd = exact::read_col_bound_sides(&prob_rnd);
+        let row_sides_rnd = exact::read_row_bound_sides(&prob_rnd);
+        let bases_rnd =
+            separate::collect_base_inequalities(&prob_rnd, &row_sides_rnd, prob_rnd.validity());
+        let pt_rnd = [0.45_f64, 0.45_f64, 0.45_f64];
+        let env_vipr = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob_rnd, &stores_rnd),
+            separate::RelaxationState::new(&col_sides_rnd, &row_sides_rnd, &pt_rnd),
+            separate::SeparationScope::root(prob_rnd.validity(), lvl_rnd),
+        )
+        .with_certified(policy::CertifiedMode::Vipr);
+        let res_vipr = clique::separate(&env_vipr, &bases_rnd);
+        assert!(
+            !res_vipr
+                .cuts
+                .iter()
+                .any(|c| c.terms().len() == 3 && c.upper() == 1),
+            "rounded edge must not form rank-2 triangle in VIPR mode: {:?}",
+            res_vipr.cuts
+        );
+        let env_off = env_vipr.with_certified(policy::CertifiedMode::Off);
+        let res_off = clique::separate(&env_off, &bases_rnd);
+        assert!(
+            res_off
+                .cuts
+                .iter()
+                .any(|c| c.terms().len() == 3 && c.upper() == 1),
+            "rounded edge should still form Pass 2 triangle in non-VIPR mode"
         );
     }
 }
