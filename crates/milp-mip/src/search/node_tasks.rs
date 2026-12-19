@@ -1890,6 +1890,30 @@ fn sync_worker_pool_cuts_for_node(
             })
         })
         .count();
+    let has_sticky = desired_all.iter().any(|stamped| {
+        pool_ref
+            .entry(stamped.row_ref)
+            .is_some_and(|entry| entry.generation == stamped.generation && entry.sticky)
+    });
+    let unseen_sticky = if has_sticky {
+        let worker_active_set: BTreeSet<pool::StampedRowRef> = slot
+            .worker_cuts
+            .iter()
+            .filter(|rec| !rec.deactivated)
+            .map(|rec| rec.stamped)
+            .collect();
+        desired_all
+            .iter()
+            .filter(|stamped| {
+                !worker_active_set.contains(stamped)
+                    && pool_ref
+                        .entry(stamped.row_ref)
+                        .is_some_and(|entry| entry.generation == stamped.generation && entry.sticky)
+            })
+            .count()
+    } else {
+        0
+    };
     let basis_cuts = if slot.synced_cuts_rev == 0
         && let Some(node) = node_opt
         && node.tree.depth == 0
@@ -1903,7 +1927,7 @@ fn sync_worker_pool_cuts_for_node(
     };
     let target_cut_cap = base_cut_cap
         .max(active_dual_cuts)
-        .max(basis_cuts)
+        .max(basis_cuts.saturating_add(unseen_sticky))
         .min(policy_pool_cap);
     let desired_set: BTreeSet<pool::StampedRowRef> = desired_all.iter().copied().collect();
     let mut desired = Vec::with_capacity(desired_all.len().min(target_cut_cap));

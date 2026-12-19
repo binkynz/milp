@@ -195,6 +195,13 @@ pub struct SymmetryPropagator {
     active_cols: BTreeSet<problem::column::Id>,
     /// Per-generator mask indicating generators covered by extracted orbitopes.
     orbitope_gen_covered: Vec<bool>,
+    /// Canonical pairwise binary lex ordering pairs (`y_{follower} - y_{leader} <= 0`)
+    /// extracted from non-orbitope `S_2` / `S_k` components.
+    static_lex_pairs: Vec<factors::BinaryLexPair>,
+    /// Per-generator mask indicating generators broken by `static_lex_pairs`.
+    static_lex_gen_covered: Vec<bool>,
+    /// Union of `orbitope_gen_covered` and `static_lex_gen_covered`.
+    combined_gen_covered: Vec<bool>,
     /// Exponential zero-yield backoff state for dynamic orbital traversal.
     pub backoff: SymmetryBackoff,
 }
@@ -217,6 +224,7 @@ impl SymmetryPropagator {
                 }
             }
         }
+        let mut has_uncovered_binary = false;
         let orbitope_gen_covered = if let Some(group) = &structure.orbital_group {
             let mut scan_ops = 0_u64;
             let covered: Vec<bool> = group
@@ -225,11 +233,19 @@ impl SymmetryPropagator {
                 .map(|perm| {
                     scan_ops = scan_ops
                         .saturating_add(u64::try_from(perm.support.len()).unwrap_or(u64::MAX));
-                    !perm.support.is_empty()
+                    let all_in_orb = !perm.support.is_empty()
                         && perm
                             .support
                             .iter()
-                            .all(|&(c, _)| active_cols.contains(&problem::column::Id::new(c)))
+                            .all(|&(c, _)| active_cols.contains(&problem::column::Id::new(c)));
+                    if !all_in_orb
+                        && perm.support.iter().any(|&(c, _)| {
+                            group.binary_cols.get(c as usize).copied().unwrap_or(false)
+                        })
+                    {
+                        has_uncovered_binary = true;
+                    }
+                    all_in_orb
                 })
                 .collect();
             clock.record(clock::CounterFamily::Detection, scan_ops);
@@ -237,6 +253,17 @@ impl SymmetryPropagator {
         } else {
             Vec::new()
         };
+        let static_lex = factors::extract_non_orbitope_binary_lex_pairs(
+            &structure,
+            &orbitope_gen_covered,
+            has_uncovered_binary,
+            clock,
+        );
+        let combined_gen_covered: Vec<bool> = orbitope_gen_covered
+            .iter()
+            .zip(static_lex.covered_gens.iter())
+            .map(|(&a, &b)| a || b)
+            .collect();
         for lex in &structure.lex_factors {
             for &slot in &lex.omega {
                 active_cols.insert(problem::column::Id::new(slot));
@@ -254,16 +281,27 @@ impl SymmetryPropagator {
             structure,
             active_cols,
             orbitope_gen_covered,
+            static_lex_pairs: static_lex.pairs,
+            static_lex_gen_covered: static_lex.covered_gens,
+            combined_gen_covered,
             backoff: SymmetryBackoff::new(),
         }
     }
 
-    /// Returns `true` if no orbitopes, lex factors, or orbital groups exist.
+    /// Returns static pairwise binary lexicographic ordering pairs (`y_{follower} - y_{leader} <= 0`)
+    /// extracted from non-orbitope `S_2` / `S_k` components.
+    #[must_use]
+    pub fn static_lex_pairs(&self) -> &[factors::BinaryLexPair] {
+        &self.static_lex_pairs
+    }
+
+    /// Returns `true` if no orbitopes, lex factors, static lex pairs, or orbital groups exist.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.orbitopes.is_empty()
             && self.structure.lex_factors.is_empty()
             && self.structure.orbital_group.is_none()
+            && self.static_lex_pairs.is_empty()
     }
 
     /// Runs configured symmetry propagation over caller-provided integer box slice `bounds`.
@@ -309,6 +347,15 @@ impl SymmetryPropagator {
         if policy.lex.is_on() && !self.structure.lex_factors.is_empty() {
             ran_static_phase = true;
             for lex in &self.structure.lex_factors {
+                if self.static_lex_pairs.iter().any(|p| {
+                    lex.omega_rank
+                        .get(p.leader.slot())
+                        .copied()
+                        .unwrap_or(u32::MAX)
+                        != u32::MAX
+                }) {
+                    continue;
+                }
                 if clock::CancelToken::any_cancelled(cancel) || frame.clock_mut().is_frame_expired()
                 {
                     stopped = true;
@@ -327,10 +374,12 @@ impl SymmetryPropagator {
             return PropagationOutcome::Stopped { fixings };
         }
 
-        let excluded_gens = policy
-            .orbitopal
-            .is_on()
-            .then_some(self.orbitope_gen_covered.as_slice());
+        let excluded_gens = match (policy.orbitopal.is_on(), self.static_lex_pairs.is_empty()) {
+            (true, true) => Some(self.orbitope_gen_covered.as_slice()),
+            (false, true) => None,
+            (false, false) => Some(self.static_lex_gen_covered.as_slice()),
+            (true, false) => Some(self.combined_gen_covered.as_slice()),
+        };
         let has_uncovered_orbital_gens = |group: &factors::OrbitalGroup| -> bool {
             if let Some(excl) = excluded_gens {
                 (0..group.generators.len()).any(|gid| !excl.get(gid).copied().unwrap_or(false))

@@ -660,6 +660,22 @@ impl CutPool {
         }
     }
 
+    /// Marks `row_ref` as sticky so routine aging and capacity purges retain it across epochs.
+    pub fn mark_sticky(&mut self, row_ref: row_origin::RowRef) {
+        if let row_origin::RowRef::Pool(pool_ref) = row_ref
+            && let Ok(idx) = usize::try_from(pool_ref.get())
+            && let Some(slot) = self.slots.get_mut(idx)
+            && let Some(entry) = slot.entry.as_mut()
+        {
+            entry.sticky = true;
+            if entry.state == PoolEntryState::Dormant && slot.reusable_pos.is_none() {
+                let rpos = self.reusable_dormant_ids.len();
+                self.reusable_dormant_ids.push(pool_ref.get());
+                slot.reusable_pos = Some(rpos);
+            }
+        }
+    }
+
     /// Transitions `row_ref` from [`PoolEntryState::ActiveInLp`] back to [`PoolEntryState::Dormant`].
     pub fn mark_dormant(&mut self, row_ref: row_origin::RowRef) {
         if let row_origin::RowRef::Pool(pool_ref) = row_ref

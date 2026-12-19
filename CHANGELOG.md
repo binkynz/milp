@@ -15,6 +15,7 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Changed
 
+- **Static pairwise binary lexicographic cuts for non-orbitope symmetric component factors (`milp-mip`):** Extracted canonical `y_{follower} - y_{leader} <= 0` ordering pairs from single-binary-orbit non-orbitope `S_2`/`S_k` components (preserving continuous shadows and avoiding double-breaking in dynamic orbital fixing), emitting sticky global LP cuts and 2-literal clauses at `FirstBranch` while skipping under `CertifiedMode::Vipr`.
 - **Degree-2 conservation-chain telescoping into knapsack and MIR bases (`milp-mip`):**
   - Added budgeted `cuts::mir_aggr::collect_conservation_chain_bases` with cycle guards, exact `i128` cancellation, finite-bound endpoint `ColumnPremise` substitution, and lazy zero-objective filtering for implied-integer linking columns, cached across rounds via `cuts::scheduler::ConservationPresence` and fed to `Knapsack`, `Mir`, and `StrongCg` in `cuts::round`.
 - **Selective stale-cut DSE reweighing and crossover restoration on adapted basis loads (`milp-simplex`, `milp-mip`):**

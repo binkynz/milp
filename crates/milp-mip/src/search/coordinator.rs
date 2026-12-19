@@ -7,9 +7,9 @@ use milp_exact::number;
 
 use crate::branch::{self, pseudocost, reduced_costs, state, store};
 use crate::cert;
-use crate::cuts::pool;
+use crate::cuts::{cut, pool};
 use crate::heur;
-use crate::kernel::{conflict, metrics, regime};
+use crate::kernel::{conflict, metrics, regime, trail};
 use crate::lp_bridge::basis;
 use crate::policy;
 use crate::presolve::{postsolve, record as presolve_record};
@@ -54,6 +54,13 @@ pub(crate) struct ResumableReadyState {
     pub(crate) prior_heur: heur::scheduler::HeurScheduler,
 }
 
+/// Whether static pairwise binary lex cuts for the active formulation have been emitted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StaticLexEmission {
+    Pending,
+    Emitted,
+}
+
 /// Suspended `EpochTreeSearch` state preserved across `TreeQuantum` slices.
 pub(crate) struct ResumableTreeState {
     pub(crate) ctx_arc: Arc<state::LevelContext>,
@@ -69,6 +76,7 @@ pub(crate) struct ResumableTreeState {
     pub(crate) restarts_done: u32,
     pub(crate) initial_root_dual: Option<number::Rational>,
     pub(crate) symmetry_first_branch_done: bool,
+    pub(crate) symmetry_lex_cuts: StaticLexEmission,
     pub(crate) symmetry_next_periodic_nodes: u64,
     pub(crate) restart_monitor: restart::RestartMonitor,
     pub(crate) prior_metrics: metrics::Metrics,
@@ -1246,6 +1254,7 @@ pub(crate) fn solve_single_level_with_control(
         restarts_done: 0,
         initial_root_dual,
         symmetry_first_branch_done: false,
+        symmetry_lex_cuts: StaticLexEmission::Pending,
         symmetry_next_periodic_nodes: 0,
         restart_monitor,
         prior_metrics,
@@ -1255,6 +1264,20 @@ pub(crate) fn solve_single_level_with_control(
         #[cfg(feature = "vipr")]
         vipr_recorder,
     };
+    if tree_state.ctx_arc.symmetry.is_some() {
+        let mut root_sym_clk =
+            clock::DetClock::new(clock::WorkerId::MAIN, mip_policy.execution.family_weights());
+        emit_static_lex_cuts_into_coord(
+            &mut tree_state.coord,
+            &tree_state.ctx_arc,
+            mip_policy,
+            &mut root_sym_clk,
+        );
+        let sd = root_sym_clk.take_delta();
+        global_metrics.record_phase(metrics::Phase::PropagationConflict, sd.sub_ticks());
+        global_clock.merge_deltas([sd]);
+        tree_state.symmetry_lex_cuts = StaticLexEmission::Emitted;
+    }
     let env = TreeResumeEnv {
         #[cfg(feature = "vipr")]
         prob: &prob,
@@ -1448,6 +1471,7 @@ fn run_root_restart(
         tree.root_reduced_costs.take(),
         tree.entry_reduced_costs.take(),
     );
+    let has_restarted = restarted.is_some();
     if let Some(r) = restarted {
         tree.root_basis = r.root_basis;
         tree.root_reduced_costs = r.root_reduced_costs;
@@ -1457,6 +1481,25 @@ fn run_root_restart(
     tree.barrier_runner.sync_steering(&mut tree.steering);
     tree.barrier_runner
         .sync_symmetry(tree.ctx_arc.symmetry.as_ref());
+    if has_restarted {
+        tree.symmetry_lex_cuts = StaticLexEmission::Pending;
+        if sym_checked && tree.ctx_arc.symmetry.is_some() {
+            let mut restart_sym_clk = clock::DetClock::new(
+                clock::WorkerId::MAIN,
+                env.mip_policy.execution.family_weights(),
+            );
+            emit_static_lex_cuts_into_coord(
+                &mut tree.coord,
+                &tree.ctx_arc,
+                env.mip_policy,
+                &mut restart_sym_clk,
+            );
+            let sd = restart_sym_clk.take_delta();
+            global_metrics.record_phase(metrics::Phase::PropagationConflict, sd.sub_ticks());
+            global_clock.merge_deltas([sd]);
+            tree.symmetry_lex_cuts = StaticLexEmission::Emitted;
+        }
+    }
 
     Ok(RestartStep::Continue)
 }
@@ -1618,17 +1661,26 @@ fn run_tree_search_loop(
                 cancel,
                 &mut sym_clk,
             )?;
-            let sd = sym_clk.take_delta();
-            global_metrics.record_phase(metrics::Phase::PropagationConflict, sd.sub_ticks());
-            combined_metrics.record_phase(metrics::Phase::PropagationConflict, sd.sub_ticks());
-            global_clock.merge_deltas([sd]);
             if !sym_det.propagator.is_empty() {
                 let mut cloned_ctx = (*tree.ctx_arc).clone();
                 cloned_ctx.symmetry = Some(Arc::new(sym_det.propagator));
                 tree.ctx_arc = Arc::new(cloned_ctx);
                 tree.barrier_runner
                     .sync_symmetry(tree.ctx_arc.symmetry.as_ref());
+                if tree.symmetry_lex_cuts == StaticLexEmission::Pending {
+                    emit_static_lex_cuts_into_coord(
+                        &mut tree.coord,
+                        &tree.ctx_arc,
+                        mip_policy,
+                        &mut sym_clk,
+                    );
+                    tree.symmetry_lex_cuts = StaticLexEmission::Emitted;
+                }
             }
+            let sd = sym_clk.take_delta();
+            global_metrics.record_phase(metrics::Phase::PropagationConflict, sd.sub_ticks());
+            combined_metrics.record_phase(metrics::Phase::PropagationConflict, sd.sub_ticks());
+            global_clock.merge_deltas([sd]);
             if let clock::CheckOutcome::Stop(reason) =
                 search::check_budget(mip_policy, &global_clock, cancel)
             {
@@ -2257,6 +2309,84 @@ fn select_surviving_tables(
             surviving_clauses: conflict::ConflictStore::with_limits(1, 1),
             surviving_fixings: Vec::new(),
             surviving_pseudocosts: None,
+        }
+    }
+}
+
+fn emit_static_lex_cuts_into_coord(
+    coord: &mut commit::CoordinatorState,
+    ctx: &state::LevelContext,
+    mip_policy: &policy::MipPolicy,
+    clk: &mut clock::DetClock,
+) {
+    if mip_policy.cert.mode == policy::CertifiedMode::Vipr || mip_policy.symmetry.enabled.is_off() {
+        return;
+    }
+    let Some(sym) = ctx.symmetry.as_deref() else {
+        return;
+    };
+    let pairs = sym.static_lex_pairs();
+    if pairs.is_empty() {
+        return;
+    }
+
+    let proof = cut::CutProof::combined(
+        ctx.objective.base_validity,
+        cut::CombinedProof::new(Vec::new(), Vec::new(), 1, cut::RoundMode::Exact),
+    );
+    let mut inserted_cuts = 0_u64;
+    {
+        let pool_mut = Arc::make_mut(&mut coord.cut_pool);
+        for pair in pairs {
+            if let Some(c) = cut::Cut::new(
+                cut::SeparatorSlot::Implied,
+                vec![(pair.follower, 1), (pair.leader, -1)],
+                0,
+                proof.clone(),
+            ) && let Some(stamped) = pool_mut.insert(c)
+            {
+                let already_sticky = pool_mut
+                    .entry(stamped.row_ref)
+                    .is_some_and(|entry| entry.sticky);
+                pool_mut.mark_active(stamped.row_ref);
+                pool_mut.mark_sticky(stamped.row_ref);
+                if !already_sticky {
+                    inserted_cuts = inserted_cuts.saturating_add(1);
+                }
+            }
+        }
+    }
+    if inserted_cuts > 0 {
+        clk.record(clock::CounterFamily::Cut, inserted_cuts);
+        coord.pool_rev = coord.pool_rev.saturating_add(1);
+        coord.pool_last_writer = None;
+    }
+
+    if mip_policy.kernel.conflict_clauses.is_on() {
+        let clauses_mut = Arc::make_mut(&mut coord.conflict_store);
+        let mut inserted_clauses = false;
+        for pair in pairs {
+            let lits = [
+                trail::Literal::upper(pair.follower, 0),
+                trail::Literal::lower(pair.leader, 1),
+            ];
+            if clauses_mut
+                .insert_with_lbd(
+                    &lits,
+                    ctx.objective.base_validity,
+                    1,
+                    ctx.objective.active_level,
+                    None,
+                    clk,
+                )
+                .is_some()
+            {
+                inserted_clauses = true;
+            }
+        }
+        if inserted_clauses {
+            coord.clauses_rev = coord.clauses_rev.saturating_add(1);
+            coord.clauses_last_writer = None;
         }
     }
 }

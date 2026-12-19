@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 
 use milp_core::{clock, problem};
 
-use super::verify;
+use super::{orbitope, verify};
 
 /// Column value preference inferred when breaking orbital ties dynamically.
 #[non_exhaustive]
@@ -60,6 +60,25 @@ pub struct OrbitalGroup {
     pub col_gen_offsets: Vec<usize>,
     /// Flattened generator indices touching each column.
     pub col_gen_indices: Vec<usize>,
+}
+
+/// Verified canonical pairwise binary lexicographic ordering `follower <= leader`
+/// (`y_{follower} - y_{leader} <= 0`) extracted from a non-orbitope `S_k` component.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BinaryLexPair {
+    /// Canonical lower-index leader column (`leader.slot() < follower.slot()`).
+    pub leader: problem::column::Id,
+    /// Canonical higher-index follower column constrained by `follower - leader <= 0`.
+    pub follower: problem::column::Id,
+}
+
+/// Extracted pairwise binary lexicographic cuts and generator coverage mask for non-orbitope factors.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StaticBinaryLexPlan {
+    /// Canonical pairwise ordering inequalities `y_{follower} - y_{leader} <= 0`.
+    pub pairs: Vec<BinaryLexPair>,
+    /// Per-generator mask (`0..num_gens`) marking generators broken by `pairs`.
+    pub covered_gens: Vec<bool>,
 }
 
 /// Complete compiled symmetry breaking plan derived from detected generators.
@@ -362,6 +381,121 @@ fn build_orbital_group(
         gen_moved_cols,
         col_gen_offsets,
         col_gen_indices,
+    }
+}
+
+/// Extracts canonical pairwise binary lexicographic ordering pairs (`y_{follower} - y_{leader} <= 0`)
+/// from non-orbitope `S_2` / `S_k` symmetry components that have a single binary orbit
+/// (with optional continuous/non-binary shadow orbits) while respecting `orbitope_gen_covered`.
+#[must_use]
+pub fn extract_non_orbitope_binary_lex_pairs(
+    structure: &SymmetryStructure,
+    orbitope_gen_covered: &[bool],
+    has_uncovered_binary: bool,
+    clock: &mut clock::DetClock,
+) -> StaticBinaryLexPlan {
+    let Some(group) = &structure.orbital_group else {
+        return StaticBinaryLexPlan::default();
+    };
+    let num_gens = group.generators.len();
+    if !has_uncovered_binary {
+        return StaticBinaryLexPlan {
+            pairs: Vec::new(),
+            covered_gens: vec![false; num_gens],
+        };
+    }
+
+    let mut uncovered: Vec<(usize, &verify::Permutation)> = Vec::new();
+    let mut scan_ops = 0_u64;
+    for (gid, perm) in group.generators.iter().enumerate() {
+        if !orbitope_gen_covered.get(gid).copied().unwrap_or(false) && !perm.is_identity() {
+            scan_ops = scan_ops
+                .saturating_add(u64::try_from(perm.support.len()).unwrap_or(u64::MAX).max(1));
+            uncovered.push((gid, perm));
+        }
+    }
+    if scan_ops > 0 {
+        clock.record(clock::CounterFamily::Detection, scan_ops);
+    }
+    if uncovered.is_empty() {
+        return StaticBinaryLexPlan {
+            pairs: Vec::new(),
+            covered_gens: vec![false; num_gens],
+        };
+    }
+
+    let mut col_to_comp: BTreeMap<u32, usize> = BTreeMap::new();
+    let mut parent: Vec<usize> = (0..uncovered.len()).collect();
+    for (pos, &(_, perm)) in uncovered.iter().enumerate() {
+        for &(col, _) in &perm.support {
+            if let Some(&prev) = col_to_comp.get(&col) {
+                uf_union(&mut parent, pos, prev);
+            } else {
+                col_to_comp.insert(col, pos);
+            }
+        }
+    }
+
+    let mut components: BTreeMap<usize, Vec<(usize, verify::Permutation)>> = BTreeMap::new();
+    for (pos, &(gid, perm)) in uncovered.iter().enumerate() {
+        let root = uf_find(&mut parent, pos);
+        components
+            .entry(root)
+            .or_default()
+            .push((gid, perm.clone()));
+    }
+
+    let mut pairs = Vec::new();
+    let mut covered_gens = vec![false; num_gens];
+
+    for (_, comp_items) in components {
+        let comp_perms: Vec<verify::Permutation> =
+            comp_items.iter().map(|(_, p)| p.clone()).collect();
+        let orbits = orbitope::collect_component_orbits(&comp_perms);
+        let orbit_cols: usize = orbits.iter().map(Vec::len).sum();
+        clock.record(
+            clock::CounterFamily::Detection,
+            u64::try_from(orbit_cols.saturating_mul(comp_perms.len().max(1))).unwrap_or(u64::MAX),
+        );
+
+        let mut binary_orbits = orbits.iter().filter(|orbit| {
+            orbit.len() >= 2
+                && orbit
+                    .iter()
+                    .all(|&c| group.binary_cols.get(c as usize).copied().unwrap_or(false))
+        });
+        let Some(chain) = binary_orbits.next() else {
+            continue;
+        };
+        if binary_orbits.next().is_some() {
+            // Multi-row binary matrix components retain dynamic orbital fixing across rows.
+            continue;
+        }
+        if !orbitope::verify_orbit_symmetric_action(&comp_perms, chain) {
+            continue;
+        }
+
+        for w in chain.windows(2) {
+            if let [leader_slot, follower_slot] = *w {
+                pairs.push(BinaryLexPair {
+                    leader: problem::column::Id::new(leader_slot),
+                    follower: problem::column::Id::new(follower_slot),
+                });
+            }
+        }
+
+        for (gid, perm) in comp_items {
+            if chain.iter().any(|&c| perm.image_of(c) != c)
+                && let Some(flag) = covered_gens.get_mut(gid)
+            {
+                *flag = true;
+            }
+        }
+    }
+
+    StaticBinaryLexPlan {
+        pairs,
+        covered_gens,
     }
 }
 

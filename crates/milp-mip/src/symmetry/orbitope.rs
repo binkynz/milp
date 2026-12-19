@@ -256,17 +256,7 @@ fn uf_union(parent: &mut [usize], a: usize, b: usize) {
     }
 }
 
-fn try_extract_component_orbitope(
-    comp_gens: &[verify::Permutation],
-    binary_flags: &[bool],
-    packing_sets: &BTreeSet<Vec<u32>>,
-    partitioning_sets: &BTreeSet<Vec<u32>>,
-) -> Option<OrbitopalSpec> {
-    if comp_gens.is_empty() {
-        return None;
-    }
-
-    // Collect all orbits of the component generators on moved columns.
+pub(super) fn collect_component_orbits(comp_gens: &[verify::Permutation]) -> Vec<Vec<u32>> {
     let mut orbit_map: BTreeMap<u32, usize> = BTreeMap::new();
     let mut orbits: Vec<Vec<u32>> = Vec::new();
     let mut moved_cols: Vec<u32> = Vec::new();
@@ -300,15 +290,33 @@ fn try_extract_component_orbitope(
         orbits.push(queue);
     }
 
+    orbits
+}
+
+fn try_extract_component_orbitope(
+    comp_gens: &[verify::Permutation],
+    binary_flags: &[bool],
+    packing_sets: &BTreeSet<Vec<u32>>,
+    partitioning_sets: &BTreeSet<Vec<u32>>,
+) -> Option<OrbitopalSpec> {
+    if comp_gens.is_empty() {
+        return None;
+    }
+
+    // Collect all orbits of the component generators on moved columns.
+    let orbits = collect_component_orbits(comp_gens);
+
     let k = orbits.first()?.len();
     if k < 2 || orbits.iter().any(|o| o.len() != k) {
         return None;
     }
 
     // Only pure binary orbitopes support standard orbitopal column-pair fixing.
-    for &c in &moved_cols {
-        if !binary_flags.get(c as usize).copied().unwrap_or(false) {
-            return None;
+    for orbit in &orbits {
+        for &c in orbit {
+            if !binary_flags.get(c as usize).copied().unwrap_or(false) {
+                return None;
+            }
         }
     }
 
@@ -520,6 +528,73 @@ fn verify_full_symmetric_action(gens: &[verify::Permutation], row0: &[u32]) -> b
     }
 
     adj_swaps_seen.into_iter().all(|f| f)
+}
+
+/// Verifies that the restriction of `<gens>` to sorted orbit `orbit` generates the full
+/// symmetric group `Sym(orbit)` by closing induced transpositions under generator conjugation.
+pub(super) fn verify_orbit_symmetric_action(gens: &[verify::Permutation], orbit: &[u32]) -> bool {
+    let k = orbit.len();
+    if k < 2 {
+        return false;
+    }
+    if k == 2 {
+        return gens.iter().any(|g| {
+            let (Some(&a), Some(&b)) = (orbit.first(), orbit.get(1)) else {
+                return false;
+            };
+            g.image_of(a) == b && g.image_of(b) == a
+        });
+    }
+
+    let mut queue: Vec<(usize, usize)> = Vec::new();
+    for g in gens {
+        let mut moved_indices: Vec<usize> = Vec::new();
+        for (idx, &col) in orbit.iter().enumerate() {
+            if g.image_of(col) != col {
+                moved_indices.push(idx);
+                if moved_indices.len() > 2 {
+                    break;
+                }
+            }
+        }
+        if let [i0, i1] = moved_indices.as_slice() {
+            queue.push((*i0, *i1));
+        }
+    }
+    if queue.is_empty() {
+        return false;
+    }
+
+    let mut parent: Vec<usize> = (0..k).collect();
+    let mut merges = 0_usize;
+    while let Some((a, b)) = queue.pop() {
+        let ra = uf_find(&mut parent, a);
+        let rb = uf_find(&mut parent, b);
+        if ra == rb {
+            continue;
+        }
+        uf_union(&mut parent, ra, rb);
+        merges = merges.saturating_add(1);
+        if merges == k.saturating_sub(1) {
+            return true;
+        }
+        let (Some(&col_a), Some(&col_b)) = (orbit.get(a), orbit.get(b)) else {
+            return false;
+        };
+        for g in gens {
+            let Ok(ia) = orbit.binary_search(&g.image_of(col_a)) else {
+                return false;
+            };
+            let Ok(ib) = orbit.binary_search(&g.image_of(col_b)) else {
+                return false;
+            };
+            if ia != ib && uf_find(&mut parent, ia) != uf_find(&mut parent, ib) {
+                queue.push((ia, ib));
+            }
+        }
+    }
+
+    false
 }
 
 struct ReorderedOrbitope {
