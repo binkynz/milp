@@ -1748,7 +1748,7 @@ pub struct RootRolePolicy {
 impl Default for RootRolePolicy {
     fn default() -> Self {
         Self {
-            constructive: RootRoleShare::new(220, 320, 320),
+            constructive: RootRoleShare::new(220, 4_096, 320),
             jump: RootRoleShare::new(400, 16_384, 512),
             dive_fractional: RootRoleShare::new(180, 768, 768),
             pump: RootRoleShare::new(180, 3_072, 512),

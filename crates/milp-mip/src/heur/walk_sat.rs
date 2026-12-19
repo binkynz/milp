@@ -41,6 +41,16 @@ pub enum WalkSatMode {
     },
 }
 
+/// Whether relaxed feasibility walk reserves part of its budget for LP-free fallback passes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum RelaxedPassReserve {
+    /// Allow the opening LP-guided pass to consume the unspent search budget.
+    #[default]
+    Full,
+    /// Cap the opening LP-guided pass at one third so LP-free root discovery can follow.
+    ReserveLpFree,
+}
+
 pub(crate) struct WalkSatSuiteOpts<'a> {
     pub(crate) cfg: WalkSatConfig,
     pub(crate) local_boxes: Option<&'a [trail::ColBox]>,
@@ -59,6 +69,8 @@ pub struct WalkSatConfig {
     pub(crate) frame_budget_sub_ticks: Option<u64>,
     /// Optional reference LP solve cost in sub-ticks for scaling continuous LP completion caps.
     pub(crate) lp_cost_hint_sub_ticks: Option<u64>,
+    /// Budget-sharing rule between LP-guided Pass 0 and LP-free Pass 1 in relaxed mode.
+    pub(crate) relaxed_reserve: RelaxedPassReserve,
 }
 
 impl WalkSatConfig {
@@ -73,6 +85,12 @@ impl WalkSatConfig {
         self.lp_cost_hint_sub_ticks = sub_ticks;
         self
     }
+
+    #[must_use]
+    pub(crate) const fn with_relaxed_reserve(mut self, reserve: RelaxedPassReserve) -> Self {
+        self.relaxed_reserve = reserve;
+        self
+    }
 }
 
 impl Default for WalkSatConfig {
@@ -81,6 +99,7 @@ impl Default for WalkSatConfig {
             mode: WalkSatMode::Feasibility,
             frame_budget_sub_ticks: None,
             lp_cost_hint_sub_ticks: None,
+            relaxed_reserve: RelaxedPassReserve::Full,
         }
     }
 }
@@ -3376,9 +3395,9 @@ fn run_walk_sat_inner(
         )]
     };
     // Each pass gets the unspent search budget and ends on its idle rule; the first candidate
-    // stops the schedule. When an LP relaxation seeds the first feasibility pass, reserve at
-    // least two-thirds of `search_cap_sub_ticks` so an inaccurate or partial LP iterate cannot trap
-    // the walk without trying the LP-free box/lock seed.
+    // stops the schedule. Under `RelaxedPassReserve::ReserveLpFree`, Pass 0 is capped at one
+    // third so the LP-free fallback (including any partial `pre_lp_seed`) still receives two-thirds
+    // if the LP-guided pass fails or stagnates.
     let schedule = if is_feas && has_lp_relaxation {
         relaxed_schedule
     } else {
@@ -3398,7 +3417,11 @@ fn run_walk_sat_inner(
             Some(rem) => rem,
             None => u64::MAX / 4,
         };
-        let pass_cap_sub_ticks = if is_feas && has_lp_relaxation && pass_idx == 0 {
+        let pass_cap_sub_ticks = if pass_idx == 0
+            && is_feas
+            && has_lp_relaxation
+            && cfg.relaxed_reserve == RelaxedPassReserve::ReserveLpFree
+        {
             search_cap_sub_ticks.map_or(rem_search, |cap| rem_search.min((cap / 3).max(1)))
         } else {
             rem_search
@@ -5101,6 +5124,60 @@ mod tests {
         .expect("completed candidate");
         let _ = comp_frame.finish();
         assert_eq!(cand.objective, milp_exact::number::Rational::from(6_i64));
+    }
+
+    #[test]
+    fn relaxed_pass_reserve_preserves_lp_free_fallback_with_pre_lp_seed() {
+        let mut b = problem::builder::Builder::new();
+        let x0 = b.add_binary().expect("x0");
+        let x1 = b.add_binary().expect("x1");
+        let x2 = b.add_binary().expect("x2");
+        b.add_linear(
+            [(x0, 1_i64), (x1, 1_i64), (x2, 1_i64)],
+            problem::scalar::LinearRange::eq(2_i64),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .expect("sum");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            [(x0, 1_i64), (x1, 2_i64), (x2, 3_i64)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+        let prob = b.build().expect("prob");
+        let km = model::Model::from_problem(&prob).expect("km");
+        let relaxation = milp_core::space::Relaxed::new(vec![0.5_f64, 0.5_f64, 0.5_f64]);
+        let seed = [1_i64, 1_i64, 0_i64];
+        let lp_pol = policy::LpBridgePolicy::default();
+        let budget = clock::DetClock::work_units_to_sub_ticks(32_768);
+
+        let mut clk =
+            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+        let mut frame = clk.push_frame_sub_ticks(budget);
+        let out = super::run_walk_sat_in_suite(
+            &km,
+            None,
+            Some(&relaxation),
+            &lp_pol,
+            super::WalkSatSuiteOpts {
+                cfg: super::WalkSatConfig::default()
+                    .with_frame_budget(Some(budget))
+                    .with_relaxed_reserve(super::RelaxedPassReserve::ReserveLpFree),
+                local_boxes: None,
+                defer_completion: false,
+                active_slot: 0,
+                pre_lp_seed: Some(&seed),
+            },
+            None,
+            frame.clock_mut(),
+        )
+        .expect("walk_sat_in_suite ok");
+        let _ = frame.finish();
+        assert!(matches!(
+            out,
+            crate::heur::verify::RuleOutcome::Candidate(_)
+        ));
     }
 
     #[test]

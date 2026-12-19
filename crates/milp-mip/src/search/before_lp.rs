@@ -16,11 +16,11 @@
 //! size-relative limit ([`policy::PreLpStageLimit`], affine in nonzeros and integer
 //! columns), and [`policy::BeforeLpGatePolicy::total_work_cap`] bounds the combined pre-LP
 //! pipeline in deterministic model-local work units. Whenever the unscaled early stages
-//! (root propagation, box repair, fix-and-propagate, and constructive search) exceed `60%`
-//! of that ceiling, they scale proportionally into that `60%` share while keeping root
-//! propagation within `1/8` of it; execution reserves the remaining `40%` floor for
+//! (root propagation, box repair, fix-and-propagate, and constructive search) exceed `68%`
+//! of that ceiling, they scale proportionally into that `68%` share while keeping root
+//! propagation within `1/8` of it; execution reserves the remaining `32%` floor for
 //! [`PreLpStage::WalkRepair`] (passing any unused early slack forward) so neither early
-//! stages nor the root LP are starved on large-nonzero models. Each stage splits its limit
+//! stages nor the root LP are starved on large-nonzero models. Each stage distributes its limit
 //! evenly across its jobs and charges honestly to the deterministic clock; the optional root
 //! stage cap (a policy constant) combines with the model-local ceiling to bound the whole
 //! pre-LP pipeline without shaping by remaining global work. The global work limit never
@@ -54,8 +54,8 @@ use crate::search::node_tasks;
 
 /// Share of [`policy::BeforeLpGatePolicy::total_work_cap`] available to the combined early
 /// stages (root propagation, box repair, fix-and-propagate, and constructive search); the
-/// remaining `40%` is reserved as a guaranteed floor for [`PreLpStage::WalkRepair`].
-const EARLY_CAP_PERCENT: u64 = 75;
+/// remaining `32%` is reserved as a guaranteed floor for [`PreLpStage::WalkRepair`].
+const EARLY_CAP_PERCENT: u64 = 68;
 
 const fn early_stage_cap_sub_ticks(total_cap_sub_ticks: u64) -> u64 {
     let scaled = total_cap_sub_ticks.saturating_mul(EARLY_CAP_PERCENT) / 100;
@@ -112,8 +112,9 @@ impl PreLpStage {
     /// pre-LP caps do not starve cheap rounding hits.
     const fn early_clip_weight(self) -> u64 {
         match self {
-            Self::BoxRepair => 4,
-            Self::FixPropagate | Self::Constructive => 2,
+            Self::BoxRepair => 8,
+            Self::FixPropagate => 4,
+            Self::Constructive => 2,
             Self::WalkRepair => 1,
         }
     }

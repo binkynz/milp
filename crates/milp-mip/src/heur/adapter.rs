@@ -474,10 +474,17 @@ impl RuleAdapter {
                 }
             }
             heur::RuleFamily::FeasibilityJump => {
+                let relaxed_reserve =
+                    if input.stage == heur::ExecutionStage::Root && input.incumbent.is_none() {
+                        walk_sat::RelaxedPassReserve::ReserveLpFree
+                    } else {
+                        walk_sat::RelaxedPassReserve::Full
+                    };
                 let jump_opts = walk_sat::WalkSatSuiteOpts {
                     cfg: walk_sat::WalkSatConfig::default()
                         .with_frame_budget(frame_budget)
-                        .with_lp_cost_hint(artifacts.lp_cost_hint_sub_ticks),
+                        .with_lp_cost_hint(artifacts.lp_cost_hint_sub_ticks)
+                        .with_relaxed_reserve(relaxed_reserve),
                     local_boxes: artifacts.local_boxes,
                     defer_completion: artifacts.defer_completion,
                     active_slot: artifacts.active_slot,
