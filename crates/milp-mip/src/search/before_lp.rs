@@ -546,7 +546,7 @@ fn run_stage(
             if limit_reached(&req, global_clock) {
                 break;
             }
-            out.incumbent = verify_first(&req, candidates, global_clock);
+            out.incumbent = verify_first(&req, candidates, delta, global_clock);
             if out.incumbent.is_some() {
                 break;
             }
@@ -630,7 +630,7 @@ fn run_stage(
             past_limit = true;
             continue;
         }
-        out.incumbent = verify_first(&req, candidates, global_clock);
+        out.incumbent = verify_first(&req, candidates, delta, global_clock);
     }
 
     Ok(out)
@@ -695,6 +695,7 @@ fn absorb_job(
 fn verify_first(
     req: &StageRunRequest<'_>,
     candidates: Vec<heur::PrimalCandidate>,
+    delta: &mut metrics::MetricsDelta,
     global_clock: &mut clock::GlobalClock,
 ) -> Option<search::IncumbentRecord> {
     if candidates.is_empty() {
@@ -731,6 +732,7 @@ fn verify_first(
         });
         let d = eval_clk.take_delta();
         if d.sub_ticks() > 0 {
+            delta.add_phase_sub_ticks(metrics::Phase::RootHeuristics, d.sub_ticks());
             global_clock.merge_deltas([d]);
         }
         if limit_reached(req, global_clock) {

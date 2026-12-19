@@ -2232,6 +2232,7 @@ fn run_root_heur_pass(
         });
         let eval_clk = main_clk.take_delta();
         if eval_clk.sub_ticks() > 0 {
+            global_metrics.record_phase(metrics::Phase::RootHeuristics, eval_clk.sub_ticks());
             global_clock.merge_deltas([eval_clk]);
         }
         let eval_budget_ok = matches!(
@@ -2343,10 +2344,10 @@ const fn stage4_role_order(incumbent: IncumbentPresence) -> [Stage4Role; 7] {
     match incumbent {
         IncumbentPresence::Absent => [
             role(Stage4PassKind::Constructive, false),
-            role(Stage4PassKind::Jump, false),
             role(Stage4PassKind::DiveFractional, true),
             role(Stage4PassKind::Pump, true),
             role(Stage4PassKind::LnsRens, true),
+            role(Stage4PassKind::Jump, false),
             role(Stage4PassKind::DiveSecondary, true),
             role(Stage4PassKind::CrossoverDins, true),
         ],
@@ -3085,6 +3086,7 @@ fn run_parallel_stage4_workers(
             }
             let root_heur_sub_ticks = spent.saturating_sub(sub_mip_sub_ticks);
 
+            let verify_t0 = clk.spent_sub_ticks();
             let mut verified = Vec::new();
             let mut local_bound = inc_bound.clone();
             for cand in cands {
@@ -3121,12 +3123,15 @@ fn run_parallel_stage4_workers(
                     verified.push(rec);
                 }
             }
+            let verify_spent = clk.spent_sub_ticks().saturating_sub(verify_t0);
+            let total_spent_sub_ticks = spent.saturating_add(verify_spent);
+            let root_heur_sub_ticks = root_heur_sub_ticks.saturating_add(verify_spent);
 
             Ok(Stage4WorkerOutput {
                 worker: wid,
                 candidates: verified,
                 heur_delta: worker_delta,
-                total_spent_sub_ticks: spent,
+                total_spent_sub_ticks,
                 comp_spent_sub_ticks,
                 root_heur_sub_ticks,
                 sub_mip_sub_ticks,
@@ -4137,14 +4142,14 @@ mod tests {
         assert_eq!(
             kinds,
             [
-                super::Stage4PassKind::Jump,
                 super::Stage4PassKind::DiveFractional,
                 super::Stage4PassKind::Pump,
                 super::Stage4PassKind::LnsRens,
+                super::Stage4PassKind::Jump,
             ]
         );
         assert_eq!(
-            absent.first().map(|r| r.rules),
+            absent.last().map(|r| r.rules),
             Some(&[heur::RuleFamily::FeasibilityJump][..])
         );
         let present = concurrent_roles(

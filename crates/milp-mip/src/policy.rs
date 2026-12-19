@@ -1559,7 +1559,7 @@ pub struct BeforeLpGatePolicy {
     /// Maximum concurrent workers executing the jobs of one pre-LP stage.
     pub max_race_workers: WorkerCount,
     /// Model-local ceiling bounding the combined pre-LP pipeline (root propagation, primal
-    /// stages, and continuous skeleton completions), defaulting to `13_312` ticks (`~13.63M`
+    /// stages, and continuous skeleton completions), defaulting to `4_608` ticks (`~4.72M`
     /// work units).
     ///
     /// When the unscaled early stages (root propagation, box repair, fix-and-propagate, and
@@ -1667,7 +1667,7 @@ impl Default for BeforeLpGatePolicy {
             enabled: Switch::On,
             skip_when_incumbent_present: Switch::On,
             max_race_workers: WorkerCount::const_clamped(4),
-            total_work_cap: DetBudget::from_ticks(13_312),
+            total_work_cap: DetBudget::from_ticks(4_608),
             propagation: PreLpStageLimit::new(1_024, 1, 0),
             box_repair: PreLpStageLimit::new(2_048, 6, 2),
             fix_propagate: PreLpStageLimit::new(16_384, 9, 4),
@@ -1749,9 +1749,9 @@ impl Default for RootRolePolicy {
     fn default() -> Self {
         Self {
             constructive: RootRoleShare::new(120, 320, 320),
-            jump: RootRoleShare::new(140, 1_024, 512),
+            jump: RootRoleShare::new(160, 1_536, 512),
             dive_fractional: RootRoleShare::new(180, 768, 768),
-            pump: RootRoleShare::new(180, 2_048, 512),
+            pump: RootRoleShare::new(240, 3_072, 512),
             lns_weight_per_mille: PerMille::const_clamped(120),
             dive_secondary: RootRoleShare::new(60, 384, 384),
             crossover_weight_per_mille: PerMille::const_clamped(50),

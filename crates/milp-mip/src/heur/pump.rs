@@ -20,12 +20,12 @@ use crate::kernel::{model, propagation, structure, trail};
 use crate::lp_bridge::{basis, direct, session};
 use crate::{heur, policy};
 
-const PUMP_INITIAL_ALPHA_PPM: u32 = 1_000;
-const PUMP_ALPHA_DECAY_PER_MILLE: u32 = 900;
+const PUMP_INITIAL_ALPHA_PPM: u32 = 500;
+const PUMP_ALPHA_DECAY_PER_MILLE: u32 = 750;
 const PUMP_MIN_PERTURBATION_FLIPS: usize = 10;
 const PUMP_MAX_PERTURBATION_FLIPS: usize = 30;
-const PUMP_MIN_STALL_ROUNDS_BINARY: u32 = 16;
-const PUMP_MIN_STALL_ROUNDS_GENERAL: u32 = 32;
+const PUMP_MIN_STALL_ROUNDS_BINARY: u32 = 6;
+const PUMP_MIN_STALL_ROUNDS_GENERAL: u32 = 10;
 
 /// Tuning parameters controlling [`run_feasibility_pump`].
 #[non_exhaustive]
@@ -450,7 +450,7 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
 
             let stage_mark = lp_engine.mark();
             let mut visited_hashes: Vec<u64> = Vec::new();
-            let mut alpha_ppm = if has_nonzero_obj {
+            let mut alpha_ppm = if has_nonzero_obj && restart == 0 {
                 PUMP_INITIAL_ALPHA_PPM
             } else {
                 0
@@ -1751,7 +1751,7 @@ fn perturb_cycling_target(ctx: &mut PerturbContext<'_>, clock: &mut clock::DetCl
 }
 
 fn next_alpha_ppm(alpha_ppm: u32, stall_rounds: u32, decay_per_mille: u32) -> u32 {
-    if alpha_ppm == 0 || stall_rounds >= 8 {
+    if alpha_ppm == 0 || stall_rounds >= 6 {
         return 0;
     }
     let next = alpha_ppm.saturating_mul(decay_per_mille) / 1_000;
@@ -2013,17 +2013,17 @@ mod tests {
     #[test]
     fn pump_alpha_schedule_decays_smoothly_and_full_restart_escapes_cycles() {
         let mut a = super::PUMP_INITIAL_ALPHA_PPM;
-        assert_eq!(a, 1_000);
+        assert_eq!(a, 500);
         a = super::next_alpha_ppm(a, 0, super::PUMP_ALPHA_DECAY_PER_MILLE);
-        assert_eq!(a, 900);
+        assert_eq!(a, 375);
         a = super::next_alpha_ppm(a, 1, super::PUMP_ALPHA_DECAY_PER_MILLE);
-        assert_eq!(a, 810);
-        for stall in 2..8 {
+        assert_eq!(a, 281);
+        for stall in 2..6 {
             a = super::next_alpha_ppm(a, stall, super::PUMP_ALPHA_DECAY_PER_MILLE);
             assert!(a > 0, "alpha must decay smoothly before stall {stall}");
         }
         assert_eq!(
-            super::next_alpha_ppm(a, 8, super::PUMP_ALPHA_DECAY_PER_MILLE),
+            super::next_alpha_ppm(a, 6, super::PUMP_ALPHA_DECAY_PER_MILLE),
             0
         );
         assert_eq!(
