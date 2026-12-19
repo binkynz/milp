@@ -706,7 +706,7 @@ impl CutRound {
         let mut round_frame = clock.push_frame_sub_ticks(input.budget.work_remaining);
         let round_clock = round_frame.clock_mut();
 
-        // Active rank-1 cuts are fed only to ZeroHalf so cut rows never flood MIR/Flow/Implied
+        // Active rank-1 cuts are fed only to ZeroHalf so cut rows never flood MIR/Flow/Implied/Cglp
         // or invalidate the static derived-VUB cache across rounds.
         let bases_with_cuts = if input.scope.lineage.is_none()
             && eff_families.contains(cut::SeparatorSlot::ZeroHalf)

@@ -1019,7 +1019,7 @@ impl Default for CutsPolicy {
             min_ortho_per_mille: PerMille::const_clamped(100),
             tail_off_mode: CutTailOffMode::ScaleAwareRelative,
             tail_off_rel_ppm: RatioPpm::const_clamped(1_000),
-            stagnation_rounds: PositiveCount::const_new(2),
+            stagnation_rounds: PositiveCount::const_new(3),
             budget_cuts_cap: PositiveCount::const_new(64),
             budget_nnz_mult: PositiveCount::const_new(8),
             work_cap_multiple: PositiveCount::const_new(2),
@@ -2125,7 +2125,7 @@ mod tests {
         assert!(mip.cuts.tail_off_mode == policy::CutTailOffMode::ScaleAwareRelative);
         assert_eq!(mip.cuts.min_ortho_per_mille.get(), 100);
         assert_eq!(mip.cuts.budget_cuts_cap.get(), 64);
-        assert_eq!(mip.cuts.stagnation_rounds.get(), 2);
+        assert_eq!(mip.cuts.stagnation_rounds.get(), 3);
         assert_eq!(mip.cuts.wide_dynamism_guard.get(), 100_000);
         assert_eq!(mip.presolve.min_rounds_before_least.get(), 2);
         assert_eq!(mip.presolve.effort_factor.get(), 16);

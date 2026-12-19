@@ -1151,6 +1151,7 @@ impl CutLoopController {
 
         let dom_lp_share = (self.cumulative_lp_work.saturating_mul(5) / 8).max(TINY_WORK_FLOOR);
         let cut_dominated = self.mode == ContextMode::Root
+            && self.state.rounds_completed >= 2
             && tail_eval.tail_off
             && !tail_eval.strict_positive_gain
             && self.state.total_work_spent > dom_lp_share;
@@ -1720,7 +1721,10 @@ mod tests {
 
     #[test]
     fn round_zero_front_loads_budget_and_survives_degenerate_lp_resolve_cost() {
-        let pol = policy::CutsPolicy::default();
+        let pol = policy::CutsPolicy {
+            stagnation_rounds: policy::PositiveCount::const_new(2),
+            ..policy::CutsPolicy::default()
+        };
         let root_lp = clock::DetClock::work_units_to_sub_ticks(100_000);
         let mut ctrl = scheduler::CutLoopController::new(
             pol,
@@ -1885,7 +1889,10 @@ mod tests {
 
     #[test]
     fn root_cut_work_floor_and_strict_progress_tail_off_resist_premature_stop() {
-        let pol = policy::CutsPolicy::default();
+        let pol = policy::CutsPolicy {
+            stagnation_rounds: policy::PositiveCount::const_new(2),
+            ..policy::CutsPolicy::default()
+        };
         // Small opening LPs (500 WU) scale their round separation floor proportionally to
         // `lp_anchor` (bounded between 64 WU and 10_240 WU) without inflating tiny blocks 20x.
         let tiny_ctrl = scheduler::CutLoopController::new(
