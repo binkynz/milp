@@ -25,6 +25,7 @@ mod barrier;
 mod before_lp;
 mod commit;
 mod coordinator;
+pub(crate) mod cut_apply;
 mod driver;
 mod epoch;
 mod holds;
@@ -843,8 +844,5 @@ pub(crate) const fn execution_limit_reached(
     mip_policy: &policy::MipPolicy,
     cumulative_sub_ticks: u64,
 ) -> bool {
-    match mip_policy.execution.work_limit {
-        Some(limit) => cumulative_sub_ticks >= limit.sub_ticks(),
-        None => false,
-    }
+    matches!(mip_policy.execution.work_limit, Some(limit) if cumulative_sub_ticks >= limit.sub_ticks())
 }

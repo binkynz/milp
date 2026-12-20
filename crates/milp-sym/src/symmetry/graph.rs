@@ -88,8 +88,8 @@ pub enum VertexRole {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum VertexSignature {
     Column {
-        lower: i64,
-        upper: i64,
+        lower: Option<i64>,
+        upper: Option<i64>,
         is_integer: bool,
         obj_profile: u32,
         frozen_id: Option<u32>,
@@ -451,13 +451,9 @@ fn populate_column_vertices(
     sigs: &mut Vec<VertexSignature>,
     clock: &mut clock::DetClock,
 ) {
-    let bounds_vec = problem.steering_bounds();
     for (col_id, col) in problem.columns().iter() {
         let slot = col_id.slot();
-        let (lower, upper) = match bounds_vec.get(slot) {
-            Some(Ok(b)) => (b.lower(), b.upper()),
-            _ => (col.bounds().lower(), col.bounds().upper()),
-        };
+        let (lower, upper) = (col.lower().finite(), col.upper().finite());
         let is_integer = matches!(col.integrality(), problem::column::Integrality::Integer);
         let obj_profile = col_obj_profiles.get(slot).copied().unwrap_or(0);
         let frozen_id = if frozen_cols.get(slot).copied().unwrap_or(false) {

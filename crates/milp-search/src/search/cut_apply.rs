@@ -1,0 +1,221 @@
+//! Shared cut-round LP-application glue unifying active snapshots, tableau row mappings,
+//! hard active-NNZ capping, batch row appending, dynamic cut reference binding, and pool
+//! activation across root and tree-node cut loops.
+
+use std::collections::BTreeMap;
+
+use milp_core::problem::column;
+use milp_core::{domain, row_origin};
+use milp_cuts::TableauRowMapping;
+use milp_cuts::env::ActiveCutSnapshot;
+use milp_cuts::pool::{self, CutPool, PoolEntry};
+use milp_model::kernel::cut;
+use milp_model::lp_bridge::{basis, session};
+
+/// Single queued cut candidate prepared for batched insertion into an LP session.
+pub(crate) struct QueuedCut {
+    /// Pool row reference when tracked in [`CutPool`].
+    pub(crate) row_ref: Option<row_origin::RowRef>,
+    /// Owned cut inequality pending insertion.
+    pub(crate) cut: cut::Cut,
+    /// `true` for newly separated cuts; `false` for re-activated pool hits.
+    pub(crate) is_new: bool,
+}
+
+/// Outcome of committing one queued cut batch into an [`session::LpSession`].
+pub(crate) struct AppliedCut {
+    /// Zero-based index among rows actually appended during this batch.
+    pub(crate) mark_offset: usize,
+    /// Dynamic row handle assigned by the LP session.
+    pub(crate) row_id: basis::DynamicRowId,
+    /// Pool row reference bound to `row_id`, if present.
+    pub(crate) row_ref: Option<row_origin::RowRef>,
+    /// Underlying cut inequality that entered the LP.
+    pub(crate) cut: cut::Cut,
+    /// `true` when the cut originated from `accepted` rather than `pool_hits`.
+    pub(crate) is_new: bool,
+}
+
+/// Builds borrowed [`ActiveCutSnapshot`] views for active [`PoolEntry`] records.
+pub(crate) fn active_snapshots(entries: &[PoolEntry]) -> Vec<ActiveCutSnapshot<'_>> {
+    entries
+        .iter()
+        .map(|entry| {
+            ActiveCutSnapshot::new(
+                entry.row_ref(),
+                Some(entry.cut()),
+                Some(entry.cut().proof()),
+                entry.cut().validity(),
+            )
+        })
+        .collect()
+}
+
+/// Builds a [`TableauRowMapping`] from explicit `(DynamicRowId, PoolEntry)` pairs.
+pub(crate) fn tableau_mapping_from_pairs(
+    entries: &[(basis::DynamicRowId, PoolEntry)],
+) -> TableauRowMapping<'_> {
+    let rows = entries
+        .iter()
+        .map(|(dyn_id, entry)| {
+            (
+                *dyn_id,
+                ActiveCutSnapshot::new(
+                    entry.row_ref(),
+                    Some(entry.cut()),
+                    Some(entry.cut().proof()),
+                    entry.cut().validity(),
+                ),
+            )
+        })
+        .collect();
+    TableauRowMapping::new(rows)
+}
+
+/// Builds a [`TableauRowMapping`] by matching live LP dynamic rows against active pool entries
+/// by canonical `(terms, upper)` signature.
+pub(crate) fn tableau_mapping_by_signature<'a>(
+    active_entries: &'a [PoolEntry],
+    active_dyn_rows: Vec<session::ActiveDynamicCutRow<'_>>,
+) -> TableauRowMapping<'a> {
+    type CutSignature<'b> = (&'b [(column::Id, i64)], i64);
+
+    let mut active_by_sig: BTreeMap<CutSignature<'_>, usize> = BTreeMap::new();
+    for (idx, entry) in active_entries.iter().enumerate() {
+        active_by_sig
+            .entry((entry.cut().terms(), entry.cut().upper()))
+            .or_insert(idx);
+    }
+    let mapping_rows = active_dyn_rows
+        .into_iter()
+        .filter_map(|row| {
+            let domain::Range::AtMost(upper) = row.range else {
+                return None;
+            };
+            let idx = *active_by_sig.get(&(row.terms, upper))?;
+            let entry = active_entries.get(idx)?;
+            Some((
+                row.row_id,
+                ActiveCutSnapshot::new(
+                    entry.row_ref(),
+                    Some(entry.cut()),
+                    Some(entry.cut().proof()),
+                    entry.cut().validity(),
+                ),
+            ))
+        })
+        .collect();
+    TableauRowMapping::new(mapping_rows)
+}
+
+/// Computes remaining active LP cut nonzero headroom under `active_cut_nnz_hard_cap(initial_nnz)`.
+#[inline]
+pub(crate) const fn hard_nnz_headroom(initial_nnz: usize, dyn_nnz_now: usize) -> usize {
+    pool::select::active_cut_nnz_hard_cap(initial_nnz).saturating_sub(dyn_nnz_now)
+}
+
+/// Merges re-activated `pool_hits` and newly separated `accepted` cuts into one bounded batch
+/// respecting `nnz_cap`, invoking `accept_ref` to enforce caller-side deduplication.
+pub(crate) fn collect_bounded_batch(
+    cut_pool: &mut CutPool,
+    pool_hits: &[pool::StampedRowRef],
+    accepted: &[cut::Cut],
+    pool_refs: &[pool::StampedRowRef],
+    nnz_cap: usize,
+    insert_missing: bool,
+    mut accept_ref: impl FnMut(row_origin::RowRef) -> bool,
+) -> Vec<QueuedCut> {
+    let mut batch = Vec::with_capacity(pool_hits.len().saturating_add(accepted.len()));
+    let mut nnz_added = 0_usize;
+
+    for hit in pool_hits {
+        let Some(hit_cut) = cut_pool
+            .entry(hit.row_ref)
+            .filter(|e| e.generation() == hit.generation)
+            .map(|e| e.cut().clone())
+        else {
+            continue;
+        };
+        let nnz = hit_cut.support();
+        if nnz_added.saturating_add(nnz) > nnz_cap || !accept_ref(hit.row_ref) {
+            continue;
+        }
+        nnz_added = nnz_added.saturating_add(nnz);
+        batch.push(QueuedCut {
+            row_ref: Some(hit.row_ref),
+            cut: hit_cut,
+            is_new: false,
+        });
+    }
+
+    for (idx, cut_obj) in accepted.iter().enumerate() {
+        let row_ref = pool_refs.get(idx).map(|s| s.row_ref).or_else(|| {
+            if insert_missing {
+                cut_pool.insert(cut_obj.clone()).map(|s| s.row_ref)
+            } else {
+                None
+            }
+        });
+        let nnz = cut_obj.support();
+        if nnz_added.saturating_add(nnz) > nnz_cap {
+            continue;
+        }
+        if let Some(rref) = row_ref
+            && !accept_ref(rref)
+        {
+            continue;
+        }
+        nnz_added = nnz_added.saturating_add(nnz);
+        batch.push(QueuedCut {
+            row_ref,
+            cut: cut_obj.clone(),
+            is_new: true,
+        });
+    }
+
+    batch
+}
+
+/// Appends `batch` to `lp`, binds dynamic cut references, and marks accepted rows active in
+/// `cut_pool`. Propagates hard [`session::SessionError`] values other than
+/// [`session::SessionError::CutRejected`].
+pub(crate) fn append_and_bind(
+    lp: &mut session::LpSession,
+    cut_pool: &mut CutPool,
+    batch: Vec<QueuedCut>,
+) -> Result<Vec<AppliedCut>, session::SessionError> {
+    if batch.is_empty() {
+        return Ok(Vec::new());
+    }
+    let batch_rows: Vec<(&[(column::Id, i64)], domain::Range)> = batch
+        .iter()
+        .map(|item| (item.cut.terms(), domain::Range::AtMost(item.cut.upper())))
+        .collect();
+    let appended = match lp.append_integer_rows(&batch_rows) {
+        Ok(ids) => ids,
+        Err(session::SessionError::CutRejected) => vec![None; batch_rows.len()],
+        Err(err) => return Err(err),
+    };
+    let mut applied = Vec::with_capacity(appended.len());
+    let mut mark_offset = 0_usize;
+    for (maybe_id, item) in appended.into_iter().zip(batch) {
+        let Some(row_id) = maybe_id else {
+            continue;
+        };
+        let cur_offset = mark_offset;
+        mark_offset = mark_offset.saturating_add(1);
+        if let Some(rref) = item.row_ref {
+            lp.set_dynamic_cut_ref(row_id, rref);
+            cut_pool.mark_active(rref);
+        }
+        applied.push(AppliedCut {
+            mark_offset: cur_offset,
+            row_id,
+            row_ref: item.row_ref,
+            cut: item.cut,
+            is_new: item.is_new,
+        });
+    }
+
+    Ok(applied)
+}

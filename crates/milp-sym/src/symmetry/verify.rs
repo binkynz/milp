@@ -158,7 +158,7 @@ struct CanonicalCardinality {
 #[derive(Clone, Debug)]
 pub struct AutomorphismVerifier {
     num_cols: usize,
-    col_bounds: Vec<(i64, i64, bool)>,
+    col_bounds: Vec<(Option<i64>, Option<i64>, bool)>,
     frozen_cols: Vec<bool>,
     obj_maps: Vec<BTreeMap<u32, i64>>,
     linear: IndexedRows<CanonicalLinear>,
@@ -176,13 +176,9 @@ impl AutomorphismVerifier {
         clock: &mut clock::DetClock,
     ) -> Result<Self, graph::GraphError> {
         let num_cols = problem.columns().len();
-        let bounds_vec = problem.steering_bounds();
         let mut col_bounds = Vec::with_capacity(num_cols);
-        for (cid, col) in problem.columns().iter() {
-            let (lo, hi) = match bounds_vec.get(cid.slot()) {
-                Some(Ok(b)) => (b.lower(), b.upper()),
-                _ => (col.bounds().lower(), col.bounds().upper()),
-            };
+        for (_, col) in problem.columns().iter() {
+            let (lo, hi) = (col.lower().finite(), col.upper().finite());
             let is_int = matches!(col.integrality(), problem::column::Integrality::Integer);
             col_bounds.push((lo, hi, is_int));
         }
@@ -631,5 +627,75 @@ const fn encode_card_sense(sense: problem::constraint::CardinalitySense) -> u8 {
         problem::constraint::CardinalitySense::AtMost => 0,
         problem::constraint::CardinalitySense::AtLeast => 1,
         problem::constraint::CardinalitySense::Equal => 2,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::{clock, domain, problem};
+
+    use crate::symmetry::{graph, verify};
+
+    #[test]
+    fn free_upper_column_and_finite_limit_column_are_not_symmetric() {
+        let mut b = problem::builder::Builder::new();
+        let free_col = b
+            .add_column(
+                problem::column::Column::sided(
+                    problem::column::Side::Finite(0),
+                    problem::column::Side::Free,
+                    problem::column::Integrality::Continuous,
+                )
+                .expect("free col"),
+            )
+            .expect("free_col");
+        let finite_col = b
+            .add_column(
+                problem::column::Column::sided(
+                    problem::column::Side::Finite(0),
+                    problem::column::Side::Finite(domain::BOUND_LIMIT),
+                    problem::column::Integrality::Continuous,
+                )
+                .expect("finite col"),
+            )
+            .expect("finite_col");
+        b.add_linear_domain(
+            vec![(free_col, 1), (finite_col, 1)],
+            domain::Range::between(0, 10).expect("range"),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .expect("row");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            [(free_col, 1), (finite_col, 1)],
+            0_i64,
+            problem::objective::HoldRule::exact(),
+        )
+        .expect("obj");
+        let prob = b.build().expect("prob");
+        let ctx = graph::DetectionContext {
+            hold_lowering: None,
+            tie_action: graph::TieAction::Ignore,
+        };
+        let mut clk =
+            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform());
+        let sym_graph = graph::SymGraph::from_problem(&prob, ctx, &mut clk).expect("graph");
+        let colors = sym_graph.init_colors();
+        assert_ne!(
+            colors.get(free_col.slot()),
+            colors.get(finite_col.slot()),
+            "unbounded upper side and finite BOUND_LIMIT upper side must get distinct colors"
+        );
+
+        let verifier =
+            verify::AutomorphismVerifier::from_problem(&prob, ctx, &mut clk).expect("verifier");
+        let swap = verify::Permutation::from_dense(&[
+            u32::try_from(finite_col.slot()).expect("slot"),
+            u32::try_from(free_col.slot()).expect("slot"),
+        ]);
+        assert!(
+            !verifier.verify(&swap, &mut clk),
+            "swapping [0, +inf) with [0, BOUND_LIMIT] must be rejected"
+        );
     }
 }

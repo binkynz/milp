@@ -9,7 +9,7 @@ use std::sync::atomic::AtomicBool;
 use milp_core::problem::{column, objective};
 use milp_core::space::{self, lazy, node as space_node, validity};
 use milp_core::{clock, domain, row_origin};
-use milp_cuts::cuts::{pool, scheduler};
+use milp_cuts::{control as scheduler, pool};
 use milp_exact::number;
 use milp_model::kernel::{
     cert_policy, conflict, cut, dive, metrics, model, propagation, pseudocost as kernel_pc,
@@ -2627,7 +2627,7 @@ mod tests {
     use milp_core::problem::{builder, constraint, objective};
     use milp_core::space::node as space_node;
     use milp_core::{clock, domain};
-    use milp_cuts::cuts::pool;
+    use milp_cuts::pool;
     use milp_exact::number;
     use milp_model::kernel::conflict;
     use milp_model::policy;

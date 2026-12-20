@@ -1,7 +1,7 @@
 //! Request and target bundles entering [`super::run_root_cut_loop`].
 
 use milp_core::clock;
-use milp_cuts::cuts::pool;
+use milp_cuts::pool;
 use milp_exact::number;
 use milp_model::kernel::metrics;
 use milp_model::lp_bridge::session;

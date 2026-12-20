@@ -1,6 +1,6 @@
 //! Small state/regime sync helpers on [`TreeCutController`].
 
-use milp_cuts::cuts::scheduler;
+use milp_cuts::control as scheduler;
 use milp_exact::number;
 use milp_model::kernel::regime;
 
@@ -9,11 +9,11 @@ use super::TreeCutController;
 impl TreeCutController {
     pub(crate) fn sync_reset_if_cleared(&mut self, state: &scheduler::CutSchedulerState) {
         if self.nodes_observed > 0
-            && state.rounds_completed == 0
-            && state.total_work_spent == 0
-            && state.zero_rounds == 0
-            && state.stagnant_rounds == 0
-            && state.cuts_active
+            && state.rounds_completed() == 0
+            && state.total_work_spent() == 0
+            && state.zero_rounds() == 0
+            && state.stagnant_rounds() == 0
+            && state.cuts_active()
         {
             *self = Self::default();
         }

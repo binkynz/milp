@@ -5,7 +5,7 @@ use std::sync::Arc;
 #[cfg(feature = "vipr")]
 use milp_cert::cert;
 use milp_core::{clock, domain, exec, problem, proof, space};
-use milp_cuts::cuts::pool;
+use milp_cuts::pool;
 use milp_exact::number;
 use milp_heur::heur;
 use milp_model::kernel::{cert_policy, conflict, cut, cut_proof, metrics, trail};
@@ -2429,7 +2429,7 @@ fn emit_static_lex_cuts_into_coord(
             {
                 let already_sticky = pool_mut
                     .entry(stamped.row_ref)
-                    .is_some_and(|entry| entry.sticky);
+                    .is_some_and(|entry| entry.is_sticky());
                 pool_mut.mark_active(stamped.row_ref);
                 pool_mut.mark_sticky(stamped.row_ref);
                 if !already_sticky {

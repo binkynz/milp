@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 #[cfg(feature = "vipr")]
 use milp_cert::cert;
 use milp_core::{check, clock, problem, proof, space};
-use milp_cuts::cuts::pool;
+use milp_cuts::pool;
 use milp_exact::number;
 use milp_heur::heur::{self, polish, pool as heur_pool, scheduler, verify};
 use milp_model::kernel::{cert_policy, conflict, estimate, metrics};
@@ -1044,7 +1044,7 @@ mod tests {
     use std::sync::Arc;
 
     use milp_core::{clock, domain, problem, space};
-    use milp_cuts::cuts::pool;
+    use milp_cuts::pool;
     use milp_exact::{number, value};
     use milp_heur::heur::{self, scheduler};
     use milp_model::lp_bridge::verify;

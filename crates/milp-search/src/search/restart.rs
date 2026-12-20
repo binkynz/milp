@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use milp_core::{clock, domain, problem, proof, space};
-use milp_cuts::cuts::pool;
+use milp_cuts::pool;
 use milp_exact::number;
 use milp_heur::heur;
 use milp_model::kernel::{cert_policy, metrics, model, regime, structure, trail as kernel_trail};
@@ -1358,7 +1358,7 @@ mod tests {
     use std::sync::Arc;
 
     use milp_core::{clock, domain, exec, problem, proof, space};
-    use milp_cuts::cuts::pool;
+    use milp_cuts::pool;
     use milp_exact::number;
     use milp_heur::heur;
     use milp_model::kernel::{cut, cut_proof};

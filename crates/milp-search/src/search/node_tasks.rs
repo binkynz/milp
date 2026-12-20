@@ -9,7 +9,8 @@ use std::sync::Arc;
 use milp_cert::cert::{self, leaf as cert_leaf, stitch};
 use milp_core::problem::{column, objective};
 use milp_core::{check, clock, domain, problem, row_origin, space};
-use milp_cuts::cuts::{self, pool};
+use milp_cuts::control::{CutLoopController, tree_policy};
+use milp_cuts::pool;
 use milp_exact::number;
 use milp_heur::heur::{self, dive, scheduler, suite, verify};
 use milp_model::kernel::{
@@ -384,8 +385,8 @@ pub(crate) fn execute_worker_assignment(
                                 &combined,
                                 &view.mip_policy.cuts,
                                 Some(&view.search_regime),
-                            ) && cuts::scheduler::CutLoopController::is_node_eligible(
-                                &cuts::tree_policy::TreeCutEligibilityInput::new(
+                            ) && CutLoopController::is_node_eligible(
+                                &tree_policy::TreeCutEligibilityInput::new(
                                     view.mip_policy.cuts,
                                     node.tree.depth,
                                     0,
@@ -396,7 +397,7 @@ pub(crate) fn execute_worker_assignment(
                                     view.incumbent_bound.as_ref(),
                                 )
                                 .with_domination_mode(
-                                    cuts::tree_policy::IncumbentDominationMode::StrictOnly,
+                                    tree_policy::IncumbentDominationMode::StrictOnly,
                                 )
                                 .with_work(
                                     combined.phase_sub_ticks(metrics::Phase::NodeLp),
@@ -1876,21 +1877,20 @@ fn sync_worker_pool_cuts_for_node(
         clock::CounterFamily::Scan,
         u64::try_from(desired_all.len()).unwrap_or(u64::MAX),
     );
+    let live_entry = |s: &pool::StampedRowRef| {
+        pool_ref
+            .entry(s.row_ref)
+            .filter(|e| e.generation() == s.generation)
+    };
     let active_dual_cuts = desired_all
         .iter()
-        .filter(|stamped| {
-            pool_ref.entry(stamped.row_ref).is_some_and(|entry| {
-                entry.generation == stamped.generation && (entry.sticky || entry.activations >= 2)
-            })
-        })
+        .filter(|s| live_entry(s).is_some_and(pool::PoolEntry::is_reusable))
         .count();
-    let has_sticky = desired_all.iter().any(|stamped| {
-        pool_ref
-            .entry(stamped.row_ref)
-            .is_some_and(|entry| entry.generation == stamped.generation && entry.sticky)
-    });
+    let has_sticky = desired_all
+        .iter()
+        .any(|s| live_entry(s).is_some_and(pool::PoolEntry::is_sticky));
     let unseen_sticky = if has_sticky {
-        let worker_active_set: BTreeSet<pool::StampedRowRef> = slot
+        let active_set: BTreeSet<_> = slot
             .worker_cuts
             .iter()
             .filter(|rec| !rec.deactivated)
@@ -1898,11 +1898,8 @@ fn sync_worker_pool_cuts_for_node(
             .collect();
         desired_all
             .iter()
-            .filter(|stamped| {
-                !worker_active_set.contains(stamped)
-                    && pool_ref
-                        .entry(stamped.row_ref)
-                        .is_some_and(|entry| entry.generation == stamped.generation && entry.sticky)
+            .filter(|s| {
+                !active_set.contains(s) && live_entry(s).is_some_and(pool::PoolEntry::is_sticky)
             })
             .count()
     } else {
@@ -1941,12 +1938,12 @@ fn sync_worker_pool_cuts_for_node(
             .filter(|stamped| !chosen_set.contains(stamped))
             .filter_map(|stamped| {
                 let entry = pool_ref.entry(stamped.row_ref)?;
-                (entry.generation == stamped.generation).then_some((
-                    !entry.sticky,
-                    entry.activations <= 1,
+                (entry.generation() == stamped.generation).then_some((
+                    !entry.is_sticky(),
+                    entry.activations() <= 1,
                     stamped.generation,
-                    Reverse(entry.activations),
-                    entry.age,
+                    Reverse(entry.activations()),
+                    entry.age(),
                     stamped,
                 ))
             })
@@ -1987,82 +1984,29 @@ fn sync_worker_pool_cuts_for_node(
         let mut fresh_lp =
             session::LpSession::from_lowered(Arc::clone(&slot.lowered), view.mip_policy.lp_bridge);
         fresh_lp.activate_objective(view.ctx.objective.active_slot)?;
-        let batch_items: Vec<(row_origin::RowRef, &pool::PoolEntry)> = slot
+        let items: Vec<_> = slot
             .worker_cuts
             .iter()
             .filter(|rec| !rec.deactivated)
-            .filter_map(|rec| {
-                pool_ref
-                    .entry(rec.stamped.row_ref)
-                    .filter(|entry| entry.generation == rec.stamped.generation)
-                    .map(|entry| (rec.stamped.row_ref, entry))
-            })
+            .filter_map(|rec| live_entry(&rec.stamped).map(|e| (rec.stamped.row_ref, e)))
             .collect();
-        if !batch_items.is_empty() {
-            let batch_nnz: usize = batch_items.iter().map(|&(_, e)| e.cut.terms().len()).sum();
-            slot.state.runtime.clock.record(
-                clock::CounterFamily::Cut,
-                u64::try_from(batch_items.len()).unwrap_or(u64::MAX),
-            );
-            slot.state.runtime.clock.record(
-                clock::CounterFamily::Scan,
-                u64::try_from(batch_nnz).unwrap_or(u64::MAX),
-            );
-            let batch_rows: Vec<(&[(column::Id, i64)], domain::Range)> = batch_items
-                .iter()
-                .map(|&(_, entry)| (entry.cut.terms(), domain::Range::AtMost(entry.cut.upper())))
-                .collect();
-            if let Ok(appended) = fresh_lp.append_global_integer_rows(&batch_rows) {
-                for (maybe_id, (rref, _)) in appended.into_iter().zip(batch_items) {
-                    if let Some(row_id) = maybe_id {
-                        fresh_lp.set_dynamic_cut_ref(row_id, rref);
-                    }
-                }
-            }
-        }
+        append_global_pool_cuts(&mut fresh_lp, &mut slot.state.runtime.clock, items);
         if let Some(ref b_state) = prev_basis {
             let _ = fresh_lp.load_basis_or_adapt(b_state);
         }
         slot.state.relaxation.lp = fresh_lp;
         slot.state.on_lp_rebuilt();
     } else if !delta.added.is_empty() {
-        let batch_items: Vec<(row_origin::RowRef, &pool::PoolEntry)> = delta
+        let items: Vec<_> = delta
             .added
             .iter()
-            .filter_map(|stamped| {
-                pool_ref
-                    .entry(stamped.row_ref)
-                    .filter(|entry| entry.generation == stamped.generation)
-                    .map(|entry| (stamped.row_ref, entry))
-            })
+            .filter_map(|s| live_entry(s).map(|e| (s.row_ref, e)))
             .collect();
-        if !batch_items.is_empty() {
-            let batch_nnz: usize = batch_items.iter().map(|&(_, e)| e.cut.terms().len()).sum();
-            slot.state.runtime.clock.record(
-                clock::CounterFamily::Cut,
-                u64::try_from(batch_items.len()).unwrap_or(u64::MAX),
-            );
-            slot.state.runtime.clock.record(
-                clock::CounterFamily::Scan,
-                u64::try_from(batch_nnz).unwrap_or(u64::MAX),
-            );
-            let batch_rows: Vec<(&[(column::Id, i64)], domain::Range)> = batch_items
-                .iter()
-                .map(|&(_, entry)| (entry.cut.terms(), domain::Range::AtMost(entry.cut.upper())))
-                .collect();
-            if let Ok(appended) = slot
-                .state
-                .relaxation
-                .lp
-                .append_global_integer_rows(&batch_rows)
-            {
-                for (maybe_id, (rref, _)) in appended.into_iter().zip(batch_items) {
-                    if let Some(row_id) = maybe_id {
-                        slot.state.relaxation.lp.set_dynamic_cut_ref(row_id, rref);
-                    }
-                }
-            }
-        }
+        append_global_pool_cuts(
+            &mut slot.state.relaxation.lp,
+            &mut slot.state.runtime.clock,
+            items,
+        );
     }
 
     let sync_ticks = slot
@@ -2078,6 +2022,36 @@ fn sync_worker_pool_cuts_for_node(
     slot.synced_cuts_rev = view.pool_rev;
 
     Ok(())
+}
+
+fn append_global_pool_cuts(
+    lp: &mut session::LpSession,
+    clk: &mut clock::DetClock,
+    items: Vec<(row_origin::RowRef, &pool::PoolEntry)>,
+) {
+    if items.is_empty() {
+        return;
+    }
+    let nnz: usize = items.iter().map(|&(_, e)| e.cut().terms().len()).sum();
+    clk.record(
+        clock::CounterFamily::Cut,
+        u64::try_from(items.len()).unwrap_or(u64::MAX),
+    );
+    clk.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(nnz).unwrap_or(u64::MAX),
+    );
+    let rows: Vec<(&[(column::Id, i64)], domain::Range)> = items
+        .iter()
+        .map(|&(_, e)| (e.cut().terms(), domain::Range::AtMost(e.cut().upper())))
+        .collect();
+    if let Ok(appended) = lp.append_global_integer_rows(&rows) {
+        for (maybe_id, (rref, _)) in appended.into_iter().zip(items) {
+            if let Some(row_id) = maybe_id {
+                lp.set_dynamic_cut_ref(row_id, rref);
+            }
+        }
+    }
 }
 
 #[cfg(feature = "vipr")]
@@ -2144,7 +2118,7 @@ mod tests {
     use std::sync::Arc;
 
     use milp_core::{clock, domain, problem};
-    use milp_cuts::cuts::pool;
+    use milp_cuts::pool;
     use milp_heur::heur::scheduler;
     use milp_model::kernel::{conflict, metrics, model, structure, trail};
     use milp_model::kernel::{cut, cut_proof};

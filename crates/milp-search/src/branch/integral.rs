@@ -6,7 +6,7 @@ use std::sync::atomic::AtomicBool;
 use milp_core::problem::{self, column, constraint, objective};
 use milp_core::space::{self, lazy};
 use milp_core::{clock, domain, row_origin};
-use milp_cuts::cuts::pool;
+use milp_cuts::pool;
 use milp_exact::number;
 use milp_model::kernel::{cut, model};
 use milp_model::lp_bridge::{basis, completion, session};

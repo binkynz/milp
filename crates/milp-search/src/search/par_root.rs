@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use milp_core::{clock, exec, problem, proof, space};
-use milp_cuts::cuts::pool;
+use milp_cuts::pool;
 use milp_exact::{number, value};
 use milp_heur::heur::{self, adapter, scheduler, suite};
 use milp_model::kernel::{dive::DiveArm, metrics, regime};
@@ -1843,7 +1843,7 @@ mod tests {
 
     use milp_core::problem::{builder, constraint, objective};
     use milp_core::{clock, domain, exec};
-    use milp_cuts::cuts::pool;
+    use milp_cuts::pool;
     use milp_heur::heur::{self, scheduler};
     use milp_model::kernel::metrics;
     use milp_model::lp_bridge::{direct, session};

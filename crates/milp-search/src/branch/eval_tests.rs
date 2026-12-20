@@ -116,7 +116,7 @@ fn should_polish_dual_bound_triggers_for_small_gap_or_integer_lattice_window() {
 #[test]
 fn post_cut_lp_resolve_respects_remaining_frame_budget() {
     use milp_core::clock;
-    use milp_cuts::cuts::pool;
+    use milp_cuts::pool;
     use milp_model::kernel::cut;
     use milp_model::kernel::metrics as kernel_metrics;
     use milp_model::lp_bridge::session;

@@ -7,9 +7,13 @@ use milp_cert::cert::{self, basis as cert_basis, dag, leaf as cert_leaf};
 use milp_core::problem::{builder, column, constraint, objective};
 use milp_core::space::{node as space_node, validity};
 use milp_core::{clock, domain};
-use milp_cuts::cuts::{
-    clique, exact, gomory, gomory_tableau, mir, pool, round, scheduler, separate, settings,
-};
+use milp_cuts::control as scheduler;
+use milp_cuts::control::round;
+use milp_cuts::env as separate;
+use milp_cuts::exact;
+use milp_cuts::pool;
+use milp_cuts::settings;
+use milp_cuts::test_support;
 use milp_exact::number;
 use milp_format::vipr as format_vipr;
 use milp_model::kernel::{cut, structure};
@@ -108,7 +112,7 @@ fn vipr_tree_fixed_binary_and_weighted_packings_pass_checker() {
         scope_lo,
     )
     .with_certified(policy::CertifiedMode::Vipr);
-    let cuts_lo = clique::separate(&env_lo, &bases).cuts;
+    let cuts_lo = test_support::separate_family(cut::SeparatorSlot::Clique, &env_lo, &bases).cuts;
     assert_eq!(cuts_lo.len(), 1);
     let cut_lo = cuts_lo.first().unwrap();
     assert_eq!(cut_lo.terms(), &[(x0, 1), (x1, 1)]);
@@ -145,7 +149,7 @@ fn vipr_tree_fixed_binary_and_weighted_packings_pass_checker() {
         scope_hi,
     )
     .with_certified(policy::CertifiedMode::Vipr);
-    let cuts_hi = clique::separate(&env_hi, &bases).cuts;
+    let cuts_hi = test_support::separate_family(cut::SeparatorSlot::Clique, &env_hi, &bases).cuts;
     assert_eq!(cuts_hi.len(), 1);
     let cut_hi = cuts_hi.first().unwrap();
     assert_eq!(cut_hi.terms(), &[(x0, 1), (x1, 1)]);
@@ -249,7 +253,7 @@ fn vipr_weighted_packings_across_k_2_3_4_and_triangle_pass_checker() {
             separate::SeparationScope::root(prob.validity(), lvl),
         )
         .with_certified(policy::CertifiedMode::Vipr);
-        let res = clique::separate(&env, &bases);
+        let res = test_support::separate_family(cut::SeparatorSlot::Clique, &env, &bases);
         assert!(
             res.cuts.len() >= 2,
             "expected both equal-coeff and weighted packing cuts for K={k}, got {:?}",
@@ -357,7 +361,7 @@ fn vipr_weighted_packings_across_k_2_3_4_and_triangle_pass_checker() {
         separate::SeparationScope::root(prob.validity(), lvl),
     )
     .with_certified(policy::CertifiedMode::Vipr);
-    let res = clique::separate(&env, &bases);
+    let res = test_support::separate_family(cut::SeparatorSlot::Clique, &env, &bases);
     let tri_cut = res
         .cuts
         .iter()
@@ -449,7 +453,7 @@ fn vipr_weighted_packings_across_k_2_3_4_and_triangle_pass_checker() {
         separate::SeparationScope::root(prob_rnd.validity(), lvl_rnd),
     )
     .with_certified(policy::CertifiedMode::Vipr);
-    let res_vipr = clique::separate(&env_vipr, &bases_rnd);
+    let res_vipr = test_support::separate_family(cut::SeparatorSlot::Clique, &env_vipr, &bases_rnd);
     assert!(
         !res_vipr
             .cuts
@@ -459,7 +463,7 @@ fn vipr_weighted_packings_across_k_2_3_4_and_triangle_pass_checker() {
         res_vipr.cuts
     );
     let env_off = env_vipr.with_certified(policy::CertifiedMode::Off);
-    let res_off = clique::separate(&env_off, &bases_rnd);
+    let res_off = test_support::separate_family(cut::SeparatorSlot::Clique, &env_off, &bases_rnd);
     assert!(
         res_off
             .cuts
@@ -520,8 +524,8 @@ fn scale_aware_root_fallback_rescues_30bit_quantization_without_deep_drops() {
             Some(basis::BasisStatus::Upper),
         ];
         let raw_rho = [
-            (gomory_tableau::TableauRowOrigin::Problem(r0), 1.0_f64),
-            (gomory_tableau::TableauRowOrigin::Problem(r1), rho1),
+            (milp_cuts::TableauRowOrigin::Problem(r0), 1.0_f64),
+            (milp_cuts::TableauRowOrigin::Problem(r1), rho1),
         ];
 
         let root_env = separate::SeparationEnv::new(
@@ -529,9 +533,9 @@ fn scale_aware_root_fallback_rescues_30bit_quantization_without_deep_drops() {
             separate::RelaxationState::new(&col_sides, &row_sides, &point),
             separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
         );
-        let cut = gomory::separate_explicit_row(
+        let cut = test_support::separate_explicit_gomory_row(
             &root_env,
-            gomory_tableau::TableauVar::Column(x0),
+            milp_cuts::TableauVar::Column(x0),
             &raw_rho,
             &col_statuses,
             &row_statuses,
@@ -569,9 +573,9 @@ fn scale_aware_root_fallback_rescues_30bit_quantization_without_deep_drops() {
             separate::SeparationScope::root(local_val, objective::LevelId::new(0)),
         );
         assert!(
-            gomory::separate_explicit_row(
+            test_support::separate_explicit_gomory_row(
                 &local_env,
-                gomory_tableau::TableauVar::Column(x0),
+                milp_cuts::TableauVar::Column(x0),
                 &raw_rho,
                 &col_statuses,
                 &row_statuses,
@@ -629,8 +633,8 @@ fn scale_aware_extended_weight_range_rescues_wide_row_norm_disparity() {
         Some(basis::BasisStatus::Upper),
     ];
     let raw_rho = [
-        (gomory_tableau::TableauRowOrigin::Problem(r0), 1.0_f64),
-        (gomory_tableau::TableauRowOrigin::Problem(r1), 1e-4_f64),
+        (milp_cuts::TableauRowOrigin::Problem(r0), 1.0_f64),
+        (milp_cuts::TableauRowOrigin::Problem(r1), 1e-4_f64),
     ];
     let env = separate::SeparationEnv::new(
         separate::ModelContext::new(&prob, &st),
@@ -638,9 +642,9 @@ fn scale_aware_extended_weight_range_rescues_wide_row_norm_disparity() {
         separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
     );
 
-    let cut = gomory::separate_explicit_row(
+    let cut = test_support::separate_explicit_gomory_row(
         &env,
-        gomory_tableau::TableauVar::Column(x0),
+        milp_cuts::TableauVar::Column(x0),
         &raw_rho,
         &col_statuses,
         &row_statuses,
@@ -732,7 +736,7 @@ fn gomory_tableau_vlb_substitution_ladder() {
                     let row_sides = exact::read_row_bound_sides(&prob);
                     let bases =
                         separate::collect_base_inequalities(&prob, &row_sides, prob.validity());
-                    let derived = separate::DerivedVubIndex::from_bases(
+                    let derived = milp_cuts::vub::DerivedVubIndex::from_bases(
                         &prob,
                         &col_sides,
                         prob.validity(),
@@ -766,10 +770,10 @@ fn gomory_tableau_vlb_substitution_ladder() {
                     ];
                     // `2*z - x <= 2` (`r_main`, +1) -> `z = 1 + 0.5*x - 0.5*s_main`,
                     // with `x` substituted by VLB (`r_vlb`).
-                    let cut = gomory::separate_explicit_row(
+                    let cut = test_support::separate_explicit_gomory_row(
                         &env,
-                        gomory_tableau::TableauVar::Column(z),
-                        &[(gomory_tableau::TableauRowOrigin::Problem(r_main), 0.5)],
+                        milp_cuts::TableauVar::Column(z),
+                        &[(milp_cuts::TableauRowOrigin::Problem(r_main), 0.5)],
                         &col_statuses,
                         &row_statuses,
                         &[],
@@ -858,7 +862,7 @@ fn gomory_tableau_vlb_substitution_ladder() {
                     let row_sides = exact::read_row_bound_sides(&prob);
                     let bases =
                         separate::collect_base_inequalities(&prob, &row_sides, prob.validity());
-                    let derived = separate::DerivedVubIndex::from_bases(
+                    let derived = milp_cuts::vub::DerivedVubIndex::from_bases(
                         &prob,
                         &col_sides,
                         prob.validity(),
@@ -891,10 +895,10 @@ fn gomory_tableau_vlb_substitution_ladder() {
                         Some(basis::BasisStatus::Lower),
                         Some(basis::BasisStatus::Upper),
                     ];
-                    let cut = gomory::separate_explicit_row(
+                    let cut = test_support::separate_explicit_gomory_row(
                         &env,
-                        gomory_tableau::TableauVar::Column(z),
-                        &[(gomory_tableau::TableauRowOrigin::Problem(r_main), 0.5)],
+                        milp_cuts::TableauVar::Column(z),
+                        &[(milp_cuts::TableauRowOrigin::Problem(r_main), 0.5)],
                         &col_statuses,
                         &row_statuses,
                         &[],
@@ -976,7 +980,7 @@ fn mir_vlb_skips_unproven_vlb_in_vipr_and_certifies_rescued_cut() {
     let row_sides = exact::read_row_bound_sides(&prob);
     let point = [0.5_f64, 3.5_f64];
     let bases = separate::collect_base_inequalities(&prob, &row_sides, prob.validity());
-    let mut derived = separate::DerivedVubIndex::default();
+    let mut derived = milp_cuts::vub::DerivedVubIndex::default();
     derived
         .vlb_table
         .insert(structure::VubEntry::new(x, y, 3, 2, prob.validity()));
@@ -990,12 +994,13 @@ fn mir_vlb_skips_unproven_vlb_in_vipr_and_certifies_rescued_cut() {
     .with_derived_vubs(&derived)
     .with_certified(milp_model::policy::CertifiedMode::Vipr);
 
-    let res_vipr = mir::separate(&env_vipr, &bases);
+    let res_vipr = test_support::separate_family(cut::SeparatorSlot::Mir, &env_vipr, &bases);
     assert!(
         res_vipr.cuts.is_empty(),
         "CertifiedMode::Vipr must reject VLB without row premise"
     );
-    let res_off = mir::separate(
+    let res_off = test_support::separate_family(
+        cut::SeparatorSlot::Mir,
         &env_vipr.with_certified(milp_model::policy::CertifiedMode::Off),
         &bases,
     );
@@ -1057,7 +1062,7 @@ fn mir_vlb_skips_unproven_vlb_in_vipr_and_certifies_rescued_cut() {
             let vrs = exact::read_row_bound_sides(&vprob);
             let vpt = [0.5_f64, 1.0_f64, 1.0_f64];
             let vbases = separate::collect_base_inequalities(&vprob, &vrs, vprob.validity());
-            let vderived = separate::DerivedVubIndex::from_bases(
+            let vderived = milp_cuts::vub::DerivedVubIndex::from_bases(
                 &vprob,
                 &vcs,
                 vprob.validity(),
@@ -1073,7 +1078,7 @@ fn mir_vlb_skips_unproven_vlb_in_vipr_and_certifies_rescued_cut() {
             .with_derived_vubs(&vderived)
             .with_certified(policy::CertifiedMode::Vipr);
 
-            let vres = mir::separate(&venv, &vbases);
+            let vres = test_support::separate_family(cut::SeparatorSlot::Mir, &venv, &vbases);
             assert!(
                 !vres.cuts.is_empty(),
                 "expected VIPR-certified VLB-rescued MIR cut (complemented={complemented})"

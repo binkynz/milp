@@ -522,17 +522,24 @@ impl Postsolve {
             if let working::Transform::Merge(m) = step {
                 let absorbed_v = agg.get(m.absorbed as usize).copied().unwrap_or(0);
                 if let Some(dst) = agg.get_mut(m.rep as usize) {
-                    *dst = dst.saturating_add(absorbed_v);
+                    *dst =
+                        dst.checked_add(absorbed_v)
+                            .ok_or(PostsolveError::SubstitutionFailed {
+                                column: m.rep as usize,
+                            })?;
                 }
             }
         }
-        let red: Vec<i64> = map
-            .reduced_to_orig
-            .iter()
-            .map(|orig_col| {
-                i64::try_from(agg.get(orig_col.slot()).copied().unwrap_or(0)).unwrap_or(0)
-            })
-            .collect();
+        let mut red = Vec::with_capacity(map.reduced_to_orig.len());
+        for &orig_col in &map.reduced_to_orig {
+            let val =
+                i64::try_from(agg.get(orig_col.slot()).copied().unwrap_or(0)).map_err(|_| {
+                    PostsolveError::SubstitutionFailed {
+                        column: orig_col.slot(),
+                    }
+                })?;
+            red.push(val);
+        }
 
         Ok(space::Point::new(red))
     }
@@ -562,5 +569,48 @@ impl space::Uncrush for Postsolve {
             let width = self.original_width().unwrap_or(point.values().len());
             space::Point::new(vec![0; width])
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::{problem, space};
+
+    use super::{Fate, Postsolve, PostsolveError, PostsolveMap};
+    use crate::presolve::working;
+
+    #[test]
+    fn crush_returns_substitution_failed_on_i64_merge_overflow() {
+        let c0 = problem::column::Id::new(0);
+        let c1 = problem::column::Id::new(1);
+        let map = PostsolveMap {
+            orig_cols: 2,
+            reduced_cols: 1,
+            col_fates: vec![
+                Fate::Kept(problem::column::Id::new(0)),
+                Fate::Merged {
+                    into: problem::column::Id::new(0),
+                    upper: i64::MAX,
+                },
+            ],
+            row_fates: Vec::new(),
+            reduced_to_orig: vec![c0],
+            substitutions: Vec::new(),
+            transforms: vec![working::Transform::Merge(working::ParallelMerge {
+                absorbed: c1.slot() as u32,
+                rep: c0.slot() as u32,
+                absorbed_lower: 0,
+                absorbed_upper: i64::MAX,
+                rep_lower: 0,
+            })],
+            obj_offsets: Vec::new(),
+            runs: Vec::new(),
+        };
+        let post = Postsolve::from_map(map, Vec::new());
+        let orig = space::Point::new(vec![i64::MAX, 1]);
+        assert_eq!(
+            post.crush(&orig),
+            Err(PostsolveError::SubstitutionFailed { column: c0.slot() })
+        );
     }
 }

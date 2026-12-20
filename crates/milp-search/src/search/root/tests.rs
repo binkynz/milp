@@ -265,7 +265,7 @@ fn resumable_root_cuts_persist_lp_session_and_controller_without_re_solve_on_res
     let execution = exec::Execution::Inline;
 
     // Slice 1: RootInit defers to RootCuts while persisting solved LpSession.
-    let mut cut_pool = milp_cuts::cuts::pool::CutPool::with_capacity(64);
+    let mut cut_pool = milp_cuts::pool::CutPool::with_capacity(64);
     let mut fixings = crate::branch::reduced_costs::GlobalFixingTable::new();
     let mut global_clock = clock::GlobalClock::new(mip_policy.execution.family_weights());
     let mut global_metrics = milp_model::kernel::metrics::Metrics::new();
@@ -1094,7 +1094,7 @@ fn stage4_suspends_resumably_on_work_limit_under_resumable_schedule() {
     mip_policy.search.par_root.enabled = policy::Switch::Off;
     mip_policy.search.before_lp_gate.enabled = policy::Switch::Off;
 
-    let mut cut_pool = milp_cuts::cuts::pool::CutPool::with_capacity(16);
+    let mut cut_pool = milp_cuts::pool::CutPool::with_capacity(16);
     let mut fixings = crate::branch::reduced_costs::GlobalFixingTable::new();
     let mut global_clock = clock::GlobalClock::new(mip_policy.execution.family_weights());
     let mut global_metrics = milp_model::kernel::metrics::Metrics::new();
@@ -1228,7 +1228,7 @@ fn stage4_dispatches_identically_under_single_and_double_work_budget() {
         mip_policy.search.before_lp_gate.enabled = policy::Switch::Off;
         mip_policy.execution.work_limit = Some(policy::DetBudget::from_sub_ticks(limit_sub));
 
-        let mut cut_pool = milp_cuts::cuts::pool::CutPool::with_capacity(16);
+        let mut cut_pool = milp_cuts::pool::CutPool::with_capacity(16);
         let mut fixings = crate::branch::reduced_costs::GlobalFixingTable::new();
         let mut global_clock = clock::GlobalClock::new(mip_policy.execution.family_weights());
         let mut global_metrics = milp_model::kernel::metrics::Metrics::new();
@@ -1358,7 +1358,7 @@ fn parallel_stage4_four_workers_respect_per_worker_stop_frames_without_overrun()
         mip_policy.execution.workers = policy::WorkerCount::const_clamped(4);
         mip_policy.execution.work_limit = Some(policy::DetBudget::from_sub_ticks(wu(limit_wu)));
 
-        let mut cut_pool = milp_cuts::cuts::pool::CutPool::with_capacity(16);
+        let mut cut_pool = milp_cuts::pool::CutPool::with_capacity(16);
         let mut fixings = crate::branch::reduced_costs::GlobalFixingTable::new();
         let mut global_clock = clock::GlobalClock::new(mip_policy.execution.family_weights());
         let mut global_metrics = milp_model::kernel::metrics::Metrics::new();

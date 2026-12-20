@@ -1,6 +1,6 @@
 //! Barrier-epoch state synchronization helpers on [`WorkerState`].
 
-use milp_cuts::cuts::tree_policy;
+use milp_cuts::control::tree_policy;
 use milp_exact::number;
 use milp_model::ablation;
 use milp_model::kernel::regime;

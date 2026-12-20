@@ -3,15 +3,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use milp_core::{clock, domain, problem, row_origin, space};
-use milp_cuts::cuts::{gomory, pool, pool_select, round, scheduler, separate, settings};
+use milp_cuts::control::{self as scheduler, round};
+use milp_cuts::env as separate;
+use milp_cuts::pool::{self, select as pool_select};
+use milp_cuts::settings;
 use milp_exact::number;
-use milp_model::kernel::{cert_policy, cut, metrics, trail as kernel_trail};
+use milp_model::kernel::{cert_policy, metrics, trail as kernel_trail};
 use milp_model::lp_bridge::{basis, session, verify};
 use milp_model::policy;
 
 use crate::branch::{candidate_lazy, eval, reduced_costs, state, store, trail};
-use crate::search;
-use crate::search::node_tasks;
+use crate::search::{self, cut_apply, node_tasks};
 
 mod io;
 pub(crate) use self::io::{RootCutLoopRequest, RootCutLoopTargets};
@@ -460,49 +462,27 @@ pub(crate) fn run_root_cut_loop(
                 u64::try_from(dyn_slots_now).unwrap_or(u64::MAX),
             );
         }
-        let hard_nnz_cap = pool_select::active_cut_nnz_hard_cap(initial_nnz);
-        let hard_nnz_headroom = hard_nnz_cap.saturating_sub(dyn_nnz_now);
+        let hard_nnz_headroom = cut_apply::hard_nnz_headroom(initial_nnz, dyn_nnz_now);
         let mut round_budget = budget;
         round_budget.nnz_remaining = round_budget.nnz_remaining.min(hard_nnz_headroom);
 
-        let col_sides = milp_cuts::cuts::exact::read_session_col_bound_sides(prob, lp);
-        let row_sides = milp_cuts::cuts::exact::read_session_row_bound_sides(prob, lp);
+        let col_sides = milp_cuts::exact::read_session_col_bound_sides(prob, lp);
+        let row_sides = milp_cuts::exact::read_session_row_bound_sides(prob, lp);
         let model_ctx = separate::ModelContext::new(prob, &ctx.problems.structure);
         let relax_state = separate::RelaxationState::new(&col_sides, &row_sides, &lp_primals);
         let scope = separate::SeparationScope::root(ctx.objective.base_validity, active_level);
 
-        let active_entries: Vec<(basis::DynamicRowId, pool::PoolEntry)> = state
+        let active_pair_entries: Vec<(basis::DynamicRowId, pool::PoolEntry)> = state
             .applied_dyn_rows
             .iter()
             .filter_map(|(&dyn_id, &rref)| cut_pool.entry(rref).cloned().map(|e| (dyn_id, e)))
             .collect();
-        let active_snaps: Vec<separate::ActiveCutSnapshot<'_>> = active_entries
+        let active_only_entries: Vec<pool::PoolEntry> = active_pair_entries
             .iter()
-            .map(|(_, entry)| {
-                separate::ActiveCutSnapshot::new(
-                    entry.row_ref,
-                    Some(&entry.cut),
-                    Some(entry.cut.proof()),
-                    entry.cut.validity(),
-                )
-            })
+            .map(|(_, entry)| entry.clone())
             .collect();
-        let mapping_rows: Vec<(basis::DynamicRowId, separate::ActiveCutSnapshot<'_>)> =
-            active_entries
-                .iter()
-                .map(|(dyn_id, entry)| {
-                    (
-                        *dyn_id,
-                        separate::ActiveCutSnapshot::new(
-                            entry.row_ref,
-                            Some(&entry.cut),
-                            Some(entry.cut.proof()),
-                            entry.cut.validity(),
-                        ),
-                    )
-                })
-                .collect();
-        let mapping = gomory::TableauRowMapping::new(mapping_rows);
+        let active_snaps = cut_apply::active_snapshots(&active_only_entries);
+        let mapping = cut_apply::tableau_mapping_from_pairs(&active_pair_entries);
 
         let cut_input =
             round::CutRoundInput::new(model_ctx, relax_state, scope, round_budget, eff_settings)
@@ -569,63 +549,27 @@ pub(crate) fn run_root_cut_loop(
 
         let mut added_this_round = 0_usize;
         let mut nnz_this_round = 0_usize;
-        let mut batch_items: Vec<(Option<row_origin::RowRef>, cut::Cut)> = Vec::new();
-        for hit in &round_out.pool_hits {
-            if !active_rrefs.contains(&hit.row_ref)
-                && let Some(hit_cut) = cut_pool
-                    .entry(hit.row_ref)
-                    .filter(|e| e.generation == hit.generation)
-                    .map(|e| e.cut.clone())
-                && nnz_this_round.saturating_add(hit_cut.support()) <= hard_nnz_headroom
-            {
-                active_rrefs.insert(hit.row_ref);
-                nnz_this_round = nnz_this_round.saturating_add(hit_cut.support());
-                batch_items.push((Some(hit.row_ref), hit_cut));
-            }
-        }
-        for (idx, cut_obj) in round_out.accepted.iter().enumerate() {
-            let pool_ref = round_out
-                .pool_refs
-                .get(idx)
-                .map(|s| s.row_ref)
-                .or_else(|| cut_pool.insert(cut_obj.clone()).map(|s| s.row_ref));
-            if pool_ref.is_some_and(|rref| active_rrefs.contains(&rref)) {
-                continue;
-            }
-            if nnz_this_round.saturating_add(cut_obj.support()) > hard_nnz_headroom {
-                continue;
-            }
-            if let Some(rref) = pool_ref {
-                active_rrefs.insert(rref);
-            }
-            nnz_this_round = nnz_this_round.saturating_add(cut_obj.support());
-            batch_items.push((pool_ref, cut_obj.clone()));
-        }
-        nnz_this_round = 0;
-        if !batch_items.is_empty() {
+        let batch = cut_apply::collect_bounded_batch(
+            cut_pool,
+            &round_out.pool_hits,
+            &round_out.accepted,
+            &round_out.pool_refs,
+            hard_nnz_headroom,
+            true,
+            |rref| active_rrefs.insert(rref),
+        );
+        if !batch.is_empty() {
             let base_mark = lp.dynamic_cut_mark();
-            let batch_rows: Vec<(&[(problem::column::Id, i64)], domain::Range)> = batch_items
-                .iter()
-                .map(|(_, c)| (c.terms(), domain::Range::AtMost(c.upper())))
-                .collect();
-            if let Ok(appended) = lp.append_integer_rows(&batch_rows) {
-                let mut mark_offset = 0_usize;
-                for (maybe_id, (pool_ref, cut_obj)) in appended.into_iter().zip(batch_items) {
-                    let Some(row_id) = maybe_id else {
-                        continue;
-                    };
-                    let cut_mark = base_mark.saturating_add(mark_offset);
-                    mark_offset = mark_offset.saturating_add(1);
-                    if let Some(rref) = pool_ref {
-                        lp.set_dynamic_cut_ref(row_id, rref);
-                        state.applied_dyn_rows.insert(row_id, rref);
-                        state.applied_order.push((cut_mark, row_id, rref));
-                        state.slack_streaks.insert(rref, 0);
-                        cut_pool.mark_active(rref);
-                    }
-                    added_this_round = added_this_round.saturating_add(1);
-                    nnz_this_round = nnz_this_round.saturating_add(cut_obj.terms().len());
+            let applied = cut_apply::append_and_bind(lp, cut_pool, batch)?;
+            for item in applied {
+                let cut_mark = base_mark.saturating_add(item.mark_offset);
+                if let Some(rref) = item.row_ref {
+                    state.applied_dyn_rows.insert(item.row_id, rref);
+                    state.applied_order.push((cut_mark, item.row_id, rref));
+                    state.slack_streaks.insert(rref, 0);
                 }
+                added_this_round = added_this_round.saturating_add(1);
+                nnz_this_round = nnz_this_round.saturating_add(item.cut.terms().len());
             }
         }
         state.applied_refs_total = state.applied_refs_total.saturating_add(added_this_round);
@@ -1651,9 +1595,9 @@ fn update_cut_slack_streaks(
             slack_streaks.insert(rref, u32::MAX);
             continue;
         };
-        scan_ops = scan_ops.saturating_add(entry.cut.terms().len());
+        scan_ops = scan_ops.saturating_add(entry.cut().terms().len());
         let status = dyn_statuses.get(&dyn_id).copied();
-        if round::is_active_cut_slack(&entry.cut, primal, status) {
+        if round::is_active_cut_slack(entry.cut(), primal, status) {
             let streak = slack_streaks.entry(rref).or_insert(0);
             *streak = streak.saturating_add(1);
         } else {
@@ -1749,7 +1693,7 @@ fn deactivate_stale_cuts_and_age_pool_with_age(
     for rref in live_rrefs {
         if cut_pool
             .entry(rref)
-            .is_some_and(|e| !e.sticky && e.age >= pool_age)
+            .is_some_and(|e| !e.is_sticky() && e.age() >= pool_age)
         {
             cut_pool.mark_active(rref);
         }
@@ -1837,8 +1781,8 @@ fn resync_applied_order_after_compaction(
         let Some(entry) = cut_pool.entry(rref) else {
             continue;
         };
-        let target_bounds = domain::Range::AtMost(entry.cut.upper()).bounds();
-        if let Some(positions) = active_by_terms.get(&(target_bounds, entry.cut.terms()))
+        let target_bounds = domain::Range::AtMost(entry.cut().upper()).bounds();
+        if let Some(positions) = active_by_terms.get(&(target_bounds, entry.cut().terms()))
             && let Some(&pos) = positions
                 .iter()
                 .find(|&&idx| !used_active.get(idx).copied().unwrap_or(true))
@@ -1865,7 +1809,7 @@ mod tests {
 
     use milp_core::problem::{builder, constraint, objective};
     use milp_core::{clock, domain, row_origin};
-    use milp_cuts::cuts::pool;
+    use milp_cuts::pool;
     use milp_model::kernel::{cut, cut_proof};
     use milp_model::lp_bridge::{basis, session};
     use milp_model::policy;
@@ -2209,7 +2153,9 @@ mod tests {
 
     #[test]
     fn oversize_efficacy_mult_scales_proportionally() {
-        use milp_cuts::cuts::{exact, pool_select, settings};
+        use milp_cuts::exact;
+        use milp_cuts::pool::select as pool_select;
+        use milp_cuts::settings;
 
         let mut mb = builder::Builder::new();
         let x0 = mb.add_integer(0, 100).expect("x0");
@@ -2372,9 +2318,9 @@ mod tests {
         let mut root_state = super::ResumableRootCutLoopState {
             root_node: store::StoredNode::root(milp_core::space::node::NodeId::new(0, 0), 0),
             last_primals: Some(primal),
-            controller: milp_cuts::cuts::scheduler::CutLoopController::new(
+            controller: milp_cuts::control::CutLoopController::new(
                 mip.cuts,
-                milp_cuts::cuts::scheduler::ContextMode::Root,
+                milp_cuts::control::ContextMode::Root,
                 1,
                 2,
                 1_000,
@@ -2414,11 +2360,11 @@ mod tests {
         // Only Basic cut was deactivated without compaction -> 0 extra LP solves!
         assert_eq!(delta.lp_solves, lp_solves_before);
         assert_eq!(
-            cut_pool.entry(r_basic).map(|e| e.state),
+            cut_pool.entry(r_basic).map(|e| e.state()),
             Some(pool::PoolEntryState::Dormant)
         );
         assert_eq!(
-            cut_pool.entry(r_tight).map(|e| e.state),
+            cut_pool.entry(r_tight).map(|e| e.state()),
             Some(pool::PoolEntryState::ActiveInLp)
         );
         assert_eq!(lp.dynamic_cut_count(), 1);

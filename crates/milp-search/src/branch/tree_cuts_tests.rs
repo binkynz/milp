@@ -12,7 +12,8 @@ use crate::branch::{eval, state, store, tree_cuts};
 #[test]
 fn tree_cut_controller_persists_streaks_and_cools_down_per_family_and_work_share() {
     use milp_core::clock;
-    use milp_cuts::cuts::{pool, scheduler};
+    use milp_cuts::control as scheduler;
+    use milp_cuts::pool;
     use milp_model::lp_bridge::session;
     use milp_model::policy;
 
@@ -77,8 +78,8 @@ fn tree_cut_controller_persists_streaks_and_cools_down_per_family_and_work_share
         )
         .unwrap();
     }
-    assert_eq!(cut_sched.rounds_completed, 2);
-    assert!(cut_sched.cuts_active);
+    assert_eq!(cut_sched.rounds_completed(), 2);
+    assert!(cut_sched.cuts_active());
     assert_eq!(tree_cuts.nodes_observed, 2);
 
     // Node 3 is skipped while all active families cool down for 1 node (zero TreeCuts ticks),
@@ -108,7 +109,7 @@ fn tree_cut_controller_persists_streaks_and_cools_down_per_family_and_work_share
         .get(milp_model::kernel::metrics::Phase::TreeCuts.index())
         .copied()
         .unwrap_or(0);
-    assert_eq!(cut_sched.rounds_completed, 2);
+    assert_eq!(cut_sched.rounds_completed(), 2);
     assert_eq!(tree_cuts_before_cd, tree_cuts_after_cd);
 
     let _ = eval::solve_relaxation_with_tree_cuts(
@@ -126,12 +127,12 @@ fn tree_cut_controller_persists_streaks_and_cools_down_per_family_and_work_share
         &mut clk,
     )
     .unwrap();
-    assert_eq!(cut_sched.rounds_completed, 3);
+    assert_eq!(cut_sched.rounds_completed(), 3);
 
     // Work-share gate (`cum_tree_cuts <= cum_node_lp / 8 + 16_384 WU`) disables separation once
     // cumulative tree cuts exceed the share allowance.
     tree_cuts.cum_tree_cuts_sub = clock::DetClock::work_units_to_sub_ticks(32_768);
-    let rounds_before_gate = cut_sched.rounds_completed;
+    let rounds_before_gate = cut_sched.rounds_completed();
     let _ = eval::solve_relaxation_with_tree_cuts(
         req,
         &tr,
@@ -147,8 +148,8 @@ fn tree_cut_controller_persists_streaks_and_cools_down_per_family_and_work_share
         &mut clk,
     )
     .unwrap();
-    assert_eq!(cut_sched.rounds_completed, rounds_before_gate);
-    assert!(!cut_sched.cuts_active);
+    assert_eq!(cut_sched.rounds_completed(), rounds_before_gate);
+    assert!(!cut_sched.cuts_active());
 
     // Resetting `cut_sched` clears `tree_cuts` cleanly for a new search phase.
     cut_sched = scheduler::CutSchedulerState::new(mip.cuts.strategy);
@@ -168,14 +169,14 @@ fn tree_cut_controller_persists_streaks_and_cools_down_per_family_and_work_share
         &mut clk,
     )
     .unwrap();
-    assert_eq!(cut_sched.rounds_completed, 1);
-    assert!(cut_sched.cuts_active);
+    assert_eq!(cut_sched.rounds_completed(), 1);
+    assert!(cut_sched.cuts_active());
 }
 
 #[test]
 fn tree_cut_round_passes_live_tableau_to_separate_gomory_cuts() {
     use milp_core::clock;
-    use milp_cuts::cuts::pool;
+    use milp_cuts::pool;
     use milp_model::kernel::cut;
     use milp_model::lp_bridge::session;
     use milp_model::policy;
@@ -247,7 +248,8 @@ fn tree_cut_round_passes_live_tableau_to_separate_gomory_cuts() {
 #[test]
 fn tree_cuts_gate_uses_eligibility_and_work_share_without_node_count_cliff() {
     use milp_core::clock;
-    use milp_cuts::cuts::{pool, scheduler};
+    use milp_cuts::control as scheduler;
+    use milp_cuts::pool;
     use milp_model::lp_bridge::session;
     use milp_model::policy;
 
@@ -310,7 +312,7 @@ fn tree_cuts_gate_uses_eligibility_and_work_share_without_node_count_cliff() {
         &mut clk,
     )
     .unwrap();
-    assert_eq!(cut_sched.rounds_completed, 0);
+    assert_eq!(cut_sched.rounds_completed(), 0);
 
     let eligible_req = eval::RelaxSolveRequest {
         mip,
@@ -330,12 +332,13 @@ fn tree_cuts_gate_uses_eligibility_and_work_share_without_node_count_cliff() {
         &mut clk,
     )
     .unwrap();
-    assert_eq!(cut_sched.rounds_completed, 1);
+    assert_eq!(cut_sched.rounds_completed(), 1);
 }
 
 #[test]
 fn tree_cut_controller_honors_all_configured_families() {
-    use milp_cuts::cuts::{scheduler, settings};
+    use milp_cuts::control as scheduler;
+    use milp_cuts::settings;
     use milp_model::kernel::cut;
     use milp_model::policy;
 
@@ -368,7 +371,9 @@ fn tree_cut_controller_honors_all_configured_families() {
 #[test]
 fn adaptive_tree_cuts_allow_deep_bound_defining_nodes_and_throttle_distant_shallow_nodes() {
     use milp_core::clock;
-    use milp_cuts::cuts::{pool, scheduler, tree_policy};
+    use milp_cuts::control as scheduler;
+    use milp_cuts::control::tree_policy;
+    use milp_cuts::pool;
     use milp_model::kernel::cut;
     use milp_model::lp_bridge::session;
     use milp_model::policy;
@@ -434,8 +439,8 @@ fn adaptive_tree_cuts_allow_deep_bound_defining_nodes_and_throttle_distant_shall
         &mut clk,
     )
     .unwrap();
-    assert_eq!(cut_sched.rounds_completed, 1);
-    assert!(cut_sched.total_cuts_applied >= 1);
+    assert_eq!(cut_sched.rounds_completed(), 1);
+    assert!(cut_sched.total_cuts_applied() >= 1);
     assert_eq!(
         tree_cuts
             .family_tracker
@@ -469,7 +474,9 @@ fn adaptive_tree_cuts_allow_deep_bound_defining_nodes_and_throttle_distant_shall
 #[test]
 fn tree_cut_controller_advances_global_bound_avoids_nnz_ratchet_and_respects_allowance() {
     use milp_core::clock;
-    use milp_cuts::cuts::{pool, scheduler, tree_policy};
+    use milp_cuts::control as scheduler;
+    use milp_cuts::control::tree_policy;
+    use milp_cuts::pool;
     use milp_model::kernel::cut;
     use milp_model::lp_bridge::session;
     use milp_model::policy;
@@ -620,7 +627,8 @@ fn tree_cut_controller_advances_global_bound_avoids_nnz_ratchet_and_respects_all
 #[test]
 fn dominated_and_disabled_nodes_pay_zero_tree_cut_scan_ticks() {
     use milp_core::clock;
-    use milp_cuts::cuts::{pool, scheduler};
+    use milp_cuts::control as scheduler;
+    use milp_cuts::pool;
     use milp_model::lp_bridge::session;
     use milp_model::policy;
 

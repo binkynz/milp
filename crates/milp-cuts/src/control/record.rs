@@ -1,0 +1,411 @@
+//! Round outcome accounting, tail-off detection, cooldown stepping, and worker merging.
+
+use milp_exact::number;
+use milp_model::kernel::cut;
+use milp_model::policy;
+
+use super::{
+    BranchTransition, ContextMode, CutLoopController, CutLoopDecision, CutSchedulerState,
+    MIN_FAMILY_FLOOR_WORK, MIN_ROI_PPM, RETIRE_ZERO_ROUNDS, SMOOTH_ROI_PIVOT_ROWS, StopReason,
+    TINY_WORK_FLOOR, WAKE_REL_GAIN, WorkerRoundSummary,
+};
+
+impl CutLoopController {
+    /// into branching with `cuts_active == false`.
+    pub fn record_round(
+        &mut self,
+        cuts_applied: usize,
+        nnz_applied: usize,
+        work_spent: u64,
+        new_bound: Option<&number::Rational>,
+        incumbent_bound: Option<&number::Rational>,
+        cancelled: bool,
+    ) -> CutLoopDecision {
+        self.record_round_with_roi_work(
+            cuts_applied,
+            nnz_applied,
+            (work_spent, work_spent),
+            new_bound,
+            incumbent_bound,
+            cancelled,
+        )
+    }
+
+    /// Separation and full ROI work accounted on a single cutting-plane round.
+    #[must_use]
+    pub fn record_round_with_roi_work(
+        &mut self,
+        cuts_applied: usize,
+        nnz_applied: usize,
+        work: (u64, u64),
+        new_bound: Option<&number::Rational>,
+        incumbent_bound: Option<&number::Rational>,
+        cancelled: bool,
+    ) -> CutLoopDecision {
+        let (sep_work, roi_work) = work;
+        if cancelled {
+            return CutLoopDecision::Stop(self.finish(StopReason::Cancelled));
+        }
+        if !self.state.cuts_active {
+            return CutLoopDecision::Stop(self.finish(StopReason::Disabled));
+        }
+
+        self.state.counters.rounds_completed =
+            self.state.counters.rounds_completed.saturating_add(1);
+        self.state.totals.cuts = self.state.totals.cuts.saturating_add(cuts_applied);
+        self.state.totals.nnz = self.state.totals.nnz.saturating_add(nnz_applied);
+        self.state.totals.work_spent = self.state.totals.work_spent.saturating_add(sep_work);
+
+        let lp_resolve_work = roi_work.saturating_sub(sep_work);
+        if lp_resolve_work > 0 {
+            self.ledger.cumulative_lp_work = self
+                .ledger
+                .cumulative_lp_work
+                .saturating_add(lp_resolve_work);
+            self.ledger.lp_work_rolling = if self.ledger.lp_work_rolling == 0 {
+                lp_resolve_work
+            } else {
+                self.ledger
+                    .lp_work_rolling
+                    .saturating_mul(3)
+                    .saturating_add(lp_resolve_work)
+                    / 4
+            };
+        }
+
+        if cuts_applied == 0 {
+            self.ledger.remaining_total_work =
+                self.ledger.remaining_total_work.saturating_sub(sep_work);
+            self.state.counters.zero_rounds = self.state.counters.zero_rounds.saturating_add(1);
+            return CutLoopDecision::Stop(self.finish(StopReason::NoCutsFound));
+        }
+        self.state.counters.zero_rounds = 0;
+
+        let tail_eval = self.evaluate_tail_off(roi_work, new_bound, incumbent_bound);
+        self.update_funding(tail_eval.tail_off);
+        self.attribute_dual_gain(tail_eval.rel_gain);
+        self.step_family_cooldowns(tail_eval.rel_gain);
+        self.ledger.remaining_total_work =
+            self.ledger.remaining_total_work.saturating_sub(sep_work);
+        if let Some(b) = new_bound {
+            self.state.last_bound = Some(b.clone());
+        }
+        if self.ledger.remaining_total_work == 0 {
+            return CutLoopDecision::Stop(self.finish(StopReason::BudgetExhausted));
+        }
+
+        let dom_lp_share =
+            (self.ledger.cumulative_lp_work.saturating_mul(5) / 8).max(TINY_WORK_FLOOR);
+        let cut_dominated = self.shape.mode == ContextMode::Root
+            && self.state.counters.rounds_completed >= 2
+            && tail_eval.tail_off
+            && !tail_eval.strict_positive_gain
+            && self.state.totals.work_spent > dom_lp_share;
+        if cut_dominated {
+            return CutLoopDecision::Stop(self.finish(StopReason::BudgetExhausted));
+        }
+
+        let resolve_stall_cap = self
+            .ledger
+            .root_lp_work
+            .saturating_mul(2)
+            .max(TINY_WORK_FLOOR);
+        if !tail_eval.tail_off {
+            self.state.counters.stagnant_rounds = 0;
+            self.ledger.stagnant_lp_resolve_work = 0;
+        } else if self.shape.mode == ContextMode::Root && tail_eval.strict_positive_gain {
+            self.state.counters.stagnant_rounds = 0;
+            self.ledger.stagnant_lp_resolve_work = self
+                .ledger
+                .stagnant_lp_resolve_work
+                .saturating_add(lp_resolve_work);
+            if self.ledger.stagnant_lp_resolve_work >= resolve_stall_cap {
+                return CutLoopDecision::Stop(self.finish(StopReason::TailOff));
+            }
+            self.state.strategy = escalate_strategy(self.state.strategy);
+        } else {
+            self.ledger.stagnant_lp_resolve_work = self
+                .ledger
+                .stagnant_lp_resolve_work
+                .saturating_add(lp_resolve_work);
+            self.state.counters.stagnant_rounds =
+                self.state.counters.stagnant_rounds.saturating_add(1);
+            let zero_gain_resolve_cap = if self.state.counters.stagnant_rounds >= 2 {
+                self.ledger
+                    .root_lp_work
+                    .max(self.cfg.policy.work_cap_floor.sub_ticks() / 2)
+                    .max(TINY_WORK_FLOOR)
+            } else {
+                resolve_stall_cap
+            };
+            if self.state.counters.stagnant_rounds >= self.cfg.policy.stagnation_rounds.get()
+                || (self.shape.mode == ContextMode::Root
+                    && self.ledger.stagnant_lp_resolve_work >= zero_gain_resolve_cap)
+            {
+                return CutLoopDecision::Stop(self.finish(StopReason::TailOff));
+            }
+            self.state.strategy = escalate_strategy(self.state.strategy);
+        }
+
+        if self.state.counters.rounds_completed >= self.effective_max_rounds() {
+            return CutLoopDecision::Stop(self.finish(StopReason::MaxRounds));
+        }
+
+        CutLoopDecision::Continue {
+            strategy: self.state.strategy,
+            next_budget: self.next_round_budget(),
+        }
+    }
+
+    /// Merges synchronized worker round summaries into `dst` at a deterministic epoch barrier.
+    ///
+    /// Aggregates total cuts, nonzeros, and work across workers and advances `dst.counters.zero_rounds` by
+    /// **at most 1** per round/epoch rather than summing worker round counts.
+    pub fn merge_workers(dst: &mut CutSchedulerState, workers: &[WorkerRoundSummary]) {
+        let mut total_cuts = 0_usize;
+        let mut total_nnz = 0_usize;
+        let mut total_work = 0_u64;
+        let mut any_rounds = false;
+
+        for w in workers {
+            total_cuts = total_cuts.saturating_add(w.cuts_applied);
+            total_nnz = total_nnz.saturating_add(w.nnz_applied);
+            total_work = total_work.saturating_add(w.work_spent);
+            if w.rounds_completed > 0 {
+                any_rounds = true;
+            }
+        }
+
+        if !any_rounds {
+            return;
+        }
+
+        dst.counters.rounds_completed = dst.counters.rounds_completed.saturating_add(1);
+        dst.totals.cuts = dst.totals.cuts.saturating_add(total_cuts);
+        dst.totals.nnz = dst.totals.nnz.saturating_add(total_nnz);
+        dst.totals.work_spent = dst.totals.work_spent.saturating_add(total_work);
+        if total_cuts == 0 {
+            dst.counters.zero_rounds = dst.counters.zero_rounds.saturating_add(1);
+        } else {
+            dst.counters.zero_rounds = 0;
+        }
+    }
+
+    fn step_family_cooldowns(&mut self, rel_gain: f64) {
+        let wake_early = rel_gain.is_finite() && rel_gain >= WAKE_REL_GAIN;
+        for slot in cut::SeparatorSlot::ALL {
+            let idx = slot.bit() as usize;
+            let ran = self
+                .scheduling
+                .last_round_ran
+                .get(idx)
+                .copied()
+                .unwrap_or(false);
+            if let Some(cell) = self.scheduling.last_round_ran.get_mut(idx) {
+                *cell = false;
+            }
+            if ran {
+                continue;
+            }
+            if let Some(track) = self.state.family_track_mut(slot) {
+                if track.zero_streak >= RETIRE_ZERO_ROUNDS {
+                    continue;
+                }
+                if track.cooldown_left > 0 {
+                    track.cooldown_left = if wake_early || track.cooldown_left <= 1 {
+                        0
+                    } else {
+                        track.cooldown_left.saturating_sub(1)
+                    };
+                }
+            }
+        }
+    }
+
+    /// Families that yielded in a round clearing tail-off stay funded; a tail-off round unfunds
+    /// them.
+    fn update_funding(&mut self, tail_off: bool) {
+        for slot in cut::SeparatorSlot::ALL {
+            let yielded = self.state.family_track(slot).last_round_applied > 0;
+            if !yielded {
+                continue;
+            }
+            self.scheduling.funded_families = if tail_off {
+                self.scheduling.funded_families.without(slot)
+            } else {
+                self.scheduling.funded_families.with(slot)
+            };
+        }
+    }
+
+    fn attribute_dual_gain(&mut self, rel_gain: f64) {
+        if !rel_gain.is_finite() || rel_gain <= 0.0 {
+            return;
+        }
+        let total_applied: u64 = cut::SeparatorSlot::ALL
+            .into_iter()
+            .map(|slot| self.state.family_track(slot).last_round_applied)
+            .fold(0_u64, u64::saturating_add);
+        if total_applied == 0 {
+            return;
+        }
+        let total_score = (rel_gain * 100_000.0).round().clamp(0.0, 1_000_000.0) as u64;
+        if total_score == 0 {
+            return;
+        }
+        for slot in cut::SeparatorSlot::ALL {
+            if let Some(track) = self.state.family_track_mut(slot)
+                && track.last_round_applied > 0
+            {
+                let share = u128::from(total_score)
+                    .saturating_mul(u128::from(track.last_round_applied))
+                    / u128::from(total_applied);
+                track.dual_gain = track
+                    .dual_gain
+                    .saturating_add(u64::try_from(share).unwrap_or(u64::MAX));
+            }
+        }
+    }
+
+    /// Evaluates smooth work-normalized relative gain checks across both Root and TreeNode modes
+    /// aligned with `stagnation_rounds`, distinguishing strict zero-gain from sub-threshold progress.
+    fn evaluate_tail_off(
+        &self,
+        work_spent: u64,
+        new_bound: Option<&number::Rational>,
+        incumbent_bound: Option<&number::Rational>,
+    ) -> TailOffEval {
+        let (Some(prev), Some(curr)) = (&self.state.last_bound, new_bound) else {
+            return TailOffEval {
+                tail_off: false,
+                rel_gain: 0.0,
+                strict_positive_gain: false,
+            };
+        };
+        let prev_f = prev.to_f64_lossy();
+        let curr_f = curr.to_f64_lossy();
+        let gain = curr_f - prev_f;
+        if !gain.is_finite() || gain <= 0.0 {
+            return TailOffEval {
+                tail_off: true,
+                rel_gain: 0.0,
+                strict_positive_gain: false,
+            };
+        }
+        let prev_scale = prev_f.abs().max(1.0);
+        let base_rel = gain / prev_scale;
+        let rel_gain = match incumbent_bound {
+            Some(inc) => {
+                let inc_f = inc.to_f64_lossy();
+                let gap = (inc_f - prev_f).abs();
+                if gap > 1e-9 && inc_f > prev_f {
+                    base_rel.max(gain / gap)
+                } else {
+                    base_rel
+                }
+            }
+            None => base_rel,
+        };
+        let strict_positive_gain = rel_gain > 1e-9;
+        let base_req = f64::from(self.cfg.policy.tail_off_rel_ppm.get()) * 1e-6;
+        let work_ratio = if self.ledger.root_lp_work > 0 {
+            ((work_spent as f64) / (self.ledger.root_lp_work as f64)).clamp(0.25, 4.0)
+        } else {
+            1.0
+        };
+        let roi_scale =
+            f64::from(u32::try_from(self.shape.roi_factor_ppm).unwrap_or(500_000)) / 1_000_000.0;
+        let threshold = match self.cfg.policy.tail_off_mode {
+            policy::CutTailOffMode::FixedRelative => base_req,
+            policy::CutTailOffMode::ScaleAwareRelative => {
+                base_req * (roi_scale * work_ratio.sqrt()).clamp(0.25, 1.5)
+            }
+            // `CutTailOffMode` is `#[non_exhaustive]`; retain fixed relative floor in release.
+            other => {
+                debug_assert!(false, "unhandled CutTailOffMode variant: {other:?}");
+                base_req
+            }
+        };
+
+        TailOffEval {
+            tail_off: rel_gain < threshold,
+            rel_gain,
+            strict_positive_gain,
+        }
+    }
+
+    fn finish(&mut self, reason: StopReason) -> BranchTransition {
+        self.state.cuts_active = false;
+        BranchTransition {
+            cuts_active: false,
+            reason,
+            rounds_completed: self.state.counters.rounds_completed,
+            total_cuts_applied: self.state.totals.cuts,
+            final_strategy: self.state.strategy,
+        }
+    }
+}
+
+struct TailOffEval {
+    tail_off: bool,
+    rel_gain: f64,
+    strict_positive_gain: bool,
+}
+
+pub(super) fn compute_total_cut_work(
+    policy: policy::CutsPolicy,
+    mode: ContextMode,
+    root_lp_work: u64,
+    roi_factor_ppm: u64,
+) -> u64 {
+    let floor_work = policy.work_cap_floor.sub_ticks();
+    match mode {
+        ContextMode::Root => {
+            let mult = u64::from(policy.work_cap_multiple.get());
+            let lp_scaled = root_lp_work.saturating_mul(mult).max(TINY_WORK_FLOOR);
+            let raw = if floor_work == 0 {
+                lp_scaled
+            } else {
+                let root_floor = root_lp_work
+                    .saturating_mul(4)
+                    .clamp(TINY_WORK_FLOOR, floor_work);
+                lp_scaled.max(root_floor)
+            };
+            let scaled = u64::try_from(
+                u128::from(raw).saturating_mul(u128::from(roi_factor_ppm)) / 1_000_000,
+            )
+            .unwrap_or(raw);
+
+            scaled.max(TINY_WORK_FLOOR)
+        }
+        ContextMode::TreeNode { .. } => {
+            let mult_work = root_lp_work.saturating_mul(u64::from(policy.work_cap_multiple.get()));
+            let scaled_mult = mult_work.saturating_mul(roi_factor_ppm) / 1_000_000;
+
+            scaled_mult.max(floor_work).max(MIN_FAMILY_FLOOR_WORK)
+        }
+    }
+}
+
+/// Smooth continuously decreasing ROI factor in ppm (`1_000_000 * pivot / (pivot + rows)` clamped
+/// above `MIN_ROI_PPM`), eliminating abrupt step cliffs across 500 / 1_500 / 3_000+ rows.
+#[must_use]
+pub fn smooth_row_roi_ppm(row_count: usize) -> u64 {
+    let rows = u128::try_from(row_count).unwrap_or(u128::MAX);
+    let num = SMOOTH_ROI_PIVOT_ROWS.saturating_mul(1_000_000);
+    let den = SMOOTH_ROI_PIVOT_ROWS.saturating_add(rows).max(1);
+    let scaled = u64::try_from(num / den).unwrap_or(MIN_ROI_PPM);
+
+    scaled.clamp(MIN_ROI_PPM, 1_000_000)
+}
+
+const fn escalate_strategy(current: policy::CutStrategy) -> policy::CutStrategy {
+    match current {
+        policy::CutStrategy::Conservative => policy::CutStrategy::Balanced,
+        policy::CutStrategy::Balanced | policy::CutStrategy::Aggressive => {
+            policy::CutStrategy::Aggressive
+        }
+        // `CutStrategy` is `#[non_exhaustive]`; preserve unknown variants unchanged in `const fn`.
+        _ => current,
+    }
+}

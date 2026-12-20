@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use milp_core::{check, clock, domain, exec, problem, proof, space};
-use milp_cuts::cuts::pool;
+use milp_cuts::pool;
 use milp_exact::number;
 use milp_heur::heur;
 use milp_model::kernel::{cert_policy, conflict, estimate, metrics};
@@ -961,8 +961,7 @@ pub(crate) fn solve_all_levels_with_ablation(
             incumbent_trail: level_trail,
         };
         if level_all_optimal || lex_pol.unsettled_exact == policy::UnsettledExactMode::DropHold {
-            let _ =
-                search::LevelCoordinator::advance_level(&mut lex_coordinator, lo.clone(), lex_pol);
+            search::LevelCoordinator::advance_level(&mut lex_coordinator, lo.clone(), lex_pol)?;
         }
         observer.on_event(&search::SearchEvent::LexLevelSettled {
             outcome: lo.clone(),
@@ -3122,5 +3121,31 @@ mod tests {
             "level 1 must detect unboundedness when unsettled level 0 hold was dropped: {:?}",
             out.levels
         );
+    }
+
+    #[test]
+    fn lex_coordinator_advance_level_propagates_error_on_unsettled_stop() {
+        let l0 = milp_core::problem::objective::LevelId::new(0);
+        let mut coord = crate::search::holds::LexLevelCoordinator::new(l0);
+        let outcome = search::LevelOutcome {
+            level: l0,
+            status: search::SolveStatus::UnsettledStopped {
+                reason: milp_core::clock::StopReason::WorkLimit,
+            },
+            best_dual_bound: None,
+            best_incumbent: None,
+            hold_state: search::HoldState::None,
+            nodes_explored: 1,
+            work_spent_sub_ticks: 10,
+            incumbent_trail: search::IncumbentTrail::default(),
+        };
+        let mut pol = policy::LexHoldPolicy::default();
+        pol.unsettled_exact = policy::UnsettledExactMode::Stop;
+        let err = search::LevelCoordinator::advance_level(&mut coord, outcome.clone(), &pol)
+            .expect_err("advance_level must return Err on unsettled stop");
+        assert!(matches!(err, search::SearchError::Verify { .. }));
+
+        pol.unsettled_exact = policy::UnsettledExactMode::DropHold;
+        assert!(search::LevelCoordinator::advance_level(&mut coord, outcome, &pol).is_ok());
     }
 }

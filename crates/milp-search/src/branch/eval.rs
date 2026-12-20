@@ -7,7 +7,7 @@ use std::sync::atomic::AtomicBool;
 use milp_core::problem::{self, column, objective};
 use milp_core::space::validity;
 use milp_core::{clock, domain, row_origin};
-use milp_cuts::cuts::{exact, pool, scheduler, tree_policy};
+use milp_cuts::{control as scheduler, control::tree_policy, exact, pool};
 use milp_exact::number;
 use milp_model::kernel::{cert_policy, cut, metrics};
 use milp_model::lp_bridge::{basis, completion, session};

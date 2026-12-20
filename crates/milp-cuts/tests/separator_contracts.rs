@@ -6,8 +6,11 @@ use proptest::prelude::*;
 use milp_core::domain;
 use milp_core::problem::{column, constraint, objective};
 use milp_core::{clock, problem};
-use milp_cuts::cuts::separator::{self, CandidateSink, CutPassBudget, CutSink, SeparatorView};
-use milp_cuts::cuts::{exact, gomory, gomory_tableau, pool, round, scheduler, separate, settings};
+use milp_cuts::control::{self as scheduler, round};
+use milp_cuts::env as separate;
+use milp_cuts::separator::{self, CandidateSink, CutPassBudget, CutSink, SeparatorView};
+use milp_cuts::test_support;
+use milp_cuts::{TableauRowOrigin, TableauVar, exact, pool, settings};
 use milp_model::ablation::{AblationOverrides, ComponentId, CutFamily};
 use milp_model::kernel::{cut, cut_proof as cp, model, structure};
 use milp_model::lp_bridge::basis;
@@ -461,10 +464,10 @@ proptest! {
             .with_control(separate::PassControl::new(cut_settings, 64_000, None));
             let col_statuses = vec![Some(basis::BasisStatus::Lower); prob.columns().len()];
             let row_statuses = vec![Some(basis::BasisStatus::Basic); linear_ids.len()];
-            let rho = [(gomory_tableau::TableauRowOrigin::Problem(r0), 0.5_f64)];
-            if let Some(gmi_cut) = gomory::separate_explicit_row(
+            let rho = [(TableauRowOrigin::Problem(r0), 0.5_f64)];
+            if let Some(gmi_cut) = test_support::separate_explicit_gomory_row(
                 &env,
-                gomory_tableau::TableauVar::ProblemRow(r0),
+                TableauVar::ProblemRow(r0),
                 &rho,
                 &col_statuses,
                 &row_statuses,

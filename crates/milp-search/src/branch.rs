@@ -671,7 +671,7 @@ mod tests {
     use milp_core::problem::{builder, column, constraint, objective};
     use milp_core::space::node as space_node;
     use milp_core::{clock, domain};
-    use milp_cuts::cuts::pool;
+    use milp_cuts::pool;
     use milp_exact::number;
     use milp_model::kernel::{conflict, structure, trail as kernel_trail};
     use milp_model::policy;

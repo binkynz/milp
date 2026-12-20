@@ -12,10 +12,13 @@ use milp_core::problem::{self, builder, column, constraint, objective};
 #[cfg(feature = "vipr")]
 use milp_core::space::node as space_node;
 use milp_core::{check, clock, domain, row_origin};
-use milp_cuts::cuts::{
-    cglp, clique, exact, flow, gomory, implied, knapsack, mir, pool, round, scheduler, separate,
-    settings, strong_cg, zerohalf,
-};
+use milp_cuts::control as scheduler;
+use milp_cuts::control::round;
+use milp_cuts::env as separate;
+use milp_cuts::exact;
+use milp_cuts::pool;
+use milp_cuts::settings;
+use milp_cuts::test_support;
 use milp_exact::number;
 #[cfg(feature = "vipr")]
 use milp_format::vipr as format_vipr;
@@ -138,7 +141,7 @@ fn all_nine_families_separate_valid_inequalities_with_vipr_metadata() {
             separate::RelaxationState::new(&col_sides, &row_sides, &lp),
             scope,
         );
-        let res = knapsack::separate(&env, &bases);
+        let res = test_support::separate_family(cut::SeparatorSlot::Knapsack, &env, &bases);
         verify_cuts_exact(
             "knapsack",
             &prob,
@@ -168,7 +171,7 @@ fn all_nine_families_separate_valid_inequalities_with_vipr_metadata() {
             separate::RelaxationState::new(&col_sides, &row_sides, &lp),
             scope,
         );
-        let res = mir::separate(&env, &bases);
+        let res = test_support::separate_family(cut::SeparatorSlot::Mir, &env, &bases);
         verify_cuts_exact(
             "mir",
             &prob,
@@ -210,7 +213,7 @@ fn all_nine_families_separate_valid_inequalities_with_vipr_metadata() {
             separate::RelaxationState::new(&col_sides, &row_sides, &lp),
             scope,
         );
-        let res = clique::separate(&env, &bases);
+        let res = test_support::separate_family(cut::SeparatorSlot::Clique, &env, &bases);
         verify_cuts_exact(
             "clique",
             &prob,
@@ -252,7 +255,7 @@ fn all_nine_families_separate_valid_inequalities_with_vipr_metadata() {
             separate::RelaxationState::new(&col_sides, &row_sides, &lp),
             scope,
         );
-        let res = zerohalf::separate(&env, &bases);
+        let res = test_support::separate_family(cut::SeparatorSlot::ZeroHalf, &env, &bases);
         verify_cuts_exact(
             "zerohalf",
             &prob,
@@ -295,7 +298,7 @@ fn all_nine_families_separate_valid_inequalities_with_vipr_metadata() {
             separate::RelaxationState::new(&col_sides, &row_sides, &lp),
             scope,
         );
-        let res = flow::separate(&env, &bases);
+        let res = test_support::separate_family(cut::SeparatorSlot::Flow, &env, &bases);
         verify_cuts_exact(
             "flow",
             &prob,
@@ -329,7 +332,7 @@ fn all_nine_families_separate_valid_inequalities_with_vipr_metadata() {
             separate::RelaxationState::new(&col_sides, &row_sides, &lp),
             scope,
         );
-        let res = strong_cg::separate(&env, &bases);
+        let res = test_support::separate_family(cut::SeparatorSlot::StrongCg, &env, &bases);
         verify_cuts_exact(
             "strong_cg",
             &prob,
@@ -374,13 +377,13 @@ fn all_nine_families_separate_valid_inequalities_with_vipr_metadata() {
             session::LpOutcome::Optimal { primal, .. } => primal,
             other => panic!("expected LP optimum for Gomory test, got {other:?}"),
         };
-        let mapping = gomory::TableauRowMapping::empty();
+        let mapping = milp_cuts::TableauRowMapping::empty();
         let env = separate::SeparationEnv::new(
             separate::ModelContext::new(&prob, &st),
             separate::RelaxationState::new(&col_sides, &row_sides, &lp),
             scope,
         );
-        let res = gomory::separate_session(&mut sess, &mapping, &env);
+        let res = test_support::separate_gomory_session(&mut sess, &mapping, &env);
         verify_cuts_exact(
             "gomory",
             &prob,
@@ -391,9 +394,9 @@ fn all_nine_families_separate_valid_inequalities_with_vipr_metadata() {
 
         // Explicit tableau path with manual fractional basic variable x0 + rho:
         let cid0 = km.linear_rows().first().unwrap().id;
-        let row_origin = milp_cuts::cuts::gomory_tableau::TableauRowOrigin::Problem(cid0);
-        let basic = milp_cuts::cuts::gomory_tableau::TableauVar::Column(x0);
-        let explicit_cut = gomory::separate_explicit_row(
+        let row_origin = milp_cuts::TableauRowOrigin::Problem(cid0);
+        let basic = milp_cuts::TableauVar::Column(x0);
+        let explicit_cut = test_support::separate_explicit_gomory_row(
             &env,
             basic,
             &[(row_origin, 0.5)],
@@ -441,7 +444,7 @@ fn all_nine_families_separate_valid_inequalities_with_vipr_metadata() {
             separate::RelaxationState::new(&col_sides, &row_sides, &lp),
             scope,
         );
-        let res = implied::separate(&env, &bases);
+        let res = test_support::separate_family(cut::SeparatorSlot::Implied, &env, &bases);
         verify_cuts_exact(
             "implied",
             &prob,
@@ -476,7 +479,7 @@ fn all_nine_families_separate_valid_inequalities_with_vipr_metadata() {
             separate::RelaxationState::new(&col_sides, &row_sides, &lp),
             scope,
         );
-        let res = cglp::separate(&env, &bases);
+        let res = test_support::separate_family(cut::SeparatorSlot::Cglp, &env, &bases);
         verify_cuts_exact(
             "cglp",
             &prob,
@@ -515,14 +518,14 @@ fn knapsack_lifting_work_tracks_reachable_table_not_configured_cap() {
         let lp: Vec<f64> = (0..n).map(|i| if i + 2 < n { 1.0 } else { 0.75 }).collect();
         let run = |dp_cap: u32| {
             let mut cfg = settings::CutSettings::default();
-            cfg.knapsack.max_dp_rhs = settings::PositiveCount::new(dp_cap);
+            cfg.knapsack.max_dp_rhs = policy::PositiveCount::const_new(dp_cap);
             let env = separate::SeparationEnv::new(
                 separate::ModelContext::new(&prob, &st),
                 separate::RelaxationState::new(&col_sides, &row_sides, &lp),
                 scope,
             )
             .with_control(separate::PassControl::new(cfg, u64::MAX, None));
-            knapsack::separate(&env, &bases)
+            test_support::separate_family(cut::SeparatorSlot::Knapsack, &env, &bases)
         };
         let base = run(256);
         let wide = run(65_536);
@@ -583,7 +586,7 @@ fn zerohalf_overlapping_slacks_recompute_mod2_soundly() {
         separate::RelaxationState::new(&col_sides, &row_sides, &lp),
         scope,
     );
-    let res = zerohalf::separate(&env, &bases);
+    let res = test_support::separate_family(cut::SeparatorSlot::ZeroHalf, &env, &bases);
 
     let mut feasible = Vec::new();
     for b0 in 0..=1_i64 {
@@ -657,7 +660,7 @@ fn flow_sign_aware_outflow_respects_upper_bounded_non_vub_vars() {
         separate::RelaxationState::new(&col_sides, &row_sides, &lp),
         scope,
     );
-    let res = flow::separate(&env, &bases);
+    let res = test_support::separate_family(cut::SeparatorSlot::Flow, &env, &bases);
 
     let mut feasible = Vec::new();
     for b0 in 0..=1_i64 {
@@ -695,7 +698,7 @@ fn flow_sign_aware_outflow_respects_upper_bounded_non_vub_vars() {
 #[test]
 fn mir_candidate_divisors_preserve_largest_before_truncation() {
     let coeffs = [900_000_i128, 700_000, -3, 120_000, 2, -50_000, 7, 1_000_000];
-    let divisors = mir::collect_candidate_divisors_from_coeffs(&coeffs, 4);
+    let divisors = test_support::collect_mir_candidate_divisors(&coeffs, 4);
     assert_eq!(divisors, vec![1_000_000, 900_000, 700_000, 120_000]);
 }
 
@@ -831,7 +834,7 @@ fn cut_pool_delta_sync_forgets_deactivated_and_catches_generation_mismatch() {
     // Stale worker record pointing to old generation on same slot forces generation mismatch.
     let mut stale = vec![pool::WorkerCutRecord::active(r1)];
     let desired = cut_pool.valid_stamped_refs(lvl, None);
-    let sync_delta = cut_pool.sync_worker_full(&mut stale, &desired);
+    let sync_delta = cut_pool.sync_worker_delta(&mut stale, &desired);
     assert!(sync_delta.generation_mismatch_detected);
     assert_eq!(sync_delta.added.len(), 1);
     assert_eq!(stale.first().unwrap().stamped, reused);
@@ -894,7 +897,7 @@ fn smooth_roi_adaptation_and_single_increment_zero_rounds() {
     ];
     let mut shared_state = scheduler::CutSchedulerState::new(policy::CutStrategy::Balanced);
     scheduler::CutLoopController::merge_workers(&mut shared_state, &zero_batch);
-    assert_eq!(shared_state.zero_rounds, 1);
+    assert_eq!(shared_state.zero_rounds(), 1);
 
     // Across 500, 1_500, and 3_000 row counts, zero-improvement passes conclude smoothly in Stop.
     for row_count in [500_usize, 1_500, 3_000] {
@@ -957,7 +960,7 @@ fn vipr_dag_cut_eviction_independence_and_parallel_stitching_pass_checker() {
         separate::RelaxationState::new(&col_sides, &row_sides, &lp),
         separate::SeparationScope::root(structure::global_validity(), lvl),
     );
-    let mir_cuts = mir::separate(&sep_env, &bases).cuts;
+    let mir_cuts = test_support::separate_family(cut::SeparatorSlot::Mir, &sep_env, &bases).cuts;
     assert!(!mir_cuts.is_empty());
 
     let first_mir = mir_cuts.first().unwrap();
@@ -1071,7 +1074,7 @@ fn vipr_dag_cut_eviction_independence_and_parallel_stitching_pass_checker() {
         separate::RelaxationState::new(&ccol_sides, &crow_sides, &col_lp),
         separate::SeparationScope::root(structure::global_validity(), lvl),
     );
-    let cglp_cuts = cglp::separate(&cenv, &cbases).cuts;
+    let cglp_cuts = test_support::separate_family(cut::SeparatorSlot::Cglp, &cenv, &cbases).cuts;
     let cglp_cut = cglp_cuts
         .iter()
         .find(|c| {
@@ -1148,7 +1151,7 @@ fn vipr_dag_cut_eviction_independence_and_parallel_stitching_pass_checker() {
 
 #[test]
 fn tree_cut_policy_density_headroom_and_regime_work_share_scale_continuously() {
-    use milp_cuts::cuts::tree_policy;
+    use milp_cuts::control::tree_policy;
     use milp_model::kernel::{metrics, regime};
 
     let tp = tree_policy::TreeCutPolicy::default();
@@ -1290,7 +1293,7 @@ fn knapsack_f1_before_f0_avoids_f0_dp_inflation_and_tightens_cut() {
     let lp = [0.6, 0.6, 0.6, 0.0, 1.0];
 
     let mut cfg = settings::CutSettings::default();
-    cfg.knapsack.max_dp_rhs = settings::PositiveCount::new(5);
+    cfg.knapsack.max_dp_rhs = policy::PositiveCount::const_new(5);
     let env = separate::SeparationEnv::new(
         separate::ModelContext::new(&prob, &st),
         separate::RelaxationState::new(&col_sides, &row_sides, &lp),
@@ -1298,7 +1301,7 @@ fn knapsack_f1_before_f0_avoids_f0_dp_inflation_and_tightens_cut() {
     )
     .with_control(separate::PassControl::new(cfg, u64::MAX, None));
 
-    let res = knapsack::separate(&env, &bases);
+    let res = test_support::separate_family(cut::SeparatorSlot::Knapsack, &env, &bases);
     let mut feasible = Vec::new();
     for mask in 0..(1_usize << 5) {
         let pt: Vec<i64> = (0..5).map(|i| i64::from(((mask >> i) & 1) != 0)).collect();
@@ -1353,7 +1356,7 @@ fn knapsack_gub_f1_before_f0_tightens_both_cover_rem_and_external_f0() {
     let lp = [0.6, 0.6, 0.6, 0.0, 0.0, 1.0];
 
     let mut cfg = settings::CutSettings::default();
-    cfg.knapsack.max_dp_rhs = settings::PositiveCount::new(5);
+    cfg.knapsack.max_dp_rhs = policy::PositiveCount::const_new(5);
     let env = separate::SeparationEnv::new(
         separate::ModelContext::new(&prob, &st),
         separate::RelaxationState::new(&col_sides, &row_sides, &lp),
@@ -1361,7 +1364,7 @@ fn knapsack_gub_f1_before_f0_tightens_both_cover_rem_and_external_f0() {
     )
     .with_control(separate::PassControl::new(cfg, u64::MAX, None));
 
-    let res = knapsack::separate(&env, &bases);
+    let res = test_support::separate_family(cut::SeparatorSlot::Knapsack, &env, &bases);
     let mut feasible = Vec::new();
     for mask in 0..(1_usize << 6) {
         let pt: Vec<i64> = (0..6).map(|i| i64::from(((mask >> i) & 1) != 0)).collect();
@@ -1417,7 +1420,7 @@ fn knapsack_emits_distinct_plain_and_gub_cuts_for_same_row() {
         scope,
     );
 
-    let res = knapsack::separate(&env, &bases);
+    let res = test_support::separate_family(cut::SeparatorSlot::Knapsack, &env, &bases);
     let mut feasible = Vec::new();
     for mask in 0..(1_usize << 3) {
         let pt: Vec<i64> = (0..3).map(|i| i64::from(((mask >> i) & 1) != 0)).collect();

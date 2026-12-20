@@ -1,7 +1,6 @@
 //! Pure deterministic barrier epoch planning matching `specs/EpochCoordinator.tla`.
 
 use milp_core::clock;
-use milp_cuts::cuts;
 use milp_exact::number;
 use milp_heur::heur::{self, dive, scheduler, verify};
 use milp_model::kernel::{cert_policy, metrics, model, propagation, regime};
@@ -270,7 +269,7 @@ pub(crate) struct EpochPlanInput<'a> {
     pub(crate) rule_costs: TreeRuleCosts,
 }
 
-/// Evaluates cumulative tree-cut work share eligibility via [`cuts::tree_policy::TreeCutPolicy`]
+/// Evaluates cumulative tree-cut work share eligibility via [`milp_cuts::control::tree_policy::TreeCutPolicy`]
 /// (replacing legacy hardcoded `/ 8 + 16_384` walls).
 #[cfg(test)]
 pub(crate) fn tree_cuts_budget_allows(
@@ -293,7 +292,7 @@ pub(crate) fn tree_cuts_budget_allows_with_regime(
         return false;
     }
     let tree_cuts_sub = search_metrics.phase_sub_ticks(metrics::Phase::TreeCuts);
-    let allowance = cuts::tree_policy::TreeCutPolicy::from_policy(*cuts_policy)
+    let allowance = milp_cuts::control::tree_policy::TreeCutPolicy::from_policy(*cuts_policy)
         .total_work_allowance_with_regime(node_lp_sub, search_regime);
 
     tree_cuts_sub < allowance
@@ -302,31 +301,34 @@ pub(crate) fn tree_cuts_budget_allows_with_regime(
 fn is_tree_node_eligible(
     input: &EpochPlanInput<'_>,
     node: &store::StoredNode,
-    tracker: &cuts::tree_policy::TreeFamilyTracker,
+    tracker: &milp_cuts::control::tree_policy::TreeFamilyTracker,
 ) -> bool {
     let inc_bound = input.best_incumbent.map(|i| &i.point.objective);
     let node_lp_sub = input.search_metrics.phase_sub_ticks(metrics::Phase::NodeLp);
     let tree_cuts_sub = input
         .search_metrics
         .phase_sub_ticks(metrics::Phase::TreeCuts);
-    let elig_in =
-        cuts::tree_policy::TreeCutEligibilityInput::new(input.mip_policy.cuts, node.tree.depth, 0)
-            .with_bounds(node.bound.lower.as_ref(), input.best_dual_bound, inc_bound)
-            .with_domination_mode(cuts::tree_policy::IncumbentDominationMode::StrictOnly)
-            .with_work(node_lp_sub, tree_cuts_sub)
-            .with_regime(Some(input.search_regime));
+    let elig_in = milp_cuts::control::tree_policy::TreeCutEligibilityInput::new(
+        input.mip_policy.cuts,
+        node.tree.depth,
+        0,
+    )
+    .with_bounds(node.bound.lower.as_ref(), input.best_dual_bound, inc_bound)
+    .with_domination_mode(milp_cuts::control::tree_policy::IncumbentDominationMode::StrictOnly)
+    .with_work(node_lp_sub, tree_cuts_sub)
+    .with_regime(Some(input.search_regime));
 
-    cuts::scheduler::CutLoopController::is_node_eligible(&elig_in, tracker).is_eligible()
+    milp_cuts::control::CutLoopController::is_node_eligible(&elig_in, tracker).is_eligible()
 }
 
 /// Plans one epoch purely from deterministic coordinator state using an empty
-/// [`cuts::tree_policy::TreeFamilyTracker`] when no persistent worker tracker is available.
+/// [`milp_cuts::control::tree_policy::TreeFamilyTracker`] when no persistent worker tracker is available.
 #[cfg_attr(
     not(test),
     expect(dead_code, reason = "test compatibility entry point")
 )]
 pub(crate) fn plan_epoch(input: EpochPlanInput<'_>) -> EpochPlan {
-    let tracker = cuts::tree_policy::TreeFamilyTracker::new();
+    let tracker = milp_cuts::control::tree_policy::TreeFamilyTracker::new();
     plan_epoch_with_tracker(input, &tracker)
 }
 
@@ -334,7 +336,7 @@ pub(crate) fn plan_epoch(input: EpochPlanInput<'_>) -> EpochPlan {
 /// `tree_family_tracker` for per-family cooldown eligibility feedback.
 pub(crate) fn plan_epoch_with_tracker(
     input: EpochPlanInput<'_>,
-    tree_family_tracker: &cuts::tree_policy::TreeFamilyTracker,
+    tree_family_tracker: &milp_cuts::control::tree_policy::TreeFamilyTracker,
 ) -> EpochPlan {
     input
         .frontier

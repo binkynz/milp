@@ -8,7 +8,7 @@ use std::sync::{
 #[cfg(feature = "vipr")]
 use milp_cert::cert;
 use milp_core::{clock, exec};
-use milp_cuts::cuts::pool;
+use milp_cuts::pool;
 use milp_heur::heur::{scheduler, verify};
 use milp_model::kernel::regime;
 use milp_model::lp_bridge::{basis, direct, session};
@@ -228,7 +228,7 @@ impl BarrierRunner {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             slot.state.policies.cut_scheduler =
-                milp_cuts::cuts::scheduler::CutSchedulerState::new(strategy);
+                milp_cuts::control::CutSchedulerState::new(strategy);
         }
     }
 
@@ -301,8 +301,8 @@ impl BarrierRunner {
     /// Aggregates the persistent per-family tree-cut feedback tracker across all worker slots in
     /// canonical `WorkerId` order.
     #[must_use]
-    pub(crate) fn tree_family_tracker(&self) -> milp_cuts::cuts::tree_policy::TreeFamilyTracker {
-        let mut merged = milp_cuts::cuts::tree_policy::TreeFamilyTracker::new();
+    pub(crate) fn tree_family_tracker(&self) -> milp_cuts::control::tree_policy::TreeFamilyTracker {
+        let mut merged = milp_cuts::control::tree_policy::TreeFamilyTracker::new();
         for slot_arc in &self.slots {
             let slot = slot_arc
                 .lock()
@@ -582,7 +582,7 @@ mod tests {
 
     #[test]
     fn with_initial_worker0_lp_preserves_live_factorization_and_cut_records() {
-        use milp_cuts::cuts::pool;
+        use milp_cuts::pool;
         use milp_model::kernel::{cut, cut_proof};
         use milp_model::lp_bridge::session;
 

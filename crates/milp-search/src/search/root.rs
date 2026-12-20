@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use milp_core::{clock, domain, exec, problem, proof, space};
-use milp_cuts::cuts::pool;
+use milp_cuts::pool;
 use milp_exact::number;
 use milp_heur::heur::{self, scheduler, verify as heur_verify};
 use milp_model::kernel::{lp_cost, metrics};
@@ -2062,8 +2062,8 @@ pub(crate) fn run_root_stage(
             .filter_map(|rref| {
                 cut_pool.entry(rref).map(|entry| {
                     pool::WorkerCutRecord::active(pool::StampedRowRef::new(
-                        entry.row_ref,
-                        entry.generation,
+                        entry.row_ref(),
+                        entry.generation(),
                     ))
                 })
             })
@@ -2080,10 +2080,10 @@ pub(crate) fn run_root_stage(
                     cut_pool
                         .entry(r.stamped.row_ref)
                         .filter(|e| {
-                            e.generation == r.stamped.generation
-                                && e.cut.validity().region() == space::validity::Region::Global
+                            e.generation() == r.stamped.generation
+                                && e.cut().validity().region() == space::validity::Region::Global
                         })
-                        .map(|e| (r.stamped, e.cut.clone()))
+                        .map(|e| (r.stamped, e.cut().clone()))
                 })
                 .collect()
         })

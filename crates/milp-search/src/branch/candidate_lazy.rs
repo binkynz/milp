@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use milp_core::problem::{self, column, constraint};
 use milp_core::space::{self, lazy, validity};
 use milp_core::{clock, domain, row_origin};
-use milp_cuts::cuts::pool;
+use milp_cuts::pool;
 use milp_model::kernel::{cut, cut_proof};
 use milp_model::lp_bridge::session;
 use milp_presolve::presolve::postsolve;
@@ -428,7 +428,7 @@ mod tests {
     use milp_core::problem::{builder, column, constraint, objective};
     use milp_core::space::{self, lazy, node as space_node};
     use milp_core::{clock, domain};
-    use milp_cuts::cuts::pool;
+    use milp_cuts::pool;
     use milp_exact::number;
     use milp_model::kernel::conflict;
     use milp_model::policy;

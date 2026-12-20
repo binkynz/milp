@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 use num_traits::ToPrimitive as _;
 
 use milp_core::{clock, domain, problem, space};
-use milp_cuts::cuts::{pool, settings};
+use milp_cuts::pool;
+use milp_cuts::settings;
 use milp_exact::number;
 use milp_model::kernel::conflict;
 use milp_model::lp_bridge::basis;
@@ -237,8 +238,8 @@ impl HoldTable {
     ) {
         let dead_refs: Vec<_> = cut_pool
             .iter()
-            .filter(|entry| !self.is_validity_active_at(entry.cut.validity(), next_level))
-            .map(|entry| entry.row_ref)
+            .filter(|entry| !self.is_validity_active_at(entry.cut().validity(), next_level))
+            .map(|entry| entry.row_ref())
             .collect();
         for rref in dead_refs {
             let _ = cut_pool.remove(rref);

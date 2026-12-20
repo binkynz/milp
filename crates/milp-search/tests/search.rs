@@ -758,7 +758,7 @@ fn node_local_mir_and_shift_cuts_never_overprune_free_upper_integer_siblings() {
 
 #[test]
 fn adaptive_tree_cuts_fire_beyond_depth_four_in_end_to_end_search_ladder() {
-    use milp_cuts::cuts::tree_policy;
+    use milp_cuts::control::tree_policy;
     use milp_model::kernel::metrics as mip_metrics;
 
     for blocks in [6_usize, 8, 10] {
