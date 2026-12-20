@@ -40,11 +40,11 @@ error[E0603]: tuple struct constructor `Var` is private
 7 |     let _lv = lp::Var(0);
   |                   ^^^ private tuple struct constructor
   |
- --> crates/milp/src/lp.rs:28:15
+ --> crates/milp/src/lp.rs:26:15
   |
   = note: a constructor is private if any of the fields is private
 note: the tuple struct constructor `Var` is defined here
- --> crates/milp/src/lp.rs:28:0
+ --> crates/milp/src/lp.rs:26:0
 
 error[E0603]: tuple struct constructor `Row` is private
  --> $DIR/opaque_handles_locked.rs:8:19
@@ -52,11 +52,11 @@ error[E0603]: tuple struct constructor `Row` is private
 8 |     let _lr = lp::Row(0);
   |                   ^^^ private tuple struct constructor
   |
- --> crates/milp/src/lp.rs:44:15
+ --> crates/milp/src/lp.rs:50:15
   |
   = note: a constructor is private if any of the fields is private
 note: the tuple struct constructor `Row` is defined here
- --> crates/milp/src/lp.rs:44:0
+ --> crates/milp/src/lp.rs:50:0
 
 error[E0616]: field `at` of struct `InvariantError` is private
   --> $DIR/opaque_handles_locked.rs:12:15

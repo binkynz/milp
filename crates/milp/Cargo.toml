@@ -32,6 +32,7 @@ num-rational-interop = []
 milp-core = { workspace = true, features = ["bigint"] }
 milp-exact = { workspace = true, features = ["bigint"] }
 milp-format = { workspace = true, optional = true }
+milp-lp.workspace = true
 milp-mip.workspace = true
 milp-simplex.workspace = true
 num-bigint.workspace = true

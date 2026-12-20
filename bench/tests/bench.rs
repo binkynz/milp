@@ -211,45 +211,124 @@ fn canary_suite_phases_out_and_settings_json_work_end_to_end() {
 }
 
 #[test]
-fn scale_none_is_explicitly_rejected_by_cli_and_netlib_runner() {
-    let cli = run_bench_cli(&["run", "--suite", "netlib", "--scale", "none"]);
-    assert!(!cli.status.success());
-    let stderr = String::from_utf8_lossy(&cli.stderr);
-    assert!(
-        stderr.contains("unsupported") && stderr.contains("none"),
-        "unexpected stderr: {stderr}"
-    );
-
-    let canary_cli = run_bench_cli(&["run", "--suite", "canary", "--scale", "none"]);
-    assert!(!canary_cli.status.success());
-    let canary_stderr = String::from_utf8_lossy(&canary_cli.stderr);
-    assert!(
-        canary_stderr.contains("unsupported") && canary_stderr.contains("none"),
-        "unexpected canary stderr: {canary_stderr}"
-    );
-
+fn netlib_runner_supports_equilibrated_and_none_scaling_modes() {
+    let dir = temp_dir("scale_modes");
+    let mps_text = "\
+NAME          SMALL_SCALE
+OBJSENSE
+    MIN
+ROWS
+ N  OBJ
+ G  R1
+ G  R2
+COLUMNS
+    X1        OBJ                  3   R1                   2
+    X1        R2                   1
+    X2        OBJ                  2   R1                   1
+    X2        R2                   2
+RHS
+    RHS1      R1                   4   R2                   5
+ENDATA
+";
+    fs::write(dir.join("small_scale.mps"), mps_text).unwrap();
+    let digest = milp_bench::manifest::sha256_hex(mps_text.as_bytes());
     let entry = milp_bench::manifest::NetlibEntry {
-        name: "dummy".to_owned(),
+        name: "small_scale".to_owned(),
         group: "netlib".to_owned(),
         url: String::new(),
-        sha256_fetched: String::new(),
-        sha256_mps: String::new(),
-        published_value: None,
+        sha256_fetched: digest.clone(),
+        sha256_mps: digest,
+        published_value: Some("7".to_owned()),
     };
-    let row = milp_bench::netlib::run_instance(
-        &entry,
-        std::path::Path::new("."),
-        (milp_bench::ScaleMode::None, milp_bench::MethodMode::Dual),
-        None,
-        None,
+
+    for scale_mode in [
+        milp_bench::ScaleMode::Equilibrated,
+        milp_bench::ScaleMode::None,
+    ] {
+        let row = milp_bench::netlib::run_instance(
+            &entry,
+            &dir,
+            (scale_mode, milp_bench::MethodMode::Dual),
+            None,
+            None,
+        );
+        assert_eq!(row.outcome.status, "optimal", "{scale_mode:?}: {row:?}");
+        assert_eq!(row.outcome.verdict, "exact", "{scale_mode:?}: {row:?}");
+        assert_eq!(row.outcome.check, "exact", "{scale_mode:?}: {row:?}");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn scale_none_is_supported_by_cli_runner() {
+    let dir = temp_dir("scale_none_cli");
+    let mps_text = "\
+NAME          SMALL_SCALE
+OBJSENSE
+    MIN
+ROWS
+ N  OBJ
+ G  R1
+ G  R2
+COLUMNS
+    X1        OBJ                  3   R1                   2
+    X1        R2                   1
+    X2        OBJ                  2   R1                   1
+    X2        R2                   2
+RHS
+    RHS1      R1                   4   R2                   5
+ENDATA
+";
+    fs::write(dir.join("small_scale.mps"), mps_text).unwrap();
+    let digest = milp_bench::manifest::sha256_hex(mps_text.as_bytes());
+    let manifest_path = dir.join("netlib.tsv");
+    let manifest_text = format!(
+        "name\tgroup\turl\tsha256_fetched\tsha256_mps\tpublished_value\n\
+         small_scale\tnetlib\t\t{digest}\t{digest}\t7\n"
     );
-    assert_eq!(row.outcome.status, "error");
-    assert_eq!(row.outcome.verdict, "error");
+    fs::write(&manifest_path, manifest_text).unwrap();
+
+    let cli = run_bench_cli(&[
+        "run",
+        "--suite",
+        "netlib",
+        "--scale",
+        "none",
+        "--manifest",
+        manifest_path.to_str().unwrap(),
+        "--data",
+        dir.to_str().unwrap(),
+    ]);
+    let stdout = String::from_utf8_lossy(&cli.stdout);
+    let stderr = String::from_utf8_lossy(&cli.stderr);
+    assert!(cli.status.success(), "stdout:\n{stdout}\nstderr:\n{stderr}");
     assert!(
-        row.outcome.detail.contains("unsupported") && row.outcome.detail.contains("none"),
-        "unexpected detail: {}",
-        row.outcome.detail
+        stdout.contains("small_scale") && stdout.contains("optimal") && stdout.contains("exact"),
+        "unexpected stdout:\n{stdout}"
     );
+
+    let canary_cli = run_bench_cli(&[
+        "run",
+        "--suite",
+        "canary",
+        "--scale",
+        "none",
+        "--only",
+        "bap_01_disjoint_4l",
+    ]);
+    let canary_stdout = String::from_utf8_lossy(&canary_cli.stdout);
+    let canary_stderr = String::from_utf8_lossy(&canary_cli.stderr);
+    assert!(
+        canary_cli.status.success(),
+        "canary stdout:\n{canary_stdout}\ncanary stderr:\n{canary_stderr}"
+    );
+    assert!(
+        canary_stdout.contains("bap_01_disjoint_4l"),
+        "unexpected canary stdout:\n{canary_stdout}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]

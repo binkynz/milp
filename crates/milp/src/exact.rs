@@ -5,8 +5,6 @@
 //! [`Decimal`] so integer literals infer naturally as `i64` without accidental floating-point
 //! conversion.
 
-pub(crate) mod scale;
-
 use std::cmp::Ordering;
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -21,8 +19,37 @@ use thiserror::Error;
 
 use milp_exact::{decimal, number, rational as exact_rational};
 
-pub use self::scale::{ScaledRow, scale_decimal_row, scale_rational_row};
+pub use milp_lp::ScalingError;
+pub use milp_lp::scale::ScaledRow;
 pub(crate) static ZERO_RATIONAL: Rational = Rational::ZERO;
+
+/// Clears fractional [`Rational`] terms and bounds of `lower <= a^T x <= upper` into coprime
+/// `i64` integer form within exact solver domain limits (`±2^46` coefficients, `±2^53` bounds).
+pub fn scale_rational_row<K: Copy + Ord>(
+    terms: impl IntoIterator<Item = (K, Rational)>,
+    lower: Option<Rational>,
+    upper: Option<Rational>,
+) -> Result<ScaledRow<K>, ScalingError> {
+    milp_lp::scale::scale_rational_row(
+        terms.into_iter().map(|(k, r)| (k, r.into_number())),
+        lower.map(Rational::into_number),
+        upper.map(Rational::into_number),
+    )
+}
+
+/// Clears fractional [`Decimal`] terms and bounds of `lower <= a^T x <= upper` into coprime `i64`
+/// integer form.
+pub fn scale_decimal_row<K: Copy + Ord>(
+    terms: impl IntoIterator<Item = (K, Decimal)>,
+    lower: Option<Decimal>,
+    upper: Option<Decimal>,
+) -> Result<ScaledRow<K>, ScalingError> {
+    scale_rational_row(
+        terms.into_iter().map(|(k, d)| (k, d.to_rational())),
+        lower.map(|d| d.to_rational()),
+        upper.map(|d| d.to_rational()),
+    )
+}
 
 /// Errors returned when constructing or parsing [`Rational`] or [`Decimal`] values.
 #[non_exhaustive]
@@ -37,21 +64,6 @@ pub enum NumericError {
     /// Floating-point input was `NaN`, infinite, or unrepresentable as a finite rational.
     #[error("non-finite floating-point value cannot be converted to an exact rational")]
     NonFiniteFloat,
-}
-
-/// Errors returned when clearing rational or decimal constraint terms into exact integer form.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
-pub enum ScalingError {
-    /// Lower right-hand bound exceeded upper right-hand bound (`lower > upper`).
-    #[error("constraint lower bound exceeds upper bound")]
-    CrossedRange,
-    /// All terms combined to zero (empty non-zero term set).
-    #[error("constraint row has no non-zero terms")]
-    EmptyTerms,
-    /// Cleared integer coefficients or bounds exceeded the exact engine magnitude limit (`±2^46` or `±2^53`).
-    #[error("scaled integer coefficient or bound exceeds exact engine magnitude limit")]
-    OutOfRange,
 }
 
 /// Exact canonical rational number in lowest terms (`denominator > 0`).
@@ -346,65 +358,51 @@ impl fmt::Display for Rational {
     }
 }
 
-impl PartialEq for Rational {
-    fn eq(&self, other: &Self) -> bool {
-        self.inner == other.inner
-    }
+macro_rules! impl_rational_ord_hash {
+    () => {
+        impl PartialEq for Rational {
+            fn eq(&self, other: &Self) -> bool {
+                self.inner == other.inner
+            }
+        }
+        impl PartialOrd for Rational {
+            fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+        impl Ord for Rational {
+            fn cmp(&self, other: &Self) -> Ordering {
+                self.inner.cmp(&other.inner)
+            }
+        }
+        impl Hash for Rational {
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                self.inner.hash(state);
+            }
+        }
+        impl Default for Rational {
+            fn default() -> Self {
+                Self::ZERO
+            }
+        }
+    };
 }
+impl_rational_ord_hash!();
 
-impl PartialOrd for Rational {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
+macro_rules! impl_rational_from_int {
+    ($($t:ty => $f:expr),+ $(,)?) => {$(
+        impl From<$t> for Rational {
+            fn from(value: $t) -> Self { $f(value) }
+        }
+    )+};
 }
-
-impl Ord for Rational {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.inner.cmp(&other.inner)
-    }
-}
-
-impl Hash for Rational {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.inner.hash(state);
-    }
-}
-
-impl Default for Rational {
-    fn default() -> Self {
-        Self::ZERO
-    }
-}
-
-impl From<i32> for Rational {
-    fn from(value: i32) -> Self {
-        Self::from_i64(i64::from(value))
-    }
-}
-
-impl From<i64> for Rational {
-    fn from(value: i64) -> Self {
-        Self::from_i64(value)
-    }
-}
-
-impl From<i128> for Rational {
-    fn from(value: i128) -> Self {
-        Self::from_i128(value)
-    }
-}
-
-impl From<&Decimal> for Rational {
-    fn from(value: &Decimal) -> Self {
-        Self::from_decimal(value)
-    }
-}
-
-impl From<Decimal> for Rational {
-    fn from(value: Decimal) -> Self {
-        Self::from_decimal(&value)
-    }
-}
+impl_rational_from_int!(
+    i32 => |v| Self::from_i64(i64::from(v)),
+    i64 => Self::from_i64,
+    i128 => Self::from_i128,
+    &Decimal => Self::from_decimal,
+    Decimal => |v: Decimal| Self::from_decimal(&v),
+);
 
 #[cfg(feature = "num-rational-interop")]
 #[cfg_attr(docsrs, doc(cfg(feature = "num-rational-interop")))]

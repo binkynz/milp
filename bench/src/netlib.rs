@@ -63,20 +63,10 @@ pub fn run_instance(
         .published_value
         .clone()
         .unwrap_or_else(|| "-".to_owned());
-    match scale_mode {
-        crate::ScaleMode::Equilibrated => {}
-        crate::ScaleMode::None => {
-            return make_row(
-                entry,
-                (0, 0),
-                ("error", "error"),
-                &published_str,
-                started,
-                "scaling mode 'none' is unsupported until milp::lp exposes LP scaling configuration"
-                    .to_owned(),
-            );
-        }
-    }
+    let lp_scaling = match scale_mode {
+        crate::ScaleMode::Equilibrated => lp::LpScaling::Equilibrated,
+        crate::ScaleMode::None => lp::LpScaling::None,
+    };
 
     let text = match entry.load_mps_text(data_dir) {
         Ok(t) => t,
@@ -203,6 +193,7 @@ pub fn run_instance(
         .with_pivot_limit(NETLIB_PIVOT_BUDGET)
         .with_presolve(lp::LpPresolve::Auto)
         .with_method(lp_method)
+        .with_scaling(lp_scaling)
         .with_cancel(cancel.clone());
 
     let timed = runner::run_with_timeout(timeout, &cancel, || solver.solve_with(&lp_opts));

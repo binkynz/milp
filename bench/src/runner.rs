@@ -244,12 +244,6 @@ pub(crate) fn run_bench(args: crate::RunArgs) -> Result<ExitCode, crate::BenchEr
                 ));
             }
             let scale = args.exec.scale;
-            if scale == crate::ScaleMode::None {
-                return Err(crate::BenchError::InvalidArg(
-                    "scaling mode 'none' is unsupported until milp::lp exposes LP scaling configuration"
-                        .to_owned(),
-                ));
-            }
             let method = args.exec.method;
             if permutations == 1 {
                 run_parallel(&selected, workers, |entry| {
@@ -371,12 +365,6 @@ pub(crate) fn run_bench(args: crate::RunArgs) -> Result<ExitCode, crate::BenchEr
             if args.target.manifest.is_some() {
                 return Err(crate::BenchError::InvalidArg(
                     "--manifest is not supported with --suite canary".to_owned(),
-                ));
-            }
-            if args.exec.scale == crate::ScaleMode::None {
-                return Err(crate::BenchError::InvalidArg(
-                    "scaling mode 'none' is unsupported until milp::lp exposes LP scaling configuration"
-                        .to_owned(),
                 ));
             }
             let req = canary::CanaryRequest {

@@ -1,5 +1,4 @@
-//! Incremental warm-started exact linear programming ([`LpSolver`]) over `milp-simplex` and
-//! exact rational scaling.
+//! Incremental warm-started exact linear programming ([`LpSolver`]) over `milp-lp`.
 //!
 //! Formulate LPs directly via [`LpModel`] or lower any pure-continuous single-level
 //! [`model::BuiltModel`] with [`model::BuiltModel::to_lp`]. Supports in-place row addition,
@@ -7,25 +6,20 @@
 //! rational primals, duals, reduced costs, Farkas proofs, and recession rays.
 
 mod build;
-mod presolve;
-mod recession;
+mod expr;
 mod session;
-mod verify;
-mod verify_exact;
 
-use std::collections::BTreeMap;
-use std::ops::{Add, Index, Mul, Neg, Sub};
+use std::ops::Index;
 
 use thiserror::Error;
 
-use milp_core::domain;
 use milp_exact::number;
-use milp_simplex::session as simplex_session;
-use milp_simplex::{cert as simplex_cert, model as simplex_model, solve as simplex_solve};
 
 pub use self::build::LpModel;
+pub use self::expr::{LpExpr, LpRowSpec};
 pub use self::session::LpSolver;
 use crate::{exact, exec, model, options, outcome};
+pub use milp_lp::{BasisStatus, LpMethod, LpPresolve, LpScaling, Mark, Side, Status, Tightened};
 
 /// Opaque variable handle minted by [`LpModel`] or mapped via [`LpSolver::var_for`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -34,6 +28,14 @@ pub struct Var(u32);
 impl Var {
     pub(crate) const fn from_slot(slot: u32) -> Self {
         Self(slot)
+    }
+
+    pub(crate) const fn from_lp(var: milp_lp::Var) -> Self {
+        Self(var.slot())
+    }
+
+    pub(crate) const fn to_lp(self) -> milp_lp::Var {
+        milp_lp::Var::from_slot(self.0)
     }
 
     /// Returns the zero-based variable index.
@@ -52,6 +54,10 @@ impl Row {
         Self(slot)
     }
 
+    pub(crate) const fn from_lp(row: milp_lp::Row) -> Self {
+        Self(row.slot())
+    }
+
     /// Returns the zero-based constraint row index.
     #[must_use]
     pub const fn index(self) -> usize {
@@ -59,86 +65,7 @@ impl Row {
     }
 }
 
-/// Variable bound side for incremental tightening (`Lower` or `Upper`).
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Side {
-    /// Lower bound side (`x >= bound`).
-    Lower,
-    /// Upper bound side (`x <= bound`).
-    Upper,
-}
-
-impl Side {
-    pub(crate) const fn to_core(self) -> domain::Side {
-        match self {
-            Self::Lower => domain::Side::Lower,
-            Self::Upper => domain::Side::Upper,
-        }
-    }
-}
-
-/// Result of tightening a variable bound in [`LpSolver`].
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Tightened {
-    /// Requested bound strictly narrowed the variable box and was recorded on the trail.
-    Applied,
-    /// Requested bound was no tighter than the currently active box; state unchanged.
-    Unchanged,
-    /// Requested bound crossed the opposite bound without modifying state.
-    Empty,
-}
-
-/// Partition status of a structural LP variable at optimality.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum BasisStatus {
-    /// Variable lies in the simplex basis.
-    Basic,
-    /// Nonbasic variable fixed at its lower bound.
-    Lower,
-    /// Nonbasic variable fixed at its upper bound.
-    Upper,
-}
-
-impl BasisStatus {
-    pub(crate) const fn from_simplex(status: simplex_session::snapshot::Status) -> Self {
-        match status {
-            simplex_session::snapshot::Status::Basic => Self::Basic,
-            simplex_session::snapshot::Status::Lower => Self::Lower,
-            simplex_session::snapshot::Status::Upper => Self::Upper,
-        }
-    }
-}
-
-/// Terminal outcome status of an [`LpSolver::solve`] invocation.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Status {
-    /// Exact rational primal-dual optimum established.
-    Optimal,
-    /// Proven primal infeasible with exact Farkas dual ray.
-    Infeasible,
-    /// Proven dual infeasible (primal unbounded) with exact improving ray.
-    Unbounded,
-    /// Objective bound exceeded caller-supplied cutoff value.
-    Cutoff,
-    /// Stopped early on pivot/work limit, cancellation, or numerical instability.
-    Unsolved,
-}
-
-/// Opaque undo-trail checkpoint returned by [`LpSolver::mark`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Mark {
-    solver_id: u64,
-    scale_gen: u64,
-    top_len: usize,
-    simplex_mark: simplex_session::trail::Mark,
-}
-
-/// Exact Farkas proof certifying LP primal infeasibility (`y^T A = 0` / box contradictions with
-/// strictly positive contradiction margin).
+/// Exact Farkas proof certifying LP primal infeasibility with strictly positive margin.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FarkasProof {
     multipliers: Vec<(Row, exact::Rational)>,
@@ -146,6 +73,19 @@ pub struct FarkasProof {
 }
 
 impl FarkasProof {
+    fn from_lp(proof: milp_lp::FarkasProof) -> Self {
+        let multipliers = proof
+            .multipliers()
+            .iter()
+            .map(|(r, m)| (Row::from_lp(*r), exact::Rational::from_number(m.clone())))
+            .collect();
+        let margin = exact::Rational::from_number(proof.margin().clone());
+        Self {
+            multipliers,
+            margin,
+        }
+    }
+
     /// Returns non-zero `(Row, multiplier)` dual weights in ascending row order.
     #[must_use]
     pub fn multipliers(&self) -> &[(Row, exact::Rational)] {
@@ -166,6 +106,15 @@ pub struct LpRay {
 }
 
 impl LpRay {
+    fn from_lp(ray: milp_lp::LpRay) -> Self {
+        let entries = ray
+            .entries()
+            .iter()
+            .map(|&(v, step)| (Var::from_lp(v), step))
+            .collect();
+        Self { entries }
+    }
+
     /// Non-zero `(Var, direction)` components sorted in ascending variable order.
     #[must_use]
     pub fn entries(&self) -> &[(Var, i128)] {
@@ -183,40 +132,11 @@ impl LpRay {
     }
 }
 
-/// Exact `i128` LP presolve policy during clean [`LpSolver::solve_with`] calls.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum LpPresolve {
-    /// Run exact `i128` LP presolve, exact postsolve reconstruction, and unpresolved fallback on
-    /// clean solves without active incremental bounds or cutoffs (note: postsolved optima omit
-    /// dual multipliers, reduced costs, and basis statuses when reductions are applied).
-    Auto,
-    /// Solve directly on the active simplex session, preserving dual multipliers, reduced costs,
-    /// and basis statuses.
-    #[default]
-    Off,
-}
-
-/// Simplex algorithm family selector for [`LpOptions`].
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum LpMethod {
-    /// Dual simplex engine (default).
-    #[default]
-    Dual,
-    /// Primal simplex engine (piecewise-linear Phase I and edge-weighted Phase II).
-    Primal,
-    /// Column sifting engine combining in-place Primal Sifting with optional Dual subproblems.
-    Sifting,
-    /// Automatic feasibility- and cost-model-aware switching between Dual, Primal, and Sifting.
-    Auto,
-}
-
 /// Optional deterministic controls passed to [`LpSolver::solve_with`].
 #[non_exhaustive]
 #[derive(Clone, Debug, Default)]
 pub struct LpOptions {
-    /// Optional dual simplex pivot cap per solve call.
+    /// Optional simplex pivot cap per solve call.
     pub pivot_limit: Option<u32>,
     /// Optional deterministic work-unit cap per solve call (`1` work unit = `1,024` sub-ticks).
     pub work_limit: Option<options::WorkUnits>,
@@ -228,6 +148,8 @@ pub struct LpOptions {
     pub presolve: LpPresolve,
     /// Simplex algorithm family selector.
     pub method: LpMethod,
+    /// Simplex matrix scaling selector.
+    pub scaling: LpScaling,
     /// Perturbation seed override.
     pub seed: u64,
 }
@@ -239,7 +161,7 @@ impl LpOptions {
         Self::default()
     }
 
-    /// Sets the dual simplex pivot cap.
+    /// Sets the simplex pivot cap.
     #[must_use]
     pub const fn with_pivot_limit(mut self, pivots: u32) -> Self {
         self.pivot_limit = Some(pivots);
@@ -281,6 +203,35 @@ impl LpOptions {
         self.method = method;
         self
     }
+
+    /// Selects the simplex matrix scaling mode ([`LpScaling::Equilibrated`] or
+    /// [`LpScaling::None`]).
+    #[must_use]
+    pub const fn with_scaling(mut self, scaling: LpScaling) -> Self {
+        self.scaling = scaling;
+        self
+    }
+
+    pub(crate) fn to_lp(&self) -> milp_lp::LpOptions {
+        let mut out = milp_lp::LpOptions::new()
+            .with_presolve(self.presolve)
+            .with_method(self.method)
+            .with_scaling(self.scaling)
+            .with_seed(self.seed);
+        if let Some(pivots) = self.pivot_limit {
+            out = out.with_pivot_limit(pivots);
+        }
+        if let Some(work_units) = self.work_limit {
+            out = out.with_work_limit(work_units.get());
+        }
+        if let Some(ref cutoff) = self.cutoff {
+            out = out.with_cutoff(cutoff.to_number());
+        }
+        if let Some(ref token) = self.cancel {
+            out = out.with_cancel(token.as_core().clone());
+        }
+        out
+    }
 }
 
 /// Exact result bundle produced by [`LpSolver::solve`].
@@ -301,6 +252,32 @@ pub struct LpSolution {
 }
 
 impl LpSolution {
+    pub(crate) fn from_lp(sol: milp_lp::LpSolution) -> Self {
+        let map_vec = |vals: &[number::Rational]| -> Vec<exact::Rational> {
+            vals.iter()
+                .cloned()
+                .map(exact::Rational::from_number)
+                .collect()
+        };
+        Self {
+            status: sol.status(),
+            stop_reason: sol.stop_reason().map(stop_reason_from_lp),
+            objective: sol.objective().cloned().map(exact::Rational::from_number),
+            safe_dual_bound: sol
+                .safe_dual_bound()
+                .cloned()
+                .map(exact::Rational::from_number),
+            primals: map_vec(sol.primals()),
+            duals: map_vec(sol.duals()),
+            reduced_costs: map_vec(sol.reduced_costs()),
+            basis: sol.basis().to_vec(),
+            farkas: sol.farkas().cloned().map(FarkasProof::from_lp),
+            ray: sol.ray().cloned().map(LpRay::from_lp),
+            pivots: sol.pivots(),
+            work_units: sol.work_units(),
+        }
+    }
+
     /// Returns the terminal LP [`Status`].
     #[must_use]
     pub const fn status(&self) -> Status {
@@ -367,7 +344,7 @@ impl LpSolution {
         self.ray.as_ref()
     }
 
-    /// Returns cumulative dual simplex pivots performed by the session.
+    /// Returns cumulative simplex pivots performed by the session.
     #[must_use]
     pub const fn pivots(&self) -> u64 {
         self.pivots
@@ -379,67 +356,6 @@ impl LpSolution {
     pub const fn work_units(&self) -> u64 {
         self.work_units
     }
-
-    pub(crate) fn optimal_primals_only(
-        objective: exact::Rational,
-        primals: Vec<exact::Rational>,
-        pivots: u64,
-        work_units: u64,
-    ) -> Self {
-        Self {
-            status: Status::Optimal,
-            stop_reason: Some(outcome::StopReason::Completed),
-            safe_dual_bound: Some(objective.clone()),
-            objective: Some(objective),
-            primals,
-            duals: Vec::new(),
-            reduced_costs: Vec::new(),
-            basis: Vec::new(),
-            farkas: None,
-            ray: None,
-            pivots,
-            work_units,
-        }
-    }
-
-    pub(crate) fn infeasible_without_farkas(pivots: u64, work_units: u64) -> Self {
-        Self {
-            status: Status::Infeasible,
-            stop_reason: Some(outcome::StopReason::Completed),
-            objective: None,
-            safe_dual_bound: None,
-            primals: Vec::new(),
-            duals: Vec::new(),
-            reduced_costs: Vec::new(),
-            basis: Vec::new(),
-            farkas: None,
-            ray: None,
-            pivots,
-            work_units,
-        }
-    }
-
-    pub(crate) fn unsolved_with_stop(
-        stop_reason: outcome::StopReason,
-        safe_dual_bound: Option<exact::Rational>,
-        pivots: u64,
-        work_units: u64,
-    ) -> Self {
-        Self {
-            status: Status::Unsolved,
-            stop_reason: Some(stop_reason),
-            objective: None,
-            safe_dual_bound,
-            primals: Vec::new(),
-            duals: Vec::new(),
-            reduced_costs: Vec::new(),
-            basis: Vec::new(),
-            farkas: None,
-            ray: None,
-            pivots,
-            work_units,
-        }
-    }
 }
 
 impl Index<Var> for LpSolution {
@@ -449,345 +365,6 @@ impl Index<Var> for LpSolution {
         self.primals
             .get(var.index())
             .unwrap_or(&exact::ZERO_RATIONAL)
-    }
-}
-
-/// Affine linear expression over incremental [`Var`] handles.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct LpExpr {
-    terms: BTreeMap<Var, exact::Rational>,
-    constant: exact::Rational,
-    error: Option<LpError>,
-}
-
-impl LpExpr {
-    /// Additive zero expression.
-    #[must_use]
-    pub fn zero() -> Self {
-        Self::default()
-    }
-
-    /// Single scaled variable term `coeff * var`.
-    #[must_use]
-    pub fn term(var: Var, coeff: exact::Rational) -> Self {
-        let mut expr = Self::zero();
-        expr.add_term(var, coeff);
-        expr
-    }
-
-    /// Builds `self <= rhs` row specification.
-    pub fn le(self, rhs: impl model::IntoCoeff) -> LpRowSpec {
-        self.into_interval(None, Some(model::coerce_coeff(rhs)))
-    }
-
-    /// Builds `self >= rhs` row specification.
-    pub fn ge(self, rhs: impl model::IntoCoeff) -> LpRowSpec {
-        self.into_interval(Some(model::coerce_coeff(rhs)), None)
-    }
-
-    /// Builds `self == rhs` row specification.
-    pub fn eq(self, rhs: impl model::IntoCoeff) -> LpRowSpec {
-        match model::coerce_coeff(rhs) {
-            Ok(v) => self.into_interval(Some(Ok(v.clone())), Some(Ok(v))),
-            Err(e) => LpRowSpec::from_error(e.into()),
-        }
-    }
-
-    /// Builds `lower <= self <= upper` row specification.
-    pub fn between(self, lower: impl model::IntoCoeff, upper: impl model::IntoCoeff) -> LpRowSpec {
-        self.into_interval(
-            Some(model::coerce_coeff(lower)),
-            Some(model::coerce_coeff(upper)),
-        )
-    }
-
-    pub(crate) fn into_parts(
-        self,
-    ) -> Result<(Vec<(Var, exact::Rational)>, exact::Rational), LpError> {
-        if let Some(err) = self.error {
-            return Err(err);
-        }
-
-        Ok((self.terms.into_iter().collect(), self.constant))
-    }
-
-    fn add_term(&mut self, var: Var, coeff: exact::Rational) {
-        if coeff.is_zero() || self.error.is_some() {
-            return;
-        }
-        let next = match self.terms.remove(&var) {
-            Some(prev) => prev + coeff,
-            None => coeff,
-        };
-        if !next.is_zero() {
-            self.terms.insert(var, next);
-        }
-    }
-
-    fn add_expr(&mut self, other: &Self, positive: bool) {
-        if let Some(ref err) = other.error {
-            if self.error.is_none() {
-                self.error = Some(err.clone());
-            }
-            return;
-        }
-        for (&v, c) in &other.terms {
-            let signed = if positive { c.clone() } else { c.negated() };
-            self.add_term(v, signed);
-        }
-        self.constant = if positive {
-            self.constant.clone() + &other.constant
-        } else {
-            self.constant.clone() - &other.constant
-        };
-    }
-
-    fn into_interval(
-        self,
-        lower: Option<Result<exact::Rational, model::BuildError>>,
-        upper: Option<Result<exact::Rational, model::BuildError>>,
-    ) -> LpRowSpec {
-        if let Some(err) = self.error {
-            return LpRowSpec::from_error(err);
-        }
-        let lo = match lower {
-            Some(Ok(v)) => Some(v - &self.constant),
-            Some(Err(e)) => return LpRowSpec::from_error(e.into()),
-            None => None,
-        };
-        let hi = match upper {
-            Some(Ok(v)) => Some(v - &self.constant),
-            Some(Err(e)) => return LpRowSpec::from_error(e.into()),
-            None => None,
-        };
-        if let (Some(l), Some(h)) = (&lo, &hi)
-            && l > h
-        {
-            return LpRowSpec::from_error(LpError::Build(model::BuildError::EmptyBounds));
-        }
-
-        LpRowSpec {
-            terms: self.terms.into_iter().collect(),
-            lower: lo,
-            upper: hi,
-            error: None,
-        }
-    }
-}
-
-impl From<Var> for LpExpr {
-    fn from(var: Var) -> Self {
-        Self::term(var, exact::Rational::ONE)
-    }
-}
-
-impl Neg for Var {
-    type Output = LpExpr;
-
-    fn neg(self) -> Self::Output {
-        LpExpr::term(self, -exact::Rational::ONE)
-    }
-}
-
-impl Neg for LpExpr {
-    type Output = Self;
-
-    fn neg(mut self) -> Self::Output {
-        for c in self.terms.values_mut() {
-            *c = c.negated();
-        }
-        self.constant = self.constant.negated();
-        self
-    }
-}
-
-impl Add<Self> for Var {
-    type Output = LpExpr;
-
-    fn add(self, rhs: Self) -> Self::Output {
-        let mut expr = LpExpr::from(self);
-        expr.add_term(rhs, exact::Rational::ONE);
-        expr
-    }
-}
-
-impl Sub<Self> for Var {
-    type Output = LpExpr;
-
-    fn sub(self, rhs: Self) -> Self::Output {
-        let mut expr = LpExpr::from(self);
-        expr.add_term(rhs, -exact::Rational::ONE);
-        expr
-    }
-}
-
-impl Add<LpExpr> for Var {
-    type Output = LpExpr;
-
-    fn add(self, rhs: LpExpr) -> Self::Output {
-        let mut expr = LpExpr::from(self);
-        expr.add_expr(&rhs, true);
-        expr
-    }
-}
-
-impl Sub<LpExpr> for Var {
-    type Output = LpExpr;
-
-    fn sub(self, rhs: LpExpr) -> Self::Output {
-        let mut expr = LpExpr::from(self);
-        expr.add_expr(&rhs, false);
-        expr
-    }
-}
-
-impl Add<Var> for LpExpr {
-    type Output = Self;
-
-    fn add(mut self, rhs: Var) -> Self::Output {
-        self.add_term(rhs, exact::Rational::ONE);
-        self
-    }
-}
-
-impl Sub<Var> for LpExpr {
-    type Output = Self;
-
-    fn sub(mut self, rhs: Var) -> Self::Output {
-        self.add_term(rhs, -exact::Rational::ONE);
-        self
-    }
-}
-
-impl Add<Self> for LpExpr {
-    type Output = Self;
-
-    fn add(mut self, rhs: Self) -> Self::Output {
-        self.add_expr(&rhs, true);
-        self
-    }
-}
-
-impl Sub<Self> for LpExpr {
-    type Output = Self;
-
-    fn sub(mut self, rhs: Self) -> Self::Output {
-        self.add_expr(&rhs, false);
-        self
-    }
-}
-
-macro_rules! impl_lp_scalar_mul {
-    ($($ty:ty),+ $(,)?) => {$(
-        impl Mul<Var> for $ty {
-            type Output = LpExpr;
-
-            fn mul(self, var: Var) -> Self::Output {
-                match model::coerce_coeff(self) {
-                    Ok(c) => LpExpr::term(var, c),
-                    Err(e) => LpExpr {
-                        error: Some(LpError::Build(e)),
-                        ..LpExpr::default()
-                    },
-                }
-            }
-        }
-
-        impl Mul<$ty> for Var {
-            type Output = LpExpr;
-
-            fn mul(self, rhs: $ty) -> Self::Output {
-                rhs * self
-            }
-        }
-
-        impl Mul<LpExpr> for $ty {
-            type Output = LpExpr;
-
-            fn mul(self, mut expr: LpExpr) -> Self::Output {
-                match model::coerce_coeff(self) {
-                    Ok(c) => {
-                        for val in expr.terms.values_mut() {
-                            *val = val.clone() * &c;
-                        }
-                        expr.constant = expr.constant * &c;
-                        expr
-                    }
-                    Err(e) => LpExpr {
-                        error: Some(LpError::Build(e)),
-                        ..LpExpr::default()
-                    },
-                }
-            }
-        }
-
-        impl Mul<$ty> for LpExpr {
-            type Output = LpExpr;
-
-            fn mul(self, rhs: $ty) -> Self::Output {
-                rhs * self
-            }
-        }
-    )+};
-}
-
-impl_lp_scalar_mul!(
-    i64,
-    f64,
-    exact::Rational,
-    &exact::Rational,
-    exact::Decimal,
-    &exact::Decimal
-);
-
-impl Var {
-    /// Builds `self <= rhs`.
-    pub fn le(self, rhs: impl model::IntoCoeff) -> LpRowSpec {
-        LpExpr::from(self).le(rhs)
-    }
-
-    /// Builds `self >= rhs`.
-    pub fn ge(self, rhs: impl model::IntoCoeff) -> LpRowSpec {
-        LpExpr::from(self).ge(rhs)
-    }
-
-    /// Builds `self == rhs`.
-    pub fn eq(self, rhs: impl model::IntoCoeff) -> LpRowSpec {
-        LpExpr::from(self).eq(rhs)
-    }
-}
-
-/// Validated linear constraint specification for [`LpModel`] and [`LpSolver::add_row`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LpRowSpec {
-    terms: Vec<(Var, exact::Rational)>,
-    lower: Option<exact::Rational>,
-    upper: Option<exact::Rational>,
-    error: Option<LpError>,
-}
-
-pub(crate) type LpRowParts = (
-    Vec<(Var, exact::Rational)>,
-    Option<exact::Rational>,
-    Option<exact::Rational>,
-);
-
-impl LpRowSpec {
-    fn from_error(err: LpError) -> Self {
-        Self {
-            terms: Vec::new(),
-            lower: None,
-            upper: None,
-            error: Some(err),
-        }
-    }
-
-    pub(crate) fn into_parts(self) -> Result<LpRowParts, LpError> {
-        if let Some(err) = self.error {
-            return Err(err);
-        }
-
-        Ok((self.terms, self.lower, self.upper))
     }
 }
 
@@ -830,97 +407,43 @@ pub enum LpError {
     },
 }
 
-pub(crate) fn check_domain_bounds(
-    lo: Option<i64>,
-    hi: Option<i64>,
-) -> Result<domain::Bounds, LpError> {
-    let lo_ep = match lo {
-        Some(v) => domain::Endpoint::finite_checked(v).map_err(|_| LpError::Overflow)?,
-        None => domain::Endpoint::Free,
-    };
-    let hi_ep = match hi {
-        Some(v) => domain::Endpoint::finite_checked(v).map_err(|_| LpError::Overflow)?,
-        None => domain::Endpoint::Free,
-    };
-
-    domain::Bounds::steered(lo_ep, hi_ep).map_err(|e| match e {
-        domain::DomainError::InvertedBounds { .. } => {
-            LpError::Build(model::BuildError::EmptyBounds)
+impl LpError {
+    pub(crate) fn from_lp(err: milp_lp::LpError) -> Self {
+        match err {
+            milp_lp::LpError::Scaling(milp_lp::ScalingError::InfiniteConstraint) => {
+                Self::Build(model::BuildError::InfiniteConstraint)
+            }
+            milp_lp::LpError::Scaling(e) => Self::Scaling(e),
+            milp_lp::LpError::EmptyBounds => Self::Build(model::BuildError::EmptyBounds),
+            milp_lp::LpError::UnreachableRow => Self::Build(model::BuildError::UnreachableRow),
+            milp_lp::LpError::InfiniteConstraint => {
+                Self::Build(model::BuildError::InfiniteConstraint)
+            }
+            milp_lp::LpError::NotPureLp { reason } => Self::NotPureLp { reason },
+            milp_lp::LpError::UnknownVar(v) => Self::UnknownVar(Var::from_lp(v)),
+            milp_lp::LpError::StaleMark => Self::StaleMark,
+            milp_lp::LpError::WidensBound { reason } => Self::WidensBound { reason },
+            milp_lp::LpError::Overflow => Self::Overflow,
+            milp_lp::LpError::Simplex { detail } => Self::Simplex { detail },
+            other => Self::Simplex {
+                detail: other.to_string(),
+            },
         }
-        _ => LpError::Overflow,
-    })
-}
-
-pub(crate) fn steering_from_bounds(
-    lo: Option<i64>,
-    hi: Option<i64>,
-) -> simplex_model::column::Steering {
-    let lo_role = if lo.is_none() {
-        simplex_model::column::SideRole::Steering
-    } else {
-        simplex_model::column::SideRole::Owned
-    };
-    let hi_role = if hi.is_none() {
-        simplex_model::column::SideRole::Steering
-    } else {
-        simplex_model::column::SideRole::Owned
-    };
-
-    simplex_model::column::Steering::of(lo_role, hi_role)
-}
-
-pub(crate) fn map_simplex_build_err(err: simplex_model::builder::Error) -> LpError {
-    match err {
-        simplex_model::builder::Error::UnreachableRange { .. } => {
-            LpError::Build(model::BuildError::UnreachableRow)
-        }
-        simplex_model::builder::Error::RowNotRepresentable { .. } => LpError::Overflow,
-        other => LpError::Simplex {
-            detail: other.to_string(),
-        },
     }
 }
 
-pub(crate) fn map_simplex_solve_err(err: simplex_solve::Error) -> LpError {
-    LpError::Simplex {
-        detail: err.to_string(),
+pub(crate) const fn sense_to_lp(sense: model::Sense) -> milp_lp::LpSense {
+    match sense {
+        model::Sense::Minimize => milp_lp::LpSense::Minimize,
+        model::Sense::Maximize => milp_lp::LpSense::Maximize,
     }
 }
 
-pub(crate) fn map_simplex_snapshot_err(err: simplex_session::snapshot::Error) -> LpError {
-    LpError::Simplex {
-        detail: err.to_string(),
+const fn stop_reason_from_lp(reason: milp_lp::StopReason) -> outcome::StopReason {
+    match reason {
+        milp_lp::StopReason::Completed => outcome::StopReason::Completed,
+        milp_lp::StopReason::WorkLimit => outcome::StopReason::WorkLimit,
+        milp_lp::StopReason::Cancelled => outcome::StopReason::Cancelled,
+        milp_lp::StopReason::Aborted | _ => outcome::StopReason::Aborted,
     }
-}
-
-pub(crate) fn multiplier_to_rational(
-    mult: simplex_cert::Farkas,
-) -> (
-    Vec<(simplex_model::row::Id, exact::Rational)>,
-    exact::Rational,
-) {
-    let pairs = mult
-        .multipliers()
-        .iter()
-        .map(|&(rid, m)| (rid, dyadic_parts_to_rational(m.numerator(), m.exponent())))
-        .collect();
-    let margin = exact::Rational::from_number(number::Rational::from_value(mult.margin()));
-
-    (pairs, margin)
-}
-
-pub(crate) fn dyadic_parts_to_rational(numer: i64, exp: i16) -> exact::Rational {
-    use num_bigint::BigInt;
-    use num_rational::BigRational;
-    use num_traits::One as _;
-
-    let big = if exp >= 0 {
-        let den = BigInt::one() << usize::from(exp.unsigned_abs());
-        BigRational::new(BigInt::from(numer), den)
-    } else {
-        let val = BigInt::from(numer) << usize::from(exp.unsigned_abs());
-        BigRational::from_integer(val)
-    };
-
-    exact::Rational::from_big(big)
 }
