@@ -401,11 +401,32 @@ impl FragmentBuilder {
         left_child: space_node::NodeId,
         right_child: space_node::NodeId,
     ) -> Result<(), cert::ViprError> {
-        let parent_bounds = self
-            .tree_nodes
-            .get(&parent)
-            .map(|r| r.active_bounds.clone())
-            .ok_or(cert::ViprError::UnknownReference)?;
+        if left_child == right_child || left_child == parent || right_child == parent {
+            return Err(cert::ViprError::ConflictingTreeUpdate(
+                "branch children must be distinct from each other and parent",
+            ));
+        }
+        if self.tree_nodes.contains_key(&left_child) || self.tree_nodes.contains_key(&right_child) {
+            return Err(cert::ViprError::ConflictingTreeUpdate(
+                "branch child node already exists in fragment",
+            ));
+        }
+        let parent_bounds = {
+            let parent_rec = self
+                .tree_nodes
+                .get(&parent)
+                .ok_or(cert::ViprError::UnknownReference)?;
+            if parent_rec.children.is_some() || parent_rec.leaf_claim.is_some() {
+                return Err(cert::ViprError::ConflictingTreeUpdate(
+                    "cannot branch an already-branched or closed node",
+                ));
+            }
+            parent_rec.active_bounds.clone()
+        };
+
+        let ceil_val = floor
+            .checked_add(1)
+            .ok_or(cert::ViprError::CapacityOverflow)?;
 
         let left_asm = self.push_raw(
             FragStepKind::Assumption {
@@ -421,7 +442,6 @@ impl FragmentBuilder {
         let mut left_bounds = parent_bounds.clone();
         left_bounds.tighten(col_slot, domain::Side::Upper, left_asm, floor);
 
-        let ceil_val = floor.saturating_add(1);
         let right_asm = self.push_raw(
             FragStepKind::Assumption {
                 constraint: basis::ViprConstraintSpec::new(
@@ -476,6 +496,11 @@ impl FragmentBuilder {
         let Some(rec) = self.tree_nodes.get_mut(&node_id) else {
             return Err(cert::ViprError::UnknownReference);
         };
+        if rec.children.is_some() || rec.leaf_claim.is_some() {
+            return Err(cert::ViprError::ConflictingTreeUpdate(
+                "cannot set leaf claim on an already-branched or closed node",
+            ));
+        }
         rec.leaf_claim = Some(claim);
 
         Ok(())

@@ -15,6 +15,24 @@ use milp_model::policy;
 
 use crate::cert::{self, basis, dag, derive, stitch};
 
+/// Pre-lowered kernel and direct LP models reused across repeated leaf certifications.
+#[derive(Clone, Debug)]
+pub struct CachedLeafModel {
+    km: kernel_model::Model,
+    lowered: direct::LoweredModel,
+}
+
+impl CachedLeafModel {
+    /// Lowers `problem` once into reusable kernel and direct LP representations.
+    pub fn from_problem(problem: &problem::Problem) -> Result<Self, cert::ViprError> {
+        let km = kernel_model::Model::from_problem(problem)
+            .map_err(|err| cert::ViprError::Lp(err.to_string()))?;
+        let lowered =
+            direct::lower_kernel_model(&km).map_err(|err| cert::ViprError::Lp(err.to_string()))?;
+        Ok(Self { km, lowered })
+    }
+}
+
 /// Generic outcome produced by exact leaf derivation before lifting to DAG or fragment claims.
 enum LeafOutcome<R> {
     Absurd(R),
@@ -29,10 +47,12 @@ struct LeafCoreInput<'a, B> {
     lp_policy: &'a policy::LpBridgePolicy,
     hint: Option<basis::LeafHint<'a>>,
     warm_state: Option<&'a lp_basis::BasisState>,
+    cached_model: Option<&'a CachedLeafModel>,
 }
 
 /// Derives an exact root LP claim (crossed-box contradiction, cached-basis dual bound, or fresh
-/// LP proof) directly into `dag` under `Global` scope.
+/// LP proof) directly into `dag` under `Global` scope (or `Cutoff` when an active gridded cutoff
+/// premise is already installed on `dag`).
 pub fn derive_exact_root_claim_into_dag(
     dag: &mut dag::ProofDag,
     problem: &problem::Problem,
@@ -57,6 +77,11 @@ pub fn derive_exact_root_claim_into_dag(
 
     let basis_arc = Arc::clone(dag.basis());
     let warm_snapshot = dag.cached_basis().map(|c| c.snapshot.clone());
+    let scope = if dag.active_cutoff().is_some() {
+        dag::StepScope::Cutoff
+    } else {
+        dag::StepScope::Global
+    };
 
     if let Some(cached) = dag.cached_basis().cloned() {
         let primal_ok = cached
@@ -64,7 +89,7 @@ pub fn derive_exact_root_claim_into_dag(
             .as_deref()
             .is_none_or(|p| basis::primals_satisfy_bounds(p, &active));
         if primal_ok {
-            let mut sink = dag.scoped_sink(dag::StepScope::Global);
+            let mut sink = dag.scoped_sink(scope);
             if let Some((step, bound)) = derive::try_derive_dual_bound_from_basis_with(
                 &basis_arc,
                 problem,
@@ -77,9 +102,8 @@ pub fn derive_exact_root_claim_into_dag(
         }
     }
 
-    let mut cached_out = None;
-    let outcome = {
-        let mut sink = dag.scoped_sink(dag::StepScope::Global);
+    let (outcome, cached_out) = {
+        let mut sink = dag.scoped_sink(scope);
         let input = LeafCoreInput {
             basis_ref: &basis_arc,
             problem,
@@ -88,8 +112,9 @@ pub fn derive_exact_root_claim_into_dag(
             lp_policy,
             hint: None,
             warm_state: warm_snapshot.as_ref(),
+            cached_model: None,
         };
-        derive_leaf_core(&input, &mut cached_out, &mut sink, clock)?
+        derive_leaf_core(&input, &mut sink, clock)?
     };
     if let Some(cached) = cached_out {
         dag.set_cached_basis(cached);
@@ -103,6 +128,9 @@ pub fn derive_exact_root_claim_into_dag(
 
 /// Derives an exact leaf proof claim directly into `dag` using optional pre-solved basis, dual,
 /// or Farkas hints before falling back to a local exact LP solve.
+///
+/// Steps are tagged [`dag::StepScope::Cutoff`] when `dag` has an active gridded cutoff premise,
+/// and [`dag::StepScope::Global`] otherwise.
 pub fn derive_exact_leaf_with_hint_into_dag(
     dag: &mut dag::ProofDag,
     problem: &problem::Problem,
@@ -112,20 +140,58 @@ pub fn derive_exact_leaf_with_hint_into_dag(
     hint: Option<basis::LeafHint<'_>>,
     clock: &mut clock::DetClock,
 ) -> Result<basis::ProvedClaim, cert::ViprError> {
-    let warm_snap = dag.cached_basis().map(|c| c.snapshot.clone());
-    let basis_arc = Arc::clone(dag.basis());
-    let mut cached_out = None;
-    let mut sink = dag.scoped_sink(dag::StepScope::Cutoff);
-    let input = LeafCoreInput {
-        basis_ref: &basis_arc,
+    derive_exact_leaf_with_hint_cached_into_dag(
+        dag,
         problem,
         active,
         active_level,
         lp_policy,
         hint,
-        warm_state: warm_snap.as_ref(),
+        None,
+        clock,
+    )
+}
+
+/// Cached variant of [`derive_exact_leaf_with_hint_into_dag`] reusing a pre-lowered
+/// [`CachedLeafModel`] across repeated leaf derivations.
+///
+/// Steps are tagged [`dag::StepScope::Cutoff`] when `dag` has an active gridded cutoff premise,
+/// and [`dag::StepScope::Global`] otherwise.
+#[allow(clippy::too_many_arguments)]
+pub fn derive_exact_leaf_with_hint_cached_into_dag(
+    dag: &mut dag::ProofDag,
+    problem: &problem::Problem,
+    active: &basis::NodeActiveBounds,
+    active_level: objective::LevelId,
+    lp_policy: &policy::LpBridgePolicy,
+    hint: Option<basis::LeafHint<'_>>,
+    cached_model: Option<&CachedLeafModel>,
+    clock: &mut clock::DetClock,
+) -> Result<basis::ProvedClaim, cert::ViprError> {
+    let warm_snap = dag.cached_basis().map(|c| c.snapshot.clone());
+    let basis_arc = Arc::clone(dag.basis());
+    let scope = if dag.active_cutoff().is_some() {
+        dag::StepScope::Cutoff
+    } else {
+        dag::StepScope::Global
     };
-    let outcome = derive_leaf_core(&input, &mut cached_out, &mut sink, clock)?;
+    let (outcome, cached_out) = {
+        let mut sink = dag.scoped_sink(scope);
+        let input = LeafCoreInput {
+            basis_ref: &basis_arc,
+            problem,
+            active,
+            active_level,
+            lp_policy,
+            hint,
+            warm_state: warm_snap.as_ref(),
+            cached_model,
+        };
+        derive_leaf_core(&input, &mut sink, clock)?
+    };
+    if let Some(cached) = cached_out {
+        dag.set_cached_basis(cached);
+    }
 
     Ok(match outcome {
         LeafOutcome::Absurd(step) => basis::ProvedClaim::Absurd(step),
@@ -143,13 +209,37 @@ pub fn derive_exact_leaf_with_hint_into_fragment(
     hint: Option<basis::LeafHint<'_>>,
     clock: &mut clock::DetClock,
 ) -> Result<stitch::FragProvedClaim, cert::ViprError> {
+    derive_exact_leaf_with_hint_cached_into_fragment(
+        frag,
+        problem,
+        node_id,
+        active_level,
+        lp_policy,
+        hint,
+        None,
+        clock,
+    )
+}
+
+/// Cached variant of [`derive_exact_leaf_with_hint_into_fragment`] reusing a pre-lowered
+/// [`CachedLeafModel`] across repeated worker-local leaf derivations.
+#[allow(clippy::too_many_arguments)]
+pub fn derive_exact_leaf_with_hint_cached_into_fragment(
+    frag: &mut stitch::FragmentBuilder,
+    problem: &problem::Problem,
+    node_id: space_node::NodeId,
+    active_level: objective::LevelId,
+    lp_policy: &policy::LpBridgePolicy,
+    hint: Option<basis::LeafHint<'_>>,
+    cached_model: Option<&CachedLeafModel>,
+    clock: &mut clock::DetClock,
+) -> Result<stitch::FragProvedClaim, cert::ViprError> {
     let basis_arc = Arc::clone(frag.basis());
     let active = frag
         .node_bounds(node_id)
         .cloned()
         .ok_or(cert::ViprError::UnknownReference)?;
     frag.set_scope(dag::StepScope::Node(node_id));
-    let mut cached_out = None;
     let input = LeafCoreInput {
         basis_ref: &basis_arc,
         problem,
@@ -158,8 +248,10 @@ pub fn derive_exact_leaf_with_hint_into_fragment(
         lp_policy,
         hint,
         warm_state: None,
+        cached_model,
     };
-    let outcome = derive_leaf_core(&input, &mut cached_out, frag, clock)?;
+    // Worker fragments do not share mutable DAG basis caches across threads.
+    let (outcome, _worker_basis) = derive_leaf_core(&input, frag, clock)?;
 
     Ok(match outcome {
         LeafOutcome::Absurd(step) => stitch::FragProvedClaim::Absurd(step),
@@ -197,49 +289,54 @@ pub fn extract_basis_partition(
 
 fn derive_leaf_core<S: basis::ProofSink, B: basis::BoundTable<S::Ref>>(
     input: &LeafCoreInput<'_, B>,
-    cached_out: &mut Option<basis::CachedLpBasis>,
     sink: &mut S,
     clock: &mut clock::DetClock,
-) -> Result<LeafOutcome<S::Ref>, cert::ViprError> {
+) -> Result<(LeafOutcome<S::Ref>, Option<basis::CachedLpBasis>), cert::ViprError> {
     let basis_ref = input.basis_ref;
     let problem = input.problem;
     let active = input.active;
 
     if let Some(step) = derive::derive_any_crossed_bound_with(active, sink) {
-        return Ok(LeafOutcome::Absurd(step));
+        return Ok((LeafOutcome::Absurd(step), None));
     }
 
     if let Some(leaf_hint) = input.hint {
         match leaf_hint {
             basis::LeafHint::Farkas(mults) => {
                 let step = derive::derive_farkas_with(basis_ref, problem, active, mults, sink)?;
-                return Ok(LeafOutcome::Absurd(step));
+                return Ok((LeafOutcome::Absurd(step), None));
             }
             basis::LeafHint::Duals(duals) => {
                 if let Some((step, bound)) = derive::try_derive_dual_bound_from_duals_with(
                     basis_ref, problem, active, duals, sink,
                 )? {
-                    return Ok(LeafOutcome::Bound { step, bound });
+                    return Ok((LeafOutcome::Bound { step, bound }, None));
                 }
             }
             basis::LeafHint::Basis(partition) => {
                 if let Some((step, bound)) = derive::try_derive_dual_bound_from_basis_with(
                     basis_ref, problem, active, partition, sink,
                 )? {
-                    return Ok(LeafOutcome::Bound { step, bound });
+                    return Ok((LeafOutcome::Bound { step, bound }, None));
                 }
             }
         }
     }
 
-    let km = kernel_model::Model::from_problem(problem)
-        .map_err(|err| cert::ViprError::Lp(err.to_string()))?;
-    let lowered =
-        direct::lower_kernel_model(&km).map_err(|err| cert::ViprError::Lp(err.to_string()))?;
-    let tightenings = collect_active_tightenings(&km, active);
+    let owned_model;
+    let model_ref = match input.cached_model {
+        Some(cached) => cached,
+        None => {
+            owned_model = CachedLeafModel::from_problem(problem)?;
+            &owned_model
+        }
+    };
+    let km = &model_ref.km;
+    let lowered = &model_ref.lowered;
+    let tightenings = collect_active_tightenings(km, active);
     let leaf_req = direct::LeafSolveRequest::new(
-        &km,
-        &lowered,
+        km,
+        lowered,
         input.active_level,
         input.lp_policy,
         &tightenings,
@@ -252,21 +349,21 @@ fn derive_leaf_core<S: basis::ProofSink, B: basis::BoundTable<S::Ref>>(
     match solved {
         direct::LeafSolveOutcome::Infeasible(mults) => {
             let step = derive::derive_farkas_with(basis_ref, problem, active, &mults, sink)?;
-            Ok(LeafOutcome::Absurd(step))
+            Ok((LeafOutcome::Absurd(step), None))
         }
         direct::LeafSolveOutcome::Optimal { duals, basis_state } => {
-            let partition = extract_basis_partition(&km, &lowered, &basis_state);
-            *cached_out = Some(basis::CachedLpBasis {
+            let partition = extract_basis_partition(km, lowered, &basis_state);
+            let cached_basis = basis::CachedLpBasis {
                 snapshot: *basis_state,
                 partition: partition.clone(),
                 primals: None,
-            });
+            };
             if let Some(ref dual_slice) = duals
                 && let Some((step, bound)) = derive::try_derive_dual_bound_from_duals_with(
                     basis_ref, problem, active, dual_slice, sink,
                 )?
             {
-                return Ok(LeafOutcome::Bound { step, bound });
+                return Ok((LeafOutcome::Bound { step, bound }, Some(cached_basis)));
             }
             let (step, bound) = derive::try_derive_dual_bound_from_basis_with(
                 basis_ref, problem, active, &partition, sink,
@@ -274,7 +371,7 @@ fn derive_leaf_core<S: basis::ProofSink, B: basis::BoundTable<S::Ref>>(
             .ok_or(cert::ViprError::NonCertifiableLeafLp(
                 "exact basis dual solve failed",
             ))?;
-            Ok(LeafOutcome::Bound { step, bound })
+            Ok((LeafOutcome::Bound { step, bound }, Some(cached_basis)))
         }
         direct::LeafSolveOutcome::NonCertifiable(reason) => {
             Err(cert::ViprError::NonCertifiableLeafLp(reason))

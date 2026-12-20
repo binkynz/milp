@@ -3,11 +3,11 @@
 # Re-sync downward after cleanup with: python3 scripts/check_arch.py --update-ratchet
 
 [counts]
-cfg_test_prod_hooks = 214
+cfg_test_prod_hooks = 191
 
 # Production files exceeding 700 lines (excluding `#[cfg(test)] mod ...` and `*_tests.rs`).
 [max_prod_lines]
-"crates/milp-cert/src/cert/dag.rs" = 840
+"crates/milp-cert/src/cert/dag.rs" = 838
 "crates/milp-core/src/clock.rs" = 847
 "crates/milp-core/src/problem/builder.rs" = 918
 "crates/milp-core/src/problem/constraint.rs" = 704
@@ -21,7 +21,7 @@ cfg_test_prod_hooks = 214
 "crates/milp-cuts/src/cuts/mir.rs" = 1406
 "crates/milp-cuts/src/cuts/mir_aggr.rs" = 1602
 "crates/milp-cuts/src/cuts/pool.rs" = 1009
-"crates/milp-cuts/src/cuts/round.rs" = 1524
+"crates/milp-cuts/src/cuts/round.rs" = 1088
 "crates/milp-cuts/src/cuts/scheduler.rs" = 1464
 "crates/milp-cuts/src/cuts/separate.rs" = 1814
 "crates/milp-cuts/src/cuts/strong_cg.rs" = 886
@@ -32,21 +32,21 @@ cfg_test_prod_hooks = 214
 "crates/milp-format/src/mps/lexer.rs" = 702
 "crates/milp-format/src/mps/lowering.rs" = 909
 "crates/milp-format/src/vipr/writer.rs" = 901
-"crates/milp-heur/src/heur/adapter.rs" = 849
+"crates/milp-heur/src/heur/adapter.rs" = 834
 "crates/milp-heur/src/heur/dive.rs" = 1684
-"crates/milp-heur/src/heur/lock_fixing.rs" = 2388
+"crates/milp-heur/src/heur/lock_fixing.rs" = 2338
 "crates/milp-heur/src/heur/neighborhood.rs" = 1844
 "crates/milp-heur/src/heur/pump.rs" = 1824
 "crates/milp-heur/src/heur/pump_lp.rs" = 752
 "crates/milp-heur/src/heur/rapid_clique.rs" = 1987
 "crates/milp-heur/src/heur/row_eval.rs" = 1059
-"crates/milp-heur/src/heur/scheduler.rs" = 962
+"crates/milp-heur/src/heur/scheduler.rs" = 941
 "crates/milp-heur/src/heur/set_cover.rs" = 2194
 "crates/milp-heur/src/heur/shift.rs" = 1278
 "crates/milp-heur/src/heur/submip.rs" = 3123
-"crates/milp-heur/src/heur/suite.rs" = 1295
+"crates/milp-heur/src/heur/suite.rs" = 1112
 "crates/milp-heur/src/heur/verify.rs" = 1638
-"crates/milp-heur/src/heur/walk_sat.rs" = 4491
+"crates/milp-heur/src/heur/walk_sat.rs" = 4482
 "crates/milp-model/src/kernel/conflict_watch.rs" = 798
 "crates/milp-model/src/kernel/model.rs" = 819
 "crates/milp-model/src/kernel/propagation.rs" = 2327
@@ -58,8 +58,8 @@ cfg_test_prod_hooks = 214
 "crates/milp-model/src/lp_bridge/session.rs" = 826
 "crates/milp-model/src/lp_bridge/session_cuts.rs" = 737
 "crates/milp-model/src/lp_bridge/session_warm.rs" = 912
-"crates/milp-model/src/policy.rs" = 2113
-"crates/milp-presolve/src/presolve.rs" = 725
+"crates/milp-model/src/policy.rs" = 2103
+"crates/milp-presolve/src/presolve.rs" = 710
 "crates/milp-presolve/src/presolve/clean.rs" = 998
 "crates/milp-presolve/src/presolve/clique.rs" = 3910
 "crates/milp-presolve/src/presolve/component.rs" = 955
@@ -128,9 +128,9 @@ cfg_test_prod_hooks = 214
 "crates/milp-simplex/src/state.rs" = 773
 "crates/milp-simplex/src/state/partition.rs" = 884
 "crates/milp-simplex/src/state/price.rs" = 970
-"crates/milp-sym/src/symmetry/graph.rs" = 801
-"crates/milp-sym/src/symmetry/propagate.rs" = 997
-"crates/milp-sym/src/symmetry/refine.rs" = 850
+"crates/milp-sym/src/symmetry/graph.rs" = 776
+"crates/milp-sym/src/symmetry/propagate.rs" = 996
+"crates/milp-sym/src/symmetry/refine.rs" = 837
 "crates/milp/src/model.rs" = 756
 "crates/milp/src/model/expr.rs" = 1243
 "crates/milp/src/outcome.rs" = 968
@@ -145,7 +145,6 @@ cfg_test_prod_hooks = 214
 "crates/milp-heur/src/heur/adapter.rs::SharedLpArtifacts" = 13
 "crates/milp-heur/src/heur/rapid_clique.rs::ClauseTracker" = 23
 "crates/milp-heur/src/heur/row_eval.rs::IncrementalRows" = 19
-"crates/milp-heur/src/heur/scheduler.rs::HeurScheduler" = 13
 "crates/milp-heur/src/heur/suite.rs::HeurSuite" = 15
 "crates/milp-heur/src/heur/walk_sat.rs::WalkSatState" = 13
 "crates/milp-model/src/kernel/model.rs::Model" = 21
@@ -177,11 +176,9 @@ cfg_test_prod_hooks = 214
 "crates/milp-simplex/src/policy.rs::SimplexPolicy" = 14
 "crates/milp-simplex/src/primal/weights.rs::EdgeWeights" = 17
 "crates/milp-sym/src/symmetry/refine.rs::OrderedPartition" = 15
-"crates/milp-sym/src/symmetry/search.rs::SearchEngine" = 13
 "crates/milp/src/outcome.rs::PhaseWork" = 14
 "crates/milp/src/outcome.rs::Stats" = 13
 
 # Subsystems exceeding 500 prod LOC with zero `#[test]` or matching `tests/<subsystem>.rs`.
 [untested_subsystems]
-"crates/milp-cert/src/cert" = 4404
 "crates/milp-simplex/src/sifting" = 2697

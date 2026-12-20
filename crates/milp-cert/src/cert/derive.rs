@@ -2,6 +2,7 @@
 //! unreachable rows, and separated cutting planes.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::AtomicBool;
 
 use num_bigint::BigInt;
 use num_rational::BigRational;
@@ -165,13 +166,43 @@ pub fn try_derive_dual_bound_from_duals_with<S: basis::ProofSink, B: basis::Boun
     }
 }
 
+/// Default deterministic sparse Markowitz step cap for exact basis dual solves `B^T y = c_B`.
+pub const DEFAULT_BASIS_SOLVE_STEP_LIMIT: u64 = 1_000_000;
+
 /// Solves `B^T y = c_B` exactly from an optimal simplex [`basis::BasisPartition`] and derives
 /// `c^T x >= bound` when every nonbasic multiplier obeys weak-duality signs and finite boxes.
+///
+/// Uses [`DEFAULT_BASIS_SOLVE_STEP_LIMIT`] to bound exact sparse elimination work.
 pub fn try_derive_dual_bound_from_basis_with<S: basis::ProofSink, B: basis::BoundTable<S::Ref>>(
     basis: &basis::ProblemBasis,
     problem: &problem::Problem,
     active: &B,
     partition: &basis::BasisPartition,
+    sink: &mut S,
+) -> Result<Option<(S::Ref, BigRational)>, cert::ViprError> {
+    try_derive_dual_bound_from_basis_bounded_with(
+        basis,
+        problem,
+        active,
+        partition,
+        DEFAULT_BASIS_SOLVE_STEP_LIMIT,
+        None,
+        sink,
+    )
+}
+
+/// Bounded variant of [`try_derive_dual_bound_from_basis_with`] enforcing `step_limit` on exact
+/// sparse elimination and honoring an optional cooperative `abort` flag.
+pub fn try_derive_dual_bound_from_basis_bounded_with<
+    S: basis::ProofSink,
+    B: basis::BoundTable<S::Ref>,
+>(
+    basis: &basis::ProblemBasis,
+    problem: &problem::Problem,
+    active: &B,
+    partition: &basis::BasisPartition,
+    step_limit: u64,
+    abort: Option<&AtomicBool>,
     sink: &mut S,
 ) -> Result<Option<(S::Ref, BigRational)>, cert::ViprError> {
     let mut nonbasic_rows = Vec::new();
@@ -240,7 +271,8 @@ pub fn try_derive_dual_bound_from_basis_with<S: basis::ProofSink, B: basis::Boun
         equations.push((lhs, rhs));
     }
 
-    let Some(solved) = linear::solve_rational(equations, linear::Limit::Unlimited, None) else {
+    let Some(solved) = linear::solve_rational(equations, linear::Limit::Steps(step_limit), abort)
+    else {
         return Ok(None);
     };
 

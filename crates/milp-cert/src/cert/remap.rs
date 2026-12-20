@@ -17,9 +17,9 @@ pub(crate) fn stitch_epoch_fragments(
     dag: &mut dag::ProofDag,
     tree_nodes: &mut BTreeMap<space_node::NodeId, cert::BranchRecord>,
     mut fragments: Vec<stitch::WorkerProofFragment>,
-) -> Result<(), cert::ViprError> {
+) -> Result<u64, cert::ViprError> {
     if fragments.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
 
     fragments.sort_by_key(stitch::WorkerProofFragment::worker);
@@ -27,19 +27,23 @@ pub(crate) fn stitch_epoch_fragments(
     let dag_len = dag.committed_len()?;
     for frag in &fragments {
         if !seen_workers.insert(frag.worker()) {
-            return Err(cert::ViprError::CyclicProofDag);
+            return Err(cert::ViprError::ConflictingTreeUpdate(
+                "duplicate worker fragment in epoch",
+            ));
         }
         if frag.committed_len() > dag_len {
             return Err(cert::ViprError::UnknownReference);
         }
     }
 
+    let mut new_node_bytes = 0_u64;
     for frag in fragments {
         let local_to_global = append_fragment_steps(dag, &frag)?;
-        merge_fragment_tree(tree_nodes, frag, &local_to_global)?;
+        new_node_bytes =
+            new_node_bytes.saturating_add(merge_fragment_tree(tree_nodes, frag, &local_to_global)?);
     }
 
-    Ok(())
+    Ok(new_node_bytes)
 }
 
 fn append_fragment_steps(
@@ -164,8 +168,9 @@ fn merge_fragment_tree(
     tree_nodes: &mut BTreeMap<space_node::NodeId, cert::BranchRecord>,
     frag: stitch::WorkerProofFragment,
     local_to_global: &[basis::ProofStepId],
-) -> Result<(), cert::ViprError> {
+) -> Result<u64, cert::ViprError> {
     let committed_len = frag.committed_len();
+    let mut new_node_bytes = 0_u64;
 
     for (nid, rec) in frag.tree_nodes {
         let mapped_asm = rec
@@ -179,38 +184,88 @@ fn merge_fragment_tree(
             .transpose()?;
         let mapped_bounds = remap_bounds(&rec.active_bounds, committed_len, local_to_global)?;
 
+        if let Some(children) = rec.children {
+            let [(c0, _), (c1, _)] = children;
+            if c0 == c1 || c0 == nid || c1 == nid {
+                return Err(cert::ViprError::ConflictingTreeUpdate(
+                    "branch children must be distinct from each other and parent",
+                ));
+            }
+            for child in [c0, c1] {
+                if let Some(existing_child) = tree_nodes.get(&child)
+                    && existing_child.parent != Some(nid)
+                {
+                    return Err(cert::ViprError::ConflictingTreeUpdate(
+                        "branch child already exists under a different parent",
+                    ));
+                }
+            }
+        }
+
         if let Some(existing) = tree_nodes.get_mut(&nid) {
             if rec.parent.is_some() && existing.parent != rec.parent {
-                return Err(cert::ViprError::CyclicProofDag);
+                return Err(cert::ViprError::ConflictingTreeUpdate(
+                    "conflicting parent node during fragment merge",
+                ));
+            }
+            if mapped_asm.is_some() && existing.asm_step != mapped_asm {
+                return Err(cert::ViprError::ConflictingTreeUpdate(
+                    "conflicting branch assumption step during fragment merge",
+                ));
+            }
+            if existing.active_bounds != mapped_bounds {
+                return Err(cert::ViprError::ConflictingTreeUpdate(
+                    "conflicting active column bounds during fragment merge",
+                ));
+            }
+            if rec.children.is_some() && (existing.leaf_claim.is_some() || mapped_claim.is_some()) {
+                return Err(cert::ViprError::ConflictingTreeUpdate(
+                    "node cannot have both branch children and a leaf claim",
+                ));
+            }
+            if mapped_claim.is_some() && existing.children.is_some() {
+                return Err(cert::ViprError::ConflictingTreeUpdate(
+                    "node cannot have both branch children and a leaf claim",
+                ));
             }
             if let Some(children) = rec.children {
                 if existing.children.is_some() {
-                    return Err(cert::ViprError::CyclicProofDag);
+                    return Err(cert::ViprError::ConflictingTreeUpdate(
+                        "duplicate branch children during fragment merge",
+                    ));
                 }
                 existing.children = Some(children);
             }
             if let Some(claim) = mapped_claim {
                 if existing.leaf_claim.is_some() {
-                    return Err(cert::ViprError::CyclicProofDag);
+                    return Err(cert::ViprError::ConflictingTreeUpdate(
+                        "duplicate leaf claim during fragment merge",
+                    ));
                 }
                 existing.leaf_claim = Some(claim);
             }
             continue;
         }
 
-        tree_nodes.insert(
-            nid,
-            cert::BranchRecord {
-                parent: rec.parent,
-                asm_step: mapped_asm,
-                children: rec.children,
-                leaf_claim: mapped_claim,
-                active_bounds: mapped_bounds,
-            },
-        );
+        if rec.children.is_some() && mapped_claim.is_some() {
+            return Err(cert::ViprError::ConflictingTreeUpdate(
+                "new node cannot have both branch children and a leaf claim",
+            ));
+        }
+
+        let new_rec = cert::BranchRecord {
+            parent: rec.parent,
+            asm_step: mapped_asm,
+            children: rec.children,
+            leaf_claim: mapped_claim,
+            active_bounds: mapped_bounds,
+        };
+        new_node_bytes =
+            new_node_bytes.saturating_add(cert::estimate_branch_record_bytes(&new_rec));
+        tree_nodes.insert(nid, new_rec);
     }
 
-    Ok(())
+    Ok(new_node_bytes)
 }
 
 fn remap_claim(

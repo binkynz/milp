@@ -4,6 +4,7 @@
 //! with exact `last_use` line lifetimes streamed through [`format_vipr::writer::Writer`].
 
 use std::collections::BTreeMap;
+use std::io;
 
 use num_rational::BigRational;
 use num_traits::Zero as _;
@@ -17,6 +18,43 @@ enum VisitMark {
     Unvisited,
     Visiting,
     Visited,
+}
+
+struct CappedVec {
+    buf: Vec<u8>,
+    cap: u64,
+    exceeded: bool,
+}
+
+impl CappedVec {
+    const fn new(cap: u64) -> Self {
+        Self {
+            buf: Vec::new(),
+            cap,
+            exceeded: false,
+        }
+    }
+}
+
+impl io::Write for CappedVec {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let cur = u64::try_from(self.buf.len()).unwrap_or(u64::MAX);
+        let add = u64::try_from(data.len()).unwrap_or(u64::MAX);
+        let next = cur.saturating_add(add);
+        if next > self.cap {
+            self.exceeded = true;
+            return Err(io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                "VIPR proof cap exceeded",
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -64,19 +102,15 @@ pub fn emit_vipr_bytes(
         &writer_claim,
         witness,
     );
-    let total_bytes = writer
-        .byte_len()
-        .map_err(|err| cert::ViprError::Serialization(err.to_string()))?;
-    if total_bytes > proof_cap {
-        return Err(cert::ViprError::ProofCapExceeded { cap: proof_cap });
+    let mut capped = CappedVec::new(proof_cap);
+    if let Err(err) = writer.write_to(&mut capped) {
+        if capped.exceeded {
+            return Err(cert::ViprError::ProofCapExceeded { cap: proof_cap });
+        }
+        return Err(cert::ViprError::Serialization(err.to_string()));
     }
 
-    let mut out = Vec::with_capacity(usize::try_from(total_bytes).unwrap_or(0));
-    writer
-        .write_to(&mut out)
-        .map_err(|err| cert::ViprError::Serialization(err.to_string()))?;
-
-    Ok(out)
+    Ok(capped.buf)
 }
 
 fn emit_subdag(
@@ -130,10 +164,13 @@ fn emit_subdag(
                     if let Some(m) = marks.get_mut(idx) {
                         *m = VisitMark::Visited;
                     }
-                    let assigned = proof_dag.initial_con_count().saturating_add(
-                        u64::try_from(postorder.len())
-                            .map_err(|_| cert::ViprError::CapacityOverflow)?,
-                    );
+                    let assigned = proof_dag
+                        .initial_con_count()
+                        .checked_add(
+                            u64::try_from(postorder.len())
+                                .map_err(|_| cert::ViprError::CapacityOverflow)?,
+                        )
+                        .ok_or(cert::ViprError::CapacityOverflow)?;
                     if let Some(slot) = line_of.get_mut(idx) {
                         *slot = Some(assigned);
                     }

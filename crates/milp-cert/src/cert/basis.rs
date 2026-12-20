@@ -1,8 +1,10 @@
 //! Immutable problem-level VIPR axioms, step identifiers, active bound tables, and proof sinks.
 
+use std::collections::BTreeMap;
+
 use num_bigint::BigInt;
 use num_rational::BigRational;
-use num_traits::One as _;
+use num_traits::{One as _, Signed as _};
 
 use milp_core::domain;
 use milp_core::problem::constraint;
@@ -343,6 +345,27 @@ pub(crate) struct ProblemAxioms {
     pub row_lower: Vec<Option<(ProofStepId, BigRational)>>,
     pub row_upper: Vec<Option<(ProofStepId, BigRational)>>,
     pub row_eq: Vec<Option<(ProofStepId, BigRational)>>,
+    pub axiom_lines: BTreeMap<ProofStepId, u64>,
+}
+
+impl ProblemAxioms {
+    pub(crate) fn new(
+        col_lower: Vec<Option<ActiveBound>>,
+        col_upper: Vec<Option<ActiveBound>>,
+        row_lower: Vec<Option<(ProofStepId, BigRational)>>,
+        row_upper: Vec<Option<(ProofStepId, BigRational)>>,
+        row_eq: Vec<Option<(ProofStepId, BigRational)>>,
+        nodes: &[ProofNode],
+    ) -> Self {
+        Self {
+            col_lower,
+            col_upper,
+            row_lower,
+            row_upper,
+            row_eq,
+            axiom_lines: ProblemBasis::axiom_lines_from_nodes(nodes),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -363,6 +386,28 @@ pub struct ProblemBasis {
 }
 
 impl ProblemBasis {
+    pub(crate) fn from_parts(
+        vipr_problem: format_vipr::writer::Problem,
+        initial_con_count: u64,
+        axioms: ProblemAxioms,
+        terms: Vec<(usize, BigRational)>,
+        offset: i128,
+        grid: Option<i128>,
+    ) -> Self {
+        Self {
+            header: ProblemHeader {
+                vipr_problem,
+                initial_con_count,
+            },
+            axioms,
+            objective: ObjectiveBasis {
+                terms,
+                offset: BigRational::from_integer(BigInt::from(offset)),
+                grid,
+            },
+        }
+    }
+
     /// Returns the VIPR problem header.
     #[must_use]
     pub const fn vipr_problem(&self) -> &format_vipr::writer::Problem {
@@ -393,13 +438,44 @@ impl ProblemBasis {
         &self.objective.terms
     }
 
+    /// Builds the `ProofStepId -> CON line_index` lookup table from [`ProofNodeKind::Axiom`] nodes.
+    pub(crate) fn axiom_lines_from_nodes(nodes: &[ProofNode]) -> BTreeMap<ProofStepId, u64> {
+        let mut map = BTreeMap::new();
+        for node in nodes {
+            if let ProofNodeKind::Axiom { line_index } = node.kind {
+                map.insert(node.id, line_index);
+            }
+        }
+        map
+    }
+
+    /// Resolves `step` via its recorded [`ProofNodeKind::Axiom`] `line_index` rather than
+    /// assuming `step.index() == line_index`.
+    pub(crate) fn axiom_constraint(
+        &self,
+        step: ProofStepId,
+    ) -> Result<&format_vipr::writer::Constraint, cert::ViprError> {
+        let line_idx = self
+            .axioms
+            .axiom_lines
+            .get(&step)
+            .copied()
+            .ok_or(cert::ViprError::UnknownReference)?;
+        let idx = usize::try_from(line_idx).map_err(|_| cert::ViprError::CapacityOverflow)?;
+        self.header
+            .vipr_problem
+            .constraints()
+            .get(idx)
+            .ok_or(cert::ViprError::UnknownReference)
+    }
+
     /// Selects the axiom `(step, rhs)` matching `mult`'s sign for constraint slot `c_slot`.
     pub fn pick_row_axiom(
         &self,
         c_slot: usize,
         mult: &BigRational,
     ) -> Result<(ProofStepId, &BigRational), cert::ViprError> {
-        if mult > &BigRational::from_integer(BigInt::from(0)) {
+        if mult.is_positive() {
             if let Some(Some((step, rhs))) = self.axioms.row_lower.get(c_slot) {
                 return Ok((*step, rhs));
             }

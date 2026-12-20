@@ -24,6 +24,9 @@ pub mod leaf;
 pub mod remap;
 pub mod stitch;
 
+#[cfg(test)]
+mod tests;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -35,14 +38,6 @@ use milp_core::space::node as space_node;
 use milp_core::{domain, scale};
 use milp_exact::number;
 use milp_model::policy;
-
-/// Summary configuration binding certification behavior to a [`policy::CertPolicy`].
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct CertContext {
-    /// Active certification policy.
-    pub policy: policy::CertPolicy,
-}
 
 /// Canonical root [`space_node::NodeId`] (`epoch = 0, sequence = 0`) anchored at the top of
 /// certified proof trees.
@@ -80,6 +75,9 @@ pub enum ViprError {
     /// Proof DAG contained a dependency cycle.
     #[error("VIPR proof DAG contained a cycle")]
     CyclicProofDag,
+    /// Fragment stitching or tree recording encountered conflicting ownership or duplicate state.
+    #[error("VIPR proof tree merge conflict: {0}")]
+    ConflictingTreeUpdate(&'static str),
     /// Required exact bound axiom was missing for a column with nonzero dual residual.
     #[error("missing exact bound axiom on column {col} for VIPR dual combination")]
     MissingBoundAxiom {
@@ -104,17 +102,6 @@ pub enum ViprError {
     /// LP lowering or simplex solve error occurred while proving a leaf.
     #[error("LP verification error: {0}")]
     Lp(String),
-}
-
-/// Policy controlling whether an active gridded `CutoffRef` premise may be combined at a leaf.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum CutoffUsage {
-    /// May combine the leaf's dual bound with an active gridded cutoff assumption.
-    #[default]
-    Allowed,
-    /// Must derive an assumption-free dual bound or Farkas proof without using a cutoff premise.
-    Disabled,
 }
 
 /// Whether an emitted VIPR document carries a proved infeasibility or finite lower bound claim.
@@ -182,6 +169,8 @@ pub struct ViprRecorder {
     problem_col_count: usize,
     tree_nodes: BTreeMap<space_node::NodeId, BranchRecord>,
     proof_cap: u64,
+    live_bytes: u64,
+    accounted_dag_len: usize,
 }
 
 impl ViprRecorder {
@@ -200,24 +189,36 @@ impl ViprRecorder {
         };
         let proof_dag = dag::ProofDag::from_problem(problem, active_level)?;
         let initial_bounds = basis::NodeActiveBounds::from_dag(&proof_dag);
+        let root_rec = BranchRecord {
+            parent: None,
+            asm_step: None,
+            children: None,
+            leaf_claim: None,
+            active_bounds: initial_bounds,
+        };
+        let mut live_bytes = estimate_branch_record_bytes(&root_rec);
+        let accounted_dag_len = proof_dag.nodes().len();
+        for node in proof_dag.nodes() {
+            live_bytes = live_bytes.saturating_add(estimate_proof_node_bytes(node));
+        }
         let mut tree_nodes = BTreeMap::new();
-        tree_nodes.insert(
-            root_node_id(),
-            BranchRecord {
-                parent: None,
-                asm_step: None,
-                children: None,
-                leaf_claim: None,
-                active_bounds: initial_bounds,
-            },
-        );
+        tree_nodes.insert(root_node_id(), root_rec);
 
         Ok(Self {
             dag: proof_dag,
             problem_col_count: problem.columns().len(),
             tree_nodes,
             proof_cap: effective_cap,
+            live_bytes,
+            accounted_dag_len,
         })
+    }
+
+    /// Returns the live deterministic logical byte estimate accumulated across tree nodes and
+    /// proof steps recorded so far.
+    #[must_use]
+    pub const fn live_bytes(&self) -> u64 {
+        self.live_bytes
     }
 
     /// Borrows the underlying immutable [`dag::ProofDag`].
@@ -249,10 +250,14 @@ impl ViprRecorder {
         up_id: space_node::NodeId,
     ) -> Result<(), ViprError> {
         if down_id == up_id || down_id == parent_id || up_id == parent_id {
-            return Err(ViprError::UnknownReference);
+            return Err(ViprError::ConflictingTreeUpdate(
+                "branch children must be distinct from each other and parent",
+            ));
         }
         if self.tree_nodes.contains_key(&down_id) || self.tree_nodes.contains_key(&up_id) {
-            return Err(ViprError::UnknownReference);
+            return Err(ViprError::ConflictingTreeUpdate(
+                "branch child node already exists",
+            ));
         }
         let parent_bounds = {
             let parent_rec = self
@@ -260,7 +265,9 @@ impl ViprRecorder {
                 .get(&parent_id)
                 .ok_or(ViprError::UnknownReference)?;
             if parent_rec.children.is_some() || parent_rec.leaf_claim.is_some() {
-                return Err(ViprError::UnknownReference);
+                return Err(ViprError::ConflictingTreeUpdate(
+                    "parent node already has branch children or a leaf claim",
+                ));
             }
             parent_rec.active_bounds.clone()
         };
@@ -282,26 +289,27 @@ impl ViprRecorder {
             parent_rec.children =
                 Some([(down_id, domain::Side::Upper), (up_id, domain::Side::Lower)]);
         }
-        self.tree_nodes.insert(
-            down_id,
-            BranchRecord {
-                parent: Some(parent_id),
-                asm_step: Some(down_asm),
-                children: None,
-                leaf_claim: None,
-                active_bounds: down_bounds,
-            },
-        );
-        self.tree_nodes.insert(
-            up_id,
-            BranchRecord {
-                parent: Some(parent_id),
-                asm_step: Some(up_asm),
-                children: None,
-                leaf_claim: None,
-                active_bounds: up_bounds,
-            },
-        );
+        let down_rec = BranchRecord {
+            parent: Some(parent_id),
+            asm_step: Some(down_asm),
+            children: None,
+            leaf_claim: None,
+            active_bounds: down_bounds,
+        };
+        let up_rec = BranchRecord {
+            parent: Some(parent_id),
+            asm_step: Some(up_asm),
+            children: None,
+            leaf_claim: None,
+            active_bounds: up_bounds,
+        };
+        self.live_bytes = self
+            .live_bytes
+            .saturating_add(estimate_branch_record_bytes(&down_rec))
+            .saturating_add(estimate_branch_record_bytes(&up_rec));
+        self.tree_nodes.insert(down_id, down_rec);
+        self.tree_nodes.insert(up_id, up_rec);
+        self.account_and_check_cap()?;
 
         Ok(())
     }
@@ -317,9 +325,12 @@ impl ViprRecorder {
             .get_mut(&node_id)
             .ok_or(ViprError::UnknownReference)?;
         if rec.children.is_some() || rec.leaf_claim.is_some() {
-            return Err(ViprError::UnknownReference);
+            return Err(ViprError::ConflictingTreeUpdate(
+                "node already has branch children or a leaf claim",
+            ));
         }
         rec.leaf_claim = Some(claim);
+        self.account_and_check_cap()?;
 
         Ok(())
     }
@@ -347,7 +358,9 @@ impl ViprRecorder {
         &mut self,
         incumbent_with_offset: &number::Rational,
     ) -> Result<Option<(basis::ProofStepId, BigRational)>, ViprError> {
-        self.dag.assume_gridded_cutoff(incumbent_with_offset)
+        let out = self.dag.assume_gridded_cutoff(incumbent_with_offset)?;
+        self.account_and_check_cap()?;
+        Ok(out)
     }
 
     /// Builds an immutable [`stitch::ViprEpochSnapshot`] providing `task_nodes` with their active
@@ -382,7 +395,10 @@ impl ViprRecorder {
         &mut self,
         fragments: Vec<stitch::WorkerProofFragment>,
     ) -> Result<(), ViprError> {
-        remap::stitch_epoch_fragments(&mut self.dag, &mut self.tree_nodes, fragments)
+        let new_node_bytes =
+            remap::stitch_epoch_fragments(&mut self.dag, &mut self.tree_nodes, fragments)?;
+        self.live_bytes = self.live_bytes.saturating_add(new_node_bytes);
+        self.account_and_check_cap()
     }
 
     /// Collapses the search tree iteratively up to root, discharges active gridded cutoff
@@ -393,6 +409,7 @@ impl ViprRecorder {
         incumbent_active_value: Option<&number::Rational>,
         fallback_root_claim: Option<&basis::ProvedClaim>,
     ) -> Result<EmittedProof, ViprError> {
+        self.account_and_check_cap()?;
         let root_claim = self.collapse_tree_iteratively(root_node_id())?;
         let discharged = match root_claim {
             Some(claim) => {
@@ -402,6 +419,7 @@ impl ViprRecorder {
             }
             None => fallback_root_claim.cloned(),
         };
+        self.account_and_check_cap()?;
         let claim_state = if discharged.is_some() {
             ProofClaimState::Proven
         } else {
@@ -493,6 +511,7 @@ impl ViprRecorder {
                         }
                         _ => None,
                     };
+                    self.account_and_check_cap()?;
                     proved.insert(nid, combined);
                 }
             }
@@ -500,4 +519,52 @@ impl ViprRecorder {
 
         Ok(proved.remove(&root).flatten())
     }
+
+    fn account_and_check_cap(&mut self) -> Result<(), ViprError> {
+        let nodes = self.dag.nodes();
+        if let Some(new_nodes) = nodes.get(self.accounted_dag_len..) {
+            for node in new_nodes {
+                self.live_bytes = self
+                    .live_bytes
+                    .saturating_add(estimate_proof_node_bytes(node));
+            }
+            self.accounted_dag_len = nodes.len();
+        }
+        if self.live_bytes > self.proof_cap {
+            return Err(ViprError::ProofCapExceeded {
+                cap: self.proof_cap,
+            });
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn estimate_branch_record_bytes(rec: &BranchRecord) -> u64 {
+    let lower_len = u64::try_from(rec.active_bounds.lower.len()).unwrap_or(0);
+    let upper_len = u64::try_from(rec.active_bounds.upper.len()).unwrap_or(0);
+    64u64.saturating_add(lower_len.saturating_add(upper_len).saturating_mul(32))
+}
+
+fn estimate_constraint_bytes(spec: &basis::ViprConstraintSpec) -> u64 {
+    let terms_len = spec
+        .terms
+        .as_ref()
+        .map_or(0, |terms| u64::try_from(terms.len()).unwrap_or(0));
+    24u64.saturating_add(terms_len.saturating_mul(24))
+}
+
+fn estimate_proof_node_bytes(node: &basis::ProofNode) -> u64 {
+    let payload = match &node.kind {
+        basis::ProofNodeKind::Axiom { .. } => 16,
+        basis::ProofNodeKind::Assumption { constraint } => estimate_constraint_bytes(constraint),
+        basis::ProofNodeKind::Linear { constraint, terms }
+        | basis::ProofNodeKind::Rounded { constraint, terms } => {
+            let t_len = u64::try_from(terms.len()).unwrap_or(0);
+            estimate_constraint_bytes(constraint).saturating_add(t_len.saturating_mul(32))
+        }
+        basis::ProofNodeKind::Unsplit { constraint, .. } => {
+            estimate_constraint_bytes(constraint).saturating_add(32)
+        }
+    };
+    32u64.saturating_add(payload)
 }

@@ -60,11 +60,7 @@ pub(crate) fn derive_linear_or_rounded_cut<S: basis::ProofSink, B: basis::BoundT
                     domain::Side::Lower => -raw_mult,
                 };
                 let (step, axiom_rhs) = basis.pick_row_axiom_for_side(constraint.slot(), side)?;
-                let con = basis
-                    .vipr_problem()
-                    .constraints()
-                    .get(step.index())
-                    .ok_or(cert::ViprError::UnknownReference)?;
+                let con = basis.axiom_constraint(step)?;
                 let Some(terms) = con.terms() else {
                     return Err(cert::ViprError::UnknownReference);
                 };
@@ -197,7 +193,10 @@ pub(crate) fn derive_split_cut<S: basis::ProofSink, B: basis::BoundTable<S::Ref>
     }
 
     let floor_rat = BigRational::from_integer(BigInt::from(floor));
-    let ceil_rat = BigRational::from_integer(BigInt::from(floor.saturating_add(1)));
+    let ceil_val = floor
+        .checked_add(1)
+        .ok_or(cert::ViprError::CapacityOverflow)?;
+    let ceil_rat = BigRational::from_integer(BigInt::from(ceil_val));
 
     let arm0_asm = sink.push_assumption(basis::ViprConstraintSpec::new(
         basis::ViprSense::AtMost,
@@ -379,12 +378,7 @@ impl<R: Clone> CutCombinationAcc<R> {
         signed_mult: BigRational,
     ) -> Result<(), cert::ViprError> {
         let (step, axiom_rhs) = basis.pick_row_axiom_for_side(cid.slot(), side)?;
-        let line_idx = step.index();
-        let con = basis
-            .vipr_problem()
-            .constraints()
-            .get(line_idx)
-            .ok_or(cert::ViprError::UnknownReference)?;
+        let con = basis.axiom_constraint(step)?;
         let Some(terms) = con.terms() else {
             return Err(cert::ViprError::UnknownReference);
         };
@@ -429,8 +423,6 @@ impl<R: Clone> CutCombinationAcc<R> {
                         global.value.clone(),
                         BoundRefKind::Global(global.step),
                     )
-                } else if let Some((b_ref, b_val)) = active.upper_bound(col_slot) {
-                    (pos_weight, b_val.clone(), BoundRefKind::Table(b_ref))
                 } else {
                     return Err(cert::ViprError::MissingBoundAxiom { col: col_slot });
                 }
@@ -449,8 +441,6 @@ impl<R: Clone> CutCombinationAcc<R> {
                     && global.value == wanted
                 {
                     (neg, global.value.clone(), BoundRefKind::Global(global.step))
-                } else if let Some((b_ref, b_val)) = active.lower_bound(col_slot) {
-                    (neg, b_val.clone(), BoundRefKind::Table(b_ref))
                 } else {
                     return Err(cert::ViprError::MissingBoundAxiom { col: col_slot });
                 }

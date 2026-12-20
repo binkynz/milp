@@ -419,24 +419,22 @@ impl ProofDag {
                 })
         });
 
-        let basis = Arc::new(basis::ProblemBasis {
-            header: basis::ProblemHeader {
-                vipr_problem,
-                initial_con_count,
-            },
-            axioms: basis::ProblemAxioms {
-                col_lower: col_lower_axioms,
-                col_upper: col_upper_axioms,
-                row_lower: row_lower_axioms,
-                row_upper: row_upper_axioms,
-                row_eq: row_eq_axioms,
-            },
-            objective: basis::ObjectiveBasis {
-                terms: obj_terms,
-                offset: BigRational::from_integer(BigInt::from(lvl.offset())),
-                grid: obj_grid,
-            },
-        });
+        let axioms = basis::ProblemAxioms::new(
+            col_lower_axioms,
+            col_upper_axioms,
+            row_lower_axioms,
+            row_upper_axioms,
+            row_eq_axioms,
+            &nodes,
+        );
+        let basis = Arc::new(basis::ProblemBasis::from_parts(
+            vipr_problem,
+            initial_con_count,
+            axioms,
+            obj_terms,
+            lvl.offset(),
+            obj_grid,
+        ));
 
         Ok(Self {
             nodes,
