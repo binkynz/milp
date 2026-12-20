@@ -1,10 +1,7 @@
 //! Free- and fixed-format MPS line parser.
 
 use std::fs;
-use std::io::Read as _;
 use std::path::Path;
-
-use flate2::read::GzDecoder;
 
 use milp_core::raw as core_raw;
 use milp_exact::decimal;
@@ -31,11 +28,8 @@ pub(in crate::mps) fn read(path: &Path) -> Result<mps::Mps, mps::Error> {
     };
     let bytes = fs::read(path).map_err(io)?;
     let text = if path.extension().is_some_and(|ext| ext == "gz") {
-        let mut out = String::new();
-        GzDecoder::new(bytes.as_slice())
-            .read_to_string(&mut out)
-            .map_err(io)?;
-        out
+        let raw = crate::decode_gzip(&bytes).map_err(io)?;
+        String::from_utf8(raw).map_err(|_| mps::Error::Encoding)?
     } else {
         String::from_utf8(bytes).map_err(|_| mps::Error::Encoding)?
     };
@@ -326,23 +320,12 @@ impl<'a> Parser<'a> {
             Format::Fixed => {
                 lexer::fixed_column(number, line, &self.names.rows, &mut self.cursor.entries_buf)?
             }
-            Format::Free => match self.free_column(number, tokens) {
-                Ok(card) => card,
-                Err(error) if Parser::should_try_fixed(&error) => {
-                    if let Ok(card) = lexer::fixed_column(
-                        number,
-                        line,
-                        &self.names.rows,
-                        &mut self.cursor.entries_buf,
-                    ) {
-                        self.cursor.format = Format::Fixed;
-                        card
-                    } else {
-                        return Err(error);
-                    }
-                }
-                Err(error) => return Err(error),
-            },
+            Format::Free => {
+                let free = self.free_column(number, tokens);
+                self.try_fixed_fallback(free, |rows, _, buf| {
+                    lexer::fixed_column(number, line, rows, buf)
+                })?
+            }
         };
 
         match card {
@@ -426,25 +409,12 @@ impl<'a> Parser<'a> {
             Format::Fixed => {
                 lexer::fixed_entries(number, line, &self.names.rows, &mut self.cursor.entries_buf)
             }
-            Format::Free => match self.entries(number, tokens) {
-                Ok(()) => Ok(()),
-                Err(error) if Parser::should_try_fixed(&error) => {
-                    if lexer::fixed_entries(
-                        number,
-                        line,
-                        &self.names.rows,
-                        &mut self.cursor.entries_buf,
-                    )
-                    .is_ok()
-                    {
-                        self.cursor.format = Format::Fixed;
-                        Ok(())
-                    } else {
-                        Err(error)
-                    }
-                }
-                Err(error) => Err(error),
-            },
+            Format::Free => {
+                let free = self.entries(number, tokens);
+                self.try_fixed_fallback(free, |rows, _, buf| {
+                    lexer::fixed_entries(number, line, rows, buf)
+                })
+            }
         }
     }
 
@@ -492,18 +462,10 @@ impl<'a> Parser<'a> {
     ) -> Result<(), mps::Error> {
         let bound = match self.cursor.format {
             Format::Fixed => lexer::fixed_bound(number, line, &self.names.columns)?,
-            Format::Free => match self.free_bound(number, tokens) {
-                Ok(bound) => bound,
-                Err(error) if Parser::should_try_fixed(&error) => {
-                    if let Ok(bound) = lexer::fixed_bound(number, line, &self.names.columns) {
-                        self.cursor.format = Format::Fixed;
-                        bound
-                    } else {
-                        return Err(error);
-                    }
-                }
-                Err(error) => return Err(error),
-            },
+            Format::Free => {
+                let free = self.free_bound(number, tokens);
+                self.try_fixed_fallback(free, |_, cols, _| lexer::fixed_bound(number, line, cols))?
+            }
         };
 
         self.doc.sections.push_bound(bound);
@@ -573,12 +535,20 @@ impl<'a> Parser<'a> {
     fn try_fixed_fallback<T>(
         &mut self,
         free_res: Result<T, mps::Error>,
-        parse_fixed: impl FnOnce(&lexer::NameMap<'a>, &lexer::NameMap<'a>) -> Result<T, mps::Error>,
+        parse_fixed: impl FnOnce(
+            &lexer::NameMap<'a>,
+            &lexer::NameMap<'a>,
+            &mut Vec<mps::Entry>,
+        ) -> Result<T, mps::Error>,
     ) -> Result<T, mps::Error> {
         match free_res {
             Ok(val) => Ok(val),
             Err(error) if Parser::should_try_fixed(&error) => {
-                if let Ok(val) = parse_fixed(&self.names.rows, &self.names.columns) {
+                if let Ok(val) = parse_fixed(
+                    &self.names.rows,
+                    &self.names.columns,
+                    &mut self.cursor.entries_buf,
+                ) {
                     self.cursor.format = Format::Fixed;
                     Ok(val)
                 } else {
@@ -602,7 +572,7 @@ impl<'a> Parser<'a> {
             Format::Free => {
                 let free =
                     lexer::free_indicator(number, tokens, &self.names.rows, &self.names.columns);
-                self.try_fixed_fallback(free, |r, c| lexer::fixed_indicator(number, line, r, c))?
+                self.try_fixed_fallback(free, |r, c, _| lexer::fixed_indicator(number, line, r, c))?
             }
         };
 
@@ -621,7 +591,7 @@ impl<'a> Parser<'a> {
             Format::Free => {
                 let has_sos = self.cursor.active_sos.is_some();
                 let free = lexer::free_sos(number, line, tokens, has_sos, &self.names.columns);
-                self.try_fixed_fallback(free, |_, c| lexer::fixed_sos_resolved(number, line, c))?
+                self.try_fixed_fallback(free, |_, c, _| lexer::fixed_sos_resolved(number, line, c))?
             }
         };
 

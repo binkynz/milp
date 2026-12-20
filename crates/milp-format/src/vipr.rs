@@ -6,6 +6,8 @@
 //! 2017, LNCS 10328, pp. 148-160.
 
 pub mod checker;
+mod lines;
+mod tokens;
 pub mod writer;
 
 use std::fmt::Write as _;

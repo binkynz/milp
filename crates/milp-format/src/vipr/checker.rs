@@ -13,11 +13,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use num_bigint::BigInt;
 use num_rational::BigRational;
 use num_traits::{Signed as _, Zero as _};
 
 use milp_exact::number;
+
+pub use super::tokens::Tokens;
 
 /// Outcome of verifying a VIPR certificate text.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -84,6 +85,8 @@ impl ParsedProblem {
     }
 }
 
+const MAX_PREALLOC: usize = 65_536;
+
 /// Independent line-by-line exact verifier for VIPR 1.0/1.1 proof text.
 #[derive(Clone, Copy, Debug)]
 pub struct Checker<'t> {
@@ -119,12 +122,22 @@ impl<'t> Checker<'t> {
         }
         words.expect("VAR")?;
         let var_count = words.index()?;
-        let mut variables = Vec::with_capacity(var_count);
+        if var_count > words.remaining() {
+            return Err(format!(
+                "variable count {var_count} exceeds remaining tokens"
+            ));
+        }
+        let mut variables = Vec::with_capacity(var_count.min(MAX_PREALLOC));
         for _ in 0..var_count {
             variables.push(words.word()?.to_owned());
         }
         words.expect("INT")?;
         let count = words.index()?;
+        if count > words.remaining() {
+            return Err(format!(
+                "integer variable count {count} exceeds remaining tokens"
+            ));
+        }
         let mut integer = BTreeSet::new();
         for _ in 0..count {
             integer.insert(Checker::variable(words, var_count)?);
@@ -143,7 +156,12 @@ impl<'t> Checker<'t> {
         words.expect("CON")?;
         let con_count = words.index()?;
         words.index()?;
-        let mut constraints = Vec::with_capacity(con_count);
+        if con_count > words.remaining() {
+            return Err(format!(
+                "constraint count {con_count} exceeds remaining tokens"
+            ));
+        }
+        let mut constraints = Vec::with_capacity(con_count.min(MAX_PREALLOC));
         for _ in 0..con_count {
             constraints.push(Checker::constraint(words, var_count, &objective)?);
         }
@@ -410,7 +428,12 @@ impl<'t> Checker<'t> {
             "asm" => ParsedReason::Asm,
             word @ ("lin" | "rnd") => {
                 let count = words.index()?;
-                let mut listed = Vec::with_capacity(count);
+                if count > words.remaining() / 2 {
+                    return Err(format!(
+                        "{word} entry count {count} exceeds remaining tokens"
+                    ));
+                }
+                let mut listed = Vec::with_capacity(count.min(MAX_PREALLOC));
                 for _ in 0..count {
                     listed.push((words.index()?, words.value()?));
                 }
@@ -602,97 +625,4 @@ pub enum ParsedReason {
         /// `(derived, assumption)` for the second branch.
         second: (usize, usize),
     },
-}
-
-/// Whitespace tokenizer for VIPR 1.0/1.1 text skipping leading `%` comment lines.
-#[derive(Clone, Debug)]
-pub struct Tokens<'t> {
-    words: Vec<&'t str>,
-    at: usize,
-}
-
-impl<'t> Tokens<'t> {
-    /// Tokenizes VIPR `text`, skipping any leading `%` comment lines.
-    pub fn new(text: &'t str) -> Tokens<'t> {
-        let words = text
-            .lines()
-            .skip_while(|line| line.trim_start().starts_with('%'))
-            .flat_map(str::split_whitespace)
-            .collect();
-        Tokens { words, at: 0 }
-    }
-
-    /// Consumes and returns the next whitespace-delimited token.
-    pub fn word(&mut self) -> Result<&'t str, String> {
-        let word = self
-            .words
-            .get(self.at)
-            .copied()
-            .ok_or_else(|| "the text ends early".to_owned())?;
-        self.at += 1;
-        Ok(word)
-    }
-
-    /// Consumes the next token and checks that it equals `expected`.
-    pub fn expect(&mut self, expected: &str) -> Result<(), String> {
-        let word = self.word()?;
-        match word == expected {
-            true => Ok(()),
-            false => Err(format!("{expected} expected, {word} read")),
-        }
-    }
-
-    /// Parses the next token as a non-negative `usize` index.
-    pub fn index(&mut self) -> Result<usize, String> {
-        let word = self.word()?;
-        word.parse()
-            .map_err(|_| format!("an index expected, {word} read"))
-    }
-
-    /// Parses the next token as a signed `i64` index (`-1` permitted).
-    pub fn signed(&mut self) -> Result<i64, String> {
-        let word = self.word()?;
-        word.parse()
-            .map_err(|_| format!("an index expected, {word} read"))
-    }
-
-    /// Parses the next token as an exact rational (`p/q`, decimal, or integer).
-    pub fn value(&mut self) -> Result<BigRational, String> {
-        let word = self.word()?;
-        Tokens::rational(word).ok_or_else(|| format!("a value expected, {word} read"))
-    }
-
-    /// Parses the next token as a rational endpoint or `None` for `inf`/`-inf`/`+inf`.
-    pub fn end(&mut self) -> Result<Option<BigRational>, String> {
-        let word = self.word()?;
-        match word {
-            "inf" | "-inf" | "+inf" => Ok(None),
-            _ => Tokens::rational(word)
-                .map(Some)
-                .ok_or_else(|| format!("a value expected, {word} read")),
-        }
-    }
-
-    /// Peeks at the next token without consuming it.
-    pub fn peek(&self) -> Option<&'t str> {
-        self.words.get(self.at).copied()
-    }
-
-    fn rational(word: &str) -> Option<BigRational> {
-        if let Some((numerator, denominator)) = word.split_once('/') {
-            let numerator: BigInt = numerator.parse().ok()?;
-            let denominator: BigInt = denominator.parse().ok()?;
-            if denominator == BigInt::from(0) {
-                return None;
-            }
-            return Some(BigRational::new(numerator, denominator));
-        }
-        let (whole, fraction) = word.split_once('.').unwrap_or((word, ""));
-        let negative = whole.starts_with('-');
-        let digits = format!("{}{fraction}", whole.trim_start_matches(['-', '+']));
-        let magnitude: BigInt = digits.parse().ok()?;
-        let scale = BigInt::from(10).pow(u32::try_from(fraction.len()).ok()?);
-        let value = BigRational::new(magnitude, scale);
-        Some(if negative { -value } else { value })
-    }
 }

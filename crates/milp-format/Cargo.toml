@@ -17,11 +17,12 @@ all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
-default = []
+default = ["mps"]
+mps = ["dep:flate2"]
 vipr = ["dep:sha2"]
 
 [dependencies]
-flate2.workspace = true
+flate2 = { workspace = true, optional = true }
 milp-core = { workspace = true, features = ["bigint"] }
 milp-exact = { workspace = true, features = ["bigint"] }
 num-bigint.workspace = true
@@ -36,9 +37,34 @@ milp-testkit = { path = "../milp-testkit" }
 proptest.workspace = true
 
 [[example]]
+name = "mps_round_trip"
+path = "examples/mps_round_trip.rs"
+required-features = ["mps"]
+
+[[example]]
 name = "vipr_verify"
 path = "examples/vipr_verify.rs"
 required-features = ["vipr"]
+
+[[test]]
+name = "adversarial"
+path = "tests/adversarial.rs"
+required-features = ["mps"]
+
+[[test]]
+name = "mps"
+path = "tests/mps/main.rs"
+required-features = ["mps"]
+
+[[test]]
+name = "mps_problem"
+path = "tests/mps_problem.rs"
+required-features = ["mps"]
+
+[[test]]
+name = "mps_raw"
+path = "tests/mps_raw.rs"
+required-features = ["mps"]
 
 [lints]
 workspace = true

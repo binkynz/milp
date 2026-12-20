@@ -5,39 +5,14 @@ use milp_exact::decimal;
 
 use crate::mps;
 
-struct SplitMix64(u64);
-
-impl SplitMix64 {
-    fn new(seed: mps::PermuteSeed) -> SplitMix64 {
-        let state = seed
-            .instance_hash()
-            .wrapping_add(u64::from(seed.perm_idx()).wrapping_mul(0x9e37_79b9_7f4a_7c15))
-            ^ 0xbf58_476d_1ce4_e5b9;
-
-        SplitMix64(state)
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-
-        z ^ (z >> 31)
-    }
-
-    fn shuffle(&mut self, values: &mut [usize]) {
-        for i in (1..values.len()).rev() {
-            let bound = u64::try_from(i.saturating_add(1)).unwrap_or(u64::MAX);
-            let j = usize::try_from(self.next_u64() % bound).unwrap_or(0);
-            values.swap(i, j);
-        }
-    }
-}
-
 pub(in crate::mps) fn apply(model: &mps::Mps, seed: mps::PermuteSeed) -> mps::Mps {
-    let mut rng = SplitMix64::new(seed);
-    permute_with(model, &mut |slice| rng.shuffle(slice), false)
+    let mut rng = clock::DeterministicRng::new(
+        seed.instance_hash(),
+        seed.perm_idx(),
+        0,
+        clock::WorkerId::MAIN,
+    );
+    permute_with(model, &mut |slice| shuffle(&mut rng, slice), false)
 }
 
 pub(in crate::mps) fn apply_deterministic(model: &mps::Mps, seed: u64) -> mps::Mps {
