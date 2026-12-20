@@ -2,8 +2,7 @@
 //! scaled cutting-plane appends, basis snapshots, and verification boundaries.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, atomic::AtomicBool};
 
 use thiserror::Error;
 
@@ -20,11 +19,9 @@ use crate::lp_bridge::{basis, direct, row_scale, verify};
 use crate::policy;
 
 pub use super::session_cuts::{LpTableau, LpTableauBasic, LpTableauPosition, LpTableauRowOrigin};
-pub(crate) use super::session_exact::{
-    DirectLinearSystem, FarkasRay, FarkasRowOrigin, RhsAcc, rational_from_scaled_numerator,
-};
 #[cfg(test)]
 pub(crate) use super::session_exact::{DyadicMultiplier, FarkasRayEntry};
+pub(crate) use super::session_exact::{FarkasRay, FarkasRowOrigin};
 
 /// Errors raised by incremental [`LpSession`] operations.
 #[non_exhaustive]
@@ -824,3 +821,6 @@ impl LpSession {
         self.simplex.bounds(bound::Target::Row(s_row))
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -17,12 +17,3 @@ mod session_cuts;
 mod session_exact;
 mod session_warm;
 pub mod verify;
-
-#[cfg(test)]
-mod completion_tests;
-#[cfg(test)]
-mod session_exact_tests;
-#[cfg(test)]
-mod session_tests;
-#[cfg(test)]
-mod session_warm_tests;

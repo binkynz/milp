@@ -25,6 +25,7 @@ vipr = ["dep:milp-format"]
 milp-core = { workspace = true, features = ["bigint"] }
 milp-exact = { workspace = true, features = ["bigint"] }
 milp-format = { workspace = true, features = ["vipr"], optional = true }
+milp-lp.workspace = true
 milp-simplex.workspace = true
 num-bigint.workspace = true
 num-rational.workspace = true

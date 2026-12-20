@@ -1,20 +1,21 @@
 //! Exact rational basis vertex reconstruction, exact dual polishing, Farkas ray extraction,
 //! and direct sparse linear system helpers for [`session::LpSession`].
 
-use std::collections::BTreeMap;
 use std::sync::atomic::AtomicBool;
 
 use num_bigint::BigInt;
-use num_rational::BigRational;
 use num_traits::{One as _, Zero as _};
 
 use milp_core::{clock, domain, problem};
-use milp_exact::{dixon, linear, number};
+use milp_exact::{linear, number};
+pub(crate) use milp_lp::dyadic::DyadicMultiplier;
+use milp_lp::reconstruct as lp_reconstruct;
+use milp_lp::verify as lp_verify;
 use milp_simplex::session::snapshot as simplex_snapshot;
 use milp_simplex::{bound, cert};
 
 use crate::kernel::model;
-use crate::lp_bridge::{session, verify};
+use crate::lp_bridge::session;
 use crate::policy;
 
 /// Origin of a live simplex row: a base linear row, a cardinality row, or an active dynamic cut.
@@ -37,31 +38,6 @@ pub(crate) enum FarkasRowOrigin {
         terms: Vec<(problem::column::Id, i64)>,
         range: domain::Range,
     },
-}
-
-/// Compact dyadic Farkas row multiplier `numerator * 2^-exponent` in MIP model units.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct DyadicMultiplier {
-    pub(crate) numerator: i64,
-    pub(crate) exponent: i16,
-}
-
-impl DyadicMultiplier {
-    /// Converts a simplex [`bound::Multiplier`] into a normalized non-zero [`DyadicMultiplier`].
-    pub(crate) fn from_simplex(mult: bound::Multiplier) -> Option<Self> {
-        let num = mult.numerator();
-        if num == 0 || mult.exponent().unsigned_abs() > 1024 {
-            return None;
-        }
-        let tz = num.trailing_zeros();
-        let numerator = num >> tz;
-        let exp_i32 = i32::from(mult.exponent()).checked_sub(i32::try_from(tz).ok()?)?;
-        let exponent = i16::try_from(exp_i32).ok()?;
-        Some(Self {
-            numerator,
-            exponent,
-        })
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -126,7 +102,7 @@ impl session::LpSession {
         }
 
         let row_sources = self.row_sources(num_rows);
-        let mut system = DirectLinearSystem::with_capacity(basic_count);
+        let mut system = lp_reconstruct::DirectLinearSystem::with_capacity(basic_count);
         let mut tight_nnz = 0_usize;
         let mut pending_scan = u64::try_from(num_cols.saturating_add(num_rows)).unwrap_or(u64::MAX);
         let mut scratch_terms: Vec<(usize, i64)> = Vec::new();
@@ -147,7 +123,7 @@ impl session::LpSession {
             } else {
                 bounds.upper()
             };
-            let mut rhs = RhsAcc::new(i128::from(side_value));
+            let mut rhs = lp_reconstruct::RhsAcc::new(i128::from(side_value));
             scratch_terms.clear();
             let mut add_term = |slot: usize, coeff: i64| -> Option<()> {
                 if coeff == 0 {
@@ -236,7 +212,10 @@ impl session::LpSession {
                     let b_idx = basic_index.get(slot).copied().flatten()?;
                     let (expected_idx, numer) = numer_iter.next()?;
                     debug_assert_eq!(expected_idx, b_idx);
-                    values.push(rational_from_scaled_numerator(numer, &common_den)?);
+                    values.push(lp_reconstruct::rational_from_scaled_numerator(
+                        numer,
+                        &common_den,
+                    )?);
                 }
             }
         }
@@ -297,7 +276,7 @@ impl session::LpSession {
         let active_obj = self.simplex.active_objective();
         let num_cols = usize::try_from(eng_model.columns()).ok()?;
 
-        let mut km_slot_to_eng_idx: Vec<Option<u32>> = vec![None; km.num_cols()];
+        let mut km_slot_to_eng_idx: Vec<Option<usize>> = vec![None; km.num_cols()];
         let mut eng_idx_to_km_slot: Vec<Option<usize>> = vec![None; num_cols];
         for (km_slot, &sid) in self.lowered.col_map.iter().enumerate() {
             let c_u32 = sid.get();
@@ -306,7 +285,7 @@ impl session::LpSession {
                 return None;
             }
             if let Some(dst) = km_slot_to_eng_idx.get_mut(km_slot) {
-                *dst = Some(c_u32);
+                *dst = Some(c_idx);
             }
             if let Some(dst) = eng_idx_to_km_slot.get_mut(c_idx) {
                 *dst = Some(km_slot);
@@ -340,13 +319,13 @@ impl session::LpSession {
                 }
                 basic_cols.push(c_u32);
             }
-            cols.push(verify::PolishCol {
+            cols.push(lp_verify::ActiveCol {
                 lower: bounds.lower(),
                 upper: bounds.upper(),
-                free_lower: verify::SideFreedom::from_free(
+                free_lower: lp_verify::SideFreedom::from_free(
                     built_steering.lower.is_steering() && bounds.lower() == built_bounds.lower(),
                 ),
-                free_upper: verify::SideFreedom::from_free(
+                free_upper: lp_verify::SideFreedom::from_free(
                     built_steering.upper.is_steering() && bounds.upper() == built_bounds.upper(),
                 ),
             });
@@ -357,11 +336,11 @@ impl session::LpSession {
         let row_sources = self.row_sources(num_rows);
 
         struct OwnedPolishRow {
-            terms: Vec<(u32, i64)>,
+            terms: Vec<(usize, i64)>,
             box_lower: i64,
             box_upper: i64,
-            free_lower: verify::SideFreedom,
-            free_upper: verify::SideFreedom,
+            free_lower: lp_verify::SideFreedom,
+            free_upper: lp_verify::SideFreedom,
         }
 
         let mut owned_rows = Vec::with_capacity(num_rows);
@@ -383,8 +362,8 @@ impl session::LpSession {
                     terms: Vec::new(),
                     box_lower: 0,
                     box_upper: 0,
-                    free_lower: verify::SideFreedom::Free,
-                    free_upper: verify::SideFreedom::Free,
+                    free_lower: lp_verify::SideFreedom::Free,
+                    free_upper: lp_verify::SideFreedom::Free,
                 }
             } else {
                 let source = row_sources.get(r_idx).copied().flatten()?;
@@ -395,15 +374,15 @@ impl session::LpSession {
                             if t.coeff == 0 {
                                 continue;
                             }
-                            let c_u32 =
+                            let c_idx =
                                 km_slot_to_eng_idx.get(t.column.slot()).copied().flatten()?;
-                            terms.push((c_u32, t.coeff));
+                            terms.push((c_idx, t.coeff));
                         }
                     }
                     RowSource::Card(slot) => {
                         for col in km.cardinality_columns(slot) {
-                            let c_u32 = km_slot_to_eng_idx.get(col.slot()).copied().flatten()?;
-                            terms.push((c_u32, 1));
+                            let c_idx = km_slot_to_eng_idx.get(col.slot()).copied().flatten()?;
+                            terms.push((c_idx, 1));
                         }
                     }
                     RowSource::Dynamic(d_idx) => {
@@ -412,8 +391,8 @@ impl session::LpSession {
                             if coeff == 0 {
                                 continue;
                             }
-                            let c_u32 = km_slot_to_eng_idx.get(col.slot()).copied().flatten()?;
-                            terms.push((c_u32, coeff));
+                            let c_idx = km_slot_to_eng_idx.get(col.slot()).copied().flatten()?;
+                            terms.push((c_idx, coeff));
                         }
                     }
                 }
@@ -423,8 +402,8 @@ impl session::LpSession {
                     terms,
                     box_lower: bounds.lower(),
                     box_upper: bounds.upper(),
-                    free_lower: verify::SideFreedom::from_free(st.lower.is_steering()),
-                    free_upper: verify::SideFreedom::from_free(st.upper.is_steering()),
+                    free_lower: lp_verify::SideFreedom::from_free(st.lower.is_steering()),
+                    free_upper: lp_verify::SideFreedom::from_free(st.upper.is_steering()),
                 }
             };
 
@@ -449,10 +428,11 @@ impl session::LpSession {
             return None;
         }
 
-        let row_views: Vec<verify::PolishRow<'_>> = owned_rows
+        let row_views: Vec<lp_verify::RowInfo<'_>> = owned_rows
             .iter()
-            .map(|r| verify::PolishRow {
+            .map(|r| lp_verify::RowInfo {
                 terms: &r.terms,
+                range: None,
                 box_lower: r.box_lower,
                 box_upper: r.box_upper,
                 free_lower: r.free_lower,
@@ -488,11 +468,10 @@ impl session::LpSession {
                 let r_idx = usize::try_from(r_slot).ok()?;
                 let row = row_views.get(r_idx)?;
                 nb_nnz = nb_nnz.saturating_add(row.terms.len());
-                for &(c_slot, coeff) in row.terms {
+                for &(c_idx, coeff) in row.terms {
                     if coeff == 0 {
                         continue;
                     }
-                    let c_idx = usize::try_from(c_slot).ok()?;
                     let &b_slot = col_to_basic.get(c_idx)?;
                     if b_slot == u32::MAX {
                         continue;
@@ -517,43 +496,36 @@ impl session::LpSession {
                 .max(1);
             clock.record(clock::CounterFamily::Factorisation, factor_ops);
 
-            let (mut nums, mut den) = match dixon::solve_i64_scaled(k, &bt_rows, &c_b_rhs) {
-                Some((nums, den)) => {
-                    let lift_steps = (den.bits() / 60).max(1);
-                    let dixon_ops = lift_steps.saturating_mul(factor_ops);
-                    clock.record(clock::CounterFamily::CorrectionWide, dixon_ops);
-                    (nums, den)
-                }
-                None => {
-                    clock.record(clock::CounterFamily::CorrectionWide, factor_ops);
-                    if clock::CancelToken::flag_cancelled(cancel) || clock.is_frame_expired() {
-                        return None;
-                    }
-                    let polish_spent = clock.spent_sub_ticks().saturating_sub(polish_start_sub);
-                    let cw_rate =
-                        u64::from(clock.weights().rate(clock::CounterFamily::CorrectionWide))
-                            .max(1);
-                    let rem_sub = work.sub_ticks().saturating_sub(polish_spent);
-                    let step_cap = (rem_sub / cw_rate).max(1);
-                    let res = linear::solve_i64_scaled(
-                        k,
-                        &bt_rows,
-                        &c_b_rhs,
-                        linear::Limit::Steps(step_cap),
-                        cancel,
-                    )?;
-                    clock.record(
-                        clock::CounterFamily::CorrectionWide,
-                        res.markowitz_ops.max(1),
-                    );
-                    res.solution
-                }
+            if clock::CancelToken::flag_cancelled(cancel) || clock.is_frame_expired() {
+                return None;
+            }
+            let polish_spent = clock.spent_sub_ticks().saturating_sub(polish_start_sub);
+            let cw_rate =
+                u64::from(clock.weights().rate(clock::CounterFamily::CorrectionWide)).max(1);
+            let rem_sub = work.sub_ticks().saturating_sub(polish_spent);
+            let step_cap = (rem_sub / cw_rate).max(1);
+            let Some(res) = lp_reconstruct::solve_dual_basis_system(
+                k,
+                &bt_rows,
+                &c_b_rhs,
+                linear::Limit::Steps(step_cap),
+                cancel,
+            ) else {
+                clock.record(clock::CounterFamily::CorrectionWide, factor_ops);
+                return None;
             };
-            verify::normalize_positive_den(&mut nums, &mut den);
+            let (mut nums, mut den) = res.solution;
+            let lift_steps = (den.bits() / 60).max(1);
+            let work_ops = res
+                .markowitz_ops
+                .max(lift_steps.saturating_mul(factor_ops))
+                .max(1);
+            clock.record(clock::CounterFamily::CorrectionWide, work_ops);
+            lp_verify::normalize_positive_den(&mut nums, &mut den);
             (nums, den, nb_nnz)
         };
 
-        verify::normalize_positive_den(&mut y_n_nums, &mut y_den);
+        lp_verify::normalize_positive_den(&mut y_n_nums, &mut y_den);
         let verify_ops = u64::try_from(
             cols.len()
                 .saturating_add(basic_cols.len())
@@ -563,17 +535,19 @@ impl session::LpSession {
         .max(1);
         clock.record(clock::CounterFamily::CorrectionWide, verify_ops);
 
-        let eval_ctx = verify::PolishEvalContext {
+        let eval_ctx = lp_verify::EvalContext {
             cols: &cols,
             rows: &row_views,
             costs_min: &costs_min,
             offset_min: 0,
             col_statuses: &col_statuses,
             row_statuses: &row_statuses,
+            col_to_basic: &col_to_basic,
             nonbasic_rows: &nonbasic_rows,
+            need_duals: lp_verify::NeedDuals::ScaledOnly,
         };
 
-        verify::verify_duals_and_bound(&eval_ctx, &y_n_nums, &y_den)
+        lp_verify::verify_duals_and_bound(&eval_ctx, &y_n_nums, &y_den)
     }
 
     pub(super) fn build_farkas_ray(&mut self, farkas: &cert::Farkas) -> Option<FarkasRay> {
@@ -640,228 +614,5 @@ impl session::LpSession {
     }
 }
 
-/// Fast `i128`-first RHS accumulator that promotes to `BigInt` only on overflow.
-pub(crate) enum RhsAcc {
-    Narrow(i128),
-    Wide(BigInt),
-}
-
-impl RhsAcc {
-    pub(crate) fn new(initial: i128) -> Self {
-        Self::Narrow(initial)
-    }
-
-    pub(crate) fn sub_prod(&mut self, coeff: i64, val: i64) {
-        let prod = i128::from(coeff) * i128::from(val);
-        match self {
-            Self::Narrow(acc) => {
-                if let Some(next) = acc.checked_sub(prod) {
-                    *acc = next;
-                } else {
-                    *self = Self::Wide(BigInt::from(*acc) - BigInt::from(prod));
-                }
-            }
-            Self::Wide(acc) => *acc -= BigInt::from(prod),
-        }
-    }
-
-    pub(crate) fn into_bigint(self) -> BigInt {
-        match self {
-            Self::Narrow(acc) => BigInt::from(acc),
-            Self::Wide(acc) => acc,
-        }
-    }
-}
-
-/// Sparse linear system builder preferring direct `i64` rows and promoting lazily to `BigInt`
-/// only when duplicate column entries overflow `i64` or indices exceed `u32::MAX`.
-pub(crate) struct DirectLinearSystem {
-    i64_rows: Vec<Vec<(u32, i64)>>,
-    wide_rows: Option<Vec<Vec<(usize, BigInt)>>>,
-    rhs: Vec<BigInt>,
-    nnz: usize,
-}
-
-impl DirectLinearSystem {
-    pub(crate) fn with_capacity(rows: usize) -> Self {
-        Self {
-            i64_rows: Vec::with_capacity(rows),
-            wide_rows: None,
-            rhs: Vec::with_capacity(rows),
-            nnz: 0,
-        }
-    }
-
-    pub(crate) fn row_count(&self) -> usize {
-        self.rhs.len()
-    }
-
-    pub(crate) fn nnz(&self) -> usize {
-        self.nnz
-    }
-
-    pub(crate) fn push_row(&mut self, raw_terms: &[(usize, i64)], rhs_val: BigInt) {
-        self.rhs.push(rhs_val);
-        if let Some(wide) = &mut self.wide_rows {
-            let row = coalesce_wide_terms(raw_terms);
-            self.nnz = self.nnz.saturating_add(row.len());
-            wide.push(row);
-            return;
-        }
-        if let Some(row) = build_coalesced_i64_row(raw_terms) {
-            self.nnz = self.nnz.saturating_add(row.len());
-            self.i64_rows.push(row);
-        } else {
-            let mut wide: Vec<Vec<(usize, BigInt)>> = std::mem::take(&mut self.i64_rows)
-                .into_iter()
-                .map(|r| {
-                    r.into_iter()
-                        .map(|(col, val)| (usize::try_from(col).unwrap_or(0), BigInt::from(val)))
-                        .collect()
-                })
-                .collect();
-            let row = coalesce_wide_terms(raw_terms);
-            self.nnz = self.nnz.saturating_add(row.len());
-            wide.push(row);
-            self.wide_rows = Some(wide);
-        }
-    }
-
-    pub(crate) fn solve(
-        &self,
-        unknowns: usize,
-        dixon: linear::DixonPolicy,
-        limit: linear::Limit,
-        cancel: Option<&AtomicBool>,
-    ) -> Option<linear::SolveResult<dixon::ScaledSolution>> {
-        match &self.wide_rows {
-            Some(wide) => {
-                linear::solve_bigint_scaled_with(unknowns, wide, &self.rhs, dixon, limit, cancel)
-            }
-            None => linear::solve_i64_scaled_with(
-                unknowns,
-                &self.i64_rows,
-                &self.rhs,
-                dixon,
-                limit,
-                cancel,
-            ),
-        }
-    }
-
-    pub(crate) fn into_rational_equations(
-        self,
-    ) -> Vec<(BTreeMap<usize, BigRational>, BigRational)> {
-        match self.wide_rows {
-            Some(wide) => wide
-                .into_iter()
-                .zip(self.rhs)
-                .map(|(row, b)| {
-                    let map = row
-                        .into_iter()
-                        .map(|(c, v)| (c, BigRational::from_integer(v)))
-                        .collect();
-                    (map, BigRational::from_integer(b))
-                })
-                .collect(),
-            None => self
-                .i64_rows
-                .into_iter()
-                .zip(self.rhs)
-                .map(|(row, b)| {
-                    let map = row
-                        .into_iter()
-                        .filter_map(|(c, v)| {
-                            Some((
-                                usize::try_from(c).ok()?,
-                                BigRational::from_integer(BigInt::from(v)),
-                            ))
-                        })
-                        .collect();
-                    (map, BigRational::from_integer(b))
-                })
-                .collect(),
-        }
-    }
-}
-
-pub(crate) fn rational_from_scaled_numerator(
-    numer: BigInt,
-    common_den: &BigInt,
-) -> Option<number::Rational> {
-    if common_den.is_one()
-        && let Ok(val) = i128::try_from(&numer)
-    {
-        return Some(number::Rational::from(val));
-    }
-    number::Rational::from_bigint_parts(numer, common_den.clone()).ok()
-}
-
-fn build_coalesced_i64_row(raw_terms: &[(usize, i64)]) -> Option<Vec<(u32, i64)>> {
-    let mut row = Vec::with_capacity(raw_terms.len());
-    for &(col, coeff) in raw_terms {
-        if coeff == 0 {
-            continue;
-        }
-        row.push((u32::try_from(col).ok()?, coeff));
-    }
-    let strictly_increasing = row
-        .windows(2)
-        .all(|w| matches!((w.first(), w.get(1)), (Some(&(a, _)), Some(&(b, _))) if a < b));
-    if strictly_increasing {
-        return Some(row);
-    }
-    row.sort_unstable_by_key(|&(col, _)| col);
-    let mut write = 0_usize;
-    let mut read = 0_usize;
-    while read < row.len() {
-        let Some(&(col, first)) = row.get(read) else {
-            break;
-        };
-        let mut sum = i128::from(first);
-        read += 1;
-        while let Some(&(next_col, next_val)) = row.get(read)
-            && next_col == col
-        {
-            sum = sum.checked_add(i128::from(next_val))?;
-            read += 1;
-        }
-        if sum != 0 {
-            let coeff = i64::try_from(sum).ok()?;
-            if let Some(dst) = row.get_mut(write) {
-                *dst = (col, coeff);
-            }
-            write += 1;
-        }
-    }
-    row.truncate(write);
-    Some(row)
-}
-
-fn coalesce_wide_terms(raw_terms: &[(usize, i64)]) -> Vec<(usize, BigInt)> {
-    let mut pairs: Vec<(usize, i64)> = raw_terms
-        .iter()
-        .copied()
-        .filter(|&(_, coeff)| coeff != 0)
-        .collect();
-    pairs.sort_unstable_by_key(|&(col, _)| col);
-    let mut out: Vec<(usize, BigInt)> = Vec::with_capacity(pairs.len());
-    let mut read = 0_usize;
-    while read < pairs.len() {
-        let Some(&(col, first)) = pairs.get(read) else {
-            break;
-        };
-        let mut sum = BigInt::from(first);
-        read += 1;
-        while let Some(&(next_col, next_val)) = pairs.get(read)
-            && next_col == col
-        {
-            sum += BigInt::from(next_val);
-            read += 1;
-        }
-        if !sum.is_zero() {
-            out.push((col, sum));
-        }
-    }
-    out
-}
+#[cfg(test)]
+mod tests;

@@ -1,8 +1,7 @@
 //! Bounded presolve warm-starting, stopped-bound certification, and basis transfer
 //! for [`session::LpSession`].
 
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, atomic::AtomicBool};
 
 use milp_core::clock;
 use milp_exact::value;
@@ -910,3 +909,6 @@ pub(super) fn capture_entries(captured: &basis::BasisState) -> u64 {
     let (statuses, weights) = captured.snapshot.footprint();
     u64::from(statuses).saturating_add(u64::from(weights))
 }
+
+#[cfg(test)]
+mod tests;

@@ -22,8 +22,9 @@ use num_bigint::BigInt;
 use num_rational::BigRational;
 use num_traits::{Signed as _, Zero as _};
 
-use milp_core::{clock, domain, problem, proof};
+use milp_core::{clock, domain, problem, proof, raw, scale as core_scale};
 use milp_exact::{number, rational};
+use milp_lp::recession as lp_recession;
 use milp_simplex::solve as simplex_solve;
 
 use crate::kernel::model;
@@ -58,6 +59,19 @@ pub(crate) fn ray_with_held_levels(
     if has_unfixed_indicators_or_families(problem) {
         return None;
     }
+    if let Some(verdict) = pure_linear_recession_settle(
+        problem,
+        active_level,
+        held_levels,
+        mip_policy,
+        cancel,
+        clock,
+    ) {
+        return match verdict {
+            Recession::Ray(ray) => Some(ray),
+            Recession::Bounded | Recession::Undecided { .. } => None,
+        };
+    }
     let request = session::LpRequest::from_policy(&mip_policy.lp_bridge);
     let cone = Cone::solve(
         problem,
@@ -86,6 +100,18 @@ pub(crate) fn settle_at_with_held_levels(
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Recession {
+    if base_point.is_none()
+        && let Some(verdict) = pure_linear_recession_settle(
+            problem,
+            active_level,
+            held_levels,
+            mip_policy,
+            cancel,
+            clock,
+        )
+    {
+        return verdict;
+    }
     let request = session::LpRequest::from_policy(&mip_policy.lp_bridge)
         .with_bound_mode(policy::BoundEvalMode::Direct);
     let start = clock.spent_sub_ticks();
@@ -486,6 +512,130 @@ fn outside_recession_at(
             } else {
                 domain::Range::AtLeast(0)
             }
+        }
+    })
+}
+
+fn pure_linear_recession_settle(
+    problem: &problem::Problem,
+    active_level: problem::objective::LevelId,
+    held_levels: proof::HeldLevels<'_>,
+    mip_policy: &policy::MipPolicy,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> Option<Recession> {
+    if !problem.families().is_empty()
+        || !problem
+            .constraints()
+            .iter()
+            .all(|(_, con)| con.as_linear().is_some())
+        || problem
+            .objectives()
+            .levels()
+            .any(|(id, _)| id < active_level && held_levels_includes(held_levels, id))
+    {
+        return None;
+    }
+    let obj_terms: Vec<(usize, i64)> = problem
+        .objectives()
+        .level(active_level)
+        .and_then(|level| problem.objectives().objective(level.objective()))
+        .map(|obj| {
+            obj.terms()
+                .iter()
+                .map(|&(col, coeff)| (col.slot(), coeff))
+                .collect()
+        })?;
+    let one = number::Rational::one();
+    let prime_bounds: Vec<(Option<i64>, Option<i64>)> = problem
+        .columns()
+        .iter()
+        .map(|(_, col)| (col.lower().finite(), col.upper().finite()))
+        .collect();
+    let rows: Vec<milp_lp::MirrorRow> = problem
+        .constraints()
+        .iter()
+        .filter_map(|(_, con)| {
+            let lin = con.as_linear()?;
+            Some(milp_lp::MirrorRow {
+                terms: lin
+                    .terms()
+                    .iter()
+                    .map(|&(col, coeff)| (col.slot(), coeff))
+                    .collect(),
+                range: Some(lin.range()),
+                scale: one.clone(),
+            })
+        })
+        .collect();
+    let objective = milp_lp::MirrorObjective {
+        sense: milp_lp::LpSense::Minimize,
+        terms: obj_terms,
+        rescale: core_scale::ObjectiveRescale::new(
+            raw::RawSense::Minimize,
+            one.clone(),
+            number::Rational::zero(),
+        ),
+    };
+    let col_scales = vec![one; prime_bounds.len()];
+    let mirror = milp_lp::MirrorView {
+        prime_bounds: &prime_bounds,
+        rows: &rows,
+        objective: &objective,
+        col_scales: &col_scales,
+        col_ids: &[],
+    };
+    let budget = simplex_solve::Budget::new(simplex_solve::Pivots::new(
+        mip_policy.lp_bridge.max_node_pivots.get(),
+    ))
+    .with_work(mip_policy.lp_bridge.node_work_cap.as_cap());
+    let cancel_atomic = cancel.map(clock::CancelToken::as_atomic);
+    let verdict = lp_recession::settle(
+        &mirror,
+        mip_policy.lp_bridge.to_simplex_policy(),
+        budget,
+        cancel_atomic,
+        clock,
+    );
+    Some(match verdict {
+        lp_recession::RecessionVerdict::Ray(lp_ray) => {
+            let Some(entries) = lp_ray
+                .entries()
+                .iter()
+                .map(|&(var, step)| {
+                    u32::try_from(var.index())
+                        .ok()
+                        .map(|idx| (problem::column::Id::new(idx), step))
+                })
+                .collect::<Option<Vec<_>>>()
+            else {
+                return Some(Recession::Undecided {
+                    reason: clock::StopReason::Fault,
+                });
+            };
+            let ray = proof::Ray::new(entries);
+            let families = problem.families().listed();
+            if ray
+                .check_with_held_levels(problem, active_level, &[], &families, held_levels)
+                .is_ok()
+            {
+                Recession::Ray(ray)
+            } else {
+                Recession::Undecided {
+                    reason: clock::StopReason::Fault,
+                }
+            }
+        }
+        lp_recession::RecessionVerdict::Bounded => Recession::Bounded,
+        lp_recession::RecessionVerdict::Undecided { reason } => {
+            let mapped = match reason {
+                milp_lp::StopReason::Cancelled => clock::StopReason::Cancelled,
+                milp_lp::StopReason::WorkLimit => clock::StopReason::WorkLimit,
+                milp_lp::StopReason::Completed | milp_lp::StopReason::Aborted | _ => {
+                    clock::StopReason::Fault
+                }
+            };
+            Recession::Undecided { reason: mapped }
         }
     })
 }

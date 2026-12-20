@@ -1,8 +1,7 @@
 //! Exact continuous LP completion via Dixon/Markowitz rational reconstruction
 //! and non-dropping auxiliary LP settlement synchronization.
 
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, atomic::AtomicBool};
 
 use num_bigint::BigInt;
 use num_rational::BigRational;
@@ -849,3 +848,6 @@ fn range_from_i128(lo: Option<i128>, hi: Option<i128>) -> Result<domain::Range, 
         (None, None) => Err(()),
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -8,6 +8,7 @@ use num_traits::Zero as _;
 
 use milp_core::{clock, domain, problem};
 use milp_exact::{linear, number, value};
+use milp_lp::reconstruct::{DirectLinearSystem, RhsAcc, rational_from_scaled_numerator};
 use milp_simplex::{policy as simplex_policy, session as simplex_session, solve};
 
 use crate::kernel::model;
@@ -466,10 +467,8 @@ pub(super) fn reconstruct_basis_rationals(
     cancel: Option<&AtomicBool>,
     clock: &mut clock::DetClock,
 ) -> Option<Vec<number::Rational>> {
-    let km = ctx.km;
-    let cont_cols = ctx.cont_cols;
-    let reduced_rows = ctx.reduced_rows;
-    let s_cols = ctx.s_cols;
+    let (km, cont_cols, reduced_rows, s_cols) =
+        (ctx.km, ctx.cont_cols, ctx.reduced_rows, ctx.s_cols);
     let mut fixed: Vec<Option<i64>> = Vec::with_capacity(cont_cols.len());
     let mut basic_slot: Vec<Option<usize>> = vec![None; cont_cols.len()];
     let mut basic_cols: Vec<usize> = Vec::new();
@@ -513,7 +512,7 @@ pub(super) fn reconstruct_basis_rationals(
         fixed.push(val);
     }
 
-    let mut system = session::DirectLinearSystem::with_capacity(basic_cols.len());
+    let mut system = DirectLinearSystem::with_capacity(basic_cols.len());
     let mut row_terms: Vec<(usize, i64)> = Vec::new();
     for (r_idx, r) in reduced_rows.iter().enumerate() {
         let Ok(raw_r_u32) = u32::try_from(r_idx) else {
@@ -531,7 +530,7 @@ pub(super) fn reconstruct_basis_rationals(
             simplex_session::snapshot::Status::Upper => hi?,
             simplex_session::snapshot::Status::Basic => return None,
         };
-        let mut rhs = session::RhsAcc::new(rhs_i128);
+        let mut rhs = RhsAcc::new(rhs_i128);
         row_terms.clear();
         for &(c_idx, coeff) in &r.terms {
             match fixed.get(c_idx).copied().flatten() {
@@ -605,7 +604,7 @@ pub(super) fn reconstruct_basis_rationals(
                     let b_idx = basic_slot.get(c_idx).copied().flatten()?;
                     let (expected_idx, numer) = numer_iter.next()?;
                     debug_assert_eq!(expected_idx, b_idx);
-                    out.push(session::rational_from_scaled_numerator(numer, &common_den)?);
+                    out.push(rational_from_scaled_numerator(numer, &common_den)?);
                 }
             }
         }
@@ -633,7 +632,7 @@ pub(super) fn reconstruct_basis_rationals(
                 None => {
                     let b_idx = basic_slot.get(c_idx).copied().flatten()?;
                     let numer = numer_map.get(&b_idx)?.clone();
-                    out.push(session::rational_from_scaled_numerator(numer, &common_den)?);
+                    out.push(rational_from_scaled_numerator(numer, &common_den)?);
                 }
             }
         }

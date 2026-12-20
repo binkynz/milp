@@ -5,10 +5,10 @@ use std::sync::Arc;
 
 use num_bigint::BigInt;
 use num_rational::BigRational;
-use num_traits::{One as _, Signed as _, Zero as _};
 
 use milp_core::{check, clock, domain, problem, proof, space};
-use milp_exact::number;
+use milp_exact::{number, rational};
+use milp_lp::recession as lp_recession;
 use milp_simplex::{policy as simplex_policy, session as simplex_session, solve as simplex_solve};
 
 use crate::branch::{candidate, reduced_costs, state};
@@ -1197,125 +1197,42 @@ pub(crate) fn shifted_point_feasible(
         .iter()
         .map(number::Rational::to_big_rational)
         .collect();
-    let mut min_t = BigRational::zero();
-    let mut need_integral_t = false;
+    let big_ray: Vec<BigRational> = ray_steps
+        .iter()
+        .map(|&step| BigRational::from_integer(BigInt::from(step)))
+        .collect();
 
+    let mut prime_bounds = Vec::with_capacity(problem.columns().len());
     for (cid, col) in problem.columns().iter() {
         let Some(x0) = big_base.get(cid.slot()) else {
             return false;
         };
         let dr = ray_steps.get(cid.slot()).copied().unwrap_or(0);
-        if dr != 0 && col.integrality() == problem::column::Integrality::Integer {
-            need_integral_t = true;
-        }
         if dr == 0 && col.integrality() == problem::column::Integrality::Integer && !x0.is_integer()
         {
             return false;
         }
-        if dr > 0 {
-            if col.upper().finite().is_some() {
-                return false;
-            }
-            if let Some(lo) = col.lower().finite() {
-                let lo_r = BigRational::from_integer(BigInt::from(lo));
-                if *x0 < lo_r {
-                    let req = (&lo_r - x0) / BigRational::from_integer(BigInt::from(dr));
-                    if req > min_t {
-                        min_t = req;
-                    }
-                }
-            }
-        } else if dr < 0 {
-            if col.lower().finite().is_some() {
-                return false;
-            }
-            if let Some(hi) = col.upper().finite() {
-                let hi_r = BigRational::from_integer(BigInt::from(hi));
-                if *x0 > hi_r {
-                    let req = (x0 - &hi_r) / BigRational::from_integer(BigInt::from(-dr));
-                    if req > min_t {
-                        min_t = req;
-                    }
-                }
-            }
-        } else {
-            if let Some(lo) = col.lower().finite()
-                && *x0 < BigRational::from_integer(BigInt::from(lo))
-            {
-                return false;
-            }
-            if let Some(hi) = col.upper().finite()
-                && *x0 > BigRational::from_integer(BigInt::from(hi))
-            {
-                return false;
-            }
-        }
+        prime_bounds.push((col.lower().finite(), col.upper().finite()));
     }
 
+    let one = number::Rational::one();
+    let mut rows = Vec::with_capacity(problem.constraints().len());
     for (_, con) in problem.constraints().iter() {
         let Some(lin) = con.as_linear() else {
             return false;
         };
-        let mut act0 = BigRational::zero();
-        let mut act_r = BigInt::zero();
-        for &(col, coeff) in lin.terms() {
-            if coeff == 0 {
-                continue;
-            }
-            let Some(x0) = big_base.get(col.slot()) else {
-                return false;
-            };
-            let dr = ray_steps.get(col.slot()).copied().unwrap_or(0);
-            act0 += x0 * BigInt::from(coeff);
-            act_r += BigInt::from(coeff) * BigInt::from(dr);
-        }
-        let (lin_lo, lin_hi) = lin.range().bounds();
-        if act_r.is_positive() {
-            if lin_hi.is_some() {
-                return false;
-            }
-            if let Some(lo) = lin_lo {
-                let lo_r = BigRational::from_integer(BigInt::from(lo));
-                if act0 < lo_r {
-                    let req = (&lo_r - &act0) / BigRational::from_integer(act_r);
-                    if req > min_t {
-                        min_t = req;
-                    }
-                }
-            }
-        } else if act_r.is_negative() {
-            if lin_lo.is_some() {
-                return false;
-            }
-            if let Some(hi) = lin_hi {
-                let hi_r = BigRational::from_integer(BigInt::from(hi));
-                if act0 > hi_r {
-                    let req = (&act0 - &hi_r) / BigRational::from_integer(-act_r);
-                    if req > min_t {
-                        min_t = req;
-                    }
-                }
-            }
-        } else {
-            if let Some(lo) = lin_lo
-                && act0 < BigRational::from_integer(BigInt::from(lo))
-            {
-                return false;
-            }
-            if let Some(hi) = lin_hi
-                && act0 > BigRational::from_integer(BigInt::from(hi))
-            {
-                return false;
-            }
-        }
+        rows.push(milp_lp::MirrorRow {
+            terms: lin
+                .terms()
+                .iter()
+                .map(|&(col, coeff)| (col.slot(), coeff))
+                .collect(),
+            range: Some(lin.range()),
+            scale: one.clone(),
+        });
     }
 
-    let final_t = if need_integral_t {
-        BigRational::from_integer(min_t.ceil().to_integer())
-    } else {
-        min_t
-    };
-    !final_t.is_negative()
+    lp_recession::shifted_point_feasible(&prime_bounds, &rows, &big_base, &big_ray)
 }
 
 fn infeasible_or_unbounded_result(
@@ -1552,31 +1469,7 @@ fn verify_or_convert_primals(
 }
 
 fn f64_to_exact_rational(value: f64) -> Option<number::Rational> {
-    if !value.is_finite() {
-        return None;
-    }
-    if value == 0.0 {
-        return Some(number::Rational::zero());
-    }
-    let bits = value.to_bits();
-    let sign = if (bits >> 63) != 0 { -1_i128 } else { 1_i128 };
-    let exp_bits = ((bits >> 52) & 0x7ff) as i32;
-    let frac = bits & ((1_u64 << 52) - 1);
-    let (mant, exp) = if exp_bits == 0 {
-        (frac, 1 - 1023 - 52)
-    } else {
-        (frac | (1_u64 << 52), exp_bits - 1023 - 52)
-    };
-    let numer_mag = BigInt::from(mant) * BigInt::from(sign);
-    let big = if exp >= 0 {
-        let shift = u32::try_from(exp).ok()?;
-        num_rational::BigRational::from_integer(numer_mag << shift)
-    } else {
-        let shift = u32::try_from(-exp).ok()?;
-        num_rational::BigRational::new(numer_mag, BigInt::one() << shift)
-    };
-
-    Some(number::Rational::from_big(big))
+    rational::Dyadic::from_float(value).map(|d| number::Rational::from_big(d.to_rational()))
 }
 
 fn build_optimality_witness(
