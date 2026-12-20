@@ -58,12 +58,25 @@ pub fn run_instance(
     timeout: Option<Duration>,
     permutation: Option<u32>,
 ) -> crate::BenchRow {
-    let _ = scale_mode;
     let started = Instant::now();
     let published_str = entry
         .published_value
         .clone()
         .unwrap_or_else(|| "-".to_owned());
+    match scale_mode {
+        crate::ScaleMode::Equilibrated => {}
+        crate::ScaleMode::None => {
+            return make_row(
+                entry,
+                (0, 0),
+                ("error", "error"),
+                &published_str,
+                started,
+                "scaling mode 'none' is unsupported until milp::lp exposes LP scaling configuration"
+                    .to_owned(),
+            );
+        }
+    }
 
     let text = match entry.load_mps_text(data_dir) {
         Ok(t) => t,

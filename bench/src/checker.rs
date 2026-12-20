@@ -65,14 +65,52 @@ pub enum Rejection {
 pub struct MilpChecker;
 
 impl MilpChecker {
-    /// Verifies exact feasibility, integrality, objective value, and optional dual bound on a
-    /// [`problem::Problem`] for rational solution `values` (in canonical column order).
+    /// Verifies exact feasibility, integrality, all objective levels, and optional primary
+    /// objective value and dual bound on a [`problem::Problem`] for rational solution `values`
+    /// (in canonical column order).
     pub fn check_problem(
         prob: &problem::Problem,
         values: &[BigRational],
         claimed_objective: Option<&BigRational>,
         proven_bound: Option<&BigRational>,
     ) -> Result<BigRational, Rejection> {
+        let level_values = Self::check_problem_levels(prob, values, &[], &[])?;
+        let obj = level_values
+            .first()
+            .cloned()
+            .unwrap_or_else(BigRational::zero);
+
+        if let Some(claimed) = claimed_objective
+            && obj != *claimed
+        {
+            return Err(Rejection::Value {
+                claimed: claimed.to_string(),
+                recomputed: obj.to_string(),
+            });
+        }
+        if let Some(bound) = proven_bound
+            && *bound > obj
+        {
+            return Err(Rejection::Duality {
+                bound: bound.to_string(),
+                objective: obj.to_string(),
+                sense: "min",
+            });
+        }
+
+        Ok(obj)
+    }
+
+    /// Verifies exact feasibility, integrality, every lexicographic objective level, and optional
+    /// per-level claimed objectives and proven dual bounds on a [`problem::Problem`].
+    ///
+    /// Returns the exact recomputed value for each level in priority order.
+    pub fn check_problem_levels(
+        prob: &problem::Problem,
+        values: &[BigRational],
+        claimed_objectives: &[BigRational],
+        proven_bounds: &[Option<BigRational>],
+    ) -> Result<Vec<BigRational>, Rejection> {
         let n = prob.columns().len();
         if values.len() != n {
             return Err(Rejection::Count {
@@ -128,12 +166,17 @@ impl MilpChecker {
                     check_domain_range(id.slot(), activity, card.range())?;
                 }
                 core_constraint::ConstraintKind::Indicator(ind) => {
-                    let lit_val = values
-                        .get(ind.literal().slot())
-                        .cloned()
-                        .unwrap_or_else(BigRational::zero);
+                    let lit_slot = ind.literal().slot();
+                    let lit_val = values.get(lit_slot).ok_or_else(|| Rejection::Column {
+                        column: format!("c{lit_slot}"),
+                        value: "-".to_owned(),
+                        reason: format!(
+                            "indicator literal slot {lit_slot} out of range for {} columns",
+                            values.len()
+                        ),
+                    })?;
                     let target = BigRational::from_integer(BigInt::from(ind.active_on().value()));
-                    let lit_active = lit_val == target;
+                    let lit_active = *lit_val == target;
                     let activity = eval_linear_terms(
                         ind.terms().iter().map(|&(col, coeff)| (col.slot(), coeff)),
                         values,
@@ -158,35 +201,66 @@ impl MilpChecker {
             }
         }
 
-        let level = prob.objectives().levels().next().map(|(_, lvl)| lvl);
-        let offset = level.map_or(0_i128, |lvl| lvl.offset());
-        let terms = level
-            .and_then(|lvl| prob.objectives().objective(lvl.objective()))
-            .map_or(&[][..], |obj| obj.terms());
-        let obj = eval_linear_terms(
-            terms.iter().map(|&(col, coeff)| (col.slot(), coeff)),
-            values,
-        ) + BigRational::from_integer(BigInt::from(offset));
-
-        if let Some(claimed) = claimed_objective
-            && obj != *claimed
-        {
-            return Err(Rejection::Value {
-                claimed: claimed.to_string(),
-                recomputed: obj.to_string(),
+        let levels: Vec<_> = prob.objectives().levels().collect();
+        if claimed_objectives.len() > levels.len() {
+            return Err(Rejection::Certificate {
+                certificate: "objectives".to_owned(),
+                reason: format!(
+                    "{} claimed objectives provided for {} levels",
+                    claimed_objectives.len(),
+                    levels.len()
+                ),
             });
         }
-        if let Some(bound) = proven_bound
-            && *bound > obj
-        {
-            return Err(Rejection::Duality {
-                bound: bound.to_string(),
-                objective: obj.to_string(),
-                sense: "min",
+        if proven_bounds.len() > levels.len() {
+            return Err(Rejection::Certificate {
+                certificate: "objectives".to_owned(),
+                reason: format!(
+                    "{} proven bounds provided for {} levels",
+                    proven_bounds.len(),
+                    levels.len()
+                ),
             });
         }
 
-        Ok(obj)
+        let mut level_values = Vec::with_capacity(levels.len());
+        for (lvl_idx, (_, lvl)) in levels.into_iter().enumerate() {
+            let Some(obj_def) = prob.objectives().objective(lvl.objective()) else {
+                return Err(Rejection::Certificate {
+                    certificate: format!("objective level {lvl_idx}"),
+                    reason: format!("unknown objective id {}", lvl.objective().slot()),
+                });
+            };
+            let obj = eval_linear_terms(
+                obj_def
+                    .terms()
+                    .iter()
+                    .map(|&(col, coeff)| (col.slot(), coeff)),
+                values,
+            ) + BigRational::from_integer(BigInt::from(lvl.offset()));
+
+            if let Some(claimed) = claimed_objectives.get(lvl_idx)
+                && obj != *claimed
+            {
+                return Err(Rejection::Value {
+                    claimed: claimed.to_string(),
+                    recomputed: obj.to_string(),
+                });
+            }
+            if let Some(Some(bound)) = proven_bounds.get(lvl_idx)
+                && *bound > obj
+            {
+                return Err(Rejection::Duality {
+                    bound: bound.to_string(),
+                    objective: obj.to_string(),
+                    sense: "min",
+                });
+            }
+
+            level_values.push(obj);
+        }
+
+        Ok(level_values)
     }
 
     /// Verifies exact feasibility, integrality, objective value, and optional dual bound on a
@@ -417,47 +491,42 @@ fn eval_rational_terms(
     total
 }
 
-/// Evaluates `sum_k coeff_k * values[col_k]` using a fast checked `i128` path for integral
-/// coordinates with exact `BigRational` fallback on fractional values or `i128` overflow.
+/// Evaluates `sum_k coeff_k * values[col_k]` in a single pass using a fast checked `i128` path
+/// for integral coordinates with exact `BigRational` fallback on fractional values or `i128`
+/// overflow.
 fn eval_linear_terms(
-    terms: impl Iterator<Item = (usize, i64)> + Clone,
+    terms: impl Iterator<Item = (usize, i64)>,
     values: &[BigRational],
 ) -> BigRational {
     let mut small = 0_i128;
-    let mut exact = true;
-    for (slot, coeff) in terms.clone() {
+    let mut overflow: Option<BigRational> = None;
+
+    for (slot, coeff) in terms {
         if coeff == 0 {
             continue;
         }
         let Some(val) = values.get(slot) else {
             continue;
         };
-        if val.is_integer()
+        if val.is_zero() {
+            continue;
+        }
+        if overflow.is_none()
+            && val.is_integer()
             && let Some(v_i64) = val.numer().to_i64()
             && let Some(prod) = i128::from(coeff).checked_mul(i128::from(v_i64))
             && let Some(next) = small.checked_add(prod)
         {
             small = next;
         } else {
-            exact = false;
-            break;
-        }
-    }
-    if exact {
-        return BigRational::from_integer(BigInt::from(small));
-    }
-
-    let mut total = BigRational::zero();
-    for (slot, coeff) in terms {
-        if coeff == 0 {
-            continue;
-        }
-        if let Some(val) = values.get(slot)
-            && !val.is_zero()
-        {
-            total += BigRational::from_integer(BigInt::from(coeff)) * val;
+            let total =
+                overflow.get_or_insert_with(|| BigRational::from_integer(BigInt::from(small)));
+            *total += BigRational::from_integer(BigInt::from(coeff)) * val;
         }
     }
 
-    total
+    match overflow {
+        Some(total) => total,
+        None => BigRational::from_integer(BigInt::from(small)),
+    }
 }

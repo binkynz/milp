@@ -5,8 +5,6 @@
 //! [`num_bigint::BigInt`] / [`num_rational::BigRational`] arithmetic so no rounding error can ever
 //! accept an infeasible solution or reject a valid one.
 
-use std::collections::BTreeMap;
-
 use num_bigint::BigInt;
 use num_rational::BigRational;
 use num_traits::{One as _, Signed as _, ToPrimitive as _, Zero as _};
@@ -25,35 +23,16 @@ pub struct RowSides {
 }
 
 impl RowSides {
-    /// Computes exact `(lower, upper)` sides for every row of `file`.
-    pub fn of(file: &mps::Mps) -> Vec<RowSides> {
-        let rhs = RowSides::by_row(file.rhs(), file.rows().len());
-        let ranges = RowSides::by_row(file.ranges(), file.rows().len());
-
-        file.rows()
-            .iter()
-            .zip(rhs)
-            .zip(ranges)
-            .map(|((row, rhs), range)| {
-                let rhs = rhs.unwrap_or_else(BigRational::zero);
-                let (lower, upper) = match (row.kind, range) {
-                    (mps::Kind::Free, _) => (None, None),
-                    (mps::Kind::Equal, None) => (Some(rhs.clone()), Some(rhs)),
-                    (mps::Kind::Equal, Some(range)) if range.is_negative() => {
-                        (Some(&rhs + range), Some(rhs))
-                    }
-                    (mps::Kind::Equal, Some(range)) => (Some(rhs.clone()), Some(rhs + range)),
-                    (mps::Kind::Less, None) => (None, Some(rhs)),
-                    (mps::Kind::Less, Some(range)) => (Some(&rhs - range.abs()), Some(rhs)),
-                    (mps::Kind::Greater, None) => (Some(rhs), None),
-                    (mps::Kind::Greater, Some(range)) => {
-                        (Some(rhs.clone()), Some(rhs + range.abs()))
-                    }
-                };
-
-                RowSides { lower, upper }
+    /// Computes exact `(lower, upper)` sides for every row of `file`, honoring `file.infinity()`.
+    pub fn of(file: &mps::Mps) -> Result<Vec<RowSides>, mps::Error> {
+        Ok(file
+            .sides()?
+            .into_iter()
+            .map(|(lower, upper)| RowSides {
+                lower: lower.map(|d| d.rational()),
+                upper: upper.map(|d| d.rational()),
             })
-            .collect()
+            .collect())
     }
 
     /// Lower side of the row, or `None` if unbounded below.
@@ -95,15 +74,6 @@ impl RowSides {
         }
 
         Ok(())
-    }
-
-    fn by_row(entries: &[mps::Entry], rows: usize) -> Vec<Option<BigRational>> {
-        let last: BTreeMap<usize, BigRational> = entries
-            .iter()
-            .map(|entry| (entry.row, entry.value.rational()))
-            .collect();
-
-        (0..rows).map(|row| last.get(&row).cloned()).collect()
     }
 }
 
@@ -161,7 +131,7 @@ impl<'m> MpsChecker<'m> {
             });
         }
 
-        let limits = ColumnLimits::of(self.file);
+        let limits = ColumnLimits::of(self.file).map_err(mps_error_to_rejection)?;
         for ((column, value), limit) in columns.iter().zip(values).zip(&limits) {
             limit
                 .holds(value, integrality)
@@ -172,7 +142,7 @@ impl<'m> MpsChecker<'m> {
                 })?;
         }
 
-        let sides = RowSides::of(self.file);
+        let sides = RowSides::of(self.file).map_err(mps_error_to_rejection)?;
         if let Some((sums, row_shifts, common_den)) = self.activities_scaled_bigint(values) {
             for (((row, sum), &shift), side) in self
                 .file
@@ -193,18 +163,13 @@ impl<'m> MpsChecker<'m> {
                 })?;
             }
 
-            let obj_act = self
-                .file
-                .rows()
-                .iter()
-                .position(|row| row.kind == mps::Kind::Free)
-                .and_then(|idx| {
-                    let sum = sums.get(idx)?;
-                    let shift = *row_shifts.get(idx)?;
-                    let row_den = scaled_denom(&common_den, shift);
+            let obj_act = self.file.objective().and_then(|idx| {
+                let sum = sums.get(idx)?;
+                let shift = *row_shifts.get(idx)?;
+                let row_den = scaled_denom(&common_den, shift);
 
-                    Some(BigRational::new(sum.clone(), row_den.into_owned()))
-                });
+                Some(BigRational::new(sum.clone(), row_den.into_owned()))
+            });
 
             return Ok(self.objective_from_single_activity(obj_act.as_ref()));
         }
@@ -268,7 +233,7 @@ impl<'m> MpsChecker<'m> {
             return Err(refused("ray moves no column".to_owned()));
         }
 
-        let limits = ColumnLimits::of(self.file);
+        let limits = ColumnLimits::of(self.file).map_err(mps_error_to_rejection)?;
         for ((column, delta), limit) in columns.iter().zip(&direction).zip(&limits) {
             let finite = if delta.is_positive() {
                 limit.upper.is_some()
@@ -287,7 +252,7 @@ impl<'m> MpsChecker<'m> {
         }
 
         let activities = self.activities(&direction);
-        let sides = RowSides::of(self.file);
+        let sides = RowSides::of(self.file).map_err(mps_error_to_rejection)?;
         for ((row, moved), side) in self.file.rows().iter().zip(&activities).zip(&sides) {
             let below = side.lower().is_some() && moved.is_negative();
             let above = side.upper().is_some() && moved.is_positive();
@@ -298,9 +263,7 @@ impl<'m> MpsChecker<'m> {
 
         let obj_delta = self
             .file
-            .rows()
-            .iter()
-            .position(|row| row.kind == mps::Kind::Free)
+            .objective()
             .and_then(|row| activities.get(row))
             .cloned()
             .unwrap_or_else(BigRational::zero);
@@ -455,12 +418,7 @@ impl<'m> MpsChecker<'m> {
     }
 
     fn objective_from_activities(&self, activities: &[BigRational]) -> BigRational {
-        let Some(objective) = self
-            .file
-            .rows()
-            .iter()
-            .position(|row| row.kind == mps::Kind::Free)
-        else {
+        let Some(objective) = self.file.objective() else {
             return BigRational::zero();
         };
 
@@ -468,12 +426,7 @@ impl<'m> MpsChecker<'m> {
     }
 
     fn objective_from_single_activity(&self, activity: Option<&BigRational>) -> BigRational {
-        let Some(objective) = self
-            .file
-            .rows()
-            .iter()
-            .position(|row| row.kind == mps::Kind::Free)
-        else {
+        let Some(objective) = self.file.objective() else {
             return BigRational::zero();
         };
         let constant = self
@@ -519,6 +472,13 @@ fn scaled_denom(common_den: &BigInt, shift: u32) -> std::borrow::Cow<'_, BigInt>
     std::borrow::Cow::Owned(common_den * BigInt::from(10_u32).pow(shift))
 }
 
+fn mps_error_to_rejection(err: mps::Error) -> checker::Rejection {
+    checker::Rejection::Certificate {
+        certificate: "mps".to_owned(),
+        reason: err.to_string(),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ColumnLimits {
     lower: Option<BigRational>,
@@ -527,30 +487,19 @@ struct ColumnLimits {
 }
 
 impl ColumnLimits {
-    fn of(file: &mps::Mps) -> Vec<ColumnLimits> {
-        let mut by_col: BTreeMap<usize, Vec<&mps::Bound>> = BTreeMap::new();
-        for bound in file.bounds() {
-            by_col.entry(bound.column).or_default().push(bound);
-        }
+    fn of(file: &mps::Mps) -> Result<Vec<ColumnLimits>, mps::Error> {
+        let boxes = file.boxes()?;
+        let kinds = file.kinds();
 
-        file.columns()
-            .iter()
-            .enumerate()
-            .map(|(slot, column)| {
-                let start = ColumnLimits {
-                    lower: Some(BigRational::zero()),
-                    upper: None,
-                    kind: column.kind,
-                };
-                by_col
-                    .get(&slot)
-                    .into_iter()
-                    .flatten()
-                    .fold(start, |limits, bound| {
-                        limits.apply(bound.kind, bound.value.as_ref().map(|v| v.rational()))
-                    })
+        Ok(boxes
+            .into_iter()
+            .zip(kinds)
+            .map(|((lower, upper), kind)| ColumnLimits {
+                lower: lower.map(|d| d.rational()),
+                upper: upper.map(|d| d.rational()),
+                kind,
             })
-            .collect()
+            .collect())
     }
 
     fn holds(&self, value: &BigRational, integrality: checker::Integrality) -> Result<(), String> {
@@ -572,54 +521,5 @@ impl ColumnLimits {
         }
 
         Ok(())
-    }
-
-    fn apply(self, kind: mps::Limit, value: Option<BigRational>) -> ColumnLimits {
-        match (kind, value) {
-            (mps::Limit::IntegerUpper, value) => ColumnLimits {
-                kind: raw::RawVarKind::Integer,
-                ..self.apply(mps::Limit::Upper, value)
-            },
-            (mps::Limit::IntegerLower, value) => ColumnLimits {
-                kind: raw::RawVarKind::Integer,
-                ..self.apply(mps::Limit::Lower, value)
-            },
-            (mps::Limit::Upper, Some(value)) => ColumnLimits {
-                lower: match self.lower {
-                    Some(lower) if lower.is_zero() && value < BigRational::zero() => None,
-                    lower => lower,
-                },
-                upper: Some(value),
-                ..self
-            },
-            (mps::Limit::Lower, Some(value)) => ColumnLimits {
-                lower: Some(value),
-                ..self
-            },
-            (mps::Limit::Fixed, Some(value)) => ColumnLimits {
-                lower: Some(value.clone()),
-                upper: Some(value),
-                ..self
-            },
-            (mps::Limit::Free, _) => ColumnLimits {
-                lower: None,
-                upper: None,
-                ..self
-            },
-            (mps::Limit::Minus, _) => ColumnLimits {
-                lower: None,
-                ..self
-            },
-            (mps::Limit::Plus, _) => ColumnLimits {
-                upper: None,
-                ..self
-            },
-            (mps::Limit::Binary, _) => ColumnLimits {
-                lower: Some(BigRational::zero()),
-                upper: Some(BigRational::from_integer(BigInt::from(1))),
-                kind: raw::RawVarKind::Integer,
-            },
-            (mps::Limit::Upper | mps::Limit::Lower | mps::Limit::Fixed, None) => self,
-        }
     }
 }

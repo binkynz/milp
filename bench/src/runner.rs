@@ -244,6 +244,12 @@ pub(crate) fn run_bench(args: crate::RunArgs) -> Result<ExitCode, crate::BenchEr
                 ));
             }
             let scale = args.exec.scale;
+            if scale == crate::ScaleMode::None {
+                return Err(crate::BenchError::InvalidArg(
+                    "scaling mode 'none' is unsupported until milp::lp exposes LP scaling configuration"
+                        .to_owned(),
+                ));
+            }
             let method = args.exec.method;
             if permutations == 1 {
                 run_parallel(&selected, workers, |entry| {
@@ -365,6 +371,12 @@ pub(crate) fn run_bench(args: crate::RunArgs) -> Result<ExitCode, crate::BenchEr
             if args.target.manifest.is_some() {
                 return Err(crate::BenchError::InvalidArg(
                     "--manifest is not supported with --suite canary".to_owned(),
+                ));
+            }
+            if args.exec.scale == crate::ScaleMode::None {
+                return Err(crate::BenchError::InvalidArg(
+                    "scaling mode 'none' is unsupported until milp::lp exposes LP scaling configuration"
+                        .to_owned(),
                 ));
             }
             let req = canary::CanaryRequest {
@@ -638,6 +650,15 @@ mod tests {
     #[test]
     fn phases_tsv_header_and_row_cover_all_twelve_phases() {
         let header = runner::phases::phases_tsv_header();
+        let cols: Vec<&str> = header.split('\t').collect();
+        let unique: BTreeSet<&str> = cols.iter().copied().collect();
+        assert_eq!(
+            unique.len(),
+            cols.len(),
+            "phase TSV header contains duplicate column names: {header}"
+        );
+        assert_eq!(cols.iter().filter(|&&c| c == "relax_lp_raw").count(), 1);
+        assert_eq!(cols.iter().filter(|&&c| c == "node_lp_raw").count(), 1);
         for name in runner::phases::PHASE_NAMES {
             assert!(header.contains(&format!("{name}_pct")));
             assert!(header.contains(&format!("{name}_raw")));

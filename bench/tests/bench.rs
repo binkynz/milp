@@ -189,9 +189,404 @@ fn canary_suite_phases_out_and_settings_json_work_end_to_end() {
     let phases = fs::read_to_string(&phases_tsv).unwrap();
     let phase_lines: Vec<&str> = phases.lines().collect();
     assert_eq!(phase_lines.len(), 3);
-    assert_eq!(phase_lines.first().unwrap().split('\t').count(), 35);
+    let phase_cols: Vec<&str> = phase_lines.first().unwrap().split('\t').collect();
+    assert_eq!(phase_cols.len(), 35);
+    let unique_cols: std::collections::BTreeSet<&str> = phase_cols.iter().copied().collect();
+    assert_eq!(
+        unique_cols.len(),
+        phase_cols.len(),
+        "duplicate columns in phases TSV header: {:?}",
+        phase_lines.first()
+    );
+    assert_eq!(
+        phase_cols.iter().filter(|&&c| c == "relax_lp_raw").count(),
+        1
+    );
+    assert_eq!(
+        phase_cols.iter().filter(|&&c| c == "node_lp_raw").count(),
+        1
+    );
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn scale_none_is_explicitly_rejected_by_cli_and_netlib_runner() {
+    let cli = run_bench_cli(&["run", "--suite", "netlib", "--scale", "none"]);
+    assert!(!cli.status.success());
+    let stderr = String::from_utf8_lossy(&cli.stderr);
+    assert!(
+        stderr.contains("unsupported") && stderr.contains("none"),
+        "unexpected stderr: {stderr}"
+    );
+
+    let canary_cli = run_bench_cli(&["run", "--suite", "canary", "--scale", "none"]);
+    assert!(!canary_cli.status.success());
+    let canary_stderr = String::from_utf8_lossy(&canary_cli.stderr);
+    assert!(
+        canary_stderr.contains("unsupported") && canary_stderr.contains("none"),
+        "unexpected canary stderr: {canary_stderr}"
+    );
+
+    let entry = milp_bench::manifest::NetlibEntry {
+        name: "dummy".to_owned(),
+        group: "netlib".to_owned(),
+        url: String::new(),
+        sha256_fetched: String::new(),
+        sha256_mps: String::new(),
+        published_value: None,
+    };
+    let row = milp_bench::netlib::run_instance(
+        &entry,
+        std::path::Path::new("."),
+        (milp_bench::ScaleMode::None, milp_bench::MethodMode::Dual),
+        None,
+        None,
+    );
+    assert_eq!(row.outcome.status, "error");
+    assert_eq!(row.outcome.verdict, "error");
+    assert!(
+        row.outcome.detail.contains("unsupported") && row.outcome.detail.contains("none"),
+        "unexpected detail: {}",
+        row.outcome.detail
+    );
+}
+
+#[test]
+fn mps_checker_honors_objname_with_multiple_free_rows() {
+    use num_bigint::BigInt;
+    use num_rational::BigRational;
+
+    let text = "\
+NAME          MULTI_N
+OBJSENSE
+    MIN
+OBJNAME
+    OBJ2
+ROWS
+ N  OBJ1
+ N  OBJ2
+ G  C1
+COLUMNS
+    X1        OBJ1                 100   OBJ2                 2
+    X1        C1                   1
+    X2        OBJ1                 50    OBJ2                 5
+    X2        C1                   1
+RHS
+    RHS1      OBJ1                 7
+    RHS1      OBJ2                 3
+    RHS1      C1                   1
+ENDATA
+";
+    let mps = milp_format::mps::Mps::parse(text).unwrap();
+    let checker = milp_bench::checker::mps::MpsChecker::new(&mps);
+    let rat = |n: i64, d: i64| BigRational::new(BigInt::from(n), BigInt::from(d));
+
+    // At x = (1, 0): OBJ2 = 2*1 - 3 = -1 (whereas OBJ1 would be 100*1 - 7 = 93).
+    let val = checker.check_feasible(&[rat(1, 1), rat(0, 1)]).unwrap();
+    assert_eq!(val, rat(-1, 1));
+    checker
+        .check_point(&[rat(1, 1), rat(0, 1)], &rat(-1, 1))
+        .unwrap();
+
+    // Non-integral path exercises activities() -> objective_from_activities() as well.
+    let frac_val = checker
+        .check_feasible_with_integrality(
+            &[rat(1, 2), rat(1, 2)],
+            milp_bench::checker::Integrality::Relaxed,
+        )
+        .unwrap();
+    assert_eq!(frac_val, rat(1, 2));
+
+    // Improving ray check must also inspect OBJ2 (OBJ2 moves by -2 if free lower).
+    let ray_text = "\
+NAME          MULTI_N_RAY
+OBJSENSE
+    MIN
+OBJNAME
+    OBJ2
+ROWS
+ N  OBJ1
+ N  OBJ2
+COLUMNS
+    X1        OBJ1                 10    OBJ2                 -3
+ENDATA
+";
+    let ray_mps = milp_format::mps::Mps::parse(ray_text).unwrap();
+    let ray_checker = milp_bench::checker::mps::MpsChecker::new(&ray_mps);
+    ray_checker
+        .check_ray(&[(0, rat(1, 1))], milp_bench::checker::Integrality::Relaxed)
+        .unwrap();
+}
+
+#[test]
+fn mps_checker_honors_custom_infinity_on_rows_and_bounds() {
+    use num_bigint::BigInt;
+    use num_rational::BigRational;
+
+    let text = "\
+NAME          CUSTOM_INF
+ROWS
+ N  OBJ
+ L  R1
+COLUMNS
+    X1        OBJ                  1     R1                   1
+RHS
+    RHS1      R1                   100
+BOUNDS
+ UP BND1      X1                   100
+ENDATA
+";
+    let inf = milp_exact::decimal::Decimal::integer(100);
+    let mps = milp_format::mps::Mps::parse(text)
+        .unwrap()
+        .with_infinity(inf.clone());
+    let sides = milp_bench::checker::mps::RowSides::of(&mps).unwrap();
+    assert_eq!(sides.get(1).unwrap().lower(), None);
+    assert_eq!(sides.get(1).unwrap().upper(), None);
+
+    let checker = milp_bench::checker::mps::MpsChecker::new(&mps);
+    let rat = |n: i64| BigRational::from_integer(BigInt::from(n));
+    // With infinity = 100, both R1 <= 100 and X1 <= 100 are treated as open upper sides.
+    assert_eq!(checker.check_feasible(&[rat(250)]).unwrap(), rat(250));
+
+    // Lower bound at +infinity must fail loudly.
+    let bad_bound_text = "\
+NAME          BAD_BOUND_INF
+ROWS
+ N  OBJ
+COLUMNS
+    X1        OBJ                  1
+BOUNDS
+ LO BND1      X1                   100
+ENDATA
+";
+    let bad_bound_mps = milp_format::mps::Mps::parse(bad_bound_text)
+        .unwrap()
+        .with_infinity(inf.clone());
+    assert!(
+        milp_bench::checker::mps::MpsChecker::new(&bad_bound_mps)
+            .check_feasible(&[rat(100)])
+            .is_err()
+    );
+
+    // Greater-than row with RHS at +infinity must fail loudly.
+    let bad_row_text = "\
+NAME          BAD_ROW_INF
+ROWS
+ N  OBJ
+ G  R1
+COLUMNS
+    X1        OBJ                  1     R1                   1
+RHS
+    RHS1      R1                   100
+ENDATA
+";
+    let bad_row_mps = milp_format::mps::Mps::parse(bad_row_text)
+        .unwrap()
+        .with_infinity(inf);
+    assert!(milp_bench::checker::mps::RowSides::of(&bad_row_mps).is_err());
+    assert!(
+        milp_bench::checker::mps::MpsChecker::new(&bad_row_mps)
+            .check_feasible(&[rat(100)])
+            .is_err()
+    );
+}
+
+#[test]
+fn milp_checker_rejects_out_of_range_indicator_literal_and_checks_all_levels() {
+    use num_bigint::BigInt;
+    use num_rational::BigRational;
+
+    use milp_core::domain;
+    use milp_core::problem::{Problem, column, constraint, metadata, objective};
+
+    let rat = |n: i64| BigRational::from_integer(BigInt::from(n));
+
+    // 1. Out-of-range indicator literal slot must fail loudly (not substitute 0).
+    let bin_bounds = domain::Bounds::new(0, 1).unwrap();
+    let cols = column::Columns::new(vec![column::Column::new(
+        bin_bounds,
+        column::Integrality::Integer,
+    )]);
+    let bad_ind = constraint::IndicatorConstraint::new(
+        column::Id::new(5),
+        constraint::ActiveOn::One,
+        vec![(column::Id::new(0), 1)],
+        domain::Range::AtMost(0),
+    );
+    let cons = constraint::Constraints::new(vec![constraint::Constraint::indicator(
+        bad_ind,
+        constraint::Origin::Model(constraint::Tag::new(0)),
+    )]);
+    let bad_ind_prob = Problem::new(
+        cols,
+        cons,
+        objective::Objectives::default(),
+        metadata::TieOrder::default(),
+        metadata::PriorityOrder::default(),
+        metadata::Annotations::default(),
+    );
+    let err = milp_bench::checker::MilpChecker::check_problem(&bad_ind_prob, &[rat(0)], None, None)
+        .unwrap_err();
+    assert!(
+        matches!(err, milp_bench::checker::Rejection::Column { .. }),
+        "expected Rejection::Column, got {err:?}"
+    );
+
+    // 2. Multi-level objectives: all levels are evaluated and validated.
+    let box_bounds = domain::Bounds::new(0, 10).unwrap();
+    let two_cols = column::Columns::new(vec![
+        column::Column::new(box_bounds, column::Integrality::Integer),
+        column::Column::new(box_bounds, column::Integrality::Integer),
+    ]);
+    let objs = objective::Objectives::new(
+        vec![
+            objective::Objective::new(vec![(column::Id::new(0), 1)]),
+            objective::Objective::new(vec![(column::Id::new(1), 2)]),
+        ],
+        vec![
+            objective::Level::new(
+                objective::ObjectiveId::new(0),
+                10,
+                None,
+                objective::HoldRule::Exact,
+                None,
+                objective::Position::Earlier,
+            ),
+            objective::Level::new(
+                objective::ObjectiveId::new(1),
+                -3,
+                None,
+                objective::HoldRule::Exact,
+                None,
+                objective::Position::Last,
+            ),
+        ],
+    );
+    let ml_prob = Problem::new(
+        two_cols.clone(),
+        constraint::Constraints::default(),
+        objs,
+        metadata::TieOrder::default(),
+        metadata::PriorityOrder::default(),
+        metadata::Annotations::default(),
+    );
+    let vals = milp_bench::checker::MilpChecker::check_problem_levels(
+        &ml_prob,
+        &[rat(2), rat(4)],
+        &[rat(12), rat(5)],
+        &[Some(rat(12)), Some(rat(5))],
+    )
+    .unwrap();
+    assert_eq!(vals, vec![rat(12), rat(5)]);
+
+    // Secondary level claimed-value mismatch must be rejected.
+    let mismatch = milp_bench::checker::MilpChecker::check_problem_levels(
+        &ml_prob,
+        &[rat(2), rat(4)],
+        &[rat(12), rat(6)],
+        &[],
+    )
+    .unwrap_err();
+    assert!(matches!(
+        mismatch,
+        milp_bench::checker::Rejection::Value { .. }
+    ));
+
+    // Secondary level dual bound exceeding objective must be rejected.
+    let dual_err = milp_bench::checker::MilpChecker::check_problem_levels(
+        &ml_prob,
+        &[rat(2), rat(4)],
+        &[rat(12), rat(5)],
+        &[Some(rat(12)), Some(rat(6))],
+    )
+    .unwrap_err();
+    assert!(matches!(
+        dual_err,
+        milp_bench::checker::Rejection::Duality { .. }
+    ));
+
+    // Unknown objective id on secondary level must be rejected even via check_problem.
+    let bad_objs = objective::Objectives::new(
+        vec![objective::Objective::new(vec![(column::Id::new(0), 1)])],
+        vec![
+            objective::Level::new(
+                objective::ObjectiveId::new(0),
+                0,
+                None,
+                objective::HoldRule::Exact,
+                None,
+                objective::Position::Earlier,
+            ),
+            objective::Level::new(
+                objective::ObjectiveId::new(9),
+                0,
+                None,
+                objective::HoldRule::Exact,
+                None,
+                objective::Position::Last,
+            ),
+        ],
+    );
+    let bad_ml_prob = Problem::new(
+        two_cols,
+        constraint::Constraints::default(),
+        bad_objs,
+        metadata::TieOrder::default(),
+        metadata::PriorityOrder::default(),
+        metadata::Annotations::default(),
+    );
+    let unknown_err = milp_bench::checker::MilpChecker::check_problem(
+        &bad_ml_prob,
+        &[rat(2), rat(4)],
+        None,
+        None,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        unknown_err,
+        milp_bench::checker::Rejection::Certificate { .. }
+    ));
+
+    // Fractional + integer mixed evaluation (single-pass eval_linear_terms path).
+    let mixed_cols = column::Columns::new(vec![
+        column::Column::new(box_bounds, column::Integrality::Continuous),
+        column::Column::new(box_bounds, column::Integrality::Continuous),
+    ]);
+    let mixed_objs = objective::Objectives::new(
+        vec![objective::Objective::new(vec![
+            (column::Id::new(0), 3),
+            (column::Id::new(1), 5),
+        ])],
+        vec![objective::Level::new(
+            objective::ObjectiveId::new(0),
+            1,
+            None,
+            objective::HoldRule::Exact,
+            None,
+            objective::Position::Last,
+        )],
+    );
+    let mixed_prob = Problem::new(
+        mixed_cols,
+        constraint::Constraints::default(),
+        mixed_objs,
+        metadata::TieOrder::default(),
+        metadata::PriorityOrder::default(),
+        metadata::Annotations::default(),
+    );
+    let half = BigRational::new(BigInt::from(1), BigInt::from(2));
+    // 3*2 + 5*(1/2) + 1 = 9 + 1/2 = 19/2
+    let expected = BigRational::new(BigInt::from(19), BigInt::from(2));
+    let got = milp_bench::checker::MilpChecker::check_problem(
+        &mixed_prob,
+        &[rat(2), half],
+        Some(&expected),
+        None,
+    )
+    .unwrap();
+    assert_eq!(got, expected);
 }
 
 #[test]

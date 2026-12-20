@@ -44,8 +44,8 @@ pub struct PhaseRow {
     pub wall_ms: u128,
     /// Deterministic work attributed to heuristic LPs.
     pub heur_lp_raw: u64,
-    /// Deterministic work attributed to node LPs.
-    pub node_lp_raw: u64,
+    /// Deterministic work attributed to root and tree relaxation LPs.
+    pub relax_lp_raw: u64,
     /// Remaining deterministic work units.
     pub other_raw: u64,
     /// Per-phase work share percentage (`0.0..=100.0`).
@@ -60,7 +60,7 @@ impl PhaseRow {
     pub fn from_row(row: &crate::BenchRow) -> Self {
         let mut phase_pct = BTreeMap::new();
         let mut phase_raw = BTreeMap::new();
-        let (heur_lp_raw, node_lp_raw, phase_sum) = match row.phases {
+        let (heur_lp_raw, relax_lp_raw, phase_sum) = match row.phases {
             Some(ref p) => {
                 let sum: u64 = p.phases.iter().copied().fold(0_u64, u64::saturating_add);
                 let denom = row.stats.work.max(sum);
@@ -94,7 +94,7 @@ impl PhaseRow {
             nodes: row.stats.nodes,
             wall_ms: row.stats.wall_ms,
             heur_lp_raw,
-            node_lp_raw,
+            relax_lp_raw,
             other_raw: row.stats.work.saturating_sub(phase_sum),
             phase_pct,
             phase_raw,
@@ -102,11 +102,11 @@ impl PhaseRow {
     }
 }
 
-/// Returns the 33-column TSV header string for `--phases-out`.
+/// Returns the 35-column TSV header string for `--phases-out`.
 #[must_use]
 pub fn phases_tsv_header() -> String {
     let mut out = String::from(
-        "suite\tinstance\tgroup\tstatus\tverdict\twork\tnodes\twall_ms\theur_lp_raw\tnode_lp_raw\tother_raw",
+        "suite\tinstance\tgroup\tstatus\tverdict\twork\tnodes\twall_ms\theur_lp_raw\trelax_lp_raw\tother_raw",
     );
     for name in PHASE_NAMES {
         let _ = write!(&mut out, "\t{name}_pct");
@@ -136,7 +136,7 @@ pub fn format_phases_tsv(rows: &[PhaseRow]) -> String {
             row.nodes,
             row.wall_ms,
             row.heur_lp_raw,
-            row.node_lp_raw,
+            row.relax_lp_raw,
             row.other_raw
         );
         for name in PHASE_NAMES {
