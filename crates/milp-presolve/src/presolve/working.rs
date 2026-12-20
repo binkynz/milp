@@ -520,7 +520,6 @@ impl Working {
             clique_backing_rows: BTreeSet::new(),
         };
         ws.recompute_locks(problem, clock);
-
         Ok(ws)
     }
 
@@ -535,7 +534,6 @@ impl Working {
         ) else {
             return false;
         };
-
         matches!(k, problem::column::Integrality::Integer)
             && o.both_bounded()
             && b.lower() == 0
@@ -583,7 +581,6 @@ impl Working {
             .filter(|c| c.live)
             .map(|c| c.columns.len())
             .sum();
-
         lin.saturating_add(ind).saturating_add(card)
     }
 
@@ -625,9 +622,14 @@ impl Working {
             }
             self.dirty_cols.push(idx);
         }
-        let inc_rows = self.row_inc.get(idx).cloned().unwrap_or_default();
-        for r_idx in inc_rows {
+        let Some(inc_rows) = self.row_inc.get_mut(idx).map(std::mem::take) else {
+            return;
+        };
+        for &r_idx in &inc_rows {
             self.mark_row_dirty(r_idx);
+        }
+        if let Some(v) = self.row_inc.get_mut(idx) {
+            *v = inc_rows;
         }
     }
 
@@ -735,7 +737,6 @@ impl Working {
             });
         }
         self.mark_col_rows_dirty(slot);
-
         BoundUpdate::Updated
     }
 
@@ -758,7 +759,6 @@ impl Working {
             BoundUpdate::Updated => status = BoundUpdate::Updated,
             BoundUpdate::Unchanged => {}
         }
-
         status
     }
 }

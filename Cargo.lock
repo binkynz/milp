@@ -579,9 +579,11 @@ dependencies = [
  "milp-core",
  "milp-exact",
  "milp-model",
+ "milp-testkit",
  "num-bigint",
  "num-rational",
  "num-traits",
+ "proptest",
  "thiserror",
 ]
 

@@ -41,13 +41,17 @@ mod reduce_subst;
 mod reduce_witness;
 pub mod replay;
 mod replay_ops;
+pub mod rule;
 pub mod trivial;
 pub mod working;
 mod working_rows;
 
 use milp_core::{clock, problem, space};
-use milp_model::kernel;
-use milp_model::policy;
+use milp_model::{ablation, kernel, policy};
+
+pub use rule::{
+    CostClass, PresolveRule, PresolveRuleRegistry, ReductionYield, RuleContext, RuleStatus,
+};
 
 /// Summary configuration binding presolve reductions to [`policy::PresolvePolicy`].
 #[non_exhaustive]
@@ -86,6 +90,27 @@ impl PresolveContext {
             clock,
         )
     }
+
+    /// Runs primal presolve honoring per-component [`ablation::AblationOverrides`].
+    pub fn run_with_ablation(
+        &self,
+        problem: &problem::Problem,
+        acceptance: space::Acceptance,
+        hold_lowering: Option<&dyn space::hold::HoldLowering>,
+        cancel: Option<&clock::CancelToken>,
+        ablation: &ablation::AblationOverrides,
+        clock: &mut clock::DetClock,
+    ) -> Result<record::Outcome, record::PresolveError> {
+        Presolve::run_with_ablation(
+            problem,
+            self.policy,
+            acceptance,
+            hold_lowering,
+            cancel,
+            ablation,
+            clock,
+        )
+    }
 }
 
 impl Presolve {
@@ -96,6 +121,28 @@ impl Presolve {
         acceptance: space::Acceptance,
         hold_lowering: Option<&dyn space::hold::HoldLowering>,
         cancel: Option<&clock::CancelToken>,
+        clock: &mut clock::DetClock,
+    ) -> Result<record::Outcome, record::PresolveError> {
+        Self::run_with_ablation(
+            problem,
+            policy,
+            acceptance,
+            hold_lowering,
+            cancel,
+            &ablation::AblationOverrides::default(),
+            clock,
+        )
+    }
+
+    /// Executes multi-round primal presolve dispatching every live pass through
+    /// [`PresolveRuleRegistry`] and honoring per-rule [`ablation::AblationOverrides`].
+    pub fn run_with_ablation(
+        problem: &problem::Problem,
+        policy: policy::PresolvePolicy,
+        acceptance: space::Acceptance,
+        hold_lowering: Option<&dyn space::hold::HoldLowering>,
+        cancel: Option<&clock::CancelToken>,
+        ablation: &ablation::AblationOverrides,
         clock: &mut clock::DetClock,
     ) -> Result<record::Outcome, record::PresolveError> {
         if policy.enabled.is_off() {
@@ -113,6 +160,7 @@ impl Presolve {
             return unchanged_outcome(problem, record::Counts::default(), clock);
         }
 
+        let registry = PresolveRuleRegistry::standard();
         let mut ws = working::Working::from_problem(problem, hold_lowering, clock)?;
         let init_nnz = ws.total_live_nnz().max(1);
         let max_rounds = policy.rounds.as_usize();
@@ -146,48 +194,31 @@ impl Presolve {
             let prev_nnz = ws.total_live_nnz();
             let prev_live_cols = ws.eliminated.iter().filter(|&&e| !e).count();
             let prev_recs = ws.records.len();
+            let mut ctx = RuleContext {
+                problem,
+                policy,
+                acceptance,
+                cancel,
+                clique_state: &mut last_cliques,
+                decomposition: None,
+            };
 
             // 1. Clean + activity + cardinality fixpoint.
-            match clean::run(&mut ws, acceptance, cancel, frame.clock_mut()) {
-                Ok(cont) => {
-                    if !cont {
+            if let Some(yld) = registry.run_rule(
+                ablation::PresolveRuleId::Clean,
+                &mut ws,
+                &mut ctx,
+                ablation,
+                round_budget_sub_ticks,
+                frame.clock_mut(),
+            )? {
+                match yld.status {
+                    RuleStatus::Completed { .. } => {}
+                    RuleStatus::Stopped => {
                         stopped_reason = Some(stop_reason_now(cancel, frame.clock_mut()));
                         break;
                     }
-                }
-                Err(c) => {
-                    return Ok(infeasible_outcome(
-                        &ws,
-                        c,
-                        frame.clock_mut().spent_sub_ticks(),
-                    ));
-                }
-            }
-
-            let cur_nnz = ws.total_live_nnz().max(1);
-
-            // 2. Native six-phase indicator pass (gated by yield/triggers after round 0).
-            if gates.indicator.should_run(round_idx, ws_revision(&ws)) {
-                let ind_cap = presolve_pass_sub_ticks(cur_nnz, 6, effort);
-                let ind_res = {
-                    let mut iframe = frame.push_frame_sub_ticks(ind_cap);
-                    let res = indicator::run(
-                        &mut ws,
-                        problem,
-                        policy.indicator,
-                        policy.big_m_numeric_limit.get(),
-                        acceptance,
-                        cancel,
-                        iframe.clock_mut(),
-                    );
-                    let _ = iframe.finish();
-                    res
-                };
-                match ind_res {
-                    Ok(prog) => gates
-                        .indicator
-                        .record(PassYield::from_progress(prog), ws_revision(&ws)),
-                    Err(c) => {
+                    RuleStatus::Infeasible(c) => {
                         return Ok(infeasible_outcome(
                             &ws,
                             c,
@@ -195,6 +226,26 @@ impl Presolve {
                         ));
                     }
                 }
+            }
+
+            let cur_nnz = ws.total_live_nnz().max(1);
+
+            // 2. Native six-phase indicator pass (gated by yield/triggers after round 0).
+            if let Some(c) = run_gated_rule(
+                &registry,
+                ablation::PresolveRuleId::Indicator,
+                &mut ws,
+                &mut ctx,
+                ablation,
+                &mut gates.indicator,
+                (round_idx, presolve_pass_sub_ticks(cur_nnz, 6, effort)),
+                frame.clock_mut(),
+            )? {
+                return Ok(infeasible_outcome(
+                    &ws,
+                    c,
+                    frame.clock_mut().spent_sub_ticks(),
+                ));
             }
 
             if clock::CancelToken::any_cancelled(cancel) || frame.clock_mut().is_frame_expired() {
@@ -202,76 +253,56 @@ impl Presolve {
                 break;
             }
 
-            // 3. Linear matrix reductions: coefficient tightening, parallel rows, and fast column reductions.
+            // 3. Linear matrix reductions: coefficient tightening, parallel rows, and fast columns.
             if policy.strengthen.is_on()
-                && gates.tighten_coeff.should_run(round_idx, ws_revision(&ws))
+                && let Some(c) = run_gated_rule(
+                    &registry,
+                    ablation::PresolveRuleId::TightenCoeff,
+                    &mut ws,
+                    &mut ctx,
+                    ablation,
+                    &mut gates.tighten_coeff,
+                    (round_idx, presolve_pass_sub_ticks(cur_nnz, 5, effort)),
+                    frame.clock_mut(),
+                )?
             {
-                let coeff_cap = presolve_pass_sub_ticks(cur_nnz, 5, effort);
-                let coeff_res = {
-                    let mut tframe = frame.push_frame_sub_ticks(coeff_cap);
-                    let res = reduce::tighten_coefficients(&mut ws, cancel, tframe.clock_mut());
-                    let _ = tframe.finish();
-                    res
-                };
-                match coeff_res {
-                    Ok(prog) => gates
-                        .tighten_coeff
-                        .record(PassYield::from_progress(prog), ws_revision(&ws)),
-                    Err(c) => {
-                        return Ok(infeasible_outcome(
-                            &ws,
-                            c,
-                            frame.clock_mut().spent_sub_ticks(),
-                        ));
-                    }
-                }
+                return Ok(infeasible_outcome(
+                    &ws,
+                    c,
+                    frame.clock_mut().spent_sub_ticks(),
+                ));
             }
-            if gates.parallel_rows.should_run(round_idx, ws_revision(&ws)) {
-                let prow_cap = presolve_pass_sub_ticks(cur_nnz, 5, effort);
-                let prow_res = {
-                    let mut rframe = frame.push_frame_sub_ticks(prow_cap);
-                    let res = reduce::merge_parallel_rows(&mut ws, cancel, rframe.clock_mut());
-                    let _ = rframe.finish();
-                    res
-                };
-                match prow_res {
-                    Ok(prog) => gates
-                        .parallel_rows
-                        .record(PassYield::from_progress(prog), ws_revision(&ws)),
-                    Err(c) => {
-                        return Ok(infeasible_outcome(
-                            &ws,
-                            c,
-                            frame.clock_mut().spent_sub_ticks(),
-                        ));
-                    }
-                }
-            }
-            let fast_ctx = FastColCtx {
-                acceptance,
-                round_idx,
-                nnz: cur_nnz,
-                effort,
-                aggregate_fill_per_mille: policy.aggregate_fill_per_mille,
-                aggregate_max_dynamism: policy.aggregate_max_dynamism,
-                probing_roi: policy.probing_roi,
-                cancel,
-            };
-            match run_fast_column_reductions(
+            if let Some(c) = run_gated_rule(
+                &registry,
+                ablation::PresolveRuleId::ParallelRows,
                 &mut ws,
-                problem,
-                fast_ctx,
+                &mut ctx,
+                ablation,
+                &mut gates.parallel_rows,
+                (round_idx, presolve_pass_sub_ticks(cur_nnz, 5, effort)),
+                frame.clock_mut(),
+            )? {
+                return Ok(infeasible_outcome(
+                    &ws,
+                    c,
+                    frame.clock_mut().spent_sub_ticks(),
+                ));
+            }
+            let fast_cap = presolve_pass_sub_ticks(cur_nnz, 5, effort);
+            if let Some(c) = run_fast_column_reductions(
+                &registry,
+                &mut ws,
+                &mut ctx,
+                ablation,
+                (round_idx, fast_cap),
                 &mut gates,
                 frame.clock_mut(),
-            ) {
-                Ok(_) => {}
-                Err(c) => {
-                    return Ok(infeasible_outcome(
-                        &ws,
-                        c,
-                        frame.clock_mut().spent_sub_ticks(),
-                    ));
-                }
+            )? {
+                return Ok(infeasible_outcome(
+                    &ws,
+                    c,
+                    frame.clock_mut().spent_sub_ticks(),
+                ));
             }
 
             if clock::CancelToken::any_cancelled(cancel) || frame.clock_mut().is_frame_expired() {
@@ -280,98 +311,29 @@ impl Presolve {
             }
 
             // 4. Clique/GUB/implication graph -> probing -> Tarjan SCC equivalence harvesting.
-            let mut probing_prog = false;
-            let mut scc_progressed = false;
+            let mut rerun_fast = false;
             if policy.structure.is_on()
                 && (round_idx == 0 || ws.binary_dirty)
                 && !clock::CancelToken::any_cancelled(cancel)
                 && !frame.is_expired()
             {
-                ws.binary_dirty = false;
-                let clique_nnz = ws.total_live_nnz().max(1);
-                let clique_cap = presolve_pass_sub_ticks(clique_nnz, 2, effort);
-                let mut ca = {
-                    let mut cframe = frame.push_frame_sub_ticks(clique_cap);
-                    let res = clique::run(&mut ws, acceptance, cancel, cframe.clock_mut());
-                    let _ = cframe.finish();
-                    match res {
-                        Ok(c) => c,
-                        Err(c) => {
-                            return Ok(infeasible_outcome(
-                                &ws,
-                                c,
-                                frame.clock_mut().spent_sub_ticks(),
-                            ));
-                        }
-                    }
-                };
-                if !clock::CancelToken::any_cancelled(cancel) && !frame.is_expired() {
-                    // GUB linking reads the clique table, so it gets the clique pass budget.
-                    let mut gframe = frame.push_frame_sub_ticks(clique_cap);
-                    let res = clique::link_gubs(&mut ws, &mut ca, cancel, gframe.clock_mut());
-                    let _ = gframe.finish();
-                    if let Err(c) = res {
-                        return Ok(infeasible_outcome(
-                            &ws,
-                            c,
-                            frame.clock_mut().spent_sub_ticks(),
-                        ));
-                    }
+                let (prog, conflict) = rule::run_structure_phase(
+                    &registry,
+                    &mut ws,
+                    &mut ctx,
+                    ablation,
+                    (round_idx, effort),
+                    &mut gates.probing,
+                    frame.clock_mut(),
+                )?;
+                if let Some(c) = conflict {
+                    return Ok(infeasible_outcome(
+                        &ws,
+                        c,
+                        frame.clock_mut().spent_sub_ticks(),
+                    ));
                 }
-                if policy.strengthen.is_on() && !frame.is_expired() {
-                    if gates.probing.should_run(round_idx, ws_revision(&ws)) {
-                        let probe_cap = presolve_pass_sub_ticks(clique_nnz, 4, effort);
-                        let mut pframe = frame.push_frame_sub_ticks(probe_cap);
-                        let res = probing::run_with_policy(
-                            &mut ws,
-                            &mut ca.implications,
-                            acceptance,
-                            u64::from(effort),
-                            policy.probing_roi,
-                            cancel,
-                            pframe.clock_mut(),
-                        );
-                        let _ = pframe.finish();
-                        match res {
-                            Ok(prog) => {
-                                probing_prog = prog;
-                                gates
-                                    .probing
-                                    .record(PassYield::from_progress(prog), ws_revision(&ws));
-                            }
-                            Err(c) => {
-                                return Ok(infeasible_outcome(
-                                    &ws,
-                                    c,
-                                    frame.clock_mut().spent_sub_ticks(),
-                                ));
-                            }
-                        }
-                    }
-                    if !clock::CancelToken::any_cancelled(cancel) && !frame.is_expired() {
-                        let scc_cap = presolve_pass_sub_ticks(clique_nnz, 3, effort);
-                        let mut sframe = frame.push_frame_sub_ticks(scc_cap);
-                        let res = clique::harvest_implication_scc(
-                            &mut ws,
-                            &ca.implications,
-                            acceptance,
-                            cancel,
-                            sframe.clock_mut(),
-                        );
-                        let _ = sframe.finish();
-                        match res {
-                            Ok(prog) => scc_progressed = prog,
-                            Err(c) => {
-                                return Ok(infeasible_outcome(
-                                    &ws,
-                                    c,
-                                    frame.clock_mut().spent_sub_ticks(),
-                                ));
-                            }
-                        }
-                    }
-                }
-                last_cliques = Some(ca);
+                rerun_fast = prog;
             }
 
             if clock::CancelToken::any_cancelled(cancel) || frame.clock_mut().is_frame_expired() {
@@ -380,45 +342,39 @@ impl Presolve {
             }
 
             // 5. Re-run fast column reductions so probing and SCC equivalences substitute same-round.
-            if probing_prog || scc_progressed {
-                let post_ctx = FastColCtx {
-                    acceptance,
-                    round_idx,
-                    nnz: ws.total_live_nnz().max(1),
-                    effort,
-                    aggregate_fill_per_mille: policy.aggregate_fill_per_mille,
-                    aggregate_max_dynamism: policy.aggregate_max_dynamism,
-                    probing_roi: policy.probing_roi,
-                    cancel,
-                };
-                match run_fast_column_reductions(
+            if rerun_fast {
+                let post_cap = presolve_pass_sub_ticks(ws.total_live_nnz().max(1), 5, effort);
+                if let Some(c) = run_fast_column_reductions(
+                    &registry,
                     &mut ws,
-                    problem,
-                    post_ctx,
+                    &mut ctx,
+                    ablation,
+                    (round_idx, post_cap),
                     &mut gates,
                     frame.clock_mut(),
-                ) {
-                    Ok(_) => {}
-                    Err(c) => {
-                        return Ok(infeasible_outcome(
-                            &ws,
-                            c,
-                            frame.clock_mut().spent_sub_ticks(),
-                        ));
-                    }
-                }
-            }
-
-            // Post-round cleanup to fold any newly fixed values/rows cleanly.
-            match clean::run(&mut ws, acceptance, cancel, frame.clock_mut()) {
-                Ok(_) => {}
-                Err(c) => {
+                )? {
                     return Ok(infeasible_outcome(
                         &ws,
                         c,
                         frame.clock_mut().spent_sub_ticks(),
                     ));
                 }
+            }
+
+            // Post-round cleanup to fold any newly fixed values/rows cleanly.
+            if let Some(RuleStatus::Infeasible(c)) = registry.run_step(
+                ablation::PresolveRuleId::Clean,
+                &mut ws,
+                &mut ctx,
+                ablation,
+                round_budget_sub_ticks,
+                frame.clock_mut(),
+            )? {
+                return Ok(infeasible_outcome(
+                    &ws,
+                    c,
+                    frame.clock_mut().spent_sub_ticks(),
+                ));
             }
 
             ws.counts.rounds = ws.counts.rounds.saturating_add(1);
@@ -459,15 +415,37 @@ impl Presolve {
             && !clock::CancelToken::any_cancelled(cancel)
             && !clock.is_frame_expired()
         {
-            match trivial::solve_trivial_components(
-                &mut ws, problem, &decomp, acceptance, cancel, clock,
-            ) {
-                Ok(rep) => {
-                    if rep.solved_trivial > 0 {
-                        any_modification = true;
+            let trivial_cap = effort_base
+                .saturating_mul(u64::from(effort.max(1)))
+                .saturating_mul(1_024)
+                .max(16_777_216);
+            let mut ctx = RuleContext {
+                problem,
+                policy,
+                acceptance,
+                cancel,
+                clique_state: &mut last_cliques,
+                decomposition: Some(&decomp),
+            };
+            if let Some(yld) = registry.run_rule(
+                ablation::PresolveRuleId::TrivialComponents,
+                &mut ws,
+                &mut ctx,
+                ablation,
+                trivial_cap,
+                clock,
+            )? {
+                match yld.status {
+                    RuleStatus::Completed { progressed } => {
+                        if progressed {
+                            any_modification = true;
+                        }
+                    }
+                    RuleStatus::Stopped => {}
+                    RuleStatus::Infeasible(c) => {
+                        return Ok(infeasible_outcome(&ws, c, clock.spent_sub_ticks()));
                     }
                 }
-                Err(c) => return Ok(infeasible_outcome(&ws, c, clock.spent_sub_ticks())),
             }
         }
 
@@ -584,18 +562,6 @@ struct RoundPassGates {
     probing: PassGate,
 }
 
-#[derive(Clone, Copy)]
-struct FastColCtx<'a> {
-    acceptance: space::Acceptance,
-    round_idx: usize,
-    nnz: usize,
-    effort: u32,
-    aggregate_fill_per_mille: policy::PerMille,
-    aggregate_max_dynamism: policy::PositiveU64,
-    probing_roi: policy::Switch,
-    cancel: Option<&'a clock::CancelToken>,
-}
-
 fn ws_revision(ws: &working::Working) -> usize {
     ws.records
         .len()
@@ -613,64 +579,83 @@ fn ws_revision(ws: &working::Working) -> usize {
         .saturating_add(ws.clique_weakened_rows.len())
 }
 
-fn run_fast_column_reductions(
+#[allow(clippy::too_many_arguments)]
+fn run_gated_rule(
+    registry: &PresolveRuleRegistry,
+    id: ablation::PresolveRuleId,
     ws: &mut working::Working,
-    problem: &problem::Problem,
-    ctx: FastColCtx<'_>,
+    ctx: &mut RuleContext<'_>,
+    ablation: &ablation::AblationOverrides,
+    gate: &mut PassGate,
+    round_and_cap: (usize, u64),
+    clock: &mut clock::DetClock,
+) -> Result<Option<record::Contradiction>, record::PresolveError> {
+    let (round_idx, cap) = round_and_cap;
+    if !gate.should_run(round_idx, ws_revision(ws)) {
+        return Ok(None);
+    }
+    let Some(yld) = registry.run_rule(id, ws, ctx, ablation, cap, clock)? else {
+        return Ok(None);
+    };
+    match yld.status {
+        RuleStatus::Completed { progressed } => {
+            gate.record(PassYield::from_progress(progressed), ws_revision(ws));
+            Ok(None)
+        }
+        RuleStatus::Stopped => Ok(None),
+        RuleStatus::Infeasible(c) => Ok(Some(c)),
+    }
+}
+
+fn run_fast_column_reductions(
+    registry: &PresolveRuleRegistry,
+    ws: &mut working::Working,
+    ctx: &mut RuleContext<'_>,
+    ablation: &ablation::AblationOverrides,
+    round_and_cap: (usize, u64),
     gates: &mut RoundPassGates,
     clock: &mut clock::DetClock,
-) -> Result<(), record::Contradiction> {
-    let pass_cap = presolve_pass_sub_ticks(ctx.nnz, 5, ctx.effort);
-
-    if gates.subst_eq.should_run(ctx.round_idx, ws_revision(ws)) {
-        let mut sframe = clock.push_frame_sub_ticks(pass_cap);
-        let res = aggregate::substitute_equalities_with_policy(
-            ws,
-            ctx.acceptance,
-            ctx.aggregate_fill_per_mille,
-            ctx.aggregate_max_dynamism,
-            ctx.cancel,
-            sframe.clock_mut(),
-        );
-        let _ = sframe.finish();
-        gates
-            .subst_eq
-            .record(PassYield::from_progress(res?), ws_revision(ws));
+) -> Result<Option<record::Contradiction>, record::PresolveError> {
+    if let Some(c) = run_gated_rule(
+        registry,
+        ablation::PresolveRuleId::SubstEq,
+        ws,
+        ctx,
+        ablation,
+        &mut gates.subst_eq,
+        round_and_cap,
+        clock,
+    )? {
+        return Ok(Some(c));
     }
     if clock::CancelToken::any_cancelled(ctx.cancel) || clock.is_frame_expired() {
-        return Ok(());
+        return Ok(None);
     }
-    if gates
-        .parallel_cols
-        .should_run(ctx.round_idx, ws_revision(ws))
-    {
-        let mut mframe = clock.push_frame_sub_ticks(pass_cap);
-        let res = reduce::merge_parallel_cols(ws, ctx.acceptance, ctx.cancel, mframe.clock_mut());
-        let _ = mframe.finish();
-        gates
-            .parallel_cols
-            .record(PassYield::from_progress(res?), ws_revision(ws));
+    if let Some(c) = run_gated_rule(
+        registry,
+        ablation::PresolveRuleId::ParallelCols,
+        ws,
+        ctx,
+        ablation,
+        &mut gates.parallel_cols,
+        round_and_cap,
+        clock,
+    )? {
+        return Ok(Some(c));
     }
     if clock::CancelToken::any_cancelled(ctx.cancel) || clock.is_frame_expired() {
-        return Ok(());
+        return Ok(None);
     }
-    if gates.dual_fix.should_run(ctx.round_idx, ws_revision(ws)) {
-        let mut dframe = clock.push_frame_sub_ticks(pass_cap);
-        let res = reduce::dual_fix_with_policy(
-            ws,
-            problem,
-            ctx.acceptance,
-            ctx.probing_roi,
-            ctx.cancel,
-            dframe.clock_mut(),
-        );
-        let _ = dframe.finish();
-        gates
-            .dual_fix
-            .record(PassYield::from_progress(res?), ws_revision(ws));
-    }
-
-    Ok(())
+    run_gated_rule(
+        registry,
+        ablation::PresolveRuleId::DualFix,
+        ws,
+        ctx,
+        ablation,
+        &mut gates.dual_fix,
+        round_and_cap,
+        clock,
+    )
 }
 
 fn unchanged_outcome(

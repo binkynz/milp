@@ -1,0 +1,713 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+//! Exact-equivalence property-based contract tests for [`PresolveRule`],
+//! [`PresolveRuleRegistry`], and [`AblationOverrides`].
+
+use num_bigint::BigInt;
+use num_rational::BigRational;
+use proptest::prelude::*;
+
+use milp_core::{check, clock, domain, problem, space};
+use milp_exact::number;
+use milp_model::ablation::{AblationOverrides, ComponentId, PresolveRuleId};
+use milp_model::policy;
+use milp_presolve::presolve::{
+    Presolve, PresolveRuleRegistry, RuleContext, RuleStatus, emit, record, replay, working,
+};
+use milp_testkit::oracle::{
+    BruteForce, CardinalitySpec, ColumnSpec, IndicatorSpec, ObjectiveSpec, OracleOutcome, RowSpec,
+    SmallMilp,
+};
+
+fn test_clock() -> clock::DetClock {
+    clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform())
+}
+
+fn solo_ablation(active: PresolveRuleId) -> AblationOverrides {
+    let mut overrides = AblationOverrides::default();
+    for id in PresolveRuleId::ALL {
+        if id != active {
+            overrides.disable(ComponentId::Presolve(id));
+        }
+    }
+    overrides
+}
+
+enum ExactIntOutcome {
+    Infeasible,
+    Optimal { obj: i128, point: Vec<i64> },
+}
+
+fn eval_problem_exact_int(prob: &problem::Problem) -> Option<ExactIntOutcome> {
+    let cols: Vec<_> = prob.columns().iter().collect();
+    if cols.iter().any(|(_, c)| {
+        !matches!(c.integrality(), problem::column::Integrality::Integer)
+            || !matches!(c.lower(), problem::column::Side::Finite(_))
+            || !matches!(c.upper(), problem::column::Side::Finite(_))
+    }) {
+        return None;
+    }
+    let mut lo = Vec::with_capacity(cols.len());
+    let mut hi = Vec::with_capacity(cols.len());
+    let mut total = 1_u64;
+    for (_, col) in &cols {
+        let (problem::column::Side::Finite(l), problem::column::Side::Finite(u)) =
+            (col.lower(), col.upper())
+        else {
+            return None;
+        };
+        if l > u {
+            return Some(ExactIntOutcome::Infeasible);
+        }
+        let width = u64::try_from(i128::from(u) - i128::from(l) + 1).ok()?;
+        total = total.checked_mul(width)?;
+        if total > 4_096 {
+            return None;
+        }
+        lo.push(l);
+        hi.push(u);
+    }
+
+    let mut cur = lo.clone();
+    let mut best: Option<(i128, Vec<i64>)> = None;
+
+    loop {
+        let rats: Vec<number::Rational> = cur.iter().map(|&v| number::Rational::from(v)).collect();
+        if let Ok(levels) = check::check_problem(prob, &rats, check::CheckMode::Integral) {
+            let val = levels
+                .first()
+                .and_then(|r| big_int_to_i128(&r.to_big_rational()))
+                .unwrap_or(0);
+            let better = match best.as_ref() {
+                None => true,
+                Some((prev, _)) => val < *prev,
+            };
+            if better {
+                best = Some((val, cur.clone()));
+            }
+        }
+        let mut advanced = false;
+        for idx in (0_usize..cur.len()).rev() {
+            let Some(&hi_val) = hi.get(idx) else {
+                continue;
+            };
+            let should_inc = cur.get(idx).is_some_and(|&v| v < hi_val);
+            if should_inc {
+                if let Some(v) = cur.get_mut(idx) {
+                    *v = v.saturating_add(1);
+                }
+                for (r_idx, r_val) in cur.iter_mut().enumerate().skip(idx.saturating_add(1)) {
+                    if let Some(&lo_val) = lo.get(r_idx) {
+                        *r_val = lo_val;
+                    }
+                }
+                advanced = true;
+                break;
+            }
+        }
+        if !advanced {
+            break;
+        }
+    }
+
+    Some(match best {
+        None => ExactIntOutcome::Infeasible,
+        Some((obj, point)) => ExactIntOutcome::Optimal { obj, point },
+    })
+}
+
+fn big_int_to_i128(value: &BigRational) -> Option<i128> {
+    if *value.denom() != BigInt::from(1_i32) {
+        return None;
+    }
+    value.numer().to_string().parse::<i128>().ok()
+}
+
+fn assert_pure_int_contract(
+    prob: &problem::Problem,
+    spec: &SmallMilp,
+    ablation: &AblationOverrides,
+    label: &str,
+) {
+    let oracle_out = BruteForce::with_limit(4_096).solve_pure_integer(spec);
+    if matches!(oracle_out, OracleOutcome::Incomplete) {
+        return;
+    }
+
+    let mut clk1 = test_clock();
+    let out1 = Presolve::run_with_ablation(
+        prob,
+        policy::PresolvePolicy::default(),
+        space::Acceptance::Every,
+        None,
+        None,
+        ablation,
+        &mut clk1,
+    )
+    .unwrap_or_else(|e| panic!("{label}: presolve failed: {e}"));
+
+    let mut clk2 = test_clock();
+    let out2 = Presolve::run_with_ablation(
+        prob,
+        policy::PresolvePolicy::default(),
+        space::Acceptance::Every,
+        None,
+        None,
+        ablation,
+        &mut clk2,
+    )
+    .unwrap_or_else(|e| panic!("{label}: second presolve failed: {e}"));
+    assert_eq!(
+        clk1.spent_sub_ticks(),
+        clk2.spent_sub_ticks(),
+        "{label}: nondeterministic clock"
+    );
+
+    match (out1, out2) {
+        (
+            record::Outcome::Infeasible {
+                contradiction: c1,
+                records: r1,
+                ..
+            },
+            record::Outcome::Infeasible {
+                contradiction: c2,
+                records: r2,
+                ..
+            },
+        ) => {
+            assert_eq!(c1, c2, "{label}: nondeterministic contradiction");
+            assert_eq!(r1, r2, "{label}: nondeterministic records");
+            assert_eq!(
+                oracle_out,
+                OracleOutcome::Infeasible,
+                "{label}: presolve proved infeasible on feasible instance {spec:?}"
+            );
+            let mut rclk = test_clock();
+            let rep = replay::verify_replay(prob, &r1, Some(&c1), &mut rclk)
+                .unwrap_or_else(|e| panic!("{label}: contradiction replay failed: {e}"));
+            assert!(
+                rep.contradiction_confirmed,
+                "{label}: contradiction was not confirmed by replay"
+            );
+        }
+        (record::Outcome::Reduced(red1), record::Outcome::Reduced(red2)) => {
+            assert_eq!(
+                red1.records, red2.records,
+                "{label}: nondeterministic records"
+            );
+            let mut rclk = test_clock();
+            replay::verify_replay(prob, &red1.records, None, &mut rclk)
+                .unwrap_or_else(|e| panic!("{label}: replay failed: {e}"));
+            assert_reduced_matches_oracle(prob, &red1, &oracle_out, label);
+        }
+        (
+            record::Outcome::Unchanged { postsolve: p1, .. },
+            record::Outcome::Unchanged { postsolve: p2, .. },
+        ) => {
+            assert!(
+                p1.is_identity() && p2.is_identity(),
+                "{label}: unchanged not identity"
+            );
+        }
+        (a, b) => panic!("{label}: mismatched repeat outcomes: {a:?} vs {b:?}"),
+    }
+}
+
+fn assert_reduced_matches_oracle(
+    prob: &problem::Problem,
+    red: &record::Reduced,
+    oracle_out: &OracleOutcome,
+    label: &str,
+) {
+    let Some(red_res) = eval_problem_exact_int(&red.problem) else {
+        return;
+    };
+    let Some(prob_res) = eval_problem_exact_int(prob) else {
+        return;
+    };
+    match oracle_out {
+        OracleOutcome::Infeasible => {
+            assert!(
+                matches!(prob_res, ExactIntOutcome::Infeasible),
+                "{label}: canonical problem disagreed with oracle infeasibility"
+            );
+            assert!(
+                matches!(red_res, ExactIntOutcome::Infeasible),
+                "{label}: infeasible original produced feasible reduced solution"
+            );
+        }
+        OracleOutcome::Optimal { objectives, .. } => {
+            let Some(orig_obj) = objectives.first().and_then(big_int_to_i128) else {
+                return;
+            };
+            let ExactIntOutcome::Optimal { obj: canon_obj, .. } = prob_res else {
+                panic!("{label}: canonical problem infeasible while oracle is optimal");
+            };
+            let ExactIntOutcome::Optimal {
+                obj: red_obj,
+                point: red_pt,
+            } = red_res
+            else {
+                panic!("{label}: feasible original became infeasible after presolve");
+            };
+            assert_eq!(
+                red_obj, canon_obj,
+                "{label}: canonical objective mismatch (red={red_obj} != canon={canon_obj})"
+            );
+            let orig_pt = red
+                .postsolve
+                .try_uncrush(&space::Point::new(red_pt))
+                .unwrap_or_else(|e| panic!("{label}: postsolve uncrush failed: {e}"));
+            let rats: Vec<number::Rational> = orig_pt
+                .values()
+                .iter()
+                .map(|&v| number::Rational::from(v))
+                .collect();
+            let lvls = check::check_problem(prob, &rats, check::CheckMode::Integral)
+                .unwrap_or_else(|e| panic!("{label}: uncrushed point infeasible: {e}"));
+            let actual = lvls
+                .first()
+                .and_then(|r| big_int_to_i128(&r.to_big_rational()))
+                .unwrap_or(0);
+            assert_eq!(
+                actual, canon_obj,
+                "{label}: uncrushed witness objective {actual} != canonical {canon_obj}"
+            );
+            if let Ok(orig_lvls) =
+                check::check_problem_original(prob, &rats, check::CheckMode::Integral)
+            {
+                let actual_orig = orig_lvls
+                    .first()
+                    .and_then(|r| big_int_to_i128(&r.to_big_rational()))
+                    .unwrap_or(0);
+                assert_eq!(
+                    actual_orig, orig_obj,
+                    "{label}: original-unit objective {actual_orig} != oracle {orig_obj}"
+                );
+            }
+        }
+        OracleOutcome::Incomplete => {}
+    }
+}
+
+fn arb_range() -> impl Strategy<Value = domain::Range> {
+    prop_oneof![
+        (-4_i64..=8).prop_map(domain::Range::AtMost),
+        (-2_i64..=6).prop_map(domain::Range::AtLeast),
+        (-2_i64..=6).prop_map(domain::Range::Equal),
+    ]
+}
+
+fn arb_small_pure_int_milp() -> impl Strategy<Value = SmallMilp> {
+    (3_usize..=5, 1_usize..=4, 0_usize..=2, 0_usize..=2).prop_flat_map(
+        |(n_vars, n_rows, n_inds, n_cards)| {
+            let cols_strat =
+                prop::collection::vec(prop_oneof![Just((0, 1)), (0_i64..=1, 1_i64..=2)], n_vars)
+                    .prop_map(|bounds| {
+                        bounds
+                            .into_iter()
+                            .map(|(lower, upper)| ColumnSpec {
+                                lower,
+                                upper,
+                                kind: problem::column::Integrality::Integer,
+                            })
+                            .collect::<Vec<_>>()
+                    });
+            let row_strat = prop::collection::vec(
+                (
+                    prop::collection::vec(
+                        (0..n_vars, -2_i64..=3).prop_filter("nz", |(_, c)| *c != 0),
+                        1..=3,
+                    ),
+                    arb_range(),
+                ),
+                n_rows,
+            );
+            let ind_strat = prop::collection::vec(
+                (
+                    0..n_vars,
+                    prop_oneof![
+                        Just(problem::constraint::ActiveOn::Zero),
+                        Just(problem::constraint::ActiveOn::One)
+                    ],
+                    prop_oneof![
+                        Just(problem::constraint::IndicatorMode::If),
+                        Just(problem::constraint::IndicatorMode::OnlyIf),
+                        Just(problem::constraint::IndicatorMode::Iff),
+                    ],
+                    prop::collection::vec(
+                        (0..n_vars, -2_i64..=2).prop_filter("nz", |(_, c)| *c != 0),
+                        1..=2,
+                    ),
+                    arb_range(),
+                ),
+                n_inds,
+            );
+            let card_strat = prop::collection::vec(
+                (
+                    prop::collection::btree_set(0..n_vars, 2..=n_vars.min(3)),
+                    prop_oneof![
+                        Just(problem::constraint::CardinalitySense::AtMost),
+                        Just(problem::constraint::CardinalitySense::AtLeast),
+                        Just(problem::constraint::CardinalitySense::Equal),
+                    ],
+                    0_u32..=2,
+                ),
+                n_cards,
+            );
+            let obj_strat = prop::collection::vec(-4_i64..=4, n_vars);
+            (cols_strat, row_strat, ind_strat, card_strat, obj_strat).prop_map(
+                |(mut columns, raw_rows, raw_inds, raw_cards, obj_coeffs)| {
+                    // Ensure referenced indicator triggers and cardinality members are binary.
+                    for (lit, _, _, _, _) in &raw_inds {
+                        if let Some(col) = columns.get_mut(*lit) {
+                            col.lower = 0;
+                            col.upper = 1;
+                        }
+                    }
+                    for (members, _, _) in &raw_cards {
+                        for &m in members {
+                            if let Some(col) = columns.get_mut(m) {
+                                col.lower = 0;
+                                col.upper = 1;
+                            }
+                        }
+                    }
+                    let rows = raw_rows
+                        .into_iter()
+                        .map(|(terms, range)| RowSpec { terms, range })
+                        .collect();
+                    let indicators = raw_inds
+                        .into_iter()
+                        .map(|(literal, active_on, mode, terms, range)| IndicatorSpec {
+                            literal,
+                            active_on,
+                            mode,
+                            terms,
+                            range,
+                        })
+                        .collect();
+                    let cardinalities = raw_cards
+                        .into_iter()
+                        .map(|(members, sense, rhs)| CardinalitySpec {
+                            vars: members.into_iter().collect(),
+                            sense,
+                            rhs,
+                        })
+                        .collect();
+                    let obj_terms: Vec<(usize, i64)> = obj_coeffs
+                        .into_iter()
+                        .enumerate()
+                        .filter(|&(_, c)| c != 0)
+                        .collect();
+                    SmallMilp {
+                        name: "contract_pure_int".to_owned(),
+                        columns,
+                        rows,
+                        indicators,
+                        cardinalities,
+                        objectives: vec![ObjectiveSpec {
+                            sense: problem::objective::Sense::Minimize,
+                            terms: obj_terms,
+                            offset: 0,
+                            hold: milp_testkit::oracle::HoldSpec::Exact,
+                        }],
+                        ties: Vec::new(),
+                    }
+                },
+            )
+        },
+    )
+}
+
+fn arb_small_mixed_milp() -> impl Strategy<Value = SmallMilp> {
+    (2_usize..=4, 1_usize..=2, 1_usize..=3).prop_flat_map(|(n_bin, n_cont, n_rows)| {
+        let total = n_bin + n_cont;
+        let row_strat = prop::collection::vec(
+            (
+                prop::collection::vec(
+                    (0..total, -2_i64..=3).prop_filter("nz", |(_, c)| *c != 0),
+                    1..=3,
+                ),
+                arb_range(),
+            ),
+            n_rows,
+        );
+        let ind_strat = (
+            0..n_bin,
+            prop_oneof![
+                Just(problem::constraint::ActiveOn::Zero),
+                Just(problem::constraint::ActiveOn::One),
+            ],
+            prop::collection::vec(
+                (0..total, -2_i64..=2).prop_filter("nz", |(_, c)| *c != 0),
+                1..=2,
+            ),
+            arb_range(),
+        );
+        let card_strat = Just((n_bin > 1).then_some(1_u32));
+        let obj_strat = prop::collection::vec(-3_i64..=3, total);
+        (row_strat, ind_strat, card_strat, obj_strat).prop_map(
+            move |(raw_rows, (lit, active_on, ind_terms, ind_range), rhs_opt, obj_coeffs)| {
+                let mut columns = Vec::with_capacity(total);
+                for _ in 0..n_bin {
+                    columns.push(ColumnSpec {
+                        lower: 0,
+                        upper: 1,
+                        kind: problem::column::Integrality::Integer,
+                    });
+                }
+                for _ in 0..n_cont {
+                    columns.push(ColumnSpec {
+                        lower: 0,
+                        upper: 3,
+                        kind: problem::column::Integrality::Continuous,
+                    });
+                }
+                let rows = raw_rows
+                    .into_iter()
+                    .map(|(terms, range)| RowSpec { terms, range })
+                    .collect();
+                let cardinalities = match rhs_opt {
+                    Some(rhs) => vec![CardinalitySpec {
+                        vars: (0..n_bin).collect(),
+                        sense: problem::constraint::CardinalitySense::AtMost,
+                        rhs,
+                    }],
+                    None => Vec::new(),
+                };
+                SmallMilp {
+                    name: "contract_mixed".to_owned(),
+                    columns,
+                    rows,
+                    indicators: vec![IndicatorSpec {
+                        literal: lit,
+                        active_on,
+                        mode: problem::constraint::IndicatorMode::If,
+                        terms: ind_terms,
+                        range: ind_range,
+                    }],
+                    cardinalities,
+                    objectives: vec![ObjectiveSpec {
+                        sense: problem::objective::Sense::Minimize,
+                        terms: obj_coeffs
+                            .into_iter()
+                            .enumerate()
+                            .filter(|&(_, c)| c != 0)
+                            .collect(),
+                        offset: 0,
+                        hold: milp_testkit::oracle::HoldSpec::Exact,
+                    }],
+                    ties: Vec::new(),
+                }
+            },
+        )
+    })
+}
+
+fn assert_mixed_replay_and_ablation(
+    prob: &problem::Problem,
+    ablation: &AblationOverrides,
+    label: &str,
+) {
+    let mut clk = test_clock();
+    let out = Presolve::run_with_ablation(
+        prob,
+        policy::PresolvePolicy::default(),
+        space::Acceptance::Every,
+        None,
+        None,
+        ablation,
+        &mut clk,
+    )
+    .unwrap_or_else(|e| panic!("{label}: mixed presolve failed: {e}"));
+    match out {
+        record::Outcome::Infeasible {
+            contradiction,
+            records,
+            ..
+        } => {
+            let mut rclk = test_clock();
+            let rep = replay::verify_replay(prob, &records, Some(&contradiction), &mut rclk)
+                .unwrap_or_else(|e| panic!("{label}: mixed contradiction replay failed: {e}"));
+            assert!(
+                rep.contradiction_confirmed,
+                "{label}: unconfirmed mixed contradiction"
+            );
+        }
+        record::Outcome::Reduced(red) => {
+            let mut rclk = test_clock();
+            replay::verify_replay(prob, &red.records, None, &mut rclk)
+                .unwrap_or_else(|e| panic!("{label}: mixed replay failed: {e}"));
+            let width = red.problem.columns().len();
+            assert_eq!(
+                red.postsolve.reduced_width(),
+                Some(width),
+                "{label}: width mismatch"
+            );
+            assert_eq!(
+                red.postsolve.original_width(),
+                Some(prob.columns().len()),
+                "{label}: original width mismatch"
+            );
+        }
+        record::Outcome::Unchanged { postsolve, .. } => {
+            assert!(
+                postsolve.is_identity(),
+                "{label}: unchanged postsolve not identity"
+            );
+        }
+        record::Outcome::Stopped(_) => {}
+    }
+}
+
+#[test]
+fn registry_solo_rule_executes_every_rule_id_and_emits_replayable_output() {
+    let prob = milp_testkit::test_model! {
+        vars: {
+            x0: bin,
+            x1: bin,
+            x2: bin,
+            y: int(0, 3),
+        },
+        rows: [
+            [(x0, 1), (x1, 1), (x2, 1)] == 1,
+            [(x0, 1), (y, 1)] <= 3,
+            [(x1, 2), (x2, 2)] >= 0,
+        ],
+        obj: min [(x0, 2), (x1, 3), (x2, 4), (y, 1)],
+    };
+    let registry = PresolveRuleRegistry::standard();
+    let policy = policy::PresolvePolicy::default();
+    let ablation = AblationOverrides::default();
+
+    for id in PresolveRuleId::ALL {
+        let mut clk = test_clock();
+        let mut ws = working::Working::from_problem(&prob, None, &mut clk).expect("working init");
+        let mut cliques = None;
+        let mut ctx = RuleContext {
+            problem: &prob,
+            policy,
+            acceptance: space::Acceptance::Every,
+            cancel: None,
+            clique_state: &mut cliques,
+            decomposition: None,
+        };
+        if matches!(
+            id,
+            PresolveRuleId::LinkGubs | PresolveRuleId::ImplicationScc
+        ) {
+            let _ = registry
+                .run_rule(
+                    PresolveRuleId::Clique,
+                    &mut ws,
+                    &mut ctx,
+                    &ablation,
+                    16_777_216,
+                    &mut clk,
+                )
+                .expect("clique setup");
+        }
+        let yld = registry
+            .run_rule(id, &mut ws, &mut ctx, &ablation, 16_777_216, &mut clk)
+            .expect("rule execution")
+            .expect("rule enabled");
+        assert!(
+            !matches!(yld.status, RuleStatus::Infeasible(_)),
+            "feasible model became infeasible under solo rule {id}"
+        );
+        let emitted = emit::emit_reduced(&ws, &prob, cliques.as_ref(), &mut clk)
+            .expect("emit reduced after solo rule");
+        let mut rclk = test_clock();
+        replay::verify_replay(&prob, &ws.records, None, &mut rclk)
+            .unwrap_or_else(|e| panic!("solo rule {id} replay failed: {e}"));
+        let red_res = eval_problem_exact_int(&emitted.problem).expect("reduced solvable");
+        assert!(
+            matches!(red_res, ExactIntOutcome::Optimal { .. }),
+            "solo rule {id} broke feasibility"
+        );
+    }
+}
+
+#[test]
+fn disabling_all_rules_returns_unchanged_and_effort_zero_matches_disabled() {
+    let prob = milp_testkit::test_model! {
+        vars: {
+            x: int(0, 4),
+            y: int(0, 4),
+        },
+        rows: [
+            [(x, 2), (y, 2)] >= 8,
+        ],
+        obj: min [(x, 1), (y, 2)],
+    };
+    let mut all_off = AblationOverrides::default();
+    let mut all_zero = AblationOverrides::default();
+    for id in PresolveRuleId::ALL {
+        all_off.disable(ComponentId::Presolve(id));
+        all_zero.set_scale(ComponentId::Presolve(id), 0);
+    }
+    for (label, ov) in [("all_off", &all_off), ("all_zero", &all_zero)] {
+        let mut clk = test_clock();
+        let out = Presolve::run_with_ablation(
+            &prob,
+            policy::PresolvePolicy::default(),
+            space::Acceptance::Every,
+            None,
+            None,
+            ov,
+            &mut clk,
+        )
+        .expect("presolve ok");
+        assert!(
+            matches!(out, record::Outcome::Unchanged { .. }),
+            "{label}: expected Unchanged when all rules disabled"
+        );
+    }
+}
+
+proptest! {
+    #![proptest_config(milp_testkit::proptest_config(48))]
+
+    #[test]
+    fn pure_integer_combined_and_ablation_preserve_exact_optima(spec in arb_small_pure_int_milp()) {
+        let Some(prob) = spec.to_problem() else {
+            return Ok(());
+        };
+        assert_pure_int_contract(&prob, &spec, &AblationOverrides::default(), "full");
+
+        // Disabling any single rule must still preserve exact optimum and replay soundness.
+        for id in PresolveRuleId::ALL {
+            let mut ov = AblationOverrides::default();
+            ov.disable(ComponentId::Presolve(id));
+            assert_pure_int_contract(&prob, &spec, &ov, &format!("disable:{id}"));
+        }
+
+        // Running each rule solo via AblationOverrides must preserve exact optimum and replay.
+        for id in PresolveRuleId::ALL {
+            let ov = solo_ablation(id);
+            assert_pure_int_contract(&prob, &spec, &ov, &format!("solo:{id}"));
+        }
+
+        // Scaling effort down to 50% must stay exact and replayable.
+        let mut half = AblationOverrides::default();
+        for id in PresolveRuleId::ALL {
+            half.set_scale(ComponentId::Presolve(id), 500);
+        }
+        assert_pure_int_contract(&prob, &spec, &half, "half_effort");
+    }
+
+    #[test]
+    fn mixed_integer_indicator_cardinality_replay_and_ablation_sound(spec in arb_small_mixed_milp()) {
+        let Some(prob) = spec.to_problem() else {
+            return Ok(());
+        };
+        assert_mixed_replay_and_ablation(&prob, &AblationOverrides::default(), "mixed:full");
+        for id in PresolveRuleId::ALL {
+            let mut ov = AblationOverrides::default();
+            ov.disable(ComponentId::Presolve(id));
+            assert_mixed_replay_and_ablation(&prob, &ov, &format!("mixed:disable:{id}"));
+        }
+    }
+}
