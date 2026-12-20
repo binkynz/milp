@@ -1,70 +1,60 @@
 ---
 name: verify
-description: Run the tiered milp verification matrix (hygiene, formatting, clippy, rustdoc/doctests, nextest under profile.ci, crate boundaries, curated examples, cargo-deny, TLA+, and canary checks).
+description: Run the 4-tier milp verification loop (check_arch.py, contract_suite!, canary, full ci.sh, PROPTEST_CASES sweeps, libFuzzer targets, and TLC TLA+ model checking).
 ---
 
-# Verify `milp`
+# Verifying `milp`
 
-Run the local CI mirror from the workspace root (`./scripts/ci.sh`):
+Use the lowest tier that catches the risk while iterating, then run full gates before finishing.
 
-```sh
-./scripts/ci.sh --fast       # inner-loop: hygiene, fmt, clippy, single workspace test pass
-./scripts/ci.sh --docs-only  # hygiene, workspace rustdoc, and optional-feature doctest matrix
-./scripts/ci.sh              # full local CI mirror
-./scripts/ci.sh --with-tla   # full local CI plus TLC verification of specs/*.tla
-./scripts/ci.sh --with-nix   # full local CI plus `nix flake check`
-```
-
-## Individual Checks
-
-1. **Hygiene, formatting & lints**
+## Tier 0 — Inner Loop (`< 5s`)
 
 ```sh
-diff -u README.md crates/milp/README.md
-python3 scripts/check_imports.py
-cargo fmt --all --check
-cargo clippy --workspace --all-targets --all-features -- -D warnings
+python3 scripts/check_arch.py      # DAG, LOC/field ratchets, traits, AblationOverrides, skill sync
+./scripts/dev.sh fast              # Fast arch check + targeted contract_suite! and unit tests
 ```
 
-2. **Rustdoc & optional-feature doctest matrix**
+## Tier 1 — Crate & Integration Suite (`< 30s`)
 
 ```sh
-RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
-RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --document-private-items
-cargo test --workspace --doc --all-features
-./scripts/ci.sh --docs-only
+./scripts/dev.sh test <crate>      # Single crate under [profile.ci]
+cargo nextest run --profile ci --cargo-profile ci -p milp
 ```
 
-3. **Tests under `[profile.ci]`** (release optimization + `debug-assertions` + `overflow-checks`)
+Run `trybuild` compile-fail UI tests normally on the active toolchain (no hardcoded patch-version
+skip); inspect `.stderr` diffs deliberately before updating with `TRYBUILD=overwrite`:
 
 ```sh
-cargo nextest run --profile ci --cargo-profile ci --workspace --all-features
-for crate in milp-exact milp-core milp-simplex milp-format milp-mip milp; do
-  cargo nextest run --profile ci --cargo-profile ci -p "$crate"
-done
+cargo test -p milp-simplex --test compile_fail
 ```
 
-4. **7-crate + `bench/` boundary checks**
+## Tier 2 — Fetch-Free Canary
 
-Verify normal dependency isolation with `cargo tree`:
-- `milp-exact` (default) has zero dependencies.
-- `milp-core` (default) excludes `num-bigint`, `num-rational`, `milp-simplex`, `milp-format`.
-- `milp-simplex` excludes `num-bigint`, `num-rational`, `milp-format`.
-- `milp-format` excludes `milp-simplex`, `milp-mip`.
-- `milp-mip` (default) excludes `milp-format`.
-- `milp` (default) excludes `milp-format`, `flate2`, `serde`, `clap`, `rayon`, `tokio`.
-- `milp-cli` excludes `proptest` and direct `milp-simplex`.
-- No published crate depends on `milp-cli` or `milp-bench` (`bench/`).
+```sh
+./scripts/dev.sh canary            # Deterministic multilevel + synthetic models + exact check
+```
 
-5. **Canary, advisories, MSRV, and UI snapshots**
+Zero `wrong` or `error` verdicts are allowed; review `--phases-out` diffs for unexpected shifts.
 
-- Run fast Tier-1 canary checks without external fixtures:
-  ```sh
-  cargo run --release -p milp-bench -- run --suite canary --raw-work-limit 200000 --out canary.tsv
-  ```
-- Regenerate `milp-simplex` compile-fail UI `.stderr` files only on the pinned toolchain (`1.97.1`):
-  ```sh
-  TRYBUILD=overwrite cargo test -p milp-simplex --test compile_fail
-  ```
-- Review `crates/milp-cli/tests/snapshots/` `.snap.new` diffs deliberately, and run
-  `cargo deny check` / `nix flake check` before merging.
+## Tier 3 — Full CI, Deep Fuzzing & Formal Specs
+
+```sh
+./scripts/ci.sh --fast             # Hygiene, fmt, clippy, single workspace profile.ci pass
+./scripts/ci.sh                    # Full mirror: docs, feature-matrix check, nextest, deny, package
+./scripts/tla.sh                   # TLC check across all 5 specs/*.tla
+```
+
+Deep property sweeps and structure-aware fuzzing (`fuzz/` hosts 8 `libFuzzer` targets sharing
+`milp-testkit`: `mps_parse`, `lp_exact`, `milp_exact`, `cut_validity`, `vipr_verify`,
+`presolve_replay`, `parallel_determinism`, `anytime_contract`):
+
+```sh
+PROPTEST_CASES=10000 cargo nextest run --profile ci --cargo-profile ci --workspace --all-features
+cargo +nightly fuzz run milp_exact -- -max_total_time=300
+```
+
+- Never commit opaque `proptest-regressions/` files: promote shrunk counterexamples into named,
+  self-contained regression tests.
+- Every property test must honor `PROPTEST_CASES` (no hardcoded `with_cases(N)` or `RngSeed::Fixed`).
+- Verify clean-room compliance with `python3 scripts/check_clean_room.py` and keep
+  `crates/milp-cli/tests/snapshots/` diffs deliberate.

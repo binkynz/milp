@@ -1,46 +1,53 @@
 ---
 name: extend-solver
-description: Checklist for adding a new option, cutting-plane family, primal heuristic, or presolve reduction cleanly to the solver.
+description: Add a presolve rule, cut separator, primal heuristic, branch rule, search hook, or option cleanly using arch/v2 traits, EnumTable, AblationOverrides, and contract_suite!.
 ---
 
-# Extending the `milp` Solver
+# Extending the `milp` Solver (`arch/v2`)
 
-Follow every step below when adding an option, cut family, heuristic, or presolver.
+Use the live trait boundaries rather than adding ad-hoc hooks, shadow constants, or Layer-1 knobs.
+Check `ARCHITECTURE.md` for crate ownership and `docs/arch-v2-plan.md` for current stage status.
 
-## 1. Layout, Hygiene & Exhaustive Policy Wiring
+## 1. Choose the Right Layer & Trait
 
-- **Uniform 2-level layout:** Place code at `src/<subsystem>.rs` + `src/<subsystem>/<module>.rs`
-  (zero `mod.rs`, zero 3rd-level nesting) with 4-group module-level imports (`check_imports.py`),
-  zero `unsafe`, zero `HashMap`/`HashSet`, zero panics outside tests, and strict clean-room prose.
-- **Exhaustive options & policies (`#![deny(dead_code)]`):** Add public user intent as checked
-  newtypes or two-variant enums in `crates/milp/src/options.rs`, validate literals via
-  compile-time macros if bounded, map every field exhaustively inside `derive_policies` into
-  `DerivedPolicies`, and mirror engine knobs cleanly in `crates/milp-mip/src/policy.rs` (`MipPolicy`
-  + `validate()`) or `crates/milp-simplex/src/policy.rs` (`SimplexPolicy`).
-- **Tests:** Add unit coverage for policy validation and default/custom mapping in `options::tests`.
+- **`PresolveRule` (`milp-presolve`):** Implement `id() -> PresolveRuleId`,
+  `cost_class() -> CostClass`, and `run(model, log, budget, clock) -> Result<ReductionYield,
+  PresolveError>`. Credit fixings, bounds, coefficients, removed rows, and implications in
+  `ReductionYield` for the continuous ROI `PresolvePacer`. Emit lossless `PostsolveLog` entries
+  verified by replay.
+- **`CutSeparator` + `CutSink` (`milp-cuts`):** Implement `family() -> CutFamily`,
+  `phase() -> CutPhase`, and `separate(view, budget, sink, clock) -> Result<SeparatorOutcome,
+  CutError>`. Borrow `CompiledModel` + `StructuralIndex` + `LpSnapshot` directly, honor the shared
+  `(remaining_cuts, remaining_nnz, work_cap)` `CutPassBudget`, and emit exact `Certified<Cut>`
+  plus VIPR premise metadata via `CutSink`.
+- **`PrimalHeuristic` + `HeurContext` (`milp-heur`):** Implement `id() -> HeurId`,
+  `trigger() -> HeurTrigger`, and `run(ctx, clock) -> Result<HeurOutcome, HeurError>`. Execute
+  inside the unified ROI `HeurManager` using `SolutionPool`, `PseudocostView`,
+  `&mut dyn ExactLpRelaxation`, and injected `&mut dyn SubSolveRunner` (strictly sequential
+  `workers = 1`, `ProofDag`-isolated).
+- **`BranchRule` / `Frontier` / `SearchHook` (`milp-search`):** Consume `BranchView<'_>` or typed
+  hook contexts (`RelaxationCtx`, `CandidateCtx`, `BranchingCtx`, `ProgressCtx`). Never bypass
+  traits with concrete downcasts or add `#[cfg(test)]` prod hooks.
+- **Options & controls:** Keep Layer-1 `milp::Options` minimal caller intent (ask first before
+  adding fields). Place continuous internal controls in `EngineProfile` using data-carrying ADTs
+  (no `Switch` + orphan fields).
 
-## 2. `DetClock` Accounting & Subsystem Registration
+## 2. Register Completely (Compile-Time + Ratchet Checked)
 
-- **Work accounting:** Meter every setup, scan, and inner loop on `DetClock` via `ClockFrame` +
-  `QuantizedCap` (inspect only `ClockView`, never wall-clock time or remaining budgets). Isolate
-  speculative or verification probes inside `DummyClockGuard`.
-- **Heuristics:** Register new rules in `heur::ledger::{RuleFamily, RULE_DESCRIPTORS}` (slots
-  `1..=48`), `heur::suite::RuleAdapter`, and `HeuristicLedger` ROI accounting; return candidates
-  checked in exact rational arithmetic (`heur::verify`).
-- **Cutting planes:** Register new families in `cuts::cut::SeparatorSlot`,
-  `cuts::round::SEPARATION_ORDER`, and `cuts::scheduler::CutLoopController` (`RoundBudget`),
-  attaching exact `RowPremise`/`Validity` derivation metadata for VIPR and pool eviction safety.
-- **Presolve:** Honor `Acceptance`, `Guard::Protected`, and native `Indicator`/`Cardinality`
-  incidence locks; emit exact `Record`/`Contradiction` entries verified by `presolve::{postsolve, replay}`.
+1. Add the variant to the owning finite enum (`PresolveRuleId`, `CutFamily`, `HeurId`).
+2. Populate every exhaustive `EnumTable<K, V, N>` entry in canonical deterministic order.
+3. Wire the component ID into `AblationOverrides` (`disabled` and `effort_scales`) so it can be
+   ablated via JSON without recompiling.
+4. Meter every setup, scan, and loop on `DetClock` via `ClockFrame` + `QuantizedCap` (inspect only
+   `ClockView`; never remaining global budget or wall-clock time). Use `TrailScope` for infallible
+   lexical probes and `DummyClockGuard` for read-only verification probes.
 
-## 3. Exactness, Continuity & Rule #11 Audit
+## 3. Verify with `contract_suite!` & Continuity Tests
 
-1. Verify every claimed bound, cut, candidate, and uncrushed assignment via `milp_core::check`,
-   `replay`, or VIPR verification (`--features vipr`).
-2. Add parametric scaling continuity tests across problem dimensions and `K = 1, 2, 3`
-   (`crates/milp-mip/tests/{presolve,cuts,search,symmetry}.rs`) plus doubled-budget prefix-determinism
-   tests (`strict_prefix_determinism_under_doubled_work_limit`).
-3. Run the `principled-design` threshold/guard table audit on `git diff` (zero dimension walls,
-   count cliffs, dead knobs, or unpriced `O(N)` setup), keep `README.md` and `crates/milp/README.md`
-   in sync if public examples change, run `python3 scripts/check_imports.py`, and verify with
-   `./scripts/ci.sh --fast` plus `milp-bench run --suite canary --raw-work-limit 200000`.
+1. Invoke `contract_suite!` for the new rule, separator, or heuristic using `test_model!`
+   fixtures (covers exactness, replay/validity, and prefix determinism).
+2. Add scaling continuity tests across problem sizes and `K = 1, 2, 3`, plus a doubled-budget
+   prefix-determinism test.
+3. Propagate invariant failures loudly as `Err(InvariantError)` (zero `.ok()` / `unwrap_or_default()`
+   / `let _ =` swallowing).
+4. Run `python3 scripts/check_arch.py`, `./scripts/dev.sh fast`, and `./scripts/dev.sh canary`.

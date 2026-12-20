@@ -1,49 +1,59 @@
 ---
 name: release
-description: Cut a versioned milp release across all 6 published crates in dependency order via tag-gated GitHub Actions Trusted Publishing.
+description: Cut a lockstep versioned release across the Option A-Full 13 published crates in dependency order with user-facing CHANGELOG.md validation.
 ---
 
 # Releasing `milp`
 
-All 6 published workspace crates release together at a single workspace version in dependency order:
+All published crates share one workspace version with exact `=` internal pins and publish in
+strict topological order via tag-gated GitHub Actions Trusted Publishing (OIDC).
+
+## Option A-Full Publish Order (13 Crates)
 
 1. `milp-exact`
 2. `milp-core`
-3. `milp-simplex`
-4. `milp-format`
-5. `milp-mip`
-6. `milp`
+3. `milp-format`
+4. `milp-simplex`
+5. `milp-lp`
+6. `milp-model`
+7. `milp-presolve`
+8. `milp-cuts`
+9. `milp-sym`
+10. `milp-heur`
+11. `milp-cert`
+12. `milp-search`
+13. `milp`
 
-`milp-cli`, `milp-bench` (`bench/`), and `milp-microbench` (`microbench/`) have `publish = false` and are
-never published to crates.io.
+*(During the transition tracked in `docs/arch-v2-plan.md`, publish only the crates present in
+`Cargo.toml` and `.github/workflows/release.yml` in the same dependency order.)*
 
-## 1. Pre-Release Checklist
+`milp-testkit`, `milp-cli`, `milp-bench` (`bench/`), and `milp-microbench` (`microbench/`) have
+`publish = false` and are never published. No leaf crate may `dev-depend` on a sibling or higher
+crate.
 
-1. Ensure the working tree is clean on `main` and `./scripts/ci.sh` passes completely.
-2. Verify `README.md` and `crates/milp/README.md` are identical:
-   ```sh
-   diff -u README.md crates/milp/README.md
-   ```
-3. Bump `[workspace.package].version` and the 6 `[workspace.dependencies]` versions in root
+## Pre-Release Checklist
+
+1. Confirm the tree is clean on `main`, `python3 scripts/check_arch.py` and
+   `python3 scripts/check_clean_room.py` pass, and `./scripts/ci.sh --with-tla` is green.
+2. Bump `[workspace.package].version` and internal `[workspace.dependencies]` `=` pins in root
    `Cargo.toml` from `X.Y.Z-dev` to `X.Y.Z`.
-4. Move entries under `## [Unreleased]` in `CHANGELOG.md` into `## [X.Y.Z] - YYYY-MM-DD` (the exact
-   header format enforced by `.github/workflows/release.yml`).
-5. Run `./scripts/ci.sh` and verify packaging locally:
+3. Move `## [Unreleased]` entries in `CHANGELOG.md` into `## [X.Y.Z] - YYYY-MM-DD` (exact header
+   checked by `.github/workflows/release.yml`). Include **only user-facing public API, CLI, format,
+   certification, or solver-contract changes** — no internal refactors or tuning tweaks.
+4. Dry-run packaging and verify no fixtures or `.mps`/`.mps.gz` files enter any tarball:
    ```sh
    cargo package --workspace --allow-dirty --no-verify
    cargo publish --dry-run -p milp-exact
    ```
 
-## 2. Tag and Publish
+## Tag & Publish
 
-Commit the version bump (`chore(release): prepare vX.Y.Z`), create an annotated tag, and push only
-when explicitly requested by the maintainer:
+Commit (`chore(release): prepare vX.Y.Z`), tag, and push only when explicitly requested:
 
 ```sh
 git tag -a vX.Y.Z -m "vX.Y.Z"
 git push origin main vX.Y.Z
 ```
 
-`.github/workflows/release.yml` automatically runs CI, verifies the version tag and `CHANGELOG.md`
-header, exchanges GitHub's OIDC token via `rust-lang/crates-io-auth-action@v1`, and publishes all 6
-crates in dependency order while skipping any already published at `<version>`.
+`.github/workflows/release.yml` verifies CI, the version tag, and `CHANGELOG.md`, authenticates
+via OIDC, polls the sparse index between crates, and skips any crate already at `<version>`.
