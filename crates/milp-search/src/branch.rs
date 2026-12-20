@@ -35,10 +35,6 @@ mod validity_guard;
 pub mod worker;
 
 #[cfg(test)]
-mod eval_tests;
-#[cfg(test)]
-mod integral_tests;
-#[cfg(test)]
 mod tree_cuts_tests;
 
 use thiserror::Error;
@@ -56,22 +52,6 @@ use milp_model::policy;
 /// Shared floating-point integrality tolerance used strictly for branching and rounding steering
 /// (all exact acceptance and pruning bounds rest on integer or rational arithmetic).
 pub const INTEGRALITY_EPS: f64 = 1e-6;
-
-/// Summary configuration binding branching behavior to [`policy::BranchPolicy`].
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct BranchContext {
-    /// Active branching and node-selection policy.
-    pub policy: policy::BranchPolicy,
-}
-
-impl BranchContext {
-    /// Creates a [`BranchContext`] wrapping `policy`.
-    #[must_use]
-    pub const fn new(policy: policy::BranchPolicy) -> Self {
-        Self { policy }
-    }
-}
 
 /// Errors raised when selecting branches, managing node bounds, or executing worker node steps.
 #[non_exhaustive]

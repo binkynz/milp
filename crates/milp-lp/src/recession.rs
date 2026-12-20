@@ -42,19 +42,22 @@ pub enum RecessionVerdict {
 /// Returns `true` when the optimum rests on a steering stand-in side its reduced cost pushes
 /// outward.
 #[must_use]
-pub fn rests_outward(view: &simplex_solve::solution::View<'_>) -> bool {
+pub(crate) fn rests_outward(view: &simplex_solve::solution::View<'_>) -> bool {
     view.ray_candidates().next().is_some() || view.row_ray_candidates().next().is_some()
 }
 
 /// Scaled-space `(lower, upper)` bound pair (`None` denotes an open side).
 pub type ScaledBounds = (Option<i64>, Option<i64>);
 
-/// Finite normalized recession-cone `(bounds, rows)` tuple returned by [`build_recession_model`].
+/// Finite normalized recession-cone `(bounds, rows)` tuple returned by `build_recession_model`.
 pub type RecessionModel = (Vec<ScaledBounds>, Vec<MirrorRow>);
 
 /// Constructs the finite normalized pure-linear recession cone bounds and homogeneous rows.
 #[must_use]
-pub fn build_recession_model(prime_bounds: &[ScaledBounds], rows: &[MirrorRow]) -> RecessionModel {
+pub(crate) fn build_recession_model(
+    prime_bounds: &[ScaledBounds],
+    rows: &[MirrorRow],
+) -> RecessionModel {
     let bounds: Vec<(Option<i64>, Option<i64>)> = prime_bounds
         .iter()
         .map(|&(lo, hi)| (Some(lo.map_or(-1, |_| 0)), Some(hi.map_or(1, |_| 0))))
@@ -74,7 +77,7 @@ pub fn build_recession_model(prime_bounds: &[ScaledBounds], rows: &[MirrorRow]) 
 /// Solves the normalized recession LP of `mirror` and returns its optimum as an exact improving
 /// ray in original variable coordinates, or `None` when bounded or undecided.
 #[must_use]
-pub fn ray(
+pub(crate) fn ray(
     mirror: &MirrorView<'_>,
     policy: simplex_policy::SimplexPolicy,
     budget: simplex_solve::Budget,
@@ -227,7 +230,7 @@ pub fn settle(
 /// Scans candidate column and row rays from `view` and returns the first verified unscaled
 /// [`LpRay`].
 #[must_use]
-pub fn extract_unbounded_ray_mirror(
+pub(crate) fn extract_unbounded_ray_mirror(
     mirror: &MirrorView<'_>,
     view: &simplex_solve::solution::View<'_>,
 ) -> Option<LpRay> {
@@ -251,7 +254,7 @@ pub fn extract_unbounded_ray_mirror(
 
 /// Maps a simplex [`simplex_cert::Ray`] onto `mirror`'s columns and verifies/unscales it.
 #[must_use]
-pub fn validate_and_unscale_ray(
+pub(crate) fn validate_and_unscale_ray(
     mirror: &MirrorView<'_>,
     cand: &simplex_cert::Ray,
 ) -> Option<LpRay> {
@@ -328,7 +331,7 @@ pub fn verify_linear_recession_ray(
 
 /// Unscales verified scaled-space `steps` into an original-coordinate [`LpRay`].
 #[must_use]
-pub fn validate_steps_mirror(mirror: &MirrorView<'_>, steps: Vec<i128>) -> Option<LpRay> {
+pub(crate) fn validate_steps_mirror(mirror: &MirrorView<'_>, steps: Vec<i128>) -> Option<LpRay> {
     if !verify_linear_recession_ray(
         mirror.prime_bounds,
         mirror.rows,

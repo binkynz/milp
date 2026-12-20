@@ -6,8 +6,8 @@ use std::time::Instant;
 
 use milp_core::{clock, util};
 use milp_exact::number;
-use milp_search::search as mip_search;
-use milp_search::search::SolveDriver as _;
+use milp_search as mip_search;
+use milp_search::SolveDriver as _;
 
 use crate::outcome::{lazy as lazy_adapter, pure_lp, translate};
 use crate::{exec, model, options, outcome};

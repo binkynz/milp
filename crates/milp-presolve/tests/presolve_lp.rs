@@ -6,7 +6,7 @@ use milp_core::{clock, domain, problem, space};
 use milp_model::kernel::structure;
 use milp_model::lp_bridge::direct;
 use milp_model::policy;
-use milp_presolve::presolve::{aggregate, emit, probing, record, replay, working};
+use milp_presolve::{aggregate, emit, probing, record, replay, working};
 
 #[test]
 fn equality_substitution_declines_objective_above_coeff_limit_and_lowers_to_lp() {

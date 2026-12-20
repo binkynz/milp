@@ -1,13 +1,13 @@
 #![allow(clippy::expect_used)]
 
-//! Integration tests for [`milp_search::search::SearchSubSolveRunner`].
+//! Integration tests for [`milp_search::SearchSubSolveRunner`].
 
 use milp_core::{clock, domain, problem};
 use milp_exact::number;
-use milp_heur::heur::{self, submip};
+use milp_heur::{self as heur, submip};
 use milp_model::kernel::model;
 use milp_model::policy;
-use milp_search::search::SearchSubSolveRunner;
+use milp_search::SearchSubSolveRunner;
 
 fn build_knapsack_km() -> (model::Model, Vec<problem::column::Id>) {
     let mut b = problem::builder::Builder::new();

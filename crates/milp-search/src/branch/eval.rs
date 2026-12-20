@@ -20,8 +20,8 @@ pub use super::integral::{
     IntegralNodeDisposition, IntegralNodeRequest, LeafClosureProof, evaluate_integral_node,
     fallback_branch_rejected_integral,
 };
+pub(crate) use super::tree_cuts::NodeCutRoundRequest;
 pub(crate) use super::tree_cuts::TreeCutController;
-pub use super::tree_cuts::{NodeCutRoundRequest, NodeCutRoundResult, run_node_cut_round};
 
 mod polish;
 
@@ -724,3 +724,5 @@ fn float_score_to_ppm(s: f64) -> u64 {
         scaled.round() as u64
     }
 }
+#[cfg(test)]
+mod tests;

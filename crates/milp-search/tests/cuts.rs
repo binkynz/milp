@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 #[cfg(feature = "vipr")]
-use milp_cert::cert::{self, dag, derive as cert_derive, leaf as cert_leaf};
+use milp_cert::{self as cert, dag, derive as cert_derive, leaf as cert_leaf};
 use milp_core::problem::{self, builder, column, constraint, objective};
 #[cfg(feature = "vipr")]
 use milp_core::space::node as space_node;

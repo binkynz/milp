@@ -20,7 +20,8 @@ use milp_core::{clock, domain, problem};
 use milp_exact::number;
 use milp_simplex::{policy as simplex_policy, session as simplex_session};
 
-pub use self::model::{SessionModel, rebuild_simplex_session};
+pub use self::model::SessionModel;
+pub(crate) use self::model::rebuild_simplex_session;
 use self::trail::TrailEntry;
 use crate::{
     ExactLpRelaxation, LpError, LpOptions, LpSense, LpSolution, Mark, MirrorObjective, MirrorRow,

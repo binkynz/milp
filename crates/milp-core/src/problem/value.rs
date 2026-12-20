@@ -32,7 +32,8 @@ impl Value {
             Ordering::Less => (numerator.checked_neg()?, denominator.checked_neg()?),
             Ordering::Greater => (numerator, denominator),
         };
-        let divisor = Value::gcd(numerator.unsigned_abs(), denominator.unsigned_abs());
+        let divisor =
+            integer::gcd_u128(numerator.unsigned_abs(), denominator.unsigned_abs()).max(1);
         let divisor = i128::try_from(divisor).ok()?;
 
         Some(Value {
@@ -157,11 +158,7 @@ impl Value {
     }
 
     fn common(left: i128, right: i128) -> Option<i128> {
-        i128::try_from(Value::gcd(left.unsigned_abs(), right.unsigned_abs())).ok()
-    }
-
-    fn gcd(left: u128, right: u128) -> u128 {
-        integer::gcd_u128(left, right).max(1)
+        i128::try_from(integer::gcd_u128(left.unsigned_abs(), right.unsigned_abs()).max(1)).ok()
     }
 
     fn wide(left: i128, right: i128) -> (Ordering, u128, u128) {

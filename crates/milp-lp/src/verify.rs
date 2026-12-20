@@ -18,7 +18,8 @@ use milp_exact::{number, rational};
 use milp_simplex::session::snapshot as simplex_snapshot;
 
 pub use self::dual::{dual_row_sign_ok, rc_sign_ok, verify_duals, verify_duals_and_bound};
-pub use self::primal::{verify_linear_row_rational, verify_orig_primals, verify_primals};
+pub(crate) use self::primal::verify_orig_primals;
+pub use self::primal::{verify_linear_row_rational, verify_primals};
 
 /// Controls whether exact dual multiplier and reduced-cost rationals are materialized.
 #[non_exhaustive]
@@ -189,7 +190,7 @@ pub enum DualCheck {
 
 /// Builds a [`RowInfo`] from row terms, optional range, and active column boxes.
 #[must_use]
-pub fn make_row_info<'a>(
+pub(crate) fn make_row_info<'a>(
     terms: &'a [(usize, i64)],
     range: Option<domain::Range>,
     cols: &[ActiveCol],
@@ -259,7 +260,7 @@ pub fn make_row_info<'a>(
 
 /// Assigns nonbasic column values for all columns in `cols` under `steering`.
 #[must_use]
-pub fn collect_nonbasic_vals(
+pub(crate) fn collect_nonbasic_vals(
     cols: &[ActiveCol],
     col_statuses: &[simplex_snapshot::Status],
     steering: SteeringMode,
@@ -275,7 +276,7 @@ pub fn collect_nonbasic_vals(
 
 /// Returns the fixed `i64` coordinate for a single column under its simplex basis status.
 #[must_use]
-pub fn assign_nonbasic_i64(
+pub(crate) fn assign_nonbasic_i64(
     col: &ActiveCol,
     status: simplex_snapshot::Status,
     steering: SteeringMode,
@@ -302,7 +303,10 @@ pub fn assign_nonbasic_i64(
 
 /// Returns the active bound side value of a nonbasic row, or `None` if `status` is `Basic`.
 #[must_use]
-pub const fn nonbasic_row_side(row: &RowInfo<'_>, status: simplex_snapshot::Status) -> Option<i64> {
+pub(crate) const fn nonbasic_row_side(
+    row: &RowInfo<'_>,
+    status: simplex_snapshot::Status,
+) -> Option<i64> {
     match status {
         simplex_snapshot::Status::Basic => None,
         simplex_snapshot::Status::Lower => Some(row.box_lower),
@@ -343,7 +347,7 @@ pub fn rational_from_big_pair(num: &BigInt, den: &BigInt) -> number::Rational {
 
 /// Converts a `(num, den)` [`BigInt`] pair (`den != 0`) using a reusable [`rational::GcdScratch`].
 #[must_use]
-pub fn rational_from_big_pair_with_scratch(
+pub(crate) fn rational_from_big_pair_with_scratch(
     num: &BigInt,
     den: &BigInt,
     scratch: &mut rational::GcdScratch,
@@ -364,17 +368,10 @@ pub fn rational_from_big_pair_with_scratch(
         .unwrap_or_else(|_| number::Rational::from_big(BigRational::new(num.clone(), den.clone())))
 }
 
-/// Converts an owned `num` and borrowed `den` (`den != 0`) to a canonical [`number::Rational`].
-#[must_use]
-pub fn rational_from_owned_big_pair(num: BigInt, den: &BigInt) -> number::Rational {
-    let mut scratch = rational::GcdScratch::new();
-    rational_from_owned_big_pair_with_scratch(num, den, &mut scratch)
-}
-
 /// Converts an owned `num` and borrowed `den` (`den != 0`) using a reusable
 /// [`rational::GcdScratch`].
 #[must_use]
-pub fn rational_from_owned_big_pair_with_scratch(
+pub(crate) fn rational_from_owned_big_pair_with_scratch(
     num: BigInt,
     den: &BigInt,
     scratch: &mut rational::GcdScratch,

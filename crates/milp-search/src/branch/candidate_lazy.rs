@@ -13,7 +13,7 @@ use milp_core::{clock, domain, row_origin};
 use milp_cuts::pool;
 use milp_model::kernel::{cut, cut_proof};
 use milp_model::lp_bridge::session;
-use milp_presolve::presolve::postsolve;
+use milp_presolve::postsolve;
 
 use crate::branch::{self, state};
 
@@ -432,7 +432,7 @@ mod tests {
     use milp_exact::number;
     use milp_model::kernel::conflict;
     use milp_model::policy;
-    use milp_presolve::presolve::postsolve;
+    use milp_presolve::postsolve;
 
     use crate::branch::{candidate_lazy, state, store, worker};
 

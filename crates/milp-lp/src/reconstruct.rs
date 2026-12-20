@@ -256,7 +256,7 @@ pub fn solve_dual_basis_system(
 /// Reconstructs and verifies exact primal and dual basis solutions (`B x_B = rhs`, `B^T y_N = c_B`)
 /// with unlimited sparse Markowitz fallback.
 #[must_use]
-pub fn reconstruct_basis_exact(
+pub(crate) fn reconstruct_basis_exact(
     target: &VerifyTarget<'_>,
     sess: &simplex_session::Session,
     basis_snap: &simplex_session::snapshot::Snapshot,
@@ -268,7 +268,7 @@ pub fn reconstruct_basis_exact(
 /// Reconstructs and verifies exact primal and dual basis solutions (`B x_B = rhs`, `B^T y_N = c_B`)
 /// with configurable Markowitz fallback `limit` and cooperative `abort`.
 #[must_use]
-pub fn reconstruct_basis_exact_with_limit(
+pub(crate) fn reconstruct_basis_exact_with_limit(
     target: &VerifyTarget<'_>,
     sess: &simplex_session::Session,
     basis_snap: &simplex_session::snapshot::Snapshot,

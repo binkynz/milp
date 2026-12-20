@@ -7,7 +7,6 @@ use num_traits::{One, Signed, ToPrimitive, Zero};
 use milp_exact::{integer, number};
 
 use crate::problem::objective;
-use crate::scale::exact as scale_exact;
 use crate::{domain, raw, scale};
 
 /// Per-objective exact affine and sense rescaling metadata.
@@ -250,7 +249,7 @@ impl Rescale {
         for val in unscaled {
             let big = val.to_big_rational();
             if !big.is_zero() {
-                lcm_den = scale_exact::lcm_big(&lcm_den, big.denom());
+                lcm_den = integer::lcm_bigint(&lcm_den, big.denom());
             }
             rationals.push(big);
         }

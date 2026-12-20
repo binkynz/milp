@@ -271,7 +271,7 @@ fn verify_primals_big(
 /// Verifies common-denominator integer `primals / common_den` against original bounds and rows,
 /// using an `i128` fast path with exact `BigInt` fallback.
 #[must_use]
-pub fn verify_orig_primals(
+pub(crate) fn verify_orig_primals(
     prime_bounds: &[(Option<i64>, Option<i64>)],
     rows: &[MirrorRow],
     primals: &[BigInt],

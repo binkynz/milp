@@ -4,7 +4,7 @@ use milp_core::domain;
 use milp_core::exec;
 use milp_core::problem::{builder, constraint, objective};
 use milp_model::{ablation, policy};
-use milp_search::search::{self, SolveDriver as _};
+use milp_search::{self as search, SolveDriver as _};
 
 #[test]
 fn search_request_with_ablation_defaults_empty_and_executes_cleanly() {

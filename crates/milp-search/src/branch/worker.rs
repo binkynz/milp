@@ -18,7 +18,7 @@ use milp_model::kernel::{
 use milp_model::lp_bridge::{basis, direct, session};
 use milp_model::policy;
 use milp_simplex::session as simplex_session;
-use milp_sym::symmetry::propagate as sym_prop;
+use milp_sym::propagate as sym_prop;
 
 use crate::branch::{
     self, candidate, eval, explain, learn, probe, pseudocost, reduced_costs, select, spawn, state,
@@ -3284,10 +3284,10 @@ mod tests {
 
         let mut sym_clk =
             clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
-        let sym_det = milp_sym::symmetry::detect_symmetries(
+        let sym_det = milp_sym::detect_symmetries(
             &prob,
             mip.symmetry,
-            milp_sym::symmetry::graph::DetectionContext::default(),
+            milp_sym::graph::DetectionContext::default(),
             None,
             &mut sym_clk,
         )

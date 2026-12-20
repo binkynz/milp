@@ -5,8 +5,8 @@
 use milp_core::{clock, domain, exec, problem};
 use milp_exact::number;
 use milp_model::policy;
-use milp_search::search::{self, SolveDriver as _};
-use milp_sym::symmetry::{self, factors, graph};
+use milp_search::{self as search, SolveDriver as _};
+use milp_sym::{self as symmetry, factors, graph};
 
 fn test_clock() -> clock::DetClock {
     clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform())
@@ -280,7 +280,7 @@ fn composes_with_orbitopes_and_skips_symmetry_cuts_under_vipr() {
     {
         assert_eq!(
             res_vipr.witnesses.vipr_status,
-            milp_search::search::ViprStatus::Certified
+            milp_search::ViprStatus::Certified
         );
         assert!(res_vipr.witnesses.vipr_proof.is_some());
     }

@@ -228,7 +228,7 @@ pub type RebuiltSimplexSession = (
 
 /// Builds a fresh [`simplex_session::Session`] from scaled-space bounds, rows, objective, and
 /// simplex policy.
-pub fn rebuild_simplex_session(
+pub(crate) fn rebuild_simplex_session(
     prime_bounds: &[(Option<i64>, Option<i64>)],
     rows: &[MirrorRow],
     obj: &MirrorObjective,

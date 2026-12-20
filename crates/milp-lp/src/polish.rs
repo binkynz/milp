@@ -80,7 +80,7 @@ pub enum FeasPolishOutcome {
 /// and nonbasic rows, returning `None` when no factored iterate is available or the basis has no
 /// non-zero entries.
 #[must_use]
-pub fn estimated_kappa(
+pub(crate) fn estimated_kappa(
     rows: &[MirrorRow],
     col_ids: &[simplex_model::column::Id],
     row_ids: &[Option<simplex_model::row::Id>],
@@ -137,7 +137,7 @@ pub fn estimated_kappa(
 /// Verifies an optimal simplex iterate and, if floating-point tolerances left an exact primal or
 /// dual violation, escalates through [`simplex_policy::Polish::LADDER`] until exact verification
 /// succeeds or budget expires.
-pub fn verify_or_polish_optimal(
+pub(crate) fn verify_or_polish_optimal(
     ctx: &PolishContext<'_>,
     sess: &mut simplex_session::Session,
     cancel: Option<&AtomicBool>,
@@ -285,7 +285,7 @@ fn run_polish_ladder(
 
 /// Polishes a surrogate zero-cost feasibility session across [`simplex_policy::Polish::LADDER`],
 /// restoring the session's pre-polish policy and basis cleanly on exit.
-pub fn polish_feasibility_session(
+pub(crate) fn polish_feasibility_session(
     target: &VerifyTarget<'_>,
     sess: &mut simplex_session::Session,
     cancel: Option<&AtomicBool>,

@@ -4,10 +4,10 @@
 
 use milp_core::{clock, domain, problem};
 use milp_exact::number;
-use milp_heur::heur::{self, submip};
+use milp_heur::{self as heur, submip};
 use milp_model::kernel::model;
 use milp_model::policy;
-use milp_search::search::SearchSubSolveRunner;
+use milp_search::SearchSubSolveRunner;
 
 fn make_spec(
     fixed_integers: Vec<(problem::column::Id, i64)>,

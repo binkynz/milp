@@ -723,3 +723,5 @@ pub fn fallback_branch_rejected_integral(
 
     Some((Box::new(step), children))
 }
+#[cfg(test)]
+mod tests;

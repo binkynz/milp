@@ -9,7 +9,7 @@ use num_rational::BigRational;
 use num_traits::{One as _, Signed as _};
 
 use milp_core::{clock, domain};
-use milp_exact::{linear, number};
+use milp_exact::{integer, linear, number};
 use milp_lp::verify::{
     self, ActiveCol, DualCheck, EvalContext, NeedDuals, PrimalCheck, RowInfo, SideFreedom,
     SignClass,
@@ -507,7 +507,7 @@ fn scale_dyadic_and_reconstruct_helpers() {
         Err(scale::ScalingError::MultiplierTooLarge { max_shift: 5 })
     ));
     assert_eq!(
-        scale::big_lcm(&BigInt::from(6), &BigInt::from(10)),
+        integer::lcm_bigint(&BigInt::from(6), &BigInt::from(10)),
         BigInt::from(30)
     );
     assert_eq!(scale::floor_rational(&big_rat(-5, 2)), BigInt::from(-3));

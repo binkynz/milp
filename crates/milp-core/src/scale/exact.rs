@@ -71,10 +71,6 @@ pub(super) fn check_abort(abort: Option<&AtomicBool>) -> Result<(), scale::Scale
     Ok(())
 }
 
-pub(super) fn lcm_big(a: &BigInt, b: &BigInt) -> BigInt {
-    integer::lcm_bigint(a, b)
-}
-
 pub(super) fn big_within_i64(value: &BigInt, limit: i64) -> Option<i64> {
     value
         .to_i64()
@@ -117,7 +113,7 @@ pub(super) fn scale_columns(
                 for side in [&lo_rat, &hi_rat].into_iter().flatten() {
                     let big = side.to_big_rational();
                     if !big.denom().is_one() {
-                        col_denom_lcm = lcm_big(&col_denom_lcm, big.denom());
+                        col_denom_lcm = integer::lcm_bigint(&col_denom_lcm, big.denom());
                     }
                 }
                 let scale_rat = BigRational::from_integer(col_denom_lcm.clone());
@@ -180,7 +176,7 @@ pub(super) fn build_integer_matrix(
             };
             let rat = number::Rational::from_decimal(dec).into_big_rational() / &col_entry.scale;
             if !rat.denom().is_one() {
-                lcm = lcm_big(&lcm, rat.denom());
+                lcm = integer::lcm_bigint(&lcm, rat.denom());
             }
             rat_terms.push((*c, rat));
         }
@@ -194,7 +190,7 @@ pub(super) fn build_integer_matrix(
             .map(|d| number::Rational::from_decimal(d).into_big_rational());
         for side in [&lo_rat, &hi_rat].into_iter().flatten() {
             if !side.denom().is_one() {
-                lcm = lcm_big(&lcm, side.denom());
+                lcm = integer::lcm_bigint(&lcm, side.denom());
             }
         }
 
@@ -275,7 +271,7 @@ pub(super) fn build_integer_matrix(
                 rat = -rat;
             }
             if !rat.denom().is_one() {
-                lcm = lcm_big(&lcm, rat.denom());
+                lcm = integer::lcm_bigint(&lcm, rat.denom());
             }
             rat_terms.push((*c, rat));
         }

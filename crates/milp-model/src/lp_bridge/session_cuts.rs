@@ -9,7 +9,7 @@ use num_rational::BigRational;
 use milp_core::{domain, problem, row_origin};
 use milp_simplex::{model as simplex_model, session as simplex_session, solve};
 
-use crate::lp_bridge::{basis, direct, row_scale, session};
+use crate::lp_bridge::{basis, direct, session};
 
 /// Origin of a tableau row mapped back to canonical MIP problem or dynamic rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -313,7 +313,7 @@ impl session::LpSession {
             .collect()
     }
 
-    /// Scales a rational cut cleanly via [`row_scale::scale_rational_row`] and
+    /// Scales a rational cut cleanly via [`milp_lp::scale::scale_rational_row_outward`] and
     /// appends it to the active relaxation, returning the created [`basis::DynamicRowId`] handle.
     pub fn append_scaled_cut(
         &mut self,
@@ -321,8 +321,8 @@ impl session::LpSession {
         lower: Option<&BigRational>,
         upper: Option<&BigRational>,
     ) -> Result<basis::DynamicRowId, session::SessionError> {
-        let scaled =
-            row_scale::scale_rational_row(terms, lower, upper, self.policy.row_scale_max_shift)?;
+        let cap = self.policy.row_scale_max_shift.get();
+        let scaled = milp_lp::scale::scale_rational_row_outward(terms, lower, upper, cap)?;
 
         self.append_integer_row(&scaled.terms, scaled.range)
     }
@@ -688,15 +688,14 @@ impl session::LpSession {
     /// Returns `(active_rows, active_nnz, scanned_slots)` over dynamic cuts in this session.
     #[must_use]
     pub fn dynamic_cut_footprint(&self) -> (usize, usize, usize) {
-        let mut active_rows = 0_usize;
-        let mut active_nnz = 0_usize;
-        for entry in &self.dynamic_cuts {
-            if entry.active {
-                active_rows = active_rows.saturating_add(1);
-                active_nnz = active_nnz.saturating_add(entry.terms.len());
-            }
-        }
-        (active_rows, active_nnz, self.dynamic_cuts.len())
+        let (rows, nnz) = self
+            .dynamic_cuts
+            .iter()
+            .filter(|e| e.active)
+            .fold((0_usize, 0_usize), |(r, n), e| {
+                (r.saturating_add(1), n.saturating_add(e.terms.len()))
+            });
+        (rows, nnz, self.dynamic_cuts.len())
     }
 
     /// Returns active dynamic cut row statuses directly from the current simplex iterate in

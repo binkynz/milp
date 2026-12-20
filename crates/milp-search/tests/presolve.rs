@@ -9,9 +9,9 @@ use milp_core::{check, clock, domain, exec, problem, space};
 use milp_exact::number;
 use milp_model::kernel;
 use milp_model::policy;
-use milp_presolve::presolve;
-use milp_search::search;
-use milp_search::search::SolveDriver as _;
+use milp_presolve as presolve;
+use milp_search as search;
+use milp_search::SolveDriver as _;
 
 fn test_clock() -> clock::DetClock {
     clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default())

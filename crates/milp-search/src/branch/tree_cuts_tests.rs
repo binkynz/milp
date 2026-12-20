@@ -223,7 +223,7 @@ fn tree_cut_round_passes_live_tableau_to_separate_gomory_cuts() {
     let mut cuts_policy = mip.cuts;
     cuts_policy.family_bits = 1_u32 << cut::SeparatorSlot::Gomory.bit();
     let mut metrics_delta = milp_model::kernel::metrics::MetricsDelta::default();
-    let res = eval::run_node_cut_round(
+    let res = crate::branch::tree_cuts::run_node_cut_round(
         eval::NodeCutRoundRequest {
             ctx: &ctx,
             node: &node,

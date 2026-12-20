@@ -10,6 +10,7 @@ use milp_core::clock;
 use milp_core::domain;
 use milp_core::problem::{self, column, constraint, objective};
 use milp_core::space::{node as space_node, validity};
+use milp_exact::integer;
 use milp_model::kernel::{cert_policy, conflict, metrics, model, structure, trail as kernel_trail};
 use milp_model::lp_bridge::session;
 use milp_model::policy;
@@ -520,15 +521,6 @@ fn checked_mul_pow2_i128(val: i128, shift: u32) -> Option<i128> {
     }
     let shifted = val.wrapping_shl(shift);
     ((shifted >> shift) == val).then_some(shifted)
-}
-
-fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
-    while b != 0 {
-        let r = a % b;
-        a = b;
-        b = r;
-    }
-    a
 }
 
 fn resolve_farkas_row<'a>(
@@ -1070,7 +1062,11 @@ fn extract_farkas_narrow(
     for &(_, coeff) in &acc {
         ops = ops.saturating_add(1);
         let abs = coeff.unsigned_abs();
-        g = if g == 0 { abs } else { gcd_u128(g, abs) };
+        g = if g == 0 {
+            abs
+        } else {
+            integer::gcd_u128(g, abs)
+        };
     }
     if g == 0 {
         return NarrowFarkas::Done {
@@ -1271,7 +1267,11 @@ fn extract_farkas_wide(
     for coeff in acc.values() {
         ops = ops.saturating_add(coeff.bits().div_ceil(64).max(1));
         let abs = BigInt::from(coeff.magnitude().clone());
-        g = if g.is_zero() { abs } else { gcd_bigint(g, abs) };
+        g = if g.is_zero() {
+            abs
+        } else {
+            integer::gcd_bigint(&g, &abs)
+        };
     }
     if g.is_zero() {
         clock.record(clock::CounterFamily::CorrectionWide, ops.max(1));
@@ -1378,16 +1378,6 @@ fn accumulate_farkas_row(
     }
 
     Some(())
-}
-
-fn gcd_bigint(mut a: BigInt, mut b: BigInt) -> BigInt {
-    while !b.is_zero() {
-        let r = a % &b;
-        a = b;
-        b = r;
-    }
-
-    a
 }
 
 fn floor_div_bigint(num: &BigInt, den: &BigInt) -> BigInt {

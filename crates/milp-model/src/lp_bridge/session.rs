@@ -15,7 +15,7 @@ use milp_simplex::{
 };
 
 use crate::kernel::model;
-use crate::lp_bridge::{basis, direct, row_scale, verify};
+use crate::lp_bridge::{basis, direct, verify};
 use crate::policy;
 
 pub use super::session_cuts::{LpTableau, LpTableauBasic, LpTableauPosition, LpTableauRowOrigin};
@@ -45,7 +45,7 @@ pub enum SessionError {
     Scale {
         /// Underlying scaling error.
         #[from]
-        error: row_scale::ScaleError,
+        error: milp_lp::scale::ScalingError,
     },
     /// Simplex domain bound mutation rejected an invalid endpoint or column.
     #[error("simplex bound update failed: {error}")]

@@ -4,10 +4,10 @@
 
 use milp_core::{clock, problem, space};
 use milp_exact::number;
-use milp_heur::heur::{self, polish, pool, suite};
+use milp_heur::{self as heur, polish, pool, suite};
 use milp_model::kernel::{metrics, model, regime};
 use milp_model::policy;
-use milp_search::search::SearchSubSolveRunner;
+use milp_search::SearchSubSolveRunner;
 
 fn run_rule(
     km: &model::Model,

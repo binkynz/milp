@@ -65,7 +65,7 @@ pub struct PresolveInput<'a> {
 
 /// Attempts exact `i128` LP presolve, reduced-model solve with tight-tolerance polishing, and
 /// exact `BigInt` postsolve verification against all original constraints.
-pub fn try_solve_presolved(
+pub(crate) fn try_solve_presolved(
     input: &PresolveInput<'_>,
     opts: &LpOptions,
     cancel: Option<&AtomicBool>,
@@ -414,7 +414,7 @@ fn build_presolved_optimal_solution(
 /// Uncrushes reduced integer numerators through `stack` and verifies every original bound, row,
 /// and objective identity in exact `i128`/`BigInt` arithmetic.
 #[must_use]
-pub fn postsolve_and_verify(
+pub(crate) fn postsolve_and_verify(
     input: &PresolveInput<'_>,
     stack: &simplex_presolve::PostsolveStack,
     red_primal_nums: &[BigInt],

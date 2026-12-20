@@ -79,7 +79,7 @@ pub fn dyadic_parts_to_rational(numer: i64, exp: i16) -> number::Rational {
 /// Decodes a simplex [`simplex_cert::Farkas`] certificate into exact `(row_id, multiplier)` pairs
 /// and its exact contradiction margin.
 #[must_use]
-pub fn multiplier_to_rational(
+pub(crate) fn multiplier_to_rational(
     farkas: &simplex_cert::Farkas,
 ) -> (
     Vec<(simplex_model::row::Id, number::Rational)>,

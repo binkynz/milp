@@ -4,11 +4,11 @@
 
 use milp_core::{clock, invariant, problem, space};
 use milp_exact::number;
-use milp_heur::heur::{self, sub_presolve, submip};
+use milp_heur::{self as heur, sub_presolve, submip};
 use milp_model::kernel::model;
 use milp_model::policy;
-use milp_presolve::presolve::{self, postsolve, record as presolve_record};
-use milp_search::search::SearchSubSolveRunner;
+use milp_presolve::{self as presolve, postsolve, record as presolve_record};
+use milp_search::SearchSubSolveRunner;
 
 struct TestPostsolve(postsolve::Postsolve);
 

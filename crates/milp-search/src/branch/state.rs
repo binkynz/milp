@@ -12,8 +12,8 @@ use milp_core::space::{self, lazy, validity};
 use milp_exact::{number, value};
 use milp_model::kernel::{model, structure};
 use milp_model::lp_bridge::session;
-use milp_presolve::presolve::postsolve;
-use milp_sym::symmetry;
+use milp_presolve::postsolve;
+use milp_sym as symmetry;
 
 /// Shared immutable problem representations for original and reduced spaces.
 #[non_exhaustive]

@@ -1,4 +1,4 @@
-//! End-to-end integration tests for `milp_search::search`:
+//! End-to-end integration tests for `milp_search`:
 //! pure-LP exact dispatch & ray verification, Pre-LP gate & ring race, parallel root portfolio,
 //! auxiliary settlement, wide-gap incumbent conservation, cutting planes & deferred purge,
 //! deterministic parallel epoch B&C, strict anytime contracts, lexicographic holds, tie-breaking,
@@ -9,8 +9,8 @@
 use milp_core::{check, clock, domain, exec, problem};
 use milp_exact::number;
 use milp_model::policy;
-use milp_search::search;
-use milp_search::search::SolveDriver as _;
+use milp_search as search;
+use milp_search::SolveDriver as _;
 
 fn origin(tag: u32) -> problem::constraint::Origin {
     problem::constraint::Origin::Model(problem::constraint::Tag::new(tag))

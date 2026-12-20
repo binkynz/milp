@@ -2,11 +2,11 @@
 //! strongly typed [`crate::outcome`] types.
 
 #[cfg(feature = "vipr")]
-use milp_cert::cert as mip_cert;
+use milp_cert as mip_cert;
 use milp_core::{clock, problem, proof, scale};
 use milp_exact::number;
 use milp_model::kernel::metrics as mip_metrics;
-use milp_search::search as mip_search;
+use milp_search as mip_search;
 
 use crate::{certificate, exact, model, outcome};
 

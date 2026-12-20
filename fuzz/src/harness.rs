@@ -17,7 +17,7 @@ use milp_cuts::cuts::{gomory, pool, round, scheduler, separate, settings};
 use milp_model::kernel::{model as kernel_model, structure};
 use milp_model::lp_bridge::session as mip_lp_session;
 use milp_model::policy;
-use milp_presolve::presolve;
+use milp_presolve as presolve;
 
 use crate::oracle;
 

@@ -10,10 +10,11 @@ use proptest::prelude::*;
 
 use milp_core::check::{self, CheckMode};
 use milp_core::{clock, domain, problem};
-use milp_heur::heur::adapter::RuleAdapter;
-use milp_heur::heur::suite::{HeurSuite, SuiteStageRequest};
-use milp_heur::heur::{
-    self, ExecutionStage, HeurContext, HeurOutcome, HeurRunInput, PrimalHeuristic, RuleFamily, pool,
+use milp_heur::adapter::RuleAdapter;
+use milp_heur::suite::{HeurSuite, SuiteStageRequest};
+use milp_heur::{
+    self as heur, ExecutionStage, HeurContext, HeurOutcome, HeurRunInput, PrimalHeuristic,
+    RuleFamily, pool,
 };
 use milp_model::ablation::{AblationOverrides, ComponentId, HeurRuleId};
 use milp_model::kernel::{metrics, model, regime, structure};

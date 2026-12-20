@@ -6,9 +6,9 @@
 
 use milp_core::{check, clock, domain, exec, problem, space};
 use milp_model::policy;
-use milp_search::search;
-use milp_search::search::SolveDriver as _;
-use milp_sym::symmetry;
+use milp_search as search;
+use milp_search::SolveDriver as _;
+use milp_sym as symmetry;
 
 fn test_clock() -> clock::DetClock {
     clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform())

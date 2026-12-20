@@ -77,7 +77,7 @@ pub fn scale_rational_row<K: Copy + Ord>(
 
 /// Clears fractional [`number::Rational`] terms and bounds into coprime `i64` form, also
 /// returning the positive rational multiplier `common_den / gcd` relating scaled to original units.
-pub fn scale_rational_row_with_scale<K: Copy + Ord>(
+pub(crate) fn scale_rational_row_with_scale<K: Copy + Ord>(
     terms: impl IntoIterator<Item = (K, number::Rational)>,
     lower: Option<number::Rational>,
     upper: Option<number::Rational>,
@@ -182,14 +182,14 @@ pub fn scale_rational_row_outward<K: Copy + Ord>(
     let mut lcm_den = BigInt::one();
     for (_, coeff) in terms {
         if !coeff.is_zero() {
-            lcm_den = big_lcm(&lcm_den, coeff.denom());
+            lcm_den = integer::lcm_bigint(&lcm_den, coeff.denom());
         }
     }
     if let Some(lo) = lower {
-        lcm_den = big_lcm(&lcm_den, lo.denom());
+        lcm_den = integer::lcm_bigint(&lcm_den, lo.denom());
     }
     if let Some(hi) = upper {
-        lcm_den = big_lcm(&lcm_den, hi.denom());
+        lcm_den = integer::lcm_bigint(&lcm_den, hi.denom());
     }
 
     let max_mult = BigInt::one() << usize::from(max_shift);
@@ -257,7 +257,7 @@ pub fn scale_rational_row_outward<K: Copy + Ord>(
 }
 
 /// Converts optional `(lower, upper)` `i64` bounds into a [`domain::Range`].
-pub fn opt_bounds_to_domain_range(
+pub(crate) fn opt_bounds_to_domain_range(
     lower: Option<i64>,
     upper: Option<i64>,
 ) -> Result<domain::Range, ScalingError> {
@@ -279,7 +279,7 @@ pub fn opt_bounds_to_domain_range(
 }
 
 /// Checks optional `(lower, upper)` `i64` bounds into steered [`domain::Bounds`].
-pub fn check_domain_bounds(
+pub(crate) fn check_domain_bounds(
     lo: Option<i64>,
     hi: Option<i64>,
 ) -> Result<domain::Bounds, ScalingError> {
@@ -300,7 +300,10 @@ pub fn check_domain_bounds(
 
 /// Builds simplex column steering flags from optional finite `(lower, upper)` bounds.
 #[must_use]
-pub fn steering_from_bounds(lo: Option<i64>, hi: Option<i64>) -> simplex_model::column::Steering {
+pub(crate) fn steering_from_bounds(
+    lo: Option<i64>,
+    hi: Option<i64>,
+) -> simplex_model::column::Steering {
     let lo_role = if lo.is_none() {
         simplex_model::column::SideRole::Steering
     } else {
@@ -320,7 +323,7 @@ pub type ScaledColumnBounds = ((Option<i64>, Option<i64>), number::Rational);
 
 /// Scales a column's rational `(lower, upper)` bounds into integer bounds and column scale `cs`
 /// such that `x_scaled = cs * x`.
-pub fn scale_col_bounds(
+pub(crate) fn scale_col_bounds(
     lower: Option<&number::Rational>,
     upper: Option<&number::Rational>,
 ) -> Result<ScaledColumnBounds, ScalingError> {
@@ -351,7 +354,7 @@ pub fn scale_col_bounds(
 }
 
 /// Scales a linear objective under `col_scales` into a minimization [`MirrorObjective`].
-pub fn scale_objective(
+pub(crate) fn scale_objective(
     sense: LpSense,
     terms: &[(usize, number::Rational)],
     constant: &number::Rational,
@@ -414,7 +417,7 @@ pub fn scale_objective(
 }
 
 /// Rescales mirror rows containing `col_idx` after multiplying column `col_idx`'s scale by `mult`.
-pub fn rescale_rows_for_col(
+pub(crate) fn rescale_rows_for_col(
     rows: &[MirrorRow],
     col_idx: usize,
     mult: &number::Rational,
@@ -457,7 +460,7 @@ pub fn rescale_rows_for_col(
 }
 
 /// Rescales a mirror objective when column `col_idx`'s scale is multiplied by `mult`.
-pub fn rescale_objective_for_col(
+pub(crate) fn rescale_objective_for_col(
     obj: &MirrorObjective,
     col_idx: usize,
     mult: &number::Rational,
@@ -517,17 +520,6 @@ pub fn rescale_objective_for_col(
     })
 }
 
-/// Computes the non-negative least common multiple of `a` and `b` using
-/// [`integer::gcd_bigint`].
-#[must_use]
-pub fn big_lcm(a: &BigInt, b: &BigInt) -> BigInt {
-    if a.is_zero() || b.is_zero() {
-        return BigInt::zero();
-    }
-    let g = integer::gcd_bigint(a, b);
-    (a.abs() / g) * b.abs()
-}
-
 /// Computes `floor(q)` for an exact [`BigRational`].
 #[must_use]
 pub fn floor_rational(q: &BigRational) -> BigInt {
@@ -547,7 +539,7 @@ pub fn ceil_rational(q: &BigRational) -> BigInt {
 
 /// Euclidean `(quotient, remainder)` with `0 <= remainder < |denom|` for positive `denom`.
 #[must_use]
-pub fn div_rem_euclid(numer: &BigInt, denom: &BigInt) -> (BigInt, BigInt) {
+pub(crate) fn div_rem_euclid(numer: &BigInt, denom: &BigInt) -> (BigInt, BigInt) {
     let mut q = numer / denom;
     let mut r = numer % denom;
     if r.is_negative() {
@@ -564,7 +556,7 @@ pub fn div_rem_euclid(numer: &BigInt, denom: &BigInt) -> (BigInt, BigInt) {
 }
 
 /// Checks whether a [`BigInt`] lies within `domain::Bounds` and fits in `i64`.
-pub fn checked_bound_i64(val: &BigInt) -> Result<i64, ScalingError> {
+pub(crate) fn checked_bound_i64(val: &BigInt) -> Result<i64, ScalingError> {
     let as_i128 = val.to_i128().ok_or(ScalingError::OutOfRange)?;
     if !domain::Bounds::admits(as_i128) {
         return Err(ScalingError::OutOfRange);
@@ -591,30 +583,4 @@ fn try_integer_bounds(
     };
 
     Some((to_bound(lower)?, to_bound(upper)?))
-}
-
-/// Fast `i128` GCD-reduced scaling helper for integer-only rows.
-#[must_use]
-pub fn try_fast_integer_row_terms(
-    raw_terms: &mut [(usize, i128)],
-) -> Option<(Vec<(usize, i128)>, u128)> {
-    raw_terms.sort_unstable_by_key(|&(idx, _)| idx);
-    let mut combined: Vec<(usize, i128)> = Vec::with_capacity(raw_terms.len());
-    for &(idx, c128) in raw_terms.iter() {
-        if let Some((prev_idx, prev_val)) = combined.last_mut()
-            && *prev_idx == idx
-        {
-            *prev_val = prev_val.checked_add(c128)?;
-            continue;
-        }
-        combined.push((idx, c128));
-    }
-    combined.retain(|&(_, c128)| c128 != 0);
-
-    let mut gcd = 0_u128;
-    for &(_, val) in &combined {
-        gcd = integer::gcd_u128(gcd, val.unsigned_abs());
-    }
-
-    Some((combined, gcd))
 }

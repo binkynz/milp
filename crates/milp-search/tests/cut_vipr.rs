@@ -3,7 +3,7 @@
 
 //! Integration tests verifying VIPR certification of cutting-plane derivations.
 
-use milp_cert::cert::{self, basis as cert_basis, dag, leaf as cert_leaf};
+use milp_cert::{self as cert, basis as cert_basis, dag, leaf as cert_leaf};
 use milp_core::problem::{builder, column, constraint, objective};
 use milp_core::space::{node as space_node, validity};
 use milp_core::{clock, domain};

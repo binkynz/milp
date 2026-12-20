@@ -5,6 +5,7 @@ use std::num::{NonZeroU32, NonZeroU64};
 use std::time::Duration;
 
 use milp_core::clock;
+use milp_exact::integer;
 
 use crate::exact;
 use crate::options::OptionsError;
@@ -347,7 +348,8 @@ impl ToleranceRatio {
         if numerator > denominator {
             return None;
         }
-        let g = gcd_u32(numerator, den.get());
+        let raw_g = integer::gcd_u32(numerator, den.get());
+        let g = if raw_g == 0 { 1 } else { raw_g };
         let reduced_den = match NonZeroU32::new(den.get() / g) {
             Some(v) => v,
             None => den,
@@ -434,14 +436,4 @@ impl From<u64> for Seed {
     fn from(value: u64) -> Self {
         Self::new(value)
     }
-}
-
-const fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
-    while b != 0 {
-        let r = a % b;
-        a = b;
-        b = r;
-    }
-
-    if a == 0 { 1 } else { a }
 }

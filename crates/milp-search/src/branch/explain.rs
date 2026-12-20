@@ -11,7 +11,7 @@ use milp_model::kernel::{
 };
 use milp_model::lp_bridge::session;
 use milp_model::policy;
-use milp_sym::symmetry::propagate as sym_prop;
+use milp_sym::propagate as sym_prop;
 
 use crate::branch::{self, learn, pseudocost, reduced_costs, state, store, trail, validity_guard};
 
