@@ -3,7 +3,7 @@
 # Re-sync downward after cleanup with: python3 scripts/check_arch.py --update-ratchet
 
 [counts]
-cfg_test_prod_hooks = 191
+cfg_test_prod_hooks = 180
 
 # Production files exceeding 700 lines (excluding `#[cfg(test)] mod ...` and `*_tests.rs`).
 [max_prod_lines]
@@ -33,11 +33,10 @@ cfg_test_prod_hooks = 191
 "crates/milp-format/src/mps/lowering.rs" = 909
 "crates/milp-format/src/vipr/writer.rs" = 901
 "crates/milp-heur/src/heur/adapter.rs" = 834
-"crates/milp-heur/src/heur/dive.rs" = 1684
+"crates/milp-heur/src/heur/dive.rs" = 1683
 "crates/milp-heur/src/heur/lock_fixing.rs" = 2338
 "crates/milp-heur/src/heur/neighborhood.rs" = 1840
 "crates/milp-heur/src/heur/pump.rs" = 1824
-"crates/milp-heur/src/heur/pump_lp.rs" = 752
 "crates/milp-heur/src/heur/rapid_clique.rs" = 1987
 "crates/milp-heur/src/heur/row_eval.rs" = 1059
 "crates/milp-heur/src/heur/scheduler.rs" = 941
@@ -46,7 +45,6 @@ cfg_test_prod_hooks = 191
 "crates/milp-heur/src/heur/submip.rs" = 3108
 "crates/milp-heur/src/heur/suite.rs" = 1112
 "crates/milp-heur/src/heur/verify.rs" = 1638
-"crates/milp-heur/src/heur/walk_sat.rs" = 4482
 "crates/milp-model/src/kernel/conflict_watch.rs" = 796
 "crates/milp-model/src/kernel/model.rs" = 819
 "crates/milp-model/src/kernel/propagation.rs" = 2327
@@ -58,10 +56,8 @@ cfg_test_prod_hooks = 191
 "crates/milp-model/src/lp_bridge/session.rs" = 826
 "crates/milp-model/src/lp_bridge/session_cuts.rs" = 737
 "crates/milp-model/src/lp_bridge/session_warm.rs" = 912
-"crates/milp-model/src/policy.rs" = 2103
 "crates/milp-presolve/src/presolve.rs" = 710
 "crates/milp-presolve/src/presolve/clean.rs" = 998
-"crates/milp-presolve/src/presolve/clique.rs" = 3910
 "crates/milp-presolve/src/presolve/component.rs" = 955
 "crates/milp-presolve/src/presolve/cover.rs" = 2458
 "crates/milp-presolve/src/presolve/disjunctive.rs" = 960
@@ -96,7 +92,7 @@ cfg_test_prod_hooks = 191
 "crates/milp-search/src/search/par_root.rs" = 1841
 "crates/milp-search/src/search/pure_lp.rs" = 1467
 "crates/milp-search/src/search/restart.rs" = 1355
-"crates/milp-search/src/search/root.rs" = 3306
+"crates/milp-search/src/search/root.rs" = 2124
 "crates/milp-search/src/search/root_cuts.rs" = 1861
 "crates/milp-simplex/src/basis/recompute.rs" = 838
 "crates/milp-simplex/src/bound/proof.rs" = 785
@@ -107,7 +103,7 @@ cfg_test_prod_hooks = 191
 "crates/milp-simplex/src/dual/pricing_selection.rs" = 1085
 "crates/milp-simplex/src/dual/ratio.rs" = 731
 "crates/milp-simplex/src/dual/ratio_collect.rs" = 817
-"crates/milp-simplex/src/factor.rs" = 743
+"crates/milp-simplex/src/factor.rs" = 733
 "crates/milp-simplex/src/factor/eta.rs" = 818
 "crates/milp-simplex/src/factor/route.rs" = 987
 "crates/milp-simplex/src/factor/upper.rs" = 900
@@ -125,7 +121,7 @@ cfg_test_prod_hooks = 191
 "crates/milp-simplex/src/sifting.rs" = 1012
 "crates/milp-simplex/src/sifting/dual_sub.rs" = 719
 "crates/milp-simplex/src/sparse/scattered.rs" = 1080
-"crates/milp-simplex/src/state.rs" = 773
+"crates/milp-simplex/src/state.rs" = 764
 "crates/milp-simplex/src/state/partition.rs" = 884
 "crates/milp-simplex/src/state/price.rs" = 970
 "crates/milp-sym/src/symmetry/graph.rs" = 776
@@ -180,4 +176,3 @@ cfg_test_prod_hooks = 191
 
 # Subsystems exceeding 500 prod LOC with zero `#[test]` or matching `tests/<subsystem>.rs`.
 [untested_subsystems]
-"crates/milp-simplex/src/sifting" = 2697
