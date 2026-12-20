@@ -327,6 +327,31 @@ fn cli_rejects_invalid_budget_threads_time_limit_and_incompatible_flags() {
     ]);
     assert!(!bad_combo.status.success());
 
+    // --proof-memory-mib 0 must fail cleanly.
+    let bad_proof_mem = run_milp(&[
+        "solve",
+        mps_path.to_str().unwrap(),
+        "--proof-memory-mib",
+        "0",
+    ]);
+    assert!(!bad_proof_mem.status.success());
+
+    // --proof-memory-mib accepts explicit values in valid range.
+    let ok_proof_mem = run_milp(&[
+        "solve",
+        mps_path.to_str().unwrap(),
+        "--vipr",
+        vipr_path.to_str().unwrap(),
+        "--proof-memory-mib",
+        "32",
+        "--json",
+    ]);
+    assert!(
+        ok_proof_mem.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&ok_proof_mem.stderr)
+    );
+
     // Removed `bench` subcommand must be rejected by CLI.
     let removed_bench = run_milp(&["bench", "--help"]);
     assert!(!removed_bench.status.success());

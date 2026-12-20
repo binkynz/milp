@@ -90,15 +90,13 @@ fn load_mps_for_check(
 
     let parsed = mps::Mps::read(path)
         .map_err(|e| crate::CliError::Mps(format!("reading MPS {}: {e}", path.display())))?;
-    if !parsed.has_integers() {
-        return facade_mps::load_file(path).map_err(|e| crate::CliError::Mps(e.to_string()));
-    }
+    let target = if parsed.has_integers() {
+        parsed.relax_integrality()
+    } else {
+        parsed
+    };
 
-    let text = parsed.relax_integrality().text().map_err(|e| {
-        crate::CliError::Mps(format!("formatting relaxed MPS {}: {e}", path.display()))
-    })?;
-
-    facade_mps::load_str(&text).map_err(|e| crate::CliError::Mps(e.to_string()))
+    facade_mps::load_parsed(target).map_err(|e| crate::CliError::Mps(e.to_string()))
 }
 
 fn finish_check(

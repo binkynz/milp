@@ -96,6 +96,9 @@ pub struct SolveOutputArgs {
     /// Record and write an exact VIPR 1.0 proof certificate to `<path>`.
     #[arg(long)]
     pub vipr: Option<PathBuf>,
+    /// Maximum per-level proof buffer size in MiB for `--vipr`.
+    #[arg(long, default_value_t = 256)]
+    pub proof_memory_mib: u64,
     /// Emit structured JSON output instead of human-readable text.
     #[arg(long)]
     pub json: bool,

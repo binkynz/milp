@@ -7,7 +7,7 @@ Standalone command-line binary (`milp`, `publish = false`) built over the `milp`
 
 - **`milp solve <file>`**: Solves `.mps` or `.mps.gz` instances (`--mode auto|lp|milp`,
   `--budget <work-units>`, `--time-limit <secs>`, `--threads <N>`, `--seed <u64>`,
-  `--solution <path>`, `--vipr <path>`, `--json`).
+  `--solution <path>`, `--vipr <path>`, `--proof-memory-mib <N>`, `--json`).
 - **`milp check <file> <solution>`**: Independently verifies `.sol`/`.json` (`.gz`) solutions in
   exact rational arithmetic (`--relaxed`, `--json`).
 - **`milp verify <file> <proof.vipr>`**: Verifies VIPR 1.0 certificates against the original MPS

@@ -44,6 +44,11 @@ Options:
       --vipr <VIPR>
           Record and write an exact VIPR 1.0 proof certificate to `<path>`
 
+      --proof-memory-mib <PROOF_MEMORY_MIB>
+          Maximum per-level proof buffer size in MiB for `--vipr`
+          
+          [default: 256]
+
       --json
           Emit structured JSON output instead of human-readable text
 

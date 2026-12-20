@@ -1,13 +1,11 @@
-//! Implementation of `milp solve <file>` routed through `milp::mps`, `milp::model`, and `milp::lp`.
+//! Implementation of `milp solve <file>` routed through `milp::mps` and `milp::model`.
 
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::ExitCode;
-use std::sync::{Arc, Condvar, Mutex};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use milp::{exact, exec, lp, model, mps as facade_mps, options, outcome};
+use milp::{exact, exec, model, mps as facade_mps, options, outcome};
 use milp_exact::number;
 use milp_format::{mps, sol};
 
@@ -82,26 +80,33 @@ pub fn run(args: crate::SolveArgs) -> Result<ExitCode, crate::CliError> {
         ));
     }
 
-    let loaded = load_mps_for_mode(&args.file, args.mode)?;
-    let is_pure_lp = loaded.model().is_some_and(model::BuiltModel::is_pure_lp);
-    let effective_mode = match args.mode {
-        crate::SolveMode::Lp => "lp",
-        crate::SolveMode::Milp => "milp",
-        crate::SolveMode::Auto => {
-            if is_pure_lp {
-                "lp"
-            } else {
-                "milp"
-            }
-        }
-    };
+    let parsed = mps::Mps::read(&args.file)
+        .map_err(|e| crate::CliError::Mps(format!("reading MPS {}: {e}", args.file.display())))?;
+    let opts = build_facade_options(&args)?;
 
     let mut summary = if let Some(vipr_path) = &args.output.vipr {
-        solve_certified_mps(&args, &loaded, vipr_path, started)?
-    } else if effective_mode == "lp" {
-        solve_lp_mps(&args, &loaded, started)?
+        solve_certified_mps(&args, parsed, &opts, vipr_path, started)?
     } else {
-        solve_standard_mps(&args, &loaded, effective_mode, started)?
+        let target = if args.mode == crate::SolveMode::Lp && parsed.has_integers() {
+            parsed.relax_integrality()
+        } else {
+            parsed
+        };
+        let loaded =
+            facade_mps::load_parsed(target).map_err(|e| crate::CliError::Mps(e.to_string()))?;
+        let is_pure_lp = loaded.model().is_some_and(model::BuiltModel::is_pure_lp);
+        let effective_mode = match args.mode {
+            crate::SolveMode::Lp => "lp",
+            crate::SolveMode::Milp => "milp",
+            crate::SolveMode::Auto => {
+                if is_pure_lp {
+                    "lp"
+                } else {
+                    "milp"
+                }
+            }
+        };
+        solve_standard_mps(&args, &loaded, &opts, effective_mode, started)?
     };
 
     let mut sol_file_out = None;
@@ -184,48 +189,34 @@ pub fn run(args: crate::SolveArgs) -> Result<ExitCode, crate::CliError> {
     })
 }
 
-fn load_mps_for_mode(
-    path: &Path,
-    mode: crate::SolveMode,
-) -> Result<facade_mps::LoadedMps, crate::CliError> {
-    if mode != crate::SolveMode::Lp {
-        return facade_mps::load_file(path).map_err(|e| crate::CliError::Mps(e.to_string()));
-    }
-
-    let parsed = mps::Mps::read(path)
-        .map_err(|e| crate::CliError::Mps(format!("reading MPS {}: {e}", path.display())))?;
-    if !parsed.has_integers() {
-        return facade_mps::load_file(path).map_err(|e| crate::CliError::Mps(e.to_string()));
-    }
-
-    let relaxed = parsed.relax_integrality();
-    let text = relaxed.text().map_err(|e| {
-        crate::CliError::Mps(format!("formatting relaxed MPS {}: {e}", path.display()))
-    })?;
-
-    facade_mps::load_str(&text).map_err(|e| crate::CliError::Mps(e.to_string()))
-}
-
-fn build_parallelism(threads: u16) -> Result<options::Parallelism, crate::CliError> {
+fn build_execution(threads: u16) -> Result<exec::Execution, crate::CliError> {
     let workers = exec::WorkerCount::new(threads)
         .map_err(|e| crate::CliError::InvalidArg(format!("invalid thread count: {e}")))?;
 
     Ok(if workers.get() == 1 {
-        options::Parallelism::sequential()
+        exec::Execution::Inline
     } else {
-        options::Parallelism::workers(workers)
+        exec::Execution::Dedicated(workers)
     })
 }
 
-fn build_budget(budget: Option<u64>) -> Result<options::Budget, crate::CliError> {
-    match budget {
-        Some(units) => {
-            let checked = options::WorkUnits::new(units)
-                .map_err(|e| crate::CliError::InvalidArg(format!("invalid budget: {e}")))?;
-            Ok(options::Budget::Work(checked))
-        }
-        None => Ok(options::Budget::Unlimited),
+fn build_limits(args: &crate::SolveArgs) -> Result<options::Limits, crate::CliError> {
+    let mut limits = options::Limits::new();
+    if let Some(units) = args.budget {
+        let checked = options::WorkUnits::new(units)
+            .map_err(|e| crate::CliError::InvalidArg(format!("invalid budget: {e}")))?;
+        limits = limits.with_work(checked);
     }
+    if let Some(time_limit) = build_time_limit(args.time_limit)? {
+        limits = limits.with_time(time_limit);
+    }
+
+    Ok(limits)
+}
+
+fn build_proof_memory(mib: u64) -> Result<options::ByteLimit, crate::CliError> {
+    options::ByteLimit::from_mib(mib)
+        .map_err(|e| crate::CliError::InvalidArg(format!("invalid proof memory limit: {e}")))
 }
 
 fn build_time_limit(secs: Option<f64>) -> Result<Option<options::TimeLimit>, crate::CliError> {
@@ -251,116 +242,29 @@ fn build_time_limit(secs: Option<f64>) -> Result<Option<options::TimeLimit>, cra
 }
 
 fn build_facade_options(args: &crate::SolveArgs) -> Result<options::Options, crate::CliError> {
+    let proof_mem = build_proof_memory(args.output.proof_memory_mib)?;
     let mut opts = options::Options::new()
-        .with_budget(build_budget(args.budget)?)
-        .with_parallelism(build_parallelism(args.threads)?)
+        .with_limits(build_limits(args)?)
+        .with_execution(build_execution(args.threads)?)
         .with_seed(args.seed);
-    if let Some(limit) = build_time_limit(args.time_limit)? {
-        opts = opts.with_time_limit(limit);
+    if args.output.vipr.is_some() {
+        opts = opts.with_certification(options::Certification::new().with_proof_memory(proof_mem));
     }
 
     Ok(opts)
 }
 
-fn solve_lp_mps(
-    args: &crate::SolveArgs,
-    loaded: &facade_mps::LoadedMps,
-    started: Instant,
-) -> Result<SolveSummary, crate::CliError> {
-    let facade_opts = build_facade_options(args)?;
-    let Some(mdl) = loaded.model() else {
-        return solve_standard_mps(args, loaded, "lp", started);
-    };
-
-    let mut lp_solver = match mdl.to_lp() {
-        Ok(solver) => solver,
-        Err(lp::LpError::NotPureLp { .. }) => {
-            return solve_standard_mps(args, loaded, "lp", started);
-        }
-        Err(err) => return Err(crate::CliError::Solve(err.to_string())),
-    };
-
-    let mut lp_opts = lp::LpOptions::new().with_presolve(lp::LpPresolve::Auto);
-    lp_opts.seed = args.seed;
-    if let options::Budget::Work(units) = facade_opts.budget {
-        lp_opts = lp_opts.with_work_limit(units);
-    }
-
-    let cancel = exec::CancelToken::new();
-    let _watchdog = facade_opts.time_limit.map(|limit| {
-        lp_opts = lp_opts.clone().with_cancel(cancel.clone());
-        LpWatchdog::spawn(cancel.clone(), limit.as_duration())
-    });
-
-    let lp_sol = lp_solver
-        .solve_with(&lp_opts)
-        .map_err(|e| crate::CliError::Solve(e.to_string()))?;
-
-    let (status, objective, bound, detail) = match lp_sol.status() {
-        lp::Status::Optimal => {
-            let obj = lp_sol.objective().cloned();
-            ("optimal", obj.clone(), obj, None)
-        }
-        lp::Status::Infeasible => ("infeasible", None, None, None),
-        lp::Status::Unbounded => ("unbounded", None, None, None),
-        lp::Status::Cutoff => (
-            "unknown",
-            None,
-            lp_sol.safe_dual_bound().cloned(),
-            Some("objective cutoff reached".to_owned()),
-        ),
-        lp::Status::Unsolved | _ => (
-            "unknown",
-            None,
-            lp_sol.safe_dual_bound().cloned(),
-            lp_sol.stop_reason().and_then(stop_reason_detail),
-        ),
-    };
-
-    let solution = if lp_sol.status() == lp::Status::Optimal {
-        let mut map = BTreeMap::new();
-        for (name, var) in loaded.vars() {
-            let val = lp_solver
-                .var_for(var)
-                .and_then(|lv| lp_sol.primal(lv))
-                .cloned()
-                .unwrap_or_else(exact::Rational::zero);
-            map.insert(name.to_owned(), val);
-        }
-        Some(map)
-    } else {
-        None
-    };
-
-    Ok(SolveSummary {
-        target: SolveTarget {
-            file: args.file.display().to_string(),
-            mode: "lp",
-        },
-        verdict: SolveVerdict {
-            status: status.to_owned(),
-            objective,
-            bound,
-            solution,
-        },
-        metrics: SolveMetrics {
-            work: lp_sol.work_units(),
-            nodes: 0,
-            wall_ms: started.elapsed().as_millis(),
-        },
-        artifacts: SolveArtifacts { vipr: None, detail },
-    })
-}
-
 fn solve_standard_mps(
     args: &crate::SolveArgs,
     loaded: &facade_mps::LoadedMps,
+    opts: &options::Options,
     effective_mode: &'static str,
     started: Instant,
 ) -> Result<SolveSummary, crate::CliError> {
-    let opts = build_facade_options(args)?;
+    // Pure LPs automatically route through the exact LP solver inside `LoadedMps::solve`,
+    // sharing its `milp_core::util::TimeoutWatchdog` and propagating spawn errors cleanly.
     let out = loaded
-        .solve(&opts)
+        .solve(opts)
         .map_err(|e| crate::CliError::Solve(e.to_string()))?;
 
     Ok(summarize_outcome(
@@ -379,68 +283,42 @@ fn solve_standard_mps(
 
 fn solve_certified_mps(
     args: &crate::SolveArgs,
-    loaded: &facade_mps::LoadedMps,
+    parsed: mps::Mps,
+    opts: &options::Options,
     vipr_path: &Path,
     started: Instant,
 ) -> Result<SolveSummary, crate::CliError> {
-    if loaded.model().is_none() {
-        return Err(crate::CliError::Solve(
-            "instance is trivially infeasible at load time; standalone VIPR proof unavailable"
-                .to_owned(),
-        ));
-    }
-    if loaded.is_scaled() {
-        return Err(crate::CliError::Solve(
-            "VIPR export requires an unscaled integer/rational-free MPS formulation".to_owned(),
-        ));
-    }
-
-    let parsed = mps::Mps::read(&args.file)
-        .map_err(|e| crate::CliError::Mps(format!("reading MPS {}: {e}", args.file.display())))?;
-    if !parsed.constant().is_zero() {
-        return Err(crate::CliError::Solve(
-            "VIPR export requires an unscaled MPS formulation with zero objective constant offset"
-                .to_owned(),
-        ));
-    }
-
-    let proof_mem = options::ProofMemoryLimit::from_mib(256)
-        .map_err(|e| crate::CliError::InvalidArg(format!("proof memory limit: {e}")))?;
-    let mut cert_opts = options::CertifiedOptions::new()
-        .with_proof_memory(proof_mem)
-        .with_budget(build_budget(args.budget)?)
-        .with_parallelism(build_parallelism(args.threads)?)
-        .with_seed(args.seed);
-    if let Some(limit) = build_time_limit(args.time_limit)? {
-        cert_opts = cert_opts.with_time_limit(limit);
-    }
-
+    let has_nonzero_constant = !parsed.constant().is_zero();
     // Certified VIPR emission requires Minimize sense; orient Maximize MPS objectives via
     // `min (-c^T x)` so the emitted VIPR header matches `milp verify`'s negated-objective check.
-    let (polarity, cert_loaded_owned) = if parsed.sense() == mps::Sense::Maximise {
-        let min_mps = negate_mps_objective(&parsed);
-        let text = min_mps.text().map_err(|e| {
-            crate::CliError::Mps(format!(
-                "formatting minimized MPS {}: {e}",
-                args.file.display()
-            ))
-        })?;
-        let min_loaded =
-            facade_mps::load_str(&text).map_err(|e| crate::CliError::Mps(e.to_string()))?;
-        (ObjectivePolarity::Negate, Some(min_loaded))
+    let (polarity, target_mps) = if parsed.sense() == mps::Sense::Maximise {
+        (ObjectivePolarity::Negate, negate_mps_objective(&parsed))
     } else {
-        (ObjectivePolarity::Preserve, None)
+        (ObjectivePolarity::Preserve, parsed)
     };
+    let target_loaded =
+        facade_mps::load_parsed(target_mps).map_err(|e| crate::CliError::Mps(e.to_string()))?;
 
-    let target_loaded = cert_loaded_owned.as_ref().unwrap_or(loaded);
     let Some(mdl) = target_loaded.model() else {
         return Err(crate::CliError::Solve(
             "instance is trivially infeasible at load time; standalone VIPR proof unavailable"
                 .to_owned(),
         ));
     };
+    if target_loaded.is_scaled() {
+        return Err(crate::CliError::Solve(
+            "VIPR export requires an unscaled integer/rational-free MPS formulation".to_owned(),
+        ));
+    }
+    if has_nonzero_constant {
+        return Err(crate::CliError::Solve(
+            "VIPR export requires an unscaled MPS formulation with zero objective constant offset"
+                .to_owned(),
+        ));
+    }
+
     let out = mdl
-        .solve_certified(&cert_opts)
+        .solve_certified(opts)
         .map_err(|e| crate::CliError::Solve(e.to_string()))?;
 
     let mut written_vipr = None;
@@ -461,7 +339,7 @@ fn solve_certified_mps(
         args,
         &out,
         SummaryContext {
-            loaded: target_loaded,
+            loaded: &target_loaded,
             mode: "milp",
             polarity,
             vipr_file: written_vipr,
@@ -647,80 +525,28 @@ fn facade_to_core_rational(val: &exact::Rational) -> Result<number::Rational, cr
     Ok(number::Rational::from_big(val.to_big()))
 }
 
-struct LpWatchdog {
-    done: Arc<(Mutex<bool>, Condvar)>,
-    handle: Option<thread::JoinHandle<()>>,
-}
-
-impl LpWatchdog {
-    fn spawn(cancel: exec::CancelToken, duration: Duration) -> Self {
-        let done = Arc::new((Mutex::new(false), Condvar::new()));
-        let done_bg = Arc::clone(&done);
-        let handle = thread::Builder::new()
-            .name("milp-cli-lp-watchdog".to_owned())
-            .spawn(move || {
-                let deadline = Instant::now() + duration;
-                let (lock, cvar) = &*done_bg;
-                let Ok(mut guard) = lock.lock() else {
-                    return;
-                };
-                while !*guard {
-                    let now = Instant::now();
-                    if now >= deadline {
-                        cancel.cancel();
-                        break;
-                    }
-                    let rem = deadline.saturating_duration_since(now);
-                    let Ok((next_guard, _)) = cvar.wait_timeout(guard, rem) else {
-                        break;
-                    };
-                    guard = next_guard;
-                }
-            })
-            .ok();
-
-        Self { done, handle }
-    }
-}
-
-impl Drop for LpWatchdog {
-    fn drop(&mut self) {
-        let (lock, cvar) = &*self.done;
-        if let Ok(mut guard) = lock.lock() {
-            *guard = true;
-            cvar.notify_all();
-        }
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use milp::{exact, options};
+    use milp::{exact, exec};
     use milp_format::mps;
 
     use crate::solve_cmd;
 
     #[test]
-    fn budget_parallelism_and_time_limit_validation_enforces_bounds() {
-        assert!(solve_cmd::build_budget(None).is_ok());
-        assert!(matches!(
-            solve_cmd::build_budget(Some(42)),
-            Ok(options::Budget::Work(w)) if w.get() == 42
-        ));
-        assert!(solve_cmd::build_budget(Some(0)).is_err());
+    fn execution_proof_memory_and_time_limit_validation_enforces_bounds() {
+        assert!(solve_cmd::build_proof_memory(256).is_ok());
+        assert!(solve_cmd::build_proof_memory(1).is_ok());
+        assert!(solve_cmd::build_proof_memory(0).is_err());
 
         assert!(matches!(
-            solve_cmd::build_parallelism(1),
-            Ok(options::Parallelism::Sequential)
+            solve_cmd::build_execution(1),
+            Ok(exec::Execution::Inline)
         ));
         assert!(matches!(
-            solve_cmd::build_parallelism(4),
-            Ok(options::Parallelism::Workers(w)) if w.get() == 4
+            solve_cmd::build_execution(4),
+            Ok(exec::Execution::Dedicated(w)) if w.get() == 4
         ));
-        assert!(solve_cmd::build_parallelism(0).is_err());
+        assert!(solve_cmd::build_execution(0).is_err());
 
         assert!(solve_cmd::build_time_limit(None).is_ok());
         assert!(solve_cmd::build_time_limit(Some(0.25)).is_ok());
