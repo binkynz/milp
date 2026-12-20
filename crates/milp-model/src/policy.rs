@@ -8,6 +8,8 @@
 
 #![deny(dead_code)]
 
+mod validate;
+
 use std::fmt;
 use std::num::{NonZeroU32, NonZeroU64};
 
@@ -366,7 +368,6 @@ impl PerMille {
         if value > Self::MAX {
             return Err(PolicyError::PerMilleOutOfRange { value });
         }
-
         Ok(Self(value))
     }
 
@@ -419,7 +420,6 @@ impl RatioPpm {
         if value > Self::MAX {
             return Err(PolicyError::PpmOutOfRange { value });
         }
-
         Ok(Self(value))
     }
 
@@ -551,7 +551,6 @@ impl BoundCount {
                 max: Self::MAX,
             });
         }
-
         Ok(Self(value))
     }
 
@@ -591,7 +590,6 @@ impl ShiftCap {
                 max: Self::MAX,
             });
         }
-
         Ok(Self(value))
     }
 
@@ -1007,6 +1005,10 @@ pub struct CutsPolicy {
     pub pool_capacity: PositiveCount,
 }
 
+const DEFAULT_POOL_CAPACITY: u32 = 4_096;
+const DEFAULT_OVERSIZE_POOL_TRIGGER: u32 = 3_072;
+const _: () = assert!(DEFAULT_OVERSIZE_POOL_TRIGGER < DEFAULT_POOL_CAPACITY);
+
 impl Default for CutsPolicy {
     fn default() -> Self {
         Self {
@@ -1026,7 +1028,7 @@ impl Default for CutsPolicy {
             work_cap_floor: DetBudget::from_ticks(64),
             tighten_pass_trigger_coeff: PositiveU64::const_new(10_000),
             wide_dynamism_guard: PositiveU64::const_new(100_000),
-            pool_capacity: PositiveCount::const_new(4_096),
+            pool_capacity: PositiveCount::const_new(DEFAULT_POOL_CAPACITY),
         }
     }
 }
@@ -1797,7 +1799,7 @@ impl Default for CutLoopPolicy {
             zero_root_flags_on_branch_entry: Switch::On,
             defer_purge_to_next_round: Switch::On,
             lazy_cut_root_rounds_cap: PositiveCount::const_new(64),
-            oversize_pool_trigger: PositiveCount::const_new(10_000),
+            oversize_pool_trigger: PositiveCount::const_new(DEFAULT_OVERSIZE_POOL_TRIGGER),
             oversize_min_ortho_per_mille: PerMille::const_clamped(660),
             oversize_efficacy_mult: PositiveCount::const_new(50),
         }
@@ -2099,18 +2101,6 @@ pub struct MipPolicy {
     pub execution: ExecutionPolicy,
 }
 
-impl MipPolicy {
-    /// Validates cross-subsystem policy invariants.
-    pub fn validate(&self) -> Result<(), PolicyError> {
-        self.lp_bridge.validate()?;
-        self.branch.validate()?;
-        self.heur.validate()?;
-        self.search.validate()?;
-        self.execution.validate()?;
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use milp_core::clock;
@@ -2253,6 +2243,13 @@ mod tests {
         assert!(matches!(
             mip.validate(),
             Err(policy::PolicyError::ZeroCount { .. })
+        ));
+
+        mip = policy::MipPolicy::default();
+        mip.search.cut_loop.oversize_pool_trigger = mip.cuts.pool_capacity;
+        assert!(matches!(
+            mip.validate(),
+            Err(policy::PolicyError::InconsistentRange { .. })
         ));
     }
 

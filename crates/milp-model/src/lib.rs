@@ -13,6 +13,7 @@
 #![warn(missing_docs)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+pub mod ablation;
 pub mod kernel;
 pub mod lp_bridge;
 pub mod policy;

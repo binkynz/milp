@@ -13,6 +13,7 @@ pub(crate) mod conflict_watch;
 pub mod cut;
 pub mod cut_proof;
 pub mod dive;
+pub mod enum_table;
 pub mod estimate;
 pub(crate) mod forecast;
 pub mod lp_cost;
