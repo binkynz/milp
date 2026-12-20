@@ -22,6 +22,8 @@ pub struct CertificationPolicy {
     pub farkas_conflict_proofs: bool,
     /// Permit symmetry-breaking reductions that are not yet proof-emitting.
     pub allow_symmetry_pruning: bool,
+    /// Permit uncertified fast paths that bypass per-closure checks and proof logging.
+    pub allow_uncertified_fast_path: bool,
 }
 
 impl Default for CertificationPolicy {
@@ -44,6 +46,7 @@ impl CertificationPolicy {
             farkas_conflict_proofs: matches!(cert.farkas_conflict_proofs, policy::Switch::On)
                 || is_vipr,
             allow_symmetry_pruning: !is_vipr,
+            allow_uncertified_fast_path: matches!(cert.mode, policy::CertifiedMode::Off),
         }
     }
 
@@ -87,6 +90,7 @@ mod tests {
         assert!(vipr.verify_incumbents);
         assert!(vipr.farkas_conflict_proofs);
         assert!(!vipr.allow_symmetry_pruning);
+        assert!(!vipr.allow_uncertified_fast_path);
         assert!(!vipr.permits_symmetry(policy::Switch::On));
     }
 
@@ -104,6 +108,7 @@ mod tests {
         assert!(!std_pol.verify_incumbents);
         assert!(!std_pol.farkas_conflict_proofs);
         assert!(std_pol.allow_symmetry_pruning);
+        assert!(!std_pol.allow_uncertified_fast_path);
         assert!(std_pol.permits_symmetry(policy::Switch::On));
         assert!(!std_pol.permits_symmetry(policy::Switch::Off));
     }

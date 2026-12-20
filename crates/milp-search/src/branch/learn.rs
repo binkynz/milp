@@ -10,11 +10,13 @@ use milp_core::clock;
 use milp_core::domain;
 use milp_core::problem::{self, column, constraint, objective};
 use milp_core::space::{node as space_node, validity};
-use milp_model::kernel::{conflict, metrics, model, structure, trail as kernel_trail};
+use milp_model::kernel::{cert_policy, conflict, metrics, model, structure, trail as kernel_trail};
 use milp_model::lp_bridge::session;
 use milp_model::policy;
 
-use crate::branch::{explain, pseudocost, state, store, trail};
+use crate::branch::{explain, pseudocost, state, store, trail, validity_guard};
+
+mod dispatch;
 
 /// Serialized learned conflict clause emitted by a worker for epoch-barrier delta sync.
 #[non_exhaustive]
@@ -98,28 +100,6 @@ pub struct ConflictRecordingTargets<'a> {
 pub struct ConflictAnalyzer;
 
 impl ConflictAnalyzer {
-    /// Resolves `conflict_lits` along `trail`, inserts valid clauses into `clauses`, and records
-    /// metrics, pseudocost bumps, and exported delta clauses into `targets`.
-    pub fn record_conflict(
-        spec: (&state::LevelContext, &store::StoredNode, policy::MipPolicy),
-        conflict_lits: &[kernel_trail::Literal],
-        branch_trail: &trail::BranchTrail,
-        clauses: &mut conflict::ConflictStore,
-        targets: ConflictRecordingTargets<'_>,
-        clock: &mut clock::DetClock,
-    ) {
-        let l_ctx = build_learn_context(spec.0, spec.1, spec.2);
-        let sym = Self::analyze_and_export(
-            l_ctx,
-            conflict_lits,
-            branch_trail,
-            clauses,
-            targets.learned_clauses,
-            clock,
-        );
-        apply_learn_summary(targets.metrics, targets.pseudocosts, sym);
-    }
-
     /// Synthesizes and records a nogood clause when dual LP relaxation proves infeasible on `trail`.
     pub fn record_infeasible_trail(
         spec: (&state::LevelContext, &store::StoredNode, policy::MipPolicy),
@@ -289,7 +269,7 @@ impl ConflictAnalyzer {
             }
         }
 
-        let is_certified = matches!(ctx.certified, policy::CertifiedMode::Vipr);
+        let is_certified = cert_policy::CertificationPolicy::from_mode(ctx.certified).is_vipr();
         let mut clause_id = None;
         let mut delta_clause = None;
         if validity_ok && !is_certified && ctx.clauses_enabled.is_on() {
@@ -333,7 +313,7 @@ impl ConflictAnalyzer {
         pending_delta_clauses: &mut Vec<LearnedClauseRecord>,
         clock: &mut clock::DetClock,
     ) -> LearnSummary {
-        if matches!(ctx.certified, policy::CertifiedMode::Vipr)
+        if cert_policy::CertificationPolicy::from_mode(ctx.certified).is_vipr()
             || !ctx.clauses_enabled.is_on()
             || ctx.max_clause_len == 0
         {
@@ -341,6 +321,7 @@ impl ConflictAnalyzer {
         }
         let mut lits = Vec::new();
         let mut any_taint = false;
+        let mut clause_validity = ctx.base_validity;
         let mut visited = 0_u64;
         let mut aborted = false;
 
@@ -351,12 +332,28 @@ impl ConflictAnalyzer {
                 break;
             }
             any_taint |= branch_trail.is_sym_tainted(entry.column, entry.side);
-            if let kernel_trail::TrailReason::Clause { id } = entry.reason
-                && store
-                    .clause_validity(id)
-                    .is_none_or(|v| v.region() != validity::Region::Global)
-            {
-                any_taint = true;
+            let Ok(narrowed) = validity_guard::trail_entry_validity(
+                ctx.kernel_model,
+                ctx.structure,
+                branch_trail,
+                store,
+                ctx.base_validity,
+                ctx.active_level,
+                entry,
+            ) else {
+                aborted = true;
+                break;
+            };
+            match narrowed {
+                Some(v) if !validity_guard::is_global_all_levels(v) => {
+                    let Some(j) = join_validity(clause_validity, v, ctx.lineage) else {
+                        aborted = true;
+                        break;
+                    };
+                    clause_validity = j;
+                }
+                None => any_taint = true,
+                _ => {}
             }
             if !matches!(entry.reason, kernel_trail::TrailReason::Decision) {
                 continue;
@@ -389,11 +386,16 @@ impl ConflictAnalyzer {
             return LearnSummary::default();
         }
 
-        let clause_validity = if any_taint {
-            validity::Validity::below(ctx.node_id)
-        } else {
-            ctx.base_validity
-        };
+        if any_taint {
+            let Some(j) = join_validity(
+                clause_validity,
+                validity::Validity::below(ctx.node_id),
+                ctx.lineage,
+            ) else {
+                return LearnSummary::default();
+            };
+            clause_validity = j;
+        }
         let conflict_columns = norm
             .iter()
             .map(|l| l.column)
@@ -562,8 +564,10 @@ fn resolve_farkas_row<'a>(
             ))
         }
         session::FarkasRowOrigin::GlobalCut { terms, range } => {
+            let cut_val = objective::View::new(active_level, objective::Position::Last).at_cutoff();
+            let joined = join_validity(validity_scope, cut_val, ctx.lineage)?;
             let op = u64::try_from(terms.len()).unwrap_or(1).max(1);
-            Some((validity_scope, *range, ResolvedRowTerms::Pairs(terms), op))
+            Some((joined, *range, ResolvedRowTerms::Pairs(terms), op))
         }
         session::FarkasRowOrigin::NodeLocal { terms, range } => {
             let joined = join_validity(
@@ -696,33 +700,21 @@ fn narrow_validity_from_trail(
     threshold: i64,
     validity_scope: &mut validity::Validity,
 ) -> Option<()> {
-    match env
-        .branch_trail
-        .kernel()
-        .premise_reason(col, side_used, threshold)
-    {
-        kernel_trail::TrailReason::Clause { id } => {
-            let clause_val = env
-                .clauses
-                .clause_validity(id)
-                .unwrap_or_else(|| validity::Validity::below(env.ctx.node_id));
-            *validity_scope = join_validity(*validity_scope, clause_val, env.ctx.lineage)?;
-        }
-        kernel_trail::TrailReason::ObjectiveCutoff { .. } => {
-            let cutoff_val =
-                objective::View::new(env.ctx.active_level, env.active_position).at_cutoff();
-            *validity_scope = join_validity(*validity_scope, cutoff_val, env.ctx.lineage)?;
-        }
-        _ => {}
-    }
-    if env.branch_trail.is_sym_tainted(col, side_used) {
-        *validity_scope = join_validity(
-            *validity_scope,
-            validity::Validity::below(env.ctx.node_id),
+    validity_guard::narrow_farkas_premise(
+        env.ctx.kernel_model,
+        env.ctx.structure,
+        env.branch_trail,
+        env.clauses,
+        (
+            env.ctx.base_validity,
+            env.ctx.active_level,
+            env.active_position,
             env.ctx.lineage,
-        )?;
-    }
-    Some(())
+            env.ctx.node_id,
+        ),
+        (col, side_used, threshold),
+        validity_scope,
+    )
 }
 
 // Relaxes steered non-exact bounds when slack permits and widens surviving general-integer
@@ -1352,16 +1344,7 @@ fn row_origin_validity(
     base_validity: validity::Validity,
     active_level: objective::LevelId,
 ) -> validity::Validity {
-    match origin {
-        constraint::Origin::Model(_) => base_validity,
-        constraint::Origin::Level(lvl) => {
-            if active_level > lvl {
-                objective::View::new(lvl, objective::Position::Earlier).after()
-            } else {
-                objective::View::new(active_level, objective::Position::Last).at_cutoff()
-            }
-        }
-    }
+    validity_guard::origin_validity(origin, base_validity, active_level)
 }
 
 fn join_validity(
@@ -1369,10 +1352,7 @@ fn join_validity(
     rhs: validity::Validity,
     lineage: Option<&space_node::Lineage>,
 ) -> Option<validity::Validity> {
-    match lineage {
-        Some(lin) => lhs.join_along(rhs, lin),
-        None => lhs.join(rhs),
-    }
+    validity_guard::join_validity(lhs, rhs, lineage)
 }
 
 fn accumulate_farkas_row(
@@ -2352,6 +2332,102 @@ mod tests {
         assert_eq!(
             exported2.first().unwrap().validity.reach(),
             validity::Reach::Level(objective::LevelId::new(0))
+        );
+    }
+
+    #[test]
+    fn learn_from_infeasible_trail_aborts_on_objective_cutoff() {
+        let mut mb = builder::Builder::new();
+        let x0 = mb.add_binary().unwrap();
+        let x1 = mb.add_binary().unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x0, 1), (x1, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = mb.build().unwrap();
+        let km = model::Model::from_problem(&prob).unwrap();
+        let global = prob.validity();
+        let mut tr = trail::BranchTrail::from_model(&km, global);
+        let _ = tr
+            .push_decision(kernel_trail::Literal::lower(x0, 1), trail::BoxOrigin::Exact)
+            .unwrap();
+        let _ = tr
+            .tighten(
+                x1,
+                domain::Side::Upper,
+                0,
+                kernel_trail::TrailReason::ObjectiveCutoff {
+                    level: objective::LevelId::new(0),
+                },
+                trail::BoxOrigin::Exact,
+                false,
+            )
+            .unwrap();
+
+        let mut store = conflict::ConflictStore::with_limits(64, 16);
+        let mut exported = Vec::new();
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let sum = learn::ConflictAnalyzer::learn_from_infeasible_trail(
+            learn::LearnContext {
+                kernel_model: &km,
+                structure: None,
+                active_level: objective::LevelId::new(0),
+                base_validity: global,
+                lineage: None,
+                node_id: space_node::NodeId::new(0, 1),
+                certified: policy::CertifiedMode::Off,
+                clauses_enabled: policy::Switch::On,
+                max_clause_len: 16,
+            },
+            &prob,
+            &tr,
+            &mut store,
+            &mut exported,
+            &mut clk,
+        );
+        assert!(sum.delta_clause.is_none());
+        assert!(sum.clause_id.is_none());
+        assert!(exported.is_empty());
+    }
+
+    #[test]
+    fn farkas_global_cut_narrows_all_levels_to_level_cutoff() {
+        let mut mb = builder::Builder::new();
+        let x0 = mb.add_binary().unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x0, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = mb.build().unwrap();
+        let km = model::Model::from_problem(&prob).unwrap();
+        let global = prob.validity();
+        let ctx = learn::LearnContext {
+            kernel_model: &km,
+            structure: None,
+            active_level: objective::LevelId::new(0),
+            base_validity: global,
+            lineage: None,
+            node_id: space_node::NodeId::new(0, 2),
+            certified: policy::CertifiedMode::Off,
+            clauses_enabled: policy::Switch::On,
+            max_clause_len: 16,
+        };
+        let origin = session::FarkasRowOrigin::GlobalCut {
+            terms: vec![(x0, 1)],
+            range: domain::Range::AtMost(0),
+        };
+        let (narrowed, _, _, _) =
+            super::resolve_farkas_row(ctx, objective::LevelId::new(0), &origin, global)
+                .expect("global cut resolves");
+        assert_eq!(
+            narrowed.reach(),
+            milp_core::space::validity::Reach::Level(objective::LevelId::new(0))
         );
     }
 }

@@ -14,6 +14,9 @@ use milp_model::policy;
 use crate::branch::{eval, reduced_costs, state, store, trail};
 use crate::search::{self, before_lp, commit, epoch, node_tasks, par_root, pure_lp, root_cuts};
 
+mod heur_init;
+use self::heur_init::init_root_heur_suite;
+
 /// Persistent LP session, trail, and cut-loop state across `RootCuts` quantum slices.
 pub(crate) struct ResumableRootCutSession {
     pub(crate) primary_lp: session::LpSession,
@@ -268,17 +271,16 @@ pub(crate) fn run_root_stage(
             parallel_pass_done,
             primary_lp,
         }) => {
-            let mut sd = suite::HeurSuite::new_boxed(mip_policy.heur, mip_policy.lp_bridge);
-            sd.set_shared_model(Some(Arc::clone(&ctx.problems.kernel_model)));
-            sd.set_lowered_model(Some(Arc::clone(&lowered)));
+            let sd = init_root_heur_suite(
+                ctx,
+                mip_policy,
+                heur_scheduler,
+                &lowered,
+                root_basis.as_ref(),
+                final_primals.clone(),
+                best_incumbent.as_ref(),
+            );
             let warm_b = root_basis.clone();
-            sd.set_warm_basis(warm_b.clone());
-            sd.set_root_point(final_primals.clone());
-            if let Some(ref inc) = best_incumbent
-                && let Some(crushed) = super::commit::crush_incumbent_for_pool(ctx, inc)
-            {
-                sd.pool.insert(km, crushed);
-            }
             (
                 before_lp_fixings,
                 lowered,
@@ -362,16 +364,15 @@ pub(crate) fn run_root_stage(
                         }
                     };
 
-                    let mut sd = suite::HeurSuite::new_boxed(mip_policy.heur, mip_policy.lp_bridge);
-                    sd.set_shared_model(Some(Arc::clone(&ctx.problems.kernel_model)));
-                    sd.set_lowered_model(Some(Arc::clone(&lowered)));
-                    sd.set_warm_basis(root_basis.clone());
-                    sd.set_root_point(lp_primals.clone().or_else(|| steering_primals.clone()));
-                    if let Some(ref inc) = best_incumbent
-                        && let Some(crushed) = super::commit::crush_incumbent_for_pool(ctx, inc)
-                    {
-                        sd.pool.insert(km, crushed);
-                    }
+                    let sd = init_root_heur_suite(
+                        ctx,
+                        mip_policy,
+                        heur_scheduler,
+                        &lowered,
+                        root_basis.as_ref(),
+                        lp_primals.clone().or_else(|| steering_primals.clone()),
+                        best_incumbent.as_ref(),
+                    );
 
                     (
                         before_lp_fixings,
@@ -915,19 +916,16 @@ pub(crate) fn run_root_stage(
                         });
                     }
 
-                    let mut suite_driver =
-                        suite::HeurSuite::new_boxed(mip_policy.heur, mip_policy.lp_bridge);
-                    suite_driver.set_shared_model(Some(Arc::clone(&ctx.problems.kernel_model)));
-                    suite_driver.set_lowered_model(Some(Arc::clone(&lowered)));
-                    suite_driver.set_warm_basis(root_basis.clone());
+                    let mut suite_driver = init_root_heur_suite(
+                        ctx,
+                        mip_policy,
+                        heur_scheduler,
+                        &lowered,
+                        root_basis.as_ref(),
+                        lp_primals.clone().or_else(|| steering_primals.clone()),
+                        best_incumbent.as_ref(),
+                    );
                     suite_driver.set_pre_lp_seed(pre_lp_seed);
-                    suite_driver
-                        .set_root_point(lp_primals.clone().or_else(|| steering_primals.clone()));
-                    if let Some(ref inc) = best_incumbent
-                        && let Some(crushed) = super::commit::crush_incumbent_for_pool(ctx, inc)
-                    {
-                        suite_driver.pool.insert(km, crushed);
-                    }
 
                     // Fast LP-guided pre-cut check so tight-budget solves get an initial incumbent before
                     // root cut loops consume the budget.
@@ -1104,6 +1102,7 @@ pub(crate) fn run_root_stage(
                     root_lp_sub_ticks: total_root_lp_sub_ticks,
                     resumable: use_resumable_cuts,
                     resume_state: resumed_cut_state,
+                    ablation: heur_scheduler.ablation_overrides(),
                     cancel,
                 },
                 root_cuts::RootCutLoopTargets {

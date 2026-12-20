@@ -1,0 +1,48 @@
+//! Barrier-epoch state synchronization helpers on [`WorkerState`].
+
+use milp_cuts::cuts::tree_policy;
+use milp_exact::number;
+use milp_model::ablation;
+use milp_model::kernel::regime;
+
+use super::{WorkerState, pseudocost};
+
+impl WorkerState {
+    /// Synchronizes coordinator best global dual bound into worker-local tree cut controller.
+    pub(crate) fn set_tree_cut_global_dual_bound(&mut self, bound: Option<&number::Rational>) {
+        self.tree_cuts.set_global_dual_bound(bound);
+    }
+
+    /// Borrows the persistent per-family tree-cut feedback tracker.
+    #[must_use]
+    pub(crate) fn tree_family_tracker(&self) -> &tree_policy::TreeFamilyTracker {
+        &self.tree_cuts.family_tracker
+    }
+
+    /// Replaces per-family ablation overrides applied during tree cut rounds.
+    pub(crate) fn set_tree_cut_ablation_overrides(
+        &mut self,
+        overrides: ablation::AblationOverrides,
+    ) {
+        self.tree_cuts.ablation = overrides;
+    }
+
+    /// Synchronizes coordinator [`regime::SearchRegime`] snapshot into worker-local
+    /// branching and tree-cut controllers.
+    pub(crate) fn sync_regime(&mut self, search_regime: regime::SearchRegime) {
+        self.tree_cuts.set_regime(search_regime);
+        self.policies.branch_selector.sync_regime(search_regime);
+    }
+
+    /// Synchronizes worker-local normalized steering table from coordinator barrier state.
+    pub(crate) fn sync_steering(&mut self, steering: &pseudocost::SteeringTable) {
+        self.policies.branch_selector.sync_steering(steering);
+    }
+
+    /// Drains epoch-local steering updates accumulated since the last barrier sync.
+    pub(crate) fn take_steering_delta(&mut self) -> pseudocost::SteeringDelta {
+        self.sync_pending_conflicts_to_steering();
+
+        self.policies.branch_selector.take_steering_delta()
+    }
+}

@@ -8,13 +8,20 @@ use milp_core::{clock, domain, exec, problem, proof, space};
 use milp_cuts::cuts::pool;
 use milp_exact::number;
 use milp_heur::heur;
-use milp_model::kernel::{conflict, cut, cut_proof, metrics, trail};
+use milp_model::kernel::{cert_policy, conflict, cut, cut_proof, metrics, trail};
 use milp_model::lp_bridge::{basis, direct, session};
 use milp_model::policy;
 use milp_presolve::presolve::{postsolve, record as presolve_record};
 use milp_sym::symmetry::{self, graph as sym_graph};
 
 use crate::branch::{self, eval, pseudocost, reduced_costs, state, store};
+#[cfg(feature = "vipr")]
+use crate::search::vipr_bridge;
+
+mod metrics_merge;
+mod slice_policy;
+pub(crate) use self::metrics_merge::merge_into_metrics;
+use self::slice_policy::{retain_tables, root_init_policy};
 use crate::search::{self, barrier, commit, epoch, holds, pure_lp, restart, root};
 
 /// Execution phase mode for a single-level solve invocation.
@@ -93,7 +100,7 @@ pub(crate) struct ResumableTreeState {
     /// Restarted root stage a slice budget stopped, resumed before the next tree epoch.
     pub(crate) pending_root: Option<restart::SuspendedRestartRoot>,
     #[cfg(feature = "vipr")]
-    pub(crate) vipr_recorder: Option<cert::ViprRecorder>,
+    pub(crate) vipr_recorder: Option<vipr_bridge::TreeViprState>,
 }
 
 /// Resumable single-block execution state conserved across `MULTI_BLOCK_PASSES`.
@@ -233,7 +240,7 @@ pub(crate) fn solve_single_level_with_control(
         None => heur::scheduler::HeurScheduler::from_heur_policy(&mip_policy.heur),
     };
     let mut heur_delta = heur::scheduler::SchedulerDelta::new();
-    let is_vipr = mip_policy.cert.mode == policy::CertifiedMode::Vipr;
+    let is_vipr = cert_policy::CertificationPolicy::from_policy(mip_policy.cert).is_vipr();
 
     if let clock::CheckOutcome::Stop(reason) =
         search::check_budget(mip_policy, &global_clock, cancel)
@@ -279,16 +286,8 @@ pub(crate) fn solve_single_level_with_control(
     }
 
     #[cfg(feature = "vipr")]
-    let mut vipr_recorder = if is_vipr {
-        Some(cert::ViprRecorder::new(
-            &prob,
-            active_level,
-            mip_policy,
-            cert::DEFAULT_PROOF_CAP_BYTES,
-        )?)
-    } else {
-        None
-    };
+    let mut vipr_recorder =
+        vipr_bridge::init_tree_vipr_state(is_vipr, &prob, active_level, mip_policy)?;
 
     if control.resumable.is_none()
         && pure_lp::is_pure_lp_eligible(&prob, mip_policy, &input.held_limits)
@@ -385,6 +384,7 @@ pub(crate) fn solve_single_level_with_control(
             presolve_pol,
             acceptance,
             mip_policy,
+            heur_scheduler.ablation_overrides(),
             (&mut global_clock, &mut pre_clk),
             cancel,
         )?;
@@ -393,12 +393,16 @@ pub(crate) fn solve_single_level_with_control(
         let mut level_ctx = match presolve_out {
             presolve_record::Outcome::Infeasible { .. } => {
                 #[cfg(feature = "vipr")]
-                let (vipr_proof, vipr_status) = match vipr_recorder.as_mut() {
-                    Some(rec) => {
-                        restart::emit_root_vipr_claim(rec, &prob, active_level, mip_policy, None)?
-                    }
-                    None => (None, crate::search::ViprStatus::NotRequested),
-                };
+                let (vipr_proof, vipr_status) = vipr_bridge::emit_root_vipr_opt(
+                    vipr_recorder
+                        .as_mut()
+                        .and_then(vipr_bridge::TreeViprState::as_active_mut),
+                    &prob,
+                    active_level,
+                    mip_policy,
+                    None,
+                    &mut global_clock,
+                )?;
                 #[cfg(not(feature = "vipr"))]
                 let vipr_status = if is_vipr {
                     crate::search::ViprStatus::NotProven
@@ -675,7 +679,7 @@ pub(crate) fn solve_single_level_with_control(
             };
             let cut_schedule = if control.mode == SolvePhaseMode::RootInit
                 && mip_policy.cuts.enabled.is_on()
-                && mip_policy.cert.mode != policy::CertifiedMode::Vipr
+                && !is_vipr
                 && mip_policy.cuts.root_rounds.get() > 0
                 && mip_policy.search.cut_loop.adaptive_root_pass_base.get() > 0
             {
@@ -717,16 +721,16 @@ pub(crate) fn solve_single_level_with_control(
             match root_out {
                 root::RootStageOutcome::Infeasible => {
                     #[cfg(feature = "vipr")]
-                    let (vipr_proof, vipr_status) = match vipr_recorder.as_mut() {
-                        Some(rec) => restart::emit_root_vipr_claim(
-                            rec,
-                            &prob,
-                            active_level,
-                            mip_policy,
-                            None,
-                        )?,
-                        None => (None, crate::search::ViprStatus::NotRequested),
-                    };
+                    let (vipr_proof, vipr_status) = vipr_bridge::emit_root_vipr_opt(
+                        vipr_recorder
+                            .as_mut()
+                            .and_then(vipr_bridge::TreeViprState::as_active_mut),
+                        &prob,
+                        active_level,
+                        mip_policy,
+                        None,
+                        &mut global_clock,
+                    )?;
                     #[cfg(not(feature = "vipr"))]
                     let vipr_status = if is_vipr {
                         crate::search::ViprStatus::NotProven
@@ -870,16 +874,16 @@ pub(crate) fn solve_single_level_with_control(
                         )
                     });
                     #[cfg(feature = "vipr")]
-                    let (vipr_proof, vipr_status) = match vipr_recorder.as_mut() {
-                        Some(rec) => restart::emit_root_vipr_claim(
-                            rec,
-                            &prob,
-                            active_level,
-                            mip_policy,
-                            final_inc.as_ref(),
-                        )?,
-                        None => (None, crate::search::ViprStatus::NotRequested),
-                    };
+                    let (vipr_proof, vipr_status) = vipr_bridge::emit_root_vipr_opt(
+                        vipr_recorder
+                            .as_mut()
+                            .and_then(vipr_bridge::TreeViprState::as_active_mut),
+                        &prob,
+                        active_level,
+                        mip_policy,
+                        final_inc.as_ref(),
+                        &mut global_clock,
+                    )?;
                     #[cfg(not(feature = "vipr"))]
                     let vipr_status = if is_vipr {
                         crate::search::ViprStatus::NotProven
@@ -1055,7 +1059,9 @@ pub(crate) fn solve_single_level_with_control(
                             #[cfg(feature = "vipr")]
                             mip_policy,
                             #[cfg(feature = "vipr")]
-                            vipr_recorder: vipr_recorder.as_mut(),
+                            vipr_recorder: vipr_recorder
+                                .as_mut()
+                                .and_then(vipr_bridge::TreeViprState::as_active_mut),
                             #[cfg(not(feature = "vipr"))]
                             _marker: std::marker::PhantomData,
                         },
@@ -1121,7 +1127,9 @@ pub(crate) fn solve_single_level_with_control(
                                 #[cfg(feature = "vipr")]
                                 mip_policy,
                                 #[cfg(feature = "vipr")]
-                                vipr_recorder: vipr_recorder.as_mut(),
+                                vipr_recorder: vipr_recorder
+                                    .as_mut()
+                                    .and_then(vipr_bridge::TreeViprState::as_active_mut),
                                 #[cfg(not(feature = "vipr"))]
                                 _marker: std::marker::PhantomData,
                             },
@@ -1252,7 +1260,7 @@ pub(crate) fn solve_single_level_with_control(
         coord.best_dual_bound.as_ref(),
         coord.incumbent.as_ref(),
     );
-    let deferred_root_polish = if mip_policy.cert.mode != policy::CertifiedMode::Vipr {
+    let deferred_root_polish = if !is_vipr {
         root_basis.as_ref().map(|bas| DeferredRootPolish {
             lowered: Arc::clone(&lowered),
             basis: bas.clone(),
@@ -1575,7 +1583,7 @@ fn run_tree_search_loop(
     let cancel = env.cancel;
     let active_level = env.active_level;
     #[cfg(feature = "vipr")]
-    let is_vipr = mip_policy.cert.mode == policy::CertifiedMode::Vipr;
+    let is_vipr = cert_policy::CertificationPolicy::from_policy(mip_policy.cert).is_vipr();
     #[cfg(not(feature = "vipr"))]
     let is_vipr = env.is_vipr;
 
@@ -1770,25 +1778,29 @@ fn run_tree_search_loop(
                 dual_stall_epochs: tree.restart_monitor.dual_stall_epochs(),
             });
 
-        let plan = epoch::plan_epoch(epoch::EpochPlanInput {
-            epoch_index: tree.coord.epoch_index,
-            num_workers: tree.barrier_runner.num_workers(),
-            frontier: &mut tree.coord.frontier,
-            paused_tasks: &mut tree.coord.paused_tasks,
-            best_incumbent: tree.coord.incumbent.as_ref(),
-            best_dual_bound: tree.coord.best_dual_bound.as_ref(),
-            incumbent_pool_len: tree.coord.incumbent_kernel_pool.len(),
-            search_regime: barrier_regime,
-            search_metrics: &combined_metrics,
-            heur_scheduler: &heur_scheduler,
-            has_fresh_tree_frac_snapshot: tree.coord.last_frac_snapshot_rev
-                > tree.coord.last_rens_frac_snapshot_rev,
-            mip_policy,
-            rule_costs: epoch::TreeRuleCosts::for_model(
-                &tree.ctx_arc.problems.kernel_model,
-                mip_policy.execution.family_weights(),
-            ),
-        });
+        let tree_family_tracker = tree.barrier_runner.tree_family_tracker();
+        let plan = epoch::plan_epoch_with_tracker(
+            epoch::EpochPlanInput {
+                epoch_index: tree.coord.epoch_index,
+                num_workers: tree.barrier_runner.num_workers(),
+                frontier: &mut tree.coord.frontier,
+                paused_tasks: &mut tree.coord.paused_tasks,
+                best_incumbent: tree.coord.incumbent.as_ref(),
+                best_dual_bound: tree.coord.best_dual_bound.as_ref(),
+                incumbent_pool_len: tree.coord.incumbent_kernel_pool.len(),
+                search_regime: barrier_regime,
+                search_metrics: &combined_metrics,
+                heur_scheduler: &heur_scheduler,
+                has_fresh_tree_frac_snapshot: tree.coord.last_frac_snapshot_rev
+                    > tree.coord.last_rens_frac_snapshot_rev,
+                mip_policy,
+                rule_costs: epoch::TreeRuleCosts::for_model(
+                    &tree.ctx_arc.problems.kernel_model,
+                    mip_policy.execution.family_weights(),
+                ),
+            },
+            &tree_family_tracker,
+        );
         if plan.assignments.is_empty() {
             break;
         }
@@ -1806,7 +1818,10 @@ fn run_tree_search_loop(
                 #[cfg(feature = "vipr")]
                 plan: &plan,
                 #[cfg(feature = "vipr")]
-                vipr_rec: tree.vipr_recorder.as_ref(),
+                vipr_rec: tree
+                    .vipr_recorder
+                    .as_ref()
+                    .and_then(vipr_bridge::TreeViprState::as_active),
             })?;
 
         let results = tree.barrier_runner.run_epoch(&plan, &view, cancel)?;
@@ -1825,10 +1840,17 @@ fn run_tree_search_loop(
                 global_metrics: &mut global_metrics,
                 heur_scheduler: &mut heur_scheduler,
                 #[cfg(feature = "vipr")]
-                vipr_rec: tree.vipr_recorder.as_mut(),
+                vipr_rec: tree
+                    .vipr_recorder
+                    .as_mut()
+                    .and_then(vipr_bridge::TreeViprState::as_active_mut),
                 observer,
             },
         )?;
+        #[cfg(feature = "vipr")]
+        if summary.vipr_budget_capped {
+            tree.vipr_recorder = Some(vipr_bridge::TreeViprState::BudgetCapped);
+        }
         heur_delta.merge(&summary.heur_delta);
         if summary.dual_bound_improved {
             heur_scheduler.notify_dual_bound_improved(&mip_policy.heur.submip);
@@ -2036,6 +2058,9 @@ fn run_tree_search_loop(
                 metrics: global_metrics,
                 cumulative_sub_ticks: global_clock.cumulative_sub_ticks(),
                 cumulative_stats: global_clock.cumulative_stats(),
+                #[cfg(feature = "vipr")]
+                vipr_status: vipr_bridge::stopped_vipr_status(tree.vipr_recorder.as_ref()),
+                #[cfg(not(feature = "vipr"))]
                 vipr_status: if is_vipr {
                     crate::search::ViprStatus::NotProven
                 } else {
@@ -2093,24 +2118,6 @@ fn run_tree_search_loop(
     })
 }
 
-pub(crate) fn merge_into_metrics(dst: &mut metrics::Metrics, src: &metrics::Metrics) {
-    let delta = metrics::MetricsDelta {
-        phase_sub_ticks: *src.all_phase_sub_ticks(),
-        heur_lp_sub_ticks: src.heur_lp_sub_ticks(),
-        node_lp_sub_ticks: src.node_lp_sub_ticks(),
-        nodes_processed: src.nodes_processed(),
-        lp_solves: src.lp_solves(),
-        simplex_pivots: src.simplex_pivots(),
-        cuts_applied: src.cuts_applied(),
-        clauses_learned: src.clauses_learned(),
-        tightenings: src.tightenings(),
-        restarts: src.restarts(),
-    };
-    dst.merge_delta(&delta);
-    dst.merge_lp_cost(src.lp_cost());
-    dst.record_tree_progress(src.tree_progress());
-}
-
 fn maybe_polish_deferred_root_dual_bound(
     tree: &mut ResumableTreeState,
     mip_policy: &policy::MipPolicy,
@@ -2118,7 +2125,7 @@ fn maybe_polish_deferred_root_dual_bound(
     global_clock: &mut clock::GlobalClock,
     global_metrics: &mut metrics::Metrics,
 ) {
-    if matches!(mip_policy.cert.mode, policy::CertifiedMode::Vipr) {
+    if cert_policy::CertificationPolicy::from_policy(mip_policy.cert).is_vipr() {
         return;
     }
     let Some(inc_obj) = tree
@@ -2217,34 +2224,6 @@ fn maybe_polish_deferred_root_dual_bound(
     }
 }
 
-fn retain_tables(retention: restart::TableRetention, ctx: &state::LevelContext) -> bool {
-    match retention {
-        restart::TableRetention::PreserveWorkingSpace => true,
-        restart::TableRetention::OnlyWhenIdentity => ctx.problems.postsolve.is_identity(),
-    }
-}
-
-fn root_init_policy(mip_policy: &policy::MipPolicy) -> policy::MipPolicy {
-    let mut p = *mip_policy;
-    p.search.par_root.enabled = policy::Switch::Off;
-    p.cuts.enabled = policy::Switch::Off;
-    p.heur.submip.enabled = policy::Switch::Off;
-    p.search.epoch.polish_mode = policy::PolishMode::Off;
-    p.heur.dive_and_pump.feasibility_pump_enabled = policy::Switch::Off;
-    p.search.epoch.restarts_max = policy::BoundCount::const_new(0);
-    let stage_cap = policy::DetBudget::from_ticks(1);
-    p.search.budgets.root_stage_cap =
-        Some(p.search.budgets.root_stage_cap.map_or(stage_cap, |cur| {
-            if cur.sub_ticks() < stage_cap.sub_ticks() {
-                cur
-            } else {
-                stage_cap
-            }
-        }));
-
-    p
-}
-
 struct RootStopPayload<'a> {
     active_level: problem::objective::LevelId,
     reason: clock::StopReason,
@@ -2279,7 +2258,8 @@ fn finalize_root_stop_result(
     ctx_arc: Arc<state::LevelContext>,
     clone_state: holds::LexWorkingClone,
     fixings_table: &reduced_costs::GlobalFixingTable,
-    accounting: RootStopAccounting,
+    #[cfg(feature = "vipr")] mut accounting: RootStopAccounting,
+    #[cfg(not(feature = "vipr"))] accounting: RootStopAccounting,
 ) -> Result<ControlledSliceResult, search::SearchError> {
     let root_lazy_frac = ctx_arc
         .problems
@@ -2319,16 +2299,14 @@ fn finalize_root_stop_result(
     };
     #[cfg(feature = "vipr")]
     let (vipr_proof, vipr_status) = if gap_closed {
-        match payload.vipr_recorder {
-            Some(rec) => restart::emit_root_vipr_claim(
-                rec,
-                payload.prob,
-                payload.active_level,
-                payload.mip_policy,
-                payload.final_inc.as_ref(),
-            )?,
-            None => (None, crate::search::ViprStatus::NotRequested),
-        }
+        vipr_bridge::emit_root_vipr_opt(
+            payload.vipr_recorder,
+            payload.prob,
+            payload.active_level,
+            payload.mip_policy,
+            payload.final_inc.as_ref(),
+            &mut accounting.global_clock,
+        )?
     } else {
         (
             None,
@@ -2444,7 +2422,9 @@ fn emit_static_lex_cuts_into_coord(
     mip_policy: &policy::MipPolicy,
     clk: &mut clock::DetClock,
 ) {
-    if mip_policy.cert.mode == policy::CertifiedMode::Vipr || mip_policy.symmetry.enabled.is_off() {
+    if !cert_policy::CertificationPolicy::from_policy(mip_policy.cert)
+        .permits_symmetry(mip_policy.symmetry.enabled)
+    {
         return;
     }
     let Some(sym) = ctx.symmetry.as_deref() else {

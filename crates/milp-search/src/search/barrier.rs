@@ -298,6 +298,20 @@ impl BarrierRunner {
         }
     }
 
+    /// Aggregates the persistent per-family tree-cut feedback tracker across all worker slots in
+    /// canonical `WorkerId` order.
+    #[must_use]
+    pub(crate) fn tree_family_tracker(&self) -> milp_cuts::cuts::tree_policy::TreeFamilyTracker {
+        let mut merged = milp_cuts::cuts::tree_policy::TreeFamilyTracker::new();
+        for slot_arc in &self.slots {
+            let slot = slot_arc
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            merged.merge_from(slot.state.tree_family_tracker());
+        }
+        merged
+    }
+
     /// Synchronizes coordinator [`regime::SearchRegime`] snapshot across every worker slot.
     pub(crate) fn sync_regime(&self, search_regime: regime::SearchRegime) {
         for slot_arc in &self.slots {

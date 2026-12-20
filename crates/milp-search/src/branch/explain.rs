@@ -6,12 +6,17 @@ use milp_core::domain;
 use milp_core::problem::{self, column, constraint, objective};
 use milp_core::space::validity;
 use milp_exact::number;
-use milp_model::kernel::{conflict, metrics, model, propagation, structure, trail as kernel_trail};
+use milp_model::kernel::{
+    cert_policy, conflict, metrics, model, propagation, structure, trail as kernel_trail,
+};
 use milp_model::lp_bridge::session;
 use milp_model::policy;
 use milp_sym::symmetry::propagate as sym_prop;
 
-use crate::branch::{self, learn, pseudocost, reduced_costs, state, store, trail};
+use crate::branch::{self, learn, pseudocost, reduced_costs, state, store, trail, validity_guard};
+
+mod conflicts;
+use conflicts::explain_clique_conflict;
 
 /// Result of explaining a single bound tightening on [`trail::BranchTrail`].
 #[non_exhaustive]
@@ -44,122 +49,42 @@ pub fn explain_trail_bound(
     }
 
     match reason {
-        kernel_trail::TrailReason::Constraint { id } => match km.constraint_slot(id) {
-            Some(model::ConstraintSlot::Linear(row_slot)) => explain_linear_terms(
-                km,
-                branch_trail,
-                km.linear_terms(row_slot),
-                derived_lit,
-                None,
-            ),
-            Some(model::ConstraintSlot::Indicator(ind_slot)) => {
-                let Some(ind) = km.indicators().get(ind_slot) else {
-                    return ExplainOutcome::Unexplainable;
-                };
-                if derived_lit.column == ind.literal {
-                    return ExplainOutcome::Unexplainable;
-                }
-                let Some(lit_box) = branch_trail.box_of(ind.literal) else {
-                    return ExplainOutcome::Unexplainable;
-                };
-                let lit_fixed = lit_box.fixed_value();
-                let uses_active_trigger = match ind.mode {
-                    constraint::IndicatorMode::If => {
-                        if lit_fixed != Some(ind.active_on.value()) {
-                            return ExplainOutcome::Unexplainable;
-                        }
-                        true
-                    }
-                    constraint::IndicatorMode::OnlyIf => {
-                        if lit_fixed != Some(ind.active_on.other().value()) {
-                            return ExplainOutcome::Unexplainable;
-                        }
-                        false
-                    }
-                    constraint::IndicatorMode::Iff => match lit_fixed {
-                        Some(v) if v == ind.active_on.value() => true,
-                        Some(v) if v == ind.active_on.other().value() => false,
-                        _ => return ExplainOutcome::Unexplainable,
-                    },
-                    _ => return ExplainOutcome::Unexplainable,
-                };
-                let terms = km.indicator_terms(ind_slot);
-                let mut coeff_target = 0_i64;
-                for &t in terms {
-                    if t.column == derived_lit.column {
-                        coeff_target = coeff_target.saturating_add(t.coeff);
-                    }
-                }
-                if coeff_target == 0 {
-                    return ExplainOutcome::Unexplainable;
-                }
-                let uses_row_lower = match derived_lit.side {
-                    domain::Side::Lower => coeff_target > 0,
-                    domain::Side::Upper => coeff_target < 0,
-                };
-                let polarity_ok = if uses_active_trigger {
-                    let (lo, hi) = ind.range.bounds();
-                    if uses_row_lower {
-                        lo.is_some()
-                    } else {
-                        hi.is_some()
-                    }
-                } else {
-                    let all_int =
-                        km.columns()
-                            .get(derived_lit.column.slot())
-                            .is_some_and(|c| c.integrality == column::Integrality::Integer)
-                            && terms.iter().all(|t| {
-                                t.coeff == 0
-                                    || km.columns().get(t.column.slot()).is_some_and(|c| {
-                                        c.integrality == column::Integrality::Integer
-                                    })
-                            });
-                    all_int
-                        && if uses_row_lower {
-                            matches!(ind.range, domain::Range::AtMost(_))
-                        } else {
-                            matches!(ind.range, domain::Range::AtLeast(_))
-                        }
-                };
-                if !polarity_ok {
-                    return ExplainOutcome::Unexplainable;
-                }
-                let trigger_premise_side =
-                    if uses_active_trigger == (ind.active_on == constraint::ActiveOn::One) {
-                        domain::Side::Lower
-                    } else {
-                        domain::Side::Upper
-                    };
-                if branch_trail.origin_of(ind.literal, trigger_premise_side)
-                    == trail::BoxOrigin::Steered
-                {
-                    return ExplainOutcome::Unexplainable;
-                }
-                let trigger_tainted =
-                    branch_trail.is_sym_tainted(ind.literal, trigger_premise_side);
-                let trigger_lit = match trigger_premise_side {
-                    domain::Side::Lower => kernel_trail::Literal::upper(ind.literal, 0),
-                    domain::Side::Upper => kernel_trail::Literal::lower(ind.literal, 1),
-                };
-                explain_linear_terms(
+        kernel_trail::TrailReason::Constraint { id } => {
+            let level_scoped = validity_guard::constraint_is_level_scoped(km, id);
+            let out = match km.constraint_slot(id) {
+                Some(model::ConstraintSlot::Linear(row_slot)) => explain_linear_terms(
                     km,
                     branch_trail,
-                    terms,
+                    km.linear_terms(row_slot),
                     derived_lit,
-                    Some((trigger_lit, trigger_tainted)),
-                )
+                    None,
+                ),
+                Some(model::ConstraintSlot::Indicator(ind_slot)) => {
+                    explain_indicator_bound(km, branch_trail, ind_slot, derived_lit)
+                }
+                Some(model::ConstraintSlot::Cardinality(card_slot)) => {
+                    explain_cardinality(km, branch_trail, card_slot, derived_lit)
+                }
+                None => ExplainOutcome::Unexplainable,
+            };
+            match (out, level_scoped) {
+                (
+                    ExplainOutcome::Antecedent {
+                        literals,
+                        tainted: _,
+                    },
+                    true,
+                ) => ExplainOutcome::Antecedent {
+                    literals,
+                    tainted: true,
+                },
+                (other, _) => other,
             }
-            Some(model::ConstraintSlot::Cardinality(card_slot)) => {
-                explain_cardinality(km, branch_trail, card_slot, derived_lit)
-            }
-            None => ExplainOutcome::Unexplainable,
-        },
+        }
         kernel_trail::TrailReason::Implication { trigger } => {
             let Some(st) = st else {
                 return ExplainOutcome::Unexplainable;
             };
-            let _ = st;
             if !km.columns().get(trigger.slot()).is_some_and(|c| c.binary) {
                 return ExplainOutcome::Unexplainable;
             }
@@ -183,7 +108,17 @@ pub fn explain_trail_bound(
             if branch_trail.origin_of(trigger, trigger_side) == trail::BoxOrigin::Steered {
                 return ExplainOutcome::Unexplainable;
             }
-            let taint = branch_trail.is_sym_tainted(trigger, trigger_side);
+            let Some(edge_validity) = validity_guard::matching_implication_validity(
+                st,
+                trigger,
+                trigger_side,
+                tval,
+                derived_lit,
+            ) else {
+                return ExplainOutcome::Unexplainable;
+            };
+            let taint = branch_trail.is_sym_tainted(trigger, trigger_side)
+                || !validity_guard::is_global_all_levels(edge_validity);
 
             ExplainOutcome::Antecedent {
                 literals: vec![derived_lit, neg_trigger],
@@ -201,6 +136,90 @@ pub fn explain_trail_bound(
         | kernel_trail::TrailReason::Clause { .. }
         | kernel_trail::TrailReason::ObjectiveCutoff { .. } => ExplainOutcome::Unexplainable,
     }
+}
+
+fn explain_indicator_bound(
+    km: &model::Model,
+    branch_trail: &trail::BranchTrail,
+    ind_slot: usize,
+    derived_lit: kernel_trail::Literal,
+) -> ExplainOutcome {
+    let Some(ind) = km.indicators().get(ind_slot) else {
+        return ExplainOutcome::Unexplainable;
+    };
+    if derived_lit.column == ind.literal {
+        return ExplainOutcome::Unexplainable;
+    }
+    let Some(lit_fixed) = branch_trail
+        .box_of(ind.literal)
+        .and_then(|b| b.fixed_value())
+    else {
+        return ExplainOutcome::Unexplainable;
+    };
+    let uses_active_trigger = match ind.mode {
+        constraint::IndicatorMode::If if lit_fixed == ind.active_on.value() => true,
+        constraint::IndicatorMode::OnlyIf if lit_fixed == ind.active_on.other().value() => false,
+        constraint::IndicatorMode::Iff if lit_fixed == ind.active_on.value() => true,
+        constraint::IndicatorMode::Iff if lit_fixed == ind.active_on.other().value() => false,
+        _ => return ExplainOutcome::Unexplainable,
+    };
+    let terms = km.indicator_terms(ind_slot);
+    let coeff_target = terms
+        .iter()
+        .filter(|t| t.column == derived_lit.column)
+        .fold(0_i64, |a, t| a.saturating_add(t.coeff));
+    if coeff_target == 0 {
+        return ExplainOutcome::Unexplainable;
+    }
+    let uses_row_lower = match derived_lit.side {
+        domain::Side::Lower => coeff_target > 0,
+        domain::Side::Upper => coeff_target < 0,
+    };
+    let polarity_ok = if uses_active_trigger {
+        let (lo, hi) = ind.range.bounds();
+        if uses_row_lower {
+            lo.is_some()
+        } else {
+            hi.is_some()
+        }
+    } else {
+        let is_int = |c: column::Id| {
+            km.columns()
+                .get(c.slot())
+                .is_some_and(|col| col.integrality == column::Integrality::Integer)
+        };
+        is_int(derived_lit.column)
+            && terms.iter().all(|t| t.coeff == 0 || is_int(t.column))
+            && if uses_row_lower {
+                matches!(ind.range, domain::Range::AtMost(_))
+            } else {
+                matches!(ind.range, domain::Range::AtLeast(_))
+            }
+    };
+    if !polarity_ok {
+        return ExplainOutcome::Unexplainable;
+    }
+    let trigger_premise_side =
+        if uses_active_trigger == (ind.active_on == constraint::ActiveOn::One) {
+            domain::Side::Lower
+        } else {
+            domain::Side::Upper
+        };
+    if branch_trail.origin_of(ind.literal, trigger_premise_side) == trail::BoxOrigin::Steered {
+        return ExplainOutcome::Unexplainable;
+    }
+    let trigger_tainted = branch_trail.is_sym_tainted(ind.literal, trigger_premise_side);
+    let trigger_lit = match trigger_premise_side {
+        domain::Side::Lower => kernel_trail::Literal::upper(ind.literal, 0),
+        domain::Side::Upper => kernel_trail::Literal::lower(ind.literal, 1),
+    };
+    explain_linear_terms(
+        km,
+        branch_trail,
+        terms,
+        derived_lit,
+        Some((trigger_lit, trigger_tainted)),
+    )
 }
 
 enum TermAntecedent {
@@ -286,17 +305,19 @@ fn explain_constraint_conflict(
     branch_trail: &trail::BranchTrail,
     cid: constraint::Id,
 ) -> Option<(Vec<kernel_trail::Literal>, bool)> {
-    match km.constraint_slot(cid)? {
+    let level_scoped = validity_guard::constraint_is_level_scoped(km, cid);
+    let (lits, tainted) = match km.constraint_slot(cid)? {
         model::ConstraintSlot::Linear(row_slot) => {
-            explain_linear_conflict(km, branch_trail, row_slot)
+            explain_linear_conflict(km, branch_trail, row_slot)?
         }
         model::ConstraintSlot::Indicator(ind_slot) => {
-            explain_indicator_conflict(km, branch_trail, ind_slot)
+            explain_indicator_conflict(km, branch_trail, ind_slot)?
         }
         model::ConstraintSlot::Cardinality(card_slot) => {
-            explain_cardinality_conflict(km, branch_trail, card_slot)
+            explain_cardinality_conflict(km, branch_trail, card_slot)?
         }
-    }
+    };
+    Some((lits, tainted || level_scoped))
 }
 
 /// Extracts an initial conflicting clause from an infeasible linear constraint `row_slot`.
@@ -506,72 +527,6 @@ fn explain_cardinality_conflict(
     None
 }
 
-fn explain_clique_conflict(
-    km: &model::Model,
-    st: &structure::Structure,
-    branch_trail: &trail::BranchTrail,
-    clique_index: usize,
-) -> Option<(Vec<kernel_trail::Literal>, bool)> {
-    let rec = st.cliques.records().get(clique_index)?;
-    if rec.validity.region() != validity::Region::Global {
-        return None;
-    }
-
-    let mut true_members = Vec::new();
-    let mut non_false_count = 0_usize;
-    for &member in &rec.members {
-        if !km
-            .columns()
-            .get(member.column.slot())
-            .is_some_and(|c| c.binary)
-        {
-            return None;
-        }
-        let cbox = branch_trail.box_of(member.column)?;
-        let lit = member.to_trail_literal();
-        if lit.holds_in(cbox) {
-            true_members.push(member);
-        }
-        if !lit.falsified_by(cbox) {
-            non_false_count = non_false_count.saturating_add(1);
-        }
-    }
-
-    if true_members.len() > 1 {
-        let mut lits = Vec::with_capacity(2);
-        let mut tainted = false;
-        for member in true_members {
-            let lit = member.to_trail_literal();
-            if branch_trail.origin_of(member.column, lit.side) == trail::BoxOrigin::Steered {
-                continue;
-            }
-            tainted |= branch_trail.is_sym_tainted(member.column, lit.side);
-            lits.push(member.negated().to_trail_literal());
-            if lits.len() == 2 {
-                break;
-            }
-        }
-        return (lits.len() == 2).then(|| (kernel_trail::normalize_disjunction(&lits), tainted));
-    }
-
-    if rec.sense == structure::CliqueSense::ExactlyOne && non_false_count == 0 {
-        let mut lits = Vec::with_capacity(rec.members.len());
-        let mut tainted = false;
-        for &member in &rec.members {
-            let lit = member.to_trail_literal();
-            let falsified_side = lit.side.other();
-            if branch_trail.origin_of(member.column, falsified_side) == trail::BoxOrigin::Steered {
-                return None;
-            }
-            tainted |= branch_trail.is_sym_tainted(member.column, falsified_side);
-            lits.push(lit);
-        }
-        return (!lits.is_empty()).then(|| (kernel_trail::normalize_disjunction(&lits), tainted));
-    }
-
-    None
-}
-
 fn explain_implication_conflict(
     km: &model::Model,
     st: &structure::Structure,
@@ -579,7 +534,7 @@ fn explain_implication_conflict(
     edge_index: usize,
 ) -> Option<(Vec<kernel_trail::Literal>, bool)> {
     let edge = st.implications.edges().get(edge_index)?;
-    if edge.validity.region() != validity::Region::Global {
+    if !validity_guard::is_global_all_levels(edge.validity) {
         return None;
     }
     let tbox = branch_trail.box_of(edge.trigger.column)?;
@@ -619,7 +574,7 @@ fn explain_clique_bound(
     let Some(rec) = st.cliques.records().get(clique_index) else {
         return ExplainOutcome::Unexplainable;
     };
-    let mut tainted = rec.validity.region() != validity::Region::Global;
+    let mut tainted = validity_guard::clique_is_non_global(st, clique_index);
 
     if let Some(derived_pos) = rec
         .members
@@ -946,7 +901,7 @@ fn run_kernel_propagation_pass(
     {
         let learn_before = clock.spent_sub_ticks();
         if let Some(clauses) = st.clauses.as_deref_mut()
-            && let Some((conf_lits, _)) = explain_propagation_conflict(
+            && let Some((conf_lits, tainted)) = explain_propagation_conflict(
                 &st.ctx.problems.kernel_model,
                 Some(&st.ctx.problems.structure),
                 st.trail,
@@ -954,9 +909,11 @@ fn run_kernel_propagation_pass(
                 witness,
             )
         {
-            learn::ConflictAnalyzer::record_conflict(
+            let scope = tainted.then_some(validity::Validity::below(st.node.id));
+            learn::ConflictAnalyzer::record_conflict_with_scope(
                 (st.ctx, st.node, st.mip),
                 &conf_lits,
+                scope,
                 st.trail,
                 clauses,
                 learn::ConflictRecordingTargets {
@@ -1072,8 +1029,8 @@ pub fn propagate_remaining_fixpoints(
         return Ok(false);
     }
 
-    if !matches!(st.mip.cert.mode, policy::CertifiedMode::Vipr)
-        && st.mip.symmetry.enabled.is_on()
+    if cert_policy::CertificationPolicy::from_policy(st.mip.cert)
+        .permits_symmetry(st.mip.symmetry.enabled)
         && let Some(sym_prop_local) = st.sym_prop.as_deref_mut()
     {
         let sym_before = clock.spent_sub_ticks();
@@ -1133,21 +1090,27 @@ pub fn propagate_remaining_fixpoints(
             .record_phase_elapsed(metrics::Phase::PropagationConflict, clause_before, clock);
 
         match c_out {
-            conflict::ConflictPropOutcome::Conflict { literals, .. } => {
+            conflict::ConflictPropOutcome::Conflict {
+                clause_id,
+                literals,
+            } => {
                 // Resolve 1-UIP clause and push into `learned_clauses` for delta sync.
                 let learn_before = clock.spent_sub_ticks();
-                learn::ConflictAnalyzer::record_conflict(
-                    (st.ctx, st.node, st.mip),
-                    &literals,
-                    st.trail,
-                    clauses,
-                    learn::ConflictRecordingTargets {
-                        metrics: st.metrics,
-                        pseudocosts: st.pseudocosts,
-                        learned_clauses: st.learned_clauses,
-                    },
-                    clock,
-                );
+                if let Some(clause_val) = clauses.clause_validity(clause_id) {
+                    learn::ConflictAnalyzer::record_conflict_with_scope(
+                        (st.ctx, st.node, st.mip),
+                        &literals,
+                        Some(clause_val),
+                        st.trail,
+                        clauses,
+                        learn::ConflictRecordingTargets {
+                            metrics: st.metrics,
+                            pseudocosts: st.pseudocosts,
+                            learned_clauses: st.learned_clauses,
+                        },
+                        clock,
+                    );
+                }
                 st.metrics.record_phase_elapsed(
                     metrics::Phase::PropagationConflict,
                     learn_before,
@@ -1170,7 +1133,7 @@ pub fn propagate_remaining_fixpoints(
         }
     }
 
-    if !matches!(st.mip.cert.mode, policy::CertifiedMode::Vipr)
+    if !cert_policy::CertificationPolicy::from_policy(st.mip.cert).is_vipr()
         && let Some(incumbent) = st.incumbent_bound
     {
         let prune_ties = st.ctx.objective.position == objective::Position::Last
@@ -1278,7 +1241,7 @@ fn build_symmetry_branch_path(
         path.push(sym_prop::BranchDecision {
             column: col_slot,
             branched_val,
-            sibling_explored: false,
+            sibling_explored: delta.sibling_explored,
         });
     }
 
@@ -2416,5 +2379,185 @@ mod tests {
                 ]
             );
         }
+    }
+
+    #[test]
+    fn sibling_explored_only_set_when_opposite_binary_sibling_closes() {
+        use milp_core::space::node as space_node;
+
+        use crate::branch::store;
+
+        let mut mb = builder::Builder::new();
+        let x0 = mb.add_binary().unwrap();
+        let x1 = mb.add_binary().unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x0, 1), (x1, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = mb.build().unwrap();
+        let km = model::Model::from_problem(&prob).unwrap();
+
+        let root_id = space_node::NodeId::new(0, 0);
+        let root_lin = space_node::Lineage::root(root_id);
+        let mk_child = |seq: u64, col, side, val| {
+            let id = space_node::NodeId::new(0, seq);
+            store::StoredNode::new(
+                id,
+                store::NodeTreeMeta {
+                    depth: 1,
+                    generation: 0,
+                    lineage: root_lin.child(id),
+                    parent: Some(root_id),
+                    last_branch_col: Some(col),
+                },
+                store::NodeBoundMeta {
+                    lower: None,
+                    estimate: milp_exact::number::Rational::zero(),
+                    parent_lp_obj: None,
+                },
+                vec![
+                    trail::PendingBoundDelta::new(col, side, val, trail::BoxOrigin::Exact)
+                        .with_depth(1),
+                ],
+            )
+        };
+
+        let left = mk_child(1, x0, domain::Side::Upper, 0);
+        let mut right = mk_child(2, x0, domain::Side::Lower, 1);
+        let mut other = mk_child(3, x1, domain::Side::Lower, 1);
+        assert!(
+            !explain::build_symmetry_branch_path(&left, &km)
+                .first()
+                .unwrap()
+                .sibling_explored
+        );
+        assert!(
+            !explain::build_symmetry_branch_path(&right, &km)
+                .first()
+                .unwrap()
+                .sibling_explored
+        );
+
+        assert!(trail::mark_opposite_binary_sibling_explored(
+            &left.payload.deltas,
+            &mut right.payload.deltas,
+            1,
+        ));
+        assert!(!trail::mark_opposite_binary_sibling_explored(
+            &left.payload.deltas,
+            &mut other.payload.deltas,
+            1,
+        ));
+        assert!(
+            explain::build_symmetry_branch_path(&right, &km)
+                .first()
+                .unwrap()
+                .sibling_explored
+        );
+        assert!(
+            !explain::build_symmetry_branch_path(&other, &km)
+                .first()
+                .unwrap()
+                .sibling_explored
+        );
+    }
+
+    #[test]
+    fn explain_trail_bound_checks_implication_validity_and_level_origin_rows() {
+        use milp_core::space::{node as space_node, validity};
+        use milp_model::kernel::structure;
+
+        let mut mb = builder::Builder::new();
+        let x0 = mb.add_binary().unwrap();
+        let x1 = mb.add_binary().unwrap();
+        let x2 = mb.add_binary().unwrap();
+        mb.add_linear_domain(
+            vec![(x0, 1), (x1, 1)],
+            domain::Range::AtMost(1),
+            constraint::Origin::Level(objective::LevelId::new(0)),
+        )
+        .unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x0, 1), (x1, 1), (x2, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = mb.build().unwrap();
+        let km = model::Model::from_problem(&prob).unwrap();
+
+        let mut st = structure::Structure::new();
+        let node_id = space_node::NodeId::new(0, 7);
+        let _ = st.implications.insert(structure::ImplicationEdge {
+            trigger: kernel_trail::Literal::lower(x0, 1),
+            implied: kernel_trail::Literal::upper(x1, 0),
+            support: None,
+            validity: validity::Validity::below(node_id),
+        });
+        let _ = st.implications.insert(structure::ImplicationEdge {
+            trigger: kernel_trail::Literal::lower(x0, 1),
+            implied: kernel_trail::Literal::upper(x2, 0),
+            support: None,
+            validity: objective::View::new(objective::LevelId::new(0), objective::Position::Last)
+                .at_cutoff(),
+        });
+
+        let mut tr = trail::BranchTrail::from_model(&km, prob.validity());
+        let _ = tr
+            .push_decision(kernel_trail::Literal::lower(x0, 1), trail::BoxOrigin::Exact)
+            .unwrap();
+
+        let local_imp = explain::explain_trail_bound(
+            &km,
+            Some(&st),
+            &tr,
+            kernel_trail::Literal::upper(x1, 0),
+            kernel_trail::TrailReason::Implication { trigger: x0 },
+        );
+        assert!(matches!(
+            local_imp,
+            explain::ExplainOutcome::Antecedent { tainted: true, .. }
+        ));
+
+        let level_imp = explain::explain_trail_bound(
+            &km,
+            Some(&st),
+            &tr,
+            kernel_trail::Literal::upper(x2, 0),
+            kernel_trail::TrailReason::Implication { trigger: x0 },
+        );
+        assert!(matches!(
+            level_imp,
+            explain::ExplainOutcome::Antecedent { tainted: true, .. }
+        ));
+
+        // Missing edge for (x0=1 -> x1>=1) must be Unexplainable.
+        let missing = explain::explain_trail_bound(
+            &km,
+            Some(&st),
+            &tr,
+            kernel_trail::Literal::lower(x1, 1),
+            kernel_trail::TrailReason::Implication { trigger: x0 },
+        );
+        assert_eq!(missing, explain::ExplainOutcome::Unexplainable);
+
+        // Origin::Level linear constraint must be marked tainted.
+        let lvl_row = explain::explain_trail_bound(
+            &km,
+            Some(&st),
+            &tr,
+            kernel_trail::Literal::upper(x1, 0),
+            kernel_trail::TrailReason::Constraint {
+                id: constraint::Id::new(0),
+            },
+        );
+        assert!(matches!(
+            lvl_row,
+            explain::ExplainOutcome::Antecedent { tainted: true, .. }
+        ));
     }
 }

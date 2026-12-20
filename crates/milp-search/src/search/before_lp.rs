@@ -46,11 +46,14 @@ use milp_core::clock::DetClock;
 use milp_core::{clock, domain, exec, problem};
 use milp_exact::number;
 use milp_heur::heur::{self, adapter, scheduler, suite};
-use milp_model::kernel::{metrics, propagation, regime, structure, trail};
+use milp_model::kernel::{metrics, propagation, regime, trail};
 use milp_model::policy;
 
 use crate::branch::state;
 use crate::search::{self, node_tasks};
+
+mod job;
+use self::job::{JobOutput, JobRequest, JobSpec};
 
 /// Share of [`policy::BeforeLpGatePolicy::total_work_cap`] available to the combined early
 /// stages (root propagation, box repair, fix-and-propagate, and constructive search); the
@@ -579,6 +582,7 @@ fn run_stage(
                 structure: &req.ctx.problems.structure,
                 active_slot: req.ctx.objective.active_slot,
                 mip_policy: req.mip_policy,
+                ablation: heur_scheduler.ablation_overrides(),
                 seed: req.seed.as_deref(),
                 cancel: req.cancel,
             })?;
@@ -610,13 +614,18 @@ fn run_stage(
         },
         _ => exec::Execution::Dedicated(wcount),
     };
-    let km_arc = Arc::clone(km);
-    let struct_arc = Arc::clone(&req.ctx.problems.structure);
-    let active_slot = req.ctx.objective.active_slot;
-    let policy_copy = *req.mip_policy;
-    let cancel_owned = req.cancel.cloned();
-    let seed_arc = req.seed.clone();
-    let job_count = jobs.len();
+    let (km_arc, struct_arc, active_slot, policy_copy) = (
+        Arc::clone(km),
+        Arc::clone(&req.ctx.problems.structure),
+        req.ctx.objective.active_slot,
+        *req.mip_policy,
+    );
+    let (ablation_owned, cancel_owned, seed_arc, job_count) = (
+        heur_scheduler.ablation_overrides().clone(),
+        req.cancel.cloned(),
+        req.seed.clone(),
+        jobs.len(),
+    );
     let stop_sub_ticks = search::remaining_work_sub_ticks(req.mip_policy, global_clock);
     let raw_res = race_exec.execute_epoch(exec::SolveId::new(1), req.cancel, move |wid| {
         let mut outs = Vec::new();
@@ -636,6 +645,7 @@ fn run_stage(
                 structure: &struct_arc,
                 active_slot,
                 mip_policy: &policy_copy,
+                ablation: &ablation_owned,
                 seed: seed_arc.as_deref(),
                 cancel: cancel_owned.as_ref(),
             })?;
@@ -793,38 +803,6 @@ fn verify_first(
     None
 }
 
-#[derive(Clone, Copy, Debug)]
-struct JobSpec {
-    stage: PreLpStage,
-    budget_sub_ticks: u64,
-    frame_sub_ticks: u64,
-}
-
-struct JobRequest<'a> {
-    job_index: usize,
-    spec: JobSpec,
-    frame_cap_sub_ticks: u64,
-    /// Remaining global work, applied as a stop frame only (never a planning budget).
-    stop_sub_ticks: Option<u64>,
-    km: &'a Arc<milp_model::kernel::model::Model>,
-    structure: &'a Arc<structure::Structure>,
-    active_slot: usize,
-    mip_policy: &'a policy::MipPolicy,
-    seed: Option<&'a [i64]>,
-    cancel: Option<&'a clock::CancelToken>,
-}
-
-struct JobOutput {
-    job_index: usize,
-    candidates: Vec<heur::PrimalCandidate>,
-    heur_delta: scheduler::SchedulerDelta,
-    spent_sub_ticks: u64,
-    sub_mip_sub_ticks: u64,
-    heur_lp_sub_ticks: u64,
-    clock_delta: clock::ClockDelta,
-    seed: Option<Vec<i64>>,
-}
-
 /// Runs one stage job (a single rule family) in a fresh suite on its own clock.
 fn run_pre_lp_job(req: JobRequest<'_>) -> Result<JobOutput, search::SearchError> {
     let mip_policy = req.mip_policy;
@@ -841,6 +819,7 @@ fn run_pre_lp_job(req: JobRequest<'_>) -> Result<JobOutput, search::SearchError>
     let mut clk = clock::DetClock::new(job_worker, mip_policy.execution.family_weights());
     let t0 = clk.spent_sub_ticks();
     let mut suite_driver = Box::new(suite::HeurSuite::new(mip_policy.heur, mip_policy.lp_bridge));
+    suite_driver.set_ablation_overrides(req.ablation.clone());
     suite_driver.set_shared_model(Some(Arc::clone(req.km)));
     suite_driver.set_pre_lp_seed(req.seed.map(<[i64]>::to_vec));
     let m_snap = metrics::Metrics::new();
@@ -954,6 +933,7 @@ mod tests {
             mip_policy.presolve,
             milp_core::space::Acceptance::Every,
             mip_policy,
+            &milp_model::ablation::AblationOverrides::default(),
             (&mut g_clk, &mut pre_clk),
             None,
         )
@@ -1734,6 +1714,7 @@ mod tests {
                     structure: st,
                     active_slot: 0,
                     mip_policy: &mip_policy,
+                    ablation: &milp_model::ablation::AblationOverrides::default(),
                     seed: None,
                     cancel: None,
                 })

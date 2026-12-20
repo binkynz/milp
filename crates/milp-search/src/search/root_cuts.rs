@@ -5,13 +5,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use milp_core::{clock, domain, problem, row_origin, space};
 use milp_cuts::cuts::{gomory, pool, pool_select, round, scheduler, separate, settings};
 use milp_exact::number;
-use milp_model::kernel::{cut, metrics, trail as kernel_trail};
+use milp_model::kernel::{cert_policy, cut, metrics, trail as kernel_trail};
 use milp_model::lp_bridge::{basis, session, verify};
 use milp_model::policy;
 
 use crate::branch::{candidate_lazy, eval, reduced_costs, state, store, trail};
 use crate::search;
 use crate::search::node_tasks;
+
+mod io;
+pub(crate) use self::io::{RootCutLoopRequest, RootCutLoopTargets};
 
 const MAX_ROOT_LP_SEED_WU: u64 = 524_288;
 const RESUME_ROOT_LP_FALLBACK_WU: u64 = 4_096;
@@ -34,34 +37,6 @@ pub(crate) struct ResumableRootCutLoopState {
     pub(crate) applied_order: Vec<(usize, basis::DynamicRowId, row_origin::RowRef)>,
     pub(crate) slack_streaks: BTreeMap<row_origin::RowRef, u32>,
     pub(crate) pending_purge_lp_work: u64,
-}
-
-/// Bundled request parameters entering [`run_root_cut_loop`].
-pub(crate) struct RootCutLoopRequest<'a> {
-    pub(crate) ctx: &'a state::LevelContext,
-    pub(crate) mip_policy: &'a policy::MipPolicy,
-    pub(crate) initial_node: store::StoredNode,
-    pub(crate) initial_primals: Option<Vec<f64>>,
-    pub(crate) initial_incumbent: Option<&'a search::IncumbentRecord>,
-    pub(crate) exact_held: &'a [number::Rational],
-    pub(crate) root_lp_sub_ticks: u64,
-    pub(crate) resumable: bool,
-    pub(crate) resume_state: Option<Box<ResumableRootCutLoopState>>,
-    pub(crate) cancel: Option<&'a clock::CancelToken>,
-}
-
-/// Mutable targets updated during [`run_root_cut_loop`].
-pub(crate) struct RootCutLoopTargets<'a> {
-    pub(crate) lp: &'a mut session::LpSession,
-    pub(crate) root_trail: &'a mut trail::BranchTrail,
-    pub(crate) cut_pool: &'a mut pool::CutPool,
-    pub(crate) fixings: &'a mut reduced_costs::GlobalFixingTable,
-    pub(crate) global_clock: &'a mut clock::GlobalClock,
-    pub(crate) det_clock: &'a mut clock::DetClock,
-    pub(crate) delta: &'a mut metrics::MetricsDelta,
-    pub(crate) node_allocator: &'a mut store::NodeAllocator,
-    /// Receives the root bound after every round.
-    pub(crate) observer: &'a mut dyn search::SearchObserver,
 }
 
 /// Frontier handoff payload returned inside [`RootCutLoopOutcome::ReadyForBranch`].
@@ -102,28 +77,43 @@ pub(crate) fn run_root_cut_loop(
     req_in: RootCutLoopRequest<'_>,
     targets: RootCutLoopTargets<'_>,
 ) -> Result<RootCutLoopOutcome, search::SearchError> {
-    let ctx = req_in.ctx;
-    let mip_policy = req_in.mip_policy;
-    let initial_incumbent = req_in.initial_incumbent;
-    let exact_held = req_in.exact_held;
-    let resumable = req_in.resumable;
-    let cancel = req_in.cancel;
-    let lp = targets.lp;
-    let root_trail = targets.root_trail;
-    let cut_pool = targets.cut_pool;
-    let fixings = targets.fixings;
-    let global_clock = targets.global_clock;
-    let det_clock = targets.det_clock;
-    let delta = targets.delta;
-    let node_allocator = targets.node_allocator;
-    let observer = targets.observer;
+    let (ctx, mip_policy, initial_incumbent, exact_held, resumable, cancel) = (
+        req_in.ctx,
+        req_in.mip_policy,
+        req_in.initial_incumbent,
+        req_in.exact_held,
+        req_in.resumable,
+        req_in.cancel,
+    );
+    let (
+        lp,
+        root_trail,
+        cut_pool,
+        fixings,
+        global_clock,
+        det_clock,
+        delta,
+        node_allocator,
+        observer,
+    ) = (
+        targets.lp,
+        targets.root_trail,
+        targets.cut_pool,
+        targets.fixings,
+        targets.global_clock,
+        targets.det_clock,
+        targets.delta,
+        targets.node_allocator,
+        targets.observer,
+    );
 
     let prob = &ctx.problems.problem;
     let orig_prob = &ctx.problems.original_problem;
     let active_level = ctx.objective.active_level;
 
+    let is_vipr = cert_policy::CertificationPolicy::from_policy(mip_policy.cert).is_vipr();
     if mip_policy.cuts.enabled.is_off()
-        || mip_policy.cert.mode == policy::CertifiedMode::Vipr
+        || is_vipr
         || mip_policy.cuts.root_rounds.get() == 0
         || mip_policy.search.cut_loop.adaptive_root_pass_base.get() == 0
     {
@@ -518,6 +508,7 @@ pub(crate) fn run_root_cut_loop(
             round::CutRoundInput::new(model_ctx, relax_state, scope, round_budget, eff_settings)
                 .with_cancel(cancel)
                 .with_certified(mip_policy.cert.mode)
+                .with_ablation(Some(req_in.ablation))
                 .with_lp_footprint(initial_nnz, dyn_nnz_now);
         let round_out =
             if let Some(rem) = search::remaining_work_sub_ticks(mip_policy, global_clock) {
@@ -822,7 +813,7 @@ pub(crate) fn run_root_cut_loop(
                     }
                     if let Some(rc) = lp.take_reduced_costs() {
                         if mip_policy.cuts.root_fixing.is_on()
-                            && mip_policy.cert.mode != policy::CertifiedMode::Vipr
+                            && !is_vipr
                             && let Some(inc) = initial_incumbent
                             && let Some(cutoff_val) = ctx
                                 .objective

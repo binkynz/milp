@@ -12,7 +12,9 @@ use milp_core::{check, clock, domain, problem, row_origin, space};
 use milp_cuts::cuts::{self, pool};
 use milp_exact::number;
 use milp_heur::heur::{self, dive, scheduler, suite, verify};
-use milp_model::kernel::{conflict, cut, dive::DiveArm, estimate, metrics, model, regime, trail};
+use milp_model::kernel::{
+    cert_policy, conflict, cut, dive::DiveArm, estimate, metrics, model, regime, trail,
+};
 use milp_model::lp_bridge::{basis, direct, session};
 use milp_model::policy;
 
@@ -20,6 +22,9 @@ use crate::branch::{
     self, candidate, dive_runner::NodeDiveRunner, eval, reduced_costs, state, store, worker,
 };
 use crate::search::{self, epoch};
+
+mod gating;
+use self::gating::{assignment_needs_local_boxes, global_dual_bound_for_live_dive};
 
 const PARALLEL_SLICE_MULTIPLIER: u64 = 16;
 
@@ -334,12 +339,18 @@ pub(crate) fn execute_worker_assignment(
     #[cfg(not(feature = "vipr"))]
     let _ = active_node_id;
 
+    let is_vipr = cert_policy::CertificationPolicy::from_policy(view.mip_policy.cert).is_vipr();
+    let ab = view.heur_scheduler.ablation_overrides();
+    if slot.heur_suite.ablation_overrides() != ab {
+        slot.heur_suite.set_ablation_overrides(ab.clone());
+        slot.state.set_tree_cut_ablation_overrides(ab.clone());
+    }
     match assignment.kind {
         search::EpochTaskKind::NodeBatch | search::EpochTaskKind::StrongBranchProbe => {
             if let Some(root_node) = assignment.node.clone() {
                 let use_batch = matches!(view.topology, worker::ExecutionTopology::Parallel)
                     && assignment.kind == search::EpochTaskKind::NodeBatch
-                    && view.mip_policy.cert.mode != policy::CertifiedMode::Vipr;
+                    && !is_vipr;
                 let batch_start = slot.state.runtime.clock.spent_sub_ticks();
                 let mut local_queue = vec![root_node];
                 let mut first_node_in_batch = true;
@@ -363,7 +374,7 @@ pub(crate) fn execute_worker_assignment(
                     prev_node_id = Some(node.id);
                     let cuts_on_node = view.mip_policy.cuts.enabled.is_on()
                         && view.mip_policy.cuts.node_rounds.get() > 0
-                        && view.mip_policy.cert.mode != policy::CertifiedMode::Vipr
+                        && !is_vipr
                         && if first_node_in_batch {
                             assignment.apply_tree_cuts
                         } else {
@@ -392,7 +403,7 @@ pub(crate) fn execute_worker_assignment(
                                     combined.phase_sub_ticks(metrics::Phase::TreeCuts),
                                 )
                                 .with_regime(Some(view.search_regime)),
-                                &cuts::tree_policy::TreeFamilyTracker::new(),
+                                slot.state.tree_family_tracker(),
                             )
                             .is_eligible()
                         };
@@ -481,6 +492,11 @@ pub(crate) fn execute_worker_assignment(
                         } => {
                             if children.is_empty() {
                                 leaf_closure_proof = leaf_closure_proof.combine(closure_proof);
+                                epoch::mark_proven_leaf_sibling_explored(
+                                    &node,
+                                    closure_proof,
+                                    &mut local_queue,
+                                );
                             }
                             if let Some(rec) = incumbent_from_eval_candidate(
                                 &view.ctx,
@@ -540,6 +556,11 @@ pub(crate) fn execute_worker_assignment(
                         }
                         worker::NodeStepKind::IntegralRejected { closure_proof } => {
                             leaf_closure_proof = leaf_closure_proof.combine(closure_proof);
+                            epoch::mark_proven_leaf_sibling_explored(
+                                &node,
+                                closure_proof,
+                                &mut local_queue,
+                            );
                             tree_delta.record_step(node.tree.depth, []);
                         }
                         worker::NodeStepKind::DomainCrossed
@@ -547,6 +568,7 @@ pub(crate) fn execute_worker_assignment(
                         | worker::NodeStepKind::ClosedInfeasible
                         | worker::NodeStepKind::ClosedCutoff
                         | worker::NodeStepKind::ClosedDominated => {
+                            epoch::mark_direct_sibling_explored(&node, &mut local_queue);
                             tree_delta.record_step(node.tree.depth, []);
                         }
                     }
@@ -627,7 +649,7 @@ pub(crate) fn execute_worker_assignment(
                         && !step_paused
                         && !found_candidate
                         && view.mip_policy.heur.enabled.is_on()
-                        && view.mip_policy.cert.mode != policy::CertifiedMode::Vipr
+                        && !is_vipr
                         && let Some(ref node_primals) = last_primals
                     {
                         let live_stop_cap = view.remaining_work_sub_ticks.map(|r| {
@@ -780,31 +802,6 @@ pub(crate) fn execute_worker_assignment(
 struct TreeHeurOutput {
     heur_delta: scheduler::SchedulerDelta,
     candidates: Vec<search::IncumbentRecord>,
-}
-
-fn global_dual_bound_for_live_dive(view: &EpochSharedView) -> Option<&number::Rational> {
-    let allow_tie_improvement = view.ctx.objective.position == objective::Position::Earlier
-        || view.ctx.objective.active_slot.saturating_add(1)
-            < view.ctx.problems.problem.objectives().levels().count();
-    if allow_tie_improvement {
-        return None;
-    }
-    view.frac_snapshot
-        .as_ref()
-        .filter(|s| s.depth == 0)
-        .and_then(|s| s.lower_bound.as_ref())
-}
-
-fn assignment_needs_local_boxes(
-    view: &EpochSharedView,
-    assignment: &epoch::WorkerEpochAssignment,
-) -> bool {
-    view.mip_policy.heur.enabled.is_on()
-        && view.mip_policy.cert.mode != policy::CertifiedMode::Vipr
-        && (assignment.heur_mode == epoch::TreeHeurMode::DeferredRoot
-            || assignment.tree_heur.is_some_and(|r| {
-                !matches!(r, heur::RuleFamily::Rens | heur::RuleFamily::Crossover)
-            }))
 }
 
 fn live_dive_regime(view: &EpochSharedView) -> regime::SearchRegime {
@@ -1455,7 +1452,7 @@ fn dispatch_worker_tree_heur(
         candidates: Vec::new(),
     };
     if view.mip_policy.heur.enabled.is_off()
-        || view.mip_policy.cert.mode == policy::CertifiedMode::Vipr
+        || cert_policy::CertificationPolicy::from_policy(view.mip_policy.cert).is_vipr()
     {
         return Ok(empty_out);
     }

@@ -12,9 +12,10 @@
 //! decrease across forwarded events. Per-block values are kept with running sums, so each event
 //! costs `O(1)` exact additions; no search decision reads this state.
 
-use milp_core::problem;
+use milp_core::{clock, problem};
 use milp_exact::number;
 use milp_heur::heur;
+use milp_model::kernel::metrics;
 
 use crate::search;
 
@@ -264,6 +265,69 @@ impl BlockSums {
     /// `offset` plus every block value, or `None` while any block lacks one.
     fn total(&self, offset: &number::Rational) -> Option<number::Rational> {
         (self.missing == 0).then(|| offset.clone() + &self.sum)
+    }
+}
+
+pub(super) fn cancelled_early_outcome(
+    first_id: problem::objective::LevelId,
+) -> search::SolveOutcome {
+    let reason = clock::StopReason::Cancelled;
+    search::SolveOutcome {
+        status: search::SolveStatus::UnsettledStopped { reason },
+        incumbent: None,
+        levels: vec![search::LevelOutcome {
+            level: first_id,
+            status: search::SolveStatus::UnsettledStopped { reason },
+            best_dual_bound: None,
+            best_incumbent: None,
+            hold_state: search::HoldState::None,
+            nodes_explored: 0,
+            work_spent_sub_ticks: 0,
+            incumbent_trail: search::IncumbentTrail::default(),
+        }],
+        metrics: metrics::Metrics::new(),
+        heuristics: heur::scheduler::HeurScheduler::default(),
+        witnesses: search::SolveWitnesses {
+            optimality: None,
+            infeasibility_ray: None,
+            vipr_status: crate::search::ViprStatus::NotRequested,
+            #[cfg(feature = "vipr")]
+            vipr_proof: None,
+            #[cfg(feature = "vipr")]
+            level_vipr_proofs: Vec::new(),
+        },
+    }
+}
+
+pub(super) fn infeasible_outcome(
+    first_id: problem::objective::LevelId,
+    nodes_explored: u64,
+    work_spent_sub_ticks: u64,
+) -> search::SolveOutcome {
+    search::SolveOutcome {
+        status: search::SolveStatus::Infeasible,
+        incumbent: None,
+        levels: vec![search::LevelOutcome {
+            level: first_id,
+            status: search::SolveStatus::Infeasible,
+            best_dual_bound: None,
+            best_incumbent: None,
+            hold_state: search::HoldState::None,
+            nodes_explored,
+            work_spent_sub_ticks,
+            incumbent_trail: search::IncumbentTrail::default(),
+        }],
+        metrics: metrics::Metrics::new(),
+        heuristics: heur::scheduler::HeurScheduler::default(),
+        witnesses: search::SolveWitnesses {
+            optimality: None,
+            infeasibility_ray: None,
+            vipr_status: crate::search::ViprStatus::NotRequested,
+            #[cfg(feature = "vipr")]
+            vipr_proof: None,
+            #[cfg(feature = "vipr")]
+            level_vipr_proofs: Vec::new(),
+        },
     }
 }
 

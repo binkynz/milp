@@ -9,12 +9,13 @@ use milp_core::space::validity;
 use milp_core::{clock, domain, row_origin};
 use milp_cuts::cuts::{exact, pool, scheduler, tree_policy};
 use milp_exact::number;
-use milp_model::kernel::{cut, metrics};
+use milp_model::kernel::{cert_policy, cut, metrics};
 use milp_model::lp_bridge::{basis, completion, session};
 use milp_model::policy;
 
 use crate::branch::{self, candidate, candidate_lazy, state, store, trail, tree_cuts};
 
+pub(crate) use self::polish::should_polish_dual_bound;
 pub use super::integral::{
     IntegralNodeDisposition, IntegralNodeRequest, LeafClosureProof, evaluate_integral_node,
     fallback_branch_rejected_integral,
@@ -22,7 +23,7 @@ pub use super::integral::{
 pub(crate) use super::tree_cuts::TreeCutController;
 pub use super::tree_cuts::{NodeCutRoundRequest, NodeCutRoundResult, run_node_cut_round};
 
-const DUAL_POLISH_GAP_INV_TOL: i128 = 10_000_000;
+mod polish;
 
 /// Checks whether a verified dual lower bound `node_lb` is dominated by `incumbent_bound`.
 #[must_use]
@@ -341,28 +342,6 @@ impl DualPolishOutcome {
     }
 }
 
-/// Returns `true` when `!Vipr`, `incumbent` exists, and `0 < inc - node_lb <= 1e-7 * max(1, |inc|)`.
-#[must_use]
-pub(crate) fn should_polish_dual_bound(
-    certified: policy::CertifiedMode,
-    incumbent: Option<&number::Rational>,
-    node_lb: Option<&number::Rational>,
-) -> bool {
-    if matches!(certified, policy::CertifiedMode::Vipr) {
-        return false;
-    }
-    let (Some(inc), Some(lb)) = (incumbent, node_lb) else {
-        return false;
-    };
-    let gap = inc.clone() - lb;
-    if !gap.is_positive() {
-        return false;
-    }
-    let scale = inc.abs().max(number::Rational::one());
-
-    (gap * number::Rational::from(DUAL_POLISH_GAP_INV_TOL)) <= scale
-}
-
 /// Runs [`session::LpSession::exact_dual_polish`] when [`should_polish_dual_bound`] holds and
 /// lifts any recovered raw bound via `req.ctx.objective`.
 pub(crate) fn polish_optimal_dual_bound(
@@ -412,7 +391,7 @@ pub fn is_exact_integral_rejection(
         )
     );
     exact_rejected
-        && (!matches!(certified, policy::CertifiedMode::Vipr)
+        && (!cert_policy::CertificationPolicy::from_mode(certified).is_vipr()
             || matches!(
                 rejection,
                 Some(
@@ -513,7 +492,8 @@ pub(crate) fn solve_relaxation_with_tree_cuts_and_basis(
 ) -> Result<(session::LpOutcome, Option<basis::BasisState>), branch::BranchError> {
     let (tree_cuts, cut_scheduler) = cut_state;
     tree_cuts.sync_reset_if_cleared(cut_scheduler);
-    let rc_raw_cutoff = (!matches!(req.mip.cert.mode, policy::CertifiedMode::Vipr))
+    let is_vipr = cert_policy::CertificationPolicy::from_policy(req.mip.cert).is_vipr();
+    let rc_raw_cutoff = (!is_vipr)
         .then_some(req.incumbent_bound)
         .flatten()
         .map(|inc| {
@@ -548,7 +528,7 @@ pub(crate) fn solve_relaxation_with_tree_cuts_and_basis(
     let mut pre_cut_basis: Option<basis::BasisState> = None;
     if req.tree_cuts_enabled.is_on()
         && req.mip.cuts.enabled.is_on()
-        && !matches!(req.mip.cert.mode, policy::CertifiedMode::Vipr)
+        && !is_vipr
         && let session::LpOutcome::Optimal {
             ref primal,
             ref safe_bound,
@@ -643,6 +623,7 @@ pub(crate) fn solve_relaxation_with_tree_cuts_and_basis(
                 metrics_delta: targets.metrics,
                 clock,
                 rc_raw_cutoff: rc_raw_cutoff.clone(),
+                ablation: Some(&tree_cuts.ablation),
             };
             let (round_res, round_stats, cut_basis) =
                 tree_cuts::run_node_cut_round_with_controller(

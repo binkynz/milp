@@ -355,7 +355,7 @@ fn compute_rank(
                 val += number::Rational::from(coeff) * x;
             }
         }
-        lvl_vals.push(holds::rational_to_core_value(&val));
+        lvl_vals.push(holds::rational_to_core_value(&val)?);
     }
 
     let max_coord = prob

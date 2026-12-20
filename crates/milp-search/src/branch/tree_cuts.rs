@@ -6,15 +6,18 @@ use std::sync::atomic::AtomicBool;
 use milp_core::problem::{column, objective};
 use milp_core::space::{self, validity};
 use milp_core::{clock, domain, row_origin};
-use milp_cuts::cuts::tree_policy;
-use milp_cuts::cuts::{gomory, pool, pool_select, round, scheduler, separate, settings};
+use milp_cuts::cuts::{
+    gomory, pool, pool_select, round, scheduler, separate, settings, tree_policy,
+};
 use milp_exact::{number, value};
 use milp_model::kernel::{cut, metrics, regime, structure};
 use milp_model::lp_bridge::{basis, session};
-use milp_model::policy;
+use milp_model::{ablation, policy};
 use milp_simplex::solve as simplex_solve;
 
 use crate::branch::{self, candidate_lazy, eval, state, store, trail};
+
+mod controller;
 
 pub(super) const MIN_TREE_CUT_WORK_SUB_TICKS: u64 =
     clock::DetClock::work_units_to_sub_ticks(16_384);
@@ -34,35 +37,10 @@ pub(crate) struct TreeCutController {
     last_added_rows: usize,
     last_added_nnz: usize,
     search_regime: regime::SearchRegime,
+    pub(super) ablation: ablation::AblationOverrides,
 }
 
 impl TreeCutController {
-    pub(crate) fn sync_reset_if_cleared(&mut self, state: &scheduler::CutSchedulerState) {
-        if self.nodes_observed > 0
-            && state.rounds_completed == 0
-            && state.total_work_spent == 0
-            && state.zero_rounds == 0
-            && state.stagnant_rounds == 0
-            && state.cuts_active
-        {
-            *self = Self::default();
-        }
-    }
-
-    pub(crate) fn record_node_lp_work(&mut self, node_lp_sub: u64) {
-        self.cum_node_lp_sub = self.cum_node_lp_sub.saturating_add(node_lp_sub);
-    }
-
-    /// Updates the coordinator-supplied global dual bound used for bound-distance gating.
-    pub(crate) fn set_global_dual_bound(&mut self, bound: Option<&number::Rational>) {
-        self.explicit_global_dual_bound = bound.cloned();
-    }
-
-    /// Updates the coordinator-supplied deterministic [`regime::SearchRegime`] snapshot.
-    pub(crate) const fn set_regime(&mut self, search_regime: regime::SearchRegime) {
-        self.search_regime = search_regime;
-    }
-
     pub(super) fn observe_node_bound(&mut self, node_lb: Option<&number::Rational>) {
         if let Some(lb) = node_lb
             && self
@@ -500,6 +478,7 @@ pub fn run_node_cut_round(
         metrics_delta,
         clock,
         rc_raw_cutoff: None,
+        ablation: None,
     };
     let (res, _, _) = run_node_cut_round_with_controller(req, trail, lp, &mut runtime)?;
 
@@ -513,6 +492,7 @@ pub(super) struct NodeCutRoundRuntime<'a> {
     pub(super) metrics_delta: &'a mut metrics::MetricsDelta,
     pub(super) clock: &'a mut clock::DetClock,
     pub(super) rc_raw_cutoff: Option<number::Rational>,
+    pub(super) ablation: Option<&'a ablation::AblationOverrides>,
 }
 
 pub(super) fn run_node_cut_round_with_controller(
@@ -639,23 +619,24 @@ pub(super) fn run_node_cut_round_with_controller(
                 .collect();
         let mapping = gomory::TableauRowMapping::new(mapping_rows);
 
-        let setup_delta = clock.spent_sub_ticks().saturating_sub(sep_before);
-        let hard_nnz_cap = pool_select::active_cut_nnz_hard_cap(initial_nnz);
-        let hard_headroom = hard_nnz_cap.saturating_sub(dyn_rows_nnz);
-        let pass_nnz_cap = budget.nnz_remaining.min(hard_headroom);
+        let pass_nnz_cap = budget
+            .nnz_remaining
+            .min(pool_select::active_cut_nnz_hard_cap(initial_nnz).saturating_sub(dyn_rows_nnz));
         let mut round_budget = budget;
-        round_budget.work_remaining = round_budget.work_remaining.saturating_sub(setup_delta);
+        round_budget.work_remaining = round_budget
+            .work_remaining
+            .saturating_sub(clock.spent_sub_ticks().saturating_sub(sep_before));
         round_budget.nnz_remaining = pass_nnz_cap;
 
-        let cut_settings = settings::CutSettings::from_policy(req.cuts_policy);
         let round_input = round::CutRoundInput::new(
             separate::ModelContext::new(prob, &req.ctx.problems.structure),
             separate::RelaxationState::new(&col_sides, &row_sides, req.primals),
             scope,
             round_budget,
-            cut_settings,
+            settings::CutSettings::from_policy(req.cuts_policy),
         )
         .with_certified(policy::CertifiedMode::Off)
+        .with_ablation(rt.ablation)
         .with_lp_footprint(initial_nnz, dyn_rows_nnz);
 
         let round_out = round::CutRound::new(req.cuts_policy).run_with_controller(

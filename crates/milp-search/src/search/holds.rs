@@ -2,6 +2,8 @@
 
 use std::collections::BTreeMap;
 
+use num_traits::ToPrimitive as _;
+
 use milp_core::{clock, domain, problem, space};
 use milp_cuts::cuts::{pool, settings};
 use milp_exact::number;
@@ -119,7 +121,7 @@ impl HoldTable {
             | problem::objective::HoldRule::Absolute { .. } => {
                 let mut loosened = Vec::with_capacity(base_limits.len());
                 for val in &base_limits {
-                    let core_val = rational_to_core_value(val);
+                    let core_val = rational_to_core_value(val)?;
                     let held = rule
                         .hold(core_val)
                         .map_err(|detail| search::SearchError::Invariant { detail })?;
@@ -432,31 +434,24 @@ pub(crate) fn core_value_to_rational(v: problem::value::Value) -> number::Ration
     number::Rational::from_big(big)
 }
 
-/// Converts `number::Rational` into exact `problem::value::Value` (rounding ceiling to integer on overflow).
-pub(crate) fn rational_to_core_value(r: &number::Rational) -> problem::value::Value {
-    if let Some(whole) = r.as_i128()
-        && let Some(val) = problem::value::Value::ratio(whole, 1)
-    {
-        return val;
+/// Converts `number::Rational` into exact `problem::value::Value` without lossy fallback.
+pub(crate) fn rational_to_core_value(
+    r: &number::Rational,
+) -> Result<problem::value::Value, search::SearchError> {
+    if let Some(whole) = r.as_i128() {
+        return problem::value::Value::ratio(whole, 1).ok_or_else(|| search::SearchError::Model {
+            detail: "exact integer value exceeds representable core value range".to_owned(),
+        });
     }
     let big = r.to_big_rational();
-    let num = big.numer().to_string().parse::<i128>().ok();
-    let den = big.denom().to_string().parse::<i128>().ok();
-    if let (Some(n), Some(d)) = (num, den)
-        && let Some(val) = problem::value::Value::ratio(n, d)
-    {
-        return val;
-    }
-
-    let ceil_i128 = ceil_rational_to_i128(r).unwrap_or(i128::MAX);
-    problem::value::Value::ratio(ceil_i128, 1).unwrap_or(problem::value::Value::ZERO)
-}
-
-fn ceil_rational_to_i128(r: &number::Rational) -> Option<i128> {
-    if let Some(w) = r.as_i128() {
-        return Some(w);
-    }
-    r.ceil_bigint().to_string().parse::<i128>().ok()
+    let (Some(num), Some(den)) = (big.numer().to_i128(), big.denom().to_i128()) else {
+        return Err(search::SearchError::Model {
+            detail: "exact rational numerator or denominator overflows i128".to_owned(),
+        });
+    };
+    problem::value::Value::ratio(num, den).ok_or_else(|| search::SearchError::Model {
+        detail: "exact rational cannot be represented as a core value".to_owned(),
+    })
 }
 
 #[cfg(test)]
@@ -541,5 +536,18 @@ mod tests {
             coord_drop.hold_state(l0),
             search::HoldState::DroppedUnsettled { level: l0 }
         );
+    }
+
+    #[test]
+    fn rational_to_core_value_rejects_overflow_instead_of_clamping() {
+        let exact = number::Rational::new(7, 3).unwrap();
+        let conv = super::rational_to_core_value(&exact).unwrap();
+        assert_eq!(conv.numerator(), 7);
+        assert_eq!(conv.denominator(), 3);
+
+        let huge_num = num_bigint::BigInt::from(1_u8) << 140;
+        let overflow =
+            number::Rational::from_big(num_rational::BigRational::from_integer(huge_num));
+        assert!(super::rational_to_core_value(&overflow).is_err());
     }
 }

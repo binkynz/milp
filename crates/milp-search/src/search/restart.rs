@@ -3,19 +3,19 @@
 
 use std::sync::Arc;
 
-#[cfg(feature = "vipr")]
-use milp_cert::cert;
 use milp_core::{clock, domain, problem, proof, space};
 use milp_cuts::cuts::pool;
 use milp_exact::number;
 use milp_heur::heur;
-use milp_model::kernel::{metrics, model, regime, structure, trail as kernel_trail};
+use milp_model::kernel::{cert_policy, metrics, model, regime, structure, trail as kernel_trail};
 use milp_model::lp_bridge::basis;
-use milp_model::policy;
+use milp_model::{ablation, policy};
 use milp_presolve::presolve::{self, postsolve, record as presolve_record};
 
 use crate::branch::{reduced_costs, state, store, trail};
 use crate::search;
+#[cfg(feature = "vipr")]
+use crate::search::vipr_bridge;
 use crate::search::{barrier, commit, coordinator, root};
 
 /// Dual bound progress observed during one barrier epoch.
@@ -426,7 +426,7 @@ fn restart_allowed(
     restarts_done: u32,
 ) -> bool {
     mip_policy.execution.restart_rule != policy::RestartRule::Off
-        && mip_policy.cert.mode != policy::CertifiedMode::Vipr
+        && !cert_policy::CertificationPolicy::from_policy(mip_policy.cert).is_vipr()
         && !coord.frontier.is_empty()
         && restarts_done < mip_policy.search.epoch.restarts_max.get()
 }
@@ -484,6 +484,7 @@ pub(crate) fn run_bounded_presolve(
     presolve_pol: policy::PresolvePolicy,
     acceptance: space::Acceptance,
     mip_policy: &policy::MipPolicy,
+    ablation: &ablation::AblationOverrides,
     clocks: (&mut clock::GlobalClock, &mut clock::DetClock),
     cancel: Option<&clock::CancelToken>,
 ) -> Result<(presolve_record::Outcome, u64), search::SearchError> {
@@ -491,18 +492,27 @@ pub(crate) fn run_bounded_presolve(
     let t_pre = pre_clk.spent_sub_ticks();
     let out = if let Some(rem) = search::remaining_work_sub_ticks(mip_policy, global_clock) {
         let mut frame = pre_clk.push_frame_sub_ticks(rem);
-        let res = presolve::Presolve::run(
+        let res = presolve::Presolve::run_with_ablation(
             problem,
             presolve_pol,
             acceptance,
             None,
             cancel,
+            ablation,
             frame.clock_mut(),
         )?;
         let _ = frame.finish();
         res
     } else {
-        presolve::Presolve::run(problem, presolve_pol, acceptance, None, cancel, pre_clk)?
+        presolve::Presolve::run_with_ablation(
+            problem,
+            presolve_pol,
+            acceptance,
+            None,
+            cancel,
+            ablation,
+            pre_clk,
+        )?
     };
     let spent = pre_clk.spent_sub_ticks().saturating_sub(t_pre);
     let delta = pre_clk.take_delta();
@@ -526,6 +536,7 @@ fn execute_restart(
     coord: &mut commit::CoordinatorState,
     ctx: &state::LevelContext,
     mip_policy: &policy::MipPolicy,
+    ablation: &ablation::AblationOverrides,
     cancel: Option<&clock::CancelToken>,
     global_clock: &mut clock::GlobalClock,
     global_metrics: &mut metrics::Metrics,
@@ -579,6 +590,7 @@ fn execute_restart(
         presolve_pol,
         acceptance,
         mip_policy,
+        ablation,
         (global_clock, &mut clk),
         cancel,
     )?;
@@ -812,8 +824,8 @@ fn detect_restarted_symmetry_if_due(
     global_metrics: &mut metrics::Metrics,
     pre_restart_symmetry: PreRestartSymmetry,
 ) -> Result<SymmetryDetectionStatus, search::SearchError> {
-    let is_vipr = mip_policy.cert.mode == policy::CertifiedMode::Vipr;
-    if mip_policy.symmetry.enabled.is_off() || is_vipr {
+    let cert_pol = cert_policy::CertificationPolicy::from_policy(mip_policy.cert);
+    if !cert_pol.permits_symmetry(mip_policy.symmetry.enabled) {
         return Ok(SymmetryDetectionStatus::Checked);
     }
     if mip_policy.symmetry.trigger != policy::SymmetryTrigger::Root
@@ -871,6 +883,7 @@ pub(crate) fn apply_root_restart(
         coord,
         ctx_arc,
         mip_policy,
+        hooks.heur_scheduler.ablation_overrides(),
         cancel,
         hooks.global_clock,
         hooks.global_metrics,
@@ -1356,83 +1369,6 @@ pub(crate) enum TableRetention {
     OnlyWhenIdentity,
 }
 
-/// Emits an early root VIPR 1.0 proof claim into `rec` (`Infeasible` or `Optimal` at Node 0).
-#[cfg(feature = "vipr")]
-pub(crate) fn emit_root_vipr_claim(
-    rec: &mut cert::ViprRecorder,
-    prob: &problem::Problem,
-    active_level: problem::objective::LevelId,
-    mip_policy: &policy::MipPolicy,
-    incumbent: Option<&search::IncumbentRecord>,
-) -> Result<(Option<cert::EmittedProof>, crate::search::ViprStatus), search::SearchError> {
-    let mut clk =
-        clock::DetClock::new(clock::WorkerId::MAIN, mip_policy.execution.family_weights());
-    let claim = cert::leaf::derive_exact_root_claim_into_dag(
-        rec.dag_mut(),
-        prob,
-        active_level,
-        &mip_policy.lp_bridge,
-        None,
-        &mut clk,
-    )?;
-    let inc_vals = incumbent.map(|i| i.point.values.as_slice());
-    let inc_act = incumbent.map(|i| &i.point.objective);
-    let emitted = rec.finish_and_emit(inc_vals, inc_act, Some(&claim))?;
-    let status = if emitted.proven {
-        crate::search::ViprStatus::Certified
-    } else {
-        crate::search::ViprStatus::NotProven
-    };
-
-    Ok((Some(emitted), status))
-}
-
-/// Closes any open frontier/dominated leaves recorded in `rec` and emits the tree VIPR 1.0 proof.
-#[cfg(feature = "vipr")]
-pub(crate) fn finalize_tree_vipr(
-    rec: &mut cert::ViprRecorder,
-    prob: &problem::Problem,
-    active_level: problem::objective::LevelId,
-    mip_policy: &policy::MipPolicy,
-    final_status: search::SolveStatus,
-    incumbent: Option<&search::IncumbentRecord>,
-) -> Result<(Option<cert::EmittedProof>, crate::search::ViprStatus), search::SearchError> {
-    if !matches!(
-        final_status,
-        search::SolveStatus::Optimal | search::SolveStatus::Infeasible
-    ) {
-        return Ok((None, crate::search::ViprStatus::NotProven));
-    }
-
-    for open_id in rec.open_leaf_ids() {
-        if let Some(active_bounds) = rec.node_bounds(open_id).cloned() {
-            let mut leaf_clk =
-                clock::DetClock::new(clock::WorkerId::MAIN, mip_policy.execution.family_weights());
-            let claim = cert::leaf::derive_exact_leaf_with_hint_into_dag(
-                rec.dag_mut(),
-                prob,
-                &active_bounds,
-                active_level,
-                &mip_policy.lp_bridge,
-                None,
-                &mut leaf_clk,
-            )?;
-            rec.record_leaf(open_id, claim)?;
-        }
-    }
-
-    let inc_vals = incumbent.map(|i| i.point.values.as_slice());
-    let inc_act = incumbent.map(|i| &i.point.objective);
-    let emitted = rec.finish_and_emit(inc_vals, inc_act, None)?;
-    let status = if emitted.proven {
-        crate::search::ViprStatus::Certified
-    } else {
-        crate::search::ViprStatus::NotProven
-    };
-
-    Ok((Some(emitted), status))
-}
-
 /// Bundles post-loop finalization inputs building [`coordinator::SingleLevelResult`].
 pub(crate) struct TreeFinalizeInput<'a> {
     pub(crate) ctx: &'a Arc<state::LevelContext>,
@@ -1525,7 +1461,7 @@ pub(crate) fn finalize_tree_search(
         heur::scheduler::HeurScheduler,
         heur::scheduler::SchedulerDelta,
     ),
-    #[cfg(feature = "vipr")] vipr_recorder: Option<&mut cert::ViprRecorder>,
+    #[cfg(feature = "vipr")] vipr_recorder: Option<&mut vipr_bridge::TreeViprState>,
     observer: &mut dyn search::SearchObserver,
 ) -> Result<coordinator::SingleLevelResult, search::SearchError> {
     let (mut heur_scheduler, mut heur_delta) = heur;
@@ -1633,17 +1569,15 @@ pub(crate) fn finalize_tree_search(
     };
 
     #[cfg(feature = "vipr")]
-    let (vipr_proof, vipr_status) = match vipr_recorder {
-        Some(rec) => finalize_tree_vipr(
-            rec,
-            input.prob,
-            input.active_level,
-            input.mip_policy,
-            final_status,
-            polished_inc.as_ref(),
-        )?,
-        None => (None, crate::search::ViprStatus::NotRequested),
-    };
+    let (vipr_proof, vipr_status) = vipr_bridge::finalize_tree_vipr_state(
+        vipr_recorder,
+        input.prob,
+        input.active_level,
+        input.mip_policy,
+        final_status,
+        polished_inc.as_ref(),
+        &mut global_clock,
+    )?;
     #[cfg(not(feature = "vipr"))]
     let vipr_status = if input.is_vipr {
         crate::search::ViprStatus::NotProven

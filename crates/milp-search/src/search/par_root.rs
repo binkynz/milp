@@ -1568,10 +1568,10 @@ fn run_single_thread_steering_heuristics(
     if mip_policy.heur.enabled.is_off() || best_incumbent.is_some() {
         return Ok(best_incumbent);
     }
-    let km = &ctx.problems.kernel_model;
-    let st = &ctx.problems.structure;
+    let (km, st) = (&ctx.problems.kernel_model, &ctx.problems.structure);
     let relaxed = steering_primals.map(|p| space::Relaxed::new(p.to_vec()));
     let mut suite_driver = suite::HeurSuite::new_boxed(mip_policy.heur, mip_policy.lp_bridge);
+    suite_driver.set_ablation_overrides(heur_scheduler.ablation_overrides().clone());
     suite_driver.set_shared_model(Some(Arc::clone(&ctx.problems.kernel_model)));
     let before_lp_seed = pre_lp_seed.map(<[i64]>::to_vec);
     let mut par_lock_seed: Option<Vec<i64>> = None;

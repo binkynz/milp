@@ -357,6 +357,15 @@ impl AblationOverrides {
     /// Default unscaled effort multiplier (`1_000` = `1.0x`).
     pub const DEFAULT_SCALE_PER_MILLE: u32 = 1_000;
 
+    /// Creates an empty set of ablation overrides.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            disabled: BTreeSet::new(),
+            effort_per_mille: BTreeMap::new(),
+        }
+    }
+
     /// Returns `true` when `id` is neither disabled nor scaled to zero.
     #[must_use]
     pub fn is_enabled(&self, id: ComponentId) -> bool {

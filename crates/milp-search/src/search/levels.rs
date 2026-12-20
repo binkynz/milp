@@ -8,13 +8,15 @@ use milp_core::{check, clock, domain, exec, problem, proof, space};
 use milp_cuts::cuts::pool;
 use milp_exact::number;
 use milp_heur::heur;
-use milp_model::kernel::{conflict, estimate, metrics};
-use milp_model::policy;
+use milp_model::kernel::{cert_policy, conflict, estimate, metrics};
+use milp_model::{ablation, policy};
 use milp_presolve::presolve::{component, postsolve};
 
 use crate::branch::reduced_costs;
 use crate::search;
-use crate::search::{commit, coordinator, holds, holds_apply, level_events, restart, tie_passes};
+use crate::search::{
+    commit, coordinator, holds, holds_apply, level_events, restart, tie_passes, vipr_bridge,
+};
 
 /// Decomposed or full-problem block tracked across all objective levels.
 struct ActiveBlock {
@@ -73,6 +75,10 @@ pub(crate) fn solve_all_levels(
 /// Orchestrates all declared lexicographic objective levels on `problem` applying independent
 /// per-level [`policy::MipPolicy`] overrides keyed by [`problem::objective::LevelId`] without
 /// cross-level squashing.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "test compatibility entry point")
+)]
 pub(crate) fn solve_all_levels_with_overrides(
     problem: &problem::Problem,
     mip_policy: &policy::MipPolicy,
@@ -82,6 +88,35 @@ pub(crate) fn solve_all_levels_with_overrides(
     cancel: Option<&clock::CancelToken>,
     observer: &mut dyn search::SearchObserver,
 ) -> Result<search::SolveOutcome, search::SearchError> {
+    solve_all_levels_with_ablation(
+        problem,
+        mip_policy,
+        level_overrides,
+        &ablation::AblationOverrides::default(),
+        execution,
+        warm_starts,
+        cancel,
+        observer,
+    )
+}
+
+/// Orchestrates all declared lexicographic objective levels honoring per-component
+/// [`ablation::AblationOverrides`].
+#[expect(clippy::too_many_arguments, reason = "internal orchestrator boundary")]
+pub(crate) fn solve_all_levels_with_ablation(
+    problem: &problem::Problem,
+    mip_policy_in: &policy::MipPolicy,
+    level_overrides_in: &[(problem::objective::LevelId, policy::MipPolicy)],
+    ablation_ov: &ablation::AblationOverrides,
+    execution: &exec::Execution,
+    warm_starts: &[Vec<number::Rational>],
+    cancel: Option<&clock::CancelToken>,
+    observer: &mut dyn search::SearchObserver,
+) -> Result<search::SolveOutcome, search::SearchError> {
+    let (base_policy, eff_overrides) =
+        vipr_bridge::apply_symmetry_ablation(mip_policy_in, level_overrides_in, ablation_ov);
+    let mip_policy = &base_policy;
+    let level_overrides = eff_overrides.as_slice();
     let level_defs: Vec<(problem::objective::LevelId, problem::objective::Level)> = problem
         .objectives()
         .levels()
@@ -97,7 +132,7 @@ pub(crate) fn solve_all_levels_with_overrides(
         .first()
         .map_or_else(|| problem::objective::LevelId::new(0), |(id, _)| *id);
     if clock::CancelToken::any_cancelled(cancel) {
-        return Ok(cancelled_early_outcome(first_id));
+        return Ok(level_events::cancelled_early_outcome(first_id));
     }
 
     let num_levels = level_defs.len();
@@ -112,7 +147,7 @@ pub(crate) fn solve_all_levels_with_overrides(
         mut cumulative_stats,
     ) = match build_initial_blocks(problem, &level_defs, first_policy, warm_starts) {
         InitialBlocks::Infeasible => {
-            return Ok(infeasible_outcome(first_id, 0, 0));
+            return Ok(level_events::infeasible_outcome(first_id, 0, 0));
         }
         InitialBlocks::Ready {
             blocks,
@@ -137,6 +172,7 @@ pub(crate) fn solve_all_levels_with_overrides(
         total_metrics.record_phase(metrics::Phase::Presolve, initial_prep_sub_ticks);
     }
     let mut total_heur = heur::scheduler::HeurScheduler::from_heur_policy(&mip_policy.heur);
+    total_heur.set_ablation_overrides(ablation_ov.clone());
     let mut lex_coordinator = holds::LexLevelCoordinator::new(first_id);
 
     let mut final_status = search::SolveStatus::Optimal;
@@ -146,6 +182,8 @@ pub(crate) fn solve_all_levels_with_overrides(
     let mut final_vipr_status = crate::search::ViprStatus::NotRequested;
     #[cfg(feature = "vipr")]
     let mut final_vipr_proof = None;
+    #[cfg(feature = "vipr")]
+    let mut level_vipr_proofs = Vec::with_capacity(num_levels);
     let mut pending_infeasible_next_level = false;
 
     for (lvl_idx, &(lvl_id, lvl_def)) in level_defs.iter().enumerate() {
@@ -362,9 +400,10 @@ pub(crate) fn solve_all_levels_with_overrides(
                     .local_exact_holds
                     .iter()
                     .map(|&(id, ref lim)| {
-                        space::hold::Hold::new(id, holds::rational_to_core_value(lim))
+                        holds::rational_to_core_value(lim)
+                            .map(|val| space::hold::Hold::new(id, val))
                     })
-                    .collect();
+                    .collect::<Result<Vec<_>, _>>()?;
                 let exact_held: Vec<number::Rational> = block
                     .local_exact_holds
                     .iter()
@@ -455,10 +494,19 @@ pub(crate) fn solve_all_levels_with_overrides(
                 if single_unmapped_parent && res.optimality.is_some() {
                     final_opt = res.optimality;
                 }
-                final_vipr_status = res.vipr_status;
+                final_vipr_status =
+                    vipr_bridge::combine_vipr_status(final_vipr_status, res.vipr_status);
                 #[cfg(feature = "vipr")]
-                if res.vipr_proof.is_some() {
-                    final_vipr_proof = res.vipr_proof;
+                {
+                    if res.vipr_proof.is_some() {
+                        final_vipr_proof = res.vipr_proof.clone();
+                    }
+                    vipr_bridge::record_level_vipr(
+                        &mut level_vipr_proofs,
+                        lvl_id,
+                        res.vipr_status,
+                        res.vipr_proof,
+                    );
                 }
 
                 if let Some(ref inc) = res.outcome.best_incumbent
@@ -1016,6 +1064,8 @@ pub(crate) fn solve_all_levels_with_overrides(
             vipr_status: final_vipr_status,
             #[cfg(feature = "vipr")]
             vipr_proof: final_vipr_proof,
+            #[cfg(feature = "vipr")]
+            level_vipr_proofs,
         },
     })
 }
@@ -1054,7 +1104,7 @@ fn can_auto_split_from(
 ) -> bool {
     if mip_policy.search.epoch.component_decomposition.is_off()
         || !problem.families().is_empty()
-        || mip_policy.cert.mode == policy::CertifiedMode::Vipr
+        || cert_policy::CertificationPolicy::from_policy(mip_policy.cert).is_vipr()
         || mip_policy.presolve.enabled.is_off()
     {
         return false;
@@ -2015,63 +2065,6 @@ fn combine_with_fixed_offset(
     }
 
     Some(sum)
-}
-
-fn cancelled_early_outcome(first_id: problem::objective::LevelId) -> search::SolveOutcome {
-    let reason = clock::StopReason::Cancelled;
-    search::SolveOutcome {
-        status: search::SolveStatus::UnsettledStopped { reason },
-        incumbent: None,
-        levels: vec![search::LevelOutcome {
-            level: first_id,
-            status: search::SolveStatus::UnsettledStopped { reason },
-            best_dual_bound: None,
-            best_incumbent: None,
-            hold_state: search::HoldState::None,
-            nodes_explored: 0,
-            work_spent_sub_ticks: 0,
-            incumbent_trail: search::IncumbentTrail::default(),
-        }],
-        metrics: metrics::Metrics::new(),
-        heuristics: heur::scheduler::HeurScheduler::default(),
-        witnesses: search::SolveWitnesses {
-            optimality: None,
-            infeasibility_ray: None,
-            vipr_status: crate::search::ViprStatus::NotRequested,
-            #[cfg(feature = "vipr")]
-            vipr_proof: None,
-        },
-    }
-}
-
-fn infeasible_outcome(
-    first_id: problem::objective::LevelId,
-    nodes_explored: u64,
-    work_spent_sub_ticks: u64,
-) -> search::SolveOutcome {
-    search::SolveOutcome {
-        status: search::SolveStatus::Infeasible,
-        incumbent: None,
-        levels: vec![search::LevelOutcome {
-            level: first_id,
-            status: search::SolveStatus::Infeasible,
-            best_dual_bound: None,
-            best_incumbent: None,
-            hold_state: search::HoldState::None,
-            nodes_explored,
-            work_spent_sub_ticks,
-            incumbent_trail: search::IncumbentTrail::default(),
-        }],
-        metrics: metrics::Metrics::new(),
-        heuristics: heur::scheduler::HeurScheduler::default(),
-        witnesses: search::SolveWitnesses {
-            optimality: None,
-            infeasibility_ray: None,
-            vipr_status: crate::search::ViprStatus::NotRequested,
-            #[cfg(feature = "vipr")]
-            vipr_proof: None,
-        },
-    }
 }
 
 fn map_fixings_to_working(

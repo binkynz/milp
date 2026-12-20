@@ -9,20 +9,14 @@ use milp_core::{check, clock, problem, proof, space};
 use milp_cuts::cuts::pool;
 use milp_exact::number;
 use milp_heur::heur::{self, polish, pool as heur_pool, scheduler, verify};
-use milp_model::kernel::{conflict, estimate, metrics};
+use milp_model::kernel::{cert_policy, conflict, estimate, metrics};
 use milp_model::policy;
 
 use crate::branch::{self, candidate, eval, learn, pseudocost, reduced_costs, state, store};
 use crate::search::{self, epoch, node_tasks};
 
-struct ActiveGlobalFixingsCache {
-    level: problem::objective::LevelId,
-    rev: u64,
-    generation: u64,
-    pool_rev: u64,
-    len: usize,
-    slice: Arc<Vec<reduced_costs::GlobalFixing>>,
-}
+mod cache;
+use self::cache::ActiveGlobalFixingsCache;
 
 /// Mutable coordinator-owned shared search state conserved across barrier commits.
 pub(crate) struct CoordinatorState {
@@ -242,6 +236,8 @@ pub(crate) struct CommitSummary {
     pub(crate) incumbent_improved: bool,
     pub(crate) dual_bound_improved: bool,
     pub(crate) heur_delta: scheduler::SchedulerDelta,
+    #[cfg(feature = "vipr")]
+    pub(crate) vipr_budget_capped: bool,
 }
 
 /// Shared mutable targets updated atomically inside [`commit_barrier_epoch`].
@@ -583,11 +579,8 @@ pub(crate) fn commit_barrier_epoch(
     }
 
     #[cfg(feature = "vipr")]
-    if let Some(rec) = targets.vipr_rec
-        && !fragments.is_empty()
-    {
-        rec.stitch_fragments(fragments)?;
-    }
+    let vipr_budget_capped =
+        super::vipr_bridge::stitch_epoch_fragments(targets.vipr_rec, fragments)?;
 
     coord.epoch_index = coord.epoch_index.saturating_add(1);
 
@@ -613,6 +606,8 @@ pub(crate) fn commit_barrier_epoch(
         incumbent_improved,
         dual_bound_improved,
         heur_delta: epoch_heur_delta,
+        #[cfg(feature = "vipr")]
+        vipr_budget_capped,
     })
 }
 
@@ -704,7 +699,7 @@ pub(crate) struct PolishCallContext<'a> {
 pub(crate) fn maybe_run_polish(call: PolishCallContext<'_>) -> Option<search::IncumbentRecord> {
     let ep = &call.mip_policy.search.epoch;
     let inc = call.current_incumbent.as_ref()?;
-    if call.mip_policy.cert.mode == policy::CertifiedMode::Vipr
+    if cert_policy::CertificationPolicy::from_policy(call.mip_policy.cert).is_vipr()
         || ep.polish_mode == policy::PolishMode::Off
         || search::check_budget(call.mip_policy, call.global_clock, call.cancel)
             != clock::CheckOutcome::Continue
@@ -1012,7 +1007,7 @@ pub(crate) fn apply_incumbent_reduced_cost_fixings(
     mip_policy: &policy::MipPolicy,
     root_reduced_costs: Option<&reduced_costs::SafeReducedCostTable>,
 ) -> usize {
-    if mip_policy.cert.mode == policy::CertifiedMode::Vipr {
+    if cert_policy::CertificationPolicy::from_policy(mip_policy.cert).is_vipr() {
         return 0;
     }
     let (Some(inc), Some(rc_table)) = (&coord.incumbent, root_reduced_costs) else {
@@ -1191,6 +1186,7 @@ mod tests {
             mip.presolve,
             space::Acceptance::Every,
             &mip,
+            &milp_model::ablation::AblationOverrides::default(),
             (&mut gclk, &mut clk),
             None,
         )

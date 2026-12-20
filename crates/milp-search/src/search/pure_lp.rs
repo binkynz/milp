@@ -80,39 +80,9 @@ impl PureLpResult {
     }
 }
 
-/// Returns `true` when `problem` has at least one objective level, no indicators, cardinalities,
-/// or lazy callbacks, no active tie-break entries, no certification requirement, and no unfixed
-/// integer columns.
-pub(crate) fn is_pure_lp_eligible(
-    problem: &problem::Problem,
-    mip_policy: &policy::MipPolicy,
-    active_holds: &[space::hold::Hold],
-) -> bool {
-    if mip_policy.cert.mode != policy::CertifiedMode::Off {
-        return false;
-    }
-    if problem.objectives().levels().count() == 0 {
-        return false;
-    }
-    if !problem.families().is_empty() || !problem.tie().entries().is_empty() {
-        return false;
-    }
-    if !active_holds.is_empty() {
-        return false;
-    }
-    let all_linear = problem
-        .constraints()
-        .iter()
-        .all(|(_, item)| item.as_linear().is_some());
-    if !all_linear {
-        return false;
-    }
+pub(crate) use self::eligibility::is_pure_lp_eligible;
 
-    problem.columns().iter().all(|(_, col)| {
-        col.integrality() != problem::column::Integrality::Integer
-            || col.finite().is_some_and(domain::Bounds::is_fixed)
-    })
-}
+mod eligibility;
 
 /// Like [`solve_pure_lp_with_held_levels`], enforcing holds on all earlier levels (unit tests).
 #[cfg(test)]

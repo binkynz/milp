@@ -12,8 +12,8 @@ use milp_core::{clock, domain, row_origin};
 use milp_cuts::cuts::{pool, scheduler};
 use milp_exact::number;
 use milp_model::kernel::{
-    conflict, cut, dive, metrics, model, propagation, pseudocost as kernel_pc, regime, structure,
-    trail as kernel_trail,
+    cert_policy, conflict, cut, dive, metrics, model, propagation, pseudocost as kernel_pc,
+    structure, trail as kernel_trail,
 };
 use milp_model::lp_bridge::{basis, direct, session};
 use milp_model::policy;
@@ -24,6 +24,8 @@ use crate::branch::{
     self, candidate, eval, explain, learn, probe, pseudocost, reduced_costs, select, spawn, state,
     store, trail,
 };
+
+mod sync;
 
 const INFER_DYNAMIC_CAP_PPM: u64 = 500_000;
 const INFER_STRUCT_CAP_PPM: u64 = 500_000;
@@ -505,30 +507,6 @@ impl WorkerState {
         self.relaxation
             .propagator
             .record_pending_work(&mut self.runtime.clock);
-    }
-
-    /// Synchronizes coordinator best global dual bound into worker-local tree cut controller.
-    pub(crate) fn set_tree_cut_global_dual_bound(&mut self, bound: Option<&number::Rational>) {
-        self.tree_cuts.set_global_dual_bound(bound);
-    }
-
-    /// Synchronizes coordinator [`regime::SearchRegime`] snapshot into worker-local
-    /// branching and tree-cut controllers.
-    pub(crate) fn sync_regime(&mut self, search_regime: regime::SearchRegime) {
-        self.tree_cuts.set_regime(search_regime);
-        self.policies.branch_selector.sync_regime(search_regime);
-    }
-
-    /// Synchronizes worker-local normalized steering table from coordinator barrier state.
-    pub(crate) fn sync_steering(&mut self, steering: &pseudocost::SteeringTable) {
-        self.policies.branch_selector.sync_steering(steering);
-    }
-
-    /// Drains epoch-local steering updates accumulated since the last barrier sync.
-    pub(crate) fn take_steering_delta(&mut self) -> pseudocost::SteeringDelta {
-        self.sync_pending_conflicts_to_steering();
-
-        self.policies.branch_selector.take_steering_delta()
     }
 
     fn sync_pending_conflicts_to_steering(&mut self) {
@@ -1701,7 +1679,8 @@ fn run_node_step_inner(
                     break NodeStepKind::ClosedDominated;
                 }
                 if let Some(inc) = spec.incumbent_bound
-                    && !matches!(worker.policies.mip.cert.mode, policy::CertifiedMode::Vipr)
+                    && !cert_policy::CertificationPolicy::from_policy(worker.policies.mip.cert)
+                        .is_vipr()
                     && let Some(raw_rc) = worker.relaxation.lp.take_reduced_costs()
                 {
                     let rc_lb = number::Rational::from_value(raw_rc.lp_bound)
@@ -2230,9 +2209,10 @@ fn handle_optimal_node(
 
     let br_before = worker.runtime.clock.spent_sub_ticks();
     let combined_metrics = branch_metrics(spec.metrics, &worker.pending.metrics);
-    let dominance = match (worker.policies.mip.cert.mode, spec.incumbent_bound) {
-        (policy::CertifiedMode::Vipr, _) | (_, None) => None,
-        (_, Some(incumbent)) => {
+    let is_vipr = cert_policy::CertificationPolicy::from_policy(worker.policies.mip.cert).is_vipr();
+    let dominance = match (is_vipr, spec.incumbent_bound) {
+        (true, _) | (_, None) => None,
+        (false, Some(incumbent)) => {
             let tie_pruning = if spec.ctx.objective.position == objective::Position::Last
                 && spec.ctx.problems.problem.tie().entries().is_empty()
             {
@@ -2289,7 +2269,7 @@ fn handle_optimal_node(
             &mut worker.runtime.clock,
         );
     let mut proof_bounds = select_rt.proof_bounds;
-    if worker.policies.mip.cert.mode == policy::CertifiedMode::Vipr {
+    if is_vipr {
         proof_bounds = select::StrongBranchProofBounds::default();
     }
     let sel_out = match sel_res {

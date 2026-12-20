@@ -229,6 +229,7 @@ fn run_dive_worker_task(
         env.mip_policy.heur,
         env.mip_policy.lp_bridge,
     ));
+    suite_driver.set_ablation_overrides(env.heur_scheduler.ablation_overrides().clone());
     suite_driver.set_shared_model(Some(Arc::clone(&env.ctx.problems.kernel_model)));
     suite_driver.set_lowered_model(Some(Arc::clone(&env.lowered)));
     suite_driver.set_warm_basis(env.initial_basis.clone());

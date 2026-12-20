@@ -4,11 +4,46 @@ use milp_core::clock;
 use milp_cuts::cuts;
 use milp_exact::number;
 use milp_heur::heur::{self, dive, scheduler, verify};
-use milp_model::kernel::{metrics, model, propagation, regime};
+use milp_model::kernel::{cert_policy, metrics, model, propagation, regime};
 use milp_model::policy;
 
-use crate::branch::store;
+use crate::branch::{store, trail};
 use crate::search;
+
+/// Marks the opposite binary decision delta on any direct open sibling in `local_queue` once
+/// `closed` finishes as an explored leaf with no children and a proven dual closure.
+pub(crate) fn mark_proven_leaf_sibling_explored(
+    closed: &store::StoredNode,
+    closure_proof: crate::branch::eval::LeafClosureProof,
+    local_queue: &mut [store::StoredNode],
+) {
+    if closure_proof == crate::branch::eval::LeafClosureProof::Proven {
+        mark_direct_sibling_explored(closed, local_queue);
+    }
+}
+
+/// Marks the opposite binary decision delta on any direct open sibling in `local_queue` once
+/// `closed` finishes as an explored leaf with no children.
+pub(crate) fn mark_direct_sibling_explored(
+    closed: &store::StoredNode,
+    local_queue: &mut [store::StoredNode],
+) {
+    let Some(parent_id) = closed.tree.parent else {
+        return;
+    };
+    for sib in local_queue {
+        if sib.tree.parent == Some(parent_id)
+            && sib.tree.depth == closed.tree.depth
+            && sib.id != closed.id
+        {
+            let _ = trail::mark_opposite_binary_sibling_explored(
+                &closed.payload.deltas,
+                &mut sib.payload.deltas,
+                closed.tree.depth,
+            );
+        }
+    }
+}
 
 pub(crate) use scheduler::tree_lp_axis_sub_ticks;
 
@@ -264,13 +299,16 @@ pub(crate) fn tree_cuts_budget_allows_with_regime(
     tree_cuts_sub < allowance
 }
 
-fn is_tree_node_eligible(input: &EpochPlanInput<'_>, node: &store::StoredNode) -> bool {
+fn is_tree_node_eligible(
+    input: &EpochPlanInput<'_>,
+    node: &store::StoredNode,
+    tracker: &cuts::tree_policy::TreeFamilyTracker,
+) -> bool {
     let inc_bound = input.best_incumbent.map(|i| &i.point.objective);
     let node_lp_sub = input.search_metrics.phase_sub_ticks(metrics::Phase::NodeLp);
     let tree_cuts_sub = input
         .search_metrics
         .phase_sub_ticks(metrics::Phase::TreeCuts);
-    let tracker = cuts::tree_policy::TreeFamilyTracker::new();
     let elig_in =
         cuts::tree_policy::TreeCutEligibilityInput::new(input.mip_policy.cuts, node.tree.depth, 0)
             .with_bounds(node.bound.lower.as_ref(), input.best_dual_bound, inc_bound)
@@ -278,13 +316,26 @@ fn is_tree_node_eligible(input: &EpochPlanInput<'_>, node: &store::StoredNode) -
             .with_work(node_lp_sub, tree_cuts_sub)
             .with_regime(Some(input.search_regime));
 
-    cuts::scheduler::CutLoopController::is_node_eligible(&elig_in, &tracker).is_eligible()
+    cuts::scheduler::CutLoopController::is_node_eligible(&elig_in, tracker).is_eligible()
 }
 
-/// Plans one epoch purely from deterministic coordinator state (`FrontierQueue`, `PausedTasks`,
-/// `Metrics`, `HeurScheduler`, `MipPolicy`), assigning at most one task per worker slot in
-/// canonical `WorkerId` order.
+/// Plans one epoch purely from deterministic coordinator state using an empty
+/// [`cuts::tree_policy::TreeFamilyTracker`] when no persistent worker tracker is available.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "test compatibility entry point")
+)]
 pub(crate) fn plan_epoch(input: EpochPlanInput<'_>) -> EpochPlan {
+    let tracker = cuts::tree_policy::TreeFamilyTracker::new();
+    plan_epoch_with_tracker(input, &tracker)
+}
+
+/// Plans one epoch purely from deterministic coordinator state using the persistent
+/// `tree_family_tracker` for per-family cooldown eligibility feedback.
+pub(crate) fn plan_epoch_with_tracker(
+    input: EpochPlanInput<'_>,
+    tree_family_tracker: &cuts::tree_policy::TreeFamilyTracker,
+) -> EpochPlan {
     input
         .frontier
         .set_incumbent_present(if input.best_incumbent.is_some() {
@@ -313,8 +364,9 @@ pub(crate) fn plan_epoch(input: EpochPlanInput<'_>) -> EpochPlan {
     let node_lp_sub = input.search_metrics.phase_sub_ticks(metrics::Phase::NodeLp);
     let root_lp_sub = input.search_metrics.phase_sub_ticks(metrics::Phase::RootLp);
     let deferred_gate_sub = (root_lp_sub / 4).max(clock::DetClock::work_units_to_sub_ticks(16_384));
+    let is_vipr = cert_policy::CertificationPolicy::from_policy(input.mip_policy.cert).is_vipr();
     let deferred_root_pass = if input.mip_policy.heur.enabled.is_on()
-        && input.mip_policy.cert.mode != policy::CertifiedMode::Vipr
+        && !is_vipr
         && input.epoch_index > 0
         && input.best_incumbent.is_none()
         && node_lp_sub >= deferred_gate_sub
@@ -331,10 +383,7 @@ pub(crate) fn plan_epoch(input: EpochPlanInput<'_>) -> EpochPlan {
     let (trailing_heur_rule, trailing_heur_mode, worker0_std_rule) =
         if let Some(pair) = deferred_root_pass {
             (Some(pair), TreeHeurMode::DeferredRoot, None)
-        } else if input.mip_policy.heur.enabled.is_on()
-            && input.mip_policy.cert.mode != policy::CertifiedMode::Vipr
-            && input.epoch_index > 0
-        {
+        } else if input.mip_policy.heur.enabled.is_on() && !is_vipr && input.epoch_index > 0 {
             if workers == 1 {
                 let single = select_due_tree_rule(&input, None);
                 (single, TreeHeurMode::SingleSlot, None)
@@ -364,7 +413,8 @@ pub(crate) fn plan_epoch(input: EpochPlanInput<'_>) -> EpochPlan {
             })
         {
             let paused = input.paused_tasks.remove(pos);
-            let apply_cuts = cuts_enabled_in_tree && is_tree_node_eligible(&input, &paused.node);
+            let apply_cuts = cuts_enabled_in_tree
+                && is_tree_node_eligible(&input, &paused.node, tree_family_tracker);
             assignments.push(WorkerEpochAssignment {
                 worker_id: wid,
                 kind: search::EpochTaskKind::NodeBatch,
@@ -411,7 +461,8 @@ pub(crate) fn plan_epoch(input: EpochPlanInput<'_>) -> EpochPlan {
 
         // 3. Pop next frontier node deterministically for NodeBatch / shallow strong-branch probe.
         if let Some(node) = input.frontier.pop_next() {
-            let apply_cuts = cuts_enabled_in_tree && is_tree_node_eligible(&input, &node);
+            let apply_cuts =
+                cuts_enabled_in_tree && is_tree_node_eligible(&input, &node, tree_family_tracker);
             let task_kind = if workers > 1 && input.frontier.is_empty() && node.tree.depth < 2 {
                 search::EpochTaskKind::StrongBranchProbe
             } else {

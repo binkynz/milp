@@ -31,6 +31,7 @@ pub mod store;
 pub mod strong_cache;
 pub mod trail;
 mod tree_cuts;
+mod validity_guard;
 pub mod worker;
 
 #[cfg(test)]

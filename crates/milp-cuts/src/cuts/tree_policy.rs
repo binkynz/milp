@@ -14,6 +14,9 @@ use milp_model::policy;
 
 use crate::cuts::settings;
 
+mod merge;
+use self::merge::FamilySlotState;
+
 const MIN_HEADROOM_PPM: u64 = 250_000;
 const PPM_SCALE: u64 = 1_000_000;
 const REL_SCALE_EPS: f64 = 1e-12;
@@ -339,23 +342,6 @@ impl DensityHeadroom {
     pub const fn scale_budget_milli(self) -> u64 {
         self.headroom_ppm / 1_000
     }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct FamilySlotState {
-    fail_streak: u32,
-    structural_skip_streak: u32,
-    efficacy_ema: f64,
-    samples: u32,
-}
-
-impl FamilySlotState {
-    const ZERO: Self = Self {
-        fail_streak: 0,
-        structural_skip_streak: 0,
-        efficacy_ema: 0.0,
-        samples: 0,
-    };
 }
 
 /// Per-family failure backoff and smoothed efficacy EMA state across tree nodes.
@@ -965,5 +951,21 @@ mod tests {
         let ema0 = tr.efficacy_ema(g);
         tr.observe_round(gb, 0, &za, &ze, &tp);
         assert!(tr.efficacy_ema(g) < ema0);
+    }
+
+    #[test]
+    fn merge_from_preserves_cooldown_feedback_across_workers() {
+        let (tp, g) = (TP::default(), Slot::Gomory);
+        let gb = 1 << g.bit();
+        let (za, ze) = ([0_u64; Slot::ALL.len()], [0.0_f64; Slot::ALL.len()]);
+        let mut w0 = tree_policy::TreeFamilyTracker::new();
+        let mut w1 = tree_policy::TreeFamilyTracker::new();
+        w0.observe_round(gb, 0, &set_s(g, 1), &set_s(g, 0.4), &tp);
+        for _ in 0..3 {
+            w1.observe_round(gb, 0, &za, &ze, &tp);
+        }
+        w0.merge_from(&w1);
+        assert_eq!(w0.fail_streak(g), 3);
+        assert!((w0.efficacy_ema(g) - 0.1).abs() < 1e-12);
     }
 }

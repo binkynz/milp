@@ -30,10 +30,11 @@ pub(crate) fn run_solve_driver(
         })
         .collect();
 
-    levels::solve_all_levels_with_overrides(
+    levels::solve_all_levels_with_ablation(
         request.problem,
         request.policy,
         &request.level_overrides,
+        &request.ablation,
         &request.execution,
         &sanitized_starts,
         request.cancel,

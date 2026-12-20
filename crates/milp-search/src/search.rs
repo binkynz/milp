@@ -35,14 +35,17 @@ mod node_tasks;
 mod par_root;
 mod pure_lp;
 mod recession;
+mod request;
 mod restart;
 mod root;
 mod root_cuts;
 mod root_tasks;
 mod sub_presolve;
 mod tie_passes;
+mod vipr_bridge;
 
 pub use holds::LexLevelCoordinator;
+pub use request::SearchRequest;
 
 /// Context wrapping validated [`policy::SearchPolicy`] for search stage coordination.
 #[non_exhaustive]
@@ -480,6 +483,13 @@ pub struct SolveWitnesses {
     /// Emitted VIPR proof certificate bytes and checksum when `vipr` feature is enabled.
     #[cfg(feature = "vipr")]
     pub vipr_proof: Option<cert::EmittedProof>,
+    /// Per-level VIPR status and certificate retained across lexicographic levels.
+    #[cfg(feature = "vipr")]
+    pub level_vipr_proofs: Vec<(
+        problem::objective::LevelId,
+        ViprStatus,
+        Option<cert::EmittedProof>,
+    )>,
 }
 
 /// Complete final result returned by [`SolveDriver::solve`].
@@ -714,66 +724,6 @@ impl From<basis::BridgeBasisError> for SearchError {
 impl From<invariant::Error> for SearchError {
     fn from(detail: invariant::Error) -> Self {
         Self::Invariant { detail }
-    }
-}
-
-/// Complete solve request bundling immutable problem definition, policy, execution backend,
-/// optional cancel token, optional warm starts, and optional per-level policy overrides.
-pub struct SearchRequest<'a> {
-    /// Problem to optimize.
-    pub problem: &'a problem::Problem,
-    /// Validated complete MIP configuration policy.
-    pub policy: &'a policy::MipPolicy,
-    /// Deterministic single- or multi-worker execution topology.
-    pub execution: exec::Execution,
-    /// Optional cooperative cancellation token.
-    pub cancel: Option<&'a clock::CancelToken>,
-    /// Optional caller-supplied initial variable assignments to verify as warm incumbents.
-    pub initial_starts: &'a [Vec<number::Rational>],
-    /// Optional per-level policy overrides keyed by [`problem::objective::LevelId`].
-    pub level_overrides: Vec<(problem::objective::LevelId, policy::MipPolicy)>,
-}
-
-impl<'a> SearchRequest<'a> {
-    /// Constructs a [`SearchRequest`] with default inline execution and no initial starts.
-    #[must_use]
-    pub const fn new(
-        problem: &'a problem::Problem,
-        policy: &'a policy::MipPolicy,
-        execution: exec::Execution,
-    ) -> Self {
-        Self {
-            problem,
-            policy,
-            execution,
-            cancel: None,
-            initial_starts: &[],
-            level_overrides: Vec::new(),
-        }
-    }
-
-    /// Attaches a cooperative [`clock::CancelToken`].
-    #[must_use]
-    pub const fn with_cancel(mut self, cancel: Option<&'a clock::CancelToken>) -> Self {
-        self.cancel = cancel;
-        self
-    }
-
-    /// Attaches caller-supplied exact rational warm starts for exact verification.
-    #[must_use]
-    pub const fn with_initial_starts(mut self, starts: &'a [Vec<number::Rational>]) -> Self {
-        self.initial_starts = starts;
-        self
-    }
-
-    /// Attaches independent per-level [`policy::MipPolicy`] overrides keyed by [`problem::objective::LevelId`].
-    #[must_use]
-    pub fn with_level_overrides(
-        mut self,
-        overrides: Vec<(problem::objective::LevelId, policy::MipPolicy)>,
-    ) -> Self {
-        self.level_overrides = overrides;
-        self
     }
 }
 

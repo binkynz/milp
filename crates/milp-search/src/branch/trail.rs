@@ -72,6 +72,8 @@ pub struct PendingBoundDelta {
     pub origin: BoxOrigin,
     /// Decision depth at which this delta is pushed (`None` infers depth during replay).
     pub depth: Option<u32>,
+    /// Whether the opposite sibling subtree at this branching decision has been closed.
+    pub sibling_explored: bool,
 }
 
 impl PendingBoundDelta {
@@ -89,6 +91,7 @@ impl PendingBoundDelta {
             value,
             origin,
             depth: None,
+            sibling_explored: false,
         }
     }
 
@@ -96,6 +99,13 @@ impl PendingBoundDelta {
     #[must_use]
     pub const fn with_depth(mut self, depth: u32) -> Self {
         self.depth = Some(depth);
+        self
+    }
+
+    /// Records whether the sibling subtree opposite this decision delta has been closed.
+    #[must_use]
+    pub const fn with_sibling_explored(mut self, sibling_explored: bool) -> Self {
+        self.sibling_explored = sibling_explored;
         self
     }
 
@@ -112,6 +122,54 @@ impl PendingBoundDelta {
             ),
         }
     }
+}
+
+/// Returns `(idx, column, side, value)` for the decision delta at `depth` when it is a binary
+/// split (`Upper 0` or `Lower 1`).
+#[must_use]
+pub fn binary_decision_at_depth(
+    deltas: &[PendingBoundDelta],
+    depth: u32,
+) -> Option<(usize, column::Id, domain::Side, i64)> {
+    let mut prev_depth = 0_u32;
+    let mut found = None;
+    for (idx, &delta) in deltas.iter().enumerate() {
+        let target_depth = delta.resolved_depth(idx, prev_depth, depth);
+        let is_decision = target_depth > prev_depth;
+        prev_depth = target_depth;
+        if is_decision && target_depth == depth {
+            let is_binary_split = matches!(
+                (delta.side, delta.value),
+                (domain::Side::Upper, 0) | (domain::Side::Lower, 1)
+            );
+            found = is_binary_split.then_some((idx, delta.column, delta.side, delta.value));
+        }
+    }
+    found
+}
+
+/// Marks the opposite binary decision delta in `sibling_deltas` as having an explored sibling
+/// subtree when `closed_deltas` closed at `depth`.
+pub fn mark_opposite_binary_sibling_explored(
+    closed_deltas: &[PendingBoundDelta],
+    sibling_deltas: &mut [PendingBoundDelta],
+    depth: u32,
+) -> bool {
+    let Some((_, col, side, _)) = binary_decision_at_depth(closed_deltas, depth) else {
+        return false;
+    };
+    let Some((sib_idx, sib_col, sib_side, _)) = binary_decision_at_depth(sibling_deltas, depth)
+    else {
+        return false;
+    };
+    if sib_col != col || sib_side != side.other() {
+        return false;
+    }
+    if let Some(delta) = sibling_deltas.get_mut(sib_idx) {
+        delta.sibling_explored = true;
+        return true;
+    }
+    false
 }
 
 /// Rollback snapshot pairing a [`kernel_trail::TrailMark`] with node-origin/taint undo length.
