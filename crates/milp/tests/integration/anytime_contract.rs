@@ -109,8 +109,8 @@ fn pre_cancelled_and_mid_solve_cancelled_tokens_honor_anytime_contract() {
         tok_clone.cancel();
     });
     let par_opts = options::Options::new()
-        .with_effort(options::Effort::SearchOnly)
-        .with_parallelism(options::Parallelism::pool(pool, w2))
+        .with_emphasis(options::Emphasis::SearchOnly)
+        .with_execution(exec::Execution::Pool { pool, workers: w2 })
         .with_cancel(tok_bg);
     let out_bg = built.solve(&par_opts).unwrap();
     bg.join().unwrap();
@@ -128,31 +128,31 @@ fn tight_work_node_solution_and_time_limits_never_emit_unverified_feasible() {
     ] {
         for wu in [1_u64, 5, 25, 100, 500] {
             let opts = options::Options::new()
-                .with_effort(options::Effort::SearchOnly)
+                .with_emphasis(options::Emphasis::SearchOnly)
                 .with_unsettled(unsettled)
-                .with_budget(options::Budget::Work(options::WorkUnits::new(wu).unwrap()));
+                .with_limits(options::Limits::work(options::WorkUnits::new(wu).unwrap()));
             let out = built.solve(&opts).unwrap();
             verify_anytime_invariants(&format!("work_{wu}_{unsettled:?}"), &built, &out);
         }
 
         for nodes in [1_u64, 2, 5, 15] {
             let opts = options::Options::new()
-                .with_effort(options::Effort::SearchOnly)
+                .with_emphasis(options::Emphasis::SearchOnly)
                 .with_unsettled(unsettled)
-                .with_budget(options::Budget::Nodes(NonZeroU64::new(nodes).unwrap()));
+                .with_limits(options::Limits::nodes(NonZeroU64::new(nodes).unwrap()));
             let out = built.solve(&opts).unwrap();
             verify_anytime_invariants(&format!("nodes_{nodes}_{unsettled:?}"), &built, &out);
         }
 
         let sol_opts = options::Options::new()
             .with_unsettled(unsettled)
-            .with_budget(options::Budget::Solutions(NonZeroU32::new(1).unwrap()));
+            .with_limits(options::Limits::solutions(NonZeroU32::new(1).unwrap()));
         let out_sol = built.solve(&sol_opts).unwrap();
         verify_anytime_invariants(&format!("sol1_{unsettled:?}"), &built, &out_sol);
 
         let tl_opts = options::Options::new()
             .with_unsettled(unsettled)
-            .with_time_limit(milp::time_limit!(10 ms));
+            .with_limits(options::Limits::time(milp::time_limit!(10 ms)));
         let out_tl = built.solve(&tl_opts).unwrap();
         verify_anytime_invariants(&format!("tl10ms_{unsettled:?}"), &built, &out_tl);
     }
@@ -188,7 +188,7 @@ fn anytime_pure_lp_tight_budget_and_cancel_stay_valid() {
     assert!(out_can.is_unknown());
 
     let out_wu = built
-        .solve(&options::Options::new().with_budget(options::Budget::Work(milp::work_units!(1))))
+        .solve(&options::Options::new().with_limits(options::Limits::work(milp::work_units!(1))))
         .unwrap();
     verify_anytime_invariants("lp_wu1", &built, &out_wu);
 }

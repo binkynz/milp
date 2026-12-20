@@ -602,7 +602,7 @@ pub enum StopReason {
     SolutionLimit,
     /// Wall-clock [`crate::options::TimeLimit`] fired.
     TimeLimit,
-    /// Soft [`crate::options::TreeMemoryLimit`] reached.
+    /// Soft [`crate::options::ByteLimit`] tree memory cap reached.
     MemoryLimit,
     /// Cooperative [`exec::CancelToken`] signaled cancellation.
     Cancelled,
@@ -1019,7 +1019,7 @@ mod tests {
         assert!(unb_out.ray().is_some());
 
         let budget_opts = options::Options::new()
-            .with_budget(options::Budget::Nodes(NonZeroU64::new(1).expect("1")));
+            .with_limits(options::Limits::nodes(NonZeroU64::new(1).expect("1")));
         let _ = built.solve(&budget_opts).expect("node-limited solve runs");
     }
 }

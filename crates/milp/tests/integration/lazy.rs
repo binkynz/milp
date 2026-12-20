@@ -338,8 +338,8 @@ fn invalid_or_non_violating_lazy_cuts_and_parallel_determinism() {
     let built_par = m_par.build().unwrap();
 
     let opts = options::Options::new()
-        .with_effort(options::Effort::Thorough)
-        .with_parallelism(options::Parallelism::workers(
+        .with_emphasis(options::Emphasis::Thorough)
+        .with_execution(exec::Execution::Dedicated(
             exec::WorkerCount::new(2).unwrap(),
         ));
     let out1 = built_par.solve(&opts).unwrap();

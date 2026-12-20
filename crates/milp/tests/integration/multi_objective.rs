@@ -113,8 +113,8 @@ fn unsettled_stop_halts_early_while_drop_hold_never_falsely_reports_optimal_at_f
 
     // 1. UnsettledPolicy::Stop (default): must NOT drop holds or settle l1 without proven l0.
     let stop_opts = options::Options::new()
-        .with_effort(options::Effort::SearchOnly)
-        .with_budget(options::Budget::Work(tiny))
+        .with_emphasis(options::Emphasis::SearchOnly)
+        .with_limits(options::Limits::work(tiny))
         .with_unsettled(options::UnsettledPolicy::Stop);
     let out_stop = built.solve(&stop_opts).unwrap();
     support::assert_outcome_valid("lex_stop", &built, &out_stop);
@@ -126,7 +126,7 @@ fn unsettled_stop_halts_early_while_drop_hold_never_falsely_reports_optimal_at_f
 
     // 2. UnsettledPolicy::DropHold: never falsely reports Outcome::Optimal at the facade.
     let drop_opts = options::Options::new()
-        .with_budget(options::Budget::Work(tiny))
+        .with_limits(options::Limits::work(tiny))
         .with_unsettled(options::UnsettledPolicy::DropHold);
     let out_drop = built.solve(&drop_opts).unwrap();
     assert!(
@@ -221,16 +221,16 @@ fn lex_working_clone_presolve_transitions_disconnected_components_and_level_over
         .with_level_override(
             l0,
             options::LevelOptions::new()
-                .with_effort(options::Effort::Thorough)
-                .with_budget(options::Budget::Nodes(NonZeroU64::new(500).unwrap())),
+                .with_emphasis(options::Emphasis::Thorough)
+                .with_limits(options::Limits::nodes(NonZeroU64::new(500).unwrap())),
         )
         .with_level_override(
             l1,
-            options::LevelOptions::new().with_effort(options::Effort::Fast),
+            options::LevelOptions::new().with_emphasis(options::Emphasis::Fast),
         )
         .with_level_override(
             l2,
-            options::LevelOptions::new().with_effort(options::Effort::SearchOnly),
+            options::LevelOptions::new().with_emphasis(options::Emphasis::SearchOnly),
         );
 
     let out = built.solve_with(&opts, &[], None, Some(&mut obs)).unwrap();
@@ -296,24 +296,24 @@ fn per_level_overrides_enforce_work_node_and_unsettled_policies_strictly_per_lev
     // Level 0 uses DropHold + generous work, while Level 1 uses SearchOnly + 1 node + Stop.
     // Level 0's DropHold must NOT leak into Level 1: Level 1 must stop before Level 2.
     let opts_stop = options::Options::new()
-        .with_effort(options::Effort::Minimal)
+        .with_emphasis(options::Emphasis::Minimal)
         .with_level_override(
             l0,
             options::LevelOptions::new()
-                .with_effort(options::Effort::Minimal)
-                .with_budget(options::Budget::Work(milp::work_units!(100_000)))
+                .with_emphasis(options::Emphasis::Minimal)
+                .with_limits(options::Limits::work(milp::work_units!(100_000)))
                 .with_unsettled(options::UnsettledPolicy::DropHold),
         )
         .with_level_override(
             l1,
             options::LevelOptions::new()
-                .with_effort(options::Effort::Minimal)
-                .with_budget(options::Budget::Nodes(NonZeroU64::new(1).unwrap()))
+                .with_emphasis(options::Emphasis::Minimal)
+                .with_limits(options::Limits::nodes(NonZeroU64::new(1).unwrap()))
                 .with_unsettled(options::UnsettledPolicy::Stop),
         )
         .with_level_override(
             l2,
-            options::LevelOptions::new().with_effort(options::Effort::Minimal),
+            options::LevelOptions::new().with_emphasis(options::Emphasis::Minimal),
         );
 
     let out_stop = built.solve(&opts_stop).unwrap();
@@ -331,23 +331,23 @@ fn per_level_overrides_enforce_work_node_and_unsettled_policies_strictly_per_lev
 
     // Switching only Level 1 to DropHold + 1 work unit advances to Level 2 without dropping Level 0's hold.
     let opts_drop = options::Options::new()
-        .with_effort(options::Effort::Minimal)
+        .with_emphasis(options::Emphasis::Minimal)
         .with_level_override(
             l0,
             options::LevelOptions::new()
-                .with_effort(options::Effort::Minimal)
-                .with_budget(options::Budget::Work(milp::work_units!(100_000))),
+                .with_emphasis(options::Emphasis::Minimal)
+                .with_limits(options::Limits::work(milp::work_units!(100_000))),
         )
         .with_level_override(
             l1,
             options::LevelOptions::new()
-                .with_effort(options::Effort::Minimal)
-                .with_budget(options::Budget::Work(milp::work_units!(1)))
+                .with_emphasis(options::Emphasis::Minimal)
+                .with_limits(options::Limits::work(milp::work_units!(1)))
                 .with_unsettled(options::UnsettledPolicy::DropHold),
         )
         .with_level_override(
             l2,
-            options::LevelOptions::new().with_effort(options::Effort::Minimal),
+            options::LevelOptions::new().with_emphasis(options::Emphasis::Minimal),
         );
 
     let out_drop = built.solve(&opts_drop).unwrap();
@@ -402,7 +402,7 @@ fn levels_whose_objective_activity_passes_the_bound_limit_lower_and_solve() {
 fn epoch_committed_carries_level_and_unscaled_dual_bounds_across_senses_and_scaling() {
     // Level 0 Minimize (with rational coefficients + offset) and Level 1 Maximize (with rational
     // coefficients + offset) under SearchOnly so both levels branch into EpochCommitted.
-    let opts = options::Options::new().with_effort(options::Effort::SearchOnly);
+    let opts = options::Options::new().with_emphasis(options::Emphasis::SearchOnly);
     let mut epoch_levels_seen = BTreeSet::new();
     for n in [12_usize, 18, 24] {
         let mut m = model::Model::new();

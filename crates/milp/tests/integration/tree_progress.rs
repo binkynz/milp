@@ -311,8 +311,8 @@ fn partial_multi_block_stop_never_reports_closed_tree_progress() {
 
     for budget in [150_u64, 400, 900] {
         let opts = options::Options::new()
-            .with_effort(options::Effort::SearchOnly)
-            .with_budget(options::Budget::Work(
+            .with_emphasis(options::Emphasis::SearchOnly)
+            .with_limits(options::Limits::work(
                 options::WorkUnits::new(budget).unwrap(),
             ));
         let out = built.solve(&opts).unwrap();

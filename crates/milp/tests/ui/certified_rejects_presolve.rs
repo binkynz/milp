@@ -1,7 +1,7 @@
 use milp::options;
 
 fn main() {
-    let mut cert = options::CertifiedOptions::new();
-    // Uncertified modes do not exist on CertifiedOptions at compile time.
-    cert.presolve = options::Effort::Standard;
+    let mut cert = options::Certification::new();
+    // Uncertified search settings do not exist on Certification at compile time.
+    cert.presolve = options::Presolve::Enabled;
 }

@@ -93,14 +93,14 @@ fn progress_work_stamps_are_monotone_across_sizes() {
     let mut epochs_seen = 0_usize;
     for n in [8, 12, 16, 24, 32, 40] {
         let built = build_multi_knapsack_cover(n);
-        for opts in
-            [
-                options::Options::new().with_seed(7),
-                options::Options::new().with_seed(7).with_parallelism(
-                    options::Parallelism::workers(exec::WorkerCount::new(2).unwrap()),
-                ),
-            ]
-        {
+        for opts in [
+            options::Options::new().with_seed(7),
+            options::Options::new()
+                .with_seed(7)
+                .with_execution(exec::Execution::Dedicated(
+                    exec::WorkerCount::new(2).unwrap(),
+                )),
+        ] {
             let (_, events) = record_trace(&built, &opts);
             let stamps: Vec<u64> = events.iter().filter_map(work_stamp).collect();
             assert!(!stamps.is_empty(), "n={n}");
@@ -125,7 +125,7 @@ fn single_thread_and_multi_thread_thread_pool_produce_bit_exact_repeats() {
 
     // 1. Sequential determinism & observer invariance
     let seq_opts = options::Options::new()
-        .with_effort(options::Effort::Thorough)
+        .with_emphasis(options::Emphasis::Thorough)
         .with_seed(123_456);
     let baseline = built.solve(&seq_opts).unwrap();
     check::check_outcome(&built, &baseline).unwrap();
@@ -140,8 +140,8 @@ fn single_thread_and_multi_thread_thread_pool_produce_bit_exact_repeats() {
 
     // 2. Parallel Workers(4) bit-exact determinism
     let par_opts = options::Options::new()
-        .with_effort(options::Effort::Thorough)
-        .with_parallelism(options::Parallelism::workers(
+        .with_emphasis(options::Emphasis::Thorough)
+        .with_execution(exec::Execution::Dedicated(
             exec::WorkerCount::new(4).unwrap(),
         ))
         .with_seed(987_654);
@@ -160,8 +160,11 @@ fn single_thread_and_multi_thread_thread_pool_produce_bit_exact_repeats() {
     let cfg = exec::ThreadPoolConfig::new(w4).with_name_prefix("milp-det");
     let pool = exec::ThreadPool::with_config(cfg).unwrap();
     let pool_opts = options::Options::new()
-        .with_effort(options::Effort::Thorough)
-        .with_parallelism(options::Parallelism::pool(pool.clone(), w4))
+        .with_emphasis(options::Emphasis::Thorough)
+        .with_execution(exec::Execution::Pool {
+            pool: pool.clone(),
+            workers: w4,
+        })
         .with_seed(555);
     let pool_ref = built.solve(&pool_opts).unwrap();
     check::check_outcome(&built, &pool_ref).unwrap();
@@ -185,8 +188,11 @@ fn single_thread_and_multi_thread_thread_pool_produce_bit_exact_repeats() {
                     exec::ThreadPoolConfig::new(w2).with_name_prefix(format!("milp-t{idx}"));
                 let t_pool = exec::ThreadPool::with_config(t_cfg).unwrap();
                 let t_opts = options::Options::new()
-                    .with_effort(options::Effort::Thorough)
-                    .with_parallelism(options::Parallelism::pool(t_pool, w2))
+                    .with_emphasis(options::Emphasis::Thorough)
+                    .with_execution(exec::Execution::Pool {
+                        pool: t_pool,
+                        workers: w2,
+                    })
                     .with_seed(555);
                 record_trace(&b_clone, &t_opts)
             })
@@ -197,8 +203,11 @@ fn single_thread_and_multi_thread_thread_pool_produce_bit_exact_repeats() {
         let w2 = exec::WorkerCount::new(2).unwrap();
         let t_pool = exec::ThreadPool::new(w2).unwrap();
         let t_opts = options::Options::new()
-            .with_effort(options::Effort::Thorough)
-            .with_parallelism(options::Parallelism::pool(t_pool, w2))
+            .with_emphasis(options::Emphasis::Thorough)
+            .with_execution(exec::Execution::Pool {
+                pool: t_pool,
+                workers: w2,
+            })
             .with_seed(555);
         record_trace(&built, &t_opts)
     };
@@ -243,10 +252,10 @@ fn prefix_determinism_holds_for_budget_l_vs_2l_sequential_parallel_and_lazy() {
     assert!(lazy_full.is_optimal());
 
     let solved_work = lazy_full.stats().work_units.max(1_000_000);
-    let opts_lazy_a = options::Options::new().with_budget(options::Budget::Work(
+    let opts_lazy_a = options::Options::new().with_limits(options::Limits::work(
         options::WorkUnits::new(solved_work).unwrap(),
     ));
-    let opts_lazy_b = options::Options::new().with_budget(options::Budget::Work(
+    let opts_lazy_b = options::Options::new().with_limits(options::Limits::work(
         options::WorkUnits::new(solved_work * 2).unwrap(),
     ));
     let (la1, ev_la1) = record_trace(&lazy_built, &opts_lazy_a);
@@ -263,17 +272,17 @@ fn prefix_determinism_holds_for_budget_l_vs_2l_sequential_parallel_and_lazy() {
     let wu_2l = milp::work_units!(400);
 
     for par in [
-        options::Parallelism::sequential(),
-        options::Parallelism::workers(exec::WorkerCount::new(2).unwrap()),
+        exec::Execution::Inline,
+        exec::Execution::Dedicated(exec::WorkerCount::new(2).unwrap()),
     ] {
         let o_l = options::Options::new()
-            .with_effort(options::Effort::SearchOnly)
-            .with_parallelism(par.clone())
-            .with_budget(options::Budget::Work(wu_l));
+            .with_emphasis(options::Emphasis::SearchOnly)
+            .with_execution(par.clone())
+            .with_limits(options::Limits::work(wu_l));
         let o_2l = options::Options::new()
-            .with_effort(options::Effort::SearchOnly)
-            .with_parallelism(par)
-            .with_budget(options::Budget::Work(wu_2l));
+            .with_emphasis(options::Emphasis::SearchOnly)
+            .with_execution(par)
+            .with_limits(options::Limits::work(wu_2l));
 
         let (res_l1, trace_l1) = record_trace(&built, &o_l);
         let (res_l2, trace_l2) = record_trace(&built, &o_l);
@@ -333,10 +342,10 @@ fn pure_lp_and_fixed_mip_preserve_l_vs_2l_prefix_determinism() {
         ("fixed_mip_pure_lp", FixedIntColumn::Present, 1_300_u64),
     ] {
         let built = build_wide_lp(fixed_int);
-        let o_l = options::Options::new().with_budget(options::Budget::Work(
+        let o_l = options::Options::new().with_limits(options::Limits::work(
             options::WorkUnits::new(budget_l).unwrap(),
         ));
-        let o_2l = options::Options::new().with_budget(options::Budget::Work(
+        let o_2l = options::Options::new().with_limits(options::Limits::work(
             options::WorkUnits::new(budget_l * 2).unwrap(),
         ));
         let o_unlim = options::Options::new();
@@ -384,7 +393,7 @@ fn multi_block_mip_unlimited_and_large_finite_work_match_non_terminal_prefix() {
     let (out_u, ev_u) = record_trace(&built, &options::Options::new());
     let (out_b, ev_b) = record_trace(
         &built,
-        &options::Options::new().with_budget(options::Budget::Work(milp::work_units!(1_000_000))),
+        &options::Options::new().with_limits(options::Limits::work(milp::work_units!(1_000_000))),
     );
     assert!(out_u.is_optimal());
     assert!(out_b.is_optimal());

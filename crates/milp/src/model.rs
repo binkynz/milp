@@ -711,18 +711,18 @@ impl BuiltModel {
     }
 
     /// Solves this model with proof checking and (when feature `vipr` is enabled) VIPR 1.0 proof
-    /// emission.
+    /// emission (defaults `opts.certification` when `None`).
     pub fn solve_certified(
         &self,
-        opts: &options::CertifiedOptions,
+        opts: &options::Options,
     ) -> Result<outcome::Outcome, outcome::SolveError> {
         driver::solve_certified(self, opts, None, None)
     }
 
-    /// Solves this model with certification, optional cancellation, and progress observer.
+    /// Solves this model with certification (defaulting `opts.certification`), cancel, and observer.
     pub fn solve_certified_with(
         &self,
-        opts: &options::CertifiedOptions,
+        opts: &options::Options,
         cancel: Option<&exec::CancelToken>,
         observer: Option<&mut dyn outcome::Observer>,
     ) -> Result<outcome::Outcome, outcome::SolveError> {

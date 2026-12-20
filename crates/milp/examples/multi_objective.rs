@@ -28,7 +28,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_unsettled(options::UnsettledPolicy::Stop)
         .with_level_override(
             lvl0,
-            options::LevelOptions::new().with_effort(options::Effort::Thorough),
+            options::LevelOptions::new().with_emphasis(options::Emphasis::Thorough),
         )
         .with_level_override(lvl1, options::LevelOptions::new());
 

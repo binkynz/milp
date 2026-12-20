@@ -582,11 +582,11 @@ fn pure_lps_through_the_mip_entry_point_keep_options_and_outcome_semantics() {
     );
 
     // A level-0 work budget binds the LP like the global one, and warm starts are still checked.
-    let tight = options::Budget::Work(milp::work_units!(1));
+    let tight = options::Limits::work(milp::work_units!(1));
     for opts in [
-        options::Options::new().with_budget(tight),
+        options::Options::new().with_limits(tight),
         options::Options::new()
-            .with_level_override(level, options::LevelOptions::new().with_budget(tight)),
+            .with_level_override(level, options::LevelOptions::new().with_limits(tight)),
     ] {
         let out_wl = built.solve(&opts).unwrap();
         support::assert_outcome_valid("tight_lp", &built, &out_wl);

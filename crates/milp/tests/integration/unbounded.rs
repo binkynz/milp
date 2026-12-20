@@ -261,7 +261,7 @@ fn unbounded_milp_ladder_certifies_integer_rays() {
 
 #[test]
 fn bounded_unboxed_mip_above_stand_in_never_claims_optimal() {
-    let no_presolve = options::Options::default().with_effort(options::Effort::custom(
+    let no_presolve = options::Options::default().with_emphasis(options::Emphasis::custom(
         options::Presolve::Off,
         options::Cuts::Standard,
         options::Heuristics::Standard,
@@ -284,9 +284,8 @@ fn bounded_unboxed_mip_above_stand_in_never_claims_optimal() {
             !out.is_optimal() && !out.is_unbounded(),
             "depth={depth}: must not claim optimal or unbounded above 2^53: {out:?}"
         );
-        let true_opt = milp::exact::Rational::from_big(num_rational::BigRational::from_integer(
-            num_bigint::BigInt::from(-1000_i128.pow(u32::try_from(depth).unwrap())),
-        ));
+        let true_opt =
+            milp::exact::Rational::from_i128(-1000_i128.pow(u32::try_from(depth).unwrap()));
         if let Some(db) = out.dual_bound() {
             assert!(
                 db <= &true_opt,
@@ -317,10 +316,7 @@ fn bounded_unboxed_mip_above_stand_in_never_claims_optimal() {
             "default options unboxed chain above 2^53 must not claim optimal/unbounded: {out:?}"
         );
         if let Some(db) = out.dual_bound() {
-            let bound_lo =
-                milp::exact::Rational::from_big(num_rational::BigRational::from_integer(
-                    num_bigint::BigInt::from(-1000_i128.pow(5) + 1),
-                ));
+            let bound_lo = milp::exact::Rational::from_i128(-1000_i128.pow(5) + 1);
             assert!(db <= &bound_lo, "default options invalid dual bound: {db}");
         }
         support::assert_outcome_valid("unboxed-chain-default-opts", &built, &out);
@@ -330,7 +326,7 @@ fn bounded_unboxed_mip_above_stand_in_never_claims_optimal() {
 #[test]
 fn boxed_stand_in_row_never_certifies_fake_optimum() {
     const STAND_IN: i64 = 1_i64 << 53;
-    let minimal_opts = options::Options::default().with_effort(options::Effort::Minimal);
+    let minimal_opts = options::Options::default().with_emphasis(options::Emphasis::Minimal);
     for kind in [Kind::Integer, Kind::Real] {
         for coeff in [2_i64, 3, 4] {
             let mut m = model::Model::new();
@@ -635,9 +631,7 @@ fn boxed_row_stand_in_never_certifies_fake_optimum_on_default_mip_or_lp() {
         m.constrain((x + z).ge(1)).unwrap();
         m.minimize(-x - z).unwrap();
         let built = m.build().unwrap();
-        let true_opt = milp::exact::Rational::from_big(num_rational::BigRational::from_integer(
-            num_bigint::BigInt::from(-(i128::from(LIMIT) + 1)),
-        ));
+        let true_opt = milp::exact::Rational::from_i128(-(i128::from(LIMIT) + 1));
 
         let out = built.solve(&options::Options::default()).unwrap();
         if out.is_optimal() {
@@ -659,7 +653,7 @@ fn boxed_row_stand_in_never_certifies_fake_optimum_on_default_mip_or_lp() {
 
 #[test]
 fn only_if_and_iff_indicators_never_certify_false_unboundedness() {
-    let no_presolve = options::Options::default().with_effort(options::Effort::custom(
+    let no_presolve = options::Options::default().with_emphasis(options::Emphasis::custom(
         options::Presolve::Off,
         options::Cuts::Standard,
         options::Heuristics::Standard,
@@ -739,7 +733,7 @@ fn drop_hold_coupled_multi_level_recession_and_large_threshold_unbounded() {
             .unwrap();
         let built = m.build().unwrap();
         let opts = options::Options::default()
-            .with_budget(options::Budget::Work(options::work_units!(1)))
+            .with_limits(options::Limits::work(options::work_units!(1)))
             .with_unsettled(options::UnsettledPolicy::DropHold);
         let out = built.solve(&opts).unwrap();
         assert!(
@@ -782,7 +776,7 @@ fn drop_hold_coupled_multi_level_recession_and_large_threshold_unbounded() {
         }
         support::assert_outcome_valid(&format!("past-limit-default-{kind:?}"), &built, &out_def);
 
-        let no_pre = options::Options::default().with_effort(options::Effort::custom(
+        let no_pre = options::Options::default().with_emphasis(options::Emphasis::custom(
             options::Presolve::Off,
             options::Cuts::Standard,
             options::Heuristics::Standard,
@@ -879,7 +873,7 @@ fn only_if_1uip_conflict_never_prunes_optimal_solution() {
         .unwrap();
     let built = m.build().unwrap();
 
-    let no_extras = options::Options::default().with_effort(options::Effort::custom(
+    let no_extras = options::Options::default().with_emphasis(options::Emphasis::custom(
         options::Presolve::Off,
         options::Cuts::Off,
         options::Heuristics::Off,
@@ -924,7 +918,7 @@ fn fractional_continuous_only_if_unbounded_mip_never_zeroes_base_activity() {
     m.minimize(-u1).unwrap();
     let built = m.build().unwrap();
 
-    let no_pre = options::Options::default().with_effort(options::Effort::custom(
+    let no_pre = options::Options::default().with_emphasis(options::Emphasis::custom(
         options::Presolve::Off,
         options::Cuts::Standard,
         options::Heuristics::Standard,

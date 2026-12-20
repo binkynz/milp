@@ -119,6 +119,8 @@ impl Rational {
     }
 
     /// Converts an arbitrary [`BigRational`] into an exact [`Rational`].
+    #[cfg(feature = "num-rational-interop")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "num-rational-interop")))]
     #[must_use]
     pub fn from_big(value: BigRational) -> Self {
         Self {
@@ -166,7 +168,7 @@ impl Rational {
             BigRational::new(BigInt::from(mantissa), den)
         };
 
-        Ok(Self::from_big(big))
+        Ok(Self::from_number(number::Rational::from_big(big)))
     }
 
     /// Returns `true` if `self == 0`.
@@ -212,12 +214,16 @@ impl Rational {
     }
 
     /// Returns an exact [`BigRational`] copy.
+    #[cfg(feature = "num-rational-interop")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "num-rational-interop")))]
     #[must_use]
     pub fn to_big(&self) -> BigRational {
         self.inner.to_big_rational()
     }
 
     /// Consumes `self` into a [`BigRational`].
+    #[cfg(feature = "num-rational-interop")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "num-rational-interop")))]
     #[must_use]
     pub fn into_big(self) -> BigRational {
         self.inner.into_big_rational()
@@ -253,7 +259,7 @@ impl Rational {
     /// factors of `2` and `5`.
     #[must_use]
     pub fn to_decimal_string(&self) -> Option<String> {
-        let big = self.to_big();
+        let big = self.inner.to_big_rational();
         if big.is_zero() {
             return Some(String::from("0"));
         }
@@ -285,30 +291,20 @@ impl Rational {
         let mul5 = five.pow(u32::try_from(extra5).ok()?);
         let scaled = numer * mul2 * mul5;
 
+        let sign = if negative { "-" } else { "" };
         let digits = scaled.to_string();
         if scale_exp == 0 {
-            return Some(if negative {
-                format!("-{digits}")
-            } else {
-                digits
-            });
+            return Some(format!("{sign}{digits}"));
         }
 
         let formatted = if digits.len() <= scale_exp {
-            let zeros = "0".repeat(scale_exp - digits.len());
-            format!("0.{zeros}{digits}")
+            format!("0.{}{digits}", "0".repeat(scale_exp - digits.len()))
         } else {
-            let split = digits.len() - scale_exp;
-            let (int_part, frac_part) = digits.split_at(split);
+            let (int_part, frac_part) = digits.split_at(digits.len() - scale_exp);
             format!("{int_part}.{frac_part}")
         };
         let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
-
-        Some(if negative {
-            format!("-{trimmed}")
-        } else {
-            trimmed.to_owned()
-        })
+        Some(format!("{sign}{trimmed}"))
     }
 
     /// Returns a floating-point approximation for logging or display; never use for pruning or bounds.
@@ -444,10 +440,9 @@ impl FromStr for Rational {
         if let Some((num_str, den_str)) = trimmed.split_once('/') {
             let num = BigInt::from_str(num_str.trim()).map_err(|_| NumericError::InvalidSyntax)?;
             let den = BigInt::from_str(den_str.trim()).map_err(|_| NumericError::InvalidSyntax)?;
-            if den.is_zero() {
-                return Err(NumericError::ZeroDenominator);
-            }
-            return Ok(Self::from_big(BigRational::new(num, den)));
+            return number::Rational::from_bigint_parts(num, den)
+                .map(Self::from_number)
+                .map_err(|_| NumericError::ZeroDenominator);
         }
 
         let dec = Decimal::from_str(trimmed)?;

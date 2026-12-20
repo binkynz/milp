@@ -54,7 +54,7 @@ pub const fn time_limit_hours(hours: u64) -> options::TimeLimit {
 pub const fn proof_memory_mib(mib: u64) -> options::ProofMemoryLimit {
     match options::ProofMemoryLimit::const_from_mib(mib) {
         Some(value) => value,
-        None => panic!("proof_memory! requires a limit in 1 MiB ..= 64 GiB"),
+        None => panic!("proof_memory! requires a limit in 1 MiB ..= 256 GiB"),
     }
 }
 
@@ -62,7 +62,7 @@ pub const fn proof_memory_mib(mib: u64) -> options::ProofMemoryLimit {
 pub const fn proof_memory_gib(gib: u64) -> options::ProofMemoryLimit {
     match options::ProofMemoryLimit::const_from_gib(gib) {
         Some(value) => value,
-        None => panic!("proof_memory! requires a limit in 1 MiB ..= 64 GiB"),
+        None => panic!("proof_memory! requires a limit in 1 MiB ..= 256 GiB"),
     }
 }
 
@@ -70,7 +70,7 @@ pub const fn proof_memory_gib(gib: u64) -> options::ProofMemoryLimit {
 pub const fn tree_memory_mib(mib: u64) -> options::TreeMemoryLimit {
     match options::TreeMemoryLimit::const_from_mib(mib) {
         Some(value) => value,
-        None => panic!("tree_memory! requires a limit in 16 MiB ..= 256 GiB"),
+        None => panic!("tree_memory! requires a limit in 1 MiB ..= 256 GiB"),
     }
 }
 
@@ -78,7 +78,7 @@ pub const fn tree_memory_mib(mib: u64) -> options::TreeMemoryLimit {
 pub const fn tree_memory_gib(gib: u64) -> options::TreeMemoryLimit {
     match options::TreeMemoryLimit::const_from_gib(gib) {
         Some(value) => value,
-        None => panic!("tree_memory! requires a limit in 16 MiB ..= 256 GiB"),
+        None => panic!("tree_memory! requires a limit in 1 MiB ..= 256 GiB"),
     }
 }
 

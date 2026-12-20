@@ -225,8 +225,8 @@ fn all_five_outcome_variants_expose_typed_accessors() {
     let b_knap = m_knap.build().unwrap();
 
     let unknown_opts = options::Options::new()
-        .with_effort(options::Effort::SearchOnly)
-        .with_budget(options::Budget::Work(milp::work_units!(1)));
+        .with_emphasis(options::Emphasis::SearchOnly)
+        .with_limits(options::Limits::work(milp::work_units!(1)));
     let o_unk = b_knap.solve(&unknown_opts).unwrap();
     match o_unk {
         outcome::Outcome::Unknown(ref u) => {
@@ -243,8 +243,8 @@ fn all_five_outcome_variants_expose_typed_accessors() {
     // Feasible via WarmStart + Solution budget(1)
     let ws = outcome::WarmStart::from_assignments(&b_knap, [(*vars.first().unwrap(), 1)]).unwrap();
     let sol_opts = options::Options::new()
-        .with_effort(options::Effort::SearchOnly)
-        .with_budget(options::Budget::Solutions(NonZeroU32::new(1).unwrap()));
+        .with_emphasis(options::Emphasis::SearchOnly)
+        .with_limits(options::Limits::solutions(NonZeroU32::new(1).unwrap()));
     let o_feas = b_knap.solve_with(&sol_opts, &[ws], None, None).unwrap();
     assert!(matches!(
         o_feas,
@@ -273,11 +273,15 @@ fn options_presets_and_checked_validators_reject_invalid_values() {
         Err(options::OptionsError::InvalidTimeLimit(_))
     ));
     assert!(matches!(
-        options::TreeMemoryLimit::from_mib(8),
+        options::ByteLimit::from_bytes(0),
         Err(options::OptionsError::InvalidMemoryLimit { .. })
     ));
     assert!(matches!(
-        options::ProofMemoryLimit::from_bytes(0),
+        options::ByteLimit::from_mib(u64::MAX),
+        Err(options::OptionsError::InvalidMemoryLimit { .. })
+    ));
+    assert!(matches!(
+        options::ByteLimit::from_gib(u64::MAX),
         Err(options::OptionsError::InvalidMemoryLimit { .. })
     ));
     assert!(matches!(
@@ -293,7 +297,7 @@ fn options_presets_and_checked_validators_reject_invalid_values() {
         Err(options::OptionsError::InvalidTolerance { .. })
     ));
 
-    // Exercise Effort variants cleanly on a small model.
+    // Exercise Emphasis variants cleanly on a small model.
     let mut m = model::Model::new();
     let x = m.bin_var().unwrap();
     let y = m.int_var(0..=4).unwrap();
@@ -301,26 +305,31 @@ fn options_presets_and_checked_validators_reject_invalid_values() {
     m.maximize(4 * x + 3 * y).unwrap();
     let built = m.build().unwrap();
 
-    for effort in [
-        options::Effort::Fast,
-        options::Effort::Standard,
-        options::Effort::Thorough,
-        options::Effort::SearchOnly,
-        options::Effort::Minimal,
-        options::Effort::custom(
+    for emphasis in [
+        options::Emphasis::Balanced,
+        options::Emphasis::Feasibility,
+        options::Emphasis::Optimality,
+        options::Emphasis::BestBound,
+        options::Emphasis::Fast,
+        options::Emphasis::Thorough,
+        options::Emphasis::SearchOnly,
+        options::Emphasis::Minimal,
+        options::Emphasis::custom(
             options::Presolve::Off,
             options::Cuts::Aggressive,
             options::Heuristics::Light,
         ),
     ] {
         let opts = options::Options::new()
-            .with_effort(effort)
+            .with_emphasis(emphasis)
             .with_seed(42)
-            .with_tree_memory(milp::tree_memory!(64 MiB))
-            .with_budget(options::Budget::Nodes(NonZeroU64::new(500).unwrap()));
+            .with_limits(
+                options::Limits::nodes(NonZeroU64::new(500).unwrap())
+                    .with_tree_memory(milp::tree_memory!(64 MiB)),
+            );
         let out = built.solve(&opts).unwrap();
         let outcome::Outcome::Optimal(opt) = out else {
-            panic!("expected Optimal with effort {effort:?}, got {out:?}");
+            panic!("expected Optimal with emphasis {emphasis:?}, got {out:?}");
         };
         // Optimal: 2*1 + 3 <= 5 -> x=1, y=3 -> obj = 4*1 + 3*3 = 13.
         assert_eq!(opt.objective(), &exact::Rational::from(13));
@@ -451,4 +460,143 @@ fn build_and_solve_errors_report_typed_variants() {
             actual: 2
         })
     ));
+}
+
+#[test]
+fn composable_limits_override_unsettled_pure_lp_presolve_and_invalid_policy_errors() {
+    // (a) Composable Limits (work + nodes together) stop on whichever cap hits first.
+    let mut m = model::Model::new();
+    let mut clique = Vec::with_capacity(8);
+    for _ in 0..8 {
+        clique.push(m.bin_var().unwrap());
+    }
+    for i in 0..8 {
+        for j in (i + 1)..8 {
+            let u = *clique.get(i).unwrap();
+            let v = *clique.get(j).unwrap();
+            m.constrain((u + v).le(1)).unwrap();
+        }
+    }
+    let expr: model::LinearExpr = clique
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| (v, -10_i64 - i64::try_from(i).unwrap()))
+        .collect();
+    m.minimize(expr).unwrap();
+    let built_clique = m.build().unwrap();
+
+    let combined_opts = options::Options::new()
+        .with_emphasis(options::Emphasis::Minimal)
+        .with_limits(
+            options::Limits::work(milp::work_units!(100_000))
+                .with_nodes(NonZeroU64::new(1).unwrap()),
+        );
+    let combined_out = built_clique.solve(&combined_opts).unwrap();
+    support::assert_outcome_valid("composable_limits", &built_clique, &combined_out);
+    assert!(!combined_out.is_optimal());
+    assert!(combined_out.stats().nodes <= 1);
+
+    // (b) LevelOptions::unsettled = Some(Stop) overrides global DropHold.
+    let mut m_lex = model::Model::new();
+    let y2 = m_lex.bin_var().unwrap();
+    let mut c2 = Vec::with_capacity(8);
+    for _ in 0..8 {
+        c2.push(m_lex.bin_var().unwrap());
+    }
+    for i in 0..8 {
+        for j in (i + 1)..8 {
+            let u = *c2.get(i).unwrap();
+            let v = *c2.get(j).unwrap();
+            m_lex.constrain((u + v).le(1)).unwrap();
+        }
+    }
+    let l0_expr: model::LinearExpr = c2
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| (v, -10_i64 - i64::try_from(i).unwrap()))
+        .collect();
+    let l0 = m_lex.minimize(l0_expr).unwrap();
+    let _l1 = m_lex
+        .add_level(model::Sense::Minimize, y2, model::HoldRule::Exact)
+        .unwrap();
+    let built_lex = m_lex.build().unwrap();
+
+    let override_opts = options::Options::new()
+        .with_emphasis(options::Emphasis::Minimal)
+        .with_unsettled(options::UnsettledPolicy::DropHold)
+        .with_level_override(
+            l0,
+            options::LevelOptions::new()
+                .with_limits(options::Limits::nodes(NonZeroU64::new(1).unwrap()))
+                .with_unsettled(options::UnsettledPolicy::Stop),
+        );
+    let out_override = built_lex.solve(&override_opts).unwrap();
+    support::assert_outcome_valid("override_stop_over_drophold", &built_lex, &out_override);
+    assert!(!out_override.is_optimal());
+    assert_eq!(out_override.levels().len(), 1);
+
+    // (c) Pure LP honors Presolve::Off (via Emphasis::Custom or Emphasis::Minimal).
+    let mut m_lp = model::Model::new();
+    let fixed = m_lp.real_var(2.0..=2.0).unwrap();
+    let x = m_lp.real_var(0.0..=10.0).unwrap();
+    let y = m_lp.real_var(0.0..=10.0).unwrap();
+    let s = m_lp.real_var(0.0..).unwrap();
+    m_lp.constrain((3 * x + 2 * y).le(12)).unwrap();
+    m_lp.constrain((x + 3 * y + fixed).eq(11)).unwrap();
+    m_lp.constrain((x + y + s).eq(15)).unwrap();
+    m_lp.constrain((x + y).le(100)).unwrap();
+    m_lp.maximize(4 * x + 5 * y + fixed).unwrap();
+    let built_lp = m_lp.build().unwrap();
+    assert!(built_lp.is_pure_lp());
+
+    let lp_auto = built_lp
+        .solve(&options::Options::new().with_emphasis(options::Emphasis::Balanced))
+        .unwrap();
+    let lp_off = built_lp
+        .solve(
+            &options::Options::new().with_emphasis(options::Emphasis::custom(
+                options::Presolve::Off,
+                options::Cuts::Standard,
+                options::Heuristics::Standard,
+            )),
+        )
+        .unwrap();
+    assert_eq!(lp_auto.objective(), Some(&exact::Rational::from(23)));
+    assert_eq!(lp_off.objective(), Some(&exact::Rational::from(23)));
+    assert_eq!(lp_auto.stats().nodes, 0);
+    assert_eq!(lp_off.stats().nodes, 0);
+    assert!(lp_off.stats().simplex_pivots >= lp_auto.stats().simplex_pivots);
+
+    // (e) Overflowing/below-engine-minimum limits fail loudly instead of turning into None.
+    let too_small_tree = options::ByteLimit::from_mib(8).unwrap();
+    let invalid_tree_opts = options::Options::new()
+        .with_limits(options::Limits::new().with_tree_memory(too_small_tree));
+    assert!(matches!(
+        built_clique.solve(&invalid_tree_opts),
+        Err(outcome::SolveError::InvalidOptions { .. })
+    ));
+}
+
+#[cfg(feature = "mps")]
+#[test]
+fn loaded_mps_trivial_infeasible_returns_infeasible_directly() {
+    let empty_int_mps = "\
+NAME          EMPTYINTDIRECT
+ROWS
+ N  OBJ
+COLUMNS
+    INTORG    'MARKER'                 'INTORG'
+    K         OBJ       1
+    INTEND    'MARKER'                 'INTEND'
+BOUNDS
+ LO BND       K         1.25
+ UP BND       K         1.75
+ENDATA
+";
+    let loaded = milp::mps::load_str(empty_int_mps).unwrap();
+    assert!(loaded.model().is_none());
+    let out = loaded.solve(&options::Options::default()).unwrap();
+    assert!(out.is_infeasible());
+    assert_eq!(out.stats().nodes, 0);
+    assert_eq!(out.stats().lp_solves, 0);
 }

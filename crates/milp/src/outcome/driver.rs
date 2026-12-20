@@ -1,12 +1,10 @@
 //! Internal execution driver coordinating policies, time-limit watchdog, lazy adapters, warm
 //! starts, and outcome translation.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
-use milp_core::clock;
+use milp_core::{clock, util};
 use milp_exact::number;
 use milp_mip::search as mip_search;
 use milp_mip::search::SolveDriver as _;
@@ -27,35 +25,32 @@ pub(crate) fn solve(
         }
     }
 
-    let derived =
-        options::derive_policies(opts, None).map_err(|e| outcome::SolveError::InvalidOptions {
-            detail: e.to_string(),
-        })?;
-    let execution = opts.parallelism.to_execution();
+    if let Some(cert) = opts.certification {
+        validate_certification_model(built)?;
+        return dispatch(built, opts, Some(cert), warm_starts, cancel, observer);
+    }
 
-    run_solve(
-        SolveInput {
-            built,
-            mip_policy: &derived.mip,
-            level_policies: derived.level_policies,
-            execution,
-            warm_starts,
-            time_limit: opts.time_limit,
-            cancel_param: cancel,
-            cancel_opt: opts.cancel.as_ref(),
-            cert_cap_bytes: None,
-            pure_lp: pure_lp::PureLpRoute::for_model(built, opts),
-        },
-        observer,
-    )
+    dispatch(built, opts, None, warm_starts, cancel, observer)
 }
 
 pub(crate) fn solve_certified(
     built: &model::BuiltModel,
-    opts: &options::CertifiedOptions,
+    opts: &options::Options,
     cancel: Option<&exec::CancelToken>,
     observer: Option<&mut dyn outcome::Observer>,
 ) -> Result<outcome::Outcome, outcome::SolveError> {
+    for &lvl in opts.level_overrides.keys() {
+        if lvl.index() >= built.num_levels() {
+            return Err(outcome::SolveError::UnknownLevel(lvl));
+        }
+    }
+    validate_certification_model(built)?;
+
+    let cert = opts.certification.unwrap_or_default();
+    dispatch(built, opts, Some(cert), &[], cancel, observer)
+}
+
+fn validate_certification_model(built: &model::BuiltModel) -> Result<(), outcome::SolveError> {
     if !built.lazy_callbacks().is_empty() {
         return Err(outcome::SolveError::UnsupportedForCertification {
             reason: "certified solving does not support dynamic lazy callbacks",
@@ -69,26 +64,40 @@ pub(crate) fn solve_certified(
         });
     }
 
-    let derived =
-        options::derive_policies(&options::Options::default(), Some(opts)).map_err(|e| {
-            outcome::SolveError::InvalidOptions {
-                detail: e.to_string(),
-            }
-        })?;
-    let execution = opts.parallelism.to_execution();
+    Ok(())
+}
+
+fn dispatch(
+    built: &model::BuiltModel,
+    opts: &options::Options,
+    cert: Option<options::Certification>,
+    warm_starts: &[outcome::WarmStart],
+    cancel: Option<&exec::CancelToken>,
+    observer: Option<&mut dyn outcome::Observer>,
+) -> Result<outcome::Outcome, outcome::SolveError> {
+    let derived = options::derive_policies(opts, cert.as_ref()).map_err(|e| {
+        outcome::SolveError::InvalidOptions {
+            detail: e.to_string(),
+        }
+    })?;
+    let pure_lp = if cert.is_some() {
+        None
+    } else {
+        pure_lp::PureLpRoute::for_model(built, opts)
+    };
 
     run_solve(
         SolveInput {
             built,
             mip_policy: &derived.mip,
             level_policies: derived.level_policies,
-            execution,
-            warm_starts: &[],
-            time_limit: opts.time_limit,
+            execution: &opts.execution,
+            warm_starts,
+            time_limit: opts.limits.time,
             cancel_param: cancel,
             cancel_opt: opts.cancel.as_ref(),
-            cert_cap_bytes: Some(opts.proof_memory.as_bytes()),
-            pure_lp: None,
+            cert_cap_bytes: cert.map(|c| c.proof_memory.as_bytes()),
+            pure_lp,
         },
         observer,
     )
@@ -101,7 +110,7 @@ struct SolveInput<'a> {
         milp_core::problem::objective::LevelId,
         milp_mip::policy::MipPolicy,
     )>,
-    execution: exec::Execution,
+    execution: &'a exec::Execution,
     warm_starts: &'a [outcome::WarmStart],
     time_limit: Option<options::TimeLimit>,
     cancel_param: Option<&'a exec::CancelToken>,
@@ -150,18 +159,27 @@ fn run_solve(
         scaled_starts.push(start);
     }
 
-    let internal_cancel = exec::CancelToken::new();
-    // Propagate pre-cancelled caller tokens synchronously before spawning WatchdogGuard
-    // so the solver never executes pre-LP heuristics or LP work before the background poll wakes.
-    if input
-        .cancel_param
-        .is_some_and(exec::CancelToken::is_cancelled)
-        || input
-            .cancel_opt
-            .is_some_and(exec::CancelToken::is_cancelled)
-    {
-        internal_cancel.cancel();
+    let mut external_tokens = Vec::with_capacity(2);
+    if let Some(tok) = input.cancel_param {
+        external_tokens.push(tok.as_core().clone());
     }
+    if let Some(tok) = input.cancel_opt {
+        external_tokens.push(tok.as_core().clone());
+    }
+    let deadline = input
+        .time_limit
+        .and_then(|limit| Instant::now().checked_add(limit.as_duration()));
+    let watchdog = util::TimeoutWatchdog::spawn(
+        input.time_limit.map(options::TimeLimit::as_duration),
+        &external_tokens,
+    )
+    .map_err(|err| {
+        outcome::SolveError::Execution(exec::ExecError::SpawnFailed {
+            index: 0,
+            reason: err.to_string(),
+        })
+    })?;
+    let internal_cancel = watchdog.token().clone();
     let fault = Arc::new(Mutex::new(None::<String>));
 
     let problem_owned = if input.built.lazy_callbacks().is_empty() {
@@ -172,7 +190,7 @@ fn run_solve(
             input.built.lazy_callbacks(),
             rescale_arc,
             &fault,
-            internal_cancel.as_core().clone(),
+            internal_cancel.clone(),
         );
         let with_fam = (**prob_arc).clone().with_families(families).map_err(|_| {
             outcome::SolveError::InvalidOptions {
@@ -183,33 +201,22 @@ fn run_solve(
     };
     let prob_ref = problem_owned.as_ref().unwrap_or(prob_arc.as_ref());
 
-    let needs_watchdog =
-        input.time_limit.is_some() || input.cancel_param.is_some() || input.cancel_opt.is_some();
-    let timeout_flag = Arc::new(AtomicBool::new(false));
-    let _watchdog = if needs_watchdog {
-        Some(WatchdogGuard::spawn(
-            internal_cancel.as_core().clone(),
-            Arc::clone(&timeout_flag),
-            input.time_limit.map(options::TimeLimit::as_duration),
-            input.cancel_param.cloned(),
-            input.cancel_opt.cloned(),
-        ))
-    } else {
-        None
-    };
-
     if let Some(route) = input.pure_lp {
+        let lp_cancel = exec::CancelToken::from_core(internal_cancel);
         return pure_lp::solve(
             input.built,
             route,
-            &internal_cancel,
-            || timeout_flag.load(Ordering::Acquire),
+            &lp_cancel,
+            || {
+                !external_tokens.iter().any(clock::CancelToken::is_cancelled)
+                    && deadline.is_some_and(|dl| Instant::now() >= dl)
+            },
             observer,
         );
     }
 
     let req = mip_search::SearchRequest::new(prob_ref, input.mip_policy, input.execution.to_core())
-        .with_cancel(Some(internal_cancel.as_core()))
+        .with_cancel(Some(&internal_cancel))
         .with_initial_starts(&scaled_starts)
         .with_level_overrides(input.level_policies);
 
@@ -232,7 +239,8 @@ fn run_solve(
         return Err(outcome::SolveError::InvalidLazyCut { reason });
     }
 
-    let timeout_state = if timeout_flag.load(Ordering::Acquire) {
+    let external_cancelled = external_tokens.iter().any(clock::CancelToken::is_cancelled);
+    let timeout_state = if !external_cancelled && deadline.is_some_and(|dl| Instant::now() >= dl) {
         translate::TimeoutState::Fired
     } else {
         translate::TimeoutState::NotFired
@@ -258,87 +266,6 @@ impl mip_search::SearchObserver for ObserverBridge<'_, '_> {
             && let Some(public_ev) = translate::translate_event(event, self.rescale, self.senses)
         {
             obs.on_event(&public_ev);
-        }
-    }
-}
-
-struct WatchdogGuard {
-    done: Arc<(Mutex<bool>, Condvar)>,
-    handle: Option<thread::JoinHandle<()>>,
-}
-
-impl WatchdogGuard {
-    fn spawn(
-        target: clock::CancelToken,
-        timeout_fired: Arc<AtomicBool>,
-        time_limit: Option<Duration>,
-        cancel_a: Option<exec::CancelToken>,
-        cancel_b: Option<exec::CancelToken>,
-    ) -> Self {
-        let done = Arc::new((Mutex::new(false), Condvar::new()));
-        let done_bg = Arc::clone(&done);
-        let handle = thread::Builder::new()
-            .name(String::from("milp-watchdog"))
-            .spawn(move || {
-                let deadline = time_limit.map(|d| Instant::now() + d);
-                let has_external = cancel_a.is_some() || cancel_b.is_some();
-                let (lock, cvar) = &*done_bg;
-                let Ok(mut guard) = lock.lock() else {
-                    return;
-                };
-                while !*guard {
-                    if cancel_a
-                        .as_ref()
-                        .is_some_and(exec::CancelToken::is_cancelled)
-                        || cancel_b
-                            .as_ref()
-                            .is_some_and(exec::CancelToken::is_cancelled)
-                    {
-                        target.cancel();
-                        break;
-                    }
-                    if let Some(dl) = deadline {
-                        let now = Instant::now();
-                        if now >= dl {
-                            timeout_fired.store(true, Ordering::Release);
-                            target.cancel();
-                            break;
-                        }
-                        let rem = dl.saturating_duration_since(now);
-                        let step = if has_external {
-                            rem.min(Duration::from_millis(5))
-                        } else {
-                            rem
-                        };
-                        let Ok((next_guard, _)) = cvar.wait_timeout(guard, step) else {
-                            break;
-                        };
-                        guard = next_guard;
-                    } else {
-                        let Ok((next_guard, _)) =
-                            cvar.wait_timeout(guard, Duration::from_millis(5))
-                        else {
-                            break;
-                        };
-                        guard = next_guard;
-                    }
-                }
-            })
-            .ok();
-
-        Self { done, handle }
-    }
-}
-
-impl Drop for WatchdogGuard {
-    fn drop(&mut self) {
-        let (lock, cvar) = &*self.done;
-        if let Ok(mut guard) = lock.lock() {
-            *guard = true;
-            cvar.notify_all();
-        }
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
         }
     }
 }

@@ -41,7 +41,7 @@ fn certified_rejects_lazy_callbacks_and_non_identity_scaled_models() {
         .unwrap();
     m_lazy.minimize(x).unwrap();
     let built_lazy = m_lazy.build().unwrap();
-    let res_lazy = built_lazy.solve_certified(&options::CertifiedOptions::new());
+    let res_lazy = built_lazy.solve_certified(&options::Options::new());
     assert!(matches!(
         res_lazy,
         Err(outcome::SolveError::UnsupportedForCertification { .. })
@@ -54,7 +54,7 @@ fn certified_rejects_lazy_callbacks_and_non_identity_scaled_models() {
     m_scaled.constrain((half * xr).le(1)).unwrap();
     m_scaled.maximize(xr).unwrap();
     let built_scaled = m_scaled.build().unwrap();
-    let res_scaled = built_scaled.solve_certified(&options::CertifiedOptions::new());
+    let res_scaled = built_scaled.solve_certified(&options::Options::new());
     assert!(matches!(
         res_scaled,
         Err(outcome::SolveError::UnsupportedForCertification { .. })
@@ -71,9 +71,7 @@ fn certified_without_vipr_feature_reports_feature_disabled() {
     m.minimize(2 * x + 3 * y).unwrap();
     let built = m.build().unwrap();
 
-    let out = built
-        .solve_certified(&options::CertifiedOptions::new())
-        .unwrap();
+    let out = built.solve_certified(&options::Options::new()).unwrap();
     assert!(out.is_optimal());
     check::check_outcome(&built, &out).unwrap();
     let cert = out.certificate().expect("certificate present");
@@ -96,9 +94,7 @@ fn certified_single_and_multi_level_emit_and_verify_vipr_and_reject_tamper() {
     let l0 = m.minimize(3 * x + 2 * y).unwrap();
     let built = m.build().unwrap();
 
-    let out = built
-        .solve_certified(&options::CertifiedOptions::new())
-        .unwrap();
+    let out = built.solve_certified(&options::Options::new()).unwrap();
     assert!(out.is_optimal());
     check::check_outcome(&built, &out).unwrap();
 
@@ -146,9 +142,7 @@ fn certified_single_and_multi_level_emit_and_verify_vipr_and_reject_tamper() {
         .unwrap();
     inf_m.minimize(a + b).unwrap();
     let built_inf = inf_m.build().unwrap();
-    let out_inf = built_inf
-        .solve_certified(&options::CertifiedOptions::new())
-        .unwrap();
+    let out_inf = built_inf.solve_certified(&options::Options::new()).unwrap();
     assert!(out_inf.is_infeasible());
     out_inf.certificate().unwrap().verify().unwrap();
 
@@ -164,9 +158,7 @@ fn certified_single_and_multi_level_emit_and_verify_vipr_and_reject_tamper() {
         .add_level(model::Sense::Minimize, 2 * p + q, model::HoldRule::Exact)
         .unwrap();
     let built_lex = lex_m.build().unwrap();
-    let out_lex = built_lex
-        .solve_certified(&options::CertifiedOptions::new())
-        .unwrap();
+    let out_lex = built_lex.solve_certified(&options::Options::new()).unwrap();
     assert!(out_lex.is_optimal());
     check::check_outcome(&built_lex, &out_lex).unwrap();
 
@@ -219,8 +211,8 @@ fn certified_parallel_stitching_and_memory_budget_cap_behave_honestly() {
     m.minimize(cost).unwrap();
     let built = m.build().unwrap();
 
-    let par_opts = options::CertifiedOptions::new()
-        .with_parallelism(options::Parallelism::workers(
+    let par_opts = options::Options::new()
+        .with_execution(exec::Execution::Dedicated(
             exec::WorkerCount::new(2).unwrap(),
         ))
         .with_seed(7);
@@ -230,7 +222,9 @@ fn certified_parallel_stitching_and_memory_budget_cap_behave_honestly() {
     out.certificate().unwrap().verify().unwrap();
 
     // 2. Verify ProofMemoryLimit boundary cleanly handles BudgetCapped / Certified without crash
-    let cap_opts = options::CertifiedOptions::new().with_proof_memory(milp::proof_memory!(1 MiB));
+    let cap_opts = options::Options::new().with_certification(
+        options::Certification::new().with_proof_memory(milp::proof_memory!(1 MiB)),
+    );
     let cap_out = built.solve_certified(&cap_opts).unwrap();
     assert!(cap_out.is_optimal());
     let cap_cert = cap_out.certificate().unwrap();

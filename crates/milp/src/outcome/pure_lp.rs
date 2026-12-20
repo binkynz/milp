@@ -13,33 +13,38 @@ use crate::{exact, exec, lp, model, options, outcome};
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PureLpRoute {
     work_limit: Option<options::WorkUnits>,
+    presolve: lp::LpPresolve,
     seed: u64,
 }
 
 impl PureLpRoute {
-    /// Returns the route for `built` when it is a pure LP, keeping the tighter of the global and
-    /// level-0 work budgets (node and solution budgets do not bind an LP).
+    /// Returns the route for `built` when it is a pure LP (called only for uncertified solves),
+    /// keeping the tighter of the global and level-0 work limits (node and solution limits do not
+    /// bind an LP) and honoring `Presolve::Off` when requested.
     pub(crate) fn for_model(built: &model::BuiltModel, opts: &options::Options) -> Option<Self> {
         if !built.is_pure_lp() {
             return None;
         }
-        let work = |budget: options::Budget| match budget {
-            options::Budget::Work(units) => Some(units),
-            options::Budget::Unlimited
-            | options::Budget::Nodes(_)
-            | options::Budget::Solutions(_) => None,
-        };
-        let level = opts
-            .level_overrides
-            .get(&model::LevelId::from_slot(0))
-            .and_then(|lvl| lvl.budget)
-            .and_then(work);
-        let work_limit = match (work(opts.budget), level) {
+        let lvl0 = opts.level_overrides.get(&model::LevelId::from_slot(0));
+        let level_work = lvl0
+            .and_then(|lvl| lvl.limits.as_ref())
+            .and_then(|l| l.work);
+        let work_limit = match (opts.limits.work, level_work) {
             (Some(a), Some(b)) => Some(if b.get() < a.get() { b } else { a }),
             (a, b) => a.or(b),
         };
+        let emphasis = lvl0.and_then(|lvl| lvl.emphasis).unwrap_or(opts.emphasis);
+        let presolve = match emphasis {
+            options::Emphasis::Minimal
+            | options::Emphasis::Custom {
+                presolve: options::Presolve::Off,
+                ..
+            } => lp::LpPresolve::Off,
+            _ => lp::LpPresolve::Auto,
+        };
         Some(Self {
             work_limit,
+            presolve,
             seed: opts.seed.get(),
         })
     }
@@ -59,7 +64,7 @@ pub(crate) fn solve(
     };
     let mut solver = lp::LpSolver::from_built(built).map_err(lp_err)?;
     let mut lp_opts = lp::LpOptions::new()
-        .with_presolve(lp::LpPresolve::Auto)
+        .with_presolve(route.presolve)
         .with_cancel(cancel.clone());
     lp_opts.work_limit = route.work_limit;
     lp_opts.seed = route.seed;

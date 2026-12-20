@@ -1,5 +1,7 @@
 //! Thin `milp` facade adapter over [`milp_testkit::oracle`].
 
+use std::str::FromStr as _;
+
 use num_bigint::BigInt;
 use num_rational::BigRational;
 use num_traits::Zero as _;
@@ -349,7 +351,10 @@ fn complete_continuous(
                     let Some(r) = sol.primal(lv) else {
                         return core_oracle::ContinuousResult::Incomplete;
                     };
-                    full.push(r.to_big());
+                    let Ok(br) = rational_to_big(r) else {
+                        return core_oracle::ContinuousResult::Incomplete;
+                    };
+                    full.push(br);
                 }
             }
             core_oracle::ContinuousResult::Optimal(full)
@@ -357,6 +362,11 @@ fn complete_continuous(
         lp::Status::Infeasible => core_oracle::ContinuousResult::Infeasible,
         _ => core_oracle::ContinuousResult::Incomplete,
     }
+}
+
+fn rational_to_big(value: &exact::Rational) -> Result<BigRational, String> {
+    BigRational::from_str(&value.to_string())
+        .map_err(|e| format!("failed to parse exact rational `{value}`: {e}"))
 }
 
 /// Independently verifies an optimal [`lp::LpSolution`] via [`core_oracle::verify_lp_optimal_exact`].
@@ -369,21 +379,18 @@ pub fn verify_lp_optimal(
     row_handles: &[lp::Row],
     sol: &lp::LpSolution,
 ) -> Result<(), String> {
-    let obj = sol
-        .objective()
-        .ok_or("optimal LP missing objective")?
-        .to_big();
-    let safe = sol
-        .safe_dual_bound()
-        .ok_or("optimal LP missing safe dual bound")?
-        .to_big();
+    let obj = rational_to_big(sol.objective().ok_or("optimal LP missing objective")?)?;
+    let safe = rational_to_big(
+        sol.safe_dual_bound()
+            .ok_or("optimal LP missing safe dual bound")?,
+    )?;
 
     let mut primals = Vec::with_capacity(vars.len());
     for &v in vars {
         let val = sol
             .primal(v)
             .ok_or_else(|| format!("missing primal for var {}", v.index()))?;
-        primals.push(val.to_big());
+        primals.push(rational_to_big(val)?);
     }
 
     let duals_populated = row_handles
@@ -398,7 +405,7 @@ pub fn verify_lp_optimal(
         let mut complete = true;
         for &rh in row_handles {
             if let Some(dv) = sol.dual(rh) {
-                out.push(dv.to_big());
+                out.push(rational_to_big(dv)?);
             } else {
                 complete = false;
                 break;
@@ -409,11 +416,15 @@ pub fn verify_lp_optimal(
         None
     };
 
-    let rc_vec: Option<Vec<Option<BigRational>>> = dual_vec.as_ref().map(|_| {
-        vars.iter()
-            .map(|&v| sol.reduced_cost(v).map(|r| r.to_big()))
-            .collect()
-    });
+    let rc_vec: Option<Vec<Option<BigRational>>> = if dual_vec.is_some() {
+        let mut out = Vec::with_capacity(vars.len());
+        for &v in vars {
+            out.push(sol.reduced_cost(v).map(rational_to_big).transpose()?);
+        }
+        Some(out)
+    } else {
+        None
+    };
 
     core_oracle::verify_lp_optimal_exact(&core_oracle::OptimalLpWitness {
         sense: map_sense(sense),
@@ -436,13 +447,13 @@ pub fn verify_lp_infeasible(
     sol: &lp::LpSolution,
 ) -> Result<(), String> {
     let farkas = sol.farkas().ok_or("infeasible LP missing FarkasProof")?;
-    let claimed_margin = farkas.margin().to_big();
+    let claimed_margin = rational_to_big(farkas.margin())?;
     let mut multipliers = vec![BigRational::zero(); row_handles.len()];
     for &(rh, ref mult) in farkas.multipliers() {
         let slot = multipliers
             .get_mut(rh.index())
             .ok_or_else(|| format!("Farkas row {} out of range", rh.index()))?;
-        *slot += mult.to_big();
+        *slot += rational_to_big(mult)?;
     }
     core_oracle::verify_lp_infeasible_exact(bounds, rows, &claimed_margin, &multipliers)
 }

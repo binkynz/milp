@@ -39,7 +39,7 @@ pub enum UncertifiedReason {
     NotRequested,
     /// Level stopped before establishing an optimality or infeasibility proof.
     NotProven,
-    /// Emitted proof bytes exceeded the configured [`crate::options::ProofMemoryLimit`].
+    /// Emitted proof bytes exceeded the configured [`crate::options::ByteLimit`].
     BudgetCapped,
     /// Model registers lazy callbacks which are not expressible in standalone static VIPR.
     LazyFamilies,
@@ -56,7 +56,7 @@ impl fmt::Display for UncertifiedReason {
             Self::NotProven => {
                 "level did not conclude with a complete optimality or infeasibility proof"
             }
-            Self::BudgetCapped => "proof size exceeded configured ProofMemoryLimit",
+            Self::BudgetCapped => "proof size exceeded configured proof memory limit",
             Self::LazyFamilies => {
                 "models with lazy callbacks cannot emit standalone static VIPR proofs"
             }

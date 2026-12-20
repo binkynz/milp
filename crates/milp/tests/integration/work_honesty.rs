@@ -1,5 +1,5 @@
 //! Work accounting honesty tests verifying `1 WorkUnit == 1,024 sub-ticks`, `DummyClockGuard`
-//! zero-leak isolation, consistent MILP/LP work scaling, and honest `Budget::Work` bounding.
+//! zero-leak isolation, consistent MILP/LP work scaling, and honest `Limits::work` bounding.
 
 use milp::{check, lp, model, options};
 use milp_core::clock;
@@ -72,7 +72,7 @@ fn milp_and_lp_share_consistent_work_unit_scale() {
 
     let built = m.build().unwrap();
     let tiny_out = built
-        .solve(&options::Options::new().with_budget(options::Budget::Work(milp::work_units!(1))))
+        .solve(&options::Options::new().with_limits(options::Limits::work(milp::work_units!(1))))
         .unwrap();
     assert!(
         tiny_out.stats().work_units <= 50_000,
@@ -82,7 +82,7 @@ fn milp_and_lp_share_consistent_work_unit_scale() {
 
     let full_out = built
         .solve(
-            &options::Options::new().with_budget(options::Budget::Work(milp::work_units!(500_000))),
+            &options::Options::new().with_limits(options::Limits::work(milp::work_units!(500_000))),
         )
         .unwrap();
     assert!(full_out.is_optimal());
@@ -167,8 +167,8 @@ fn work_budget_monotonicity_and_zero_leak_on_verification_helpers() {
         let out = built
             .solve(
                 &options::Options::new()
-                    .with_effort(options::Effort::SearchOnly)
-                    .with_budget(options::Budget::Work(options::WorkUnits::new(cap).unwrap())),
+                    .with_emphasis(options::Emphasis::SearchOnly)
+                    .with_limits(options::Limits::work(options::WorkUnits::new(cap).unwrap())),
             )
             .unwrap();
         support::assert_outcome_valid(&format!("wu_cap_{cap}"), &built, &out);

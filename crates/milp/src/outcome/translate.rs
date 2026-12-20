@@ -15,6 +15,25 @@ pub(crate) enum TimeoutState {
     Fired,
 }
 
+#[cfg(feature = "mps")]
+pub(crate) fn trivial_infeasible(level: model::LevelId) -> outcome::Outcome {
+    outcome::Outcome::Infeasible(outcome::Infeasible {
+        level: Some(level),
+        ray: None,
+        levels: vec![outcome::LevelOutcome {
+            level,
+            status: outcome::LevelStatus::Infeasible,
+            objective: None,
+            dual_bound: None,
+            hold: outcome::LevelHold::None,
+            nodes: 0,
+            work_units: 0,
+        }],
+        stats: outcome::Stats::default(),
+        certificate: None,
+    })
+}
+
 pub(crate) fn map_search_error(err: mip_search::SearchError) -> outcome::SolveError {
     match err {
         mip_search::SearchError::InvalidPolicy { error } => outcome::SolveError::InvalidOptions {

@@ -54,25 +54,25 @@ fn curated_seeds_match_brute_force_oracle_across_efforts_and_parallel_workers() 
     let regimes = [
         (
             "minimal",
-            options::Options::new().with_effort(options::Effort::Minimal),
+            options::Options::new().with_emphasis(options::Emphasis::Minimal),
         ),
         (
             "standard",
-            options::Options::new().with_effort(options::Effort::Standard),
+            options::Options::new().with_emphasis(options::Emphasis::Balanced),
         ),
         (
             "thorough",
-            options::Options::new().with_effort(options::Effort::Thorough),
+            options::Options::new().with_emphasis(options::Emphasis::Thorough),
         ),
         (
             "search_only",
-            options::Options::new().with_effort(options::Effort::SearchOnly),
+            options::Options::new().with_emphasis(options::Emphasis::SearchOnly),
         ),
         (
             "workers_4",
             options::Options::new()
-                .with_effort(options::Effort::Thorough)
-                .with_parallelism(options::Parallelism::workers(
+                .with_emphasis(options::Emphasis::Thorough)
+                .with_execution(exec::Execution::Dedicated(
                     exec::WorkerCount::new(4).unwrap(),
                 )),
         ),
@@ -155,13 +155,13 @@ fn indicators_cardinalities_and_multi_level_holds_match_brute_force_oracle() {
         ties: Vec::new(),
     };
 
-    for effort in [
-        options::Effort::Minimal,
-        options::Effort::Standard,
-        options::Effort::Thorough,
+    for emphasis in [
+        options::Emphasis::Minimal,
+        options::Emphasis::Balanced,
+        options::Emphasis::Thorough,
     ] {
-        let opts = options::Options::new().with_effort(effort);
-        check_against_oracle(&format!("ind_lex_{effort:?}"), &ind_lex, &opts, 2_048);
+        let opts = options::Options::new().with_emphasis(emphasis);
+        check_against_oracle(&format!("ind_lex_{emphasis:?}"), &ind_lex, &opts, 2_048);
     }
 }
 
@@ -190,13 +190,13 @@ fn random_small_milps_and_mixed_models_match_oracle() {
             continue;
         }
 
-        let effort = match case % 3 {
-            0 => options::Effort::Minimal,
-            1 => options::Effort::Standard,
-            _ => options::Effort::Thorough,
+        let emphasis = match case % 3 {
+            0 => options::Emphasis::Minimal,
+            1 => options::Emphasis::Balanced,
+            _ => options::Emphasis::Thorough,
         };
         let opts = options::Options::new()
-            .with_effort(effort)
+            .with_emphasis(emphasis)
             .with_seed(rng.next_u64());
 
         check_against_oracle(&format!("rand_small_{case}"), &spec, &opts, 1_024);

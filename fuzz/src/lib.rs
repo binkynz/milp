@@ -18,9 +18,8 @@ pub use milp_testkit::SplitMix64;
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Converts a [`BigRational`] into [`exact::Rational`].
-#[must_use]
-pub fn to_facade_rational(value: &BigRational) -> exact::Rational {
-    exact::Rational::from_big(value.clone())
+pub fn to_facade_rational(value: &BigRational) -> Result<exact::Rational, exact::NumericError> {
+    Ok(exact::Rational::from_big(value.clone()))
 }
 
 /// Returns a unique temporary file path in `std::env::temp_dir()`.

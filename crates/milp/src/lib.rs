@@ -15,7 +15,7 @@
 //! |---|---|
 //! | [`model`] | Mutable [`Model`](model::Model) DSL (`int_var`, `bin_var`, `real_var`, `+`/`-`/`*` operators, `constrain`, `indicator`, `cardinality`, `minimize`/`maximize`/`add_level`), [`constraint!`], and immutable [`BuiltModel`](model::BuiltModel) |
 //! | [`outcome`] | Strongly typed [`Outcome`](outcome::Outcome) (`Optimal`, `Feasible`, `Infeasible`, `Unbounded`, `Unknown`), exact [`Solution`](outcome::Solution), [`Ray`](outcome::Ray), [`WarmStart`](outcome::WarmStart), [`Observer`](outcome::Observer), and [`Stats`](outcome::Stats) |
-//! | [`options`] | User-intent [`Options`](options::Options), [`Budget`](options::Budget), [`Effort`](options::Effort), [`Parallelism`](options::Parallelism), [`Seed`](options::Seed), [`LevelOptions`](options::LevelOptions), [`UnsettledPolicy`](options::UnsettledPolicy), [`CertifiedOptions`](options::CertifiedOptions), and compile-time macros |
+//! | [`options`] | User-intent [`Options`](options::Options), [`Limits`](options::Limits), [`Emphasis`](options::Emphasis), [`ByteLimit`](options::ByteLimit), [`Seed`](options::Seed), [`LevelOptions`](options::LevelOptions), [`UnsettledPolicy`](options::UnsettledPolicy), [`Certification`](options::Certification), and compile-time macros |
 //! | [`lp`] | Incremental warm-started exact LP [`LpSolver`](lp::LpSolver) and [`LpModel`](lp::LpModel) over dual simplex + exact scaling |
 //! | [`exact`] | Exact [`Rational`](exact::Rational), [`Decimal`](exact::Decimal), [`Scalar`](exact::Scalar), and rational row scaling |
 //! | [`exec`] | Caller-owned bounded [`ThreadPool`](exec::ThreadPool), [`Execution`](exec::Execution), and [`CancelToken`](exec::CancelToken) |
@@ -181,7 +181,7 @@ macro_rules! time_limit {
     };
 }
 
-/// Validates a branch-and-bound [`options::TreeMemoryLimit`] literal at compile time
+/// Validates a branch-and-bound [`options::ByteLimit`] literal at compile time
 /// (`64 MiB`, `2 GiB`).
 #[macro_export]
 macro_rules! tree_memory {
@@ -193,7 +193,7 @@ macro_rules! tree_memory {
     };
 }
 
-/// Validates a proof buffer [`options::ProofMemoryLimit`] literal at compile time
+/// Validates a proof buffer [`options::ByteLimit`] literal at compile time
 /// (`32 MiB`, `1 GiB`).
 #[macro_export]
 macro_rules! proof_memory {

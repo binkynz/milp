@@ -292,6 +292,10 @@ impl CancelToken {
     pub(crate) const fn as_core(&self) -> &clock::CancelToken {
         &self.inner
     }
+
+    pub(crate) const fn from_core(inner: clock::CancelToken) -> Self {
+        Self { inner }
+    }
 }
 
 impl fmt::Debug for CancelToken {

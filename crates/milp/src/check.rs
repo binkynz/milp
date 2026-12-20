@@ -372,9 +372,16 @@ pub fn check_mps(loaded: &mps::LoadedMps, out: &outcome::Outcome) -> Result<(), 
     if let Some(built) = loaded.model() {
         check_outcome(built, out)?;
     }
-    if let (Some(raw_mdl), Some(sol), Some(claimed_obj)) =
-        (loaded.raw_model(), out.solution(), out.objective())
-    {
+    if let (Some(sol), Some(claimed_obj)) = (out.solution(), out.objective()) {
+        let raw_mdl = match loaded.raw_model() {
+            Ok(raw_mdl) => raw_mdl,
+            Err(mps::RawModelError::UnsupportedSection) => return Ok(()),
+            Err(mps::RawModelError::Lowering(e)) => {
+                return Err(Violation::InvalidInput {
+                    detail: e.to_string(),
+                });
+            }
+        };
         let raw_pt: Vec<number::Rational> = sol
             .values()
             .iter()

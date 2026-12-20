@@ -5,6 +5,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::str::FromStr as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use num_bigint::BigInt;
@@ -22,12 +23,13 @@ static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Converts a facade [`exact::Rational`] to [`BigRational`].
 pub fn to_big_rational(value: &exact::Rational) -> BigRational {
-    value.to_big()
+    BigRational::from_str(&value.to_string()).expect("exact rational Display parses as BigRational")
 }
 
 /// Converts a [`BigRational`] into a facade [`exact::Rational`].
 pub fn to_facade_rational(value: &BigRational) -> exact::Rational {
-    exact::Rational::from_big(value.clone())
+    exact::Rational::from_str(&value.to_string())
+        .expect("BigRational Display parses as exact rational")
 }
 
 /// Parses an integer or `num/den` ratio string into `BigRational`.

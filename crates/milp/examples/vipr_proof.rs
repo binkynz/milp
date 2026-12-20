@@ -17,8 +17,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     m.minimize(2 * x + 3 * y)?;
 
     let built = m.build()?;
-    let cert_opts =
-        options::CertifiedOptions::new().with_proof_memory(options::proof_memory!(4 MiB));
+    let cert_opts = options::Options::new().with_certification(
+        options::Certification::new().with_proof_memory(options::proof_memory!(4 MiB)),
+    );
     let out = built.solve_certified(&cert_opts)?;
 
     let outcome::Outcome::Optimal(opt) = out else {

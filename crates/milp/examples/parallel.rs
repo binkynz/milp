@@ -24,7 +24,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let built = build_knapsack()?;
 
     let seq_opts = options::Options::new()
-        .with_parallelism(options::Parallelism::Sequential)
+        .with_execution(exec::Execution::Inline)
         .with_seed(options::Seed::new(7));
     let seq_out = built.solve(&seq_opts)?;
     check::check_outcome(&built, &seq_out)?;
@@ -32,7 +32,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let workers = exec::WorkerCount::new(2)?;
     let pool = exec::ThreadPool::new(workers)?;
     let par_opts = options::Options::new()
-        .with_parallelism(options::Parallelism::pool(pool, workers))
+        .with_execution(exec::Execution::Pool { pool, workers })
         .with_seed(options::Seed::new(7));
 
     let par_out_1 = built.solve(&par_opts)?;

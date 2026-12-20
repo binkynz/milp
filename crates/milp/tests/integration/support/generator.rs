@@ -15,7 +15,7 @@ use thiserror::Error;
 use milp::certificate;
 #[cfg(feature = "mps")]
 use milp::mps;
-use milp::{check, exact, exec, lp, model, options, outcome};
+use milp::{check, exec, lp, model, options, outcome};
 use milp_core::problem::{column as core_column, objective as core_objective};
 use milp_core::{clock, domain, space};
 #[cfg(any(feature = "mps", feature = "vipr"))]
@@ -737,11 +737,13 @@ pub fn verify_milp_spec(spec: &FuzzMilp) -> Result<(), FuzzFailure> {
                     "oracle Optimal ({objectives:?}) but solver returned {out:?}"
                 )));
             };
-            let got: Vec<BigRational> = opt
-                .objectives()
-                .iter()
-                .map(exact::Rational::to_big)
-                .collect();
+            let mut got: Vec<BigRational> = Vec::with_capacity(opt.objectives().len());
+            for obj in opt.objectives() {
+                got.push(
+                    std::str::FromStr::from_str(&obj.to_string())
+                        .map_err(|e| FuzzFailure::Milp(format!("invalid rational {obj}: {e}")))?,
+                );
+            }
             if got != objectives {
                 return Err(FuzzFailure::Milp(format!(
                     "objective mismatch: solver {got:?} != oracle {objectives:?}"
@@ -980,8 +982,9 @@ pub fn verify_vipr_spec(spec: &FuzzMilp) -> Result<(), FuzzFailure> {
         Err(e) => return Err(FuzzFailure::Vipr(format!("build error: {e}"))),
     };
 
-    let cert_opts =
-        options::CertifiedOptions::new().with_proof_memory(options::proof_memory!(16 MiB));
+    let cert_opts = options::Options::new().with_certification(
+        options::Certification::new().with_proof_memory(options::proof_memory!(16 MiB)),
+    );
     let out = match built.solve_certified(&cert_opts) {
         Ok(o) => o,
         Err(outcome::SolveError::UnsupportedForCertification { .. }) => return Ok(()),
@@ -993,7 +996,10 @@ pub fn verify_vipr_spec(spec: &FuzzMilp) -> Result<(), FuzzFailure> {
     match (&expected, &out) {
         (oracle::OracleOutcome::Infeasible, outcome::Outcome::Infeasible(_)) => {}
         (oracle::OracleOutcome::Optimal { objectives, .. }, outcome::Outcome::Optimal(opt)) => {
-            let got = opt.objective().to_big();
+            let got: BigRational = std::str::FromStr::from_str(&opt.objective().to_string())
+                .map_err(|e| {
+                    FuzzFailure::Vipr(format!("invalid rational {}: {e}", opt.objective()))
+                })?;
             if Some(&got) != objectives.first() {
                 return Err(FuzzFailure::Vipr(format!(
                     "certified objective {got} != oracle {:?}",
@@ -1108,12 +1114,12 @@ pub fn verify_presolve_replay_spec(spec: &FuzzMilp) -> Result<(), FuzzFailure> {
             presolve::replay::verify_replay(&problem, &red.records, None, &mut rclk)
                 .map_err(|e| FuzzFailure::Presolve(format!("verify_replay failed: {e}")))?;
             if let Ok(built) = small.to_built_model() {
-                let off_opts = options::Options::new().with_effort(options::Effort::custom(
+                let off_opts = options::Options::new().with_emphasis(options::Emphasis::custom(
                     options::Presolve::Off,
                     options::Cuts::Standard,
                     options::Heuristics::Standard,
                 ));
-                let on_opts = options::Options::new().with_effort(options::Effort::Thorough);
+                let on_opts = options::Options::new().with_emphasis(options::Emphasis::Thorough);
                 let out_off = built
                     .solve(&off_opts)
                     .map_err(|e| FuzzFailure::Presolve(format!("solve(Presolve::Off): {e}")))?;
@@ -1162,10 +1168,10 @@ pub fn verify_parallel_determinism_spec(spec: &FuzzMilp) -> Result<(), FuzzFailu
     let w2 = exec::WorkerCount::new(2)
         .map_err(|e| FuzzFailure::Parallel(format!("invalid WorkerCount: {e}")))?;
     let seq_opts = options::Options::new()
-        .with_parallelism(options::Parallelism::Sequential)
+        .with_execution(exec::Execution::Inline)
         .with_seed(0x5EED_u64);
     let par_opts = options::Options::new()
-        .with_parallelism(options::Parallelism::workers(w2))
+        .with_execution(exec::Execution::Dedicated(w2))
         .with_seed(0x5EED_u64);
 
     let out_seq = built
@@ -1225,11 +1231,11 @@ pub fn verify_anytime_contract_spec(spec: &FuzzMilp) -> Result<(), FuzzFailure> 
     };
 
     let regimes = [
-        options::Options::new().with_budget(options::Budget::Work(options::work_units!(1))),
+        options::Options::new().with_limits(options::Limits::work(options::work_units!(1))),
         options::Options::new()
-            .with_budget(options::Budget::Nodes(NonZeroU64::MIN))
+            .with_limits(options::Limits::nodes(NonZeroU64::MIN))
             .with_unsettled(options::UnsettledPolicy::DropHold),
-        options::Options::new().with_budget(options::Budget::Solutions(NonZeroU32::MIN)),
+        options::Options::new().with_limits(options::Limits::solutions(NonZeroU32::MIN)),
     ];
     for opts in &regimes {
         let out = built
