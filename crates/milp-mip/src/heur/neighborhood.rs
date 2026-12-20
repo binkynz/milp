@@ -16,7 +16,10 @@ use std::sync::Arc;
 use milp_core::{clock, domain, problem, space};
 use milp_exact::number;
 
-use crate::heur::{pool, submip, verify};
+use crate::heur::{
+    neighborhood_util::{compute_abs_costs, record_sort_ops},
+    pool, submip, verify,
+};
 use crate::kernel::{model, propagation, regime, structure, trail};
 use crate::{heur, policy};
 
@@ -49,36 +52,21 @@ pub(crate) struct SubMipContext<'a> {
     pub(crate) heur_policy: &'a policy::HeurPolicy,
     pub(crate) lp_policy: &'a policy::LpBridgePolicy,
     pub(crate) incumbent_state: regime::IncumbentState,
+    pub(crate) sub_presolver: Option<&'a dyn crate::heur::sub_presolve::SubPresolver>,
 }
 
-fn compute_abs_costs(
-    km: &model::Model,
-    active_slot: usize,
-    clock: &mut clock::DetClock,
-) -> Vec<u64> {
-    let mut abs_costs = vec![0_u64; km.num_cols()];
-    clock.record(
-        clock::CounterFamily::Scan,
-        verify::objective_coeffs_ops(km, active_slot),
-    );
-    if km.levels().get(active_slot).is_some() {
-        for term in km.level_terms(active_slot) {
-            if let Some(cell) = abs_costs.get_mut(term.column.slot()) {
-                *cell = (*cell).max(term.coeff.unsigned_abs());
-            }
+impl<'a> SubMipContext<'a> {
+    fn extras(
+        &self,
+        extra_cols: &'a [problem::column::Column],
+        search_mode: submip::SubMipSearchMode,
+    ) -> submip::SubMipExtraInput<'a> {
+        submip::SubMipExtraInput {
+            extra_cols,
+            warm_basis: self.warm_basis,
+            search_mode,
+            sub_presolver: self.sub_presolver,
         }
-    }
-
-    abs_costs
-}
-
-fn record_sort_ops(len: usize, clock: &mut clock::DetClock) {
-    if len > 1 {
-        let log_n = usize::try_from(len.ilog2().max(1)).unwrap_or(1);
-        clock.record(
-            clock::CounterFamily::Scan,
-            u64::try_from(len.saturating_mul(log_n).div_ceil(8).max(1)).unwrap_or(1),
-        );
     }
 }
 
@@ -222,6 +210,7 @@ pub fn run_rens(
         heur_policy,
         lp_policy,
         incumbent_state: regime::IncumbentState::Absent,
+        sub_presolver: None,
     };
     let out = run_rens_with_context(km, relaxation, ctx, cancel, clock)?;
 
@@ -527,15 +516,14 @@ pub(crate) fn run_rens_with_context(
         stop_mode: submip::SubMipStopMode::ContinueImproving,
     };
 
-    let submip_extras = submip::SubMipExtraInput {
-        extra_cols: &[],
-        warm_basis: ctx.warm_basis,
-        search_mode: if discovery {
+    let submip_extras = ctx.extras(
+        &[],
+        if discovery {
             submip::SubMipSearchMode::FeasibilityFirst
         } else {
             submip::SubMipSearchMode::Optimality
         },
-    };
+    );
     let mut out = submip::run_submip_with_extras(
         km,
         &spec,
@@ -620,6 +608,7 @@ pub fn run_rins(
         heur_policy,
         lp_policy,
         incumbent_state: regime::IncumbentState::Present,
+        sub_presolver: None,
     };
     let out = run_rins_with_context(km, relaxation, incumbent, ctx, cancel, clock)?;
 
@@ -844,10 +833,10 @@ pub(crate) fn run_rins_with_context(
         stop_mode: submip::SubMipStopMode::ContinueImproving,
     };
 
-    submip::run_submip_detailed(
+    submip::run_submip_with_extras(
         km,
         &spec,
-        ctx.warm_basis,
+        ctx.extras(&[], submip::SubMipSearchMode::Optimality),
         heur_policy,
         lp_policy,
         cancel,
@@ -875,6 +864,7 @@ pub fn run_crossover(
         heur_policy,
         lp_policy,
         incumbent_state: regime::IncumbentState::Present,
+        sub_presolver: None,
     };
     let out = run_crossover_with_context(km, best, partner, ctx, cancel, clock)?;
 
@@ -986,11 +976,7 @@ pub(crate) fn run_crossover_with_context(
         stop_mode: submip::SubMipStopMode::ContinueImproving,
     };
 
-    let submip_extras = submip::SubMipExtraInput {
-        extra_cols: &[],
-        warm_basis: ctx.warm_basis,
-        search_mode: submip::SubMipSearchMode::Optimality,
-    };
+    let submip_extras = ctx.extras(&[], submip::SubMipSearchMode::Optimality);
 
     relax_and_retry_submip(
         km,
@@ -1027,6 +1013,7 @@ pub fn run_dins(
         heur_policy,
         lp_policy,
         incumbent_state: regime::IncumbentState::Present,
+        sub_presolver: None,
     };
     let out = run_dins_with_context(km, relaxation, pool, ctx, cancel, clock)?;
 
@@ -1122,10 +1109,10 @@ pub(crate) fn run_dins_with_context(
         stop_mode: submip::SubMipStopMode::ContinueImproving,
     };
 
-    submip::run_submip_detailed(
+    submip::run_submip_with_extras(
         km,
         &spec,
-        ctx.warm_basis,
+        ctx.extras(&[], submip::SubMipSearchMode::Optimality),
         heur_policy,
         lp_policy,
         cancel,
@@ -1158,6 +1145,7 @@ pub fn run_local_branching(
         heur_policy,
         lp_policy,
         incumbent_state: regime::IncumbentState::Present,
+        sub_presolver: None,
     };
     let out = run_local_branching_with_context(
         km,
@@ -1248,11 +1236,7 @@ pub(crate) fn run_local_branching_with_context(
     submip::run_submip_with_extras(
         km,
         &spec,
-        submip::SubMipExtraInput {
-            extra_cols: &dist.extra_cols,
-            warm_basis: ctx.warm_basis,
-            search_mode: submip::SubMipSearchMode::Optimality,
-        },
+        ctx.extras(&dist.extra_cols, submip::SubMipSearchMode::Optimality),
         heur_policy,
         lp_policy,
         cancel,
@@ -1279,6 +1263,7 @@ pub fn run_proximity(
         heur_policy,
         lp_policy,
         incumbent_state: regime::IncumbentState::Present,
+        sub_presolver: None,
     };
     let out = run_proximity_with_context(km, incumbent, ctx, cancel, clock)?;
 
@@ -1345,11 +1330,7 @@ pub(crate) fn run_proximity_with_context(
     submip::run_submip_with_extras(
         km,
         &spec,
-        submip::SubMipExtraInput {
-            extra_cols: &dist.extra_cols,
-            warm_basis: ctx.warm_basis,
-            search_mode: submip::SubMipSearchMode::Optimality,
-        },
+        ctx.extras(&dist.extra_cols, submip::SubMipSearchMode::Optimality),
         heur_policy,
         lp_policy,
         cancel,
@@ -2315,6 +2296,7 @@ mod tests {
             heur_policy: &heur_pol,
             lp_policy: &lp_pol,
             incumbent_state: crate::kernel::regime::IncumbentState::Absent,
+            sub_presolver: None,
         };
         let mut mclk =
             clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
@@ -2516,6 +2498,7 @@ mod tests {
             heur_policy: &heur_pol,
             lp_policy: &lp_pol,
             incumbent_state: crate::kernel::regime::IncumbentState::Present,
+            sub_presolver: None,
         };
         let out =
             super::run_rins_with_context(&km, &rel, &inc, ctx, None, &mut clk).expect("rins ok");
@@ -2784,6 +2767,7 @@ mod tests {
             heur_policy: &heur_pol,
             lp_policy: &lp_pol,
             incumbent_state: crate::kernel::regime::IncumbentState::Present,
+            sub_presolver: None,
         };
         let mut clk =
             clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());

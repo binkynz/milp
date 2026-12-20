@@ -49,8 +49,7 @@ use crate::branch::state;
 use crate::heur::{self, scheduler, suite};
 use crate::kernel::{metrics, propagation, regime, structure, trail};
 use crate::policy;
-use crate::search;
-use crate::search::node_tasks;
+use crate::search::{self, node_tasks};
 
 /// Share of [`policy::BeforeLpGatePolicy::total_work_cap`] available to the combined early
 /// stages (root propagation, box repair, fix-and-propagate, and constructive search); the
@@ -858,6 +857,7 @@ fn run_pre_lp_job(req: JobRequest<'_>) -> Result<JobOutput, search::SearchError>
         stage_budget_sub_ticks: Some(req.spec.budget_sub_ticks),
         cancel: req.cancel,
         selected_rules: Some(rule_slice),
+        sub_presolver: Some(&crate::search::sub_presolve::PresolveAdapter),
     };
     let candidates = suite_driver.run_stage(stage_req, frame.clock_mut())?;
     let _ = frame.finish();
@@ -1564,8 +1564,9 @@ mod tests {
         let mut m = crate::kernel::metrics::Metrics::new();
         m.merge_delta(&out.delta);
         let out_sched = replay_delta(&out.heur_delta);
-        let reg = crate::kernel::regime::SearchRegime::from_epoch_state(
-            out.best_candidate.as_ref(),
+        let reg = crate::kernel::regime::SearchRegime::from_bounds_and_metrics(
+            out.best_candidate.as_ref().map(|r| &r.point.objective),
+            out.best_candidate.as_ref().map(|r| r.found_work_sub_ticks),
             None,
             &m,
             out_sched.global_consecutive_misses(),

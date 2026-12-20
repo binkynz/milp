@@ -10,8 +10,8 @@ use milp_core::{clock, domain, row_origin};
 use milp_exact::number;
 
 use crate::branch::{self, candidate, candidate_lazy, state, store, trail, tree_cuts};
-use crate::cuts::{cut, exact, pool, scheduler, tree_policy};
-use crate::kernel::metrics;
+use crate::cuts::{exact, pool, scheduler, tree_policy};
+use crate::kernel::{cut, metrics};
 use crate::lp_bridge::{basis, completion, session};
 use crate::policy;
 

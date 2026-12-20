@@ -10,8 +10,8 @@ use milp_core::problem::{self, column, constraint, objective};
 use milp_core::space::{node as space_node, validity};
 use milp_core::{clock, domain, row_origin};
 
-use crate::cuts::{cut, exact, settings};
-use crate::kernel::structure;
+use crate::cuts::{cut as cut_pred, exact, settings};
+use crate::kernel::{cut, cut_proof as cp, structure};
 use crate::policy;
 
 /// Problem and extracted structural graph borrowed during separation.
@@ -215,7 +215,7 @@ impl<'a> SeparationEnv<'a> {
     pub fn derived_vub_premise(
         &self,
         vub: structure::VubEntry,
-    ) -> Option<(Vec<(cut::RowPremise, i128)>, validity::Validity)> {
+    ) -> Option<(Vec<(cp::RowPremise, i128)>, validity::Validity)> {
         self.derived_vubs
             .and_then(|derived| derived.lookup(vub))
             .map(|(rows, val)| (rows.to_vec(), val))
@@ -226,7 +226,7 @@ impl<'a> SeparationEnv<'a> {
     pub fn derived_vlb_premise(
         &self,
         vlb: structure::VubEntry,
-    ) -> Option<(Vec<(cut::RowPremise, i128)>, validity::Validity)> {
+    ) -> Option<(Vec<(cp::RowPremise, i128)>, validity::Validity)> {
         self.derived_vubs
             .and_then(|derived| derived.lookup_vlb(vlb))
             .map(|(rows, val)| (rows.to_vec(), val))
@@ -237,7 +237,7 @@ impl<'a> SeparationEnv<'a> {
     pub fn derived_vub_implication_premise(
         &self,
         vub: structure::VubEntry,
-    ) -> Option<(cut::ColumnPremise, validity::Validity)> {
+    ) -> Option<(cp::ColumnPremise, validity::Validity)> {
         self.derived_vubs
             .and_then(|derived| derived.lookup_implication(vub))
     }
@@ -300,7 +300,7 @@ pub struct BaseInequality {
     /// Primitive integer inequality `sum a_j x_j <= upper`.
     pub derivation: exact::Derivation,
     /// Row premises backing `derivation` (`divisor == 1` or row GCD factor).
-    pub rows: Vec<(cut::RowPremise, i128)>,
+    pub rows: Vec<(cp::RowPremise, i128)>,
     /// Mathematical validity scope of this base inequality.
     pub validity: validity::Validity,
 }
@@ -310,7 +310,7 @@ impl BaseInequality {
     #[must_use]
     pub const fn new(
         derivation: exact::Derivation,
-        rows: Vec<(cut::RowPremise, i128)>,
+        rows: Vec<(cp::RowPremise, i128)>,
         validity: validity::Validity,
     ) -> Self {
         Self {
@@ -330,7 +330,7 @@ pub struct ActiveCutSnapshot<'a> {
     /// Reference to the pooled/local [`cut::Cut`], or `None` if unmapped.
     pub cut: Option<&'a cut::Cut>,
     /// Proof witness if retained in the cut pool (`None` if missing or evicted without proof).
-    pub proof: Option<&'a cut::CutProof>,
+    pub proof: Option<&'a cp::CutProof>,
     /// Validity scope of the cut row inside the relaxation.
     pub validity: validity::Validity,
 }
@@ -341,7 +341,7 @@ impl<'a> ActiveCutSnapshot<'a> {
     pub const fn new(
         row_ref: row_origin::RowRef,
         cut: Option<&'a cut::Cut>,
-        proof: Option<&'a cut::CutProof>,
+        proof: Option<&'a cp::CutProof>,
         validity: validity::Validity,
     ) -> Self {
         Self {
@@ -395,7 +395,7 @@ pub fn collect_base_inequalities(
         {
             bases.push(BaseInequality {
                 derivation: deriv,
-                rows: vec![(cut::RowPremise::problem(cid, domain::Side::Upper, 1, hi), 1)],
+                rows: vec![(cp::RowPremise::problem(cid, domain::Side::Upper, 1, hi), 1)],
                 validity: problem_validity,
             });
         }
@@ -412,7 +412,7 @@ pub fn collect_base_inequalities(
             {
                 bases.push(BaseInequality {
                     derivation: deriv,
-                    rows: vec![(cut::RowPremise::problem(cid, domain::Side::Lower, 1, lo), 1)],
+                    rows: vec![(cp::RowPremise::problem(cid, domain::Side::Lower, 1, lo), 1)],
                     validity: problem_validity,
                 });
             }
@@ -437,7 +437,7 @@ pub fn collect_cut_bases(
         if !structure::is_valid_at(ac.validity, scope.level, scope.lineage) {
             continue;
         }
-        if !ac.proof.is_some_and(cut::CutProof::is_rank_one) {
+        if !ac.proof.is_some_and(cp::CutProof::is_rank_one) {
             continue;
         }
         let Some(cut_ref) = ac.cut else {
@@ -454,7 +454,7 @@ pub fn collect_cut_bases(
         if let Some(deriv) = exact::Derivation::raw_exact(terms, i128::from(cut_ref.upper())) {
             bases.push(BaseInequality {
                 derivation: deriv,
-                rows: vec![(cut::RowPremise::cut(ac.row_ref, cut_ref.upper()), 1)],
+                rows: vec![(cp::RowPremise::cut(ac.row_ref, cut_ref.upper()), 1)],
                 validity: joined,
             });
         }
@@ -478,7 +478,7 @@ impl<'a> SupportBaseLookup<'a> {
         for base in bases {
             if let [
                 (
-                    cut::RowPremise::Problem {
+                    cp::RowPremise::Problem {
                         constraint,
                         side,
                         divisor: 1,
@@ -519,7 +519,7 @@ impl<'a> SupportBaseLookup<'a> {
         env: &SeparationEnv<'_>,
         support: constraint::Id,
         members: &[structure::BinaryLiteral],
-    ) -> Option<(Vec<(cut::RowPremise, i128)>, validity::Validity)> {
+    ) -> Option<(Vec<(cp::RowPremise, i128)>, validity::Validity)> {
         let covers_base = |base: &BaseInequality| -> bool {
             row_covers_members(members, base.derivation.terms().map(|(c, _)| c))
         };
@@ -552,14 +552,14 @@ impl<'a> SupportBaseLookup<'a> {
                 match lin.range().bounds() {
                     (_, Some(hi)) => Some((
                         vec![(
-                            cut::RowPremise::problem(support, domain::Side::Upper, 1, hi),
+                            cp::RowPremise::problem(support, domain::Side::Upper, 1, hi),
                             1,
                         )],
                         env.model.problem.validity(),
                     )),
                     (Some(lo), None) => Some((
                         vec![(
-                            cut::RowPremise::problem(support, domain::Side::Lower, 1, lo),
+                            cp::RowPremise::problem(support, domain::Side::Lower, 1, lo),
                             1,
                         )],
                         env.model.problem.validity(),
@@ -580,7 +580,7 @@ impl<'a> SupportBaseLookup<'a> {
                 };
                 Some((
                     vec![(
-                        cut::RowPremise::problem(support, side, 1, i64::from(card.rhs())),
+                        cp::RowPremise::problem(support, side, 1, i64::from(card.rhs())),
                         1,
                     )],
                     env.model.problem.validity(),
@@ -659,7 +659,7 @@ pub fn is_binary_column(
         return false;
     };
 
-    cut::is_binary_domain(cdef, *sides)
+    cut_pred::is_binary_domain(cdef, *sides)
 }
 
 /// Returns `true` when `col` is globally binary `{0, 1}` in the problem formulation itself.
@@ -685,23 +685,23 @@ pub fn column_bound_is_global(
     })
 }
 
-/// Appends [`cut::ColumnPremise`] bounds only when `col`'s `{0, 1}` binary restriction came from
+/// Appends [`cp::ColumnPremise`] bounds only when `col`'s `{0, 1}` binary restriction came from
 /// local tightening rather than global column axioms.
 pub fn push_local_binary_premises(
     problem: &problem::Problem,
     col: column::Id,
     need_upper: bool,
     weight: i128,
-    out: &mut Vec<(cut::ColumnPremise, i128)>,
+    out: &mut Vec<(cp::ColumnPremise, i128)>,
 ) {
     if weight <= 0 || is_global_binary_column(problem, col) {
         return;
     }
     if !column_bound_is_global(problem, col, domain::Side::Lower, 0) {
-        out.push((cut::ColumnPremise::new(col, domain::Side::Lower, 0), weight));
+        out.push((cp::ColumnPremise::new(col, domain::Side::Lower, 0), weight));
     }
     if need_upper && !column_bound_is_global(problem, col, domain::Side::Upper, 1) {
-        out.push((cut::ColumnPremise::new(col, domain::Side::Upper, 1), weight));
+        out.push((cp::ColumnPremise::new(col, domain::Side::Upper, 1), weight));
     }
 }
 
@@ -826,9 +826,9 @@ pub fn iter_all_vubs<'a>(
 }
 
 type DerivedVubKey = (column::Id, column::Id, i128, i128);
-type DerivedVubPremise = (Vec<(cut::RowPremise, i128)>, validity::Validity);
+type DerivedVubPremise = (Vec<(cp::RowPremise, i128)>, validity::Validity);
 type DerivedVubMap = BTreeMap<DerivedVubKey, DerivedVubPremise>;
-type DerivedImpPremiseMap = BTreeMap<DerivedVubKey, (cut::ColumnPremise, validity::Validity)>;
+type DerivedImpPremiseMap = BTreeMap<DerivedVubKey, (cp::ColumnPremise, validity::Validity)>;
 
 /// Work budget, mutable spend accumulator, and cancellation token for deriving VUB indices.
 #[non_exhaustive]
@@ -1168,7 +1168,7 @@ impl DerivedVubIndex {
                             key,
                             (
                                 vec![(
-                                    cut::RowPremise::problem(
+                                    cp::RowPremise::problem(
                                         cid,
                                         domain::Side::Upper,
                                         div_i64,
@@ -1194,7 +1194,7 @@ impl DerivedVubIndex {
                             key,
                             (
                                 vec![(
-                                    cut::RowPremise::problem(
+                                    cp::RowPremise::problem(
                                         cid,
                                         domain::Side::Lower,
                                         div_i64,
@@ -1333,7 +1333,7 @@ impl DerivedVubIndex {
                         });
                     }
                     self.imp_premises.entry(key).or_insert((
-                        cut::ColumnPremise::new(var, domain::Side::Upper, glob_u),
+                        cp::ColumnPremise::new(var, domain::Side::Upper, glob_u),
                         edge.validity,
                     ));
                 }
@@ -1391,7 +1391,7 @@ impl DerivedVubIndex {
     fn lookup(
         &self,
         vub: structure::VubEntry,
-    ) -> Option<(&[(cut::RowPremise, i128)], validity::Validity)> {
+    ) -> Option<(&[(cp::RowPremise, i128)], validity::Validity)> {
         self.premises
             .get(&(vub.variable, vub.binary, vub.factor, vub.offset))
             .map(|(rows, val)| (rows.as_slice(), *val))
@@ -1400,7 +1400,7 @@ impl DerivedVubIndex {
     fn lookup_vlb(
         &self,
         vlb: structure::VubEntry,
-    ) -> Option<(&[(cut::RowPremise, i128)], validity::Validity)> {
+    ) -> Option<(&[(cp::RowPremise, i128)], validity::Validity)> {
         self.vlb_premises
             .get(&(vlb.variable, vlb.binary, vlb.factor, vlb.offset))
             .map(|(rows, val)| (rows.as_slice(), *val))
@@ -1409,7 +1409,7 @@ impl DerivedVubIndex {
     fn lookup_implication(
         &self,
         vub: structure::VubEntry,
-    ) -> Option<(cut::ColumnPremise, validity::Validity)> {
+    ) -> Option<(cp::ColumnPremise, validity::Validity)> {
         self.imp_premises
             .get(&(vub.variable, vub.binary, vub.factor, vub.offset))
             .copied()
@@ -1422,7 +1422,7 @@ pub fn find_vub_row_premise(
     env: &SeparationEnv<'_>,
     bases: &[BaseInequality],
     vub: structure::VubEntry,
-) -> Option<(Vec<(cut::RowPremise, i128)>, validity::Validity)> {
+) -> Option<(Vec<(cp::RowPremise, i128)>, validity::Validity)> {
     if let Some(derived) = env.derived_vubs {
         return derived.lookup(vub).map(|(rows, val)| (rows.to_vec(), val));
     }
@@ -1487,7 +1487,7 @@ pub fn find_vub_row_premise(
         {
             return Some((
                 vec![(
-                    cut::RowPremise::problem(cid, domain::Side::Upper, div_i64, val_i64),
+                    cp::RowPremise::problem(cid, domain::Side::Upper, div_i64, val_i64),
                     1,
                 )],
                 env.model.problem.validity(),
@@ -1506,7 +1506,7 @@ pub fn find_vub_row_premise(
         {
             return Some((
                 vec![(
-                    cut::RowPremise::problem(cid, domain::Side::Lower, div_i64, val_i64),
+                    cp::RowPremise::problem(cid, domain::Side::Lower, div_i64, val_i64),
                     1,
                 )],
                 env.model.problem.validity(),
@@ -1527,9 +1527,9 @@ fn ceil_div_i128(num: i128, den: i128) -> Option<i128> {
 }
 
 fn scale_vub_rows_ceil(
-    rows: &[(cut::RowPremise, i128)],
+    rows: &[(cp::RowPremise, i128)],
     divisor: i128,
-) -> Option<Vec<(cut::RowPremise, i128)>> {
+) -> Option<Vec<(cp::RowPremise, i128)>> {
     if divisor <= 0 {
         return None;
     }
@@ -1538,7 +1538,7 @@ fn scale_vub_rows_ceil(
     }
     if let [
         (
-            cut::RowPremise::Problem {
+            cp::RowPremise::Problem {
                 constraint,
                 side,
                 divisor: 1,
@@ -1552,7 +1552,7 @@ fn scale_vub_rows_ceil(
         let scaled = ceil_div_i128(rhs128, divisor)?;
         if let (Ok(div_i64), Ok(val_i64)) = (i64::try_from(divisor), i64::try_from(scaled)) {
             return Some(vec![(
-                cut::RowPremise::problem(*constraint, *side, div_i64, val_i64),
+                cp::RowPremise::problem(*constraint, *side, div_i64, val_i64),
                 1,
             )]);
         }
@@ -1564,9 +1564,9 @@ fn scale_vub_rows_ceil(
 /// Divides exact single-row VUB premise weights by integer variable coefficient `divisor > 1`.
 #[must_use]
 pub fn scale_vub_rows(
-    rows: &[(cut::RowPremise, i128)],
+    rows: &[(cp::RowPremise, i128)],
     divisor: i128,
-) -> Option<Vec<(cut::RowPremise, i128)>> {
+) -> Option<Vec<(cp::RowPremise, i128)>> {
     if divisor <= 0 {
         return None;
     }
@@ -1575,7 +1575,7 @@ pub fn scale_vub_rows(
     }
     if let [
         (
-            cut::RowPremise::Problem {
+            cp::RowPremise::Problem {
                 constraint,
                 side,
                 divisor: 1,
@@ -1591,7 +1591,7 @@ pub fn scale_vub_rows(
                 (i64::try_from(divisor), i64::try_from(rhs128 / divisor))
         {
             return Some(vec![(
-                cut::RowPremise::problem(*constraint, *side, div_i64, val_i64),
+                cp::RowPremise::problem(*constraint, *side, div_i64, val_i64),
                 1,
             )]);
         }
@@ -1608,7 +1608,7 @@ pub fn finalize_cut_with_fallback(
     slot: cut::SeparatorSlot,
     env: &SeparationEnv<'_>,
     bases: &[BaseInequality],
-    proof: cut::CutProof,
+    proof: cp::CutProof,
 ) -> Option<cut::Cut> {
     deriv.build_cut_with_fallback(
         slot,
@@ -1631,7 +1631,7 @@ pub fn finalize_cut_bounded_dynamism_with_fallback(
     slot: cut::SeparatorSlot,
     env: &SeparationEnv<'_>,
     bases: &[BaseInequality],
-    proof: cut::CutProof,
+    proof: cp::CutProof,
     max_dynamism: u128,
 ) -> Option<cut::Cut> {
     deriv.build_cut_bounded_dynamism_with_fallback(
@@ -2098,7 +2098,7 @@ mod tests {
         assert_eq!(
             premises,
             vec![(
-                crate::cuts::cut::RowPremise::problem(r0, domain::Side::Lower, 2, -10),
+                crate::kernel::cut_proof::RowPremise::problem(r0, domain::Side::Lower, 2, -10),
                 1
             )]
         );
@@ -2109,23 +2109,23 @@ mod tests {
         assert_eq!(sub.factor, 5);
         assert_eq!(sub.offset, 10);
 
-        let proof = crate::cuts::cut::CutProof::combined(
+        let proof = crate::kernel::cut_proof::CutProof::combined(
             prob.validity(),
-            crate::cuts::cut::CombinedProof::new(
+            crate::kernel::cut_proof::CombinedProof::new(
                 vec![(
-                    crate::cuts::cut::RowPremise::problem(r0, domain::Side::Lower, 2, -10),
+                    crate::kernel::cut_proof::RowPremise::problem(r0, domain::Side::Lower, 2, -10),
                     1,
                 )],
                 Vec::new(),
                 1,
-                crate::cuts::cut::RoundMode::Exact,
+                crate::kernel::cut_proof::RoundMode::Exact,
             ),
         );
         let deriv =
             exact::Derivation::new(vec![(x_free, 1), (bin, 1_000_000)], 1_000_000).expect("deriv");
         let cut = separate::finalize_cut_bounded_dynamism_with_fallback(
             &deriv,
-            crate::cuts::cut::SeparatorSlot::Mir,
+            crate::kernel::cut::SeparatorSlot::Mir,
             &env,
             &[],
             proof,

@@ -15,8 +15,8 @@ use milp_core::problem::column;
 use milp_core::space::validity;
 use milp_exact::integer;
 
-use crate::cuts::{cut, exact, knapsack_gub, separate};
-use crate::kernel::structure;
+use crate::cuts::{exact, knapsack_gub, separate};
+use crate::kernel::{cut, cut_proof as cp, structure};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum CoverOrder {
@@ -42,14 +42,14 @@ struct VarBound {
     factor: i128,
     offset: i128,
     validity: validity::Validity,
-    rows: Vec<(cut::RowPremise, i128)>,
+    rows: Vec<(cp::RowPremise, i128)>,
 }
 
 pub(super) struct BinaryKnapsack {
     pub(super) weights: Vec<(structure::BinaryLiteral, i128)>,
     pub(super) capacity: i128,
-    pub(super) row_premises: Vec<(cut::RowPremise, i128)>,
-    pub(super) bound_premises: Vec<(cut::ColumnPremise, i128)>,
+    pub(super) row_premises: Vec<(cp::RowPremise, i128)>,
+    pub(super) bound_premises: Vec<(cp::ColumnPremise, i128)>,
     pub(super) validity: validity::Validity,
 }
 
@@ -186,7 +186,7 @@ fn extract_knapsack(
             } else {
                 domain::Side::Upper
             };
-            bound_premises.push((cut::ColumnPremise::new(col, side, lo), coeff.checked_abs()?));
+            bound_premises.push((cp::ColumnPremise::new(col, side, lo), coeff.checked_abs()?));
             continue;
         }
         if info.integrality() == column::Integrality::Integer
@@ -235,12 +235,12 @@ fn extract_knapsack(
         if coeff > 0 {
             let lo = sides.exact_lower()?;
             capacity = capacity.checked_sub(coeff.checked_mul(i128::from(lo))?)?;
-            bound_premises.push((cut::ColumnPremise::new(col, domain::Side::Lower, lo), coeff));
+            bound_premises.push((cp::ColumnPremise::new(col, domain::Side::Lower, lo), coeff));
         } else {
             let hi = sides.exact_upper()?;
             let abs_c = coeff.checked_neg()?;
             capacity = capacity.checked_add(abs_c.checked_mul(i128::from(hi))?)?;
-            bound_premises.push((cut::ColumnPremise::new(col, domain::Side::Upper, hi), abs_c));
+            bound_premises.push((cp::ColumnPremise::new(col, domain::Side::Upper, hi), abs_c));
         }
     }
 
@@ -271,7 +271,7 @@ fn extract_knapsack(
                 structure::BinaryLiteral::new(col, structure::BinaryPolarity::Zero),
                 abs_c,
             ));
-            bound_premises.push((cut::ColumnPremise::new(col, domain::Side::Upper, 1), abs_c));
+            bound_premises.push((cp::ColumnPremise::new(col, domain::Side::Upper, 1), abs_c));
             separate::push_local_binary_premises(
                 env.model.problem,
                 col,
@@ -861,8 +861,8 @@ fn lift_cover(
 
 pub(super) fn build_knapsack_cut(
     env: &separate::SeparationEnv<'_>,
-    row_premises: &[(cut::RowPremise, i128)],
-    bound_premises: &[(cut::ColumnPremise, i128)],
+    row_premises: &[(cp::RowPremise, i128)],
+    bound_premises: &[(cp::ColumnPremise, i128)],
     base_validity: validity::Validity,
     lifted: Vec<(structure::BinaryLiteral, i128)>,
     rhs: i128,
@@ -885,7 +885,7 @@ pub(super) fn build_knapsack_cut(
         let is_neg = lit.polarity == structure::BinaryPolarity::Zero;
         if is_neg {
             extra_premises.push((
-                cut::ColumnPremise::new(lit.column, domain::Side::Upper, 1),
+                cp::ColumnPremise::new(lit.column, domain::Side::Upper, 1),
                 coeff,
             ));
         }
@@ -903,13 +903,13 @@ pub(super) fn build_knapsack_cut(
     }
 
     let deriv = exact::Derivation::new(restored_terms, final_upper)?;
-    let proof = cut::CutProof::combined(
+    let proof = cp::CutProof::combined(
         joined_validity,
-        cut::CombinedProof::new(
+        cp::CombinedProof::new(
             row_premises.to_vec(),
             extra_premises,
             1,
-            cut::RoundMode::IntegerRounded,
+            cp::RoundMode::IntegerRounded,
         ),
     );
 

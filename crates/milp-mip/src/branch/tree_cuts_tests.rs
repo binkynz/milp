@@ -177,7 +177,8 @@ fn tree_cut_controller_persists_streaks_and_cools_down_per_family_and_work_share
 fn tree_cut_round_passes_live_tableau_to_separate_gomory_cuts() {
     use milp_core::clock;
 
-    use crate::cuts::{cut, pool};
+    use crate::cuts::pool;
+    use crate::kernel::cut;
     use crate::lp_bridge::session;
     use crate::policy;
 
@@ -339,7 +340,8 @@ fn tree_cuts_gate_uses_eligibility_and_work_share_without_node_count_cliff() {
 
 #[test]
 fn tree_cut_controller_honors_all_configured_families() {
-    use crate::cuts::{cut, scheduler, settings};
+    use crate::cuts::{scheduler, settings};
+    use crate::kernel::cut;
     use crate::policy;
 
     let mut cuts_pol = policy::CutsPolicy {
@@ -374,7 +376,8 @@ fn tree_cut_controller_honors_all_configured_families() {
 fn adaptive_tree_cuts_allow_deep_bound_defining_nodes_and_throttle_distant_shallow_nodes() {
     use milp_core::clock;
 
-    use crate::cuts::{cut, pool, scheduler, tree_policy};
+    use crate::cuts::{pool, scheduler, tree_policy};
+    use crate::kernel::cut;
     use crate::lp_bridge::session;
     use crate::policy;
 
@@ -475,7 +478,8 @@ fn adaptive_tree_cuts_allow_deep_bound_defining_nodes_and_throttle_distant_shall
 fn tree_cut_controller_advances_global_bound_avoids_nnz_ratchet_and_respects_allowance() {
     use milp_core::clock;
 
-    use crate::cuts::{cut, pool, scheduler, tree_policy};
+    use crate::cuts::{pool, scheduler, tree_policy};
+    use crate::kernel::cut;
     use crate::lp_bridge::session;
     use crate::policy;
 

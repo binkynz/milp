@@ -9,11 +9,10 @@ use milp_exact::{number, value};
 use crate::branch::{reduced_costs, state};
 use crate::cuts::pool;
 use crate::heur::{self, scheduler, suite};
-use crate::kernel::{metrics, regime};
+use crate::kernel::{dive::DiveArm, metrics, regime};
 use crate::lp_bridge::{basis, completion, session, verify};
 use crate::policy;
-use crate::search;
-use crate::search::{commit, node_tasks, pure_lp, root_cuts, root_tasks};
+use crate::search::{self, commit, node_tasks, pure_lp, root_cuts, root_tasks};
 
 /// Bundled inputs calling [`run_par_root_with_pre_lp_seed`].
 pub(crate) struct ParRootRequest<'a> {
@@ -1517,7 +1516,7 @@ fn single_thread_steering_passes(
                 has_incumbent,
                 STEERING_DIVE_CAP_TICKS,
             ),
-            &[heur::RuleFamily::Dive(heur::DiveArm::Linesearch)],
+            &[heur::RuleFamily::Dive(DiveArm::Linesearch)],
         ),
     ]
 }
@@ -1704,6 +1703,7 @@ fn run_single_thread_steering_heuristics(
             cancel,
             selected_rules: Some(rules),
             active_slot: ctx.objective.active_slot,
+            sub_presolver: Some(&crate::search::sub_presolve::PresolveAdapter),
         };
         let cands = suite_driver.run_stage(req, h_frame.clock_mut())?;
         let _ = h_frame.finish();

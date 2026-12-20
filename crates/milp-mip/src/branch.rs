@@ -16,6 +16,7 @@
 
 pub mod candidate;
 pub mod candidate_lazy;
+pub mod dive_runner;
 pub mod eval;
 pub mod explain;
 mod integral;
@@ -542,6 +543,22 @@ impl PseudocostTable {
         self.sb_cooldown_remaining_nodes = self
             .sb_cooldown_remaining_nodes
             .max(peer.sb_cooldown_remaining_nodes);
+    }
+}
+
+impl crate::kernel::pseudocost::PseudocostView for PseudocostTable {
+    fn entry_snapshot(
+        &self,
+        col: column::Id,
+    ) -> Option<crate::kernel::pseudocost::PseudocostSnapshot> {
+        self.entry(col).map(|e| {
+            crate::kernel::pseudocost::PseudocostSnapshot::new(
+                e.down_ema_ppm,
+                e.up_ema_ppm,
+                e.down_obs,
+                e.up_obs,
+            )
+        })
     }
 }
 

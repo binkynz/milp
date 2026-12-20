@@ -13,8 +13,9 @@ use std::collections::BTreeSet;
 use milp_core::domain;
 use milp_core::problem::column;
 
-use crate::cuts::{cut, exact, flow_extract, flow_vub, separate};
+use crate::cuts::{exact, flow_extract, flow_vub, separate};
 use crate::kernel::structure;
+use crate::kernel::{cut, cut_proof};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CoverMode {
@@ -348,7 +349,7 @@ fn separate_cover(
                 raw_terms.push((column, magnitude.checked_neg()?));
                 upper = upper.checked_sub(magnitude.checked_mul(i128::from(lower))?)?;
                 col_premises.push((
-                    cut::ColumnPremise::new(column, domain::Side::Lower, lower),
+                    cut_proof::ColumnPremise::new(column, domain::Side::Lower, lower),
                     magnitude,
                 ));
             }
@@ -376,7 +377,7 @@ fn separate_cover(
         let is_neg = lit.polarity == structure::BinaryPolarity::Zero;
         if is_neg {
             col_premises.push((
-                cut::ColumnPremise::new(lit.column, domain::Side::Upper, 1),
+                cut_proof::ColumnPremise::new(lit.column, domain::Side::Upper, 1),
                 abs_coeff,
             ));
         }
@@ -391,13 +392,13 @@ fn separate_cover(
     }
 
     let deriv = exact::Derivation::new(raw_terms, upper)?;
-    let proof = cut::CutProof::combined(
+    let proof = cut_proof::CutProof::combined(
         row.validity,
-        cut::CombinedProof::new(
+        cut_proof::CombinedProof::new(
             row.row_premises.clone(),
             col_premises,
             1,
-            cut::RoundMode::Exact,
+            cut_proof::RoundMode::Exact,
         ),
     );
     let cut =
@@ -667,7 +668,7 @@ mod tests {
 
     fn verify_exact_feasibility_over_grid(
         prob: &milp_core::problem::Problem,
-        cut_obj: &crate::cuts::cut::Cut,
+        cut_obj: &crate::kernel::cut::Cut,
         bounds: &[(i64, i64)],
     ) -> usize {
         fn rec(
@@ -675,7 +676,7 @@ mod tests {
             bounds: &[(i64, i64)],
             cur: &mut Vec<i64>,
             prob: &milp_core::problem::Problem,
-            cut_obj: &crate::cuts::cut::Cut,
+            cut_obj: &crate::kernel::cut::Cut,
             checked: &mut usize,
         ) {
             if let Some(&(lo, hi)) = bounds.get(idx) {
@@ -721,7 +722,7 @@ mod tests {
 
     #[test]
     fn lifted_vub_handles_nonzero_offset_gap_across_scales() {
-        use crate::cuts::cut;
+        use crate::kernel::cut_proof;
         let tag = |i| constraint::Origin::Model(constraint::Tag::new(i));
 
         // Parametric across positive offset_gap values (u0 - l0 = 1, 2, 3) and lower shift l0 = 0, 1.
@@ -842,24 +843,24 @@ mod tests {
                     &[(0, 1), (0, 1), (0, 1), (0, 4), (0, 4), (l0, u1)],
                 );
                 match &cut_obj.proof().evidence {
-                    cut::ProofEvidence::Combined(comb) => {
+                    cut_proof::ProofEvidence::Combined(comb) => {
                         assert_eq!(comb.divisor, 1);
-                        assert_eq!(comb.round, cut::RoundMode::Exact);
+                        assert_eq!(comb.round, cut_proof::RoundMode::Exact);
                         assert!(comb.rows.iter().any(|(rp, w)| matches!(
                             rp,
-                            cut::RowPremise::Problem { constraint, .. } if *constraint == c_base
+                            cut_proof::RowPremise::Problem { constraint, .. } if *constraint == c_base
                         ) && *w == 1));
                         assert!(comb.rows.iter().any(|(rp, w)| matches!(
                             rp,
-                            cut::RowPremise::Problem { constraint, .. } if *constraint == c_vub0
+                            cut_proof::RowPremise::Problem { constraint, .. } if *constraint == c_vub0
                         ) && *w == 1));
                         assert!(comb.rows.iter().any(|(rp, w)| matches!(
                             rp,
-                            cut::RowPremise::Problem { constraint, .. } if *constraint == c_vub1
+                            cut_proof::RowPremise::Problem { constraint, .. } if *constraint == c_vub1
                         ) && *w == 1));
                         assert!(comb.rows.iter().any(|(rp, w)| matches!(
                             rp,
-                            cut::RowPremise::Problem { constraint, .. } if *constraint == c_vub2
+                            cut_proof::RowPremise::Problem { constraint, .. } if *constraint == c_vub2
                         ) && *w == 1));
                         if l0 > 0 {
                             assert!(comb.columns.iter().any(|(cp, w)| {
@@ -875,7 +876,7 @@ mod tests {
                 let meta = cut_obj.vipr_metadata();
                 assert!(matches!(
                     meta.kind,
-                    cut::ViprDerivationKind::LinearOrRounded {
+                    cut_proof::ViprDerivationKind::LinearOrRounded {
                         rounded: false,
                         divisor: 1,
                         ..
@@ -892,7 +893,7 @@ mod tests {
 
     #[test]
     fn lifted_vub_with_offset_gap_zero_polarity_and_outflow_is_exact() {
-        use crate::cuts::cut;
+        use crate::kernel::cut_proof;
         let tag = |i| constraint::Origin::Model(constraint::Tag::new(i));
 
         // Zero-polarity VUB on lifted inflow x2: x2 <= 5 - 4*b2  <=>  x2 <= 1 + 4*(1 - b2),
@@ -983,11 +984,11 @@ mod tests {
                     (0, 2),
                 ],
             );
-            if let cut::ProofEvidence::Combined(comb) = &cut_obj.proof().evidence {
-                assert_eq!(comb.round, cut::RoundMode::Exact);
+            if let cut_proof::ProofEvidence::Combined(comb) = &cut_obj.proof().evidence {
+                assert_eq!(comb.round, cut_proof::RoundMode::Exact);
                 assert!(comb.rows.iter().any(|(rp, _)| matches!(
                     rp,
-                    cut::RowPremise::Problem { constraint, .. } if *constraint == c_vub2
+                    cut_proof::RowPremise::Problem { constraint, .. } if *constraint == c_vub2
                 )));
                 assert!(comb.columns.iter().any(|(cp, _)| {
                     cp.column == b2 && cp.side == domain::Side::Upper && cp.value == 1

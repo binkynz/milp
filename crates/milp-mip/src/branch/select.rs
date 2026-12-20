@@ -10,7 +10,7 @@ use milp_core::space::node as space_node;
 use milp_exact::number;
 
 use crate::branch::{self, probe, pseudocost, state, strong_cache, trail};
-use crate::kernel::{metrics, regime, structure};
+use crate::kernel::{metrics, pseudocost as kpc, regime, structure};
 use crate::lp_bridge::session;
 use crate::policy;
 
@@ -572,7 +572,7 @@ impl ReliabilitySelector {
                 }
 
                 let (floor_val, ceil_val) =
-                    probe::split_bounds_around_lp(cand.lp_value, cur_b.lower(), cur_b.upper());
+                    kpc::split_bounds_around_lp(cand.lp_value, cur_b.lower(), cur_b.upper());
                 sb_frame.clock_mut().record(clock::CounterFamily::Scan, 1);
                 let eval_ctx = ProbeEvalContext {
                     parent_obj: lp_ctx.parent_obj,
@@ -845,7 +845,7 @@ impl ReliabilitySelector {
         let cur_bounds = trail
             .bounds(winner.cand.col)
             .unwrap_or(winner.cand.current_bounds);
-        let (floor_val, ceil_val) = probe::split_bounds_around_lp(
+        let (floor_val, ceil_val) = kpc::split_bounds_around_lp(
             winner.cand.lp_value,
             cur_bounds.lower(),
             cur_bounds.upper(),
@@ -930,7 +930,7 @@ impl branch::BranchSelector for ReliabilitySelector {
         };
         let score_ppm = pseudocost::float_to_clamped_ppm(winner.raw_score);
 
-        let bounds = probe::split_bounds_around_lp(
+        let bounds = kpc::split_bounds_around_lp(
             winner.cand.lp_value,
             winner.cand.current_bounds.lower(),
             winner.cand.current_bounds.upper(),

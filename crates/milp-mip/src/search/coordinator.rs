@@ -7,14 +7,13 @@ use milp_exact::number;
 
 use crate::branch::{self, eval, pseudocost, reduced_costs, state, store};
 use crate::cert;
-use crate::cuts::{cut, pool};
+use crate::cuts::pool;
 use crate::heur;
-use crate::kernel::{conflict, metrics, regime, trail};
+use crate::kernel::{conflict, cut, cut_proof, metrics, trail};
 use crate::lp_bridge::{basis, direct, session};
 use crate::policy;
 use crate::presolve::{postsolve, record as presolve_record};
-use crate::search;
-use crate::search::{barrier, commit, epoch, holds, pure_lp, restart, root};
+use crate::search::{self, barrier, commit, epoch, holds, pure_lp, restart, root};
 use crate::symmetry::{self, graph as sym_graph};
 
 /// Execution phase mode for a single-level solve invocation.
@@ -1741,13 +1740,7 @@ fn run_tree_search_loop(
         let fix_rev_before_epoch = tree.coord.global_fixings_rev;
         let pool_rev_before_epoch = tree.coord.pool_rev;
 
-        let barrier_regime = regime::SearchRegime::from_epoch_state(
-            tree.coord.incumbent.as_ref(),
-            tree.coord.best_dual_bound.as_ref(),
-            &combined_metrics,
-            heur_scheduler.global_consecutive_misses(),
-            regime::RegimeConfig::default(),
-        );
+        let barrier_regime = epoch::epoch_regime(&tree.coord, &combined_metrics, &heur_scheduler);
         heur_scheduler.refresh_credits(
             &combined_metrics,
             &barrier_regime,
@@ -1859,13 +1852,8 @@ fn run_tree_search_loop(
 
         let mut post_commit_metrics = tree.prior_metrics.clone();
         merge_into_metrics(&mut post_commit_metrics, &global_metrics);
-        let post_commit_regime = regime::SearchRegime::from_epoch_state(
-            tree.coord.incumbent.as_ref(),
-            tree.coord.best_dual_bound.as_ref(),
-            &post_commit_metrics,
-            heur_scheduler.global_consecutive_misses(),
-            regime::RegimeConfig::default(),
-        );
+        let post_commit_regime =
+            epoch::epoch_regime(&tree.coord, &post_commit_metrics, &heur_scheduler);
         let ref_work_sub = post_commit_metrics
             .phase_sub_ticks(metrics::Phase::RootLp)
             .max(
@@ -2465,9 +2453,9 @@ fn emit_static_lex_cuts_into_coord(
         return;
     }
 
-    let proof = cut::CutProof::combined(
+    let proof = cut_proof::CutProof::combined(
         ctx.objective.base_validity,
-        cut::CombinedProof::new(Vec::new(), Vec::new(), 1, cut::RoundMode::Exact),
+        cut_proof::CombinedProof::new(Vec::new(), Vec::new(), 1, cut_proof::RoundMode::Exact),
     );
     let mut inserted_cuts = 0_u64;
     {

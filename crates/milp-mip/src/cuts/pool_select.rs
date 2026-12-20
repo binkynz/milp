@@ -13,7 +13,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use milp_core::problem::{self, column, objective};
 use milp_core::row_origin;
 
-use crate::cuts::{cut, exact, pool, separate, settings};
+use crate::cuts::{exact, pool, pool_obj, separate, settings};
+use crate::kernel::cut;
 
 const ACTIVE_CUT_VIOL_TOL: f64 = 1e-6;
 const INTEGRAL_SUPPORT_BONUS: f64 = 0.25;
@@ -35,28 +36,34 @@ const SOFT_CAP_ESCALATED_ORTHO: f64 = 0.66;
 const SOFT_CAP_ORTHO_MULTIPLIER: f64 = 50.0;
 const SOFT_CAP_DIVERSITY_TIE_WEIGHT: f64 = 1e-6;
 
+const fn affine_cap(orig_nnz: usize, mult: usize, floor: usize) -> usize {
+    orig_nnz.saturating_mul(mult).saturating_add(floor)
+}
+
 /// Returns the affine+floor soft active LP cut nonzero limit (`8 * orig_nnz + 1_000_000`).
 #[must_use]
 pub const fn active_cut_nnz_soft_cap(orig_nnz: usize) -> usize {
-    orig_nnz
-        .saturating_mul(ACTIVE_CUT_NNZ_SOFT_MULT)
-        .saturating_add(ACTIVE_CUT_NNZ_SOFT_FLOOR)
+    affine_cap(
+        orig_nnz,
+        ACTIVE_CUT_NNZ_SOFT_MULT,
+        ACTIVE_CUT_NNZ_SOFT_FLOOR,
+    )
 }
 
 /// Returns the affine+floor hard active LP cut nonzero limit (`10 * orig_nnz + 5_000_000`).
 #[must_use]
 pub const fn active_cut_nnz_hard_cap(orig_nnz: usize) -> usize {
-    orig_nnz
-        .saturating_mul(ACTIVE_CUT_NNZ_HARD_MULT)
-        .saturating_add(ACTIVE_CUT_NNZ_HARD_FLOOR)
+    affine_cap(
+        orig_nnz,
+        ACTIVE_CUT_NNZ_HARD_MULT,
+        ACTIVE_CUT_NNZ_HARD_FLOOR,
+    )
 }
 
 /// Returns the deterministic cut-pool nonzero cap (`2 * orig_nnz + 100_000`).
 #[must_use]
 pub const fn pool_nnz_cap(orig_nnz: usize) -> usize {
-    orig_nnz
-        .saturating_mul(POOL_NNZ_CAP_MULT)
-        .saturating_add(POOL_NNZ_CAP_FLOOR)
+    affine_cap(orig_nnz, POOL_NNZ_CAP_MULT, POOL_NNZ_CAP_FLOOR)
 }
 
 /// Scope controlling whether [`pool::CutPool`] deduplication rejects candidates matching
@@ -264,7 +271,7 @@ pub fn select_cuts(req: &SelectionRequest<'_>, candidates: Vec<cut::Cut>) -> Sel
         .collect();
     let soft_pressure = req.active_lp_nnz >= req.active_nnz_soft_cap;
 
-    let obj_vec = objective_vector(problem, req.level, &mut work_ops);
+    let obj_vec = pool_obj::objective_vector(problem, req.level, &mut work_ops);
     let mut prepared: Vec<(f64, usize, cut::Cut, Option<row_origin::RowRef>)> =
         Vec::with_capacity(candidates.len());
     let mut rejected_count = 0_usize;
@@ -330,7 +337,7 @@ pub fn select_cuts(req: &SelectionRequest<'_>, candidates: Vec<cut::Cut>) -> Sel
         }
 
         let int_ratio = integer_support_ratio(&cand, problem);
-        let obj_par = objective_parallelism(&cand, obj_vec.as_ref(), &mut work_ops);
+        let obj_par = pool_obj::objective_parallelism(&cand, obj_vec.as_ref(), &mut work_ops);
         let inc_scale = incumbent_clearance_factor(&cand, req.incumbent, &mut work_ops);
         let mut score = raw_eff
             * (1.0 + INTEGRAL_SUPPORT_BONUS * int_ratio + OBJ_PARALLELISM_BONUS * obj_par)
@@ -571,17 +578,6 @@ fn integer_support_ratio(cut: &cut::Cut, problem: &problem::Problem) -> f64 {
     (int_count as f64) / (cut.terms().len().max(1) as f64)
 }
 
-enum ObjectiveProjection {
-    Dense {
-        coeffs: Vec<f64>,
-        norm: f64,
-    },
-    Sparse {
-        terms: Vec<(column::Id, f64)>,
-        norm: f64,
-    },
-}
-
 fn incumbent_clearance_factor(
     cut: &cut::Cut,
     incumbent: Option<&[f64]>,
@@ -610,135 +606,6 @@ fn incumbent_clearance_factor(
     1.0 - INCUMBENT_NEARNESS_PENALTY / (1.0 + dist)
 }
 
-fn objective_vector(
-    problem: &problem::Problem,
-    level: Option<objective::LevelId>,
-    work_ops: &mut u64,
-) -> Option<ObjectiveProjection> {
-    let obj = match level {
-        Some(lid) => problem
-            .objectives()
-            .level(lid)
-            .and_then(|lvl| problem.objectives().objective(lvl.objective())),
-        None => problem
-            .objectives()
-            .levels()
-            .next()
-            .and_then(|(_, lvl)| problem.objectives().objective(lvl.objective()))
-            .or_else(|| problem.objectives().objectives().first()),
-    }?;
-    if obj.terms().is_empty() {
-        return None;
-    }
-    let col_count = problem.columns().len();
-    if obj.terms().len().saturating_mul(16) < col_count {
-        *work_ops = work_ops
-            .saturating_add(u64::try_from(obj.terms().len().div_ceil(4).max(1)).unwrap_or(1));
-        let mut by_col: BTreeMap<column::Id, f64> = BTreeMap::new();
-        for &(col, coeff) in obj.terms() {
-            let val = coeff as f64;
-            if val != 0.0 {
-                let entry = by_col.entry(col).or_insert(0.0);
-                *entry += val;
-            }
-        }
-        let mut terms: Vec<(column::Id, f64)> = Vec::with_capacity(by_col.len());
-        let mut sq_sum = 0.0_f64;
-        for (col, val) in by_col {
-            if val != 0.0 {
-                sq_sum += val * val;
-                terms.push((col, val));
-            }
-        }
-        let norm = sq_sum.sqrt();
-
-        return (norm.is_finite() && norm > 0.0)
-            .then_some(ObjectiveProjection::Sparse { terms, norm });
-    }
-
-    *work_ops = work_ops.saturating_add(u64::try_from(col_count.div_ceil(8).max(1)).unwrap_or(1));
-    let mut coeffs = vec![0.0_f64; col_count];
-    for &(col, coeff) in obj.terms() {
-        if let Some(slot) = coeffs.get_mut(col.slot()) {
-            *slot += coeff as f64;
-        }
-    }
-    let sq_sum: f64 = coeffs.iter().map(|&v| v * v).sum();
-    let norm = sq_sum.sqrt();
-
-    (norm.is_finite() && norm > 0.0).then_some(ObjectiveProjection::Dense { coeffs, norm })
-}
-
-fn objective_parallelism(
-    cut: &cut::Cut,
-    obj: Option<&ObjectiveProjection>,
-    work_ops: &mut u64,
-) -> f64 {
-    let Some(proj) = obj else {
-        return 0.0;
-    };
-    let cut_norm = cut.norm();
-    if !cut_norm.is_finite() || cut_norm <= 0.0 {
-        return 0.0;
-    }
-    let (dot, obj_norm) = match proj {
-        ObjectiveProjection::Dense { coeffs, norm } => {
-            let d: f64 = cut
-                .terms()
-                .iter()
-                .map(|&(col, coeff)| {
-                    (coeff as f64) * coeffs.get(col.slot()).copied().unwrap_or(0.0)
-                })
-                .sum();
-            (d, *norm)
-        }
-        ObjectiveProjection::Sparse { terms, norm } => {
-            let cut_terms = cut.terms();
-            let mut d = 0.0_f64;
-            if terms.len() <= cut_terms.len().saturating_mul(4) {
-                *work_ops = work_ops.saturating_add(
-                    u64::try_from(
-                        cut_terms
-                            .len()
-                            .saturating_add(terms.len())
-                            .div_ceil(8)
-                            .max(1),
-                    )
-                    .unwrap_or(1),
-                );
-                let mut i = 0_usize;
-                let mut j = 0_usize;
-                while let (Some(&(c_cut, a_cut)), Some(&(c_obj, a_obj))) =
-                    (cut_terms.get(i), terms.get(j))
-                {
-                    match c_cut.cmp(&c_obj) {
-                        Ordering::Less => i = i.saturating_add(1),
-                        Ordering::Greater => j = j.saturating_add(1),
-                        Ordering::Equal => {
-                            d += (a_cut as f64) * a_obj;
-                            i = i.saturating_add(1);
-                            j = j.saturating_add(1);
-                        }
-                    }
-                }
-            } else {
-                *work_ops = work_ops
-                    .saturating_add(u64::try_from(cut_terms.len().div_ceil(4).max(1)).unwrap_or(1));
-                for &(c_cut, a_cut) in cut_terms {
-                    if let Ok(pos) = terms.binary_search_by_key(&c_cut, |&(c, _)| c)
-                        && let Some(&(_, a_obj)) = terms.get(pos)
-                    {
-                        d += (a_cut as f64) * a_obj;
-                    }
-                }
-            }
-            (d, *norm)
-        }
-    };
-
-    (dot.abs() / (obj_norm * cut_norm)).clamp(0.0, 1.0)
-}
-
 /// Deterministic comparison order used across candidate pool cuts.
 #[must_use]
 pub fn compare_scored_cuts(
@@ -758,7 +625,8 @@ mod tests {
     use milp_core::domain;
     use milp_core::problem::{builder, constraint, objective};
 
-    use crate::cuts::{cut, exact, pool_select, settings};
+    use crate::cuts::{exact, pool_select, settings};
+    use crate::kernel::{cut, cut_proof};
     use crate::policy;
 
     #[test]
@@ -801,13 +669,16 @@ mod tests {
             if let Some(p) = point.get_mut(2) {
                 *p = 1.0;
             }
-            let proof = cut::CutProof {
+            let proof = cut_proof::CutProof {
                 validity: prob.validity(),
-                evidence: cut::ProofEvidence::Combined(cut::CombinedProof {
-                    rows: vec![(cut::RowPremise::problem(r0, domain::Side::Upper, 1, 10), 1)],
+                evidence: cut_proof::ProofEvidence::Combined(cut_proof::CombinedProof {
+                    rows: vec![(
+                        cut_proof::RowPremise::problem(r0, domain::Side::Upper, 1, 10),
+                        1,
+                    )],
                     columns: Vec::new(),
                     divisor: 1,
-                    round: cut::RoundMode::Exact,
+                    round: cut_proof::RoundMode::Exact,
                 }),
             };
             let c1 = cut::Cut::new(
@@ -859,13 +730,16 @@ mod tests {
         let prob = b.build().expect("prob");
         let col_sides = exact::read_col_bound_sides(&prob);
         let cfg = settings::CutSettings::from_policy(policy::CutsPolicy::default());
-        let proof = cut::CutProof {
+        let proof = cut_proof::CutProof {
             validity: prob.validity(),
-            evidence: cut::ProofEvidence::Combined(cut::CombinedProof {
-                rows: vec![(cut::RowPremise::problem(r0, domain::Side::Upper, 1, 10), 1)],
+            evidence: cut_proof::ProofEvidence::Combined(cut_proof::CombinedProof {
+                rows: vec![(
+                    cut_proof::RowPremise::problem(r0, domain::Side::Upper, 1, 10),
+                    1,
+                )],
                 columns: Vec::new(),
                 divisor: 1,
-                round: cut::RoundMode::Exact,
+                round: cut_proof::RoundMode::Exact,
             }),
         };
 
@@ -923,16 +797,16 @@ mod tests {
         let col_sides = exact::read_col_bound_sides(&prob);
         let point = [1.5_f64, 0.5_f64, 0.5_f64];
         let cfg = settings::CutSettings::from_policy(policy::CutsPolicy::default());
-        let proof = cut::CutProof {
+        let proof = cut_proof::CutProof {
             validity: prob.validity(),
-            evidence: cut::ProofEvidence::Combined(cut::CombinedProof {
+            evidence: cut_proof::ProofEvidence::Combined(cut_proof::CombinedProof {
                 rows: vec![(
-                    cut::RowPremise::problem(r0, domain::Side::Upper, 1, 20_000),
+                    cut_proof::RowPremise::problem(r0, domain::Side::Upper, 1, 20_000),
                     1,
                 )],
                 columns: Vec::new(),
                 divisor: 1,
-                round: cut::RoundMode::Exact,
+                round: cut_proof::RoundMode::Exact,
             }),
         };
 
@@ -1015,13 +889,16 @@ mod tests {
         let col_sides = exact::read_col_bound_sides(&prob);
         let point = [0.6_f64, 0.6_f64, 0.6_f64, 0.6_f64];
         let cfg = settings::CutSettings::from_policy(policy::CutsPolicy::default());
-        let proof = cut::CutProof {
+        let proof = cut_proof::CutProof {
             validity: prob.validity(),
-            evidence: cut::ProofEvidence::Combined(cut::CombinedProof {
-                rows: vec![(cut::RowPremise::problem(r0, domain::Side::Upper, 1, 100), 1)],
+            evidence: cut_proof::ProofEvidence::Combined(cut_proof::CombinedProof {
+                rows: vec![(
+                    cut_proof::RowPremise::problem(r0, domain::Side::Upper, 1, 100),
+                    1,
+                )],
                 columns: Vec::new(),
                 divisor: 1,
-                round: cut::RoundMode::Exact,
+                round: cut_proof::RoundMode::Exact,
             }),
         };
 
@@ -1132,13 +1009,16 @@ mod tests {
         let prob = b.build().expect("prob");
         let col_sides = exact::read_col_bound_sides(&prob);
         let cfg = settings::CutSettings::from_policy(policy::CutsPolicy::default());
-        let proof = cut::CutProof {
+        let proof = cut_proof::CutProof {
             validity: prob.validity(),
-            evidence: cut::ProofEvidence::Combined(cut::CombinedProof {
-                rows: vec![(cut::RowPremise::problem(r0, domain::Side::Upper, 1, 10), 1)],
+            evidence: cut_proof::ProofEvidence::Combined(cut_proof::CombinedProof {
+                rows: vec![(
+                    cut_proof::RowPremise::problem(r0, domain::Side::Upper, 1, 10),
+                    1,
+                )],
                 columns: Vec::new(),
                 divisor: 1,
-                round: cut::RoundMode::Exact,
+                round: cut_proof::RoundMode::Exact,
             }),
         };
 
@@ -1237,13 +1117,16 @@ mod tests {
             let col_sides = exact::read_col_bound_sides(&prob);
             let point = vec![2.0_f64; n_cols];
             let cfg = settings::CutSettings::from_policy(policy::CutsPolicy::default());
-            let proof = cut::CutProof {
+            let proof = cut_proof::CutProof {
                 validity: prob.validity(),
-                evidence: cut::ProofEvidence::Combined(cut::CombinedProof {
-                    rows: vec![(cut::RowPremise::problem(r0, domain::Side::Upper, 1, 20), 1)],
+                evidence: cut_proof::ProofEvidence::Combined(cut_proof::CombinedProof {
+                    rows: vec![(
+                        cut_proof::RowPremise::problem(r0, domain::Side::Upper, 1, 20),
+                        1,
+                    )],
                     columns: Vec::new(),
                     divisor: 1,
-                    round: cut::RoundMode::Exact,
+                    round: cut_proof::RoundMode::Exact,
                 }),
             };
 

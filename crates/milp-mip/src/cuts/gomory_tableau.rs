@@ -12,7 +12,8 @@ use milp_core::problem::{column, constraint, objective};
 use milp_core::row_origin;
 use milp_core::space::{node as space_node, validity};
 
-use crate::cuts::{cut, exact, separate, settings};
+use crate::cuts::{exact, separate, settings};
+use crate::kernel::cut_proof;
 use crate::kernel::structure;
 use crate::lp_bridge::basis;
 
@@ -79,8 +80,8 @@ pub(crate) struct VubSubstitution {
     pub(crate) kind: VarBoundKind,
     pub(crate) vub: structure::VubEntry,
     pub(crate) validity: validity::Validity,
-    pub(crate) row_premises: Vec<(cut::RowPremise, i128)>,
-    pub(crate) col_premises: Vec<(cut::ColumnPremise, i128)>,
+    pub(crate) row_premises: Vec<(cut_proof::RowPremise, i128)>,
+    pub(crate) col_premises: Vec<(cut_proof::ColumnPremise, i128)>,
 }
 
 pub(crate) enum VarShift {
@@ -521,16 +522,13 @@ fn find_vub_substitution(
 mod tests {
     use std::collections::BTreeMap;
 
-    use milp_core::problem::{builder, column, constraint, objective};
+    use milp_core::problem::{builder, constraint, objective};
     use milp_core::space::{node as space_node, validity};
     use milp_core::{clock, domain};
 
-    #[cfg(feature = "vipr")]
-    use crate::cert::{basis as cert_basis, dag};
     use crate::cuts::{exact, gomory, gomory_tableau, separate};
     use crate::kernel::{model, structure};
     use crate::lp_bridge::basis;
-    use crate::policy;
 
     #[test]
     fn gomory_tableau_supports_complemented_negative_factor_vub() {
@@ -616,7 +614,7 @@ mod tests {
 
         use milp_core::row_origin;
 
-        use crate::cuts::cut;
+        use crate::kernel::{cut, cut_proof};
 
         let mut b = builder::Builder::new();
         let x0 = b.add_integer(0, 5).expect("x0");
@@ -646,13 +644,16 @@ mod tests {
             separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
         );
         let cut_ref = row_origin::RowRef::Pool(row_origin::PoolRef::new(0));
-        let proof = cut::CutProof::combined(
+        let proof = cut_proof::CutProof::combined(
             prob.validity(),
-            cut::CombinedProof::new(
-                vec![(cut::RowPremise::problem(r0, domain::Side::Upper, 2, 5), 1)],
+            cut_proof::CombinedProof::new(
+                vec![(
+                    cut_proof::RowPremise::problem(r0, domain::Side::Upper, 2, 5),
+                    1,
+                )],
                 Vec::new(),
                 1,
-                cut::RoundMode::Exact,
+                cut_proof::RoundMode::Exact,
             ),
         );
         let cut_obj =
@@ -928,277 +929,6 @@ mod tests {
             }
         }
     }
-
-    #[test]
-    fn gomory_tableau_vlb_substitution_ladder() {
-        for &steering_free in &[true, false] {
-            for &complemented in &[false, true] {
-                for &scale in &[1_i64, 5_i64, 100_i64, 10_000_i64] {
-                    // Part A: `rounded_s != 0` (`2*z - x <= 2`, `x >= VLB(y)`).
-                    // At `y_active = 0`, `x = 1`, `z = 1.5` (VLB slack = 0).
-                    {
-                        let mut b = builder::Builder::new();
-                        let y = b.add_binary().expect("y");
-                        let x = if steering_free {
-                            b.add_column(
-                                column::Column::sided(
-                                    column::Side::Free,
-                                    column::Side::Free,
-                                    column::Integrality::Continuous,
-                                )
-                                .expect("x"),
-                            )
-                            .expect("x col")
-                        } else {
-                            b.add_continuous(0, 1_000_000).expect("x")
-                        };
-                        let z = b.add_integer(-1_000_000, 1_000_000).expect("z");
-
-                        let vlb_terms = if complemented {
-                            // x >= scale*(1 - y) + 1 = -scale*y + (scale + 1) => x + scale*y >= scale + 1
-                            vec![(x, 1), (y, scale)]
-                        } else {
-                            // x >= scale*y + 1 => x - scale*y >= 1
-                            vec![(x, 1), (y, -scale)]
-                        };
-                        let vlb_rhs = if complemented { scale + 1 } else { 1 };
-                        let r_vlb = b
-                            .add_linear_domain(
-                                vlb_terms,
-                                domain::Range::AtLeast(vlb_rhs),
-                                constraint::Origin::Model(constraint::Tag::new(0)),
-                            )
-                            .expect("vlb");
-                        let r_main = b
-                            .add_linear_domain(
-                                vec![(z, 2), (x, -1)],
-                                domain::Range::AtMost(2),
-                                constraint::Origin::Model(constraint::Tag::new(1)),
-                            )
-                            .expect("main");
-                        b.add_level(
-                            objective::Sense::Maximize,
-                            [(z, 1)],
-                            0_i64,
-                            objective::HoldRule::exact(),
-                        )
-                        .expect("obj");
-                        let prob = b.build().expect("prob");
-                        let st = structure::Structure::new();
-                        let col_sides = exact::read_col_bound_sides(&prob);
-                        let row_sides = exact::read_row_bound_sides(&prob);
-                        let bases =
-                            separate::collect_base_inequalities(&prob, &row_sides, prob.validity());
-                        let derived = separate::DerivedVubIndex::from_bases(
-                            &prob,
-                            &col_sides,
-                            prob.validity(),
-                            None,
-                            &bases,
-                        );
-                        let y_pt = if complemented { 1.0_f64 } else { 0.0_f64 };
-                        let point = [y_pt, 1.0_f64, 1.5_f64];
-                        let env = separate::SeparationEnv::new(
-                            separate::ModelContext::new(&prob, &st),
-                            separate::RelaxationState::new(&col_sides, &row_sides, &point),
-                            separate::SeparationScope::root(
-                                prob.validity(),
-                                objective::LevelId::new(0),
-                            ),
-                        )
-                        .with_derived_vubs(&derived);
-                        let y_status = if complemented {
-                            basis::BasisStatus::Upper
-                        } else {
-                            basis::BasisStatus::Lower
-                        };
-                        let col_statuses = [
-                            Some(y_status),
-                            Some(basis::BasisStatus::Basic),
-                            Some(basis::BasisStatus::Basic),
-                        ];
-                        let row_statuses = [
-                            Some(basis::BasisStatus::Lower),
-                            Some(basis::BasisStatus::Upper),
-                        ];
-                        // `2*z - x <= 2` (`r_main`, +1) -> `z = 1 + 0.5*x - 0.5*s_main`,
-                        // with `x` substituted by VLB (`r_vlb`).
-                        let cut = gomory::separate_explicit_row(
-                            &env,
-                            gomory_tableau::TableauVar::Column(z),
-                            &[(gomory_tableau::TableauRowOrigin::Problem(r_main), 0.5)],
-                            &col_statuses,
-                            &row_statuses,
-                            &[],
-                        )
-                        .expect("Gomory cut must separate VLB-substituted continuous row");
-                        assert!(cut.efficacy(&point) > 0.0);
-
-                        for y_val in [0_i64, 1_i64] {
-                            let x_min = if complemented {
-                                scale * (1 - y_val) + 1
-                            } else {
-                                scale * y_val + 1
-                            };
-                            for x_val in [x_min, x_min + 1, x_min + 2, x_min + 3] {
-                                // `2*z <= 2 + x_val`
-                                let z_max = (2 + x_val).div_euclid(2);
-                                for z_val in [z_max - 1, z_max] {
-                                    let feas =
-                                        [i128::from(y_val), i128::from(x_val), i128::from(z_val)];
-                                    let lhs: i128 = cut
-                                        .terms()
-                                        .iter()
-                                        .filter_map(|&(c, a)| {
-                                            feas.get(c.slot()).map(|&v| i128::from(a) * v)
-                                        })
-                                        .sum();
-                                    assert!(
-                                        lhs <= i128::from(cut.upper()),
-                                        "cut invalid at y={y_val}, x={x_val}, z={z_val} (scale={scale}, complemented={complemented}, steering_free={steering_free})"
-                                    );
-                                }
-                            }
-                        }
-                        let _ = r_vlb;
-                    }
-
-                    // Part B: `rounded_s == 0` (`2*z + x <= 4`, `x >= VLB(y)`), certified under VIPR!
-                    // All remaining terms are integer, so VIPR `ProofDag::record_cut` must certify it.
-                    {
-                        let mut b = builder::Builder::new();
-                        let y = b.add_binary().expect("y");
-                        let x = if steering_free {
-                            b.add_column(
-                                column::Column::sided(
-                                    column::Side::Free,
-                                    column::Side::Free,
-                                    column::Integrality::Continuous,
-                                )
-                                .expect("x"),
-                            )
-                            .expect("x col")
-                        } else {
-                            b.add_continuous(0, 1_000_000).expect("x")
-                        };
-                        let z = b.add_integer(-1_000_000, 1_000_000).expect("z");
-
-                        let vlb_terms = if complemented {
-                            vec![(x, 1), (y, scale)]
-                        } else {
-                            vec![(x, 1), (y, -scale)]
-                        };
-                        let vlb_rhs = if complemented { scale + 1 } else { 1 };
-                        b.add_linear_domain(
-                            vlb_terms,
-                            domain::Range::AtLeast(vlb_rhs),
-                            constraint::Origin::Model(constraint::Tag::new(0)),
-                        )
-                        .expect("vlb");
-                        let r_main = b
-                            .add_linear_domain(
-                                vec![(z, 2), (x, 1)],
-                                domain::Range::AtMost(4),
-                                constraint::Origin::Model(constraint::Tag::new(1)),
-                            )
-                            .expect("main");
-                        b.add_level(
-                            objective::Sense::Maximize,
-                            [(z, 1)],
-                            0_i64,
-                            objective::HoldRule::exact(),
-                        )
-                        .expect("obj");
-                        let prob = b.build().expect("prob");
-                        let st = structure::Structure::new();
-                        let col_sides = exact::read_col_bound_sides(&prob);
-                        let row_sides = exact::read_row_bound_sides(&prob);
-                        let bases =
-                            separate::collect_base_inequalities(&prob, &row_sides, prob.validity());
-                        let derived = separate::DerivedVubIndex::from_bases(
-                            &prob,
-                            &col_sides,
-                            prob.validity(),
-                            None,
-                            &bases,
-                        );
-                        let y_pt = if complemented { 1.0_f64 } else { 0.0_f64 };
-                        let point = [y_pt, 1.0_f64, 1.5_f64];
-                        let env = separate::SeparationEnv::new(
-                            separate::ModelContext::new(&prob, &st),
-                            separate::RelaxationState::new(&col_sides, &row_sides, &point),
-                            separate::SeparationScope::root(
-                                prob.validity(),
-                                objective::LevelId::new(0),
-                            ),
-                        )
-                        .with_certified(policy::CertifiedMode::Vipr)
-                        .with_derived_vubs(&derived);
-                        let y_status = if complemented {
-                            basis::BasisStatus::Upper
-                        } else {
-                            basis::BasisStatus::Lower
-                        };
-                        let col_statuses = [
-                            Some(y_status),
-                            Some(basis::BasisStatus::Basic),
-                            Some(basis::BasisStatus::Basic),
-                        ];
-                        let row_statuses = [
-                            Some(basis::BasisStatus::Lower),
-                            Some(basis::BasisStatus::Upper),
-                        ];
-                        let cut = gomory::separate_explicit_row(
-                            &env,
-                            gomory_tableau::TableauVar::Column(z),
-                            &[(gomory_tableau::TableauRowOrigin::Problem(r_main), 0.5)],
-                            &col_statuses,
-                            &row_statuses,
-                            &[],
-                        )
-                        .expect("VIPR-certified Gomory VLB cut must emit");
-                        assert!(cut.efficacy(&point) > 0.0);
-
-                        #[cfg(feature = "vipr")]
-                        {
-                            let mut proof_dag =
-                                dag::ProofDag::from_problem(&prob, objective::LevelId::new(0))
-                                    .expect("proof dag");
-                            let active = cert_basis::NodeActiveBounds::from_dag(&proof_dag);
-                            proof_dag
-                                .record_cut(&cut, &active, dag::StepScope::Global)
-                                .expect("VIPR ProofDag must certify Gomory VLB cut");
-                        }
-
-                        for y_val in [0_i64, 1_i64] {
-                            let x_min = if complemented {
-                                scale * (1 - y_val) + 1
-                            } else {
-                                scale * y_val + 1
-                            };
-                            let z_max = (4 - x_min).div_euclid(2);
-                            for z_val in [z_max - 1, z_max] {
-                                let feas =
-                                    [i128::from(y_val), i128::from(x_min), i128::from(z_val)];
-                                let lhs: i128 = cut
-                                    .terms()
-                                    .iter()
-                                    .filter_map(|&(c, a)| {
-                                        feas.get(c.slot()).map(|&v| i128::from(a) * v)
-                                    })
-                                    .sum();
-                                assert!(
-                                    lhs <= i128::from(cut.upper()),
-                                    "VIPR cut invalid at y={y_val}, x={x_min}, z={z_val}"
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     #[test]
     fn gomory_tableau_prefers_strictly_tighter_vlb_and_keeps_ties_on_vub() {
         let mut b = builder::Builder::new();

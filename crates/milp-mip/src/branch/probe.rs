@@ -396,25 +396,7 @@ fn run_arm_inner(
     })
 }
 
-/// Computes integer branching split `(floor_val, ceil_val)` satisfying `lo <= floor_val < ceil_val <= hi`.
-#[must_use]
-pub fn split_bounds_around_lp(lp_value: f64, lo: i64, hi: i64) -> (i64, i64) {
-    if !lp_value.is_finite() {
-        let mid = lo + (hi - lo) / 2;
-        return (mid, mid.saturating_add(1).min(hi));
-    }
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "clamped within finite integer column interval lo..hi"
-    )]
-    let raw_floor = lp_value
-        .floor()
-        .clamp(lo as f64, (hi.saturating_sub(1)) as f64) as i64;
-    let floor_val = raw_floor.clamp(lo, hi.saturating_sub(1));
-    let ceil_val = floor_val.saturating_add(1).clamp(lo, hi);
-
-    (floor_val, ceil_val)
-}
+use crate::kernel::pseudocost::split_bounds_around_lp;
 
 fn arm_gain(
     arm: &ProbeArmOutcome,

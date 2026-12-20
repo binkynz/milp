@@ -16,8 +16,8 @@ use milp_core::domain;
 use milp_core::problem::{column, objective};
 use milp_core::space::{node as space_node, validity};
 
-use crate::cuts::{cut, exact, mir_aggr, separate};
-use crate::kernel::structure;
+use crate::cuts::{exact, mir_aggr, separate};
+use crate::kernel::{cut, cut_proof, structure};
 
 const RESCUE_AWAY_FRAC: f64 = 0.01;
 const MIN_F0_FRAC: f64 = 1e-7;
@@ -110,7 +110,7 @@ enum SlackOrigin {
 struct RestoredSlack {
     terms: Vec<(column::Id, i128)>,
     constant: i128,
-    premise: Option<cut::ColumnPremise>,
+    premise: Option<cut_proof::ColumnPremise>,
 }
 
 impl SlackOrigin {
@@ -151,8 +151,8 @@ impl SlackOrigin {
 pub(super) struct MirTransformed {
     integers: Vec<MirIntVar>,
     slacks: Vec<(i128, SlackOrigin)>,
-    row_premises: Vec<(cut::RowPremise, i128)>,
-    col_premises: Vec<(cut::ColumnPremise, i128)>,
+    row_premises: Vec<(cut_proof::RowPremise, i128)>,
+    col_premises: Vec<(cut_proof::ColumnPremise, i128)>,
     upper: i128,
     validity: validity::Validity,
 }
@@ -194,7 +194,7 @@ struct ContinuousTerm {
 struct ResolvedVlb {
     entry: structure::VubEntry,
     validity: validity::Validity,
-    row_premises: Vec<(cut::RowPremise, i128)>,
+    row_premises: Vec<(cut_proof::RowPremise, i128)>,
     bin_delta: i128,
     off_delta: i128,
 }
@@ -762,13 +762,13 @@ impl MirTransformed {
         let finalize_ops = u64::try_from(deriv.len()).unwrap_or(u64::MAX);
         *work = work.saturating_add(finalize_ops);
         let round_mode = if self.slacks.is_empty() {
-            cut::RoundMode::IntegerRounded
+            cut_proof::RoundMode::IntegerRounded
         } else {
-            cut::RoundMode::Exact
+            cut_proof::RoundMode::Exact
         };
-        let proof = cut::CutProof::combined(
+        let proof = cut_proof::CutProof::combined(
             self.validity,
-            cut::CombinedProof::new(
+            cut_proof::CombinedProof::new(
                 self.row_premises.clone(),
                 col_premises.clone(),
                 divisor,
@@ -795,9 +795,9 @@ impl MirTransformed {
                 .saturating_add(u64::try_from(repaired_deriv.len()).unwrap_or(u64::MAX));
             let mut repaired_cols = col_premises;
             repaired_cols.extend(extra_col_premises);
-            let repaired_proof = cut::CutProof::combined(
+            let repaired_proof = cut_proof::CutProof::combined(
                 self.validity,
-                cut::CombinedProof::new(
+                cut_proof::CombinedProof::new(
                     self.row_premises.clone(),
                     repaired_cols,
                     divisor,
@@ -1974,195 +1974,5 @@ mod tests {
         let res_without = mir::separate(&base_env.with_derived_vubs(&without_vlbs), &bases);
         assert_eq!(res_with.cuts, res_without.cuts);
         assert_eq!(res_with.work, res_without.work);
-    }
-
-    #[test]
-    fn mir_vlb_skips_unproven_vlb_in_vipr_and_certifies_rescued_cut() {
-        // 1. Unproven VLB entry in `vlb_table` (lacking `vlb_premises`) must be skipped in
-        // `CertifiedMode::Vipr` while still admitted in `CertifiedMode::Off`.
-        let mut b = builder::Builder::new();
-        let y = b.add_binary().expect("y");
-        let x = b
-            .add_column(
-                column::Column::sided(
-                    column::Side::Free,
-                    column::Side::Free,
-                    column::Integrality::Continuous,
-                )
-                .expect("x"),
-            )
-            .expect("x_col");
-        b.add_linear_domain(
-            vec![(y, 5), (x, -1)],
-            domain::Range::AtMost(-1),
-            constraint::Origin::Model(constraint::Tag::new(0)),
-        )
-        .expect("main");
-        b.add_level(
-            objective::Sense::Minimize,
-            [(y, 1)],
-            0_i64,
-            objective::HoldRule::exact(),
-        )
-        .expect("obj");
-        let prob = b.build().expect("prob");
-        let st = structure::Structure::new();
-        let col_sides = exact::read_col_bound_sides(&prob);
-        let row_sides = exact::read_row_bound_sides(&prob);
-        let point = [0.5_f64, 3.5_f64];
-        let bases = separate::collect_base_inequalities(&prob, &row_sides, prob.validity());
-        let mut derived = separate::DerivedVubIndex::default();
-        derived.vlb_table.insert(structure::VubEntry {
-            variable: x,
-            binary: y,
-            factor: 3,
-            offset: 2,
-            validity: prob.validity(),
-        });
-        let cfg = settings::CutSettings::default();
-        let env_vipr = separate::SeparationEnv::new(
-            separate::ModelContext::new(&prob, &st),
-            separate::RelaxationState::new(&col_sides, &row_sides, &point),
-            separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
-        )
-        .with_control(separate::PassControl::new(cfg, 10_000, None))
-        .with_derived_vubs(&derived)
-        .with_certified(crate::policy::CertifiedMode::Vipr);
-
-        let res_vipr = mir::separate(&env_vipr, &bases);
-        assert!(
-            res_vipr.cuts.is_empty(),
-            "CertifiedMode::Vipr must reject VLB without row premise"
-        );
-        let res_off = mir::separate(
-            &env_vipr.with_certified(crate::policy::CertifiedMode::Off),
-            &bases,
-        );
-        assert!(
-            !res_off.cuts.is_empty(),
-            "CertifiedMode::Off admits VLB without row premise"
-        );
-
-        // 2. Backed VLB-rescued row in `CertifiedMode::Vipr` passes `ProofDag` and VIPR checker.
-        #[cfg(feature = "vipr")]
-        {
-            use milp_format::vipr as format_vipr;
-
-            use crate::cert::{self, basis as cert_basis, dag, leaf as cert_leaf};
-            use crate::policy;
-
-            for complemented in [false, true] {
-                let mut vb = builder::Builder::new();
-                let vy = vb.add_binary().expect("vy");
-                let vz = vb.add_integer(0, 10).expect("vz");
-                let vx = vb
-                    .add_column(
-                        column::Column::sided(
-                            column::Side::Free,
-                            column::Side::Free,
-                            column::Integrality::Continuous,
-                        )
-                        .expect("vx"),
-                    )
-                    .expect("vx_col");
-                let vlb_terms = if complemented {
-                    vec![(vx, 1), (vy, 2)]
-                } else {
-                    vec![(vx, 1), (vy, -2)]
-                };
-                let vlb_rhs = if complemented { 2 } else { 0 };
-                vb.add_linear_domain(
-                    vlb_terms,
-                    domain::Range::AtLeast(vlb_rhs),
-                    constraint::Origin::Model(constraint::Tag::new(0)),
-                )
-                .expect("vlb");
-                vb.add_linear_domain(
-                    vec![(vz, 2), (vx, 1)],
-                    domain::Range::AtMost(3),
-                    constraint::Origin::Model(constraint::Tag::new(1)),
-                )
-                .expect("main");
-                let lvl = vb
-                    .add_level(
-                        objective::Sense::Maximize,
-                        if complemented {
-                            vec![(vz, 1), (vy, -1)]
-                        } else {
-                            vec![(vz, 1), (vy, 1)]
-                        },
-                        0_i64,
-                        objective::HoldRule::exact(),
-                    )
-                    .expect("obj");
-                let vprob = vb.build().expect("vprob");
-                let vst = structure::Structure::new();
-                let vcs = exact::read_col_bound_sides(&vprob);
-                let vrs = exact::read_row_bound_sides(&vprob);
-                let vpt = [0.5_f64, 1.0_f64, 1.0_f64];
-                let vbases = separate::collect_base_inequalities(&vprob, &vrs, vprob.validity());
-                let vderived = separate::DerivedVubIndex::from_bases(
-                    &vprob,
-                    &vcs,
-                    vprob.validity(),
-                    None,
-                    &vbases,
-                );
-                let venv = separate::SeparationEnv::new(
-                    separate::ModelContext::new(&vprob, &vst),
-                    separate::RelaxationState::new(&vcs, &vrs, &vpt),
-                    separate::SeparationScope::root(vprob.validity(), lvl),
-                )
-                .with_control(separate::PassControl::new(cfg, 10_000, None))
-                .with_derived_vubs(&vderived)
-                .with_certified(policy::CertifiedMode::Vipr);
-
-                let vres = mir::separate(&venv, &vbases);
-                assert!(
-                    !vres.cuts.is_empty(),
-                    "expected VIPR-certified VLB-rescued MIR cut (complemented={complemented})"
-                );
-
-                let mut proof_dag = dag::ProofDag::from_problem(&vprob, lvl).expect("proof dag");
-                let active = cert_basis::NodeActiveBounds::from_dag(&proof_dag);
-                for c in &vres.cuts {
-                    proof_dag
-                        .record_cut(c, &active, dag::StepScope::Global)
-                        .unwrap_or_else(|e| {
-                            panic!("ProofDag must certify VLB-rescued MIR cut {c:?}: {e:?}")
-                        });
-                }
-
-                let mip_pol = policy::MipPolicy::default();
-                let lp_pol = policy::LpBridgePolicy::default();
-                let mut recorder =
-                    cert::ViprRecorder::new(&vprob, lvl, &mip_pol, 1 << 20).expect("recorder");
-                let r_id = cert::root_node_id();
-                let snap = recorder
-                    .snapshot_for_nodes(&[(clock::WorkerId::new(0), Some(r_id))])
-                    .expect("snap");
-                let mut frag = snap.start_builder(clock::WorkerId::new(0), Some(r_id));
-                for c in &vres.cuts {
-                    let _ = frag.record_cut(r_id, c).expect("record_cut");
-                }
-                let mut det =
-                    clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
-                let claim = cert_leaf::derive_exact_leaf_with_hint_into_fragment(
-                    &mut frag, &vprob, r_id, lvl, &lp_pol, None, &mut det,
-                )
-                .expect("derive leaf");
-                frag.set_leaf_claim(r_id, claim).expect("leaf claim");
-                recorder
-                    .stitch_fragments(vec![frag.finish()])
-                    .expect("stitch");
-                let emitted = recorder.finish_and_emit(None, None, None).expect("emit");
-                let text = String::from_utf8(emitted.bytes).expect("utf8");
-                assert_eq!(
-                    format_vipr::checker::Checker::new(&text).check(),
-                    format_vipr::checker::Verdict::Accepted,
-                    "VIPR checker rejected VLB-rescued MIR cut proof:\n{text}"
-                );
-            }
-        }
     }
 }

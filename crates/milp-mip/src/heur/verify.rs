@@ -19,9 +19,9 @@ use crate::lp_bridge::{basis, completion, session, verify as lp_verify};
 use crate::{heur, policy};
 
 /// Exact fallback finite clamp for unbounded integer seed construction (`-10^9`).
-pub const FREE_SEED_LOWER: i64 = -1_000_000_000;
+pub const FREE_SEED_LOWER: i64 = crate::kernel::dive::FREE_SEED_LOWER;
 /// Exact fallback finite clamp for unbounded integer seed construction (`10^9`).
-pub const FREE_SEED_UPPER: i64 = 1_000_000_000;
+pub const FREE_SEED_UPPER: i64 = crate::kernel::dive::FREE_SEED_UPPER;
 
 /// Returns `true` when `km` contains at least one continuous column.
 #[must_use]
@@ -222,18 +222,7 @@ pub fn objective_coeffs_i64(km: &model::Model) -> Vec<i64> {
 /// Extracts dense objective linear coefficients for `level_slot` as `f64`.
 #[must_use]
 pub fn objective_coeffs_f64_at(km: &model::Model, level_slot: usize) -> Vec<f64> {
-    let mut coeffs = vec![0.0_f64; km.num_cols()];
-    if level_slot >= km.levels().len() {
-        return coeffs;
-    }
-
-    for term in km.level_terms(level_slot) {
-        if let Some(slot) = coeffs.get_mut(term.column.slot()) {
-            *slot += term.coeff as f64;
-        }
-    }
-
-    coeffs
+    crate::kernel::dive::objective_coeffs_f64_at(km, level_slot)
 }
 
 /// Extracts dense primary-level (`level 0`) linear objective coefficients as `f64`.
@@ -293,15 +282,7 @@ fn seed_f64_in_box(lower: domain::Endpoint, upper: domain::Endpoint) -> f64 {
 /// Clamps `val` strictly into finite/unbounded `[lower, upper]` endpoints.
 #[must_use]
 pub fn clamp_i64_to_box(lower: domain::Endpoint, upper: domain::Endpoint, val: i64) -> i64 {
-    let lo_clamped = match lower.finite() {
-        Some(lo) => val.max(lo),
-        None => val,
-    };
-
-    match upper.finite() {
-        Some(hi) => lo_clamped.min(hi),
-        None => lo_clamped,
-    }
+    crate::kernel::dive::clamp_i64_to_box(lower, upper, val)
 }
 
 /// Returns `true` when integer `val` lies inside `[lower, upper]`.
@@ -322,10 +303,7 @@ pub fn in_endpoint_box_i64(lower: domain::Endpoint, upper: domain::Endpoint, val
 /// Converts a [`trail::ColBox`] into conservative integer search bounds `(lo, hi)`.
 #[must_use]
 pub fn box_bounds_i64(cbox: &trail::ColBox) -> (i64, i64) {
-    let lo = cbox.lower.finite().unwrap_or(FREE_SEED_LOWER);
-    let hi = cbox.upper.finite().unwrap_or(FREE_SEED_UPPER);
-
-    (lo, hi.max(lo))
+    crate::kernel::dive::box_bounds_i64(cbox)
 }
 
 /// Converts a [`model::ColumnSpec`] into conservative integer search bounds `(lo, hi)`.
@@ -340,26 +318,7 @@ pub fn col_bounds_i64(spec: &model::ColumnSpec) -> (i64, i64) {
 /// Rounds floating-point `val` to the nearest integer inside `[lower, upper]`.
 #[must_use]
 pub fn round_f64_in_box(lower: domain::Endpoint, upper: domain::Endpoint, val: f64) -> i64 {
-    let safe_f64 = if val.is_finite() { val } else { 0.0 };
-    let rounded = safe_f64.round();
-    let clamped_hi = match upper.finite() {
-        Some(hi) => rounded.min(hi as f64),
-        None => rounded,
-    };
-    let clamped = match lower.finite() {
-        Some(lo) => clamped_hi.max(lo as f64),
-        None => clamped_hi,
-    };
-
-    let as_i64 = if clamped >= (i64::MAX as f64) {
-        i64::MAX
-    } else if clamped <= (i64::MIN as f64) {
-        i64::MIN
-    } else {
-        clamped as i64
-    };
-
-    clamp_i64_to_box(lower, upper, as_i64)
+    crate::kernel::dive::round_f64_in_box(lower, upper, val)
 }
 
 /// Picks an initial integral coordinate inside `[cbox.lower, cbox.upper]` preferring
@@ -1148,8 +1107,7 @@ pub(crate) fn model_clone_ops(km: &model::Model) -> u64 {
 /// dense `ncols` fill plus one scatter per objective term of `level_slot`.
 #[must_use]
 pub(crate) fn objective_coeffs_ops(km: &model::Model, level_slot: usize) -> u64 {
-    let terms = km.level_terms(level_slot).len();
-    u64::try_from(km.num_cols().saturating_add(terms)).unwrap_or(u64::MAX)
+    crate::kernel::dive::objective_coeffs_ops(km, level_slot)
 }
 
 pub(crate) fn push_unique_skeleton(

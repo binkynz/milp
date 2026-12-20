@@ -11,7 +11,8 @@ use std::collections::BTreeMap;
 use milp_core::domain;
 use milp_core::problem::column;
 
-use crate::cuts::{cglp, cglp_strengthen, cut, separate};
+use crate::cuts::{cglp, cglp_strengthen, separate};
+use crate::kernel::cut;
 use crate::lp_bridge::direct;
 
 const CGLP_COL_LIMIT_BITS: u32 = 30;

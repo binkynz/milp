@@ -3,7 +3,7 @@
 //! Separates split cuts over single-variable integer disjunctions `x_k <= floor \/ x_k >= ceil`
 //! on localized submatrices around each fractional integer variable, solving each CGLP subproblem
 //! internally via [`crate::cuts::cglp_solve`] and rationalizing the resulting multipliers into exact
-//! `i128` two-arm [`cut::SplitProof`] certificates.
+//! `i128` two-arm [`cut_proof::SplitProof`] certificates.
 //!
 //! # References
 //!
@@ -20,7 +20,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use milp_core::problem::column;
 use milp_core::space::validity;
 
-use crate::cuts::{cglp_solve, cut, separate};
+use crate::cuts::{cglp_solve, separate};
+use crate::kernel::cut_proof;
 use crate::kernel::structure;
 
 const MAX_SLACK: f64 = 0.5;
@@ -51,7 +52,7 @@ struct RankedDisjunction {
 
 #[derive(Clone, Debug)]
 pub(super) struct LocalRow {
-    pub(super) premise: cut::RowPremise,
+    pub(super) premise: cut_proof::RowPremise,
     pub(super) terms: Vec<(column::Id, i64)>,
     pub(super) rhs: i64,
     pub(super) slack: f64,

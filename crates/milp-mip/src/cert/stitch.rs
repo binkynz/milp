@@ -15,7 +15,7 @@ use milp_core::space::node as space_node;
 use milp_core::{clock, domain};
 
 use crate::cert::{self, basis, dag, derive};
-use crate::cuts::cut;
+use crate::kernel::cut;
 
 /// Dense zero-based step identifier scoped locally to one [`WorkerProofFragment`].
 #[non_exhaustive]

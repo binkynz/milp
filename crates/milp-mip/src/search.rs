@@ -11,14 +11,10 @@ use thiserror::Error;
 use milp_core::{clock, exec, invariant, problem, proof, space};
 use milp_exact::number;
 
-use crate::branch;
-use crate::cert;
-use crate::heur;
 use crate::kernel::{estimate, metrics, model};
 use crate::lp_bridge::{basis, direct, session};
-use crate::policy;
 use crate::presolve::record as presolve_record;
-use crate::symmetry;
+use crate::{branch, cert, heur, policy, symmetry};
 
 mod barrier;
 mod before_lp;
@@ -38,6 +34,7 @@ mod restart;
 mod root;
 mod root_cuts;
 mod root_tasks;
+mod sub_presolve;
 mod tie_passes;
 
 pub use holds::LexLevelCoordinator;

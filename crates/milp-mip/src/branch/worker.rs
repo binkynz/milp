@@ -16,10 +16,10 @@ use crate::branch::{
     self, candidate, eval, explain, learn, probe, pseudocost, reduced_costs, select, spawn, state,
     store, trail,
 };
-use crate::cuts::{cut, pool, scheduler};
-use crate::heur::{self, verify};
+use crate::cuts::{pool, scheduler};
 use crate::kernel::{
-    conflict, metrics, model, propagation, regime, structure, trail as kernel_trail,
+    conflict, cut, dive, metrics, model, propagation, pseudocost as kernel_pc, regime, structure,
+    trail as kernel_trail,
 };
 use crate::lp_bridge::{basis, direct, session};
 use crate::policy;
@@ -360,13 +360,13 @@ pub struct LiveNodeDiveRequest<'a> {
     pub node: &'a store::StoredNode,
     /// Optimal LP relaxation vector solved at `node`.
     pub initial_primals: &'a [f64],
-    /// Optional root LP primal vector orienting [`heur::DiveArm::Linesearch`] before incumbent discovery.
+    /// Optional root LP primal vector orienting [`dive::DiveArm::Linesearch`] before incumbent discovery.
     pub root_point: Option<&'a [f64]>,
     /// Optional best-known incumbent coordinate vector in kernel column order.
     pub incumbent_f64: Option<&'a [f64]>,
     /// Selected diving arm guiding fixing order and direction.
-    pub arm: heur::DiveArm,
-    /// Deterministic `DetClock` sub-tick budget granted by [`crate::heur::scheduler::HeurScheduler`].
+    pub arm: dive::DiveArm,
+    /// Deterministic `DetClock` sub-tick budget granted by the heuristic scheduler.
     pub budget_sub_ticks: u64,
     /// Optional remaining global work budget stop cap (`DetClock::push_bounded_frame_sub_ticks`).
     pub stop_sub_ticks: Option<u64>,
@@ -374,7 +374,7 @@ pub struct LiveNodeDiveRequest<'a> {
     pub cancel: Option<&'a AtomicBool>,
 }
 
-/// Outcome returned by [`WorkerState::run_live_node_dive`].
+/// Outcome returned by [`super::dive_runner::NodeDiveRunner::run_live_node_dive`].
 #[non_exhaustive]
 #[derive(Clone, Debug)]
 pub struct LiveNodeDiveResult {
@@ -410,7 +410,7 @@ struct LiveDiveChoiceContext<'a> {
     root_point: Option<&'a [f64]>,
     incumbent_f64: Option<&'a [f64]>,
     pc_table: &'a branch::PseudocostTable,
-    arm: heur::DiveArm,
+    arm: dive::DiveArm,
 }
 
 impl WorkerState {
@@ -586,7 +586,7 @@ impl WorkerState {
     /// Executes a short `DetClock`-bounded guided dive directly on the worker's already-factored
     /// warm [`session::LpSession`] and [`trail::BranchTrail`], restoring both trail and hot basis
     /// cleanly before returning.
-    pub fn run_live_node_dive(
+    pub(super) fn run_live_node_dive_core(
         &mut self,
         req: LiveNodeDiveRequest<'_>,
     ) -> Result<LiveNodeDiveResult, branch::BranchError> {
@@ -800,10 +800,10 @@ impl WorkerState {
             local_synced_len = self.relaxation.trail.kernel().len();
         }
 
-        let obj_coeffs = verify::objective_coeffs_f64_at(km, active_slot);
+        let obj_coeffs = dive::objective_coeffs_f64_at(km, active_slot);
         frame.record(
             clock::CounterFamily::Scan,
-            verify::objective_coeffs_ops(km, active_slot)
+            dive::objective_coeffs_ops(km, active_slot)
                 .saturating_add(u64::try_from(ncols.saturating_mul(2)).unwrap_or(u64::MAX)),
         );
         let mut cur_primal = req.initial_primals.to_vec();
@@ -822,7 +822,7 @@ impl WorkerState {
             .map(|(idx, _)| idx)
             .collect();
 
-        let reserve_sub = if verify::has_continuous_columns(km) {
+        let reserve_sub = if km.has_continuous_columns() {
             (req.budget_sub_ticks / 6).max(1)
         } else {
             0
@@ -1113,16 +1113,16 @@ fn collect_live_dive_choices(
         if !x.is_finite() {
             continue;
         }
-        let nearest = verify::round_f64_in_box(cbox.lower, cbox.upper, x);
+        let nearest = dive::round_f64_in_box(cbox.lower, cbox.upper, x);
         let frac = (x - (nearest as f64)).abs();
         if frac <= 1e-6 {
             continue;
         }
-        let (lo, hi) = verify::box_bounds_i64(&cbox);
+        let (lo, hi) = dive::box_bounds_i64(&cbox);
         if lo >= hi {
             continue;
         }
-        let (fl, ce) = probe::split_bounds_around_lp(x, lo, hi);
+        let (fl, ce) = kernel_pc::split_bounds_around_lp(x, lo, hi);
         let down_frac = (x - (fl as f64)).clamp(1e-6, 1.0);
         let up_frac = ((ce as f64) - x).clamp(1e-6, 1.0);
         let closer_up = x - (fl as f64) > 0.5;
@@ -1144,15 +1144,15 @@ fn collect_live_dive_choices(
         });
 
         let (score, prefer_up) = match ctx.arm {
-            heur::DiveArm::Fractional => (frac, closer_up),
-            heur::DiveArm::Coefficient => {
+            dive::DiveArm::Fractional => (frac, closer_up),
+            dive::DiveArm::Coefficient => {
                 let lock_w = f64::from(locks.down.min(locks.up)) + 1.0;
                 (
                     (obj_c.abs() + 1.0) * lock_w * frac,
                     locks.up < locks.down || (locks.up == locks.down && obj_c < 0.0),
                 )
             }
-            heur::DiveArm::Guided => {
+            dive::DiveArm::Guided => {
                 if let Some(inc_x) = ctx.incumbent_f64.and_then(|inc| inc.get(c).copied()) {
                     ((x - inc_x).abs(), inc_x >= x)
                 } else {
@@ -1161,16 +1161,16 @@ fn collect_live_dive_choices(
                     (du.min(dd), du < dd)
                 }
             }
-            heur::DiveArm::Pseudocost => {
+            dive::DiveArm::Pseudocost => {
                 let du = up_pc * up_frac;
                 let dd = down_pc * down_frac;
                 (du.min(dd), du < dd)
             }
-            heur::DiveArm::VectorLength => {
+            dive::DiveArm::VectorLength => {
                 let deg = km.col_linear_entries(spec.id).len().max(1) as f64;
                 (deg * (obj_c.abs() + 1.0) * frac, locks.up < locks.down)
             }
-            heur::DiveArm::BasisRoom => {
+            dive::DiveArm::BasisRoom => {
                 let span = (hi - lo).max(1) as f64;
                 let margin = (x - (lo as f64)).min((hi as f64) - x) / span;
                 let lock_pen = f64::from(locks.down.min(locks.up)) + 1.0;
@@ -1179,13 +1179,13 @@ fn collect_live_dive_choices(
                     locks.up < locks.down || (locks.up == locks.down && obj_c < 0.0),
                 )
             }
-            heur::DiveArm::Conflict => {
+            dive::DiveArm::Conflict => {
                 let conf_deg = st.cliques.cliques_of(spec.id).len()
                     + st.implications.edges_of(spec.id).len()
                     + km.col_cardinality_slots(spec.id).len();
                 (frac / ((conf_deg as f64) + 1.0), closer_up)
             }
-            heur::DiveArm::Linesearch => {
+            dive::DiveArm::Linesearch => {
                 if let Some(r_val) = ctx.root_point.and_then(|rp| rp.get(c).copied()) {
                     let diff = x - r_val;
                     if diff > 1e-6 {
@@ -1250,7 +1250,7 @@ fn verify_live_dive_integral(
         let val = if col_spec.integrality == column::Integrality::Integer {
             let x = primal.get(idx).copied().unwrap_or(0.0);
             if let Some(cbox) = branch_trail.box_of(col_spec.id) {
-                verify::round_f64_in_box(cbox.lower, cbox.upper, x)
+                dive::round_f64_in_box(cbox.lower, cbox.upper, x)
             } else {
                 0
             }
@@ -2649,6 +2649,7 @@ mod tests {
     use milp_core::{clock, domain};
     use milp_exact::number;
 
+    use crate::branch::dive_runner::NodeDiveRunner;
     use crate::branch::{state, store, worker};
     use crate::cuts::pool;
     use crate::kernel::conflict;
@@ -3422,7 +3423,7 @@ mod tests {
                 initial_primals: &primals,
                 root_point: None,
                 incumbent_f64: None,
-                arm: crate::heur::DiveArm::Fractional,
+                arm: crate::kernel::dive::DiveArm::Fractional,
                 budget_sub_ticks: clock::DetClock::work_units_to_sub_ticks(65_536),
                 stop_sub_ticks: None,
                 cancel: None,
@@ -3518,7 +3519,7 @@ mod tests {
                 initial_primals: &primals,
                 root_point: None,
                 incumbent_f64: None,
-                arm: crate::heur::DiveArm::Fractional,
+                arm: crate::kernel::dive::DiveArm::Fractional,
                 budget_sub_ticks: clock::DetClock::work_units_to_sub_ticks(65_536),
                 stop_sub_ticks: None,
                 cancel: None,
@@ -3616,7 +3617,7 @@ mod tests {
                 initial_primals: &primals,
                 root_point: None,
                 incumbent_f64: None,
-                arm: crate::heur::DiveArm::Fractional,
+                arm: crate::kernel::dive::DiveArm::Fractional,
                 budget_sub_ticks: clock::DetClock::work_units_to_sub_ticks(65_536),
                 stop_sub_ticks: None,
                 cancel: None,
@@ -3701,7 +3702,7 @@ mod tests {
                 initial_primals: &primals,
                 root_point: None,
                 incumbent_f64: None,
-                arm: crate::heur::DiveArm::Fractional,
+                arm: crate::kernel::dive::DiveArm::Fractional,
                 budget_sub_ticks: wu(budget_wu),
                 stop_sub_ticks: None,
                 cancel: None,
@@ -3774,7 +3775,7 @@ mod tests {
             &super::LiveDiveChoiceContext {
                 spec: &spec,
                 branch_trail: &root_trail,
-                arm: crate::heur::DiveArm::Linesearch,
+                arm: crate::kernel::dive::DiveArm::Linesearch,
                 primal: &primal,
                 root_point: Some(&rp_a),
                 incumbent_f64: None,
@@ -3794,7 +3795,7 @@ mod tests {
             &super::LiveDiveChoiceContext {
                 spec: &spec,
                 branch_trail: &root_trail,
-                arm: crate::heur::DiveArm::Linesearch,
+                arm: crate::kernel::dive::DiveArm::Linesearch,
                 primal: &primal,
                 root_point: Some(&rp_b),
                 incumbent_f64: None,
@@ -3819,7 +3820,7 @@ mod tests {
                 initial_primals: &primal,
                 root_point: Some(&rp_a),
                 incumbent_f64: None,
-                arm: crate::heur::DiveArm::Linesearch,
+                arm: crate::kernel::dive::DiveArm::Linesearch,
                 budget_sub_ticks: clock::DetClock::work_units_to_sub_ticks(65_536),
                 stop_sub_ticks: None,
                 cancel: None,

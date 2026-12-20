@@ -23,6 +23,7 @@ pub mod knapsack_gub;
 pub mod mir;
 pub mod mir_aggr;
 pub mod pool;
+mod pool_obj;
 pub mod pool_select;
 pub mod round;
 pub mod scheduler;

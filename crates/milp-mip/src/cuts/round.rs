@@ -13,9 +13,10 @@ use milp_core::{clock, row_origin};
 use milp_exact::number;
 
 use crate::cuts::{
-    cglp, clique, cut, exact, flow, gomory, implied, knapsack, mir, mir_aggr, pool, pool_select,
+    cglp, clique, exact, flow, gomory, implied, knapsack, mir, mir_aggr, pool, pool_select,
     scheduler, separate, settings, strong_cg, zerohalf,
 };
+use crate::kernel::{cut, cut_proof as cp};
 use crate::lp_bridge::{basis, session};
 use crate::policy;
 
@@ -847,7 +848,7 @@ impl CutRound {
             {
                 res.cuts
                     .into_iter()
-                    .filter(|c| !matches!(c.proof().evidence, cut::ProofEvidence::Relaxed(_)))
+                    .filter(|c| !matches!(c.proof().evidence, cp::ProofEvidence::Relaxed(_)))
                     .collect()
             } else {
                 res.cuts
@@ -1123,7 +1124,7 @@ struct FacilityVarSub {
     a_var: i128,
     a_bin: i128,
     rhs: i128,
-    row: cut::RowPremise,
+    row: cp::RowPremise,
     mult: i128,
     validity: validity::Validity,
 }
@@ -1509,10 +1510,8 @@ fn project_facility_bases(
             || active_bin_terms < 2
             || upper >= 0
             || !terms.iter().all(|&(_, v)| v < 0)
+            || !seen_keys.insert((terms.clone(), upper))
         {
-            continue;
-        }
-        if !seen_keys.insert((terms.clone(), upper)) {
             continue;
         }
         if let Some(deriv) = exact::Derivation::new(terms, upper) {
@@ -1896,7 +1895,7 @@ mod tests {
     fn cut_round_feeds_rank_one_cut_bases_only_to_zero_half_and_keeps_pool_refs_aligned() {
         use milp_core::row_origin;
 
-        use crate::cuts::cut;
+        use crate::kernel::{cut, cut_proof as cp};
 
         let mut b = builder::Builder::new();
         let x0 = b.add_integer(0, 10).expect("x0");
@@ -1929,13 +1928,13 @@ mod tests {
         // Active rank-1 cut `5*x0 + 5*x1 <= 4` has slack 0.20 at `[0.38, 0.38]`.
         // Combined with `_r1` (`x0 + x1 <= 1`, slack 0.24), ZeroHalf yields a rank-2 cut
         // (`3*x0 + 3*x1 <= 2`, simplified to `x0 + x1 <= 0`), whereas Mir must not see it.
-        let rank1_proof = cut::CutProof {
+        let rank1_proof = cp::CutProof {
             validity: prob.validity(),
-            evidence: cut::ProofEvidence::Combined(cut::CombinedProof {
-                rows: vec![(cut::RowPremise::problem(r0, domain::Side::Upper, 2, 5), 1)],
+            evidence: cp::ProofEvidence::Combined(cp::CombinedProof {
+                rows: vec![(cp::RowPremise::problem(r0, domain::Side::Upper, 2, 5), 1)],
                 columns: Vec::new(),
                 divisor: 1,
-                round: cut::RoundMode::Exact,
+                round: cp::RoundMode::Exact,
             }),
         };
         let active_cut = cut::Cut::new(

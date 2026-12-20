@@ -7,7 +7,8 @@ use milp_core::domain;
 use milp_core::problem::{column, constraint};
 use milp_core::space::validity;
 
-use crate::cuts::{cut, separate};
+use crate::cuts::separate;
+use crate::kernel::cut_proof;
 use crate::kernel::structure;
 
 #[derive(Clone, Debug)]
@@ -15,10 +16,10 @@ pub(super) struct VarBoundLink {
     pub(super) literal: structure::BinaryLiteral,
     pub(super) vub: Option<(i128, i128)>,
     pub(super) vlb: Option<(i128, i128)>,
-    pub(super) vub_rows: Vec<(cut::RowPremise, i128)>,
-    pub(super) vub_cols: Vec<(cut::ColumnPremise, i128)>,
-    pub(super) vlb_rows: Vec<(cut::RowPremise, i128)>,
-    pub(super) vlb_cols: Vec<(cut::ColumnPremise, i128)>,
+    pub(super) vub_rows: Vec<(cut_proof::RowPremise, i128)>,
+    pub(super) vub_cols: Vec<(cut_proof::ColumnPremise, i128)>,
+    pub(super) vlb_rows: Vec<(cut_proof::RowPremise, i128)>,
+    pub(super) vlb_cols: Vec<(cut_proof::ColumnPremise, i128)>,
     pub(super) validity: validity::Validity,
 }
 
@@ -33,8 +34,8 @@ struct BoundRecord {
     lo: i128,
     hi: i128,
     scope: validity::Validity,
-    rows: Vec<(cut::RowPremise, i128)>,
-    cols: Vec<(cut::ColumnPremise, i128)>,
+    rows: Vec<(cut_proof::RowPremise, i128)>,
+    cols: Vec<(cut_proof::ColumnPremise, i128)>,
 }
 
 impl VarBoundsIndex {
@@ -132,7 +133,7 @@ impl VarBoundsIndex {
                             scope = joined;
                         }
                         cols.push((
-                            cut::ColumnPremise::new(
+                            cut_proof::ColumnPremise::new(
                                 edge.implied.column,
                                 domain::Side::Upper,
                                 glob_u,
@@ -179,7 +180,7 @@ impl VarBoundsIndex {
                             scope = joined;
                         }
                         cols.push((
-                            cut::ColumnPremise::new(
+                            cut_proof::ColumnPremise::new(
                                 edge.implied.column,
                                 domain::Side::Lower,
                                 glob_l,
@@ -547,7 +548,7 @@ fn resolve_implication_rows(
     support: Option<constraint::Id>,
     lit: structure::BinaryLiteral,
     scope: validity::Validity,
-) -> Option<(Vec<(cut::RowPremise, i128)>, validity::Validity)> {
+) -> Option<(Vec<(cut_proof::RowPremise, i128)>, validity::Validity)> {
     if let Some(support_id) = support
         && let Some((rows, sr_val)) = base_lookup.row_premises_from_support(env, support_id, &[lit])
         && !rows.is_empty()

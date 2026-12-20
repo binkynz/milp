@@ -7,7 +7,7 @@
 use milp_core::clock;
 use milp_core::problem::value;
 
-use crate::cuts::cut;
+use crate::kernel::cut;
 use crate::policy;
 
 /// Checked positive integer count used inside separator configuration fields.

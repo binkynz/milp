@@ -9,11 +9,10 @@ use milp_exact::number;
 use crate::branch::{eval, reduced_costs, state, store, trail};
 use crate::cuts::pool;
 use crate::heur::{self, dive, scheduler, suite, verify as heur_verify};
-use crate::kernel::{lp_cost, metrics, propagation, regime};
+use crate::kernel::{dive::DiveArm, lp_cost, metrics, propagation, regime};
 use crate::lp_bridge::{basis, direct, session, verify};
 use crate::policy;
-use crate::search;
-use crate::search::{before_lp, commit, epoch, node_tasks, par_root, pure_lp, root_cuts};
+use crate::search::{self, before_lp, commit, epoch, node_tasks, par_root, pure_lp, root_cuts};
 
 /// Persistent LP session, trail, and cut-loop state across `RootCuts` quantum slices.
 pub(crate) struct ResumableRootCutSession {
@@ -87,7 +86,7 @@ pub(crate) struct RootReadyState {
     pub(crate) root_reduced_costs: Option<reduced_costs::SafeReducedCostTable>,
     pub(crate) zero_root_flags: bool,
     pub(crate) root_deltas: Vec<(problem::column::Id, domain::Side, i64)>,
-    pub(crate) root_cuts: Vec<(pool::StampedRowRef, crate::cuts::cut::Cut)>,
+    pub(crate) root_cuts: Vec<(pool::StampedRowRef, crate::kernel::cut::Cut)>,
     pub(crate) initial_worker0_lp: Option<(Box<session::LpSession>, Vec<pool::WorkerCutRecord>)>,
     /// Completion account the tree heuristics of worker 0 adopt.
     pub(crate) completion: heur_verify::CompletionAccount,
@@ -2061,7 +2060,7 @@ pub(crate) fn run_root_stage(
         (lp, worker_cuts)
     });
 
-    let root_cuts: Vec<(pool::StampedRowRef, crate::cuts::cut::Cut)> = initial_worker0_lp
+    let root_cuts: Vec<(pool::StampedRowRef, crate::kernel::cut::Cut)> = initial_worker0_lp
         .as_ref()
         .map(|(_, recs)| {
             recs.iter()
@@ -2237,6 +2236,7 @@ fn run_root_heur_pass(
         stage_budget_sub_ticks: Some(pass.pass_cap),
         cancel: pass.cancel,
         selected_rules: Some(pass.selected_rules),
+        sub_presolver: Some(&crate::search::sub_presolve::PresolveAdapter),
     };
     let cands = suite_driver.run_rules_with_live_lp(
         req,
@@ -2504,12 +2504,10 @@ const CUTOFF_JUMP_RULES: &[heur::RuleFamily] = &[heur::RuleFamily::CutoffJump];
 const PUMP_RULES: &[heur::RuleFamily] = &[heur::RuleFamily::FeasibilityPump];
 const DIVE_FRACTIONAL_RULES: &[heur::RuleFamily] = &[
     heur::RuleFamily::Shift,
-    heur::RuleFamily::Dive(heur::DiveArm::Fractional),
+    heur::RuleFamily::Dive(DiveArm::Fractional),
 ];
-const DIVE_LINESEARCH_RULES: &[heur::RuleFamily] =
-    &[heur::RuleFamily::Dive(heur::DiveArm::Linesearch)];
-const DIVE_COEFFICIENT_RULES: &[heur::RuleFamily] =
-    &[heur::RuleFamily::Dive(heur::DiveArm::Coefficient)];
+const DIVE_LINESEARCH_RULES: &[heur::RuleFamily] = &[heur::RuleFamily::Dive(DiveArm::Linesearch)];
+const DIVE_COEFFICIENT_RULES: &[heur::RuleFamily] = &[heur::RuleFamily::Dive(DiveArm::Coefficient)];
 const RENS_RULES: &[heur::RuleFamily] = &[heur::RuleFamily::Rens];
 const RENS_RINS_PROXIMITY_RULES: &[heur::RuleFamily] = &[
     heur::RuleFamily::Rens,
@@ -2728,8 +2726,9 @@ fn root_heur_regime(
     m: &metrics::Metrics,
     sched: &scheduler::HeurScheduler,
 ) -> regime::SearchRegime {
-    regime::SearchRegime::from_epoch_state(
-        inc,
+    regime::SearchRegime::from_bounds_and_metrics(
+        inc.map(|r| &r.point.objective),
+        inc.map(|r| r.found_work_sub_ticks),
         lb,
         m,
         sched.global_consecutive_misses(),
@@ -3155,6 +3154,7 @@ fn run_parallel_stage4_workers(
                     stage_budget_sub_ticks: Some(search_budget),
                     cancel: cancel_owned.as_ref(),
                     selected_rules: Some(role.rules),
+                    sub_presolver: Some(&crate::search::sub_presolve::PresolveAdapter),
                 };
                 cands.extend(worker_suite.run_stage(req, frame.clock_mut())?);
                 let _ = frame.finish();

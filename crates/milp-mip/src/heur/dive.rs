@@ -17,10 +17,10 @@ use std::sync::Arc;
 use milp_core::{clock, domain, problem, space};
 use milp_simplex::bound;
 
-use crate::heur::{interval_sweep, row_eval, suite, verify};
-use crate::kernel::{model, propagation, structure, trail};
+use crate::heur::{dive_hints, interval_sweep, row_eval, suite, verify};
+use crate::kernel::{model, propagation, pseudocost, structure, trail};
 use crate::lp_bridge::{basis, direct, session};
-use crate::{branch, heur, policy};
+use crate::{heur, policy};
 
 /// Fewest LP re-solves a dive plans for; also the tree scheduler's smallest useful dive.
 pub(crate) const MIN_USEFUL_LP_STEPS: usize = 4;
@@ -66,12 +66,21 @@ impl DiveConfig {
 
 /// Optional root LP reference and pseudocost snapshot passed to [`run_dive_with_hints`].
 #[non_exhaustive]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Default)]
 pub struct DiveHints<'a> {
     /// Optional root LP relaxation coordinates used to orient `DiveArm::Linesearch`.
     pub root_point: Option<&'a [f64]>,
-    /// Optional shared branching pseudocost table snapshot seeding initial dive pseudocosts.
-    pub pseudocosts: Option<&'a branch::PseudocostTable>,
+    /// Optional shared branching pseudocost view seeding initial dive pseudocosts.
+    pub pseudocosts: Option<&'a dyn pseudocost::PseudocostView>,
+}
+
+impl std::fmt::Debug for DiveHints<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DiveHints")
+            .field("root_point", &self.root_point)
+            .field("pseudocosts", &self.pseudocosts.is_some())
+            .finish()
+    }
 }
 
 impl<'a> DiveHints<'a> {
@@ -91,11 +100,11 @@ impl<'a> DiveHints<'a> {
         self
     }
 
-    /// Attaches a [`branch::PseudocostTable`] snapshot for initial dive pseudocosts.
+    /// Attaches a [`pseudocost::PseudocostView`] snapshot for initial dive pseudocosts.
     #[must_use]
     pub const fn with_pseudocosts(
         mut self,
-        pseudocosts: Option<&'a branch::PseudocostTable>,
+        pseudocosts: Option<&'a dyn pseudocost::PseudocostView>,
     ) -> Self {
         self.pseudocosts = pseudocosts;
         self
@@ -107,7 +116,7 @@ impl<'a> DiveHints<'a> {
 #[derive(Clone, Copy, Debug)]
 pub struct DiveRequest<'a> {
     /// Target diving arm rule (`Fractional`, ..., `Pseudocost`).
-    pub arm: heur::DiveArm,
+    pub arm: crate::kernel::dive::DiveArm,
     /// Optional root/node LP relaxation vector in working column order.
     pub relaxation: Option<&'a space::Relaxed>,
     /// Optional best incumbent coordinate vector for `Linesearch` and `Guided` arms.
@@ -145,7 +154,7 @@ pub fn run_dive(
 }
 
 /// Runs a single LP-guided dive under `req.arm` with optional `root_point` and
-/// [`branch::PseudocostTable`] hints, bounded smoothly by `req.heur_policy` and
+/// [`pseudocost::PseudocostView`] hints, bounded smoothly by `req.heur_policy` and
 /// `clock`'s active frame budget.
 pub fn run_dive_with_hints(
     km: &model::Model,
@@ -453,7 +462,7 @@ fn run_dive_with_session(
         u64::try_from(initial_primal.len()).unwrap_or(u64::MAX),
     );
     let (mut up_pseudocosts, mut down_pseudocosts) =
-        seed_dive_pseudocosts(km, hints.pseudocosts, clock);
+        dive_hints::seed_dive_pseudocosts(km, hints.pseudocosts, clock);
     let has_seeded_pseudocosts = hints.pseudocosts.is_some();
     let policy_depth = planning_depth(heur_policy);
     let explicit_max_depth = heur_policy
@@ -1039,69 +1048,6 @@ fn obj_dot(obj_coeffs: &[f64], primal: &[f64]) -> f64 {
         .sum()
 }
 
-fn seed_dive_pseudocosts(
-    km: &model::Model,
-    table: Option<&branch::PseudocostTable>,
-    clock: &mut clock::DetClock,
-) -> (Vec<f64>, Vec<f64>) {
-    const PPM_SCALE: f64 = 1_000_000.0;
-    let ncols = km.num_cols();
-    let mut up_pc = vec![1.0_f64; ncols];
-    let mut down_pc = vec![1.0_f64; ncols];
-    // Two dense `ncols` prior fills.
-    clock.record(
-        clock::CounterFamily::Scan,
-        u64::try_from(ncols.saturating_mul(2).max(1)).unwrap_or(u64::MAX),
-    );
-
-    let Some(pc_table) = table else {
-        return (up_pc, down_pc);
-    };
-
-    // Each column costs one ordered-table descent over at most `ncols` keys (a
-    // comparison per level of the binary search depth) plus the two dense stores.
-    let per_col_ops = 1_u64.saturating_add(u64::from(usize::BITS - ncols.leading_zeros()));
-    let mut scan_ops = 0_u64;
-    for (c, spec) in km.columns().iter().enumerate() {
-        scan_ops = scan_ops.saturating_add(per_col_ops);
-        if c.is_multiple_of(64) && c > 0 {
-            clock.record(clock::CounterFamily::Scan, scan_ops);
-            scan_ops = 0;
-            if clock.is_frame_expired() {
-                break;
-            }
-        }
-        let Some(entry) = pc_table.entry(spec.id) else {
-            continue;
-        };
-        let up_v = if entry.up_obs > 0 {
-            (entry.up_ema_ppm as f64) / PPM_SCALE
-        } else if entry.down_obs > 0 {
-            (entry.down_ema_ppm as f64) / PPM_SCALE
-        } else {
-            1.0
-        };
-        let dn_v = if entry.down_obs > 0 {
-            (entry.down_ema_ppm as f64) / PPM_SCALE
-        } else if entry.up_obs > 0 {
-            (entry.up_ema_ppm as f64) / PPM_SCALE
-        } else {
-            1.0
-        };
-        if let Some(slot) = up_pc.get_mut(c) {
-            *slot = up_v;
-        }
-        if let Some(slot) = down_pc.get_mut(c) {
-            *slot = dn_v;
-        }
-    }
-    if scan_ops > 0 {
-        clock.record(clock::CounterFamily::Scan, scan_ops);
-    }
-
-    (up_pc, down_pc)
-}
-
 fn update_dive_pseudocost(
     col: usize,
     side: domain::Side,
@@ -1165,7 +1111,7 @@ fn order_top_choices(choices: &mut [BranchChoice], count: usize) {
 struct BranchScoreInput<'a> {
     km: &'a model::Model,
     st: &'a structure::Structure,
-    arm: heur::DiveArm,
+    arm: crate::kernel::dive::DiveArm,
     cur_trail: &'a trail::Trail,
     primal: &'a [f64],
     root_point: Option<&'a [f64]>,
@@ -1238,7 +1184,7 @@ fn collect_branch_candidates(
         }
 
         let (fl, ce) = if cbox.lower.finite().is_some() && cbox.upper.finite().is_some() {
-            branch::probe::split_bounds_around_lp(x, lo, hi)
+            pseudocost::split_bounds_around_lp(x, lo, hi)
         } else {
             let raw_fl = verify::round_f64_in_box(cbox.lower, cbox.upper, x.floor());
             let raw_ce = verify::round_f64_in_box(cbox.lower, cbox.upper, x.ceil());
@@ -1258,8 +1204,8 @@ fn collect_branch_candidates(
         let closer_up = x - (fl as f64) > 0.5;
 
         let (score, prefer_up) = match inp.arm {
-            heur::DiveArm::Fractional => (frac, closer_up),
-            heur::DiveArm::Coefficient => {
+            crate::kernel::dive::DiveArm::Fractional => (frac, closer_up),
+            crate::kernel::dive::DiveArm::Coefficient => {
                 let lock_w = f64::from(locks.down.min(locks.up)) + 1.0;
                 let s = (obj_c.abs() + 1.0) * lock_w * frac;
                 (
@@ -1267,11 +1213,11 @@ fn collect_branch_candidates(
                     locks.up < locks.down || (locks.up == locks.down && obj_c < 0.0),
                 )
             }
-            heur::DiveArm::VectorLength => {
+            crate::kernel::dive::DiveArm::VectorLength => {
                 let s = deg * (obj_c.abs() + 1.0) * frac;
                 (s, locks.up < locks.down)
             }
-            heur::DiveArm::Linesearch => {
+            crate::kernel::dive::DiveArm::Linesearch => {
                 if let Some(r_val) = inp.root_point.and_then(|rp| rp.get(c).copied()) {
                     let diff = x - r_val;
                     if diff > 1e-6 {
@@ -1292,7 +1238,7 @@ fn collect_branch_candidates(
                     (frac, closer_up)
                 }
             }
-            heur::DiveArm::Guided => {
+            crate::kernel::dive::DiveArm::Guided => {
                 if let Some(inc_x) = inp.incumbent.and_then(|inc| inc.get(c).copied()) {
                     ((x - inc_x).abs(), inc_x >= x)
                 } else if inp.has_seeded_pseudocosts {
@@ -1303,7 +1249,7 @@ fn collect_branch_candidates(
                     (frac, closer_up)
                 }
             }
-            heur::DiveArm::BasisRoom => {
+            crate::kernel::dive::DiveArm::BasisRoom => {
                 let span = (hi - lo).max(1) as f64;
                 let margin = (x - (lo as f64)).min((hi as f64) - x) / span;
                 let lock_pen = f64::from(locks.down.min(locks.up)) + 1.0;
@@ -1313,14 +1259,14 @@ fn collect_branch_candidates(
                     locks.up < locks.down || (locks.up == locks.down && obj_c < 0.0),
                 )
             }
-            heur::DiveArm::Conflict => {
+            crate::kernel::dive::DiveArm::Conflict => {
                 let conf_deg = inp.st.cliques.cliques_of(spec.id).len()
                     + inp.st.implications.edges_of(spec.id).len()
                     + inp.km.col_cardinality_slots(spec.id).len();
                 let s = frac / ((conf_deg as f64) + 1.0);
                 (s, x - (fl as f64) >= 0.5)
             }
-            heur::DiveArm::Pseudocost => {
+            crate::kernel::dive::DiveArm::Pseudocost => {
                 let du = inp.up_pc.get(c).copied().unwrap_or(1.0) * up_frac;
                 let dd = inp.down_pc.get(c).copied().unwrap_or(1.0) * down_frac;
                 (du.min(dd), du < dd)
@@ -1741,8 +1687,8 @@ mod tests {
     use milp_exact::number;
 
     use crate::heur;
-    use crate::kernel::{model, structure, trail};
-    use crate::{branch, policy};
+    use crate::kernel::{model, pseudocost, structure, trail};
+    use crate::policy;
 
     #[test]
     fn all_eight_dive_arms_execute_cleanly_on_mixed_knapsack() {
@@ -1778,7 +1724,7 @@ mod tests {
         let lp_pol = policy::LpBridgePolicy::default();
 
         let mut solved_any = false;
-        for arm in heur::DiveArm::ALL {
+        for arm in crate::kernel::dive::DiveArm::ALL {
             let mut clk =
                 clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
             let mut frame = clk.push_frame(clock::QuantizedCap::from_ticks(500_000));
@@ -1834,13 +1780,27 @@ mod tests {
         let st = structure::Structure::extract_from_model(&km, &mut clk);
         let cur_trail = trail::Trail::from_model(&km);
 
-        let mut pc_table = branch::PseudocostTable::new(1);
-        let scoring = policy::BranchScoringPolicy::default();
-        pc_table.record_observation(x0, branch::BranchDirection::Up, 2_000_000, 100, scoring);
-        pc_table.record_observation(x0, branch::BranchDirection::Down, 500_000, 100, scoring);
-        pc_table.record_observation(x1, branch::BranchDirection::Up, 4_000_000, 100, scoring);
+        struct TestPseudocosts(
+            std::collections::BTreeMap<problem::column::Id, pseudocost::PseudocostSnapshot>,
+        );
+        impl pseudocost::PseudocostView for TestPseudocosts {
+            fn entry_snapshot(
+                &self,
+                col: problem::column::Id,
+            ) -> Option<pseudocost::PseudocostSnapshot> {
+                self.0.get(&col).copied()
+            }
+        }
+        let mut pc_map = std::collections::BTreeMap::new();
+        pc_map.insert(
+            x0,
+            pseudocost::PseudocostSnapshot::new(500_000, 2_000_000, 1, 1),
+        );
+        pc_map.insert(x1, pseudocost::PseudocostSnapshot::new(0, 4_000_000, 0, 1));
+        let pc_table = TestPseudocosts(pc_map);
 
-        let (up_pc, down_pc) = super::seed_dive_pseudocosts(&km, Some(&pc_table), &mut clk);
+        let (up_pc, down_pc) =
+            super::dive_hints::seed_dive_pseudocosts(&km, Some(&pc_table), &mut clk);
         assert!((up_pc.first().copied().unwrap_or(0.0) - 2.0).abs() <= 1e-9);
         assert!((down_pc.first().copied().unwrap_or(0.0) - 0.5).abs() <= 1e-9);
         assert!((up_pc.get(1).copied().unwrap_or(0.0) - 4.0).abs() <= 1e-9);
@@ -1855,7 +1815,7 @@ mod tests {
             &super::BranchScoreInput {
                 km: &km,
                 st: &st,
-                arm: heur::DiveArm::Linesearch,
+                arm: crate::kernel::dive::DiveArm::Linesearch,
                 cur_trail: &cur_trail,
                 primal: &primal,
                 root_point: None,
@@ -1878,7 +1838,7 @@ mod tests {
             &super::BranchScoreInput {
                 km: &km,
                 st: &st,
-                arm: heur::DiveArm::Linesearch,
+                arm: crate::kernel::dive::DiveArm::Linesearch,
                 cur_trail: &cur_trail,
                 primal: &primal_ray,
                 root_point: Some(&root_p),
@@ -1907,7 +1867,7 @@ mod tests {
             &km,
             Some(&st),
             super::DiveRequest {
-                arm: heur::DiveArm::Linesearch,
+                arm: crate::kernel::dive::DiveArm::Linesearch,
                 relaxation: None,
                 incumbent_f64: None,
                 heur_policy: &heur_pol,
@@ -1968,7 +1928,7 @@ mod tests {
             &km,
             None,
             super::DiveRequest {
-                arm: heur::DiveArm::Fractional,
+                arm: crate::kernel::dive::DiveArm::Fractional,
                 relaxation: Some(&rel),
                 incumbent_f64: None,
                 heur_policy: &heur_pol,
@@ -2023,7 +1983,7 @@ mod tests {
             &km,
             None,
             super::DiveRequest {
-                arm: heur::DiveArm::Fractional,
+                arm: crate::kernel::dive::DiveArm::Fractional,
                 relaxation: Some(&rel),
                 incumbent_f64: None,
                 heur_policy: &heur_pol,
@@ -2090,7 +2050,7 @@ mod tests {
             &km,
             None,
             super::DiveRequest {
-                arm: heur::DiveArm::Fractional,
+                arm: crate::kernel::dive::DiveArm::Fractional,
                 relaxation: Some(&rel),
                 incumbent_f64: None,
                 heur_policy: &heur_pol,
@@ -2149,7 +2109,7 @@ mod tests {
             &km,
             None,
             super::DiveRequest {
-                arm: heur::DiveArm::Fractional,
+                arm: crate::kernel::dive::DiveArm::Fractional,
                 relaxation: None,
                 incumbent_f64: Some(&inc),
                 heur_policy: &heur_pol,
@@ -2234,7 +2194,7 @@ mod tests {
             &super::BranchScoreInput {
                 km: &km,
                 st: &st,
-                arm: heur::DiveArm::Fractional,
+                arm: crate::kernel::dive::DiveArm::Fractional,
                 cur_trail: &cur_trail,
                 primal: &primal,
                 root_point: None,
@@ -2293,7 +2253,7 @@ mod tests {
             let inp = super::BranchScoreInput {
                 km: &km,
                 st: &st,
-                arm: heur::DiveArm::Fractional,
+                arm: crate::kernel::dive::DiveArm::Fractional,
                 cur_trail: &cur_trail,
                 primal: &primal,
                 root_point: None,
@@ -2360,7 +2320,7 @@ mod tests {
             &km,
             None,
             super::DiveRequest {
-                arm: heur::DiveArm::Fractional,
+                arm: crate::kernel::dive::DiveArm::Fractional,
                 relaxation: Some(&rel),
                 incumbent_f64: Some(&inc),
                 heur_policy: &heur_pol,
@@ -2433,7 +2393,9 @@ mod tests {
             lp_policy: &lp_pol,
             target: crate::heur::verify::CompletionTarget::new(
                 crate::heur::CandidateSource::Diving,
-                Some(heur::RuleFamily::Dive(heur::DiveArm::Fractional)),
+                Some(heur::RuleFamily::Dive(
+                    crate::kernel::dive::DiveArm::Fractional,
+                )),
                 false,
                 0,
             ),
@@ -2494,7 +2456,7 @@ mod tests {
             &km,
             None,
             super::DiveRequest {
-                arm: heur::DiveArm::Fractional,
+                arm: crate::kernel::dive::DiveArm::Fractional,
                 relaxation: Some(&rel),
                 incumbent_f64: None,
                 heur_policy: &heur_pol,
@@ -2583,7 +2545,7 @@ mod tests {
             &km,
             None,
             super::DiveRequest {
-                arm: heur::DiveArm::Fractional,
+                arm: crate::kernel::dive::DiveArm::Fractional,
                 relaxation: None,
                 incumbent_f64: None,
                 heur_policy: &heur_pol,
@@ -2672,7 +2634,7 @@ mod tests {
             &km,
             None,
             super::DiveRequest {
-                arm: heur::DiveArm::Fractional,
+                arm: crate::kernel::dive::DiveArm::Fractional,
                 relaxation: Some(&rel),
                 incumbent_f64: None,
                 heur_policy: &bounded_pol,
@@ -2698,7 +2660,7 @@ mod tests {
             &km,
             None,
             super::DiveRequest {
-                arm: heur::DiveArm::Fractional,
+                arm: crate::kernel::dive::DiveArm::Fractional,
                 relaxation: Some(&rel),
                 incumbent_f64: None,
                 heur_policy: &unbounded_pol,

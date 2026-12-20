@@ -25,7 +25,7 @@ use milp_exact::number;
 use milp_format::vipr as format_vipr;
 
 use crate::cert::{self, basis, derive};
-use crate::cuts::cut;
+use crate::kernel::cut;
 
 /// Ownership scope of one step committed inside [`ProofDag`].
 #[non_exhaustive]

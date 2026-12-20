@@ -16,8 +16,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use milp_core::domain;
 use milp_core::problem::column;
 
-use crate::cuts::{cut, exact, separate};
+use crate::cuts::{exact, separate};
 use crate::kernel::structure;
+use crate::kernel::{cut, cut_proof};
 
 const MAX_DYNAMISM: u128 = 1_000_000;
 const MIN_ELIM_BUDGET: u64 = 4_096;
@@ -513,8 +514,8 @@ fn emit_combined_half_cut(
     }
     let mut sum_terms: BTreeMap<column::Id, i128> = BTreeMap::new();
     let mut sum_rhs = 0_i128;
-    let mut row_premises: Vec<(cut::RowPremise, i128)> = Vec::new();
-    let mut col_premises: Vec<(cut::ColumnPremise, i128)> = Vec::new();
+    let mut row_premises: Vec<(cut_proof::RowPremise, i128)> = Vec::new();
+    let mut col_premises: Vec<(cut_proof::ColumnPremise, i128)> = Vec::new();
     let mut validity = env.scope.validity;
 
     for &r_idx in set {
@@ -548,12 +549,18 @@ fn emit_combined_half_cut(
             if coeff > 0 {
                 let lo = sides.exact_lower()?;
                 final_rhs = final_rhs.checked_sub(coeff.checked_mul(i128::from(lo))?)?;
-                col_premises.push((cut::ColumnPremise::new(col, domain::Side::Lower, lo), coeff));
+                col_premises.push((
+                    cut_proof::ColumnPremise::new(col, domain::Side::Lower, lo),
+                    coeff,
+                ));
             } else {
                 let hi = sides.exact_upper()?;
                 let abs_c = coeff.checked_neg()?;
                 final_rhs = final_rhs.checked_add(abs_c.checked_mul(i128::from(hi))?)?;
-                col_premises.push((cut::ColumnPremise::new(col, domain::Side::Upper, hi), abs_c));
+                col_premises.push((
+                    cut_proof::ColumnPremise::new(col, domain::Side::Upper, hi),
+                    abs_c,
+                ));
             }
             continue;
         }
@@ -583,13 +590,13 @@ fn emit_combined_half_cut(
 
     let rounded_rhs = final_rhs.div_euclid(2);
     let deriv = exact::Derivation::new(final_terms, rounded_rhs)?;
-    let proof = cut::CutProof::combined(
+    let proof = cut_proof::CutProof::combined(
         validity,
-        cut::CombinedProof::new(
+        cut_proof::CombinedProof::new(
             row_premises,
             col_premises,
             2,
-            cut::RoundMode::IntegerRounded,
+            cut_proof::RoundMode::IntegerRounded,
         ),
     );
     let cut_obj = separate::finalize_cut_with_fallback(
@@ -611,8 +618,9 @@ mod tests {
     use milp_core::domain;
     use milp_core::problem::{builder, constraint, objective};
 
-    use crate::cuts::{cut, exact, separate, zerohalf};
+    use crate::cuts::{exact, separate, zerohalf};
     use crate::kernel::structure;
+    use crate::kernel::{cut, cut_proof};
 
     fn run_zerohalf(mut pb: builder::Builder, point: &[f64]) -> Vec<cut::Cut> {
         let first_col = pb.add_binary().expect("dummy obj col");
@@ -668,7 +676,7 @@ mod tests {
         }
         assert_eq!(
             c.proof().as_combined().expect("combined").round,
-            cut::RoundMode::IntegerRounded
+            cut_proof::RoundMode::IntegerRounded
         );
     }
 

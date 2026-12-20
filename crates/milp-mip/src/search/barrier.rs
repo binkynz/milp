@@ -568,7 +568,8 @@ mod tests {
 
     #[test]
     fn with_initial_worker0_lp_preserves_live_factorization_and_cut_records() {
-        use crate::cuts::{cut, pool};
+        use crate::cuts::pool;
+        use crate::kernel::{cut, cut_proof};
         use crate::lp_bridge::session;
 
         let mut mb = builder::Builder::new();
@@ -596,9 +597,9 @@ mod tests {
         let mut primary_lp = session::LpSession::from_lowered(Arc::clone(&lowered), mip.lp_bridge);
         let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
         let mut cpool = pool::CutPool::with_capacity(16);
-        let proof = cut::CutProof::combined(
+        let proof = cut_proof::CutProof::combined(
             prob.validity(),
-            cut::CombinedProof::new(Vec::new(), Vec::new(), 1, cut::RoundMode::Exact),
+            cut_proof::CombinedProof::new(Vec::new(), Vec::new(), 1, cut_proof::RoundMode::Exact),
         );
         let root_cut =
             cut::Cut::new(cut::SeparatorSlot::Mir, vec![(x0, 1), (x1, 1)], 2, proof).unwrap();

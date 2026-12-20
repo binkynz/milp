@@ -153,6 +153,37 @@ pub(crate) fn standard_tree_budget_ceiling(
     (lp_ref / 16).min(costs.call_sub_ticks(rule, horizon, search_metrics))
 }
 
+pub(crate) fn epoch_regime(
+    coord: &search::commit::CoordinatorState,
+    m: &metrics::Metrics,
+    sched: &scheduler::HeurScheduler,
+) -> regime::SearchRegime {
+    let inc = coord.incumbent.as_ref();
+    regime::SearchRegime::from_bounds_and_metrics(
+        inc.map(|r| &r.point.objective),
+        inc.map(|r| r.found_work_sub_ticks),
+        coord.best_dual_bound.as_ref(),
+        m,
+        sched.global_consecutive_misses(),
+        regime::RegimeConfig::default(),
+    )
+}
+
+pub(crate) fn incumbent_only_regime(
+    incumbent_bound: Option<&number::Rational>,
+    m: &metrics::Metrics,
+    sched: &scheduler::HeurScheduler,
+) -> regime::SearchRegime {
+    regime::SearchRegime::from_bounds_and_metrics(
+        incumbent_bound,
+        None,
+        None,
+        m,
+        sched.global_consecutive_misses(),
+        regime::RegimeConfig::default(),
+    )
+}
+
 /// Paused node task paired with its partial [`store::StoredNode`] awaiting deterministic resume.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PausedNodeRecord {
@@ -576,8 +607,9 @@ mod tests {
         m: &metrics::Metrics,
         sched: &scheduler::HeurScheduler,
     ) -> crate::kernel::regime::SearchRegime {
-        crate::kernel::regime::SearchRegime::from_epoch_state(
-            inc,
+        crate::kernel::regime::SearchRegime::from_bounds_and_metrics(
+            inc.map(|r| &r.point.objective),
+            inc.map(|r| r.found_work_sub_ticks),
             lb,
             m,
             sched.global_consecutive_misses(),
@@ -659,7 +691,7 @@ mod tests {
         let weights = clock::FamilyWeights::default();
         let sched = tree_scheduler();
         let fj = heur::RuleFamily::FeasibilityJump;
-        let dive = heur::RuleFamily::Dive(heur::DiveArm::Fractional);
+        let dive = heur::RuleFamily::Dive(crate::kernel::dive::DiveArm::Fractional);
         let mut prev_floors: Option<(u64, u64)> = None;
         for k in [1_u64, 4, 16] {
             let n = usize::try_from(k.saturating_mul(64)).unwrap_or(64);
@@ -814,8 +846,8 @@ mod tests {
         let costs = super::TreeRuleCosts::for_model(&km, clock::FamilyWeights::default());
         let wu = clock::DetClock::work_units_to_sub_ticks;
         let m = tree_metrics(400, 4_096, 0);
-        let fractional = heur::RuleFamily::Dive(heur::DiveArm::Fractional);
-        let guided = heur::RuleFamily::Dive(heur::DiveArm::Guided);
+        let fractional = heur::RuleFamily::Dive(crate::kernel::dive::DiveArm::Fractional);
+        let guided = heur::RuleFamily::Dive(crate::kernel::dive::DiveArm::Guided);
         let rounding = heur::RuleFamily::Rounding;
         let mut sched = tree_scheduler();
         let base =
@@ -863,7 +895,7 @@ mod tests {
         let mip_policy = policy::MipPolicy::default();
         let heur_pol = &mip_policy.heur;
         let horizon = u64::try_from(crate::heur::dive::planning_depth(heur_pol)).unwrap_or(64);
-        let dive = heur::RuleFamily::Dive(heur::DiveArm::Fractional);
+        let dive = heur::RuleFamily::Dive(crate::kernel::dive::DiveArm::Fractional);
         let fj = heur::RuleFamily::FeasibilityJump;
         let mut prev: Option<(u64, u64)> = None;
         for k in [1_u64, 4, 16] {
@@ -1821,7 +1853,7 @@ mod tests {
         m.record_phase(metrics::Phase::NodeLp, wu(64_000));
 
         // Give Dive(BasisRoom) a verified hit and put other Standard rules behind.
-        let basis_room = heur::RuleFamily::Dive(heur::DiveArm::BasisRoom);
+        let basis_room = heur::RuleFamily::Dive(crate::kernel::dive::DiveArm::BasisRoom);
         for rule in heur::RuleFamily::ALL {
             if rule.lns_class() == heur::LnsClass::Standard && rule != basis_room {
                 base_sched.record_rule_outcome(

@@ -16,7 +16,6 @@ use milp_core::clock;
 use milp_exact::number;
 
 use crate::kernel::metrics;
-use crate::search;
 
 const DEFAULT_STALL_HALF_LIFE_WU: u64 = 65_536;
 const DEFAULT_MIN_AGGRESSIVENESS: f64 = 0.25;
@@ -138,29 +137,6 @@ impl SearchRegime {
             normalized_gap: 1.0,
             primal_stall_ema: 0.0,
         }
-    }
-
-    /// Reconstructs a deterministic regime snapshot from current epoch inputs.
-    ///
-    /// Computes continuous gap and `DetClock`-keyed primal stall strictly from committed
-    /// bounds, `search_metrics`, and `global_consecutive_misses` (never wall clock or remaining
-    /// budget).
-    #[must_use]
-    pub fn from_epoch_state(
-        incumbent: Option<&search::IncumbentRecord>,
-        dual_bound: Option<&number::Rational>,
-        search_metrics: &metrics::Metrics,
-        global_consecutive_misses: u32,
-        config: RegimeConfig,
-    ) -> Self {
-        Self::from_bounds_and_metrics(
-            incumbent.map(|inc| &inc.point.objective),
-            incumbent.map(|inc| inc.found_work_sub_ticks),
-            dual_bound,
-            search_metrics,
-            global_consecutive_misses,
-            config,
-        )
     }
 
     /// Reconstructs a deterministic regime snapshot from optional rational objective bounds,
@@ -353,37 +329,48 @@ mod tests {
     use milp_core::clock;
     use milp_exact::number;
 
-    use crate::heur;
     use crate::kernel::metrics;
     use crate::kernel::regime;
-    use crate::search;
 
     #[test]
     fn regime_prefix_determinism_semigroup_decay_across_l_and_2l_steps() {
         let cfg = regime::RegimeConfig::default();
         let wu = clock::DetClock::work_units_to_sub_ticks;
-        let inc = search::IncumbentRecord::for_test(
-            heur::PrimalCandidate {
-                values: Vec::new(),
-                objective: number::Rational::from(200_i128),
-                source: heur::CandidateSource::Rounding,
-                rule: Some(heur::RuleFamily::Rounding),
-            },
-            Vec::new(),
-        );
+        let inc_obj = number::Rational::from(200_i128);
+        let inc_found = Some(0_u64);
         let lb = number::Rational::from(100_i128);
 
         for l_wu in [1_024_u64, 8_192, 32_768, 131_072] {
             let mut m_two = metrics::Metrics::new();
             m_two.record_phase(metrics::Phase::NodeLp, wu(l_wu));
-            let s1 = regime::SearchRegime::from_epoch_state(Some(&inc), Some(&lb), &m_two, 0, cfg);
+            let s1 = regime::SearchRegime::from_bounds_and_metrics(
+                Some(&inc_obj),
+                inc_found,
+                Some(&lb),
+                &m_two,
+                0,
+                cfg,
+            );
             m_two.record_phase(metrics::Phase::NodeLp, wu(l_wu));
-            let s2 = regime::SearchRegime::from_epoch_state(Some(&inc), Some(&lb), &m_two, 0, cfg);
+            let s2 = regime::SearchRegime::from_bounds_and_metrics(
+                Some(&inc_obj),
+                inc_found,
+                Some(&lb),
+                &m_two,
+                0,
+                cfg,
+            );
 
             let mut m_one = metrics::Metrics::new();
             m_one.record_phase(metrics::Phase::NodeLp, wu(l_wu.saturating_mul(2)));
-            let s_2l =
-                regime::SearchRegime::from_epoch_state(Some(&inc), Some(&lb), &m_one, 0, cfg);
+            let s_2l = regime::SearchRegime::from_bounds_and_metrics(
+                Some(&inc_obj),
+                inc_found,
+                Some(&lb),
+                &m_one,
+                0,
+                cfg,
+            );
 
             assert!(
                 (s2.primal_stall_ema() - s_2l.primal_stall_ema()).abs() < 1e-12,
@@ -471,7 +458,7 @@ mod tests {
         // Even after large NodeLp work with zero cuts applied, regime tracks continuous primal stall cleanly.
         m.record_phase(metrics::Phase::NodeLp, wu(262_144));
         let lb = number::Rational::from(10_i128);
-        let r0 = regime::SearchRegime::from_epoch_state(None, Some(&lb), &m, 0, cfg);
+        let r0 = regime::SearchRegime::from_bounds_and_metrics(None, None, Some(&lb), &m, 0, cfg);
         assert_eq!(r0.incumbent_state(), regime::IncumbentState::Absent);
         assert!(r0.steering().primal_urgency >= cfg.primal_urgency_absent_floor);
         assert!(r0.primal_stall_ema() > 0.75);
@@ -479,7 +466,14 @@ mod tests {
         // Consecutive misses smoothly raise primal stall past K = 4 without clamping at a hard step.
         let mut prev_stall = r0.primal_stall_ema();
         for misses in 1..=8_u32 {
-            let rk = regime::SearchRegime::from_epoch_state(None, Some(&lb), &m, misses, cfg);
+            let rk = regime::SearchRegime::from_bounds_and_metrics(
+                None,
+                None,
+                Some(&lb),
+                &m,
+                misses,
+                cfg,
+            );
             assert!(rk.primal_stall_ema() > prev_stall);
             prev_stall = rk.primal_stall_ema();
         }

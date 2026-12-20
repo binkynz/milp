@@ -1729,8 +1729,9 @@ mod tests {
     use milp_exact::number;
 
     use crate::branch::{self, reduced_costs, state, store};
-    use crate::cuts::{cut, pool};
+    use crate::cuts::pool;
     use crate::heur;
+    use crate::kernel::{cut, cut_proof};
     use crate::kernel::{metrics, structure};
     use crate::lp_bridge::direct;
     use crate::policy;
@@ -1966,9 +1967,9 @@ mod tests {
         )]);
 
         let mut pool = pool::CutPool::with_capacity(8);
-        let cut_proof = cut::CutProof::combined(
+        let cut_proof = cut_proof::CutProof::combined(
             prob.validity(),
-            cut::CombinedProof::new(Vec::new(), Vec::new(), 1, cut::RoundMode::Exact),
+            cut_proof::CombinedProof::new(Vec::new(), Vec::new(), 1, cut_proof::RoundMode::Exact),
         );
         let dummy_cut = cut::Cut::new(
             cut::SeparatorSlot::Mir,
@@ -2980,7 +2981,8 @@ mod tests {
             }
             let mut paused = Vec::new();
             let sched = heur::scheduler::HeurScheduler::default();
-            let reg = crate::kernel::regime::SearchRegime::from_epoch_state(
+            let reg = crate::kernel::regime::SearchRegime::from_bounds_and_metrics(
+                None,
                 None,
                 coord.best_dual_bound.as_ref(),
                 &global_metrics,

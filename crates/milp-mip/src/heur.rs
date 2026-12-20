@@ -17,11 +17,14 @@
 
 pub mod account;
 pub(crate) mod adapter;
+pub(crate) mod adapter_budget;
 pub mod dep_graph;
 pub mod dive;
+mod dive_hints;
 pub mod interval_sweep;
 pub mod lock_fixing;
 pub mod neighborhood;
+mod neighborhood_util;
 pub mod polish;
 pub mod pool;
 pub mod pump;
@@ -32,8 +35,10 @@ pub mod row_eval;
 pub mod scheduler;
 pub mod set_cover;
 pub mod shift;
+pub mod sub_presolve;
 pub mod submip;
 pub mod suite;
+mod suite_pre_lp;
 pub mod verify;
 pub mod walk_sat;
 
@@ -88,71 +93,7 @@ pub enum ExecutionStage {
     Polish,
 }
 
-/// Canonical eight-arm LP diving rule catalogue.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum DiveArm {
-    /// Branches closest to half-integrality toward the nearest integer.
-    Fractional,
-    /// Branches preferring small objective degradation weighted by lock counts.
-    Coefficient,
-    /// Prefers shortest column matrix support weighted by objective sensitivity.
-    VectorLength,
-    /// Projects along the incumbent-to-LP ray to round fractional targets.
-    Linesearch,
-    /// Rounds fractional columns toward the active incumbent coordinate.
-    Guided,
-    /// Prefers slack/nonbasic margin before diving deeper into fixed variables.
-    BasisRoom,
-    /// Prioritizes columns most active in recent conflict clauses.
-    Conflict,
-    /// Orders fractional columns by deterministic pseudocost score estimates.
-    Pseudocost,
-}
-
-impl DiveArm {
-    /// Canonical fixed order of all eight diving arms.
-    pub const ALL: [Self; 8] = [
-        Self::Fractional,
-        Self::Coefficient,
-        Self::VectorLength,
-        Self::Linesearch,
-        Self::Guided,
-        Self::BasisRoom,
-        Self::Conflict,
-        Self::Pseudocost,
-    ];
-
-    /// Canonical `0..=7` index matching [`DiveArm::ALL`].
-    #[must_use]
-    pub const fn index(self) -> usize {
-        match self {
-            Self::Fractional => 0,
-            Self::Coefficient => 1,
-            Self::VectorLength => 2,
-            Self::Linesearch => 3,
-            Self::Guided => 4,
-            Self::BasisRoom => 5,
-            Self::Conflict => 6,
-            Self::Pseudocost => 7,
-        }
-    }
-
-    /// Returns the human-readable rule tag for diagnostics.
-    #[must_use]
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Fractional => "dive_fractional",
-            Self::Coefficient => "dive_coefficient",
-            Self::VectorLength => "dive_vector_length",
-            Self::Linesearch => "dive_linesearch",
-            Self::Guided => "dive_guided",
-            Self::BasisRoom => "dive_basis_room",
-            Self::Conflict => "dive_conflict",
-            Self::Pseudocost => "dive_pseudocost",
-        }
-    }
-}
+use crate::kernel::dive::DiveArm;
 
 /// Canonical solver primal heuristic rule family.
 #[non_exhaustive]
@@ -448,7 +389,7 @@ pub trait PrimalHeuristic {
 mod tests {
     #[test]
     fn rule_family_and_dive_arm_indices_are_bijections() {
-        for (idx, arm) in super::DiveArm::ALL.iter().enumerate() {
+        for (idx, arm) in crate::kernel::dive::DiveArm::ALL.iter().enumerate() {
             assert_eq!(arm.index(), idx);
         }
         for (idx, rule) in super::RuleFamily::ALL.iter().enumerate() {
@@ -456,7 +397,7 @@ mod tests {
         }
         assert_eq!(super::RuleFamily::Rins.lns_class(), super::LnsClass::Lns);
         assert_eq!(
-            super::RuleFamily::Dive(super::DiveArm::Fractional).lns_class(),
+            super::RuleFamily::Dive(crate::kernel::dive::DiveArm::Fractional).lns_class(),
             super::LnsClass::Standard
         );
     }

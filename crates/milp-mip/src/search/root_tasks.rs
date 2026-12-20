@@ -6,8 +6,8 @@ use milp_core::{clock, problem, space};
 use milp_exact::number;
 
 use crate::branch::{reduced_costs, state};
-use crate::cuts::cut;
 use crate::heur::{self, scheduler, suite};
+use crate::kernel::cut;
 use crate::kernel::{metrics, regime};
 use crate::lp_bridge::{basis, direct, session, verify};
 use crate::policy;
@@ -264,6 +264,7 @@ fn run_dive_worker_task(
         cancel,
         selected_rules: Some(explicit_rules.as_slice()),
         active_slot: env.ctx.objective.active_slot,
+        sub_presolver: Some(&crate::search::sub_presolve::PresolveAdapter),
     };
     let candidates = suite_driver.run_stage(stage_req, frame.clock_mut())?;
     let _ = frame.finish();
@@ -363,14 +364,14 @@ fn root_worker_rules(
                 if has_incumbent {
                     vec![
                         heur::RuleFamily::FeasibilityPump,
-                        heur::RuleFamily::Dive(heur::DiveArm::Fractional),
+                        heur::RuleFamily::Dive(crate::kernel::dive::DiveArm::Fractional),
                     ]
                 } else if has_lp {
                     vec![
                         heur::RuleFamily::DepGraph,
                         heur::RuleFamily::RapidClique,
                         heur::RuleFamily::FeasibilityPump,
-                        heur::RuleFamily::Dive(heur::DiveArm::Coefficient),
+                        heur::RuleFamily::Dive(crate::kernel::dive::DiveArm::Coefficient),
                     ]
                 } else {
                     vec![
@@ -392,7 +393,7 @@ fn root_worker_rules(
     let arm = ranked
         .get(arm_idx)
         .copied()
-        .unwrap_or(heur::DiveArm::Fractional);
+        .unwrap_or(crate::kernel::dive::DiveArm::Fractional);
     vec![heur::RuleFamily::Dive(arm)]
 }
 

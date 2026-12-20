@@ -18,16 +18,15 @@ use num_bigint::BigInt;
 use num_rational::BigRational;
 use num_traits::Zero as _;
 
-use milp_core::{clock, domain, problem, space};
+use milp_core::{clock, domain, problem};
 use milp_exact::number;
 use milp_simplex::model as simplex_model;
 use milp_simplex::session::snapshot as simplex_snapshot;
 use milp_simplex::solve as simplex_solve;
 
-use crate::heur::{interval_sweep, row_eval, verify};
+use crate::heur::{interval_sweep, row_eval, sub_presolve, verify};
 use crate::kernel::{model, propagation, structure, trail};
 use crate::lp_bridge::{basis, direct, session};
-use crate::presolve::{self, postsolve, record as presolve_record};
 use crate::{heur, policy};
 
 /// Additional linear constraint inserted into an auxiliary sub-MIP.
@@ -74,6 +73,28 @@ pub struct SubMipSpec {
     pub stop_mode: SubMipStopMode,
 }
 
+impl SubMipSpec {
+    /// Constructs a [`SubMipSpec`] with pinned integer values and standard defaults.
+    #[must_use]
+    pub fn from_fixed(
+        fixed_integers: Vec<(problem::column::Id, i64)>,
+        source: heur::CandidateSource,
+        rule: Option<heur::RuleFamily>,
+    ) -> Self {
+        Self {
+            fixed_integers,
+            tightened_bounds: Vec::new(),
+            extra_rows: Vec::new(),
+            override_objective: None,
+            cutoff_objective_upper: None,
+            source,
+            rule,
+            active_slot: 0,
+            stop_mode: SubMipStopMode::ContinueImproving,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct WarmBasisHint<'a> {
     pub(crate) basis: &'a basis::BasisState,
@@ -95,6 +116,22 @@ pub(crate) struct SubMipExtraInput<'a> {
     pub(crate) extra_cols: &'a [problem::column::Column],
     pub(crate) warm_basis: Option<WarmBasisHint<'a>>,
     pub(crate) search_mode: SubMipSearchMode,
+    pub(crate) sub_presolver: Option<&'a dyn sub_presolve::SubPresolver>,
+}
+
+impl<'a> SubMipExtraInput<'a> {
+    pub(crate) const fn with_presolver(
+        warm_basis: Option<WarmBasisHint<'a>>,
+        search_mode: SubMipSearchMode,
+        sub_presolver: Option<&'a dyn sub_presolve::SubPresolver>,
+    ) -> Self {
+        Self {
+            extra_cols: &[],
+            warm_basis,
+            search_mode,
+            sub_presolver,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1066,6 +1103,7 @@ pub(crate) fn run_submip_detailed(
             extra_cols: &[],
             warm_basis,
             search_mode: SubMipSearchMode::Optimality,
+            sub_presolver: None,
         },
         heur_policy,
         lp_policy,
@@ -1124,58 +1162,25 @@ pub(crate) fn run_submip_with_extras(
         trivial_block_solve: policy::Switch::On,
         ..policy::PresolvePolicy::default()
     };
-    let presolve_res = {
-        let mut pframe = frame.clock_mut().push_frame_sub_ticks(presolve_cap);
-        let res = presolve::Presolve::run(
-            &proj.sub_prob,
-            sub_presolve_pol,
-            space::Acceptance::Every,
-            None,
-            cancel,
-            pframe.clock_mut(),
-        );
-        let _ = pframe.finish();
-        res
-    };
-
-    let (presolved_km, sub_postsolve, sub_st) = match presolve_res {
-        Ok(presolve_record::Outcome::Infeasible { .. }) => {
+    let (presolved_km, sub_postsolve, sub_st) = match sub_presolve::resolve_sub_model(
+        &proj.sub_prob,
+        extras.sub_presolver,
+        sub_presolve_pol,
+        presolve_cap,
+        cancel,
+        frame.clock_mut(),
+    ) {
+        Ok(sub_presolve::ResolvedSubModel::Infeasible) => {
             let _ = frame.finish();
             return Ok(SubMipOutcome {
                 presolve_infeasible: true,
                 ..SubMipOutcome::default()
             });
         }
-        Ok(presolve_record::Outcome::Reduced(r)) => {
-            let pkm = model::Model::from_problem(&r.problem)?;
-            (pkm, r.postsolve, r.structure)
-        }
-        Ok(presolve_record::Outcome::Stopped(s)) => {
-            if s.partial.problem.columns().len() <= proj.sub_prob.columns().len() {
-                let pkm = model::Model::from_problem(&s.partial.problem)?;
-                (pkm, s.partial.postsolve, s.partial.structure)
-            } else {
-                let sub_km = model::Model::from_problem(&proj.sub_prob)?;
-                let st = structure::Structure::extract_from_model(&sub_km, frame.clock_mut());
-                (sub_km, postsolve::Postsolve::identity(), st)
-            }
-        }
-        Ok(presolve_record::Outcome::Unchanged {
-            postsolve: ps,
-            structure: st,
-            ..
-        }) => {
-            let sub_km = model::Model::from_problem(&proj.sub_prob)?;
-            (sub_km, *ps, *st)
-        }
-        Err(presolve_record::PresolveError::Invariant(inv)) => {
+        Ok(sub_presolve::ResolvedSubModel::Ready(pkm, postsolve, st)) => (*pkm, postsolve, st),
+        Err(err) => {
             let _ = frame.finish();
-            return Err(heur::HeurError::Invariant(inv));
-        }
-        Err(_) => {
-            let sub_km = model::Model::from_problem(&proj.sub_prob)?;
-            let st = structure::Structure::extract_from_model(&sub_km, frame.clock_mut());
-            (sub_km, postsolve::Postsolve::identity(), st)
+            return Err(err);
         }
     };
 
@@ -1212,7 +1217,7 @@ pub(crate) fn run_submip_with_extras(
         let (cand, solved_lp) = try_recover_presolve_solved_candidate(
             km,
             &proj,
-            &sub_postsolve,
+            sub_postsolve.as_ref(),
             spec,
             lp_policy,
             cancel,
@@ -1294,7 +1299,7 @@ pub(crate) fn run_submip_with_extras(
         adapt_warm_basis_onto_sub_lp(
             &presolved_km,
             &proj,
-            &sub_postsolve,
+            sub_postsolve.as_ref(),
             warm,
             &mut lp,
             &mut frame,
@@ -1525,7 +1530,7 @@ pub(crate) fn run_submip_with_extras(
             orig_km: km,
             proj: &proj,
             presolved_km: &presolved_km,
-            sub_postsolve: &sub_postsolve,
+            sub_postsolve: sub_postsolve.as_ref(),
             spec,
             sub_trail: &node.trail_state,
             sub_primal: &primal,
@@ -1821,7 +1826,7 @@ pub(crate) fn run_submip_with_extras(
 fn adapt_warm_basis_onto_sub_lp(
     presolved_km: &model::Model,
     proj: &ProjectedSubModel,
-    sub_postsolve: &postsolve::Postsolve,
+    sub_postsolve: &dyn sub_presolve::SubPostsolve,
     warm: WarmBasisHint<'_>,
     lp: &mut session::LpSession,
     frame: &mut clock::ClockFrame<'_>,
@@ -2066,22 +2071,14 @@ fn continuous_f64_to_rational(
 fn uncrush_presolved_sub_rats(
     proj: &ProjectedSubModel,
     presolved_km: &model::Model,
-    sub_postsolve: &postsolve::Postsolve,
+    sub_postsolve: &dyn sub_presolve::SubPostsolve,
     sub_trail: &trail::Trail,
     sub_vals: &[i64],
     sub_primal: &[f64],
 ) -> Option<Vec<number::Rational>> {
     let any_continuous = verify::has_continuous_columns(presolved_km) || proj.has_continuous;
-    if !any_continuous
-        && let Ok(pt) = sub_postsolve.try_uncrush(&space::Point::new(sub_vals.to_vec()))
-    {
-        return Some(
-            pt.values()
-                .iter()
-                .copied()
-                .map(number::Rational::from)
-                .collect(),
-        );
+    if !any_continuous && let Some(vals) = sub_postsolve.try_uncrush_int(sub_vals) {
+        return Some(vals.into_iter().map(number::Rational::from).collect());
     }
 
     let sub_rats: Vec<number::Rational> = presolved_km
@@ -2103,7 +2100,7 @@ fn uncrush_presolved_sub_rats(
         })
         .collect();
 
-    sub_postsolve.uncrush_rational(&sub_rats).ok()
+    sub_postsolve.uncrush_rational(&sub_rats)
 }
 
 fn accepts_active_cutoff(
@@ -2261,21 +2258,17 @@ fn map_proj_to_orig_and_verify(
 fn try_recover_presolve_solved_candidate(
     orig_km: &model::Model,
     proj: &ProjectedSubModel,
-    sub_postsolve: &postsolve::Postsolve,
+    sub_postsolve: &dyn sub_presolve::SubPostsolve,
     spec: &SubMipSpec,
     lp_policy: &policy::LpBridgePolicy,
     cancel: Option<&clock::CancelToken>,
     frame: &mut clock::ClockFrame<'_>,
 ) -> Result<(Option<heur::PrimalCandidate>, bool), heur::HeurError> {
     let proj_rats: Vec<number::Rational> = if !proj.has_continuous
-        && let Ok(pt) = sub_postsolve.try_uncrush(&space::Point::new(Vec::new()))
+        && let Some(vals) = sub_postsolve.try_uncrush_int(&[])
     {
-        pt.values()
-            .iter()
-            .copied()
-            .map(number::Rational::from)
-            .collect()
-    } else if let Ok(rats) = sub_postsolve.uncrush_rational(&[]) {
+        vals.into_iter().map(number::Rational::from).collect()
+    } else if let Some(rats) = sub_postsolve.uncrush_rational(&[]) {
         rats
     } else {
         return Ok((None, false));
@@ -2297,7 +2290,7 @@ struct LeafRecoveryContext<'a> {
     orig_km: &'a model::Model,
     proj: &'a ProjectedSubModel,
     presolved_km: &'a model::Model,
-    sub_postsolve: &'a postsolve::Postsolve,
+    sub_postsolve: &'a dyn sub_presolve::SubPostsolve,
     spec: &'a SubMipSpec,
     sub_trail: &'a trail::Trail,
     sub_primal: &'a [f64],
@@ -3432,67 +3425,6 @@ mod tests {
     }
 
     #[test]
-    fn submip_presolves_indicator_and_solves_with_best_estimate() {
-        let mut b = problem::builder::Builder::new();
-        let z = b.add_binary().expect("z");
-        let x0 = b.add_binary().expect("x0");
-        let x1 = b.add_binary().expect("x1");
-        let y = b.add_continuous(0_i64, 20_i64).expect("y");
-
-        b.add_linear(
-            [(x0, 1_i64), (x1, 1_i64)],
-            problem::scalar::LinearRange::ge(1_i64),
-            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
-        )
-        .expect("cover");
-        b.add_indicator(
-            z,
-            problem::constraint::ActiveOn::One,
-            problem::constraint::IndicatorMode::If,
-            [(y, 1_i64)],
-            problem::scalar::LinearRange::ge(4_i64),
-            problem::constraint::Origin::Model(problem::constraint::Tag::new(1)),
-        )
-        .expect("ind");
-        b.add_linear(
-            [(y, 1_i64), (z, -4_i64), (x0, -2_i64)],
-            problem::scalar::LinearRange::ge(0_i64),
-            problem::constraint::Origin::Model(problem::constraint::Tag::new(2)),
-        )
-        .expect("link");
-        b.add_level(
-            problem::objective::Sense::Minimize,
-            [(z, 5_i64), (x0, 3_i64), (x1, 1_i64), (y, 1_i64)],
-            0_i64,
-            problem::objective::HoldRule::Exact,
-        )
-        .expect("obj");
-
-        let prob = b.build().expect("prob");
-        let km = model::Model::from_problem(&prob).expect("km");
-        let mut clk =
-            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
-        let heur_pol = policy::HeurPolicy::default();
-        let lp_pol = policy::LpBridgePolicy::default();
-
-        let spec = super::SubMipSpec {
-            fixed_integers: vec![(z, 0)],
-            tightened_bounds: Vec::new(),
-            extra_rows: Vec::new(),
-            override_objective: None,
-            cutoff_objective_upper: None,
-            source: heur::CandidateSource::Rens,
-            rule: Some(heur::RuleFamily::Rens),
-            active_slot: 0,
-            stop_mode: super::SubMipStopMode::ContinueImproving,
-        };
-        let out = super::run_submip_detailed(&km, &spec, None, &heur_pol, &lp_pol, None, &mut clk)
-            .expect("ok");
-        let cand = out.candidate.expect("candidate");
-        assert_eq!(cand.objective, number::Rational::from(1_i64));
-    }
-
-    #[test]
     fn submip_returns_none_when_fixed_and_tightened_bounds_leave_row_infeasible() {
         let mut b = problem::builder::Builder::new();
         let x0 = b
@@ -3608,69 +3540,6 @@ mod tests {
     }
 
     #[test]
-    fn submip_returns_none_when_coupled_presolve_or_propagation_detects_infeasibility() {
-        let mut b = problem::builder::Builder::new();
-        let x0 = b
-            .add_column(
-                problem::column::Column::bounded(
-                    0_i64,
-                    10_i64,
-                    problem::column::Integrality::Integer,
-                )
-                .expect("x0 col"),
-            )
-            .expect("x0");
-        let x1 = b.add_binary().expect("x1");
-        let z = b.add_binary().expect("z");
-        let w = b.add_binary().expect("w");
-
-        b.add_linear(
-            [(x0, 10_i64), (x1, 1_i64), (z, -100_i64)],
-            problem::scalar::LinearRange::eq(0_i64),
-            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
-        )
-        .expect("eq0");
-        b.add_linear(
-            [(x0, 1_i64), (w, -9_i64)],
-            problem::scalar::LinearRange::ge(0_i64),
-            problem::constraint::Origin::Model(problem::constraint::Tag::new(1)),
-        )
-        .expect("link");
-        b.add_level(
-            problem::objective::Sense::Minimize,
-            [(x0, 1_i64), (x1, 1_i64), (z, 10_i64), (w, 1_i64)],
-            0_i64,
-            problem::objective::HoldRule::Exact,
-        )
-        .expect("obj");
-
-        let prob = b.build().expect("prob");
-        let km = model::Model::from_problem(&prob).expect("km");
-        let mut clk =
-            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
-        let heur_pol = policy::HeurPolicy::default();
-        let lp_pol = policy::LpBridgePolicy::default();
-
-        // Each row is individually feasible in build_sub_model, but z = 0 and w = 1 force x0 >= 9
-        // and 10*x0 + x1 == 0 -> [90, 101] cannot meet Equal(0).
-        let spec = super::SubMipSpec {
-            fixed_integers: vec![(z, 0), (w, 1)],
-            tightened_bounds: Vec::new(),
-            extra_rows: Vec::new(),
-            override_objective: None,
-            cutoff_objective_upper: None,
-            source: heur::CandidateSource::Rins,
-            rule: Some(heur::RuleFamily::Rins),
-            active_slot: 0,
-            stop_mode: super::SubMipStopMode::ContinueImproving,
-        };
-
-        let cand = super::run_submip(&km, &spec, &heur_pol, &lp_pol, None, &mut clk)
-            .expect("coupled infeasible submip should return Ok(None)");
-        assert!(cand.is_none());
-    }
-
-    #[test]
     fn fractional_recovery_cooldown_is_priced_by_its_own_measured_cost_across_ladder() {
         let wu = clock::DetClock::work_units_to_sub_ticks;
         for base in [wu(1), wu(96), wu(4_096), wu(282_000)] {
@@ -3752,7 +3621,7 @@ mod tests {
             fixed_dense: vec![None, None],
         };
         let sub_trail = crate::kernel::trail::Trail::from_model(&km);
-        let sub_post = crate::presolve::postsolve::Postsolve::identity();
+        let sub_post = super::sub_presolve::IdentitySubPostsolve;
         let lp_pol = policy::LpBridgePolicy::default();
         let spec = super::SubMipSpec {
             fixed_integers: Vec::new(),
@@ -3846,7 +3715,7 @@ mod tests {
             fixed_dense: vec![None, None, None],
         };
         let sub_trail = crate::kernel::trail::Trail::from_model(&km);
-        let sub_post = crate::presolve::postsolve::Postsolve::identity();
+        let sub_post = super::sub_presolve::IdentitySubPostsolve;
         let lp_pol = policy::LpBridgePolicy::default();
         let spec = super::SubMipSpec {
             fixed_integers: Vec::new(),

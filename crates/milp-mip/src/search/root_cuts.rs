@@ -6,8 +6,8 @@ use milp_core::{clock, domain, problem, row_origin, space};
 use milp_exact::number;
 
 use crate::branch::{candidate_lazy, eval, reduced_costs, state, store, trail};
-use crate::cuts::{cut, gomory, pool, pool_select, round, scheduler, separate, settings};
-use crate::kernel::{metrics, trail as kernel_trail};
+use crate::cuts::{gomory, pool, pool_select, round, scheduler, separate, settings};
+use crate::kernel::{cut, metrics, trail as kernel_trail};
 use crate::lp_bridge::{basis, session, verify};
 use crate::policy;
 use crate::search;
@@ -1877,7 +1877,8 @@ mod tests {
     use milp_core::problem::{builder, constraint, objective};
     use milp_core::{clock, domain, row_origin};
 
-    use crate::cuts::{cut, pool};
+    use crate::cuts::pool;
+    use crate::kernel::{cut, cut_proof};
     use crate::lp_bridge::{basis, session};
     use crate::policy;
 
@@ -1886,9 +1887,9 @@ mod tests {
         terms: Vec<(milp_core::problem::column::Id, i64)>,
         upper: i64,
     ) -> cut::Cut {
-        let proof = cut::CutProof::combined(
+        let proof = cut_proof::CutProof::combined(
             prob_val,
-            cut::CombinedProof::new(Vec::new(), Vec::new(), 1, cut::RoundMode::Exact),
+            cut_proof::CombinedProof::new(Vec::new(), Vec::new(), 1, cut_proof::RoundMode::Exact),
         );
         cut::Cut::new(cut::SeparatorSlot::Mir, terms, upper, proof).expect("cut")
     }
@@ -2053,16 +2054,21 @@ mod tests {
         let mut lp = session::LpSession::from_lowered(lowered, mip_policy.lp_bridge);
 
         let make_cut = |col: milp_core::problem::column::Id, upper: i64| {
-            let proof = cut::CutProof::combined(
+            let proof = cut_proof::CutProof::combined(
                 validity::Validity::below(node::NodeId::new(0, 0)),
-                cut::CombinedProof::new(
+                cut_proof::CombinedProof::new(
                     vec![(
-                        cut::RowPremise::problem(constraint::Id::new(0), domain::Side::Upper, 1, 1),
+                        cut_proof::RowPremise::problem(
+                            constraint::Id::new(0),
+                            domain::Side::Upper,
+                            1,
+                            1,
+                        ),
                         1,
                     )],
                     Vec::new(),
                     1,
-                    cut::RoundMode::Exact,
+                    cut_proof::RoundMode::Exact,
                 ),
             );
             cut::Cut::new(cut::SeparatorSlot::Mir, vec![(col, 1)], upper, proof).expect("cut")
@@ -2241,13 +2247,16 @@ mod tests {
         let eff_floor = base_cfg.structural.min_efficacy.approximate();
         assert!((eff_floor - 1e-4).abs() < 1e-12);
 
-        let proof = cut::CutProof::combined(
+        let proof = cut_proof::CutProof::combined(
             prob.validity(),
-            cut::CombinedProof::new(
-                vec![(cut::RowPremise::problem(r0, domain::Side::Lower, 1, 1), 1)],
+            cut_proof::CombinedProof::new(
+                vec![(
+                    cut_proof::RowPremise::problem(r0, domain::Side::Lower, 1, 1),
+                    1,
+                )],
                 Vec::new(),
                 1,
-                cut::RoundMode::Exact,
+                cut_proof::RoundMode::Exact,
             ),
         );
 

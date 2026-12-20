@@ -18,8 +18,8 @@ use milp_core::problem::{column, constraint};
 use milp_core::space::validity;
 use milp_exact::integer;
 
-use crate::cuts::{cut, exact, separate};
-use crate::kernel::structure;
+use crate::cuts::{exact, separate};
+use crate::kernel::{cut, cut_proof as pf, structure};
 
 const MIN_VIOL: f64 = 1e-5;
 const MAX_DYNAMISM: u128 = 1_000_000;
@@ -29,8 +29,8 @@ struct VarBoundRelation {
     lit: structure::BinaryLiteral,
     lo_off: i128,
     hi_off: i128,
-    rows: Vec<(cut::RowPremise, i128)>,
-    cols: Vec<(cut::ColumnPremise, i128)>,
+    rows: Vec<(pf::RowPremise, i128)>,
+    cols: Vec<(pf::ColumnPremise, i128)>,
     validity: validity::Validity,
 }
 
@@ -205,7 +205,7 @@ fn collect_relations(
                     continue;
                 };
                 let cols = vec![(
-                    cut::ColumnPremise::new(edge.implied.column, domain::Side::Upper, hi),
+                    pf::ColumnPremise::new(edge.implied.column, domain::Side::Upper, hi),
                     1,
                 )];
                 insert_vub_relation(
@@ -247,7 +247,7 @@ fn collect_relations(
                     continue;
                 };
                 let cols = vec![(
-                    cut::ColumnPremise::new(edge.implied.column, domain::Side::Lower, lo),
+                    pf::ColumnPremise::new(edge.implied.column, domain::Side::Lower, lo),
                     1,
                 )];
                 insert_vlb_relation(
@@ -546,9 +546,9 @@ fn try_direct_vub(
     let ((bin_col, bin_coeff), bin_cnst) = separate::literal_restore(rel.lit, -cap)?;
     let upper = rel.lo_off.checked_sub(bin_cnst)?;
     let deriv = exact::Derivation::new(vec![(col, 1), (bin_col, bin_coeff)], upper)?;
-    let proof = cut::CutProof::combined(
+    let proof = pf::CutProof::combined(
         validity,
-        cut::CombinedProof::new(rel.rows.clone(), rel.cols.clone(), 1, cut::RoundMode::Exact),
+        pf::CombinedProof::new(rel.rows.clone(), rel.cols.clone(), 1, pf::RoundMode::Exact),
     );
     let cut =
         separate::finalize_cut_with_fallback(&deriv, cut::SeparatorSlot::Implied, env, &[], proof)?;
@@ -576,9 +576,9 @@ fn try_direct_vlb(
     let ((bin_col, bin_coeff), bin_cnst) = separate::literal_restore(rel.lit, jump)?;
     let upper = rel.lo_off.checked_neg()?.checked_sub(bin_cnst)?;
     let deriv = exact::Derivation::new(vec![(col, -1), (bin_col, bin_coeff)], upper)?;
-    let proof = cut::CutProof::combined(
+    let proof = pf::CutProof::combined(
         validity,
-        cut::CombinedProof::new(rel.rows.clone(), rel.cols.clone(), 1, cut::RoundMode::Exact),
+        pf::CombinedProof::new(rel.rows.clone(), rel.cols.clone(), 1, pf::RoundMode::Exact),
     );
     let cut =
         separate::finalize_cut_with_fallback(&deriv, cut::SeparatorSlot::Implied, env, &[], proof)?;
@@ -698,7 +698,7 @@ fn separate_clique_implied(env: &separate::SeparationEnv<'_>, ctx: &mut CliqueIm
 
 struct CliqueAnchorTarget<'a> {
     rec: &'a structure::CliqueRecord,
-    clique_rows: &'a [(cut::RowPremise, i128)],
+    clique_rows: &'a [(pf::RowPremise, i128)],
     base_val: validity::Validity,
     target_col: column::Id,
 }
@@ -746,9 +746,9 @@ fn emit_lower_anchored_clique_vub(
         upper = next_u;
     }
     if let Some(deriv) = exact::Derivation::new(raw_terms, upper) {
-        let proof = cut::CutProof::combined(
+        let proof = pf::CutProof::combined(
             val,
-            cut::CombinedProof::new(all_rows, all_cols, 1, cut::RoundMode::Exact),
+            pf::CombinedProof::new(all_rows, all_cols, 1, pf::RoundMode::Exact),
         );
         if let Some(cut) = separate::finalize_cut_with_fallback(
             &deriv,
@@ -816,20 +816,20 @@ fn emit_upper_anchored_clique_vub(
             upper = next_u;
         }
         if ok && let Some(deriv) = exact::Derivation::new(raw_terms, upper) {
-            let base_ev = cut::ProofEvidence::Combined(cut::CombinedProof::new(
+            let base_ev = pf::ProofEvidence::Combined(pf::CombinedProof::new(
                 all_rows,
                 all_cols,
                 1,
-                cut::RoundMode::Exact,
+                pf::RoundMode::Exact,
             ));
-            let proof = cut::CutProof::relaxed(
+            let proof = pf::CutProof::relaxed(
                 val,
-                cut::RelaxedProof::new(
+                pf::RelaxedProof::new(
                     Box::new(base_ev),
                     1,
                     Vec::new(),
                     Vec::new(),
-                    cut::RoundMode::Exact,
+                    pf::RoundMode::Exact,
                 ),
             );
             if let Some(cut_obj) = separate::finalize_cut_with_fallback(
@@ -913,35 +913,35 @@ fn emit_upper_pair_split_cut(
     let (prems_lit_zero, prems_lit_one) = {
         let mut p_zero = Vec::new();
         for &(rp, w) in &rel_b.rows {
-            p_zero.push((cut::SplitPremise::Row(rp), w));
+            p_zero.push((pf::SplitPremise::Row(rp), w));
         }
-        p_zero.push((cut::SplitPremise::Assumed, cap_a));
+        p_zero.push((pf::SplitPremise::Assumed, cap_a));
 
         let mut p_one = Vec::new();
         for &(rp, w) in &rel_a.rows {
-            p_one.push((cut::SplitPremise::Row(rp), w));
+            p_one.push((pf::SplitPremise::Row(rp), w));
         }
         for &(rp, w) in target.clique_rows {
             let Some(scaled) = cap_b.checked_mul(w) else {
                 return;
             };
-            p_one.push((cut::SplitPremise::Row(rp), scaled));
+            p_one.push((pf::SplitPremise::Row(rp), scaled));
         }
-        p_one.push((cut::SplitPremise::Assumed, cap_b));
+        p_one.push((pf::SplitPremise::Assumed, cap_b));
 
         (p_zero, p_one)
     };
     let arms = match lit_a.polarity {
         structure::BinaryPolarity::One => [
-            cut::SplitArm::new(1, prems_lit_zero),
-            cut::SplitArm::new(1, prems_lit_one),
+            pf::SplitArm::new(1, prems_lit_zero),
+            pf::SplitArm::new(1, prems_lit_one),
         ],
         structure::BinaryPolarity::Zero => [
-            cut::SplitArm::new(1, prems_lit_one),
-            cut::SplitArm::new(1, prems_lit_zero),
+            pf::SplitArm::new(1, prems_lit_one),
+            pf::SplitArm::new(1, prems_lit_zero),
         ],
     };
-    let proof = cut::CutProof::split(val, cut::SplitProof::new(vec![(lit_a.column, 1)], 0, arms));
+    let proof = pf::CutProof::split(val, pf::SplitProof::new(vec![(lit_a.column, 1)], 0, arms));
     if let Some(cut) =
         separate::finalize_cut_with_fallback(&deriv, cut::SeparatorSlot::Implied, env, &[], proof)
         && cut.dynamism().is_some_and(|d| d <= MAX_DYNAMISM)
@@ -969,8 +969,8 @@ struct GubFormInput<'a> {
     spec: TargetBoundSpec,
     upper: i128,
     weights: &'a [i128],
-    rows: &'a [(cut::RowPremise, i128)],
-    fixed_cols: &'a [(cut::ColumnPremise, i128)],
+    rows: &'a [(pf::RowPremise, i128)],
+    fixed_cols: &'a [(pf::ColumnPremise, i128)],
     validity_scope: validity::Validity,
     min_viol: f64,
     min_eff: f64,
@@ -1042,7 +1042,7 @@ fn emit_gub_link_cuts(
         let mut target_coeff_opt = None;
         let mut bin_coeffs: BTreeMap<column::Id, i128> = BTreeMap::new();
         let mut fixed_shift = 0_i128;
-        let mut fixed_cols: Vec<(cut::ColumnPremise, i128)> = Vec::new();
+        let mut fixed_cols: Vec<(pf::ColumnPremise, i128)> = Vec::new();
         let mut row_valid = true;
         for &(col, coeff) in lin.terms() {
             if coeff == 0 {
@@ -1066,7 +1066,7 @@ fn emit_gub_link_cuts(
                 };
                 fixed_shift = next_shift;
                 fixed_cols.push((
-                    cut::ColumnPremise::new(col, domain::Side::Lower, lo),
+                    pf::ColumnPremise::new(col, domain::Side::Lower, lo),
                     i128::from(coeff).abs(),
                 ));
                 continue;
@@ -1169,25 +1169,25 @@ fn emit_gub_link_cuts(
             let c_sides = env.relaxation.row_sides.get(crow.slot())?;
             if let Some(hi) = c_sides.exact_upper() {
                 Some((
-                    cut::RowPremise::problem(crow, domain::Side::Upper, 1, hi),
+                    pf::RowPremise::problem(crow, domain::Side::Upper, 1, hi),
                     1_i128,
                 ))
             } else {
                 c_sides.exact_lower().map(|lo| {
                     (
-                        cut::RowPremise::problem(crow, domain::Side::Lower, 1, lo),
+                        pf::RowPremise::problem(crow, domain::Side::Lower, 1, lo),
                         1_i128,
                     )
                 })
             }
         });
 
-        let build_rows = |side: domain::Side| -> Option<Vec<(cut::RowPremise, i128)>> {
+        let build_rows = |side: domain::Side| -> Option<Vec<(pf::RowPremise, i128)>> {
             let bound_val = match side {
                 domain::Side::Upper => row_sides.exact_upper()?,
                 domain::Side::Lower => row_sides.exact_lower()?,
             };
-            let mut r = vec![(cut::RowPremise::problem(row_id, side, 1, bound_val), 1_i128)];
+            let mut r = vec![(pf::RowPremise::problem(row_id, side, 1, bound_val), 1_i128)];
             if let Some(cp) = clique_premise {
                 r.push(cp);
             }
@@ -1275,7 +1275,7 @@ fn push_gub_literal_term(
     coeff: i128,
     raw_terms: &mut Vec<(column::Id, i128)>,
     final_upper: &mut i128,
-    cols: &mut Vec<(cut::ColumnPremise, i128)>,
+    cols: &mut Vec<(pf::ColumnPremise, i128)>,
 ) -> Option<()> {
     if coeff == 0 {
         return Some(());
@@ -1324,7 +1324,7 @@ fn emit_upper_gub_form(
                 continue;
             };
             let mut cols = fixed_cols.to_vec();
-            cols.push((cut::ColumnPremise::new(spec.col, min_side, min_raw), 1_i128));
+            cols.push((pf::ColumnPremise::new(spec.col, min_side, min_raw), 1_i128));
             let is_neg = lit.polarity == structure::BinaryPolarity::Zero;
             separate::push_local_binary_premises(
                 env.model.problem,
@@ -1333,9 +1333,9 @@ fn emit_upper_gub_form(
                 1,
                 &mut cols,
             );
-            let proof = cut::CutProof::combined(
+            let proof = pf::CutProof::combined(
                 validity_scope,
-                cut::CombinedProof::new(rows.to_vec(), cols, 1, cut::RoundMode::IntegerRounded),
+                pf::CombinedProof::new(rows.to_vec(), cols, 1, pf::RoundMode::IntegerRounded),
             );
             if let Some(cut) = separate::finalize_cut_with_fallback(
                 &deriv,
@@ -1420,20 +1420,20 @@ fn emit_upper_gub_form(
     }
 
     if used_max_bound && let Some((_, max_side, max_raw)) = spec.max_cy {
-        cols.push((cut::ColumnPremise::new(spec.col, max_side, max_raw), 1));
+        cols.push((pf::ColumnPremise::new(spec.col, max_side, max_raw), 1));
     }
 
     let Some(deriv) = exact::Derivation::new(raw_terms, final_upper) else {
         return;
     };
     let round_mode = if spec.is_int {
-        cut::RoundMode::IntegerRounded
+        pf::RoundMode::IntegerRounded
     } else {
-        cut::RoundMode::Exact
+        pf::RoundMode::Exact
     };
-    let proof = cut::CutProof::combined(
+    let proof = pf::CutProof::combined(
         validity_scope,
-        cut::CombinedProof::new(rows.to_vec(), cols, 1, round_mode),
+        pf::CombinedProof::new(rows.to_vec(), cols, 1, round_mode),
     );
     if let Some(cut) =
         separate::finalize_cut_with_fallback(&deriv, cut::SeparatorSlot::Implied, env, &[], proof)

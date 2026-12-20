@@ -10,10 +10,8 @@ use milp_exact::{number, value};
 use milp_simplex::solve as simplex_solve;
 
 use crate::branch::{self, candidate_lazy, eval, state, store, trail};
-use crate::cuts::{
-    cut, gomory, pool, pool_select, round, scheduler, separate, settings, tree_policy,
-};
-use crate::kernel::{metrics, regime, structure};
+use crate::cuts::{gomory, pool, pool_select, round, scheduler, separate, settings, tree_policy};
+use crate::kernel::{cut, metrics, regime, structure};
 use crate::lp_bridge::{basis, session};
 use crate::policy;
 
@@ -881,8 +879,9 @@ mod tests {
     use milp_core::{clock, domain};
 
     use crate::branch::{eval, state, store, trail, tree_cuts};
-    use crate::cuts::{cut, pool, scheduler};
+    use crate::cuts::{pool, scheduler};
     use crate::kernel::metrics;
+    use crate::kernel::{cut, cut_proof};
     use crate::lp_bridge::session;
     use crate::policy;
 
@@ -911,13 +910,16 @@ mod tests {
         let mip = policy::MipPolicy::default();
         let tr = trail::BranchTrail::from_problem(&ctx.problems.problem).expect("trail");
 
-        let proof = cut::CutProof::combined(
+        let proof = cut_proof::CutProof::combined(
             prob.validity(),
-            cut::CombinedProof::new(
-                vec![(cut::RowPremise::problem(r0, domain::Side::Lower, 1, 3), 1)],
+            cut_proof::CombinedProof::new(
+                vec![(
+                    cut_proof::RowPremise::problem(r0, domain::Side::Lower, 1, 3),
+                    1,
+                )],
                 Vec::new(),
                 1,
-                cut::RoundMode::Exact,
+                cut_proof::RoundMode::Exact,
             ),
         );
 
@@ -1060,13 +1062,16 @@ mod tests {
             panic!("expected optimal");
         };
 
-        let proof = cut::CutProof::combined(
+        let proof = cut_proof::CutProof::combined(
             prob.validity(),
-            cut::CombinedProof::new(
-                vec![(cut::RowPremise::problem(r0, domain::Side::Lower, 1, 3), 1)],
+            cut_proof::CombinedProof::new(
+                vec![(
+                    cut_proof::RowPremise::problem(r0, domain::Side::Lower, 1, 3),
+                    1,
+                )],
                 Vec::new(),
                 1,
-                cut::RoundMode::Exact,
+                cut_proof::RoundMode::Exact,
             ),
         );
         // Three 900-NNZ cuts (total 2_700 NNZ > NODE_PASS_NNZ_CAP = 2_000), all violated at primal.

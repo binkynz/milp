@@ -25,7 +25,7 @@ use std::cmp::Ordering;
 use milp_core::clock;
 
 use crate::heur::{self, submip};
-use crate::kernel::{metrics, regime};
+use crate::kernel::{dive::DiveArm, metrics, regime};
 use crate::policy;
 
 pub use super::account::{
@@ -46,7 +46,7 @@ pub struct HeurScheduler {
     config: SchedulerConfig,
     accounts: [RuleAccount; heur::RuleFamily::COUNT],
     dive_family_account: RuleAccount,
-    live_dive_accounts: [RuleAccount; heur::DiveArm::ALL.len()],
+    live_dive_accounts: [RuleAccount; DiveArm::ALL.len()],
     deferred_root_fired: bool,
     tree_heur_work_sub_ticks: u64,
     live_dive_work_sub_ticks: u64,
@@ -72,7 +72,7 @@ impl HeurScheduler {
             config,
             accounts: [RuleAccount::default(); heur::RuleFamily::COUNT],
             dive_family_account: RuleAccount::default(),
-            live_dive_accounts: [RuleAccount::default(); heur::DiveArm::ALL.len()],
+            live_dive_accounts: [RuleAccount::default(); DiveArm::ALL.len()],
             deferred_root_fired: false,
             tree_heur_work_sub_ticks: 0,
             live_dive_work_sub_ticks: 0,
@@ -350,7 +350,7 @@ impl HeurScheduler {
 
     /// Returns the isolated live-node diving account record for `arm`.
     #[must_use]
-    pub fn live_dive_account(&self, arm: heur::DiveArm) -> RuleAccount {
+    pub fn live_dive_account(&self, arm: DiveArm) -> RuleAccount {
         self.live_dive_accounts
             .get(arm.index())
             .copied()
@@ -416,7 +416,7 @@ impl HeurScheduler {
     pub fn tree_family_average_work_sub_ticks(&self, rule: heur::RuleFamily) -> u64 {
         match rule {
             heur::RuleFamily::Dive(_) => {
-                let (work, calls) = heur::DiveArm::ALL
+                let (work, calls) = DiveArm::ALL
                     .iter()
                     .map(|&arm| self.account(heur::RuleFamily::Dive(arm)))
                     .fold((0_u64, 0_u64), |(w, c), acc| {
@@ -483,13 +483,13 @@ impl HeurScheduler {
         });
     }
 
-    /// Selects the highest-scoring enabled [`heur::DiveArm`] using [`HeurScheduler`]'s unified
+    /// Selects the highest-scoring enabled [`DiveArm`] using [`HeurScheduler`]'s unified
     /// ROI EMA, Laplace prior, `0.20 / sqrt(calls + 1)` exploration bonus, and exponential miss
     /// backoff with canonical `arm.index()` tie-breaking.
     #[must_use]
-    pub fn select_dive_arm(&self, live: bool, enabled_mask: u8) -> Option<heur::DiveArm> {
-        let mut best: Option<(f64, heur::DiveArm)> = None;
-        for arm in heur::DiveArm::ALL {
+    pub fn select_dive_arm(&self, live: bool, enabled_mask: u8) -> Option<DiveArm> {
+        let mut best: Option<(f64, DiveArm)> = None;
+        for arm in DiveArm::ALL {
             let idx = arm.index();
             if (enabled_mask & (1_u8 << idx)) == 0 {
                 continue;
@@ -509,11 +509,11 @@ impl HeurScheduler {
         best.map(|(_, arm)| arm)
     }
 
-    /// Ranks all eight [`heur::DiveArm`]s deterministically, placing the top-scoring arm first.
+    /// Ranks all eight [`DiveArm`]s deterministically, placing the top-scoring arm first.
     #[must_use]
-    pub fn rank_dive_arms(&self, live: bool) -> [heur::DiveArm; 8] {
-        let mut out = heur::DiveArm::ALL;
-        let score_of = |arm: heur::DiveArm| {
+    pub fn rank_dive_arms(&self, live: bool) -> [DiveArm; 8] {
+        let mut out = DiveArm::ALL;
+        let score_of = |arm: DiveArm| {
             let acc = if live {
                 self.live_dive_account(arm)
             } else {
@@ -719,7 +719,7 @@ impl HeurScheduler {
         for candidate_rule in heur::RuleFamily::ALL {
             let (rule, score_acc) = match candidate_rule {
                 // Collapse all 8 periodic Dive arms into one unified-selector entry.
-                heur::RuleFamily::Dive(heur::DiveArm::Fractional) => {
+                heur::RuleFamily::Dive(DiveArm::Fractional) => {
                     let Some(arm) = self.select_dive_arm(false, u8::MAX) else {
                         continue;
                     };
@@ -997,7 +997,9 @@ mod tests {
         let mut d1 = scheduler::SchedulerDelta::new();
         d1.record_rule_outcome(
             heur::ExecutionStage::Root,
-            Some(heur::RuleFamily::Dive(heur::DiveArm::Fractional)),
+            Some(heur::RuleFamily::Dive(
+                crate::kernel::dive::DiveArm::Fractional,
+            )),
             scheduler::IncumbentOutcome::NoImprovement,
             0.0,
             wu(1_000),
@@ -1025,14 +1027,14 @@ mod tests {
         let mut d2 = scheduler::SchedulerDelta::new();
         d2.record_rule_outcome(
             heur::ExecutionStage::Tree,
-            Some(heur::RuleFamily::Dive(heur::DiveArm::Guided)),
+            Some(heur::RuleFamily::Dive(crate::kernel::dive::DiveArm::Guided)),
             scheduler::IncumbentOutcome::FoundIncumbent,
             0.25,
             wu(3_000),
             wu(60_000),
         );
         d2.record_live_dive_outcome(
-            heur::DiveArm::Fractional,
+            crate::kernel::dive::DiveArm::Fractional,
             scheduler::IncumbentOutcome::NoImprovement,
             0.0,
             wu(512),
@@ -1060,13 +1062,17 @@ mod tests {
         assert_eq!(seq.dive_family_account().consecutive_misses, 0);
         assert_eq!(
             seq.tree_family_average_work_sub_ticks(heur::RuleFamily::Dive(
-                heur::DiveArm::Fractional
+                crate::kernel::dive::DiveArm::Fractional
             )),
             wu(3_000)
         );
-        assert_eq!(seq.live_dive_account(heur::DiveArm::Fractional).calls, 1);
         assert_eq!(
-            seq.live_dive_account(heur::DiveArm::Fractional)
+            seq.live_dive_account(crate::kernel::dive::DiveArm::Fractional)
+                .calls,
+            1
+        );
+        assert_eq!(
+            seq.live_dive_account(crate::kernel::dive::DiveArm::Fractional)
                 .consecutive_misses,
             1
         );
@@ -1214,7 +1220,7 @@ mod tests {
     fn unified_dive_selector_prefers_higher_roi_without_lockout_or_mode_knobs() {
         let wu = clock::DetClock::work_units_to_sub_ticks;
         let mut sched = scheduler::HeurScheduler::default();
-        for expected in heur::DiveArm::ALL {
+        for expected in crate::kernel::dive::DiveArm::ALL {
             let picked = sched.select_dive_arm(false, u8::MAX);
             assert_eq!(picked, Some(expected));
             sched.record_rule_outcome(
@@ -1228,14 +1234,14 @@ mod tests {
         }
         sched.record_rule_outcome(
             heur::ExecutionStage::Tree,
-            Some(heur::RuleFamily::Dive(heur::DiveArm::Guided)),
+            Some(heur::RuleFamily::Dive(crate::kernel::dive::DiveArm::Guided)),
             scheduler::IncumbentOutcome::FoundIncumbent,
             0.9,
             wu(64),
             0,
         );
         let ranked = sched.rank_dive_arms(false);
-        assert_eq!(ranked.first(), Some(&heur::DiveArm::Guided));
+        assert_eq!(ranked.first(), Some(&crate::kernel::dive::DiveArm::Guided));
     }
 
     #[test]

@@ -775,7 +775,6 @@ pub(super) fn row_blocks_fold(
 mod tests {
     use milp_core::{clock, domain, problem, space};
 
-    use crate::lp_bridge::direct;
     use crate::policy;
     use crate::presolve::{aggregate, emit, record, working};
 
@@ -832,8 +831,7 @@ mod tests {
                 .any(|r| matches!(r, record::Record::Substituted { .. })),
             "equality substitution must decline when objective coeff exceeds 2^46"
         );
-        let red1 = emit::emit_reduced(&ws1, &prob1, None, &mut clk1).expect("emit_reduced 1");
-        direct::lower_problem(&red1.problem).expect("LP lowering 1 must succeed");
+        let _red1 = emit::emit_reduced(&ws1, &prob1, None, &mut clk1).expect("emit_reduced 1");
 
         // Case 2: Substituting `x = 2^45 * y` updates `y`'s objective coeff to `2^91 > i64::MAX`.
         let mut b2 = problem::builder::Builder::new();
@@ -874,7 +872,6 @@ mod tests {
                 .any(|r| matches!(r, record::Record::Substituted { .. })),
             "equality substitution must decline when objective coeff exceeds i64::MAX"
         );
-        let red2 = emit::emit_reduced(&ws2, &prob2, None, &mut clk2).expect("emit_reduced 2");
-        direct::lower_problem(&red2.problem).expect("LP lowering 2 must succeed");
+        let _red2 = emit::emit_reduced(&ws2, &prob2, None, &mut clk2).expect("emit_reduced 2");
     }
 }

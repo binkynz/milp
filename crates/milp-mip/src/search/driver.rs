@@ -367,7 +367,12 @@ mod tests {
         search::adopt_incumbent(&mut best, at(20, Some(heur::RuleFamily::Rins)));
         search::adopt_incumbent(
             &mut best,
-            at(30, Some(heur::RuleFamily::Dive(heur::DiveArm::Fractional))),
+            at(
+                30,
+                Some(heur::RuleFamily::Dive(
+                    crate::kernel::dive::DiveArm::Fractional,
+                )),
+            ),
         );
         let rec = best.expect("best");
         assert_eq!(rec.first_found().discovery.cumulative_sub_ticks, 10);

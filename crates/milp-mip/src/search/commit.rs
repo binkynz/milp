@@ -13,8 +13,7 @@ use crate::cuts::pool;
 use crate::heur::{self, polish, pool as heur_pool, scheduler, verify};
 use crate::kernel::{conflict, estimate, metrics};
 use crate::policy;
-use crate::search;
-use crate::search::{epoch, node_tasks};
+use crate::search::{self, epoch, node_tasks};
 
 struct ActiveGlobalFixingsCache {
     level: problem::objective::LevelId,
@@ -803,6 +802,7 @@ pub(crate) fn maybe_run_polish(call: PolishCallContext<'_>) -> Option<search::In
             mode: ep.polish_mode,
             ..polish::PolishConfig::default()
         },
+        sub_presolver: Some(&crate::search::sub_presolve::PresolveAdapter),
     };
     let polish_res = polish::run_polish(
         &call.ctx.problems.kernel_model,

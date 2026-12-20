@@ -10,7 +10,7 @@ use milp_core::domain;
 use milp_core::problem::{self, column, objective};
 use milp_exact::number;
 
-use crate::branch::{self, eval, probe, pseudocost, state, store, trail};
+use crate::branch::{self, eval, pseudocost, state, store, trail};
 use crate::lp_bridge::{basis, session};
 
 /// Weight in deterministic ops charged per child node spawned.
@@ -568,7 +568,7 @@ fn split_unfixed_interval(approx: f64, lo: i64, hi: i64) -> (i64, i64) {
         let mid = lo + (hi - lo) / 2;
         return (mid, mid.saturating_add(1).min(hi));
     }
-    probe::split_bounds_around_lp(approx, lo, hi)
+    crate::kernel::pseudocost::split_bounds_around_lp(approx, lo, hi)
 }
 
 enum RoundDir {

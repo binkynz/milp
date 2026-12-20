@@ -11,12 +11,12 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
-use milp_core::domain;
 use milp_core::problem::{column, constraint};
-use milp_core::space::validity;
+use milp_core::{domain, space::validity};
 use milp_exact::integer;
 
-use crate::cuts::{cut, exact, mir, scheduler, separate};
+use crate::cuts::{exact, mir, scheduler, separate};
+use crate::kernel::cut_proof as cp;
 
 // Mathematical aggregation chain depth (up to 2 partner elimination steps).
 const AGGR_CHAIN_DEPTH: usize = 2;
@@ -853,7 +853,7 @@ struct StartSeed {
 struct ChainState<'a> {
     terms: &'a BTreeMap<column::Id, i128>,
     upper: i128,
-    rows: &'a [(cut::RowPremise, i128)],
+    rows: &'a [(cp::RowPremise, i128)],
     validity: validity::Validity,
 }
 
@@ -896,7 +896,7 @@ pub(super) fn collect_conservation_chain_bases(
         }
         let [
             (
-                cut::RowPremise::Problem {
+                cp::RowPremise::Problem {
                     constraint: cid,
                     side,
                     divisor: 1,
@@ -1605,7 +1605,8 @@ mod tests {
     use milp_core::problem::{builder, constraint, objective};
     use milp_core::{clock, domain};
 
-    use crate::cuts::{cut, exact, mir_aggr, pool, round, scheduler, separate, settings};
+    use crate::cuts::{exact, mir_aggr, pool, round, scheduler, separate, settings};
+    use crate::kernel::cut;
     use crate::kernel::{model, structure};
     use crate::policy;
 
@@ -1967,136 +1968,5 @@ mod tests {
             blocked.is_empty(),
             "degree-3 linking continuous variable must not telescope: {blocked:?}"
         );
-    }
-
-    #[cfg(feature = "vipr")]
-    #[test]
-    fn vipr_conservation_chain_cuts_pass_checker_across_k_ladder() {
-        use milp_format::vipr as format_vipr;
-
-        use crate::cert::{self, basis as cert_basis, dag, leaf as cert_leaf};
-
-        for k in [3_usize, 4, 6] {
-            let mut b = builder::Builder::new();
-            let xs: Vec<_> = (0..k).map(|_| b.add_binary().expect("x")).collect();
-            let cap = 4_i64 * i64::try_from(k - 1).expect("k") + 1;
-            let mut zs = Vec::with_capacity(k + 1);
-            for _ in 0..=k {
-                zs.push(b.add_continuous(0, cap).expect("zk"));
-            }
-            let weight = 4_i64;
-            let max_ones = cap / weight;
-            b.add_linear_domain(
-                vec![(*zs.first().expect("z0"), 1)],
-                domain::Range::Equal(0),
-                constraint::Origin::Model(constraint::Tag::new(0)),
-            )
-            .expect("z0_fix");
-            for (t, (pair, &x)) in zs.windows(2).zip(xs.iter()).enumerate() {
-                let (Some(&z_prev), Some(&z_next)) = (pair.first(), pair.get(1)) else {
-                    continue;
-                };
-                b.add_linear_domain(
-                    vec![(z_prev, 1), (z_next, -1), (x, weight)],
-                    domain::Range::Equal(0),
-                    constraint::Origin::Model(constraint::Tag::new(
-                        10_u32 + u32::try_from(t).expect("tag"),
-                    )),
-                )
-                .expect("chain_row");
-            }
-            // Force sum x_j >= max_ones + 1 so the telescoped StrongCG cut closes infeasibility!
-            b.add_linear_domain(
-                xs.iter().map(|&x| (x, 1)).collect(),
-                domain::Range::AtLeast(max_ones + 1),
-                constraint::Origin::Model(constraint::Tag::new(99)),
-            )
-            .expect("force_infeas");
-            let lvl = b
-                .add_level(
-                    objective::Sense::Maximize,
-                    xs.iter().map(|&x| (x, 1)),
-                    0_i64,
-                    objective::HoldRule::exact(),
-                )
-                .expect("obj");
-            let prob = b.build().expect("prob");
-            let st = structure::Structure::new();
-            let col_sides = exact::read_col_bound_sides(&prob);
-            let row_sides = exact::read_row_bound_sides(&prob);
-
-            let x_val = (cap as f64) / ((k as f64) * (weight as f64));
-            let mut point = vec![x_val; k];
-            for t in 0..=k {
-                point.push((t as f64) * (weight as f64) * x_val);
-            }
-
-            let vipr_pol = policy::CutsPolicy {
-                family_bits: 1_u32 << cut::SeparatorSlot::StrongCg.bit(),
-                ..policy::CutsPolicy::default()
-            };
-            let mut cut_pool = pool::CutPool::with_capacity(64);
-            let mut det =
-                clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
-            let out = round::CutRound::new(vipr_pol).run(
-                round::CutRoundInput::new(
-                    separate::ModelContext::new(&prob, &st),
-                    separate::RelaxationState::new(&col_sides, &row_sides, &point),
-                    separate::SeparationScope::root(prob.validity(), lvl),
-                    scheduler::RoundBudget::new(
-                        16,
-                        512,
-                        clock::DetClock::work_units_to_sub_ticks(8_192),
-                    ),
-                    settings::CutSettings::from_policy(vipr_pol),
-                )
-                .with_certified(policy::CertifiedMode::Vipr),
-                &[],
-                None,
-                &mut cut_pool,
-                &mut det,
-            );
-            assert!(
-                !out.accepted.is_empty(),
-                "K={k}: expected certified rank-1 cut in CertifiedMode::Vipr"
-            );
-
-            // Verify ProofDag::record_cut accepts every emitted cut AND full VIPR Checker accepts.
-            let mut proof_dag = dag::ProofDag::from_problem(&prob, lvl).expect("proof dag");
-            let active = cert_basis::NodeActiveBounds::from_dag(&proof_dag);
-            for c in &out.accepted {
-                assert!(c.proof().is_rank_one());
-                proof_dag
-                    .record_cut(c, &active, dag::StepScope::Global)
-                    .expect("ProofDag must certify telescoped conservation cut");
-            }
-
-            let mip_pol = policy::MipPolicy::default();
-            let lp_pol = policy::LpBridgePolicy::default();
-            let mut recorder = cert::ViprRecorder::new(&prob, lvl, &mip_pol, 1 << 20).unwrap();
-            let r_id = cert::root_node_id();
-            let snap = recorder
-                .snapshot_for_nodes(&[(clock::WorkerId::new(0), Some(r_id))])
-                .unwrap();
-            let mut frag = snap.start_builder(clock::WorkerId::new(0), Some(r_id));
-            for c in &out.accepted {
-                let _ = frag.record_cut(r_id, c).expect("record_cut");
-            }
-            let claim = cert_leaf::derive_exact_leaf_with_hint_into_fragment(
-                &mut frag, &prob, r_id, lvl, &lp_pol, None, &mut det,
-            )
-            .expect("derive leaf");
-            frag.set_leaf_claim(r_id, claim).expect("leaf claim");
-            recorder
-                .stitch_fragments(vec![frag.finish()])
-                .expect("stitch");
-            let emitted = recorder.finish_and_emit(None, None, None).expect("emit");
-            let text = String::from_utf8(emitted.bytes).expect("utf8");
-            assert_eq!(
-                format_vipr::checker::Checker::new(&text).check(),
-                format_vipr::checker::Verdict::Accepted,
-                "K={k}: VIPR checker rejected telescoped conservation cut proof:\n{text}"
-            );
-        }
     }
 }

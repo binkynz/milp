@@ -118,7 +118,8 @@ fn post_cut_lp_resolve_respects_remaining_frame_budget() {
     use milp_core::clock;
     use milp_simplex::solve as simplex_solve;
 
-    use crate::cuts::{cut, pool};
+    use crate::cuts::pool;
+    use crate::kernel::cut;
     use crate::kernel::metrics as kernel_metrics;
     use crate::lp_bridge::session;
     use crate::policy;

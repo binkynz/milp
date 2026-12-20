@@ -12,7 +12,7 @@ use milp_exact::linear;
 use milp_exact::number;
 
 use crate::cert::{self, basis, dag, derive_cut};
-use crate::cuts::cut;
+use crate::kernel::{cut, cut_proof};
 use crate::lp_bridge::basis as lp_basis;
 
 /// Appends one node directly onto raw DAG storage with deterministic capacity verification.
@@ -265,7 +265,7 @@ pub fn try_derive_dual_bound_from_basis_with<S: basis::ProofSink, B: basis::Boun
 }
 
 /// Derives an exact VIPR cutting-plane step inside `sink` from a separated [`cut::Cut`]'s
-/// [`cut::ViprDerivationKind`] metadata.
+/// [`cut_proof::ViprDerivationKind`] metadata.
 pub fn derive_cut_with<S: basis::ProofSink, B: basis::BoundTable<S::Ref>>(
     basis: &basis::ProblemBasis,
     active: &B,
@@ -275,15 +275,15 @@ pub fn derive_cut_with<S: basis::ProofSink, B: basis::BoundTable<S::Ref>>(
     let meta = cut_obj.vipr_metadata();
 
     match &meta.kind {
-        cut::ViprDerivationKind::LinearOrRounded {
+        cut_proof::ViprDerivationKind::LinearOrRounded {
             rounded,
             divisor,
             rows,
             ..
         } => {
             let origin_id = rows.iter().find_map(|(rp, _)| match *rp {
-                cut::RowPremise::Problem { constraint, .. } => Some(constraint),
-                cut::RowPremise::Cut { .. } => None,
+                cut_proof::RowPremise::Problem { constraint, .. } => Some(constraint),
+                cut_proof::RowPremise::Cut { .. } => None,
             });
             derive_cut::derive_linear_or_rounded_cut(
                 basis,
@@ -299,12 +299,12 @@ pub fn derive_cut_with<S: basis::ProofSink, B: basis::BoundTable<S::Ref>>(
                 sink,
             )
         }
-        cut::ViprDerivationKind::DisjunctiveUnsplit {
+        cut_proof::ViprDerivationKind::DisjunctiveUnsplit {
             disjunction,
             floor,
             arms,
         } => derive_cut::derive_split_cut(basis, active, None, disjunction, *floor, arms, sink),
-        cut::ViprDerivationKind::Relaxed => Err(cert::ViprError::UnsupportedCutProof(None)),
+        cut_proof::ViprDerivationKind::Relaxed => Err(cert::ViprError::UnsupportedCutProof(None)),
     }
 }
 

@@ -14,9 +14,9 @@
 
 use std::sync::Arc;
 
-use milp_core::{clock, problem, space};
+use milp_core::{clock, space};
 
-use crate::heur::{adapter, dive, neighborhood, pool, scheduler, submip, verify};
+use crate::heur::{adapter, dive, pool, scheduler, sub_presolve, suite_pre_lp, verify};
 use crate::kernel::{metrics, model, regime, structure, trail};
 use crate::lp_bridge::{basis, direct, session};
 use crate::{heur, policy};
@@ -24,6 +24,8 @@ use crate::{heur, policy};
 pub use super::adapter::RuleAdapter;
 pub(crate) use super::adapter::{
     SIBLING_COMPLETION_MIN_WU, inline_completion_cap_sub, sibling_completion_cap_for_policy,
+};
+pub(crate) use super::adapter_budget::{
     split_mixed_integer_frame_budget, split_mixed_integer_frame_budget_with_hint,
 };
 
@@ -71,7 +73,7 @@ fn scale_sub_ticks(sub_ticks: u64, factor: f64) -> u64 {
 
 /// Request context supplied to [`HeurSuite::run_stage`].
 #[non_exhaustive]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct SuiteStageRequest<'a> {
     /// Target execution phase (`PreLp`, `Root`, `Tree`, or `Polish`).
     pub stage: heur::ExecutionStage,
@@ -93,6 +95,19 @@ pub struct SuiteStageRequest<'a> {
     pub selected_rules: Option<&'a [heur::RuleFamily]>,
     /// Active lexicographic objective level slot.
     pub active_slot: usize,
+    /// Optional sub-MIP presolver injected by the search layer.
+    pub sub_presolver: Option<&'a dyn sub_presolve::SubPresolver>,
+}
+
+impl std::fmt::Debug for SuiteStageRequest<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SuiteStageRequest")
+            .field("stage", &self.stage)
+            .field("active_slot", &self.active_slot)
+            .field("stage_budget_sub_ticks", &self.stage_budget_sub_ticks)
+            .field("has_sub_presolver", &self.sub_presolver.is_some())
+            .finish()
+    }
 }
 
 impl<'a> SuiteStageRequest<'a> {
@@ -122,6 +137,16 @@ impl<'a> SuiteStageRequest<'a> {
     #[must_use]
     pub const fn with_active_slot(mut self, active_slot: usize) -> Self {
         self.active_slot = active_slot;
+        self
+    }
+
+    /// Attaches an optional sub-MIP presolver injected by the search layer.
+    #[must_use]
+    pub const fn with_sub_presolver(
+        mut self,
+        sub_presolver: Option<&'a dyn sub_presolve::SubPresolver>,
+    ) -> Self {
+        self.sub_presolver = sub_presolver;
         self
     }
 }
@@ -336,7 +361,7 @@ impl HeurSuite {
     }
 
     /// Executes [`HeurSuite::run_stage`] while forwarding optional [`dive::DiveHints`]
-    /// (`root_point` and [`crate::branch::PseudocostTable`]) to LP diving rules.
+    /// (`root_point` and [`crate::kernel::pseudocost::PseudocostView`]) to LP diving rules.
     pub fn run_stage_with_hints(
         &mut self,
         req: SuiteStageRequest<'_>,
@@ -691,7 +716,10 @@ impl HeurSuite {
                     active_slot: req.active_slot,
                     incumbent_state: cur_incumbent_state,
                 },
-                req.cancel,
+                adapter::RunControl {
+                    cancel: req.cancel,
+                    sub_presolver: req.sub_presolver,
+                },
                 frame.clock_mut(),
             )?;
             let _ = frame.finish();
@@ -875,12 +903,12 @@ impl HeurSuite {
             {
                 let keep = pf.fixed.len().min(pf.free_integers.div_ceil(2));
                 if let Some(prefix) = pf.fixed.get(..keep) {
-                    let (sub_out, fix_spent, fix_lp_sub) = self.run_pre_lp_fixing_submip(
-                        req.model,
+                    let (sub_out, fix_spent, fix_lp_sub) = suite_pre_lp::run_pre_lp_fixing_submip(
+                        &req,
+                        &self.heur_policy,
+                        &self.lp_policy,
                         prefix,
-                        req.active_slot,
                         avail_fix_budget,
-                        req.cancel,
                         clock,
                     )?;
                     search_spent = search_spent.saturating_add(fix_spent);
@@ -908,13 +936,13 @@ impl HeurSuite {
                         if retry_cap > 0
                             && let Some(half_prefix) = prefix.get(..prefix.len() / 2)
                         {
-                            let (retry_out, retry_spent, retry_lp_sub) = self
-                                .run_pre_lp_fixing_submip(
-                                    req.model,
+                            let (retry_out, retry_spent, retry_lp_sub) =
+                                suite_pre_lp::run_pre_lp_fixing_submip(
+                                    &req,
+                                    &self.heur_policy,
+                                    &self.lp_policy,
                                     half_prefix,
-                                    req.active_slot,
                                     retry_cap,
-                                    req.cancel,
                                     clock,
                                 )?;
                             search_spent = search_spent.saturating_add(retry_spent);
@@ -1047,7 +1075,10 @@ impl HeurSuite {
                             active_slot: req.active_slot,
                             incumbent_state: regime::IncumbentState::Present,
                         },
-                        req.cancel,
+                        adapter::RunControl {
+                            cancel: req.cancel,
+                            sub_presolver: req.sub_presolver,
+                        },
                         jump_frame.clock_mut(),
                     )?;
                     let _ = jump_frame.finish();
@@ -1268,45 +1299,6 @@ impl HeurSuite {
             _ => true,
         }
     }
-
-    #[inline(never)]
-    fn run_pre_lp_fixing_submip(
-        &self,
-        model: &model::Model,
-        fixed: &[(problem::column::Id, i64)],
-        active_slot: usize,
-        cap_sub_ticks: u64,
-        cancel: Option<&clock::CancelToken>,
-        clock: &mut clock::DetClock,
-    ) -> Result<(submip::SubMipOutcome, u64, u64), heur::HeurError> {
-        let fix_mark = adapter::HeurClockMark::start(clock);
-        let mut fix_frame = clock.push_frame_sub_ticks(cap_sub_ticks);
-        let fix_heur_policy = adapter::cap_submip_policy(self.heur_policy, cap_sub_ticks);
-        let fspec = submip::SubMipSpec {
-            fixed_integers: fixed.to_vec(),
-            tightened_bounds: Vec::new(),
-            extra_rows: Vec::new(),
-            override_objective: None,
-            cutoff_objective_upper: None,
-            source: heur::CandidateSource::Rens,
-            rule: Some(heur::RuleFamily::LockFixing),
-            active_slot,
-            stop_mode: neighborhood::SubMipStopMode::StopOnFirst,
-        };
-        let sub_out = submip::run_submip_detailed(
-            model,
-            &fspec,
-            None,
-            &fix_heur_policy,
-            &self.lp_policy,
-            cancel,
-            fix_frame.clock_mut(),
-        )?;
-        let _ = fix_frame.finish();
-        let (spent, lp_sub) = fix_mark.finish(clock);
-
-        Ok((sub_out, spent, lp_sub))
-    }
 }
 
 #[cfg(test)]
@@ -1364,6 +1356,7 @@ mod tests {
                     cancel: None,
                     selected_rules: None,
                     active_slot: 0,
+                    sub_presolver: None,
                 },
                 &mut clk,
             )
@@ -1392,6 +1385,7 @@ mod tests {
                     cancel: None,
                     selected_rules: None,
                     active_slot: 0,
+                    sub_presolver: None,
                 },
                 &mut clk,
             )
@@ -1411,6 +1405,7 @@ mod tests {
                     cancel: None,
                     selected_rules: None,
                     active_slot: 0,
+                    sub_presolver: None,
                 },
                 &mut clk,
             )
@@ -1472,6 +1467,7 @@ mod tests {
                     cancel: None,
                     selected_rules: None,
                     active_slot: 0,
+                    sub_presolver: None,
                 },
                 &mut clk,
             )
@@ -1542,6 +1538,7 @@ mod tests {
                     cancel: None,
                     selected_rules: Some(&[heur::RuleFamily::FeasibilityJump]),
                     active_slot: 0,
+                    sub_presolver: None,
                 },
                 &mut clk,
             )
@@ -1578,6 +1575,7 @@ mod tests {
                     cancel: None,
                     selected_rules: Some(&[heur::RuleFamily::Crossover]),
                     active_slot: 0,
+                    sub_presolver: None,
                 },
                 &mut clk,
             )
@@ -1671,6 +1669,7 @@ mod tests {
                         heur::RuleFamily::FeasibilityJump,
                     ]),
                     active_slot: 0,
+                    sub_presolver: None,
                 },
                 &mut clk,
             )
@@ -1786,6 +1785,7 @@ mod tests {
                     cancel: None,
                     selected_rules: Some(&[heur::RuleFamily::Rounding]),
                     active_slot: 0,
+                    sub_presolver: None,
                 },
                 outer.clock_mut(),
             )
@@ -1858,6 +1858,7 @@ mod tests {
                         heur::RuleFamily::Shift,
                     ]),
                     active_slot: 0,
+                    sub_presolver: None,
                 },
                 outer.clock_mut(),
             )
@@ -1985,6 +1986,7 @@ mod tests {
                             cancel: None,
                             selected_rules: Some(rules),
                             active_slot: 0,
+                            sub_presolver: None,
                         },
                         &mut clk,
                     )
@@ -2006,6 +2008,7 @@ mod tests {
                             cancel: None,
                             selected_rules: Some(rules),
                             active_slot: 0,
+                            sub_presolver: None,
                         },
                         &mut clk,
                     )
@@ -2045,6 +2048,7 @@ mod tests {
                         cancel: None,
                         selected_rules: Some(&[heur::RuleFamily::Rens]),
                         active_slot: 0,
+                        sub_presolver: None,
                     },
                     &mut clk_s,
                 )
@@ -2088,6 +2092,7 @@ mod tests {
                         cancel: None,
                         selected_rules: Some(&[heur::RuleFamily::Rens]),
                         active_slot: 0,
+                        sub_presolver: None,
                     },
                     &mut clk_s,
                 )
@@ -2216,9 +2221,10 @@ mod tests {
                     selected_rules: Some(&[
                         heur::RuleFamily::SetCover,
                         heur::RuleFamily::FeasibilityPump,
-                        heur::RuleFamily::Dive(heur::DiveArm::Fractional),
+                        heur::RuleFamily::Dive(crate::kernel::dive::DiveArm::Fractional),
                     ]),
                     active_slot: 0,
+                    sub_presolver: None,
                 },
                 crate::heur::dive::DiveHints::default(),
                 None,
@@ -2297,6 +2303,7 @@ mod tests {
                     cancel: None,
                     selected_rules: Some(&[heur::RuleFamily::Rins]),
                     active_slot: 0,
+                    sub_presolver: None,
                 },
                 &mut clk,
             )
@@ -2317,6 +2324,7 @@ mod tests {
                     cancel: None,
                     selected_rules: Some(&[heur::RuleFamily::Rins]),
                     active_slot: 0,
+                    sub_presolver: None,
                 },
                 &mut clk,
             )
@@ -2344,6 +2352,7 @@ mod tests {
                     cancel: None,
                     selected_rules: Some(&[heur::RuleFamily::Rins]),
                     active_slot: 0,
+                    sub_presolver: None,
                 },
                 &mut clk,
             )
@@ -2436,6 +2445,7 @@ mod tests {
                     cancel: None,
                     selected_rules: Some(&[heur::RuleFamily::Rins]),
                     active_slot: 0,
+                    sub_presolver: None,
                 },
                 &mut clk,
             )
@@ -2592,6 +2602,7 @@ mod tests {
                     cancel: None,
                     selected_rules: Some(&[heur::RuleFamily::Rounding]),
                     active_slot: 0,
+                    sub_presolver: None,
                 },
                 crate::heur::dive::DiveHints::default(),
                 None,
@@ -2802,6 +2813,7 @@ mod tests {
                     cancel: None,
                     selected_rules: None,
                     active_slot: 0,
+                    sub_presolver: None,
                 };
                 let half = partial(n.div_ceil(2));
                 let pre = req(heur::ExecutionStage::PreLp);
@@ -2903,6 +2915,7 @@ mod tests {
                     cancel: None,
                     selected_rules: Some(&[heur::RuleFamily::FeasibilityPump]),
                     active_slot: 0,
+                    sub_presolver: None,
                 },
                 &mut clk,
             )
@@ -2971,6 +2984,7 @@ mod tests {
                     cancel: None,
                     selected_rules: Some(&[heur::RuleFamily::Rounding]),
                     active_slot: 0,
+                    sub_presolver: None,
                 },
                 &mut clk,
             )

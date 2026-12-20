@@ -18,8 +18,8 @@ use milp_core::space::{node as space_node, validity};
 use milp_core::{domain, row_origin};
 use milp_exact::integer;
 
-use crate::cuts::cut;
 use crate::kernel::model as kernel_model;
+use crate::kernel::{cut, cut_proof as pf};
 use crate::lp_bridge::session;
 use crate::policy;
 
@@ -40,15 +40,15 @@ pub(crate) struct RemainderSub {
     pub(crate) binary: column::Id,
     pub(crate) factor: i128,
     pub(crate) offset: i128,
-    pub(crate) row_premises: Vec<(cut::RowPremise, i128)>,
-    pub(crate) col_premises: Vec<(cut::ColumnPremise, i128)>,
+    pub(crate) row_premises: Vec<(pf::RowPremise, i128)>,
+    pub(crate) col_premises: Vec<(pf::ColumnPremise, i128)>,
     pub(crate) validity: validity::Validity,
 }
 
 struct SubstitutedRemainders {
     deriv: Derivation,
-    extra_rows: Vec<(cut::RowPremise, i128)>,
-    extra_cols: Vec<(cut::ColumnPremise, i128)>,
+    extra_rows: Vec<(pf::RowPremise, i128)>,
+    extra_cols: Vec<(pf::ColumnPremise, i128)>,
     validity: Option<validity::Validity>,
 }
 
@@ -299,12 +299,12 @@ impl Shift {
         }
     }
 
-    /// Records the exact [`cut::ColumnPremise`] witness justifying `s >= 0`.
+    /// Records the exact [`pf::ColumnPremise`] witness justifying `s >= 0`.
     #[must_use]
-    pub const fn premise(self, column: column::Id) -> cut::ColumnPremise {
+    pub const fn premise(self, column: column::Id) -> pf::ColumnPremise {
         match self {
-            Self::Lower(lo) => cut::ColumnPremise::new(column, domain::Side::Lower, lo),
-            Self::Upper(hi) => cut::ColumnPremise::new(column, domain::Side::Upper, hi),
+            Self::Lower(lo) => pf::ColumnPremise::new(column, domain::Side::Lower, lo),
+            Self::Upper(hi) => pf::ColumnPremise::new(column, domain::Side::Upper, hi),
         }
     }
 }
@@ -468,7 +468,7 @@ impl Derivation {
         &self,
         col_sides: &[BoundSides],
         max_dynamism: u128,
-    ) -> Option<(Self, Vec<(cut::ColumnPremise, i128)>)> {
+    ) -> Option<(Self, Vec<(pf::ColumnPremise, i128)>)> {
         if max_dynamism == 0 || self.terms.len() <= 1 {
             return None;
         }
@@ -497,7 +497,7 @@ impl Derivation {
                 {
                     new_upper = new_upper.checked_sub(coeff.checked_mul(i128::from(lo))?)?;
                     extra_premises
-                        .push((cut::ColumnPremise::new(col, domain::Side::Lower, lo), coeff));
+                        .push((pf::ColumnPremise::new(col, domain::Side::Lower, lo), coeff));
                     changed = true;
                     continue;
                 }
@@ -507,7 +507,7 @@ impl Derivation {
                     let abs_c = coeff.checked_neg()?;
                     new_upper = new_upper.checked_add(abs_c.checked_mul(i128::from(hi))?)?;
                     extra_premises
-                        .push((cut::ColumnPremise::new(col, domain::Side::Upper, hi), abs_c));
+                        .push((pf::ColumnPremise::new(col, domain::Side::Upper, hi), abs_c));
                     changed = true;
                     continue;
                 }
@@ -529,7 +529,7 @@ impl Derivation {
     pub(crate) fn gcd_reduce(
         &self,
         problem: &problem::Problem,
-    ) -> Option<(Self, i128, cut::RoundMode)> {
+    ) -> Option<(Self, i128, pf::RoundMode)> {
         if self.terms.is_empty() {
             return None;
         }
@@ -546,7 +546,7 @@ impl Derivation {
             .filter(|&d| d > 0)
             .unwrap_or(1);
         if divisor <= 1 {
-            return Some((self.clone(), 1, cut::RoundMode::Exact));
+            return Some((self.clone(), 1, pf::RoundMode::Exact));
         }
 
         if all_integer {
@@ -557,9 +557,9 @@ impl Derivation {
                 .collect();
             let new_upper = self.upper.div_euclid(divisor);
             let mode = if self.upper.rem_euclid(divisor) != 0 {
-                cut::RoundMode::IntegerRounded
+                pf::RoundMode::IntegerRounded
             } else {
-                cut::RoundMode::Exact
+                pf::RoundMode::Exact
             };
 
             return Some((
@@ -585,11 +585,11 @@ impl Derivation {
                     upper: self.upper / divisor,
                 },
                 divisor,
-                cut::RoundMode::Exact,
+                pf::RoundMode::Exact,
             ));
         }
 
-        Some((self.clone(), 1, cut::RoundMode::Exact))
+        Some((self.clone(), 1, pf::RoundMode::Exact))
     }
 
     fn all_integer(&self, problem: &problem::Problem) -> bool {
@@ -608,7 +608,7 @@ impl Derivation {
         slot: cut::SeparatorSlot,
         problem: &problem::Problem,
         col_sides: &[BoundSides],
-        proof: cut::CutProof,
+        proof: pf::CutProof,
     ) -> Option<cut::Cut> {
         self.build_cut_with_fallback(
             slot,
@@ -629,7 +629,7 @@ impl Derivation {
         &self,
         slot: cut::SeparatorSlot,
         ctx: FallbackContext<'_>,
-        proof: cut::CutProof,
+        proof: pf::CutProof,
         mut fallback: impl FnMut(column::Id, domain::Side) -> Option<RemainderSub>,
     ) -> Option<cut::Cut> {
         let (reduced, gcd_div, gcd_mode) = self.gcd_reduce(ctx.problem)?;
@@ -637,7 +637,7 @@ impl Derivation {
         let gcd_proof = update_proof_for_coarsening(
             &proof,
             gcd_div,
-            gcd_mode == cut::RoundMode::IntegerRounded,
+            gcd_mode == pf::RoundMode::IntegerRounded,
             all_reduced_int,
             &[],
             &[],
@@ -667,7 +667,7 @@ impl Derivation {
         slot: cut::SeparatorSlot,
         problem: &problem::Problem,
         col_sides: &[BoundSides],
-        proof: cut::CutProof,
+        proof: pf::CutProof,
         max_dynamism: u128,
     ) -> Option<cut::Cut> {
         self.build_cut_bounded_dynamism_with_fallback(
@@ -690,7 +690,7 @@ impl Derivation {
         &self,
         slot: cut::SeparatorSlot,
         ctx: FallbackContext<'_>,
-        proof: cut::CutProof,
+        proof: pf::CutProof,
         max_dynamism: u128,
         mut fallback: impl FnMut(column::Id, domain::Side) -> Option<RemainderSub>,
     ) -> Option<cut::Cut> {
@@ -702,7 +702,7 @@ impl Derivation {
         let gcd_proof = update_proof_for_coarsening(
             &proof,
             gcd_div,
-            gcd_mode == cut::RoundMode::IntegerRounded,
+            gcd_mode == pf::RoundMode::IntegerRounded,
             all_reduced_int,
             &[],
             &[],
@@ -721,7 +721,7 @@ impl Derivation {
     fn try_build_cut(
         &self,
         slot: cut::SeparatorSlot,
-        proof: cut::CutProof,
+        proof: pf::CutProof,
         coeff_safe: u128,
         rhs_safe: u128,
     ) -> Option<cut::Cut> {
@@ -754,7 +754,7 @@ impl Derivation {
         &self,
         slot: cut::SeparatorSlot,
         ctx: FallbackContext<'_>,
-        proof: cut::CutProof,
+        proof: pf::CutProof,
         max_dynamism: u128,
         fallback: &mut impl FnMut(column::Id, domain::Side) -> Option<RemainderSub>,
     ) -> Option<cut::Cut> {
@@ -840,7 +840,7 @@ impl Derivation {
                         break;
                     };
                     rhs = next;
-                    extra_cols.push((cut::ColumnPremise::new(col, side, bound_val), rem));
+                    extra_cols.push((pf::ColumnPremise::new(col, side, bound_val), rem));
                 } else {
                     let Some(abs_r) = rem.checked_neg() else {
                         failed = true;
@@ -855,7 +855,7 @@ impl Derivation {
                         break;
                     };
                     rhs = next;
-                    extra_cols.push((cut::ColumnPremise::new(col, side, bound_val), abs_r));
+                    extra_cols.push((pf::ColumnPremise::new(col, side, bound_val), abs_r));
                 }
                 if q != 0 {
                     scaled.push((col, q));
@@ -930,7 +930,7 @@ impl Derivation {
         &self,
         bound_sides: &[BoundSides],
         divisor: i128,
-        proof: &cut::CutProof,
+        proof: &pf::CutProof,
         lineage: Option<&space_node::Lineage>,
         fallback: &mut impl FnMut(column::Id, domain::Side) -> Option<RemainderSub>,
     ) -> Option<SubstitutedRemainders> {
@@ -1030,33 +1030,33 @@ impl Derivation {
 }
 
 fn update_proof_for_coarsening(
-    proof: &cut::CutProof,
+    proof: &pf::CutProof,
     div: i128,
     rounded_step: bool,
     all_scaled_int: bool,
-    extra_rows: &[(cut::RowPremise, i128)],
-    extra_cols: &[(cut::ColumnPremise, i128)],
+    extra_rows: &[(pf::RowPremise, i128)],
+    extra_cols: &[(pf::ColumnPremise, i128)],
     certified: policy::CertifiedMode,
-) -> Option<cut::CutProof> {
+) -> Option<pf::CutProof> {
     if div == 1 && extra_rows.is_empty() && extra_cols.is_empty() {
         return Some(proof.clone());
     }
     let is_vipr = matches!(certified, policy::CertifiedMode::Vipr);
     let mut updated = proof.clone();
-    if let cut::ProofEvidence::Combined(ref mut comb) = updated.evidence
+    if let pf::ProofEvidence::Combined(ref mut comb) = updated.evidence
         && comb.divisor == 1
-        && comb.round == cut::RoundMode::Exact
+        && comb.round == pf::RoundMode::Exact
         && (all_scaled_int || div == 1)
     {
         comb.rows.extend(extra_rows.iter().copied());
         comb.columns.extend(extra_cols.iter().copied());
         comb.divisor = comb.divisor.checked_mul(div)?;
         if rounded_step {
-            comb.round = cut::RoundMode::IntegerRounded;
+            comb.round = pf::RoundMode::IntegerRounded;
         }
         return Some(updated);
     }
-    if let cut::ProofEvidence::Split(ref mut split) = updated.evidence
+    if let pf::ProofEvidence::Split(ref mut split) = updated.evidence
         && extra_rows.is_empty()
         && extra_cols.is_empty()
         && !rounded_step
@@ -1071,11 +1071,11 @@ fn update_proof_for_coarsening(
         return None;
     }
     let round = if rounded_step {
-        cut::RoundMode::IntegerRounded
+        pf::RoundMode::IntegerRounded
     } else {
-        cut::RoundMode::Exact
+        pf::RoundMode::Exact
     };
-    updated.evidence = cut::ProofEvidence::Relaxed(Box::new(cut::RelaxedProof::new(
+    updated.evidence = pf::ProofEvidence::Relaxed(Box::new(pf::RelaxedProof::new(
         Box::new(updated.evidence),
         div,
         extra_rows.to_vec(),
@@ -1269,16 +1269,16 @@ mod tests {
         .expect("obj");
         let prob = mb.build().expect("prob");
         let col_sides = exact::read_col_bound_sides(&prob);
-        let proof = crate::cuts::cut::CutProof::combined(
+        let proof = crate::kernel::cut_proof::CutProof::combined(
             prob.validity(),
-            crate::cuts::cut::CombinedProof::new(
+            crate::kernel::cut_proof::CombinedProof::new(
                 vec![(
-                    crate::cuts::cut::RowPremise::problem(r0, domain::Side::Upper, 1, 3),
+                    crate::kernel::cut_proof::RowPremise::problem(r0, domain::Side::Upper, 1, 3),
                     1,
                 )],
                 Vec::new(),
                 2,
-                crate::cuts::cut::RoundMode::IntegerRounded,
+                crate::kernel::cut_proof::RoundMode::IntegerRounded,
             ),
         );
 
@@ -1294,7 +1294,7 @@ mod tests {
             .expect("big");
         let cut = big
             .into_cut_bounded_dynamism(
-                crate::cuts::cut::SeparatorSlot::Mir,
+                crate::kernel::cut::SeparatorSlot::Mir,
                 &prob,
                 &col_sides,
                 proof.clone(),
@@ -1304,14 +1304,14 @@ mod tests {
         assert!(cut.dynamism().is_some_and(|d| d <= 16));
         assert!(matches!(
             cut.proof().evidence,
-            crate::cuts::cut::ProofEvidence::Relaxed(_)
+            crate::kernel::cut_proof::ProofEvidence::Relaxed(_)
         ));
         assert!(cut.satisfies_exact(&[1, 0]));
         assert!(cut.satisfies_exact(&[0, 4]));
 
         // Certified VIPR mode rejects un-certifiable relaxed cuts cleanly.
         let skipped = big.build_cut_bounded_dynamism_with_fallback(
-            crate::cuts::cut::SeparatorSlot::Mir,
+            crate::kernel::cut::SeparatorSlot::Mir,
             exact::FallbackContext {
                 problem: &prob,
                 bound_sides: &col_sides,

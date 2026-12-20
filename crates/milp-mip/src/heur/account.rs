@@ -252,7 +252,7 @@ pub enum RuleLane {
         rule: Option<heur::RuleFamily>,
     },
     /// Isolated live-node warm-basis diving arm.
-    LiveDive(heur::DiveArm),
+    LiveDive(crate::kernel::dive::DiveArm),
 }
 
 /// Ordered invocation event buffered inside a worker [`SchedulerDelta`].
@@ -337,7 +337,7 @@ impl SchedulerDelta {
     /// Appends one isolated live-node warm-basis dive outcome.
     pub fn record_live_dive_outcome(
         &mut self,
-        arm: heur::DiveArm,
+        arm: crate::kernel::dive::DiveArm,
         outcome: IncumbentOutcome,
         gap_closed_frac: f64,
         work_spent_sub_ticks: u64,
@@ -597,7 +597,7 @@ pub struct PlannedTreeRule {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LiveDiveGrant {
     /// Selected diving arm ranked by [`super::scheduler::HeurScheduler::select_dive_arm`].
-    pub arm: heur::DiveArm,
+    pub arm: crate::kernel::dive::DiveArm,
     /// Work budget allocated for this live dive in sub-ticks.
     pub budget_sub_ticks: u64,
 }

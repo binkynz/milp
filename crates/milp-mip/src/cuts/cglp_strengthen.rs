@@ -13,7 +13,8 @@ use milp_core::domain;
 use milp_core::problem::column;
 use milp_core::space::validity;
 
-use crate::cuts::{cglp, cglp_solve, cut, exact, separate};
+use crate::cuts::{cglp, cglp_solve, exact, separate};
+use crate::kernel::{cut, cut_proof};
 
 const MIN_EFFICACY_RATIO: f64 = 1e-3;
 const MAX_RATIONALIZED_INT: f64 = 1e15;
@@ -28,8 +29,8 @@ enum ArmChoice {
 struct ReconcileState {
     beta_0: i128,
     beta_1: i128,
-    arm0_cols: Vec<(cut::ColumnPremise, i128)>,
-    arm1_cols: Vec<(cut::ColumnPremise, i128)>,
+    arm0_cols: Vec<(cut_proof::ColumnPremise, i128)>,
+    arm1_cols: Vec<(cut_proof::ColumnPremise, i128)>,
 }
 
 #[derive(Clone, Copy)]
@@ -74,8 +75,8 @@ struct ArmRowsData {
     v0_int: i128,
     raw0: BTreeMap<column::Id, i128>,
     raw1: BTreeMap<column::Id, i128>,
-    arm0_rows: Vec<(cut::SplitPremise, i128)>,
-    arm1_rows: Vec<(cut::SplitPremise, i128)>,
+    arm0_rows: Vec<(cut_proof::SplitPremise, i128)>,
+    arm1_rows: Vec<(cut_proof::SplitPremise, i128)>,
     joined_validity: validity::Validity,
     state: ReconcileState,
 }
@@ -108,7 +109,7 @@ fn apply_bound_premise(
         return Some(());
     }
     let delta = weight.checked_mul(i128::from(bound))?;
-    let premise = cut::ColumnPremise::new(col, side, bound);
+    let premise = cut_proof::ColumnPremise::new(col, side, bound);
     match (arm, side) {
         (ArmChoice::First, domain::Side::Lower) => {
             state.beta_0 = state.beta_0.checked_sub(delta)?;
@@ -217,7 +218,7 @@ fn collect_arm_rows(
                 *entry = entry.checked_add(ui.checked_mul(i128::from(coeff))?)?;
             }
             beta_0 = beta_0.checked_add(ui.checked_mul(i128::from(row.rhs))?)?;
-            arm0_rows.push((cut::SplitPremise::Row(row.premise), ui));
+            arm0_rows.push((cut_proof::SplitPremise::Row(row.premise), ui));
         }
         if let Some(&vf) = mults.arm1.rows.get(i)
             && let Some(vi) = to_int_mult(mults.scale, vf)
@@ -228,7 +229,7 @@ fn collect_arm_rows(
                 *entry = entry.checked_add(vi.checked_mul(i128::from(coeff))?)?;
             }
             beta_1 = beta_1.checked_add(vi.checked_mul(i128::from(row.rhs))?)?;
-            arm1_rows.push((cut::SplitPremise::Row(row.premise), vi));
+            arm1_rows.push((cut_proof::SplitPremise::Row(row.premise), vi));
         }
         if row_used {
             joined_validity =
@@ -469,24 +470,27 @@ pub(super) fn rationalize_and_strengthen(
     }
 
     let final_beta = arms.state.beta_0.max(arms.state.beta_1);
-    let mut w0 = vec![(cut::SplitPremise::Assumed, arms.u0_int)];
+    let mut w0 = vec![(cut_proof::SplitPremise::Assumed, arms.u0_int)];
     w0.extend(arms.arm0_rows);
     for (p, w) in arms.state.arm0_cols {
-        w0.push((cut::SplitPremise::Column(p), w));
+        w0.push((cut_proof::SplitPremise::Column(p), w));
     }
-    let mut w1 = vec![(cut::SplitPremise::Assumed, arms.v0_int)];
+    let mut w1 = vec![(cut_proof::SplitPremise::Assumed, arms.v0_int)];
     w1.extend(arms.arm1_rows);
     for (p, w) in arms.state.arm1_cols {
-        w1.push((cut::SplitPremise::Column(p), w));
+        w1.push((cut_proof::SplitPremise::Column(p), w));
     }
 
     let deriv = exact::Derivation::new(alpha, final_beta)?;
-    let split_proof = cut::SplitProof::new(
+    let split_proof = cut_proof::SplitProof::new(
         disj_terms,
         i128::from(disj.floor),
-        [cut::SplitArm::new(1, w0), cut::SplitArm::new(1, w1)],
+        [
+            cut_proof::SplitArm::new(1, w0),
+            cut_proof::SplitArm::new(1, w1),
+        ],
     );
-    let proof = cut::CutProof::split(arms.joined_validity, split_proof);
+    let proof = cut_proof::CutProof::split(arms.joined_validity, split_proof);
     let cut = deriv.into_cut(
         cut::SeparatorSlot::Cglp,
         env.model.problem,

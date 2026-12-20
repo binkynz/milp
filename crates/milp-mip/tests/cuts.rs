@@ -16,10 +16,10 @@ use milp_format::vipr as format_vipr;
 #[cfg(feature = "vipr")]
 use milp_mip::cert::{self, dag, derive as cert_derive, leaf as cert_leaf};
 use milp_mip::cuts::{
-    cglp, clique, cut, exact, flow, gomory, implied, knapsack, mir, pool, round, scheduler,
-    separate, settings, strong_cg, zerohalf,
+    cglp, clique, exact, flow, gomory, implied, knapsack, mir, pool, round, scheduler, separate,
+    settings, strong_cg, zerohalf,
 };
-use milp_mip::kernel::{model as kernel_model, structure};
+use milp_mip::kernel::{cut, cut_proof, model as kernel_model, structure};
 use milp_mip::lp_bridge::{basis, session};
 use milp_mip::policy;
 
@@ -486,7 +486,7 @@ fn all_nine_families_separate_valid_inequalities_with_vipr_metadata() {
         );
         assert!(res.cuts.iter().any(|c| matches!(
             c.vipr_metadata().kind,
-            cut::ViprDerivationKind::DisjunctiveUnsplit { .. }
+            cut_proof::ViprDerivationKind::DisjunctiveUnsplit { .. }
         )));
     }
 }
@@ -707,13 +707,16 @@ fn collect_cut_bases_rejects_missing_proof_cuts_and_keeps_rank_one() {
 
     let cid = constraint::Id::new(0);
     let c0 = column::Id::new(0);
-    let proof_rank1 = cut::CutProof::combined(
+    let proof_rank1 = cut_proof::CutProof::combined(
         val,
-        cut::CombinedProof::new(
-            vec![(cut::RowPremise::problem(cid, domain::Side::Upper, 1, 2), 1)],
+        cut_proof::CombinedProof::new(
+            vec![(
+                cut_proof::RowPremise::problem(cid, domain::Side::Upper, 1, 2),
+                1,
+            )],
             Vec::new(),
             1,
-            cut::RoundMode::Exact,
+            cut_proof::RoundMode::Exact,
         ),
     );
     let cut_with_proof = cut::Cut::new(
@@ -726,16 +729,19 @@ fn collect_cut_bases_rejects_missing_proof_cuts_and_keeps_rank_one() {
     let cut_without_proof =
         cut::Cut::new(cut::SeparatorSlot::Mir, vec![(c0, 2)], 3, proof_rank1).unwrap();
 
-    let rank2_proof = cut::CutProof::combined(
+    let rank2_proof = cut_proof::CutProof::combined(
         val,
-        cut::CombinedProof::new(
+        cut_proof::CombinedProof::new(
             vec![(
-                cut::RowPremise::cut(row_origin::RowRef::Pool(row_origin::PoolRef::new(0)), 2),
+                cut_proof::RowPremise::cut(
+                    row_origin::RowRef::Pool(row_origin::PoolRef::new(0)),
+                    2,
+                ),
                 1,
             )],
             Vec::new(),
             1,
-            cut::RoundMode::Exact,
+            cut_proof::RoundMode::Exact,
         ),
     );
 
@@ -778,16 +784,16 @@ fn cut_pool_delta_sync_forgets_deactivated_and_catches_generation_mismatch() {
             cut::SeparatorSlot::Knapsack,
             vec![(col, 1)],
             rhs,
-            cut::CutProof::combined(
+            cut_proof::CutProof::combined(
                 val,
-                cut::CombinedProof::new(
+                cut_proof::CombinedProof::new(
                     vec![(
-                        cut::RowPremise::problem(cid, domain::Side::Upper, 1, rhs),
+                        cut_proof::RowPremise::problem(cid, domain::Side::Upper, 1, rhs),
                         1,
                     )],
                     Vec::new(),
                     1,
-                    cut::RoundMode::Exact,
+                    cut_proof::RoundMode::Exact,
                 ),
             ),
         )
@@ -1071,7 +1077,7 @@ fn vipr_dag_cut_eviction_independence_and_parallel_stitching_pass_checker() {
         .find(|c| {
             matches!(
                 c.vipr_metadata().kind,
-                cut::ViprDerivationKind::DisjunctiveUnsplit { .. }
+                cut_proof::ViprDerivationKind::DisjunctiveUnsplit { .. }
             )
         })
         .expect("expected CGLP DisjunctiveUnsplit cut");

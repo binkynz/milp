@@ -14,7 +14,8 @@ use milp_core::domain;
 use milp_core::problem::column;
 use milp_core::space::validity;
 
-use crate::cuts::{cut, exact, flow_vub, separate};
+use crate::cuts::{exact, flow_vub, separate};
+use crate::kernel::cut_proof;
 use crate::kernel::structure;
 
 #[derive(Clone, Debug)]
@@ -29,7 +30,7 @@ pub(super) struct FlowGroup {
     pub(super) y_star: f64,
     pub(super) from_u0_star: f64,
     pub(super) from_l0_star: Option<f64>,
-    pub(super) lower_premises: Vec<(cut::ColumnPremise, i128)>,
+    pub(super) lower_premises: Vec<(cut_proof::ColumnPremise, i128)>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -53,8 +54,8 @@ pub(super) struct RelaxedFlowRow {
     pub(super) outflows: Vec<FlowGroup>,
     pub(super) slacks: Vec<SlackKind>,
     pub(super) rhs: i128,
-    pub(super) row_premises: Vec<(cut::RowPremise, i128)>,
-    pub(super) col_premises: Vec<(cut::ColumnPremise, i128)>,
+    pub(super) row_premises: Vec<(cut_proof::RowPremise, i128)>,
+    pub(super) col_premises: Vec<(cut_proof::ColumnPremise, i128)>,
     pub(super) validity: validity::Validity,
 }
 
@@ -77,7 +78,7 @@ struct PendingArc {
     vlb_jump: i128,
     u0_shift: i128,
     l0_shift: Option<i128>,
-    lower_premise: Option<(cut::ColumnPremise, i128)>,
+    lower_premise: Option<(cut_proof::ColumnPremise, i128)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -98,8 +99,8 @@ pub(super) fn extract_flow_row(
     let mut direct_in: BTreeMap<structure::BinaryLiteral, i128> = BTreeMap::new();
     let mut direct_out: BTreeMap<structure::BinaryLiteral, i128> = BTreeMap::new();
     let mut slacks: Vec<SlackKind> = Vec::new();
-    let mut row_premises: Vec<(cut::RowPremise, i128)> = base.rows.clone();
-    let mut col_premises: Vec<(cut::ColumnPremise, i128)> = Vec::new();
+    let mut row_premises: Vec<(cut_proof::RowPremise, i128)> = base.rows.clone();
+    let mut col_premises: Vec<(cut_proof::ColumnPremise, i128)> = Vec::new();
     let mut rhs = base.derivation.upper();
     let mut validity =
         separate::join_validity(base.validity, env.scope.validity, env.scope.lineage)?;
@@ -115,7 +116,7 @@ pub(super) fn extract_flow_row(
             } else {
                 domain::Side::Upper
             };
-            col_premises.push((cut::ColumnPremise::new(col, side, lo), coeff.abs()));
+            col_premises.push((cut_proof::ColumnPremise::new(col, side, lo), coeff.abs()));
             continue;
         }
 
@@ -155,7 +156,7 @@ pub(super) fn extract_flow_row(
                         && i128::from(lo_i64) == l0
                     {
                         col_premises.push((
-                            cut::ColumnPremise::new(col, domain::Side::Lower, lo_i64),
+                            cut_proof::ColumnPremise::new(col, domain::Side::Lower, lo_i64),
                             mag,
                         ));
                     }
@@ -183,7 +184,7 @@ pub(super) fn extract_flow_row(
                             && eff_l0 > l0
                         {
                             col_premises.push((
-                                cut::ColumnPremise::new(col, domain::Side::Lower, lo_i64),
+                                cut_proof::ColumnPremise::new(col, domain::Side::Lower, lo_i64),
                                 mag,
                             ));
                         }
@@ -208,7 +209,7 @@ pub(super) fn extract_flow_row(
                             && i128::from(hi_i64) < u1
                         {
                             col_premises.push((
-                                cut::ColumnPremise::new(col, domain::Side::Upper, hi_i64),
+                                cut_proof::ColumnPremise::new(col, domain::Side::Upper, hi_i64),
                                 mag,
                             ));
                         }
@@ -226,7 +227,11 @@ pub(super) fn extract_flow_row(
                                 .flatten()
                                 .map(|lo_i64| {
                                     (
-                                        cut::ColumnPremise::new(col, domain::Side::Lower, lo_i64),
+                                        cut_proof::ColumnPremise::new(
+                                            col,
+                                            domain::Side::Lower,
+                                            lo_i64,
+                                        ),
                                         mag,
                                     )
                                 })
@@ -256,7 +261,7 @@ pub(super) fn extract_flow_row(
                             && eff_l0 > l0
                         {
                             col_premises.push((
-                                cut::ColumnPremise::new(col, domain::Side::Lower, lo_i64),
+                                cut_proof::ColumnPremise::new(col, domain::Side::Lower, lo_i64),
                                 mag,
                             ));
                         }
@@ -325,13 +330,13 @@ pub(super) fn relax_non_vub(
     hi: Option<i64>,
     rhs: &mut i128,
     slacks: &mut Vec<SlackKind>,
-    col_premises: &mut Vec<(cut::ColumnPremise, i128)>,
+    col_premises: &mut Vec<(cut_proof::ColumnPremise, i128)>,
 ) -> Option<()> {
     if coeff > 0 {
         let lower = lo?;
         *rhs = rhs.checked_sub(coeff.checked_mul(i128::from(lower))?)?;
         col_premises.push((
-            cut::ColumnPremise::new(col, domain::Side::Lower, lower),
+            cut_proof::ColumnPremise::new(col, domain::Side::Lower, lower),
             coeff,
         ));
     } else {
@@ -339,7 +344,7 @@ pub(super) fn relax_non_vub(
         if let Some(upper) = hi {
             *rhs = rhs.checked_add(mag.checked_mul(i128::from(upper))?)?;
             col_premises.push((
-                cut::ColumnPremise::new(col, domain::Side::Upper, upper),
+                cut_proof::ColumnPremise::new(col, domain::Side::Upper, upper),
                 mag,
             ));
         } else {
@@ -357,8 +362,8 @@ pub(super) fn relax_non_vub(
 }
 
 fn push_scaled_rows(
-    out: &mut Vec<(cut::RowPremise, i128)>,
-    rows: &[(cut::RowPremise, i128)],
+    out: &mut Vec<(cut_proof::RowPremise, i128)>,
+    rows: &[(cut_proof::RowPremise, i128)],
     scale: i128,
 ) -> Option<()> {
     for &(premise, weight) in rows {
@@ -368,8 +373,8 @@ fn push_scaled_rows(
 }
 
 fn push_scaled_cols(
-    out: &mut Vec<(cut::ColumnPremise, i128)>,
-    cols: &[(cut::ColumnPremise, i128)],
+    out: &mut Vec<(cut_proof::ColumnPremise, i128)>,
+    cols: &[(cut_proof::ColumnPremise, i128)],
     scale: i128,
 ) -> Option<()> {
     for &(premise, weight) in cols {

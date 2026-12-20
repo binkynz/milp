@@ -12,7 +12,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use milp_core::space::validity;
 
-use crate::cuts::{cut, knapsack, separate};
+use crate::cuts::{knapsack, separate};
+use crate::kernel::cut;
 use crate::kernel::structure;
 
 #[derive(Clone, Debug)]

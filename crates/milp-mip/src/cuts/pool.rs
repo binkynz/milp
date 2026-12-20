@@ -10,8 +10,8 @@ use milp_core::problem::objective;
 use milp_core::space::node as space_node;
 use milp_core::{domain, row_origin};
 
-use crate::cuts::{cut, exact, settings};
-use crate::kernel::structure;
+use crate::cuts::{exact, settings};
+use crate::kernel::{cut, cut_proof, structure};
 
 /// Stamped [`row_origin::RowRef`] pairing a pool or local slot handle with its monotonic
 /// generation counter.
@@ -447,9 +447,9 @@ impl CutPool {
         self.slots.get(idx).and_then(|s| s.entry.as_ref())
     }
 
-    /// Returns the stored [`cut::CutProof`] for `row_ref`, if still live in the pool.
+    /// Returns the stored [`cut_proof::CutProof`] for `row_ref`, if still live in the pool.
     #[must_use]
-    pub fn proof(&self, row_ref: row_origin::RowRef) -> Option<&cut::CutProof> {
+    pub fn proof(&self, row_ref: row_origin::RowRef) -> Option<&cut_proof::CutProof> {
         self.entry(row_ref).map(|e| e.cut.proof())
     }
 
@@ -1013,19 +1013,25 @@ mod tests {
     use milp_core::problem::{column, constraint};
     use milp_core::space::{node, validity};
 
-    use crate::cuts::{cut, pool};
+    use crate::cuts::pool;
+    use crate::kernel::{cut, cut_proof};
 
     fn dummy_cut(slot: cut::SeparatorSlot, col: column::Id, upper: i64) -> cut::Cut {
-        let proof = cut::CutProof::combined(
+        let proof = cut_proof::CutProof::combined(
             validity::Validity::below(node::NodeId::new(0, 0)),
-            cut::CombinedProof::new(
+            cut_proof::CombinedProof::new(
                 vec![(
-                    cut::RowPremise::problem(constraint::Id::new(0), domain::Side::Upper, 1, 1),
+                    cut_proof::RowPremise::problem(
+                        constraint::Id::new(0),
+                        domain::Side::Upper,
+                        1,
+                        1,
+                    ),
                     1,
                 )],
                 Vec::new(),
                 1,
-                cut::RoundMode::Exact,
+                cut_proof::RoundMode::Exact,
             ),
         );
         cut::Cut::new(slot, vec![(col, 1)], upper, proof).expect("cut")
@@ -1097,9 +1103,14 @@ mod tests {
 
         // update_in_place preserves state and updates NNZ + digest cleanly.
         let wider = {
-            let proof = cut::CutProof::combined(
+            let proof = cut_proof::CutProof::combined(
                 validity::Validity::below(node::NodeId::new(0, 0)),
-                cut::CombinedProof::new(Vec::new(), Vec::new(), 1, cut::RoundMode::Exact),
+                cut_proof::CombinedProof::new(
+                    Vec::new(),
+                    Vec::new(),
+                    1,
+                    cut_proof::RoundMode::Exact,
+                ),
             );
             cut::Cut::new(cut::SeparatorSlot::Flow, vec![(x0, 1), (x1, 2)], 2, proof).expect("w")
         };

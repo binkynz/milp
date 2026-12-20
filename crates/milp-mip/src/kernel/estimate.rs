@@ -36,7 +36,7 @@
 //! each barrier in `WorkerId` order and credits frontier nodes it prunes, so every quantity is a
 //! pure function of the committed search. A proof that ends the search with nodes still open prunes
 //! them all by bound, so their weight closes and final progress is exactly `1`. Estimates provide
-//! progress telemetry and also inform clairvoyant stall-restart gating in [`crate::search`].
+//! progress telemetry and also inform clairvoyant stall-restart gating in the search loop.
 
 use milp_exact::number;
 

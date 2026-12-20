@@ -11,7 +11,7 @@ use milp_core::domain;
 use milp_core::problem::{column, constraint};
 
 use crate::cert::{self, basis, derive};
-use crate::cuts::cut;
+use crate::kernel::cut_proof;
 
 pub(crate) struct LinearCutSpec<'a> {
     pub(crate) origin_id: Option<constraint::Id>,
@@ -19,7 +19,7 @@ pub(crate) struct LinearCutSpec<'a> {
     pub(crate) cut_upper: i64,
     pub(crate) rounded: bool,
     pub(crate) divisor: i128,
-    pub(crate) rows: &'a [(cut::RowPremise, i128)],
+    pub(crate) rows: &'a [(cut_proof::RowPremise, i128)],
 }
 
 pub(crate) fn derive_linear_or_rounded_cut<S: basis::ProofSink, B: basis::BoundTable<S::Ref>>(
@@ -44,7 +44,7 @@ pub(crate) fn derive_linear_or_rounded_cut<S: basis::ProofSink, B: basis::BoundT
             return Err(cert::ViprError::UnsupportedCutProof(spec.origin_id));
         }
         match *rp {
-            cut::RowPremise::Problem {
+            cut_proof::RowPremise::Problem {
                 constraint,
                 side,
                 divisor: row_div,
@@ -80,7 +80,7 @@ pub(crate) fn derive_linear_or_rounded_cut<S: basis::ProofSink, B: basis::BoundT
                     *c_entry += &signed * coeff;
                 }
             }
-            cut::RowPremise::Cut { .. } => {
+            cut_proof::RowPremise::Cut { .. } => {
                 return Err(cert::ViprError::UnsupportedCutProof(spec.origin_id));
             }
         }
@@ -174,7 +174,7 @@ pub(crate) fn derive_split_cut<S: basis::ProofSink, B: basis::BoundTable<S::Ref>
     origin_id: Option<constraint::Id>,
     disjunction: &[(column::Id, i128)],
     floor: i128,
-    arms: &[cut::SplitArm; 2],
+    arms: &[cut_proof::SplitArm; 2],
     sink: &mut S,
 ) -> Result<S::Ref, cert::ViprError> {
     if disjunction.is_empty() {
@@ -263,7 +263,7 @@ pub(crate) fn derive_split_cut<S: basis::ProofSink, B: basis::BoundTable<S::Ref>
 
 struct SplitArmInput<'a, R> {
     origin_id: Option<constraint::Id>,
-    arm: &'a cut::SplitArm,
+    arm: &'a cut_proof::SplitArm,
     split_terms: &'a [(usize, BigRational)],
     asm_rhs: &'a BigRational,
     asm_ref: &'a R,
@@ -298,7 +298,7 @@ fn combine_split_arm<S: basis::ProofSink, B: basis::BoundTable<S::Ref>>(
         }
         let mag = BigRational::from_integer(BigInt::from(*weight)) / &div_rat;
         match *premise {
-            cut::SplitPremise::Assumed => {
+            cut_proof::SplitPremise::Assumed => {
                 let signed = match input.asm_side {
                     domain::Side::Upper => mag,
                     domain::Side::Lower => -mag,
@@ -309,7 +309,7 @@ fn combine_split_arm<S: basis::ProofSink, B: basis::BoundTable<S::Ref>>(
                 }
                 acc.rhs += &signed * input.asm_rhs;
             }
-            cut::SplitPremise::Row(cut::RowPremise::Problem {
+            cut_proof::SplitPremise::Row(cut_proof::RowPremise::Problem {
                 constraint,
                 side,
                 divisor: row_div,
@@ -325,10 +325,10 @@ fn combine_split_arm<S: basis::ProofSink, B: basis::BoundTable<S::Ref>>(
                 };
                 acc.add_problem_row(basis, constraint, side, signed)?;
             }
-            cut::SplitPremise::Row(cut::RowPremise::Cut { .. }) => {
+            cut_proof::SplitPremise::Row(cut_proof::RowPremise::Cut { .. }) => {
                 return Err(cert::ViprError::UnsupportedCutProof(input.origin_id));
             }
-            cut::SplitPremise::Column(cp) => {
+            cut_proof::SplitPremise::Column(cp) => {
                 acc.add_column_premise(basis, active, cp, mag)?;
             }
         }
@@ -405,7 +405,7 @@ impl<R: Clone> CutCombinationAcc<R> {
         &mut self,
         basis: &basis::ProblemBasis,
         active: &B,
-        cp: cut::ColumnPremise,
+        cp: cut_proof::ColumnPremise,
         pos_weight: BigRational,
     ) -> Result<(), cert::ViprError> {
         let col_slot = cp.column.slot();

@@ -9,7 +9,7 @@ use milp_core::domain;
 use milp_core::problem::{column, constraint, objective};
 use milp_core::space::{node as space_node, validity};
 
-use crate::kernel::{model, trail};
+use crate::kernel::{model, structure_vub, trail};
 
 /// Polarity of a binary literal in structural tables.
 #[non_exhaustive]
@@ -314,6 +314,26 @@ pub struct VubEntry {
     pub offset: i128,
     /// Level and tree validity scope.
     pub validity: validity::Validity,
+}
+
+impl VubEntry {
+    /// Constructs a [`VubEntry`] directly from its fields.
+    #[must_use]
+    pub const fn new(
+        variable: column::Id,
+        binary: column::Id,
+        factor: i128,
+        offset: i128,
+        validity: validity::Validity,
+    ) -> Self {
+        Self {
+            variable,
+            binary,
+            factor,
+            offset,
+            validity,
+        }
+    }
 }
 
 /// Table of variable upper bounds indexed by variable column.
@@ -687,28 +707,6 @@ fn insert_unique_implication(
     }
 }
 
-fn floor_div_i128(num: i128, den: i128) -> Option<i128> {
-    if den == 0 {
-        return None;
-    }
-    if den > 0 {
-        num.checked_div_euclid(den)
-    } else {
-        num.checked_neg()?.checked_div_euclid(den.checked_neg()?)
-    }
-}
-
-fn ceil_div_i128(num: i128, den: i128) -> Option<i128> {
-    if den == 0 {
-        return None;
-    }
-    if den > 0 {
-        num.checked_neg()?.checked_div_euclid(den)?.checked_neg()
-    } else {
-        num.checked_div_euclid(den.checked_neg()?)?.checked_neg()
-    }
-}
-
 fn try_extract_unit_clique(
     terms: &[model::CsrTerm],
     range: domain::Range,
@@ -819,7 +817,7 @@ fn extract_two_var_vubs_and_implications(
         let is_int = var_spec.integrality == column::Integrality::Integer;
 
         let extracted_vub = if let Some(vub) =
-            try_extract_vub_pair(bin_term, var_term, (lo, hi), is_int, ctx.validity)
+            structure_vub::try_extract_vub_pair(bin_term, var_term, (lo, hi), is_int, ctx.validity)
         {
             out.vubs.insert(vub);
             true
@@ -850,9 +848,9 @@ fn extract_two_var_vubs_and_implications(
             let lb_num = if a_var > 0 { rem_lo } else { rem_hi };
             if let Some(num) = lb_num
                 && let Some(raw_lb) = if is_int {
-                    ceil_div_i128(num, a_var)
+                    structure_vub::ceil_div_i128(num, a_var)
                 } else {
-                    floor_div_i128(num, a_var)
+                    structure_vub::floor_div_i128(num, a_var)
                 }
                 && domain::Bounds::admits(raw_lb)
                 && let Ok(val) = i64::try_from(raw_lb)
@@ -873,9 +871,9 @@ fn extract_two_var_vubs_and_implications(
             let ub_num = if a_var > 0 { rem_hi } else { rem_lo };
             if let Some(num) = ub_num
                 && let Some(raw_ub) = if is_int {
-                    floor_div_i128(num, a_var)
+                    structure_vub::floor_div_i128(num, a_var)
                 } else {
-                    ceil_div_i128(num, a_var)
+                    structure_vub::ceil_div_i128(num, a_var)
                 }
                 && domain::Bounds::admits(raw_ub)
                 && let Ok(val) = i64::try_from(raw_ub)
@@ -894,49 +892,6 @@ fn extract_two_var_vubs_and_implications(
             }
         }
     }
-}
-
-fn try_extract_vub_pair(
-    bin_term: model::CsrTerm,
-    var_term: model::CsrTerm,
-    (lo, hi): (Option<i64>, Option<i64>),
-    var_is_int: bool,
-    validity: validity::Validity,
-) -> Option<VubEntry> {
-    let a_bin = i128::from(bin_term.coeff);
-    let a_var = i128::from(var_term.coeff);
-    let (rhs0, eff_a_bin, pos_var) = if a_var > 0 {
-        (hi.map(i128::from)?, a_bin, a_var)
-    } else if a_var < 0 {
-        (
-            lo.map(i128::from)?.checked_neg()?,
-            a_bin.checked_neg()?,
-            a_var.checked_neg()?,
-        )
-    } else {
-        return None;
-    };
-    let rhs1 = rhs0.checked_sub(eff_a_bin)?;
-    let (u0, u1) = if var_is_int {
-        (
-            floor_div_i128(rhs0, pos_var)?,
-            floor_div_i128(rhs1, pos_var)?,
-        )
-    } else {
-        (ceil_div_i128(rhs0, pos_var)?, ceil_div_i128(rhs1, pos_var)?)
-    };
-    let factor = u1.checked_sub(u0)?;
-    if factor == 0 {
-        return None;
-    }
-
-    Some(VubEntry {
-        variable: var_term.column,
-        binary: bin_term.column,
-        factor,
-        offset: u0,
-        validity,
-    })
 }
 
 fn extract_structure_gubs(

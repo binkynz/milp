@@ -18,18 +18,24 @@ use milp_core::{clock, domain};
 
 use crate::heur::{
     dep_graph, dive, interval_sweep, lock_fixing, neighborhood, polish, pool, pump, rapid_clique,
-    rounding, set_cover, shift, submip, verify, walk_sat,
+    rounding, set_cover, shift, sub_presolve, submip, verify, walk_sat,
 };
-use crate::kernel::{metrics, model, regime, structure, trail};
+use crate::kernel::{metrics, model, pseudocost, regime, structure, trail};
 use crate::lp_bridge::{basis, direct, session};
-use crate::{branch, heur, policy};
+use crate::{heur, policy};
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct RunControl<'a> {
+    pub(crate) cancel: Option<&'a clock::CancelToken>,
+    pub(crate) sub_presolver: Option<&'a dyn sub_presolve::SubPresolver>,
+}
 
 pub(crate) struct SharedLpArtifacts<'a> {
     pub(crate) shared_model: Option<&'a Arc<model::Model>>,
     pub(crate) warm_basis: Option<&'a basis::BasisState>,
     pub(crate) lowered: Option<&'a Arc<direct::LoweredModel>>,
     pub(crate) root_point: Option<&'a [f64]>,
-    pub(crate) pseudocosts: Option<&'a branch::PseudocostTable>,
+    pub(crate) pseudocosts: Option<&'a dyn pseudocost::PseudocostView>,
     pub(crate) local_boxes: Option<&'a [trail::ColBox]>,
     pub(crate) pre_lp_seed: Option<&'a [i64]>,
     pub(crate) live_lp: Option<&'a mut session::LpSession>,
@@ -252,7 +258,10 @@ impl RuleAdapter {
                     regime::IncumbentState::Absent
                 },
             },
-            cancel,
+            RunControl {
+                cancel,
+                sub_presolver: None,
+            },
             clock,
         )
     }
@@ -263,9 +272,11 @@ impl RuleAdapter {
         pool: &pool::CandidatePool,
         input: heur::HeurRunInput<'_>,
         artifacts: SharedLpArtifacts<'_>,
-        cancel: Option<&clock::CancelToken>,
+        ctrl: RunControl<'_>,
         clock: &mut clock::DetClock,
     ) -> Result<AdapterRunResult, heur::HeurError> {
+        let cancel = ctrl.cancel;
+        let sub_presolver = ctrl.sub_presolver;
         let mut frame = clock.push_frame(input.budget.as_cap());
         if frame.is_expired() || clock::CancelToken::any_cancelled(cancel) {
             let _ = frame.finish();
@@ -306,6 +317,7 @@ impl RuleAdapter {
             lp_policy: &self.lp_policy,
             active_slot: artifacts.active_slot,
             incumbent_state: artifacts.incumbent_state,
+            sub_presolver,
         };
         let mut skeletons: Vec<verify::PendingSkeleton> = Vec::new();
         let mut lock_fixing_partial: Option<LockFixingPartialFixing> = None;
@@ -728,6 +740,7 @@ impl RuleAdapter {
                             active_slot: artifacts.active_slot,
                             ..polish::PolishConfig::default()
                         },
+                        sub_presolver,
                     },
                     cancel,
                     frame.clock_mut(),
@@ -756,10 +769,10 @@ impl RuleAdapter {
         pool: &pool::CandidatePool,
         input: heur::HeurRunInput<'_>,
         artifacts: SharedLpArtifacts<'_>,
-        cancel: Option<&clock::CancelToken>,
+        ctrl: RunControl<'_>,
         clock: &mut clock::DetClock,
     ) -> Result<heur::HeurOutcome, heur::HeurError> {
-        let res = self.run_with_basis_outcome(st, pool, input, artifacts, cancel, clock)?;
+        let res = self.run_with_basis_outcome(st, pool, input, artifacts, ctrl, clock)?;
         Ok(res.outcome)
     }
 }
@@ -798,7 +811,7 @@ pub(crate) fn run_with_shared_structures(
     st: &structure::Structure,
     input: heur::HeurRunInput<'_>,
     artifacts: SharedLpArtifacts<'_>,
-    cancel: Option<&clock::CancelToken>,
+    ctrl: RunControl<'_>,
     clock: &mut clock::DetClock,
 ) -> Result<AdapterRunResult, heur::HeurError> {
     if adapter.rule == heur::RuleFamily::Polish {
@@ -813,8 +826,9 @@ pub(crate) fn run_with_shared_structures(
                     mode: policy::PolishMode::Auto,
                     ..Default::default()
                 },
+                sub_presolver: ctrl.sub_presolver,
             },
-            cancel,
+            ctrl.cancel,
             clock,
         )?;
         let outcome = match cand {
@@ -829,42 +843,5 @@ pub(crate) fn run_with_shared_structures(
         });
     }
 
-    adapter.run_with_basis_outcome(st, pool, input, artifacts, cancel, clock)
-}
-
-/// Splits a local rule frame budget into `(search_cap_sub_ticks, completion_reserve_sub_ticks)`
-/// when `km` contains continuous columns requiring metered exact LP completion.
-///
-/// Relies strictly on the local rule frame budget and model/policy constants (never global remaining
-/// work) so iterative search stops with at least `max(25% of frame, min(50% of frame,
-/// completion_min))` remaining for `complete_and_verify_i64`.
-pub(crate) fn split_mixed_integer_frame_budget(
-    km: &model::Model,
-    lp_policy: &policy::LpBridgePolicy,
-    frame_budget_sub_ticks: Option<u64>,
-) -> Option<(u64, u64)> {
-    split_mixed_integer_frame_budget_with_hint(km, lp_policy, frame_budget_sub_ticks, None)
-}
-
-/// Splits a local rule frame budget using an optional measured `lp_cost_hint_sub_ticks`.
-pub(crate) fn split_mixed_integer_frame_budget_with_hint(
-    km: &model::Model,
-    lp_policy: &policy::LpBridgePolicy,
-    frame_budget_sub_ticks: Option<u64>,
-    lp_cost_hint_sub_ticks: Option<u64>,
-) -> Option<(u64, u64)> {
-    let total = frame_budget_sub_ticks?;
-    if !verify::has_continuous_columns(km) || total == 0 {
-        return None;
-    }
-    let completion_min = inline_completion_cap_sub(
-        km.total_nnz(),
-        km.num_cols(),
-        lp_policy.node_work_cap.sub_ticks(),
-        lp_cost_hint_sub_ticks,
-    );
-    let reserve = (total / 4).max(completion_min.min(total / 2));
-    let search_cap = total.saturating_sub(reserve).max(1);
-
-    Some((search_cap, reserve))
+    adapter.run_with_basis_outcome(st, pool, input, artifacts, ctrl, clock)
 }

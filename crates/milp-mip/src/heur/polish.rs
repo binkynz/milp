@@ -39,7 +39,7 @@ impl Default for PolishConfig {
 
 /// Bundled request parameters for [`run_polish`].
 #[non_exhaustive]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct PolishRequest<'a> {
     /// Ranked pool of known feasible incumbents supporting consensus fixings.
     pub pool: &'a pool::CandidatePool,
@@ -51,6 +51,21 @@ pub struct PolishRequest<'a> {
     pub lp_policy: &'a policy::LpBridgePolicy,
     /// Polishing configuration controls (`mode`, `active_slot`).
     pub cfg: PolishConfig,
+    /// Optional sub-MIP presolver injected by the search layer.
+    pub sub_presolver: Option<&'a dyn crate::heur::sub_presolve::SubPresolver>,
+}
+
+impl std::fmt::Debug for PolishRequest<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PolishRequest")
+            .field("pool", &self.pool)
+            .field("incumbent", &self.incumbent)
+            .field("heur_policy", &self.heur_policy)
+            .field("lp_policy", &self.lp_policy)
+            .field("cfg", &self.cfg)
+            .field("sub_presolver", &self.sub_presolver.is_some())
+            .finish()
+    }
 }
 
 /// Runs bounded solution polishing over `req.pool` (or single `req.incumbent`)
@@ -279,8 +294,19 @@ pub(crate) fn run_polish_detailed(
             stop_mode: submip::SubMipStopMode::ContinueImproving,
         };
 
-        let sub_out =
-            submip::run_submip_detailed(km, &spec, None, heur_policy, lp_policy, cancel, clock)?;
+        let sub_out = submip::run_submip_with_extras(
+            km,
+            &spec,
+            submip::SubMipExtraInput::with_presolver(
+                None,
+                submip::SubMipSearchMode::Optimality,
+                req.sub_presolver,
+            ),
+            heur_policy,
+            lp_policy,
+            cancel,
+            clock,
+        )?;
         total_lp_solves = total_lp_solves.saturating_add(sub_out.lp_solves);
         if let Some(cand) = sub_out.candidate
             && cand.objective < best_obj
@@ -360,6 +386,7 @@ mod tests {
                     mode: policy::PolishMode::On,
                     ..Default::default()
                 },
+                sub_presolver: None,
             },
             None,
             &mut clk,

@@ -9,16 +9,17 @@ use milp_core::problem::{column, objective};
 use milp_core::{check, clock, domain, problem, row_origin, space};
 use milp_exact::number;
 
-use crate::branch::{self, candidate, eval, reduced_costs, state, store, worker};
+use crate::branch::{
+    self, candidate, dive_runner::NodeDiveRunner, eval, reduced_costs, state, store, worker,
+};
 #[cfg(feature = "vipr")]
 use crate::cert::{self, leaf as cert_leaf, stitch};
-use crate::cuts::{self, cut, pool};
+use crate::cuts::{self, pool};
 use crate::heur::{self, dive, scheduler, suite, verify};
-use crate::kernel::{conflict, estimate, metrics, model, regime, trail};
+use crate::kernel::{conflict, cut, dive::DiveArm, estimate, metrics, model, regime, trail};
 use crate::lp_bridge::{basis, direct, session};
 use crate::policy;
-use crate::search;
-use crate::search::epoch;
+use crate::search::{self, epoch};
 
 const PARALLEL_SLICE_MULTIPLIER: u64 = 16;
 
@@ -813,13 +814,10 @@ fn live_dive_regime(view: &EpochSharedView) -> regime::SearchRegime {
     if !allow_tie_improvement {
         return view.search_regime;
     }
-    regime::SearchRegime::from_bounds_and_metrics(
+    epoch::incumbent_only_regime(
         view.incumbent_bound.as_ref(),
-        None,
-        None,
         &view.metrics,
-        view.heur_scheduler.global_consecutive_misses(),
-        regime::RegimeConfig::default(),
+        &view.heur_scheduler,
     )
 }
 
@@ -1268,7 +1266,7 @@ fn run_deferred_root_pass(
     const DEFERRED_ROOT_RULES: &[heur::RuleFamily] = &[
         heur::RuleFamily::FeasibilityPump,
         heur::RuleFamily::FeasibilityJump,
-        heur::RuleFamily::Dive(heur::DiveArm::Coefficient),
+        heur::RuleFamily::Dive(DiveArm::Coefficient),
     ];
 
     let mut out = TreeHeurOutput {
@@ -1305,18 +1303,16 @@ fn run_deferred_root_pass(
         active_slot: view.ctx.objective.active_slot,
         relaxation: relaxed.as_ref(),
         structure: Some(&view.ctx.problems.structure),
-        regime: regime::SearchRegime::from_bounds_and_metrics(
+        regime: epoch::incumbent_only_regime(
             view.incumbent_bound.as_ref(),
-            None,
-            None,
             &view.metrics,
-            view.heur_scheduler.global_consecutive_misses(),
-            regime::RegimeConfig::default(),
+            &view.heur_scheduler,
         ),
         metrics: &view.metrics,
         stage_budget_sub_ticks: Some(budget_sub_ticks),
         cancel,
         selected_rules: Some(DEFERRED_ROOT_RULES),
+        sub_presolver: Some(&crate::search::sub_presolve::PresolveAdapter),
     };
     slot.heur_suite.set_dual_bound(dual_bound_f64);
     let live_lp = match node_ctx.live_lp {
@@ -1568,6 +1564,7 @@ fn run_tree_heur_pass(
         stage_budget_sub_ticks: Some(budget_sub_ticks),
         cancel,
         selected_rules: Some(selected_slice),
+        sub_presolver: Some(&crate::search::sub_presolve::PresolveAdapter),
     };
     slot.heur_suite.set_dual_bound(dual_bound_f64);
     let live_lp = match node_ctx.live_lp {
@@ -2152,9 +2149,10 @@ mod tests {
     use milp_core::{clock, domain, problem};
 
     use crate::branch::{self, reduced_costs, state, worker};
-    use crate::cuts::{cut, pool};
+    use crate::cuts::pool;
     use crate::heur::scheduler;
     use crate::kernel::{conflict, metrics, model, structure, trail};
+    use crate::kernel::{cut, cut_proof};
     use crate::policy;
 
     // Lazily built node boxes equal the eager build across a column ladder, and capturing them
@@ -2239,9 +2237,9 @@ mod tests {
 
         let mut slot = super::WorkerSlot::new(clock::WorkerId::MAIN, &ctx, &mip, 0).expect("slot");
         let mut shared_pool = pool::CutPool::with_capacity(16);
-        let proof = cut::CutProof::combined(
+        let proof = cut_proof::CutProof::combined(
             prob.validity(),
-            cut::CombinedProof::new(Vec::new(), Vec::new(), 1, cut::RoundMode::Exact),
+            cut_proof::CombinedProof::new(Vec::new(), Vec::new(), 1, cut_proof::RoundMode::Exact),
         );
         let c1 = cut::Cut::new(
             cut::SeparatorSlot::Mir,
@@ -2402,7 +2400,7 @@ mod tests {
         };
         let dive_budget = super::compute_tree_heur_budget(
             &high_view,
-            super::heur::RuleFamily::Dive(super::heur::DiveArm::Fractional),
+            super::heur::RuleFamily::Dive(crate::kernel::dive::DiveArm::Fractional),
             0,
             None,
         )
@@ -2429,7 +2427,7 @@ mod tests {
         );
 
         // A phase cap below the smallest useful call skips the rule.
-        let dive_rule = super::heur::RuleFamily::Dive(super::heur::DiveArm::Fractional);
+        let dive_rule = super::heur::RuleFamily::Dive(crate::kernel::dive::DiveArm::Fractional);
         let (dive_floor, _) = super::standard_rule_bounds(&high_view, dive_rule);
         assert!(dive_floor > wu(10_000).saturating_mul(4));
         assert_eq!(
@@ -2574,9 +2572,9 @@ mod tests {
 
         // Base cap = base_rows.div_ceil(2).max(32) = 32; 32 active root cuts remain retained.
         let mut shared_pool = pool::CutPool::with_capacity(128);
-        let proof = cut::CutProof::combined(
+        let proof = cut_proof::CutProof::combined(
             prob.validity(),
-            cut::CombinedProof::new(Vec::new(), Vec::new(), 1, cut::RoundMode::Exact),
+            cut_proof::CombinedProof::new(Vec::new(), Vec::new(), 1, cut_proof::RoundMode::Exact),
         );
 
         // Insert 32 root cuts (activated in primary LP, activations >= 2), freeing slot 0 first so a
@@ -2696,9 +2694,9 @@ mod tests {
         let mip = policy::MipPolicy::default();
 
         let mut shared_pool = pool::CutPool::with_capacity(512);
-        let proof = cut::CutProof::combined(
+        let proof = cut_proof::CutProof::combined(
             prob.validity(),
-            cut::CombinedProof::new(Vec::new(), Vec::new(), 1, cut::RoundMode::Exact),
+            cut_proof::CombinedProof::new(Vec::new(), Vec::new(), 1, cut_proof::RoundMode::Exact),
         );
         for k in 0..300_i64 {
             let c = cut::Cut::new(
@@ -2980,7 +2978,7 @@ mod tests {
                 .any(|ev| ev.outcome == super::scheduler::IncumbentOutcome::FoundIncumbent)
         );
         assert!(slot.live_dive_spent_sub_ticks > 0);
-        for arm in super::heur::DiveArm::ALL {
+        for arm in crate::kernel::dive::DiveArm::ALL {
             let dive_rule = super::heur::RuleFamily::Dive(arm);
             assert_eq!(
                 merged.tree_family_average_work_sub_ticks(dive_rule),
@@ -3433,7 +3431,7 @@ mod tests {
             super::heur::RuleFamily::LocalBranching,
             super::heur::RuleFamily::Proximity,
             super::heur::RuleFamily::Rounding,
-            super::heur::RuleFamily::Dive(super::heur::DiveArm::Fractional),
+            super::heur::RuleFamily::Dive(crate::kernel::dive::DiveArm::Fractional),
             super::heur::RuleFamily::Shift,
         ] {
             let assign = mk_assign(super::epoch::TreeHeurMode::SingleSlot, Some(local_rule));

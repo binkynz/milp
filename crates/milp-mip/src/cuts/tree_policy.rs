@@ -10,8 +10,8 @@
 
 use milp_exact::number;
 
-use crate::cuts::{cut, settings};
-use crate::kernel::regime;
+use crate::cuts::settings;
+use crate::kernel::{cut, regime};
 use crate::policy;
 
 const MIN_HEADROOM_PPM: u64 = 250_000;
@@ -862,7 +862,8 @@ impl TreeCutPolicy {
 mod tests {
     use milp_exact::number;
 
-    use crate::cuts::{cut, tree_policy};
+    use crate::cuts::tree_policy;
+    use crate::kernel::cut;
     use crate::policy;
 
     type Slot = cut::SeparatorSlot;

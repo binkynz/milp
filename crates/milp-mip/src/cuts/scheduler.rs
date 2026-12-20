@@ -14,11 +14,11 @@
 
 use std::collections::BTreeMap;
 
-use milp_core::clock;
-use milp_core::space::validity;
+use milp_core::{clock, space::validity};
 use milp_exact::number;
 
-use crate::cuts::{cut, exact, separate, settings, tree_policy};
+use crate::cuts::{exact, separate, settings, tree_policy};
+use crate::kernel::cut;
 use crate::policy;
 
 /// Minimum deterministic work floor reserved for each active auxiliary cutting-plane family so
@@ -1469,17 +1469,18 @@ mod tests {
     use milp_core::{clock, domain};
     use milp_exact::number;
 
-    use crate::cuts::{cut, scheduler, settings};
+    use crate::cuts::{scheduler, settings};
+    use crate::kernel::{cut, cut_proof};
     use crate::policy;
 
     fn gomory_cuts(count: u64) -> Vec<cut::Cut> {
         (0..count)
             .map(|i| {
-                let proof = cut::CutProof::combined(
+                let proof = cut_proof::CutProof::combined(
                     validity::Validity::below(node::NodeId::new(0, 0)),
-                    cut::CombinedProof::new(
+                    cut_proof::CombinedProof::new(
                         vec![(
-                            cut::RowPremise::problem(
+                            cut_proof::RowPremise::problem(
                                 constraint::Id::new(0),
                                 domain::Side::Upper,
                                 1,
@@ -1489,7 +1490,7 @@ mod tests {
                         )],
                         Vec::new(),
                         1,
-                        cut::RoundMode::Exact,
+                        cut_proof::RoundMode::Exact,
                     ),
                 );
                 let col = column::Id::new(u32::try_from(i).expect("col"));

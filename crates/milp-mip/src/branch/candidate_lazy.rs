@@ -12,7 +12,8 @@ use milp_core::space::{self, lazy, validity};
 use milp_core::{clock, domain, row_origin};
 
 use crate::branch::{self, state};
-use crate::cuts::{cut, pool};
+use crate::cuts::pool;
+use crate::kernel::{cut, cut_proof};
 use crate::lp_bridge::session;
 use crate::presolve::postsolve;
 
@@ -403,9 +404,9 @@ fn build_single_upper_cut(
     upper: i64,
     validity: validity::Validity,
 ) -> Option<cut::Cut> {
-    let proof = cut::CutProof::combined(
+    let proof = cut_proof::CutProof::combined(
         validity,
-        cut::CombinedProof::new(Vec::new(), Vec::new(), 1, cut::RoundMode::Exact),
+        cut_proof::CombinedProof::new(Vec::new(), Vec::new(), 1, cut_proof::RoundMode::Exact),
     );
 
     cut::Cut::new(cut::SeparatorSlot::Cglp, terms.to_vec(), upper, proof)

@@ -15,8 +15,8 @@ use milp_core::domain;
 use milp_core::problem::column;
 use milp_core::space::validity;
 
-use crate::cuts::{cut, exact, separate};
-use crate::kernel::structure;
+use crate::cuts::{exact, separate};
+use crate::kernel::{cut, cut_proof as cp, structure};
 
 const INTERIOR_TOL: f64 = 1e-6;
 const MIN_MAX_ABS: i128 = 3;
@@ -99,8 +99,8 @@ impl PureIntVar {
 struct PureRow {
     integers: Vec<PureIntVar>,
     upper: i128,
-    row_premises: Vec<(cut::RowPremise, i128)>,
-    bound_premises: Vec<(cut::ColumnPremise, i128)>,
+    row_premises: Vec<(cp::RowPremise, i128)>,
+    bound_premises: Vec<(cp::ColumnPremise, i128)>,
     validity: validity::Validity,
 }
 
@@ -200,14 +200,14 @@ impl PureRow {
                         let c = coeff.checked_mul(i128::from(lo))?;
                         upper = upper.checked_sub(c)?;
                         bound_premises
-                            .push((cut::ColumnPremise::new(col, domain::Side::Lower, lo), coeff));
+                            .push((cp::ColumnPremise::new(col, domain::Side::Lower, lo), coeff));
                     } else if coeff < 0
                         && let Some(hi) = sides.exact_upper()
                     {
                         let c = coeff.checked_mul(i128::from(hi))?;
                         upper = upper.checked_sub(c)?;
                         bound_premises.push((
-                            cut::ColumnPremise::new(col, domain::Side::Upper, hi),
+                            cp::ColumnPremise::new(col, domain::Side::Upper, hi),
                             coeff.abs(),
                         ));
                     } else {
@@ -358,13 +358,13 @@ impl PureRow {
         }
 
         let deriv = exact::Derivation::new(restored_terms, final_upper)?;
-        let proof = cut::CutProof::combined(
+        let proof = cp::CutProof::combined(
             self.validity,
-            cut::CombinedProof::new(
+            cp::CombinedProof::new(
                 self.row_premises.clone(),
                 col_premises,
                 divisor,
-                cut::RoundMode::IntegerRounded,
+                cp::RoundMode::IntegerRounded,
             ),
         );
 
@@ -384,7 +384,7 @@ impl PureRow {
 
 type ResolvedVub<'a> = (
     &'a structure::VubEntry,
-    Vec<(cut::RowPremise, i128)>,
+    Vec<(cp::RowPremise, i128)>,
     validity::Validity,
 );
 
@@ -890,7 +890,8 @@ mod tests {
     use milp_core::problem::{builder, constraint, objective};
     use milp_core::space::{node as space_node, validity};
 
-    use crate::cuts::{cut, exact, separate, strong_cg};
+    use crate::cuts::{exact, separate, strong_cg};
+    use crate::kernel::cut_proof as cp;
     use crate::kernel::structure;
 
     #[test]
@@ -1052,7 +1053,7 @@ mod tests {
             .into_iter()
             .filter(|b| {
                 b.rows.iter().any(|(p, _)| {
-                    matches!(p, cut::RowPremise::Problem { constraint: cid, .. } if *cid == r1)
+                    matches!(p, cp::RowPremise::Problem { constraint: cid, .. } if *cid == r1)
                 })
             })
             .collect();
@@ -1063,7 +1064,7 @@ mod tests {
             let comb = c.proof().as_combined().expect("combined proof");
             assert!(
                 comb.rows.iter().any(|(p, _)| {
-                    matches!(p, cut::RowPremise::Problem { constraint: cid, .. } if *cid == r0)
+                    matches!(p, cp::RowPremise::Problem { constraint: cid, .. } if *cid == r0)
                 }),
                 "StrongCG must attach VUB row r0: {:?}",
                 comb.rows
