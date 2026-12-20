@@ -19,7 +19,13 @@ STRUCT_FIELD_CEILING = 12
 SUBSYSTEM_LOC_THRESHOLD = 500
 
 UNPUBLISHED_CRATES = {"milp-cli", "milp-bench", "milp-testkit"}
-LIVE_TRAIT_DISPATCH_CHECKS = ("ExactLpRelaxation",)
+LIVE_TRAIT_DISPATCH_CHECKS = (
+    "ExactLpRelaxation",
+    "PresolveRule",
+    "CutSeparator",
+    "CutSink",
+    "PrimalHeuristic",
+)
 MILP_LP_FORBIDDEN_NORMAL_DEPS = {
     "milp-format",
     "milp-model",
