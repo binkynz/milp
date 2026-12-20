@@ -1,6 +1,6 @@
 ---
 name: release
-description: Cut a lockstep versioned release across the Option A-Full 13 published crates in dependency order with user-facing CHANGELOG.md validation.
+description: Cut a lockstep versioned release across the 13 published crates in dependency order with user-facing CHANGELOG.md validation.
 ---
 
 # Releasing `milp`
@@ -8,7 +8,7 @@ description: Cut a lockstep versioned release across the Option A-Full 13 publis
 All published crates share one workspace version with exact `=` internal pins and publish in
 strict topological order via tag-gated GitHub Actions Trusted Publishing (OIDC).
 
-## Option A-Full Publish Order (13 Crates)
+## Publish Order (13 Crates)
 
 1. `milp-exact`
 2. `milp-core`
@@ -24,10 +24,10 @@ strict topological order via tag-gated GitHub Actions Trusted Publishing (OIDC).
 12. `milp-search`
 13. `milp`
 
-*(During the transition tracked in `docs/arch-v2-plan.md`, publish only the crates present in
+*(While transitioning to the full 13-crate layout, publish only the crates present in
 `Cargo.toml` and `.github/workflows/release.yml` in the same dependency order.)*
 
-`milp-testkit`, `milp-cli`, `milp-bench` (`bench/`), and `milp-microbench` (`microbench/`) have
+`milp-testkit`, `milp-cli`, and `milp-bench` (`bench/`) have
 `publish = false` and are never published. No leaf crate may `dev-depend` on a sibling or higher
 crate.
 

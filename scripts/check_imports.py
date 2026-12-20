@@ -363,11 +363,11 @@ def check_import_groups(
     return issues
 
 
-def active_workspace_paths() -> tuple[list[pathlib.Path], bool, bool]:
-    """Return `(crate_dirs, include_microbench, include_fuzz)` from `Cargo.toml`."""
+def active_workspace_paths() -> tuple[list[pathlib.Path], bool]:
+    """Return `(crate_dirs, include_fuzz)` from `Cargo.toml`."""
     manifest = tomllib.loads((WORKSPACE_ROOT / "Cargo.toml").read_text())
     ws = manifest.get("workspace", {})
-    members = ws.get("members", ["crates/*", "microbench"])
+    members = ws.get("members", ["crates/*"])
     excludes = ws.get("exclude", ["fuzz"])
 
     excluded: set[pathlib.Path] = set()
@@ -388,15 +388,14 @@ def active_workspace_paths() -> tuple[list[pathlib.Path], bool, bool]:
         for p in included
         if (p.parent == crates_root or p == bench_dir) and (p / "Cargo.toml").is_file()
     )
-    include_microbench = (WORKSPACE_ROOT / "microbench").resolve() in included
     fuzz_resolved = (WORKSPACE_ROOT / "fuzz").resolve()
     include_fuzz = fuzz_resolved in included and fuzz_resolved not in excluded
-    return crate_dirs, include_microbench, include_fuzz
+    return crate_dirs, include_fuzz
 
 
 def main() -> int:
     files_to_check: list[tuple[str, list[str], pathlib.Path]] = []
-    crate_dirs, include_microbench, include_fuzz = active_workspace_paths()
+    crate_dirs, include_fuzz = active_workspace_paths()
     for crate_dir in crate_dirs:
         src_dir = crate_dir / "src"
         if src_dir.is_dir():
@@ -408,11 +407,6 @@ def main() -> int:
                 for rs_file in sorted(kdir.rglob("*.rs")):
                     tkey, mod_path = test_target_for_file(crate_dir, rs_file)
                     files_to_check.append((tkey, mod_path, rs_file))
-
-    microbench_dir = WORKSPACE_ROOT / "microbench"
-    if include_microbench and microbench_dir.is_dir():
-        for rs_file in sorted(microbench_dir.glob("*.rs")):
-            files_to_check.append((f"milp-microbench::{rs_file.stem}", [], rs_file))
 
     fuzz_targets_dir = WORKSPACE_ROOT / "fuzz" / "fuzz_targets"
     if include_fuzz and fuzz_targets_dir.is_dir():

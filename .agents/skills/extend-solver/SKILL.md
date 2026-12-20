@@ -1,12 +1,12 @@
 ---
 name: extend-solver
-description: Add a presolve rule, cut separator, primal heuristic, branch rule, search hook, or option cleanly using arch/v2 traits, EnumTable, AblationOverrides, and contract_suite!.
+description: Add a presolve rule, cut separator, primal heuristic, branch rule, search hook, or option cleanly using the solver traits, EnumTable, AblationOverrides, and contract_suite!.
 ---
 
-# Extending the `milp` Solver (`arch/v2`)
+# Extending the `milp` Solver
 
 Use the live trait boundaries rather than adding ad-hoc hooks, shadow constants, or Layer-1 knobs.
-Check `ARCHITECTURE.md` for crate ownership and `docs/arch-v2-plan.md` for current stage status.
+Check `ARCHITECTURE.md` for crate ownership.
 
 ## 1. Choose the Right Layer & Trait
 

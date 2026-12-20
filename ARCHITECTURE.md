@@ -1,17 +1,16 @@
-# Architecture (`arch/v2`)
+# Architecture
 
-This document specifies the target `arch/v2` architecture for `milp`: an exact-certified,
+This document specifies the target architecture for `milp`: an exact-certified,
 prefix-deterministic mixed-integer linear programming workspace written in safe Rust.
 
 > **Transition status:** The repository is transitioning from its legacy 7-crate layout
 > (`milp-exact`, `milp-core`, `milp-simplex`, `milp-format`, `milp-mip`, `milp`, `milp-cli`) to
-> the Option A-Full 13-crate DAG below across Stages 1–5. Track live progress, commit SHAs, and
-> remaining debt in [docs/arch-v2-plan.md](docs/arch-v2-plan.md).
+> the 13-crate workspace DAG below.
 
 Algorithmic details and derivations live in each module's `//!` rustdoc. `docs/` is reserved for
-architecture decision records (ADRs) and active multi-session plans.
+architecture decision records (ADRs).
 
-## Target Crate DAG (Option A-Full)
+## Target Crate DAG
 
 ```text
 Published crates (13, lockstep version, exact `=` internal pins):
@@ -39,7 +38,6 @@ Unpublished workspace packages (`publish = false`):
   milp-testkit  Dev-only exact oracle, generator, `test_model!`, `contract_suite!`
   milp-cli      Thin `milp` binary (`solve`, `check`, `verify`)
   bench         `milp-bench` runner, manifests, panels, JSON ablation, diff gates
-  microbench    Criterion microbenchmarks across exact math, LP, presolve, cuts, heur
   fuzz          Excluded workspace; 8 `libFuzzer` targets sharing `milp-testkit`
 ```
 
@@ -110,7 +108,7 @@ Consolidating from ten ad-hoc model copies down to four layers eliminates repeat
 staleness bugs:
 
 1. **`Problem` (`milp-core`)**: Immutable user/MPS IR preserving `Linear`, `Indicator`, and
-   `Cardinality` constraints end-to-end. `LabelledProblem::into_parts()` and lazy `RawModel` avoid
+   `Cardinality` constraints end-to-end. `metadata::Labelled::into_parts()` and lazy `RawModel` avoid
    redundant allocations.
 2. **`WorkingModel` (`milp-presolve`)**: Mutable representation living strictly during presolve;
    emits `(Arc<CompiledModel>, PostsolveLog)` directly when presolve finishes.
@@ -240,8 +238,8 @@ All five specs under `specs/` are model-checked with TLC via `./scripts/tla.sh`:
   `--document-private-items`, single `--all-features` doctest pass, feature-matrix `cargo check`,
   `profile.ci` nextest, packaging, `cargo deny`), `./scripts/tla.sh`, nightly `PROPTEST_CASES=10000`
   sweeps, 8 `libFuzzer` targets (`mps_parse`, `lp_exact`, `milp_exact`, `cut_validity`,
-  `vipr_verify`, `presolve_replay`, `parallel_determinism`, `anytime_contract`), Criterion
-  `microbench/`, and `milp-bench` paired gates (`netlib` 109, `miplib` 185, `multilevel` 22).
+  `vipr_verify`, `presolve_replay`, `parallel_determinism`, `anytime_contract`), and
+  `milp-bench` paired gates (`netlib` 109, `miplib` 185, `multilevel` 22).
 
 ## References
 

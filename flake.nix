@@ -135,7 +135,7 @@
             ! cargo tree \
               -p milp-exact -p milp-core -p milp-simplex -p milp-format \
               -p milp-mip -p milp \
-              -e normal --locked | grep -Eq '\b(milp-testkit|milp-cli|milp-bench|milp-microbench)\b'
+              -e normal --locked | grep -Eq '\b(milp-testkit|milp-cli|milp-bench)\b'
           '';
         });
       });

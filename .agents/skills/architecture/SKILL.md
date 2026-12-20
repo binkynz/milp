@@ -1,9 +1,9 @@
 ---
 name: architecture
-description: Audit solver designs and diffs for algorithmic generality, arch/v2 structural invariants, Rust micro-architecture discipline, and check_arch.py ratchets.
+description: Audit solver designs and diffs for algorithmic generality, structural invariants, Rust micro-architecture discipline, and check_arch.py ratchets.
 ---
 
-# Architecture & Diff Veto (`arch/v2`)
+# Architecture & Diff Veto
 
 Apply this checklist before designing a change or approving a non-trivial diff in `milp`.
 
@@ -23,7 +23,7 @@ lint suppression in `git diff`, and classify it strictly:
 1. **Fix the root representation:** Preserve native `Indicator`, `Cardinality`, clique, and bound
    metadata end-to-end across the 4 data layers (`Problem`, `WorkingModel`, `CompiledModel` +
    `StructuralIndex`, `RowActivityStore`) rather than pattern-matching stripped rows downstream.
-2. **Respect the Option A-Full DAG:** Keep `milp-lp` pure linear, zero edges between the 5 leaf
+2. **Respect the 13-crate workspace DAG:** Keep `milp-lp` pure linear, zero edges between the 5 leaf
    crates (`milp-presolve`, `milp-cuts`, `milp-sym`, `milp-heur`, `milp-cert`), and no `flate2` in
    `milp-format/vipr`. Check `ARCHITECTURE.md` before adding any crate dependency.
 3. **Prefer sharp, safe idioms:**
@@ -40,7 +40,7 @@ lint suppression in `git diff`, and classify it strictly:
 ## 3. `scripts/check_arch.py` Ratchet Rules
 
 Run `python3 scripts/check_arch.py` on every change; `scripts/arch-ratchet.toml` may only decrease:
-- Acyclic Option A-Full DAG verified from `cargo metadata`.
+- Acyclic 13-crate workspace DAG verified from `cargo metadata`.
 - New prod files `<= 700` LOC; new prod structs `<= 12` fields.
 - Zero new `#[cfg(test)]` items outside test modules; zero bypassed core traits.
 - Zero new shadow tuning `const`s outside `EngineProfile` / ROI accountants.

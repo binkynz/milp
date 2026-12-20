@@ -1,7 +1,7 @@
 # AGENTS.md
 
-Concise contributor map for `milp`. Read [ARCHITECTURE.md](ARCHITECTURE.md) for the `arch/v2`
-target design and [docs/arch-v2-plan.md](docs/arch-v2-plan.md) for active stage progress.
+Concise contributor map for `milp`. Read [ARCHITECTURE.md](ARCHITECTURE.md) for the target
+architecture.
 
 ## Quick Commands
 
@@ -19,7 +19,7 @@ python3 scripts/check_arch.py      # Enforce DAG, LOC/field ratchets, trait & sk
 
 - **Always:** Run `python3 scripts/check_arch.py` and the narrowest crate tests; promote shrunk
   property counterexamples into named regression tests; keep `CHANGELOG.md` strictly user-visible.
-- **Ask first:** Adding external dependencies, changing the Option A-Full crate DAG, adding Layer-1
+- **Ask first:** Adding external dependencies, changing the 13-crate workspace DAG, adding Layer-1
   `milp::Options` fields, or editing `specs/*.tla`.
 - **Never:** Name external solvers/vendors/AI tools or local paths; commit `.mps`/`.mps.gz` or
   opaque `proptest-regressions/`; add `#[cfg(test)]` hooks/fields in production structs; swallow
@@ -34,6 +34,9 @@ python3 scripts/check_arch.py      # Enforce DAG, LOC/field ratchets, trait & sk
    canonical index; algorithmic code reads `ClockView` only; `f64` steers, exact math certifies.
 4. **File & seam hygiene:** Target `<= 700` prod LOC/file and `<= 12` fields/struct (ratcheted by
    `check_arch.py`), zero `#[cfg(test)]` prod hooks, and zero committed `proptest-regressions/`.
+   Prefer natural nested submodules (`foo/tests.rs` over flat `foo_tests.rs`), `pub(super)` over
+   verbose `pub(in crate::parent)` for direct child modules, and avoid backward-compat
+   `pub use super::...` re-export shims.
 
 ## Preferred Idioms (GOOD vs BAD)
 
@@ -63,7 +66,7 @@ Local crate invariants live in [crates/milp-simplex/AGENTS.md](crates/milp-simpl
 | Skill | Path | When to use |
 |---|---|---|
 | `architecture` | `.agents/skills/architecture/SKILL.md` | Generality veto, Rust structural rules, and `check_arch.py` ratchets |
-| `extend-solver` | `.agents/skills/extend-solver/SKILL.md` | Adding rules, cuts, heuristics, branch rules, or hooks via v2 traits |
+| `extend-solver` | `.agents/skills/extend-solver/SKILL.md` | Adding rules, cuts, heuristics, branch rules, or hooks via the solver traits |
 | `verify` | `.agents/skills/verify/SKILL.md` | 4-tier verification loop, `PROPTEST_CASES`, `libFuzzer`, and TLA+ |
 | `bench` | `.agents/skills/bench/SKILL.md` | Running Netlib, MIPLIB panels, canary, JSON ablation, and `--gate-dev` |
 | `triage` | `.agents/skills/triage/SKILL.md` | Ablate-first diagnosis, multi-seed checks, `--phases-out`, and `perf` |

@@ -149,7 +149,7 @@ test "$(cargo tree -p milp-exact -e normal --locked | wc -l)" -eq 1
 ! cargo tree -p milp-cli -e normal --depth 1 --locked | grep -Eq '\bmilp-simplex\b'
 ! cargo tree \
   -p milp-exact -p milp-core -p milp-simplex -p milp-format -p milp-mip -p milp \
-  -e normal --locked | grep -Eq '\b(milp-testkit|milp-cli|milp-bench|milp-microbench)\b'
+  -e normal --locked | grep -Eq '\b(milp-testkit|milp-cli|milp-bench)\b'
 
 step "Published crate tarball hygiene"
 for crate in "${PUBLISHED_CRATES[@]}"; do

@@ -1,8 +1,8 @@
 # `milp` `arch/v2` Master Blueprint & Resumption Plan
 
-> **Location:** Persisted outside the repository while an active session runs on `main`.
-> **Status:** Design locked, ready to execute once the active session on `main` finishes.
-> **Clean-room status:** Strictly clean-room prose; safe to move verbatim into `docs/arch-v2-plan.md` as Commit 0 on branch `arch/v2`.
+> **Temporary plan file:** Tracks the active branch refactor and will be removed before merge to `main`.
+> **Status:** Stage 0 complete; ready to execute Stages 1–5.
+> **Clean-room status:** Strictly clean-room prose.
 
 ---
 
@@ -10,12 +10,12 @@
 
 ### Target Branch & Execution Model
 - **Branch:** `arch/v2`, cut from `main` after the active long-running session finishes (pause unrelated tuning on `main` while `arch/v2` is in flight).
-- **Commit 0 on `arch/v2`:** Move this file into `docs/arch-v2-plan.md`, update checkboxes and commit SHAs after each stage/commit, and archive or delete it in Stage 5 before rebasing/fast-forwarding `arch/v2` onto `main`.
+- **Commit 0 on `arch/v2`:** Move this file into `docs/refactor-plan.md`, update checkboxes and commit SHAs after each stage/commit, and archive or delete it in Stage 5 before rebasing/fast-forwarding `arch/v2` onto `main`.
 - **Resumption protocol for any new session:**
-  1. Read `docs/arch-v2-plan.md` (this file) to find the next unchecked item in Section 7.
+  1. Read `docs/refactor-plan.md` (this file) to find the next unchecked item in Section 7.
   2. Read root `AGENTS.md` and `ARCHITECTURE.md` (once rewritten in Stage 0) and any relevant nested crate `AGENTS.md`.
   3. Run `python3 scripts/check_arch.py` and the narrowest tier test for the crate you are touching before and after changes.
-  4. Update the Stage checklist in `docs/arch-v2-plan.md` with the commit SHA and gate results before ending the session.
+  4. Update the Stage checklist in `docs/refactor-plan.md` with the commit SHA and gate results before ending the session.
 
 ### Locked-In Strategic Decisions
 1. **Option A-Full Crate Topology (13 published crates + dev-only `milp-testkit`):**
@@ -98,7 +98,6 @@ Unpublished workspace packages (`publish = false`):
                  shared by `fuzz/` and all crate tests — replaces 2,750-LOC duplication)
   milp-cli      (`milp` binary: `solve`, `check`, `verify`)
   bench         (`milp-bench` runner, manifests, panels, JSON `AblationOverrides`, diff gates)
-  microbench    (Criterion kernels across exact, simplex, presolve, propagation, cuts, heur, format)
   fuzz          (excluded workspace; 8 `libFuzzer` targets sharing `milp-testkit`)
 ```
 
@@ -238,7 +237,7 @@ Treat root `AGENTS.md` as a **concise index map, not an encyclopedia**:
   - *Ask First:* adding external deps, changing Option A crate DAG, adding Layer-1 `milp::Options` fields, editing TLA+ specs.
   - *Never:* violate clean-room rules, commit opaque `proptest-regressions/` or `.mps`/`.mps.gz`, add `#[cfg(test)]` fields in prod structs, use silent error swallowing (`let _ =` / `.ok()` / `unwrap_or_default()`) on invariants, read wall-clock/remaining budget in algorithms.
 - **3–4 Short GOOD/BAD Rust Snippets:** (a) loud `Err(InvariantError)` vs silent `.ok()`/`unwrap_or_default()`, (b) `TrailScope` lexical probe vs manual `pop_to`, (c) `EnumTable` + `AblationOverrides` registration vs ad-hoc `Switch`, (d) `test_model!` + `contract_suite!` vs 30-line `Builder::new()`.
-- **Pointers:** `ARCHITECTURE.md` (single authoritative blueprint), `docs/arch-v2-plan.md` (while on `arch/v2`), and the 6 skills table.
+- **Pointers:** `ARCHITECTURE.md` (single authoritative blueprint), `docs/refactor-plan.md` (temporary; removed before merge), and the 6 skills table.
 
 ### 5.2 Optional Nested Crate `AGENTS.md` Files (15–25 Lines Each)
 Place nested `AGENTS.md` **only** where non-obvious local invariants apply:
@@ -334,7 +333,7 @@ Run `scripts/check_arch.py` inside `ci.sh --fast` (< 1s) with **self-remediating
 ## 7. Sequenced Stage 0 → Stage 5 Execution Checklist (`arch/v2`)
 
 ### Stage 0 — Foundation, Agent Harness, `milp-testkit` & Quick Fixes *(Zero Solver Risk)*
-- [x] Cut branch `arch/v2` from `main` (after active session finishes); move this file to `docs/arch-v2-plan.md` as Commit 0.
+- [x] Cut branch `arch/v2` from `main` (after active session finishes); move this file to `docs/refactor-plan.md` as Commit 0.
 - [x] Write clean-room `ARCHITECTURE.md` (Option A-Full DAG, 4 data layers, 5 traits, 3-layer config, Rust idioms, TLA+ invariants, 4-tier testing pyramid, academic citations).
 - [x] Rewrite root `AGENTS.md` (~60–80 lines, progressive disclosure) + nested `AGENTS.md` for `milp-simplex`, `bench` (`milp-cert/AGENTS.md` deferred to Stage 2 when `milp-cert` is extracted).
 - [x] Consolidate `.agents/skills/` from 9 → 6 (`architecture`, `extend-solver`, `verify`, `bench`, `triage`, `release`).
@@ -348,18 +347,20 @@ Run `scripts/check_arch.py` inside `ci.sh --fast` (< 1s) with **self-remediating
 - [x] **Gate 0:** `./scripts/ci.sh`, `python3 scripts/check_arch.py`, `./scripts/tla.sh` (Stage 0 verified and approved in 3 commits on `arch/v2`).
 
 ### Stage 1 — `milp-lp`, Lower-Crate P0 Fixes & 3-Layer `milp::options` *(Parity Gate: Netlib 109)*
-- [ ] **P0-11 & P0-12 (`milp-exact`, `milp-core`):** Thread `cancel: Option<&AtomicBool>` into `dixon::solve_*` + `modular::Factor::build`; add `solve_pair_i64_scaled_with`; fix `Rational::lcm` sign bug, `Rational::scaled` panic, `Dyadic::scaled_to`, `check.rs:489-493` panic fallback, global LCM blowup in `check.rs:354-374`, and `scale/equilibrate.rs` quadratic scans / un-cancellable `scale/exact.rs` loops.
-- [ ] Consolidate shared primitives into `milp-core` (GCD/LCM, `floor_div`/`ceil_div`, FNV-1a, `SplitMix64`, `HierBitmap`/`BitQueue`, single timeout watchdog) — delete duplicate copies across crates.
-- [ ] **P0-10 (`milp-format`):** Split `mps`+`flate2` vs `vipr` features; add bounded `Vec::with_capacity` + strict rational grammar + mid-file `%` comments in `vipr/checker.rs`; cap `GzDecoder` in MPS & SOL readers; add `load_parsed(&Mps)` / relaxation / negation helpers (killing triple-parse in `bench` & `milp-cli`); fix `mps/lexer.rs` `NameMap` & `sol.rs` unquoted JSON numbers.
-- [ ] **`milp-simplex` cleanup:** Decompose `Primal` (27 flat fields) and `Sifting` (14 fields) into borrow-cadence sub-structs; fix `factor/route.rs` `#[cfg(test)]` scaffolding; split inline tests out of giant files (`sparse/scattered.rs`, `state/crash.rs`, `scale.rs`, `bound/vertex.rs`).
-- [ ] **Create `milp-lp`:** Unify ALL 3 LP stacks (`milp/src/lp/*`, `search/pure_lp.rs` + `search/recession.rs`, and pure-LP core of `lp_bridge`) behind `ExactLpRelaxation` + encapsulated runtime-enum `LpSession` + single threaded `DetClock` + estimated basis `kappa` conditioning. Eliminate `LpSolver::tighten()` full-model clones and 4 duplicate row scalers.
-- [ ] **Facade & `bench` fixes (P0-13 + option bugs):** Redesign `milp::options` to Layer-1 ADT (`emphasis`, composable `limits`, unified `execution`, `certification: Option<Certification>`, `level_overrides` with `Option<UnsettledPolicy>`); honor `Presolve::Off` on pure LP; delete `LoadedMps::trivial_infeasible` 4-model hack; skip `WatchdogGuard` thread when `time_limit.is_none()` and `<= 1` cancel token; add `LabelledProblem::into_parts()` & lazy `RawModel`; gate `BigRational` consistently under `num-rational-interop`; fix `bench/src/netlib.rs:61` dead `--scale` flag and `bench/src/checker/{mps,mod}.rs` (`OBJNAME`, `infinity()`, multi-level); unify duplicate exact checkers & VIPR verifiers.
+- [x] **Cleanup (Stage 1A):** Drop `microbench/` and `criterion`, scrub internal planning jargon from permanent files, add jargon guard to `scripts/check_clean_room.py`, rename this file to `docs/refactor-plan.md`.
+- [x] **P0-11 & P0-12 (`milp-exact`, `milp-core`):** Thread `cancel: Option<&AtomicBool>` into `dixon::solve_*` + `modular::Factor::build`; add `solve_pair_i64_scaled_with`; fix `Rational::lcm` sign bug, `Rational::scaled` panic, `Dyadic::scaled_to`, `check.rs:489-493` panic fallback, global LCM blowup in `check.rs:354-374`, and `scale/equilibrate.rs` quadratic scans / un-cancellable `scale/exact.rs` loops. *(Note: `solve_rational_equations_scaled` has no current callers and has no `_with` abort variant yet.)*
+- [x] Consolidate shared primitives into `milp-core` (`index::Vec::get_checked`, `util::{floor_div_i128, ceil_div_i128, f64_to_u64_clamped, f64_to_i64_clamped, fnv1a_64, TimeoutWatchdog}`, GCD/LCM reuse in `milp-core` & `milp-simplex`). *(Remaining duplicate call sites across `milp-mip` migrate in Stages 2–3.)*
+- [x] **P0-10 (`milp-format`):** Split `mps`+`flate2` vs `vipr` features; add bounded `Vec::with_capacity` + strict rational grammar + mid-file `%` comments in `vipr/checker.rs`; cap `GzDecoder` in MPS & SOL readers; add `LabelledProblem::into_parts()` and verify `relax_integrality`/`negate_objective`; fix `mps/reader.rs` fallback dedup & `sol.rs` unquoted JSON numbers. *(Killing triple-parse in `bench`/`milp-cli` finishes in Stage 1B alongside `milp-lp`.)*
+- [x] **`milp-simplex` cleanup:** Decompose `Primal` (27 flat fields) and `Sifting` (14 fields) into borrow-cadence sub-structs; fix `factor/route.rs` `#[cfg(test)]` scaffolding; extract inline tests into nested `*/tests.rs` (`scale/tests.rs`, `state/crash/tests.rs`, `sparse/scattered/tests.rs`, `bound/vertex/tests.rs`); simplify `pub(in crate::...)` to `pub(super)` in new submodules; tighten invariant-masking `unwrap_or_default()`.
+- [x] **`bench` P0-13 & phase header fix:** Remove dead `let _ = scale_mode;` (`bench/src/netlib.rs:61`), honor `OBJNAME`/`infinity()` in `bench/src/checker/mps.rs`, check all objective levels and reject OOB indicators in `bench/src/checker.rs`, rename duplicate `node_lp_raw` header column to `relax_lp_raw`, and regenerate `bench/baselines/canary{,-phases}.tsv`. *(Full `--scale none` LP wiring completes in Stage 1B with `milp-lp`.)*
+- [ ] **Create `milp-lp` (Stage 1B):** Unify ALL 3 LP stacks (`milp/src/lp/*`, `search/pure_lp.rs` + `search/recession.rs`, and pure-LP core of `lp_bridge`) behind `ExactLpRelaxation` + encapsulated runtime-enum `LpSession` + single threaded `DetClock` + estimated basis `kappa` conditioning. Eliminate `LpSolver::tighten()` full-model clones and 4 duplicate row scalers.
+- [ ] **Facade fixes (Stage 1B):** Redesign `milp::options` to Layer-1 ADT (`emphasis`, composable `limits`, unified `execution`, `certification: Option<Certification>`, `level_overrides` with `Option<UnsettledPolicy>`); honor `Presolve::Off` on pure LP; delete `LoadedMps::trivial_infeasible` 4-model hack; skip `WatchdogGuard` thread when `time_limit.is_none()` and `<= 1` cancel token; lazy `RawModel`; gate `BigRational` consistently under `num-rational-interop`; kill triple-parse in `bench`/`milp-cli`; unify duplicate exact checkers & VIPR verifiers.
 - [ ] **Gate 1:** Full `./scripts/ci.sh` + Netlib 109 exact parity + `canary` parity + `milp-cli` snapshot & `compile_fail` refresh.
 
 ### Stage 2 — `milp-model` & Option A-Full Crate Split *(Zero Algorithmic Changes)*
 - [ ] Resolve the 4 Option A-Full prerequisites inside `milp-mip` before moving files: lower `Cut`+`CutProof`/`RowPremise`/`ColumnPremise`, `PseudocostView`, `SearchRegime`, `CertificationPolicy`, `EngineProfile` into `kernel`/`model`; sever `kernel <-> search` and `branch <-> heur` cycles; evict VIPR cut/sym unit tests and `lp_bridge` presolve unit tests to integration locations.
 - [ ] Create `milp-model`: `CompiledModel`, `StructuralIndex`, boundary-branded `Col<Orig>`/`Col<Working>`/`Col<SubMip>` over `milp_core::index::Vec`, lexical infallible `TrailScope`, unified `RowActivityStore` (runtime filter enum, replacing `heur::row_eval::IncrementalRows` + `WalkRows`), `Propagation`, `ConflictStore`, `SolutionPool`, barrier-folded deterministic `MemoryLedger` (live `TreeMemoryLimit` & `ProofMemoryLimit`).
-- [ ] Extract the 5 parallel leaf crates (`milp-presolve`, `milp-cuts`, `milp-sym`, `milp-heur`, `milp-cert`) and `milp-search` (with dedicated `lex/` module); remove `milp-mip` from workspace; remove old crate ban from `scripts/ci.sh`, `.github/workflows/ci.yml`, `flake.nix`, `deny.toml`; update `fuzz/Cargo.toml`, `microbench/Cargo.toml`, and `.github/workflows/release.yml` (13-crate sequential publish order).
+- [ ] Extract the 5 parallel leaf crates (`milp-presolve`, `milp-cuts`, `milp-sym`, `milp-heur`, `milp-cert`) and `milp-search` (with dedicated `lex/` module); remove `milp-mip` from workspace; remove old crate ban from `scripts/ci.sh`, `.github/workflows/ci.yml`, `flake.nix`, `deny.toml`; update `fuzz/Cargo.toml` and `.github/workflows/release.yml` (13-crate sequential publish order).
 - [ ] **Gate 2:** Full `./scripts/ci.sh` + `python3 scripts/check_arch.py` (acyclic 13-crate DAG green) + `./scripts/tla.sh` + `canary` & Netlib exact/work parity.
 
 ### Stage 3 — Real Trait Registries, Unified ROI Managers, `contract_suite!` & P0 Leaf Fixes *(One Commit Per Manager)*
@@ -378,9 +379,8 @@ Run `scripts/check_arch.py` inside `ci.sh --fast` (< 1s) with **self-remediating
 - [ ] Consolidate `CertificationPolicy` (replacing 45+ scattered `is_vipr` checks).
 - [ ] **Gate 4:** `./scripts/ci.sh` + `./scripts/tla.sh` + determinism/prefix tests + VIPR certification suite + paired MIPLIB & `multilevel` sweep.
 
-### Stage 5 — Monolith Decomposition, `microbench/`, Final Ratchets & Merge
+### Stage 5 — Monolith Decomposition, Final Ratchets & Merge
 - [ ] Decompose remaining `> 700` prod LOC files (`walk_sat.rs`, `clique.rs`, `cover.rs`, `propagation.rs`, `root.rs`, `select.rs`, `worker.rs`, `node_tasks.rs`, `restart.rs`, `levels.rs`, `dixon.rs`, `session/tests.rs`) into cohesive 200–500 LOC modules.
-- [ ] Expand `microbench/` to cover presolve, propagation/conflict, `walk_sat`, branching, symmetry, and MPS parsing.
 - [ ] Tighten `scripts/arch-ratchet.toml` to final strict ceilings (`0` `#[cfg(test)]` prod fields, `0` cycles, `0` bypassed traits, `0` dead knobs, `<= 700` prod LOC/file, `<= 12` fields/struct).
 - [ ] Add multi-seed permutation-variance & ablation-soundness tests to nightly `stress.yml`.
-- [ ] **Final Gate 5:** Full `./scripts/ci.sh --with-tla`, full Netlib 109 + full MIPLIB 185 + `multilevel` 22 paired regression gates (`wrong = 0`, `error = 0`), remove temporary `docs/arch-v2-plan.md` (or move key ADRs to `docs/adr/`), rebase/fast-forward `arch/v2` onto `main`.
+- [ ] **Final Gate 5:** Full `./scripts/ci.sh --with-tla`, full Netlib 109 + full MIPLIB 185 + `multilevel` 22 paired regression gates (`wrong = 0`, `error = 0`), remove temporary `docs/refactor-plan.md` (or move key ADRs to `docs/adr/`), rebase/fast-forward `arch/v2` onto `main`.

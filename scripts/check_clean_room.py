@@ -14,11 +14,18 @@ WORKSPACE_ROOT = pathlib.Path(__file__).resolve().parents[1]
 TRACKED_PREFIXES = (
     "crates/",
     "bench/",
-    "microbench/",
     "specs/",
     "fuzz/",
     "scripts/",
     ".github/",
+    ".agents/",
+)
+
+SKIP_JARGON_PATHS = frozenset(
+    {
+        "docs/refactor-plan.md",
+        "scripts/check_clean_room.py",
+    }
 )
 
 
@@ -41,6 +48,13 @@ AI_LITERALS: tuple[tuple[str, str], ...] = (
     ("AI session URL", _j("cla", "ude.a", "i/")),
     ("AI vendor domain", _j("anth", "ropic.", "com")),
     ("AI vendor domain", _j("ope", "nai.", "com")),
+)
+
+JARGON_LITERALS: tuple[tuple[str, str], ...] = (
+    ("internal planning jargon", _j("Option ", "A-Full")),
+    ("internal planning jargon", _j("Option ", "A-Lite")),
+    ("internal planning jargon", _j("arch", "/v2")),
+    ("internal planning jargon", _j("arch", "-v2")),
 )
 
 SOLVER_NAMES: tuple[str, ...] = (
@@ -104,7 +118,9 @@ MILESTONE_CASEFOLD_RE = re.compile(
 )
 
 
-def scan_text(origin: str, text: str) -> list[tuple[str, int, str]]:
+def scan_text(
+    origin: str, text: str, *, check_jargon: bool = True
+) -> list[tuple[str, int, str]]:
     """Return `(origin, 1-based line, message)` violations found in `text`."""
     violations: list[tuple[str, int, str]] = []
     for line_no, line in enumerate(text.splitlines(), start=1):
@@ -117,6 +133,10 @@ def scan_text(origin: str, text: str) -> list[tuple[str, int, str]]:
         for label, needle in AI_LITERALS:
             if needle.lower() in lower:
                 violations.append((origin, line_no, f"{label} `{needle}`"))
+        if check_jargon:
+            for label, needle in JARGON_LITERALS:
+                if needle.lower() in lower:
+                    violations.append((origin, line_no, f"{label} `{needle}`"))
         for match in SOLVER_RE.finditer(line):
             violations.append(
                 (origin, line_no, f"external solver name `{match.group(0)}`")
@@ -171,7 +191,9 @@ def scan_tracked_files() -> tuple[int, list[tuple[str, int, str]]]:
             continue
         scanned += 1
         rel = str(path.relative_to(WORKSPACE_ROOT))
-        violations.extend(scan_text(rel, text))
+        violations.extend(
+            scan_text(rel, text, check_jargon=rel not in SKIP_JARGON_PATHS)
+        )
     return scanned, violations
 
 

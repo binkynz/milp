@@ -18,7 +18,7 @@ PROD_LINE_CEILING = 700
 STRUCT_FIELD_CEILING = 12
 SUBSYSTEM_LOC_THRESHOLD = 500
 
-UNPUBLISHED_CRATES = {"milp-cli", "milp-bench", "milp-microbench", "milp-testkit"}
+UNPUBLISHED_CRATES = {"milp-cli", "milp-bench", "milp-testkit"}
 
 STRUCT_DECL_RE = re.compile(
     r"(?:pub(?:\s*\([^)]*\))?\s+)?struct\s+([A-Za-z_][A-Za-z0-9_]*)\b"
