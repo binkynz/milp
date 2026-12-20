@@ -128,15 +128,14 @@
             ! cargo tree -p milp-core -e normal --locked | grep -Eq '\b(num-bigint|num-rational|milp-simplex|milp-format|milp-testkit)\b'
             ! cargo tree -p milp-simplex -e normal --locked | grep -Eq '\b(num-bigint|num-rational|milp-format|milp-testkit)\b'
             ! cargo tree -p milp-format -e normal --locked | grep -Eq '\b(milp-simplex|milp-mip|milp-testkit)\b'
-            ! cargo tree -p milp-mip -e normal --depth 1 --locked | grep -Eq '\bmilp-simplex\b'
+            ! cargo tree -p milp-mip -e normal --locked | grep -Eq '\bmilp-format\b'
             ! cargo tree -p milp -e normal --locked | grep -Eq '\b(milp-format|flate2|serde|clap|milp-testkit|rayon|tokio)\b'
             ! cargo tree -p milp-cli -e normal --locked | grep -Eq '\b(milp-testkit|proptest)\b'
             ! cargo tree -p milp-cli -e normal --depth 1 --locked | grep -Eq '\bmilp-simplex\b'
-            ! cargo tree --workspace --locked | grep -Eq '\b(milp-lp|milp-presolve|milp-cuts|milp-testkit|milp-search)\b'
             ! cargo tree \
               -p milp-exact -p milp-core -p milp-simplex -p milp-format \
               -p milp-mip -p milp \
-              -e normal --locked | grep -Eq '\b(milp-testkit|milp-cli|milp-bench)\b'
+              -e normal --locked | grep -Eq '\b(milp-testkit|milp-cli|milp-bench|milp-microbench)\b'
           '';
         });
       });

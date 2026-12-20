@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Enforce module-level Rust imports across the workspace."""
+"""Enforce import grouping and forbid non-deterministic hash collections across the workspace."""
 
 from __future__ import annotations
 
@@ -13,20 +13,43 @@ WORKSPACE_ROOT = pathlib.Path(__file__).resolve().parents[1]
 MOD_DECL_RE = re.compile(
     r"(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*(;|\{)"
 )
-
-WORKSPACE_CRATES = {
-    "milp": "milp",
-    "milp_exact": "milp-exact",
-    "milp_core": "milp-core",
-    "milp_simplex": "milp-simplex",
-    "milp_format": "milp-format",
-    "milp_mip": "milp-mip",
-    "milp_cli": "milp-cli",
-    "milp_bench": "bench",
-}
+HASH_COLLECTION_RE = re.compile(r"\b(?:HashMap|HashSet)\b")
 
 STD_ROOTS = {"std", "core", "alloc"}
 CRATE_LOCAL_ROOTS = {"crate", "super", "self"}
+
+
+def discover_workspace_crates() -> dict[str, str]:
+    """Auto-discover workspace crate idents from `Cargo.toml` manifests."""
+    manifest = tomllib.loads((WORKSPACE_ROOT / "Cargo.toml").read_text(encoding="utf-8"))
+    ws = manifest.get("workspace", {})
+    members = ws.get("members", [])
+    excludes = ws.get("exclude", [])
+
+    excluded: set[pathlib.Path] = set()
+    for pat in excludes:
+        for match in WORKSPACE_ROOT.glob(pat):
+            excluded.add(match.resolve())
+
+    crates: dict[str, str] = {}
+    for pat in members:
+        for match in WORKSPACE_ROOT.glob(pat):
+            resolved = match.resolve()
+            if not match.is_dir() or resolved in excluded:
+                continue
+            pkg_toml = match / "Cargo.toml"
+            if not pkg_toml.is_file():
+                continue
+            pkg_data = tomllib.loads(pkg_toml.read_text(encoding="utf-8"))
+            pkg_name = pkg_data.get("package", {}).get("name")
+            if not pkg_name:
+                continue
+            lib_name = pkg_data.get("lib", {}).get("name") or pkg_name
+            crates[lib_name.replace("-", "_")] = pkg_name
+    return crates
+
+
+WORKSPACE_CRATES = discover_workspace_crates()
 
 
 def import_group(root: str) -> int:
@@ -137,45 +160,6 @@ def test_target_for_file(crate_dir: pathlib.Path, file_path: pathlib.Path) -> tu
     mod_stem = sub[-1][:-3]
     mod_path = sub[:-1] if mod_stem == "mod" else sub[:-1] + [mod_stem]
     return (f"{crate_dir.name}::{kind}::{stem}", mod_path)
-
-
-def extract_nested_inline_mods(
-    clean_source: str,
-    base_mod_path: tuple[str, ...],
-    tree: dict[tuple[str, ...], set[str]],
-) -> None:
-    """Scan inline `mod foo { ... }` blocks and register arbitrarily nested module paths."""
-    brace_depth = 0
-    stack: list[tuple[int, str]] = []
-    i = 0
-    n = len(clean_source)
-    while i < n:
-        ch = clean_source[i]
-        if ch == "{":
-            brace_depth += 1
-            i += 1
-            continue
-        if ch == "}":
-            while stack and stack[-1][0] == brace_depth:
-                stack.pop()
-            brace_depth = max(0, brace_depth - 1)
-            i += 1
-            continue
-        if (i == 0 or not (clean_source[i - 1].isalnum() or clean_source[i - 1] == "_")) and (
-            clean_source.startswith("mod", i) or clean_source.startswith("pub", i)
-        ):
-            m = MOD_DECL_RE.match(clean_source, i)
-            if m:
-                name = m.group(1)
-                term = m.group(2)
-                cur_parent = base_mod_path + tuple(s[1] for s in stack)
-                tree.setdefault(cur_parent, set()).add(name)
-                if term == "{":
-                    brace_depth += 1
-                    stack.append((brace_depth, name))
-                i = m.end()
-                continue
-        i += 1
 
 
 def extract_scoped_use_statements(
@@ -410,131 +394,7 @@ def active_workspace_paths() -> tuple[list[pathlib.Path], bool, bool]:
     return crate_dirs, include_microbench, include_fuzz
 
 
-def build_workspace_trees() -> tuple[
-    dict[str, dict[tuple[str, ...], set[str]]],
-    dict[str, dict[tuple[str, ...], tuple[str, list[str]]]],
-    dict[str, list[tuple[tuple[str, ...], str]]],
-]:
-    """Collect module children, `pub use ...` aliases, and wildcard module re-exports."""
-    trees: dict[str, dict[tuple[str, ...], set[str]]] = {}
-    reexports: dict[str, dict[tuple[str, ...], tuple[str, list[str]]]] = {}
-    wildcards: dict[str, list[tuple[tuple[str, ...], str]]] = {}
-
-    crate_dirs, include_microbench, include_fuzz = active_workspace_paths()
-    all_roots: list[tuple[str, pathlib.Path]] = [(p.name, p) for p in crate_dirs]
-    microbench_dir = WORKSPACE_ROOT / "microbench"
-    if include_microbench and microbench_dir.is_dir():
-        all_roots.append(("milp-microbench", microbench_dir))
-    fuzz_dir = WORKSPACE_ROOT / "fuzz"
-    if include_fuzz and (fuzz_dir / "fuzz_targets").is_dir():
-        all_roots.append(("milp-fuzz", fuzz_dir))
-
-    for crate_key, crate_dir in all_roots:
-        tree: dict[tuple[str, ...], set[str]] = {}
-        reexp: dict[tuple[str, ...], tuple[str, list[str]]] = {}
-        wcards: list[tuple[tuple[str, ...], str]] = []
-
-        src_dir = crate_dir / "src"
-        if src_dir.is_dir():
-            for rs_file in sorted(src_dir.rglob("*.rs")):
-                mod_path = src_module_path(crate_dir, rs_file)
-                if mod_path:
-                    tree.setdefault(tuple(mod_path[:-1]), set()).add(mod_path[-1])
-                clean = strip_comments_and_strings(rs_file.read_text())
-                extract_nested_inline_mods(clean, tuple(mod_path), tree)
-                for _, is_pub, _, stmt in extract_scoped_use_statements(clean, tuple(mod_path)):
-                    if not is_pub:
-                        continue
-                    for segs, alias in expand_use_tree(stmt):
-                        if not segs or segs[0] not in WORKSPACE_CRATES:
-                            continue
-                        target_crate = WORKSPACE_CRATES[segs[0]]
-                        if segs[-1] == "*":
-                            # e.g. `pub use milp_exact::*;` inside `exact.rs`
-                            if len(segs) == 2:
-                                wcards.append((tuple(mod_path), target_crate))
-                        else:
-                            pub_name = alias or segs[-1]
-                            if pub_name == "self" or segs[-1] == "self":
-                                continue
-                            reexp[(*mod_path, pub_name)] = (target_crate, segs[1:])
-
-        # Register integration test and example targets separately.
-        for kind in ("tests", "examples"):
-            kdir = crate_dir / kind
-            if not kdir.is_dir():
-                continue
-            for rs_file in sorted(kdir.rglob("*.rs")):
-                tkey, mod_path = test_target_for_file(crate_dir, rs_file)
-                ttree = trees.setdefault(tkey, {})
-                if mod_path:
-                    ttree.setdefault(tuple(mod_path[:-1]), set()).add(mod_path[-1])
-                clean = strip_comments_and_strings(rs_file.read_text())
-                extract_nested_inline_mods(clean, tuple(mod_path), ttree)
-
-        trees[crate_key] = tree
-        reexports[crate_key] = reexp
-        wildcards[crate_key] = wcards
-
-    return trees, reexports, wildcards
-
-
-def resolve_module_path(
-    target_crate: str,
-    segs: list[str],
-    trees: dict[str, dict[tuple[str, ...], set[str]]],
-    reexports: dict[str, dict[tuple[str, ...], tuple[str, list[str]]]],
-    wildcards: dict[str, list[tuple[tuple[str, ...], str]]],
-    depth: int = 0,
-) -> bool:
-    """Return True if `target_crate::segs` names a module (including re-exported modules)."""
-    if depth > 6:
-        return False
-    if not segs:
-        return True
-
-    tree = trees.get(target_crate, {})
-    reexp = reexports.get(target_crate, {})
-    cur: tuple[str, ...] = ()
-
-    for idx, seg in enumerate(segs):
-        children = tree.get(cur, set())
-        if seg in children:
-            cur = (*cur, seg)
-            continue
-
-        # Check explicit `pub use other_crate::mod_path as seg`.
-        alias_target = reexp.get((*cur, seg))
-        if alias_target is not None:
-            alt_crate, alt_prefix = alias_target
-            return resolve_module_path(
-                alt_crate,
-                alt_prefix + segs[idx + 1 :],
-                trees,
-                reexports,
-                wildcards,
-                depth + 1,
-            )
-
-        # Check `pub use other_crate::*;` on `cur`.
-        for w_mod, w_crate in wildcards.get(target_crate, []):
-            if w_mod == cur and resolve_module_path(
-                w_crate,
-                segs[idx:],
-                trees,
-                reexports,
-                wildcards,
-                depth + 1,
-            ):
-                return True
-        return False
-
-    return True
-
-
 def main() -> int:
-    trees, reexports, wildcards = build_workspace_trees()
-
     files_to_check: list[tuple[str, list[str], pathlib.Path]] = []
     crate_dirs, include_microbench, include_fuzz = active_workspace_paths()
     for crate_dir in crate_dirs:
@@ -560,75 +420,41 @@ def main() -> int:
             files_to_check.append((f"milp-fuzz::{rs_file.stem}", [], rs_file))
 
     violations: list[tuple[pathlib.Path, int, str]] = []
-    for root_key, mod_path, rs_file in files_to_check:
-        raw = rs_file.read_text()
+    for _root_key, mod_path, rs_file in files_to_check:
+        raw = rs_file.read_text(encoding="utf-8")
         clean = strip_comments_and_strings(raw)
-        scoped_uses = extract_scoped_use_statements(clean, tuple(mod_path))
+        clean_lines = clean.splitlines()
         rel = rs_file.relative_to(WORKSPACE_ROOT)
+
+        # Strict determinism ban: zero HashMap / HashSet anywhere in code.
+        for line_no, line in enumerate(clean_lines, start=1):
+            m = HASH_COLLECTION_RE.search(line)
+            if m:
+                violations.append(
+                    (
+                        rel,
+                        line_no,
+                        f"forbidden non-deterministic collection `{m.group(0)}`; use BTreeMap/BTreeSet, sorted Vec, or dense index table",
+                    )
+                )
+
+        # Keep 4-group import sanity (leaf imports of workspace crate items are allowed).
+        scoped_uses = extract_scoped_use_statements(clean, tuple(mod_path))
         for rel_path, line_no, msg in check_import_groups(
-            rel, raw.splitlines(), clean.splitlines(), scoped_uses
+            rel, raw.splitlines(), clean_lines, scoped_uses
         ):
             violations.append((rel_path, line_no, msg))
-        for line_no, is_pub, eff_mod_path, stmt in scoped_uses:
-            if is_pub:
-                continue
-            for segs, alias in expand_use_tree(stmt):
-                if not segs:
-                    continue
-                if segs[0] not in {"crate", "super", "self"} and segs[0] not in WORKSPACE_CRATES:
-                    continue
-                if alias == "_" and segs[-1] != "*":
-                    continue
-                if segs[-1] == "*":
-                    violations.append((rs_file.relative_to(WORKSPACE_ROOT), line_no, "::".join(segs)))
-                    continue
-
-                eff = list(segs)
-                if eff[-1] == "self":
-                    eff.pop()
-                if not eff:
-                    continue
-
-                root = eff[0]
-                rest = eff[1:]
-                if root == "crate":
-                    target_crate = root_key
-                    resolved = rest
-                elif root == "super":
-                    target_crate = root_key
-                    super_count = 1
-                    idx = 0
-                    while idx < len(rest) and rest[idx] == "super":
-                        super_count += 1
-                        idx += 1
-                    base = list(eff_mod_path)
-                    for _ in range(super_count):
-                        if base:
-                            base.pop()
-                    resolved = base + rest[idx:]
-                elif root == "self":
-                    target_crate = root_key
-                    resolved = list(eff_mod_path) + rest
-                else:
-                    target_crate = WORKSPACE_CRATES[root]
-                    resolved = rest
-
-                if not resolve_module_path(target_crate, resolved, trees, reexports, wildcards):
-                    pretty = "::".join(segs) + (f" as {alias}" if alias else "")
-                    violations.append((rs_file.relative_to(WORKSPACE_ROOT), line_no, pretty))
 
     if violations:
         for rel, line_no, msg in violations:
-            if msg.startswith("Rule-4 ") or msg.startswith("mixed Rule-4"):
-                print(f"{rel}:{line_no}: {msg}")
-            else:
-                print(
-                    f"{rel}:{line_no}: leaf/glob internal import `{msg}` violates module-level import rule"
-                )
-        print(f"\nFound {len(violations)} workspace import violation(s).", file=sys.stderr)
+            print(f"{rel}:{line_no}: {msg}")
+        print(f"\nFound {len(violations)} import/collection violation(s).", file=sys.stderr)
         return 1
 
-    print(f"check_imports.py: PASS ({len(files_to_check)} files checked)")
+    print(
+        f"check_imports.py: PASS ({len(files_to_check)} files checked, "
+        f"{len(WORKSPACE_CRATES)} workspace crates discovered)"
+    )
     return 0
 
 

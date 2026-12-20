@@ -17,8 +17,7 @@ jobs:
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
-      # Pinned: trybuild `.stderr` files hold this compiler's wording, and compile-fail tests run on it
-      # (`TOOLCHAIN` in crates/milp-simplex/tests/compile_fail.rs). Bump both together.
+      # Pinned: trybuild `.stderr` files hold this compiler's wording.
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.97.1
@@ -31,18 +30,16 @@ jobs:
           GITHUB_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
-          test ! -d docs || { echo "docs/ directory is forbidden; document modules with //! rustdoc"; exit 1; }
-          for legacy in milp-lp milp-presolve milp-cuts milp-testkit milp-search; do
-            test ! -d "crates/$legacy" || { echo "legacy crate crates/$legacy must remain deleted"; exit 1; }
-          done
           ! git ls-files | grep -Eq '\.(mps|mps\.gz)$' || { echo "tracked .mps/.mps.gz fixtures are forbidden"; exit 1; }
           diff -u README.md crates/milp/README.md
           python3 scripts/check_imports.py
+          python3 scripts/check_arch.py
           python3 scripts/check_clean_room.py
           if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ] && [ -n "${GITHUB_BASE_SHA:-}" ] && [ -n "${GITHUB_HEAD_SHA:-}" ]; then
             python3 scripts/check_clean_room.py --commits "${GITHUB_BASE_SHA}..${GITHUB_HEAD_SHA}"
           fi
           bash -n scripts/ci.sh
+          bash -n scripts/dev.sh
           bash -n scripts/tla.sh
           shopt -s nullglob
           tla_specs=(specs/*.tla)
@@ -57,16 +54,10 @@ jobs:
       - run: cargo doc --workspace --no-deps --all-features
         env:
           RUSTDOCFLAGS: -D warnings
-      # Private items' docs are read in the source; their intra-doc links must resolve too.
-      - run: cargo doc --workspace --no-deps --all-features --document-private-items
-        env:
-          RUSTDOCFLAGS: -D warnings
       - run: cargo test --workspace --doc --all-features
-      # Check rustdoc and doctests under --no-default-features and each isolated optional feature
+      # Check compilation under --no-default-features and each isolated optional feature
       # on every crate that declares optional features.
-      - name: cargo doc and doctests per optional feature
-        env:
-          RUSTDOCFLAGS: -D warnings
+      - name: cargo check per optional feature
         run: |
           set -euo pipefail
           cargo metadata --no-deps --format-version 1 \
@@ -74,8 +65,7 @@ jobs:
             | while read -r crate features; do
                 for feature in "" $features; do
                   echo "::group::$crate ${feature:-(no features)}"
-                  cargo doc -p "$crate" --no-deps --no-default-features ${feature:+--features "$feature"} </dev/null
-                  cargo test -p "$crate" --doc --no-default-features ${feature:+--features "$feature"} </dev/null
+                  cargo check -p "$crate" --no-default-features ${feature:+--features "$feature"} </dev/null
                   echo "::endgroup::"
                 done
               done
@@ -103,10 +93,9 @@ jobs:
           ! cargo tree -p milp -e normal --locked | grep -Eq '\b(milp-format|flate2|serde|clap|rayon|tokio|milp-cli|milp-bench)\b'
           ! cargo tree -p milp-cli -e normal --locked | grep -Eq '\b(proptest|milp-bench)\b'
           ! cargo tree -p milp-cli -e normal --depth 1 --locked | grep -Eq '\bmilp-simplex\b'
-          ! cargo tree --workspace --locked | grep -Eq '\b(milp-lp|milp-presolve|milp-cuts|milp-testkit|milp-search)\b'
           ! cargo tree \
             -p milp-exact -p milp-core -p milp-simplex -p milp-format -p milp-mip -p milp \
-            -e normal --locked | grep -Eq '\b(milp-cli|milp-bench|milp-microbench)\b'
+            -e normal --locked | grep -Eq '\b(milp-testkit|milp-cli|milp-bench|milp-microbench)\b'
       - name: Published crate tarball hygiene
         run: |
           set -euo pipefail

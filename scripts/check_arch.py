@@ -1,0 +1,915 @@
+#!/usr/bin/env python3
+"""Enforce structural architecture rules and monotonic debt ratchets for `milp`."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import pathlib
+import re
+import subprocess
+import sys
+import tomllib
+
+WORKSPACE_ROOT = pathlib.Path(__file__).resolve().parents[1]
+RATCHET_PATH = WORKSPACE_ROOT / "scripts" / "arch-ratchet.toml"
+
+PROD_LINE_CEILING = 700
+STRUCT_FIELD_CEILING = 12
+SUBSYSTEM_LOC_THRESHOLD = 500
+
+UNPUBLISHED_CRATES = {"milp-cli", "milp-bench", "milp-microbench", "milp-testkit"}
+
+STRUCT_DECL_RE = re.compile(
+    r"(?:pub(?:\s*\([^)]*\))?\s+)?struct\s+([A-Za-z_][A-Za-z0-9_]*)\b"
+)
+CFG_TEST_RE = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
+MOD_HEADER_RE = re.compile(
+    r"(?:unsafe\s+)?mod\s+[A-Za-z_][A-Za-z0-9_]*\s*[;{]"
+)
+PUB_VIS_RE = re.compile(r"pub(?:\s*\([^)]*\))?\s+")
+WS_RE = re.compile(r"\s+")
+PROPTEST_FORBIDDEN_RE = re.compile(
+    r"\b(?:ProptestConfig::with_cases|RngSeed::Fixed)\s*\("
+)
+TRYBUILD_COMPILE_FAIL_RE = re.compile(r'\.compile_fail\(\s*"([^"]+)"\s*\)')
+SKILL_TABLE_RE = re.compile(r"\.agents/skills/([A-Za-z0-9_-]+)/SKILL\.md")
+TEST_ATTR_RE = re.compile(r"#\s*\[\s*(?:[A-Za-z_][A-Za-z0-9_]*::)*test\s*\]")
+
+
+def strip_comments_and_strings(source: str, preserve_strings: bool = False) -> str:
+    """Replace Rust comments (and optionally string literals) with spaces, keeping newlines."""
+    out: list[str] = []
+    i = 0
+    n = len(source)
+    while i < n:
+        ch = source[i]
+        if source.startswith("//", i):
+            end = source.find("\n", i)
+            if end == -1:
+                break
+            out.append(" " * (end - i))
+            out.append("\n")
+            i = end + 1
+            continue
+        if source.startswith("/*", i):
+            depth = 1
+            j = i + 2
+            while j < n and depth > 0:
+                if source.startswith("/*", j):
+                    depth += 1
+                    j += 2
+                elif source.startswith("*/", j):
+                    depth -= 1
+                    j += 2
+                else:
+                    j += 1
+            out.append("".join("\n" if c == "\n" else " " for c in source[i:j]))
+            i = j
+            continue
+        if (ch == "r" or source.startswith("br", i)) and i + 1 < n:
+            offset = 2 if source.startswith("br", i) else 1
+            k = i + offset
+            hashes = 0
+            while k < n and source[k] == "#":
+                hashes += 1
+                k += 1
+            if k < n and source[k] == '"':
+                closing = '"' + "#" * hashes
+                end = source.find(closing, k + 1)
+                j = n if end == -1 else end + len(closing)
+                if preserve_strings:
+                    out.append(source[i:j])
+                else:
+                    out.append(
+                        '""'
+                        + "".join("\n" if c == "\n" else " " for c in source[i + 2 : j])
+                    )
+                i = j
+                continue
+        if ch == '"' or source.startswith('b"', i):
+            start_q = i + 1 if source.startswith('b"', i) else i
+            j = start_q + 1
+            while j < n:
+                if source[j] == "\\":
+                    j += 2
+                elif source[j] == '"':
+                    j += 1
+                    break
+                else:
+                    j += 1
+            if preserve_strings:
+                out.append(source[i:j])
+            else:
+                out.append(
+                    '""'
+                    + "".join("\n" if c == "\n" else " " for c in source[i + 2 : j])
+                )
+            i = j
+            continue
+        if ch == "'" or source.startswith("b'", i):
+            q_at = i + 1 if source.startswith("b'", i) else i
+            if q_at + 2 < n and source[q_at + 1] != "\\" and source[q_at + 2] == "'":
+                out.append(source[i : q_at + 3] if preserve_strings else "' '")
+                i = q_at + 3
+                continue
+            if q_at + 3 < n and source[q_at + 1] == "\\" and source[q_at + 3] == "'":
+                out.append(source[i : q_at + 4] if preserve_strings else "' '")
+                i = q_at + 4
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def find_matching_delim(text: str, start: int, open_ch: str, close_ch: str) -> int:
+    """Return index of matching `close_ch` for `open_ch` at `start`, or -1."""
+    depth = 0
+    for idx in range(start, len(text)):
+        ch = text[idx]
+        if ch == open_ch:
+            depth += 1
+        elif ch == close_ch:
+            depth -= 1
+            if depth == 0:
+                return idx
+    return -1
+
+
+def is_test_filename(path: pathlib.Path) -> bool:
+    """Return True for dedicated unit-test files under `src/`."""
+    if path.name == "tests.rs" or path.name.endswith("_tests.rs"):
+        return True
+    return "tests" in path.parts[path.parts.index("src") + 1 : -1] if "src" in path.parts else False
+
+
+def match_mod_after_attr(text: str, pos: int) -> int | None:
+    """Linear-time check for optional attrs/visibility followed by `mod <name> {` or `;`."""
+    n = len(text)
+    i = pos
+    while i < n:
+        wm = WS_RE.match(text, i)
+        if wm:
+            i = wm.end()
+            continue
+        if text[i] == "#":
+            j = i + 1
+            while j < n and text[j].isspace():
+                j += 1
+            if j < n and text[j] == "[":
+                close = find_matching_delim(text, j, "[", "]")
+                if close == -1:
+                    return None
+                i = close + 1
+                continue
+            return None
+        pm = PUB_VIS_RE.match(text, i)
+        if pm:
+            i = pm.end()
+            continue
+        break
+    mm = MOD_HEADER_RE.match(text, i)
+    return mm.end() if mm else None
+
+
+def mask_cfg_test_mods(clean: str) -> tuple[str, list[tuple[int, int]]]:
+    """Mask top-level `#[cfg(test)] mod ... { ... }` blocks and return their byte ranges."""
+    chars = list(clean)
+    spans: list[tuple[int, int]] = []
+    brace_depth = 0
+    i = 0
+    n = len(clean)
+    while i < n:
+        ch = clean[i]
+        if ch == "{":
+            brace_depth += 1
+            i += 1
+            continue
+        if ch == "}":
+            brace_depth = max(0, brace_depth - 1)
+            i += 1
+            continue
+        if brace_depth == 0 and ch == "#":
+            m = CFG_TEST_RE.match(clean, i)
+            if m:
+                end_pos = match_mod_after_attr(clean, m.end())
+                if end_pos is not None:
+                    if clean[end_pos - 1] == "{":
+                        close_idx = find_matching_delim(clean, end_pos - 1, "{", "}")
+                        span_end = n if close_idx == -1 else close_idx + 1
+                    else:
+                        span_end = end_pos
+                    spans.append((m.start(), span_end))
+                    for k in range(m.start(), span_end):
+                        if chars[k] != "\n":
+                            chars[k] = " "
+                    i = span_end
+                    continue
+        i += 1
+    return "".join(chars), spans
+
+
+def count_prod_lines(raw: str, spans: list[tuple[int, int]]) -> int:
+    """Count lines in `raw` excluding line spans covered by `#[cfg(test)] mod ...` blocks."""
+    total_lines = len(raw.splitlines())
+    if not spans:
+        return total_lines
+    excluded: set[int] = set()
+    # Map character offsets to 0-based line indices.
+    for start, end in spans:
+        first_line = raw.count("\n", 0, start)
+        last_line = raw.count("\n", 0, max(start, end - 1))
+        for lno in range(first_line, last_line + 1):
+            excluded.add(lno)
+    return max(0, total_lines - len(excluded))
+
+
+def count_struct_fields(body: str) -> int:
+    """Count top-level named field declarations inside a struct `{ ... }` body."""
+    i = 0
+    n = len(body)
+    # Strip attributes `#[...]` respecting bracket nesting.
+    stripped: list[str] = []
+    while i < n:
+        if body[i] == "#":
+            j = i + 1
+            while j < n and body[j].isspace():
+                j += 1
+            if j < n and body[j] == "[":
+                close = find_matching_delim(body, j, "[", "]")
+                if close != -1:
+                    stripped.append(" ")
+                    i = close + 1
+                    continue
+        stripped.append(body[i])
+        i += 1
+    text = "".join(stripped)
+
+    fields = 0
+    depth_brace = 0
+    depth_paren = 0
+    depth_bracket = 0
+    depth_angle = 0
+    seg_start = 0
+    for idx, ch in enumerate(text):
+        if ch == "{":
+            depth_brace += 1
+        elif ch == "}":
+            depth_brace = max(0, depth_brace - 1)
+        elif ch == "(":
+            depth_paren += 1
+        elif ch == ")":
+            depth_paren = max(0, depth_paren - 1)
+        elif ch == "[":
+            depth_bracket += 1
+        elif ch == "]":
+            depth_bracket = max(0, depth_bracket - 1)
+        elif ch == "<":
+            depth_angle += 1
+        elif ch == ">":
+            # Ignore `->` return-type arrows.
+            if idx == 0 or text[idx - 1] != "-":
+                depth_angle = max(0, depth_angle - 1)
+        elif ch == "," and (depth_brace == depth_paren == depth_bracket == depth_angle == 0):
+            if ":" in text[seg_start:idx]:
+                fields += 1
+            seg_start = idx + 1
+    tail = text[seg_start:].strip()
+    if tail and ":" in tail:
+        fields += 1
+    return fields
+
+
+def find_large_structs(prod_clean: str) -> list[tuple[str, int]]:
+    """Return `(struct_name, field_count)` for named structs with > STRUCT_FIELD_CEILING fields."""
+    found: list[tuple[str, int]] = []
+    n = len(prod_clean)
+    for m in STRUCT_DECL_RE.finditer(prod_clean):
+        pos = m.start()
+        if pos > 0 and (prod_clean[pos - 1].isalnum() or prod_clean[pos - 1] == "_"):
+            continue
+        name = m.group(1)
+        # Advance past optional generics and `where` clause to `{`, `(`, or `;`.
+        j = m.end()
+        angle = 0
+        while j < n:
+            ch = prod_clean[j]
+            if ch == "<":
+                angle += 1
+            elif ch == ">":
+                if j == 0 or prod_clean[j - 1] != "-":
+                    angle = max(0, angle - 1)
+            elif angle == 0:
+                if ch == "{":
+                    close = find_matching_delim(prod_clean, j, "{", "}")
+                    if close != -1:
+                        nfields = count_struct_fields(prod_clean[j + 1 : close])
+                        if nfields > STRUCT_FIELD_CEILING:
+                            found.append((name, nfields))
+                    break
+                if ch in ("(", ";"):
+                    break
+            j += 1
+    return found
+
+
+def count_cfg_test_prod_hooks(prod_clean: str) -> int:
+    """Count `#[cfg(test)]` attributes remaining outside `#[cfg(test)] mod ...` blocks."""
+    return len(CFG_TEST_RE.findall(prod_clean))
+
+
+def load_cargo_metadata() -> dict:
+    proc = subprocess.run(
+        ["cargo", "metadata", "--no-deps", "--format-version", "1"],
+        cwd=WORKSPACE_ROOT,
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        err = proc.stderr.strip() or f"cargo metadata exited with {proc.returncode}"
+        raise RuntimeError(err)
+    return json.loads(proc.stdout)
+
+
+def active_normal_deps_with_features(
+    pkg: dict,
+    enabled_features: frozenset[str],
+) -> list[tuple[str, bool, frozenset[str]]]:
+    """Return `(dep_name, uses_default_features, dep_features)` active under `enabled_features`."""
+    deps = [d for d in pkg.get("dependencies", []) if d.get("kind") in (None, "normal")]
+    by_alias: dict[str, dict] = {}
+    active_names: set[str] = set()
+    extra_feats: dict[str, set[str]] = {}
+    for d in deps:
+        alias = d.get("rename") or d["name"]
+        by_alias[alias] = d
+        extra_feats.setdefault(alias, set()).update(d.get("features", []))
+        if not d.get("optional", False):
+            active_names.add(alias)
+
+    features: dict[str, list[str]] = pkg.get("features", {})
+    visited: set[str] = set()
+    queue = list(enabled_features)
+    while queue:
+        entry = queue.pop()
+        if entry in visited:
+            continue
+        visited.add(entry)
+        if entry.startswith("dep:"):
+            target = entry[4:]
+            if target in by_alias:
+                active_names.add(target)
+            continue
+        if "/" in entry:
+            dep_part, feat_part = entry.split("/", 1)
+            weak = dep_part.endswith("?")
+            dep_alias = dep_part[:-1] if weak else dep_part
+            if dep_alias in by_alias:
+                extra_feats.setdefault(dep_alias, set()).add(feat_part)
+                if not weak:
+                    active_names.add(dep_alias)
+            continue
+        if entry in features:
+            queue.extend(features[entry])
+        elif entry in by_alias:
+            active_names.add(entry)
+
+    result: list[tuple[str, bool, frozenset[str]]] = []
+    for alias in sorted(active_names):
+        d = by_alias[alias]
+        result.append(
+            (
+                d["name"],
+                bool(d.get("uses_default_features", True)),
+                frozenset(extra_feats.get(alias, set())),
+            )
+        )
+    return result
+
+
+def transitive_default_deps(
+    root: str,
+    packages_by_name: dict[str, dict],
+) -> set[str]:
+    """Return transitive default-feature normal dependency names reachable from `root`."""
+    pkg_root = packages_by_name[root]
+    root_feats = frozenset(["default"] if "default" in pkg_root.get("features", {}) else [])
+    seen_deps: set[str] = set()
+    visited_states: set[tuple[str, frozenset[str]]] = {(root, root_feats)}
+    stack: list[tuple[str, frozenset[str]]] = [(root, root_feats)]
+    while stack:
+        cur_name, cur_feats = stack.pop()
+        cur_pkg = packages_by_name.get(cur_name)
+        if cur_pkg is None:
+            continue
+        for dep_name, uses_default, dep_feats in active_normal_deps_with_features(
+            cur_pkg, cur_feats
+        ):
+            seen_deps.add(dep_name)
+            dep_pkg = packages_by_name.get(dep_name)
+            if dep_pkg is None:
+                continue
+            next_feats = set(dep_feats)
+            if uses_default and "default" in dep_pkg.get("features", {}):
+                next_feats.add("default")
+            state = (dep_name, frozenset(next_feats))
+            if state not in visited_states:
+                visited_states.add(state)
+                stack.append(state)
+    return seen_deps
+
+
+def check_crate_dag(metadata: dict) -> list[str]:
+    """Verify acyclic normal workspace DAG and critical crate boundary invariants."""
+    errors: list[str] = []
+    packages = metadata.get("packages", [])
+    by_name = {p["name"]: p for p in packages}
+    ws_names = set(by_name)
+
+    # Cycle detection across workspace normal dependencies (DFS coloring).
+    graph: dict[str, list[str]] = {}
+    for name, pkg in by_name.items():
+        edges = sorted(
+            {
+                d["name"]
+                for d in pkg.get("dependencies", [])
+                if d.get("kind") in (None, "normal") and d["name"] in ws_names
+            }
+        )
+        graph[name] = edges
+
+    color: dict[str, int] = {}  # 0=unvisited, 1=visiting, 2=done
+    stack: list[str] = []
+    reported_cycles: set[tuple[str, ...]] = set()
+
+    def dfs(node: str) -> None:
+        color[node] = 1
+        stack.append(node)
+        for nxt in graph.get(node, []):
+            state = color.get(nxt, 0)
+            if state == 1:
+                idx = stack.index(nxt)
+                cyc = (*stack[idx:], nxt)
+                if cyc not in reported_cycles:
+                    reported_cycles.add(cyc)
+                    errors.append(
+                        f"DAG cycle detected: {' -> '.join(cyc)}\n"
+                        f"  fix: break the cycle by lowering shared types/traits into a lower crate "
+                        f"(e.g., `milp-core` or `milp-model`) or inverting the edge with a trait."
+                    )
+            elif state == 0:
+                dfs(nxt)
+        stack.pop()
+        color[node] = 2
+
+    for name in sorted(ws_names):
+        if color.get(name, 0) == 0:
+            dfs(name)
+
+    if "milp-exact" in by_name:
+        exact_defaults = sorted(transitive_default_deps("milp-exact", by_name))
+        if exact_defaults:
+            errors.append(
+                f"milp-exact default normal deps must be empty, found: {', '.join(exact_defaults)}\n"
+                f"  fix: mark optional crates `optional = true` in `crates/milp-exact/Cargo.toml` "
+                f"and exclude them from `[features].default`."
+            )
+
+    if "milp-simplex" in by_name:
+        forbidden = sorted(
+            {"num-bigint", "num-rational", "milp-format"}
+            & transitive_default_deps("milp-simplex", by_name)
+        )
+        if forbidden:
+            errors.append(
+                f"milp-simplex normal deps forbid {', '.join(forbidden)}\n"
+                f"  fix: move arbitrary-precision or I/O logic out of `milp-simplex` into "
+                f"`milp-format`, `milp-lp`, or `milp-mip`."
+            )
+
+    if "milp" in by_name:
+        forbidden = sorted(
+            {"milp-format", "flate2", "serde", "clap", "rayon", "tokio"}
+            & transitive_default_deps("milp", by_name)
+        )
+        if forbidden:
+            errors.append(
+                f"milp default normal deps forbid {', '.join(forbidden)}\n"
+                f"  fix: gate these dependencies behind optional Cargo features excluded from "
+                f"`[features].default` in `crates/milp/Cargo.toml`."
+            )
+
+    for name, pkg in sorted(by_name.items()):
+        is_published = pkg.get("publish") != []
+        if not is_published:
+            continue
+        reachable_normal: set[str] = set()
+        stack = [name]
+        while stack:
+            cur = stack.pop()
+            cur_pkg = by_name.get(cur)
+            if cur_pkg is None:
+                continue
+            for d in cur_pkg.get("dependencies", []):
+                if d.get("kind") in (None, "normal"):
+                    dep = d["name"]
+                    if dep not in reachable_normal:
+                        reachable_normal.add(dep)
+                        if dep in by_name:
+                            stack.append(dep)
+        bad = sorted(UNPUBLISHED_CRATES & reachable_normal)
+        if bad:
+            errors.append(
+                f"published crate `{name}` has transitive normal dep(s) on unpublished crate(s): {', '.join(bad)}\n"
+                f"  fix: move `{', '.join(bad)}` to `[dev-dependencies]` in "
+                f"`{pathlib.Path(pkg['manifest_path']).relative_to(WORKSPACE_ROOT)}` or remove the edge."
+            )
+
+    return errors
+
+
+def scan_codebase() -> tuple[dict[str, int], dict[str, int], int, dict[str, int]]:
+    """Collect prod file lengths, large structs, `#[cfg(test)]` prod hooks, and untested subsystems."""
+    prod_lines: dict[str, int] = {}
+    large_structs: dict[str, int] = {}
+    cfg_test_hooks = 0
+
+    subsystem_loc: dict[str, int] = {}
+    subsystem_has_test: dict[str, bool] = {}
+
+    crates_root = WORKSPACE_ROOT / "crates"
+    for crate_dir in sorted(crates_root.iterdir()):
+        src_dir = crate_dir / "src"
+        if not crate_dir.is_dir() or not src_dir.is_dir():
+            continue
+
+        # Identify top-level subsystem directories under `src/`.
+        for entry in sorted(src_dir.iterdir()):
+            if entry.is_dir() and entry.name != "tests":
+                key = str(entry.relative_to(WORKSPACE_ROOT))
+                subsystem_loc[key] = 0
+                # Integration test file matching subsystem name counts as coverage.
+                int_file = crate_dir / "tests" / f"{entry.name}.rs"
+                int_dir = crate_dir / "tests" / entry.name
+                subsystem_has_test[key] = int_file.is_file() or int_dir.is_dir()
+
+        for rs_file in sorted(src_dir.rglob("*.rs")):
+            rel_to_src = rs_file.relative_to(src_dir)
+            raw = rs_file.read_text(encoding="utf-8")
+            clean = strip_comments_and_strings(raw)
+
+            # Determine owning subsystem directory (if any).
+            sub_key: str | None = None
+            if len(rel_to_src.parts) >= 2:
+                candidate = str((src_dir / rel_to_src.parts[0]).relative_to(WORKSPACE_ROOT))
+                if candidate in subsystem_loc:
+                    sub_key = candidate
+            elif rel_to_src.suffix == ".rs":
+                candidate = str((src_dir / rel_to_src.stem).relative_to(WORKSPACE_ROOT))
+                if candidate in subsystem_loc:
+                    sub_key = candidate
+
+            if sub_key is not None and TEST_ATTR_RE.search(clean):
+                subsystem_has_test[sub_key] = True
+
+            if is_test_filename(rs_file):
+                continue
+
+            prod_clean, test_spans = mask_cfg_test_mods(clean)
+            if sub_key is not None and test_spans:
+                subsystem_has_test[sub_key] = True
+
+            loc = count_prod_lines(raw, test_spans)
+            rel_str = str(rs_file.relative_to(WORKSPACE_ROOT))
+            if loc > PROD_LINE_CEILING:
+                prod_lines[rel_str] = loc
+
+            if sub_key is not None:
+                subsystem_loc[sub_key] += loc
+
+            for sname, nfields in find_large_structs(prod_clean):
+                large_structs[f"{rel_str}::{sname}"] = nfields
+
+            cfg_test_hooks += count_cfg_test_prod_hooks(prod_clean)
+
+    untested: dict[str, int] = {}
+    for key, loc in sorted(subsystem_loc.items()):
+        if loc > SUBSYSTEM_LOC_THRESHOLD and not subsystem_has_test.get(key, False):
+            untested[key] = loc
+
+    return prod_lines, large_structs, cfg_test_hooks, untested
+
+
+def check_test_hygiene() -> list[str]:
+    """Check proptest overrides, empty trybuild globs, and tracked proptest-regressions."""
+    errors: list[str] = []
+
+    # 1. Ban ProptestConfig::with_cases( and RngSeed::Fixed( in crates/ and fuzz/.
+    testkit_src = (WORKSPACE_ROOT / "crates" / "milp-testkit" / "src").resolve()
+    for root_name in ("crates", "fuzz"):
+        root_dir = WORKSPACE_ROOT / root_name
+        if not root_dir.is_dir():
+            continue
+        for rs_file in sorted(root_dir.rglob("*.rs")):
+            resolved = rs_file.resolve()
+            if resolved == testkit_src or testkit_src in resolved.parents:
+                continue
+            if "target" in rs_file.relative_to(WORKSPACE_ROOT).parts:
+                continue
+            clean = strip_comments_and_strings(rs_file.read_text(encoding="utf-8"))
+            for line_no, line in enumerate(clean.splitlines(), start=1):
+                m = PROPTEST_FORBIDDEN_RE.search(line)
+                if m:
+                    rel = rs_file.relative_to(WORKSPACE_ROOT)
+                    errors.append(
+                        f"{rel}:{line_no}: forbidden `{m.group(0)}...)` overrides PROPTEST_CASES / seed discipline\n"
+                        f"  fix: use `ProptestConfig::default()` (or the shared `milp-testkit` config helper) so "
+                        f"`PROPTEST_CASES` and CI/stress settings are honored."
+                    )
+
+    # 2. Check trybuild .compile_fail("...") globs match >= 1 file relative to crate root.
+    crates_root = WORKSPACE_ROOT / "crates"
+    if crates_root.is_dir():
+        for crate_dir in sorted(crates_root.iterdir()):
+            if not crate_dir.is_dir():
+                continue
+            for kind in ("tests", "src"):
+                kdir = crate_dir / kind
+                if not kdir.is_dir():
+                    continue
+                for rs_file in sorted(kdir.rglob("*.rs")):
+                    clean = strip_comments_and_strings(
+                        rs_file.read_text(encoding="utf-8"), preserve_strings=True
+                    )
+                    for m in TRYBUILD_COMPILE_FAIL_RE.finditer(clean):
+                        pattern = m.group(1)
+                        matches = [p for p in crate_dir.glob(pattern) if p.is_file()]
+                        if not matches:
+                            rel = rs_file.relative_to(WORKSPACE_ROOT)
+                            line_no = clean.count("\n", 0, m.start()) + 1
+                            errors.append(
+                                f"{rel}:{line_no}: trybuild `.compile_fail(\"{pattern}\")` matches 0 files\n"
+                                f"  fix: update the glob relative to `{crate_dir.relative_to(WORKSPACE_ROOT)}/` "
+                                f"or remove the dead trybuild test."
+                            )
+
+    # 3. Forbid tracked proptest-regressions files.
+    proc = subprocess.run(
+        ["git", "ls-files", "*proptest-regressions*"],
+        cwd=WORKSPACE_ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    tracked_reg = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+    if tracked_reg:
+        listed = "\n".join(f"    - {p}" for p in tracked_reg)
+        errors.append(
+            f"tracked proptest-regressions file(s) found:\n{listed}\n"
+            f"  fix: promote each shrunk counterexample into a named regression test and remove "
+            f"the `proptest-regressions` file(s) with `git rm`."
+        )
+
+    return errors
+
+
+def check_skills_sync() -> list[str]:
+    """Verify `.agents/skills/*/SKILL.md` matches the skills table in root `AGENTS.md` 1:1."""
+    skills_dir = WORKSPACE_ROOT / ".agents" / "skills"
+    agents_md = WORKSPACE_ROOT / "AGENTS.md"
+    if not skills_dir.is_dir() or not agents_md.is_file():
+        return []
+
+    on_disk = sorted(
+        p.parent.name for p in skills_dir.glob("*/SKILL.md") if p.is_file()
+    )
+    listed = sorted(set(SKILL_TABLE_RE.findall(agents_md.read_text(encoding="utf-8"))))
+
+    if on_disk == listed:
+        return []
+
+    missing_in_doc = sorted(set(on_disk) - set(listed))
+    missing_on_disk = sorted(set(listed) - set(on_disk))
+    details: list[str] = []
+    if missing_in_doc:
+        details.append(f"missing from AGENTS.md: {', '.join(missing_in_doc)}")
+    if missing_on_disk:
+        details.append(f"missing on disk: {', '.join(missing_on_disk)}")
+    return [
+        f"AGENTS.md skills table out of sync with .agents/skills/ ({'; '.join(details)})\n"
+        f"  fix: update the skills table in `AGENTS.md` so every `.agents/skills/<name>/SKILL.md` "
+        f"appears exactly once."
+    ]
+
+
+def check_boundary_sync() -> list[str]:
+    """Verify `scripts/ci.sh` and `flake.nix` agree on core `milp-mip` boundary rules."""
+    ci_sh = WORKSPACE_ROOT / "scripts" / "ci.sh"
+    flake_nix = WORKSPACE_ROOT / "flake.nix"
+    if not ci_sh.is_file() or not flake_nix.is_file():
+        return []
+
+    errors: list[str] = []
+    targets = [("scripts/ci.sh", ci_sh), ("flake.nix", flake_nix)]
+    mip_lines_re = re.compile(r"cargo tree\s+-p\s+milp-mip\b.*")
+
+    saw_mip = False
+    for label, path in targets:
+        text = path.read_text(encoding="utf-8")
+        lines = mip_lines_re.findall(text)
+        if not lines:
+            continue
+        saw_mip = True
+        forbids_format = any("milp-format" in ln for ln in lines)
+        forbids_simplex = any("milp-simplex" in ln for ln in lines)
+        if not forbids_format:
+            errors.append(
+                f"{label}: `milp-mip` boundary assertion does not forbid `milp-format`\n"
+                f"  fix: ensure `{label}` checks `! cargo tree -p milp-mip -e normal --locked | grep -Eq '\\bmilp-format\\b'`."
+            )
+        if forbids_simplex:
+            errors.append(
+                f"{label}: `milp-mip` boundary assertion erroneously forbids `milp-simplex`\n"
+                f"  fix: replace the drifted `milp-simplex` ban on `milp-mip` with `milp-format` in `{label}`."
+            )
+
+    if saw_mip:
+        for label, path in targets:
+            if not mip_lines_re.search(path.read_text(encoding="utf-8")):
+                errors.append(
+                    f"{label}: missing `milp-mip` boundary assertion present in sibling check file\n"
+                    f"  fix: keep `scripts/ci.sh` and `flake.nix` `milp-mip` boundary assertions synchronized."
+                )
+
+    return errors
+
+
+def format_toml_key(key: str) -> str:
+    return json.dumps(key)
+
+
+def write_ratchet(
+    prod_lines: dict[str, int],
+    large_structs: dict[str, int],
+    cfg_test_hooks: int,
+    untested: dict[str, int],
+) -> None:
+    lines: list[str] = [
+        "# Monotonic architecture debt ratchet for `scripts/check_arch.py`.",
+        "# Counts may only decrease; never raise a ceiling or add new entries.",
+        "# Re-sync downward after cleanup with: python3 scripts/check_arch.py --update-ratchet",
+        "",
+        "[counts]",
+        f"cfg_test_prod_hooks = {cfg_test_hooks}",
+        "",
+        f"# Production files exceeding {PROD_LINE_CEILING} lines (excluding `#[cfg(test)] mod ...` and `*_tests.rs`).",
+        "[max_prod_lines]",
+    ]
+    for path in sorted(prod_lines):
+        lines.append(f"{format_toml_key(path)} = {prod_lines[path]}")
+    lines.extend(
+        [
+            "",
+            f"# Production named structs exceeding {STRUCT_FIELD_CEILING} fields.",
+            "[max_struct_fields]",
+        ]
+    )
+    for key in sorted(large_structs):
+        lines.append(f"{format_toml_key(key)} = {large_structs[key]}")
+    lines.extend(
+        [
+            "",
+            f"# Subsystems exceeding {SUBSYSTEM_LOC_THRESHOLD} prod LOC with zero `#[test]` or matching `tests/<subsystem>.rs`.",
+            "[untested_subsystems]",
+        ]
+    )
+    for key in sorted(untested):
+        lines.append(f"{format_toml_key(key)} = {untested[key]}")
+    lines.append("")
+    RATCHET_PATH.write_text("\n".join(lines), encoding="utf-8")
+
+
+def check_ratchet(
+    prod_lines: dict[str, int],
+    large_structs: dict[str, int],
+    cfg_test_hooks: int,
+    untested: dict[str, int],
+) -> list[str]:
+    if not RATCHET_PATH.is_file():
+        return [
+            f"missing ratchet file `{RATCHET_PATH.relative_to(WORKSPACE_ROOT)}`\n"
+            f"  fix: run `python3 scripts/check_arch.py --update-ratchet` to initialize baselines."
+        ]
+    data = tomllib.loads(RATCHET_PATH.read_text(encoding="utf-8"))
+    errors: list[str] = []
+
+    ratchet_hooks = int(data.get("counts", {}).get("cfg_test_prod_hooks", 0))
+    if cfg_test_hooks > ratchet_hooks:
+        errors.append(
+            f"cfg_test_prod_hooks regressed: {cfg_test_hooks} > ratcheted {ratchet_hooks}\n"
+            f"  fix: remove `#[cfg(test)]` hooks from production structs/modules; inject test seams "
+            f"via traits (`ExactLpRelaxation`, `CutSink`, `DetClock`) instead."
+        )
+
+    ratchet_lines: dict[str, int] = data.get("max_prod_lines", {})
+    for path, loc in sorted(prod_lines.items()):
+        if path not in ratchet_lines:
+            errors.append(
+                f"{path}: {loc} prod lines exceeds ceiling {PROD_LINE_CEILING}\n"
+                f"  fix: split cohesive submodules into sibling files under ~200-500 lines each."
+            )
+        elif loc > int(ratchet_lines[path]):
+            errors.append(
+                f"{path}: {loc} prod lines exceeds ratcheted ceiling {ratchet_lines[path]}\n"
+                f"  fix: move new logic into a cohesive sibling module so `{path}` stays <= {ratchet_lines[path]} prod lines."
+            )
+
+    ratchet_structs: dict[str, int] = data.get("max_struct_fields", {})
+    for key, nfields in sorted(large_structs.items()):
+        if key not in ratchet_structs:
+            errors.append(
+                f"{key}: {nfields} fields exceeds ceiling {STRUCT_FIELD_CEILING}\n"
+                f"  fix: decompose flat fields into <= 4 borrow-cadence sub-structs."
+            )
+        elif nfields > int(ratchet_structs[key]):
+            errors.append(
+                f"{key}: {nfields} fields exceeds ratcheted ceiling {ratchet_structs[key]}\n"
+                f"  fix: group new state into an existing or new sub-struct rather than adding fields to `{key}`."
+            )
+
+    ratchet_untested: dict[str, int] = data.get("untested_subsystems", {})
+    for key, loc in sorted(untested.items()):
+        if key not in ratchet_untested:
+            errors.append(
+                f"{key}: {loc} prod LOC with zero `#[test]` and no matching `tests/<subsystem>.rs`\n"
+                f"  fix: add unit tests inside `{key}/` or create a matching integration test file."
+            )
+        elif loc > int(ratchet_untested[key]):
+            errors.append(
+                f"{key}: {loc} untested prod LOC exceeds ratcheted ceiling {ratchet_untested[key]}\n"
+                f"  fix: add unit tests inside `{key}/` or a matching integration test file instead of growing `{key}` untested."
+            )
+
+    return errors
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Enforce milp structural architecture checks and debt ratchets."
+    )
+    parser.add_argument(
+        "--update-ratchet",
+        action="store_true",
+        help="Write exact current ratchet baselines to scripts/arch-ratchet.toml.",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    try:
+        metadata = load_cargo_metadata()
+    except RuntimeError as exc:
+        print(f"check_arch.py: error loading cargo metadata: {exc}", file=sys.stderr)
+        return 2
+
+    prod_lines, large_structs, cfg_test_hooks, untested = scan_codebase()
+
+    if args.update_ratchet:
+        write_ratchet(prod_lines, large_structs, cfg_test_hooks, untested)
+        skill_warns = check_skills_sync()
+        for w in skill_warns:
+            print(f"check_arch.py: warning (not blocking --update-ratchet): {w}", file=sys.stderr)
+        print(
+            f"check_arch.py: updated {RATCHET_PATH.relative_to(WORKSPACE_ROOT)} "
+            f"(cfg_test_prod_hooks={cfg_test_hooks}, max_prod_lines={len(prod_lines)}, "
+            f"max_struct_fields={len(large_structs)}, untested_subsystems={len(untested)})"
+        )
+        return 0
+
+    errors: list[str] = []
+    errors.extend(check_crate_dag(metadata))
+    errors.extend(check_ratchet(prod_lines, large_structs, cfg_test_hooks, untested))
+    errors.extend(check_test_hygiene())
+    errors.extend(check_skills_sync())
+    errors.extend(check_boundary_sync())
+
+    if errors:
+        for err in errors:
+            print(f"ERROR: {err}\n", file=sys.stderr)
+        print(
+            f"check_arch.py: FAIL ({len(errors)} violation(s)).",
+            file=sys.stderr,
+        )
+        return 1
+
+    print(
+        f"check_arch.py: PASS "
+        f"(cfg_test_prod_hooks={cfg_test_hooks}, max_prod_lines={len(prod_lines)}, "
+        f"max_struct_fields={len(large_structs)}, untested_subsystems={len(untested)})"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

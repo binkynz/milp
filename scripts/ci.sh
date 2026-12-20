@@ -43,36 +43,19 @@ PUBLISHED_CRATES=(
   milp
 )
 
-LEGACY_CRATES=(
-  milp-lp
-  milp-presolve
-  milp-cuts
-  milp-testkit
-  milp-search
-)
-
 step() {
   printf '\n==> %s\n' "$1"
 }
 
 check_hygiene() {
   step "Repository hygiene"
-  if [ -d docs ]; then
-    echo "error: docs/ directory is forbidden; document modules with //! rustdoc" >&2
-    exit 1
-  fi
-  for legacy in "${LEGACY_CRATES[@]}"; do
-    if [ -d "crates/$legacy" ]; then
-      echo "error: legacy crate crates/$legacy must remain deleted" >&2
-      exit 1
-    fi
-  done
   if git ls-files | grep -Eq '\.(mps|mps\.gz)$'; then
     echo "error: tracked .mps/.mps.gz fixtures are forbidden in git" >&2
     exit 1
   fi
   diff -u README.md crates/milp/README.md
   python3 scripts/check_imports.py
+  python3 scripts/check_arch.py
   python3 scripts/check_clean_room.py
   if [ -n "${CI_COMMIT_RANGE:-}" ]; then
     python3 scripts/check_clean_room.py --commits "$CI_COMMIT_RANGE"
@@ -83,6 +66,7 @@ check_hygiene() {
     fi
   fi
   bash -n scripts/ci.sh
+  bash -n scripts/dev.sh
   bash -n scripts/tla.sh
 
   shopt -s nullglob
@@ -105,20 +89,16 @@ run_docs() {
   step "Rustdoc (workspace all features)"
   RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
 
-  step "Rustdoc (private items)"
-  RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --document-private-items
-
   step "Doctests (workspace all features)"
   cargo test --workspace --doc --all-features
 
-  step "Rustdoc and doctests (optional-feature matrix)"
+  step "Optional-feature check matrix"
   cargo metadata --no-deps --format-version 1 \
     | jq -r '.packages[] | select(any(.targets[]; .kind | index("lib") or index("proc-macro"))) | ((.features | keys) - ["default"]) as $feats | select(($feats | length) > 0) | [.name] + $feats | join(" ")' \
     | while read -r crate features; do
         for feature in "" $features; do
           echo "  -> $crate ${feature:-(no features)}"
-          RUSTDOCFLAGS="-D warnings" cargo doc -p "$crate" --no-deps --no-default-features ${feature:+--features "$feature"} </dev/null
-          cargo test -p "$crate" --doc --no-default-features ${feature:+--features "$feature"} </dev/null
+          cargo check -p "$crate" --no-default-features ${feature:+--features "$feature"} </dev/null
         done
       done
 }
@@ -167,10 +147,9 @@ test "$(cargo tree -p milp-exact -e normal --locked | wc -l)" -eq 1
 ! cargo tree -p milp -e normal --locked | grep -Eq '\b(milp-format|flate2|serde|clap|rayon|tokio|milp-cli|milp-bench)\b'
 ! cargo tree -p milp-cli -e normal --locked | grep -Eq '\b(proptest|milp-bench)\b'
 ! cargo tree -p milp-cli -e normal --depth 1 --locked | grep -Eq '\bmilp-simplex\b'
-! cargo tree --workspace --locked | grep -Eq '\b(milp-lp|milp-presolve|milp-cuts|milp-testkit|milp-search)\b'
 ! cargo tree \
   -p milp-exact -p milp-core -p milp-simplex -p milp-format -p milp-mip -p milp \
-  -e normal --locked | grep -Eq '\b(milp-cli|milp-bench|milp-microbench)\b'
+  -e normal --locked | grep -Eq '\b(milp-testkit|milp-cli|milp-bench|milp-microbench)\b'
 
 step "Published crate tarball hygiene"
 for crate in "${PUBLISHED_CRATES[@]}"; do

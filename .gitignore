@@ -7,3 +7,4 @@ specs/states/
 *.profraw
 *.profdata
 *.snap.new
+__pycache__/

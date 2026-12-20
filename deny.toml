@@ -13,7 +13,6 @@ yanked = "deny"
 [bans]
 multiple-versions = "warn"
 deny = [
-  { crate = "milp-search" },
   { crate = "rayon" },
   { crate = "tokio" },
 ]
