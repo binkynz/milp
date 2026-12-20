@@ -105,8 +105,9 @@ impl Perturbation {
         self.polish_reentries = 0;
     }
 
-    pub(crate) fn set_setting(&mut self, setting: policy::Perturbation) {
-        self.rule = setting;
+    pub(crate) fn set_policy(&mut self, policy: policy::PerturbationPolicy) {
+        self.rule = policy.mode;
+        self.seed = policy.seed;
     }
 
     pub(crate) fn is_active(&self) -> bool {

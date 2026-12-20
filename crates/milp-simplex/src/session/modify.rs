@@ -268,6 +268,60 @@ impl session::Session {
         self.history.continuation = driver::Continuation::Fresh;
     }
 
+    /// Updates the perturbation seed for subsequent solves on this session.
+    ///
+    /// Setting the already-active seed is a no-op; changing it resets any budget-stopped
+    /// continuation to fresh.
+    pub fn set_perturbation_seed(&mut self, seed: u64) {
+        if self.spec.settings.perturbation.seed == seed {
+            return;
+        }
+        self.spec.settings = policy::SimplexPolicy {
+            perturbation: policy::PerturbationPolicy {
+                seed,
+                ..self.spec.settings.perturbation
+            },
+            ..self.spec.settings
+        };
+        if let Some(primal) = &mut self.engines.primal {
+            primal.set_perturbation(self.spec.settings.perturbation);
+        }
+        self.history.continuation = driver::Continuation::Fresh;
+    }
+
+    /// Updates the matrix [`policy::Scaling`] mode for subsequent solves on this session.
+    ///
+    /// Setting the already-active scaling mode is a no-op. On a cold untouched session (zero
+    /// solves, fresh continuation, unfactored basis), rebuilds with the configured crash basis;
+    /// otherwise preserves active bounds, rows, and the current basis partition without weights.
+    pub fn set_scaling(&mut self, mode: policy::Scaling) -> Result<(), snapshot::Error> {
+        if self.spec.problem.mode == mode && self.spec.settings.scaling.mode == mode {
+            return Ok(());
+        }
+        let next = policy::SimplexPolicy {
+            scaling: policy::ScalingPolicy {
+                mode,
+                ..self.spec.settings.scaling
+            },
+            ..self.spec.settings
+        };
+        let cold = self.stats.counters.solves == 0
+            && self.history.continuation == driver::Continuation::Fresh
+            && self.basis.inverse().status() == shared_basis::inverse::Status::Unfactored;
+        let saved_snap = (!cold).then(|| self.basis(snapshot::Weights::Drop));
+        self.spec.problem = session::Problem::new(
+            Arc::clone(&self.spec.problem.model),
+            mode,
+            next.scaling.equilibration,
+        );
+        let crash_mode = if cold { next.crash } else { policy::Crash::Off };
+        self.rebuild_polish_session(next, crash_mode, true)?;
+        if let Some(snap) = saved_snap {
+            self.load(&snap)?;
+        }
+        Ok(())
+    }
+
     /// Refines basic primal values `x_B` in place on the current factored basis via compensated
     /// residual FTRAN steps, recording touched linear-algebra operations onto `clock`.
     pub fn refine_primals_with_clock(

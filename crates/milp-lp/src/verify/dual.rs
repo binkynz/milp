@@ -1,0 +1,389 @@
+//! Exact `i128` fast-path and `BigInt` fallback dual feasibility, reduced-cost sign checks,
+//! and certified weak-duality bound evaluation.
+
+use num_bigint::BigInt;
+use num_traits::{Signed as _, ToPrimitive as _, Zero as _};
+
+use milp_exact::{number, rational};
+use milp_simplex::session::snapshot as simplex_snapshot;
+
+use super::{
+    ActiveCol, DualCheck, EvalContext, NeedDuals, RowInfo, SignClass, nonbasic_row_side,
+    rational_from_big_pair_with_scratch, rational_from_i128_pair,
+    rational_from_owned_big_pair_with_scratch,
+};
+
+/// Verifies complementary dual sign feasibility for a nonbasic row multiplier of sign `sign`.
+#[must_use]
+pub fn dual_row_sign_ok(
+    row: &RowInfo<'_>,
+    status: simplex_snapshot::Status,
+    sign: SignClass,
+) -> bool {
+    let Some(val) = nonbasic_row_side(row, status) else {
+        return false;
+    };
+    let at_lo = !row.free_lower.is_free() && val == row.box_lower;
+    let at_hi = !row.free_upper.is_free() && val == row.box_upper;
+    match sign {
+        SignClass::Zero => true,
+        SignClass::Positive => at_lo,
+        SignClass::Negative => at_hi,
+    }
+}
+
+/// Verifies complementary reduced-cost sign feasibility for a column under its basis `status`.
+#[must_use]
+pub fn rc_sign_ok(col: &ActiveCol, status: simplex_snapshot::Status, sign: SignClass) -> bool {
+    if !col.free_lower.is_free() && !col.free_upper.is_free() && col.lower == col.upper {
+        return true;
+    }
+    match status {
+        simplex_snapshot::Status::Basic => matches!(sign, SignClass::Zero),
+        simplex_snapshot::Status::Lower if col.free_lower.is_free() => {
+            matches!(sign, SignClass::Zero)
+        }
+        simplex_snapshot::Status::Upper if col.free_upper.is_free() => {
+            matches!(sign, SignClass::Zero)
+        }
+        simplex_snapshot::Status::Lower => !matches!(sign, SignClass::Negative),
+        simplex_snapshot::Status::Upper => !matches!(sign, SignClass::Positive),
+    }
+}
+
+/// Verifies dual feasibility of `y_n_nums / y_den` and reduced costs `c - A^T y`, returning exact
+/// rational vectors when `ctx.need_duals == NeedDuals::Yes`.
+#[must_use]
+pub fn verify_duals(
+    ctx: &EvalContext<'_>,
+    y_n_nums: &[BigInt],
+    y_den: &BigInt,
+) -> Option<DualCheck> {
+    if !y_den.is_positive()
+        || ctx.nonbasic_rows.len() != y_n_nums.len()
+        || ctx.cols.len() != ctx.costs_min.len()
+        || ctx.cols.len() != ctx.col_statuses.len()
+        || ctx.rows.len() != ctx.row_statuses.len()
+    {
+        return None;
+    }
+    if let Some(den_i128) = y_den.to_i128()
+        && let Some(y_i128) = y_n_nums
+            .iter()
+            .map(BigInt::to_i128)
+            .collect::<Option<Vec<_>>>()
+        && let Some(res) = verify_duals_i128(ctx, &y_i128, den_i128)
+    {
+        return res;
+    }
+
+    verify_duals_big(ctx, y_n_nums, y_den)
+}
+
+/// Verifies dual feasibility of `y_n_nums / y_den` and returns the certified weak-duality
+/// minimization lower bound `offset_min + y^T b_side + rc^T x_side`.
+#[must_use]
+pub fn verify_duals_and_bound(
+    ctx: &EvalContext<'_>,
+    y_n_nums: &[BigInt],
+    y_den: &BigInt,
+) -> Option<number::Rational> {
+    if !y_den.is_positive()
+        || ctx.nonbasic_rows.len() != y_n_nums.len()
+        || ctx.cols.len() != ctx.costs_min.len()
+        || ctx.cols.len() != ctx.col_statuses.len()
+        || ctx.rows.len() != ctx.row_statuses.len()
+    {
+        return None;
+    }
+    if let Some(den_i128) = y_den.to_i128()
+        && let Some(y_i128) = y_n_nums
+            .iter()
+            .map(BigInt::to_i128)
+            .collect::<Option<Vec<_>>>()
+        && let Some(res) = verify_duals_and_bound_i128(ctx, &y_i128, den_i128)
+    {
+        return res;
+    }
+
+    verify_duals_and_bound_big(ctx, y_n_nums, y_den)
+}
+
+fn compute_rc_i128(
+    ctx: &EvalContext<'_>,
+    y_n_nums: &[i128],
+    y_den: i128,
+) -> Option<Option<Vec<i128>>> {
+    for (&r_slot, &y) in ctx.nonbasic_rows.iter().zip(y_n_nums) {
+        let r_idx = usize::try_from(r_slot).ok()?;
+        let row = ctx.rows.get(r_idx)?;
+        let status = *ctx.row_statuses.get(r_idx)?;
+        if !dual_row_sign_ok(row, status, SignClass::of_i128(y)) {
+            return Some(None);
+        }
+    }
+
+    let mut rc_nums = Vec::with_capacity(ctx.cols.len());
+    for &c in ctx.costs_min {
+        rc_nums.push(i128::from(c).checked_mul(y_den)?);
+    }
+    for (&r_slot, &y) in ctx.nonbasic_rows.iter().zip(y_n_nums) {
+        if y == 0 {
+            continue;
+        }
+        let r_idx = usize::try_from(r_slot).ok()?;
+        let row = ctx.rows.get(r_idx)?;
+        for &(c_idx, coeff) in row.terms {
+            let prod = i128::from(coeff).checked_mul(y)?;
+            let slot = rc_nums.get_mut(c_idx)?;
+            *slot = slot.checked_sub(prod)?;
+        }
+    }
+
+    for ((col, &status), &rc) in ctx.cols.iter().zip(ctx.col_statuses).zip(&rc_nums) {
+        if !rc_sign_ok(col, status, SignClass::of_i128(rc)) {
+            return Some(None);
+        }
+    }
+
+    Some(Some(rc_nums))
+}
+
+fn verify_duals_i128(
+    ctx: &EvalContext<'_>,
+    y_n_nums: &[i128],
+    y_den: i128,
+) -> Option<Option<DualCheck>> {
+    let rc_nums = match compute_rc_i128(ctx, y_n_nums, y_den)? {
+        Some(rc) => rc,
+        None => return Some(None),
+    };
+
+    match ctx.need_duals {
+        NeedDuals::ScaledOnly => Some(Some(DualCheck::VerifiedOnly)),
+        NeedDuals::Yes => {
+            let mut duals_min = vec![number::Rational::zero(); ctx.rows.len()];
+            for (&r_slot, &y) in ctx.nonbasic_rows.iter().zip(y_n_nums) {
+                let r_idx = usize::try_from(r_slot).ok()?;
+                if let Some(dst) = duals_min.get_mut(r_idx) {
+                    *dst = rational_from_i128_pair(y, y_den);
+                }
+            }
+            let reduced_costs_min = rc_nums
+                .into_iter()
+                .map(|rc| rational_from_i128_pair(rc, y_den))
+                .collect();
+            Some(Some(DualCheck::Exact {
+                duals_min,
+                reduced_costs_min,
+            }))
+        }
+    }
+}
+
+fn verify_duals_and_bound_i128(
+    ctx: &EvalContext<'_>,
+    y_n_nums: &[i128],
+    y_den: i128,
+) -> Option<Option<number::Rational>> {
+    let rc_nums = match compute_rc_i128(ctx, y_n_nums, y_den)? {
+        Some(rc) => rc,
+        None => return Some(None),
+    };
+
+    let mut obj_num = ctx.offset_min.checked_mul(y_den)?;
+    for (&r_slot, &y) in ctx.nonbasic_rows.iter().zip(y_n_nums) {
+        if y == 0 {
+            continue;
+        }
+        let r_idx = usize::try_from(r_slot).ok()?;
+        let row = ctx.rows.get(r_idx)?;
+        let side = if y > 0 { row.box_lower } else { row.box_upper };
+        obj_num = obj_num.checked_add(y.checked_mul(i128::from(side))?)?;
+    }
+    for (col, &rc) in ctx.cols.iter().zip(&rc_nums) {
+        if rc == 0 {
+            continue;
+        }
+        let side = if rc > 0 { col.lower } else { col.upper };
+        obj_num = obj_num.checked_add(rc.checked_mul(i128::from(side))?)?;
+    }
+
+    Some(Some(rational_from_i128_pair(obj_num, y_den)))
+}
+
+fn compute_at_y_big(ctx: &EvalContext<'_>, y_n_nums: &[BigInt]) -> Option<Vec<BigInt>> {
+    for (&r_slot, y) in ctx.nonbasic_rows.iter().zip(y_n_nums) {
+        let r_idx = usize::try_from(r_slot).ok()?;
+        let row = ctx.rows.get(r_idx)?;
+        let status = *ctx.row_statuses.get(r_idx)?;
+        if !dual_row_sign_ok(row, status, SignClass::of_big(y)) {
+            return None;
+        }
+    }
+
+    let mut at_y: Vec<BigInt> = vec![BigInt::zero(); ctx.cols.len()];
+    for (&r_slot, y) in ctx.nonbasic_rows.iter().zip(y_n_nums) {
+        if y.is_zero() {
+            continue;
+        }
+        let r_idx = usize::try_from(r_slot).ok()?;
+        let row = ctx.rows.get(r_idx)?;
+        for &(c_idx, coeff) in row.terms {
+            if let Some(acc) = at_y.get_mut(c_idx) {
+                *acc += y * coeff;
+            }
+        }
+    }
+
+    Some(at_y)
+}
+
+fn verify_duals_big(
+    ctx: &EvalContext<'_>,
+    y_n_nums: &[BigInt],
+    y_den: &BigInt,
+) -> Option<DualCheck> {
+    let mut at_y = compute_at_y_big(ctx, y_n_nums)?;
+
+    match ctx.need_duals {
+        NeedDuals::ScaledOnly => {
+            for (((col, &status), &c), at_y_slot) in ctx
+                .cols
+                .iter()
+                .zip(ctx.col_statuses)
+                .zip(ctx.costs_min)
+                .zip(&at_y)
+            {
+                let sign = if at_y_slot.is_zero() {
+                    SignClass::of_i128(i128::from(c))
+                } else if c == 0 {
+                    SignClass::of_big(&(-at_y_slot))
+                } else {
+                    SignClass::of_big(&(BigInt::from(c) * y_den - at_y_slot))
+                };
+                if !rc_sign_ok(col, status, sign) {
+                    return None;
+                }
+            }
+            Some(DualCheck::VerifiedOnly)
+        }
+        NeedDuals::Yes => {
+            let mut unperturbed = vec![false; ctx.cols.len()];
+            for ((((col, &status), &c), at_y_slot), unpert) in ctx
+                .cols
+                .iter()
+                .zip(ctx.col_statuses)
+                .zip(ctx.costs_min)
+                .zip(&mut at_y)
+                .zip(&mut unperturbed)
+            {
+                if at_y_slot.is_zero() {
+                    *unpert = true;
+                    if !rc_sign_ok(col, status, SignClass::of_i128(i128::from(c))) {
+                        return None;
+                    }
+                } else {
+                    let prod = std::mem::take(at_y_slot);
+                    *at_y_slot = if c == 0 {
+                        -prod
+                    } else {
+                        BigInt::from(c) * y_den - prod
+                    };
+                    if !rc_sign_ok(col, status, SignClass::of_big(at_y_slot)) {
+                        return None;
+                    }
+                }
+            }
+
+            let mut gcd_scratch = rational::GcdScratch::new();
+            let mut duals_min = vec![number::Rational::zero(); ctx.rows.len()];
+            for (&r_slot, y) in ctx.nonbasic_rows.iter().zip(y_n_nums) {
+                if y.is_zero() {
+                    continue;
+                }
+                let r_idx = usize::try_from(r_slot).ok()?;
+                if let Some(dst) = duals_min.get_mut(r_idx) {
+                    *dst = rational_from_big_pair_with_scratch(y, y_den, &mut gcd_scratch);
+                }
+            }
+            let reduced_costs_min = at_y
+                .into_iter()
+                .zip(unperturbed)
+                .zip(ctx.costs_min)
+                .map(|((rc_num, unpert), &c)| {
+                    if unpert {
+                        number::Rational::from(i128::from(c))
+                    } else if rc_num.is_zero() {
+                        number::Rational::zero()
+                    } else {
+                        rational_from_owned_big_pair_with_scratch(rc_num, y_den, &mut gcd_scratch)
+                    }
+                })
+                .collect();
+
+            Some(DualCheck::Exact {
+                duals_min,
+                reduced_costs_min,
+            })
+        }
+    }
+}
+
+fn verify_duals_and_bound_big(
+    ctx: &EvalContext<'_>,
+    y_n_nums: &[BigInt],
+    y_den: &BigInt,
+) -> Option<number::Rational> {
+    let mut at_y = compute_at_y_big(ctx, y_n_nums)?;
+    for (((col, &status), &c), at_y_slot) in ctx
+        .cols
+        .iter()
+        .zip(ctx.col_statuses)
+        .zip(ctx.costs_min)
+        .zip(&mut at_y)
+    {
+        let prod = std::mem::take(at_y_slot);
+        *at_y_slot = if c == 0 {
+            -prod
+        } else {
+            BigInt::from(c) * y_den - prod
+        };
+        if !rc_sign_ok(col, status, SignClass::of_big(at_y_slot)) {
+            return None;
+        }
+    }
+
+    let mut obj_num = BigInt::from(ctx.offset_min) * y_den;
+    for (&r_slot, y) in ctx.nonbasic_rows.iter().zip(y_n_nums) {
+        if y.is_zero() {
+            continue;
+        }
+        let r_idx = usize::try_from(r_slot).ok()?;
+        let row = ctx.rows.get(r_idx)?;
+        let side = if y.is_positive() {
+            row.box_lower
+        } else {
+            row.box_upper
+        };
+        obj_num += y * side;
+    }
+    for (col, rc) in ctx.cols.iter().zip(&at_y) {
+        if rc.is_zero() {
+            continue;
+        }
+        let side = if rc.is_positive() {
+            col.lower
+        } else {
+            col.upper
+        };
+        obj_num += rc * side;
+    }
+
+    let mut scratch = rational::GcdScratch::new();
+    Some(rational_from_owned_big_pair_with_scratch(
+        obj_num,
+        y_den,
+        &mut scratch,
+    ))
+}

@@ -209,8 +209,8 @@ impl Primal {
         self.reset_populate();
     }
 
-    pub(crate) fn set_perturbation(&mut self, setting: policy::Perturbation) {
-        self.core.perturbation.set_setting(setting);
+    pub(crate) fn set_perturbation(&mut self, policy: policy::PerturbationPolicy) {
+        self.core.perturbation.set_policy(policy);
     }
 
     pub(crate) fn reset_populate(&mut self) {

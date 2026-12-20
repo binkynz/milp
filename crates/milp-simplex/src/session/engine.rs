@@ -495,7 +495,7 @@ impl SimplexEngine for SiftingDriver<'_> {
 #[derive(Debug)]
 pub(crate) struct EngineBank {
     dual: dual::Dual,
-    primal: Option<primal::Primal>,
+    pub(super) primal: Option<primal::Primal>,
     sifting: Option<sifting::Sifting>,
 }
 
@@ -614,7 +614,7 @@ impl EngineBank {
         self.dual.set_perturbation(settings.perturbation.mode);
         self.dual.invalidate_pricing();
         if let Some(primal) = &mut self.primal {
-            primal.set_perturbation(settings.perturbation.mode);
+            primal.set_perturbation(settings.perturbation);
             primal.invalidate_after_mutation(scaling);
         }
         if let Some(sifting) = &mut self.sifting {
