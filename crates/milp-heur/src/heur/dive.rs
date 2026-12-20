@@ -256,9 +256,8 @@ pub(crate) fn run_dive_with_live_lp(
             cancel,
             clock,
         );
-        let _ = live.undo(live_mark);
-        let _ = live.resume(&live_hold);
-        return res;
+        let (undo_res, resume_res) = (live.undo(live_mark), live.resume(&live_hold));
+        return res.and_then(|out| undo_res.and(resume_res).map(|()| out).map_err(Into::into));
     }
 
     let mut owned = match req.lowered {

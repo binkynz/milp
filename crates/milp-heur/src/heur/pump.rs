@@ -991,7 +991,7 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
                 }
             }
 
-            lp_engine.undo(stage_mark);
+            lp_engine.undo(stage_mark)?;
         }
     }
 

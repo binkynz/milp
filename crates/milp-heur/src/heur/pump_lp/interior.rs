@@ -1,0 +1,262 @@
+//! Auxiliary interior L1-distance projection simplex session builder.
+
+use std::sync::Arc;
+
+use milp_core::{clock, domain};
+use milp_model::kernel::model;
+use milp_model::lp_bridge::direct;
+use milp_model::policy;
+use milp_simplex::session::snapshot as simplex_snapshot;
+use milp_simplex::{model as simplex_model, session as simplex_session};
+
+use super::{is_bounded_non_binary_int, projection_simplex_policy};
+use crate::heur;
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct InteriorPair {
+    pub(super) target_col: simplex_model::column::Id,
+    pub(super) dist_col: simplex_model::column::Id,
+}
+
+pub(super) struct InteriorSession {
+    pub(super) orig_col_map: Vec<simplex_model::column::Id>,
+    pub(super) pairs: Vec<Option<InteriorPair>>,
+    pub(super) simplex: Box<simplex_session::Session>,
+}
+
+fn side_role(ep: domain::Endpoint) -> simplex_model::column::SideRole {
+    match ep {
+        domain::Endpoint::Finite(_) => simplex_model::column::SideRole::Owned,
+        domain::Endpoint::Free => simplex_model::column::SideRole::Steering,
+    }
+}
+
+#[inline(never)]
+pub(super) fn build_interior_session(
+    km: &model::Model,
+    lp_policy: policy::LpBridgePolicy,
+    base_simplex: &simplex_session::Session,
+    target: &[i64],
+    prev_lp: &[f64],
+    clock: &mut clock::DetClock,
+) -> Result<Option<Box<InteriorSession>>, heur::HeurError> {
+    if clock.is_frame_expired() {
+        return Ok(None);
+    }
+    clock.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(km.num_cols().saturating_mul(2).div_ceil(8).max(1)).unwrap_or(1),
+    );
+    let mut pb = simplex_model::builder::Builder::new();
+    let mut orig_col_map = Vec::with_capacity(km.num_cols());
+    for col_spec in km.columns() {
+        let bounds = domain::Bounds::steered(col_spec.lower, col_spec.upper)
+            .map_err(direct::DirectError::from)?;
+        let steering = simplex_model::column::Steering::of(
+            side_role(col_spec.lower),
+            side_role(col_spec.upper),
+        );
+        let sid = pb
+            .steered(bounds, steering)
+            .map_err(direct::DirectError::from)?;
+        orig_col_map.push(sid);
+    }
+
+    let mut pairs: Vec<Option<InteriorPair>> = vec![None; km.num_cols()];
+    let mut active_pairs: Vec<(usize, InteriorPair)> = Vec::new();
+    for (col_slot, col_spec) in km.columns().iter().enumerate() {
+        if !is_bounded_non_binary_int(col_spec) {
+            continue;
+        }
+        let (Some(lo), Some(hi)) = (col_spec.lower.finite(), col_spec.upper.finite()) else {
+            continue;
+        };
+        let Some(span) = hi.checked_sub(lo) else {
+            continue;
+        };
+        let t_bounds = domain::Bounds::new(lo, hi).map_err(direct::DirectError::from)?;
+        let d_bounds = domain::Bounds::new(0, span).map_err(direct::DirectError::from)?;
+        let Ok(target_col) = pb.steered(t_bounds, simplex_model::column::Steering::NONE) else {
+            return Ok(None);
+        };
+        let Ok(dist_col) = pb.steered(d_bounds, simplex_model::column::Steering::NONE) else {
+            return Ok(None);
+        };
+        let pair = InteriorPair {
+            target_col,
+            dist_col,
+        };
+        if let Some(slot_ref) = pairs.get_mut(col_slot) {
+            *slot_ref = Some(pair);
+        }
+        active_pairs.push((col_slot, pair));
+    }
+
+    if active_pairs.is_empty() {
+        return Ok(None);
+    }
+
+    let empty_terms =
+        simplex_model::term::Terms::new(std::iter::empty()).map_err(direct::DirectError::from)?;
+    let (mut ob, _) = pb
+        .objective(empty_terms)
+        .map_err(|rej| direct::DirectError::Builder { error: rej.error() })?;
+
+    let mut row_scan_ops = 0_usize;
+    let mut base_rows = 0_usize;
+    for (row_slot, row_spec) in km.linear_rows().iter().enumerate() {
+        let terms_slice = km.linear_terms(row_slot);
+        if terms_slice.is_empty() {
+            continue;
+        }
+        row_scan_ops = row_scan_ops.saturating_add(terms_slice.len().max(1));
+        if row_scan_ops >= 64 {
+            clock.record(
+                clock::CounterFamily::Scan,
+                u64::try_from(row_scan_ops.div_ceil(8)).unwrap_or(1),
+            );
+            row_scan_ops = 0;
+            if clock.is_frame_expired() {
+                return Ok(None);
+            }
+        }
+        let mapped = terms_slice.iter().filter_map(|term| {
+            orig_col_map
+                .get(term.column.slot())
+                .copied()
+                .map(|sid| (sid, term.coeff))
+        });
+        let terms =
+            simplex_model::term::Terms::from_values(mapped).map_err(direct::DirectError::from)?;
+        if terms.is_empty() {
+            continue;
+        }
+        ob.row(terms, row_spec.range)
+            .map_err(direct::DirectError::from)?;
+        base_rows = base_rows.saturating_add(1);
+    }
+
+    for (card_slot, card_spec) in km.cardinalities().iter().enumerate() {
+        let cols_slice = km.cardinality_columns(card_slot);
+        if cols_slice.is_empty() {
+            continue;
+        }
+        row_scan_ops = row_scan_ops.saturating_add(cols_slice.len().max(1));
+        if row_scan_ops >= 64 {
+            clock.record(
+                clock::CounterFamily::Scan,
+                u64::try_from(row_scan_ops.div_ceil(8)).unwrap_or(1),
+            );
+            row_scan_ops = 0;
+            if clock.is_frame_expired() {
+                return Ok(None);
+            }
+        }
+        let mapped = cols_slice.iter().filter_map(|col| {
+            orig_col_map
+                .get(col.slot())
+                .copied()
+                .map(|sid| (sid, 1_i64))
+        });
+        let terms =
+            simplex_model::term::Terms::from_values(mapped).map_err(direct::DirectError::from)?;
+        if terms.is_empty() {
+            continue;
+        }
+        ob.row(terms, card_spec.sense.to_domain_range(card_spec.rhs))
+            .map_err(direct::DirectError::from)?;
+        base_rows = base_rows.saturating_add(1);
+    }
+
+    for &(col_slot, pair) in &active_pairs {
+        let Some(&x_col) = orig_col_map.get(col_slot) else {
+            continue;
+        };
+        let pos_terms = simplex_model::term::Terms::from_values([
+            (pair.dist_col, 1_i64),
+            (x_col, -1_i64),
+            (pair.target_col, 1_i64),
+        ])
+        .map_err(direct::DirectError::from)?;
+        if ob.row(pos_terms, domain::Range::AtLeast(0)).is_err() {
+            return Ok(None);
+        }
+        let neg_terms = simplex_model::term::Terms::from_values([
+            (pair.dist_col, 1_i64),
+            (x_col, 1_i64),
+            (pair.target_col, -1_i64),
+        ])
+        .map_err(direct::DirectError::from)?;
+        if ob.row(neg_terms, domain::Range::AtLeast(0)).is_err() {
+            return Ok(None);
+        }
+    }
+    let rem_ops = row_scan_ops.saturating_add(active_pairs.len().saturating_mul(2));
+    if rem_ops > 0 {
+        clock.record(
+            clock::CounterFamily::Scan,
+            u64::try_from(rem_ops.div_ceil(8).max(1)).unwrap_or(1),
+        );
+    }
+    if clock.is_frame_expired() {
+        return Ok(None);
+    }
+
+    let interior_model = Arc::new(ob.build());
+    let mut int_simplex = simplex_session::Session::new(
+        Arc::clone(&interior_model),
+        projection_simplex_policy(lp_policy, false),
+    );
+
+    let base_snap = base_simplex.basis(simplex_snapshot::Weights::Drop);
+    if usize::try_from(base_snap.columns()) == Ok(orig_col_map.len())
+        && usize::try_from(base_snap.rows()) == Ok(base_rows)
+    {
+        let total = usize::try_from(interior_model.columns())
+            .unwrap_or(0)
+            .saturating_add(usize::try_from(interior_model.rows()).unwrap_or(0));
+        clock.record(
+            clock::CounterFamily::Scan,
+            u64::try_from(total.div_ceil(8).max(1)).unwrap_or(1),
+        );
+        let mut statuses = Vec::with_capacity(total);
+        for c_idx in 0..orig_col_map.len() {
+            let st = u32::try_from(c_idx)
+                .ok()
+                .and_then(|u| base_snap.column_status_at(u))
+                .unwrap_or(simplex_snapshot::Status::Lower);
+            statuses.push(st);
+        }
+        for _ in &active_pairs {
+            statuses.push(simplex_snapshot::Status::Lower);
+            statuses.push(simplex_snapshot::Status::Basic);
+        }
+        for r_idx in 0..base_rows {
+            let st = u32::try_from(r_idx)
+                .ok()
+                .and_then(|u| base_snap.row_status_at(u))
+                .unwrap_or(simplex_snapshot::Status::Basic);
+            statuses.push(st);
+        }
+        for &(col_slot, _) in &active_pairs {
+            let t_v = target.get(col_slot).copied().unwrap_or(0) as f64;
+            let lp_v = prev_lp.get(col_slot).copied().unwrap_or(t_v);
+            if lp_v >= t_v {
+                statuses.push(simplex_snapshot::Status::Lower);
+                statuses.push(simplex_snapshot::Status::Basic);
+            } else {
+                statuses.push(simplex_snapshot::Status::Basic);
+                statuses.push(simplex_snapshot::Status::Lower);
+            }
+        }
+        if let Ok(snap) = simplex_snapshot::Snapshot::from_statuses(&interior_model, &statuses) {
+            let _ = int_simplex.load(&snap);
+        }
+    }
+
+    Ok(Some(Box::new(InteriorSession {
+        orig_col_map,
+        pairs,
+        simplex: Box::new(int_simplex),
+    })))
+}

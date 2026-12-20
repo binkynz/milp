@@ -1,0 +1,272 @@
+//! Branching, node-selection, diving, feasibility-pump, and sub-MIP policies.
+
+use super::{
+    BoundEvalMode, DetBudget, HybridBranchMode, NodeSelectionMode, PerMille, PolicyError,
+    PositiveCount, ShiftCap, Switch,
+};
+
+/// Strong-branching probe and lookahead relaxation policy.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
+pub struct BranchProbePolicy {
+    /// Exactness level requested during strong-branching probes (defaults to
+    /// [`BoundEvalMode::Direct`]).
+    pub bound_mode: BoundEvalMode,
+    /// Baseline pivot budget allocated per strong-branching probe.
+    pub base_pivots: PositiveCount,
+    /// Maximum pivot budget allocated per strong-branching probe.
+    pub max_pivots: PositiveCount,
+    /// Maximum unimproved candidates examined during one strong-branching sweep.
+    pub lookahead_cap: PositiveCount,
+}
+
+impl BranchProbePolicy {
+    /// Validates pivot ordering invariants (`base_pivots <= max_pivots`).
+    pub const fn validate(&self) -> Result<(), PolicyError> {
+        if self.base_pivots.get() > self.max_pivots.get() {
+            return Err(PolicyError::InconsistentRange {
+                field: "branch.probe base_pivots..=max_pivots",
+                min: self.base_pivots.get() as u64,
+                max: self.max_pivots.get() as u64,
+            });
+        }
+
+        Ok(())
+    }
+}
+
+impl Default for BranchProbePolicy {
+    fn default() -> Self {
+        Self {
+            bound_mode: BoundEvalMode::Direct,
+            base_pivots: PositiveCount::const_new(32),
+            max_pivots: PositiveCount::const_new(96),
+            lookahead_cap: PositiveCount::const_new(8),
+        }
+    }
+}
+
+/// Cross-node zero-gain backoff policy for strong branching.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
+pub struct SbBackoffPolicy {
+    /// Enable exponential node-cooldown backoff after consecutive zero-gain rounds.
+    pub enabled: Switch,
+    /// Consecutive zero-gain strong-branching rounds before cooldown activates.
+    pub zero_gain_trigger_rounds: PositiveCount,
+    /// Initial cooldown duration in explored nodes.
+    pub base_cooldown_nodes: PositiveCount,
+    /// Maximum binary shift exponent capping exponential cooldown growth.
+    pub max_shift: ShiftCap,
+}
+
+impl Default for SbBackoffPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: Switch::On,
+            zero_gain_trigger_rounds: PositiveCount::const_new(4),
+            base_cooldown_nodes: PositiveCount::const_new(4),
+            max_shift: ShiftCap::const_clamped(5),
+        }
+    }
+}
+
+/// Linear hybrid variable-selection scoring policy.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
+pub struct BranchScoringPolicy {
+    /// Active branching scoring rule.
+    pub mode: HybridBranchMode,
+    /// Minimum observations per branch direction before pseudocost reliability triggers.
+    pub reliability_threshold: PositiveCount,
+    /// Linear weight placed on normalized conflict activity in hybrid scoring.
+    pub conflict_weight_per_mille: PerMille,
+    /// Linear weight placed on propagation inference gain in hybrid scoring.
+    pub inference_weight_per_mille: PerMille,
+    /// Honor model-supplied variable branching priority classes.
+    pub honor_priority_orders: Switch,
+}
+
+impl Default for BranchScoringPolicy {
+    fn default() -> Self {
+        Self {
+            mode: HybridBranchMode::ReliabilityConflictInference,
+            reliability_threshold: PositiveCount::const_new(4),
+            conflict_weight_per_mille: PerMille::const_clamped(250),
+            inference_weight_per_mille: PerMille::const_clamped(150),
+            honor_priority_orders: Switch::On,
+        }
+    }
+}
+
+/// Open-node queue selection and plunging policy.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
+pub struct NodeSelectionPolicy {
+    /// Global open-node ordering strategy.
+    pub mode: NodeSelectionMode,
+    /// Maximum consecutive depth-first plunge steps before an incumbent is found.
+    pub pre_incumbent_plunge_limit: PositiveCount,
+}
+
+impl Default for NodeSelectionPolicy {
+    fn default() -> Self {
+        Self {
+            mode: NodeSelectionMode::HybridPlungeEstimate,
+            pre_incumbent_plunge_limit: PositiveCount::const_new(48),
+        }
+    }
+}
+
+/// Variable branching, strong-branching probe, and node-selection policy.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
+pub struct BranchPolicy {
+    /// Strong-branching probe and lookahead controls.
+    pub probe: BranchProbePolicy,
+    /// Zero-gain strong-branching cooldown controls.
+    pub sb_backoff: SbBackoffPolicy,
+    /// Hybrid scoring and priority-order controls.
+    pub scoring: BranchScoringPolicy,
+    /// Open-node queue and plunging controls.
+    pub node_selection: NodeSelectionPolicy,
+}
+
+impl BranchPolicy {
+    /// Validates cross-field branching policy invariants.
+    pub const fn validate(&self) -> Result<(), PolicyError> {
+        self.probe.validate()
+    }
+}
+
+/// LP diving and feasibility pump heuristic controls.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
+pub struct DiveAndPumpPolicy {
+    /// Enable linear feasibility pump rounds at root and restarts.
+    pub feasibility_pump_enabled: Switch,
+    /// Maximum pump projection-and-rounding iterations per pass.
+    pub feasibility_pump_rounds: PositiveCount,
+    /// Optional maximum branching depth explored inside a single LP dive (`None` = clock-bounded).
+    pub dive_max_depth: Option<PositiveCount>,
+    /// Relaxation exactness used while steering internal dive steps (all candidate
+    /// solutions still undergo full original-model exact checks before acceptance).
+    pub dive_lp_bound_mode: BoundEvalMode,
+}
+
+impl Default for DiveAndPumpPolicy {
+    fn default() -> Self {
+        Self {
+            feasibility_pump_enabled: Switch::On,
+            feasibility_pump_rounds: PositiveCount::const_new(2_000),
+            dive_max_depth: None,
+            dive_lp_bound_mode: BoundEvalMode::SteeringOnly,
+        }
+    }
+}
+
+/// Large-neighborhood search and auxiliary sub-MIP heuristic controls.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
+pub struct SubMipPolicy {
+    /// Master enable switch for auxiliary sub-MIP heuristics.
+    pub enabled: Switch,
+    /// Enable relaxation-induced neighborhood search (RINS).
+    pub rins_enabled: Switch,
+    /// Enable incumbent-pool crossover neighborhood search.
+    pub crossover_enabled: Switch,
+    /// Enable distance-induced neighborhood search (DINS).
+    pub dins_enabled: Switch,
+    /// Enable local branching Hamming-neighborhood search.
+    pub local_branching_enabled: Switch,
+    /// Enable relaxation-enforced neighborhood search (RENS) prior to incumbent discovery.
+    pub rens_enabled: Switch,
+    /// Enable bounded shallow strong branching inside auxiliary sub-MIPs
+    /// rather than relying solely on pseudocost branching.
+    pub submip_strong_branching: Switch,
+    /// Node ceiling per sub-MIP solve.
+    pub submip_node_limit: PositiveCount,
+    /// Deterministic work ceiling per sub-MIP solve.
+    pub submip_work_cap: DetBudget,
+    /// Minimum variable fixing fraction required to launch LNS sub-MIPs without column cliffs.
+    pub min_fixing_ratio_per_mille: PerMille,
+    /// Exempt LNS heuristics uniformly from global dual stagnation resets.
+    pub lns_dual_reset_exempt: Switch,
+}
+
+impl SubMipPolicy {
+    /// Validates auxiliary sub-MIP budget limits.
+    pub const fn validate(&self) -> Result<(), PolicyError> {
+        if self.enabled.is_on() && self.submip_work_cap.sub_ticks() == 0 {
+            return Err(PolicyError::ZeroCount {
+                field: "heur.submip.submip_work_cap",
+            });
+        }
+
+        Ok(())
+    }
+}
+
+impl Default for SubMipPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: Switch::On,
+            rins_enabled: Switch::On,
+            crossover_enabled: Switch::On,
+            dins_enabled: Switch::On,
+            local_branching_enabled: Switch::On,
+            rens_enabled: Switch::On,
+            submip_strong_branching: Switch::On,
+            submip_node_limit: PositiveCount::const_new(500),
+            // 1 tick = 1,024 WU, so 2,048 ticks = 2,097,152 WU.
+            submip_work_cap: DetBudget::from_ticks(2_048),
+            min_fixing_ratio_per_mille: PerMille::const_clamped(250),
+            lns_dual_reset_exempt: Switch::On,
+        }
+    }
+}
+
+/// Primal heuristic suite, diving/pump, and LNS sub-MIP policy.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
+pub struct HeurPolicy {
+    /// Master enable switch for all primal heuristics.
+    pub enabled: Switch,
+    /// Diving and feasibility pump parameters.
+    pub dive_and_pump: DiveAndPumpPolicy,
+    /// LNS and sub-MIP parameters.
+    pub submip: SubMipPolicy,
+}
+
+impl HeurPolicy {
+    /// Validates primal heuristic sub-MIP limits.
+    pub const fn validate(&self) -> Result<(), PolicyError> {
+        self.submip.validate()
+    }
+}
+
+impl Default for HeurPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: Switch::On,
+            dive_and_pump: DiveAndPumpPolicy::default(),
+            submip: SubMipPolicy::default(),
+        }
+    }
+}

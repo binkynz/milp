@@ -1381,7 +1381,7 @@ pub fn run_submip_with_extras(
         let lp_mark = lp.mark();
         let mut synced = 0_usize;
         if verify::sync_trail_into_lp(&node.trail_state, &mut synced, &mut lp).is_err() {
-            let _ = lp.undo(lp_mark);
+            lp.undo(lp_mark)?;
             continue;
         }
         if !is_plunged && let Some(ref warm_node_basis) = node.basis {
@@ -1421,7 +1421,7 @@ pub fn run_submip_with_extras(
                 if let (Some(sb), Some(cut_i64)) = (safe_bound, lp_cutoff)
                     && sb.value().exceeds(cut_i64)
                 {
-                    let _ = lp.undo(lp_mark);
+                    lp.undo(lp_mark)?;
                     continue;
                 }
                 if let Some((p_col, p_side, p_frac, p_lb)) = node.parent_branch
@@ -1437,7 +1437,7 @@ pub fn run_submip_with_extras(
             {
                 lp_solves = lp_solves.saturating_add(1);
                 if frame.is_expired() || clock::CancelToken::any_cancelled(cancel) {
-                    let _ = lp.undo(lp_mark);
+                    lp.undo(lp_mark)?;
                     break;
                 }
                 let fallback_primal =
@@ -1465,14 +1465,14 @@ pub fn run_submip_with_extras(
                 | session::LpOutcome::Unsolved { .. },
             ) => {
                 lp_solves = lp_solves.saturating_add(1);
-                let _ = lp.undo(lp_mark);
+                lp.undo(lp_mark)?;
                 continue;
             }
             Err(_) => {
                 if nodes_visited <= 1 {
                     root_lp_error = true;
                 }
-                let _ = lp.undo(lp_mark);
+                lp.undo(lp_mark)?;
                 continue;
             }
         };
@@ -1550,7 +1550,7 @@ pub fn run_submip_with_extras(
                     first_leaf_sub_ticks = Some(frame.elapsed_sub_ticks());
                 }
                 if spec.stop_mode == SubMipStopMode::StopOnFirst {
-                    let _ = lp.undo(lp_mark);
+                    lp.undo(lp_mark)?;
                     break;
                 }
                 let cutoff_target = leaf_ovr_obj.as_ref().unwrap_or(&cand_active_obj);
@@ -1583,7 +1583,7 @@ pub fn run_submip_with_extras(
         if objective_approx.is_finite()
             && lp_cutoff.is_some_and(|c| objective_approx > (c as f64) + 1e-6)
         {
-            let _ = lp.undo(lp_mark);
+            lp.undo(lp_mark)?;
             continue;
         }
 
@@ -1617,14 +1617,14 @@ pub fn run_submip_with_extras(
         };
         let sb_start_sub = frame.elapsed_sub_ticks();
         let (branch_pick, probe_solves) =
-            pick_submip_branch(&branch_ctx, &mut pcosts, &mut reopt, &mut lp, &mut frame);
+            pick_submip_branch(&branch_ctx, &mut pcosts, &mut reopt, &mut lp, &mut frame)?;
         lp_solves = lp_solves.saturating_add(probe_solves);
         if probe_solves > 0 {
             sb_work_used =
                 sb_work_used.saturating_add(frame.elapsed_sub_ticks().saturating_sub(sb_start_sub));
         }
 
-        let _ = lp.undo(lp_mark);
+        lp.undo(lp_mark)?;
 
         let (branch_col, prune_down, prune_up) = match branch_pick {
             BranchPickDecision::PruneNode => continue,
@@ -2541,7 +2541,7 @@ fn probe_submip_arm(
     (probe_req, reopt): (session::LpRequest, &mut ReoptCost),
     ctx: &BranchPickContext<'_>,
     frame: &mut clock::ClockFrame<'_>,
-) -> ArmProbe {
+) -> Result<ArmProbe, heur::HeurError> {
     let (side, val) = arm;
     if let Some(lp_bounds) = lp.column_bounds(col_id) {
         let crosses = match side {
@@ -2549,15 +2549,15 @@ fn probe_submip_arm(
             domain::Side::Upper => val < lp_bounds.lower(),
         };
         if crosses {
-            return ArmProbe {
+            return Ok(ArmProbe {
                 gain: None,
                 infeasible: true,
                 solved: 0,
-            };
+            });
         }
     }
 
-    let _ = lp.resume(hold);
+    lp.resume(hold)?;
     let mark = lp.mark();
     let mut solved = 0_u64;
     let mut gain_opt: Option<f64> = None;
@@ -2600,13 +2600,13 @@ fn probe_submip_arm(
             session::LpOutcome::Unsolved { .. } => {}
         }
     }
-    let _ = lp.undo(mark);
+    lp.undo(mark)?;
 
-    ArmProbe {
+    Ok(ArmProbe {
         gain: gain_opt,
         infeasible: infeas,
         solved,
-    }
+    })
 }
 
 fn update_best_sb(
@@ -2639,7 +2639,7 @@ fn pick_submip_branch(
     reopt: &mut ReoptCost,
     lp: &mut session::LpSession,
     frame: &mut clock::ClockFrame<'_>,
-) -> (BranchPickDecision, u64) {
+) -> Result<(BranchPickDecision, u64), heur::HeurError> {
     let mut ranked: Vec<BranchCandidateEntry> = Vec::new();
     let mut scan_ops = 0_u64;
     for (c, spec) in ctx.sub_km.columns().iter().enumerate() {
@@ -2701,7 +2701,7 @@ fn pick_submip_branch(
     }
 
     if ranked.is_empty() {
-        return (BranchPickDecision::None, 0);
+        return Ok((BranchPickDecision::None, 0));
     }
     // One op per scored candidate plus `len * ceil(log2 len)` comparisons for the sort below.
     let ranked_len = u64::try_from(ranked.len()).unwrap_or(u64::MAX);
@@ -2736,7 +2736,7 @@ fn pick_submip_branch(
                 prune_up: false,
             }
         });
-        return (pick, 0);
+        return Ok((pick, 0));
     }
 
     // Pseudocost-ordered strong branching continuously metered by a DetClock probe sub-frame.
@@ -2760,7 +2760,7 @@ fn pick_submip_branch(
         }
     }
     if !has_unreliable && let Some((_, col, x_val)) = best_sb {
-        return (
+        return Ok((
             BranchPickDecision::Branch {
                 col,
                 x_val,
@@ -2768,7 +2768,7 @@ fn pick_submip_branch(
                 prune_up: false,
             },
             0,
-        );
+        ));
     }
 
     let probe_req = ctx.lp_req.with_budget(ctx.lp_req.pivots, probe_work);
@@ -2820,7 +2820,7 @@ fn pick_submip_branch(
                 (probe_req, &mut *reopt),
                 ctx,
                 &mut sb_frame,
-            );
+            )?;
             probe_solves = probe_solves.saturating_add(probe.solved);
             if let Some(gain) = probe.gain {
                 pcosts.observe(cand.col, domain::Side::Upper, down_frac, gain);
@@ -2839,7 +2839,7 @@ fn pick_submip_branch(
                 (probe_req, &mut *reopt),
                 ctx,
                 &mut sb_frame,
-            );
+            )?;
             probe_solves = probe_solves.saturating_add(probe.solved);
             if let Some(gain) = probe.gain {
                 pcosts.observe(cand.col, domain::Side::Lower, up_frac, gain);
@@ -2850,9 +2850,9 @@ fn pick_submip_branch(
         };
 
         if down_infeas && up_infeas {
-            let _ = lp.resume(&hold);
+            lp.resume(&hold)?;
             let _ = sb_frame.finish();
-            return (BranchPickDecision::PruneNode, probe_solves);
+            return Ok((BranchPickDecision::PruneNode, probe_solves));
         }
 
         if down_infeas || up_infeas {
@@ -2890,10 +2890,10 @@ fn pick_submip_branch(
     }
 
     let _ = sb_frame.finish();
-    let _ = lp.resume(&hold);
+    lp.resume(&hold)?;
 
     if let Some((_, col, x_val, prune_down, prune_up)) = best_forced {
-        return (
+        return Ok((
             BranchPickDecision::Branch {
                 col,
                 x_val,
@@ -2901,11 +2901,11 @@ fn pick_submip_branch(
                 prune_up,
             },
             probe_solves,
-        );
+        ));
     }
 
     if let Some((_, col, x_val)) = best_sb {
-        return (
+        return Ok((
             BranchPickDecision::Branch {
                 col,
                 x_val,
@@ -2913,7 +2913,7 @@ fn pick_submip_branch(
                 prune_up: false,
             },
             probe_solves,
-        );
+        ));
     }
 
     ranked.sort_by(|a, b| {
@@ -2930,7 +2930,7 @@ fn pick_submip_branch(
         }
     });
 
-    (fallback, probe_solves)
+    Ok((fallback, probe_solves))
 }
 
 fn compute_sub_lp_cutoff(
@@ -4085,7 +4085,8 @@ mod tests {
             cancel: None,
         };
         let (_, gated_probes) =
-            super::pick_submip_branch(&gated_ctx, &mut pcosts, &mut reopt, &mut lp, &mut frame);
+            super::pick_submip_branch(&gated_ctx, &mut pcosts, &mut reopt, &mut lp, &mut frame)
+                .expect("pick_submip_branch");
         assert_eq!(
             gated_probes, 0,
             "SB must skip probing when the grant cannot fit two arm probes"
@@ -4103,7 +4104,8 @@ mod tests {
             &mut reopt,
             &mut lp,
             &mut frame,
-        );
+        )
+        .expect("pick_submip_branch");
         assert_eq!(
             dive_gated_probes, 0,
             "SB must skip probing when the frame cannot finish a dive afterwards"
@@ -4117,7 +4119,8 @@ mod tests {
             ..gated_ctx
         };
         let (decision, probe_solves) =
-            super::pick_submip_branch(&ctx, &mut pcosts, &mut reopt, &mut lp, &mut frame);
+            super::pick_submip_branch(&ctx, &mut pcosts, &mut reopt, &mut lp, &mut frame)
+                .expect("pick_submip_branch");
         let _ = frame.finish();
 
         assert!(probe_solves >= 2);
@@ -4811,7 +4814,8 @@ mod tests {
                 &mut reopt,
                 &mut lp,
                 &mut frame,
-            );
+            )
+            .expect("pick_submip_branch");
             let expected_probes = n.min(super::SUBMIP_SB_MAX_PROBES);
             assert_eq!(
                 solves_cap,
@@ -4846,7 +4850,8 @@ mod tests {
                 &mut reopt,
                 &mut lp,
                 &mut frame,
-            );
+            )
+            .expect("pick_submip_branch");
             assert_eq!(
                 solves_rel, 0,
                 "n={n}: all-reliable pool must skip SB probing"
@@ -4868,7 +4873,8 @@ mod tests {
                 mixed_pcosts.observe(rel_x_col, domain::Side::Lower, 0.5, 1_000.0);
             }
             let (dec_mixed, solves_mixed) =
-                super::pick_submip_branch(&ctx, &mut mixed_pcosts, &mut reopt, &mut lp, &mut frame);
+                super::pick_submip_branch(&ctx, &mut mixed_pcosts, &mut reopt, &mut lp, &mut frame)
+                    .expect("pick_submip_branch");
             assert!(
                 solves_mixed > 0 && solves_mixed <= 16,
                 "n={n}: mixed pool must probe unreliable candidates up to cap, got {solves_mixed}"
@@ -4962,7 +4968,8 @@ mod tests {
             cancel: None,
         };
         let (_, stall_solves) =
-            super::pick_submip_branch(&lctx, &mut lpcosts, &mut reopt, &mut llp, &mut frame);
+            super::pick_submip_branch(&lctx, &mut lpcosts, &mut reopt, &mut llp, &mut frame)
+                .expect("pick_submip_branch");
         let _ = frame.finish();
         assert_eq!(
             stall_solves,
