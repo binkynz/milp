@@ -19,6 +19,19 @@ STRUCT_FIELD_CEILING = 12
 SUBSYSTEM_LOC_THRESHOLD = 500
 
 UNPUBLISHED_CRATES = {"milp-cli", "milp-bench", "milp-testkit"}
+LIVE_TRAIT_DISPATCH_CHECKS = ("ExactLpRelaxation",)
+MILP_LP_FORBIDDEN_NORMAL_DEPS = {
+    "milp-format",
+    "milp-mip",
+    "serde",
+    "flate2",
+    "clap",
+    "rayon",
+    "tokio",
+    "milp-cli",
+    "milp-bench",
+    "milp-testkit",
+}
 
 STRUCT_DECL_RE = re.compile(
     r"(?:pub(?:\s*\([^)]*\))?\s+)?struct\s+([A-Za-z_][A-Za-z0-9_]*)\b"
@@ -35,6 +48,9 @@ PROPTEST_FORBIDDEN_RE = re.compile(
 TRYBUILD_COMPILE_FAIL_RE = re.compile(r'\.compile_fail\(\s*"([^"]+)"\s*\)')
 SKILL_TABLE_RE = re.compile(r"\.agents/skills/([A-Za-z0-9_-]+)/SKILL\.md")
 TEST_ATTR_RE = re.compile(r"#\s*\[\s*(?:[A-Za-z_][A-Za-z0-9_]*::)*test\s*\]")
+IMPL_KW_RE = re.compile(r"\bimpl\b")
+FOR_KW_RE = re.compile(r"\bfor\b")
+USE_STMT_RE = re.compile(r"(?:pub(?:\s*\([^)]*\))?\s+)?use\s+[^;]*;")
 
 
 def strip_comments_and_strings(source: str, preserve_strings: bool = False) -> str:
@@ -466,6 +482,23 @@ def check_crate_dag(metadata: dict) -> list[str]:
         if color.get(name, 0) == 0:
             dfs(name)
 
+    def reachable_normal_deps(root: str) -> set[str]:
+        reachable: set[str] = set()
+        dfs_stack = [root]
+        while dfs_stack:
+            cur = dfs_stack.pop()
+            cur_pkg = by_name.get(cur)
+            if cur_pkg is None:
+                continue
+            for d in cur_pkg.get("dependencies", []):
+                if d.get("kind") in (None, "normal"):
+                    dep = d["name"]
+                    if dep not in reachable:
+                        reachable.add(dep)
+                        if dep in by_name:
+                            dfs_stack.append(dep)
+        return reachable
+
     if "milp-exact" in by_name:
         exact_defaults = sorted(transitive_default_deps("milp-exact", by_name))
         if exact_defaults:
@@ -475,16 +508,43 @@ def check_crate_dag(metadata: dict) -> list[str]:
                 f"and exclude them from `[features].default`."
             )
 
+    if "milp-core" in by_name:
+        forbidden = sorted({"milp-lp"} & transitive_default_deps("milp-core", by_name))
+        if forbidden:
+            errors.append(
+                f"milp-core default normal deps forbid {', '.join(forbidden)}\n"
+                f"  fix: keep `milp-core` free of LP engine dependencies."
+            )
+
     if "milp-simplex" in by_name:
         forbidden = sorted(
-            {"num-bigint", "num-rational", "milp-format"}
+            {"num-bigint", "num-rational", "milp-format", "milp-lp"}
             & transitive_default_deps("milp-simplex", by_name)
         )
         if forbidden:
             errors.append(
-                f"milp-simplex normal deps forbid {', '.join(forbidden)}\n"
+                f"milp-simplex default normal deps forbid {', '.join(forbidden)}\n"
                 f"  fix: move arbitrary-precision or I/O logic out of `milp-simplex` into "
                 f"`milp-format`, `milp-lp`, or `milp-mip`."
+            )
+
+    if "milp-format" in by_name:
+        forbidden = sorted({"milp-lp"} & reachable_normal_deps("milp-format"))
+        if forbidden:
+            errors.append(
+                f"milp-format normal deps forbid {', '.join(forbidden)}\n"
+                f"  fix: keep `milp-format` free of LP engine dependencies."
+            )
+
+    if "milp-lp" in by_name:
+        forbidden = sorted(
+            MILP_LP_FORBIDDEN_NORMAL_DEPS & reachable_normal_deps("milp-lp")
+        )
+        if forbidden:
+            errors.append(
+                f"milp-lp normal deps forbid {', '.join(forbidden)}\n"
+                f"  fix: keep `milp-lp` restricted to pure exact-rational LP dependencies "
+                f"and move test/IO/orchestration crates out of `[dependencies]`."
             )
 
     if "milp" in by_name:
@@ -503,21 +563,7 @@ def check_crate_dag(metadata: dict) -> list[str]:
         is_published = pkg.get("publish") != []
         if not is_published:
             continue
-        reachable_normal: set[str] = set()
-        stack = [name]
-        while stack:
-            cur = stack.pop()
-            cur_pkg = by_name.get(cur)
-            if cur_pkg is None:
-                continue
-            for d in cur_pkg.get("dependencies", []):
-                if d.get("kind") in (None, "normal"):
-                    dep = d["name"]
-                    if dep not in reachable_normal:
-                        reachable_normal.add(dep)
-                        if dep in by_name:
-                            stack.append(dep)
-        bad = sorted(UNPUBLISHED_CRATES & reachable_normal)
+        bad = sorted(UNPUBLISHED_CRATES & reachable_normal_deps(name))
         if bad:
             errors.append(
                 f"published crate `{name}` has transitive normal dep(s) on unpublished crate(s): {', '.join(bad)}\n"
@@ -700,6 +746,112 @@ def check_skills_sync() -> list[str]:
         f"  fix: update the skills table in `AGENTS.md` so every `.agents/skills/<name>/SKILL.md` "
         f"appears exactly once."
     ]
+
+
+def find_matching_angle(text: str, start: int) -> int:
+    """Return index of matching `>` for `<` at `start`, ignoring `->` arrows, or -1."""
+    depth = 0
+    for idx in range(start, len(text)):
+        ch = text[idx]
+        if ch == "<":
+            depth += 1
+        elif ch == ">" and (idx == 0 or text[idx - 1] != "-"):
+            depth -= 1
+            if depth == 0:
+                return idx
+    return -1
+
+
+def find_trait_impl_spans(prod_clean: str, trait_name: str) -> list[tuple[int, int]]:
+    """Return `(start, end)` spans of `impl [<generics>] [path::]<trait_name> for` headers."""
+    spans: list[tuple[int, int]] = []
+    n = len(prod_clean)
+    trait_pat = re.compile(rf"(?:[A-Za-z_][A-Za-z0-9_]*::)*{re.escape(trait_name)}\b")
+    for m in IMPL_KW_RE.finditer(prod_clean):
+        pos = m.end()
+        while pos < n and prod_clean[pos].isspace():
+            pos += 1
+        if pos < n and prod_clean[pos] == "<":
+            close = find_matching_angle(prod_clean, pos)
+            if close == -1:
+                continue
+            pos = close + 1
+            while pos < n and prod_clean[pos].isspace():
+                pos += 1
+        tm = trait_pat.match(prod_clean, pos)
+        if tm is None:
+            continue
+        after = tm.end()
+        while after < n and prod_clean[after].isspace():
+            after += 1
+        fm = FOR_KW_RE.match(prod_clean, after)
+        if fm is not None:
+            spans.append((m.start(), fm.end()))
+    return spans
+
+
+def mask_spans(text: str, spans: list[tuple[int, int]]) -> str:
+    """Replace character ranges in `text` with spaces while preserving newlines."""
+    if not spans:
+        return text
+    chars = list(text)
+    for start, end in spans:
+        for k in range(start, end):
+            if chars[k] != "\n":
+                chars[k] = " "
+    return "".join(chars)
+
+
+def check_live_trait_dispatch() -> list[str]:
+    """Verify core abstraction traits have at least one live prod impl and prod caller."""
+    errors: list[str] = []
+    crates_root = WORKSPACE_ROOT / "crates"
+    if not crates_root.is_dir():
+        return errors
+
+    prod_files: list[tuple[str, str]] = []
+    for crate_dir in sorted(crates_root.iterdir()):
+        src_dir = crate_dir / "src"
+        if not crate_dir.is_dir() or not src_dir.is_dir():
+            continue
+        for rs_file in sorted(src_dir.rglob("*.rs")):
+            if is_test_filename(rs_file):
+                continue
+            clean = strip_comments_and_strings(rs_file.read_text(encoding="utf-8"))
+            prod_clean, _ = mask_cfg_test_mods(clean)
+            prod_files.append((str(rs_file.relative_to(WORKSPACE_ROOT)), prod_clean))
+
+    for trait_name in LIVE_TRAIT_DISPATCH_CHECKS:
+        trait_ref_re = re.compile(rf"\b{re.escape(trait_name)}\b")
+        trait_decl_re = re.compile(
+            rf"(?:pub(?:\s*\([^)]*\))?\s+)?(?:unsafe\s+)?trait\s+{re.escape(trait_name)}\b"
+        )
+        impl_files: list[str] = []
+        caller_files: list[str] = []
+
+        for rel_str, prod_clean in prod_files:
+            impl_spans = find_trait_impl_spans(prod_clean, trait_name)
+            if impl_spans:
+                impl_files.append(rel_str)
+            residual = mask_spans(prod_clean, impl_spans)
+            residual = USE_STMT_RE.sub(lambda m: " " * len(m.group(0)), residual)
+            residual = trait_decl_re.sub(lambda m: " " * len(m.group(0)), residual)
+            if trait_ref_re.search(residual):
+                caller_files.append(rel_str)
+
+        if not impl_files:
+            errors.append(
+                f"trait `{trait_name}` has 0 live production `impl` blocks under `crates/*/src/`\n"
+                f"  fix: implement `{trait_name}` for the production engine type outside test modules."
+            )
+        if not caller_files:
+            errors.append(
+                f"trait `{trait_name}` has 0 live production callers under `crates/*/src/`\n"
+                f"  fix: route production code through `{trait_name}` (trait bound, `impl {trait_name}`, "
+                f"or `dyn {trait_name}`) instead of bypassing the trait."
+            )
+
+    return errors
 
 
 def check_boundary_sync() -> list[str]:
@@ -893,6 +1045,7 @@ def main(argv: list[str] | None = None) -> int:
     errors.extend(check_test_hygiene())
     errors.extend(check_skills_sync())
     errors.extend(check_boundary_sync())
+    errors.extend(check_live_trait_dispatch())
 
     if errors:
         for err in errors:
