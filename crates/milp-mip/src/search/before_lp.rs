@@ -16,11 +16,11 @@
 //! size-relative limit ([`policy::PreLpStageLimit`], affine in nonzeros and integer
 //! columns), and [`policy::BeforeLpGatePolicy::total_work_cap`] bounds the combined pre-LP
 //! pipeline in deterministic model-local work units. Whenever the unscaled early stages
-//! (root propagation, box repair, fix-and-propagate, and constructive search) exceed `68%`
-//! of that ceiling, they scale proportionally into that `68%` share while keeping root
-//! propagation within `1/8` of it; execution reserves the remaining `32%` floor for
-//! [`PreLpStage::WalkRepair`] (passing any unused early slack forward) so neither early
-//! stages nor the root LP are starved on large-nonzero models. Each stage distributes its limit
+//! (root propagation, box repair, fix-and-propagate, and constructive search) exceed `66%`
+//! of that ceiling, they scale proportionally into that `66%` share (bounded above by each
+//! stage's own model-local limit) while keeping root propagation within `1/8` of it;
+//! execution reserves the remaining `34%` floor for [`PreLpStage::WalkRepair`] (passing any
+//! unused early slack forward) so neither early stages nor the root LP are starved on large-nonzero models. Each stage distributes its limit
 //! evenly across its jobs and charges honestly to the deterministic clock; the optional root
 //! stage cap (a policy constant) combines with the model-local ceiling to bound the whole
 //! pre-LP pipeline without shaping by remaining global work. The global work limit never
@@ -54,8 +54,8 @@ use crate::search::node_tasks;
 
 /// Share of [`policy::BeforeLpGatePolicy::total_work_cap`] available to the combined early
 /// stages (root propagation, box repair, fix-and-propagate, and constructive search); the
-/// remaining `32%` is reserved as a guaranteed floor for [`PreLpStage::WalkRepair`].
-const EARLY_CAP_PERCENT: u64 = 68;
+/// remaining `34%` is reserved as a guaranteed floor for [`PreLpStage::WalkRepair`].
+const EARLY_CAP_PERCENT: u64 = 66;
 
 const fn early_stage_cap_sub_ticks(total_cap_sub_ticks: u64) -> u64 {
     let scaled = total_cap_sub_ticks.saturating_mul(EARLY_CAP_PERCENT) / 100;
@@ -112,9 +112,9 @@ impl PreLpStage {
     /// pre-LP caps do not starve cheap rounding hits.
     const fn early_clip_weight(self) -> u64 {
         match self {
-            Self::BoxRepair => 8,
-            Self::FixPropagate => 4,
-            Self::Constructive => 2,
+            Self::BoxRepair => 10,
+            Self::FixPropagate => 7,
+            Self::Constructive => 7,
             Self::WalkRepair => 1,
         }
     }
@@ -137,12 +137,8 @@ impl PreLpStagePlan {
     }
 
     /// Fractional `(numerator, denominator)` share of the stage budget for `job_index`.
-    pub(crate) fn job_weight_fraction(self, job_index: usize) -> (u64, u64) {
+    pub(crate) fn job_weight_fraction(self, _job_index: usize) -> (u64, u64) {
         let jobs = self.stage.jobs().len();
-        if self.stage == PreLpStage::BoxRepair && jobs == 2 {
-            let num = if job_index == 0 { 3_u64 } else { 1_u64 };
-            return (num, 4);
-        }
         (1, u64::try_from(jobs).unwrap_or(1).max(1))
     }
 
@@ -299,6 +295,7 @@ impl BeforeLpGate {
                                 / u128::from(raw_weighted_early_sum.max(1)),
                         )
                         .unwrap_or(1)
+                        .min(raw)
                         .max(1)
                     }
                 }
@@ -1794,9 +1791,10 @@ mod tests {
     fn total_work_cap_bounds_stages_and_pipeline_across_size_ladder() {
         // Parametric continuity: across small, medium, large, and huge models,
         // `BeforeLpGate::decide` keeps `total_cap_sub_ticks <= total_work_cap`, keeps
-        // `propagation + early stages` within the 60% early share without starving any early
-        // stage or `WalkRepair` (which retains its >= 40% share), bounds `WalkRepair` by
-        // `total_work_cap`, and stays strictly invariant to worker count.
+        // `propagation + early stages` within the 66% early share without inflating any stage
+        // past its model-local limit or starving any early stage or `WalkRepair` (which retains
+        // its >= 34% share), bounds `WalkRepair` by `total_work_cap`, and stays strictly
+        // invariant to worker count.
         let gate = policy::BeforeLpGatePolicy {
             total_work_cap: policy::DetBudget::from_ticks(128),
             ..policy::BeforeLpGatePolicy::default()
@@ -1864,6 +1862,20 @@ mod tests {
                         walk_floor_sub.min(raw_walk)
                     );
                 } else {
+                    let raw_early = stage_plan
+                        .stage
+                        .limit(&gate)
+                        .sub_ticks(
+                            u64::try_from(km.total_nnz()).unwrap_or(u64::MAX),
+                            u64::try_from(km.num_integer_cols()).unwrap_or(u64::MAX),
+                        )
+                        .max(1);
+                    assert!(
+                        stage_plan.limit_sub_ticks <= raw_early,
+                        "{nrows}x{nbin}: early stage {:?} ({}) was inflated above raw limit ({raw_early})",
+                        stage_plan.stage,
+                        stage_plan.limit_sub_ticks
+                    );
                     assert!(
                         stage_plan.limit_sub_ticks <= early_cap_sub,
                         "{nrows}x{nbin}: early stage {:?} ({}) exceeded early cap {}",
@@ -1955,8 +1967,8 @@ mod tests {
     #[test]
     fn walk_repair_retains_guaranteed_share_when_early_stages_saturate_across_ladder() {
         // Parametric continuity: even when `total_work_cap` is tight relative to model size so
-        // early stages hit their proportional 60% ceiling without solving, `WalkRepair` retains
-        // its guaranteed >= 40% share (`FeasibilityJump` still runs) and total spend stays
+        // early stages hit their proportional 66% ceiling without solving, `WalkRepair` retains
+        // its guaranteed >= 34% share (`FeasibilityJump` still runs) and total spend stays
         // bounded by `total_work_cap`.
         let gate_policy = policy::BeforeLpGatePolicy {
             total_work_cap: policy::DetBudget::from_ticks(16),

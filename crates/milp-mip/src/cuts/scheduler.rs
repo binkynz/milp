@@ -1177,9 +1177,16 @@ impl CutLoopController {
                 .stagnant_lp_resolve_work
                 .saturating_add(lp_resolve_work);
             self.state.stagnant_rounds = self.state.stagnant_rounds.saturating_add(1);
+            let zero_gain_resolve_cap = if self.state.stagnant_rounds >= 2 {
+                self.root_lp_work
+                    .max(self.cfg.policy.work_cap_floor.sub_ticks() / 2)
+                    .max(TINY_WORK_FLOOR)
+            } else {
+                resolve_stall_cap
+            };
             if self.state.stagnant_rounds >= self.cfg.policy.stagnation_rounds.get()
                 || (self.mode == ContextMode::Root
-                    && self.stagnant_lp_resolve_work >= resolve_stall_cap)
+                    && self.stagnant_lp_resolve_work >= zero_gain_resolve_cap)
             {
                 return CutLoopDecision::Stop(self.finish(StopReason::TailOff));
             }
@@ -2743,5 +2750,87 @@ mod tests {
         let ord = ranked_ctrl.separation_order();
         assert_eq!(ord.first().copied(), Some(cut::SeparatorSlot::Implied));
         assert_eq!(ord.get(1).copied(), Some(cut::SeparatorSlot::Mir));
+    }
+
+    #[test]
+    fn root_zero_gain_resolve_cap_stops_expensive_third_stagnant_round_across_lp_ladder() {
+        let pol = policy::CutsPolicy::default();
+        assert_eq!(pol.stagnation_rounds.get(), 3);
+        let wu = clock::DetClock::work_units_to_sub_ticks;
+        let same = number::Rational::from(100_i64);
+
+        // Cheap root LP (`6_310 WU`) with modest zero-gain resolve cost (`11_819 WU < work_cap_floor/2`)
+        // continues past `stagnant_rounds == 2` so strategy escalation can break flat bounds.
+        let mut cheap_ctrl = scheduler::CutLoopController::new(
+            pol,
+            scheduler::ContextMode::Root,
+            100,
+            200,
+            wu(6_310),
+            Some(same.clone()),
+        )
+        .with_max_rounds(8);
+        let cheap_sep = wu(2_000);
+        let cheap_lp = wu(6_000);
+        assert!(matches!(
+            cheap_ctrl.record_round_with_roi_work(
+                16,
+                64,
+                (cheap_sep, cheap_sep + cheap_lp),
+                Some(&same),
+                None,
+                false,
+            ),
+            scheduler::CutLoopDecision::Continue { .. }
+        ));
+        assert!(matches!(
+            cheap_ctrl.record_round_with_roi_work(
+                16,
+                64,
+                (cheap_sep, cheap_sep + cheap_lp),
+                Some(&same),
+                None,
+                false,
+            ),
+            scheduler::CutLoopDecision::Continue { .. }
+        ));
+
+        // Expensive root LP (`524_288 WU`) where two zero-gain rounds already exceed
+        // `root_lp_work` stops at `stagnant_rounds == 2` before a third costly round bloats the LP.
+        let mut exp_ctrl = scheduler::CutLoopController::new(
+            pol,
+            scheduler::ContextMode::Root,
+            873,
+            13_030,
+            wu(524_288),
+            Some(same.clone()),
+        )
+        .with_max_rounds(8);
+        let exp_sep = wu(100_000);
+        assert!(matches!(
+            exp_ctrl.record_round_with_roi_work(
+                51,
+                939,
+                (exp_sep, exp_sep + wu(287_350)),
+                Some(&same),
+                None,
+                false,
+            ),
+            scheduler::CutLoopDecision::Continue { .. }
+        ));
+        assert!(matches!(
+            exp_ctrl.record_round_with_roi_work(
+                56,
+                4_257,
+                (exp_sep, exp_sep + wu(590_298)),
+                Some(&same),
+                None,
+                false,
+            ),
+            scheduler::CutLoopDecision::Stop(scheduler::BranchTransition {
+                reason: scheduler::StopReason::TailOff,
+                ..
+            })
+        ));
     }
 }

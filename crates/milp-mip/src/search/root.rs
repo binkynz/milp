@@ -2810,7 +2810,7 @@ fn effective_stage4_phase_cap(
     let unclipped_phase_cap = if has_incumbent {
         raw_phase_cap.saturating_sub(root_heur_spent)
     } else {
-        raw_phase_cap
+        raw_phase_cap.saturating_sub(root_heur_spent / 2)
     };
     remaining_root_cap.map_or(unclipped_phase_cap, |cap| unclipped_phase_cap.min(cap))
 }
@@ -3450,18 +3450,18 @@ mod tests {
     }
 
     #[test]
-    fn effective_stage4_phase_cap_subtracts_prior_heur_only_with_incumbent() {
+    fn effective_stage4_phase_cap_accounts_for_half_prior_heur_without_incumbent() {
         let wu = clock::DetClock::work_units_to_sub_ticks;
         for lp in [wu(64_000), wu(2_000_000), wu(8_000_000)] {
             let budgets = super::compute_stage4_budgets(lp, None);
             let prior = wu(4_700_000);
             let absent = super::effective_stage4_phase_cap(&budgets, 1.0, false, prior, None);
-            assert_eq!(absent, budgets.base_phase_cap);
+            assert_eq!(absent, budgets.base_phase_cap.saturating_sub(prior / 2));
             let present = super::effective_stage4_phase_cap(&budgets, 1.0, true, prior, None);
             assert_eq!(present, budgets.base_phase_cap.saturating_sub(prior));
             let clipped =
                 super::effective_stage4_phase_cap(&budgets, 1.0, false, prior, Some(wu(500_000)));
-            assert_eq!(clipped, wu(500_000).min(budgets.base_phase_cap));
+            assert_eq!(clipped, wu(500_000).min(absent));
         }
     }
 

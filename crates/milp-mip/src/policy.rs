@@ -1559,16 +1559,16 @@ pub struct BeforeLpGatePolicy {
     /// Maximum concurrent workers executing the jobs of one pre-LP stage.
     pub max_race_workers: WorkerCount,
     /// Model-local ceiling bounding the combined pre-LP pipeline (root propagation, primal
-    /// stages, and continuous skeleton completions), defaulting to `4_608` ticks (`~4.72M`
+    /// stages, and continuous skeleton completions), defaulting to `5_632` ticks (`~5.77M`
     /// work units).
     ///
     /// When the unscaled early stages (root propagation, box repair, fix-and-propagate, and
-    /// constructive search) exceed `75%` of this ceiling, `BeforeLpGate::decide` scales the
-    /// early stages proportionally to fit within that `75%` share while capping root
-    /// propagation at `1/8` of the early share, and `BeforeLpGate::execute` reserves the
-    /// remaining `25%` floor for `WalkRepair` (while letting unused early slack flow forward
-    /// to `WalkRepair`). Total pre-LP spend never exceeds this ceiling so large-nonzero models
-    /// retain ample root LP budget.
+    /// constructive search) exceed `66%` of this ceiling, `BeforeLpGate::decide` scales the
+    /// early stages proportionally (without inflating any stage past its unclipped limit) to
+    /// fit within that `66%` share while capping root propagation at `1/8` of the early share,
+    /// and `BeforeLpGate::execute` reserves the remaining `34%` floor for `WalkRepair` (while
+    /// letting unused early slack flow forward to `WalkRepair`). Total pre-LP spend never
+    /// exceeds this ceiling so large-nonzero models retain ample root LP budget.
     pub total_work_cap: DetBudget,
     /// Limit of the initial root bound propagation that derives implied fixings.
     ///
@@ -1667,7 +1667,7 @@ impl Default for BeforeLpGatePolicy {
             enabled: Switch::On,
             skip_when_incumbent_present: Switch::On,
             max_race_workers: WorkerCount::const_clamped(4),
-            total_work_cap: DetBudget::from_ticks(4_608),
+            total_work_cap: DetBudget::from_ticks(5_632),
             propagation: PreLpStageLimit::new(1_024, 1, 0),
             box_repair: PreLpStageLimit::new(2_048, 6, 2),
             fix_propagate: PreLpStageLimit::new(16_384, 9, 4),
