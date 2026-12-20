@@ -62,12 +62,8 @@ impl<'a> SubMipContext<'a> {
         extra_cols: &'a [problem::column::Column],
         search_mode: submip::SubMipSearchMode,
     ) -> submip::SubMipExtraInput<'a> {
-        submip::SubMipExtraInput {
-            extra_cols,
-            warm_basis: self.warm_basis,
-            search_mode,
-            sub_presolver: self.sub_presolver,
-        }
+        submip::SubMipExtraInput::with_presolver(self.warm_basis, search_mode, self.sub_presolver)
+            .with_extra_cols(extra_cols)
     }
 }
 

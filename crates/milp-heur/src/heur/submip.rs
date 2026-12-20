@@ -30,6 +30,12 @@ use milp_simplex::solve as simplex_solve;
 use crate::heur;
 use crate::heur::{interval_sweep, row_eval, sub_presolve, verify};
 
+mod runner;
+pub use runner::{
+    SubMipExtraInput, SubMipOutcome, SubMipReach, SubMipSearchMode, SubSolveRequest,
+    SubSolveRunner, WarmBasisHint,
+};
+
 /// Additional linear constraint inserted into an auxiliary sub-MIP.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -96,89 +102,6 @@ impl SubMipSpec {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct WarmBasisHint<'a> {
-    pub(crate) basis: &'a basis::BasisState,
-    pub(crate) parent_lowered: Option<&'a direct::LoweredModel>,
-}
-
-/// Node-ordering and branching objective priority for auxiliary sub-MIPs.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum SubMipSearchMode {
-    /// Optimize the sub-MIP objective from the root using pseudocosts and strong branching.
-    #[default]
-    Optimality,
-    /// Prioritize deepest, least-fractional nodes until the first sub-incumbent is found.
-    FeasibilityFirst,
-}
-
-#[derive(Clone, Copy, Default)]
-pub(crate) struct SubMipExtraInput<'a> {
-    pub(crate) extra_cols: &'a [problem::column::Column],
-    pub(crate) warm_basis: Option<WarmBasisHint<'a>>,
-    pub(crate) search_mode: SubMipSearchMode,
-    pub(crate) sub_presolver: Option<&'a dyn sub_presolve::SubPresolver>,
-}
-
-impl<'a> SubMipExtraInput<'a> {
-    pub(crate) const fn with_presolver(
-        warm_basis: Option<WarmBasisHint<'a>>,
-        search_mode: SubMipSearchMode,
-        sub_presolver: Option<&'a dyn sub_presolve::SubPresolver>,
-    ) -> Self {
-        Self {
-            extra_cols: &[],
-            warm_basis,
-            search_mode,
-            sub_presolver,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Default)]
-pub(crate) struct SubMipOutcome {
-    pub(crate) candidate: Option<heur::PrimalCandidate>,
-    pub(crate) lp_solves: u64,
-    /// True when pre-LP reduction, presolve, or root-node LP/probing proves the sub-MIP infeasible.
-    pub(crate) presolve_infeasible: bool,
-    /// How far the call got, measured for the scheduler's entry-cost estimate.
-    pub(crate) reach: SubMipReach,
-}
-
-/// Progress of one sub-MIP call, in work measured on its frame.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum SubMipReach {
-    /// Stopped before a sub-root LP for a reason more work would not change.
-    #[default]
-    NotRun,
-    /// Ran out of budget before the sub-root LP finished.
-    ExpiredBeforeRoot,
-    /// Solved the sub-root LP and searched on from it.
-    RootSolved {
-        /// Work after the sub-root LP.
-        after_root_sub_ticks: u64,
-        /// Work from the sub-root LP to the first sub-incumbent, if one was found.
-        to_first_leaf_sub_ticks: Option<u64>,
-        /// Whether the call stopped on its budget.
-        expired: bool,
-    },
-}
-
-impl SubMipOutcome {
-    /// Splits off the candidate, storing the measured reach in `reach`.
-    pub fn into_parts(self, reach: &mut SubMipReach) -> Option<heur::PrimalCandidate> {
-        *reach = self.reach;
-        self.candidate
-    }
-
-    fn expired_before_root() -> Self {
-        Self {
-            reach: SubMipReach::ExpiredBeforeRoot,
-            ..Self::default()
-        }
-    }
-}
-
 /// Measured LP reoptimization costs of one sub-MIP that price its strong-branching probes.
 #[derive(Clone, Copy, Debug, Default)]
 struct ReoptCost {
@@ -230,11 +153,54 @@ impl ReoptCost {
     }
 }
 
-struct ProjectedSubModel {
+/// Projected auxiliary sub-problem linking reduced columns back to the original kernel model.
+pub struct ProjectedSubModel {
     sub_prob: problem::Problem,
     has_continuous: bool,
     fixed_dense: Vec<Option<i64>>,
     new_to_old: Vec<usize>,
+}
+
+impl ProjectedSubModel {
+    /// Projects `km` under `spec` and `extra_cols` within `frame`, returning `Ok(None)` when
+    /// infeasible or budget-expired.
+    pub fn build(
+        km: &model::Model,
+        spec: &SubMipSpec,
+        extra_cols: &[problem::column::Column],
+        frame: &mut clock::ClockFrame<'_>,
+    ) -> Result<Option<Self>, heur::HeurError> {
+        build_sub_model(km, spec, extra_cols, frame)
+    }
+
+    /// Returns the projected sub-problem formulation.
+    #[must_use]
+    pub const fn sub_prob(&self) -> &problem::Problem {
+        &self.sub_prob
+    }
+
+    /// Returns the recommended bounded presolve sub-tick cap for this projected sub-problem.
+    #[must_use]
+    pub fn presolve_cap_sub_ticks(&self, total_cap_sub_ticks: u64) -> u64 {
+        let (sub_nnz, _) = problem_total_nnz(&self.sub_prob);
+        submip_presolve_cap_sub_ticks(total_cap_sub_ticks, sub_nnz)
+    }
+
+    /// Maps a point in projected sub-problem coordinates back to `orig_km` and verifies
+    /// feasibility, integrality, and `spec.cutoff_objective_upper`.
+    pub fn verify_projected_point(
+        &self,
+        orig_km: &model::Model,
+        proj_rats: &[number::Rational],
+        spec: &SubMipSpec,
+        lp_policy: &policy::LpBridgePolicy,
+        cancel: Option<&clock::CancelToken>,
+        frame: &mut clock::ClockFrame<'_>,
+    ) -> Result<Option<heur::PrimalCandidate>, heur::HeurError> {
+        let (cand, _, _) =
+            map_proj_to_orig_and_verify(orig_km, self, proj_rats, spec, lp_policy, cancel, frame)?;
+        Ok(cand)
+    }
 }
 
 struct SubNode {
@@ -1105,6 +1071,7 @@ pub(crate) fn run_submip_detailed(
             warm_basis,
             search_mode: SubMipSearchMode::Optimality,
             sub_presolver: None,
+            sub_solver: None,
         },
         heur_policy,
         lp_policy,
@@ -1113,7 +1080,8 @@ pub(crate) fn run_submip_detailed(
     )
 }
 
-pub(crate) fn run_submip_with_extras(
+/// Runs an auxiliary sub-MIP with optional extra columns, warm basis, presolver, and runner hooks.
+pub fn run_submip_with_extras(
     km: &model::Model,
     spec: &SubMipSpec,
     extras: SubMipExtraInput<'_>,
@@ -1128,6 +1096,23 @@ pub(crate) fn run_submip_with_extras(
     let submip_pol = &heur_policy.submip;
     if submip_pol.enabled == policy::Switch::Off {
         return Ok(SubMipOutcome::default());
+    }
+    if let Some(runner) = extras.sub_solver {
+        let nested = SubMipExtraInput {
+            sub_solver: None,
+            ..extras
+        };
+        return runner.solve_submip(
+            SubSolveRequest {
+                km,
+                spec,
+                extras: nested,
+                heur_policy,
+                lp_policy,
+            },
+            cancel,
+            clock,
+        );
     }
 
     let total_cap_sub_ticks = submip_pol.submip_work_cap.sub_ticks();

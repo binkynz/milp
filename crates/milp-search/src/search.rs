@@ -41,11 +41,13 @@ mod root;
 mod root_cuts;
 mod root_tasks;
 mod sub_presolve;
+mod sub_solve;
 mod tie_passes;
 mod vipr_bridge;
 
 pub use holds::LexLevelCoordinator;
 pub use request::SearchRequest;
+pub use sub_solve::SearchSubSolveRunner;
 
 /// Context wrapping validated [`policy::SearchPolicy`] for search stage coordination.
 #[non_exhaustive]
@@ -792,12 +794,7 @@ pub(crate) fn effective_cumulative_limit_sub_ticks(
             .saturating_add(budget.sub_ticks())
     });
 
-    match (exec_limit, level_limit) {
-        (Some(exec_lim), Some(lvl_lim)) => Some(exec_lim.min(lvl_lim)),
-        (Some(exec_lim), None) => Some(exec_lim),
-        (None, Some(lvl_lim)) => Some(lvl_lim),
-        (None, None) => None,
-    }
+    exec_limit.into_iter().chain(level_limit).min()
 }
 
 /// Returns remaining cumulative deterministic work in sub-ticks before hitting either
