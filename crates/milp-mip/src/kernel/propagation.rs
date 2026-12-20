@@ -2,6 +2,8 @@
 //! propagation over linear rows, native indicators, cardinalities, cliques,
 //! and binary implications.
 
+use std::cmp::Reverse;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use num_traits::ToPrimitive as _;
@@ -306,7 +308,8 @@ struct ObjectiveCutoffCache {
     terms: Vec<model::CsrTerm>,
     col_to_term: Vec<u32>,
     act: RowActivity,
-    max_spread: Option<i128>,
+    /// Active non-fixed terms sorted by descending spread (`None` = infinite first, then `Reverse(sp > 0)`).
+    active_spreads: BTreeSet<(Option<Reverse<i128>>, u32)>,
     coalesce_overflow: bool,
     last_checked: Option<(number::Rational, bool)>,
     obj_dirty: bool,
@@ -320,33 +323,61 @@ impl ObjectiveCutoffCache {
                 terms: Vec::new(),
                 col_to_term: Vec::new(),
                 act: RowActivity::default(),
-                max_spread: None,
+                active_spreads: BTreeSet::new(),
                 coalesce_overflow: true,
                 last_checked: None,
                 obj_dirty: false,
             };
         };
         let act = RowActivity::compute(&terms, boxes_cache);
-        let max_spread = compute_root_max_spread(&terms, model.columns());
         let mut col_to_term = vec![u32::MAX; model.num_cols()];
+        let mut spread_entries = Vec::with_capacity(terms.len());
         for (idx, term) in terms.iter().enumerate() {
             if let (Ok(idx_u32), Some(slot_cell)) =
                 (u32::try_from(idx), col_to_term.get_mut(term.column.slot()))
                 && idx_u32 != u32::MAX
             {
                 *slot_cell = idx_u32;
+                if let Some(&cbox) = boxes_cache.get(term.column.slot()) {
+                    let sp = term_spread(term.coeff, cbox);
+                    if sp != Some(0) {
+                        spread_entries.push((sp.map(Reverse), idx_u32));
+                    }
+                }
             }
         }
+        let active_spreads: BTreeSet<(Option<Reverse<i128>>, u32)> =
+            spread_entries.into_iter().collect();
 
         Self {
             level_slot,
             terms,
             col_to_term,
             act,
-            max_spread,
+            active_spreads,
             coalesce_overflow: false,
             last_checked: None,
             obj_dirty: true,
+        }
+    }
+
+    fn update_term_spread(
+        &mut self,
+        term_idx: u32,
+        coeff: i64,
+        old_box: trail::ColBox,
+        new_box: trail::ColBox,
+    ) {
+        let old_sp = term_spread(coeff, old_box);
+        let new_sp = term_spread(coeff, new_box);
+        if old_sp == new_sp {
+            return;
+        }
+        if old_sp != Some(0) {
+            self.active_spreads.remove(&(old_sp.map(Reverse), term_idx));
+        }
+        if new_sp != Some(0) {
+            self.active_spreads.insert((new_sp.map(Reverse), term_idx));
         }
     }
 }
@@ -1163,7 +1194,6 @@ impl Propagation {
         }
 
         let act = cache_ref.act;
-        let max_spread = cache_ref.max_spread;
         if act.overflow_terms > 0 {
             return PropagateOutcome::Consistent { applied: 0 };
         }
@@ -1174,15 +1204,17 @@ impl Propagation {
                 witness: None,
             };
         }
-        if act.free_min > 1
+        let gap_opt = int_rhs.checked_sub(act.min_finite);
+        let top_entry = cache_ref.active_spreads.first().copied();
+        let no_tightenable = act.free_min > 1
             || (act.free_max == 0 && act.max_finite <= int_rhs)
             || (act.free_min == 0
-                && max_spread.is_some_and(|ms| {
-                    int_rhs
-                        .checked_sub(act.min_finite)
-                        .is_none_or(|gap| gap >= ms)
-                }))
-        {
+                && match top_entry {
+                    None => true,
+                    Some((Some(Reverse(top_sp)), _)) => gap_opt.is_none_or(|gap| gap >= top_sp),
+                    Some((None, _)) => false,
+                });
+        if no_tightenable {
             clock.record(clock::CounterFamily::Propagation, 1);
             if let Some(cache_mut) = self.objective_cache.as_mut() {
                 cache_mut.last_checked = Some((cutoff.clone(), prune_ties));
@@ -1191,14 +1223,28 @@ impl Propagation {
             return PropagateOutcome::Consistent { applied: 0 };
         }
 
-        let terms_len = cache_ref.terms.len();
+        let mut candidates = Vec::new();
+        for &(sp_opt, term_idx) in &cache_ref.active_spreads {
+            let matches = if act.free_min == 1 {
+                sp_opt.is_none()
+            } else {
+                match sp_opt {
+                    None => true,
+                    Some(Reverse(sp)) => gap_opt.is_some_and(|gap| sp > gap),
+                }
+            };
+            if !matches {
+                break;
+            }
+            candidates.push(usize::try_from(term_idx).unwrap_or(usize::MAX));
+        }
         clock.record(
             clock::CounterFamily::Propagation,
-            u64::try_from(terms_len.max(1)).unwrap_or(u64::MAX),
+            u64::try_from(candidates.len().max(1)).unwrap_or(u64::MAX),
         );
 
         let mut applied = 0_usize;
-        for idx in 0..terms_len {
+        for idx in candidates {
             if clock.is_frame_expired() {
                 if let Some(cache_mut) = self.objective_cache.as_mut() {
                     cache_mut.last_checked = None;
@@ -1397,6 +1443,7 @@ impl Propagation {
                     touched = touched.saturating_add(cache.terms.len());
                     cache.act = RowActivity::compute(&cache.terms, &self.boxes_cache);
                 }
+                cache.update_term_spread(term_idx, term.coeff, old_box, new_box);
                 if enqueue {
                     cache.obj_dirty = true;
                 }
@@ -2218,29 +2265,6 @@ fn cutoff_activity_limits(
     let cont_rhs = ceil_inc.checked_sub(offset)?;
 
     Some((int_rhs, cont_rhs))
-}
-
-fn compute_root_max_spread(
-    terms: &[model::CsrTerm],
-    columns: &[model::ColumnSpec],
-) -> Option<i128> {
-    let mut max_spread = 0_i128;
-    for term in terms {
-        if term.coeff == 0 {
-            continue;
-        }
-        let spec = columns.get(term.column.slot())?;
-        let lo = spec.lower.finite()?;
-        let hi = spec.upper.finite()?;
-        let width = i128::from(hi).checked_sub(i128::from(lo))?;
-        let abs_c = i128::from(term.coeff).checked_abs()?;
-        let spread = abs_c.checked_mul(width)?;
-        if spread > max_spread {
-            max_spread = spread;
-        }
-    }
-
-    Some(max_spread)
 }
 
 fn coalesce_objective_terms(terms: &[model::CsrTerm]) -> Option<Vec<model::CsrTerm>> {
@@ -3970,5 +3994,57 @@ mod tests {
         assert!(!prop.is_objective_cutoff_clean(0, &cutoff, false));
         let updated = prop.objective_cache.as_ref().expect("cache present");
         assert_eq!(updated.act.min_finite, 3);
+    }
+
+    #[test]
+    fn objective_cutoff_active_spreads_skips_narrow_terms_and_updates_on_rollback() {
+        let mut mb = builder::Builder::new();
+        let x0 = mb.add_binary().unwrap();
+        let x1 = mb.add_binary().unwrap();
+        let x2 = mb.add_binary().unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x0, 100), (x1, 10), (x2, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = mb.build().unwrap();
+        let km = Arc::new(model::Model::from_problem(&prob).unwrap());
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let mut tr = trail::Trail::from_model(&km);
+        let mut prop = propagation::Propagation::new_idle(Arc::clone(&km));
+        prop.sync_root_boxes_idle(&tr);
+
+        // Cutoff 50 fixes x0=0 (spread 100 > 50) while x1 (10) and x2 (1) stay untouched.
+        let cutoff50 = number::Rational::from(50_i128);
+        assert!(matches!(
+            prop.propagate_objective_cutoff(0, &cutoff50, false, &mut tr, &mut clk),
+            propagation::PropagateOutcome::Consistent { applied: 1 }
+        ));
+        assert_eq!(tr.box_of(x0).unwrap().upper.finite(), Some(0));
+        assert_eq!(tr.box_of(x1).unwrap().upper.finite(), Some(1));
+        assert_eq!(tr.box_of(x2).unwrap().upper.finite(), Some(1));
+        let prop_after_x0 = prop.mark();
+        let tr_after_x0 = tr.mark();
+
+        // Tightening cutoff to 5 leaves spread-0 fixed x0 omitted and propagates x1=0 (10 > 5).
+        let cutoff5 = number::Rational::from(5_i128);
+        assert!(matches!(
+            prop.propagate_objective_cutoff(0, &cutoff5, false, &mut tr, &mut clk),
+            propagation::PropagateOutcome::Consistent { applied: 1 }
+        ));
+        assert_eq!(tr.box_of(x1).unwrap().upper.finite(), Some(0));
+        assert_eq!(tr.box_of(x2).unwrap().upper.finite(), Some(1));
+
+        // Rollback restores x1's active spread without leaving stale entries in active_spreads.
+        tr.rollback_to(tr_after_x0);
+        prop.rollback_to(prop_after_x0);
+        assert_eq!(tr.box_of(x1).unwrap().upper.finite(), Some(1));
+        assert!(matches!(
+            prop.propagate_objective_cutoff(0, &cutoff5, false, &mut tr, &mut clk),
+            propagation::PropagateOutcome::Consistent { applied: 1 }
+        ));
+        assert_eq!(tr.box_of(x1).unwrap().upper.finite(), Some(0));
     }
 }

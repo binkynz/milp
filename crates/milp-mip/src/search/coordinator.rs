@@ -2,15 +2,15 @@
 
 use std::sync::Arc;
 
-use milp_core::{clock, exec, problem, proof, space};
+use milp_core::{clock, domain, exec, problem, proof, space};
 use milp_exact::number;
 
-use crate::branch::{self, pseudocost, reduced_costs, state, store};
+use crate::branch::{self, eval, pseudocost, reduced_costs, state, store};
 use crate::cert;
 use crate::cuts::{cut, pool};
 use crate::heur;
 use crate::kernel::{conflict, metrics, regime, trail};
-use crate::lp_bridge::basis;
+use crate::lp_bridge::{basis, direct, session};
 use crate::policy;
 use crate::presolve::{postsolve, record as presolve_record};
 use crate::search;
@@ -61,6 +61,13 @@ pub(crate) enum StaticLexEmission {
     Emitted,
 }
 
+pub(crate) struct DeferredRootPolish {
+    lowered: Arc<direct::LoweredModel>,
+    basis: basis::BasisState,
+    deltas: Vec<(problem::column::Id, domain::Side, i64)>,
+    cuts: Vec<(pool::StampedRowRef, cut::Cut)>,
+}
+
 /// Suspended `EpochTreeSearch` state preserved across `TreeQuantum` slices.
 pub(crate) struct ResumableTreeState {
     pub(crate) ctx_arc: Arc<state::LevelContext>,
@@ -68,6 +75,7 @@ pub(crate) struct ResumableTreeState {
     pub(crate) barrier_runner: barrier::BarrierRunner,
     pub(crate) steering: pseudocost::SteeringTable,
     pub(crate) root_basis: Option<basis::BasisState>,
+    pub(crate) deferred_root_polish: Option<DeferredRootPolish>,
     pub(crate) initial_postsolve: Arc<postsolve::Postsolve>,
     pub(crate) root_reduced_costs: Option<reduced_costs::SafeReducedCostTable>,
     /// Entry root's table, kept after a root restart for the next level (see
@@ -1141,6 +1149,8 @@ pub(crate) fn solve_single_level_with_control(
     let root_inc = ready.incumbent;
     let root_reduced_costs = ready.root_reduced_costs;
     let zero_root_flags = ready.zero_root_flags;
+    let root_deltas = ready.root_deltas;
+    let root_cuts = ready.root_cuts;
     let initial_worker0_lp = ready.initial_worker0_lp;
     let root_completion = ready.completion;
     let candidate_ray = ready.candidate_ray;
@@ -1213,7 +1223,7 @@ pub(crate) fn solve_single_level_with_control(
         execution.clone(),
         solve_id,
         &ctx_arc,
-        lowered,
+        Arc::clone(&lowered),
         root_basis.as_ref(),
         mip_policy,
         0,
@@ -1242,12 +1252,23 @@ pub(crate) fn solve_single_level_with_control(
         coord.best_dual_bound.as_ref(),
         coord.incumbent.as_ref(),
     );
+    let deferred_root_polish = if mip_policy.cert.mode != policy::CertifiedMode::Vipr {
+        root_basis.as_ref().map(|bas| DeferredRootPolish {
+            lowered: Arc::clone(&lowered),
+            basis: bas.clone(),
+            deltas: root_deltas,
+            cuts: root_cuts,
+        })
+    } else {
+        None
+    };
     let mut tree_state = ResumableTreeState {
         ctx_arc,
         coord,
         barrier_runner,
         steering,
         root_basis,
+        deferred_root_polish,
         initial_postsolve,
         root_reduced_costs,
         entry_reduced_costs: None,
@@ -1466,6 +1487,7 @@ fn run_root_restart(
     tree.coord.node_lp_at_restart = node_lp_now;
     tree.initial_root_dual = tree.coord.best_dual_bound.clone();
     tree.root_basis = None;
+    tree.deferred_root_polish = None;
     tree.entry_reduced_costs = handoff_reduced_costs(
         formulation,
         tree.root_reduced_costs.take(),
@@ -1825,6 +1847,13 @@ fn run_tree_search_loop(
                 mip_policy,
                 tree.root_reduced_costs.as_ref(),
             );
+            maybe_polish_deferred_root_dual_bound(
+                &mut tree,
+                mip_policy,
+                cancel,
+                &mut global_clock,
+                &mut global_metrics,
+            );
         }
         tree.barrier_runner.sync_steering(&mut tree.steering);
 
@@ -2090,6 +2119,112 @@ pub(crate) fn merge_into_metrics(dst: &mut metrics::Metrics, src: &metrics::Metr
     dst.merge_delta(&delta);
     dst.merge_lp_cost(src.lp_cost());
     dst.record_tree_progress(src.tree_progress());
+}
+
+fn maybe_polish_deferred_root_dual_bound(
+    tree: &mut ResumableTreeState,
+    mip_policy: &policy::MipPolicy,
+    cancel: Option<&clock::CancelToken>,
+    global_clock: &mut clock::GlobalClock,
+    global_metrics: &mut metrics::Metrics,
+) {
+    if matches!(mip_policy.cert.mode, policy::CertifiedMode::Vipr) {
+        return;
+    }
+    let Some(inc_obj) = tree
+        .coord
+        .incumbent
+        .as_ref()
+        .map(|inc| inc.point.objective.clone())
+    else {
+        return;
+    };
+    let should_run = tree.coord.best_dual_bound.as_ref().is_some_and(|db| {
+        tree.initial_root_dual.as_ref() == Some(db)
+            && eval::should_polish_dual_bound(mip_policy.cert.mode, Some(&inc_obj), Some(db))
+    });
+    if !should_run {
+        return;
+    }
+    let Some(rem) = search::remaining_work_sub_ticks(mip_policy, global_clock)
+        .map_or(Some(u64::MAX / 2), |r| (r > 0).then_some(r))
+    else {
+        return;
+    };
+    let Some(rp) = tree.deferred_root_polish.take() else {
+        return;
+    };
+
+    let cancel_atomic = cancel.map(clock::CancelToken::as_atomic);
+    let mut main_clk =
+        clock::DetClock::new(clock::WorkerId::MAIN, mip_policy.execution.family_weights());
+    let mut frame = main_clk.push_stop_frame_sub_ticks(rem);
+
+    let mut lp = session::LpSession::from_lowered(rp.lowered, mip_policy.lp_bridge);
+    if lp
+        .activate_objective(tree.ctx_arc.objective.active_slot)
+        .is_ok()
+    {
+        for &(col, side, val) in &rp.deltas {
+            let _ = lp.tighten_column(col, side, val);
+        }
+        if !rp.cuts.is_empty() {
+            let batch_rows: Vec<(&[(problem::column::Id, i64)], domain::Range)> = rp
+                .cuts
+                .iter()
+                .map(|(_, c)| (c.terms(), domain::Range::AtMost(c.upper())))
+                .collect();
+            if let Ok(appended) = lp.append_global_integer_rows(&batch_rows) {
+                for (maybe_id, (sref, _)) in appended.into_iter().zip(rp.cuts.iter()) {
+                    if let Some(row_id) = maybe_id {
+                        lp.set_dynamic_cut_ref(row_id, sref.row_ref);
+                    }
+                }
+            }
+        }
+        let _ = lp.load_basis_or_adapt(&rp.basis);
+        let req = session::LpRequest::from_policy(&mip_policy.lp_bridge)
+            .with_capture_primal(policy::Switch::Off);
+        if let Ok(session::LpOutcome::Optimal { safe_bound, .. }) =
+            lp.solve(req, cancel_atomic, frame.clock_mut())
+        {
+            let mut root_lb = safe_bound
+                .map(|sb| tree.ctx_arc.objective.bound_from_safe(sb.value()))
+                .max(tree.coord.best_dual_bound.clone());
+            let pol = eval::polish_optimal_dual_bound(
+                &mut lp,
+                eval::DualPolishRequest {
+                    ctx: &tree.ctx_arc,
+                    certified: mip_policy.cert.mode,
+                    incumbent: Some(&inc_obj),
+                    raw_lp_bound: None,
+                    current_lb: root_lb.as_ref(),
+                    cancel: cancel_atomic,
+                },
+                frame.clock_mut(),
+            );
+            pol.apply_monotone(&mut root_lb);
+            if let Some(next_lb) = root_lb
+                && tree
+                    .coord
+                    .best_dual_bound
+                    .as_ref()
+                    .is_none_or(|old| next_lb > *old)
+            {
+                tree.coord.best_dual_bound = Some(next_lb);
+            }
+        }
+    }
+    let _ = frame.finish();
+    let delta = main_clk.take_delta();
+    let spent = delta.sub_ticks();
+    if spent > 0 {
+        let mut metrics_delta = metrics::MetricsDelta::new();
+        metrics_delta.add_phase_sub_ticks(metrics::Phase::RootLp, spent);
+        metrics_delta.node_lp_sub_ticks = spent;
+        global_metrics.merge_delta(&metrics_delta);
+        global_clock.merge_deltas([delta]);
+    }
 }
 
 fn retain_tables(retention: restart::TableRetention, ctx: &state::LevelContext) -> bool {
@@ -2497,6 +2632,13 @@ fn map_pseudocosts_to_reduced(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use milp_core::{clock, domain, exec, problem, space};
+    use milp_exact::number;
+
+    use crate::{branch, heur, policy};
+
     #[test]
     fn entry_reduced_costs_outlive_every_root_restart_across_ladder() {
         for restarts in [1_u32, 2, 3] {
@@ -2517,6 +2659,152 @@ mod tests {
         assert_eq!(
             super::handoff_reduced_costs(super::Formulation::Entry, Some(0_u32), None),
             Some(0)
+        );
+    }
+
+    #[test]
+    fn deferred_root_polish_lifts_near_integer_bound_once_incumbent_enters_window() {
+        let mut mb = problem::builder::Builder::new();
+        let x0 = mb.add_binary().unwrap();
+        let z = mb.add_continuous(0, 10).unwrap();
+        mb.add_linear_domain(
+            vec![(x0, 1), (z, 1)],
+            domain::Range::AtLeast(1),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .unwrap();
+        mb.add_level(
+            problem::objective::Sense::Minimize,
+            vec![(x0, 1), (z, 1)],
+            0_i64,
+            problem::objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = Arc::new(mb.build().unwrap());
+        let bundle = branch::state::ProblemBundle::unreduced(Arc::clone(&prob)).unwrap();
+        let ctx_arc = Arc::new(branch::state::LevelContext::new(bundle, 0, None));
+        let lowered =
+            Arc::new(super::direct::lower_kernel_model(&ctx_arc.problems.kernel_model).unwrap());
+        let mip_policy = policy::MipPolicy::default();
+
+        let mut root_clk =
+            clock::DetClock::new(clock::WorkerId::MAIN, mip_policy.execution.family_weights());
+        let mut lp =
+            super::session::LpSession::from_lowered(Arc::clone(&lowered), mip_policy.lp_bridge);
+        lp.activate_objective(0).unwrap();
+        let outcome = lp
+            .solve(
+                super::session::LpRequest::from_policy(&mip_policy.lp_bridge),
+                None,
+                &mut root_clk,
+            )
+            .unwrap();
+        assert!(matches!(outcome, super::session::LpOutcome::Optimal { .. }));
+        let basis = lp.capture_basis(super::basis::CaptureWeights::Include);
+
+        // Simulate a near-integer root LP dual bound (`1 - 1e-9`) initially paired with a weak
+        // incumbent (`10`), so polish is deferred until incumbent enters the `<= 1e-7` window.
+        let unpolished = number::Rational::new(999_999_999_i128, 1_000_000_000_i128).unwrap();
+        let coord = super::commit::CoordinatorState::new(super::commit::CoordinatorInit {
+            mip_policy,
+            frontier: branch::store::FrontierQueue::new(mip_policy.branch.node_selection),
+            cut_pool: super::pool::CutPool::with_capacity(64),
+            fixings: branch::reduced_costs::GlobalFixingTable::default(),
+            incumbent: None,
+            incumbent_kernel_pool: Vec::new(),
+            best_dual_bound: Some(unpolished.clone()),
+            held_limits: Vec::new(),
+            root_primals: None,
+        });
+        let exec_cfg = exec::Execution::Inline;
+        let barrier_runner = super::barrier::BarrierRunner::new_with_lowered(
+            exec_cfg,
+            exec::SolveId::new(1),
+            &ctx_arc,
+            Arc::clone(&lowered),
+            Some(&basis),
+            &mip_policy,
+            0,
+        )
+        .unwrap();
+        let mut tree = super::ResumableTreeState {
+            ctx_arc: Arc::clone(&ctx_arc),
+            coord,
+            barrier_runner,
+            steering: branch::pseudocost::SteeringTable::new(),
+            root_basis: Some(basis.clone()),
+            deferred_root_polish: Some(super::DeferredRootPolish {
+                lowered: Arc::clone(&lowered),
+                basis,
+                deltas: Vec::new(),
+                cuts: Vec::new(),
+            }),
+            initial_postsolve: Arc::clone(&ctx_arc.problems.postsolve),
+            root_reduced_costs: None,
+            entry_reduced_costs: None,
+            restarts_done: 0,
+            initial_root_dual: Some(unpolished.clone()),
+            symmetry_first_branch_done: false,
+            symmetry_lex_cuts: super::StaticLexEmission::Pending,
+            symmetry_next_periodic_nodes: 0,
+            restart_monitor: super::restart::RestartMonitor::new(0, Some(&unpolished), None),
+            prior_metrics: super::metrics::Metrics::new(),
+            prior_heur: super::heur::scheduler::HeurScheduler::default(),
+            root_sub_mip_sub_ticks: 0,
+            pending_root: None,
+            #[cfg(feature = "vipr")]
+            vipr_recorder: None,
+        };
+        let mut gclk = clock::GlobalClock::new(mip_policy.execution.family_weights());
+        let mut gmetrics = super::metrics::Metrics::new();
+
+        let make_inc = |obj_val: i128| {
+            let obj = number::Rational::from(obj_val);
+            super::search::IncumbentRecord::new(
+                heur::PrimalCandidate {
+                    values: vec![
+                        number::Rational::from(1_i128),
+                        obj.clone() - number::Rational::from(1_i128),
+                    ],
+                    objective: obj.clone(),
+                    source: heur::CandidateSource::Rounding,
+                    rule: None,
+                },
+                1,
+                100,
+                vec![obj],
+                space::lazy::Source::Node,
+                super::search::Discovery::new(
+                    heur::ExecutionStage::Tree,
+                    super::metrics::Phase::NodeLp,
+                    100,
+                ),
+            )
+        };
+
+        tree.coord.incumbent = Some(make_inc(10));
+        super::maybe_polish_deferred_root_dual_bound(
+            &mut tree,
+            &mip_policy,
+            None,
+            &mut gclk,
+            &mut gmetrics,
+        );
+        assert!(tree.deferred_root_polish.is_some());
+        assert_eq!(tree.coord.best_dual_bound, Some(unpolished));
+
+        tree.coord.incumbent = Some(make_inc(1));
+        super::maybe_polish_deferred_root_dual_bound(
+            &mut tree,
+            &mip_policy,
+            None,
+            &mut gclk,
+            &mut gmetrics,
+        );
+        assert!(tree.deferred_root_polish.is_none());
+        assert_eq!(
+            tree.coord.best_dual_bound,
+            Some(number::Rational::from(1_i128))
         );
     }
 }

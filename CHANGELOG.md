@@ -15,6 +15,10 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Changed
 
+- **Deferred root dual-bound polish, active-spread objective cutoff propagation, conflict-recording attribution, and deep strong-branching share moderation (`milp-mip`):**
+  - Preserved `root_deltas` and active global `root_cuts` in `RootReadyState` and `DeferredRootPolish` so `maybe_polish_deferred_root_dual_bound` runs a one-shot exact root dual polish (`eval::polish_optimal_dual_bound`) once a later tree incumbent brings `best_dual_bound` within `eval::should_polish_dual_bound`, avoiding repeated child-node dual polishes when the global bound is still unpolished root LP.
+  - Indexed non-fixed terms in `ObjectiveCutoffCache::active_spreads` (`BTreeSet<(Option<Reverse<i128>>, u32)>`) sorted by descending live spread so `propagate_objective_cutoff` visits only infinite or above-gap objective terms instead of scanning all objective terms after tightening.
+  - Attributed `learn::ConflictAnalyzer::record_conflict` under `metrics::Phase::PropagationConflict` in `branch::explain` rather than leaking conflict resolution into `Phase::NodeOverhead`, and lowered deep `MIN_SHARE_PPM` / `MIN_SB_SCALE_PPM` floors (`250_000 -> 100_000`) in `branch::select` while keeping `MIN_SB_WORK_CAP_SUB_TICKS` intact.
 - **Bounded single-thread LP-pause steering, pre-LP seed propagation, and Stage-4 phase accounting (`milp-mip`):**
   - Thread partial `BeforeLpOutcome::pre_lp_seed` into `par_root::run_par_root_with_pre_lp_seed` and Stage-4 `HeurSuite`, add LP-free fallback restarts (`PassSeed::LpFree` bounded for root `!has_incumbent` discovery via `RelaxedPassReserve::ReserveLpFree`) and mixed skeleton early returns (`ExecutionStage::Root`) in `heur::walk_sat`, and short-circuit redundant Stage-4/pass-2 LP resolves once dual bounds match the incumbent without fractional lazy constraints.
   - Replace unbounded per-pass completion headroom in `par_root` single-thread steering with cumulative episode (`STEERING_TOTAL_CAP_TICKS`) and shared sibling-completion (`STEERING_COMP_CAP_TICKS`) `DetClock` budgets while preserving LP-guided `LockFixing` seeds across passes.

@@ -86,6 +86,8 @@ pub(crate) struct RootReadyState {
     pub(crate) verified_incumbents: Vec<search::IncumbentRecord>,
     pub(crate) root_reduced_costs: Option<reduced_costs::SafeReducedCostTable>,
     pub(crate) zero_root_flags: bool,
+    pub(crate) root_deltas: Vec<(problem::column::Id, domain::Side, i64)>,
+    pub(crate) root_cuts: Vec<(pool::StampedRowRef, crate::cuts::cut::Cut)>,
     pub(crate) initial_worker0_lp: Option<(Box<session::LpSession>, Vec<pool::WorkerCutRecord>)>,
     /// Completion account the tree heuristics of worker 0 adopt.
     pub(crate) completion: heur_verify::CompletionAccount,
@@ -2013,6 +2015,12 @@ pub(crate) fn run_root_stage(
                 trail::BoxOrigin::Exact,
             ));
     }
+    let root_deltas: Vec<(problem::column::Id, domain::Side, i64)> = final_root_node
+        .payload
+        .deltas
+        .iter()
+        .map(|d| (d.column, d.side, d.value))
+        .collect();
     if cut_pool.is_empty() && !before_lp_fixings.is_empty() {
         let promoted: Vec<reduced_costs::GlobalFixing> = before_lp_fixings
             .into_iter()
@@ -2053,6 +2061,24 @@ pub(crate) fn run_root_stage(
         (lp, worker_cuts)
     });
 
+    let root_cuts: Vec<(pool::StampedRowRef, crate::cuts::cut::Cut)> = initial_worker0_lp
+        .as_ref()
+        .map(|(_, recs)| {
+            recs.iter()
+                .filter(|r| !r.deactivated)
+                .filter_map(|r| {
+                    cut_pool
+                        .entry(r.stamped.row_ref)
+                        .filter(|e| {
+                            e.generation == r.stamped.generation
+                                && e.cut.validity().region() == space::validity::Region::Global
+                        })
+                        .map(|e| (r.stamped, e.cut.clone()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
     Ok(RootStageOutcome::ReadyForTree(Box::new(RootReadyState {
         lowered,
         frontier,
@@ -2063,6 +2089,8 @@ pub(crate) fn run_root_stage(
         verified_incumbents,
         root_reduced_costs: safe_rc_table,
         zero_root_flags,
+        root_deltas,
+        root_cuts,
         initial_worker0_lp,
         completion: suite_driver.take_completion_account(),
         candidate_ray,

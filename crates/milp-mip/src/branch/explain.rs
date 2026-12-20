@@ -944,6 +944,7 @@ fn run_kernel_propagation_pass(
         witness,
     } = outcome
     {
+        let learn_before = clock.spent_sub_ticks();
         if let Some(clauses) = st.clauses.as_deref_mut()
             && let Some((conf_lits, _)) = explain_propagation_conflict(
                 &st.ctx.problems.kernel_model,
@@ -966,6 +967,8 @@ fn run_kernel_propagation_pass(
                 clock,
             );
         }
+        st.metrics
+            .record_phase_elapsed(metrics::Phase::PropagationConflict, learn_before, clock);
         return Ok(false);
     }
 
@@ -1132,6 +1135,7 @@ pub fn propagate_remaining_fixpoints(
         match c_out {
             conflict::ConflictPropOutcome::Conflict { literals, .. } => {
                 // Resolve 1-UIP clause and push into `learned_clauses` for delta sync.
+                let learn_before = clock.spent_sub_ticks();
                 learn::ConflictAnalyzer::record_conflict(
                     (st.ctx, st.node, st.mip),
                     &literals,
@@ -1142,6 +1146,11 @@ pub fn propagate_remaining_fixpoints(
                         pseudocosts: st.pseudocosts,
                         learned_clauses: st.learned_clauses,
                     },
+                    clock,
+                );
+                st.metrics.record_phase_elapsed(
+                    metrics::Phase::PropagationConflict,
+                    learn_before,
                     clock,
                 );
                 return Ok(false);
