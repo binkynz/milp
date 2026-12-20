@@ -2558,8 +2558,10 @@ pub(super) mod cut {
         crashed
             .shared_basis_mut()
             .inverse_mut()
-            .fault_mut()
-            .singular = inverse::SingularFault { after: 0, count: 1 };
+            .inject(inverse::Fault {
+                singular: inverse::SingularFault { after: 0, count: 1 },
+                ..inverse::Fault::default()
+            });
         let recovered_crashed = match crashed.solve(full_request()).unwrap() {
             solve::Outcome::Optimal(view) => view.safe().unwrap().unwrap().value(),
             other => panic!("expected slack fallback optimal, got {other:?}"),
@@ -6071,7 +6073,7 @@ mod auto_sifting_white_box {
             session::ActiveEngine::Dual,
             "cold Auto on bounded negative-cost LP must preserve dual feasibility and finish via DualSub"
         );
-        assert_eq!(single.shared_basis_mut().take_copied(), 0);
+        assert_eq!(single.shared_basis().pending_copied(), 0);
 
         let mut clk_clean =
             clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
@@ -6147,7 +6149,7 @@ mod auto_sifting_white_box {
                 }) => {
                     yields = yields.saturating_add(1);
                     if yields == 1 {
-                        assert_eq!(chunked.shared_basis_mut().take_copied(), 0);
+                        assert_eq!(chunked.shared_basis().pending_copied(), 0);
                     }
                     assert!(yields < 2_000);
                 }
@@ -6156,7 +6158,7 @@ mod auto_sifting_white_box {
         };
         assert!(yields >= 2, "expected multiple 1-tick yields in DualSub");
         assert_eq!(chunk_val.to_bits(), single_val.to_bits());
-        assert_eq!(chunked.shared_basis_mut().take_copied(), 0);
+        assert_eq!(chunked.shared_basis().pending_copied(), 0);
         let chunk_engine = clk_chunk.view().family_count(clock::CounterFamily::Engine);
         let clean_chunk_engine = clk_clean_chunk
             .view()
@@ -6352,7 +6354,7 @@ mod auto_sifting_white_box {
             solve::Outcome::Optimal(_)
         ));
         let held = sess.hold();
-        assert!(sess.shared_basis_mut().take_copied() > 0);
+        assert!(sess.shared_basis().pending_copied() > 0);
         // Put the copied debt back as `hold()` did, resume, and solve again.
         let mut sess2 = session::Session::new(
             build_wide_sifting_lp(12, 36, false, false, 0x2468_1357),
@@ -6369,7 +6371,7 @@ mod auto_sifting_white_box {
             solve::Outcome::Optimal(_)
         ));
         assert_eq!(sess2.last_engine(), session::ActiveEngine::Dual);
-        assert_eq!(sess2.shared_basis_mut().take_copied(), 0);
+        assert_eq!(sess2.shared_basis().pending_copied(), 0);
         let _ = held;
     }
 
@@ -6452,20 +6454,19 @@ mod auto_sifting_white_box {
             clk.view().family_count(clock::CounterFamily::Engine),
             expected_debt
         );
-        assert_eq!(sess.shared_basis_mut().take_copied(), 0);
+        assert_eq!(sess.shared_basis().pending_copied(), 0);
 
         // 2. `load` after `hold`/`resume` settles debt cleanly across engine switches.
         let snap = sess.basis(crate::session::snapshot::Weights::Drop);
         sess.load(&snap).unwrap();
-        let load_debt = sess.shared_basis_mut().take_copied();
+        let load_debt = sess.shared_basis().pending_copied();
         assert!(load_debt > 0);
-        sess.shared_basis_mut().owe_copied(load_debt);
         sess.set_method(policy::Method::Sifting);
         assert!(matches!(
             sess.solve(req).unwrap(),
             solve::Outcome::Optimal(_)
         ));
-        assert_eq!(sess.shared_basis_mut().take_copied(), 0);
+        assert_eq!(sess.shared_basis().pending_copied(), 0);
     }
 }
 

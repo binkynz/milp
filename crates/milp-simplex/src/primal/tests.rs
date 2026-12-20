@@ -385,7 +385,8 @@ fn pse_updates_match_direct_recomputation_and_active_mask_excludes_columns() {
     bs.ftran_column(&scaling, entering.var).unwrap();
     let alpha_p = bs.workspace().column().value(pos0).unwrap();
     bs.btran_unit(pos0).unwrap();
-    bs.price_indexed(&scaling, &st).unwrap();
+    bs.price_indexed_scoped(&scaling, &st, partition::ColumnScope::All)
+        .unwrap();
     st.placement()
         .pivot(
             pos0,

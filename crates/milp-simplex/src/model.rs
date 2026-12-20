@@ -309,7 +309,8 @@ mod tests {
                 .row(fixture::terms([(x, 1)]), row::Range::AtMost(1))
                 .is_ok()
         );
-        assert_eq!(builder.row_count(), 1);
+        let (ready, _) = builder.objective(fixture::terms([])).unwrap();
+        assert_eq!(ready.build().rows(), 1);
     }
 
     #[test]

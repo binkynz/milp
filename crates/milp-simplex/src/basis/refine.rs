@@ -94,26 +94,6 @@ impl recompute::Recompute {
         Ok(())
     }
 
-    /// Applies bounded power-of-two scaled iterative refinement (`r_d = c_B - B^T y`,
-    /// `dy = B^-T r_d`, `y += dy`) on the current clean factor and refreshes `(y, d)` so
-    /// borderline-conditioned bases satisfy dual residual thresholds.
-    #[cfg(test)]
-    pub(crate) fn refine_duals(
-        &mut self,
-        inverse: &mut inverse::Inverse,
-        scaling: &scale::Scaling,
-        state: &mut state::State,
-        tolerance: f64,
-    ) -> Result<maintenance::Residual, session::InvariantError> {
-        self.refine_duals_scoped(
-            inverse,
-            scaling,
-            state,
-            tolerance,
-            partition::ColumnScope::All,
-        )
-    }
-
     /// Recomputes `x`, iterative refinement `y = B^{-T} c_B`, and reduced costs `d` confined to `scope`.
     pub(crate) fn refine_duals_scoped(
         &mut self,

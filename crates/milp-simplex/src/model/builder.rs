@@ -36,11 +36,6 @@ impl Builder<Pending> {
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn row_count(&self) -> u32 {
-        self.rows.count()
-    }
-
     /// Registers the first minimization objective and transitions the builder to the ready state.
     ///
     /// Fails with [`Rejected`] (returning the builder unchanged) if any column is unknown or the

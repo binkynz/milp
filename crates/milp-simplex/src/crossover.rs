@@ -118,11 +118,6 @@ impl<A: Arm> State<A> {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn incumbent(&self) -> A {
-        self.incumbent
-    }
-
     pub(crate) fn ewma(&self, arm: A) -> u64 {
         self.arms.get(arm.slot()).map_or(0, |stats| stats.ewma)
     }
@@ -200,12 +195,6 @@ impl<A: Arm> Crossover<A> {
         }
     }
 
-    /// Returns the current steady-state incumbent arm.
-    #[cfg(test)]
-    pub(crate) fn incumbent(&self) -> A {
-        self.state.incumbent()
-    }
-
     /// Returns the current phase.
     pub(crate) fn phase(&self) -> Phase<A> {
         self.phase
@@ -233,13 +222,6 @@ impl<A: Arm> Crossover<A> {
             self.state.hold_shifts = next_shifts;
             self.enter_hold_or_probe(self.state.incumbent, next_shifts);
         }
-    }
-
-    /// Records `obs` against the currently active arm and advances the phase machine.
-    #[cfg(test)]
-    pub(crate) fn observe(&mut self, obs: Observation) -> A {
-        let active = self.active();
-        self.observe_arm(active, obs)
     }
 
     /// Records `obs` against `executed`, advancing the phase machine.
@@ -406,10 +388,13 @@ mod tests {
 
         for _ in 0..4 {
             let active = ctrl.active();
-            ctrl.observe(crossover::Observation {
-                work: work_for(active),
-                steps: 1,
-            });
+            ctrl.observe_arm(
+                active,
+                crossover::Observation {
+                    work: work_for(active),
+                    steps: 1,
+                },
+            );
         }
         assert_eq!(
             ctrl.phase(),
@@ -422,10 +407,13 @@ mod tests {
 
         for _ in 0..8 {
             let active = ctrl.active();
-            ctrl.observe(crossover::Observation {
-                work: work_for(active),
-                steps: 1,
-            });
+            ctrl.observe_arm(
+                active,
+                crossover::Observation {
+                    work: work_for(active),
+                    steps: 1,
+                },
+            );
         }
         assert_eq!(
             ctrl.phase(),
@@ -437,12 +425,14 @@ mod tests {
 
         for _ in 0..4 {
             let active = ctrl.active();
-            ctrl.observe(crossover::Observation {
-                work: work_for(active),
-                steps: 1,
-            });
+            ctrl.observe_arm(
+                active,
+                crossover::Observation {
+                    work: work_for(active),
+                    steps: 1,
+                },
+            );
         }
-        assert_eq!(ctrl.incumbent(), TestArm::Fast);
         assert_eq!(
             ctrl.phase(),
             crossover::Phase::Hold {
@@ -455,12 +445,14 @@ mod tests {
         // Hold expires and probes Medium (unseen); Medium loses and hold backs off (shifts = 1, 16).
         for _ in 0..12 {
             let active = ctrl.active();
-            ctrl.observe(crossover::Observation {
-                work: work_for(active),
-                steps: 1,
-            });
+            ctrl.observe_arm(
+                active,
+                crossover::Observation {
+                    work: work_for(active),
+                    steps: 1,
+                },
+            );
         }
-        assert_eq!(ctrl.incumbent(), TestArm::Fast);
         assert_eq!(
             ctrl.phase(),
             crossover::Phase::Hold {
@@ -476,17 +468,25 @@ mod tests {
         let mut ctrl = crossover::Crossover::new(spec(), TestArm::Medium);
         // Seed Medium at work 100.
         for _ in 0..4 {
-            ctrl.observe(crossover::Observation {
-                work: 100,
-                steps: 1,
-            });
+            let active = ctrl.active();
+            ctrl.observe_arm(
+                active,
+                crossover::Observation {
+                    work: 100,
+                    steps: 1,
+                },
+            );
         }
         // Hold 8 steps at 100, then Probe Fast for 4 steps at 90 (only 10% better < 15% margin).
         for _ in 0..8 {
-            ctrl.observe(crossover::Observation {
-                work: 100,
-                steps: 1,
-            });
+            let active = ctrl.active();
+            ctrl.observe_arm(
+                active,
+                crossover::Observation {
+                    work: 100,
+                    steps: 1,
+                },
+            );
         }
         assert_eq!(
             ctrl.phase(),
@@ -496,9 +496,10 @@ mod tests {
             }
         );
         for _ in 0..4 {
-            ctrl.observe(crossover::Observation { work: 90, steps: 1 });
+            let active = ctrl.active();
+            ctrl.observe_arm(active, crossover::Observation { work: 90, steps: 1 });
         }
-        assert_eq!(ctrl.incumbent(), TestArm::Medium);
+        assert_eq!(ctrl.active(), TestArm::Medium);
 
         // With 1:1 margin, exact tie switches to lower canonical slot (Fast slot 0 < Medium slot 1).
         let zero_margin = crossover::Spec {
@@ -508,12 +509,14 @@ mod tests {
         };
         let mut tie_ctrl = crossover::Crossover::new(zero_margin, TestArm::Medium);
         for _ in 0..12 {
-            tie_ctrl.observe(crossover::Observation { work: 50, steps: 1 });
+            let active = tie_ctrl.active();
+            tie_ctrl.observe_arm(active, crossover::Observation { work: 50, steps: 1 });
         }
         for _ in 0..4 {
-            tie_ctrl.observe(crossover::Observation { work: 50, steps: 1 });
+            let active = tie_ctrl.active();
+            tie_ctrl.observe_arm(active, crossover::Observation { work: 50, steps: 1 });
         }
-        assert_eq!(tie_ctrl.incumbent(), TestArm::Fast);
+        assert_eq!(tie_ctrl.active(), TestArm::Fast);
     }
 
     #[test]
@@ -536,7 +539,7 @@ mod tests {
                         TestArm::Slow => 120,
                     }
                 };
-                ctrl.observe(crossover::Observation { work, steps: 1 });
+                ctrl.observe_arm(active, crossover::Observation { work, steps: 1 });
                 trace.push((active, ctrl.phase()));
             }
             trace

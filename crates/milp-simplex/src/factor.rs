@@ -609,16 +609,6 @@ impl Factor {
     }
 
     #[cfg(test)]
-    pub(crate) fn upper_nonzeros(&self) -> usize {
-        self.factors.upper.nonzeros()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn lower_nonzeros(&self) -> usize {
-        self.factors.lower.nonzeros()
-    }
-
-    #[cfg(test)]
     pub(crate) fn trip_cancel_after(&mut self, polls: u32) {
         self.workspace.elimination.trip_cancel_after(polls);
     }

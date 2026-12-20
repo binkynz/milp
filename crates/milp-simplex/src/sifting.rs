@@ -1010,3 +1010,5 @@ impl Sifting {
         self.stage = dual_polish(DualPolishStage::Start);
     }
 }
+#[cfg(test)]
+mod tests;

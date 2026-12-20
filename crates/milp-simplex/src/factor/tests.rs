@@ -1723,8 +1723,8 @@ fn mid_elimination_cancellation_polls_past_step_zero_and_clears_factors() {
     );
     assert!(flag.load(Ordering::Relaxed));
     assert_eq!(basic, original);
-    assert_eq!(factor.upper_nonzeros(), 0);
-    assert_eq!(factor.lower_nonzeros(), 0);
+    assert_eq!(factor.factors.upper.nonzeros(), 0);
+    assert_eq!(factor.factors.lower.nonzeros(), 0);
 
     flag.store(false, Ordering::Relaxed);
     assert_eq!(
@@ -1775,8 +1775,8 @@ fn cancelled_repair_loop_rolls_back_non_empty_replacements_and_clears_factors() 
     );
     assert!(flag.load(Ordering::Relaxed));
     assert_eq!(basic, original);
-    assert_eq!(factor.upper_nonzeros(), 0);
-    assert_eq!(factor.lower_nonzeros(), 0);
+    assert_eq!(factor.factors.upper.nonzeros(), 0);
+    assert_eq!(factor.factors.lower.nonzeros(), 0);
 
     flag.store(false, Ordering::Relaxed);
     assert!(matches!(

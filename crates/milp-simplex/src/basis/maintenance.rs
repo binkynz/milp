@@ -564,12 +564,24 @@ mod tests {
                 .add(row.into(), (idx as f64) * 1.0, scattered::Mode::Sparse)
                 .unwrap();
         }
-        let initial_res = state.load_duals(&wrong_y, &scaling).unwrap();
+        let initial_res = state
+            .load_duals_scoped(
+                &wrong_y,
+                &scaling,
+                crate::state::partition::ColumnScope::All,
+            )
+            .unwrap();
         assert!(initial_res > 0.1, "expected nonzero initial dual residual");
 
         let mut recompute = recompute::Recompute::new(model.rows());
         let refined = recompute
-            .refine_duals(&mut inverse, &scaling, &mut state, 1e-9)
+            .refine_duals_scoped(
+                &mut inverse,
+                &scaling,
+                &mut state,
+                1e-9,
+                crate::state::partition::ColumnScope::All,
+            )
             .unwrap();
         assert_eq!(refined, maintenance::Residual::Within);
     }

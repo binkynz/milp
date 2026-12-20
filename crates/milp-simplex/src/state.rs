@@ -606,15 +606,6 @@ impl State {
     }
 
     // Returns the dual residual.
-    #[cfg(test)]
-    pub(crate) fn load_duals(
-        &mut self,
-        solved: &scattered::Scattered<slot::Row>,
-        scaling: &scale::Scaling,
-    ) -> Result<f64, session::InvariantError> {
-        self.load_duals_scoped(solved, scaling, partition::ColumnScope::All)
-    }
-
     pub(crate) fn load_duals_scoped(
         &mut self,
         solved: &scattered::Scattered<slot::Row>,

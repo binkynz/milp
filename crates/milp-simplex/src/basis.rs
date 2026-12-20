@@ -129,11 +129,6 @@ impl Basis {
         self.copied
     }
 
-    #[cfg(test)]
-    pub(crate) fn take_copied(&mut self) -> u64 {
-        std::mem::take(&mut self.copied)
-    }
-
     /// Flushes any pending copied-entry debt onto `clock` once as `CounterFamily::Engine`.
     pub(crate) fn settle_copied(&mut self, clock: &mut clock::DetClock) {
         let copied = std::mem::take(&mut self.copied);
@@ -484,15 +479,6 @@ impl Basis {
         purpose: route::Purpose,
     ) -> Result<(), session::InvariantError> {
         self.workspace.btran_rhs(&mut self.inverse, rhs, purpose)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn price_indexed(
-        &mut self,
-        scaling: &scale::Scaling,
-        state: &state::State,
-    ) -> Result<(), session::InvariantError> {
-        self.workspace.price_indexed(scaling, state)
     }
 
     pub(crate) fn price_indexed_scoped(
