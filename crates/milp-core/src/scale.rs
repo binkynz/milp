@@ -160,7 +160,7 @@ impl ExactScaler {
         let snapped_owner;
         let working = match self.policy {
             ScalePolicy::Snap => {
-                snapped_owner = exact::snap_raw_model(model, self.snap_digits)?;
+                snapped_owner = exact::snap_raw_model(model, self.snap_digits, abort)?;
                 &snapped_owner
             }
             ScalePolicy::Exact | ScalePolicy::Compat(_) => model,
@@ -176,7 +176,7 @@ impl ExactScaler {
         let mut columns_state = exact::scale_columns(working, compat, abort)?;
         let mut matrix_state = exact::build_integer_matrix(working, &columns_state, abort)?;
 
-        exact::reduce_rows_and_objectives(&mut matrix_state, exact::GcdPolicy::OnOverflow);
+        exact::reduce_rows_and_objectives(&mut matrix_state, exact::GcdPolicy::OnOverflow, abort)?;
         if equilibrate::matrix_exceeds_coeff_limit(&matrix_state) {
             equilibrate::refute_integer_floor(working, &columns_state, &matrix_state)?;
             equilibrate::run_coupled_column_scaling(&mut columns_state, &mut matrix_state, abort)?;

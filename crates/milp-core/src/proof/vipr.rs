@@ -5,12 +5,15 @@
 //! - Kevin Cheung, Ambros Gleixner, and Daniel E. Steffy (2017). Verifying integer programming
 //!   results. In IPCO 2017, Springer LNCS 10328, pp. 148-160.
 
+mod axiom;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use thiserror::Error;
 
 use milp_exact::number;
 
+use self::axiom::verify_axiom;
 use crate::index;
 use crate::problem::{self, column, constraint, objective, value};
 use crate::space::validity;
@@ -76,7 +79,7 @@ impl ProofConstraint {
         for (col, coeff) in terms {
             if !coeff.is_zero() {
                 let entry = combined.entry(col).or_insert_with(number::Rational::zero);
-                *entry = entry.clone() + coeff;
+                *entry += coeff;
             }
         }
         combined.retain(|_, coeff| !coeff.is_zero());
@@ -114,10 +117,6 @@ impl ProofConstraint {
             ProofSense::LessEqual => self.rhs.is_negative(),
             ProofSense::Equal => !self.rhs.is_zero(),
         }
-    }
-
-    fn map_terms(&self) -> BTreeMap<column::Id, number::Rational> {
-        self.terms.iter().cloned().collect()
     }
 }
 
@@ -244,7 +243,7 @@ impl CutoffUsage {
     /// Converts cutoff dependency into a [`validity::Validity`] witness.
     pub fn into_validity(self, level_view: Option<objective::View>) -> Option<validity::Validity> {
         match self {
-            CutoffUsage::Global => Some(problem::Problem::default().validity()),
+            CutoffUsage::Global => Some(validity::Validity::new(validity::Reach::AllLevels)),
             CutoffUsage::AtLevel(id) => level_view
                 .filter(|view| view.id() == id)
                 .map(|view| view.at_cutoff()),
@@ -472,113 +471,6 @@ pub enum ViprError {
     ClaimNotEntailed,
 }
 
-fn verify_axiom(
-    problem: &problem::Problem,
-    source: AxiomSource,
-    constraint: &ProofConstraint,
-    step: ProofStepId,
-) -> Result<(), ViprError> {
-    let expected = match source {
-        AxiomSource::Constraint(cid) | AxiomSource::HeldConstraint(cid) => {
-            let Some(item) = problem.constraints().get(cid) else {
-                return Err(ViprError::InvalidAxiom { step });
-            };
-            match item.kind() {
-                constraint::ConstraintKind::Linear(lin) => {
-                    matches_linear_domain(lin.terms(), lin.range(), constraint)
-                }
-                constraint::ConstraintKind::Cardinality(card) => {
-                    let terms: Vec<_> = card.columns().iter().map(|&c| (c, 1_i64)).collect();
-                    matches_linear_domain(&terms, card.range(), constraint)
-                }
-                constraint::ConstraintKind::Indicator(ind) => {
-                    let Some(lit) = problem.columns().get(ind.literal()) else {
-                        return Err(ViprError::InvalidAxiom { step });
-                    };
-                    let target = ind.active_on().value();
-                    let active_fixed = lit.lower() == column::Side::Finite(target)
-                        && lit.upper() == column::Side::Finite(target);
-                    active_fixed
-                        && matches!(
-                            ind.mode(),
-                            constraint::IndicatorMode::If | constraint::IndicatorMode::Iff
-                        )
-                        && matches_linear_domain(ind.terms(), ind.range(), constraint)
-                }
-            }
-        }
-        AxiomSource::ColumnLower(col_id) => {
-            let Some(col) = problem.columns().get(col_id) else {
-                return Err(ViprError::InvalidAxiom { step });
-            };
-            match col.lower() {
-                column::Side::Finite(lo) => {
-                    let expected = ProofConstraint::new(
-                        vec![(col_id, number::Rational::one())],
-                        ProofSense::GreaterEqual,
-                        number::Rational::from(lo),
-                    );
-                    *constraint == expected
-                }
-                column::Side::Free => false,
-            }
-        }
-        AxiomSource::ColumnUpper(col_id) => {
-            let Some(col) = problem.columns().get(col_id) else {
-                return Err(ViprError::InvalidAxiom { step });
-            };
-            match col.upper() {
-                column::Side::Finite(hi) => {
-                    let expected = ProofConstraint::new(
-                        vec![(col_id, number::Rational::one())],
-                        ProofSense::LessEqual,
-                        number::Rational::from(hi),
-                    );
-                    *constraint == expected
-                }
-                column::Side::Free => false,
-            }
-        }
-    };
-
-    if expected {
-        Ok(())
-    } else {
-        Err(ViprError::InvalidAxiom { step })
-    }
-}
-
-fn matches_linear_domain(
-    raw_terms: &[(column::Id, i64)],
-    range: crate::domain::Range,
-    candidate: &ProofConstraint,
-) -> bool {
-    let rat_terms: Vec<_> = raw_terms
-        .iter()
-        .map(|&(c, v)| (c, number::Rational::from(v)))
-        .collect();
-    let (lo, hi) = range.bounds();
-    match (lo, hi, candidate.sense()) {
-        (Some(l), _, ProofSense::GreaterEqual) => {
-            *candidate
-                == ProofConstraint::new(
-                    rat_terms,
-                    ProofSense::GreaterEqual,
-                    number::Rational::from(l),
-                )
-        }
-        (_, Some(u), ProofSense::LessEqual) => {
-            *candidate
-                == ProofConstraint::new(rat_terms, ProofSense::LessEqual, number::Rational::from(u))
-        }
-        (Some(l), Some(u), ProofSense::Equal) if l == u => {
-            *candidate
-                == ProofConstraint::new(rat_terms, ProofSense::Equal, number::Rational::from(l))
-        }
-        _ => false,
-    }
-}
-
 fn verify_derivation(
     problem: &problem::Problem,
     steps: &[ProofStep],
@@ -635,9 +527,9 @@ fn verify_derivation(
             let entry = combined_terms
                 .entry(*col)
                 .or_insert_with(number::Rational::zero);
-            *entry = entry.clone() + mult * coeff;
+            *entry += mult * coeff;
         }
-        combined_rhs = combined_rhs + mult * parent.constraint().rhs();
+        combined_rhs += mult * parent.constraint().rhs();
         assumptions.extend(parent_open.iter().copied());
     }
 
@@ -669,12 +561,17 @@ fn verify_derivation(
         };
     }
 
-    let expected = ProofConstraint::new(
-        combined_terms.into_iter().collect(),
-        final_sense,
-        combined_rhs,
-    );
-    if *step.constraint() != expected {
+    let step_constraint = step.constraint();
+    let terms_match = step_constraint.terms().len() == combined_terms.len()
+        && step_constraint
+            .terms()
+            .iter()
+            .zip(combined_terms.iter())
+            .all(|((sc, sv), (ec, ev))| sc == ec && sv == ev);
+    if step_constraint.sense() != final_sense
+        || *step_constraint.rhs() != combined_rhs
+        || !terms_match
+    {
         return Err(ViprError::DerivationMismatch { step: step.id() });
     }
 
@@ -754,7 +651,7 @@ fn are_complementary_integer_splits(
     first: &ProofConstraint,
     second: &ProofConstraint,
 ) -> bool {
-    if first.map_terms() != second.map_terms() || first.terms().is_empty() {
+    if first.terms() != second.terms() || first.terms().is_empty() {
         return false;
     }
     for &(col_id, ref coeff) in first.terms() {
@@ -773,7 +670,7 @@ fn are_complementary_integer_splits(
 
     le.rhs().is_integer()
         && ge.rhs().is_integer()
-        && le.rhs().clone() + number::Rational::one() == *ge.rhs()
+        && le.rhs() + number::Rational::one() == *ge.rhs()
 }
 
 fn verify_claim_entailment(
@@ -824,17 +721,41 @@ fn entails_level_lower_bound(
         return Err(ViprError::ClaimNotEntailed);
     }
 
-    let obj_terms: BTreeMap<column::Id, number::Rational> = obj
-        .terms()
-        .iter()
-        .filter(|&&(_, c)| c != 0)
-        .map(|&(id, c)| (id, number::Rational::from(c)))
-        .collect();
-    if root.map_terms() != obj_terms {
+    let raw_obj = obj.terms();
+    let is_canonical = raw_obj.iter().all(|&(_, c)| c != 0)
+        && raw_obj
+            .windows(2)
+            .all(|pair| match (pair.first(), pair.get(1)) {
+                (Some(&(a, _)), Some(&(b, _))) => a < b,
+                _ => false,
+            });
+    let terms_match = if is_canonical {
+        root.terms().len() == raw_obj.len()
+            && root
+                .terms()
+                .iter()
+                .zip(raw_obj.iter())
+                .all(|((rc, rv), &(oc, ov))| *rc == oc && *rv == number::Rational::from(ov))
+    } else {
+        let mut obj_terms: BTreeMap<column::Id, i128> = BTreeMap::new();
+        for &(id, c) in raw_obj {
+            if c != 0 {
+                *obj_terms.entry(id).or_insert(0) += i128::from(c);
+            }
+        }
+        obj_terms.retain(|_, c| *c != 0);
+        root.terms().len() == obj_terms.len()
+            && root
+                .terms()
+                .iter()
+                .zip(obj_terms.iter())
+                .all(|((rc, rv), (oc, &ov))| rc == oc && *rv == number::Rational::from(ov))
+    };
+    if !terms_match {
         return Err(ViprError::ClaimNotEntailed);
     }
 
-    let min_linear = bound.clone() - number::Rational::from(lvl.offset());
+    let min_linear = bound - number::Rational::from(lvl.offset());
     if *root.rhs() >= min_linear {
         Ok(())
     } else {

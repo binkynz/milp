@@ -17,31 +17,26 @@
 //! - Derrick H. Lehmer (1938), "Euclid's algorithm for large numbers", The American Mathematical
 //!   Monthly 45(4):227-233.
 
+mod bound;
 mod digits;
 mod modular;
 mod reconstruct;
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use num_bigint::BigInt;
 use num_rational::BigRational;
 use num_traits::{One as _, ToPrimitive as _, Zero as _};
 
-const MIN_STEP_CAP: usize = 16;
-const BASE_STEP_CAP: usize = 1024;
-const HARD_MAX_STEPS: usize = 8192;
-const MAX_DIGIT_WORDS: usize = 33_554_432;
-const STEP_CAP_SAFETY_MARGIN: usize = 4;
-const PRIME_BIT_FLOOR: u64 = 60;
+#[cfg(test)]
+use self::bound::HARD_MAX_STEPS;
+use self::bound::{compute_max_steps_big, compute_max_steps_i64};
+
 const MIN_HINT_DIGITS_FOR_SEEDED: usize = 8;
 const HINT_CHECKPOINT_MIN_MARGIN: usize = 16;
 const SMALL_CHECKPOINT_STRIDE_LIMIT: usize = 256;
 const UNSEEDED_FAST_CHECKPOINT_LIMIT: usize = 31;
-
-const ACC_MANT_BITS: u32 = 58;
-const ACC_MANT_CAP: u64 = 1_u64 << ACC_MANT_BITS;
-const PROD_MANT_BITS: u32 = 61;
-const PROD_MANT_CAP: u128 = 1_u128 << PROD_MANT_BITS;
 
 /// Mersenne prime `P = 2^61 - 1` used as the primary modulus for modular factorization and
 /// p-adic lifting.
@@ -74,162 +69,12 @@ struct LiftSpec<'a> {
     p_big: &'a BigInt,
     hint_den: Option<&'a BigInt>,
     max_steps: usize,
+    abort: Option<&'a AtomicBool>,
 }
 
-#[derive(Clone, Copy, Default)]
-struct ScaledAcc {
-    mantissa: u64,
-    shift: u64,
-}
-
-impl ScaledAcc {
-    fn from_abs_i64(val: i64) -> Self {
-        let (mantissa, shift) = normalize_u64_ceil(val.unsigned_abs());
-        Self { mantissa, shift }
-    }
-
-    fn from_abs_bigint(val: &BigInt) -> Self {
-        let bits = val.bits();
-        if bits == 0 {
-            return Self::default();
-        }
-        let cap_bits = u64::from(ACC_MANT_BITS);
-        if bits <= cap_bits {
-            return Self {
-                mantissa: reconstruct::shift_right_u64(val, 0),
-                shift: 0,
-            };
-        }
-        let shift = bits - cap_bits;
-        let top = reconstruct::shift_right_u64(val, shift);
-        let has_rem = val.trailing_zeros().is_some_and(|tz| tz < shift);
-        let (mantissa, extra) = normalize_u64_ceil(top + u64::from(has_rem));
-        Self {
-            mantissa,
-            shift: shift.saturating_add(extra),
-        }
-    }
-
-    fn square(self) -> Self {
-        if self.mantissa == 0 {
-            return Self::default();
-        }
-        let sq = u128::from(self.mantissa) * u128::from(self.mantissa);
-        let (mantissa, extra) = normalize_u128_ceil_58(sq);
-        Self {
-            mantissa,
-            shift: self.shift.saturating_mul(2).saturating_add(extra),
-        }
-    }
-
-    fn add_assign(&mut self, rhs: Self) {
-        if rhs.mantissa == 0 {
-            return;
-        }
-        if self.mantissa == 0 {
-            *self = rhs;
-            return;
-        }
-        let (hi, lo) = if self.shift >= rhs.shift {
-            (*self, rhs)
-        } else {
-            (rhs, *self)
-        };
-        let diff = hi.shift - lo.shift;
-        let lo_scaled = if diff >= u64::from(ACC_MANT_BITS) {
-            1_u64
-        } else {
-            let d = u32::try_from(diff).unwrap_or(ACC_MANT_BITS);
-            let mask = (1_u64 << d) - 1;
-            (lo.mantissa >> d) + u64::from((lo.mantissa & mask) != 0)
-        };
-        let (mantissa, extra) = normalize_u64_ceil(hi.mantissa + lo_scaled);
-        *self = Self {
-            mantissa,
-            shift: hi.shift.saturating_add(extra),
-        };
-    }
-
-    fn bits(self) -> u64 {
-        if self.mantissa == 0 {
-            0
-        } else {
-            self.shift
-                .saturating_add(u64::from(u64::BITS - self.mantissa.leading_zeros()))
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct NormProductBound {
-    mantissa: u128,
-    shift: u64,
-}
-
-impl NormProductBound {
-    fn one() -> Self {
-        Self {
-            mantissa: 1,
-            shift: 0,
-        }
-    }
-
-    fn mul_acc(&mut self, term: ScaledAcc) {
-        if self.mantissa == 0 || term.mantissa == 0 {
-            self.mantissa = 0;
-            self.shift = 0;
-            return;
-        }
-        let prod = self.mantissa * u128::from(term.mantissa);
-        let (mantissa, extra) = normalize_prod_ceil(prod);
-        self.mantissa = mantissa;
-        self.shift = self.shift.saturating_add(term.shift).saturating_add(extra);
-    }
-
-    fn bits(self) -> u64 {
-        if self.mantissa == 0 {
-            0
-        } else {
-            self.shift
-                .saturating_add(u64::from(u128::BITS - self.mantissa.leading_zeros()))
-        }
-    }
-}
-
-fn normalize_u64_ceil(val: u64) -> (u64, u64) {
-    if val <= ACC_MANT_CAP {
-        return (val, 0);
-    }
-    let bits = u64::BITS - val.leading_zeros();
-    let drop = bits - ACC_MANT_BITS;
-    let mask = (1_u64 << drop) - 1;
-    let mantissa = (val >> drop) + u64::from((val & mask) != 0);
-    (mantissa, u64::from(drop))
-}
-
-fn normalize_u128_ceil_58(val: u128) -> (u64, u64) {
-    if val <= u128::from(ACC_MANT_CAP) {
-        return (u64::try_from(val).unwrap_or(ACC_MANT_CAP), 0);
-    }
-    let bits = u128::BITS - val.leading_zeros();
-    let drop = bits - ACC_MANT_BITS;
-    let mask = (1_u128 << drop) - 1;
-    let mantissa = (val >> drop) + u128::from((val & mask) != 0);
-    (
-        u64::try_from(mantissa).unwrap_or(ACC_MANT_CAP),
-        u64::from(drop),
-    )
-}
-
-fn normalize_prod_ceil(val: u128) -> (u128, u64) {
-    if val <= PROD_MANT_CAP {
-        return (val, 0);
-    }
-    let bits = u128::BITS - val.leading_zeros();
-    let drop = bits - PROD_MANT_BITS;
-    let mask = (1_u128 << drop) - 1;
-    let mantissa = (val >> drop) + u128::from((val & mask) != 0);
-    (mantissa, u64::from(drop))
+#[inline]
+fn is_aborted(abort: Option<&AtomicBool>) -> bool {
+    abort.is_some_and(|flag| flag.load(Ordering::Relaxed))
 }
 
 /// Solves `A x = b` over the rationals where every coefficient and RHS is an exact [`BigInt`],
@@ -244,43 +89,56 @@ pub fn solve_bigint_scaled(
     rows: &[Vec<(usize, BigInt)>],
     rhs: &[BigInt],
 ) -> Option<ScaledSolution> {
-    if unknowns == 0 || rows.len() != unknowns || rhs.len() != unknowns {
+    solve_bigint_scaled_with(unknowns, rows, rhs, None)
+}
+
+/// Solves `A x = b` over the rationals for [`BigInt`] coefficients and RHS with cooperative
+/// cancellation through `abort`.
+///
+/// Returns `None` if `abort` is signaled, dimensions are invalid, the matrix is singular modulo
+/// both primes, or lifting exceeds the adaptive Hadamard step cap.
+pub fn solve_bigint_scaled_with(
+    unknowns: usize,
+    rows: &[Vec<(usize, BigInt)>],
+    rhs: &[BigInt],
+    abort: Option<&AtomicBool>,
+) -> Option<ScaledSolution> {
+    if is_aborted(abort) || unknowns == 0 || rows.len() != unknowns || rhs.len() != unknowns {
         return None;
     }
 
-    let mut int_rows = Vec::with_capacity(unknowns);
     let mut all_i64 = true;
-
     for row in rows {
-        let mut int_row = Vec::with_capacity(row.len());
         for (col, val) in row {
             if *col >= unknowns {
                 return None;
             }
-            let col_u32 = u32::try_from(*col).ok()?;
-            if val.to_i64().is_none() {
+            u32::try_from(*col).ok()?;
+            if all_i64 && val.to_i64().is_none() {
                 all_i64 = false;
             }
-            int_row.push((col_u32, val.clone()));
         }
-        int_rows.push(int_row);
     }
 
     if all_i64 {
-        let small_rows: Vec<Vec<(u32, i64)>> = int_rows
-            .iter()
-            .map(|row| {
-                row.iter()
-                    .map(|(col, val)| Some((*col, val.to_i64()?)))
-                    .collect::<Option<Vec<_>>>()
-            })
-            .collect::<Option<Vec<_>>>()?;
+        let mut small_rows: Vec<Vec<(u32, i64)>> = Vec::with_capacity(unknowns);
+        for row in rows {
+            if is_aborted(abort) {
+                return None;
+            }
+            let mut small_row = Vec::with_capacity(row.len());
+            for (col, val) in row {
+                small_row.push((u32::try_from(*col).ok()?, val.to_i64()?));
+            }
+            small_rows.push(small_row);
+        }
         let max_steps = compute_max_steps_i64(unknowns, &small_rows, rhs);
         return match solve_i64_with_prime::<modular::PrimaryPrime>(
             unknowns,
             &small_rows,
             rhs,
             max_steps,
+            abort,
         ) {
             PrimeOutcome::Solved(sol) => Some(sol),
             PrimeOutcome::SingularModP => {
@@ -289,6 +147,7 @@ pub fn solve_bigint_scaled(
                     &small_rows,
                     rhs,
                     max_steps,
+                    abort,
                 ) {
                     PrimeOutcome::Solved(sol) => Some(sol),
                     PrimeOutcome::SingularModP | PrimeOutcome::Exhausted => None,
@@ -298,12 +157,25 @@ pub fn solve_bigint_scaled(
         };
     }
 
+    let mut int_rows = Vec::with_capacity(unknowns);
+    for row in rows {
+        if is_aborted(abort) {
+            return None;
+        }
+        let mut int_row = Vec::with_capacity(row.len());
+        for (col, val) in row {
+            int_row.push((u32::try_from(*col).ok()?, val.clone()));
+        }
+        int_rows.push(int_row);
+    }
+
     let max_steps = compute_max_steps_big(unknowns, &int_rows, rhs);
-    match solve_big_with_prime::<modular::PrimaryPrime>(unknowns, &int_rows, rhs, max_steps) {
+    match solve_big_with_prime::<modular::PrimaryPrime>(unknowns, &int_rows, rhs, max_steps, abort)
+    {
         PrimeOutcome::Solved(sol) => Some(sol),
         PrimeOutcome::SingularModP => {
             match solve_big_with_prime::<modular::SecondaryPrime>(
-                unknowns, &int_rows, rhs, max_steps,
+                unknowns, &int_rows, rhs, max_steps, abort,
             ) {
                 PrimeOutcome::Solved(sol) => Some(sol),
                 PrimeOutcome::SingularModP | PrimeOutcome::Exhausted => None,
@@ -320,7 +192,18 @@ pub fn solve_i64_scaled(
     rows: &[Vec<(u32, i64)>],
     rhs: &[BigInt],
 ) -> Option<ScaledSolution> {
-    if unknowns == 0 || rows.len() != unknowns || rhs.len() != unknowns {
+    solve_i64_scaled_with(unknowns, rows, rhs, None)
+}
+
+/// Solves `A x = b` over the rationals for sparse `i64` matrix rows and [`BigInt`] RHS with
+/// cooperative cancellation through `abort`.
+pub fn solve_i64_scaled_with(
+    unknowns: usize,
+    rows: &[Vec<(u32, i64)>],
+    rhs: &[BigInt],
+    abort: Option<&AtomicBool>,
+) -> Option<ScaledSolution> {
+    if is_aborted(abort) || unknowns == 0 || rows.len() != unknowns || rhs.len() != unknowns {
         return None;
     }
     for row in rows {
@@ -332,10 +215,12 @@ pub fn solve_i64_scaled(
     }
 
     let max_steps = compute_max_steps_i64(unknowns, rows, rhs);
-    match solve_i64_with_prime::<modular::PrimaryPrime>(unknowns, rows, rhs, max_steps) {
+    match solve_i64_with_prime::<modular::PrimaryPrime>(unknowns, rows, rhs, max_steps, abort) {
         PrimeOutcome::Solved(sol) => Some(sol),
         PrimeOutcome::SingularModP => {
-            match solve_i64_with_prime::<modular::SecondaryPrime>(unknowns, rows, rhs, max_steps) {
+            match solve_i64_with_prime::<modular::SecondaryPrime>(
+                unknowns, rows, rhs, max_steps, abort,
+            ) {
                 PrimeOutcome::Solved(sol) => Some(sol),
                 PrimeOutcome::SingularModP | PrimeOutcome::Exhausted => None,
             }
@@ -384,7 +269,20 @@ pub fn solve_pair_i64_scaled(
     primal_rhs: &[BigInt],
     dual_rhs: &[BigInt],
 ) -> Option<ScaledPair> {
-    if unknowns == 0
+    solve_pair_i64_scaled_with(unknowns, primal_rows, primal_rhs, dual_rhs, None)
+}
+
+/// Solves both `B x = b` and `B^T y = c` from a single sparse modular LU factorization of `B` with
+/// cooperative cancellation through `abort`.
+pub fn solve_pair_i64_scaled_with(
+    unknowns: usize,
+    primal_rows: &[Vec<(u32, i64)>],
+    primal_rhs: &[BigInt],
+    dual_rhs: &[BigInt],
+    abort: Option<&AtomicBool>,
+) -> Option<ScaledPair> {
+    if is_aborted(abort)
+        || unknowns == 0
         || primal_rows.len() != unknowns
         || primal_rhs.len() != unknowns
         || dual_rhs.len() != unknowns
@@ -406,6 +304,7 @@ pub fn solve_pair_i64_scaled(
         primal_rhs,
         dual_rhs,
         primal_max_steps,
+        abort,
     ) {
         PrimeOutcome::Solved(pair) => Some(pair),
         PrimeOutcome::SingularModP => {
@@ -415,6 +314,7 @@ pub fn solve_pair_i64_scaled(
                 primal_rhs,
                 dual_rhs,
                 primal_max_steps,
+                abort,
             ) {
                 PrimeOutcome::Solved(pair) => Some(pair),
                 PrimeOutcome::SingularModP | PrimeOutcome::Exhausted => None,
@@ -429,10 +329,18 @@ fn solve_i64_with_prime<P: modular::PrimeSpec>(
     rows: &[Vec<(u32, i64)>],
     rhs: &[BigInt],
     max_steps: usize,
+    abort: Option<&AtomicBool>,
 ) -> PrimeOutcome<ScaledSolution> {
+    if is_aborted(abort) {
+        return PrimeOutcome::Exhausted;
+    }
     let rows_mod = build_rows_mod_i64::<P>(unknowns, rows);
-    let Some(factor) = modular::Factor::build::<P>(unknowns, rows_mod) else {
-        return PrimeOutcome::SingularModP;
+    let Some(factor) = modular::Factor::build::<P>(unknowns, rows_mod, abort) else {
+        return if is_aborted(abort) {
+            PrimeOutcome::Exhausted
+        } else {
+            PrimeOutcome::SingularModP
+        };
     };
     let p_big = BigInt::from(P::PRIME);
     let spec = LiftSpec {
@@ -441,6 +349,7 @@ fn solve_i64_with_prime<P: modular::PrimeSpec>(
         p_big: &p_big,
         hint_den: None,
         max_steps,
+        abort,
     };
     match lift_i64_rows::<P>(&spec, rows, |r_p, z, d| factor.solve_into::<P>(r_p, z, d)) {
         Some(sol) => PrimeOutcome::Solved(sol),
@@ -453,13 +362,21 @@ fn solve_big_with_prime<P: modular::PrimeSpec>(
     rows: &[Vec<(u32, BigInt)>],
     rhs: &[BigInt],
     max_steps: usize,
+    abort: Option<&AtomicBool>,
 ) -> PrimeOutcome<ScaledSolution> {
+    if is_aborted(abort) {
+        return PrimeOutcome::Exhausted;
+    }
     let p_big = BigInt::from(P::PRIME);
     let Some(rows_mod) = build_rows_mod_big::<P>(unknowns, rows, &p_big) else {
         return PrimeOutcome::Exhausted;
     };
-    let Some(factor) = modular::Factor::build::<P>(unknowns, rows_mod) else {
-        return PrimeOutcome::SingularModP;
+    let Some(factor) = modular::Factor::build::<P>(unknowns, rows_mod, abort) else {
+        return if is_aborted(abort) {
+            PrimeOutcome::Exhausted
+        } else {
+            PrimeOutcome::SingularModP
+        };
     };
     let spec = LiftSpec {
         unknowns,
@@ -467,6 +384,7 @@ fn solve_big_with_prime<P: modular::PrimeSpec>(
         p_big: &p_big,
         hint_den: None,
         max_steps,
+        abort,
     };
     match lift_big_rows::<P>(&spec, rows, |r_p, z, d| factor.solve_into::<P>(r_p, z, d)) {
         Some(sol) => PrimeOutcome::Solved(sol),
@@ -480,10 +398,18 @@ fn solve_pair_with_prime<P: modular::PrimeSpec>(
     primal_rhs: &[BigInt],
     dual_rhs: &[BigInt],
     primal_max_steps: usize,
+    abort: Option<&AtomicBool>,
 ) -> PrimeOutcome<ScaledPair> {
+    if is_aborted(abort) {
+        return PrimeOutcome::Exhausted;
+    }
     let rows_mod = build_rows_mod_i64::<P>(unknowns, primal_rows);
-    let Some(factor) = modular::Factor::build::<P>(unknowns, rows_mod) else {
-        return PrimeOutcome::SingularModP;
+    let Some(factor) = modular::Factor::build::<P>(unknowns, rows_mod, abort) else {
+        return if is_aborted(abort) {
+            PrimeOutcome::Exhausted
+        } else {
+            PrimeOutcome::SingularModP
+        };
     };
     let p_big = BigInt::from(P::PRIME);
     let primal_spec = LiftSpec {
@@ -492,6 +418,7 @@ fn solve_pair_with_prime<P: modular::PrimeSpec>(
         p_big: &p_big,
         hint_den: None,
         max_steps: primal_max_steps,
+        abort,
     };
     let Some(primal) = lift_i64_rows::<P>(&primal_spec, primal_rows, |r_p, z, d| {
         factor.solve_into::<P>(r_p, z, d)
@@ -519,6 +446,7 @@ fn solve_pair_with_prime<P: modular::PrimeSpec>(
         p_big: &p_big,
         hint_den,
         max_steps: dual_max_steps,
+        abort,
     };
     let Some(dual) = lift_i64_rows::<P>(&dual_spec, &dual_rows, |r_p, z, d| {
         factor.solve_transpose_into::<P>(r_p, z, d)
@@ -618,129 +546,6 @@ fn coalesce_row_mod<P: modular::PrimeSpec>(row_mod: &mut Vec<(u32, u64)>) {
     row_mod.truncate(write);
 }
 
-fn compute_max_steps_i64(unknowns: usize, rows: &[Vec<(u32, i64)>], rhs: &[BigInt]) -> usize {
-    let mut row_prod = NormProductBound::one();
-    let mut col_sq = vec![ScaledAcc::default(); unknowns];
-    let mut any_unsorted_dup = false;
-
-    for row in rows {
-        let mut row_sq = ScaledAcc::default();
-        let mut row_abs = ScaledAcc::default();
-        let mut prev_col: Option<u32> = None;
-        let mut row_sorted_unique = true;
-        for &(col, val) in row {
-            if prev_col.is_some_and(|p| p >= col) {
-                row_sorted_unique = false;
-            }
-            prev_col = Some(col);
-            let abs = ScaledAcc::from_abs_i64(val);
-            let sq = abs.square();
-            row_sq.add_assign(sq);
-            row_abs.add_assign(abs);
-            if let Some(slot) = col_sq.get_mut(col as usize) {
-                slot.add_assign(sq);
-            }
-        }
-        if !row_sorted_unique {
-            any_unsorted_dup = true;
-            row_prod.mul_acc(row_abs.square());
-        } else {
-            row_prod.mul_acc(row_sq);
-        }
-    }
-
-    let mut col_prod = if any_unsorted_dup {
-        row_prod
-    } else {
-        let mut prod = NormProductBound::one();
-        for &c in &col_sq {
-            prod.mul_acc(c);
-        }
-        prod
-    };
-    if col_prod.mantissa == 0 {
-        col_prod = row_prod;
-    }
-
-    hadamard_step_ceiling(unknowns, row_prod, col_prod, rhs)
-}
-
-fn compute_max_steps_big(unknowns: usize, rows: &[Vec<(u32, BigInt)>], rhs: &[BigInt]) -> usize {
-    let mut row_prod = NormProductBound::one();
-    let mut col_sq = vec![ScaledAcc::default(); unknowns];
-    let mut any_unsorted_dup = false;
-
-    for row in rows {
-        let mut row_sq = ScaledAcc::default();
-        let mut row_abs = ScaledAcc::default();
-        let mut prev_col: Option<u32> = None;
-        let mut row_sorted_unique = true;
-        for (col, val) in row {
-            if prev_col.is_some_and(|p| p >= *col) {
-                row_sorted_unique = false;
-            }
-            prev_col = Some(*col);
-            let abs = ScaledAcc::from_abs_bigint(val);
-            let sq = abs.square();
-            row_sq.add_assign(sq);
-            row_abs.add_assign(abs);
-            if let Some(slot) = col_sq.get_mut(*col as usize) {
-                slot.add_assign(sq);
-            }
-        }
-        if !row_sorted_unique {
-            any_unsorted_dup = true;
-            row_prod.mul_acc(row_abs.square());
-        } else {
-            row_prod.mul_acc(row_sq);
-        }
-    }
-
-    let mut col_prod = if any_unsorted_dup {
-        row_prod
-    } else {
-        let mut prod = NormProductBound::one();
-        for &c in &col_sq {
-            prod.mul_acc(c);
-        }
-        prod
-    };
-    if col_prod.mantissa == 0 {
-        col_prod = row_prod;
-    }
-
-    hadamard_step_ceiling(unknowns, row_prod, col_prod, rhs)
-}
-
-fn hadamard_step_ceiling(
-    unknowns: usize,
-    row_prod: NormProductBound,
-    col_prod: NormProductBound,
-    rhs: &[BigInt],
-) -> usize {
-    let mut b_l1 = ScaledAcc::default();
-    let mut b_l2_sq = ScaledAcc::default();
-    for val in rhs {
-        let abs = ScaledAcc::from_abs_bigint(val);
-        b_l1.add_assign(abs);
-        b_l2_sq.add_assign(abs.square());
-    }
-
-    let h_row_bits = row_prod.bits();
-    let h_col_bits = col_prod.bits();
-    let det_sq_bits = h_row_bits.min(h_col_bits);
-    let cramer_row_bits = h_row_bits.saturating_add(b_l1.square().bits());
-    let cramer_col_bits = h_col_bits.saturating_add(b_l2_sq.bits());
-    let bound_sq_bits = cramer_row_bits.min(cramer_col_bits).max(det_sq_bits);
-    let needed_bits = bound_sq_bits.saturating_add(2);
-    let hadamard_steps = usize::try_from(needed_bits.div_ceil(PRIME_BIT_FLOOR))
-        .unwrap_or(usize::MAX)
-        .saturating_add(STEP_CAP_SAFETY_MARGIN);
-    let budget_cap = (MAX_DIGIT_WORDS / unknowns.max(1)).clamp(BASE_STEP_CAP, HARD_MAX_STEPS);
-
-    hadamard_steps.clamp(MIN_STEP_CAP, budget_cap)
-}
-
 fn lift_i64_rows<P: modular::PrimeSpec>(
     spec: &LiftSpec<'_>,
     rows: &[Vec<(u32, i64)>],
@@ -764,6 +569,9 @@ fn lift_i64_rows<P: modular::PrimeSpec>(
         .map(|hint| digits::to_base_p::<P>(hint, spec.p_big).len().max(1));
 
     for step in 0..spec.max_steps {
+        if is_aborted(spec.abort) {
+            return None;
+        }
         match &residual {
             Residual::Small(small) => {
                 for (slot, &rem) in r_p.iter_mut().zip(small) {
@@ -816,6 +624,9 @@ fn lift_i64_rows<P: modular::PrimeSpec>(
         }
 
         if is_checkpoint(step, spec.max_steps) {
+            if is_aborted(spec.abort) {
+                return None;
+            }
             if should_try_reconstruct(step, spec.hint_den) {
                 if let Some(scaled) = reconstruct::reconstruct_scaled::<P>(
                     spec.unknowns,
@@ -953,6 +764,9 @@ fn lift_big_rows<P: modular::PrimeSpec>(
     let mut work = vec![0_u64; spec.unknowns];
 
     for step in 0..spec.max_steps {
+        if is_aborted(spec.abort) {
+            return None;
+        }
         for (slot, rem) in r_p.iter_mut().zip(&r) {
             *slot = mod_p::<P>(rem, spec.p_big)?;
         }
@@ -993,6 +807,7 @@ fn lift_big_rows<P: modular::PrimeSpec>(
         }
 
         if is_checkpoint(step, spec.max_steps)
+            && !is_aborted(spec.abort)
             && let Some(scaled) = reconstruct::reconstruct_scaled::<P>(
                 spec.unknowns,
                 &digits,
@@ -1487,7 +1302,7 @@ mod tests {
 
         // Confirm Factor::build fails modulo P_1 and succeeds modulo P_2.
         let mod_p1 = super::build_rows_mod_i64::<modular::PrimaryPrime>(4, &crafted_rows);
-        assert!(modular::Factor::build::<modular::PrimaryPrime>(4, mod_p1).is_none());
+        assert!(modular::Factor::build::<modular::PrimaryPrime>(4, mod_p1, None).is_none());
 
         let ((cp_nums, cp_den), (cd_nums, cd_den)) =
             super::solve_pair_i64_scaled(4, &crafted_rows, &crafted_rhs, &crafted_dual_rhs)
@@ -1925,7 +1740,7 @@ mod tests {
                 }
                 rows.push(row);
             }
-            let factor = modular::Factor::build::<P>(n, rows.clone()).unwrap();
+            let factor = modular::Factor::build::<P>(n, rows.clone(), None).unwrap();
             let rhs: Vec<u64> = (0..n)
                 .map(|i| ((i as u64).wrapping_mul(99_991) + 5) % P::PRIME)
                 .collect();
@@ -1984,7 +1799,8 @@ mod tests {
             row.sort_unstable_by_key(|&(c, _)| c);
             rows.push(row);
         }
-        let factor = modular::Factor::build::<modular::PrimaryPrime>(n, rows.clone()).unwrap();
+        let factor =
+            modular::Factor::build::<modular::PrimaryPrime>(n, rows.clone(), None).unwrap();
         assert!(
             factor.fill_entries() < 260,
             "fill={}",
@@ -2184,5 +2000,62 @@ mod tests {
             &dn,
             &dd
         ));
+    }
+
+    #[test]
+    fn cancellation_stops_dixon_lifting_early() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let n = 4_usize;
+        let rows = vec![
+            vec![(0_u32, 1_000_000_000_000_037_i64), (1, 1)],
+            vec![(1, 1_000_000_000_000_039), (2, 1)],
+            vec![(2, 1_000_000_000_000_091), (3, 1)],
+            vec![(0, 1), (3, 1_000_000_000_000_093)],
+        ];
+        let rhs = vec![
+            BigInt::from(1),
+            BigInt::from(2),
+            BigInt::from(3),
+            BigInt::from(4),
+        ];
+
+        // Pre-set abort returns None immediately.
+        let abort = AtomicBool::new(true);
+        assert!(super::solve_i64_scaled_with(n, &rows, &rhs, Some(&abort)).is_none());
+        assert!(super::solve_pair_i64_scaled_with(n, &rows, &rhs, &rhs, Some(&abort)).is_none());
+        let big_rows: Vec<Vec<(usize, BigInt)>> = rows
+            .iter()
+            .map(|r| {
+                r.iter()
+                    .map(|&(c, v)| (c as usize, BigInt::from(v)))
+                    .collect()
+            })
+            .collect();
+        assert!(super::solve_bigint_scaled_with(n, &big_rows, &rhs, Some(&abort)).is_none());
+
+        // Mid-lift abort stops after the step where the flag flips.
+        let mid_abort = AtomicBool::new(false);
+        let calls = AtomicUsize::new(0);
+        let rows_mod = super::build_rows_mod_i64::<modular::PrimaryPrime>(n, &rows);
+        let factor = modular::Factor::build::<modular::PrimaryPrime>(n, rows_mod, None).unwrap();
+        let p_big = BigInt::from(modular::PRIME);
+        let spec = super::LiftSpec {
+            unknowns: n,
+            rhs: &rhs,
+            p_big: &p_big,
+            hint_den: None,
+            max_steps: 64,
+            abort: Some(&mid_abort),
+        };
+        let res = super::lift_i64_rows::<modular::PrimaryPrime>(&spec, &rows, |r_p, z, d| {
+            let count = calls.fetch_add(1, Ordering::Relaxed) + 1;
+            if count == 2 {
+                mid_abort.store(true, Ordering::Relaxed);
+            }
+            factor.solve_into::<modular::PrimaryPrime>(r_p, z, d)
+        });
+        assert!(res.is_none());
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
     }
 }

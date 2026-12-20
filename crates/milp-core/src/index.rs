@@ -2,6 +2,8 @@
 
 use std::marker::PhantomData;
 
+use crate::invariant;
+
 /// A dense identifier that indexes an [`index::Vec`](Vec) by its zero-based slot.
 pub trait Key: Copy {
     /// Returns the zero-based slot index.
@@ -57,6 +59,21 @@ impl<I: Key, T> Vec<I, T> {
     /// Returns a mutable reference to the entry at `key`, or `None` if out of range.
     pub fn get_mut(&mut self, key: I) -> Option<&mut T> {
         self.values.get_mut(key.slot())
+    }
+
+    /// Looks up the entry at `key`, returning an [`invariant::Error`] if out of range.
+    pub fn get_checked(&self, key: I) -> Result<&T, invariant::Error> {
+        self.values
+            .get(key.slot())
+            .ok_or_else(|| invariant::Error::new(&"index::Vec::get_checked"))
+    }
+
+    /// Returns a mutable reference to the entry at `key`, returning an [`invariant::Error`] if
+    /// out of range.
+    pub fn get_checked_mut(&mut self, key: I) -> Result<&mut T, invariant::Error> {
+        self.values
+            .get_mut(key.slot())
+            .ok_or_else(|| invariant::Error::new(&"index::Vec::get_checked_mut"))
     }
 
     /// Returns the number of stored entries as `usize`.
@@ -175,6 +192,16 @@ mod tests {
         assert_eq!(k0, Slot(0));
         assert_eq!(k1, Slot(1));
         assert_eq!(table.get(k1), Some(&20));
+        assert_eq!(table.get_checked(k1), Ok(&20));
+        assert!(table.get_checked(Slot(9)).is_err());
+        if let Ok(entry) = table.get_checked_mut(k0) {
+            *entry = 11;
+        }
+        assert_eq!(table.get_checked(k0), Ok(&11));
+        assert!(table.get_checked_mut(Slot(9)).is_err());
+        if let Ok(entry) = table.get_checked_mut(k0) {
+            *entry = 10;
+        }
 
         for (k, v) in table.iter_mut() {
             *v += i64::from(k.0);

@@ -7,6 +7,8 @@ use num_bigint::BigInt;
 use num_traits::{Signed as _, ToPrimitive as _};
 use thiserror::Error;
 
+use milp_exact::integer;
+
 use crate::problem::{column, constraint, scalar, value};
 use crate::space::validity;
 use crate::{index, invariant};
@@ -200,7 +202,8 @@ impl Ratio {
             });
         }
 
-        let divisor = Ratio::gcd(numerator, nonzero.get());
+        let g = integer::gcd_u32(numerator, nonzero.get());
+        let divisor = if g == 0 { 1 } else { g };
         let reduced = match NonZeroU32::new(nonzero.get() / divisor) {
             Some(v) => v,
             None => nonzero,
@@ -225,15 +228,6 @@ impl Ratio {
     /// Floating-point approximation for steering only; never used for exact decisions.
     pub fn approximate(self) -> f64 {
         f64::from(self.numerator) / f64::from(self.denominator.get())
-    }
-
-    const fn gcd(mut left: u32, mut right: u32) -> u32 {
-        while right != 0 {
-            let rem = left % right;
-            left = right;
-            right = rem;
-        }
-        if left == 0 { 1 } else { left }
     }
 }
 

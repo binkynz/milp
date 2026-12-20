@@ -153,12 +153,12 @@ impl DualBoundCertificate {
         for &(col, coeff) in obj.terms() {
             if coeff != 0 {
                 let entry = residual.entry(col).or_insert_with(number::Rational::zero);
-                *entry = entry.clone() + number::Rational::from(coeff);
+                *entry += number::Rational::from(coeff);
             }
         }
         for (col, y_a) in row_sum {
             let entry = residual.entry(col).or_insert_with(number::Rational::zero);
-            *entry = entry.clone() - y_a;
+            *entry -= y_a;
         }
         residual.retain(|_, coeff| !coeff.is_zero());
 
@@ -274,12 +274,12 @@ fn combine_upper_rows(
         let Some(bound) = side else {
             return Err(FarkasError::InfiniteConstraintSide(*cid));
         };
-        rhs = rhs + y * &bound;
+        rhs += y * &bound;
 
         for (col, coeff) in terms {
             if coeff != 0 {
                 let entry = combined.entry(col).or_insert_with(number::Rational::zero);
-                *entry = entry.clone() + y * &number::Rational::from(coeff);
+                *entry += y * &number::Rational::from(coeff);
             }
         }
     }
@@ -321,12 +321,12 @@ fn combine_lower_rows(
         let Some(bound) = side else {
             return Err(FarkasError::InfiniteConstraintSide(*cid));
         };
-        rhs = rhs + y * &bound;
+        rhs += y * &bound;
 
         for (col, coeff) in terms {
             if coeff != 0 {
                 let entry = combined.entry(col).or_insert_with(number::Rational::zero);
-                *entry = entry.clone() + y * &number::Rational::from(coeff);
+                *entry += y * &number::Rational::from(coeff);
             }
         }
     }
@@ -358,7 +358,7 @@ fn column_lower_over_expr(
                 column::Side::Free => return Err(FarkasError::InfiniteColumnBound(col_id)),
             }
         };
-        lower = lower + coeff * &bound;
+        lower += coeff * &bound;
     }
 
     Ok(lower)

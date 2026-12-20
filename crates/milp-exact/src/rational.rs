@@ -5,9 +5,12 @@
 //! common divisor computations via Lehmer reduction following Donald E. Knuth (1997), *The Art
 //! of Computer Programming*, Volume 2: Seminumerical Algorithms, 3rd edition, Section 4.5.2.
 
+mod dyadic;
+
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::mem;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
 use num_bigint::{BigInt, BigUint, Sign};
 use num_rational::BigRational;
@@ -15,172 +18,7 @@ use num_traits::{One as _, Signed as _, ToPrimitive as _, Zero as _};
 
 use crate::integer;
 
-/// Exact dyadic representation `mantissa * 2^exponent` of a finite `f64`, with `0` encoded as
-/// `(0, 0)` and every nonzero `mantissa` odd (`|mantissa| < 2^53`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Dyadic {
-    /// Odd signed significand (or `0` for zero).
-    pub mantissa: i64,
-    /// Binary exponent such that the exact value is `mantissa * 2^exponent`.
-    pub exponent: i32,
-}
-
-impl Dyadic {
-    /// Decodes a finite `f64` into its exact dyadic form, returning `None` for NaN or infinity.
-    pub fn from_float(value: f64) -> Option<Dyadic> {
-        if !value.is_finite() {
-            return None;
-        }
-        if value == 0.0 {
-            return Some(Dyadic {
-                mantissa: 0,
-                exponent: 0,
-            });
-        }
-        let bits = value.to_bits();
-        let negative = (bits >> 63) != 0;
-        let biased = ((bits >> 52) & 0x7ff) as i32;
-        let frac = bits & ((1_u64 << 52) - 1);
-        let (mut mant, mut exp) = if biased == 0 {
-            (frac, -1074_i32)
-        } else {
-            (frac | (1_u64 << 52), biased - 1075_i32)
-        };
-        let tz = mant.trailing_zeros();
-        mant >>= tz;
-        exp += tz as i32;
-        let signed = i64::try_from(mant).ok()?;
-        let mantissa = if negative { -signed } else { signed };
-
-        Some(Dyadic {
-            mantissa,
-            exponent: exp,
-        })
-    }
-
-    /// Decodes a slice of `f64` values into exact dyadics, returning `None` if any value is
-    /// non-finite.
-    pub fn floats(values: &[f64]) -> Option<Vec<Dyadic>> {
-        values.iter().map(|&v| Dyadic::from_float(v)).collect()
-    }
-
-    /// Returns the minimum non-negative shift `s` such that every value in `values` becomes an
-    /// integer after multiplying by `2^s`.
-    pub fn common_shift(values: &[Dyadic]) -> u32 {
-        values
-            .iter()
-            .filter(|d| d.mantissa != 0 && d.exponent < 0)
-            .map(|d| d.exponent.unsigned_abs())
-            .max()
-            .unwrap_or(0)
-    }
-
-    /// Computes exact `self * 2^shift`, assuming `self.exponent + shift >= 0` when nonzero.
-    pub fn scaled_to(self, shift: u32) -> BigInt {
-        if self.mantissa == 0 {
-            return BigInt::zero();
-        }
-        let net = i64::from(self.exponent) + i64::from(shift);
-        debug_assert!(net >= 0);
-        let left = u32::try_from(net).unwrap_or(0);
-        if left == 0 {
-            BigInt::from(self.mantissa)
-        } else {
-            BigInt::from(self.mantissa) << left
-        }
-    }
-
-    /// Forms reduced `num / 2^shift` by bit shifting without Euclidean GCD.
-    pub fn from_bigint_shifted(num: BigInt, shift: u32) -> BigRational {
-        if num.is_zero() {
-            return BigRational::zero();
-        }
-        if shift == 0 {
-            return BigRational::from_integer(num);
-        }
-        let tz = num.trailing_zeros().unwrap_or(0).min(u64::from(shift)) as u32;
-        let reduced_num = if tz > 0 { num >> tz } else { num };
-        let reduced_shift = shift - tz;
-        if reduced_shift == 0 {
-            BigRational::from_integer(reduced_num)
-        } else {
-            BigRational::new_raw(reduced_num, BigInt::one() << reduced_shift)
-        }
-    }
-
-    /// Converts this dyadic value into an exact reduced [`BigRational`].
-    pub fn to_rational(self) -> BigRational {
-        if self.mantissa == 0 {
-            return BigRational::zero();
-        }
-        if self.exponent >= 0 {
-            BigRational::from_integer(BigInt::from(self.mantissa) << self.exponent.unsigned_abs())
-        } else {
-            BigRational::new_raw(
-                BigInt::from(self.mantissa),
-                BigInt::one() << self.exponent.unsigned_abs(),
-            )
-        }
-    }
-
-    /// Computes exact `self - bound` as `(numerator, shift)` representing `numerator / 2^shift`.
-    pub fn sub_i64(self, bound: i64) -> (BigInt, u32) {
-        if self.mantissa == 0 {
-            return (BigInt::from(-i128::from(bound)), 0);
-        }
-        if self.exponent >= 0 {
-            let left = self.exponent.unsigned_abs();
-            let val = if left <= 60
-                && let Some(shifted) = i128::from(self.mantissa).checked_shl(left)
-                && let Some(diff) = shifted.checked_sub(i128::from(bound))
-            {
-                BigInt::from(diff)
-            } else {
-                (BigInt::from(self.mantissa) << left) - BigInt::from(bound)
-            };
-            return (val, 0);
-        }
-        let shift = self.exponent.unsigned_abs();
-        let val = if shift <= 60
-            && let Some(bound_shifted) = i128::from(bound).checked_shl(shift)
-            && let Some(diff) = i128::from(self.mantissa).checked_sub(bound_shifted)
-        {
-            BigInt::from(diff)
-        } else {
-            BigInt::from(self.mantissa) - (BigInt::from(bound) << shift)
-        };
-        (val, shift)
-    }
-
-    /// Exact test of `abs_num / 2^shift > 2^exponent / factor` for `abs_num >= 0` and `factor > 0`.
-    pub fn exceeds_scaled_unit(abs_num: &BigInt, shift: u32, factor: u64, exponent: i32) -> bool {
-        if abs_num.is_zero() {
-            return false;
-        }
-        let k = i64::from(shift) + i64::from(exponent);
-        if k < 0 {
-            return true;
-        }
-        let ku = k as u64;
-        let factor_bits = u64::from(64 - factor.leading_zeros());
-        let a_bits = abs_num.bits();
-        if a_bits.saturating_add(factor_bits) <= ku {
-            return false;
-        }
-        if a_bits.saturating_add(factor_bits) >= ku.saturating_add(3) {
-            return true;
-        }
-        let lhs = abs_num * factor;
-        let bits = lhs.bits();
-        if bits <= ku {
-            false
-        } else if bits > ku + 1 {
-            true
-        } else {
-            lhs.trailing_zeros() != Some(ku)
-        }
-    }
-}
+pub use dyadic::Dyadic;
 
 /// Exact rational scaling, common-denominator reduction, and integer dot-product helpers.
 pub struct Rational;
@@ -200,15 +38,19 @@ impl Rational {
             .collect()
     }
 
-    /// Computes exact `(numerator / denominator) * 2^exponent`.
-    pub fn scaled(numerator: i64, denominator: i64, exponent: i32) -> BigRational {
+    /// Computes exact `(numerator / denominator) * 2^exponent`, returning `None` when
+    /// `denominator == 0`.
+    pub fn scaled(numerator: i64, denominator: i64, exponent: i32) -> Option<BigRational> {
+        if denominator == 0 {
+            return None;
+        }
         let base = BigRational::new(BigInt::from(numerator), BigInt::from(denominator));
-        let power = BigRational::from_integer(BigInt::from(2).pow(exponent.unsigned_abs()));
+        let power = BigRational::from_integer(BigInt::one() << exponent.unsigned_abs());
 
         if exponent >= 0 {
-            base * power
+            Some(base * power)
         } else {
-            base / power
+            Some(base / power)
         }
     }
 
@@ -221,18 +63,7 @@ impl Rational {
 
     /// Computes non-negative `lcm(a, b)` (`0` if either input is zero).
     pub fn lcm(a: &BigInt, b: &BigInt) -> BigInt {
-        if a.is_zero() || b.is_zero() {
-            return BigInt::zero();
-        }
-        if a.is_one() {
-            return b.clone();
-        }
-        if b.is_one() {
-            return a.clone();
-        }
-        let g = Rational::gcd(a.clone(), b.clone());
-
-        (a / &g) * b
+        integer::lcm_bigint(a, b)
     }
 
     /// Computes the least common multiple of the denominators of all nonzero entries in `values`.
@@ -245,6 +76,33 @@ impl Rational {
         denoms
             .into_iter()
             .fold(BigInt::one(), |acc, den| Rational::lcm(&acc, den))
+    }
+
+    /// Computes the least common multiple of the denominators of all nonzero entries in `values`,
+    /// returning `None` promptly if `abort` is signaled.
+    pub fn common_denom_abort<'a>(
+        values: impl Iterator<Item = &'a BigRational>,
+        abort: Option<&AtomicBool>,
+    ) -> Option<BigInt> {
+        let mut denoms: BTreeSet<&BigInt> = BTreeSet::new();
+        for (idx, value) in values.enumerate() {
+            if idx & 0xFF == 0 && abort.is_some_and(|flag| flag.load(AtomicOrdering::Relaxed)) {
+                return None;
+            }
+            if !value.is_zero() && !value.denom().is_one() {
+                denoms.insert(value.denom());
+            }
+        }
+
+        let mut acc = BigInt::one();
+        for den in denoms {
+            if abort.is_some_and(|flag| flag.load(AtomicOrdering::Relaxed)) {
+                return None;
+            }
+            acc = Rational::lcm(&acc, den);
+        }
+
+        Some(acc)
     }
 
     /// Scales `value` by a multiple `common_den` of its denominator into an exact [`BigInt`].
@@ -796,7 +654,7 @@ mod tests {
         let factor = 1_000_000_u64;
         for shift in [0_u32, 10, 53, 80] {
             for exp in [-25_i32, -10, 0, 10] {
-                let tol = rational::Rational::scaled(10, 10_000_000, exp);
+                let tol = rational::Rational::scaled(10, 10_000_000, exp).unwrap();
                 let k = i64::from(shift) + i64::from(exp);
                 let mut candidates = vec![BigInt::from(0), BigInt::from(1), BigInt::from(2)];
                 if k >= 0 {
@@ -887,6 +745,61 @@ mod tests {
         let mut all_zero = vec![0_u64, 0];
         rational::strip_trailing_zeros_limbs(&mut all_zero);
         assert!(all_zero.is_empty());
+    }
+
+    #[test]
+    fn lcm_and_scaled_handle_negative_and_zero_inputs() {
+        assert_eq!(
+            rational::Rational::lcm(&BigInt::from(-3), &BigInt::from(5)),
+            BigInt::from(15)
+        );
+        assert_eq!(
+            rational::Rational::lcm(&BigInt::from(1), &BigInt::from(-5)),
+            BigInt::from(5)
+        );
+        assert_eq!(
+            rational::Rational::lcm(&BigInt::from(-5), &BigInt::from(1)),
+            BigInt::from(5)
+        );
+        assert_eq!(
+            rational::Rational::lcm(&BigInt::from(-4), &BigInt::from(-6)),
+            BigInt::from(12)
+        );
+        assert_eq!(
+            rational::Rational::lcm(&BigInt::from(0), &BigInt::from(5)),
+            BigInt::from(0)
+        );
+        assert_eq!(
+            rational::Rational::lcm(&BigInt::from(-5), &BigInt::from(0)),
+            BigInt::from(0)
+        );
+        assert_eq!(
+            rational::Rational::lcm(&BigInt::from(0), &BigInt::from(0)),
+            BigInt::from(0)
+        );
+
+        assert_eq!(rational::Rational::scaled(3, 0, 2), None);
+        assert_eq!(
+            rational::Rational::scaled(3, 4, 3),
+            Some(BigRational::from_integer(BigInt::from(6)))
+        );
+        assert_eq!(
+            rational::Rational::scaled(3, 4, -2),
+            Some(BigRational::new(BigInt::from(3), BigInt::from(16)))
+        );
+
+        let dyad = rational::Dyadic::from_float(0.25).unwrap();
+        assert_eq!(dyad.scaled_to(2), Some(BigInt::from(1)));
+        assert_eq!(dyad.scaled_to(4), Some(BigInt::from(4)));
+        assert_eq!(dyad.scaled_to(1), None);
+        assert_eq!(
+            rational::Dyadic {
+                mantissa: 0,
+                exponent: -10
+            }
+            .scaled_to(0),
+            Some(BigInt::from(0))
+        );
     }
 
     proptest! {

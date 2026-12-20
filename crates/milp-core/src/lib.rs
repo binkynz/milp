@@ -13,6 +13,8 @@
 //!   [`clock::ClockView`]s, and epoch-barrier [`clock::GlobalClock`] aggregation).
 //! - [`exec`]: bounded caller-owned thread pools (`exec::ThreadPool`), `EpochExecutor`, and
 //!   solve-partitioned deterministic epoch execution.
+//! - [`util`]: shared checked division, clamped float conversions, FNV-1a hashing, and timeout
+//!   forwarding.
 //!
 //! # Feature-Gated Modules (`bigint`)
 //!
@@ -48,6 +50,7 @@ pub mod exec;
 pub mod index;
 pub mod invariant;
 pub mod row_origin;
+pub mod util;
 
 #[cfg(feature = "bigint")]
 #[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]

@@ -59,8 +59,8 @@ pub(super) struct ObjectiveScalingEntry {
 pub(super) struct MatrixScalingState {
     pub(super) rows: Vec<RowScalingEntry>,
     pub(super) objs: Vec<ObjectiveScalingEntry>,
-    pub(super) col_rows: Vec<Vec<usize>>,
-    pub(super) col_objs: Vec<Vec<usize>>,
+    pub(super) col_rows: Vec<Vec<(usize, usize)>>,
+    pub(super) col_objs: Vec<Vec<(usize, usize)>>,
 }
 
 pub(super) fn check_abort(abort: Option<&AtomicBool>) -> Result<(), scale::ScaleError> {
@@ -72,11 +72,7 @@ pub(super) fn check_abort(abort: Option<&AtomicBool>) -> Result<(), scale::Scale
 }
 
 pub(super) fn lcm_big(a: &BigInt, b: &BigInt) -> BigInt {
-    if a.is_zero() || b.is_zero() {
-        return BigInt::zero();
-    }
-    let g = integer::gcd_bigint(a, b);
-    (a / &g).abs() * b.abs()
+    integer::lcm_bigint(a, b)
 }
 
 pub(super) fn big_within_i64(value: &BigInt, limit: i64) -> Option<i64> {
@@ -174,7 +170,13 @@ pub(super) fn build_integer_matrix(
                 continue;
             }
             let Some(col_entry) = cols.entries.get(*c) else {
-                continue;
+                return Err(scale::ScaleError::InvalidModel(
+                    raw::RawError::ColumnOutOfRange {
+                        context: row.name.clone(),
+                        column: *c,
+                        num_columns: num_cols,
+                    },
+                ));
             };
             let rat = number::Rational::from_decimal(dec).into_big_rational() / &col_entry.scale;
             if !rat.denom().is_one() {
@@ -206,10 +208,18 @@ pub(super) fn build_integer_matrix(
         for (c, rat) in rat_terms {
             let val = (rat * &lcm_rat).to_integer();
             if !val.is_zero() {
+                let term_pos = int_terms.len();
                 int_terms.push((c, val));
-                if let Some(list) = col_rows.get_mut(c) {
-                    list.push(r_idx);
-                }
+                let Some(list) = col_rows.get_mut(c) else {
+                    return Err(scale::ScaleError::InvalidModel(
+                        raw::RawError::ColumnOutOfRange {
+                            context: row.name.clone(),
+                            column: c,
+                            num_columns: num_cols,
+                        },
+                    ));
+                };
+                list.push((r_idx, term_pos));
             }
         }
 
@@ -251,7 +261,13 @@ pub(super) fn build_integer_matrix(
                 continue;
             }
             let Some(col_entry) = cols.entries.get(*c) else {
-                continue;
+                return Err(scale::ScaleError::InvalidModel(
+                    raw::RawError::ColumnOutOfRange {
+                        context: obj.name.clone(),
+                        column: *c,
+                        num_columns: num_cols,
+                    },
+                ));
             };
             let mut rat =
                 number::Rational::from_decimal(dec).into_big_rational() / &col_entry.scale;
@@ -274,10 +290,18 @@ pub(super) fn build_integer_matrix(
         for (c, rat) in rat_terms {
             let val = (rat * &lcm_rat).to_integer();
             if !val.is_zero() {
+                let term_pos = int_terms.len();
                 int_terms.push((c, val));
-                if let Some(list) = col_objs.get_mut(c) {
-                    list.push(o_idx);
-                }
+                let Some(list) = col_objs.get_mut(c) else {
+                    return Err(scale::ScaleError::InvalidModel(
+                        raw::RawError::ColumnOutOfRange {
+                            context: obj.name.clone(),
+                            column: c,
+                            num_columns: num_cols,
+                        },
+                    ));
+                };
+                list.push((o_idx, term_pos));
             }
         }
 
@@ -297,12 +321,19 @@ pub(super) fn build_integer_matrix(
     })
 }
 
-pub(super) fn reduce_rows_and_objectives(matrix: &mut MatrixScalingState, policy: GcdPolicy) {
+pub(super) fn reduce_rows_and_objectives(
+    matrix: &mut MatrixScalingState,
+    policy: GcdPolicy,
+    abort: Option<&AtomicBool>,
+) -> Result<(), scale::ScaleError> {
     let coeff_big = BigInt::from(domain::COEFFICIENT_LIMIT);
     let one = BigInt::one();
     let reduce_all = policy == GcdPolicy::Always;
 
-    for row in &mut matrix.rows {
+    for (r_idx, row) in matrix.rows.iter_mut().enumerate() {
+        if r_idx & 0x7F == 0 {
+            check_abort(abort)?;
+        }
         let mut g = BigInt::zero();
         let mut max_abs = BigInt::zero();
         for (_, v) in row.terms.iter() {
@@ -344,7 +375,10 @@ pub(super) fn reduce_rows_and_objectives(matrix: &mut MatrixScalingState, policy
         }
     }
 
-    for obj in &mut matrix.objs {
+    for (o_idx, obj) in matrix.objs.iter_mut().enumerate() {
+        if o_idx & 0x7F == 0 {
+            check_abort(abort)?;
+        }
         let mut g = BigInt::zero();
         let mut max_abs = BigInt::zero();
         for (_, v) in obj.terms.iter() {
@@ -367,93 +401,96 @@ pub(super) fn reduce_rows_and_objectives(matrix: &mut MatrixScalingState, policy
         }
         obj.div *= &g;
     }
+
+    Ok(())
 }
 
 pub(super) fn snap_raw_model(
     model: &raw::RawModel,
     digits: scale::SnapDigits,
+    abort: Option<&AtomicBool>,
 ) -> Result<raw::RawModel, scale::ScaleError> {
-    let columns = model
-        .columns
-        .iter()
-        .map(|col| {
-            let lo = col
-                .bounds
-                .lower()
-                .map(|v| snap_own(v, digits))
-                .transpose()?;
-            let hi = col
-                .bounds
-                .upper()
-                .map(|v| snap_own(v, digits))
-                .transpose()?;
-            Ok(raw::RawColumn::new(
-                col.name.clone(),
-                col.kind,
-                raw::RawBounds::new(lo, hi),
-            ))
-        })
-        .collect::<Result<Vec<_>, scale::ScaleError>>()?;
+    let mut columns = Vec::with_capacity(model.columns.len());
+    for (idx, col) in model.columns.iter().enumerate() {
+        if idx & 0xFF == 0 {
+            check_abort(abort)?;
+        }
+        let lo = col
+            .bounds
+            .lower()
+            .map(|v| snap_own(v, digits))
+            .transpose()?;
+        let hi = col
+            .bounds
+            .upper()
+            .map(|v| snap_own(v, digits))
+            .transpose()?;
+        columns.push(raw::RawColumn::new(
+            col.name.clone(),
+            col.kind,
+            raw::RawBounds::new(lo, hi),
+        ));
+    }
 
-    let rows = model
-        .rows
-        .iter()
-        .map(|row| {
-            let max_order = row.terms.iter().filter_map(|(_, v)| decimal_order(v)).max();
-            let quantum = max_order.map(|order| {
-                order
-                    .saturating_sub(i64::from(digits.get()))
-                    .saturating_add(1)
-            });
-            let terms = row
-                .terms
-                .iter()
-                .map(|(c, v)| Ok((*c, snap_with_quantum(v, quantum, digits)?)))
-                .collect::<Result<Vec<_>, scale::ScaleError>>()?
-                .into_iter()
-                .filter(|(_, v)| !v.is_zero())
-                .collect();
-            let lo = row
-                .lower
-                .as_ref()
-                .map(|v| snap_with_quantum(v, quantum, digits))
-                .transpose()?;
-            let hi = row
-                .upper
-                .as_ref()
-                .map(|v| snap_with_quantum(v, quantum, digits))
-                .transpose()?;
-            Ok(raw::RawRow::new(row.name.clone(), terms, lo, hi)?)
-        })
-        .collect::<Result<Vec<_>, scale::ScaleError>>()?;
+    let mut rows = Vec::with_capacity(model.rows.len());
+    for (idx, row) in model.rows.iter().enumerate() {
+        if idx & 0x7F == 0 {
+            check_abort(abort)?;
+        }
+        let max_order = row.terms.iter().filter_map(|(_, v)| decimal_order(v)).max();
+        let quantum = max_order.map(|order| {
+            order
+                .saturating_sub(i64::from(digits.get()))
+                .saturating_add(1)
+        });
+        let terms = row
+            .terms
+            .iter()
+            .map(|(c, v)| Ok((*c, snap_with_quantum(v, quantum, digits)?)))
+            .collect::<Result<Vec<_>, scale::ScaleError>>()?
+            .into_iter()
+            .filter(|(_, v)| !v.is_zero())
+            .collect();
+        let lo = row
+            .lower
+            .as_ref()
+            .map(|v| snap_with_quantum(v, quantum, digits))
+            .transpose()?;
+        let hi = row
+            .upper
+            .as_ref()
+            .map(|v| snap_with_quantum(v, quantum, digits))
+            .transpose()?;
+        rows.push(raw::RawRow::new(row.name.clone(), terms, lo, hi)?);
+    }
 
-    let objectives = model
-        .objectives
-        .iter()
-        .map(|obj| {
-            let max_order = obj.terms.iter().filter_map(|(_, v)| decimal_order(v)).max();
-            let quantum = max_order.map(|order| {
-                order
-                    .saturating_sub(i64::from(digits.get()))
-                    .saturating_add(1)
-            });
-            let terms = obj
-                .terms
-                .iter()
-                .map(|(c, v)| Ok((*c, snap_with_quantum(v, quantum, digits)?)))
-                .collect::<Result<Vec<_>, scale::ScaleError>>()?
-                .into_iter()
-                .filter(|(_, v)| !v.is_zero())
-                .collect();
-            let constant = snap_own(&obj.constant, digits)?;
-            Ok(raw::RawObjective::new(
-                obj.name.clone(),
-                obj.sense,
-                terms,
-                constant,
-            ))
-        })
-        .collect::<Result<Vec<_>, scale::ScaleError>>()?;
+    let mut objectives = Vec::with_capacity(model.objectives.len());
+    for (idx, obj) in model.objectives.iter().enumerate() {
+        if idx & 0x7F == 0 {
+            check_abort(abort)?;
+        }
+        let max_order = obj.terms.iter().filter_map(|(_, v)| decimal_order(v)).max();
+        let quantum = max_order.map(|order| {
+            order
+                .saturating_sub(i64::from(digits.get()))
+                .saturating_add(1)
+        });
+        let terms = obj
+            .terms
+            .iter()
+            .map(|(c, v)| Ok((*c, snap_with_quantum(v, quantum, digits)?)))
+            .collect::<Result<Vec<_>, scale::ScaleError>>()?
+            .into_iter()
+            .filter(|(_, v)| !v.is_zero())
+            .collect();
+        let constant = snap_own(&obj.constant, digits)?;
+        objectives.push(raw::RawObjective::new(
+            obj.name.clone(),
+            obj.sense,
+            terms,
+            constant,
+        ));
+    }
 
     Ok(raw::RawModel::new(
         model.name.clone(),

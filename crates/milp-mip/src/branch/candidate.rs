@@ -392,7 +392,7 @@ fn compute_reduced_objective(
     for &(col, coeff) in obj.terms() {
         let q = red_rationals.get(col.slot())?;
         let prod = q.clone() * number::Rational::from(i128::from(coeff));
-        sum = sum + prod;
+        sum += prod;
     }
 
     Some(sum)

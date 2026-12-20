@@ -88,12 +88,16 @@ pub(super) fn run_coupled_column_scaling(
     // Pass 1: column GCD reduction on continuous columns exceeding COEFFICIENT_LIMIT.
     let mut col_gcds = vec![BigInt::zero(); num_cols];
     let mut col_max = vec![BigInt::zero(); num_cols];
-    for terms in matrix
+    for (idx, terms) in matrix
         .rows
         .iter()
         .map(|row| &row.terms)
         .chain(matrix.objs.iter().map(|obj| &obj.terms))
+        .enumerate()
     {
+        if idx & 0x7F == 0 {
+            exact::check_abort(abort)?;
+        }
         for (c, val) in terms {
             let abs_v = val.abs();
             if let Some(g) = col_gcds.get_mut(*c) {
@@ -109,6 +113,9 @@ pub(super) fn run_coupled_column_scaling(
 
     let mut col_divs = vec![BigInt::one(); num_cols];
     for (c, (g, max_abs)) in col_gcds.iter().zip(&col_max).enumerate() {
+        if c & 0xFF == 0 {
+            exact::check_abort(abort)?;
+        }
         let is_cont = cols
             .entries
             .get(c)
@@ -146,12 +153,16 @@ pub(super) fn run_coupled_column_scaling(
             apply_col_scale(cols, c, &div);
         }
     }
-    for terms in matrix
+    for (idx, terms) in matrix
         .rows
         .iter_mut()
         .map(|row| &mut row.terms)
         .chain(matrix.objs.iter_mut().map(|obj| &mut obj.terms))
+        .enumerate()
     {
+        if idx & 0x7F == 0 {
+            exact::check_abort(abort)?;
+        }
         for (c, val) in terms {
             if let Some(d) = col_divs.get(*c)
                 && *d > BigInt::one()
@@ -162,7 +173,7 @@ pub(super) fn run_coupled_column_scaling(
     }
 
     // Pass 2: exact row and objective GCD reduction.
-    exact::reduce_rows_and_objectives(matrix, exact::GcdPolicy::Always);
+    exact::reduce_rows_and_objectives(matrix, exact::GcdPolicy::Always, abort)?;
 
     // Pass 3: coupled (row-multiply, col-divide) relaxation over [10, 2, 5].
     for _ in 0..32 {
@@ -191,9 +202,11 @@ pub(super) fn run_coupled_column_scaling(
 
         let mut progress = false;
         for c in offending_cols {
+            exact::check_abort(abort)?;
             for base in [10_u32, 2, 5] {
                 let d = BigInt::from(base);
                 loop {
+                    exact::check_abort(abort)?;
                     let max_abs_c = max_col_entry(matrix, c);
                     if max_abs_c <= coeff_big {
                         break;
@@ -215,7 +228,7 @@ pub(super) fn run_coupled_column_scaling(
         if !progress {
             break;
         }
-        exact::reduce_rows_and_objectives(matrix, exact::GcdPolicy::Always);
+        exact::reduce_rows_and_objectives(matrix, exact::GcdPolicy::Always, abort)?;
     }
 
     Ok(())
@@ -254,13 +267,12 @@ fn max_col_entry(matrix: &exact::MatrixScalingState, c: usize) -> BigInt {
         .get(c)
         .into_iter()
         .flatten()
-        .filter_map(|&r| {
+        .filter_map(|&(r, term_pos)| {
             matrix
                 .rows
                 .get(r)?
                 .terms
-                .iter()
-                .find(|(col, _)| *col == c)
+                .get(term_pos)
                 .map(|(_, v)| v.abs())
         });
     let obj_max = matrix
@@ -268,13 +280,12 @@ fn max_col_entry(matrix: &exact::MatrixScalingState, c: usize) -> BigInt {
         .get(c)
         .into_iter()
         .flatten()
-        .filter_map(|&o| {
+        .filter_map(|&(o, term_pos)| {
             matrix
                 .objs
                 .get(o)?
                 .terms
-                .iter()
-                .find(|(col, _)| *col == c)
+                .get(term_pos)
                 .map(|(_, v)| v.abs())
         });
 
@@ -294,9 +305,9 @@ fn plan_coupled_step(
     bound_big: &BigInt,
 ) -> Option<CoupledPlan> {
     let mut row_plan = Vec::new();
-    for &r in matrix.col_rows.get(c)? {
+    for &(r, term_pos) in matrix.col_rows.get(c)? {
         let row = matrix.rows.get(r)?;
-        let Some((_, v_c)) = row.terms.iter().find(|(col, _)| *col == c) else {
+        let Some((_, v_c)) = row.terms.get(term_pos) else {
             continue;
         };
         let g = integer::gcd_bigint(d, &v_c.abs());
@@ -329,9 +340,9 @@ fn plan_coupled_step(
     }
 
     let mut obj_plan = Vec::new();
-    for &o in matrix.col_objs.get(c)? {
+    for &(o, term_pos) in matrix.col_objs.get(c)? {
         let obj = matrix.objs.get(o)?;
-        let Some((_, v_c)) = obj.terms.iter().find(|(col, _)| *col == c) else {
+        let Some((_, v_c)) = obj.terms.get(term_pos) else {
             continue;
         };
         let g = integer::gcd_bigint(d, &v_c.abs());
@@ -390,18 +401,18 @@ fn apply_coupled_step(
         }
     }
     if let Some(rows_of_c) = matrix.col_rows.get(c) {
-        for &r in rows_of_c {
+        for &(r, term_pos) in rows_of_c {
             if let Some(row) = matrix.rows.get_mut(r)
-                && let Some((_, v)) = row.terms.iter_mut().find(|(col, _)| *col == c)
+                && let Some((_, v)) = row.terms.get_mut(term_pos)
             {
                 *v /= d;
             }
         }
     }
     if let Some(objs_of_c) = matrix.col_objs.get(c) {
-        for &o in objs_of_c {
+        for &(o, term_pos) in objs_of_c {
             if let Some(obj) = matrix.objs.get_mut(o)
-                && let Some((_, v)) = obj.terms.iter_mut().find(|(col, _)| *col == c)
+                && let Some((_, v)) = obj.terms.get_mut(term_pos)
             {
                 *v /= d;
             }

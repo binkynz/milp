@@ -328,7 +328,7 @@ fn holds_satisfied_exact(
         let mut val = number::Rational::from(lvl.offset());
         for &(col, coeff) in obj.terms() {
             if let Some(x) = point.get(col.slot()) {
-                val = val + number::Rational::from(coeff) * x;
+                val += number::Rational::from(coeff) * x;
             }
         }
         if val > *lim {
@@ -352,7 +352,7 @@ fn compute_rank(
         let mut val = number::Rational::from(lvl.offset());
         for &(col, coeff) in obj.terms() {
             if let Some(x) = point.get(col.slot()) {
-                val = val + number::Rational::from(coeff) * x;
+                val += number::Rational::from(coeff) * x;
             }
         }
         lvl_vals.push(holds::rational_to_core_value(&val));

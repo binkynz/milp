@@ -7,6 +7,8 @@
 //! column degree-bucket lists, dense-scatter elimination, CSC `L` and CSR `U` storage, and
 //! 64-entry deferred folding supporting both `B` and `B^T` solves from one factor.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 pub(super) const PRIME_BITS: u32 = 61;
 pub(super) const MASK61: u128 = (1_u128 << PRIME_BITS) - 1;
 pub(super) const PRIME: u64 = (1_u64 << PRIME_BITS) - 1;
@@ -208,8 +210,12 @@ impl Factor {
     pub(super) fn build<P: PrimeSpec>(
         unknowns: usize,
         mut rows: Vec<Vec<(u32, u64)>>,
+        abort: Option<&AtomicBool>,
     ) -> Option<Factor> {
-        if unknowns == 0 || rows.len() != unknowns {
+        if abort.is_some_and(|flag| flag.load(Ordering::Relaxed))
+            || unknowns == 0
+            || rows.len() != unknowns
+        {
             return None;
         }
 
@@ -265,6 +271,9 @@ impl Factor {
         let mut candidates: Vec<(usize, u32)> = Vec::with_capacity(MARKOWITZ_SEARCH);
 
         for _ in 0..unknowns {
+            if abort.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                return None;
+            }
             let view = MarkowitzView {
                 rows: &rows,
                 row_active: &row_active,
@@ -321,6 +330,9 @@ impl Factor {
             let l_start = l_entries.len();
 
             for &other_r in &affected {
+                if abort.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                    return None;
+                }
                 let other_idx = other_r as usize;
                 let other_row = rows.get_mut(other_idx)?;
                 let old_deg = other_row.len();

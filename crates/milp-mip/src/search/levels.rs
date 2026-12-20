@@ -1501,7 +1501,7 @@ fn project_holds_to_slices(
         let mut owner_indices = Vec::new();
         for (s_idx, (slice, inc)) in kept_slices.iter().zip(child_incs.iter()).enumerate() {
             let val = inc.rank_objectives.get(h_slot)?.clone();
-            sum_slice = sum_slice + &val;
+            sum_slice += &val;
             slice_vals.push(val);
             let sl_lvl = slice.problem.objectives().level(h_lvl)?;
             let sl_obj = slice.problem.objectives().objective(sl_lvl.objective())?;
@@ -1532,7 +1532,7 @@ fn project_holds_to_slices(
                 let mut non_owner_sum = folded_rat;
                 for (s_idx, val) in slice_vals.iter().enumerate() {
                     if s_idx != owner_idx {
-                        non_owner_sum = non_owner_sum + val;
+                        non_owner_sum += val;
                     }
                 }
                 for (s_idx, (dst, val)) in per_slice.iter_mut().zip(slice_vals).enumerate() {
@@ -1557,7 +1557,7 @@ fn project_holds_to_slices(
                     let mut sum_ubs = folded_rat;
                     for slice in kept_slices {
                         let ub = compute_level_box_upper_bound(&slice.problem, h_lvl)?;
-                        sum_ubs = sum_ubs + &ub;
+                        sum_ubs += &ub;
                         box_ubs.push(ub);
                     }
                     if &sum_ubs > h_lim {
@@ -2011,7 +2011,7 @@ fn combine_with_fixed_offset(
     }
     let mut sum = number::Rational::from(fixed_offset);
     for v in vals.iter().flatten() {
-        sum = sum + v;
+        sum += v;
     }
 
     Some(sum)

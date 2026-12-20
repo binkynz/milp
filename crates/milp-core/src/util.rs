@@ -1,0 +1,232 @@
+//! Shared low-level numeric, hashing, and timeout-forwarding primitives.
+
+use std::io;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use crate::clock;
+
+#[cfg(test)]
+mod tests;
+
+const FNV1A_64_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV1A_64_PRIME: u64 = 0x0000_0100_0000_01b3;
+const WATCHDOG_POLL_INTERVAL: Duration = Duration::from_millis(10);
+const U64_UPPER_EXCLUSIVE: f64 = (1_u128 << 64) as f64;
+const I64_UPPER_EXCLUSIVE: f64 = (1_u128 << 63) as f64;
+const I64_LOWER_INCLUSIVE: f64 = i64::MIN as f64;
+
+/// Computes exact mathematical `floor(a / b)`, returning `None` when `b == 0` or on `i128`
+/// overflow (`i128::MIN / -1`).
+pub const fn floor_div_i128(a: i128, b: i128) -> Option<i128> {
+    if b == 0 {
+        return None;
+    }
+    let Some(q) = a.checked_div(b) else {
+        return None;
+    };
+    let Some(r) = a.checked_rem(b) else {
+        return None;
+    };
+    if r != 0 && ((r < 0) != (b < 0)) {
+        q.checked_sub(1)
+    } else {
+        Some(q)
+    }
+}
+
+/// Computes exact mathematical `ceil(a / b)`, returning `None` when `b == 0` or on `i128`
+/// overflow (`i128::MIN / -1`).
+pub const fn ceil_div_i128(a: i128, b: i128) -> Option<i128> {
+    if b == 0 {
+        return None;
+    }
+    let Some(q) = a.checked_div(b) else {
+        return None;
+    };
+    let Some(r) = a.checked_rem(b) else {
+        return None;
+    };
+    if r != 0 && ((r > 0) == (b > 0)) {
+        q.checked_add(1)
+    } else {
+        Some(q)
+    }
+}
+
+/// Converts `v` to `u64`, mapping `NaN` and negative values to `0` and saturating values at or
+/// above `2^64` (including `+inf`) to `u64::MAX`.
+pub const fn f64_to_u64_clamped(v: f64) -> u64 {
+    if v.is_nan() || v <= 0.0 {
+        0
+    } else if v >= U64_UPPER_EXCLUSIVE {
+        u64::MAX
+    } else {
+        v as u64
+    }
+}
+
+/// Converts `v` to `i64`, mapping `NaN` to `0` and saturating out-of-range finite or infinite
+/// values to `i64::MIN` / `i64::MAX`.
+pub const fn f64_to_i64_clamped(v: f64) -> i64 {
+    if v.is_nan() {
+        0
+    } else if v >= I64_UPPER_EXCLUSIVE {
+        i64::MAX
+    } else if v <= I64_LOWER_INCLUSIVE {
+        i64::MIN
+    } else {
+        v as i64
+    }
+}
+
+/// Computes the 64-bit FNV-1a hash of `bytes`.
+pub const fn fnv1a_64(bytes: &[u8]) -> u64 {
+    fnv1a_64_update(FNV1A_64_OFFSET_BASIS, bytes)
+}
+
+/// Updates an in-progress 64-bit FNV-1a hash `state` with `bytes`.
+pub const fn fnv1a_64_update(mut state: u64, mut bytes: &[u8]) -> u64 {
+    while let Some((&byte, rest)) = bytes.split_first() {
+        state ^= byte as u64;
+        state = state.wrapping_mul(FNV1A_64_PRIME);
+        bytes = rest;
+    }
+
+    state
+}
+
+struct WatchdogWorker {
+    state: Arc<(Mutex<bool>, Condvar)>,
+    handle: JoinHandle<()>,
+}
+
+/// Cooperative cancellation forwarder combining an optional wall-clock timeout with zero or more
+/// external [`clock::CancelToken`]s.
+///
+/// When `time_limit` is `None` and at most one external token is provided, no OS thread is
+/// spawned. Otherwise a named background thread waits on a [`Condvar`] and joins cleanly on drop.
+pub struct TimeoutWatchdog {
+    token: clock::CancelToken,
+    worker: Option<WatchdogWorker>,
+}
+
+impl TimeoutWatchdog {
+    /// Starts a watchdog forwarding `time_limit` and all `external` tokens into
+    /// [`TimeoutWatchdog::token`].
+    ///
+    /// Propagates [`io::Error`] if OS thread creation fails.
+    pub fn spawn(
+        time_limit: Option<Duration>,
+        external: &[clock::CancelToken],
+    ) -> io::Result<TimeoutWatchdog> {
+        if time_limit.is_none() {
+            let token = match external.first() {
+                Some(first) if external.len() == 1 => first.clone(),
+                None => clock::CancelToken::new(),
+                Some(_) => {
+                    return TimeoutWatchdog::spawn_thread(None, external.to_vec());
+                }
+            };
+            return Ok(TimeoutWatchdog {
+                token,
+                worker: None,
+            });
+        }
+
+        if time_limit == Some(Duration::ZERO)
+            || external.iter().any(clock::CancelToken::is_cancelled)
+        {
+            let token = clock::CancelToken::new();
+            token.cancel();
+            return Ok(TimeoutWatchdog {
+                token,
+                worker: None,
+            });
+        }
+
+        TimeoutWatchdog::spawn_thread(time_limit, external.to_vec())
+    }
+
+    /// Returns the combined [`clock::CancelToken`] observed by downstream operations.
+    pub fn token(&self) -> &clock::CancelToken {
+        &self.token
+    }
+
+    /// Returns `true` if a background OS thread is backing this watchdog.
+    pub fn has_thread(&self) -> bool {
+        self.worker.is_some()
+    }
+
+    fn spawn_thread(
+        time_limit: Option<Duration>,
+        external: Vec<clock::CancelToken>,
+    ) -> io::Result<TimeoutWatchdog> {
+        let token = clock::CancelToken::new();
+        let target = token.clone();
+        let state = Arc::new((Mutex::new(false), Condvar::new()));
+        let worker_state = Arc::clone(&state);
+        let deadline = time_limit.and_then(|limit| Instant::now().checked_add(limit));
+
+        let handle = thread::Builder::new()
+            .name(String::from("milp-watchdog"))
+            .spawn(move || {
+                let (lock, cvar) = &*worker_state;
+                let mut stopped = match lock.lock() {
+                    Ok(guard) => guard,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                while !*stopped {
+                    if external.iter().any(clock::CancelToken::is_cancelled) {
+                        target.cancel();
+                        break;
+                    }
+                    let wait = match deadline {
+                        Some(end) => {
+                            let now = Instant::now();
+                            if now >= end {
+                                target.cancel();
+                                break;
+                            }
+                            let remaining = end.saturating_duration_since(now);
+                            if external.is_empty() {
+                                remaining
+                            } else {
+                                remaining.min(WATCHDOG_POLL_INTERVAL)
+                            }
+                        }
+                        None => WATCHDOG_POLL_INTERVAL,
+                    };
+                    let (next, _) = match cvar.wait_timeout(stopped, wait) {
+                        Ok(result) => result,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    stopped = next;
+                }
+            })?;
+
+        Ok(TimeoutWatchdog {
+            token,
+            worker: Some(WatchdogWorker { state, handle }),
+        })
+    }
+}
+
+impl Drop for TimeoutWatchdog {
+    fn drop(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            let (lock, cvar) = &*worker.state;
+            let mut stopped = match lock.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            *stopped = true;
+            cvar.notify_all();
+            drop(stopped);
+            if worker.handle.join().is_err() {
+                tracing::error!("timeout watchdog thread panicked");
+            }
+        }
+    }
+}

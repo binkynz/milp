@@ -22,7 +22,7 @@ use num_bigint::{BigInt, Sign};
 use num_rational::BigRational;
 use num_traits::{One as _, Signed as _, ToPrimitive as _, Zero as _};
 
-use crate::{decimal, rational, value};
+use crate::{decimal, integer, rational, value};
 
 #[derive(Clone, Debug)]
 pub(super) enum Repr {
@@ -400,8 +400,8 @@ impl Rational {
                 let b_abs = b.unsigned_abs();
                 let c_abs = c.unsigned_abs();
                 let d_abs = d.unsigned_abs();
-                let g_ac = ops::gcd_u128(a_abs, c_abs);
-                let g_bd = ops::gcd_u128(b_abs, d_abs);
+                let g_ac = integer::gcd_u128(a_abs, c_abs);
+                let g_bd = integer::gcd_u128(b_abs, d_abs);
                 if let (Some(num), Some(den)) = (
                     (a_abs / g_ac).checked_mul(d_abs / g_bd),
                     (b_abs / g_bd).checked_mul(c_abs / g_ac),
@@ -429,7 +429,7 @@ impl Rational {
         if numer == 0 {
             return Rational::zero();
         }
-        let g = ops::gcd_u128(numer, denom);
+        let g = integer::gcd_u128(numer, denom);
 
         Rational::from_u128_parts_reduced(numer / g, denom / g, negative)
     }
@@ -460,7 +460,7 @@ impl Rational {
     }
 
     pub(super) fn add_small(a: i128, b: i128, c: i128, d: i128) -> Option<Self> {
-        let g = ops::gcd_u128(b.unsigned_abs(), d.unsigned_abs());
+        let g = integer::gcd_u128(b.unsigned_abs(), d.unsigned_abs());
         let g_i128 = i128::try_from(g).ok()?;
         let b1 = b / g_i128;
         let d1 = d / g_i128;
@@ -471,7 +471,7 @@ impl Rational {
             return Some(Rational::zero());
         }
         let den = b1.checked_mul(d)?;
-        let g2 = ops::gcd_u128(num.unsigned_abs(), g);
+        let g2 = integer::gcd_u128(num.unsigned_abs(), g);
         let g2_i128 = i128::try_from(g2).ok()?;
 
         Some(Rational {
@@ -488,8 +488,8 @@ impl Rational {
         let b_abs = b.unsigned_abs();
         let c_abs = c.unsigned_abs();
         let d_abs = d.unsigned_abs();
-        let g1 = ops::gcd_u128(a_abs, d_abs);
-        let g2 = ops::gcd_u128(c_abs, b_abs);
+        let g1 = integer::gcd_u128(a_abs, d_abs);
+        let g2 = integer::gcd_u128(c_abs, b_abs);
         let num = (a_abs / g1).checked_mul(c_abs / g2)?;
         let den = (b_abs / g2).checked_mul(d_abs / g1)?;
 

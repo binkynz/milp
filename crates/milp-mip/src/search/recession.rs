@@ -461,7 +461,7 @@ fn outside_recession_at(
     for &(col, coeff) in ind.terms() {
         let v = pt.get(col.slot())?;
         if coeff != 0 {
-            act = act + (number::Rational::from(i128::from(coeff)) * v);
+            act += number::Rational::from(i128::from(coeff)) * v;
         }
     }
     let (lo, hi) = ind.range().bounds();

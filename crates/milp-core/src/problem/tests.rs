@@ -435,6 +435,10 @@ fn metadata_keys_families_and_steering_bounds_validate_cleanly() {
     let labelled = metadata::Labelled::new(prob, vec!["x", "y", "z"], vec!["lin", "ind"]).unwrap();
     assert_eq!(labelled.column(y), Some(&"y"));
     assert_eq!(labelled.constraint(constraint::Id::new(1)), Some(&"ind"));
+    let (unwrapped, col_labels, con_labels) = labelled.into_parts();
+    assert_eq!(unwrapped.columns().len(), 3);
+    assert_eq!(col_labels, vec!["x", "y", "z"]);
+    assert_eq!(con_labels, vec!["lin", "ind"]);
 }
 
 #[test]

@@ -12,7 +12,7 @@ use std::fmt;
 #[cfg(feature = "bigint")]
 use num_bigint::BigInt;
 #[cfg(feature = "bigint")]
-use num_traits::{One as _, Signed as _, Zero as _};
+use num_traits::{One as _, Zero as _};
 
 use crate::wide;
 
@@ -35,13 +35,13 @@ pub fn mul_mod_mersenne(a: u64, b: u64) -> u64 {
 
 /// Computes `gcd(a, b)` for `u32` via the binary GCD algorithm.
 #[inline]
-pub fn gcd_u32(a: u32, b: u32) -> u32 {
-    gcd_u64(u64::from(a), u64::from(b)) as u32
+pub const fn gcd_u32(a: u32, b: u32) -> u32 {
+    gcd_u64(a as u64, b as u64) as u32
 }
 
 /// Computes `gcd(a, b)` via the binary GCD algorithm.
 #[inline]
-pub fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+pub const fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
     if a == 0 {
         return b;
     }
@@ -53,7 +53,9 @@ pub fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
     loop {
         b >>= b.trailing_zeros();
         if a > b {
-            std::mem::swap(&mut a, &mut b);
+            let tmp = a;
+            a = b;
+            b = tmp;
         }
         b -= a;
         if b == 0 {
@@ -64,7 +66,7 @@ pub fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
 
 /// Computes `gcd(a, b)` for `u128` via the binary GCD algorithm.
 #[inline]
-pub fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
+pub const fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
     if a == 0 {
         return b;
     }
@@ -76,7 +78,9 @@ pub fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
     loop {
         b >>= b.trailing_zeros();
         if a > b {
-            std::mem::swap(&mut a, &mut b);
+            let tmp = a;
+            a = b;
+            b = tmp;
         }
         b -= a;
         if b == 0 {
@@ -87,13 +91,13 @@ pub fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
 
 /// Computes `gcd(|a|, |b|)` as a non-negative `u64` (avoiding overflow on `i64::MIN`).
 #[inline]
-pub fn gcd_i64(a: i64, b: i64) -> u64 {
+pub const fn gcd_i64(a: i64, b: i64) -> u64 {
     gcd_u64(a.unsigned_abs(), b.unsigned_abs())
 }
 
 /// Computes `gcd(|a|, |b|)` as a non-negative `u128` (avoiding overflow on `i128::MIN`).
 #[inline]
-pub fn gcd_i128(a: i128, b: i128) -> u128 {
+pub const fn gcd_i128(a: i128, b: i128) -> u128 {
     gcd_u128(a.unsigned_abs(), b.unsigned_abs())
 }
 
@@ -116,11 +120,19 @@ pub fn lcm_bigint(a: &BigInt, b: &BigInt) -> BigInt {
     if a.is_zero() || b.is_zero() {
         return BigInt::zero();
     }
-    let g = gcd_bigint(a, b);
+    let a_mag = a.magnitude();
+    let b_mag = b.magnitude();
+    if a_mag.is_one() {
+        return BigInt::from_biguint(num_bigint::Sign::Plus, b_mag.clone());
+    }
+    if b_mag.is_one() {
+        return BigInt::from_biguint(num_bigint::Sign::Plus, a_mag.clone());
+    }
+    let g = crate::rational::gcd_biguint_ref(a_mag, b_mag);
     if g.is_zero() {
-        BigInt::one()
+        BigInt::zero()
     } else {
-        (a.abs() / g) * b.abs()
+        BigInt::from_biguint(num_bigint::Sign::Plus, (a_mag / &g) * b_mag)
     }
 }
 

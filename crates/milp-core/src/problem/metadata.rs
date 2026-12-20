@@ -475,6 +475,11 @@ impl<C, R> Labelled<C, R> {
         &self.problem
     }
 
+    /// Consumes this labelled problem, returning `(problem, columns, constraints)`.
+    pub fn into_parts(self) -> (problem::Problem, Vec<C>, Vec<R>) {
+        (self.problem, self.columns, self.constraints)
+    }
+
     /// Looks up the label for column `id`.
     pub fn column(&self, id: column::Id) -> Option<&C> {
         self.columns.get(id.slot())

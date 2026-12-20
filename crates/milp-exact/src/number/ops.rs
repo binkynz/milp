@@ -4,14 +4,14 @@
 use std::cmp::Ordering;
 use std::fmt;
 use std::hash::{Hash, Hasher};
-use std::ops::{Add, Mul, Neg, Sub};
+use std::ops::{Add, AddAssign, Mul, Neg, Sub, SubAssign};
 use std::str::FromStr;
 
 use num_bigint::{BigInt, BigUint, Sign};
 use num_rational::BigRational;
 use num_traits::{Signed as _, ToPrimitive as _, Zero as _};
 
-use crate::{decimal, number, wide};
+use crate::{decimal, integer, number, wide};
 
 impl Default for number::Rational {
     fn default() -> Self {
@@ -266,6 +266,38 @@ forward_binary_op!(Add, add);
 forward_binary_op!(Sub, sub);
 forward_binary_op!(Mul, mul);
 
+impl AddAssign<number::Rational> for number::Rational {
+    #[inline]
+    fn add_assign(&mut self, rhs: number::Rational) {
+        let lhs = std::mem::take(self);
+        *self = lhs + rhs;
+    }
+}
+
+impl AddAssign<&number::Rational> for number::Rational {
+    #[inline]
+    fn add_assign(&mut self, rhs: &number::Rational) {
+        let lhs = std::mem::take(self);
+        *self = lhs + rhs;
+    }
+}
+
+impl SubAssign<number::Rational> for number::Rational {
+    #[inline]
+    fn sub_assign(&mut self, rhs: number::Rational) {
+        let lhs = std::mem::take(self);
+        *self = lhs - rhs;
+    }
+}
+
+impl SubAssign<&number::Rational> for number::Rational {
+    #[inline]
+    fn sub_assign(&mut self, rhs: &number::Rational) {
+        let lhs = std::mem::take(self);
+        *self = lhs - rhs;
+    }
+}
+
 impl From<i32> for number::Rational {
     #[inline]
     fn from(value: i32) -> Self {
@@ -405,12 +437,12 @@ pub(super) fn scale_big_ratio(
     let g1 = if den_mag == 1 {
         1
     } else {
-        gcd_u128(biguint_rem_u128(p_abs, den_mag), den_mag)
+        integer::gcd_u128(biguint_rem_u128(p_abs, den_mag), den_mag)
     };
     let g2 = if num_mag == 1 {
         1
     } else {
-        gcd_u128(biguint_rem_u128(q_abs, num_mag), num_mag)
+        integer::gcd_u128(biguint_rem_u128(q_abs, num_mag), num_mag)
     };
 
     let p_scale = num_mag / g2;
@@ -439,16 +471,6 @@ pub(super) fn scale_big_ratio(
     let denom = BigInt::from_biguint(Sign::Plus, den_abs);
 
     number::Rational::from_big(BigRational::new_raw(numer, denom))
-}
-
-pub(super) fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
-    while b != 0 {
-        let r = a % b;
-        a = b;
-        b = r;
-    }
-
-    a
 }
 
 pub(super) fn signed_u128_to_i128(value: u128, negative: bool) -> Option<i128> {

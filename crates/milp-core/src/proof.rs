@@ -673,7 +673,7 @@ fn dot_with_rationals(
         }
         let val = values.get(col.slot()).ok_or(Refusal::Unknown(col))?;
         let scaled = number::Rational::from(i128::from(coeff)) * val;
-        total = total + scaled;
+        total += scaled;
     }
 
     Ok(total)
