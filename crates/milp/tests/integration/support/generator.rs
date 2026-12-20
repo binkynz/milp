@@ -18,12 +18,13 @@ use milp::mps;
 use milp::{check, exec, lp, model, options, outcome};
 use milp_core::problem::{column as core_column, objective as core_objective};
 use milp_core::{clock, domain, space};
+use milp_cuts::cuts::{gomory, pool, round, scheduler, separate, settings};
 #[cfg(any(feature = "mps", feature = "vipr"))]
 use milp_format::mps as format_mps;
-use milp_mip::cuts::{gomory, pool, round, scheduler, separate, settings};
-use milp_mip::kernel::{model as kernel_model, structure};
-use milp_mip::lp_bridge::session as mip_lp_session;
-use milp_mip::{policy, presolve};
+use milp_model::kernel::{model as kernel_model, structure};
+use milp_model::lp_bridge::session as mip_lp_session;
+use milp_model::policy;
+use milp_presolve::presolve;
 
 use super::oracle;
 
@@ -809,8 +810,8 @@ pub fn verify_cut_spec(spec: &FuzzMilp) -> Result<(), FuzzFailure> {
     cut_pol.enabled = policy::Switch::On;
     cut_pol.strategy = policy::CutStrategy::Aggressive;
     let st = structure::Structure::extract_from_model(&km, &mut clk);
-    let col_sides = milp_mip::cuts::exact::read_col_bound_sides(&problem);
-    let row_sides = milp_mip::cuts::exact::read_row_bound_sides(&problem);
+    let col_sides = milp_cuts::cuts::exact::read_col_bound_sides(&problem);
+    let row_sides = milp_cuts::cuts::exact::read_row_bound_sides(&problem);
     let lvl = core_objective::LevelId::new(0);
     let val = structure::global_validity();
     let mut cut_pool = pool::CutPool::with_capacity(128);
@@ -1135,8 +1136,7 @@ pub fn verify_presolve_replay_spec(spec: &FuzzMilp) -> Result<(), FuzzFailure> {
                 }
             }
         }
-        presolve::record::Outcome::Unchanged { .. } | presolve::record::Outcome::Stopped(_) | _ => {
-        }
+        presolve::record::Outcome::Unchanged { .. } | presolve::record::Outcome::Stopped(_) => {}
     }
 
     Ok(())

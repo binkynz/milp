@@ -18,7 +18,9 @@ milp = { path = "../crates/milp", features = ["mps", "vipr", "num-rational-inter
 milp-core = { path = "../crates/milp-core", features = ["bigint"] }
 milp-exact = { path = "../crates/milp-exact", features = ["bigint"] }
 milp-format = { path = "../crates/milp-format" }
-milp-mip = { path = "../crates/milp-mip" }
+milp-cuts = { path = "../crates/milp-cuts" }
+milp-model = { path = "../crates/milp-model" }
+milp-presolve = { path = "../crates/milp-presolve" }
 milp-simplex = { path = "../crates/milp-simplex" }
 milp-testkit = { path = "../crates/milp-testkit" }
 num-bigint = "0.4"

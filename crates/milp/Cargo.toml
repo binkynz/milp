@@ -22,18 +22,20 @@ workspace = true
 [features]
 default = []
 # Export and verify independently checkable VIPR 1.0 proof files and multi-level proof directories.
-vipr = ["dep:sha2", "dep:milp-format", "milp-format/vipr", "milp-mip/vipr"]
+vipr = ["dep:sha2", "dep:milp-format", "dep:milp-cert", "milp-format/vipr", "milp-search/vipr"]
 # Parse and solve MPS files (plain or .gz) with exact rational scaling back to original units.
-mps = ["dep:milp-format"]
+mps = ["dep:milp-format", "milp-format/mps"]
 # Expose lossless `From` conversions between exact values and `num_rational::BigRational`.
 num-rational-interop = []
 
 [dependencies]
+milp-cert = { workspace = true, optional = true }
 milp-core = { workspace = true, features = ["bigint"] }
 milp-exact = { workspace = true, features = ["bigint"] }
 milp-format = { workspace = true, optional = true }
 milp-lp.workspace = true
-milp-mip.workspace = true
+milp-model.workspace = true
+milp-search.workspace = true
 milp-simplex.workspace = true
 num-bigint.workspace = true
 num-rational.workspace = true
@@ -42,6 +44,8 @@ sha2 = { workspace = true, optional = true }
 thiserror.workspace = true
 
 [dev-dependencies]
+milp-cuts.workspace = true
+milp-presolve.workspace = true
 milp-testkit = { path = "../milp-testkit" }
 
 [[example]]

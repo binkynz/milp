@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/milp-exact", "crates/milp-core", "crates/milp-simplex", "crates/milp-lp", "crates/milp-format", "crates/milp-mip", "crates/milp-testkit", "crates/milp", "crates/milp-cli", "bench"]
+members = ["crates/milp-exact", "crates/milp-core", "crates/milp-simplex", "crates/milp-lp", "crates/milp-format", "crates/milp-model", "crates/milp-presolve", "crates/milp-cuts", "crates/milp-sym", "crates/milp-heur", "crates/milp-cert", "crates/milp-search", "crates/milp-testkit", "crates/milp", "crates/milp-cli", "bench"]
 exclude = ["fuzz"]
 resolver = "3"
 
@@ -13,12 +13,18 @@ homepage = "https://github.com/binkynz/milp"
 
 [workspace.dependencies]
 milp = { version = "=0.1.0-dev", path = "crates/milp" }
+milp-cert = { version = "=0.1.0-dev", path = "crates/milp-cert" }
 milp-core = { version = "=0.1.0-dev", path = "crates/milp-core" }
+milp-cuts = { version = "=0.1.0-dev", path = "crates/milp-cuts" }
 milp-exact = { version = "=0.1.0-dev", path = "crates/milp-exact", default-features = false }
-milp-format = { version = "=0.1.0-dev", path = "crates/milp-format" }
+milp-format = { version = "=0.1.0-dev", path = "crates/milp-format", default-features = false }
+milp-heur = { version = "=0.1.0-dev", path = "crates/milp-heur" }
 milp-lp = { version = "=0.1.0-dev", path = "crates/milp-lp" }
-milp-mip = { version = "=0.1.0-dev", path = "crates/milp-mip" }
+milp-model = { version = "=0.1.0-dev", path = "crates/milp-model" }
+milp-presolve = { version = "=0.1.0-dev", path = "crates/milp-presolve" }
+milp-search = { version = "=0.1.0-dev", path = "crates/milp-search" }
 milp-simplex = { version = "=0.1.0-dev", path = "crates/milp-simplex" }
+milp-sym = { version = "=0.1.0-dev", path = "crates/milp-sym" }
 milp-testkit = { path = "crates/milp-testkit" }
 
 arbitrary = { version = "1.4", features = ["derive"] }

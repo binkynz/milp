@@ -1,0 +1,30 @@
+[package]
+name = "milp-cert"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Exact proof DAG stitching, leaf dual/Farkas derivation, and VIPR 1.0 certificate emission for milp"
+readme = "../../README.md"
+keywords = ["milp", "mip", "vipr", "verification", "exact-arithmetic"]
+categories = ["algorithms", "mathematics", "science"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[dependencies]
+milp-core = { workspace = true, features = ["bigint"] }
+milp-exact = { workspace = true, features = ["bigint"] }
+milp-format = { workspace = true, features = ["vipr"] }
+milp-lp.workspace = true
+milp-model.workspace = true
+num-bigint.workspace = true
+num-rational.workspace = true
+num-traits.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

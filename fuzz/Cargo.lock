@@ -297,16 +297,33 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 name = "milp"
 version = "0.1.0-dev"
 dependencies = [
+ "milp-cert",
  "milp-core",
  "milp-exact",
  "milp-format",
  "milp-lp",
- "milp-mip",
+ "milp-model",
+ "milp-search",
  "milp-simplex",
  "num-bigint",
  "num-rational",
  "num-traits",
  "sha2",
+ "thiserror",
+]
+
+[[package]]
+name = "milp-cert"
+version = "0.1.0-dev"
+dependencies = [
+ "milp-core",
+ "milp-exact",
+ "milp-format",
+ "milp-lp",
+ "milp-model",
+ "num-bigint",
+ "num-rational",
+ "num-traits",
  "thiserror",
 ]
 
@@ -320,6 +337,15 @@ dependencies = [
  "num-traits",
  "thiserror",
  "tracing",
+]
+
+[[package]]
+name = "milp-cuts"
+version = "0.1.0-dev"
+dependencies = [
+ "milp-core",
+ "milp-exact",
+ "milp-model",
 ]
 
 [[package]]
@@ -353,11 +379,27 @@ dependencies = [
  "libfuzzer-sys",
  "milp",
  "milp-core",
+ "milp-cuts",
  "milp-exact",
  "milp-format",
- "milp-mip",
+ "milp-model",
+ "milp-presolve",
  "milp-simplex",
  "milp-testkit",
+ "num-bigint",
+ "num-rational",
+ "num-traits",
+ "thiserror",
+]
+
+[[package]]
+name = "milp-heur"
+version = "0.1.0-dev"
+dependencies = [
+ "milp-core",
+ "milp-exact",
+ "milp-model",
+ "milp-simplex",
  "num-bigint",
  "num-rational",
  "num-traits",
@@ -378,14 +420,47 @@ dependencies = [
 ]
 
 [[package]]
-name = "milp-mip"
+name = "milp-model"
 version = "0.1.0-dev"
 dependencies = [
  "milp-core",
  "milp-exact",
- "milp-format",
  "milp-lp",
  "milp-simplex",
+ "num-bigint",
+ "num-rational",
+ "num-traits",
+ "thiserror",
+]
+
+[[package]]
+name = "milp-presolve"
+version = "0.1.0-dev"
+dependencies = [
+ "milp-core",
+ "milp-exact",
+ "milp-model",
+ "num-bigint",
+ "num-rational",
+ "num-traits",
+ "thiserror",
+]
+
+[[package]]
+name = "milp-search"
+version = "0.1.0-dev"
+dependencies = [
+ "milp-cert",
+ "milp-core",
+ "milp-cuts",
+ "milp-exact",
+ "milp-format",
+ "milp-heur",
+ "milp-lp",
+ "milp-model",
+ "milp-presolve",
+ "milp-simplex",
+ "milp-sym",
  "num-bigint",
  "num-rational",
  "num-traits",
@@ -398,6 +473,15 @@ version = "0.1.0-dev"
 dependencies = [
  "milp-core",
  "milp-exact",
+ "thiserror",
+]
+
+[[package]]
+name = "milp-sym"
+version = "0.1.0-dev"
+dependencies = [
+ "milp-core",
+ "milp-model",
  "thiserror",
 ]
 

@@ -1,0 +1,32 @@
+[package]
+name = "milp-presolve"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Exact, deterministic MIP presolve reductions and lossless postsolve replay for milp"
+readme = "../../README.md"
+keywords = ["milp", "mip", "presolve", "optimization", "exact-arithmetic"]
+categories = ["algorithms", "mathematics", "science"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[features]
+default = []
+serde = ["milp-model/serde"]
+
+[dependencies]
+milp-core = { workspace = true, features = ["bigint"] }
+milp-exact = { workspace = true, features = ["bigint"] }
+milp-model.workspace = true
+num-bigint.workspace = true
+num-rational.workspace = true
+num-traits.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

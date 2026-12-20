@@ -1,7 +1,7 @@
 use std::num::{NonZeroU32, NonZeroU64};
 
 use milp_core::clock;
-use milp_mip::policy as mip_policy;
+use milp_model::policy as mip_policy;
 use milp_simplex::policy as simplex_policy;
 
 use crate::{exact, exec, model, options};

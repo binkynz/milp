@@ -1,0 +1,53 @@
+[package]
+name = "milp-search"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Deterministic branch-and-bound, branching rules, node selection, and lexicographic search orchestration for milp"
+readme = "../../README.md"
+keywords = ["milp", "mip", "branch-and-cut", "optimization", "exact-arithmetic"]
+categories = ["algorithms", "mathematics", "science"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[features]
+default = []
+serde = [
+    "milp-model/serde",
+    "milp-presolve/serde",
+    "milp-cuts/serde",
+    "milp-sym/serde",
+    "milp-heur/serde",
+]
+vipr = ["dep:milp-cert", "dep:milp-format"]
+
+[dependencies]
+milp-cert = { workspace = true, optional = true }
+milp-core = { workspace = true, features = ["bigint"] }
+milp-cuts.workspace = true
+milp-exact = { workspace = true, features = ["bigint"] }
+milp-format = { workspace = true, features = ["vipr"], optional = true }
+milp-heur.workspace = true
+milp-lp.workspace = true
+milp-model.workspace = true
+milp-presolve.workspace = true
+milp-simplex.workspace = true
+milp-sym.workspace = true
+num-bigint.workspace = true
+num-rational.workspace = true
+num-traits.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+milp-cert.workspace = true
+milp-format = { workspace = true, features = ["vipr"] }
+milp-testkit.workspace = true
+proptest.workspace = true
+
+[lints]
+workspace = true

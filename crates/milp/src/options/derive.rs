@@ -3,7 +3,7 @@
 #![deny(dead_code)]
 
 use milp_core::{clock, problem};
-use milp_mip::policy as mip_policy;
+use milp_model::policy as mip_policy;
 use milp_simplex::policy as simplex_policy;
 
 use crate::exec;

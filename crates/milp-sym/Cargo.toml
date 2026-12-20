@@ -1,0 +1,28 @@
+[package]
+name = "milp-sym"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Exact symmetry detection, orbitope packing, and orbital propagation for milp"
+readme = "../../README.md"
+keywords = ["milp", "mip", "symmetry", "optimization", "exact-arithmetic"]
+categories = ["algorithms", "mathematics", "science"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[features]
+default = []
+serde = ["milp-model/serde"]
+
+[dependencies]
+milp-core = { workspace = true, features = ["bigint"] }
+milp-model.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

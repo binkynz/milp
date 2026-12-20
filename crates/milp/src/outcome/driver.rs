@@ -6,8 +6,8 @@ use std::time::Instant;
 
 use milp_core::{clock, util};
 use milp_exact::number;
-use milp_mip::search as mip_search;
-use milp_mip::search::SolveDriver as _;
+use milp_search::search as mip_search;
+use milp_search::search::SolveDriver as _;
 
 use crate::outcome::{lazy as lazy_adapter, pure_lp, translate};
 use crate::{exec, model, options, outcome};
@@ -105,10 +105,10 @@ fn dispatch(
 
 struct SolveInput<'a> {
     built: &'a model::BuiltModel,
-    mip_policy: &'a milp_mip::policy::MipPolicy,
+    mip_policy: &'a milp_model::policy::MipPolicy,
     level_policies: Vec<(
         milp_core::problem::objective::LevelId,
-        milp_mip::policy::MipPolicy,
+        milp_model::policy::MipPolicy,
     )>,
     execution: &'a exec::Execution,
     warm_starts: &'a [outcome::WarmStart],

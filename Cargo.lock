@@ -413,11 +413,15 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 name = "milp"
 version = "0.1.0-dev"
 dependencies = [
+ "milp-cert",
  "milp-core",
+ "milp-cuts",
  "milp-exact",
  "milp-format",
  "milp-lp",
- "milp-mip",
+ "milp-model",
+ "milp-presolve",
+ "milp-search",
  "milp-simplex",
  "milp-testkit",
  "num-bigint",
@@ -442,6 +446,21 @@ dependencies = [
  "num-traits",
  "serde",
  "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "milp-cert"
+version = "0.1.0-dev"
+dependencies = [
+ "milp-core",
+ "milp-exact",
+ "milp-format",
+ "milp-lp",
+ "milp-model",
+ "num-bigint",
+ "num-rational",
+ "num-traits",
  "thiserror",
 ]
 
@@ -473,6 +492,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "milp-cuts"
+version = "0.1.0-dev"
+dependencies = [
+ "milp-core",
+ "milp-exact",
+ "milp-model",
+]
+
+[[package]]
 name = "milp-exact"
 version = "0.1.0-dev"
 dependencies = [
@@ -500,6 +528,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "milp-heur"
+version = "0.1.0-dev"
+dependencies = [
+ "milp-core",
+ "milp-exact",
+ "milp-model",
+ "milp-simplex",
+ "num-bigint",
+ "num-rational",
+ "num-traits",
+ "thiserror",
+]
+
+[[package]]
 name = "milp-lp"
 version = "0.1.0-dev"
 dependencies = [
@@ -515,24 +557,54 @@ dependencies = [
 ]
 
 [[package]]
-name = "milp-mip"
+name = "milp-model"
 version = "0.1.0-dev"
 dependencies = [
  "milp-core",
  "milp-exact",
- "milp-format",
  "milp-lp",
  "milp-simplex",
+ "num-bigint",
+ "num-rational",
+ "num-traits",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "milp-presolve"
+version = "0.1.0-dev"
+dependencies = [
+ "milp-core",
+ "milp-exact",
+ "milp-model",
+ "num-bigint",
+ "num-rational",
+ "num-traits",
+ "thiserror",
+]
+
+[[package]]
+name = "milp-search"
+version = "0.1.0-dev"
+dependencies = [
+ "milp-cert",
+ "milp-core",
+ "milp-cuts",
+ "milp-exact",
+ "milp-format",
+ "milp-heur",
+ "milp-lp",
+ "milp-model",
+ "milp-presolve",
+ "milp-simplex",
+ "milp-sym",
  "milp-testkit",
  "num-bigint",
  "num-rational",
  "num-traits",
  "proptest",
- "rand 0.8.8",
- "rand_chacha",
- "serde",
- "serde_json",
- "sha2",
  "thiserror",
 ]
 
@@ -548,6 +620,15 @@ dependencies = [
  "rand_chacha",
  "thiserror",
  "trybuild",
+]
+
+[[package]]
+name = "milp-sym"
+version = "0.1.0-dev"
+dependencies = [
+ "milp-core",
+ "milp-model",
+ "thiserror",
 ]
 
 [[package]]

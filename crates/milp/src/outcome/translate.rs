@@ -1,11 +1,12 @@
-//! Translation of `milp-mip` search outcomes, progress events, rays, and VIPR proofs into
+//! Translation of `milp-search` outcomes, progress events, rays, and VIPR proofs into
 //! strongly typed [`crate::outcome`] types.
 
+#[cfg(feature = "vipr")]
+use milp_cert::cert as mip_cert;
 use milp_core::{clock, problem, proof, scale};
 use milp_exact::number;
-#[cfg(feature = "vipr")]
-use milp_mip::cert as mip_cert;
-use milp_mip::{kernel::metrics as mip_metrics, search as mip_search};
+use milp_model::kernel::metrics as mip_metrics;
+use milp_search::search as mip_search;
 
 use crate::{certificate, exact, model, outcome};
 
@@ -521,7 +522,7 @@ fn build_certificate(
                 None
             };
             let status = match raw.witnesses.vipr_status {
-                mip_cert::ViprStatus::Certified => {
+                mip_search::ViprStatus::Certified => {
                     if let (Some(bytes), Some(proof)) = (&level_bytes, emitted) {
                         if !proof.proven {
                             Err(certificate::UncertifiedReason::NotProven)
@@ -534,11 +535,11 @@ fn build_certificate(
                         Err(certificate::UncertifiedReason::NotProven)
                     }
                 }
-                mip_cert::ViprStatus::BudgetCapped => {
+                mip_search::ViprStatus::BudgetCapped => {
                     Err(certificate::UncertifiedReason::BudgetCapped)
                 }
-                mip_cert::ViprStatus::NotProven => Err(certificate::UncertifiedReason::NotProven),
-                mip_cert::ViprStatus::NotRequested => {
+                mip_search::ViprStatus::NotProven => Err(certificate::UncertifiedReason::NotProven),
+                mip_search::ViprStatus::NotRequested => {
                     Err(certificate::UncertifiedReason::NotRequested)
                 }
                 _ => Err(certificate::UncertifiedReason::Internal),
