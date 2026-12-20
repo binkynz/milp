@@ -1294,30 +1294,30 @@ fn run_deferred_root_pass(
         .runtime
         .clock
         .push_bounded_frame_sub_ticks(unclipped, stop_cap);
-    let req = suite::SuiteStageRequest {
-        stage: heur::ExecutionStage::Root,
-        model: &view.ctx.problems.kernel_model,
-        active_slot: view.ctx.objective.active_slot,
-        relaxation: relaxed.as_ref(),
-        structure: Some(&view.ctx.problems.structure),
-        regime: epoch::incumbent_only_regime(
-            view.incumbent_bound.as_ref(),
-            &view.metrics,
-            &view.heur_scheduler,
-        ),
-        metrics: &view.metrics,
-        stage_budget_sub_ticks: Some(budget_sub_ticks),
-        cancel,
-        selected_rules: Some(DEFERRED_ROOT_RULES),
-        sub_presolver: Some(&crate::search::sub_presolve::PresolveAdapter),
-    };
     slot.heur_suite.set_dual_bound(dual_bound_f64);
     let live_lp = match node_ctx.live_lp {
         LiveLpAccess::ReuseWorkerLp => Some(&mut slot.state.relaxation.lp),
         LiveLpAccess::Detached => None,
     };
     let cands = slot.heur_suite.run_rules_with_live_lp(
-        req,
+        suite::SuiteStageRequest {
+            stage: heur::ExecutionStage::Root,
+            model: &view.ctx.problems.kernel_model,
+            active_slot: view.ctx.objective.active_slot,
+            relaxation: relaxed.as_ref(),
+            structure: Some(&view.ctx.problems.structure),
+            regime: epoch::incumbent_only_regime(
+                view.incumbent_bound.as_ref(),
+                &view.metrics,
+                &view.heur_scheduler,
+            ),
+            metrics: &view.metrics,
+            stage_budget_sub_ticks: Some(budget_sub_ticks),
+            cancel,
+            selected_rules: Some(DEFERRED_ROOT_RULES),
+            sub_presolver: Some(&crate::search::sub_presolve::PresolveAdapter),
+            sub_solver: Some(&crate::search::sub_solve::SUB_SOLVER),
+        },
         dive::DiveHints::new()
             .with_root_point(view.root_primals.as_deref().map(Vec::as_slice))
             .with_pseudocosts(Some(slot.state.policies.branch_selector.table())),
@@ -1550,26 +1550,26 @@ fn run_tree_heur_pass(
         .clock
         .push_bounded_frame_sub_ticks(unclipped, node_ctx.stop_sub_ticks);
     let selected_slice = std::slice::from_ref(&heur_rule);
-    let req = suite::SuiteStageRequest {
-        stage: heur::ExecutionStage::Tree,
-        model: &view.ctx.problems.kernel_model,
-        active_slot: view.ctx.objective.active_slot,
-        relaxation: relaxed.as_ref(),
-        structure: Some(&view.ctx.problems.structure),
-        regime: reg,
-        metrics: &view.metrics,
-        stage_budget_sub_ticks: Some(budget_sub_ticks),
-        cancel,
-        selected_rules: Some(selected_slice),
-        sub_presolver: Some(&crate::search::sub_presolve::PresolveAdapter),
-    };
     slot.heur_suite.set_dual_bound(dual_bound_f64);
     let live_lp = match node_ctx.live_lp {
         LiveLpAccess::ReuseWorkerLp => Some(&mut slot.state.relaxation.lp),
         LiveLpAccess::Detached => None,
     };
     let cands = slot.heur_suite.run_rules_with_live_lp(
-        req,
+        suite::SuiteStageRequest {
+            stage: heur::ExecutionStage::Tree,
+            model: &view.ctx.problems.kernel_model,
+            active_slot: view.ctx.objective.active_slot,
+            relaxation: relaxed.as_ref(),
+            structure: Some(&view.ctx.problems.structure),
+            regime: reg,
+            metrics: &view.metrics,
+            stage_budget_sub_ticks: Some(budget_sub_ticks),
+            cancel,
+            selected_rules: Some(selected_slice),
+            sub_presolver: Some(&crate::search::sub_presolve::PresolveAdapter),
+            sub_solver: Some(&crate::search::sub_solve::SUB_SOLVER),
+        },
         dive::DiveHints::new()
             .with_root_point(view.root_primals.as_deref().map(Vec::as_slice))
             .with_pseudocosts(Some(slot.state.policies.branch_selector.table())),

@@ -29,6 +29,7 @@ use crate::heur::{
 pub(crate) struct RunControl<'a> {
     pub(crate) cancel: Option<&'a clock::CancelToken>,
     pub(crate) sub_presolver: Option<&'a dyn sub_presolve::SubPresolver>,
+    pub(crate) sub_solver: Option<&'a dyn submip::SubSolveRunner>,
 }
 
 pub(crate) struct SharedLpArtifacts<'a> {
@@ -251,7 +252,7 @@ impl RuleAdapter {
         cancel: Option<&clock::CancelToken>,
         clock: &mut clock::DetClock,
     ) -> Result<heur::HeurOutcome, heur::HeurError> {
-        self.run_with_basis(
+        self.run_with_basis_outcome(
             st,
             pool,
             input,
@@ -277,9 +278,11 @@ impl RuleAdapter {
             RunControl {
                 cancel,
                 sub_presolver: None,
+                sub_solver: None,
             },
             clock,
         )
+        .map(|res| res.outcome)
     }
 
     fn run_with_basis_outcome(
@@ -292,7 +295,6 @@ impl RuleAdapter {
         clock: &mut clock::DetClock,
     ) -> Result<heur::HeurExecResult, heur::HeurError> {
         let cancel = ctrl.cancel;
-        let sub_presolver = ctrl.sub_presolver;
         let mut frame = clock.push_frame(input.budget.as_cap());
         if frame.is_expired() || clock::CancelToken::any_cancelled(cancel) {
             let _ = frame.finish();
@@ -330,7 +332,8 @@ impl RuleAdapter {
             lp_policy: &self.lp_policy,
             active_slot: artifacts.active_slot,
             incumbent_state: artifacts.incumbent_state,
-            sub_presolver,
+            sub_presolver: ctrl.sub_presolver,
+            sub_solver: ctrl.sub_solver,
         };
         let mut skeletons: Vec<verify::PendingSkeleton> = Vec::new();
         let mut lock_fixing_partial: Option<LockFixingPartialFixing> = None;
@@ -753,7 +756,8 @@ impl RuleAdapter {
                             active_slot: artifacts.active_slot,
                             ..polish::PolishConfig::default()
                         },
-                        sub_presolver,
+                        sub_presolver: ctrl.sub_presolver,
+                        sub_solver: ctrl.sub_solver,
                     },
                     cancel,
                     frame.clock_mut(),
@@ -774,19 +778,6 @@ impl RuleAdapter {
             lock_fixing_partial,
             submip_reach,
         })
-    }
-
-    fn run_with_basis(
-        &self,
-        st: &structure::Structure,
-        pool: &pool::CandidatePool,
-        input: heur::HeurRunInput<'_>,
-        artifacts: SharedLpArtifacts<'_>,
-        ctrl: RunControl<'_>,
-        clock: &mut clock::DetClock,
-    ) -> Result<heur::HeurOutcome, heur::HeurError> {
-        let res = self.run_with_basis_outcome(st, pool, input, artifacts, ctrl, clock)?;
-        Ok(res.outcome)
     }
 }
 

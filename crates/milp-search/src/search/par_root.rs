@@ -1689,9 +1689,10 @@ fn run_single_thread_steering_heuristics(
             break;
         }
         let t_h = det_clock.spent_sub_ticks();
-        let comp_headroom = comp_rem.min(steering_rem.saturating_sub(base_cap));
-        let mut h_frame = det_clock
-            .push_bounded_frame_sub_ticks(base_cap.saturating_add(comp_headroom).max(1), rem_opt);
+        let frame_cap = base_cap
+            .saturating_add(comp_rem.min(steering_rem.saturating_sub(base_cap)))
+            .max(1);
+        let mut h_frame = det_clock.push_bounded_frame_sub_ticks(frame_cap, rem_opt);
         let req = suite::SuiteStageRequest {
             stage: heur::ExecutionStage::Root,
             model: km,
@@ -1704,6 +1705,7 @@ fn run_single_thread_steering_heuristics(
             selected_rules: Some(rules),
             active_slot: ctx.objective.active_slot,
             sub_presolver: Some(&crate::search::sub_presolve::PresolveAdapter),
+            sub_solver: Some(&crate::search::sub_solve::SUB_SOLVER),
         };
         let cands = suite_driver.run_stage(req, h_frame.clock_mut())?;
         let _ = h_frame.finish();
@@ -1716,12 +1718,11 @@ fn run_single_thread_steering_heuristics(
         }
         let sw = suite_driver.last_stage_work();
         steering_rem = steering_rem.saturating_sub(spent_h);
-        let comp_used = sw.heur_lp_sub_ticks.max(spent_h.saturating_sub(base_cap));
-        comp_rem = comp_rem.saturating_sub(comp_used);
+        comp_rem =
+            comp_rem.saturating_sub(sw.heur_lp_sub_ticks.max(spent_h.saturating_sub(base_cap)));
         delta.add_phase_sub_ticks(metrics::Phase::RootHeuristics, spent_h);
         delta.heur_lp_sub_ticks = delta.heur_lp_sub_ticks.saturating_add(sw.heur_lp_sub_ticks);
-        let h_clk = det_clock.take_delta();
-        global_clock.merge_deltas([h_clk]);
+        global_clock.merge_deltas([det_clock.take_delta()]);
         for cand in cands {
             let cand_rem = search::remaining_work_sub_ticks(mip_policy, global_clock);
             if cand_rem == Some(0) || clock::CancelToken::any_cancelled(cancel) {
@@ -1748,17 +1749,17 @@ fn run_single_thread_steering_heuristics(
                 )
             });
             let e_clk = det_clock.take_delta();
-            let e_sub = e_clk.sub_ticks();
-            if e_sub > 0 {
-                delta.add_phase_sub_ticks(metrics::Phase::RootHeuristics, e_sub);
+            if e_clk.sub_ticks() > 0 {
+                delta.add_phase_sub_ticks(metrics::Phase::RootHeuristics, e_clk.sub_ticks());
                 global_clock.merge_deltas([e_clk]);
             }
-            let eval_budget_ok = matches!(
+            if matches!(
                 search::check_budget(mip_policy, global_clock, cancel),
-                clock::CheckOutcome::Continue
-            );
+                clock::CheckOutcome::Stop(_)
+            ) {
+                break;
+            }
             if let Some(rec) = evaluated
-                && eval_budget_ok
                 && best_incumbent
                     .as_ref()
                     .is_none_or(|old| rec.point.objective < old.point.objective)
@@ -1770,9 +1771,6 @@ fn run_single_thread_steering_heuristics(
                     global_clock.cumulative_sub_ticks(),
                 );
                 search::adopt_incumbent(&mut best_incumbent, rec);
-            }
-            if !eval_budget_ok {
-                break;
             }
         }
         if matches!(

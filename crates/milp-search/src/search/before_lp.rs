@@ -812,18 +812,14 @@ fn run_pre_lp_job(req: JobRequest<'_>) -> Result<JobOutput, search::SearchError>
         .jobs()
         .get(req.job_index..=req.job_index)
         .unwrap_or(&[]);
-    // The job clock is labelled by the canonical job index rather than the executing thread:
-    // rules seed their random streams from the clock's worker id, so a job draws the same
-    // stream whether it runs on the main thread or on any concurrent worker.
-    let job_worker = clock::WorkerId::new(u16::try_from(req.job_index).unwrap_or(u16::MAX));
-    let mut clk = clock::DetClock::new(job_worker, mip_policy.execution.family_weights());
+    let worker = clock::WorkerId::new(u16::try_from(req.job_index).unwrap_or(u16::MAX));
+    let mut clk = clock::DetClock::new(worker, mip_policy.execution.family_weights());
     let t0 = clk.spent_sub_ticks();
     let mut suite_driver = Box::new(suite::HeurSuite::new(mip_policy.heur, mip_policy.lp_bridge));
     suite_driver.set_ablation_overrides(req.ablation.clone());
     suite_driver.set_shared_model(Some(Arc::clone(req.km)));
     suite_driver.set_pre_lp_seed(req.seed.map(<[i64]>::to_vec));
     let m_snap = metrics::Metrics::new();
-
     let mut frame = clk.push_bounded_frame_sub_ticks(req.frame_cap_sub_ticks, req.stop_sub_ticks);
     let stage_req = suite::SuiteStageRequest {
         stage: heur::ExecutionStage::PreLp,
@@ -837,14 +833,12 @@ fn run_pre_lp_job(req: JobRequest<'_>) -> Result<JobOutput, search::SearchError>
         cancel: req.cancel,
         selected_rules: Some(rule_slice),
         sub_presolver: Some(&crate::search::sub_presolve::PresolveAdapter),
+        sub_solver: Some(&crate::search::sub_solve::SUB_SOLVER),
     };
     let candidates = suite_driver.run_stage(stage_req, frame.clock_mut())?;
     let _ = frame.finish();
-
     let spent = clk.spent_sub_ticks().saturating_sub(t0);
     let sw = suite_driver.last_stage_work();
-    let seed = suite_driver.take_pre_lp_seed();
-
     Ok(JobOutput {
         job_index: req.job_index,
         candidates,
@@ -853,7 +847,7 @@ fn run_pre_lp_job(req: JobRequest<'_>) -> Result<JobOutput, search::SearchError>
         sub_mip_sub_ticks: sw.sub_mip_sub_ticks.min(spent),
         heur_lp_sub_ticks: sw.heur_lp_sub_ticks,
         clock_delta: clk.take_delta(),
-        seed,
+        seed: suite_driver.take_pre_lp_seed(),
     })
 }
 

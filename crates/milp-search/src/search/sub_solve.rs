@@ -1,15 +1,34 @@
 //! Sequential inline [`submip::SubSolveRunner`] implementation backed by `search::coordinator`.
 //!
-//! Runs strictly on the calling thread (`workers = 1`, zero thread-pool dispatch), enforces a
-//! `submip_depth == 0` recursion guard so auxiliary sub-MIPs can never nest, disables nested
-//! sub-MIP heuristics inside the sub-solve, and isolates certification from any parent proof log.
+//! Runs strictly on the calling thread (`exec::Execution::Inline`, zero thread-pool dispatch),
+//! enforces a `submip_depth == 0` recursion guard so auxiliary sub-MIPs can never nest, disables
+//! nested sub-MIP heuristics inside the sub-solve, and isolates certification from any parent
+//! proof log.
 
 use milp_core::{clock, exec, problem};
 use milp_exact::number;
 use milp_heur::heur::{self, sub_presolve, submip};
+use milp_model::kernel::metrics;
 use milp_model::policy;
+use milp_presolve::presolve::record as presolve_record;
 
+use crate::branch;
 use crate::search::{self, coordinator, holds};
+
+#[cfg(test)]
+mod tests;
+
+/// Top-level sequential inline runner shared across live search-to-heuristic call sites.
+pub(crate) const SUB_SOLVER: SearchSubSolveRunner = SearchSubSolveRunner::new();
+
+enum ProjectedPresolve {
+    Infeasible,
+    Ready {
+        problem: Box<problem::Problem>,
+        postsolve: Option<Box<dyn sub_presolve::SubPostsolve>>,
+        disable_inner_presolve: bool,
+    },
+}
 
 /// Strictly sequential inline runner executing bounded auxiliary sub-MIPs via
 /// `coordinator::solve_single_level`.
@@ -43,6 +62,8 @@ impl SearchSubSolveRunner {
         heur_policy: &policy::HeurPolicy,
         lp_policy: &policy::LpBridgePolicy,
         remaining_sub_ticks: u64,
+        disable_inner_presolve: bool,
+        stop_on_first_safe: bool,
     ) -> policy::MipPolicy {
         let mut sub_pol = policy::MipPolicy::default();
         sub_pol.heur = *heur_policy;
@@ -52,9 +73,19 @@ impl SearchSubSolveRunner {
         sub_pol.lp_bridge = *lp_policy;
         sub_pol.cert.mode = policy::CertifiedMode::Off;
         sub_pol.cert.farkas_conflict_proofs = policy::Switch::Off;
+        sub_pol.presolve.rounds = policy::PositiveCount::const_new(2);
+        sub_pol.presolve.effort_factor = policy::PositiveCount::const_new(4);
+        sub_pol.presolve.structure = policy::Switch::Off;
+        sub_pol.presolve.trivial_block_solve = policy::Switch::On;
+        if disable_inner_presolve {
+            sub_pol.presolve.enabled = policy::Switch::Off;
+        }
         sub_pol.search.budgets.level_work_limit =
             Some(policy::DetBudget::from_sub_ticks(remaining_sub_ticks));
-        if spec.stop_mode == submip::SubMipStopMode::StopOnFirst {
+        sub_pol.search.budgets.node_limit = Some(policy::PositiveU64::const_new(u64::from(
+            heur_policy.submip.submip_node_limit.get(),
+        )));
+        if spec.stop_mode == submip::SubMipStopMode::StopOnFirst && stop_on_first_safe {
             sub_pol.search.budgets.solution_limit = Some(policy::PositiveCount::const_new(1));
         }
         if extras.search_mode == submip::SubMipSearchMode::FeasibilityFirst {
@@ -71,15 +102,13 @@ impl SearchSubSolveRunner {
         presolve_cap: u64,
         cancel: Option<&clock::CancelToken>,
         clock: &mut clock::DetClock,
-    ) -> Result<
-        (
-            problem::Problem,
-            Option<Box<dyn sub_presolve::SubPostsolve>>,
-        ),
-        heur::HeurError,
-    > {
+    ) -> Result<ProjectedPresolve, heur::HeurError> {
         let Some(sp) = presolver else {
-            return Ok((sub_prob.clone(), None));
+            return Ok(ProjectedPresolve::Ready {
+                problem: Box::new(sub_prob.clone()),
+                postsolve: None,
+                disable_inner_presolve: false,
+            });
         };
         let mut ps_pol = policy::PresolvePolicy::default();
         ps_pol.enabled = policy::Switch::On;
@@ -94,39 +123,71 @@ impl SearchSubSolveRunner {
         let _ = pframe.finish();
 
         match outcome.map_err(heur::HeurError::Invariant)? {
-            sub_presolve::SubPresolveOutcome::Infeasible => Err(heur::HeurError::Stopped {
-                reason: clock::StopReason::Fault,
-            }),
+            sub_presolve::SubPresolveOutcome::Infeasible => Ok(ProjectedPresolve::Infeasible),
             sub_presolve::SubPresolveOutcome::Reduced {
                 problem, postsolve, ..
-            }
-            | sub_presolve::SubPresolveOutcome::Stopped {
+            } => Ok(ProjectedPresolve::Ready {
+                problem: Box::new(problem),
+                postsolve: Some(postsolve),
+                disable_inner_presolve: true,
+            }),
+            sub_presolve::SubPresolveOutcome::Stopped {
                 problem, postsolve, ..
-            } => Ok((problem, Some(postsolve))),
+            } => Ok(ProjectedPresolve::Ready {
+                problem: Box::new(problem),
+                postsolve: Some(postsolve),
+                disable_inner_presolve: true,
+            }),
             sub_presolve::SubPresolveOutcome::Unchanged { postsolve, .. } => {
-                Ok((sub_prob.clone(), Some(postsolve)))
+                Ok(ProjectedPresolve::Ready {
+                    problem: Box::new(sub_prob.clone()),
+                    postsolve: Some(postsolve),
+                    disable_inner_presolve: true,
+                })
             }
-            sub_presolve::SubPresolveOutcome::Skipped | _ => Ok((sub_prob.clone(), None)),
+            // External presolve hit a non-invariant limitation; skip inner presolve too so
+            // `solve_single_level` proceeds directly on `sub_prob` instead of retrying the same
+            // failing reduction pass.
+            sub_presolve::SubPresolveOutcome::Skipped | _ => Ok(ProjectedPresolve::Ready {
+                problem: Box::new(sub_prob.clone()),
+                postsolve: None,
+                disable_inner_presolve: true,
+            }),
         }
     }
 
-    fn map_search_error(err: search::SearchError) -> heur::HeurError {
-        match err {
-            search::SearchError::Invariant { detail } => heur::HeurError::Invariant(detail),
-            search::SearchError::InvalidPolicy { error } => heur::HeurError::InvalidPolicy(error),
-            search::SearchError::Heur { error } => error,
-            search::SearchError::Model { .. } => heur::HeurError::Invariant(
-                milp_core::invariant::Error::new(&"search::sub_solve model error"),
-            ),
-            search::SearchError::Verify { .. } => heur::HeurError::Invariant(
-                milp_core::invariant::Error::new(&"search::sub_solve verification error"),
-            ),
-            search::SearchError::Lp { .. } => heur::HeurError::Invariant(
-                milp_core::invariant::Error::new(&"search::sub_solve lp error"),
-            ),
-            _ => heur::HeurError::Stopped {
-                reason: clock::StopReason::Fault,
+    fn empty_problem_feasible(prob: &problem::Problem) -> bool {
+        prob.constraints().iter().all(|(_, c)| match c.kind() {
+            problem::constraint::ConstraintKind::Linear(lin) => lin.range().contains(0),
+            problem::constraint::ConstraintKind::Cardinality(card) => match card.sense() {
+                problem::constraint::CardinalitySense::AtMost => true,
+                problem::constraint::CardinalitySense::AtLeast
+                | problem::constraint::CardinalitySense::Equal => card.rhs() == 0,
             },
+            _ => true,
+        })
+    }
+
+    fn fatal_search_error(err: search::SearchError) -> Option<heur::HeurError> {
+        match err {
+            search::SearchError::Invariant { detail }
+            | search::SearchError::Presolve {
+                error: presolve_record::PresolveError::Invariant(detail),
+            }
+            | search::SearchError::Branch {
+                error: branch::BranchError::Invariant(detail),
+            }
+            | search::SearchError::Heur {
+                error: heur::HeurError::Invariant(detail),
+            } => Some(heur::HeurError::Invariant(detail)),
+            search::SearchError::InvalidPolicy { error }
+            | search::SearchError::Branch {
+                error: branch::BranchError::InvalidPolicy(error),
+            }
+            | search::SearchError::Heur {
+                error: heur::HeurError::InvalidPolicy(error),
+            } => Some(heur::HeurError::InvalidPolicy(error)),
+            _ => None,
         }
     }
 }
@@ -180,27 +241,25 @@ impl submip::SubSolveRunner for SearchSubSolveRunner {
         }
 
         let ps_cap = proj.presolve_cap_sub_ticks(total_cap_sub_ticks);
-        let (solved_prob, postsolve_opt) = match Self::presolve_projected(
+        let (solved_prob, postsolve_opt, disable_inner_presolve) = match Self::presolve_projected(
             proj.sub_prob(),
             extras.sub_presolver,
             ps_cap,
             cancel,
             frame.clock_mut(),
-        ) {
-            Ok(pair) => pair,
-            Err(heur::HeurError::Stopped {
-                reason: clock::StopReason::Fault,
-            }) => {
+        )? {
+            ProjectedPresolve::Infeasible => {
                 let _ = frame.finish();
                 return Ok(submip::SubMipOutcome {
                     presolve_infeasible: true,
                     ..submip::SubMipOutcome::default()
                 });
             }
-            Err(err) => {
-                let _ = frame.finish();
-                return Err(err);
-            }
+            ProjectedPresolve::Ready {
+                problem,
+                postsolve,
+                disable_inner_presolve,
+            } => (*problem, postsolve, disable_inner_presolve),
         };
 
         if frame.is_expired() {
@@ -211,15 +270,58 @@ impl submip::SubSolveRunner for SearchSubSolveRunner {
             });
         }
 
+        if solved_prob.columns().is_empty() {
+            if !Self::empty_problem_feasible(&solved_prob) {
+                let _ = frame.finish();
+                return Ok(submip::SubMipOutcome {
+                    presolve_infeasible: true,
+                    ..submip::SubMipOutcome::default()
+                });
+            }
+            let proj_rats = match postsolve_opt {
+                Some(ps) => ps.uncrush_rational(&[]),
+                None => Some(Vec::new()),
+            };
+            let cand = match proj_rats {
+                Some(rats) => {
+                    proj.verify_projected_point(km, &rats, spec, lp_policy, cancel, &mut frame)?
+                }
+                None => None,
+            };
+            let _ = frame.finish();
+            return Ok(submip::SubMipOutcome {
+                candidate: cand,
+                ..submip::SubMipOutcome::default()
+            });
+        }
+
         let remaining_sub_ticks = frame
             .clock_mut()
             .frame_budget_remaining_sub_ticks()
             .unwrap_or(total_cap_sub_ticks);
-        let sub_policy =
-            Self::build_sub_policy(spec, &extras, heur_policy, lp_policy, remaining_sub_ticks);
+        if remaining_sub_ticks == 0 {
+            let _ = frame.finish();
+            return Ok(submip::SubMipOutcome {
+                reach: submip::SubMipReach::ExpiredBeforeRoot,
+                ..submip::SubMipOutcome::default()
+            });
+        }
+
+        let stop_on_first_safe = spec.override_objective.is_some()
+            || spec.cutoff_objective_upper.is_none()
+            || proj.is_cutoff_exact_strict(km, spec);
+        let sub_policy = Self::build_sub_policy(
+            spec,
+            &extras,
+            heur_policy,
+            lp_policy,
+            remaining_sub_ticks,
+            disable_inner_presolve,
+            stop_on_first_safe,
+        );
         // `extras.warm_basis` lives in parent-model coordinates (and may reference `parent_lowered`),
-        // whereas `solved_prob` is projected and optionally presolved. `solve_single_level` has no
-        // projected-basis adapter yet, so leave `carried_basis` unset rather than aliasing slots.
+        // whereas `solved_prob` is projected and optionally presolved. Leave `carried_basis` unset
+        // rather than aliasing slot spaces.
         let sub_clone = holds::LexWorkingClone::new(solved_prob, &sub_policy);
         let execution = exec::Execution::Inline;
         let res = coordinator::solve_single_level(
@@ -241,8 +343,20 @@ impl submip::SubSolveRunner for SearchSubSolveRunner {
         let solved = match res {
             Ok(s) => s,
             Err(err) => {
+                if let Some(fatal) = Self::fatal_search_error(err) {
+                    let _ = frame.finish();
+                    return Err(fatal);
+                }
+                let expired = frame.is_expired();
                 let _ = frame.finish();
-                return Err(Self::map_search_error(err));
+                return Ok(submip::SubMipOutcome {
+                    reach: if expired {
+                        submip::SubMipReach::ExpiredBeforeRoot
+                    } else {
+                        submip::SubMipReach::NotRun
+                    },
+                    ..submip::SubMipOutcome::default()
+                });
             }
         };
 
@@ -252,10 +366,10 @@ impl submip::SubSolveRunner for SearchSubSolveRunner {
             .charge_sub_ticks(solved.cumulative_sub_ticks);
         let lp_solves = solved.metrics.lp_solves();
         let root_sub_ticks = [
-            milp_model::kernel::metrics::Phase::Presolve,
-            milp_model::kernel::metrics::Phase::RootLp,
-            milp_model::kernel::metrics::Phase::RootCuts,
-            milp_model::kernel::metrics::Phase::RootHeuristics,
+            metrics::Phase::Presolve,
+            metrics::Phase::RootLp,
+            metrics::Phase::RootCuts,
+            metrics::Phase::RootHeuristics,
         ]
         .into_iter()
         .fold(0_u64, |acc, phase| {
@@ -276,7 +390,9 @@ impl submip::SubSolveRunner for SearchSubSolveRunner {
                         )?,
                         None => None,
                     };
-                    let leaf_ticks = verified.as_ref().map(|_| inc.found_work_sub_ticks);
+                    let leaf_ticks = verified
+                        .as_ref()
+                        .map(|_| inc.found_work_sub_ticks.saturating_sub(root_sub_ticks));
                     (verified, leaf_ticks, false)
                 }
                 (None, search::SolveStatus::Infeasible) => (None, None, true),

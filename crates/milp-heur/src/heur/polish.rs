@@ -52,6 +52,8 @@ pub struct PolishRequest<'a> {
     pub cfg: PolishConfig,
     /// Optional sub-MIP presolver injected by the search layer.
     pub sub_presolver: Option<&'a dyn crate::heur::sub_presolve::SubPresolver>,
+    /// Optional sequential inline sub-MIP runner injected by the search layer.
+    pub sub_solver: Option<&'a dyn submip::SubSolveRunner>,
 }
 
 impl std::fmt::Debug for PolishRequest<'_> {
@@ -63,6 +65,7 @@ impl std::fmt::Debug for PolishRequest<'_> {
             .field("lp_policy", &self.lp_policy)
             .field("cfg", &self.cfg)
             .field("sub_presolver", &self.sub_presolver.is_some())
+            .field("sub_solver", &self.sub_solver.is_some())
             .finish()
     }
 }
@@ -301,7 +304,8 @@ pub(crate) fn run_polish_detailed(
                 None,
                 submip::SubMipSearchMode::Optimality,
                 req.sub_presolver,
-            ),
+            )
+            .with_sub_solver(req.sub_solver),
             heur_policy,
             lp_policy,
             cancel,
@@ -317,83 +321,4 @@ pub(crate) fn run_polish_detailed(
     }
 
     Ok((best_cand, total_lp_solves))
-}
-
-#[cfg(test)]
-mod tests {
-    use milp_core::{clock, problem};
-    use milp_exact::number;
-    use milp_model::kernel::model;
-    use milp_model::policy;
-
-    use crate::heur;
-    use crate::heur::pool;
-
-    #[test]
-    fn polish_improves_suboptimal_incumbent_via_submip() {
-        let mut b = problem::builder::Builder::new();
-        let vars: Vec<_> = (0..5).map(|_| b.add_binary().expect("bin")).collect();
-        b.add_linear(
-            vars.iter().map(|&c| (c, 1_i64)),
-            problem::scalar::LinearRange::ge(2_i64),
-            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
-        )
-        .expect("cover");
-        let obj: Vec<_> = vars
-            .iter()
-            .enumerate()
-            .map(|(i, &c)| (c, i64::try_from(i + 1).unwrap_or(1)))
-            .collect();
-        b.add_level(
-            problem::objective::Sense::Minimize,
-            obj,
-            0_i64,
-            problem::objective::HoldRule::Exact,
-        )
-        .expect("obj");
-
-        let prob = b.build().expect("prob");
-        let km = model::Model::from_problem(&prob).expect("km");
-        let mut pool = pool::CandidatePool::new(4);
-        let inc = vec![
-            number::Rational::zero(),
-            number::Rational::zero(),
-            number::Rational::zero(),
-            number::Rational::one(),
-            number::Rational::one(),
-        ];
-        pool.insert(
-            &km,
-            heur::PrimalCandidate {
-                values: inc.clone(),
-                objective: number::Rational::from(9_i64),
-                source: heur::CandidateSource::Rounding,
-                rule: Some(heur::RuleFamily::Rounding),
-            },
-        );
-
-        let mut clk =
-            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
-        let heur_pol = policy::HeurPolicy::default();
-        let lp_pol = policy::LpBridgePolicy::default();
-        let improved = super::run_polish(
-            &km,
-            super::PolishRequest {
-                pool: &pool,
-                incumbent: Some(&inc),
-                heur_policy: &heur_pol,
-                lp_policy: &lp_pol,
-                cfg: super::PolishConfig {
-                    mode: policy::PolishMode::On,
-                    ..Default::default()
-                },
-                sub_presolver: None,
-            },
-            None,
-            &mut clk,
-        )
-        .expect("polish ok")
-        .expect("improved solution");
-        assert!(improved.objective < number::Rational::from(9_i64));
-    }
 }

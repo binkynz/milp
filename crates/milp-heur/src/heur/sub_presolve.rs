@@ -82,93 +82,20 @@ pub trait SubPresolver: Send + Sync {
     ) -> Result<SubPresolveOutcome, invariant::Error>;
 }
 
-/// Outcome of running an optional [`SubPresolver`] on a projected sub-model.
-pub(crate) enum ResolvedSubModel {
-    Infeasible,
-    Ready(
-        Box<model::Model>,
-        Box<dyn SubPostsolve>,
-        structure::Structure,
-    ),
+/// Presolver and optional sequential inline runner hooks for [`run_submip_with_presolver`].
+#[derive(Clone, Copy)]
+pub struct SubSolveHooks<'a> {
+    /// Presolver invoked on the projected sub-problem.
+    pub presolver: &'a dyn SubPresolver,
+    /// Optional sequential inline runner executing the sub-MIP.
+    pub runner: Option<&'a dyn heur::submip::SubSolveRunner>,
 }
 
-/// Runs `sub_presolver` (when supplied) under `presolve_cap` sub-ticks and builds the
-/// corresponding kernel model, postsolve adapter, and structural tables.
-pub(crate) fn resolve_sub_model(
-    sub_prob: &problem::Problem,
-    sub_presolver: Option<&dyn SubPresolver>,
-    sub_presolve_pol: policy::PresolvePolicy,
-    presolve_cap: u64,
-    cancel: Option<&clock::CancelToken>,
-    clock: &mut clock::DetClock,
-) -> Result<ResolvedSubModel, heur::HeurError> {
-    let presolve_res = if let Some(sp) = sub_presolver {
-        let mut pframe = clock.push_frame_sub_ticks(presolve_cap);
-        let res = sp.reduce_sub_model(sub_prob, sub_presolve_pol, cancel, pframe.clock_mut());
-        let _ = pframe.finish();
-        res
-    } else {
-        Ok(SubPresolveOutcome::Skipped)
-    };
-
-    match presolve_res {
-        Ok(SubPresolveOutcome::Infeasible) => Ok(ResolvedSubModel::Infeasible),
-        Ok(SubPresolveOutcome::Reduced {
-            problem,
-            postsolve,
-            structure: st,
-        }) => Ok(ResolvedSubModel::Ready(
-            Box::new(model::Model::from_problem(&problem)?),
-            postsolve,
-            st,
-        )),
-        Ok(SubPresolveOutcome::Stopped {
-            problem,
-            postsolve,
-            structure: st,
-        }) => {
-            if problem.columns().len() <= sub_prob.columns().len() {
-                Ok(ResolvedSubModel::Ready(
-                    Box::new(model::Model::from_problem(&problem)?),
-                    postsolve,
-                    st,
-                ))
-            } else {
-                let sub_km = model::Model::from_problem(sub_prob)?;
-                let st = structure::Structure::extract_from_model(&sub_km, clock);
-                Ok(ResolvedSubModel::Ready(
-                    Box::new(sub_km),
-                    Box::new(IdentitySubPostsolve),
-                    st,
-                ))
-            }
-        }
-        Ok(SubPresolveOutcome::Unchanged {
-            postsolve,
-            structure: st,
-        }) => Ok(ResolvedSubModel::Ready(
-            Box::new(model::Model::from_problem(sub_prob)?),
-            postsolve,
-            st,
-        )),
-        Err(inv) => Err(heur::HeurError::Invariant(inv)),
-        Ok(SubPresolveOutcome::Skipped) => {
-            let sub_km = model::Model::from_problem(sub_prob)?;
-            let st = structure::Structure::extract_from_model(&sub_km, clock);
-            Ok(ResolvedSubModel::Ready(
-                Box::new(sub_km),
-                Box::new(IdentitySubPostsolve),
-                st,
-            ))
-        }
-    }
-}
-
-/// Runs an auxiliary sub-MIP with a caller-supplied [`SubPresolver`].
+/// Runs an auxiliary sub-MIP with caller-supplied [`SubSolveHooks`].
 pub fn run_submip_with_presolver(
     km: &model::Model,
     spec: &heur::submip::SubMipSpec,
-    sub_presolver: &dyn SubPresolver,
+    hooks: SubSolveHooks<'_>,
     heur_policy: &policy::HeurPolicy,
     lp_policy: &policy::LpBridgePolicy,
     cancel: Option<&clock::CancelToken>,
@@ -180,8 +107,9 @@ pub fn run_submip_with_presolver(
         heur::submip::SubMipExtraInput::with_presolver(
             None,
             heur::submip::SubMipSearchMode::Optimality,
-            Some(sub_presolver),
-        ),
+            Some(hooks.presolver),
+        )
+        .with_sub_solver(hooks.runner),
         heur_policy,
         lp_policy,
         cancel,

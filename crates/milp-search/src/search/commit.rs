@@ -789,20 +789,20 @@ pub(crate) fn maybe_run_polish(call: PolishCallContext<'_>) -> Option<search::In
 
     let pool = heur_pool::CandidatePool::new(4);
     let mut frame = clk.push_bounded_frame_sub_ticks(base_budget, global_rem);
-    let preq = polish::PolishRequest {
-        pool: &pool,
-        incumbent: red_seed.as_deref(),
-        heur_policy: &call.mip_policy.heur,
-        lp_policy: &call.mip_policy.lp_bridge,
-        cfg: polish::PolishConfig {
-            mode: ep.polish_mode,
-            ..polish::PolishConfig::default()
-        },
-        sub_presolver: Some(&crate::search::sub_presolve::PresolveAdapter),
-    };
     let polish_res = polish::run_polish(
         &call.ctx.problems.kernel_model,
-        preq,
+        polish::PolishRequest {
+            pool: &pool,
+            incumbent: red_seed.as_deref(),
+            heur_policy: &call.mip_policy.heur,
+            lp_policy: &call.mip_policy.lp_bridge,
+            cfg: polish::PolishConfig {
+                mode: ep.polish_mode,
+                ..polish::PolishConfig::default()
+            },
+            sub_presolver: Some(&crate::search::sub_presolve::PresolveAdapter),
+            sub_solver: Some(&crate::search::sub_solve::SUB_SOLVER),
+        },
         call.cancel,
         frame.clock_mut(),
     );

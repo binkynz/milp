@@ -22,7 +22,7 @@ use milp_model::policy;
 
 use crate::heur;
 use crate::heur::{
-    adapter, dive, pool, scheduler, sub_presolve, suite_dispatch, suite_pre_lp, verify,
+    adapter, dive, pool, scheduler, sub_presolve, submip, suite_dispatch, suite_pre_lp, verify,
 };
 
 pub use super::adapter::RuleAdapter;
@@ -61,6 +61,8 @@ pub struct SuiteStageRequest<'a> {
     pub active_slot: usize,
     /// Optional sub-MIP presolver injected by the search layer.
     pub sub_presolver: Option<&'a dyn sub_presolve::SubPresolver>,
+    /// Optional sequential inline sub-MIP runner injected by the search layer.
+    pub sub_solver: Option<&'a dyn submip::SubSolveRunner>,
 }
 
 impl std::fmt::Debug for SuiteStageRequest<'_> {
@@ -70,6 +72,7 @@ impl std::fmt::Debug for SuiteStageRequest<'_> {
             .field("active_slot", &self.active_slot)
             .field("stage_budget_sub_ticks", &self.stage_budget_sub_ticks)
             .field("has_sub_presolver", &self.sub_presolver.is_some())
+            .field("has_sub_solver", &self.sub_solver.is_some())
             .finish()
     }
 }
@@ -111,6 +114,16 @@ impl<'a> SuiteStageRequest<'a> {
         sub_presolver: Option<&'a dyn sub_presolve::SubPresolver>,
     ) -> Self {
         self.sub_presolver = sub_presolver;
+        self
+    }
+
+    /// Attaches an optional sequential inline sub-MIP runner injected by the search layer.
+    #[must_use]
+    pub const fn with_sub_solver(
+        mut self,
+        sub_solver: Option<&'a dyn submip::SubSolveRunner>,
+    ) -> Self {
+        self.sub_solver = sub_solver;
         self
     }
 }
@@ -277,42 +290,6 @@ impl HeurSuite {
     /// Adopts a completion account handed out by another suite of the same model.
     pub fn adopt_completion_account(&mut self, account: verify::CompletionAccount) {
         self.completion.adopt(account);
-    }
-
-    /// Minimum useful budget for a pre-LP partial-fixing sub-MIP on `km` (scaled from setup cost).
-    fn lock_fixing_submip_min_sub(km: &model::Model) -> u64 {
-        scheduler::LnsCostPrior::for_model(&clock::FamilyWeights::default(), km, 0)
-            .setup_sub_ticks
-            .saturating_mul(2)
-            .max(clock::DetClock::work_units_to_sub_ticks(4_096))
-    }
-
-    /// Budget of the pre-LP partial-fixing sub-MIP that follows a lock-fixing rule fixing at
-    /// least half of its free integers, or `None` when that sub-MIP does not run.
-    fn lock_fixing_submip_budget(
-        &self,
-        req: &SuiteStageRequest<'_>,
-        rule: heur::RuleFamily,
-        partial: Option<&adapter::LockFixingPartialFixing>,
-        search_spent: u64,
-    ) -> Option<u64> {
-        let pf = partial?;
-        if req.stage != heur::ExecutionStage::PreLp
-            || rule != heur::RuleFamily::LockFixing
-            || pf.free_integers == 0
-            || pf.fixed.is_empty()
-            || pf.fixed.len().saturating_mul(2) < pf.free_integers
-            || self.heur_policy.submip.enabled != policy::Switch::On
-        {
-            return None;
-        }
-        let raw = adapter::pre_lp_fixing_submip_cap_sub(req.model, &self.heur_policy.submip);
-        let avail = req
-            .stage_budget_sub_ticks
-            .map_or(raw, |cap| raw.min(cap.saturating_sub(search_spent)));
-        let gate = Self::lock_fixing_submip_min_sub(req.model);
-
-        (avail >= gate).then_some(avail)
     }
 
     /// Notifies the scheduler of a global dual-bound improvement, halving standard miss backoff
@@ -749,7 +726,8 @@ impl HeurSuite {
                 let later_rules = u64::try_from(total_rules.saturating_sub(idx).saturating_sub(1))
                     .unwrap_or(u64::MAX);
                 // The completion leaves the following fixing sub-MIP the budget it is owed.
-                let submip_owed = self.lock_fixing_submip_budget(
+                let submip_owed = suite_pre_lp::lock_fixing_submip_budget(
+                    &self.heur_policy,
                     &req,
                     rule,
                     run_res.lock_fixing_partial.as_ref(),
@@ -862,7 +840,8 @@ impl HeurSuite {
                 self.pre_lp_seed = Some(seed);
             }
             if cand.is_none()
-                && let Some(avail_fix_budget) = self.lock_fixing_submip_budget(
+                && let Some(avail_fix_budget) = suite_pre_lp::lock_fixing_submip_budget(
+                    &self.heur_policy,
                     &req,
                     rule,
                     lock_partial_fixing.as_ref(),
@@ -1167,6 +1146,7 @@ mod tests {
                     selected_rules: None,
                     active_slot: 0,
                     sub_presolver: None,
+                    sub_solver: None,
                 },
                 &mut clk,
             )
@@ -1196,6 +1176,7 @@ mod tests {
                     selected_rules: None,
                     active_slot: 0,
                     sub_presolver: None,
+                    sub_solver: None,
                 },
                 &mut clk,
             )
@@ -1216,6 +1197,7 @@ mod tests {
                     selected_rules: None,
                     active_slot: 0,
                     sub_presolver: None,
+                    sub_solver: None,
                 },
                 &mut clk,
             )
@@ -1278,6 +1260,7 @@ mod tests {
                     selected_rules: None,
                     active_slot: 0,
                     sub_presolver: None,
+                    sub_solver: None,
                 },
                 &mut clk,
             )
@@ -1354,6 +1337,7 @@ mod tests {
                     selected_rules: Some(&[heur::RuleFamily::FeasibilityJump]),
                     active_slot: 0,
                     sub_presolver: None,
+                    sub_solver: None,
                 },
                 &mut clk,
             )
@@ -1391,6 +1375,7 @@ mod tests {
                     selected_rules: Some(&[heur::RuleFamily::Crossover]),
                     active_slot: 0,
                     sub_presolver: None,
+                    sub_solver: None,
                 },
                 &mut clk,
             )
@@ -1485,6 +1470,7 @@ mod tests {
                     ]),
                     active_slot: 0,
                     sub_presolver: None,
+                    sub_solver: None,
                 },
                 &mut clk,
             )
@@ -1604,6 +1590,7 @@ mod tests {
                     selected_rules: Some(&[heur::RuleFamily::Rounding]),
                     active_slot: 0,
                     sub_presolver: None,
+                    sub_solver: None,
                 },
                 outer.clock_mut(),
             )
@@ -1677,6 +1664,7 @@ mod tests {
                     ]),
                     active_slot: 0,
                     sub_presolver: None,
+                    sub_solver: None,
                 },
                 outer.clock_mut(),
             )
@@ -1805,6 +1793,7 @@ mod tests {
                             selected_rules: Some(rules),
                             active_slot: 0,
                             sub_presolver: None,
+                            sub_solver: None,
                         },
                         &mut clk,
                     )
@@ -1827,6 +1816,7 @@ mod tests {
                             selected_rules: Some(rules),
                             active_slot: 0,
                             sub_presolver: None,
+                            sub_solver: None,
                         },
                         &mut clk,
                     )
@@ -1867,6 +1857,7 @@ mod tests {
                         selected_rules: Some(&[heur::RuleFamily::Rens]),
                         active_slot: 0,
                         sub_presolver: None,
+                        sub_solver: None,
                     },
                     &mut clk_s,
                 )
@@ -1911,6 +1902,7 @@ mod tests {
                         selected_rules: Some(&[heur::RuleFamily::Rens]),
                         active_slot: 0,
                         sub_presolver: None,
+                        sub_solver: None,
                     },
                     &mut clk_s,
                 )
@@ -2043,6 +2035,7 @@ mod tests {
                     ]),
                     active_slot: 0,
                     sub_presolver: None,
+                    sub_solver: None,
                 },
                 crate::heur::dive::DiveHints::default(),
                 None,
@@ -2122,6 +2115,7 @@ mod tests {
                     selected_rules: Some(&[heur::RuleFamily::Rins]),
                     active_slot: 0,
                     sub_presolver: None,
+                    sub_solver: None,
                 },
                 &mut clk,
             )
@@ -2143,6 +2137,7 @@ mod tests {
                     selected_rules: Some(&[heur::RuleFamily::Rins]),
                     active_slot: 0,
                     sub_presolver: None,
+                    sub_solver: None,
                 },
                 &mut clk,
             )
@@ -2171,6 +2166,7 @@ mod tests {
                     selected_rules: Some(&[heur::RuleFamily::Rins]),
                     active_slot: 0,
                     sub_presolver: None,
+                    sub_solver: None,
                 },
                 &mut clk,
             )
@@ -2264,6 +2260,7 @@ mod tests {
                     selected_rules: Some(&[heur::RuleFamily::Rins]),
                     active_slot: 0,
                     sub_presolver: None,
+                    sub_solver: None,
                 },
                 &mut clk,
             )
@@ -2425,6 +2422,7 @@ mod tests {
                     selected_rules: Some(&[heur::RuleFamily::Rounding]),
                     active_slot: 0,
                     sub_presolver: None,
+                    sub_solver: None,
                 },
                 crate::heur::dive::DiveHints::default(),
                 None,
@@ -2625,7 +2623,7 @@ mod tests {
         let m = metrics::Metrics::default();
         for n in [4_usize, 16, 64] {
             let km = facility_model(n);
-            let gate = super::HeurSuite::lock_fixing_submip_min_sub(&km);
+            let gate = super::suite_pre_lp::lock_fixing_submip_min_sub(&km);
             let ids: Vec<_> = km.columns().iter().map(|c| c.id).collect();
             let partial = |fixed: usize| adapter::LockFixingPartialFixing {
                 seed: None,
@@ -2646,26 +2644,51 @@ mod tests {
                     selected_rules: None,
                     active_slot: 0,
                     sub_presolver: None,
+                    sub_solver: None,
                 };
                 let half = partial(n.div_ceil(2));
                 let pre = req(heur::ExecutionStage::PreLp);
                 let lock = heur::RuleFamily::LockFixing;
-                let got = suite.lock_fixing_submip_budget(&pre, lock, Some(&half), spent);
+                let got = super::suite_pre_lp::lock_fixing_submip_budget(
+                    &suite.heur_policy,
+                    &pre,
+                    lock,
+                    Some(&half),
+                    spent,
+                );
                 let avail = stage_budget.map_or(raw, |sb| raw.min(sb.saturating_sub(spent)));
                 assert_eq!(got, (avail >= gate).then_some(avail), "n = {n}");
                 let root = req(heur::ExecutionStage::Root);
                 assert_eq!(
-                    suite.lock_fixing_submip_budget(&root, lock, Some(&half), spent),
+                    super::suite_pre_lp::lock_fixing_submip_budget(
+                        &suite.heur_policy,
+                        &root,
+                        lock,
+                        Some(&half),
+                        spent,
+                    ),
                     None
                 );
                 let rounding = heur::RuleFamily::Rounding;
                 assert_eq!(
-                    suite.lock_fixing_submip_budget(&pre, rounding, Some(&half), spent),
+                    super::suite_pre_lp::lock_fixing_submip_budget(
+                        &suite.heur_policy,
+                        &pre,
+                        rounding,
+                        Some(&half),
+                        spent,
+                    ),
                     None
                 );
                 let few = partial(n / 2 - 1);
                 assert_eq!(
-                    suite.lock_fixing_submip_budget(&pre, lock, Some(&few), spent),
+                    super::suite_pre_lp::lock_fixing_submip_budget(
+                        &suite.heur_policy,
+                        &pre,
+                        lock,
+                        Some(&few),
+                        spent,
+                    ),
                     None
                 );
             }
@@ -2748,6 +2771,7 @@ mod tests {
                     selected_rules: Some(&[heur::RuleFamily::FeasibilityPump]),
                     active_slot: 0,
                     sub_presolver: None,
+                    sub_solver: None,
                 },
                 &mut clk,
             )
@@ -2817,6 +2841,7 @@ mod tests {
                     selected_rules: Some(&[heur::RuleFamily::Rounding]),
                     active_slot: 0,
                     sub_presolver: None,
+                    sub_solver: None,
                 },
                 &mut clk,
             )

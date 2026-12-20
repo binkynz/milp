@@ -115,6 +115,7 @@ pub(super) fn dispatch_rule_in_frame(
         adapter::RunControl {
             cancel: req.cancel,
             sub_presolver: req.sub_presolver,
+            sub_solver: req.sub_solver,
         },
     );
     let res = dispatch_heuristic(&mut rule_adapter, &mut ctx, frame.clock_mut())?;

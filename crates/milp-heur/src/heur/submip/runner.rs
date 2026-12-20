@@ -38,7 +38,8 @@ pub struct SubMipExtraInput<'a> {
     pub search_mode: SubMipSearchMode,
     /// Optional presolve hook run on the projected sub-problem.
     pub sub_presolver: Option<&'a dyn sub_presolve::SubPresolver>,
-    /// Optional sequential inline search runner overriding the built-in sub-MIP loop.
+    /// Optional sequential inline sub-MIP runner executing the projected sub-problem.
+    /// When `None`, [`super::run_submip_with_extras`] returns [`SubMipReach::NotRun`].
     pub sub_solver: Option<&'a dyn SubSolveRunner>,
 }
 
@@ -62,6 +63,13 @@ impl<'a> SubMipExtraInput<'a> {
     #[must_use]
     pub const fn with_extra_cols(mut self, extra_cols: &'a [problem::column::Column]) -> Self {
         self.extra_cols = extra_cols;
+        self
+    }
+
+    /// Attaches a sequential inline [`SubSolveRunner`] executing the projected sub-problem.
+    #[must_use]
+    pub const fn with_sub_solver(mut self, sub_solver: Option<&'a dyn SubSolveRunner>) -> Self {
+        self.sub_solver = sub_solver;
         self
     }
 }
@@ -131,12 +139,5 @@ impl SubMipOutcome {
     pub fn into_parts(self, reach: &mut SubMipReach) -> Option<heur::PrimalCandidate> {
         *reach = self.reach;
         self.candidate
-    }
-
-    pub(super) fn expired_before_root() -> Self {
-        Self {
-            reach: SubMipReach::ExpiredBeforeRoot,
-            ..Self::default()
-        }
     }
 }

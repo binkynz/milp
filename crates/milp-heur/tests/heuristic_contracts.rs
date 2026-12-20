@@ -164,6 +164,7 @@ fn suite_ablation_disables_rules_and_scales_zero_budget() -> TestResult {
             selected_rules: Some(&TEST_RULES),
             active_slot: 0,
             sub_presolver: None,
+            sub_solver: None,
         },
         &mut clk,
     )?;
@@ -187,6 +188,7 @@ fn suite_ablation_disables_rules_and_scales_zero_budget() -> TestResult {
             selected_rules: Some(&[RuleFamily::LockFixing]),
             active_slot: 0,
             sub_presolver: None,
+            sub_solver: None,
         },
         &mut clk,
     )?;
@@ -229,6 +231,7 @@ fn suite_ablation_scales_budget_deterministically() -> TestResult {
             selected_rules: Some(&[RuleFamily::FeasibilityJump]),
             active_slot: 0,
             sub_presolver: None,
+            sub_solver: None,
         },
         &mut clk,
     )?;

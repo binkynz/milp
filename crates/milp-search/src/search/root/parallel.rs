@@ -171,6 +171,7 @@ pub(super) fn run_parallel_stage4_workers(
                     cancel: cancel_owned.as_ref(),
                     selected_rules: Some(role.rules),
                     sub_presolver: Some(&crate::search::sub_presolve::PresolveAdapter),
+                    sub_solver: Some(&crate::search::sub_solve::SUB_SOLVER),
                 };
                 cands.extend(worker_suite.run_stage(req, frame.clock_mut())?);
                 let _ = frame.finish();

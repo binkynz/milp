@@ -54,9 +54,29 @@ pub(crate) struct SubMipContext<'a> {
     pub(crate) lp_policy: &'a policy::LpBridgePolicy,
     pub(crate) incumbent_state: regime::IncumbentState,
     pub(crate) sub_presolver: Option<&'a dyn crate::heur::sub_presolve::SubPresolver>,
+    pub(crate) sub_solver: Option<&'a dyn submip::SubSolveRunner>,
 }
 
 impl<'a> SubMipContext<'a> {
+    const fn standalone(
+        heur_policy: &'a policy::HeurPolicy,
+        lp_policy: &'a policy::LpBridgePolicy,
+        incumbent_state: regime::IncumbentState,
+    ) -> Self {
+        Self {
+            shared_model: None,
+            structure: None,
+            warm_basis: None,
+            local_boxes: None,
+            active_slot: 0,
+            heur_policy,
+            lp_policy,
+            incumbent_state,
+            sub_presolver: None,
+            sub_solver: None,
+        }
+    }
+
     fn extras(
         &self,
         extra_cols: &'a [problem::column::Column],
@@ -64,6 +84,7 @@ impl<'a> SubMipContext<'a> {
     ) -> submip::SubMipExtraInput<'a> {
         submip::SubMipExtraInput::with_presolver(self.warm_basis, search_mode, self.sub_presolver)
             .with_extra_cols(extra_cols)
+            .with_sub_solver(self.sub_solver)
     }
 }
 
@@ -198,17 +219,7 @@ pub fn run_rens(
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Result<Option<heur::PrimalCandidate>, heur::HeurError> {
-    let ctx = SubMipContext {
-        shared_model: None,
-        structure: None,
-        warm_basis: None,
-        local_boxes: None,
-        active_slot: 0,
-        heur_policy,
-        lp_policy,
-        incumbent_state: regime::IncumbentState::Absent,
-        sub_presolver: None,
-    };
+    let ctx = SubMipContext::standalone(heur_policy, lp_policy, regime::IncumbentState::Absent);
     let out = run_rens_with_context(km, relaxation, ctx, cancel, clock)?;
 
     Ok(out.candidate)
@@ -596,17 +607,7 @@ pub fn run_rins(
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Result<Option<heur::PrimalCandidate>, heur::HeurError> {
-    let ctx = SubMipContext {
-        shared_model: None,
-        structure: None,
-        warm_basis: None,
-        local_boxes: None,
-        active_slot: 0,
-        heur_policy,
-        lp_policy,
-        incumbent_state: regime::IncumbentState::Present,
-        sub_presolver: None,
-    };
+    let ctx = SubMipContext::standalone(heur_policy, lp_policy, regime::IncumbentState::Present);
     let out = run_rins_with_context(km, relaxation, incumbent, ctx, cancel, clock)?;
 
     Ok(out.candidate)
@@ -852,17 +853,7 @@ pub fn run_crossover(
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Result<Option<heur::PrimalCandidate>, heur::HeurError> {
-    let ctx = SubMipContext {
-        shared_model: None,
-        structure: None,
-        warm_basis: None,
-        local_boxes: None,
-        active_slot: 0,
-        heur_policy,
-        lp_policy,
-        incumbent_state: regime::IncumbentState::Present,
-        sub_presolver: None,
-    };
+    let ctx = SubMipContext::standalone(heur_policy, lp_policy, regime::IncumbentState::Present);
     let out = run_crossover_with_context(km, best, partner, ctx, cancel, clock)?;
 
     Ok(out.candidate)
@@ -1001,17 +992,7 @@ pub fn run_dins(
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Result<Option<heur::PrimalCandidate>, heur::HeurError> {
-    let ctx = SubMipContext {
-        shared_model: None,
-        structure: None,
-        warm_basis: None,
-        local_boxes: None,
-        active_slot: 0,
-        heur_policy,
-        lp_policy,
-        incumbent_state: regime::IncumbentState::Present,
-        sub_presolver: None,
-    };
+    let ctx = SubMipContext::standalone(heur_policy, lp_policy, regime::IncumbentState::Present);
     let out = run_dins_with_context(km, relaxation, pool, ctx, cancel, clock)?;
 
     Ok(out.candidate)
@@ -1133,17 +1114,7 @@ pub fn run_local_branching(
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Result<Option<heur::PrimalCandidate>, heur::HeurError> {
-    let ctx = SubMipContext {
-        shared_model: None,
-        structure: None,
-        warm_basis: None,
-        local_boxes: None,
-        active_slot: 0,
-        heur_policy,
-        lp_policy,
-        incumbent_state: regime::IncumbentState::Present,
-        sub_presolver: None,
-    };
+    let ctx = SubMipContext::standalone(heur_policy, lp_policy, regime::IncumbentState::Present);
     let out = run_local_branching_with_context(
         km,
         incumbent,
@@ -1251,17 +1222,7 @@ pub fn run_proximity(
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Result<Option<heur::PrimalCandidate>, heur::HeurError> {
-    let ctx = SubMipContext {
-        shared_model: None,
-        structure: None,
-        warm_basis: None,
-        local_boxes: None,
-        active_slot: 0,
-        heur_policy,
-        lp_policy,
-        incumbent_state: regime::IncumbentState::Present,
-        sub_presolver: None,
-    };
+    let ctx = SubMipContext::standalone(heur_policy, lp_policy, regime::IncumbentState::Present);
     let out = run_proximity_with_context(km, incumbent, ctx, cancel, clock)?;
 
     Ok(out.candidate)
@@ -1845,165 +1806,6 @@ mod tests {
     use milp_model::kernel::model;
     use milp_model::policy;
 
-    use crate::heur;
-    use crate::heur::pool;
-
-    #[test]
-    fn rins_crossover_dins_local_branching_and_proximity_run_cleanly() {
-        let mut b = problem::builder::Builder::new();
-        let vars: Vec<_> = (0..6).map(|_| b.add_binary().expect("bin")).collect();
-        b.add_linear(
-            vars.iter().map(|&c| (c, 1_i64)),
-            problem::scalar::LinearRange::ge(2_i64),
-            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
-        )
-        .expect("cover");
-        let obj: Vec<_> = vars
-            .iter()
-            .enumerate()
-            .map(|(i, &c)| (c, i64::try_from(i + 1).unwrap_or(1)))
-            .collect();
-        b.add_level(
-            problem::objective::Sense::Minimize,
-            obj,
-            0_i64,
-            problem::objective::HoldRule::Exact,
-        )
-        .expect("obj");
-
-        let prob = b.build().expect("prob");
-        let km = model::Model::from_problem(&prob).expect("km");
-        let mut heur_pol = policy::HeurPolicy::default();
-        heur_pol.submip.min_fixing_ratio_per_mille = policy::PerMille::const_clamped(300);
-        let lp_pol = policy::LpBridgePolicy::default();
-        let mut clk =
-            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
-
-        let inc_high = vec![
-            number::Rational::zero(),
-            number::Rational::zero(),
-            number::Rational::zero(),
-            number::Rational::zero(),
-            number::Rational::one(),
-            number::Rational::one(),
-        ];
-        let inc_alt = vec![
-            number::Rational::zero(),
-            number::Rational::zero(),
-            number::Rational::one(),
-            number::Rational::one(),
-            number::Rational::zero(),
-            number::Rational::zero(),
-        ];
-        let rel = space::Relaxed::new(vec![1.0, 1.0, 0.0, 0.0, 0.0, 0.0]);
-
-        let rins = super::run_rins(&km, &rel, &inc_high, &heur_pol, &lp_pol, None, &mut clk)
-            .expect("rins ok");
-        assert!(rins.is_some());
-
-        let cross =
-            super::run_crossover(&km, &inc_high, &inc_alt, &heur_pol, &lp_pol, None, &mut clk)
-                .expect("cross ok");
-        assert!(cross.is_some());
-
-        let mut pool = pool::CandidatePool::new(4);
-        pool.insert(
-            &km,
-            heur::PrimalCandidate {
-                values: inc_high.clone(),
-                objective: number::Rational::from(11_i64),
-                source: heur::CandidateSource::Rounding,
-                rule: Some(heur::RuleFamily::Rounding),
-            },
-        );
-        pool.insert(
-            &km,
-            heur::PrimalCandidate {
-                values: inc_alt,
-                objective: number::Rational::from(7_i64),
-                source: heur::CandidateSource::Rounding,
-                rule: Some(heur::RuleFamily::Rounding),
-            },
-        );
-        let dins =
-            super::run_dins(&km, &rel, &pool, &heur_pol, &lp_pol, None, &mut clk).expect("dins ok");
-        assert!(dins.is_some());
-
-        let lb = super::run_local_branching(&km, &inc_high, 4, &heur_pol, &lp_pol, None, &mut clk)
-            .expect("lb ok");
-        assert!(lb.is_some());
-
-        let prox = super::run_proximity(&km, &inc_high, &heur_pol, &lp_pol, None, &mut clk)
-            .expect("prox ok");
-        assert!(prox.is_some());
-    }
-
-    #[test]
-    fn rens_and_rins_incrementally_propagate_fractional_conflicts_without_infeasible_submip() {
-        // Construct a packing/covering instance across two sizes (n=6 and n=12) where
-        // blind 50% rounding of x_i = 0.5 would fix all variables to 1 and violate x0+x1 <= 1.
-        for n in [6_usize, 12_usize] {
-            let mut b = problem::builder::Builder::new();
-            let vars: Vec<_> = (0..n).map(|_| b.add_binary().expect("bin")).collect();
-            for pair in vars.chunks_exact(2) {
-                if let (Some(&x0), Some(&x1)) = (pair.first(), pair.get(1)) {
-                    b.add_linear(
-                        [(x0, 1_i64), (x1, 1_i64)],
-                        problem::scalar::LinearRange::eq(1_i64),
-                        problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
-                    )
-                    .expect("pair eq");
-                }
-            }
-            let obj: Vec<_> = vars
-                .iter()
-                .enumerate()
-                .map(|(i, &c)| (c, i64::try_from((i % 3) + 1).unwrap_or(1)))
-                .collect();
-            b.add_level(
-                problem::objective::Sense::Minimize,
-                obj,
-                0_i64,
-                problem::objective::HoldRule::Exact,
-            )
-            .expect("obj");
-            let prob = b.build().expect("prob");
-            let km = model::Model::from_problem(&prob).expect("km");
-
-            let heur_pol = policy::HeurPolicy::default();
-            let lp_pol = policy::LpBridgePolicy::default();
-            let mut clk =
-                clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
-            // All LP values fractional at 0.5 -> diff = 0.5 > 0.25, or slightly biased 0.8 (diff=0.2 <= 0.25)
-            // where every pair (0.8, 0.8) conflicts under x0 + x1 == 1 if both fixed to 1!
-            let rel_vals = vec![0.8_f64; n];
-            let rel = space::Relaxed::new(rel_vals);
-            let rens =
-                super::run_rens(&km, &rel, &heur_pol, &lp_pol, None, &mut clk).expect("rens ok");
-            assert!(
-                rens.is_some(),
-                "RENS must propagate incrementally and solve n={n}"
-            );
-
-            // Incumbent has suboptimal pair choice (0, 1) on last pair, RINS with 0.8 relaxation
-            // must also back off conflicts and improve incumbent cleanly.
-            let mut inc = Vec::with_capacity(n);
-            for i in 0..n {
-                inc.push(if i % 2 == 1 {
-                    number::Rational::one()
-                } else {
-                    number::Rational::zero()
-                });
-            }
-            let rins = super::run_rins(&km, &rel, &inc, &heur_pol, &lp_pol, None, &mut clk)
-                .expect("rins ok");
-            assert!(
-                rins.is_some(),
-                "RINS must propagate incrementally and improve n={n}"
-            );
-        }
-    }
-
     #[test]
     fn strict_cutoff_rows_step_one_even_when_objective_grid_is_none() {
         let mut b = problem::builder::Builder::new();
@@ -2090,66 +1892,7 @@ mod tests {
     }
 
     #[test]
-    fn rens_relaxes_and_retries_when_soft_fixings_cause_presolve_infeasibility() {
-        // Construct a coupled 6-variable model where LP relaxation has two integral variables
-        // (x4=0, x5=0) and four variables at 0.8 (diff = 0.2 <= 0.25). Coupled parity/implication
-        // constraints make soft-fixing x0=1, x1=1 infeasible only after presolve, while dropping
-        // the soft fixings yields a feasible sub-MIP!
-        let mut b = problem::builder::Builder::new();
-        let x0 = b.add_binary().expect("x0");
-        let x1 = b.add_binary().expect("x1");
-        let x2 = b.add_binary().expect("x2");
-        let x3 = b.add_binary().expect("x3");
-        let y = b.add_integer(0, 10).expect("y");
-        // x0 + x1 <= 1 via 2-step link: y >= 2*x0 + 2*x1, y <= 2 + 10*x2, x2 == 0 -> x0 + x1 <= 1
-        // Yet individual propagation before presolve doesn't tighten x1 when x0=1 if we use y + x3!
-        b.add_linear(
-            [(y, 1_i64), (x0, -3_i64), (x1, -3_i64)],
-            problem::scalar::LinearRange::ge(0_i64),
-            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
-        )
-        .expect("lb");
-        b.add_linear(
-            [(y, 1_i64), (x2, -10_i64)],
-            problem::scalar::LinearRange::le(3_i64),
-            problem::constraint::Origin::Model(problem::constraint::Tag::new(1)),
-        )
-        .expect("ub");
-        b.add_linear(
-            [(x0, 1_i64), (x1, 1_i64), (x3, 1_i64)],
-            problem::scalar::LinearRange::ge(1_i64),
-            problem::constraint::Origin::Model(problem::constraint::Tag::new(2)),
-        )
-        .expect("cover");
-        b.add_level(
-            problem::objective::Sense::Minimize,
-            [
-                (x0, 1_i64),
-                (x1, 2_i64),
-                (x2, 10_i64),
-                (x3, 3_i64),
-                (y, 1_i64),
-            ],
-            0_i64,
-            problem::objective::HoldRule::Exact,
-        )
-        .expect("obj");
-
-        let prob = b.build().expect("prob");
-        let km = model::Model::from_problem(&prob).expect("km");
-        let mut heur_pol = policy::HeurPolicy::default();
-        heur_pol.submip.min_fixing_ratio_per_mille = policy::PerMille::const_clamped(250);
-        let lp_pol = policy::LpBridgePolicy::default();
-        let mut clk =
-            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
-        // x2 = 0.0 (integral), x0 = 0.8, x1 = 0.8, x3 = 0.2, y = 2.0 (integral)
-        let rel = space::Relaxed::new(vec![0.8, 0.8, 0.0, 0.2, 2.0]);
-        let res = super::run_rens(&km, &rel, &heur_pol, &lp_pol, None, &mut clk).expect("rens ok");
-        assert!(res.is_some());
-    }
-
-    #[test]
-    fn neighborhood_prop_budget_scales_in_wu_and_rens_soft_fixes_with_tight_prop_cap() {
+    fn neighborhood_prop_budget_scales_in_wu() {
         let mut b = problem::builder::Builder::new();
         let vars: Vec<_> = (0..6).map(|_| b.add_binary().expect("bin")).collect();
         b.add_linear(
@@ -2198,385 +1941,44 @@ mod tests {
             super::prop_budget_sub_ticks(&big_km, &heur_pol),
             heur_pol.submip.submip_work_cap.sub_ticks() / 8
         );
-
-        // With propagation active and compatible fractional distances (diff = 0.1 <= 0.25),
-        // RENS soft-fixes up to min_fixing_ratio_per_mille.
-        heur_pol.submip.min_fixing_ratio_per_mille = policy::PerMille::const_clamped(500);
-        let lp_pol = policy::LpBridgePolicy::default();
-        let mut clk =
-            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
-        let rel = space::Relaxed::new(vec![1.0, 0.9, 0.9, 0.1, 0.1, 0.1]);
-        let res = super::run_rens(&km, &rel, &heur_pol, &lp_pol, None, &mut clk).expect("rens ok");
-        assert!(res.is_some());
     }
 
     #[test]
-    fn rens_guards_half_fractional_relaxations_and_counts_all_fixed_completion_lp() {
-        // Purely fractional LP relaxation (all variables at 0.5 => diff = 0.5 > 0.25):
-        // RENS must NOT blindly soft-fix 0.5 variables, whereas diff = 0.2 <= 0.25 soft-fixes.
-        let mut b = problem::builder::Builder::new();
-        let vars: Vec<_> = (0..8).map(|_| b.add_binary().expect("bin")).collect();
-        b.add_linear(
-            vars.iter().map(|&c| (c, 1_i64)),
-            problem::scalar::LinearRange::ge(2_i64),
-            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
-        )
-        .expect("cover");
-        let obj: Vec<_> = vars
-            .iter()
-            .enumerate()
-            .map(|(i, &c)| (c, i64::try_from(i + 1).unwrap_or(1)))
-            .collect();
-        b.add_level(
-            problem::objective::Sense::Minimize,
-            obj,
-            0_i64,
-            problem::objective::HoldRule::Exact,
-        )
-        .expect("obj");
-        let prob = b.build().expect("prob");
-        let km = model::Model::from_problem(&prob).expect("km");
-        let heur_pol = policy::HeurPolicy::default();
-        let lp_pol = policy::LpBridgePolicy::default();
-        let mut clk =
-            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
-        // Purely fractional LP relaxation (all variables at 0.5 => diff = 0.5):
-        // RENS soft-fixes up to `min_fixing_ratio_per_mille` and recovers a feasible solution.
-        let half_rel = space::Relaxed::new(vec![0.5_f64; 8]);
-        let half_res =
-            super::run_rens(&km, &half_rel, &heur_pol, &lp_pol, None, &mut clk).expect("rens ok");
-        assert!(
-            half_res.is_some(),
-            "RENS should soft-fix and recover a solution for 0.5 variables"
-        );
-        let compat_rel = space::Relaxed::new(vec![0.8_f64; 8]);
-        let compat_res =
-            super::run_rens(&km, &compat_rel, &heur_pol, &lp_pol, None, &mut clk).expect("rens ok");
-        assert!(
-            compat_res.is_some(),
-            "RENS must soft-fix compatible 0.8 variables (diff <= 0.25)"
-        );
-
-        // Mixed model where all integer variables are integral in LP relaxation and
-        // propagation leaves free_ints == 0: fast-path LP completion must count lp_solves.
-        let mut mb = problem::builder::Builder::new();
-        let x0 = mb.add_binary().expect("x0");
-        let x1 = mb.add_binary().expect("x1");
-        let z = mb.add_continuous(0_i64, 20_i64).expect("z");
-        mb.add_linear(
-            [(x0, 1_i64), (x1, 1_i64)],
-            problem::scalar::LinearRange::ge(1_i64),
-            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
-        )
-        .expect("cov");
-        mb.add_linear(
-            [(x0, 2_i64), (x1, 3_i64), (z, -3_i64)],
-            problem::scalar::LinearRange::le(0_i64),
-            problem::constraint::Origin::Model(problem::constraint::Tag::new(1)),
-        )
-        .expect("epi");
-        mb.add_level(
-            problem::objective::Sense::Minimize,
-            [(x0, 1_i64), (x1, 2_i64), (z, 4_i64)],
-            0_i64,
-            problem::objective::HoldRule::Exact,
-        )
-        .expect("obj");
-        let mprob = mb.build().expect("mprob");
-        let mkm = model::Model::from_problem(&mprob).expect("mkm");
-        let mrel = space::Relaxed::new(vec![1.0_f64, 0.0_f64, 0.667_f64]);
-        let ctx = super::SubMipContext {
-            shared_model: None,
-            structure: None,
-            warm_basis: None,
-            local_boxes: None,
-            active_slot: 0,
-            heur_policy: &heur_pol,
-            lp_policy: &lp_pol,
-            incumbent_state: milp_model::kernel::regime::IncumbentState::Absent,
-            sub_presolver: None,
-        };
-        let mut mclk =
-            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
-        let out = super::run_rens_with_context(&mkm, &mrel, ctx, None, &mut mclk).expect("ok");
-        assert!(out.candidate.is_some());
-        assert!(
-            out.lp_solves >= 1,
-            "all-fixed RENS fast path must account LP completion solve"
-        );
-    }
-
-    #[test]
-    fn rins_crossover_and_dins_recover_sub_unit_continuous_improvements() {
+    fn rens_relaxes_soft_fixings_and_finds_propagated_solution() {
+        // Standalone `run_rens` (`sub_solver: None`) exercises trial-propagation recovery;
+        // sub-MIP retry coverage lives in `crates/milp-search/tests/neighborhood_e2e.rs`.
         let mut b = problem::builder::Builder::new();
         let x0 = b.add_binary().expect("x0");
         let x1 = b.add_binary().expect("x1");
         let x2 = b.add_binary().expect("x2");
         let x3 = b.add_binary().expect("x3");
-        let z = b.add_continuous(0_i64, 10_i64).expect("z");
-
+        let y = b.add_integer(0, 10).expect("y");
         b.add_linear(
-            [(x0, 1_i64), (x1, 1_i64)],
-            problem::scalar::LinearRange::ge(1_i64),
-            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
-        )
-        .expect("c0");
-        b.add_linear(
-            [(x2, 1_i64), (x3, 1_i64)],
-            problem::scalar::LinearRange::ge(1_i64),
-            problem::constraint::Origin::Model(problem::constraint::Tag::new(1)),
-        )
-        .expect("c1");
-        b.add_linear(
-            [(z, 2_i64), (x2, -1_i64)],
-            problem::scalar::LinearRange::ge(0_i64),
-            problem::constraint::Origin::Model(problem::constraint::Tag::new(2)),
-        )
-        .expect("epi");
-        b.add_level(
-            problem::objective::Sense::Minimize,
-            [
-                (x0, 2_i64),
-                (x1, 4_i64),
-                (x2, 3_i64),
-                (x3, 4_i64),
-                (z, 1_i64),
-            ],
-            0_i64,
-            problem::objective::HoldRule::Exact,
-        )
-        .expect("obj");
-
-        let prob = b.build().expect("prob");
-        let km = model::Model::from_problem(&prob).expect("km");
-        let mut heur_pol = policy::HeurPolicy::default();
-        heur_pol.submip.min_fixing_ratio_per_mille = policy::PerMille::const_clamped(250);
-        let lp_pol = policy::LpBridgePolicy::default();
-        let mut clk =
-            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
-
-        // Incumbent [1, 0, 0, 1, 0] has objective 6.0; optimal [1, 0, 1, 0, 0.5] has 5.5 (< 1.0 gain).
-        let inc_6 = vec![
-            number::Rational::one(),
-            number::Rational::zero(),
-            number::Rational::zero(),
-            number::Rational::one(),
-            number::Rational::zero(),
-        ];
-        // Partner [1, 0, 1, 1, 1] has objective 10.0 and agrees on x0=1, x1=0, x3=1?
-        // Use partner [1, 0, 1, 0, 1] with x0=1, x1=0 agreed (50% of 4 ints) and x2/x3 free!
-        let partner = vec![
-            number::Rational::one(),
-            number::Rational::zero(),
-            number::Rational::one(),
-            number::Rational::zero(),
-            number::Rational::one(),
-        ];
-        let rel = space::Relaxed::new(vec![1.0, 0.0, 0.8, 0.2, 0.4]);
-        let expected_obj = number::Rational::new(11_i128, 2_i128).expect("rational");
-
-        let rins = super::run_rins(&km, &rel, &inc_6, &heur_pol, &lp_pol, None, &mut clk)
-            .expect("rins ok")
-            .expect("rins must recover 5.5 improvement");
-        assert_eq!(rins.objective, expected_obj);
-
-        let cross = super::run_crossover(&km, &inc_6, &partner, &heur_pol, &lp_pol, None, &mut clk)
-            .expect("crossover ok")
-            .expect("crossover must recover 5.5 improvement");
-        assert_eq!(cross.objective, expected_obj);
-
-        let mut pool = pool::CandidatePool::new(4);
-        pool.insert(
-            &km,
-            heur::PrimalCandidate {
-                values: inc_6,
-                objective: number::Rational::from(6_i64),
-                source: heur::CandidateSource::Rounding,
-                rule: Some(heur::RuleFamily::Rounding),
-            },
-        );
-        pool.insert(
-            &km,
-            heur::PrimalCandidate {
-                values: partner,
-                objective: number::Rational::from(10_i64),
-                source: heur::CandidateSource::Rounding,
-                rule: Some(heur::RuleFamily::Rounding),
-            },
-        );
-        let dins = super::run_dins(&km, &rel, &pool, &heur_pol, &lp_pol, None, &mut clk)
-            .expect("dins ok")
-            .expect("dins must recover 5.5 improvement");
-        assert_eq!(dins.objective, expected_obj);
-    }
-
-    #[test]
-    fn local_branching_and_proximity_support_general_bounded_integers() {
-        let mut b = problem::builder::Builder::new();
-        let x0 = b.add_integer(0_i64, 5_i64).expect("x0");
-        let x1 = b.add_integer(-2_i64, 4_i64).expect("x1");
-        b.add_linear(
-            [(x0, 1_i64), (x1, 1_i64)],
-            problem::scalar::LinearRange::ge(3_i64),
-            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
-        )
-        .expect("sum");
-        b.add_level(
-            problem::objective::Sense::Minimize,
-            [(x0, 2_i64), (x1, 3_i64)],
-            0_i64,
-            problem::objective::HoldRule::Exact,
-        )
-        .expect("obj");
-        let prob = b.build().expect("prob");
-        let km = model::Model::from_problem(&prob).expect("km");
-        let heur_pol = policy::HeurPolicy::default();
-        let lp_pol = policy::LpBridgePolicy::default();
-        let mut clk =
-            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
-
-        let inc = vec![number::Rational::from(3_i64), number::Rational::from(2_i64)];
-        let lb = super::run_local_branching(&km, &inc, 2, &heur_pol, &lp_pol, None, &mut clk)
-            .expect("lb ok")
-            .expect("local branching must improve general integer incumbent");
-        assert!(lb.objective < number::Rational::from(12_i64));
-
-        let prox = super::run_proximity(&km, &inc, &heur_pol, &lp_pol, None, &mut clk)
-            .expect("prox ok")
-            .expect("proximity must improve general integer incumbent");
-        assert!(prox.objective < number::Rational::from(12_i64));
-    }
-
-    #[test]
-    fn rins_runs_with_single_free_integer_and_continuous_column() {
-        let mut b = problem::builder::Builder::new();
-        let x0 = b.add_binary().expect("x0");
-        let x1 = b.add_binary().expect("x1");
-        let z = b.add_continuous(0_i64, 10_i64).expect("z");
-        b.add_linear(
-            [(x0, 1_i64), (x1, 1_i64)],
-            problem::scalar::LinearRange::ge(1_i64),
-            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
-        )
-        .expect("cov");
-        b.add_linear(
-            [(z, 1_i64), (x1, -4_i64)],
-            problem::scalar::LinearRange::ge(0_i64),
-            problem::constraint::Origin::Model(problem::constraint::Tag::new(1)),
-        )
-        .expect("epi");
-        b.add_level(
-            problem::objective::Sense::Minimize,
-            [(x0, 5_i64), (x1, 1_i64), (z, 1_i64)],
-            0_i64,
-            problem::objective::HoldRule::Exact,
-        )
-        .expect("obj");
-        let prob = b.build().expect("prob");
-        let km = model::Model::from_problem(&prob).expect("km");
-        let mut heur_pol = policy::HeurPolicy::default();
-        heur_pol.submip.min_fixing_ratio_per_mille = policy::PerMille::const_clamped(500);
-        let lp_pol = policy::LpBridgePolicy::default();
-        let mut clk =
-            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
-
-        // Agree on x0 = 0, leaving only x1 (free_ints == 1) and z.
-        let inc = vec![
-            number::Rational::zero(),
-            number::Rational::one(),
-            number::Rational::from(4_i64),
-        ];
-        let rel = space::Relaxed::new(vec![0.0_f64, 0.5_f64, 2.0_f64]);
-        let ctx = super::SubMipContext {
-            shared_model: None,
-            structure: None,
-            warm_basis: None,
-            local_boxes: None,
-            active_slot: 0,
-            heur_policy: &heur_pol,
-            lp_policy: &lp_pol,
-            incumbent_state: milp_model::kernel::regime::IncumbentState::Present,
-            sub_presolver: None,
-        };
-        let out =
-            super::run_rins_with_context(&km, &rel, &inc, ctx, None, &mut clk).expect("rins ok");
-        assert!(out.candidate.is_none());
-        // With x0 fixed at 1 and x1 free (improving x1=1 -> x1=0 with x0=1 gives obj 5 vs 8):
-        let inc_worse = vec![
-            number::Rational::one(),
-            number::Rational::one(),
-            number::Rational::from(4_i64),
-        ];
-        let rel_worse = space::Relaxed::new(vec![1.0_f64, 0.2_f64, 0.8_f64]);
-        let cand = super::run_rins(
-            &km, &rel_worse, &inc_worse, &heur_pol, &lp_pol, None, &mut clk,
-        )
-        .expect("rins ok")
-        .expect("RINS must run when free_ints == 1");
-        assert_eq!(cand.objective, number::Rational::from(5_i64));
-    }
-
-    #[test]
-    fn rens_drops_soft_fixings_before_interval_tightenings_on_node1_lp_infeasibility() {
-        let mut b = problem::builder::Builder::new();
-        let x0 = b.add_binary().expect("x0");
-        let x1 = b.add_binary().expect("x1");
-        let x2 = b.add_binary().expect("x2");
-        let x3 = b.add_binary().expect("x3");
-        let x4 = b.add_binary().expect("x4");
-        let y = b.add_integer(0_i64, 5_i64).expect("y");
-        let z1 = b.add_continuous(0_i64, 5_i64).expect("z1");
-        let z2 = b.add_continuous(0_i64, 5_i64).expect("z2");
-        let z3 = b.add_continuous(0_i64, 5_i64).expect("z3");
-
-        b.add_linear(
-            [
-                (z1, 2_i64),
-                (z2, 3_i64),
-                (z3, 2_i64),
-                (x0, -5_i64),
-                (x1, -5_i64),
-            ],
+            [(y, 1_i64), (x0, -3_i64), (x1, -3_i64)],
             problem::scalar::LinearRange::ge(0_i64),
             problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
         )
-        .expect("lb_comb");
+        .expect("lb");
         b.add_linear(
-            [(z1, 1_i64), (z2, 1_i64), (z3, 1_i64)],
+            [(y, 1_i64), (x2, -10_i64)],
             problem::scalar::LinearRange::le(3_i64),
             problem::constraint::Origin::Model(problem::constraint::Tag::new(1)),
         )
-        .expect("ub_sum");
+        .expect("ub");
         b.add_linear(
-            [
-                (x0, 1_i64),
-                (x1, 1_i64),
-                (x2, 1_i64),
-                (x3, 1_i64),
-                (x4, 1_i64),
-            ],
-            problem::scalar::LinearRange::ge(2_i64),
+            [(x0, 1_i64), (x1, 1_i64), (x3, 1_i64)],
+            problem::scalar::LinearRange::ge(1_i64),
             problem::constraint::Origin::Model(problem::constraint::Tag::new(2)),
         )
-        .expect("cov");
-        b.add_linear(
-            [(x0, 1_i64), (x1, 1_i64), (y, 1_i64)],
-            problem::scalar::LinearRange::ge(1_i64),
-            problem::constraint::Origin::Model(problem::constraint::Tag::new(3)),
-        )
-        .expect("y_cov");
+        .expect("cover");
         b.add_level(
             problem::objective::Sense::Minimize,
             [
                 (x0, 1_i64),
-                (x1, 1_i64),
-                (x2, 2_i64),
-                (x3, 2_i64),
-                (x4, 2_i64),
+                (x1, 2_i64),
+                (x2, 10_i64),
+                (x3, 3_i64),
                 (y, 1_i64),
-                (z1, 1_i64),
-                (z2, 1_i64),
-                (z3, 1_i64),
             ],
             0_i64,
             problem::objective::HoldRule::Exact,
@@ -2590,288 +1992,8 @@ mod tests {
         let lp_pol = policy::LpBridgePolicy::default();
         let mut clk =
             clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
-
-        // Soft-fixing x0=1, x1=1 makes Node-1 LP infeasible; Retry 1 drops soft fixings while
-        // keeping [2, 3] tightening on y=2.5 (whereas optimal without tightening is y=1).
-        let rel = space::Relaxed::new(vec![0.8, 0.8, 0.5, 0.5, 0.5, 2.5, 0.0, 0.0, 0.0]);
-        let cand = super::run_rens(&km, &rel, &heur_pol, &lp_pol, None, &mut clk)
-            .expect("rens ok")
-            .expect("RENS retry must recover after dropping soft fixings");
-        let y_val = cand.values.get(y.slot()).expect("y value");
-        assert!(
-            *y_val >= number::Rational::from(2_i64) && *y_val <= number::Rational::from(3_i64),
-            "Retry 1 must preserve [fl, ce] interval tightening on y (got {y_val})"
-        );
-    }
-
-    #[test]
-    fn rens_unfixes_objective_bound_column_before_giving_up_across_scales() {
-        let lp_pol = policy::LpBridgePolicy::default();
-        let heur_pol = policy::HeurPolicy::default();
-
-        for n in [6_usize, 12, 24] {
-            let mut b = problem::builder::Builder::new();
-            let xs: Vec<_> = (0..n).map(|_| b.add_binary().expect("x")).collect();
-            let w0 = b.add_binary().expect("w0");
-            let w1 = b.add_binary().expect("w1");
-            let w2 = b.add_binary().expect("w2");
-            let z = b.add_integer(0_i64, 4_i64).expect("z");
-
-            for &x in &xs {
-                b.add_linear(
-                    [(x, 1_i64), (z, -1_i64)],
-                    problem::scalar::LinearRange::le(1_i64),
-                    problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
-                )
-                .expect("x_bound");
-            }
-            for (a, c) in [(w0, w1), (w1, w2), (w0, w2)] {
-                b.add_linear(
-                    [(a, 1_i64), (c, 1_i64)],
-                    problem::scalar::LinearRange::ge(1_i64),
-                    problem::constraint::Origin::Model(problem::constraint::Tag::new(1)),
-                )
-                .expect("tri");
-            }
-            b.add_linear(
-                [(w0, 2_i64), (w1, 2_i64), (w2, 2_i64), (z, -3_i64)],
-                problem::scalar::LinearRange::le(3_i64),
-                problem::constraint::Origin::Model(problem::constraint::Tag::new(2)),
-            )
-            .expect("epi");
-            b.add_level(
-                problem::objective::Sense::Minimize,
-                [(z, 1_i64)],
-                0_i64,
-                problem::objective::HoldRule::Exact,
-            )
-            .expect("obj");
-
-            let prob = b.build().expect("prob");
-            let km = model::Model::from_problem(&prob).expect("km");
-            let mut rel_vals = vec![0.0_f64; n];
-            rel_vals.extend_from_slice(&[0.5_f64, 0.5_f64, 0.5_f64, 0.0_f64]);
-            let rel = space::Relaxed::new(rel_vals);
-            let mut clk =
-                clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
-            let cand =
-                super::run_rens(&km, &rel, &heur_pol, &lp_pol, None, &mut clk).expect("rens ok");
-            assert!(
-                cand.is_some(),
-                "RENS must unfix objective-bearing z=0 and find solution for n={n}"
-            );
-            if let Some(c) = cand {
-                let z_val = c.values.get(z.slot()).expect("z value");
-                assert!(
-                    *z_val >= number::Rational::from(1_i64),
-                    "feasible solution must have z >= 1 for n={n} (got {z_val})"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn rens_halves_past_two_infeasible_retries_under_clock_budget() {
-        let mut b = problem::builder::Builder::new();
-        let n = 16_usize;
-        let xs: Vec<_> = (0..n).map(|_| b.add_binary().expect("x")).collect();
-        let w0 = b.add_binary().expect("w0");
-        let w1 = b.add_binary().expect("w1");
-        let w2 = b.add_binary().expect("w2");
-        let s = b.add_binary().expect("s");
-        let obj = b.add_binary().expect("obj");
-
-        for (idx, &x) in xs.iter().enumerate() {
-            for _ in 0..=idx {
-                b.add_linear(
-                    [(x, 1_i64), (s, 1_i64)],
-                    problem::scalar::LinearRange::le(2_i64),
-                    problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
-                )
-                .expect("lock_pad");
-            }
-        }
-        let blocker = *xs.get(2).expect("x2");
-        for (a, c) in [(w0, w1), (w1, w2), (w0, w2)] {
-            b.add_linear(
-                [(a, 1_i64), (c, 1_i64)],
-                problem::scalar::LinearRange::ge(1_i64),
-                problem::constraint::Origin::Model(problem::constraint::Tag::new(1)),
-            )
-            .expect("tri");
-        }
-        b.add_linear(
-            [(w0, 2_i64), (w1, 2_i64), (w2, 2_i64), (blocker, 1_i64)],
-            problem::scalar::LinearRange::le(4_i64),
-            problem::constraint::Origin::Model(problem::constraint::Tag::new(2)),
-        )
-        .expect("couple");
-        b.add_level(
-            problem::objective::Sense::Minimize,
-            [(obj, 1_i64)],
-            0_i64,
-            problem::objective::HoldRule::Exact,
-        )
-        .expect("obj");
-
-        let prob = b.build().expect("prob");
-        let km = model::Model::from_problem(&prob).expect("km");
-        let heur_pol = policy::HeurPolicy::default();
-        let lp_pol = policy::LpBridgePolicy::default();
-        let mut clk =
-            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
-        let mut rel_vals = vec![1.0_f64; n];
-        rel_vals.extend_from_slice(&[0.5_f64, 0.5_f64, 0.5_f64, 0.0_f64, 0.5_f64]);
-        let rel = space::Relaxed::new(rel_vals);
-
-        let cand = super::run_rens(&km, &rel, &heur_pol, &lp_pol, None, &mut clk)
-            .expect("rens ok")
-            .expect("RENS must halve past 2 infeasible retries to drop blocker x2");
-        let x2_val = cand.values.get(blocker.slot()).expect("x2 value");
-        assert_eq!(*x2_val, number::Rational::zero());
-    }
-
-    #[test]
-    fn rens_present_incumbent_mode_preserves_optimality_and_recovers_optimum() {
-        let mut b = problem::builder::Builder::new();
-        let x0 = b.add_binary().expect("x0");
-        let x1 = b.add_binary().expect("x1");
-        let x2 = b.add_binary().expect("x2");
-        let x3 = b.add_binary().expect("x3");
-        b.add_linear(
-            [(x0, 1_i64), (x1, 1_i64), (x2, 1_i64), (x3, 1_i64)],
-            problem::scalar::LinearRange::ge(2_i64),
-            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
-        )
-        .expect("cov");
-        b.add_level(
-            problem::objective::Sense::Minimize,
-            [(x0, 1_i64), (x1, 2_i64), (x2, 5_i64), (x3, 7_i64)],
-            0_i64,
-            problem::objective::HoldRule::Exact,
-        )
-        .expect("obj");
-        let prob = b.build().expect("prob");
-        let km = model::Model::from_problem(&prob).expect("km");
-        let heur_pol = policy::HeurPolicy::default();
-        let lp_pol = policy::LpBridgePolicy::default();
-        let rel = space::Relaxed::new(vec![1.0_f64, 0.5_f64, 0.5_f64, 0.0_f64]);
-        let ctx = super::SubMipContext {
-            shared_model: None,
-            structure: None,
-            warm_basis: None,
-            local_boxes: None,
-            active_slot: 0,
-            heur_policy: &heur_pol,
-            lp_policy: &lp_pol,
-            incumbent_state: milp_model::kernel::regime::IncumbentState::Present,
-            sub_presolver: None,
-        };
-        let mut clk =
-            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
-        let out = super::run_rens_with_context(&km, &rel, ctx, None, &mut clk).expect("rens ok");
-        assert!(out.candidate.is_some());
-        if let Some(cand) = out.candidate {
-            assert_eq!(cand.objective, number::Rational::from(3_i64));
-        }
-    }
-
-    #[test]
-    fn crossover_leaves_free_core_and_relaxes_high_agreement_across_scales() {
-        let lp_pol = policy::LpBridgePolicy::default();
-        let heur_pol = policy::HeurPolicy::default();
-
-        for n in [8_usize, 16, 32] {
-            let mut b = problem::builder::Builder::new();
-            let xs: Vec<_> = (0..n).map(|_| b.add_binary().expect("x")).collect();
-            let y0 = b.add_binary().expect("y0");
-            let y1 = b.add_binary().expect("y1");
-            b.add_linear(
-                [(y0, 1_i64), (y1, 1_i64)],
-                problem::scalar::LinearRange::eq(1_i64),
-                problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
-            )
-            .expect("pair");
-            let mut terms = vec![(y0, 3_i64), (y1, 3_i64)];
-            for (idx, &x) in xs.iter().enumerate() {
-                if idx + 1 == n {
-                    terms.push((x, 10_i64));
-                }
-            }
-            b.add_level(
-                problem::objective::Sense::Minimize,
-                terms,
-                0_i64,
-                problem::objective::HoldRule::Exact,
-            )
-            .expect("obj");
-            let prob = b.build().expect("prob");
-            let km = model::Model::from_problem(&prob).expect("km");
-
-            // best and partner agree on all xs (x_{n-1}=1 has obj 10) and differ on y0,y1 -> >90% agreed.
-            let mut best = vec![number::Rational::zero(); n];
-            *best.get_mut(n - 1).expect("last") = number::Rational::one();
-            best.extend_from_slice(&[number::Rational::one(), number::Rational::zero()]);
-
-            let mut partner = vec![number::Rational::zero(); n];
-            *partner.get_mut(n - 1).expect("last") = number::Rational::one();
-            partner.extend_from_slice(&[number::Rational::zero(), number::Rational::one()]);
-
-            let mut clk =
-                clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
-            let cand =
-                super::run_crossover(&km, &best, &partner, &heur_pol, &lp_pol, None, &mut clk)
-                    .expect("crossover ok")
-                    .expect("Crossover must free high-cost agreed x_{n-1} to improve");
-            assert_eq!(cand.objective, number::Rational::from(3_i64));
-        }
-    }
-
-    #[test]
-    fn local_branching_improves_fractional_continuous_objective_without_cutoff_row() {
-        let mut b = problem::builder::Builder::new();
-        let x0 = b.add_binary().expect("x0");
-        let x1 = b.add_binary().expect("x1");
-        let z = b.add_continuous(0_i64, 10_i64).expect("z");
-
-        b.add_linear(
-            [(x0, 1_i64), (x1, 1_i64)],
-            problem::scalar::LinearRange::ge(1_i64),
-            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
-        )
-        .expect("cov");
-        b.add_linear(
-            [(z, 2_i64), (x1, -1_i64)],
-            problem::scalar::LinearRange::ge(0_i64),
-            problem::constraint::Origin::Model(problem::constraint::Tag::new(1)),
-        )
-        .expect("epi");
-        b.add_level(
-            problem::objective::Sense::Minimize,
-            [(x0, 5_i64), (x1, 4_i64), (z, 1_i64)],
-            0_i64,
-            problem::objective::HoldRule::Exact,
-        )
-        .expect("obj");
-        let prob = b.build().expect("prob");
-        let km = model::Model::from_problem(&prob).expect("km");
-        let heur_pol = policy::HeurPolicy::default();
-        let lp_pol = policy::LpBridgePolicy::default();
-        let mut clk =
-            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
-
-        // Incumbent [1, 0, 0] has obj 5.0; optimal [0, 1, 0.5] has obj 4.5 (0.5 improvement < 1).
-        let inc = vec![
-            number::Rational::one(),
-            number::Rational::zero(),
-            number::Rational::zero(),
-        ];
-        let cand = super::run_local_branching(&km, &inc, 2, &heur_pol, &lp_pol, None, &mut clk)
-            .expect("lb ok")
-            .expect("LocalBranching must recover sub-unit continuous improvement");
-        assert_eq!(
-            cand.objective,
-            number::Rational::new(9_i128, 2_i128).expect("4.5")
-        );
+        let rel = space::Relaxed::new(vec![0.8, 0.8, 0.0, 0.2, 2.0]);
+        let res = super::run_rens(&km, &rel, &heur_pol, &lp_pol, None, &mut clk).expect("rens ok");
+        assert!(res.is_some());
     }
 }
