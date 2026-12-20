@@ -10,7 +10,7 @@ use num_rational::BigRational;
 use num_traits::{Signed as _, ToPrimitive as _};
 
 use milp::{check, exec, mps, options, outcome};
-use milp_core::{raw, scale};
+use milp_core::raw;
 use milp_exact::decimal;
 use milp_format::mps as fmt_mps;
 
@@ -237,6 +237,7 @@ pub fn run_instance(entry: &manifest::MiplibEntry, req: &MiplibRunRequest<'_>) -
     };
     let rows = parsed.rows().len();
     let cols = parsed.columns().len();
+    let sense = parsed.sense();
 
     let mut raw_model = match fmt_mps::to_raw(&parsed) {
         Ok(m) => m,
@@ -253,7 +254,7 @@ pub fn run_instance(entry: &manifest::MiplibEntry, req: &MiplibRunRequest<'_>) -
         }
     };
     if raw_model.objectives.is_empty() {
-        let raw_sense = match parsed.sense() {
+        let raw_sense = match sense {
             fmt_mps::Sense::Minimise => raw::RawSense::Minimize,
             fmt_mps::Sense::Maximise => raw::RawSense::Maximize,
         };
@@ -265,43 +266,7 @@ pub fn run_instance(entry: &manifest::MiplibEntry, req: &MiplibRunRequest<'_>) -
         ));
     }
 
-    if let Err(err) = scale::ExactScaler::exact().scale(&raw_model, None) {
-        if matches!(err, scale::ScaleError::TriviallyInfeasible { .. }) {
-            return judge_trivial_infeasible(
-                entry,
-                &group,
-                (rows, cols),
-                &published_str,
-                parsed.sense(),
-                started,
-            );
-        }
-        return error_row(
-            entry,
-            &group,
-            (rows, cols),
-            ("refused", "refused"),
-            &published_str,
-            started,
-            format!("entry refused: {err}"),
-        );
-    }
-
-    let mps_text = match parsed.text() {
-        Ok(text) => text,
-        Err(err) => {
-            return error_row(
-                entry,
-                &group,
-                (rows, cols),
-                ("refused", "refused"),
-                &published_str,
-                started,
-                format!("serializing MPS failed: {err}"),
-            );
-        }
-    };
-    let loaded = match mps::load_str(&mps_text) {
+    let loaded = match mps::load_parsed(parsed) {
         Ok(m) => m,
         Err(err) => {
             return error_row(
@@ -315,9 +280,22 @@ pub fn run_instance(entry: &manifest::MiplibEntry, req: &MiplibRunRequest<'_>) -
             );
         }
     };
+    if loaded.model().is_none() {
+        return judge_trivial_infeasible(
+            entry,
+            &group,
+            (rows, cols),
+            &published_str,
+            sense,
+            started,
+        );
+    }
 
-    let (budget_opt, work_budget_for_metrics) = if let Some(nodes) = req.node_limit {
-        (options::Budget::Nodes(nodes), 0_u64)
+    let (limits, work_budget_for_metrics) = if let Some(nodes) = req.node_limit {
+        let mut limits = req.options.limits;
+        limits.work = None;
+        limits.nodes = Some(nodes);
+        (limits, 0_u64)
     } else {
         let work_limit = req
             .raw_work_limit
@@ -333,10 +311,13 @@ pub fn run_instance(entry: &manifest::MiplibEntry, req: &MiplibRunRequest<'_>) -
                 format!("invalid zero work limit {work_limit}"),
             );
         };
-        (options::Budget::Work(work_units), work_limit)
+        let mut limits = req.options.limits;
+        limits.nodes = None;
+        limits.work = Some(work_units);
+        (limits, work_limit)
     };
-    let parallelism = if req.threads <= 1 {
-        options::Parallelism::Sequential
+    let execution = if req.threads <= 1 {
+        exec::Execution::Inline
     } else {
         let Ok(wc) = exec::WorkerCount::new(req.threads) else {
             return error_row(
@@ -349,18 +330,18 @@ pub fn run_instance(entry: &manifest::MiplibEntry, req: &MiplibRunRequest<'_>) -
                 format!("invalid thread count {}", req.threads),
             );
         };
-        options::Parallelism::Workers(wc)
+        exec::Execution::Dedicated(wc)
     };
 
     let opts = req
         .options
         .clone()
-        .with_budget(budget_opt)
-        .with_parallelism(parallelism);
+        .with_limits(limits)
+        .with_execution(execution);
 
     let mut recorder = RunRecorder {
         gap: integral::GapRecorder::new(
-            reference_bound(entry, parsed.sense()),
+            reference_bound(entry, sense),
             integral::Horizon::from_budget(work_budget_for_metrics),
         ),
         tree: estimate::TreeRecorder::new(),
@@ -392,7 +373,7 @@ pub fn run_instance(entry: &manifest::MiplibEntry, req: &MiplibRunRequest<'_>) -
             entry,
             group: &group,
             shape: (rows, cols),
-            parsed: &parsed,
+            sense,
             raw_model: &raw_model,
             loaded: &loaded,
             published_str: &published_str,
@@ -460,7 +441,7 @@ struct MiplibEvalContext<'a> {
     entry: &'a manifest::MiplibEntry,
     group: &'a str,
     shape: (usize, usize),
-    parsed: &'a fmt_mps::Mps,
+    sense: fmt_mps::Sense,
     raw_model: &'a raw::RawModel,
     loaded: &'a mps::LoadedMps,
     published_str: &'a str,
@@ -479,7 +460,7 @@ fn evaluate_miplib_outcome(
         entry,
         group,
         shape: (rows, cols),
-        parsed,
+        sense,
         raw_model,
         loaded,
         published_str,
@@ -522,7 +503,7 @@ fn evaluate_miplib_outcome(
     } else if status == "timeout" {
         ("timeout".to_owned(), "wall-clock timeout".to_owned())
     } else if let Some(pub_bound) = entry.published_bound() {
-        match pub_bound.judge(parsed.sense(), status, objective.as_ref(), bound.as_ref()) {
+        match pub_bound.judge(sense, status, objective.as_ref(), bound.as_ref()) {
             manifest::published::MiplibVerdict::Pass => ("pass".to_owned(), "-".to_owned()),
             manifest::published::MiplibVerdict::Open => ("open".to_owned(), "-".to_owned()),
             manifest::published::MiplibVerdict::Refused => ("refused".to_owned(), "-".to_owned()),
@@ -888,7 +869,7 @@ mod tests {
         km.constrain(row2.le(101)).unwrap();
         km.maximize(obj).unwrap();
         let kbuilt = km.build().unwrap();
-        let kopts = milp::options::Options::new().with_budget(milp::options::Budget::Work(
+        let kopts = milp::options::Options::new().with_limits(milp::options::Limits::work(
             milp::options::WorkUnits::new(50).unwrap(),
         ));
         let kout = kbuilt.solve(&kopts).unwrap();

@@ -264,7 +264,8 @@ pub struct DiffArgs {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BenchSettings {
-    /// Effort regime (`"fast"`, `"standard"`, `"thorough"`, `"search_only"`, `"minimal"`).
+    /// Search emphasis regime (`"fast"`, `"balanced"`, `"standard"`, `"feasibility"`,
+    /// `"optimality"`, `"best_bound"`, `"thorough"`, `"search_only"`, `"minimal"`).
     pub effort: Option<String>,
     /// Presolve regime (`"off"`, `"enabled"`).
     pub presolve: Option<String>,
@@ -284,21 +285,21 @@ impl BenchSettings {
     /// Applies non-null JSON settings fields onto `opts`.
     pub fn apply_to(&self, mut opts: options::Options) -> Result<options::Options, BenchError> {
         if let Some(effort_name) = self.effort.as_deref() {
-            opts = opts.with_effort(parse_effort(effort_name)?);
+            opts = opts.with_emphasis(parse_emphasis(effort_name)?);
         }
         if self.presolve.is_some() || self.cuts.is_some() || self.heuristics.is_some() {
-            let (mut pre, mut cuts, mut heur) = match opts.effort {
-                options::Effort::Custom {
+            let (mut pre, mut cuts, mut heur) = match opts.emphasis {
+                options::Emphasis::Custom {
                     presolve,
                     cuts,
                     heuristics,
                 } => (presolve, cuts, heuristics),
-                options::Effort::SearchOnly => (
+                options::Emphasis::SearchOnly => (
                     options::Presolve::Enabled,
                     options::Cuts::Standard,
                     options::Heuristics::Off,
                 ),
-                options::Effort::Minimal => (
+                options::Emphasis::Minimal => (
                     options::Presolve::Off,
                     options::Cuts::Off,
                     options::Heuristics::Off,
@@ -318,16 +319,17 @@ impl BenchSettings {
             if let Some(h) = self.heuristics.as_deref() {
                 heur = parse_heuristics(h)?;
             }
-            opts = opts.with_effort(options::Effort::custom(pre, cuts, heur));
+            opts = opts.with_emphasis(options::Emphasis::custom(pre, cuts, heur));
         }
         if let Some(seed) = self.seed {
             opts = opts.with_seed(seed);
         }
         if let Some(mib) = self.tree_memory_mib {
-            let limit = options::TreeMemoryLimit::from_mib(mib).map_err(|e| {
+            let limit = options::ByteLimit::from_mib(mib).map_err(|e| {
                 BenchError::Config(format!("invalid settings tree_memory_mib {mib}: {e}"))
             })?;
-            opts = opts.with_tree_memory(limit);
+            let limits = opts.limits.with_tree_memory(limit);
+            opts = opts.with_limits(limits);
         }
         if let Some(unsettled) = self.unsettled.as_deref() {
             opts = opts.with_unsettled(parse_unsettled(unsettled)?);
@@ -1020,13 +1022,16 @@ pub fn resolve_node_limit(exec: &RunExecArgs) -> Result<Option<NonZeroU64>, Benc
     }
 }
 
-fn parse_effort(raw: &str) -> Result<options::Effort, BenchError> {
+fn parse_emphasis(raw: &str) -> Result<options::Emphasis, BenchError> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "fast" => Ok(options::Effort::Fast),
-        "standard" => Ok(options::Effort::Standard),
-        "thorough" => Ok(options::Effort::Thorough),
-        "search_only" | "search-only" => Ok(options::Effort::SearchOnly),
-        "minimal" => Ok(options::Effort::Minimal),
+        "fast" => Ok(options::Emphasis::Fast),
+        "standard" | "balanced" => Ok(options::Emphasis::Balanced),
+        "feasibility" => Ok(options::Emphasis::Feasibility),
+        "optimality" => Ok(options::Emphasis::Optimality),
+        "best_bound" | "best-bound" => Ok(options::Emphasis::BestBound),
+        "thorough" => Ok(options::Emphasis::Thorough),
+        "search_only" | "search-only" => Ok(options::Emphasis::SearchOnly),
+        "minimal" => Ok(options::Emphasis::Minimal),
         other => Err(BenchError::Config(format!(
             "unknown settings effort '{other}'"
         ))),

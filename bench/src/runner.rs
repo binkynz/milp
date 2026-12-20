@@ -812,7 +812,7 @@ mod tests {
             Err(crate::BenchError::InvalidArg(_))
         ));
 
-        // Root-only multilevel solve honors `Budget::Nodes(1)`.
+        // Root-only multilevel solve honors `Limits::nodes(1)`.
         let all = multilevel::generate_suite();
         let inst = all
             .iter()

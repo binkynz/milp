@@ -135,7 +135,6 @@ cfg_test_prod_hooks = 215
 "crates/milp-simplex/src/state/price.rs" = 970
 "crates/milp/src/model.rs" = 756
 "crates/milp/src/model/expr.rs" = 1243
-"crates/milp/src/options.rs" = 1179
 "crates/milp/src/outcome.rs" = 968
 
 # Production named structs exceeding 12 fields.

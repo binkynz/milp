@@ -30,8 +30,11 @@ pub(super) fn run_instance(
         }
     };
 
-    let (budget_opt, work_budget_for_detail) = if let Some(nodes) = req.node_limit {
-        (options::Budget::Nodes(nodes), 0_u64)
+    let (limits, work_budget_for_detail) = if let Some(nodes) = req.node_limit {
+        let mut limits = req.options.limits;
+        limits.work = None;
+        limits.nodes = Some(nodes);
+        (limits, 0_u64)
     } else {
         let Ok(work_units) = options::WorkUnits::new(req.work_limit.max(1)) else {
             return error_row(
@@ -41,10 +44,13 @@ pub(super) fn run_instance(
                 format!("invalid work limit {}", req.work_limit),
             );
         };
-        (options::Budget::Work(work_units), req.work_limit.max(1))
+        let mut limits = req.options.limits;
+        limits.nodes = None;
+        limits.work = Some(work_units);
+        (limits, req.work_limit.max(1))
     };
-    let parallelism = if req.threads <= 1 {
-        options::Parallelism::Sequential
+    let execution = if req.threads <= 1 {
+        exec::Execution::Inline
     } else {
         let Ok(wc) = exec::WorkerCount::new(req.threads) else {
             return error_row(
@@ -54,14 +60,14 @@ pub(super) fn run_instance(
                 format!("invalid thread count {}", req.threads),
             );
         };
-        options::Parallelism::Workers(wc)
+        exec::Execution::Dedicated(wc)
     };
 
     let mut opts = req
         .options
         .clone()
-        .with_budget(budget_opt)
-        .with_parallelism(parallelism);
+        .with_limits(limits)
+        .with_execution(execution);
 
     for (spec_lvl, &lid) in permuted.spec.levels.iter().zip(&level_ids) {
         let apply_lvl_work = req.node_limit.is_none() && spec_lvl.work_limit.is_some();
@@ -71,7 +77,7 @@ pub(super) fn run_instance(
                 && let Some(wl) = spec_lvl.work_limit
                 && let Ok(wu) = options::WorkUnits::new(wl)
             {
-                ov = ov.with_budget(options::Budget::Work(wu));
+                ov = ov.with_limits(options::Limits::work(wu).with_tree_memory(limits.tree_memory));
             }
             if spec_lvl.drop_hold_unsettled {
                 ov = ov.with_unsettled(options::UnsettledPolicy::DropHold);
