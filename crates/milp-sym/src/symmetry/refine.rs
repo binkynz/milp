@@ -16,11 +16,14 @@
 //! - Brendan D. McKay and Adolfo Piperno (2014). Practical graph isomorphism, II.
 //!   Journal of Symbolic Computation 60:94-112.
 
+mod scratch;
+
 use std::cmp;
 use std::collections::BTreeSet;
 
 use milp_core::clock;
 
+use self::scratch::RefineScratch;
 use super::graph;
 
 /// Trace matching status along a search branch relative to the leftmost leaf.
@@ -103,8 +106,8 @@ pub struct OrderedPartition {
     work_queue: BTreeSet<(usize, usize, usize)>,
     /// Reusable edge-color signature buffer per candidate vertex `(edge_color, neighbor_cell)`.
     nbr_sigs: Vec<(u32, usize, graph::EdgeColor)>,
-    sig_starts: Vec<usize>,
     sig_flat: Vec<(graph::EdgeColor, usize)>,
+    scratch: RefineScratch,
     cell_undo: Vec<CellUndo>,
     vertex_undo: Vec<VertexUndo>,
     checkpoints: Vec<(usize, usize, usize)>,
@@ -168,8 +171,8 @@ impl OrderedPartition {
             in_queue: vec![false; n.saturating_add(1)],
             work_queue: BTreeSet::new(),
             nbr_sigs: Vec::new(),
-            sig_starts: Vec::new(),
             sig_flat: Vec::new(),
+            scratch: RefineScratch::with_capacity(n),
             cell_undo: Vec::new(),
             vertex_undo: Vec::new(),
             checkpoints: Vec::new(),
@@ -437,9 +440,6 @@ impl OrderedPartition {
         sym_graph: &graph::SymGraph,
         clock: &mut clock::DetClock,
     ) -> TraceStatus {
-        let mut target_touched: Vec<usize> = Vec::new();
-        let mut is_touched = vec![false; self.perm.len().saturating_add(1)];
-
         while let Some(splitter) = self.pop_smallest_cell() {
             if matches!(
                 self.trace_status(),
@@ -459,7 +459,7 @@ impl OrderedPartition {
                 continue;
             }
 
-            target_touched.clear();
+            self.scratch.clear_marks();
             self.nbr_sigs.clear();
 
             for pos in sp_start..sp_start.saturating_add(sp_len) {
@@ -484,26 +484,14 @@ impl OrderedPartition {
                         continue;
                     }
                     self.nbr_sigs.push((v, target_cell, ec));
-                    if target_cell >= is_touched.len() {
-                        is_touched.resize(target_cell.saturating_add(1), false);
-                    }
-                    if is_touched.get(target_cell).copied() == Some(false) {
-                        if let Some(flag) = is_touched.get_mut(target_cell) {
-                            *flag = true;
-                        }
-                        target_touched.push(target_cell);
-                    }
+                    self.scratch.mark(target_cell);
                 }
             }
 
             if self.nbr_sigs.is_empty() {
                 continue;
             }
-            for &tc in &target_touched {
-                if let Some(flag) = is_touched.get_mut(tc) {
-                    *flag = false;
-                }
-            }
+            self.scratch.clear_marks();
 
             self.split_touched_cells(sp_start, sp_len, clock);
         }
@@ -547,7 +535,6 @@ impl OrderedPartition {
                 continue;
             };
 
-            self.sig_starts.clear();
             self.sig_flat.clear();
             let mut vertex_sig_ranges: Vec<(u32, usize, usize)> = Vec::new();
 
@@ -889,8 +876,8 @@ mod tests {
             in_queue: vec![false; n + 1],
             work_queue: BTreeSet::new(),
             nbr_sigs: Vec::new(),
-            sig_starts: Vec::new(),
             sig_flat: Vec::new(),
+            scratch: refine::RefineScratch::with_capacity(n),
             cell_undo: Vec::new(),
             vertex_undo: Vec::new(),
             checkpoints: Vec::new(),

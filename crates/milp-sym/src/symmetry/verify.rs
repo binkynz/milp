@@ -11,11 +11,14 @@
 //!   symmetry handling methods for mixed integer programs. Mathematical
 //!   Programming Computation 11:37-93.
 
+mod index;
+
 use std::collections::BTreeMap;
 
 use milp_core::{clock, problem};
 
-use super::graph;
+use self::index::{IndexedRows, collect_touched_rows};
+use super::{graph, util};
 
 /// Sparse or dense column permutation representation over `0..num_cols`.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -150,7 +153,7 @@ struct CanonicalCardinality {
     columns: Vec<u32>,
 }
 
-/// Pre-canonicalized problem structure enabling exact `O(nnz log m)` verification
+/// Pre-canonicalized problem structure enabling exact support-indexed verification
 /// of candidate column permutations without approximation tolerances.
 #[derive(Clone, Debug)]
 pub struct AutomorphismVerifier {
@@ -158,16 +161,20 @@ pub struct AutomorphismVerifier {
     col_bounds: Vec<(i64, i64, bool)>,
     frozen_cols: Vec<bool>,
     obj_maps: Vec<BTreeMap<u32, i64>>,
-    linear_rows: BTreeMap<CanonicalLinear, usize>,
-    indicator_rows: BTreeMap<CanonicalIndicator, usize>,
-    cardinality_rows: BTreeMap<CanonicalCardinality, usize>,
+    linear: IndexedRows<CanonicalLinear>,
+    indicators: IndexedRows<CanonicalIndicator>,
+    cardinalities: IndexedRows<CanonicalCardinality>,
     tie_coords: Vec<BTreeMap<u32, i64>>,
 }
 
 impl AutomorphismVerifier {
-    /// Constructs an exact verifier directly from `problem` and `ctx`.
-    #[must_use]
-    pub fn from_problem(problem: &problem::Problem, ctx: graph::DetectionContext<'_>) -> Self {
+    /// Constructs an exact verifier directly from `problem` and `ctx`,
+    /// metering construction work deterministically on `clock`.
+    pub fn from_problem(
+        problem: &problem::Problem,
+        ctx: graph::DetectionContext<'_>,
+        clock: &mut clock::DetClock,
+    ) -> Result<Self, graph::GraphError> {
         let num_cols = problem.columns().len();
         let bounds_vec = problem.steering_bounds();
         let mut col_bounds = Vec::with_capacity(num_cols);
@@ -179,11 +186,17 @@ impl AutomorphismVerifier {
             let is_int = matches!(col.integrality(), problem::column::Integrality::Integer);
             col_bounds.push((lo, hi, is_int));
         }
+        clock.record(
+            clock::CounterFamily::Detection,
+            u64::try_from(num_cols).unwrap_or(u64::MAX),
+        );
 
         let mut frozen_cols = vec![false; num_cols];
+        let mut freeze_work = 0_u64;
         for fam in problem.families().iter() {
             if !fam.is_equivariant() {
                 for &col in fam.support().iter().chain(fam.owned().iter()) {
+                    freeze_work = freeze_work.saturating_add(1);
                     if let Some(flag) = frozen_cols.get_mut(col.slot()) {
                         *flag = true;
                     }
@@ -202,56 +215,71 @@ impl AutomorphismVerifier {
             for level_id in iter_ids {
                 let (cols, cons) = hold.support(level_id);
                 for col in cols {
+                    freeze_work = freeze_work.saturating_add(1);
                     if let Some(flag) = frozen_cols.get_mut(col.slot()) {
                         *flag = true;
                     }
                 }
                 for con in cons {
+                    freeze_work = freeze_work.saturating_add(1);
                     if let Some(c) = problem.constraints().get(con) {
-                        mark_con_cols_frozen(c, &mut frozen_cols);
+                        util::freeze_constraint_columns(c, &mut frozen_cols);
                     }
                 }
             }
         }
         if matches!(ctx.tie_action, graph::TieAction::Fixing) {
             for entry in problem.tie().entries() {
+                freeze_work = freeze_work.saturating_add(1);
                 if let Some(flag) = frozen_cols.get_mut(entry.column().slot()) {
                     *flag = true;
                 }
             }
         }
+        if freeze_work > 0 {
+            clock.record(clock::CounterFamily::Detection, freeze_work);
+        }
 
         let mut obj_maps = Vec::with_capacity(problem.objectives().objectives().len());
+        let mut obj_work = 0_u64;
         for obj in problem.objectives().objectives() {
+            obj_work =
+                obj_work.saturating_add(u64::try_from(obj.terms().len()).unwrap_or(u64::MAX));
             let mut acc: BTreeMap<u32, i128> = BTreeMap::new();
             for &(col, coeff) in obj.terms() {
-                if let Ok(slot) = u32::try_from(col.slot()) {
-                    let e = acc.entry(slot).or_insert(0);
-                    *e = e.saturating_add(i128::from(coeff));
-                }
+                let slot = u32::try_from(col.slot())
+                    .map_err(|_| graph::GraphError::VertexOverflow(num_cols))?;
+                let e = acc.entry(slot).or_insert(0);
+                *e = (*e)
+                    .checked_add(i128::from(coeff))
+                    .ok_or(graph::GraphError::CoefficientOverflow)?;
             }
-            let exact: BTreeMap<u32, i64> = acc
-                .into_iter()
-                .filter_map(|(c, v)| {
-                    if v == 0 {
-                        None
-                    } else {
-                        i64::try_from(v).ok().map(|exact| (c, exact))
-                    }
-                })
-                .collect();
+            let mut exact = BTreeMap::new();
+            for (c, v) in acc {
+                if v == 0 {
+                    continue;
+                }
+                let coeff = i64::try_from(v).map_err(|_| graph::GraphError::CoefficientOverflow)?;
+                exact.insert(c, coeff);
+            }
             obj_maps.push(exact);
+        }
+        if obj_work > 0 {
+            clock.record(clock::CounterFamily::Detection, obj_work);
         }
 
         let mut linear_rows: BTreeMap<CanonicalLinear, usize> = BTreeMap::new();
         let mut indicator_rows: BTreeMap<CanonicalIndicator, usize> = BTreeMap::new();
         let mut cardinality_rows: BTreeMap<CanonicalCardinality, usize> = BTreeMap::new();
+        let mut con_work = 0_u64;
 
         for (_, con) in problem.constraints().iter() {
             match con.kind() {
                 problem::constraint::ConstraintKind::Linear(row) => {
+                    con_work = con_work
+                        .saturating_add(u64::try_from(row.terms().len()).unwrap_or(u64::MAX));
                     let (lower, upper) = row.range().bounds();
-                    let terms = canonical_terms(row.terms());
+                    let terms = canonical_terms(row.terms(), num_cols)?;
                     let key = CanonicalLinear {
                         lower,
                         upper,
@@ -261,9 +289,13 @@ impl AutomorphismVerifier {
                     *cnt = cnt.saturating_add(1);
                 }
                 problem::constraint::ConstraintKind::Indicator(ind) => {
+                    con_work = con_work.saturating_add(
+                        u64::try_from(ind.terms().len().saturating_add(1)).unwrap_or(u64::MAX),
+                    );
                     let (lower, upper) = ind.range().bounds();
-                    let terms = canonical_terms(ind.terms());
-                    let lit = u32::try_from(ind.literal().slot()).unwrap_or(u32::MAX);
+                    let terms = canonical_terms(ind.terms(), num_cols)?;
+                    let lit = u32::try_from(ind.literal().slot())
+                        .map_err(|_| graph::GraphError::VertexOverflow(num_cols))?;
                     let key = CanonicalIndicator {
                         active_on: encode_active_on(ind.active_on()),
                         mode: encode_mode(ind.mode()),
@@ -276,11 +308,15 @@ impl AutomorphismVerifier {
                     *cnt = cnt.saturating_add(1);
                 }
                 problem::constraint::ConstraintKind::Cardinality(card) => {
-                    let mut columns: Vec<u32> = card
-                        .columns()
-                        .iter()
-                        .filter_map(|c| u32::try_from(c.slot()).ok())
-                        .collect();
+                    con_work = con_work
+                        .saturating_add(u64::try_from(card.columns().len()).unwrap_or(u64::MAX));
+                    let mut columns = Vec::with_capacity(card.columns().len());
+                    for c in card.columns() {
+                        columns.push(
+                            u32::try_from(c.slot())
+                                .map_err(|_| graph::GraphError::VertexOverflow(num_cols))?,
+                        );
+                    }
                     columns.sort_unstable();
                     let key = CanonicalCardinality {
                         sense: encode_card_sense(card.sense()),
@@ -293,19 +329,54 @@ impl AutomorphismVerifier {
                 _ => {}
             }
         }
+        if con_work > 0 {
+            clock.record(clock::CounterFamily::Detection, con_work);
+        }
 
-        let tie_coords = build_tie_coords(problem, ctx.tie_action);
+        let linear = IndexedRows::build(
+            num_cols,
+            linear_rows,
+            |row, push| {
+                for &(col, _) in &row.terms {
+                    push(col);
+                }
+            },
+            clock,
+        );
+        let indicators = IndexedRows::build(
+            num_cols,
+            indicator_rows,
+            |ind, push| {
+                push(ind.literal);
+                for &(col, _) in &ind.terms {
+                    push(col);
+                }
+            },
+            clock,
+        );
+        let cardinalities = IndexedRows::build(
+            num_cols,
+            cardinality_rows,
+            |card, push| {
+                for &col in &card.columns {
+                    push(col);
+                }
+            },
+            clock,
+        );
 
-        Self {
+        let tie_coords = build_tie_coords(problem, ctx.tie_action, num_cols, clock)?;
+
+        Ok(Self {
             num_cols,
             col_bounds,
             frozen_cols,
             obj_maps,
-            linear_rows,
-            indicator_rows,
-            cardinality_rows,
+            linear,
+            indicators,
+            cardinalities,
             tie_coords,
-        }
+        })
     }
 
     /// Returns `true` if `perm` is a valid exact column automorphism of the problem.
@@ -383,19 +454,15 @@ impl AutomorphismVerifier {
     }
 
     fn verify_linear(&self, perm: &Permutation, clock: &mut clock::DetClock) -> bool {
+        let touched = collect_touched_rows(&self.linear.by_col, perm);
         let mut work = 0_u64;
-        for (row, &count) in &self.linear_rows {
-            let mut touches_support = false;
+        for rid in touched {
+            let Some((row, count)) = self.linear.entries.get(rid) else {
+                continue;
+            };
             let mut mapped_terms = Vec::with_capacity(row.terms.len());
             for &(col, coeff) in &row.terms {
-                let img = perm.image_of(col);
-                if img != col {
-                    touches_support = true;
-                }
-                mapped_terms.push((img, coeff));
-            }
-            if !touches_support {
-                continue;
+                mapped_terms.push((perm.image_of(col), coeff));
             }
             mapped_terms.sort_unstable();
             let mapped = CanonicalLinear {
@@ -404,7 +471,7 @@ impl AutomorphismVerifier {
                 terms: mapped_terms,
             };
             work = work.saturating_add(u64::try_from(row.terms.len()).unwrap_or(u64::MAX));
-            if self.linear_rows.get(&mapped).copied().unwrap_or(0) != count {
+            if self.linear.counts.get(&mapped).copied().unwrap_or(0) != *count {
                 clock.record(clock::CounterFamily::Detection, work);
                 return false;
             }
@@ -415,20 +482,16 @@ impl AutomorphismVerifier {
     }
 
     fn verify_indicators(&self, perm: &Permutation, clock: &mut clock::DetClock) -> bool {
+        let touched = collect_touched_rows(&self.indicators.by_col, perm);
         let mut work = 0_u64;
-        for (ind, &count) in &self.indicator_rows {
+        for rid in touched {
+            let Some((ind, count)) = self.indicators.entries.get(rid) else {
+                continue;
+            };
             let img_lit = perm.image_of(ind.literal);
-            let mut touches_support = img_lit != ind.literal;
             let mut mapped_terms = Vec::with_capacity(ind.terms.len());
             for &(col, coeff) in &ind.terms {
-                let img = perm.image_of(col);
-                if img != col {
-                    touches_support = true;
-                }
-                mapped_terms.push((img, coeff));
-            }
-            if !touches_support {
-                continue;
+                mapped_terms.push((perm.image_of(col), coeff));
             }
             mapped_terms.sort_unstable();
             let mapped = CanonicalIndicator {
@@ -442,7 +505,7 @@ impl AutomorphismVerifier {
             work = work.saturating_add(
                 u64::try_from(ind.terms.len().saturating_add(1)).unwrap_or(u64::MAX),
             );
-            if self.indicator_rows.get(&mapped).copied().unwrap_or(0) != count {
+            if self.indicators.counts.get(&mapped).copied().unwrap_or(0) != *count {
                 clock.record(clock::CounterFamily::Detection, work);
                 return false;
             }
@@ -453,19 +516,15 @@ impl AutomorphismVerifier {
     }
 
     fn verify_cardinalities(&self, perm: &Permutation, clock: &mut clock::DetClock) -> bool {
+        let touched = collect_touched_rows(&self.cardinalities.by_col, perm);
         let mut work = 0_u64;
-        for (card, &count) in &self.cardinality_rows {
-            let mut touches_support = false;
+        for rid in touched {
+            let Some((card, count)) = self.cardinalities.entries.get(rid) else {
+                continue;
+            };
             let mut mapped_cols = Vec::with_capacity(card.columns.len());
             for &col in &card.columns {
-                let img = perm.image_of(col);
-                if img != col {
-                    touches_support = true;
-                }
-                mapped_cols.push(img);
-            }
-            if !touches_support {
-                continue;
+                mapped_cols.push(perm.image_of(col));
             }
             mapped_cols.sort_unstable();
             let mapped = CanonicalCardinality {
@@ -474,7 +533,7 @@ impl AutomorphismVerifier {
                 columns: mapped_cols,
             };
             work = work.saturating_add(u64::try_from(card.columns.len()).unwrap_or(u64::MAX));
-            if self.cardinality_rows.get(&mapped).copied().unwrap_or(0) != count {
+            if self.cardinalities.counts.get(&mapped).copied().unwrap_or(0) != *count {
                 clock.record(clock::CounterFamily::Detection, work);
                 return false;
             }
@@ -485,87 +544,70 @@ impl AutomorphismVerifier {
     }
 }
 
-fn mark_con_cols_frozen(con: &problem::constraint::Constraint, frozen_cols: &mut [bool]) {
-    match con.kind() {
-        problem::constraint::ConstraintKind::Linear(row) => {
-            for &(c, _) in row.terms() {
-                if let Some(flag) = frozen_cols.get_mut(c.slot()) {
-                    *flag = true;
-                }
-            }
-        }
-        problem::constraint::ConstraintKind::Indicator(ind) => {
-            if let Some(flag) = frozen_cols.get_mut(ind.literal().slot()) {
-                *flag = true;
-            }
-            for &(c, _) in ind.terms() {
-                if let Some(flag) = frozen_cols.get_mut(c.slot()) {
-                    *flag = true;
-                }
-            }
-        }
-        problem::constraint::ConstraintKind::Cardinality(card) => {
-            for &c in card.columns() {
-                if let Some(flag) = frozen_cols.get_mut(c.slot()) {
-                    *flag = true;
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
 fn build_tie_coords(
     problem: &problem::Problem,
     tie_action: graph::TieAction,
-) -> Vec<BTreeMap<u32, i64>> {
+    num_cols: usize,
+    clock: &mut clock::DetClock,
+) -> Result<Vec<BTreeMap<u32, i64>>, graph::GraphError> {
     if !matches!(tie_action, graph::TieAction::Permuting) {
-        return Vec::new();
+        return Ok(Vec::new());
     }
+    let entries = problem.tie().entries();
+    clock.record(
+        clock::CounterFamily::Detection,
+        u64::try_from(entries.len()).unwrap_or(u64::MAX),
+    );
     let mut grouped: BTreeMap<u32, BTreeMap<u32, i128>> = BTreeMap::new();
-    for entry in problem.tie().entries() {
-        let Some(col) = u32::try_from(entry.column().slot()).ok() else {
-            continue;
-        };
+    for entry in entries {
+        let col = u32::try_from(entry.column().slot())
+            .map_err(|_| graph::GraphError::VertexOverflow(num_cols))?;
         let coord_map = grouped.entry(entry.coordinate().get()).or_default();
         let val = coord_map.entry(col).or_insert(0);
-        *val = val.saturating_add(i128::from(entry.scale()));
+        *val = (*val)
+            .checked_add(i128::from(entry.scale()))
+            .ok_or(graph::GraphError::CoefficientOverflow)?;
     }
 
-    grouped
-        .into_values()
-        .map(|coord_map| {
-            coord_map
-                .into_iter()
-                .filter_map(|(c, v)| {
-                    if v == 0 {
-                        None
-                    } else {
-                        i64::try_from(v).ok().map(|exact| (c, exact))
-                    }
-                })
-                .collect()
-        })
-        .collect()
+    let mut coords = Vec::with_capacity(grouped.len());
+    for coord_map in grouped.into_values() {
+        let mut exact = BTreeMap::new();
+        for (c, v) in coord_map {
+            if v == 0 {
+                continue;
+            }
+            let scale = i64::try_from(v).map_err(|_| graph::GraphError::CoefficientOverflow)?;
+            exact.insert(c, scale);
+        }
+        coords.push(exact);
+    }
+
+    Ok(coords)
 }
 
-fn canonical_terms(terms: &[(problem::column::Id, i64)]) -> Vec<(u32, i64)> {
+pub(super) fn canonical_terms(
+    terms: &[(problem::column::Id, i64)],
+    num_cols: usize,
+) -> Result<Vec<(u32, i64)>, graph::GraphError> {
     let mut acc: BTreeMap<u32, i128> = BTreeMap::new();
     for &(col, coeff) in terms {
-        if let Ok(slot) = u32::try_from(col.slot()) {
-            let e = acc.entry(slot).or_insert(0);
-            *e = e.saturating_add(i128::from(coeff));
-        }
+        let slot =
+            u32::try_from(col.slot()).map_err(|_| graph::GraphError::VertexOverflow(num_cols))?;
+        let e = acc.entry(slot).or_insert(0);
+        *e = (*e)
+            .checked_add(i128::from(coeff))
+            .ok_or(graph::GraphError::CoefficientOverflow)?;
     }
-    acc.into_iter()
-        .filter_map(|(c, v)| {
-            if v == 0 {
-                None
-            } else {
-                i64::try_from(v).ok().map(|exact| (c, exact))
-            }
-        })
-        .collect()
+    let mut out = Vec::with_capacity(acc.len());
+    for (c, v) in acc {
+        if v == 0 {
+            continue;
+        }
+        let exact = i64::try_from(v).map_err(|_| graph::GraphError::CoefficientOverflow)?;
+        out.push((c, exact));
+    }
+
+    Ok(out)
 }
 
 const fn encode_active_on(active: problem::constraint::ActiveOn) -> u8 {

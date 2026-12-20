@@ -138,11 +138,27 @@ impl OrbitForest {
         true
     }
 
+    fn reset(&mut self) {
+        for (idx, p) in self.parent.iter_mut().enumerate() {
+            let v = u32::try_from(idx).unwrap_or(u32::MAX);
+            *p = v;
+            if let Some(r) = self.rep.get_mut(idx) {
+                *r = v;
+            }
+        }
+        self.rank.fill(0);
+    }
+
     fn merge_permutation(&mut self, perm: &verify::Permutation) {
         for &(c, img) in &perm.support {
             self.merge(c, img);
         }
     }
+}
+
+struct LeftmostLeaf {
+    col_order: Vec<u32>,
+    branch_verts: Vec<u32>,
 }
 
 struct SearchEngine<'a> {
@@ -151,9 +167,8 @@ struct SearchEngine<'a> {
     limits: SearchLimits,
     cancel: Option<&'a clock::CancelToken>,
     partition: refine::OrderedPartition,
-    leftmost_branch_verts: Vec<u32>,
-    leftmost_col_order: Vec<u32>,
-    first_leaf_ready: bool,
+    branch_path: Vec<u32>,
+    leftmost: Option<LeftmostLeaf>,
     orbits_at_depth: Vec<OrbitForest>,
     generators: Vec<verify::Permutation>,
     nodes_visited: usize,
@@ -202,9 +217,8 @@ pub fn discover_generators(
         limits,
         cancel,
         partition,
-        leftmost_branch_verts: Vec::new(),
-        leftmost_col_order: Vec::new(),
-        first_leaf_ready: false,
+        branch_path: Vec::new(),
+        leftmost: None,
         orbits_at_depth: Vec::new(),
         generators: Vec::new(),
         nodes_visited: 0,
@@ -257,13 +271,11 @@ impl<'a> SearchEngine<'a> {
 
         let num_cols = self.sym_graph.num_cols();
         if self.partition.columns_discrete(num_cols) {
-            self.handle_leaf(depth, clock);
-            return None;
+            return self.handle_leaf(clock);
         }
 
         let Some(target_cell) = self.partition.select_target_column_cell(num_cols) else {
-            self.handle_leaf(depth, clock);
-            return None;
+            return self.handle_leaf(clock);
         };
 
         let mut candidates: Vec<u32> = self.partition.cell_vertices(target_cell).to_vec();
@@ -275,6 +287,8 @@ impl<'a> SearchEngine<'a> {
         if self.orbits_at_depth.len() <= depth {
             self.orbits_at_depth
                 .resize_with(depth.saturating_add(1), || OrbitForest::with_cols(num_cols));
+        } else if let Some(forest) = self.orbits_at_depth.get_mut(depth) {
+            forest.reset();
         }
 
         let node_baseline_len = self.partition.baseline_len();
@@ -293,8 +307,7 @@ impl<'a> SearchEngine<'a> {
 
             let saved_mode = self.partition.trace_mode();
             self.partition.checkpoint();
-            if first_in_node && !self.first_leaf_ready {
-                self.leftmost_branch_verts.push(v);
+            if first_in_node && self.leftmost.is_none() {
                 self.partition.begin_trace_record_preserve();
             } else if matches!(node_trace_mode, refine::TraceMode::Record) {
                 self.partition.begin_trace_match_at(node_baseline_len);
@@ -314,8 +327,10 @@ impl<'a> SearchEngine<'a> {
                     refine::TraceStatus::StrictlyBetter => false,
                     refine::TraceStatus::Equal => true,
                 };
-                if lca_prune || !self.first_leaf_ready {
+                if lca_prune || self.leftmost.is_none() {
+                    self.branch_path.push(v);
                     let backtrack_lca = self.explore(depth.saturating_add(1), clock);
+                    self.branch_path.pop();
                     self.partition.rollback();
                     self.partition.restore_trace_mode(saved_mode);
                     first_in_node = false;
@@ -336,41 +351,68 @@ impl<'a> SearchEngine<'a> {
         None
     }
 
-    fn handle_leaf(&mut self, _depth: usize, clock: &mut clock::DetClock) {
+    fn handle_leaf(&mut self, clock: &mut clock::DetClock) -> Option<usize> {
         let num_cols = self.sym_graph.num_cols();
         let col_order = extract_column_order(&self.partition, num_cols);
 
-        if !self.first_leaf_ready {
-            self.leftmost_col_order = col_order;
-            self.first_leaf_ready = true;
-            return;
-        }
+        let Some(leftmost) = self.leftmost.as_ref() else {
+            self.leftmost = Some(LeftmostLeaf {
+                col_order,
+                branch_verts: self.branch_path.clone(),
+            });
+            return None;
+        };
 
-        if col_order.len() != self.leftmost_col_order.len() {
-            return;
+        if col_order.len() != leftmost.col_order.len() {
+            return None;
         }
         let mut dense: Vec<u32> = (0..num_cols)
             .filter_map(|i| u32::try_from(i).ok())
             .collect();
-        for (&orig_c, &cur_c) in self.leftmost_col_order.iter().zip(col_order.iter()) {
+        for (&orig_c, &cur_c) in leftmost.col_order.iter().zip(col_order.iter()) {
             if let Some(slot) = dense.get_mut(orig_c as usize) {
                 *slot = cur_c;
             }
         }
         let perm = verify::Permutation::from_dense(&dense);
         if perm.is_identity() {
-            return;
+            return None;
         }
 
         self.candidates_checked = self.candidates_checked.saturating_add(1);
-        if self.verifier.verify(&perm, clock) {
-            if !self.generators.contains(&perm) {
-                self.generators.push(perm.clone());
-            }
-            for forest in &mut self.orbits_at_depth {
-                forest.merge_permutation(&perm);
-            }
+        if !self.verifier.verify(&perm, clock) {
+            return None;
         }
+
+        if !self.generators.contains(&perm) {
+            self.generators.push(perm.clone());
+        }
+        // Compute McKay LCA depth as the earliest point where the current path diverges from the
+        // leftmost path or `perm` moves a leftmost branch vertex, so orbits merged into
+        // `orbits_at_depth[0..=lca]` strictly stabilize each prefix and backtracking exits any
+        // non-leftmost subtree immediately without emitting coupled direct-product generators.
+        let branch_diff = leftmost
+            .branch_verts
+            .iter()
+            .zip(self.branch_path.iter())
+            .position(|(&l, &b)| l != b);
+        let first_moved = leftmost
+            .branch_verts
+            .iter()
+            .position(|&v| perm.image_of(v) != v);
+        let lca = match (branch_diff, first_moved) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let limit = lca
+            .unwrap_or(leftmost.branch_verts.len())
+            .saturating_add(1)
+            .min(self.orbits_at_depth.len());
+        for forest in self.orbits_at_depth.iter_mut().take(limit) {
+            forest.merge_permutation(&perm);
+        }
+
+        lca
     }
 }
 

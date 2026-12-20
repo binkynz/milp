@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use milp_core::{clock, problem};
 
-use super::verify;
+use super::{util, verify};
 
 /// Structural type of row coupling shared across the columns of an orbitope matrix.
 #[non_exhaustive]
@@ -59,7 +59,7 @@ pub fn extract_orbitopes(
         return Vec::new();
     }
 
-    let binary_flags = binary_column_flags(problem);
+    let binary_flags = util::binary_column_flags(problem);
     let (packing_sets, partitioning_sets) = extract_row_packings(problem, &binary_flags, clock);
 
     let components = split_generator_components(generators);
@@ -75,28 +75,13 @@ pub fn extract_orbitopes(
             &binary_flags,
             &packing_sets,
             &partitioning_sets,
+            clock,
         ) {
             specs.push(spec);
         }
     }
 
     specs
-}
-
-fn binary_column_flags(problem: &problem::Problem) -> Vec<bool> {
-    let bounds_vec = problem.steering_bounds();
-    problem
-        .columns()
-        .iter()
-        .map(|(cid, col)| {
-            let is_int = matches!(col.integrality(), problem::column::Integrality::Integer);
-            let (lo, hi) = match bounds_vec.get(cid.slot()) {
-                Some(Ok(b)) => (b.lower(), b.upper()),
-                _ => (col.bounds().lower(), col.bounds().upper()),
-            };
-            is_int && lo == 0 && hi == 1
-        })
-        .collect()
 }
 
 fn extract_row_packings(
@@ -204,7 +189,7 @@ fn split_generator_components(generators: &[verify::Permutation]) -> Vec<Vec<ver
         gen_comp.push(cid);
         for &(col, _) in &perm.support {
             if let Some(&prev_cid) = col_to_comp.get(&col) {
-                uf_union(&mut uf_parent, cid, prev_cid);
+                util::uf_union(&mut uf_parent, cid, prev_cid);
             } else {
                 col_to_comp.insert(col, cid);
             }
@@ -215,45 +200,12 @@ fn split_generator_components(generators: &[verify::Permutation]) -> Vec<Vec<ver
     let mut non_id = generators.iter().filter(|p| !p.is_identity());
     for cid in gen_comp {
         if let Some(perm) = non_id.next() {
-            let root = uf_find(&mut uf_parent, cid);
+            let root = util::uf_find(&mut uf_parent, cid);
             grouped.entry(root).or_default().push(perm.clone());
         }
     }
 
     grouped.into_values().collect()
-}
-
-fn uf_find(parent: &mut [usize], mut x: usize) -> usize {
-    let mut root = x;
-    while let Some(&p) = parent.get(root) {
-        if p == root {
-            break;
-        }
-        root = p;
-    }
-    while x != root {
-        let Some(&next) = parent.get(x) else {
-            break;
-        };
-        if let Some(p) = parent.get_mut(x) {
-            *p = root;
-        }
-        x = next;
-    }
-
-    root
-}
-
-fn uf_union(parent: &mut [usize], a: usize, b: usize) {
-    let ra = uf_find(parent, a);
-    let rb = uf_find(parent, b);
-    if ra != rb {
-        let lo = ra.min(rb);
-        let hi = ra.max(rb);
-        if let Some(p) = parent.get_mut(hi) {
-            *p = lo;
-        }
-    }
 }
 
 pub(super) fn collect_component_orbits(comp_gens: &[verify::Permutation]) -> Vec<Vec<u32>> {
@@ -298,6 +250,7 @@ fn try_extract_component_orbitope(
     binary_flags: &[bool],
     packing_sets: &BTreeSet<Vec<u32>>,
     partitioning_sets: &BTreeSet<Vec<u32>>,
+    clock: &mut clock::DetClock,
 ) -> Option<OrbitopalSpec> {
     if comp_gens.is_empty() {
         return None;
@@ -322,7 +275,7 @@ fn try_extract_component_orbitope(
 
     // Align rows `r = 0..m-1` onto the column ordering of row `0` via orbit action of generators:
     // verify an adjacent/pairwise transposition generator group induces consistent bijections on every row.
-    let aligned = align_matrix_by_transpositions(comp_gens, &orbits)?;
+    let aligned = align_matrix_by_transpositions(comp_gens, &orbits, clock)?;
     let reordered = classify_and_reorder_matrix(aligned, packing_sets, partitioning_sets);
     let rows = reordered.matrix.len();
 
@@ -339,11 +292,12 @@ fn try_extract_component_orbitope(
 fn align_matrix_by_transpositions(
     comp_gens: &[verify::Permutation],
     orbits: &[Vec<u32>],
+    clock: &mut clock::DetClock,
 ) -> Option<Vec<Vec<u32>>> {
     let row0 = orbits.first()?;
     let k = row0.len();
     let anchor = *row0.first()?;
-    let stab_gens = subgroup_stabilizing(comp_gens, anchor);
+    let stab_gens = subgroup_stabilizing(comp_gens, anchor, clock);
     let mut matrix = Vec::with_capacity(orbits.len());
     matrix.push(row0.clone());
 
@@ -404,15 +358,20 @@ fn align_matrix_by_transpositions(
         matrix.push(aligned_row);
     }
 
-    if !verify_full_symmetric_action(comp_gens, row0) {
+    if !verify_full_symmetric_action(comp_gens, row0, clock) {
         return None;
     }
 
     Some(matrix)
 }
 
-fn subgroup_stabilizing(gens: &[verify::Permutation], fixed: u32) -> Vec<verify::Permutation> {
+fn subgroup_stabilizing(
+    gens: &[verify::Permutation],
+    fixed: u32,
+    clock: &mut clock::DetClock,
+) -> Vec<verify::Permutation> {
     let mut stab = Vec::new();
+    let mut work = u64::try_from(gens.len()).unwrap_or(u64::MAX);
     for g in gens {
         if g.image_of(fixed) == fixed {
             stab.push(g.clone());
@@ -425,6 +384,7 @@ fn subgroup_stabilizing(gens: &[verify::Permutation], fixed: u32) -> Vec<verify:
             continue;
         }
         for g2 in gens {
+            work = work.saturating_add(1);
             if g2.image_of(fixed) == img1 {
                 // g2^-1 * g1 fixes `fixed`
                 let inv2 = g2.inverse();
@@ -437,6 +397,7 @@ fn subgroup_stabilizing(gens: &[verify::Permutation], fixed: u32) -> Vec<verify:
                     .collect();
                 keys.sort_unstable();
                 keys.dedup();
+                work = work.saturating_add(u64::try_from(keys.len()).unwrap_or(u64::MAX));
                 for c in keys {
                     let v = inv2.image_of(g1.image_of(c));
                     if v != c {
@@ -451,11 +412,16 @@ fn subgroup_stabilizing(gens: &[verify::Permutation], fixed: u32) -> Vec<verify:
             }
         }
     }
+    clock.record(clock::CounterFamily::Detection, work);
 
     stab
 }
 
-fn verify_full_symmetric_action(gens: &[verify::Permutation], row0: &[u32]) -> bool {
+fn verify_full_symmetric_action(
+    gens: &[verify::Permutation],
+    row0: &[u32],
+    clock: &mut clock::DetClock,
+) -> bool {
     let k = row0.len();
     if k == 2 {
         return gens.iter().any(|g| {
@@ -490,7 +456,7 @@ fn verify_full_symmetric_action(gens: &[verify::Permutation], row0: &[u32]) -> b
             Some(&x) => x,
             None => return false,
         };
-        let stab = subgroup_stabilizing(gens, anchor);
+        let stab = subgroup_stabilizing(gens, anchor, clock);
         if let Some(&second) = row0.get(1) {
             let mut visited = BTreeMap::new();
             let mut q = vec![second];
@@ -568,12 +534,12 @@ pub(super) fn verify_orbit_symmetric_action(gens: &[verify::Permutation], orbit:
     let mut parent: Vec<usize> = (0..k).collect();
     let mut merges = 0_usize;
     while let Some((a, b)) = queue.pop() {
-        let ra = uf_find(&mut parent, a);
-        let rb = uf_find(&mut parent, b);
+        let ra = util::uf_find(&mut parent, a);
+        let rb = util::uf_find(&mut parent, b);
         if ra == rb {
             continue;
         }
-        uf_union(&mut parent, ra, rb);
+        util::uf_union(&mut parent, ra, rb);
         merges = merges.saturating_add(1);
         if merges == k.saturating_sub(1) {
             return true;
@@ -588,7 +554,7 @@ pub(super) fn verify_orbit_symmetric_action(gens: &[verify::Permutation], orbit:
             let Ok(ib) = orbit.binary_search(&g.image_of(col_b)) else {
                 return false;
             };
-            if ia != ib && uf_find(&mut parent, ia) != uf_find(&mut parent, ib) {
+            if ia != ib && util::uf_find(&mut parent, ia) != util::uf_find(&mut parent, ib) {
                 queue.push((ia, ib));
             }
         }

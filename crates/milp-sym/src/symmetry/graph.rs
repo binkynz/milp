@@ -16,6 +16,8 @@ use std::fmt;
 
 use milp_core::{clock, problem, space};
 
+use super::util;
+
 /// Policy for handling `Problem::tie()` entries during symmetry detection.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -218,7 +220,7 @@ impl SymGraph {
             return Err(GraphError::VertexOverflow(num_verts));
         }
 
-        let col_obj_profiles = canonical_objective_profiles(problem, clock);
+        let col_obj_profiles = canonical_objective_profiles(problem, clock)?;
         let mut roles = Vec::with_capacity(num_verts);
         let mut sigs = Vec::with_capacity(num_verts);
         let mut edges = EdgeListBuilder::with_vertices(num_verts);
@@ -367,7 +369,7 @@ fn collect_freeze_masks(
                     *slot = true;
                 }
                 if let Some(constraint) = problem.constraints().get(con) {
-                    freeze_constraint_columns(constraint, &mut frozen_cols);
+                    util::freeze_constraint_columns(constraint, &mut frozen_cols);
                 }
             }
         }
@@ -382,36 +384,6 @@ fn collect_freeze_masks(
     }
 
     (frozen_cols, frozen_cons)
-}
-
-fn freeze_constraint_columns(con: &problem::constraint::Constraint, frozen_cols: &mut [bool]) {
-    match con.kind() {
-        problem::constraint::ConstraintKind::Linear(row) => {
-            for &(col, _) in row.terms() {
-                if let Some(flag) = frozen_cols.get_mut(col.slot()) {
-                    *flag = true;
-                }
-            }
-        }
-        problem::constraint::ConstraintKind::Indicator(ind) => {
-            if let Some(flag) = frozen_cols.get_mut(ind.literal().slot()) {
-                *flag = true;
-            }
-            for &(col, _) in ind.terms() {
-                if let Some(flag) = frozen_cols.get_mut(col.slot()) {
-                    *flag = true;
-                }
-            }
-        }
-        problem::constraint::ConstraintKind::Cardinality(card) => {
-            for &col in card.columns() {
-                if let Some(flag) = frozen_cols.get_mut(col.slot()) {
-                    *flag = true;
-                }
-            }
-        }
-        _ => {}
-    }
 }
 
 fn collect_tie_coords(problem: &problem::Problem, tie_action: TieAction) -> Vec<u32> {
@@ -433,7 +405,7 @@ fn collect_tie_coords(problem: &problem::Problem, tie_action: TieAction) -> Vec<
 fn canonical_objective_profiles(
     problem: &problem::Problem,
     clock: &mut clock::DetClock,
-) -> Vec<u32> {
+) -> Result<Vec<u32>, GraphError> {
     let num_cols = problem.columns().len();
     let mut per_col: Vec<Vec<(usize, i64)>> = vec![Vec::new(); num_cols];
 
@@ -441,7 +413,9 @@ fn canonical_objective_profiles(
         let mut by_col: BTreeMap<usize, i128> = BTreeMap::new();
         for &(col, coeff) in obj.terms() {
             let entry = by_col.entry(col.slot()).or_insert(0);
-            *entry = entry.saturating_add(i128::from(coeff));
+            *entry = (*entry)
+                .checked_add(i128::from(coeff))
+                .ok_or(GraphError::CoefficientOverflow)?;
         }
         clock.record(
             clock::CounterFamily::Detection,
@@ -451,7 +425,8 @@ fn canonical_objective_profiles(
             if coeff_wide == 0 {
                 continue;
             }
-            if let (Some(list), Ok(coeff)) = (per_col.get_mut(slot), i64::try_from(coeff_wide)) {
+            let coeff = i64::try_from(coeff_wide).map_err(|_| GraphError::CoefficientOverflow)?;
+            if let Some(list) = per_col.get_mut(slot) {
                 list.push((obj_idx, coeff));
             }
         }
@@ -465,7 +440,7 @@ fn canonical_objective_profiles(
         profile_ids.push(id);
     }
 
-    profile_ids
+    Ok(profile_ids)
 }
 
 fn populate_column_vertices(
@@ -718,7 +693,7 @@ fn populate_tie_vertices(
     Ok(())
 }
 
-fn accumulate_terms(
+pub(super) fn accumulate_terms(
     terms: &[(problem::column::Id, i64)],
 ) -> Result<BTreeMap<usize, i64>, GraphError> {
     let mut wide: BTreeMap<usize, i128> = BTreeMap::new();

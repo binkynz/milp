@@ -24,10 +24,11 @@ pub(crate) mod orbitope_fix;
 pub mod propagate;
 pub mod refine;
 pub mod search;
+pub(super) mod util;
 pub mod verify;
 
 use milp_core::{clock, problem, space};
-use milp_model::policy;
+use milp_model::{ablation, policy};
 
 /// Summary configuration binding symmetry breaking to [`policy::SymmetryPolicy`].
 #[non_exhaustive]
@@ -91,6 +92,31 @@ impl SymmetryContext {
     }
 }
 
+/// Returns `policy` with symmetry phases disabled according to `overrides`.
+#[must_use]
+pub fn apply_ablation_policy(
+    mut policy: policy::SymmetryPolicy,
+    overrides: &ablation::AblationOverrides,
+) -> policy::SymmetryPolicy {
+    if !overrides.is_enabled(ablation::ComponentId::Symmetry(
+        ablation::SymmetryKind::Orbitopal,
+    )) {
+        policy.orbitopal = policy::Switch::Off;
+    }
+    if !overrides.is_enabled(ablation::ComponentId::Symmetry(
+        ablation::SymmetryKind::StaticLex,
+    )) {
+        policy.lex = policy::Switch::Off;
+    }
+    if !overrides.is_enabled(ablation::ComponentId::Symmetry(
+        ablation::SymmetryKind::DynamicOrbital,
+    )) {
+        policy.orbital = policy::Switch::Off;
+    }
+
+    policy
+}
+
 /// Detects exact column symmetries of `problem` under `policy` and `ctx`,
 /// compilation metered deterministically on `clock`.
 pub fn detect_symmetries(
@@ -111,7 +137,7 @@ pub fn detect_symmetries(
     }
 
     let sym_graph = graph::SymGraph::from_problem(problem, ctx, clock)?;
-    let verifier = verify::AutomorphismVerifier::from_problem(problem, ctx);
+    let verifier = verify::AutomorphismVerifier::from_problem(problem, ctx, clock)?;
     let limits = search::SearchLimits {
         max_nodes: policy.detection_nodes.as_usize(),
         max_generators: policy.max_generators.as_usize(),
@@ -131,7 +157,10 @@ pub fn detect_symmetries(
 }
 
 #[cfg(test)]
-mod tests {
+mod tests;
+
+#[cfg(test)]
+mod unit_tests {
     use milp_core::{clock, domain, problem};
     use milp_model::policy;
 

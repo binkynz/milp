@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 
 use milp_core::{clock, problem};
 
-use super::{orbitope, verify};
+use super::{orbitope, util, verify};
 
 /// Column value preference inferred when breaking orbital ties dynamically.
 #[non_exhaustive]
@@ -110,7 +110,7 @@ pub fn compile_structure(
     }
 
     let num_cols = problem.columns().len();
-    let binary_cols = collect_binary_flags(problem);
+    let binary_cols = util::binary_column_flags(problem);
     let direction = choose_orbital_direction(problem, &non_identity, &binary_cols, clock);
     let lex_factors = build_lex_factors(num_cols, &non_identity, direction, clock);
     let orbital_group = build_orbital_group(num_cols, non_identity, binary_cols, direction, clock);
@@ -119,22 +119,6 @@ pub fn compile_structure(
         lex_factors,
         orbital_group: Some(orbital_group),
     }
-}
-
-fn collect_binary_flags(problem: &problem::Problem) -> Vec<bool> {
-    let bounds_vec = problem.steering_bounds();
-    problem
-        .columns()
-        .iter()
-        .map(|(cid, col)| {
-            let is_int = matches!(col.integrality(), problem::column::Integrality::Integer);
-            let (lo, hi) = match bounds_vec.get(cid.slot()) {
-                Some(Ok(b)) => (b.lower(), b.upper()),
-                _ => (col.bounds().lower(), col.bounds().upper()),
-            };
-            is_int && lo == 0 && hi == 1
-        })
-        .collect()
 }
 
 /// Determines whether symmetric binary columns tend to be upper-bounded (packing/indicator)
@@ -282,7 +266,7 @@ fn build_lex_factors(
     for (gid, perm) in generators.iter().enumerate() {
         for &(c, _) in &perm.support {
             if let Some(&prev) = col_to_comp.get(&c) {
-                uf_union(&mut parent, gid, prev);
+                util::uf_union(&mut parent, gid, prev);
             } else {
                 col_to_comp.insert(c, gid);
             }
@@ -291,7 +275,7 @@ fn build_lex_factors(
 
     let mut comp_map: BTreeMap<usize, Vec<verify::Permutation>> = BTreeMap::new();
     for (gid, perm) in generators.iter().enumerate() {
-        let root = uf_find(&mut parent, gid);
+        let root = util::uf_find(&mut parent, gid);
         comp_map.entry(root).or_default().push(perm.clone());
     }
 
@@ -429,7 +413,7 @@ pub fn extract_non_orbitope_binary_lex_pairs(
     for (pos, &(_, perm)) in uncovered.iter().enumerate() {
         for &(col, _) in &perm.support {
             if let Some(&prev) = col_to_comp.get(&col) {
-                uf_union(&mut parent, pos, prev);
+                util::uf_union(&mut parent, pos, prev);
             } else {
                 col_to_comp.insert(col, pos);
             }
@@ -438,7 +422,7 @@ pub fn extract_non_orbitope_binary_lex_pairs(
 
     let mut components: BTreeMap<usize, Vec<(usize, verify::Permutation)>> = BTreeMap::new();
     for (pos, &(gid, perm)) in uncovered.iter().enumerate() {
-        let root = uf_find(&mut parent, pos);
+        let root = util::uf_find(&mut parent, pos);
         components
             .entry(root)
             .or_default()
@@ -496,38 +480,5 @@ pub fn extract_non_orbitope_binary_lex_pairs(
     StaticBinaryLexPlan {
         pairs,
         covered_gens,
-    }
-}
-
-fn uf_find(parent: &mut [usize], mut x: usize) -> usize {
-    let mut root = x;
-    while let Some(&p) = parent.get(root) {
-        if p == root {
-            break;
-        }
-        root = p;
-    }
-    while x != root {
-        let Some(&next) = parent.get(x) else {
-            break;
-        };
-        if let Some(p) = parent.get_mut(x) {
-            *p = root;
-        }
-        x = next;
-    }
-
-    root
-}
-
-fn uf_union(parent: &mut [usize], a: usize, b: usize) {
-    let ra = uf_find(parent, a);
-    let rb = uf_find(parent, b);
-    if ra != rb {
-        let lo = ra.min(rb);
-        let hi = ra.max(rb);
-        if let Some(p) = parent.get_mut(hi) {
-            *p = lo;
-        }
     }
 }

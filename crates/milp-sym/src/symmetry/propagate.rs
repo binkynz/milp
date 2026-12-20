@@ -20,7 +20,7 @@ use milp_core::{clock, domain, problem};
 use milp_model::kernel;
 use milp_model::policy;
 
-use super::{factors, orbitope, orbitope_fix, verify};
+use super::{factors, orbitope, orbitope_fix, util, verify};
 
 /// Domain side tightened by symmetry propagation.
 #[non_exhaustive]
@@ -348,13 +348,12 @@ impl SymmetryPropagator {
         if policy.lex.is_on() && !self.structure.lex_factors.is_empty() {
             ran_static_phase = true;
             for lex in &self.structure.lex_factors {
-                if self.static_lex_pairs.iter().any(|p| {
-                    lex.omega_rank
-                        .get(p.leader.slot())
-                        .copied()
-                        .unwrap_or(u32::MAX)
-                        != u32::MAX
-                }) {
+                if util::lex_factor_covered(
+                    lex,
+                    &self.orbitopes,
+                    policy.orbitopal.is_on(),
+                    &self.static_lex_pairs,
+                ) {
                     continue;
                 }
                 if clock::CancelToken::any_cancelled(cancel) || frame.clock_mut().is_frame_expired()
