@@ -1,16 +1,12 @@
 # Architecture
 
-This document specifies the target architecture for `milp`: an exact-certified,
+This document specifies the architecture for `milp`: an exact-certified,
 prefix-deterministic mixed-integer linear programming workspace written in safe Rust.
-
-> **Transition status:** The repository is transitioning from its legacy 7-crate layout
-> (`milp-exact`, `milp-core`, `milp-simplex`, `milp-format`, `milp-mip`, `milp`, `milp-cli`) to
-> the 13-crate workspace DAG below.
 
 Algorithmic details and derivations live in each module's `//!` rustdoc. `docs/` is reserved for
 architecture decision records (ADRs).
 
-## Target Crate DAG
+## Crate DAG
 
 ```text
 Published crates (13, lockstep version, exact `=` internal pins):

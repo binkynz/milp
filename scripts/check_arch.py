@@ -22,7 +22,13 @@ UNPUBLISHED_CRATES = {"milp-cli", "milp-bench", "milp-testkit"}
 LIVE_TRAIT_DISPATCH_CHECKS = ("ExactLpRelaxation",)
 MILP_LP_FORBIDDEN_NORMAL_DEPS = {
     "milp-format",
-    "milp-mip",
+    "milp-model",
+    "milp-presolve",
+    "milp-cuts",
+    "milp-sym",
+    "milp-heur",
+    "milp-cert",
+    "milp-search",
     "serde",
     "flate2",
     "clap",
@@ -32,6 +38,13 @@ MILP_LP_FORBIDDEN_NORMAL_DEPS = {
     "milp-bench",
     "milp-testkit",
 }
+LEAF_CRATES = (
+    "milp-presolve",
+    "milp-cuts",
+    "milp-sym",
+    "milp-heur",
+    "milp-cert",
+)
 
 STRUCT_DECL_RE = re.compile(
     r"(?:pub(?:\s*\([^)]*\))?\s+)?struct\s+([A-Za-z_][A-Za-z0-9_]*)\b"
@@ -403,13 +416,12 @@ def active_normal_deps_with_features(
     return result
 
 
-def transitive_default_deps(
+def transitive_feature_deps(
     root: str,
+    root_feats: frozenset[str],
     packages_by_name: dict[str, dict],
 ) -> set[str]:
-    """Return transitive default-feature normal dependency names reachable from `root`."""
-    pkg_root = packages_by_name[root]
-    root_feats = frozenset(["default"] if "default" in pkg_root.get("features", {}) else [])
+    """Return transitive normal dependency names reachable from `root` under `root_feats`."""
     seen_deps: set[str] = set()
     visited_states: set[tuple[str, frozenset[str]]] = {(root, root_feats)}
     stack: list[tuple[str, frozenset[str]]] = [(root, root_feats)]
@@ -433,6 +445,16 @@ def transitive_default_deps(
                 visited_states.add(state)
                 stack.append(state)
     return seen_deps
+
+
+def transitive_default_deps(
+    root: str,
+    packages_by_name: dict[str, dict],
+) -> set[str]:
+    """Return transitive default-feature normal dependency names reachable from `root`."""
+    pkg_root = packages_by_name[root]
+    root_feats = frozenset(["default"] if "default" in pkg_root.get("features", {}) else [])
+    return transitive_feature_deps(root, root_feats, packages_by_name)
 
 
 def check_crate_dag(metadata: dict) -> list[str]:
@@ -509,31 +531,56 @@ def check_crate_dag(metadata: dict) -> list[str]:
             )
 
     if "milp-core" in by_name:
-        forbidden = sorted({"milp-lp"} & transitive_default_deps("milp-core", by_name))
+        forbidden = sorted(
+            {
+                "num-bigint",
+                "num-rational",
+                "milp-simplex",
+                "milp-format",
+                "milp-lp",
+                "milp-model",
+            }
+            & transitive_default_deps("milp-core", by_name)
+        )
         if forbidden:
             errors.append(
                 f"milp-core default normal deps forbid {', '.join(forbidden)}\n"
-                f"  fix: keep `milp-core` free of LP engine dependencies."
+                f"  fix: keep `milp-core` free of optional bigint and higher-layer dependencies."
             )
 
     if "milp-simplex" in by_name:
         forbidden = sorted(
-            {"num-bigint", "num-rational", "milp-format", "milp-lp"}
+            {"num-bigint", "num-rational", "milp-format", "milp-lp", "milp-model"}
             & transitive_default_deps("milp-simplex", by_name)
         )
         if forbidden:
             errors.append(
                 f"milp-simplex default normal deps forbid {', '.join(forbidden)}\n"
                 f"  fix: move arbitrary-precision or I/O logic out of `milp-simplex` into "
-                f"`milp-format`, `milp-lp`, or `milp-mip`."
+                f"`milp-format`, `milp-lp`, or `milp-model`."
             )
 
     if "milp-format" in by_name:
-        forbidden = sorted({"milp-lp"} & reachable_normal_deps("milp-format"))
+        forbidden = sorted(
+            {
+                "milp-simplex",
+                "milp-lp",
+                "milp-model",
+                *LEAF_CRATES,
+                "milp-search",
+            }
+            & reachable_normal_deps("milp-format")
+        )
         if forbidden:
             errors.append(
                 f"milp-format normal deps forbid {', '.join(forbidden)}\n"
-                f"  fix: keep `milp-format` free of LP engine dependencies."
+                f"  fix: keep `milp-format` free of LP/MIP engine dependencies."
+            )
+        vipr_deps = transitive_feature_deps("milp-format", frozenset(["vipr"]), by_name)
+        if "flate2" in vipr_deps:
+            errors.append(
+                "milp-format --no-default-features --features vipr must exclude `flate2`\n"
+                "  fix: keep `flate2` gated solely behind feature `mps` in `crates/milp-format/Cargo.toml`."
             )
 
     if "milp-lp" in by_name:
@@ -545,6 +592,48 @@ def check_crate_dag(metadata: dict) -> list[str]:
                 f"milp-lp normal deps forbid {', '.join(forbidden)}\n"
                 f"  fix: keep `milp-lp` restricted to pure exact-rational LP dependencies "
                 f"and move test/IO/orchestration crates out of `[dependencies]`."
+            )
+
+    if "milp-model" in by_name:
+        forbidden = sorted(
+            {"milp-format", "flate2", *LEAF_CRATES, "milp-search"}
+            & reachable_normal_deps("milp-model")
+        )
+        if forbidden:
+            errors.append(
+                f"milp-model normal deps forbid {', '.join(forbidden)}\n"
+                f"  fix: keep `milp-model` as the shared MIP data layer below leaf and search crates."
+            )
+
+    for leaf in LEAF_CRATES:
+        if leaf not in by_name:
+            continue
+        other_forbidden = (set(LEAF_CRATES) | {"milp-search"}) - {leaf}
+        normal_bad = sorted(other_forbidden & reachable_normal_deps(leaf))
+        if normal_bad:
+            errors.append(
+                f"leaf crate `{leaf}` has forbidden normal dep(s): {', '.join(normal_bad)}\n"
+                f"  fix: lower shared types/traits into `milp-model` or invert via trait injection from `milp-search`."
+            )
+        dev_reachable: set[str] = set()
+        for d in by_name[leaf].get("dependencies", []):
+            if d.get("kind") == "dev":
+                dep = d["name"]
+                dev_reachable.add(dep)
+                if dep in by_name:
+                    dev_reachable.update(reachable_normal_deps(dep))
+        dev_bad = sorted(other_forbidden & dev_reachable)
+        if dev_bad:
+            errors.append(
+                f"leaf crate `{leaf}` has forbidden dev-dep(s): {', '.join(dev_bad)}\n"
+                f"  fix: move cross-leaf or search-level tests to `milp-search` or `milp` integration tests."
+            )
+
+    if "milp-cert" in by_name:
+        if "flate2" in transitive_default_deps("milp-cert", by_name):
+            errors.append(
+                "milp-cert default normal deps forbid `flate2`\n"
+                "  fix: depend on `milp-format` with `default-features = false, features = [\"vipr\"]`."
             )
 
     if "milp" in by_name:
@@ -855,42 +944,49 @@ def check_live_trait_dispatch() -> list[str]:
 
 
 def check_boundary_sync() -> list[str]:
-    """Verify `scripts/ci.sh` and `flake.nix` agree on core `milp-mip` boundary rules."""
-    ci_sh = WORKSPACE_ROOT / "scripts" / "ci.sh"
-    flake_nix = WORKSPACE_ROOT / "flake.nix"
-    if not ci_sh.is_file() or not flake_nix.is_file():
+    """Verify `scripts/ci.sh`, `.github/workflows/ci.yml`, and `flake.nix` share 13-crate boundary checks."""
+    targets = [
+        ("scripts/ci.sh", WORKSPACE_ROOT / "scripts" / "ci.sh"),
+        (".github/workflows/ci.yml", WORKSPACE_ROOT / ".github" / "workflows" / "ci.yml"),
+        ("flake.nix", WORKSPACE_ROOT / "flake.nix"),
+    ]
+    present = [(label, path) for label, path in targets if path.is_file()]
+    if len(present) < 2:
         return []
 
     errors: list[str] = []
-    targets = [("scripts/ci.sh", ci_sh), ("flake.nix", flake_nix)]
-    mip_lines_re = re.compile(r"cargo tree\s+-p\s+milp-mip\b.*")
+    required_checks = [
+        (
+            "milp-model",
+            re.compile(r"cargo tree\s+-p\s+milp-model\s+-e\s+normal\s+--locked.*milp-format"),
+            "check `! cargo tree -p milp-model -e normal --locked | grep -Eq '\\b(milp-format|...)'`",
+        ),
+        (
+            "milp-cert",
+            re.compile(r"cargo tree\s+-p\s+milp-cert\s+-e\s+normal\s+--locked.*flate2"),
+            "check `! cargo tree -p milp-cert -e normal --locked | grep -Eq '\\bflate2\\b'`",
+        ),
+        (
+            "milp-format-vipr",
+            re.compile(
+                r"cargo tree\s+-p\s+milp-format\s+--no-default-features\s+--features\s+vipr\s+-e\s+normal\s+--locked.*flate2"
+            ),
+            "check `! cargo tree -p milp-format --no-default-features --features vipr -e normal --locked | grep -Eq '\\bflate2\\b'`",
+        ),
+        (
+            "leaf-isolation",
+            re.compile(r"for\s+leaf\s+in\s+milp-presolve\s+milp-cuts\s+milp-sym\s+milp-heur\s+milp-cert;"),
+            "loop over all 5 leaf crates asserting zero normal and dev-dep edges to siblings or `milp-search`",
+        ),
+    ]
 
-    saw_mip = False
-    for label, path in targets:
+    for label, path in present:
         text = path.read_text(encoding="utf-8")
-        lines = mip_lines_re.findall(text)
-        if not lines:
-            continue
-        saw_mip = True
-        forbids_format = any("milp-format" in ln for ln in lines)
-        forbids_simplex = any("milp-simplex" in ln for ln in lines)
-        if not forbids_format:
-            errors.append(
-                f"{label}: `milp-mip` boundary assertion does not forbid `milp-format`\n"
-                f"  fix: ensure `{label}` checks `! cargo tree -p milp-mip -e normal --locked | grep -Eq '\\bmilp-format\\b'`."
-            )
-        if forbids_simplex:
-            errors.append(
-                f"{label}: `milp-mip` boundary assertion erroneously forbids `milp-simplex`\n"
-                f"  fix: replace the drifted `milp-simplex` ban on `milp-mip` with `milp-format` in `{label}`."
-            )
-
-    if saw_mip:
-        for label, path in targets:
-            if not mip_lines_re.search(path.read_text(encoding="utf-8")):
+        for check_name, pattern, fix in required_checks:
+            if not pattern.search(text):
                 errors.append(
-                    f"{label}: missing `milp-mip` boundary assertion present in sibling check file\n"
-                    f"  fix: keep `scripts/ci.sh` and `flake.nix` `milp-mip` boundary assertions synchronized."
+                    f"{label}: missing synchronized `{check_name}` boundary assertion\n"
+                    f"  fix: {fix} in `{label}`."
                 )
 
     return errors

@@ -6,7 +6,7 @@ Provides an exact decimal-preserving `.mps` / `.mps.gz` reader, writer, determin
 permuter, `RawModel` converter, and direct `Problem` IR lowering (`mps`, preserving `INDICATORS` as
 native `Indicator` and binary `SOS` `S1` sets as `Cardinality`), exact rational `.sol`/`.json`
 codecs (`sol`), and optional VIPR 1.0 certificate formatting, `ProofDag` export, SHA-256 hashing,
-and exact verification (`vipr` feature). Independent of `milp-simplex` and `milp-mip`.
+and exact verification (`vipr` feature). Independent of `milp-simplex` and the MIP crates.
 
 ## Example
 

@@ -68,7 +68,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `milp-core` | Deterministic `DetClock`, `ThreadPool`, `Problem` IR, exact scaling, checking, proof DAGs |
 | `milp-simplex` | Consolidated bounded-variable dual simplex LP engine with exact certificates |
 | `milp-format` | Decimal-preserving `.mps`/`.mps.gz` IR lowering, `.sol`/`.json` codecs, optional `vipr` |
-| `milp-mip` | Unified MILP engine (`policy`, `kernel`, `lp_bridge`, `presolve`, `symmetry`, `cuts`, `branch`, `heur`, `search`, `cert`) |
+| `milp-lp` | Exact-rational LP relaxation, scaling, basis reconstruction, and incremental session engine |
+| `milp-model` | Unified MILP policy, exact kernel state, and LP relaxation bridge |
+| `milp-presolve` | Exact deterministic presolve reductions and postsolve replay |
+| `milp-cuts` | Exact cutting-plane separators, cut pool, and scheduling |
+| `milp-sym` | Exact symmetry detection, orbitopes, and orbital propagation |
+| `milp-heur` | Primal heuristics, sub-MIP neighborhoods, and ROI scheduling |
+| `milp-cert` | Exact proof DAG stitching and VIPR 1.0 certificate emission |
+| `milp-search` | Branching rules, node selection, parallel search, and lexicographic orchestration |
 | `milp` | Public solver facade (`model`, `lp`, `options`, `outcome`, `check`, optional `mps`/`vipr`) |
 | `milp-cli` | Standalone `milp` binary (`solve`, `check`, `verify`) *(unpublished)* |
 

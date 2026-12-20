@@ -112,7 +112,7 @@
           doInstallCargoArtifacts = false;
           nativeBuildInputs = [ pkgs.cargo-nextest ];
           buildPhaseCargoCommand = ''
-            for crate in milp-exact milp-core milp-format milp-simplex milp-lp milp-mip milp; do
+            for crate in milp-exact milp-core milp-format milp-simplex milp-lp milp-model milp-presolve milp-cuts milp-sym milp-heur milp-cert milp-search milp; do
               cargo nextest run --profile ci --cargo-profile ci -p "$crate" --locked
             done
           '';
@@ -125,17 +125,25 @@
           buildPhaseCargoCommand = ''
             diff -u README.md crates/milp/README.md
             test "$(cargo tree -p milp-exact -e normal --locked | wc -l)" -eq 1
-            ! cargo tree -p milp-core -e normal --locked | grep -Eq '\b(num-bigint|num-rational|milp-simplex|milp-lp|milp-format|milp-testkit)\b'
-            ! cargo tree -p milp-simplex -e normal --locked | grep -Eq '\b(num-bigint|num-rational|milp-format|milp-lp|milp-testkit)\b'
-            ! cargo tree -p milp-format -e normal --locked | grep -Eq '\b(milp-simplex|milp-lp|milp-mip|milp-testkit)\b'
-            ! cargo tree -p milp-lp -e normal --locked | grep -Eq '\b(milp-format|milp-mip|serde|flate2|clap|rayon|tokio|milp-cli|milp-bench|milp-testkit)\b'
-            ! cargo tree -p milp-mip -e normal --locked | grep -Eq '\bmilp-format\b'
-            ! cargo tree -p milp -e normal --locked | grep -Eq '\b(milp-format|flate2|serde|clap|milp-testkit|rayon|tokio)\b'
-            ! cargo tree -p milp-cli -e normal --locked | grep -Eq '\b(milp-testkit|proptest)\b'
+            ! cargo tree -p milp-core -e normal --locked | grep -Eq '\b(num-bigint|num-rational|milp-simplex|milp-format|milp-lp|milp-model|milp-presolve|milp-cuts|milp-sym|milp-heur|milp-cert|milp-search|milp-cli|milp-bench|milp-testkit)\b'
+            ! cargo tree -p milp-format --no-default-features --features vipr -e normal --locked | grep -Eq '\bflate2\b'
+            ! cargo tree -p milp-format -e normal --locked | grep -Eq '\b(milp-simplex|milp-lp|milp-model|milp-presolve|milp-cuts|milp-sym|milp-heur|milp-cert|milp-search|milp-cli|milp-bench|milp-testkit)\b'
+            ! cargo tree -p milp-simplex -e normal --locked | grep -Eq '\b(num-bigint|num-rational|milp-format|milp-lp|milp-model|milp-presolve|milp-cuts|milp-sym|milp-heur|milp-cert|milp-search|milp-cli|milp-bench|milp-testkit)\b'
+            ! cargo tree -p milp-lp -e normal --locked | grep -Eq '\b(milp-format|milp-model|milp-presolve|milp-cuts|milp-sym|milp-heur|milp-cert|milp-search|serde|flate2|clap|rayon|tokio|milp-cli|milp-bench|milp-testkit)\b'
+            ! cargo tree -p milp-model -e normal --locked | grep -Eq '\b(milp-format|flate2|milp-presolve|milp-cuts|milp-sym|milp-heur|milp-cert|milp-search|milp-cli|milp-bench|milp-testkit)\b'
+            for leaf in milp-presolve milp-cuts milp-sym milp-heur milp-cert; do
+              others="$(printf '%s\n' milp-presolve milp-cuts milp-sym milp-heur milp-cert milp-search | grep -vx "$leaf" | paste -sd'|' -)"
+              ! cargo tree -p "$leaf" -e normal --locked | grep -Eq "\\b(${others})\\b"
+              ! cargo tree -p "$leaf" -e dev --locked | grep -Eq "\\b(${others})\\b"
+            done
+            ! cargo tree -p milp-cert -e normal --locked | grep -Eq '\bflate2\b'
+            ! cargo tree -p milp -e normal --locked | grep -Eq '\b(milp-format|flate2|serde|clap|milp-testkit|rayon|tokio|milp-cli|milp-bench)\b'
+            ! cargo tree -p milp-cli -e normal --locked | grep -Eq '\b(milp-testkit|proptest|milp-bench)\b'
             ! cargo tree -p milp-cli -e normal --depth 1 --locked | grep -Eq '\bmilp-simplex\b'
             ! cargo tree \
-              -p milp-exact -p milp-core -p milp-format -p milp-simplex \
-              -p milp-lp -p milp-mip -p milp \
+              -p milp-exact -p milp-core -p milp-format -p milp-simplex -p milp-lp \
+              -p milp-model -p milp-presolve -p milp-cuts -p milp-sym -p milp-heur \
+              -p milp-cert -p milp-search -p milp \
               -e normal --locked | grep -Eq '\b(milp-testkit|milp-cli|milp-bench)\b'
           '';
         });

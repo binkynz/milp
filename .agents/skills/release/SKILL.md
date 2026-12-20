@@ -24,9 +24,6 @@ strict topological order via tag-gated GitHub Actions Trusted Publishing (OIDC).
 12. `milp-search`
 13. `milp`
 
-*(While transitioning to the full 13-crate layout, publish only the crates present in
-`Cargo.toml` and `.github/workflows/release.yml` in the same dependency order.)*
-
 `milp-testkit`, `milp-cli`, and `milp-bench` (`bench/`) have
 `publish = false` and are never published. No leaf crate may `dev-depend` on a sibling or higher
 crate.
