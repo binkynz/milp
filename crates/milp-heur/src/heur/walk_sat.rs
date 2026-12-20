@@ -479,37 +479,28 @@ struct ScoreView<'a> {
 }
 
 #[inline]
-fn exact_interval_floor(num: i128, pos_den: i128) -> i128 {
-    if pos_den == 1 {
-        return num;
+fn exact_interval_floor(num: i128, pos_den: i128) -> Option<i128> {
+    if pos_den <= 0 {
+        return None;
     }
-    if pos_den > 0
-        && let (Ok(n), Ok(d)) = (i64::try_from(num), i64::try_from(pos_den))
-    {
-        let q = n / d;
-        let r = n % d;
-        return i128::from(if r < 0 { q - 1 } else { q });
+    if let (Ok(n), Ok(d)) = (i64::try_from(num), i64::try_from(pos_den)) {
+        return Some(i128::from(n.div_euclid(d)));
     }
-    num.checked_div_euclid(pos_den).unwrap_or_default()
+    num.checked_div_euclid(pos_den)
 }
 
 #[inline]
-fn exact_interval_ceil(num: i128, pos_den: i128) -> i128 {
-    if pos_den == 1 {
-        return num;
+fn exact_interval_ceil(num: i128, pos_den: i128) -> Option<i128> {
+    if pos_den <= 0 {
+        return None;
     }
-    if pos_den > 0
-        && let (Ok(n), Ok(d)) = (i64::try_from(num), i64::try_from(pos_den))
-    {
-        let q = n / d;
-        let r = n % d;
-        return i128::from(if r > 0 { q + 1 } else { q });
+    if let (Ok(n), Ok(d)) = (i64::try_from(num), i64::try_from(pos_den)) {
+        let (q, r) = (n / d, n % d);
+        return Some(i128::from(q + i64::from(r > 0)));
     }
-    let floor = exact_interval_floor(num, pos_den);
-    match num.checked_rem_euclid(pos_den) {
-        Some(0) | None => floor,
-        Some(_) => floor.saturating_add(1),
-    }
+    let floor = num.checked_div_euclid(pos_den)?;
+    let rem = num.checked_rem_euclid(pos_den)?;
+    Some(floor.saturating_add(i128::from(rem != 0)))
 }
 
 fn push_linear_interval_events(
@@ -526,8 +517,8 @@ fn push_linear_interval_events(
         if let Some(lo) = r_lo
             && let Some(gap) = lo.checked_sub(act)
             && gap.abs() <= JUMP_LARGEST_VIOL
+            && let Some(end) = exact_interval_ceil(gap, coeff)
         {
-            let end = exact_interval_ceil(gap, coeff);
             let bw = weight.saturating_mul(gap);
             let rw = weight.saturating_mul(-coeff);
             if least < end {
@@ -545,8 +536,8 @@ fn push_linear_interval_events(
         if let Some(hi) = r_hi
             && let Some(gap) = hi.checked_sub(act)
             && gap.abs() <= JUMP_LARGEST_VIOL
+            && let Some(end) = exact_interval_floor(gap, coeff)
         {
-            let end = exact_interval_floor(gap, coeff);
             let bw = weight.saturating_mul(gap.saturating_neg());
             let rw = weight.saturating_mul(coeff);
             if least > end {
@@ -563,8 +554,8 @@ fn push_linear_interval_events(
         if let Some(hi) = r_hi
             && let Some(gap) = act.checked_sub(hi)
             && gap.abs() <= JUMP_LARGEST_VIOL
+            && let Some(end) = exact_interval_ceil(gap, a)
         {
-            let end = exact_interval_ceil(gap, a);
             let bw = weight.saturating_mul(gap);
             let rw = weight.saturating_mul(coeff);
             if least < end {
@@ -582,8 +573,8 @@ fn push_linear_interval_events(
         if let Some(lo) = r_lo
             && let Some(gap) = act.checked_sub(lo)
             && gap.abs() <= JUMP_LARGEST_VIOL
+            && let Some(end) = exact_interval_floor(gap, a)
         {
-            let end = exact_interval_floor(gap, a);
             let bw = weight.saturating_mul(gap.saturating_neg());
             let rw = weight.saturating_mul(-coeff);
             if least > end {
@@ -6543,11 +6534,19 @@ mod tests {
                 };
                 assert_eq!(
                     super::exact_interval_floor(n, d),
-                    ref_floor,
+                    Some(ref_floor),
                     "floor {n}/{d}"
                 );
-                assert_eq!(super::exact_interval_ceil(n, d), ref_ceil, "ceil {n}/{d}");
+                assert_eq!(
+                    super::exact_interval_ceil(n, d),
+                    Some(ref_ceil),
+                    "ceil {n}/{d}"
+                );
             }
+            assert_eq!(super::exact_interval_floor(n, 0), None);
+            assert_eq!(super::exact_interval_ceil(n, 0), None);
+            assert_eq!(super::exact_interval_floor(n, -1), None);
+            assert_eq!(super::exact_interval_ceil(n, -1), None);
         }
     }
 }

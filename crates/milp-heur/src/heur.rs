@@ -38,6 +38,7 @@ pub mod shift;
 pub mod sub_presolve;
 pub mod submip;
 pub mod suite;
+mod suite_dispatch;
 mod suite_pre_lp;
 pub mod verify;
 pub mod walk_sat;
@@ -46,7 +47,8 @@ use thiserror::Error;
 
 use milp_core::{clock, invariant, space};
 use milp_exact::number;
-use milp_model::kernel;
+use milp_model::ablation;
+use milp_model::kernel::{self, enum_table};
 use milp_model::lp_bridge;
 use milp_model::policy;
 
@@ -268,6 +270,82 @@ impl RuleFamily {
             | Self::Dive(_) => LnsClass::Standard,
         }
     }
+
+    /// Converts this heuristic rule to its canonical [`ablation::HeurRuleId`].
+    #[must_use]
+    pub const fn to_ablation_id(self) -> ablation::HeurRuleId {
+        match self {
+            Self::Rounding => ablation::HeurRuleId::Rounding,
+            Self::LockFixing => ablation::HeurRuleId::LockFixing,
+            Self::Shift => ablation::HeurRuleId::Shift,
+            Self::DepGraph => ablation::HeurRuleId::DepGraph,
+            Self::RapidClique => ablation::HeurRuleId::RapidClique,
+            Self::IntervalSweep => ablation::HeurRuleId::IntervalSweep,
+            Self::SetCover => ablation::HeurRuleId::SetCover,
+            Self::FeasibilityJump => ablation::HeurRuleId::FeasibilityJump,
+            Self::CutoffJump => ablation::HeurRuleId::CutoffJump,
+            Self::FeasibilityPump => ablation::HeurRuleId::FeasibilityPump,
+            Self::Dive(arm) => ablation::HeurRuleId::Dive(arm),
+            Self::Rens => ablation::HeurRuleId::Rens,
+            Self::Rins => ablation::HeurRuleId::Rins,
+            Self::Crossover => ablation::HeurRuleId::Crossover,
+            Self::Dins => ablation::HeurRuleId::Dins,
+            Self::LocalBranching => ablation::HeurRuleId::LocalBranching,
+            Self::Proximity => ablation::HeurRuleId::Proximity,
+            Self::Polish => ablation::HeurRuleId::Polish,
+        }
+    }
+
+    /// Converts an [`ablation::HeurRuleId`] back to its canonical [`RuleFamily`].
+    #[must_use]
+    pub const fn from_ablation_id(id: ablation::HeurRuleId) -> Self {
+        match id {
+            ablation::HeurRuleId::Rounding => Self::Rounding,
+            ablation::HeurRuleId::LockFixing => Self::LockFixing,
+            ablation::HeurRuleId::Shift => Self::Shift,
+            ablation::HeurRuleId::DepGraph => Self::DepGraph,
+            ablation::HeurRuleId::RapidClique => Self::RapidClique,
+            ablation::HeurRuleId::IntervalSweep => Self::IntervalSweep,
+            ablation::HeurRuleId::SetCover => Self::SetCover,
+            ablation::HeurRuleId::FeasibilityJump => Self::FeasibilityJump,
+            ablation::HeurRuleId::CutoffJump => Self::CutoffJump,
+            ablation::HeurRuleId::FeasibilityPump => Self::FeasibilityPump,
+            ablation::HeurRuleId::Dive(arm) => Self::Dive(arm),
+            ablation::HeurRuleId::Rens => Self::Rens,
+            ablation::HeurRuleId::Rins => Self::Rins,
+            ablation::HeurRuleId::Crossover => Self::Crossover,
+            ablation::HeurRuleId::Dins => Self::Dins,
+            ablation::HeurRuleId::LocalBranching => Self::LocalBranching,
+            ablation::HeurRuleId::Proximity => Self::Proximity,
+            ablation::HeurRuleId::Polish => Self::Polish,
+        }
+    }
+
+    /// Returns the unified [`ablation::ComponentId`] identifying this heuristic rule.
+    #[must_use]
+    pub const fn component_id(self) -> ablation::ComponentId {
+        ablation::ComponentId::Heur(self.to_ablation_id())
+    }
+}
+
+impl enum_table::EnumIndex for RuleFamily {
+    const COUNT: usize = Self::COUNT;
+
+    fn index(self) -> usize {
+        Self::index(self)
+    }
+}
+
+impl From<RuleFamily> for ablation::HeurRuleId {
+    fn from(rule: RuleFamily) -> Self {
+        rule.to_ablation_id()
+    }
+}
+
+impl From<ablation::HeurRuleId> for RuleFamily {
+    fn from(id: ablation::HeurRuleId) -> Self {
+        Self::from_ablation_id(id)
+    }
 }
 
 /// Identifying heuristic family that generated a primal candidate.
@@ -367,6 +445,117 @@ pub struct HeurRunInput<'a> {
     pub budget: policy::DetBudget,
 }
 
+impl<'a> HeurRunInput<'a> {
+    /// Constructs a [`HeurRunInput`] bundle for executing one primal heuristic invocation.
+    #[must_use]
+    pub const fn new(
+        stage: ExecutionStage,
+        model: &'a kernel::model::Model,
+        relaxation: Option<&'a space::Relaxed>,
+        incumbent: Option<&'a [number::Rational]>,
+        policy: &'a policy::HeurPolicy,
+        budget: policy::DetBudget,
+    ) -> Self {
+        Self {
+            stage,
+            model,
+            relaxation,
+            incumbent,
+            policy,
+            budget,
+        }
+    }
+}
+
+/// Result bundle emitted by [`PrimalHeuristic::execute`].
+#[non_exhaustive]
+#[derive(Clone, Debug)]
+pub struct HeurExecResult {
+    /// Primary candidate outcome emitted by the heuristic invocation.
+    pub outcome: HeurOutcome,
+    pub(crate) skeletons: Vec<verify::PendingSkeleton>,
+    pub(crate) lock_fixing_partial: Option<adapter::LockFixingPartialFixing>,
+    pub(crate) submip_reach: submip::SubMipReach,
+}
+
+impl HeurExecResult {
+    /// Wraps a plain [`HeurOutcome`] with empty auxiliary stage metadata.
+    #[must_use]
+    pub const fn from_outcome(outcome: HeurOutcome) -> Self {
+        Self {
+            outcome,
+            skeletons: Vec::new(),
+            lock_fixing_partial: None,
+            submip_reach: submip::SubMipReach::NotRun,
+        }
+    }
+}
+
+/// Execution context bundle passed to [`PrimalHeuristic::execute`].
+#[non_exhaustive]
+pub struct HeurContext<'a> {
+    /// Core immutable heuristic invocation inputs.
+    pub input: HeurRunInput<'a>,
+    /// Current ranked candidate pool supplying incumbents and diversity partners.
+    pub pool: &'a pool::CandidatePool,
+    /// Pre-extracted structural model graph shared across rules in the stage.
+    pub structure: &'a kernel::structure::Structure,
+    pub(crate) artifacts: adapter::SharedLpArtifacts<'a>,
+    pub(crate) ctrl: adapter::RunControl<'a>,
+}
+
+impl<'a> HeurContext<'a> {
+    /// Constructs a standalone execution context without shared LP artifacts or cancel signals.
+    #[must_use]
+    pub fn new(
+        input: HeurRunInput<'a>,
+        pool: &'a pool::CandidatePool,
+        structure: &'a kernel::structure::Structure,
+    ) -> Self {
+        Self {
+            input,
+            pool,
+            structure,
+            artifacts: adapter::SharedLpArtifacts {
+                shared_model: None,
+                warm_basis: None,
+                lowered: None,
+                root_point: None,
+                pseudocosts: None,
+                local_boxes: None,
+                pre_lp_seed: None,
+                live_lp: None,
+                root_row_duals: None,
+                lp_cost_hint_sub_ticks: None,
+                defer_completion: false,
+                active_slot: 0,
+                incumbent_state: if input.incumbent.is_some() {
+                    kernel::regime::IncumbentState::Present
+                } else {
+                    kernel::regime::IncumbentState::Absent
+                },
+            },
+            ctrl: adapter::RunControl::default(),
+        }
+    }
+
+    pub(crate) fn with_shared(
+        input: HeurRunInput<'a>,
+        pool: &'a pool::CandidatePool,
+        structure: &'a kernel::structure::Structure,
+        artifacts: adapter::SharedLpArtifacts<'a>,
+        ctrl: adapter::RunControl<'a>,
+    ) -> Self {
+        Self {
+            input,
+            pool,
+            structure,
+            artifacts,
+            ctrl,
+        }
+    }
+}
+
 /// Trait implemented by modular primal heuristic engines under `heur/`.
 pub trait PrimalHeuristic {
     /// Returns the heuristic rule identity owned by this engine, if mapped in [`RuleFamily`].
@@ -381,6 +570,15 @@ pub trait PrimalHeuristic {
         input: HeurRunInput<'_>,
         clock: &mut clock::DetClock,
     ) -> Result<HeurOutcome, HeurError>;
+
+    /// Executes the heuristic against shared stage context and optional LP artifacts.
+    fn execute(
+        &mut self,
+        ctx: &mut HeurContext<'_>,
+        clock: &mut clock::DetClock,
+    ) -> Result<HeurExecResult, HeurError> {
+        self.run(ctx.input, clock).map(HeurExecResult::from_outcome)
+    }
 }
 
 #[cfg(test)]

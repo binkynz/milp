@@ -23,6 +23,7 @@
 use std::cmp::Ordering;
 
 use milp_core::clock;
+use milp_model::ablation;
 use milp_model::kernel::{dive::DiveArm, metrics, regime};
 use milp_model::policy;
 
@@ -34,6 +35,9 @@ pub use super::account::{
     SnapshotFreshness, SubMipCostSample, TreeCostModel, TreeSelectionRequest, capped_lns_useful,
     compute_improvement_frac_and_ppm, compute_improvement_ppm, tree_lp_axis_sub_ticks,
 };
+use super::account::{
+    PoolCredits, apply_event_to_account, is_rule_policy_enabled, scale_sub_ticks,
+};
 
 const DEFAULT_LIVE_DIVE_WARMUP_NODE_LP_WU: u64 = 32_768;
 const DEFAULT_EXPLORATION_COEFF: f64 = 0.20;
@@ -44,6 +48,7 @@ const MAX_COOLDOWN_SHIFT: u32 = 16;
 #[derive(Clone, Debug, PartialEq)]
 pub struct HeurScheduler {
     config: SchedulerConfig,
+    ablation: ablation::AblationOverrides,
     accounts: [RuleAccount; heur::RuleFamily::COUNT],
     dive_family_account: RuleAccount,
     live_dive_accounts: [RuleAccount; DiveArm::ALL.len()],
@@ -51,10 +56,7 @@ pub struct HeurScheduler {
     tree_heur_work_sub_ticks: u64,
     live_dive_work_sub_ticks: u64,
     global_consecutive_misses: u32,
-    std_pool_credit_sub_ticks: u64,
-    lns_pool_credit_sub_ticks: u64,
-    live_dive_credit_sub_ticks: u64,
-    last_live_dive_lp_sub_ticks: u64,
+    credits: PoolCredits,
     incumbent_pool_len: usize,
 }
 
@@ -70,6 +72,7 @@ impl HeurScheduler {
     pub fn new(config: SchedulerConfig) -> Self {
         Self {
             config,
+            ablation: ablation::AblationOverrides::default(),
             accounts: [RuleAccount::default(); heur::RuleFamily::COUNT],
             dive_family_account: RuleAccount::default(),
             live_dive_accounts: [RuleAccount::default(); DiveArm::ALL.len()],
@@ -77,10 +80,12 @@ impl HeurScheduler {
             tree_heur_work_sub_ticks: 0,
             live_dive_work_sub_ticks: 0,
             global_consecutive_misses: 0,
-            std_pool_credit_sub_ticks: config.std_initial_credit_sub_ticks,
-            lns_pool_credit_sub_ticks: config.lns_initial_credit_sub_ticks,
-            live_dive_credit_sub_ticks: config.live_dive_min_sub_ticks,
-            last_live_dive_lp_sub_ticks: 0,
+            credits: PoolCredits {
+                std_sub_ticks: config.std_initial_credit_sub_ticks,
+                lns_sub_ticks: config.lns_initial_credit_sub_ticks,
+                live_dive_sub_ticks: config.live_dive_min_sub_ticks,
+                last_live_dive_lp_sub_ticks: 0,
+            },
             incumbent_pool_len: 0,
         }
     }
@@ -97,6 +102,30 @@ impl HeurScheduler {
         self.config
     }
 
+    /// Borrows the active per-component ablation overrides.
+    #[must_use]
+    pub const fn ablation_overrides(&self) -> &ablation::AblationOverrides {
+        &self.ablation
+    }
+
+    /// Replaces the per-component ablation overrides governing rule dispatch and scaling.
+    pub fn set_ablation_overrides(&mut self, overrides: ablation::AblationOverrides) {
+        self.ablation = overrides;
+    }
+
+    /// Returns `true` when `rule` is enabled under the active ablation overrides.
+    #[must_use]
+    pub fn is_rule_enabled(&self, rule: heur::RuleFamily) -> bool {
+        self.ablation.is_enabled(rule.component_id())
+    }
+
+    /// Applies integer per-mille ablation scaling to a rule's base sub-tick budget.
+    #[must_use]
+    pub fn scale_rule_budget(&self, rule: heur::RuleFamily, base_sub_ticks: u64) -> u64 {
+        self.ablation
+            .apply_to_budget(rule.component_id(), base_sub_ticks)
+    }
+
     /// Updates `std_pool_credit_sub_ticks`, `lns_pool_credit_sub_ticks`, and
     /// `live_dive_credit_sub_ticks` smoothly from committed `Metrics` and `SearchRegime` at epoch
     /// boundaries without altering historical rule accounts.
@@ -111,9 +140,9 @@ impl HeurScheduler {
     ) {
         self.incumbent_pool_len = incumbent_pool_len;
         if heur_policy.enabled.is_off() || regime.is_gap_closed() {
-            self.std_pool_credit_sub_ticks = 0;
-            self.lns_pool_credit_sub_ticks = 0;
-            self.live_dive_credit_sub_ticks = 0;
+            self.credits.std_sub_ticks = 0;
+            self.credits.lns_sub_ticks = 0;
+            self.credits.live_dive_sub_ticks = 0;
             return;
         }
 
@@ -148,8 +177,8 @@ impl HeurScheduler {
 
         let std_pool_cap = std_init.saturating_add(scale_sub_ticks(lp_ref, std_share));
         let lns_pool_cap = lns_init.saturating_add(scale_sub_ticks(lp_ref, lns_share));
-        self.std_pool_credit_sub_ticks = std_pool_cap.saturating_sub(periodic_tree_heur_sub);
-        self.lns_pool_credit_sub_ticks = lns_pool_cap.saturating_sub(tree_sub_mip_sub);
+        self.credits.std_sub_ticks = std_pool_cap.saturating_sub(periodic_tree_heur_sub);
+        self.credits.lns_sub_ticks = lns_pool_cap.saturating_sub(tree_sub_mip_sub);
 
         let live_share = self.config.live_dive_lp_share
             * (0.40 + 0.50 * w.primal_urgency + 0.35 * w.primal_weight);
@@ -158,10 +187,10 @@ impl HeurScheduler {
             .live_dive_min_sub_ticks
             .saturating_add(scale_sub_ticks(node_lp_sub, live_share));
         let workers = u64::try_from(num_workers.max(1)).unwrap_or(1);
-        self.live_dive_credit_sub_ticks = (live_cap.saturating_sub(self.live_dive_work_sub_ticks)
+        self.credits.live_dive_sub_ticks = (live_cap.saturating_sub(self.live_dive_work_sub_ticks)
             / workers)
             .min(self.config.live_dive_max_sub_ticks.saturating_mul(2));
-        self.last_live_dive_lp_sub_ticks = node_lp_sub;
+        self.credits.last_live_dive_lp_sub_ticks = node_lp_sub;
     }
 
     /// Replays a worker or stage [`SchedulerDelta`] deterministically into `self`.
@@ -215,14 +244,15 @@ impl HeurScheduler {
         let ceiling = self.config.live_dive_max_sub_ticks.saturating_mul(2);
         if work_spent_sub_ticks <= grant.budget_sub_ticks {
             let refund = grant.budget_sub_ticks.saturating_sub(work_spent_sub_ticks);
-            self.live_dive_credit_sub_ticks = self
-                .live_dive_credit_sub_ticks
+            self.credits.live_dive_sub_ticks = self
+                .credits
+                .live_dive_sub_ticks
                 .saturating_add(refund)
                 .min(ceiling);
         } else {
             let overrun = work_spent_sub_ticks.saturating_sub(grant.budget_sub_ticks);
-            self.live_dive_credit_sub_ticks =
-                self.live_dive_credit_sub_ticks.saturating_sub(overrun);
+            self.credits.live_dive_sub_ticks =
+                self.credits.live_dive_sub_ticks.saturating_sub(overrun);
         }
 
         self.apply_outcome_event(RuleOutcomeEvent {
@@ -253,13 +283,15 @@ impl HeurScheduler {
                 if is_tree {
                     match r.lns_class() {
                         heur::LnsClass::Standard => {
-                            self.std_pool_credit_sub_ticks = self
-                                .std_pool_credit_sub_ticks
+                            self.credits.std_sub_ticks = self
+                                .credits
+                                .std_sub_ticks
                                 .saturating_sub(event.work_spent_sub_ticks);
                         }
                         heur::LnsClass::Lns => {
-                            self.lns_pool_credit_sub_ticks = self
-                                .lns_pool_credit_sub_ticks
+                            self.credits.lns_sub_ticks = self
+                                .credits
+                                .lns_sub_ticks
                                 .saturating_sub(event.work_spent_sub_ticks);
                         }
                     }
@@ -395,19 +427,19 @@ impl HeurScheduler {
     /// Remaining Standard-class credit pool in sub-ticks.
     #[must_use]
     pub const fn std_pool_credit_sub_ticks(&self) -> u64 {
-        self.std_pool_credit_sub_ticks
+        self.credits.std_sub_ticks
     }
 
     /// Remaining LNS-class credit pool in sub-ticks.
     #[must_use]
     pub const fn lns_pool_credit_sub_ticks(&self) -> u64 {
-        self.lns_pool_credit_sub_ticks
+        self.credits.lns_sub_ticks
     }
 
     /// Remaining live-node warm-basis dive credit in sub-ticks.
     #[must_use]
     pub const fn live_dive_credit_sub_ticks(&self) -> u64 {
-        self.live_dive_credit_sub_ticks
+        self.credits.live_dive_sub_ticks
     }
 
     /// Mean deterministic work per tree call of `rule`'s family (`0` before its first tree call).
@@ -491,7 +523,9 @@ impl HeurScheduler {
         let mut best: Option<(f64, DiveArm)> = None;
         for arm in DiveArm::ALL {
             let idx = arm.index();
-            if (enabled_mask & (1_u8 << idx)) == 0 {
+            if (enabled_mask & (1_u8 << idx)) == 0
+                || !self.is_rule_enabled(heur::RuleFamily::Dive(arm))
+            {
                 continue;
             }
             let acc = if live {
@@ -739,7 +773,7 @@ impl HeurScheduler {
             if req.class_filter.is_some_and(|filter| lns_class != filter) {
                 continue;
             }
-            if !is_rule_policy_enabled(rule, req.heur_policy) {
+            if !is_rule_policy_enabled(rule, req.heur_policy) || !self.is_rule_enabled(rule) {
                 continue;
             }
             if !RuleEligibility::of(rule).is_eligible(incumbent_state) {
@@ -774,14 +808,14 @@ impl HeurScheduler {
 
             let cap_sub_ticks = match lns_class {
                 heur::LnsClass::Lns => {
-                    let rem = self.lns_pool_credit_sub_ticks;
+                    let rem = self.credits.lns_sub_ticks;
                     if rem < expected_cost_sub_ticks {
                         continue;
                     }
                     rem
                 }
                 heur::LnsClass::Standard => {
-                    let rem = self.std_pool_credit_sub_ticks;
+                    let rem = self.credits.std_sub_ticks;
                     if rem < expected_cost_sub_ticks {
                         continue;
                     }
@@ -860,15 +894,16 @@ impl HeurScheduler {
             return None;
         }
         let w = regime.steering();
-        let lp_delta = node_lp_sub_ticks.saturating_sub(self.last_live_dive_lp_sub_ticks);
+        let lp_delta = node_lp_sub_ticks.saturating_sub(self.credits.last_live_dive_lp_sub_ticks);
         if lp_delta > 0 {
             let live_share = self.config.live_dive_lp_share
                 * (0.40 + 0.50 * w.primal_urgency + 0.35 * w.primal_weight);
-            self.live_dive_credit_sub_ticks = self
-                .live_dive_credit_sub_ticks
+            self.credits.live_dive_sub_ticks = self
+                .credits
+                .live_dive_sub_ticks
                 .saturating_add(scale_sub_ticks(lp_delta, live_share))
                 .min(self.config.live_dive_max_sub_ticks.saturating_mul(2));
-            self.last_live_dive_lp_sub_ticks = node_lp_sub_ticks;
+            self.credits.last_live_dive_lp_sub_ticks = node_lp_sub_ticks;
         }
 
         let arm = self.select_dive_arm(true, u8::MAX)?;
@@ -879,85 +914,29 @@ impl HeurScheduler {
             .checked_shl(miss_shift)
             .unwrap_or(self.config.live_dive_max_sub_ticks)
             .min(self.config.live_dive_max_sub_ticks);
-        if self.live_dive_credit_sub_ticks < min_cost {
+        if self.credits.live_dive_sub_ticks < min_cost {
             return None;
         }
         let desired = scale_sub_ticks(
-            self.live_dive_credit_sub_ticks,
+            self.credits.live_dive_sub_ticks,
             (0.40 + 0.40 * w.primal_urgency).clamp(0.25, 0.85),
         )
         .clamp(min_cost, self.config.live_dive_max_sub_ticks);
-        let budget = desired.min(self.live_dive_credit_sub_ticks);
-        self.live_dive_credit_sub_ticks = self.live_dive_credit_sub_ticks.saturating_sub(budget);
+        let budget = self
+            .scale_rule_budget(
+                heur::RuleFamily::Dive(arm),
+                desired.min(self.credits.live_dive_sub_ticks),
+            )
+            .min(self.credits.live_dive_sub_ticks);
+        if budget == 0 {
+            return None;
+        }
+        self.credits.live_dive_sub_ticks = self.credits.live_dive_sub_ticks.saturating_sub(budget);
         Some(LiveDiveGrant {
             arm,
             budget_sub_ticks: budget,
         })
     }
-}
-
-fn apply_event_to_account(
-    acc: &mut RuleAccount,
-    is_tree: bool,
-    event: RuleOutcomeEvent,
-    roi_ema_alpha: f64,
-) {
-    acc.calls = acc.calls.saturating_add(1);
-    acc.work_spent_sub_ticks = acc
-        .work_spent_sub_ticks
-        .saturating_add(event.work_spent_sub_ticks);
-    if is_tree {
-        acc.tree_calls = acc.tree_calls.saturating_add(1);
-        acc.tree_work_spent_sub_ticks = acc
-            .tree_work_spent_sub_ticks
-            .saturating_add(event.work_spent_sub_ticks);
-        acc.last_lp_axis_sub_ticks = acc.last_lp_axis_sub_ticks.max(event.lp_axis_sub_ticks);
-    }
-
-    let inst_roi = match event.outcome {
-        IncumbentOutcome::FoundIncumbent => {
-            acc.successes = acc.successes.saturating_add(1);
-            acc.consecutive_misses = 0;
-            let work_wu =
-                clock::DetClock::sub_ticks_to_work_units(event.work_spent_sub_ticks).max(1) as f64;
-            ((1.0 + 2.0 * event.gap_closed_frac.clamp(0.0, 1.0))
-                / (1.0 + 0.15 * work_wu.log2().max(1.0)))
-            .clamp(0.25, 4.0)
-        }
-        IncumbentOutcome::NoImprovement => {
-            acc.consecutive_misses = acc.consecutive_misses.saturating_add(1);
-            0.0
-        }
-    };
-    let alpha = roi_ema_alpha.clamp(0.01, 1.0);
-    acc.ema_roi = (1.0 - alpha) * acc.ema_roi + alpha * inst_roi;
-}
-
-const fn is_rule_policy_enabled(rule: heur::RuleFamily, heur_policy: &policy::HeurPolicy) -> bool {
-    let sub = &heur_policy.submip;
-    match rule {
-        heur::RuleFamily::FeasibilityPump => {
-            heur_policy.dive_and_pump.feasibility_pump_enabled.is_on()
-        }
-        heur::RuleFamily::Rens => sub.enabled.is_on() && sub.rens_enabled.is_on(),
-        heur::RuleFamily::Rins => sub.enabled.is_on() && sub.rins_enabled.is_on(),
-        heur::RuleFamily::Crossover => sub.enabled.is_on() && sub.crossover_enabled.is_on(),
-        heur::RuleFamily::Dins => sub.enabled.is_on() && sub.dins_enabled.is_on(),
-        heur::RuleFamily::LocalBranching | heur::RuleFamily::Proximity => {
-            sub.enabled.is_on() && sub.local_branching_enabled.is_on()
-        }
-        heur::RuleFamily::Polish => false,
-        _ => true,
-    }
-}
-
-fn scale_sub_ticks(sub_ticks: u64, factor: f64) -> u64 {
-    if sub_ticks == 0 || !factor.is_finite() || factor <= 0.0 {
-        return 0;
-    }
-    ((sub_ticks as f64) * factor)
-        .round()
-        .clamp(0.0, u64::MAX as f64) as u64
 }
 
 #[cfg(test)]

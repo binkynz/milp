@@ -53,18 +53,29 @@ pub(crate) struct LockFixingSuiteOpts<'a> {
     pub(crate) active_slot: usize,
 }
 
-#[cfg(test)]
-#[derive(Clone, Debug, Default)]
-pub(crate) struct LockFixingTestStats {
-    pub(crate) orders_run: usize,
-    pub(crate) backtracks: usize,
-    pub(crate) backtrack_revisit_steps: usize,
-    pub(crate) backtrack_revisit_flip_steps: usize,
-    pub(crate) backtrack_budget_hits: usize,
-    pub(crate) max_backtrack_spent_sub_ticks: u64,
-    pub(crate) min_backtrack_budget_sub_ticks: u64,
-    pub(crate) holes_in_eval_prefix: usize,
+trait LockFixingObserver {
+    fn on_order_start(&mut self, _ranked_len: usize, _backtrack_budget_sub_ticks: u64) {}
+    fn on_swap(&mut self, _a: usize, _b: usize) {}
+    fn on_attempted(&mut self, _pos: usize) {}
+    fn on_revisit_step(&mut self) {}
+    fn on_revisit_flip_step(&mut self) {}
+    fn on_backtrack_budget_hit(&mut self) {}
+    fn on_snapshot_deepest(&mut self) {}
+    fn on_unwind_from(&mut self, _pos: usize) {}
+    fn on_order_finish(
+        &mut self,
+        _backtracks: usize,
+        _backtrack_spent_sub_ticks: u64,
+        _use_deepest: bool,
+        _deepest_pos: usize,
+        _pos: usize,
+    ) {
+    }
 }
+
+struct NoopObserver;
+
+impl LockFixingObserver for NoopObserver {}
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct LockFixingSuiteResult {
@@ -73,8 +84,6 @@ pub(crate) struct LockFixingSuiteResult {
     pub(crate) partial: Option<Vec<i64>>,
     pub(crate) fixed: Vec<(problem::column::Id, i64)>,
     pub(crate) free_integers: usize,
-    #[cfg(test)]
-    pub(crate) test_stats: LockFixingTestStats,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -206,6 +215,26 @@ pub(crate) fn run_lock_fixing_in_suite(
     opts: LockFixingSuiteOpts<'_>,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
+) -> Result<LockFixingSuiteResult, heur::HeurError> {
+    run_lock_fixing_observed(
+        km,
+        st_opt,
+        lp_policy,
+        opts,
+        cancel,
+        clock,
+        &mut NoopObserver,
+    )
+}
+
+fn run_lock_fixing_observed(
+    km: &model::Model,
+    st_opt: Option<&structure::Structure>,
+    lp_policy: &policy::LpBridgePolicy,
+    opts: LockFixingSuiteOpts<'_>,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+    obs: &mut impl LockFixingObserver,
 ) -> Result<LockFixingSuiteResult, heur::HeurError> {
     if clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel) {
         return Ok(LockFixingSuiteResult::default());
@@ -416,11 +445,6 @@ pub(crate) fn run_lock_fixing_in_suite(
         return Ok(LockFixingSuiteResult::default());
     }
     let mut best_cand: Option<heur::PrimalCandidate> = None;
-    #[cfg(test)]
-    let mut test_stats = LockFixingTestStats {
-        min_backtrack_budget_sub_ticks: u64::MAX,
-        ..LockFixingTestStats::default()
-    };
     // Priced cost of one complete fixing pass.
     let pass_cost = verify::initial_propagation_cap_sub_ticks(clock, km);
     let mut fix_counter = FixCounter {
@@ -447,10 +471,6 @@ pub(crate) fn run_lock_fixing_in_suite(
         if ranked.is_empty() || clock.is_frame_expired() {
             continue;
         }
-        #[cfg(test)]
-        {
-            test_stats.orders_run = test_stats.orders_run.saturating_add(1);
-        }
         let mut pos_of_col = vec![usize::MAX; ncols];
         for (idx, &c) in ranked.iter().enumerate() {
             if let Some(slot) = pos_of_col.get_mut(c) {
@@ -466,12 +486,7 @@ pub(crate) fn run_lock_fixing_in_suite(
         let order_cap = order_budget_cap(order_rem, pass_cost);
         let prop_budget_sub_ticks = order_cap;
         let backtrack_budget_sub_ticks = (prop_budget_sub_ticks / 16).max(1);
-        #[cfg(test)]
-        {
-            test_stats.min_backtrack_budget_sub_ticks = test_stats
-                .min_backtrack_budget_sub_ticks
-                .min(backtrack_budget_sub_ticks);
-        }
+        obs.on_order_start(ranked.len(), backtrack_budget_sub_ticks);
         let mut prop_spent_sub_ticks = 0_u64;
         let mut backtrack_spent_sub_ticks = 0_u64;
         let mut in_backtrack_revisit = false;
@@ -486,10 +501,6 @@ pub(crate) fn run_lock_fixing_in_suite(
         // Deepest-state boxes are copied only when a backtrack drops below their mark.
         let mut deepest_mark = cur_trail.mark();
         let mut deepest_boxes: Option<Vec<trail::ColBox>> = None;
-        #[cfg(test)]
-        let mut attempted = vec![false; ranked.len()];
-        #[cfg(test)]
-        let mut deepest_attempted = vec![false; ranked.len()];
         // Per-order setup: the dense position map (`ncols` fill plus one store per
         // ranked column), the trail copy, and the guard reset.
         let ncols_ops = u64::try_from(ncols).unwrap_or(u64::MAX);
@@ -534,8 +545,7 @@ pub(crate) fn run_lock_fixing_in_suite(
                         if let Some(pb) = pos_of_col.get_mut(c_b) {
                             *pb = pos;
                         }
-                        #[cfg(test)]
-                        attempted.swap(pos, best_pos);
+                        obs.on_swap(pos, best_pos);
                     }
                     forced_enable_val = Some(enable_val);
                 }
@@ -544,27 +554,18 @@ pub(crate) fn run_lock_fixing_in_suite(
                     break;
                 };
                 let Some(spec) = km.columns().get(col) else {
-                    #[cfg(test)]
-                    if let Some(slot) = attempted.get_mut(pos) {
-                        *slot = true;
-                    }
+                    obs.on_attempted(pos);
                     pos = pos.saturating_add(1);
                     continue;
                 };
                 let Some(cbox) = cur_trail.box_of(spec.id) else {
-                    #[cfg(test)]
-                    if let Some(slot) = attempted.get_mut(pos) {
-                        *slot = true;
-                    }
+                    obs.on_attempted(pos);
                     pos = pos.saturating_add(1);
                     continue;
                 };
                 let (lo, hi) = verify::box_bounds_i64(&cbox);
                 if lo >= hi {
-                    #[cfg(test)]
-                    if let Some(slot) = attempted.get_mut(pos) {
-                        *slot = true;
-                    }
+                    obs.on_attempted(pos);
                     pos = pos.saturating_add(1);
                     continue;
                 }
@@ -624,11 +625,7 @@ pub(crate) fn run_lock_fixing_in_suite(
                 if in_backtrack_revisit {
                     backtrack_spent_sub_ticks = backtrack_spent_sub_ticks
                         .saturating_add(prop_spent_sub_ticks.saturating_sub(prop_before_step));
-                    #[cfg(test)]
-                    {
-                        test_stats.backtrack_revisit_steps =
-                            test_stats.backtrack_revisit_steps.saturating_add(1);
-                    }
+                    obs.on_revisit_step();
                 }
 
                 match outcome {
@@ -653,10 +650,7 @@ pub(crate) fn run_lock_fixing_in_suite(
                                 prop_mark,
                             });
                         }
-                        #[cfg(test)]
-                        if let Some(slot) = attempted.get_mut(pos) {
-                            *slot = true;
-                        }
+                        obs.on_attempted(pos);
                         pos = pos.saturating_add(1);
                     }
                     PushOutcome::BudgetExpired => {
@@ -689,12 +683,7 @@ pub(crate) fn run_lock_fixing_in_suite(
                                         .saturating_add(
                                             prop_spent_sub_ticks.saturating_sub(prop_before_flip),
                                         );
-                                    #[cfg(test)]
-                                    {
-                                        test_stats.backtrack_revisit_flip_steps = test_stats
-                                            .backtrack_revisit_flip_steps
-                                            .saturating_add(1);
-                                    }
+                                    obs.on_revisit_flip_step();
                                 }
                                 match flip_out {
                                     PushOutcome::Ok => {
@@ -740,16 +729,9 @@ pub(crate) fn run_lock_fixing_in_suite(
                         {
                             if backtrack_spent_sub_ticks >= backtrack_budget_sub_ticks {
                                 stack.clear();
-                                #[cfg(test)]
-                                {
-                                    test_stats.backtrack_budget_hits =
-                                        test_stats.backtrack_budget_hits.saturating_add(1);
-                                }
+                                obs.on_backtrack_budget_hit();
                             }
-                            #[cfg(test)]
-                            if let Some(slot) = attempted.get_mut(pos) {
-                                *slot = true;
-                            }
+                            obs.on_attempted(pos);
                             pos = pos.saturating_add(1);
                             continue;
                         }
@@ -759,20 +741,12 @@ pub(crate) fn run_lock_fixing_in_suite(
                             if prev.pos < deepest_pos && deepest_boxes.is_none() {
                                 cur_trail.rollback_to(deepest_mark);
                                 deepest_boxes = Some(cur_trail.boxes().to_vec());
-                                #[cfg(test)]
-                                {
-                                    deepest_attempted = attempted.clone();
-                                }
+                                obs.on_snapshot_deepest();
                                 o_clk.record(clock::CounterFamily::Scan, ncols_ops);
                             }
                             cur_trail.rollback_to(prev.trail_mark);
                             prop.rollback_to(prev.prop_mark);
-                            #[cfg(test)]
-                            attempted
-                                .get_mut(prev.pos..)
-                                .into_iter()
-                                .flatten()
-                                .for_each(|slot| *slot = false);
+                            obs.on_unwind_from(prev.pos);
                             cur_fixed = prev.fixed_before;
                             backtracks = backtracks.saturating_add(1);
                             if o_clk.is_frame_expired() || clock::CancelToken::any_cancelled(cancel)
@@ -811,10 +785,7 @@ pub(crate) fn run_lock_fixing_in_suite(
                                             o_clk,
                                         ));
                                         deepest_fixed = deepest_fixed.max(cur_fixed);
-                                        #[cfg(test)]
-                                        if let Some(slot) = attempted.get_mut(prev.pos) {
-                                            *slot = true;
-                                        }
+                                        obs.on_attempted(prev.pos);
                                         pos = prev.pos.saturating_add(1);
                                         in_backtrack_revisit = pos <= deepest_pos;
                                         unwound = true;
@@ -843,16 +814,9 @@ pub(crate) fn run_lock_fixing_in_suite(
                             {
                                 if backtrack_spent_sub_ticks >= backtrack_budget_sub_ticks {
                                     stack.clear();
-                                    #[cfg(test)]
-                                    {
-                                        test_stats.backtrack_budget_hits =
-                                            test_stats.backtrack_budget_hits.saturating_add(1);
-                                    }
+                                    obs.on_backtrack_budget_hit();
                                 }
-                                #[cfg(test)]
-                                if let Some(slot) = attempted.get_mut(prev.pos) {
-                                    *slot = true;
-                                }
+                                obs.on_attempted(prev.pos);
                                 pos = prev.pos.saturating_add(1);
                                 in_backtrack_revisit = pos <= deepest_pos;
                                 unwound = true;
@@ -873,25 +837,13 @@ pub(crate) fn run_lock_fixing_in_suite(
         let _ = prop_active;
         let use_deepest =
             deepest_boxes.is_some() && pos <= deepest_pos && cur_fixed <= deepest_fixed;
-        #[cfg(test)]
-        {
-            test_stats.backtracks = test_stats.backtracks.saturating_add(backtracks);
-            test_stats.max_backtrack_spent_sub_ticks = test_stats
-                .max_backtrack_spent_sub_ticks
-                .max(backtrack_spent_sub_ticks);
-            let (check_slice, limit) = if use_deepest {
-                (
-                    deepest_attempted.as_slice(),
-                    deepest_pos.min(deepest_attempted.len()),
-                )
-            } else {
-                (attempted.as_slice(), pos.min(attempted.len()))
-            };
-            let holes = check_slice
-                .get(..limit)
-                .map_or(0, |s| s.iter().filter(|&&seen| !seen).count());
-            test_stats.holes_in_eval_prefix = test_stats.holes_in_eval_prefix.saturating_add(holes);
-        }
+        obs.on_order_finish(
+            backtracks,
+            backtrack_spent_sub_ticks,
+            use_deepest,
+            deepest_pos,
+            pos,
+        );
         let eval_boxes = match deepest_boxes.as_deref() {
             Some(boxes) if use_deepest => boxes,
             _ => cur_trail.boxes(),
@@ -1063,8 +1015,6 @@ pub(crate) fn run_lock_fixing_in_suite(
         partial,
         fixed,
         free_integers,
-        #[cfg(test)]
-        test_stats,
     })
 }
 
@@ -3196,7 +3146,8 @@ mod tests {
             let mut clk =
                 clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
             let mut frame = clk.push_frame(clock::QuantizedCap::from_sub_ticks(pass_cap));
-            let res = super::run_lock_fixing_in_suite(
+            let mut obs = TestObserver::default();
+            let res = super::run_lock_fixing_observed(
                 &km,
                 None,
                 &policy::LpBridgePolicy::default(),
@@ -3209,27 +3160,28 @@ mod tests {
                 },
                 None,
                 frame.clock_mut(),
+                &mut obs,
             )
             .expect("ok");
             let _ = frame.finish();
             assert!(
-                res.test_stats.orders_run >= 1,
+                obs.orders_run >= 1,
                 "clusters={clusters}: active_orders must execute"
             );
             assert!(
-                res.test_stats.backtracks >= 1,
+                obs.backtracks >= 1,
                 "clusters={clusters}: gadget must trigger chronological backtracking"
             );
             assert!(
-                res.test_stats.backtrack_revisit_steps >= 1,
+                obs.backtrack_revisit_steps >= 1,
                 "clusters={clusters}: unwind must enter in_backtrack_revisit"
             );
             assert!(
-                res.test_stats.backtrack_budget_hits >= 1,
+                obs.backtrack_budget_hits >= 1,
                 "clusters={clusters}: backtrack budget must engage and bound thrashing"
             );
             assert_eq!(
-                res.test_stats.holes_in_eval_prefix, 0,
+                obs.holes_in_eval_prefix, 0,
                 "clusters={clusters}: backtrack stopping must leave zero skipped holes in eval prefix"
             );
             assert!(res.candidate.is_some() || res.partial.is_some());
@@ -3359,7 +3311,8 @@ mod tests {
             clock::FamilyWeights::unit_sub_ticks(),
         );
         let mut frame = clk.push_frame(clock::QuantizedCap::from_ticks(1_000));
-        let res = super::run_lock_fixing_in_suite(
+        let mut obs = TestObserver::default();
+        let res = super::run_lock_fixing_observed(
             &km,
             None,
             &policy::LpBridgePolicy::default(),
@@ -3372,22 +3325,121 @@ mod tests {
             },
             None,
             frame.clock_mut(),
+            &mut obs,
         )
         .expect("ok");
         let _ = frame.finish();
         assert!(
-            res.test_stats.min_backtrack_budget_sub_ticks
-                < clock::DetClock::work_units_to_sub_ticks(1),
+            obs.min_backtrack_budget_sub_ticks < clock::DetClock::work_units_to_sub_ticks(1),
             "expected < 1 WU backtrack budget on small model, got {}",
-            res.test_stats.min_backtrack_budget_sub_ticks
+            obs.min_backtrack_budget_sub_ticks
         );
-        assert!(res.test_stats.orders_run >= 1);
+        assert!(obs.orders_run >= 1);
         assert!(
-            res.test_stats.backtracks >= 2,
+            obs.backtracks >= 2,
             "expected >= 2 unwinds (past t to s=0), got {}",
-            res.test_stats.backtracks
+            obs.backtracks
         );
-        assert_eq!(res.test_stats.holes_in_eval_prefix, 0);
+        assert_eq!(obs.holes_in_eval_prefix, 0);
         assert!(res.candidate.is_some());
+    }
+
+    struct TestObserver {
+        orders_run: usize,
+        backtracks: usize,
+        backtrack_revisit_steps: usize,
+        backtrack_revisit_flip_steps: usize,
+        backtrack_budget_hits: usize,
+        max_backtrack_spent_sub_ticks: u64,
+        min_backtrack_budget_sub_ticks: u64,
+        holes_in_eval_prefix: usize,
+        attempted: Vec<bool>,
+        deepest_attempted: Vec<bool>,
+    }
+
+    impl Default for TestObserver {
+        fn default() -> Self {
+            Self {
+                orders_run: 0,
+                backtracks: 0,
+                backtrack_revisit_steps: 0,
+                backtrack_revisit_flip_steps: 0,
+                backtrack_budget_hits: 0,
+                max_backtrack_spent_sub_ticks: 0,
+                min_backtrack_budget_sub_ticks: u64::MAX,
+                holes_in_eval_prefix: 0,
+                attempted: Vec::new(),
+                deepest_attempted: Vec::new(),
+            }
+        }
+    }
+
+    impl super::LockFixingObserver for TestObserver {
+        fn on_order_start(&mut self, ranked_len: usize, backtrack_budget_sub_ticks: u64) {
+            self.orders_run = self.orders_run.saturating_add(1);
+            self.min_backtrack_budget_sub_ticks = self
+                .min_backtrack_budget_sub_ticks
+                .min(backtrack_budget_sub_ticks);
+            self.attempted = vec![false; ranked_len];
+            self.deepest_attempted = vec![false; ranked_len];
+        }
+
+        fn on_swap(&mut self, a: usize, b: usize) {
+            self.attempted.swap(a, b);
+        }
+
+        fn on_attempted(&mut self, pos: usize) {
+            if let Some(slot) = self.attempted.get_mut(pos) {
+                *slot = true;
+            }
+        }
+
+        fn on_revisit_step(&mut self) {
+            self.backtrack_revisit_steps = self.backtrack_revisit_steps.saturating_add(1);
+        }
+
+        fn on_revisit_flip_step(&mut self) {
+            self.backtrack_revisit_flip_steps = self.backtrack_revisit_flip_steps.saturating_add(1);
+        }
+
+        fn on_backtrack_budget_hit(&mut self) {
+            self.backtrack_budget_hits = self.backtrack_budget_hits.saturating_add(1);
+        }
+
+        fn on_snapshot_deepest(&mut self) {
+            self.deepest_attempted = self.attempted.clone();
+        }
+
+        fn on_unwind_from(&mut self, pos: usize) {
+            if let Some(tail) = self.attempted.get_mut(pos..) {
+                tail.fill(false);
+            }
+        }
+
+        fn on_order_finish(
+            &mut self,
+            backtracks: usize,
+            backtrack_spent_sub_ticks: u64,
+            use_deepest: bool,
+            deepest_pos: usize,
+            pos: usize,
+        ) {
+            self.backtracks = self.backtracks.saturating_add(backtracks);
+            self.max_backtrack_spent_sub_ticks = self
+                .max_backtrack_spent_sub_ticks
+                .max(backtrack_spent_sub_ticks);
+            let (check_slice, limit) = if use_deepest {
+                (
+                    self.deepest_attempted.as_slice(),
+                    deepest_pos.min(self.deepest_attempted.len()),
+                )
+            } else {
+                (self.attempted.as_slice(), pos.min(self.attempted.len()))
+            };
+            let holes = check_slice
+                .get(..limit)
+                .map_or(0, |s| s.iter().filter(|&&seen| !seen).count());
+            self.holes_in_eval_prefix = self.holes_in_eval_prefix.saturating_add(holes);
+        }
     }
 }

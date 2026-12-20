@@ -47,17 +47,31 @@ pub(crate) struct SharedLpArtifacts<'a> {
     pub(crate) incumbent_state: regime::IncumbentState,
 }
 
+impl<'a> SharedLpArtifacts<'a> {
+    pub(crate) fn reborrow(&mut self) -> SharedLpArtifacts<'_> {
+        SharedLpArtifacts {
+            shared_model: self.shared_model,
+            warm_basis: self.warm_basis,
+            lowered: self.lowered,
+            root_point: self.root_point,
+            pseudocosts: self.pseudocosts,
+            local_boxes: self.local_boxes,
+            pre_lp_seed: self.pre_lp_seed,
+            live_lp: self.live_lp.as_deref_mut(),
+            root_row_duals: self.root_row_duals,
+            lp_cost_hint_sub_ticks: self.lp_cost_hint_sub_ticks,
+            defer_completion: self.defer_completion,
+            active_slot: self.active_slot,
+            incumbent_state: self.incumbent_state,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct LockFixingPartialFixing {
     pub(crate) seed: Option<Vec<i64>>,
     pub(crate) fixed: Vec<(milp_core::problem::column::Id, i64)>,
     pub(crate) free_integers: usize,
-}
-
-pub(crate) struct AdapterRunResult {
-    pub(crate) outcome: heur::HeurOutcome,
-    pub(crate) skeletons: Vec<verify::PendingSkeleton>,
-    pub(crate) lock_fixing_partial: Option<LockFixingPartialFixing>,
-    pub(crate) submip_reach: submip::SubMipReach,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -276,18 +290,15 @@ impl RuleAdapter {
         artifacts: SharedLpArtifacts<'_>,
         ctrl: RunControl<'_>,
         clock: &mut clock::DetClock,
-    ) -> Result<AdapterRunResult, heur::HeurError> {
+    ) -> Result<heur::HeurExecResult, heur::HeurError> {
         let cancel = ctrl.cancel;
         let sub_presolver = ctrl.sub_presolver;
         let mut frame = clock.push_frame(input.budget.as_cap());
         if frame.is_expired() || clock::CancelToken::any_cancelled(cancel) {
             let _ = frame.finish();
-            return Ok(AdapterRunResult {
-                outcome: heur::HeurOutcome::NoCandidate,
-                skeletons: Vec::new(),
-                lock_fixing_partial: None,
-                submip_reach: submip::SubMipReach::NotRun,
-            });
+            return Ok(heur::HeurExecResult::from_outcome(
+                heur::HeurOutcome::NoCandidate,
+            ));
         }
 
         let inc_f64: Option<Vec<f64>> = input.incumbent.map(|vals| {
@@ -757,7 +768,7 @@ impl RuleAdapter {
             Some(c) => heur::HeurOutcome::Candidate(c),
             None => heur::HeurOutcome::NoCandidate,
         };
-        Ok(AdapterRunResult {
+        Ok(heur::HeurExecResult {
             outcome,
             skeletons,
             lock_fixing_partial,
@@ -805,45 +816,19 @@ impl heur::PrimalHeuristic for RuleAdapter {
 
         Ok(outcome)
     }
-}
 
-pub(crate) fn run_with_shared_structures(
-    adapter: &RuleAdapter,
-    pool: &pool::CandidatePool,
-    st: &structure::Structure,
-    input: heur::HeurRunInput<'_>,
-    artifacts: SharedLpArtifacts<'_>,
-    ctrl: RunControl<'_>,
-    clock: &mut clock::DetClock,
-) -> Result<AdapterRunResult, heur::HeurError> {
-    if adapter.rule == heur::RuleFamily::Polish {
-        let (cand, _) = polish::run_polish_detailed(
-            input.model,
-            polish::PolishRequest {
-                pool,
-                incumbent: input.incumbent,
-                heur_policy: input.policy,
-                lp_policy: &adapter.lp_policy,
-                cfg: polish::PolishConfig {
-                    mode: policy::PolishMode::Auto,
-                    ..Default::default()
-                },
-                sub_presolver: ctrl.sub_presolver,
-            },
-            ctrl.cancel,
+    fn execute(
+        &mut self,
+        ctx: &mut heur::HeurContext<'_>,
+        clock: &mut clock::DetClock,
+    ) -> Result<heur::HeurExecResult, heur::HeurError> {
+        self.run_with_basis_outcome(
+            ctx.structure,
+            ctx.pool,
+            ctx.input,
+            ctx.artifacts.reborrow(),
+            ctx.ctrl,
             clock,
-        )?;
-        let outcome = match cand {
-            Some(c) => heur::HeurOutcome::Candidate(c),
-            None => heur::HeurOutcome::NoCandidate,
-        };
-        return Ok(AdapterRunResult {
-            outcome,
-            skeletons: Vec::new(),
-            lock_fixing_partial: None,
-            submip_reach: submip::SubMipReach::NotRun,
-        });
+        )
     }
-
-    adapter.run_with_basis_outcome(st, pool, input, artifacts, ctrl, clock)
 }

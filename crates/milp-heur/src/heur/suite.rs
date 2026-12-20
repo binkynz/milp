@@ -15,47 +15,17 @@
 use std::sync::Arc;
 
 use milp_core::{clock, space};
+use milp_model::ablation;
 use milp_model::kernel::{metrics, model, regime, structure, trail};
 use milp_model::lp_bridge::{basis, direct, session};
 use milp_model::policy;
 
 use crate::heur;
-use crate::heur::{adapter, dive, pool, scheduler, sub_presolve, suite_pre_lp, verify};
+use crate::heur::{
+    adapter, dive, pool, scheduler, sub_presolve, suite_dispatch, suite_pre_lp, verify,
+};
 
 pub use super::adapter::RuleAdapter;
-
-struct StageSelectionInput {
-    stage: heur::ExecutionStage,
-    has_incumbent: bool,
-    has_local_inc: bool,
-    regime: regime::SearchRegime,
-    has_lp: bool,
-    node_lp_sub: u64,
-    root_lp_sub: u64,
-    lns_prior: scheduler::LnsCostPrior,
-    nnz: usize,
-}
-
-struct SuiteTreeCostModel<'a> {
-    std_cost: u64,
-    lns_prior: scheduler::LnsCostPrior,
-    scheduler: &'a scheduler::HeurScheduler,
-    submip: &'a policy::SubMipPolicy,
-}
-
-impl scheduler::TreeCostModel for SuiteTreeCostModel<'_> {
-    fn min_useful_sub_ticks(&self, _rule: heur::RuleFamily) -> u64 {
-        self.std_cost
-    }
-
-    fn lns_need_sub_ticks(&self, rule: heur::RuleFamily) -> u64 {
-        scheduler::capped_lns_useful(
-            self.scheduler
-                .lns_useful_cost_sub_ticks(rule, self.lns_prior),
-            self.submip,
-        )
-    }
-}
 
 fn scale_sub_ticks(sub_ticks: u64, factor: f64) -> u64 {
     if sub_ticks == 0 || !factor.is_finite() || factor <= 0.0 {
@@ -218,6 +188,17 @@ impl HeurSuite {
     #[must_use]
     pub const fn last_stage_work(&self) -> StageWorkSummary {
         self.last_stage_work
+    }
+
+    /// Borrows the active per-component ablation overrides enforced by this suite.
+    #[must_use]
+    pub const fn ablation_overrides(&self) -> &ablation::AblationOverrides {
+        self.scheduler.ablation_overrides()
+    }
+
+    /// Sets per-component ablation overrides controlling rule enabling and effort scaling.
+    pub fn set_ablation_overrides(&mut self, overrides: ablation::AblationOverrides) {
+        self.scheduler.set_ablation_overrides(overrides);
     }
 
     /// Takes the sequential-equivalent scheduler delta emitted by the most recent stage call.
@@ -454,19 +435,32 @@ impl HeurSuite {
         };
         let mut rules = match req.selected_rules {
             Some(explicit) => explicit.to_vec(),
-            None => self.select_rules_for_stage(StageSelectionInput {
-                stage: req.stage,
-                has_incumbent,
-                has_local_inc,
-                regime: req.regime,
-                has_lp: req.relaxation.is_some(),
-                node_lp_sub,
-                root_lp_sub,
-                lns_prior,
-                nnz: req.model.total_nnz(),
-            }),
+            None => suite_dispatch::select_rules_for_stage(
+                &self.scheduler,
+                &self.pool,
+                &self.heur_policy,
+                suite_dispatch::StageSelectionInput {
+                    stage: req.stage,
+                    has_incumbent,
+                    has_local_inc,
+                    regime: req.regime,
+                    has_lp: req.relaxation.is_some(),
+                    node_lp_sub,
+                    root_lp_sub,
+                    lns_prior,
+                    nnz: req.model.total_nnz(),
+                },
+            ),
         };
-        rules.retain(|&rule| self.rule_inputs_ready(rule, req.relaxation));
+        rules.retain(|&rule| {
+            suite_dispatch::rule_inputs_ready(
+                &self.scheduler,
+                &self.pool,
+                &self.heur_policy,
+                rule,
+                req.relaxation,
+            )
+        });
         if req.stage == heur::ExecutionStage::Root {
             self.rank_root_lns_rules(&mut rules, lns_prior);
         }
@@ -648,15 +642,15 @@ impl HeurSuite {
                 };
                 policy::DetBudget::from_sub_ticks(final_budget)
             };
+            let allowance = policy::DetBudget::from_sub_ticks(
+                self.scheduler
+                    .scale_rule_budget(rule, allowance.sub_ticks()),
+            );
             if allowance.sub_ticks() == 0 {
                 continue;
             }
 
-            let rule_mark = adapter::HeurClockMark::start(clock);
-            let mut frame = clock.push_frame(allowance.as_cap());
-            let rule_adapter = adapter::RuleAdapter::new(rule, self.lp_policy);
-            let inc_slice = self.pool.best().map(|b| b.candidate.values.as_slice());
-            let cur_incumbent_state = if inc_slice.is_some()
+            let cur_incumbent_state = if self.pool.best().is_some()
                 || (req.stage == heur::ExecutionStage::Tree
                     && req.regime.incumbent_state().is_present())
             {
@@ -669,53 +663,38 @@ impl HeurSuite {
             } else {
                 self.heur_policy
             };
-
-            let run_input = heur::HeurRunInput {
-                stage: req.stage,
-                model: req.model,
-                relaxation: req.relaxation,
-                incumbent: inc_slice,
-                policy: &rule_heur_policy,
-                budget: allowance,
-            };
-
             let rule_defer_completion = model_has_cont
                 && !matches!(
                     rule,
                     heur::RuleFamily::FeasibilityPump | heur::RuleFamily::FeasibilityJump
                 );
-            let run_res = adapter::run_with_shared_structures(
-                &rule_adapter,
-                &self.pool,
+            let (run_res, spent, rule_lp_sub) = suite_dispatch::dispatch_rule_in_frame(
+                suite_dispatch::RuleDispatchSpec {
+                    rule,
+                    budget: allowance,
+                    heur_policy: &rule_heur_policy,
+                    lp_policy: self.lp_policy,
+                    defer_completion: rule_defer_completion,
+                    incumbent_state: cur_incumbent_state,
+                    use_live_lp: true,
+                },
+                &req,
                 st,
-                run_input,
-                adapter::SharedLpArtifacts {
+                suite_dispatch::DispatchShared {
+                    pool: &self.pool,
                     shared_model: self.shared_model.as_ref(),
                     warm_basis: self.warm_basis.as_ref(),
                     lowered: self.lowered.as_ref(),
-                    root_point: hints.root_point.or(self.root_point.as_deref()),
+                    root_point: suite_dispatch::root_point_hint(hints, self.root_point.as_deref()),
                     pseudocosts: hints.pseudocosts,
                     local_boxes,
                     pre_lp_seed: self.pre_lp_seed.as_deref(),
                     live_lp: live_lp.as_deref_mut(),
-                    root_row_duals: req
-                        .relaxation
-                        .is_some()
-                        .then_some(self.root_row_duals.as_deref())
-                        .flatten(),
+                    root_row_duals: self.root_row_duals.as_deref(),
                     lp_cost_hint_sub_ticks: self.lp_cost_hint_sub_ticks,
-                    defer_completion: rule_defer_completion,
-                    active_slot: req.active_slot,
-                    incumbent_state: cur_incumbent_state,
                 },
-                adapter::RunControl {
-                    cancel: req.cancel,
-                    sub_presolver: req.sub_presolver,
-                },
-                frame.clock_mut(),
+                clock,
             )?;
-            let _ = frame.finish();
-            let (spent, rule_lp_sub) = rule_mark.finish(clock);
             stage_delta.record_submip_reach(rule, spent, run_res.submip_reach);
             search_spent = search_spent.saturating_add(spent);
             self.last_stage_work.total_sub_ticks =
@@ -1008,6 +987,7 @@ impl HeurSuite {
                 && !ran_post_inc_cutoff
                 && rule.lns_class() == heur::LnsClass::Standard
                 && rule != heur::RuleFamily::CutoffJump
+                && self.scheduler.is_rule_enabled(heur::RuleFamily::CutoffJump)
                 && matches!(
                     req.stage,
                     heur::ExecutionStage::Root | heur::ExecutionStage::Tree
@@ -1030,51 +1010,47 @@ impl HeurSuite {
                     );
                     let short_raw =
                         scaled_nnz_sub.max(clock::DetClock::work_units_to_sub_ticks(512));
-                    let jump_cap = rem_for_jump
-                        .map_or(short_raw, |rem| short_raw.min(rem))
-                        .max(1);
+                    let jump_cap = self.scheduler.scale_rule_budget(
+                        heur::RuleFamily::CutoffJump,
+                        rem_for_jump
+                            .map_or(short_raw, |rem| short_raw.min(rem))
+                            .max(1),
+                    );
+                    if jump_cap == 0 {
+                        continue;
+                    }
                     let jump_budget = policy::DetBudget::from_sub_ticks(jump_cap);
-                    let jump_mark = adapter::HeurClockMark::start(clock);
-                    let mut jump_frame = clock.push_frame(jump_budget.as_cap());
-                    let jump_adapter =
-                        adapter::RuleAdapter::new(heur::RuleFamily::CutoffJump, self.lp_policy);
-                    let jump_inc = self.pool.best().map(|b| b.candidate.values.as_slice());
-                    let jump_input = heur::HeurRunInput {
-                        stage: req.stage,
-                        model: req.model,
-                        relaxation: req.relaxation,
-                        incumbent: jump_inc,
-                        policy: &self.heur_policy,
-                        budget: jump_budget,
-                    };
-                    let jump_res = adapter::run_with_shared_structures(
-                        &jump_adapter,
-                        &self.pool,
-                        st,
-                        jump_input,
-                        adapter::SharedLpArtifacts {
-                            shared_model: self.shared_model.as_ref(),
-                            warm_basis: self.warm_basis.as_ref(),
-                            lowered: self.lowered.as_ref(),
-                            root_point: hints.root_point.or(self.root_point.as_deref()),
-                            pseudocosts: hints.pseudocosts,
-                            local_boxes,
-                            pre_lp_seed: self.pre_lp_seed.as_deref(),
-                            live_lp: None,
-                            root_row_duals: None,
-                            lp_cost_hint_sub_ticks: self.lp_cost_hint_sub_ticks,
-                            defer_completion: false,
-                            active_slot: req.active_slot,
-                            incumbent_state: regime::IncumbentState::Present,
-                        },
-                        adapter::RunControl {
-                            cancel: req.cancel,
-                            sub_presolver: req.sub_presolver,
-                        },
-                        jump_frame.clock_mut(),
-                    )?;
-                    let _ = jump_frame.finish();
-                    let (jump_spent, jump_lp_sub) = jump_mark.finish(clock);
+                    let (jump_res, jump_spent, jump_lp_sub) =
+                        suite_dispatch::dispatch_rule_in_frame(
+                            suite_dispatch::RuleDispatchSpec {
+                                rule: heur::RuleFamily::CutoffJump,
+                                budget: jump_budget,
+                                heur_policy: &self.heur_policy,
+                                lp_policy: self.lp_policy,
+                                defer_completion: false,
+                                incumbent_state: regime::IncumbentState::Present,
+                                use_live_lp: false,
+                            },
+                            &req,
+                            st,
+                            suite_dispatch::DispatchShared {
+                                pool: &self.pool,
+                                shared_model: self.shared_model.as_ref(),
+                                warm_basis: self.warm_basis.as_ref(),
+                                lowered: self.lowered.as_ref(),
+                                root_point: suite_dispatch::root_point_hint(
+                                    hints,
+                                    self.root_point.as_deref(),
+                                ),
+                                pseudocosts: hints.pseudocosts,
+                                local_boxes,
+                                pre_lp_seed: self.pre_lp_seed.as_deref(),
+                                live_lp: None,
+                                root_row_duals: None,
+                                lp_cost_hint_sub_ticks: self.lp_cost_hint_sub_ticks,
+                            },
+                            clock,
+                        )?;
                     search_spent = search_spent.saturating_add(jump_spent);
                     self.last_stage_work.total_sub_ticks = self
                         .last_stage_work
@@ -1131,165 +1107,6 @@ impl HeurSuite {
         self.last_delta = stage_delta;
 
         Ok(discovered)
-    }
-
-    fn select_rules_for_stage(&self, sel: StageSelectionInput) -> Vec<heur::RuleFamily> {
-        let mut out = Vec::new();
-        let wu = clock::DetClock::work_units_to_sub_ticks;
-        let std_cost = wu(u64::try_from(sel.nnz.max(1)).unwrap_or(1).max(1_024));
-
-        match sel.stage {
-            heur::ExecutionStage::PreLp => {
-                out.extend_from_slice(&[
-                    heur::RuleFamily::Rounding,
-                    heur::RuleFamily::LockFixing,
-                    heur::RuleFamily::DepGraph,
-                    heur::RuleFamily::RapidClique,
-                    heur::RuleFamily::Shift,
-                    heur::RuleFamily::IntervalSweep,
-                    heur::RuleFamily::SetCover,
-                    heur::RuleFamily::FeasibilityJump,
-                ]);
-            }
-            heur::ExecutionStage::Root => {
-                if sel.has_lp {
-                    out.push(heur::RuleFamily::Rounding);
-                }
-                if sel.has_incumbent {
-                    out.extend_from_slice(&[
-                        heur::RuleFamily::LockFixing,
-                        heur::RuleFamily::Shift,
-                        heur::RuleFamily::DepGraph,
-                        heur::RuleFamily::RapidClique,
-                        heur::RuleFamily::SetCover,
-                        heur::RuleFamily::FeasibilityPump,
-                    ]);
-                    if let Some(arm) = self.scheduler.select_dive_arm(false, u8::MAX) {
-                        out.push(heur::RuleFamily::Dive(arm));
-                    }
-                    out.extend_from_slice(&[heur::RuleFamily::CutoffJump, heur::RuleFamily::Rins]);
-                    if self.pool.entries().len() >= 2 {
-                        out.push(heur::RuleFamily::Crossover);
-                    }
-                    out.extend_from_slice(&[
-                        heur::RuleFamily::Dins,
-                        heur::RuleFamily::LocalBranching,
-                    ]);
-                } else {
-                    out.extend_from_slice(&[
-                        heur::RuleFamily::LockFixing,
-                        heur::RuleFamily::FeasibilityJump,
-                        heur::RuleFamily::FeasibilityPump,
-                    ]);
-                    if let Some(arm) = self.scheduler.select_dive_arm(false, u8::MAX) {
-                        out.push(heur::RuleFamily::Dive(arm));
-                    }
-                    if sel.has_lp {
-                        out.push(heur::RuleFamily::Rens);
-                    }
-                    out.extend_from_slice(&[
-                        heur::RuleFamily::Shift,
-                        heur::RuleFamily::DepGraph,
-                        heur::RuleFamily::RapidClique,
-                        heur::RuleFamily::SetCover,
-                    ]);
-                }
-            }
-            heur::ExecutionStage::Tree => {
-                let cost_model = SuiteTreeCostModel {
-                    std_cost,
-                    lns_prior: sel.lns_prior,
-                    scheduler: &self.scheduler,
-                    submip: &self.heur_policy.submip,
-                };
-                let frac_freshness = if sel.has_lp && (!sel.has_incumbent || sel.has_local_inc) {
-                    scheduler::SnapshotFreshness::Fresh
-                } else {
-                    scheduler::SnapshotFreshness::Stale
-                };
-                let std_pick =
-                    self.scheduler
-                        .select_best_tree_rule(&scheduler::TreeSelectionRequest {
-                            class_filter: Some(heur::LnsClass::Standard),
-                            node_lp_sub_ticks: sel.node_lp_sub,
-                            root_lp_sub_ticks: sel.root_lp_sub,
-                            frac_snapshot_freshness: frac_freshness,
-                            regime: &sel.regime,
-                            heur_policy: &self.heur_policy,
-                            cost_model: &cost_model,
-                            incumbent_pool_len: self.pool.entries().len(),
-                        });
-                if let Some(planned) = std_pick {
-                    out.push(planned.rule);
-                }
-                if !sel.has_incumbent || sel.has_local_inc {
-                    let lns_pick =
-                        self.scheduler
-                            .select_best_tree_rule(&scheduler::TreeSelectionRequest {
-                                class_filter: Some(heur::LnsClass::Lns),
-                                node_lp_sub_ticks: sel.node_lp_sub,
-                                root_lp_sub_ticks: sel.root_lp_sub,
-                                frac_snapshot_freshness: frac_freshness,
-                                regime: &sel.regime,
-                                heur_policy: &self.heur_policy,
-                                cost_model: &cost_model,
-                                incumbent_pool_len: self.pool.entries().len(),
-                            });
-                    if let Some(planned) = lns_pick {
-                        out.push(planned.rule);
-                    }
-                }
-            }
-            heur::ExecutionStage::Polish => {
-                if sel.has_incumbent {
-                    out.push(heur::RuleFamily::Polish);
-                }
-            }
-        }
-
-        out
-    }
-
-    fn rule_inputs_ready(
-        &self,
-        rule: heur::RuleFamily,
-        relaxation: Option<&space::Relaxed>,
-    ) -> bool {
-        let sub = &self.heur_policy.submip;
-        match rule {
-            heur::RuleFamily::FeasibilityPump => self
-                .heur_policy
-                .dive_and_pump
-                .feasibility_pump_enabled
-                .is_on(),
-            heur::RuleFamily::Rens => {
-                sub.enabled.is_on() && sub.rens_enabled.is_on() && relaxation.is_some()
-            }
-            heur::RuleFamily::Rins => {
-                sub.enabled.is_on()
-                    && sub.rins_enabled.is_on()
-                    && relaxation.is_some()
-                    && self.pool.best().is_some()
-            }
-            heur::RuleFamily::Crossover => {
-                sub.enabled.is_on()
-                    && sub.crossover_enabled.is_on()
-                    && self.pool.entries().len() >= 2
-            }
-            heur::RuleFamily::Dins => {
-                sub.enabled.is_on()
-                    && sub.dins_enabled.is_on()
-                    && relaxation.is_some()
-                    && self.pool.best().is_some()
-            }
-            heur::RuleFamily::LocalBranching | heur::RuleFamily::Proximity => {
-                sub.enabled.is_on()
-                    && sub.local_branching_enabled.is_on()
-                    && self.pool.best().is_some()
-            }
-            heur::RuleFamily::Polish => sub.enabled.is_on() && self.pool.best().is_some(),
-            _ => true,
-        }
     }
 }
 
@@ -1470,17 +1287,22 @@ mod tests {
         // Tree with open gap and empty local pool treats incumbent as present globally and
         // avoids launching Rens LNS sub-MIPs on an unseeded worker pool.
         let lns_prior = scheduler::LnsCostPrior::for_model(&clk.weights(), &km, 0);
-        let tree_with_gap = suite.select_rules_for_stage(super::StageSelectionInput {
-            stage: heur::ExecutionStage::Tree,
-            has_incumbent: true,
-            has_local_inc: false,
-            regime: r_wide,
-            has_lp: true,
-            node_lp_sub: clock::DetClock::work_units_to_sub_ticks(65_536),
-            root_lp_sub: 0,
-            lns_prior,
-            nnz: km.total_nnz(),
-        });
+        let tree_with_gap = super::suite_dispatch::select_rules_for_stage(
+            &suite.scheduler,
+            &suite.pool,
+            &suite.heur_policy,
+            super::suite_dispatch::StageSelectionInput {
+                stage: heur::ExecutionStage::Tree,
+                has_incumbent: true,
+                has_local_inc: false,
+                regime: r_wide,
+                has_lp: true,
+                node_lp_sub: clock::DetClock::work_units_to_sub_ticks(65_536),
+                root_lp_sub: 0,
+                lns_prior,
+                nnz: km.total_nnz(),
+            },
+        );
         assert!(!tree_with_gap.contains(&heur::RuleFamily::Rens));
         assert!(rel.width() == 5);
     }
@@ -2062,7 +1884,7 @@ mod tests {
             let mut m_tree = metrics::Metrics::default();
             m_tree.record_phase(metrics::Phase::RootLp, wu(6_000_000));
             m_tree.record_phase(metrics::Phase::NodeLp, wu(4_000_000));
-            let cm = super::SuiteTreeCostModel {
+            let cm = super::suite_dispatch::SuiteTreeCostModel {
                 std_cost: wu(16_384),
                 lns_prior: scheduler::LnsCostPrior::for_tree(wu(32_768), km.total_nnz(), &m_tree),
                 scheduler: &suite_samples.scheduler,

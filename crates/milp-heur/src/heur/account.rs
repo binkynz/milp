@@ -190,6 +190,15 @@ impl Default for SchedulerConfig {
     }
 }
 
+/// Cohesive credit-pool balances tracked by [`super::scheduler::HeurScheduler`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PoolCredits {
+    pub(crate) std_sub_ticks: u64,
+    pub(crate) lns_sub_ticks: u64,
+    pub(crate) live_dive_sub_ticks: u64,
+    pub(crate) last_live_dive_lp_sub_ticks: u64,
+}
+
 /// Per-rule deterministic ROI, invocation history, tree history, and sub-MIP cost tracking.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -609,4 +618,71 @@ pub struct RuleScoreContext {
     pub cooldown_sub_ticks: u64,
     /// Expected rule call cost in sub-ticks used for `log2(cost)` normalization.
     pub expected_cost_sub_ticks: u64,
+}
+
+pub(crate) fn apply_event_to_account(
+    acc: &mut RuleAccount,
+    is_tree: bool,
+    event: RuleOutcomeEvent,
+    roi_ema_alpha: f64,
+) {
+    acc.calls = acc.calls.saturating_add(1);
+    acc.work_spent_sub_ticks = acc
+        .work_spent_sub_ticks
+        .saturating_add(event.work_spent_sub_ticks);
+    if is_tree {
+        acc.tree_calls = acc.tree_calls.saturating_add(1);
+        acc.tree_work_spent_sub_ticks = acc
+            .tree_work_spent_sub_ticks
+            .saturating_add(event.work_spent_sub_ticks);
+        acc.last_lp_axis_sub_ticks = acc.last_lp_axis_sub_ticks.max(event.lp_axis_sub_ticks);
+    }
+
+    let inst_roi = match event.outcome {
+        IncumbentOutcome::FoundIncumbent => {
+            acc.successes = acc.successes.saturating_add(1);
+            acc.consecutive_misses = 0;
+            let work_wu =
+                clock::DetClock::sub_ticks_to_work_units(event.work_spent_sub_ticks).max(1) as f64;
+            ((1.0 + 2.0 * event.gap_closed_frac.clamp(0.0, 1.0))
+                / (1.0 + 0.15 * work_wu.log2().max(1.0)))
+            .clamp(0.25, 4.0)
+        }
+        IncumbentOutcome::NoImprovement => {
+            acc.consecutive_misses = acc.consecutive_misses.saturating_add(1);
+            0.0
+        }
+    };
+    let alpha = roi_ema_alpha.clamp(0.01, 1.0);
+    acc.ema_roi = (1.0 - alpha) * acc.ema_roi + alpha * inst_roi;
+}
+
+pub(crate) const fn is_rule_policy_enabled(
+    rule: heur::RuleFamily,
+    heur_policy: &policy::HeurPolicy,
+) -> bool {
+    let sub = &heur_policy.submip;
+    match rule {
+        heur::RuleFamily::FeasibilityPump => {
+            heur_policy.dive_and_pump.feasibility_pump_enabled.is_on()
+        }
+        heur::RuleFamily::Rens => sub.enabled.is_on() && sub.rens_enabled.is_on(),
+        heur::RuleFamily::Rins => sub.enabled.is_on() && sub.rins_enabled.is_on(),
+        heur::RuleFamily::Crossover => sub.enabled.is_on() && sub.crossover_enabled.is_on(),
+        heur::RuleFamily::Dins => sub.enabled.is_on() && sub.dins_enabled.is_on(),
+        heur::RuleFamily::LocalBranching | heur::RuleFamily::Proximity => {
+            sub.enabled.is_on() && sub.local_branching_enabled.is_on()
+        }
+        heur::RuleFamily::Polish => false,
+        _ => true,
+    }
+}
+
+pub(crate) fn scale_sub_ticks(sub_ticks: u64, factor: f64) -> u64 {
+    if sub_ticks == 0 || !factor.is_finite() || factor <= 0.0 {
+        return 0;
+    }
+    ((sub_ticks as f64) * factor)
+        .round()
+        .clamp(0.0, u64::MAX as f64) as u64
 }
