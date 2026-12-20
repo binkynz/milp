@@ -498,6 +498,8 @@ dependencies = [
  "milp-core",
  "milp-exact",
  "milp-model",
+ "milp-testkit",
+ "proptest",
 ]
 
 [[package]]

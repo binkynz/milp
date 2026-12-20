@@ -428,7 +428,10 @@ impl CutSettings {
                 tree.backoff_scale = PositiveCount::new(3);
                 tree.work_share_ppm = 125_000;
             }
-            _ => {}
+            // `CutStrategy` is `#[non_exhaustive]`; retain balanced defaults outside debug builds.
+            other => {
+                debug_assert!(false, "unhandled CutStrategy variant: {other:?}");
+            }
         }
         settings.tree = tree;
 

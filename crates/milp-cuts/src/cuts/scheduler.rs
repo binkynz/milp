@@ -25,7 +25,6 @@ use crate::cuts::{exact, separate, settings, tree_policy};
 /// downstream generators are never starved by earlier expensive passes.
 pub const MIN_FAMILY_FLOOR_WORK: u64 = clock::DetClock::work_units_to_sub_ticks(512);
 
-const ROOT_TAIL_OFF_REL_THRESHOLD: f64 = 1e-4;
 const CUT_TO_LP_RATE_NUM: u64 = 5;
 const CUT_TO_LP_RATE_DEN: u64 = 32;
 const COOLDOWN_ZERO_ROUNDS: u32 = 4;
@@ -1360,11 +1359,7 @@ impl CutLoopController {
             None => base_rel,
         };
         let strict_positive_gain = rel_gain > 1e-9;
-        let policy_req = f64::from(self.cfg.policy.tail_off_rel_ppm.get()) * 1e-6;
-        let base_req = match self.mode {
-            ContextMode::Root => policy_req.min(ROOT_TAIL_OFF_REL_THRESHOLD),
-            ContextMode::TreeNode { .. } => policy_req,
-        };
+        let base_req = f64::from(self.cfg.policy.tail_off_rel_ppm.get()) * 1e-6;
         let work_ratio = if self.root_lp_work > 0 {
             ((work_spent as f64) / (self.root_lp_work as f64)).clamp(0.25, 4.0)
         } else {
@@ -1377,7 +1372,11 @@ impl CutLoopController {
             policy::CutTailOffMode::ScaleAwareRelative => {
                 base_req * (roi_scale * work_ratio.sqrt()).clamp(0.25, 1.5)
             }
-            _ => base_req,
+            // `CutTailOffMode` is `#[non_exhaustive]`; retain fixed relative floor in release.
+            other => {
+                debug_assert!(false, "unhandled CutTailOffMode variant: {other:?}");
+                base_req
+            }
         };
 
         TailOffEval {
@@ -1458,6 +1457,7 @@ const fn escalate_strategy(current: policy::CutStrategy) -> policy::CutStrategy 
         policy::CutStrategy::Balanced | policy::CutStrategy::Aggressive => {
             policy::CutStrategy::Aggressive
         }
+        // `CutStrategy` is `#[non_exhaustive]`; preserve unknown variants unchanged in `const fn`.
         _ => current,
     }
 }
@@ -2203,10 +2203,12 @@ mod tests {
             })
         ));
 
-        // Improving round (`rel_gain = 1e-4`) with expensive LP resolve resets stall LP counter
-        // instead of prematurely hitting `resolve_stall_cap`; only a stagnant round triggers it.
+        // Improving round clearing configured `tail_off_rel_ppm` (1e-3) resets stall LP counter
+        // instead of prematurely hitting `resolve_stall_cap`; a sub-threshold gain triggers it.
+        let mut stall_pol = pol;
+        stall_pol.tail_off_rel_ppm = policy::RatioPpm::const_clamped(1_000);
         let mut stall_ctrl = scheduler::CutLoopController::new(
-            pol,
+            stall_pol,
             scheduler::ContextMode::Root,
             200,
             200,
@@ -2215,7 +2217,7 @@ mod tests {
         )
         .with_max_rounds(16);
         let stall_lp = clock::DetClock::work_units_to_sub_ticks(310_000);
-        let good_b = number::Rational::new(10_002, 10).expect("good_b");
+        let good_b = number::Rational::from(1_002_i64);
         let dec_good = stall_ctrl.record_round_with_roi_work(
             16,
             64,
@@ -2243,6 +2245,63 @@ mod tests {
                 ..
             })
         ));
+
+        // Root mode honors configured `tail_off_rel_ppm` directly (no silent 1e-4 clamp):
+        // a 2e-4 relative gain tails off at 1_000 ppm, yet clears the floor at 100 ppm.
+        let rel_2e4 = number::Rational::new(10_002, 10).expect("rel_2e4");
+        let mut strict_floor_pol = pol;
+        strict_floor_pol.tail_off_rel_ppm = policy::RatioPpm::const_clamped(1_000);
+        strict_floor_pol.tail_off_mode = policy::CutTailOffMode::FixedRelative;
+        let mut strict_high_ctrl = scheduler::CutLoopController::new(
+            strict_floor_pol,
+            scheduler::ContextMode::Root,
+            200,
+            200,
+            root_lp,
+            Some(number::Rational::from(1_000_i64)),
+        )
+        .with_max_rounds(16);
+        let dec_tail = strict_high_ctrl.record_round_with_roi_work(
+            16,
+            64,
+            (sep_work, sep_work.saturating_add(stall_lp)),
+            Some(&rel_2e4),
+            None,
+            false,
+        );
+        assert!(
+            matches!(
+                dec_tail,
+                scheduler::CutLoopDecision::Stop(scheduler::BranchTransition {
+                    reason: scheduler::StopReason::TailOff,
+                    ..
+                })
+            ),
+            "Root mode must honor 1_000 ppm tail-off floor instead of clamping to 1e-4"
+        );
+        let mut low_floor_pol = strict_floor_pol;
+        low_floor_pol.tail_off_rel_ppm = policy::RatioPpm::const_clamped(100);
+        let mut strict_low_ctrl = scheduler::CutLoopController::new(
+            low_floor_pol,
+            scheduler::ContextMode::Root,
+            200,
+            200,
+            root_lp,
+            Some(number::Rational::from(1_000_i64)),
+        )
+        .with_max_rounds(16);
+        let dec_keep = strict_low_ctrl.record_round_with_roi_work(
+            16,
+            64,
+            (sep_work, sep_work.saturating_add(stall_lp)),
+            Some(&rel_2e4),
+            None,
+            false,
+        );
+        assert!(
+            matches!(dec_keep, scheduler::CutLoopDecision::Continue { .. }),
+            "2e-4 gain must clear a configured 100 ppm tail-off floor"
+        );
 
         // Generated candidates that are all rejected (`acc_cnt == 0`) must NOT reset streak or earn credit.
         let mut reject_ctrl = scheduler::CutLoopController::new(

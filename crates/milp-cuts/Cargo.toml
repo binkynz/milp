@@ -24,5 +24,9 @@ milp-core = { workspace = true, features = ["bigint"] }
 milp-exact = { workspace = true, features = ["bigint"] }
 milp-model.workspace = true
 
+[dev-dependencies]
+milp-testkit.workspace = true
+proptest.workspace = true
+
 [lints]
 workspace = true

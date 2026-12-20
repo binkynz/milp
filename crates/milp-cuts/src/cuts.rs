@@ -28,10 +28,15 @@ pub mod pool_select;
 pub mod round;
 pub mod scheduler;
 pub mod separate;
+pub mod separator;
 pub mod settings;
 pub mod strong_cg;
 pub mod tree_policy;
 pub mod zerohalf;
+
+pub use separator::{
+    CutError, CutPassBudget, CutPhase, CutSeparator, CutSink, SeparatorOutcome, SeparatorView,
+};
 
 use milp_model::policy;
 
