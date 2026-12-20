@@ -584,9 +584,7 @@ impl Evaluated {
         correction: evaluation::CorrectionPolicy,
         budget: Option<effort::Budget>,
     ) -> Result<evaluation::Reading, session::InvariantError> {
-        let objective = model
-            .objective(state.costs().objective())
-            .unwrap_or_default();
+        let objective = crate::bound::active_objective(model, state)?;
 
         self.evaluate_at_with_budget(
             (model, scaling),
@@ -721,9 +719,7 @@ impl Evaluated {
             )
             .ok()?;
         self.multipliers.clamp(model).ok()?;
-        let objective = model
-            .objective(state.costs().objective())
-            .unwrap_or_default();
+        let objective = crate::bound::active_objective(model, state).ok()?;
 
         let value = self
             .evaluation

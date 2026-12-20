@@ -51,11 +51,10 @@ impl<'e> View<'e> {
     /// Returns the active objective value at the primal iterate in floating point (steering only).
     pub fn objective(&self) -> f64 {
         let state = self.engine.state();
-        let terms = self
-            .engine
-            .model()
-            .objective(state.costs().objective())
-            .unwrap_or_default();
+        let Some(terms) = self.engine.model().objective(state.costs().objective()) else {
+            debug_assert!(false, "active objective id missing from model");
+            return f64::NAN;
+        };
 
         terms
             .iter()

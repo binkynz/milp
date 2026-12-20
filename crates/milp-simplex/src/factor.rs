@@ -15,6 +15,7 @@ mod eta;
 pub(crate) mod lower;
 pub(crate) mod policy;
 pub(crate) mod route;
+mod scratch;
 pub(in crate::factor) mod submatrix;
 mod upper;
 pub(in crate::factor) mod upper_table;
@@ -23,6 +24,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::counter::{self, diagnostics as counter_diag};
 use crate::factor::route as reach;
+use crate::factor::scratch::Scratch;
 use crate::policy as simplex_policy;
 use crate::session;
 use crate::sparse::{self, scattered};
@@ -217,7 +219,16 @@ impl Factor {
         purpose: route::Purpose,
     ) -> Result<(), session::InvariantError> {
         let route = self.schedule.density.route(purpose);
+        self.ftran_with_route(rhs, result, purpose, route)
+    }
 
+    fn ftran_with_route(
+        &mut self,
+        rhs: &scattered::Scattered<slot::Row>,
+        result: &mut scattered::Scattered<slot::Position>,
+        purpose: route::Purpose,
+        route: route::Route,
+    ) -> Result<(), session::InvariantError> {
         self.workspace
             .scratch
             .rows()
@@ -230,8 +241,17 @@ impl Factor {
         entering: EnteringColumn<'_>,
         result: &mut scattered::Scattered<slot::Position>,
     ) -> Result<(), session::InvariantError> {
+        let route = self.schedule.density.route(route::Purpose::Entering);
+        self.ftran_entering_with_route(entering, result, route)
+    }
+
+    fn ftran_entering_with_route(
+        &mut self,
+        entering: EnteringColumn<'_>,
+        result: &mut scattered::Scattered<slot::Position>,
+        route: route::Route,
+    ) -> Result<(), session::InvariantError> {
         let purpose = route::Purpose::Entering;
-        let route = self.schedule.density.route(purpose);
         let column = match entering {
             EnteringColumn::Logical(row) => scattered::SortedColumn::Single(row, -1.0),
             EnteringColumn::Structural(rows, values) => {
@@ -306,6 +326,16 @@ impl Factor {
         purpose: route::Purpose,
     ) -> Result<(), session::InvariantError> {
         let route = self.schedule.density.route(purpose);
+        self.btran_with_route(rhs, result, purpose, route)
+    }
+
+    fn btran_with_route(
+        &mut self,
+        rhs: &scattered::Scattered<slot::Position>,
+        result: &mut scattered::Scattered<slot::Row>,
+        purpose: route::Purpose,
+        route: route::Route,
+    ) -> Result<(), session::InvariantError> {
         let all = self.workspace.elimination.rows();
         let rows = self.schedule.extent.rows(all);
 
@@ -693,77 +723,6 @@ struct Workspace {
     elimination: elimination::Elimination,
     scratch: Scratch,
     queue: reach::Queue,
-}
-
-// Reusable FTRAN/BTRAN work vectors and single-use spike handoff.
-#[derive(Clone, Debug, PartialEq)]
-struct Scratch {
-    rows: scattered::Scattered<slot::Row>,
-    positions: scattered::Scattered<slot::Position>,
-    spike: Vec<(slot::Row, f64)>,
-    held: Held,
-}
-
-impl Scratch {
-    fn new(rows: u32) -> Scratch {
-        Scratch {
-            rows: scattered::Scattered::new(rows),
-            positions: scattered::Scattered::new(rows),
-            spike: Vec::new(),
-            held: Held::Nothing,
-        }
-    }
-
-    fn rows(&mut self) -> &mut scattered::Scattered<slot::Row> {
-        &mut self.rows
-    }
-
-    fn positions(&mut self) -> &mut scattered::Scattered<slot::Position> {
-        &mut self.positions
-    }
-
-    // Only the latest FTRAN's spike may be used, and only once.
-    fn keep_spike_for(&mut self, route: route::Route) -> Result<(), session::InvariantError> {
-        if matches!(route, route::Route::Sweep(_)) && self.rows.tracking() == scattered::Index::Lost
-        {
-            self.rows.extract_tidy_entries_into(&mut self.spike);
-        } else {
-            self.rows.tidy();
-            self.rows.copy_entries_into(&mut self.spike)?;
-        }
-        self.held = Held::Spike;
-        Ok(())
-    }
-
-    fn discard_spike(&mut self) {
-        self.held = Held::Nothing;
-    }
-
-    fn take_spike(&mut self) -> Result<Spike<'_>, session::InvariantError> {
-        if self.held != Held::Spike {
-            return Err(session::InvariantError {
-                at: "scratch::take_spike without a kept spike",
-            });
-        }
-
-        self.held = Held::Nothing;
-        Ok(Spike {
-            entries: &self.spike,
-            positions: &mut self.positions,
-        })
-    }
-}
-
-struct Spike<'a> {
-    entries: &'a [(slot::Row, f64)],
-    positions: &'a mut scattered::Scattered<slot::Position>,
-}
-
-// Whether the scratch holds a spike the next update may take.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Held {
-    Spike,
-    Nothing,
 }
 
 // Refactorisation policy, hypersparse routing density, and row extent.

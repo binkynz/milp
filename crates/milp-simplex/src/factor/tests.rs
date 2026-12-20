@@ -541,7 +541,43 @@ impl Problem {
         x
     }
 
+    fn solve_with_route(
+        &self,
+        factor: &mut factor::Factor,
+        rhs: &scattered::Scattered<slot::Row>,
+        route: route::Route,
+    ) -> Vec<f64> {
+        let mut result = scattered::Scattered::new(self.rows);
+        factor
+            .ftran_with_route(rhs, &mut result, route::Purpose::Primal, route)
+            .unwrap();
+
+        let mut x = vec![0.0; self.rows as usize];
+        for (position, value) in result.entries() {
+            *x.get_mut(position.slot()).unwrap() = value;
+        }
+        x
+    }
+
     fn solve_transposed(&self, factor: &mut factor::Factor, rhs: &[f64]) -> Vec<f64> {
+        self.solve_transposed_inner(factor, rhs, None)
+    }
+
+    fn solve_transposed_with_route(
+        &self,
+        factor: &mut factor::Factor,
+        rhs: &[f64],
+        route: route::Route,
+    ) -> Vec<f64> {
+        self.solve_transposed_inner(factor, rhs, Some(route))
+    }
+
+    fn solve_transposed_inner(
+        &self,
+        factor: &mut factor::Factor,
+        rhs: &[f64],
+        route: Option<route::Route>,
+    ) -> Vec<f64> {
         let mut scattered = scattered::Scattered::new(self.rows);
         for (slot, &value) in (0_u32..).zip(rhs) {
             if value != 0.0 {
@@ -556,9 +592,14 @@ impl Problem {
         }
 
         let mut result = scattered::Scattered::new(self.rows);
-        factor
-            .btran(&scattered, &mut result, route::Purpose::Dual)
-            .unwrap();
+        match route {
+            Some(route) => factor
+                .btran_with_route(&scattered, &mut result, route::Purpose::Dual, route)
+                .unwrap(),
+            None => factor
+                .btran(&scattered, &mut result, route::Purpose::Dual)
+                .unwrap(),
+        }
 
         let mut y = vec![0.0; self.rows as usize];
         for (row, value) in result.entries() {
@@ -789,8 +830,8 @@ fn every_route_agrees_bitwise() {
             let solved: Vec<Vec<u64>> = densities
                 .iter()
                 .map(|&density| {
-                    factor.schedule.density.force(density);
-                    bits(&problem.solve(&mut factor, &rhs))
+                    let route = forced_route(density, policy::Hypersparsity::On);
+                    bits(&problem.solve_with_route(&mut factor, &rhs, route))
                 })
                 .collect();
             assert!(
@@ -803,8 +844,8 @@ fn every_route_agrees_bitwise() {
             let solved: Vec<Vec<u64>> = densities
                 .iter()
                 .map(|&density| {
-                    factor.schedule.density.force(density);
-                    bits(&problem.solve_transposed(&mut factor, &rhs))
+                    let route = forced_route(density, policy::Hypersparsity::On);
+                    bits(&problem.solve_transposed_with_route(&mut factor, &rhs, route))
                 })
                 .collect();
             assert!(
@@ -870,12 +911,11 @@ fn every_route_agrees_bitwise_on_denser_right_hand_sides() {
                 ]
                 .iter()
                 .map(|&(hypersparsity, density)| {
-                    factor.schedule.density.force_hypersparsity(hypersparsity);
-                    factor.schedule.density.force(density);
+                    let route = forced_route(density, hypersparsity);
                     let values = if transposed {
-                        problem.solve_transposed(&mut factor, &dense)
+                        problem.solve_transposed_with_route(&mut factor, &dense, route)
                     } else {
-                        problem.solve(&mut factor, &rhs)
+                        problem.solve_with_route(&mut factor, &rhs, route)
                     };
                     let touched = factor.take_touched();
                     (bits(&values), touched.linear.ftran + touched.linear.btran)
@@ -892,12 +932,24 @@ fn every_route_agrees_bitwise_on_denser_right_hand_sides() {
                 swept += solved.get(2).unwrap().1;
             }
         }
-        factor
-            .schedule
-            .density
-            .force_hypersparsity(policy::Hypersparsity::On);
     }
     assert!(walked < swept, "{walked} against {swept}");
+}
+
+fn forced_route(density: f64, hypersparsity: policy::Hypersparsity) -> route::Route {
+    if density < 0.05 {
+        match hypersparsity {
+            policy::Hypersparsity::On => route::Route::Reach,
+            policy::Hypersparsity::Off => route::Route::Sweep(scattered::Mode::Sparse),
+        }
+    } else if density < 0.50 {
+        match hypersparsity {
+            policy::Hypersparsity::On => route::Route::Walk,
+            policy::Hypersparsity::Off => route::Route::Sweep(scattered::Mode::Sparse),
+        }
+    } else {
+        route::Route::Sweep(scattered::Mode::Dense)
+    }
 }
 
 // A sparse right-hand side reaches few pivots: the reached route, and the sweep that walks only
@@ -913,8 +965,8 @@ fn reaching_and_walking_touch_less_than_sweeping_on_a_sparse_right_hand_side() {
     factor.take_touched();
 
     let mut touched = |density: f64| {
-        factor.schedule.density.force(density);
-        problem.solve(&mut factor, &rhs);
+        let route = forced_route(density, policy::Hypersparsity::On);
+        problem.solve_with_route(&mut factor, &rhs, route);
         factor.take_touched().linear.ftran
     };
     let reached = touched(0.0);
@@ -2353,8 +2405,7 @@ fn ftran_entering_matches_ftran_bitwise_across_routes_and_column_kinds() {
         }
         basic = basic_rhs.clone();
 
-        via_rhs.schedule.density.force(density);
-        via_direct.schedule.density.force(density);
+        let route = forced_route(density, policy::Hypersparsity::On);
 
         // Test both structural and logical entering columns.
         let structural_var = (0..problem.structurals)
@@ -2385,10 +2436,10 @@ fn ftran_entering_matches_ftran_bitwise_across_routes_and_column_kinds() {
             let mut out_rhs = scattered::Scattered::new(problem.rows);
             let mut out_direct = scattered::Scattered::new(problem.rows);
             via_rhs
-                .ftran(&rhs_col, &mut out_rhs, route::Purpose::Entering)
+                .ftran_with_route(&rhs_col, &mut out_rhs, route::Purpose::Entering, route)
                 .unwrap();
             via_direct
-                .ftran_entering(direct_col, &mut out_direct)
+                .ftran_entering_with_route(direct_col, &mut out_direct, route)
                 .unwrap();
 
             assert_eq!(out_direct.keys_slice(), out_rhs.keys_slice());

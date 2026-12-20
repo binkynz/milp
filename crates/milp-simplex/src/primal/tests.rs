@@ -229,7 +229,7 @@ fn perturbation_off_degeneracy_triggers_bland_and_stall_exits_trouble_dual() {
         )
         .unwrap();
     }
-    assert!(pr.degen_unperturbed_streak >= primal::UNPERTURBED_BLAND_STREAK);
+    assert!(pr.stall.degen_unperturbed_streak >= primal::UNPERTURBED_BLAND_STREAK);
     let exit = pr
         .iterate(
             &mut bs,
@@ -286,7 +286,7 @@ fn flush_touched_to_clock_absorbs_chuzr_and_phase1_finish_preserves_perturbation
     );
     // `start` flushes phase1 + seed_weights scans into `clocked_touched` via `flush_touched_to_clock`.
     pr.flush_touched_to_clock(&mut bs, &mut clk);
-    assert!(pr.clocked_touched.linear.chuzr > 0);
+    assert!(pr.clocked.touched.linear.chuzr > 0);
     // After a clean Phase I -> Phase II handoff with Perturbation::On, perturbation must NOT be
     // locked in PolishDisabled, so `allows_primal_shift` remains true for Phase II.
     pr.handoff_to_phase2(
@@ -305,7 +305,8 @@ fn flush_touched_to_clock_absorbs_chuzr_and_phase1_finish_preserves_perturbation
     )
     .unwrap();
     assert!(
-        pr.perturbation
+        pr.core
+            .perturbation
             .allows_primal_shift(on_policy.numerical.feasibility.primal)
     );
 }
@@ -696,4 +697,17 @@ fn scan_contiguous_chunk8_matches_scalar_across_widths_and_guards() {
         )
         .unwrap();
     assert!(matches!(picked, pricing::PickOutcome::Found(_)));
+}
+
+impl primal::Primal {
+    pub(crate) fn edge_weights(&self) -> &[f64] {
+        self.core.pricing.weights_ref().values()
+    }
+
+    pub(crate) fn preserves_weights_next_begin(&self) -> bool {
+        matches!(
+            self.run.startup_populate,
+            super::StartupPopulate::PreserveWeights(_)
+        )
+    }
 }

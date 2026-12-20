@@ -28,7 +28,19 @@ use milp_core::domain;
 use milp_exact::value;
 
 use crate::model::{self, column, row};
-use crate::{cert as certificate, scale, session, slot};
+use crate::{cert as certificate, scale, session, slot, state};
+
+/// Returns the active objective terms for `state`, failing loudly if the objective id is missing.
+pub(in crate::bound) fn active_objective<'a>(
+    model: &'a model::Model,
+    state: &state::State,
+) -> Result<&'a [(slot::Var, i64)], session::InvariantError> {
+    let found = model.objective(state.costs().objective());
+    debug_assert!(found.is_some(), "active objective id missing from model");
+    found.ok_or(session::InvariantError {
+        at: "bound::active_objective",
+    })
+}
 
 /// Errors returned when tightening, restricting, or relaxing bounds on an engine.
 #[non_exhaustive]

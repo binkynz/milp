@@ -107,8 +107,8 @@ impl Lower {
             let mut head = 0_usize;
             while let Some(&eta_key) = bfs.get(head) {
                 head += 1;
-                let eta = slot::Eta::from_slot(u32::try_from(eta_key.slot()).unwrap_or(u32::MAX));
-                let rows = self.etas.eta_rows(eta).unwrap_or_default();
+                let eta = slot::Eta::from_slot(u32::try_from(eta_key.slot()).map_err(|_| missing)?);
+                let rows = self.etas.eta_rows(eta).ok_or(missing)?;
                 searched = searched.saturating_add(1 + rows.len() as u64);
                 for &succ in rows {
                     let mark = marks.get_mut(succ.slot()).ok_or(missing)?;

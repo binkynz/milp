@@ -14,10 +14,12 @@
 //! - Philip E. Gill, Walter Murray, Michael A. Saunders, Margaret H. Wright (1989). A practical anti-cycling procedure for linearly constrained optimization. Mathematical Programming 45(1-3):437-474.
 
 pub(crate) mod acceptance;
+mod engine_state;
 pub(crate) mod iteration;
 pub(crate) mod long_step;
 pub(crate) mod perturbation;
 pub(crate) mod phase;
+mod phase_transition;
 pub(crate) mod pricing;
 pub(crate) mod ratio;
 pub(crate) mod weights;
@@ -83,64 +85,30 @@ enum StartupPopulate {
     PreserveWeights(PopulateStage),
 }
 
+use engine_state::{ClockedStats, PrimalCore, RunState, StallState, VerifyState};
+
 /// Top-level primal simplex engine state carried across chunk resumes and hot-start holds.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Primal {
-    pub(super) phase: phase::PhaseState,
-    pub(super) pricing: pricing::Pricing,
-    pub(super) expand: ratio::ExpandState,
-    pub(super) ratio_scratch: long_step::RatioScratch,
-    pub(super) perturbation: perturbation::Perturbation,
-    pub(super) budget: basis::Budget,
-    pub(super) debt: dual_iter::Debt,
-    pub(super) strictness: verification::Strictness,
-    refine_attempts: u8,
-    vertex_confirmation: solve::solution::VertexConfirmation,
-    pub(super) retry: verification::Retry,
-    unscaled: verification::Unscaled,
-    pending_diagnostics: counter_diag::Diagnostics,
-    held: Option<verification::Held>,
-    pub(super) bland_remaining: u32,
-    pub(super) previous_basis_fingerprint: state::partition::Fingerprint,
-    pub(super) rebuilds_since_polish: u32,
-    clocked_touched: counter::Touched,
-    clocked_work: counter::ClockWorkDeltas,
-    pub(super) pivot_rejects: u32,
-    pub(super) col_tabu_retried: ColTabuRetry,
-    pub(super) phase1_dual_scale: f64,
-    pub(super) degen_unperturbed_streak: u32,
-    pub(super) unperturbed_stall_pivots: u32,
-    pub(super) unperturbed_best_obj: f64,
-    populate_stage: PopulateStage,
-    startup_populate: StartupPopulate,
+    pub(in crate::primal) core: PrimalCore,
+    pub(in crate::primal) verify: VerifyState,
+    pub(in crate::primal) stall: StallState,
+    pub(in crate::primal) run: RunState,
+    clocked: ClockedStats,
 }
 
 /// Lean snapshot of the primal solver state restored by a hold, omitting ratio scratch,
 /// work budgets, and pending clock deltas.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct HeldPrimal {
-    phase: phase::PhaseState,
-    pricing: pricing::Pricing,
-    expand: ratio::ExpandState,
-    perturbation: perturbation::Perturbation,
-    debt: dual_iter::Debt,
-    strictness: verification::Strictness,
-    refine_attempts: u8,
-    vertex_confirmation: solve::solution::VertexConfirmation,
-    retry: verification::Retry,
-    unscaled: verification::Unscaled,
-    pending_diagnostics: counter_diag::Diagnostics,
-    held: Option<verification::Held>,
-    bland_remaining: u32,
-    phase1_dual_scale: f64,
-    degen_unperturbed_streak: u32,
-    unperturbed_stall_pivots: u32,
-    unperturbed_best_obj: f64,
+    core: PrimalCore,
+    verify: VerifyState,
+    stall: StallState,
 }
 
 impl HeldPrimal {
     pub(crate) fn footprint(&self) -> u64 {
-        self.pricing.footprint()
+        self.core.pricing.footprint()
     }
 }
 
@@ -148,88 +116,90 @@ impl Primal {
     pub(crate) fn new(scaling: &scale::Scaling, settings: policy::SimplexPolicy) -> Primal {
         let total_vars = scaling.structurals().saturating_add(scaling.rows());
         Primal {
-            phase: phase::PhaseState::new(scaling.rows()),
-            pricing: pricing::Pricing::new(total_vars, settings.primal_pricing),
-            expand: ratio::ExpandState::new(settings.numerical.feasibility.primal),
-            ratio_scratch: long_step::RatioScratch::default(),
-            perturbation: perturbation::Perturbation::new(settings.perturbation),
-            budget: basis::Budget::new(solve::Pivots::new(0), basis::Work::NONE),
-            debt: dual_iter::Debt::default(),
-            strictness: verification::Strictness::Loose,
-            refine_attempts: 0,
-            vertex_confirmation: solve::solution::VertexConfirmation::Confirmed,
-            retry: verification::Retry::default(),
-            unscaled: verification::Unscaled::default(),
-            pending_diagnostics: counter_diag::Diagnostics::default(),
-            held: None,
-            bland_remaining: 0,
-            previous_basis_fingerprint: state::partition::Fingerprint::default(),
-            rebuilds_since_polish: 0,
-            clocked_touched: counter::Touched::default(),
-            clocked_work: counter::ClockWorkDeltas::default(),
-            pivot_rejects: 0,
-            col_tabu_retried: ColTabuRetry::Idle,
-            phase1_dual_scale: 0.5,
-            degen_unperturbed_streak: 0,
-            unperturbed_stall_pivots: 0,
-            unperturbed_best_obj: f64::INFINITY,
-            populate_stage: PopulateStage::SeedWeights { next_idx: 0 },
-            startup_populate: StartupPopulate::Full,
+            core: PrimalCore {
+                phase: phase::PhaseState::new(scaling.rows()),
+                pricing: pricing::Pricing::new(total_vars, settings.primal_pricing),
+                expand: ratio::ExpandState::new(settings.numerical.feasibility.primal),
+                perturbation: perturbation::Perturbation::new(settings.perturbation),
+                debt: dual_iter::Debt::default(),
+            },
+            verify: VerifyState {
+                strictness: verification::Strictness::Loose,
+                refine_attempts: 0,
+                vertex_confirmation: solve::solution::VertexConfirmation::Confirmed,
+                retry: verification::Retry::default(),
+                unscaled: verification::Unscaled::default(),
+                pending_diagnostics: counter_diag::Diagnostics::default(),
+                held: None,
+            },
+            stall: StallState::new(),
+            run: RunState {
+                ratio_scratch: long_step::RatioScratch::default(),
+                budget: basis::Budget::new(solve::Pivots::new(0), basis::Work::NONE),
+                previous_basis_fingerprint: state::partition::Fingerprint::default(),
+                rebuilds_since_polish: 0,
+                pivot_rejects: 0,
+                col_tabu_retried: ColTabuRetry::Idle,
+                populate_stage: PopulateStage::SeedWeights { next_idx: 0 },
+                startup_populate: StartupPopulate::Full,
+            },
+            clocked: ClockedStats::default(),
         }
     }
 
     pub(crate) fn grow(&mut self, scaling: &scale::Scaling) {
         let total_vars = scaling.structurals().saturating_add(scaling.rows());
-        self.phase.grow(scaling.rows());
-        self.pricing.grow(total_vars);
-        self.populate_stage = PopulateStage::SeedWeights { next_idx: 0 };
-        self.startup_populate = StartupPopulate::Full;
+        self.core.phase.grow(scaling.rows());
+        self.core.pricing.grow(total_vars);
+        self.run.populate_stage = PopulateStage::SeedWeights { next_idx: 0 };
+        self.run.startup_populate = StartupPopulate::Full;
     }
 
     pub(crate) fn invalidate_after_mutation(&mut self, scaling: &scale::Scaling) {
         self.grow(scaling);
-        self.phase.set_phase_ii();
+        self.core.phase.set_phase_ii();
         let vars = scaling.structurals().saturating_add(scaling.rows());
-        self.pricing.reset_after_mutation(vars);
-        self.perturbation.begin();
-        self.previous_basis_fingerprint = state::partition::Fingerprint::default();
-        self.populate_stage = PopulateStage::SeedWeights { next_idx: 0 };
-        self.startup_populate = StartupPopulate::Full;
+        self.core.pricing.reset_after_mutation(vars);
+        self.core.perturbation.begin();
+        self.run.previous_basis_fingerprint = state::partition::Fingerprint::default();
+        self.run.populate_stage = PopulateStage::SeedWeights { next_idx: 0 };
+        self.run.startup_populate = StartupPopulate::Full;
     }
 
     /// Prepares primal pricing/search state for a pure objective replacement on an unchanged
     /// factored basis, preserving initialized edge weights when valid.
     pub(crate) fn prepare_for_objective_replace(&mut self, scaling: &scale::Scaling) {
         let vars = scaling.structurals().saturating_add(scaling.rows());
-        if self.pricing.vars_len() != vars as usize
-            || matches!(self.populate_stage, PopulateStage::SeedWeights { .. })
-            || self.pricing.has_pending_weight_reset()
+        if self.core.pricing.vars_len() != vars as usize
+            || matches!(self.run.populate_stage, PopulateStage::SeedWeights { .. })
+            || self.core.pricing.has_pending_weight_reset()
         {
             self.invalidate_after_mutation(scaling);
             return;
         }
-        self.pricing.reset_for_objective_replace(vars);
-        self.previous_basis_fingerprint = state::partition::Fingerprint::default();
-        let resume_stage =
-            if self.perturbation.is_active() || self.populate_stage == PopulateStage::Primals {
-                self.phase.set_phase_ii();
-                PopulateStage::Primals
-            } else if self.phase.mode() == phase::PhaseMode::PhaseI
-                || self.populate_stage != PopulateStage::Complete
-            {
-                PopulateStage::PhaseAndDuals
-            } else {
-                PopulateStage::Perturbation
-            };
-        self.startup_populate = StartupPopulate::PreserveWeights(resume_stage);
+        self.core.pricing.reset_for_objective_replace(vars);
+        self.run.previous_basis_fingerprint = state::partition::Fingerprint::default();
+        let resume_stage = if self.core.perturbation.is_active()
+            || self.run.populate_stage == PopulateStage::Primals
+        {
+            self.core.phase.set_phase_ii();
+            PopulateStage::Primals
+        } else if self.core.phase.mode() == phase::PhaseMode::PhaseI
+            || self.run.populate_stage != PopulateStage::Complete
+        {
+            PopulateStage::PhaseAndDuals
+        } else {
+            PopulateStage::Perturbation
+        };
+        self.run.startup_populate = StartupPopulate::PreserveWeights(resume_stage);
     }
 
     /// Marks basic primals and phase state stale after bound or row-activation mutations while
     /// preserving knowledge that edge weights were already seeded for the current basis.
     pub(crate) fn invalidate_primals_for_box_change(&mut self) {
-        self.startup_populate = StartupPopulate::Full;
-        if !matches!(self.populate_stage, PopulateStage::SeedWeights { .. }) {
-            self.populate_stage = PopulateStage::Primals;
+        self.run.startup_populate = StartupPopulate::Full;
+        if !matches!(self.run.populate_stage, PopulateStage::SeedWeights { .. }) {
+            self.run.populate_stage = PopulateStage::Primals;
         }
     }
 
@@ -239,149 +209,94 @@ impl Primal {
         self.reset_populate();
     }
 
-    #[cfg(test)]
-    pub(crate) fn edge_weights(&self) -> &[f64] {
-        self.pricing.weights_ref().values()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn preserves_weights_next_begin(&self) -> bool {
-        matches!(self.startup_populate, StartupPopulate::PreserveWeights(_))
-    }
-
     pub(crate) fn set_perturbation(&mut self, setting: policy::Perturbation) {
-        self.perturbation.set_setting(setting);
+        self.core.perturbation.set_setting(setting);
     }
 
     pub(crate) fn reset_populate(&mut self) {
-        self.populate_stage = PopulateStage::SeedWeights { next_idx: 0 };
-        self.startup_populate = StartupPopulate::Full;
+        self.run.populate_stage = PopulateStage::SeedWeights { next_idx: 0 };
+        self.run.startup_populate = StartupPopulate::Full;
     }
 
     pub(crate) fn footprint(&self) -> u64 {
-        self.pricing.footprint()
+        self.core.pricing.footprint()
     }
 
     pub(crate) fn capture_hold(&self) -> HeldPrimal {
         HeldPrimal {
-            phase: self.phase.clone(),
-            pricing: self.pricing.clone(),
-            expand: self.expand,
-            perturbation: self.perturbation.clone(),
-            debt: self.debt,
-            strictness: self.strictness,
-            refine_attempts: self.refine_attempts,
-            vertex_confirmation: self.vertex_confirmation,
-            retry: self.retry,
-            unscaled: self.unscaled,
-            pending_diagnostics: self.pending_diagnostics,
-            held: self.held,
-            bland_remaining: self.bland_remaining,
-            phase1_dual_scale: self.phase1_dual_scale,
-            degen_unperturbed_streak: self.degen_unperturbed_streak,
-            unperturbed_stall_pivots: self.unperturbed_stall_pivots,
-            unperturbed_best_obj: self.unperturbed_best_obj,
+            core: self.core.clone(),
+            verify: self.verify,
+            stall: self.stall,
         }
     }
 
     pub(crate) fn overwrite_hold(&self, held: &mut HeldPrimal) {
-        held.phase.clone_from(&self.phase);
-        held.pricing.clone_from(&self.pricing);
-        held.expand = self.expand;
-        held.perturbation.clone_from(&self.perturbation);
-        held.debt = self.debt;
-        held.strictness = self.strictness;
-        held.refine_attempts = self.refine_attempts;
-        held.vertex_confirmation = self.vertex_confirmation;
-        held.retry = self.retry;
-        held.unscaled = self.unscaled;
-        held.pending_diagnostics = self.pending_diagnostics;
-        held.held = self.held;
-        held.bland_remaining = self.bland_remaining;
-        held.phase1_dual_scale = self.phase1_dual_scale;
-        held.degen_unperturbed_streak = self.degen_unperturbed_streak;
-        held.unperturbed_stall_pivots = self.unperturbed_stall_pivots;
-        held.unperturbed_best_obj = self.unperturbed_best_obj;
+        held.core.clone_from_core(&self.core);
+        held.verify = self.verify;
+        held.stall = self.stall;
     }
 
     pub(crate) fn resume_hold(&mut self, held: &HeldPrimal) {
-        self.phase.clone_from(&held.phase);
-        self.pricing.clone_from(&held.pricing);
-        self.expand = held.expand;
-        self.perturbation.clone_from(&held.perturbation);
-        self.debt = held.debt;
-        self.strictness = held.strictness;
-        self.refine_attempts = held.refine_attempts;
-        self.vertex_confirmation = held.vertex_confirmation;
-        self.retry = held.retry;
-        self.unscaled = held.unscaled;
-        self.pending_diagnostics = held.pending_diagnostics;
-        self.held = held.held;
-        self.bland_remaining = held.bland_remaining;
-        self.phase1_dual_scale = held.phase1_dual_scale;
-        self.degen_unperturbed_streak = held.degen_unperturbed_streak;
-        self.unperturbed_stall_pivots = held.unperturbed_stall_pivots;
-        self.unperturbed_best_obj = held.unperturbed_best_obj;
+        self.core.clone_from_core(&held.core);
+        self.verify = held.verify;
+        self.stall = held.stall;
         self.reset_populate();
     }
 
     pub(crate) fn carry(&mut self, old: &Primal) {
-        let mut owed = old.debt;
-        self.debt.owe(owed.settle());
+        let mut owed = old.core.debt;
+        self.core.debt.owe(owed.settle());
     }
 
     pub(crate) fn vertex_confirmation(&self) -> solve::solution::VertexConfirmation {
-        self.vertex_confirmation
+        self.verify.vertex_confirmation
     }
 
     pub(crate) fn scope(&self) -> vertex::Scope {
-        match self.retry {
+        match self.verify.retry {
             verification::Retry::Idle { .. } => vertex::Scope::ByWidth,
             verification::Retry::Active { .. } => vertex::Scope::Always,
         }
     }
 
     pub(crate) fn held(&self, binding: certificate::Binding) -> Option<milp_exact::value::Value> {
-        self.held.and_then(|held| held.value(binding))
+        self.verify.held.and_then(|held| held.value(binding))
     }
 
     pub(crate) fn hold(&mut self, held: Option<verification::Held>) {
-        self.held = held;
+        self.verify.held = held;
     }
 
     pub(crate) fn retrying(&self) -> bool {
-        self.retry.exponent().is_some()
+        self.verify.retry.exponent().is_some()
     }
 
     pub(crate) fn begin(&mut self, basis: &mut basis::Basis, pivots: solve::Pivots) {
         basis.begin();
-        self.budget = basis::Budget::new(pivots, self.debt.settle());
-        self.expand
+        self.run.budget = basis::Budget::new(pivots, self.core.debt.settle());
+        self.core
+            .expand
             .reset(basis.tolerances().numerical.feasibility.primal);
-        self.perturbation.begin();
-        self.strictness = if basis.tolerances().numerical.feasibility.primal <= 1e-10 {
+        self.core.perturbation.begin();
+        self.verify.strictness = if basis.tolerances().numerical.feasibility.primal <= 1e-10 {
             verification::Strictness::Strict
         } else {
             verification::Strictness::Loose
         };
-        self.refine_attempts = 0;
-        self.vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
-        self.retry = verification::Retry::default();
-        self.held = None;
-        self.bland_remaining = 0;
-        self.previous_basis_fingerprint = state::partition::Fingerprint::default();
-        self.rebuilds_since_polish = 0;
-        self.pivot_rejects = 0;
-        self.col_tabu_retried = ColTabuRetry::Idle;
-        self.phase1_dual_scale = 0.5;
-        self.degen_unperturbed_streak = 0;
-        self.unperturbed_stall_pivots = 0;
-        self.unperturbed_best_obj = f64::INFINITY;
-        self.populate_stage = match self.startup_populate {
+        self.verify.refine_attempts = 0;
+        self.verify.vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
+        self.verify.retry = verification::Retry::default();
+        self.verify.held = None;
+        self.stall = StallState::new();
+        self.run.previous_basis_fingerprint = state::partition::Fingerprint::default();
+        self.run.rebuilds_since_polish = 0;
+        self.run.pivot_rejects = 0;
+        self.run.col_tabu_retried = ColTabuRetry::Idle;
+        self.run.populate_stage = match self.run.startup_populate {
             StartupPopulate::Full => PopulateStage::SeedWeights { next_idx: 0 },
             StartupPopulate::PreserveWeights(stage) => stage,
         };
-        self.startup_populate = StartupPopulate::Full;
+        self.run.startup_populate = StartupPopulate::Full;
     }
 
     pub(crate) fn proceed(
@@ -390,8 +305,8 @@ impl Primal {
         counters: &mut counter::Counters,
         pivots: solve::Pivots,
     ) {
-        self.budget = basis::Budget::new(pivots, self.debt.settle());
-        self.retry.resume(state, counters);
+        self.run.budget = basis::Budget::new(pivots, self.core.debt.settle());
+        self.verify.retry.resume(state, counters);
     }
 
     pub(crate) fn start(
@@ -433,16 +348,16 @@ impl Primal {
         if cancelled(env.cancel) {
             return Ok(dual::StartOutcome::Cancelled);
         }
-        let _ = self.budget.poll_clock(clock);
+        let _ = self.run.budget.poll_clock(clock);
         if clock.is_frame_expired() {
             return Ok(dual::StartOutcome::Budget);
         }
 
         let vars = state.partition().vars();
         if basis.inverse().status() == inverse::Status::Unfactored {
-            self.populate_stage = PopulateStage::SeedWeights { next_idx: 0 };
+            self.run.populate_stage = PopulateStage::SeedWeights { next_idx: 0 };
             basis.distrust();
-            let mut adapter = acceptance::PricingAdapter::new(&mut self.pricing, vars);
+            let mut adapter = acceptance::PricingAdapter::new(&mut self.core.pricing, vars);
             let Some(work) = basis.refactor(
                 state,
                 env.scaling,
@@ -454,9 +369,9 @@ impl Primal {
             else {
                 return Ok(dual::StartOutcome::Cancelled);
             };
-            self.budget.charge(work);
+            self.run.budget.charge(work);
             self.flush_touched_to_clock(basis, clock);
-            let _ = self.budget.poll_clock(clock);
+            let _ = self.run.budget.poll_clock(clock);
             if clock.is_frame_expired() {
                 basis.distrust();
                 return Ok(dual::StartOutcome::Budget);
@@ -479,24 +394,24 @@ impl Primal {
             if cancelled(env.cancel) {
                 return Ok(dual::StartOutcome::Cancelled);
             }
-            match self.populate_stage {
+            match self.run.populate_stage {
                 PopulateStage::SeedWeights { mut next_idx } => {
                     if next_idx == 0 {
                         basis.recovery_mut().begin(state.partition());
                     }
-                    let done = self.pricing.seed_weights_chunk_scoped(
+                    let done = self.core.pricing.seed_weights_chunk_scoped(
                         env.scaling,
                         state,
                         scope,
                         &mut next_idx,
                     )?;
-                    self.populate_stage = if done {
+                    self.run.populate_stage = if done {
                         PopulateStage::Primals
                     } else {
                         PopulateStage::SeedWeights { next_idx }
                     };
                     self.flush_touched_to_clock(basis, clock);
-                    let _ = self.budget.poll_clock(clock);
+                    let _ = self.run.budget.poll_clock(clock);
                     if clock.is_frame_expired() {
                         basis.distrust();
                         return Ok(dual::StartOutcome::Budget);
@@ -508,9 +423,9 @@ impl Primal {
                     if basis.tolerances().numerical.feasibility.primal <= 1e-10 {
                         basis.refine_primals(env.scaling, state)?;
                     }
-                    self.populate_stage = PopulateStage::PhaseAndDuals;
+                    self.run.populate_stage = PopulateStage::PhaseAndDuals;
                     self.flush_touched_to_clock(basis, clock);
-                    let _ = self.budget.poll_clock(clock);
+                    let _ = self.run.budget.poll_clock(clock);
                     if clock.is_frame_expired() {
                         basis.distrust();
                         return Ok(dual::StartOutcome::Budget);
@@ -518,20 +433,24 @@ impl Primal {
                 }
                 PopulateStage::PhaseAndDuals => {
                     let allowance = self
+                        .verify
                         .strictness
                         .allowance(basis.tolerances().numerical.feasibility.primal);
                     let in_phase1 = self
+                        .core
                         .phase
                         .rebuild_from_primal(env.model, state, allowance)?;
                     if in_phase1 {
-                        self.phase.price_phase1(basis, env.scaling, state, scope)?;
-                        self.populate_stage = PopulateStage::Complete;
+                        self.core
+                            .phase
+                            .price_phase1(basis, env.scaling, state, scope)?;
+                        self.run.populate_stage = PopulateStage::Complete;
                     } else {
                         let _ = basis.recompute_duals_scoped(state, env.scaling, scope)?;
-                        self.populate_stage = PopulateStage::Perturbation;
+                        self.run.populate_stage = PopulateStage::Perturbation;
                     }
                     self.flush_touched_to_clock(basis, clock);
-                    let _ = self.budget.poll_clock(clock);
+                    let _ = self.run.budget.poll_clock(clock);
                     if clock.is_frame_expired() {
                         basis.distrust();
                         return Ok(dual::StartOutcome::Budget);
@@ -540,10 +459,11 @@ impl Primal {
                 PopulateStage::Perturbation => {
                     let primal_tol = basis.tolerances().numerical.feasibility.primal;
                     if self
+                        .core
                         .perturbation
                         .should_activate(phase::PhaseMode::PhaseII, primal_tol)
                     {
-                        self.perturbation.apply_phase2(
+                        self.core.perturbation.apply_phase2(
                             env.model,
                             env.scaling,
                             state,
@@ -551,9 +471,9 @@ impl Primal {
                             clock,
                         )?;
                     }
-                    self.populate_stage = PopulateStage::Complete;
+                    self.run.populate_stage = PopulateStage::Complete;
                     self.flush_touched_to_clock(basis, clock);
-                    let _ = self.budget.poll_clock(clock);
+                    let _ = self.run.budget.poll_clock(clock);
                     if clock.is_frame_expired() {
                         basis.distrust();
                         return Ok(dual::StartOutcome::Budget);
@@ -586,7 +506,8 @@ impl Primal {
         let before = env.counters.pivots;
         let mut env = env;
         let exit = self.pivots(basis, state, &mut env, scope, clock)?;
-        self.retry = self
+        self.verify.retry = self
+            .verify
             .retry
             .pivoted(env.counters.pivots.saturating_sub(before));
 
@@ -616,17 +537,17 @@ impl Primal {
     /// Registers a newly admitted sifting column's edge weight cleanly without resetting existing
     /// working-set weights.
     pub(crate) fn admit_sifted_column(&mut self, var: slot::Var, norm_sq: f64) {
-        self.pricing.admit_column(var, norm_sq);
+        self.core.pricing.admit_column(var, norm_sq);
     }
 
     /// Invalidates cached primal shortlist candidates and resets cyclic pricing sweep for `vars`.
     pub(crate) fn reset_sifting_pricing(&mut self, vars: u32) {
-        self.pricing.invalidate_shortlist(vars);
+        self.core.pricing.invalidate_shortlist(vars);
     }
 
     /// Returns current primal simplex phase (`PhaseI` or `PhaseII`).
     pub(crate) fn phase_mode(&self) -> phase::PhaseMode {
-        self.phase.mode()
+        self.core.phase.mode()
     }
 
     /// Forces localized Phase II cost/RHS perturbation onto primal state and recomputes duals for
@@ -639,8 +560,11 @@ impl Primal {
         scope: partition::ColumnScope<'_>,
         clock: &mut clock::DetClock,
     ) -> Result<(), session::InvariantError> {
-        if self.phase.mode() == phase::PhaseMode::PhaseII && !self.perturbation.is_active() {
-            self.perturbation
+        if self.core.phase.mode() == phase::PhaseMode::PhaseII
+            && !self.core.perturbation.is_active()
+        {
+            self.core
+                .perturbation
                 .apply_phase2(env.model, env.scaling, state, basis, clock)?;
             let _ = basis.recompute_duals_scoped(state, env.scaling, scope)?;
         }
@@ -654,9 +578,9 @@ impl Primal {
         ops: u64,
         clock: &mut clock::DetClock,
     ) -> bool {
-        self.pricing.record_external_scans(ops, clock);
+        self.core.pricing.record_external_scans(ops, clock);
         self.flush_touched_to_clock(basis, clock);
-        self.budget.poll_clock(clock)
+        self.run.budget.poll_clock(clock)
     }
 
     /// Re-computes `B^{-T} w_B` into `basis.workspace().rho()` for Farkas ray certification.
@@ -664,7 +588,7 @@ impl Primal {
         &mut self,
         basis: &mut basis::Basis,
     ) -> Result<bool, session::InvariantError> {
-        self.phase.prepare_farkas_ray(basis)
+        self.core.phase.prepare_farkas_ray(basis)
     }
 
     pub(crate) fn leave(
@@ -676,17 +600,17 @@ impl Primal {
         clock: &mut clock::DetClock,
     ) {
         self.flush_touched_to_clock(basis, clock);
-        let _ = self.budget.poll_clock(clock);
-        self.retry.leave(state, counters);
+        let _ = self.run.budget.poll_clock(clock);
+        self.verify.retry.leave(state, counters);
         let diagnostics = self.drain_diagnostics(basis);
-        self.pending_diagnostics.absorb(&diagnostics);
+        self.verify.pending_diagnostics.absorb(&diagnostics);
     }
 
     pub(crate) fn take_diagnostics(
         &mut self,
         basis: &mut basis::Basis,
     ) -> counter_diag::Diagnostics {
-        let mut out = std::mem::take(&mut self.pending_diagnostics);
+        let mut out = std::mem::take(&mut self.verify.pending_diagnostics);
         out.absorb(&self.drain_diagnostics(basis));
         out
     }
@@ -697,8 +621,13 @@ impl Primal {
         state: &mut state::State,
         scaling: &scale::Scaling,
     ) -> Result<verification::Ruling, session::InvariantError> {
-        let ruling =
-            acceptance::check_unscaled(basis, state, scaling, &self.retry, &mut self.unscaled)?;
+        let ruling = acceptance::check_unscaled(
+            basis,
+            state,
+            scaling,
+            &self.verify.retry,
+            &mut self.verify.unscaled,
+        )?;
         if ruling == verification::Ruling::Recheck {
             basis.distrust();
         }
@@ -715,13 +644,13 @@ impl Primal {
     ) -> Result<dual::StartOutcome, session::InvariantError> {
         let vars = state.partition().vars();
         let pass = state.rescale_costs(exponent);
-        self.budget.charge(basis::Work::entries(pass.count()));
-        self.retry = self.retry.round(exponent);
+        self.run.budget.charge(basis::Work::entries(pass.count()));
+        self.verify.retry = self.verify.retry.round(exponent);
         basis.recompute_duals(state, env.scaling)?;
-        self.pricing.invalidate_shortlist(vars);
-        self.perturbation.disable_for_polish();
+        self.core.pricing.invalidate_shortlist(vars);
+        self.core.perturbation.disable_for_polish();
         self.flush_touched_to_clock(basis, clock);
-        let _ = self.budget.poll_clock(clock);
+        let _ = self.run.budget.poll_clock(clock);
         if clock.is_frame_expired() {
             return Ok(dual::StartOutcome::Budget);
         }
@@ -738,27 +667,29 @@ impl Primal {
         let tolerances = basis.tolerances();
         let vars = state.partition().vars();
         let mut env = env;
-        match self.strictness {
+        match self.verify.strictness {
             verification::Strictness::Loose | verification::Strictness::Strict => {
-                self.strictness = verification::Strictness::Strict;
+                self.verify.strictness = verification::Strictness::Strict;
                 if let Some(cancel_stop) = self.refactor_clean_for_vertex(basis, state, &mut env)? {
                     return Ok(cancel_stop);
                 }
                 let allowance = self
+                    .verify
                     .strictness
                     .allowance(tolerances.numerical.feasibility.primal);
                 if self
+                    .core
                     .phase
                     .rebuild_from_primal(env.model, state, allowance)?
                 {
-                    self.phase.price_phase1(
+                    self.core.phase.price_phase1(
                         basis,
                         env.scaling,
                         state,
                         partition::ColumnScope::All,
                     )?;
-                    self.pricing.invalidate_shortlist(vars);
-                    self.bland_remaining = BLAND_BURST_LEN;
+                    self.core.pricing.invalidate_shortlist(vars);
+                    self.stall.bland_remaining = BLAND_BURST_LEN;
                     return Ok(verification::Settlement::Continue);
                 }
                 if let Some(settled) = self.refine_for_vertex(basis, state, &mut env, allowance)? {
@@ -770,17 +701,18 @@ impl Primal {
                     tolerances.numerical.feasibility.dual,
                 )?;
                 if retreated > 0 {
-                    self.strictness = verification::Strictness::Retreated;
+                    self.verify.strictness = verification::Strictness::Retreated;
                     basis.recompute_primals(env.scaling, state)?;
                     basis.refine_primals(env.scaling, state)?;
                     basis.recompute_duals(state, env.scaling)?;
-                    self.pricing.invalidate_shortlist(vars);
+                    self.core.pricing.invalidate_shortlist(vars);
                     return Ok(verification::Settlement::Continue);
                 }
                 self.settle_steered_vertex(env.model, state, tolerances.numerical.feasibility.dual)
             }
             verification::Strictness::Retreated => {
                 let allowance = self
+                    .verify
                     .strictness
                     .allowance(tolerances.numerical.feasibility.primal);
                 if let Some(settled) = self.refine_for_vertex(basis, state, &mut env, allowance)? {
@@ -802,7 +734,7 @@ impl Primal {
             || basis.inverse().updates() > 0
             || basis.inverse().stale()
         {
-            let mut adapter = acceptance::PricingAdapter::new(&mut self.pricing, vars);
+            let mut adapter = acceptance::PricingAdapter::new(&mut self.core.pricing, vars);
             let Some(work) = basis.refactor(
                 state,
                 env.scaling,
@@ -816,10 +748,10 @@ impl Primal {
                     solve::Cause::Cancelled,
                 )));
             };
-            self.budget.charge(work);
+            self.run.budget.charge(work);
             basis.recompute_primals(env.scaling, state)?;
             basis.recompute_duals(state, env.scaling)?;
-            self.pricing.invalidate_shortlist(vars);
+            self.core.pricing.invalidate_shortlist(vars);
         }
         Ok(None)
     }
@@ -831,15 +763,15 @@ impl Primal {
         env: &mut RunEnv<'_>,
         allowance: domain::Allowance,
     ) -> Result<Option<verification::Settlement>, session::InvariantError> {
-        if self.refine_attempts >= MAX_UNCONFIRMED_REFINES {
+        if self.verify.refine_attempts >= MAX_UNCONFIRMED_REFINES {
             return Ok(None);
         }
-        self.refine_attempts = self.refine_attempts.saturating_add(1);
+        self.verify.refine_attempts = self.verify.refine_attempts.saturating_add(1);
         let vars = state.partition().vars();
-        if self.refine_attempts > 1 {
+        if self.verify.refine_attempts > 1 {
             let _ = basis.inverse_mut().tighten();
         }
-        let mut adapter = acceptance::PricingAdapter::new(&mut self.pricing, vars);
+        let mut adapter = acceptance::PricingAdapter::new(&mut self.core.pricing, vars);
         let verify_env = basis::VerifyEnv {
             state,
             scaling: env.scaling,
@@ -849,7 +781,7 @@ impl Primal {
         let verified = basis.verify_primal(
             verify_env,
             &mut adapter,
-            &mut self.budget,
+            &mut self.run.budget,
             factor_policy::Reason::PossiblyOptimal,
         )?;
         match verified {
@@ -869,14 +801,16 @@ impl Primal {
         basis.refine_primals(env.scaling, state)?;
         basis.recompute_duals(state, env.scaling)?;
         if self
+            .core
             .phase
             .rebuild_from_primal(env.model, state, allowance)?
         {
-            self.phase
+            self.core
+                .phase
                 .price_phase1(basis, env.scaling, state, partition::ColumnScope::All)?;
-            self.bland_remaining = BLAND_BURST_LEN;
+            self.stall.bland_remaining = BLAND_BURST_LEN;
         }
-        self.pricing.invalidate_shortlist(vars);
+        self.core.pricing.invalidate_shortlist(vars);
         Ok(Some(verification::Settlement::Continue))
     }
 
@@ -903,7 +837,7 @@ impl Primal {
                 let cancel = env.cancel;
                 let vars = state.partition().vars();
                 let partition = state.partition().clone();
-                let mut adapter = acceptance::PricingAdapter::new(&mut self.pricing, vars);
+                let mut adapter = acceptance::PricingAdapter::new(&mut self.core.pricing, vars);
                 let verify_env = basis::VerifyEnv {
                     state,
                     scaling,
@@ -911,7 +845,7 @@ impl Primal {
                     cancel,
                 };
                 let verified =
-                    basis.verify_primal(verify_env, &mut adapter, &mut self.budget, reason)?;
+                    basis.verify_primal(verify_env, &mut adapter, &mut self.run.budget, reason)?;
                 if let Some(stop) = basis.recovery_mut().rebuilt(verified, &partition) {
                     return Ok(Some(match stop {
                         recovery::RebuildStop::Trouble(trouble) => solve::Cause::Numerical(trouble),
@@ -920,8 +854,12 @@ impl Primal {
                 }
                 basis.refine_primals(scaling, state)?;
                 let primal_tol = basis.tolerances().numerical.feasibility.primal;
-                let allowance = self.strictness.allowance(primal_tol);
-                if !self.phase.rebuild_from_primal(model, state, allowance)? {
+                let allowance = self.verify.strictness.allowance(primal_tol);
+                if !self
+                    .core
+                    .phase
+                    .rebuild_from_primal(model, state, allowance)?
+                {
                     let run_env = RunEnv {
                         model,
                         scaling,
@@ -935,21 +873,25 @@ impl Primal {
                         clock,
                     )?;
                 } else {
-                    self.phase
-                        .price_phase1(basis, scaling, state, partition::ColumnScope::All)?;
+                    self.core.phase.price_phase1(
+                        basis,
+                        scaling,
+                        state,
+                        partition::ColumnScope::All,
+                    )?;
                 }
-                self.pricing.invalidate_shortlist(vars);
-                self.bland_remaining = BLAND_BURST_LEN;
+                self.core.pricing.invalidate_shortlist(vars);
+                self.stall.bland_remaining = BLAND_BURST_LEN;
                 Ok(None)
             }
         }
     }
 
     pub(crate) fn take_touched(&mut self, basis: &mut basis::Basis) -> counter::Touched {
-        let mut out = std::mem::take(&mut self.clocked_touched);
+        let mut out = std::mem::take(&mut self.clocked.touched);
         let mut raw = basis.take_touched();
-        let ops = self.pricing.take_work_ops();
-        let scan_ph = self.phase.take_scan_work();
+        let ops = self.core.pricing.take_work_ops();
+        let scan_ph = self.core.phase.take_scan_work();
         raw.linear.chuzr = raw
             .linear
             .chuzr
@@ -967,7 +909,7 @@ impl Primal {
     ) -> Result<verification::Settlement, session::InvariantError> {
         let settled = verification::settle_steered(model, state, dual_tol)?;
         if settled == verification::Settlement::Settled {
-            self.vertex_confirmation = solve::solution::VertexConfirmation::SteeredSurrogate;
+            self.verify.vertex_confirmation = solve::solution::VertexConfirmation::SteeredSurrogate;
         }
         Ok(settled)
     }
@@ -979,8 +921,8 @@ impl Primal {
     ) {
         basis.settle_copied(clock);
         let mut raw = basis.take_touched();
-        let ops = self.pricing.take_work_ops();
-        let phase_scan = self.phase.take_scan_work();
+        let ops = self.core.pricing.take_work_ops();
+        let phase_scan = self.core.phase.take_scan_work();
         raw.linear.chuzr = raw
             .linear
             .chuzr
@@ -988,8 +930,8 @@ impl Primal {
             .saturating_add(phase_scan);
         let deltas = basis.take_clock_work_deltas();
 
-        self.clocked_touched.absorb(raw);
-        self.clocked_work.absorb(deltas);
+        self.clocked.touched.absorb(raw);
+        self.clocked.work.absorb(deltas);
 
         let engine_ops = raw
             .solves()
@@ -1016,7 +958,7 @@ impl Primal {
     fn drain_diagnostics(&mut self, basis: &mut basis::Basis) -> counter_diag::Diagnostics {
         let mut diag = counter_diag::Diagnostics::default();
         basis.drain_into(&mut diag);
-        self.unscaled.drain_into(&mut diag);
+        self.verify.unscaled.drain_into(&mut diag);
         diag
     }
 }

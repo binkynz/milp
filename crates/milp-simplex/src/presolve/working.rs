@@ -687,20 +687,4 @@ pub(super) fn div_exact_u64(val: value::Value, divisor: u64) -> Option<value::Va
     value::Value::fraction(num, u32::from(val.exponent()), den)
 }
 
-pub(super) fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
-    while b != 0 {
-        let r = a % b;
-        a = b;
-        b = r;
-    }
-    a
-}
-
-pub(super) fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
-    while b != 0 {
-        let r = a % b;
-        a = b;
-        b = r;
-    }
-    a
-}
+pub(super) use milp_exact::integer::{gcd_u64, gcd_u128};

@@ -120,7 +120,7 @@ impl Deferred {
         for &captured in &self.boxes {
             *boxes.get_mut(captured.var).ok_or(stale)? = captured.bounds;
         }
-        let objective = model.objective(self.scope.objective).unwrap_or_default();
+        let objective = model.objective(self.scope.objective).ok_or(stale)?;
         let mut evaluated = proof::Evaluated::new(model.rows(), model.columns());
         let bound = evaluated.evaluate_at(
             model,

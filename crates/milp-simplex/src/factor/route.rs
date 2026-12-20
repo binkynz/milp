@@ -147,8 +147,6 @@ pub(crate) struct Density {
     hypersparsity: policy::Hypersparsity,
     channels: Channels,
     seeded: Seeded,
-    #[cfg(test)]
-    forced: Option<ForcedRoute>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -156,14 +154,6 @@ enum Seeded {
     #[default]
     Initial,
     ByFactor,
-}
-
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ForcedRoute {
-    Reach,
-    Walk,
-    DenseSweep,
 }
 
 impl Density {
@@ -188,8 +178,6 @@ impl Density {
                 ),
             },
             seeded: Seeded::Initial,
-            #[cfg(test)]
-            forced: None,
         }
     }
 
@@ -250,18 +238,6 @@ impl Density {
     }
 
     pub(crate) fn route(&self, purpose: Purpose) -> Route {
-        #[cfg(test)]
-        if let Some(forced) = self.forced {
-            return match (forced, self.hypersparsity) {
-                (ForcedRoute::Reach, policy::Hypersparsity::On) => Route::Reach,
-                (ForcedRoute::Walk, policy::Hypersparsity::On) => Route::Walk,
-                (ForcedRoute::Reach | ForcedRoute::Walk, policy::Hypersparsity::Off) => {
-                    Route::Sweep(scattered::Mode::Sparse)
-                }
-                (ForcedRoute::DenseSweep, _) => Route::Sweep(scattered::Mode::Dense),
-            };
-        }
-
         self.channels.of(purpose).route(self.hypersparsity)
     }
 
@@ -314,22 +290,6 @@ impl Density {
             }
             _ => {}
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn force(&mut self, density: f64) {
-        self.forced = Some(if density < 0.05 {
-            ForcedRoute::Reach
-        } else if density < 0.50 {
-            ForcedRoute::Walk
-        } else {
-            ForcedRoute::DenseSweep
-        });
-    }
-
-    #[cfg(test)]
-    pub(crate) fn force_hypersparsity(&mut self, hypersparsity: policy::Hypersparsity) {
-        self.hypersparsity = hypersparsity;
     }
 }
 
@@ -530,8 +490,6 @@ mod tests {
 pub(crate) struct Reach {
     mark: index::Vec<slot::Row, u32>,
     generation: u32,
-    #[cfg(test)]
-    stack: Vec<(slot::Row, usize)>,
     bfs: Vec<slot::Row>,
     bfs_head: usize,
     found: Vec<u32>,
@@ -555,8 +513,6 @@ pub(crate) struct Queue {
     summary: Vec<u64>,
     index: QueueIndex,
     active_len: usize,
-    #[cfg(test)]
-    direction: Direction,
     // Window `[min_word..=max_word]` of words that may hold set bits; `min_word > max_word` when
     // empty, and `cursor` tracks the current word once popping begins.
     min_word: usize,
@@ -589,8 +545,6 @@ impl Reach {
         Reach {
             mark: index::Vec::new(),
             generation: 0,
-            #[cfg(test)]
-            stack: Vec::new(),
             bfs: Vec::new(),
             bfs_head: 0,
             found: Vec::new(),
@@ -635,51 +589,6 @@ impl Reach {
             &mut self.bfs,
             &mut self.found,
         )
-    }
-
-    // Records a reached factor-order slot for tests.
-    #[cfg(test)]
-    #[inline]
-    pub(crate) fn record_place(&mut self, place: u32) {
-        self.found.push(place);
-    }
-
-    // Returns the rows and edges visited. `neighbour(row, i)` is the row's i-th successor, None
-    // past the last; `place` puts a row in the factor's order, None for a row that pivots nothing
-    // the solve applies.
-    #[cfg(test)]
-    pub(crate) fn explore(
-        &mut self,
-        starts: impl Iterator<Item = slot::Row>,
-        neighbour: impl Fn(slot::Row, usize) -> Result<Option<slot::Row>, session::InvariantError>,
-        place: impl Fn(slot::Row) -> Result<Option<u32>, session::InvariantError>,
-    ) -> Result<u64, session::InvariantError> {
-        self.begin();
-        self.found.clear();
-        let mut visited: u64 = 0;
-
-        for start in starts {
-            if !self.visit(start, &place)? {
-                continue;
-            }
-            self.stack.push((start, 0));
-
-            while let Some(&(row, next)) = self.stack.last() {
-                visited = visited.saturating_add(1);
-                let Some(successor) = neighbour(row, next)? else {
-                    self.stack.pop();
-                    continue;
-                };
-
-                if let Some(top) = self.stack.last_mut() {
-                    top.1 = next + 1;
-                }
-                if self.visit(successor, &place)? {
-                    self.stack.push((successor, 0));
-                }
-            }
-        }
-        Ok(visited)
     }
 
     // Puts the places found in the direction's order. Each row has a place of its own, so the
@@ -738,28 +647,6 @@ impl Reach {
         self.found.iter().copied()
     }
 
-    // Marks the row; false when it already was.
-    #[cfg(test)]
-    fn visit(
-        &mut self,
-        row: slot::Row,
-        place: &impl Fn(slot::Row) -> Result<Option<u32>, session::InvariantError>,
-    ) -> Result<bool, session::InvariantError> {
-        let mark = self
-            .mark
-            .get_mut(row)
-            .ok_or(session::InvariantError { at: "reach::visit" })?;
-        if *mark == self.generation {
-            return Ok(false);
-        }
-
-        *mark = self.generation;
-        if let Some(place) = place(row)? {
-            self.found.push(place);
-        }
-        Ok(true)
-    }
-
     fn begin(&mut self) {
         match self.generation.checked_add(1) {
             Some(generation) => self.generation = generation,
@@ -778,8 +665,6 @@ impl Clone for Reach {
         Reach {
             mark: self.mark.clone(),
             generation: self.generation,
-            #[cfg(test)]
-            stack: self.stack.clone(),
             bfs: self.bfs.clone(),
             bfs_head: self.bfs_head,
             found: self.found.clone(),
@@ -790,8 +675,6 @@ impl Clone for Reach {
     fn clone_from(&mut self, source: &Reach) {
         self.mark.clone_from(&source.mark);
         self.generation = source.generation;
-        #[cfg(test)]
-        self.stack.clone_from(&source.stack);
         self.bfs.clone_from(&source.bfs);
         self.bfs_head = source.bfs_head;
         self.found.clone_from(&source.found);
@@ -810,8 +693,6 @@ impl Queue {
             summary: Vec::new(),
             index: QueueIndex::Flat,
             active_len: 0,
-            #[cfg(test)]
-            direction: Direction::Forward,
             min_word: usize::MAX,
             max_word: 0,
             cursor: 0,
@@ -825,15 +706,7 @@ impl Queue {
         u64::from(slots.div_ceil(Queue::BITS))
     }
 
-    pub(crate) fn open(
-        &mut self,
-        slots: u32,
-        #[cfg_attr(
-            not(test),
-            expect(unused_variables, reason = "direction is checked in unit tests")
-        )]
-        direction: Direction,
-    ) {
+    pub(crate) fn open(&mut self, slots: u32, _direction: Direction) {
         if self.min_word <= self.max_word {
             let _ = self.close();
         }
@@ -851,10 +724,6 @@ impl Queue {
             QueueIndex::Flat
         };
         self.active_len = needed;
-        #[cfg(test)]
-        {
-            self.direction = direction;
-        }
         self.min_word = usize::MAX;
         self.max_word = 0;
         self.cursor = 0;
@@ -1180,23 +1049,6 @@ impl Queue {
         None
     }
 
-    #[cfg(test)]
-    pub(crate) fn insert(&mut self, slot: u32) -> Result<(), session::InvariantError> {
-        match self.direction {
-            Direction::Forward => self.insert_forward(slot),
-            Direction::Backward => self.insert_backward(slot),
-        }
-    }
-
-    // The next slot in the queue's direction, None once every word is passed.
-    #[cfg(test)]
-    pub(crate) fn pop(&mut self) -> Option<u32> {
-        match self.direction {
-            Direction::Forward => self.pop_forward(),
-            Direction::Backward => self.pop_backward(),
-        }
-    }
-
     // Empties the queue, as it was new, and returns the words its pass read.
     pub(crate) fn close(&mut self) -> u64 {
         let words = self.active_len as u64;
@@ -1233,10 +1085,6 @@ impl Queue {
         }
         self.index = QueueIndex::Flat;
         self.active_len = 0;
-        #[cfg(test)]
-        {
-            self.direction = Direction::Forward;
-        }
         self.min_word = usize::MAX;
         self.max_word = 0;
         self.cursor = 0;
@@ -1255,22 +1103,82 @@ mod reach_tests {
     // those `unplaced` holds.
     fn explored(reach: &mut super::Reach, rows: u32, starts: &[u32], unplaced: &[u32]) {
         reach.reset(rows);
-        reach
-            .explore(
-                starts.iter().map(|&slot| slot::Row::from_slot(slot)),
-                |row, next| {
-                    let slot = u32::try_from(row.slot()).unwrap();
-                    Ok::<_, session::InvariantError>(
-                        (next == 0 && slot % 3 == 0 && slot + 1 < rows)
-                            .then(|| slot::Row::from_slot(slot + 1)),
-                    )
-                },
-                |row| {
-                    let slot = u32::try_from(row.slot()).unwrap();
-                    Ok((!unplaced.contains(&slot)).then_some(rows - 1 - slot))
-                },
-            )
-            .unwrap();
+        let (marks, generation, _, found) = reach.explore_parts_mut();
+        let mut stack: Vec<(slot::Row, usize)> = Vec::new();
+        let visit = |row: slot::Row, marks: &mut [u32], found: &mut Vec<u32>| {
+            let mark = marks
+                .get_mut(row.slot())
+                .ok_or(session::InvariantError { at: "reach::visit" })?;
+            if *mark == generation {
+                return Ok::<_, session::InvariantError>(false);
+            }
+            *mark = generation;
+            let slot = u32::try_from(row.slot()).unwrap();
+            if !unplaced.contains(&slot) {
+                found.push(rows - 1 - slot);
+            }
+            Ok(true)
+        };
+        for &start_slot in starts {
+            let start = slot::Row::from_slot(start_slot);
+            if !visit(start, marks, found).unwrap() {
+                continue;
+            }
+            stack.push((start, 0));
+            while let Some(&(row, next)) = stack.last() {
+                let slot = u32::try_from(row.slot()).unwrap();
+                let successor = (next == 0 && slot % 3 == 0 && slot + 1 < rows)
+                    .then(|| slot::Row::from_slot(slot + 1));
+                let Some(successor) = successor else {
+                    stack.pop();
+                    continue;
+                };
+                if let Some(top) = stack.last_mut() {
+                    top.1 = next + 1;
+                }
+                if visit(successor, marks, found).unwrap() {
+                    stack.push((successor, 0));
+                }
+            }
+        }
+    }
+
+    struct TestQueue {
+        inner: super::Queue,
+        direction: super::Direction,
+    }
+
+    impl TestQueue {
+        fn new() -> TestQueue {
+            TestQueue {
+                inner: super::Queue::new(),
+                direction: super::Direction::Forward,
+            }
+        }
+
+        fn open(&mut self, slots: u32, direction: super::Direction) {
+            self.direction = direction;
+            self.inner.open(slots, direction);
+        }
+
+        fn insert(&mut self, slot: u32) -> Result<(), session::InvariantError> {
+            match self.direction {
+                super::Direction::Forward => self.inner.insert_forward(slot),
+                super::Direction::Backward => self.inner.insert_backward(slot),
+            }
+        }
+
+        fn pop(&mut self) -> Option<u32> {
+            match self.direction {
+                super::Direction::Forward => self.inner.pop_forward(),
+                super::Direction::Backward => self.inner.pop_backward(),
+            }
+        }
+
+        fn close(&mut self) -> u64 {
+            self.direction = super::Direction::Forward;
+            self.inner.close()
+        }
     }
 
     // The bitmap's order is the sort's whatever the share of places found, in either direction,
@@ -1311,13 +1219,13 @@ mod reach_tests {
         assert!(reach.sort(super::Direction::Forward, 10).is_err());
     }
 
-    fn drain(queue: &mut super::Queue) -> Vec<u32> {
+    fn drain(queue: &mut TestQueue) -> Vec<u32> {
         std::iter::from_fn(|| queue.pop()).collect()
     }
 
     #[test]
     fn slots_come_out_in_the_queue_direction() {
-        let mut queue = super::Queue::new();
+        let mut queue = TestQueue::new();
         queue.open(200, super::Direction::Forward);
         for slot in [130, 3, 64, 63, 199, 0] {
             queue.insert(slot).unwrap();
@@ -1331,12 +1239,12 @@ mod reach_tests {
         }
         assert_eq!(drain(&mut queue), vec![199, 130, 64, 63, 3, 0]);
         queue.close();
-        assert_eq!(queue, super::Queue::new());
+        assert_eq!(queue.inner, super::Queue::new());
     }
 
     #[test]
     fn a_slot_added_while_taking_is_taken_in_turn() {
-        let mut queue = super::Queue::new();
+        let mut queue = TestQueue::new();
         queue.open(300, super::Direction::Backward);
         queue.insert(290).unwrap();
         assert_eq!(queue.pop(), Some(290));
@@ -1349,7 +1257,7 @@ mod reach_tests {
 
     #[test]
     fn a_slot_behind_the_last_taken_or_outside_is_an_invariant_error() {
-        let mut queue = super::Queue::new();
+        let mut queue = TestQueue::new();
         queue.open(100, super::Direction::Forward);
         queue.insert(10).unwrap();
         assert_eq!(queue.pop(), Some(10));
@@ -1361,7 +1269,7 @@ mod reach_tests {
 
     #[test]
     fn queue_windowed_close_clears_unpopped_words_across_reuses() {
-        let mut queue = super::Queue::new();
+        let mut queue = TestQueue::new();
         queue.open(512, super::Direction::Forward);
         for slot in [65_u32, 130, 320, 450] {
             queue.insert(slot).unwrap();
@@ -1405,7 +1313,7 @@ mod reach_tests {
                     reach.reset(rows);
                     reach.start_explore();
                     for &p in input.iter().rev() {
-                        reach.record_place(p);
+                        reach.found.push(p);
                     }
                     reach.sort(direction, rows).unwrap();
                     let got: Vec<u32> = reach.places().collect();
@@ -1423,7 +1331,7 @@ mod reach_tests {
     #[test]
     fn queue_hierarchical_summary_handles_200k_sparse_walks_reinsertion_and_close() {
         let slots = 200_000_u32;
-        let mut queue = super::Queue::new();
+        let mut queue = TestQueue::new();
 
         // Forward sparse walk crossing multiple 4096-slot summary words + same-word reinsertion.
         queue.open(slots, super::Direction::Forward);
@@ -1435,8 +1343,8 @@ mod reach_tests {
         queue.insert(4_100).unwrap();
         queue.insert(80_000).unwrap();
         assert_eq!(drain(&mut queue), vec![10, 4_100, 80_000, 190_005]);
-        assert!(queue.summary.iter().all(|&s| s == 0));
-        assert!(queue.words.iter().all(|&w| w == 0));
+        assert!(queue.inner.summary.iter().all(|&s| s == 0));
+        assert!(queue.inner.words.iter().all(|&w| w == 0));
         assert_eq!(queue.close(), super::Queue::words(slots));
 
         // Backward sparse walk + early close across disparate summary words.
@@ -1452,8 +1360,8 @@ mod reach_tests {
         assert_eq!(queue.pop(), Some(194_999));
         assert_eq!(queue.pop(), Some(130_000));
         assert_eq!(queue.close(), super::Queue::words(slots));
-        assert!(queue.summary.iter().all(|&s| s == 0));
-        assert!(queue.words.iter().all(|&w| w == 0));
+        assert!(queue.inner.summary.iter().all(|&s| s == 0));
+        assert!(queue.inner.words.iter().all(|&w| w == 0));
 
         // Subsequent reuse must see none of the closed remaining slots.
         queue.open(slots, super::Direction::Forward);
@@ -1471,7 +1379,7 @@ mod reach_tests {
         reach.reset(128);
         reach.start_explore();
         for i in (0..k).rev() {
-            reach.record_place((i as u32) * 7_000);
+            reach.found.push((i as u32) * 7_000);
         }
         reach.sort(super::Direction::Forward, big_places).unwrap();
         let expected: Vec<u32> = (0..k).map(|i| (i as u32) * 7_000).collect();
@@ -1479,29 +1387,29 @@ mod reach_tests {
 
         // Sort path rejects out-of-range place and duplicate place.
         reach.start_explore();
-        reach.record_place(1);
-        reach.record_place(10);
+        reach.found.push(1);
+        reach.found.push(10);
         assert!(reach.sort(super::Direction::Forward, 10).is_err());
 
         reach.start_explore();
         for p in [4_u32, 9, 4, 2] {
-            reach.record_place(p);
+            reach.found.push(p);
         }
         assert!(reach.sort(super::Direction::Backward, 20).is_err());
 
         // HierBitmap path rejects duplicate place and still leaves `order` clean for reuse.
         reach.start_explore();
         for p in 0_u32..70 {
-            reach.record_place(p);
+            reach.found.push(p);
         }
-        reach.record_place(17);
+        reach.found.push(17);
         assert!(reach.sort(super::Direction::Forward, 200).is_err());
         assert!(reach.order.is_clean_empty());
 
         // Reuse after error must succeed with clean state.
         reach.start_explore();
         for p in (0_u32..80).rev() {
-            reach.record_place(p);
+            reach.found.push(p);
         }
         reach.sort(super::Direction::Forward, 200).unwrap();
         assert_eq!(
@@ -1512,30 +1420,30 @@ mod reach_tests {
 
     #[test]
     fn queue_summary_threshold_backward_exhaustion_and_unclosed_reopen() {
-        let mut queue = super::Queue::new();
+        let mut queue = TestQueue::new();
 
         // Exact SUMMARY_MIN_WORDS = 1024 boundary: 65_472 slots = 1023 words -> Flat, 65_536 -> Summary.
         queue.open(65_472, super::Direction::Forward);
-        assert_eq!(queue.index, super::QueueIndex::Flat);
+        assert_eq!(queue.inner.index, super::QueueIndex::Flat);
         queue.insert(65_471).unwrap();
         assert_eq!(drain(&mut queue), vec![65_471]);
         assert_eq!(queue.close(), 1023);
 
         queue.open(65_536, super::Direction::Backward);
-        assert_eq!(queue.index, super::QueueIndex::Summary);
+        assert_eq!(queue.inner.index, super::QueueIndex::Summary);
         // Full backward exhaustion down to min_s == 0 (slot 5) returning None and resetting `started`.
         for s in [5_u32, 4_100, 65_535] {
             queue.insert(s).unwrap();
         }
         assert_eq!(drain(&mut queue), vec![65_535, 4_100, 5]);
         assert_eq!(queue.pop(), None);
-        assert!(!queue.started);
+        assert!(!queue.inner.started);
         // Post-exhaustion reinsertion in Summary mode after exhausting to None.
         queue.open(200_000, super::Direction::Forward);
         queue.insert(10).unwrap();
         assert_eq!(queue.pop(), Some(10));
         assert_eq!(queue.pop(), None);
-        assert!(!queue.started);
+        assert!(!queue.inner.started);
         queue.insert(5_000).unwrap();
         assert_eq!(drain(&mut queue), vec![5_000]);
         queue.close();
@@ -1545,10 +1453,10 @@ mod reach_tests {
         queue.insert(150_000).unwrap();
         queue.insert(10).unwrap();
         queue.open(128, super::Direction::Forward);
-        assert_eq!(queue.index, super::QueueIndex::Flat);
+        assert_eq!(queue.inner.index, super::QueueIndex::Flat);
         assert_eq!(queue.pop(), None);
-        assert!(queue.summary.iter().all(|&s| s == 0));
-        assert!(queue.words.iter().all(|&w| w == 0));
+        assert!(queue.inner.summary.iter().all(|&s| s == 0));
+        assert!(queue.inner.words.iter().all(|&w| w == 0));
         queue.close();
     }
 }

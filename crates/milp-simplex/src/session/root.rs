@@ -58,7 +58,9 @@ impl Root {
         let mut efforts = [effort::Effort::default(); 3];
         let [verified, projected, shifted] = &mut efforts;
         let id = state.costs().objective();
-        let objective = model.objective(id).unwrap_or_default();
+        let objective = model
+            .objective(id)
+            .ok_or(session::InvariantError { at: "root::bound" })?;
         let (scaled, reduced, common) = evaluated.evaluation().parts();
         let barred = shift::Interior::barred(model, state);
 

@@ -615,7 +615,7 @@ impl Kernel {
             at: "kernel::in_column",
         };
         let max = active.maximum(position)?;
-        let rows = active.column(position).unwrap_or_default();
+        let rows = active.column(position).ok_or(missing)?;
         self.scanned = self.scanned.saturating_add(1 + rows.len() as u64);
 
         let mut best: Option<Candidate> = None;
@@ -645,7 +645,9 @@ impl Kernel {
         count: u32,
     ) -> Result<Option<Candidate>, session::InvariantError> {
         active.know_maxima(row)?;
-        let entries = active.row(row).unwrap_or_default();
+        let entries = active.row(row).ok_or(session::InvariantError {
+            at: "kernel::in_row",
+        })?;
         self.scanned = self.scanned.saturating_add(1 + entries.len() as u64);
 
         Ok(entries
