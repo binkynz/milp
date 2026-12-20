@@ -1,6 +1,7 @@
 //! Deterministic fixed-coordinate, clairvoyant tree-estimate, and stall-EMA restart evaluation
 //! with escalated re-presolve and symmetry preservation across restarts.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use milp_core::{clock, domain, problem, proof, space};
@@ -12,11 +13,15 @@ use milp_model::lp_bridge::basis;
 use milp_model::{ablation, policy};
 use milp_presolve::presolve::{self, postsolve, record as presolve_record};
 
-use crate::branch::{reduced_costs, state, store, trail};
+use crate::branch::{pseudocost, reduced_costs, state, store, trail};
 use crate::search;
-#[cfg(feature = "vipr")]
-use crate::search::vipr_bridge;
 use crate::search::{barrier, commit, coordinator, root};
+
+mod finalize;
+pub(crate) use finalize::{
+    TableRetention, TreeExit, TreeFinalizeInput, TreeRootState, finalize_early_result,
+    finalize_tree_search,
+};
 
 /// Dual bound progress observed during one barrier epoch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -599,7 +604,7 @@ fn execute_restart(
     match presolve_out {
         presolve_record::Outcome::Infeasible { .. } => Ok(ExecuteRestartOutcome::Infeasible),
         presolve_record::Outcome::Reduced(reduced) => {
-            let next_ctx = build_restarted_ctx(
+            let next_ctx = build_level_ctx(
                 Arc::new(reduced.problem),
                 Arc::clone(&ctx.problems.original_problem),
                 reduced.postsolve,
@@ -613,7 +618,7 @@ fn execute_restart(
             })
         }
         presolve_record::Outcome::Stopped(stopped) => {
-            let next_ctx = build_restarted_ctx(
+            let next_ctx = build_level_ctx(
                 Arc::new(stopped.partial.problem),
                 Arc::clone(&ctx.problems.original_problem),
                 stopped.partial.postsolve,
@@ -631,7 +636,7 @@ fn execute_restart(
             structure: st,
             ..
         } => {
-            let next_ctx = build_restarted_ctx(
+            let next_ctx = build_level_ctx(
                 Arc::new(*tightened_prob),
                 Arc::clone(&ctx.problems.original_problem),
                 *ps,
@@ -662,18 +667,6 @@ fn record_restart_bookkeeping(
     coord
         .node_allocator
         .reset_epoch(u32::try_from(coord.generation).unwrap_or(u32::MAX), 1);
-}
-
-fn build_restarted_ctx(
-    problem_arc: Arc<problem::Problem>,
-    orig_arc: Arc<problem::Problem>,
-    ps: postsolve::Postsolve,
-    st: structure::Structure,
-    active_slot: usize,
-) -> Result<state::LevelContext, search::SearchError> {
-    let km = Arc::new(model::Model::from_problem(&problem_arc)?);
-    let bundle = state::ProblemBundle::new(problem_arc, orig_arc, km, Arc::new(st), Arc::new(ps));
-    Ok(state::LevelContext::new(bundle, active_slot, None))
 }
 
 enum TightenOutcome {
@@ -795,6 +788,8 @@ pub(crate) enum RootRestartOutcome {
     Infeasible,
     /// The fixed formulation is infeasible, so the incumbent is optimal and the frontier closed.
     Closed,
+    /// The restarted root proved unboundedness, carrying the candidate ray if available.
+    Unbounded { ray: Option<proof::Ray> },
     /// The tree continues on the restarted formulation from its re-solved root.
     Restarted(Box<RestartedRoot>),
     /// The slice budget stopped the restarted root stage; the next slice resumes it.
@@ -906,9 +901,13 @@ pub(crate) fn apply_root_restart(
     let col_map = |old_col| restarted_column(ctx_arc, &new_ctx, old_col);
     coord.pseudocost_table = Arc::new(coord.pseudocost_table.remapped(col_map));
     coord.pseudocost_rev = coord.pseudocost_rev.saturating_add(1);
-    coord.pseudocosts =
-        coordinator::remap_pending_pseudocosts(std::mem::take(&mut coord.pseudocosts), col_map)
-            .unwrap_or_default();
+    coord.pseudocosts = match coordinator::remap_pending_pseudocosts(
+        std::mem::take(&mut coord.pseudocosts),
+        col_map,
+    ) {
+        Some(mapped) => mapped,
+        None => pseudocost::PendingPseudocostUpdates::new(),
+    };
     *ctx_arc = new_ctx;
 
     coord.global_fixings = reduced_costs::GlobalFixingTable::new();
@@ -1034,6 +1033,8 @@ pub(crate) fn run_restarted_root(
             // The formulation changed, so the tree still adopts the (empty) restarted root.
             return Ok(match close_under_cutoff(coord, mip_policy) {
                 RootRestartOutcome::Closed => {
+                    barrier_runner.rebuild_slots(ctx_arc, mip_policy, epoch_gen)?;
+                    barrier_runner.sync_symmetry(ctx_arc.symmetry.as_ref());
                     RootRestartOutcome::Restarted(Box::new(RestartedRoot {
                         root_basis: None,
                         root_reduced_costs: None,
@@ -1061,18 +1062,19 @@ pub(crate) fn run_restarted_root(
                 })),
             )
         }
-        root::RootStageOutcome::Unbounded { .. } => {
-            reset_bare_root(coord, None, mip_policy);
+        root::RootStageOutcome::Unbounded { ray, incumbent } => {
+            coord.frontier = store::FrontierQueue::new(mip_policy.branch.node_selection);
+            coord.paused_tasks.clear();
+            coord.candidate_ray = ray.or_else(|| coord.candidate_ray.take());
+            coord.best_dual_bound = None;
             barrier_runner.rebuild_slots(ctx_arc, mip_policy, epoch_gen)?;
             barrier_runner.sync_symmetry(ctx_arc.symmetry.as_ref());
             (
-                Vec::new(),
+                incumbent.into_iter().collect(),
                 None,
-                RootRestartOutcome::Restarted(Box::new(RestartedRoot {
-                    root_basis: None,
-                    root_reduced_costs: None,
-                    symmetry_status: sym_status,
-                })),
+                RootRestartOutcome::Unbounded {
+                    ray: coord.candidate_ray.clone(),
+                },
             )
         }
         root::RootStageOutcome::Stopped {
@@ -1104,17 +1106,12 @@ pub(crate) fn run_restarted_root(
         }
         root::RootStageOutcome::ReadyForTree(ready) => {
             let ready = *ready;
-            let mut frontier = ready.frontier;
-            let mut restarted_frontier =
-                store::FrontierQueue::new(mip_policy.branch.node_selection);
-            while let Some(node) = frontier.pop_next() {
-                let mut fresh =
-                    store::StoredNode::root(coord.node_allocator.next_id(), coord.generation);
-                fresh.bound = node.bound;
-                fresh.payload = node.payload;
-                restarted_frontier.push(fresh);
-            }
-            coord.frontier = restarted_frontier;
+            coord.frontier = remap_restarted_frontier(
+                ready.frontier,
+                &mut coord.node_allocator,
+                coord.generation,
+                mip_policy.branch.node_selection,
+            );
             barrier_runner.reseed_from_root(
                 ctx_arc,
                 barrier::RootSeed {
@@ -1178,6 +1175,49 @@ pub(crate) fn run_restarted_root(
     coord.incumbent_rev = coord.incumbent_rev.saturating_add(1);
 
     Ok(next)
+}
+
+/// Remaps every node in a restarted root's frontier into `node_allocator`'s epoch while
+/// preserving non-root `depth`, `parent`, `lineage` ancestry sharing, and `last_branch_col`.
+fn remap_restarted_frontier(
+    mut frontier: store::FrontierQueue,
+    node_allocator: &mut store::NodeAllocator,
+    generation: u64,
+    selection: policy::NodeSelectionPolicy,
+) -> store::FrontierQueue {
+    let mut restarted_frontier = store::FrontierQueue::new(selection);
+    let mut id_map: BTreeMap<space::node::NodeId, space::node::NodeId> = BTreeMap::new();
+    let mut remap_id = |old: space::node::NodeId| -> space::node::NodeId {
+        *id_map
+            .entry(old)
+            .or_insert_with(|| node_allocator.next_id())
+    };
+    while let Some(node) = frontier.pop_next() {
+        let mut tree = node.tree;
+        let fresh_id = remap_id(node.id);
+        let mut rebuilt_lineage = space::node::Lineage::default();
+        for old_lin_id in tree.lineage.ids() {
+            let mapped_id = remap_id(old_lin_id);
+            rebuilt_lineage = if rebuilt_lineage.is_empty() {
+                space::node::Lineage::root(mapped_id)
+            } else {
+                rebuilt_lineage.child(mapped_id)
+            };
+        }
+        if rebuilt_lineage.is_empty() {
+            rebuilt_lineage = space::node::Lineage::root(fresh_id);
+        }
+        tree.generation = generation;
+        tree.parent = tree.parent.map(&mut remap_id);
+        tree.lineage = rebuilt_lineage;
+        let mut fresh = store::StoredNode::new(fresh_id, tree, node.bound, node.payload.deltas);
+        fresh.payload.basis = node.payload.basis;
+        fresh.payload.branch_lp_value = node.payload.branch_lp_value;
+        fresh.payload.completion_basis = node.payload.completion_basis;
+        restarted_frontier.push(fresh);
+    }
+
+    restarted_frontier
 }
 
 /// Settles a fixed formulation proven infeasible: the fixings only exclude solutions no better
@@ -1313,349 +1353,6 @@ pub(crate) fn build_level_ctx(
     Ok(state::LevelContext::new(bundle, active_slot, None))
 }
 
-/// Constructs an unsettled early stop [`coordinator::SingleLevelResult`] without running Node 0.
-pub(crate) fn finalize_early_result(
-    active_level: problem::objective::LevelId,
-    status: search::SolveStatus,
-    input: coordinator::SingleLevelInput,
-    heur_delta: heur::scheduler::SchedulerDelta,
-    global_metrics: metrics::Metrics,
-    global_clock: &clock::GlobalClock,
-    is_vipr: bool,
-) -> coordinator::SingleLevelResult {
-    coordinator::SingleLevelResult {
-        outcome: search::LevelOutcome {
-            level: active_level,
-            status,
-            best_dual_bound: None,
-            best_incumbent: None,
-            hold_state: search::HoldState::None,
-            nodes_explored: 0,
-            work_spent_sub_ticks: global_clock.level_sub_ticks(),
-            incumbent_trail: search::IncumbentTrail::default(),
-        },
-        incumbent: None,
-        ray: None,
-        optimality: None,
-        final_basis: input.clone_state.carried_basis,
-        surviving_cuts: input.clone_state.carried_cuts,
-        surviving_clauses: input.clone_state.carried_clauses,
-        surviving_fixings: input.clone_state.carried_fixings,
-        surviving_pseudocosts: input.clone_state.carried_pseudocosts,
-        heur_delta,
-        metrics: global_metrics,
-        cumulative_sub_ticks: global_clock.cumulative_sub_ticks(),
-        cumulative_stats: global_clock.cumulative_stats(),
-        vipr_status: if is_vipr {
-            crate::search::ViprStatus::NotProven
-        } else {
-            crate::search::ViprStatus::NotRequested
-        },
-        #[cfg(feature = "vipr")]
-        vipr_proof: None,
-        root_postsolve: None,
-        root_reduced_costs: None,
-        cached_reduced: None,
-    }
-}
-
-/// Controls whether reduced-space search tables (`CutPool`, `ConflictStore`, `PseudocostTable`,
-/// `GlobalFixing`, and `BasisState`) are retained or discarded upon finalizing a single-level solve.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TableRetention {
-    /// Retain tables in the active working/reduced coordinate space across quantum slices.
-    PreserveWorkingSpace,
-    /// Retain tables only when `postsolve.is_identity()` (cross-level transition into original space).
-    OnlyWhenIdentity,
-}
-
-/// Bundles post-loop finalization inputs building [`coordinator::SingleLevelResult`].
-pub(crate) struct TreeFinalizeInput<'a> {
-    pub(crate) ctx: &'a Arc<state::LevelContext>,
-    #[cfg(feature = "vipr")]
-    pub(crate) prob: &'a problem::Problem,
-    pub(crate) active_level: problem::objective::LevelId,
-    pub(crate) mip_policy: &'a policy::MipPolicy,
-    pub(crate) root_basis: Option<basis::BasisState>,
-    pub(crate) root_postsolve: Option<Arc<postsolve::Postsolve>>,
-    pub(crate) root_reduced_costs: Option<reduced_costs::SafeReducedCostTable>,
-    pub(crate) proved_infeasible: bool,
-    pub(crate) stop_reason: Option<clock::StopReason>,
-    /// Safe dual bound of the root relaxation the tree searched, `None` if none was proven.
-    pub(crate) root_dual_bound: Option<number::Rational>,
-    /// Candidate linear recession ray detected at the root prior to tree search.
-    pub(crate) candidate_ray: Option<proof::Ray>,
-    #[cfg(not(feature = "vipr"))]
-    pub(crate) is_vipr: bool,
-    pub(crate) table_retention: TableRetention,
-    pub(crate) cancel: Option<&'a clock::CancelToken>,
-}
-
-/// Confirms an optimum the exhausted tree claims. Whenever any leaf closed without a confirmed
-/// dual bound (or no safe root/global dual bound was established), the tree's leaves may have
-/// closed on 2^53 steering stand-ins: only a recession ray verified at the incumbent proves
-/// `Unbounded`, and any `Bounded` or `Undecided` recession result stops the solve cleanly with
-/// no dual bound (never claiming `Optimal`).
-fn settle_exhausted_tree(
-    input: &TreeFinalizeInput<'_>,
-    status: search::SolveStatus,
-    incumbent: Option<&search::IncumbentRecord>,
-    coord: &mut commit::CoordinatorState,
-    global_clock: &mut clock::GlobalClock,
-) -> (search::SolveStatus, Option<proof::Ray>) {
-    if status != search::SolveStatus::Optimal
-        || (!coord.has_unproved_leaf_closure()
-            && (input.root_dual_bound.is_some() || coord.best_dual_bound.is_some()))
-    {
-        return (status, None);
-    }
-    let orig_prob = &input.ctx.problems.original_problem;
-    let base_pt = incumbent.map(|inc| inc.point.values.as_slice());
-    let held_ids = &coord.held_level_ids;
-    let held_levels = proof::HeldLevels::Only(held_ids);
-    let mut clk = clock::DetClock::new(
-        clock::WorkerId::MAIN,
-        input.mip_policy.execution.family_weights(),
-    );
-    let recession = search::recession::settle_at_with_held_levels(
-        orig_prob,
-        input.active_level,
-        base_pt,
-        held_levels,
-        input.mip_policy,
-        input.cancel,
-        &mut clk,
-    );
-    global_clock.merge_deltas([clk.take_delta()]);
-    match recession {
-        search::recession::Recession::Ray(ray) => {
-            let valid_at_orig = base_pt.is_some()
-                || !search::recession::has_unfixed_indicators_or_families(orig_prob);
-            if incumbent.is_some() && valid_at_orig {
-                coord.best_dual_bound = None;
-                (search::SolveStatus::Unbounded, Some(ray))
-            } else {
-                (
-                    commit::strict_anytime_stop_status(incumbent, clock::StopReason::Fault),
-                    None,
-                )
-            }
-        }
-        search::recession::Recession::Bounded => (
-            commit::strict_anytime_stop_status(incumbent, clock::StopReason::WorkLimit),
-            None,
-        ),
-        search::recession::Recession::Undecided { reason } => {
-            (commit::strict_anytime_stop_status(incumbent, reason), None)
-        }
-    }
-}
-
-/// Polishes final incumbent, builds optimality/VIPR witnesses, and constructs [`coordinator::SingleLevelResult`].
-pub(crate) fn finalize_tree_search(
-    input: TreeFinalizeInput<'_>,
-    mut coord: commit::CoordinatorState,
-    mut global_clock: clock::GlobalClock,
-    mut global_metrics: metrics::Metrics,
-    heur: (
-        heur::scheduler::HeurScheduler,
-        heur::scheduler::SchedulerDelta,
-    ),
-    #[cfg(feature = "vipr")] vipr_recorder: Option<&mut vipr_bridge::TreeViprState>,
-    observer: &mut dyn search::SearchObserver,
-) -> Result<coordinator::SingleLevelResult, search::SearchError> {
-    let (mut heur_scheduler, mut heur_delta) = heur;
-    let polished_inc = commit::maybe_run_polish(commit::PolishCallContext {
-        ctx: input.ctx,
-        mip_policy: input.mip_policy,
-        current_incumbent: coord.incumbent.take(),
-        held_limits: &coord.held_limits,
-        best_dual: coord.best_dual_bound.as_ref(),
-        global_metrics: &mut global_metrics,
-        solutions_found: coord.solutions_found,
-        global_clock: &mut global_clock,
-        heur_scheduler: &mut heur_scheduler,
-        heur_delta: &mut heur_delta,
-        cancel: input.cancel,
-        observer,
-    });
-
-    let final_status = if input.proved_infeasible {
-        search::SolveStatus::Infeasible
-    } else if let Some(reason) = input.stop_reason {
-        commit::strict_anytime_stop_status(polished_inc.as_ref(), reason)
-    } else if polished_inc.is_some() {
-        search::SolveStatus::Optimal
-    } else {
-        search::SolveStatus::Infeasible
-    };
-    let (mut final_status, mut ray) = settle_exhausted_tree(
-        &input,
-        final_status,
-        polished_inc.as_ref(),
-        &mut coord,
-        &mut global_clock,
-    );
-    if matches!(
-        final_status,
-        search::SolveStatus::UnsettledStopped {
-            reason
-        } if reason != clock::StopReason::Cancelled
-    ) && let Some(ref cand_ray) = input.candidate_ray
-    {
-        let mut ray_clk = clock::DetClock::new(
-            clock::WorkerId::MAIN,
-            input.mip_policy.execution.family_weights(),
-        );
-        if let Ok(orig_ray) = search::pure_lp::original_ray_at_with_held_levels(
-            Some(cand_ray.clone()),
-            &input.ctx.problems.original_problem,
-            input.active_level,
-            proof::HeldLevels::Only(&coord.held_level_ids),
-            None,
-            (input.mip_policy, input.cancel),
-            &mut ray_clk,
-        ) {
-            final_status = search::SolveStatus::InfeasibleOrUnbounded;
-            ray = Some(orig_ray);
-        }
-        global_clock.merge_deltas([ray_clk.take_delta()]);
-    } else if matches!(
-        final_status,
-        search::SolveStatus::FeasibleStopped {
-            reason
-        } if reason != clock::StopReason::Cancelled
-    ) && let Some(ref inc) = polished_inc
-        && let Some(ref cand_ray) = input.candidate_ray
-    {
-        let mut ray_clk = clock::DetClock::new(
-            clock::WorkerId::MAIN,
-            input.mip_policy.execution.family_weights(),
-        );
-        if let Ok(orig_ray) = search::pure_lp::original_ray_at_with_held_levels(
-            Some(cand_ray.clone()),
-            &input.ctx.problems.original_problem,
-            input.active_level,
-            proof::HeldLevels::Only(&coord.held_level_ids),
-            Some(inc.point.values.as_slice()),
-            (input.mip_policy, input.cancel),
-            &mut ray_clk,
-        ) {
-            coord.best_dual_bound = None;
-            final_status = search::SolveStatus::Unbounded;
-            ray = Some(orig_ray);
-        }
-        global_clock.merge_deltas([ray_clk.take_delta()]);
-    }
-
-    if matches!(
-        final_status,
-        search::SolveStatus::Optimal | search::SolveStatus::Infeasible
-    ) {
-        global_metrics
-            .record_tree_progress(coord.close_tree_by_proof(global_clock.cumulative_sub_ticks()));
-    }
-
-    let opt_witness = if final_status == search::SolveStatus::Optimal
-        && let Some(ref inc) = polished_inc
-    {
-        commit::build_opt_witness(
-            &input.ctx.problems.original_problem,
-            inc,
-            input.active_level,
-        )
-    } else {
-        None
-    };
-
-    #[cfg(feature = "vipr")]
-    let (vipr_proof, vipr_status) = vipr_bridge::finalize_tree_vipr_state(
-        vipr_recorder,
-        input.prob,
-        input.active_level,
-        input.mip_policy,
-        final_status,
-        polished_inc.as_ref(),
-        &mut global_clock,
-    )?;
-    #[cfg(not(feature = "vipr"))]
-    let vipr_status = if input.is_vipr {
-        crate::search::ViprStatus::NotProven
-    } else {
-        crate::search::ViprStatus::NotRequested
-    };
-
-    let best_inc_val = polished_inc.as_ref().map(|i| i.point.objective.clone());
-    let final_dual = if final_status == search::SolveStatus::Optimal {
-        best_inc_val.clone().or(coord.best_dual_bound)
-    } else {
-        coord.best_dual_bound
-    };
-
-    let keep_reduced = match input.table_retention {
-        TableRetention::PreserveWorkingSpace => true,
-        TableRetention::OnlyWhenIdentity => input.ctx.problems.postsolve.is_identity(),
-    };
-    let cached_reduced = Some(coordinator::CachedReducedState {
-        ctx: Arc::clone(input.ctx),
-        pseudocost_table: keep_reduced.then_some(coord.pseudocost_table),
-        orig_fixings: if keep_reduced {
-            coord.orig_fixings
-        } else {
-            Vec::new()
-        },
-    });
-    let (final_basis, surviving_cuts, surviving_clauses, surviving_fixings, surviving_pseudocosts) =
-        if keep_reduced {
-            (
-                input.root_basis,
-                Arc::unwrap_or_clone(coord.cut_pool),
-                Arc::unwrap_or_clone(coord.conflict_store),
-                coord.global_fixings.active_slice(input.active_level, None),
-                Some(coord.pseudocosts),
-            )
-        } else {
-            (
-                None,
-                pool::CutPool::with_capacity(0),
-                milp_model::kernel::conflict::ConflictStore::with_limits(1, 1),
-                Vec::new(),
-                None,
-            )
-        };
-
-    Ok(coordinator::SingleLevelResult {
-        outcome: search::LevelOutcome {
-            level: input.active_level,
-            status: final_status,
-            best_dual_bound: final_dual,
-            best_incumbent: best_inc_val,
-            hold_state: search::HoldState::None,
-            nodes_explored: global_metrics.nodes_processed().max(1),
-            work_spent_sub_ticks: global_clock.level_sub_ticks(),
-            incumbent_trail: search::IncumbentTrail::default(),
-        },
-        incumbent: polished_inc,
-        ray,
-        optimality: opt_witness,
-        final_basis,
-        surviving_cuts,
-        surviving_clauses,
-        surviving_fixings,
-        surviving_pseudocosts,
-        heur_delta,
-        metrics: global_metrics,
-        cumulative_sub_ticks: global_clock.cumulative_sub_ticks(),
-        cumulative_stats: global_clock.cumulative_stats(),
-        vipr_status,
-        #[cfg(feature = "vipr")]
-        vipr_proof,
-        root_postsolve: input.root_postsolve,
-        root_reduced_costs: input.root_reduced_costs,
-        cached_reduced,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -1668,6 +1365,7 @@ mod tests {
     use milp_model::kernel::{metrics, structure};
     use milp_model::lp_bridge::direct;
     use milp_model::policy;
+    use milp_presolve::presolve::{postsolve, record as presolve_record};
 
     use crate::branch::{self, reduced_costs, state, store};
     use crate::search::{self, barrier, commit, root};
@@ -3284,5 +2982,372 @@ mod tests {
             ctx.symmetry.is_none(),
             "PreRestartSymmetry::Absent under FirstBranch keeps symmetry deferred until FirstBranch"
         );
+    }
+
+    #[test]
+    fn remap_restarted_frontier_preserves_depth_parent_and_lineage() {
+        use milp_core::problem;
+
+        let mip = policy::MipPolicy::default();
+        let mut src = store::FrontierQueue::new(mip.branch.node_selection);
+        let root_id = space::node::NodeId::new(0, 1);
+        let c1_id = space::node::NodeId::new(0, 2);
+        let c2_id = space::node::NodeId::new(0, 3);
+        let root_lin = space::node::Lineage::root(root_id);
+        let c1_lin = root_lin.child(c1_id);
+        let c2_lin = root_lin.child(c2_id);
+        let col0 = problem::column::Id::new(0);
+        let col1 = problem::column::Id::new(1);
+
+        src.push(store::StoredNode::new(
+            c1_id,
+            store::NodeTreeMeta {
+                depth: 1,
+                generation: 0,
+                lineage: c1_lin,
+                parent: Some(root_id),
+                last_branch_col: Some(col0),
+            },
+            store::NodeBoundMeta {
+                lower: Some(number::Rational::from(2_i64)),
+                estimate: number::Rational::from(2_i64),
+                parent_lp_obj: None,
+            },
+            Vec::new(),
+        ));
+        src.push(store::StoredNode::new(
+            c2_id,
+            store::NodeTreeMeta {
+                depth: 1,
+                generation: 0,
+                lineage: c2_lin,
+                parent: Some(root_id),
+                last_branch_col: Some(col1),
+            },
+            store::NodeBoundMeta {
+                lower: Some(number::Rational::from(3_i64)),
+                estimate: number::Rational::from(3_i64),
+                parent_lp_obj: None,
+            },
+            Vec::new(),
+        ));
+
+        let mut alloc = store::NodeAllocator::new(7, 1);
+        let mut remapped =
+            super::remap_restarted_frontier(src, &mut alloc, 7, mip.branch.node_selection);
+        let n1 = remapped.pop_next().expect("n1");
+        let n2 = remapped.pop_next().expect("n2");
+        assert!(remapped.pop_next().is_none());
+
+        assert_eq!(n1.tree.depth, 1);
+        assert_eq!(n2.tree.depth, 1);
+        assert_eq!(n1.tree.generation, 7);
+        assert_eq!(n2.tree.generation, 7);
+        assert_eq!(n1.id.epoch(), 7);
+        assert_eq!(n2.id.epoch(), 7);
+        assert!(n1.tree.parent.is_some());
+        assert_eq!(n1.tree.parent, n2.tree.parent);
+        let shared_parent = n1.tree.parent.expect("parent");
+        assert_eq!(shared_parent.epoch(), 7);
+        assert!(n1.tree.lineage.holds(shared_parent));
+        assert!(n1.tree.lineage.holds(n1.id));
+        assert!(n2.tree.lineage.holds(shared_parent));
+        assert!(n2.tree.lineage.holds(n2.id));
+        assert_eq!(n1.tree.last_branch_col, Some(col0));
+        assert_eq!(n2.tree.last_branch_col, Some(col1));
+    }
+
+    #[test]
+    fn run_restarted_root_propagates_unbounded_with_ray() {
+        let mut b = problem::builder::Builder::new();
+        let x = b
+            .add_column(
+                problem::column::Column::sided(
+                    problem::column::Side::Finite(0),
+                    problem::column::Side::Free,
+                    problem::column::Integrality::Continuous,
+                )
+                .expect("col"),
+            )
+            .expect("x");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            vec![(x, -1)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+        let prob = Arc::new(b.build().expect("prob"));
+        let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
+        let mut ctx = Arc::new(state::LevelContext::new(bundle, 0, None));
+        let mip = policy::MipPolicy::default();
+        let mut frontier = store::FrontierQueue::new(mip.branch.node_selection);
+        frontier.push(store::StoredNode::root(space::node::NodeId::new(0, 1), 0));
+        let mut coord = commit::CoordinatorState::new(commit::CoordinatorInit {
+            mip_policy: mip,
+            frontier,
+            cut_pool: pool::CutPool::with_capacity(8),
+            fixings: reduced_costs::GlobalFixingTable::new(),
+            incumbent: None,
+            incumbent_kernel_pool: Vec::new(),
+            best_dual_bound: None,
+            held_limits: Vec::new(),
+            root_primals: None,
+        });
+        let lowered =
+            Arc::new(direct::lower_kernel_model(&ctx.problems.kernel_model).expect("lowered"));
+        let mut runner = barrier::BarrierRunner::new_with_lowered(
+            exec::Execution::Dedicated(exec::WorkerCount::new(1).expect("workers")),
+            exec::SolveId::new(1),
+            &ctx,
+            lowered,
+            None,
+            &mip,
+            0,
+        )
+        .expect("runner");
+        let mut gclk = clock::GlobalClock::new(mip.execution.family_weights());
+        let mut gmet = metrics::Metrics::new();
+        let mut hsched = heur::scheduler::HeurScheduler::default();
+        let mut hdelta = heur::scheduler::SchedulerDelta::new();
+        let mut obs = search::NullObserver;
+
+        let out = super::run_restarted_root(
+            &mut coord,
+            &mut ctx,
+            &mut runner,
+            &mip,
+            None,
+            super::RootRestartHooks {
+                global_clock: &mut gclk,
+                global_metrics: &mut gmet,
+                heur_scheduler: &mut hsched,
+                heur_delta: &mut hdelta,
+                observer: &mut obs,
+            },
+            super::RestartRootResume::Fresh {
+                cut_schedule: root::RootCutSchedule::RunInStage3,
+                symmetry_status: super::SymmetryDetectionStatus::Checked,
+                pre_restart_symmetry: super::PreRestartSymmetry::Absent,
+            },
+        )
+        .expect("unbounded restarted root");
+        assert!(matches!(
+            out,
+            super::RootRestartOutcome::Unbounded { ray: Some(_) }
+        ));
+        assert!(coord.best_dual_bound.is_none());
+        assert!(coord.frontier.is_empty());
+    }
+
+    #[test]
+    fn run_restarted_root_infeasible_with_incumbent_rebuilds_worker_slots() {
+        // Original problem has x >= 1, y >= 1; fixed incumbent sets x=1, y=1.
+        // Calling run_restarted_root on an infeasible ctx (x >= 2, x <= 1) with an incumbent
+        // must rebuild worker slots onto the restarted formulation before returning Restarted.
+        let mut b = problem::builder::Builder::new();
+        let x = b.add_binary().expect("x");
+        let y = b.add_binary().expect("y");
+        b.add_linear_domain(
+            vec![(x, 1), (y, 1)],
+            domain::Range::AtMost(0),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .expect("c0");
+        b.add_linear_domain(
+            vec![(x, 1), (y, 1)],
+            domain::Range::AtLeast(2),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(1)),
+        )
+        .expect("c1");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            vec![(x, 1), (y, 1)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+        let infeas_prob = Arc::new(b.build().expect("infeas prob"));
+        let mut b2 = problem::builder::Builder::new();
+        let x2 = b2.add_binary().expect("x2");
+        let y2 = b2.add_binary().expect("y2");
+        let z2 = b2.add_binary().expect("z2");
+        b2.add_level(
+            problem::objective::Sense::Minimize,
+            vec![(x2, 1), (y2, 1), (z2, 1)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj2");
+        let old_prob = Arc::new(b2.build().expect("old prob"));
+
+        let old_ctx = Arc::new(state::LevelContext::new(
+            state::ProblemBundle::unreduced(Arc::clone(&old_prob)).expect("old bundle"),
+            0,
+            None,
+        ));
+        let mut new_ctx = Arc::new(state::LevelContext::new(
+            state::ProblemBundle::unreduced(Arc::clone(&infeas_prob)).expect("new bundle"),
+            0,
+            None,
+        ));
+        let mip = policy::MipPolicy::default();
+        let mut frontier = store::FrontierQueue::new(mip.branch.node_selection);
+        frontier.push(store::StoredNode::root(space::node::NodeId::new(0, 1), 0));
+        let mut coord = commit::CoordinatorState::new(commit::CoordinatorInit {
+            mip_policy: mip,
+            frontier,
+            cut_pool: pool::CutPool::with_capacity(8),
+            fixings: reduced_costs::GlobalFixingTable::new(),
+            incumbent: Some(search::IncumbentRecord::for_test(
+                heur::PrimalCandidate {
+                    values: vec![number::Rational::from(1_i64), number::Rational::from(1_i64)],
+                    objective: number::Rational::from(2_i64),
+                    source: heur::CandidateSource::Rounding,
+                    rule: None,
+                },
+                vec![number::Rational::from(2_i64)],
+            )),
+            incumbent_kernel_pool: Vec::new(),
+            best_dual_bound: Some(number::Rational::zero()),
+            held_limits: Vec::new(),
+            root_primals: None,
+        });
+        coord.generation = 2;
+        let lowered_old =
+            Arc::new(direct::lower_kernel_model(&old_ctx.problems.kernel_model).expect("lowered"));
+        let mut runner = barrier::BarrierRunner::new_with_lowered(
+            exec::Execution::Dedicated(exec::WorkerCount::new(1).expect("workers")),
+            exec::SolveId::new(1),
+            &old_ctx,
+            lowered_old,
+            None,
+            &mip,
+            0,
+        )
+        .expect("runner");
+        let mut gclk = clock::GlobalClock::new(mip.execution.family_weights());
+        let mut gmet = metrics::Metrics::new();
+        let mut hsched = heur::scheduler::HeurScheduler::default();
+        let mut hdelta = heur::scheduler::SchedulerDelta::new();
+        let mut obs = search::NullObserver;
+
+        let out = super::run_restarted_root(
+            &mut coord,
+            &mut new_ctx,
+            &mut runner,
+            &mip,
+            None,
+            super::RootRestartHooks {
+                global_clock: &mut gclk,
+                global_metrics: &mut gmet,
+                heur_scheduler: &mut hsched,
+                heur_delta: &mut hdelta,
+                observer: &mut obs,
+            },
+            super::RestartRootResume::Fresh {
+                cut_schedule: root::RootCutSchedule::RunInStage3,
+                symmetry_status: super::SymmetryDetectionStatus::Checked,
+                pre_restart_symmetry: super::PreRestartSymmetry::Absent,
+            },
+        )
+        .expect("infeasible with incumbent restarted root");
+        assert!(matches!(out, super::RootRestartOutcome::Restarted(_)));
+        assert_eq!(coord.best_dual_bound, Some(number::Rational::from(2_i64)));
+        assert!(coord.frontier.is_empty());
+        // Verify worker slot was rebuilt to the 2-column restarted problem, not the stale 3-col one.
+        let slot_cols = runner.worker_slot_num_cols(0);
+        assert_eq!(slot_cols, Some(2));
+    }
+
+    #[test]
+    fn finalize_tree_search_without_identity_preserves_pool_capacities() {
+        let mut b = problem::builder::Builder::new();
+        let _x = b.add_binary().expect("x");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            Vec::<(problem::column::Id, i64)>::new(),
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+        let prob = Arc::new(b.build().expect("prob"));
+        let mut mip = policy::MipPolicy::default();
+        mip.kernel.max_clauses =
+            policy::PositiveCount::new(96, "max_clauses").expect("max_clauses");
+        mip.kernel.max_clause_width =
+            policy::PositiveCount::new(12, "max_clause_width").expect("max_width");
+        mip.cuts.pool_capacity = policy::PositiveCount::new(48, "pool_capacity").expect("pool_cap");
+
+        let ps = postsolve::Postsolve::from_map(
+            postsolve::PostsolveMap {
+                orig_cols: 1,
+                reduced_cols: 0,
+                col_fates: vec![postsolve::Fate::Fixed {
+                    value: 0,
+                    fixing: presolve_record::Fixing::FixedInitially,
+                }],
+                row_fates: Vec::new(),
+                reduced_to_orig: Vec::new(),
+                substitutions: Vec::new(),
+                transforms: Vec::new(),
+                obj_offsets: vec![0],
+                runs: Vec::new(),
+            },
+            Vec::new(),
+        );
+        let st = structure::Structure::default();
+        let ctx = Arc::new(
+            super::build_level_ctx(Arc::clone(&prob), Arc::clone(&prob), ps, st, 0).expect("ctx"),
+        );
+        let mut coord = commit::CoordinatorState::new(commit::CoordinatorInit {
+            mip_policy: mip,
+            frontier: store::FrontierQueue::new(mip.branch.node_selection),
+            cut_pool: pool::CutPool::with_capacity(48),
+            fixings: reduced_costs::GlobalFixingTable::new(),
+            incumbent: None,
+            incumbent_kernel_pool: Vec::new(),
+            best_dual_bound: None,
+            held_limits: Vec::new(),
+            root_primals: None,
+        });
+        coord.conflict_store = Arc::new(milp_model::kernel::conflict::ConflictStore::from_policy(
+            &mip.kernel,
+        ));
+        let res = super::finalize_tree_search(
+            super::TreeFinalizeInput {
+                ctx: &ctx,
+                #[cfg(feature = "vipr")]
+                prob: &prob,
+                active_level: problem::objective::LevelId::new(0),
+                mip_policy: &mip,
+                root: super::TreeRootState {
+                    basis: None,
+                    postsolve: None,
+                    reduced_costs: None,
+                    dual_bound: None,
+                },
+                exit: Some(super::TreeExit::Infeasible),
+                candidate_ray: None,
+                #[cfg(not(feature = "vipr"))]
+                is_vipr: false,
+                table_retention: super::TableRetention::OnlyWhenIdentity,
+                cancel: None,
+            },
+            coord,
+            clock::GlobalClock::new(mip.execution.family_weights()),
+            metrics::Metrics::new(),
+            (
+                heur::scheduler::HeurScheduler::default(),
+                heur::scheduler::SchedulerDelta::new(),
+            ),
+            #[cfg(feature = "vipr")]
+            None,
+            &mut search::NullObserver,
+        )
+        .expect("finalize");
+        assert_eq!(res.surviving_cuts.capacity(), 48);
+        assert_eq!(res.surviving_clauses.max_clauses(), 96);
+        assert_eq!(res.surviving_clauses.max_width(), 12);
     }
 }

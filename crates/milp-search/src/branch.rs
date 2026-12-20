@@ -41,8 +41,6 @@ mod integral_tests;
 #[cfg(test)]
 mod tree_cuts_tests;
 
-use std::collections::BTreeMap;
-
 use thiserror::Error;
 
 use milp_core::clock;
@@ -342,7 +340,7 @@ impl PseudocostEntry {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PseudocostTable {
     seed: u64,
-    entries: BTreeMap<column::Id, PseudocostEntry>,
+    entries: Vec<Option<PseudocostEntry>>,
     global_down_sum_ppm: u128,
     global_up_sum_ppm: u128,
     global_down_obs: u64,
@@ -351,13 +349,29 @@ pub struct PseudocostTable {
     sb_cooldown_remaining_nodes: u32,
 }
 
+fn ensure_pseudocost_slot(
+    entries: &mut Vec<Option<PseudocostEntry>>,
+    col: column::Id,
+) -> Option<&mut PseudocostEntry> {
+    let idx = col.slot();
+    if idx >= entries.len() {
+        entries.resize(idx.checked_add(1)?, None);
+    }
+
+    Some(
+        entries
+            .get_mut(idx)?
+            .get_or_insert_with(PseudocostEntry::default),
+    )
+}
+
 impl PseudocostTable {
     /// Creates an empty pseudocost table anchored to deterministic seed `seed`.
     #[must_use]
     pub fn new(seed: u64) -> Self {
         Self {
             seed,
-            entries: BTreeMap::new(),
+            entries: Vec::new(),
             global_down_sum_ppm: 0,
             global_up_sum_ppm: 0,
             global_down_obs: 0,
@@ -377,11 +391,27 @@ impl PseudocostTable {
     /// are discarded, and the global directional priors are kept.
     #[must_use]
     pub(crate) fn remapped(&self, mut remap: impl FnMut(column::Id) -> Option<column::Id>) -> Self {
-        let entries = self
-            .entries
-            .iter()
-            .filter_map(|(&col, entry)| Some((remap(col)?, *entry)))
-            .collect();
+        let mut entries = Vec::new();
+        for (slot, entry_opt) in self.entries.iter().enumerate() {
+            let Some(entry) = entry_opt else {
+                continue;
+            };
+            let Ok(raw_col) = u32::try_from(slot) else {
+                continue;
+            };
+            let Some(new_col) = remap(column::Id::new(raw_col)) else {
+                continue;
+            };
+            let new_idx = new_col.slot();
+            if new_idx >= entries.len()
+                && let Some(new_len) = new_idx.checked_add(1)
+            {
+                entries.resize(new_len, None);
+            }
+            if let Some(dst) = entries.get_mut(new_idx) {
+                *dst = Some(*entry);
+            }
+        }
         Self {
             seed: self.seed,
             entries,
@@ -397,7 +427,7 @@ impl PseudocostTable {
     /// Looks up pseudocost entry for `col`, if observed.
     #[must_use]
     pub fn entry(&self, col: column::Id) -> Option<&PseudocostEntry> {
-        self.entries.get(&col)
+        self.entries.get(col.slot()).and_then(Option::as_ref)
     }
 
     /// Global arithmetic mean downward unit bound gain across all observed columns (PPM),
@@ -435,7 +465,9 @@ impl PseudocostTable {
         probe_work_sub_ticks: u64,
         scoring: policy::BranchScoringPolicy,
     ) {
-        let entry = self.entries.entry(col).or_default();
+        let Some(entry) = ensure_pseudocost_slot(&mut self.entries, col) else {
+            return;
+        };
         let (old_sum, old_obs) = match dir {
             BranchDirection::Down => (entry.down_sum_ppm, entry.down_obs),
             BranchDirection::Up => (entry.up_sum_ppm, entry.up_obs),
@@ -513,8 +545,14 @@ impl PseudocostTable {
 
     /// Merges a peer worker's pseudocost table cleanly without hash nondeterminism.
     pub fn merge_peer(&mut self, peer: &Self) {
-        for (&col, &peer_entry) in &peer.entries {
-            let entry = self.entries.entry(col).or_default();
+        if peer.entries.len() > self.entries.len() {
+            self.entries.resize(peer.entries.len(), None);
+        }
+        for (dst_opt, src_opt) in self.entries.iter_mut().zip(peer.entries.iter()) {
+            let Some(&peer_entry) = src_opt.as_ref() else {
+                continue;
+            };
+            let entry = dst_opt.get_or_insert_with(PseudocostEntry::default);
             let old_d_sum = entry.down_sum_ppm;
             let old_d_obs = entry.down_obs;
             let old_u_sum = entry.up_sum_ppm;

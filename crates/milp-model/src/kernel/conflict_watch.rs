@@ -218,10 +218,6 @@ impl WatchArena {
         Some(())
     }
 
-    pub(super) fn retain_valid(&mut self, scope: EvalScope<'_>) {
-        self.retain_where(|v| is_clause_valid(v, scope));
-    }
-
     pub(super) fn prune_closed_node(&mut self, node_id: space_node::NodeId) {
         if self.local_clauses == 0 {
             return;
@@ -240,7 +236,19 @@ impl WatchArena {
         self.retain_where(|v| is_clause_valid_for_any_lineage(v, level, lineages));
     }
 
-    fn retain_where(&mut self, mut keep_fn: impl FnMut(validity::Validity) -> bool) {
+    pub(super) fn clear(&mut self) {
+        self.lits.clear();
+        self.headers.clear();
+        self.dedup.clear();
+        self.watches.clear();
+        self.pending_sync.clear();
+        self.live_clauses = 0;
+        self.local_clauses = 0;
+        self.tombstones = 0;
+        self.dead_lits = 0;
+    }
+
+    pub(super) fn retain_where(&mut self, mut keep_fn: impl FnMut(validity::Validity) -> bool) {
         let len = self.headers.len();
         for slot in 0..len {
             let keep = self
@@ -754,14 +762,7 @@ pub(super) fn promote_validity(
 }
 
 pub(super) fn is_clause_valid(v: validity::Validity, scope: EvalScope<'_>) -> bool {
-    if !v.reach().holds_at(scope.level) {
-        return false;
-    }
-
-    match v.region() {
-        validity::Region::Global => true,
-        validity::Region::Below(node) => scope.lineage.is_some_and(|lin| lin.holds(node)),
-    }
+    is_clause_valid_for_any_lineage(v, scope.level, scope.lineage.as_slice())
 }
 
 pub(super) fn is_clause_valid_for_any_lineage(
@@ -782,10 +783,7 @@ pub(super) fn is_clause_valid_for_any_lineage(
 fn hash_literals(lits: &[trail::Literal]) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325_u64;
     for lit in lits {
-        let side_tag = match lit.side {
-            domain::Side::Lower => 1_u64,
-            domain::Side::Upper => 2_u64,
-        };
+        let side_tag = 1_u64 + u64::from(matches!(lit.side, domain::Side::Upper));
         h ^= u64::from(lit.column.get());
         h = h.wrapping_mul(0x0100_0000_01b3);
         h ^= side_tag;

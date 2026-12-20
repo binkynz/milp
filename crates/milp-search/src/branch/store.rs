@@ -700,23 +700,6 @@ impl FrontierQueue {
         pruned
     }
 
-    /// Steals up to `count` highest-value / best-bound nodes deterministically for parallel balancing.
-    pub fn pop_best_bound_batch(&mut self, count: usize) -> Vec<StoredNode> {
-        let mut out = Vec::with_capacity(count);
-        for _ in 0..count {
-            let Some(id) = self.by_lower.first().map(|k| k.id) else {
-                break;
-            };
-            if let Some(node) = self.nodes.remove(&id) {
-                self.remove_index_entries(&node);
-                out.push(node);
-            }
-        }
-        self.update_memory_state();
-
-        out
-    }
-
     fn first_live_last_child(&self) -> Option<space_node::NodeId> {
         self.last_children
             .iter()
@@ -1483,14 +1466,7 @@ mod tests {
                 q.push(replacement);
                 assert_eq!(q.min_dual_bound(), live.values().min().cloned());
 
-                // Exact min_dual_bound invariant holds after batch steals and every pop.
-                let stolen = q.pop_best_bound_batch(2);
-                assert_eq!(stolen.len(), 2);
-                for s in stolen {
-                    let _ = live.remove(&s.id);
-                }
-                assert_eq!(q.min_dual_bound(), live.values().min().cloned());
-
+                // Exact min_dual_bound invariant holds after every pop.
                 while let Some(popped) = q.pop_next() {
                     let _ = live.remove(&popped.id);
                     assert_eq!(q.min_dual_bound(), live.values().min().cloned());

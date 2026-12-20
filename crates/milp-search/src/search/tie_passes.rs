@@ -1,8 +1,8 @@
-//! Optimal-face lexicographic tie-breaking passes with superincreasing chunking and verification.
+//! Optimal-face lexicographic tie-breaking passes with exact objective optimization and verification.
 
 use std::collections::BTreeMap;
 
-use milp_core::{check, clock, domain, exec, problem, space};
+use milp_core::{check, clock, domain, exec, problem, raw, scale, space};
 use milp_exact::number;
 use milp_heur::heur;
 use milp_model::kernel::metrics;
@@ -27,8 +27,10 @@ pub(crate) struct TiePassRequest<'a> {
 }
 
 /// Resolves all declared tie coordinates on the settled optimal face of `base_problem` after
-/// every lexicographic objective level has settled `Optimal`, using bounded superincreasing
-/// coordinate chunking (`superincreasing_chunk_shift`).
+/// every lexicographic objective level has settled `Optimal`.
+///
+/// Each tie coordinate linear form is optimized as a single exact objective rather than split
+/// into lexicographic sub-chunks, preserving the true tie-coordinate optimum.
 ///
 /// Returns `(best_incumbent, stop_reason_if_unsettled)`.
 pub(crate) fn resolve_optimal_face_ties(
@@ -52,8 +54,6 @@ pub(crate) fn resolve_optimal_face_ties(
 
     let mut working_face = req.current_incumbent.clone();
     let working_rank = compute_rank(req.base_problem, &working_face.point.values)?;
-    let max_chunk_shift = lex_pol.superincreasing_chunk_shift.get().min(30);
-    let max_chunk_coeff = 1_i128 << u32::from(max_chunk_shift);
 
     let mut face_holds = req.exact_holds.to_vec();
     if let Some((last_lvl, _)) = req.base_problem.objectives().levels().last()
@@ -74,76 +74,84 @@ pub(crate) fn resolve_optimal_face_ties(
         .levels()
         .last()
         .map_or_else(|| problem::objective::LevelId::new(0), |(id, _)| id);
-    if !held_prob_clone.tighten_holds_with_fixings(
+    let applied = held_prob_clone.tighten_holds_with_fixings(
         &face_holds,
         req.face_fixings,
         tie_lvl,
         lex_pol,
         &mut tie_clk,
-    )? {
+    )?;
+    let tie_delta = tie_clk.take_delta();
+    *req.cumulative_sub_ticks = req
+        .cumulative_sub_ticks
+        .saturating_add(tie_delta.sub_ticks());
+    req.cumulative_stats.merge(tie_delta.stats());
+    req.metrics_acc
+        .record_phase(metrics::Phase::RestartLexHandoff, tie_delta.sub_ticks());
+    if !applied {
         return Ok((working_face, None));
     }
     let mut face_problem = held_prob_clone.current_problem;
     let mut best_rank = working_rank;
 
-    for (_coord_slot, terms) in coord_map {
+    let num_coords = coord_map.len();
+    for (coord_idx, (_coord_slot, raw_terms)) in coord_map.into_iter().enumerate() {
         if clock::CancelToken::any_cancelled(req.cancel) {
             return Ok((working_face, Some(clock::StopReason::Cancelled)));
         }
         if search::execution_limit_reached(req.mip_policy, *req.cumulative_sub_ticks) {
             return Ok((working_face, Some(clock::StopReason::WorkLimit)));
         }
-        let chunks = partition_superincreasing_chunks(&terms, max_chunk_coeff);
-        for chunk in chunks {
-            if chunk.is_empty() {
-                continue;
-            }
-            let tie_single_problem = build_single_tie_problem(&face_problem, &chunk)?;
-            let mut single_clone = holds::LexWorkingClone::new(tie_single_problem, req.mip_policy);
-            single_clone.carried_incumbent = Some(working_face.clone());
+        let terms = combine_tie_terms(&raw_terms)?;
+        if terms.is_empty() {
+            continue;
+        }
+        let tie_single_problem = build_single_tie_problem(&face_problem, &terms)?;
+        let mut single_clone = holds::LexWorkingClone::new(tie_single_problem, req.mip_policy);
+        single_clone.carried_incumbent = Some(working_face.clone());
 
-            let single_input = coordinator::SingleLevelInput {
-                clone_state: single_clone,
-                active_level: problem::objective::LevelId::new(0),
-                held_limits: Vec::new(),
-                exact_held: Vec::new(),
-                warm_start_points: vec![working_face.point.values.clone()],
-                historical_sub_ticks: *req.cumulative_sub_ticks,
-                historical_stats: *req.cumulative_stats,
-            };
+        let single_input = coordinator::SingleLevelInput {
+            clone_state: single_clone,
+            active_level: problem::objective::LevelId::new(0),
+            held_limits: Vec::new(),
+            exact_held: Vec::new(),
+            warm_start_points: vec![working_face.point.values.clone()],
+            historical_sub_ticks: *req.cumulative_sub_ticks,
+            historical_stats: *req.cumulative_stats,
+        };
 
-            let res = coordinator::solve_single_level(
-                single_input,
-                req.mip_policy,
-                req.execution,
-                req.cancel,
-                // The chunk objective is a synthetic tie key, not a user objective level.
-                &mut search::NullObserver,
-            )?;
-            *req.cumulative_sub_ticks = res.cumulative_sub_ticks;
-            *req.cumulative_stats = res.cumulative_stats;
-            let delta = metrics::MetricsDelta {
-                phase_sub_ticks: *res.metrics.all_phase_sub_ticks(),
-                heur_lp_sub_ticks: res.metrics.heur_lp_sub_ticks(),
-                node_lp_sub_ticks: res.metrics.node_lp_sub_ticks(),
-                nodes_processed: res.metrics.nodes_processed(),
-                lp_solves: res.metrics.lp_solves(),
-                simplex_pivots: res.metrics.simplex_pivots(),
-                cuts_applied: res.metrics.cuts_applied(),
-                clauses_learned: res.metrics.clauses_learned(),
-                tightenings: res.metrics.tightenings(),
-                restarts: res.metrics.restarts(),
-            };
-            req.metrics_acc.merge_delta(&delta);
-            req.heur_acc.merge_delta(&res.heur_delta);
+        let res = coordinator::solve_single_level(
+            single_input,
+            req.mip_policy,
+            req.execution,
+            req.cancel,
+            // The coordinate objective is a synthetic tie key, not a user objective level.
+            &mut search::NullObserver,
+        )?;
+        *req.cumulative_sub_ticks = res.cumulative_sub_ticks;
+        *req.cumulative_stats = res.cumulative_stats;
+        let delta = metrics::MetricsDelta {
+            phase_sub_ticks: *res.metrics.all_phase_sub_ticks(),
+            heur_lp_sub_ticks: res.metrics.heur_lp_sub_ticks(),
+            node_lp_sub_ticks: res.metrics.node_lp_sub_ticks(),
+            nodes_processed: res.metrics.nodes_processed(),
+            lp_solves: res.metrics.lp_solves(),
+            simplex_pivots: res.metrics.simplex_pivots(),
+            cuts_applied: res.metrics.cuts_applied(),
+            clauses_learned: res.metrics.clauses_learned(),
+            tightenings: res.metrics.tightenings(),
+            restarts: res.metrics.restarts(),
+        };
+        req.metrics_acc.merge_delta(&delta);
+        req.heur_acc.merge_delta(&res.heur_delta);
 
-            if let Some(improved) = res.incumbent {
-                let rats = &improved.point.values;
-                if check::check_problem(req.base_problem, rats, check::CheckMode::Integral).is_ok()
-                    && holds_satisfied_exact(req.base_problem, rats, &face_holds)
-                    && let Ok(full_rank) = compute_rank(req.base_problem, rats)
-                    && full_rank < best_rank
-                {
+        if let Some(improved) = res.incumbent {
+            let rats = &improved.point.values;
+            if check::check_problem(req.base_problem, rats, check::CheckMode::Integral).is_ok()
+                && holds_satisfied_exact(req.base_problem, rats, &face_holds)
+            {
+                let full_rank = compute_rank(req.base_problem, rats)?;
+                if full_rank < best_rank {
                     best_rank = full_rank;
                     working_face = search::IncumbentRecord::new(
                         heur::PrimalCandidate {
@@ -153,9 +161,7 @@ pub(crate) fn resolve_optimal_face_ties(
                             rule: improved.point.rule,
                         },
                         improved.found_at_node,
-                        working_face
-                            .found_work_sub_ticks
-                            .saturating_add(improved.found_work_sub_ticks),
+                        improved.found_work_sub_ticks,
                         working_face.rank_objectives.clone(),
                         improved.found().origin,
                         improved.found().discovery,
@@ -164,64 +170,70 @@ pub(crate) fn resolve_optimal_face_ties(
                     .succeeding(Some(&working_face));
                 }
             }
+        }
 
-            match res.outcome.status {
-                search::SolveStatus::Optimal => {}
-                search::SolveStatus::FeasibleStopped { reason }
-                | search::SolveStatus::UnsettledStopped { reason } => {
-                    return Ok((working_face, Some(reason)));
-                }
-                search::SolveStatus::Infeasible
-                | search::SolveStatus::Unbounded
-                | search::SolveStatus::InfeasibleOrUnbounded => {
-                    return Ok((working_face, Some(clock::StopReason::Cancelled)));
-                }
+        match res.outcome.status {
+            search::SolveStatus::Optimal => {}
+            search::SolveStatus::FeasibleStopped { reason }
+            | search::SolveStatus::UnsettledStopped { reason } => {
+                return Ok((working_face, Some(reason)));
             }
-            face_problem = fix_tie_chunk_lower_bound(&face_problem, &chunk, &working_face)?;
+            search::SolveStatus::Infeasible
+            | search::SolveStatus::Unbounded
+            | search::SolveStatus::InfeasibleOrUnbounded => {
+                return Err(search::SearchError::Verify {
+                    detail: format!(
+                        "optimal-face tie pass returned unexpected status {:?}",
+                        res.outcome.status
+                    ),
+                });
+            }
+        }
+        if coord_idx + 1 < num_coords {
+            face_problem = fix_tie_chunk_lower_bound(&face_problem, &terms, &working_face)?;
         }
     }
 
     Ok((working_face, None))
 }
 
-fn partition_superincreasing_chunks(
+fn combine_tie_terms(
     terms: &[(problem::column::Id, i64)],
-    max_coeff: i128,
-) -> Vec<Vec<(problem::column::Id, i64)>> {
-    let mut sorted = terms.to_vec();
-    sorted.sort_by(|a, b| b.1.abs().cmp(&a.1.abs()).then_with(|| a.0.cmp(&b.0)));
-    let mut chunks = Vec::new();
-    let mut cur = Vec::new();
-    let mut cur_max = 0_i128;
-
-    for (col, coeff) in sorted {
-        if coeff == 0 {
+) -> Result<Vec<(problem::column::Id, i64)>, search::SearchError> {
+    let mut acc: BTreeMap<problem::column::Id, i128> = BTreeMap::new();
+    for &(col, w) in terms {
+        let entry = acc.entry(col).or_insert(0);
+        *entry = entry
+            .checked_add(i128::from(w))
+            .ok_or_else(|| search::SearchError::Model {
+                detail: "tie coordinate coefficient sum overflows i128".to_owned(),
+            })?;
+    }
+    let mut out = Vec::with_capacity(acc.len());
+    for (col, sum) in acc {
+        if sum == 0 {
             continue;
         }
-        let abs_c = i128::from(coeff).abs();
-        if !cur.is_empty() && cur_max.saturating_add(abs_c) > max_coeff {
-            chunks.push(cur);
-            cur = Vec::new();
-            cur_max = 0;
-        }
-        cur_max = cur_max.max(abs_c);
-        cur.push((col, coeff));
-    }
-    if !cur.is_empty() {
-        chunks.push(cur);
+        let coeff = i64::try_from(sum).map_err(|_| search::SearchError::Model {
+            detail: "combined tie coordinate coefficient exceeds i64".to_owned(),
+        })?;
+        out.push((col, coeff));
     }
 
-    chunks
+    Ok(out)
 }
 
 fn build_single_tie_problem(
     face_problem: &problem::Problem,
-    chunk: &[(problem::column::Id, i64)],
+    terms: &[(problem::column::Id, i64)],
 ) -> Result<problem::Problem, search::SearchError> {
-    let neg_terms: Vec<(problem::column::Id, i64)> = chunk
-        .iter()
-        .map(|&(c, w)| (c, w.saturating_neg()))
-        .collect();
+    let mut neg_terms = Vec::with_capacity(terms.len());
+    for &(c, w) in terms {
+        let neg = w.checked_neg().ok_or_else(|| search::SearchError::Model {
+            detail: "tie coordinate coefficient i64::MIN cannot be negated".to_owned(),
+        })?;
+        neg_terms.push((c, neg));
+    }
     let obj = problem::objective::Objective::new(neg_terms);
     let lvl = problem::objective::Level::new(
         problem::objective::ObjectiveId::new(0),
@@ -254,31 +266,59 @@ fn build_single_tie_problem(
             .map_err(|err| search::SearchError::Model {
                 detail: err.to_string(),
             })?;
-    keyed
+    let with_fam = keyed
         .with_families(face_problem.families().clone())
         .map_err(|err| search::SearchError::Model {
             detail: err.to_string(),
-        })
+        })?;
+    Ok(if let Some(rescale) = face_problem.rescale() {
+        // Keep column scaling aligned with the face problem while leaving the synthetic minimized
+        // tie objective unflipped and unshifted.
+        with_fam.with_rescale(scale::Rescale::new(
+            rescale.column_scales().to_vec(),
+            vec![scale::ObjectiveRescale::new(
+                raw::RawSense::Minimize,
+                number::Rational::one(),
+                number::Rational::zero(),
+            )],
+        ))
+    } else {
+        with_fam
+    })
 }
 
 fn fix_tie_chunk_lower_bound(
     face_problem: &problem::Problem,
-    chunk: &[(problem::column::Id, i64)],
+    terms: &[(problem::column::Id, i64)],
     incumbent: &search::IncumbentRecord,
 ) -> Result<problem::Problem, search::SearchError> {
     let mut sum: i128 = 0;
-    for &(col, w) in chunk {
-        let x = incumbent
-            .point
-            .values
-            .get(col.slot())
-            .and_then(number::Rational::as_i128)
-            .unwrap_or(0);
-        sum = sum.saturating_add(i128::from(w).saturating_mul(x));
+    for &(col, w) in terms {
+        let rat =
+            incumbent
+                .point
+                .values
+                .get(col.slot())
+                .ok_or_else(|| search::SearchError::Model {
+                    detail: "incumbent missing tie coordinate column value".to_owned(),
+                })?;
+        let x = rat.as_i128().ok_or_else(|| search::SearchError::Model {
+            detail: "tie coordinate term requires an exact integer value within i128".to_owned(),
+        })?;
+        let prod = i128::from(w)
+            .checked_mul(x)
+            .ok_or_else(|| search::SearchError::Model {
+                detail: "tie coordinate weighted term overflows i128".to_owned(),
+            })?;
+        sum = sum
+            .checked_add(prod)
+            .ok_or_else(|| search::SearchError::Model {
+                detail: "tie coordinate lower-bound sum overflows i128".to_owned(),
+            })?;
     }
-    let Ok(rhs_i64) = i64::try_from(sum) else {
-        return Ok(face_problem.clone());
-    };
+    let rhs_i64 = i64::try_from(sum).map_err(|_| search::SearchError::Model {
+        detail: "tie coordinate lower-bound sum exceeds i64".to_owned(),
+    })?;
     let cols: Vec<problem::column::Column> =
         face_problem.columns().iter().map(|(_, c)| *c).collect();
     let mut constraints: Vec<problem::constraint::Constraint> = face_problem
@@ -287,7 +327,7 @@ fn fix_tie_chunk_lower_bound(
         .map(|(_, c)| c.clone())
         .collect();
     let lin =
-        problem::constraint::LinearConstraint::new(chunk.to_vec(), domain::Range::AtLeast(rhs_i64));
+        problem::constraint::LinearConstraint::new(terms.to_vec(), domain::Range::AtLeast(rhs_i64));
     constraints.push(problem::constraint::Constraint::linear(
         lin,
         problem::constraint::Origin::Level(problem::objective::LevelId::new(0)),
@@ -306,11 +346,16 @@ fn fix_tie_chunk_lower_bound(
             .map_err(|err| search::SearchError::Model {
                 detail: err.to_string(),
             })?;
-    keyed
+    let with_fam = keyed
         .with_families(face_problem.families().clone())
         .map_err(|err| search::SearchError::Model {
             detail: err.to_string(),
-        })
+        })?;
+    Ok(if let Some(rescale) = face_problem.rescale() {
+        with_fam.with_rescale(rescale.clone())
+    } else {
+        with_fam
+    })
 }
 
 fn holds_satisfied_exact(
@@ -365,17 +410,231 @@ fn compute_rank(
         .map(|e| e.coordinate().get())
         .max()
         .map_or(0, |m| m as usize + 1);
-    let mut tie_vals = vec![0_i64; max_coord];
+    let mut tie_vals_i128 = vec![0_i128; max_coord];
     for entry in prob.tie().entries() {
-        if let Some(slot) = tie_vals.get_mut(entry.coordinate().get() as usize)
-            && let Some(x) = point
-                .get(entry.column().slot())
-                .and_then(number::Rational::as_i128)
-        {
-            let term = i128::from(entry.scale()).saturating_mul(x);
-            *slot = slot.saturating_add(i64::try_from(term).unwrap_or(i64::MAX));
-        }
+        let slot = tie_vals_i128
+            .get_mut(entry.coordinate().get() as usize)
+            .ok_or_else(|| search::SearchError::Model {
+                detail: "tie coordinate slot out of bounds".to_owned(),
+            })?;
+        let rat = point
+            .get(entry.column().slot())
+            .ok_or_else(|| search::SearchError::Model {
+                detail: "point missing tie coordinate column value".to_owned(),
+            })?;
+        let x = rat.as_i128().ok_or_else(|| search::SearchError::Model {
+            detail: "tie coordinate term requires an exact integer value within i128".to_owned(),
+        })?;
+        let prod =
+            i128::from(entry.scale())
+                .checked_mul(x)
+                .ok_or_else(|| search::SearchError::Model {
+                    detail: "tie coordinate weighted term overflows i128".to_owned(),
+                })?;
+        *slot = slot
+            .checked_add(prod)
+            .ok_or_else(|| search::SearchError::Model {
+                detail: "tie coordinate sum overflows i128".to_owned(),
+            })?;
+    }
+    let mut tie_vals = Vec::with_capacity(tie_vals_i128.len());
+    for sum in tie_vals_i128 {
+        tie_vals.push(i64::try_from(sum).map_err(|_| search::SearchError::Model {
+            detail: "tie coordinate sum exceeds i64".to_owned(),
+        })?);
     }
 
     Ok(space::Rank::new(lvl_vals, tie_vals))
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::{clock, domain, exec, problem};
+    use milp_exact::number;
+    use milp_heur::heur;
+    use milp_model::kernel::metrics;
+    use milp_model::policy;
+
+    use crate::search;
+
+    #[test]
+    fn full_tie_coordinate_finds_global_tie_winner_without_lex_splitting() {
+        // Minimize 0 subject to x0 + x1 <= 1, x0 + x2 <= 1 (all binary).
+        // Tie coordinate 0: 4*x0 + 3*x1 + 3*x2 (maximized).
+        // Lex splitting at shift=2 (max_chunk_coeff=4) would optimize 4*x0 first, pick (1,0,0) = 4,
+        // and miss the true optimum (0,1,1) = 6.
+        let mut b = problem::builder::Builder::new();
+        let x0 = b.add_binary().expect("x0");
+        let x1 = b.add_binary().expect("x1");
+        let x2 = b.add_binary().expect("x2");
+        b.add_linear_domain(
+            vec![(x0, 1), (x1, 1)],
+            domain::Range::AtMost(1),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .expect("c0");
+        b.add_linear_domain(
+            vec![(x0, 1), (x2, 1)],
+            domain::Range::AtMost(1),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(1)),
+        )
+        .expect("c1");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            Vec::<(problem::column::Id, i64)>::new(),
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+        b.tie(problem::metadata::TieEntry::new(
+            problem::metadata::TieCoordinate::new(0),
+            x0,
+            4,
+        ))
+        .expect("t0");
+        b.tie(problem::metadata::TieEntry::new(
+            problem::metadata::TieCoordinate::new(0),
+            x1,
+            3,
+        ))
+        .expect("t1");
+        b.tie(problem::metadata::TieEntry::new(
+            problem::metadata::TieCoordinate::new(0),
+            x2,
+            3,
+        ))
+        .expect("t2");
+        let prob = b.build().expect("prob");
+
+        let mut mip = policy::MipPolicy::default();
+        mip.search.lex_hold.optimal_face_tie_resolution = policy::Switch::On;
+        mip.search.lex_hold.superincreasing_chunk_shift = policy::ShiftCap::const_clamped(2);
+        let execution = exec::Execution::Dedicated(exec::WorkerCount::new(1).expect("w1"));
+        let start = search::IncumbentRecord::for_test(
+            heur::PrimalCandidate {
+                values: vec![
+                    number::Rational::from(1_i64),
+                    number::Rational::zero(),
+                    number::Rational::zero(),
+                ],
+                objective: number::Rational::zero(),
+                source: heur::CandidateSource::Rounding,
+                rule: None,
+            },
+            vec![number::Rational::zero()],
+        );
+        let mut cum_ticks = 100_u64;
+        let mut cum_stats = clock::UnweightedStats::new([0; clock::CounterFamily::COUNT]);
+        let mut metrics_acc = metrics::Metrics::new();
+        let mut heur_acc = heur::scheduler::HeurScheduler::from_heur_policy(&mip.heur);
+
+        let (winner, stop) = super::resolve_optimal_face_ties(super::TiePassRequest {
+            base_problem: &prob,
+            exact_holds: &[],
+            face_fixings: &[],
+            current_incumbent: start,
+            mip_policy: &mip,
+            execution: &execution,
+            cancel: None,
+            cumulative_sub_ticks: &mut cum_ticks,
+            cumulative_stats: &mut cum_stats,
+            metrics_acc: &mut metrics_acc,
+            heur_acc: &mut heur_acc,
+        })
+        .expect("tie pass");
+        assert_eq!(stop, None);
+        assert_eq!(
+            winner.point.values,
+            vec![
+                number::Rational::zero(),
+                number::Rational::from(1_i64),
+                number::Rational::from(1_i64),
+            ]
+        );
+        assert!(cum_ticks > 100);
+        // found_work_sub_ticks must not double-count historical cumulative sub-ticks.
+        assert!(winner.found_work_sub_ticks <= cum_ticks);
+    }
+
+    #[test]
+    fn tie_helpers_reject_i64_min_and_fractional_values_explicitly() {
+        let mut b = problem::builder::Builder::new();
+        let x0 = b.add_integer(0, 10).expect("x0");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            vec![(x0, 1)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+        b.tie(problem::metadata::TieEntry::new(
+            problem::metadata::TieCoordinate::new(0),
+            x0,
+            1,
+        ))
+        .expect("t0");
+        let prob = b.build().expect("prob");
+
+        assert!(super::build_single_tie_problem(&prob, &[(x0, i64::MIN)]).is_err());
+
+        let frac_inc = search::IncumbentRecord::for_test(
+            heur::PrimalCandidate {
+                values: vec![number::Rational::new(1, 2).expect("1/2")],
+                objective: number::Rational::new(1, 2).expect("1/2"),
+                source: heur::CandidateSource::Rounding,
+                rule: None,
+            },
+            vec![number::Rational::new(1, 2).expect("1/2")],
+        );
+        assert!(super::fix_tie_chunk_lower_bound(&prob, &[(x0, 1)], &frac_inc).is_err());
+        assert!(super::compute_rank(&prob, &frac_inc.point.values).is_err());
+    }
+
+    #[test]
+    fn tie_helpers_preserve_rescale_metadata() {
+        use milp_core::{raw, scale};
+
+        let mut b = problem::builder::Builder::new();
+        let x0 = b.add_binary().expect("x0");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            vec![(x0, 1)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+        let base = b.build().expect("prob");
+        let rescaled = base.with_rescale(scale::Rescale::new(
+            vec![number::Rational::new(1, 2).expect("1/2")],
+            vec![scale::ObjectiveRescale::new(
+                raw::RawSense::Maximize,
+                number::Rational::from(2_i64),
+                number::Rational::from(5_i64),
+            )],
+        ));
+
+        let single = super::build_single_tie_problem(&rescaled, &[(x0, 3)]).expect("single");
+        let r_single = single.rescale().expect("rescale preserved on single");
+        assert_eq!(
+            r_single.column_scales(),
+            &[number::Rational::new(1, 2).expect("1/2")]
+        );
+        assert_eq!(r_single.objectives().len(), 1);
+        let obj0 = r_single.objectives().first().expect("obj0");
+        assert_eq!(obj0.sense(), raw::RawSense::Minimize);
+        assert_eq!(obj0.sigma(), &number::Rational::one());
+        assert_eq!(obj0.constant(), &number::Rational::zero());
+
+        let inc = search::IncumbentRecord::for_test(
+            heur::PrimalCandidate {
+                values: vec![number::Rational::from(1_i64)],
+                objective: number::Rational::from(1_i64),
+                source: heur::CandidateSource::Rounding,
+                rule: None,
+            },
+            vec![number::Rational::from(1_i64)],
+        );
+        let bounded = super::fix_tie_chunk_lower_bound(&rescaled, &[(x0, 3)], &inc).expect("bound");
+        assert_eq!(bounded.rescale(), rescaled.rescale());
+    }
 }

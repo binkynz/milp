@@ -21,7 +21,9 @@ use crate::search::vipr_bridge;
 mod metrics_merge;
 mod slice_policy;
 pub(crate) use self::metrics_merge::merge_into_metrics;
-use self::slice_policy::{retain_tables, root_init_policy};
+use self::slice_policy::{
+    Formulation, RestartStep, handoff_reduced_costs, retain_tables, root_init_policy,
+};
 use crate::search::{self, barrier, commit, epoch, holds, pure_lp, restart, root};
 
 /// Execution phase mode for a single-level solve invocation.
@@ -1319,71 +1321,37 @@ pub(crate) fn solve_single_level_with_control(
         is_vipr,
     };
 
-    let proved_infeasible_during_search = restart::should_restart_at_tree_entry(
+    let initial_restart = if restart::should_restart_at_tree_entry(
         &tree_state.coord,
         &tree_state.ctx_arc,
         mip_policy,
         tree_state.restarts_done,
-    ) && run_root_restart(
-        &mut tree_state,
-        None,
-        &env,
-        (
-            &mut global_clock,
-            &mut global_metrics,
-            &mut heur_scheduler,
-            &mut heur_delta,
-        ),
-        observer,
-    )? == RestartStep::Infeasible;
+    ) {
+        run_root_restart(
+            &mut tree_state,
+            None,
+            &env,
+            (
+                &mut global_clock,
+                &mut global_metrics,
+                &mut heur_scheduler,
+                &mut heur_delta,
+            ),
+            observer,
+        )?
+    } else {
+        RestartStep::Continue
+    };
 
     run_tree_search_loop(
         tree_state,
-        proved_infeasible_during_search,
+        initial_restart,
         env,
         global_clock,
         global_metrics,
         (heur_scheduler, heur_delta),
         observer,
     )
-}
-
-/// Whether the tree still searches the level's entry formulation or a restarted one.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Formulation {
-    Entry,
-    Restarted,
-}
-
-impl Formulation {
-    fn of(ctx: &state::LevelContext, initial_postsolve: &Arc<postsolve::Postsolve>) -> Self {
-        if Arc::ptr_eq(&ctx.problems.postsolve, initial_postsolve) {
-            Self::Entry
-        } else {
-            Self::Restarted
-        }
-    }
-}
-
-/// The table that prices the entry formulation, the one the next level's optimal-face fixings
-/// read through the entry postsolve. A restarted root's table prices the fixed formulation,
-/// whose cutoff fixings exclude the optimal face, so the entry table outlives the restart.
-fn handoff_reduced_costs<T>(
-    formulation: Formulation,
-    current: Option<T>,
-    entry: Option<T>,
-) -> Option<T> {
-    match formulation {
-        Formulation::Entry => current,
-        Formulation::Restarted => entry,
-    }
-}
-
-/// Effect of [`run_root_restart`] on the tree loop.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RestartStep {
-    Continue,
-    Infeasible,
 }
 
 /// Restarts the root on the committed global fixings, or resumes the restarted root stage a
@@ -1450,6 +1418,10 @@ fn run_root_restart(
             return Ok(RestartStep::Continue);
         }
         restart::RootRestartOutcome::Infeasible => return Ok(RestartStep::Infeasible),
+        restart::RootRestartOutcome::Unbounded { ray } => {
+            tree.coord.candidate_ray = ray.or_else(|| tree.coord.candidate_ray.take());
+            return Ok(RestartStep::Unbounded);
+        }
         restart::RootRestartOutcome::Restarted(restarted) => {
             let sym_status = restarted.symmetry_status;
             (Some(restarted), sym_status)
@@ -1557,7 +1529,7 @@ fn resume_tree_search(
 ) -> Result<ControlledSliceResult, search::SearchError> {
     run_tree_search_loop(
         tree_state,
-        false,
+        RestartStep::Continue,
         env,
         global_clock,
         global_metrics,
@@ -1568,7 +1540,7 @@ fn resume_tree_search(
 
 fn run_tree_search_loop(
     mut tree: ResumableTreeState,
-    mut proved_infeasible_during_search: bool,
+    initial_restart: RestartStep,
     env: TreeResumeEnv<'_>,
     mut global_clock: clock::GlobalClock,
     mut global_metrics: metrics::Metrics,
@@ -1600,10 +1572,14 @@ fn run_tree_search_loop(
         .iter()
         .any(|f| f.capabilities() == space::lazy::Capabilities::Fractional);
 
-    let mut stop_reason_opt: Option<clock::StopReason> = None;
+    let mut exit: Option<restart::TreeExit> = match initial_restart {
+        RestartStep::Continue => None,
+        RestartStep::Infeasible => Some(restart::TreeExit::Infeasible),
+        RestartStep::Unbounded => Some(restart::TreeExit::Unbounded),
+    };
 
     loop {
-        if proved_infeasible_during_search {
+        if exit.is_some() {
             break;
         }
         if tree.coord.frontier.is_empty() && tree.coord.paused_tasks.is_empty() {
@@ -1618,11 +1594,11 @@ fn run_tree_search_loop(
         if let clock::CheckOutcome::Stop(reason) =
             search::check_budget(mip_policy, &global_clock, cancel)
         {
-            stop_reason_opt = Some(reason);
+            exit = Some(restart::TreeExit::Stopped(reason));
             break;
         }
         if let Some(pending) = tree.pending_root.take() {
-            if run_root_restart(
+            exit = run_root_restart(
                 &mut tree,
                 Some(pending),
                 &env,
@@ -1633,16 +1609,16 @@ fn run_tree_search_loop(
                     &mut heur_delta,
                 ),
                 observer,
-            )? == RestartStep::Infeasible
-            {
-                proved_infeasible_during_search = true;
+            )?
+            .into_exit();
+            if exit.is_some() {
                 break;
             }
             continue;
         }
         let est_mem = (tree.coord.frontier.len() as u64).saturating_mul(2_048);
         if est_mem >= mip_policy.search.epoch.tree_memory_limit.get() {
-            stop_reason_opt = Some(clock::StopReason::MemoryLimit);
+            exit = Some(restart::TreeExit::Stopped(clock::StopReason::MemoryLimit));
             break;
         }
 
@@ -1652,13 +1628,13 @@ fn run_tree_search_loop(
         if let Some(node_cap) = mip_policy.search.budgets.node_limit
             && combined_metrics.nodes_processed() >= node_cap.get()
         {
-            stop_reason_opt = Some(clock::StopReason::WorkLimit);
+            exit = Some(restart::TreeExit::Stopped(clock::StopReason::WorkLimit));
             break;
         }
         if let Some(sol_cap) = mip_policy.search.budgets.solution_limit
             && tree.coord.solutions_found >= sol_cap.get()
         {
-            stop_reason_opt = Some(clock::StopReason::WorkLimit);
+            exit = Some(restart::TreeExit::Stopped(clock::StopReason::WorkLimit));
             break;
         }
 
@@ -1715,7 +1691,7 @@ fn run_tree_search_loop(
             if let clock::CheckOutcome::Stop(reason) =
                 search::check_budget(mip_policy, &global_clock, cancel)
             {
-                stop_reason_opt = Some(reason);
+                exit = Some(restart::TreeExit::Stopped(reason));
                 break;
             }
         }
@@ -1826,7 +1802,7 @@ fn run_tree_search_loop(
 
         let results = tree.barrier_runner.run_epoch(&plan, &view, cancel)?;
         if results.is_empty() && clock::CancelToken::any_cancelled(cancel) {
-            stop_reason_opt = Some(clock::StopReason::Cancelled);
+            exit = Some(restart::TreeExit::Stopped(clock::StopReason::Cancelled));
             break;
         }
 
@@ -1950,13 +1926,13 @@ fn run_tree_search_loop(
                         let epoch_gen = u32::try_from(tree.coord.generation).unwrap_or(u32::MAX);
                         tree.barrier_runner.clean_frontier_epoch_sync(epoch_gen);
                     } else {
-                        proved_infeasible_during_search = true;
+                        exit = Some(restart::TreeExit::Infeasible);
                         break;
                     }
                 }
             }
             restart::RestartDecision::RestartRoot => {
-                if run_root_restart(
+                exit = run_root_restart(
                     &mut tree,
                     None,
                     &env,
@@ -1967,9 +1943,9 @@ fn run_tree_search_loop(
                         &mut heur_delta,
                     ),
                     observer,
-                )? == RestartStep::Infeasible
-                {
-                    proved_infeasible_during_search = true;
+                )?
+                .into_exit();
+                if exit.is_some() {
                     break;
                 }
             }
@@ -2011,13 +1987,13 @@ fn run_tree_search_loop(
                 })
                 .collect();
             if after_paused == prev_paused {
-                stop_reason_opt = Some(clock::StopReason::WorkLimit);
+                exit = Some(restart::TreeExit::Stopped(clock::StopReason::WorkLimit));
                 break;
             }
         }
     }
 
-    if let Some(reason) = stop_reason_opt
+    if let Some(restart::TreeExit::Stopped(reason)) = exit
         && env.mode == SolvePhaseMode::TreeQuantum
     {
         let status = commit::strict_anytime_stop_status(tree.coord.incumbent.as_ref(), reason);
@@ -2087,16 +2063,17 @@ fn run_tree_search_loop(
             prob: env.prob,
             active_level,
             mip_policy,
-            root_basis: tree.root_basis,
-            root_reduced_costs: handoff_reduced_costs(
-                Formulation::of(&tree.ctx_arc, &tree.initial_postsolve),
-                tree.root_reduced_costs,
-                tree.entry_reduced_costs,
-            ),
-            root_postsolve: Some(tree.initial_postsolve),
-            proved_infeasible: proved_infeasible_during_search,
-            stop_reason: stop_reason_opt,
-            root_dual_bound: tree.initial_root_dual,
+            root: restart::TreeRootState {
+                basis: tree.root_basis,
+                reduced_costs: handoff_reduced_costs(
+                    Formulation::of(&tree.ctx_arc, &tree.initial_postsolve),
+                    tree.root_reduced_costs,
+                    tree.entry_reduced_costs,
+                ),
+                postsolve: Some(tree.initial_postsolve),
+                dual_bound: tree.initial_root_dual,
+            },
+            exit,
             candidate_ray,
             #[cfg(not(feature = "vipr"))]
             is_vipr,

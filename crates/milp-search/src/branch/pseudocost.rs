@@ -2,8 +2,6 @@
 //! normalized conflict/inference/closure steering, and strong-branching gain helpers layered over
 //! [`crate::branch::PseudocostTable`].
 
-use std::collections::BTreeMap;
-
 use milp_core::problem::column;
 use milp_model::policy;
 
@@ -162,7 +160,7 @@ impl SteeringDelta {
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq)]
 pub struct SteeringTable {
-    columns: BTreeMap<column::Id, SteeringColumn>,
+    columns: Vec<Option<SteeringColumn>>,
     global_down_nano: u128,
     global_up_nano: u128,
     global_down_obs: u32,
@@ -176,7 +174,7 @@ pub struct SteeringTable {
 impl Default for SteeringTable {
     fn default() -> Self {
         Self {
-            columns: BTreeMap::new(),
+            columns: Vec::new(),
             global_down_nano: 0,
             global_up_nano: 0,
             global_down_obs: 0,
@@ -187,6 +185,17 @@ impl Default for SteeringTable {
             inference_max: 0.0,
         }
     }
+}
+
+fn ensure_steering_slot(
+    columns: &mut Vec<Option<SteeringColumn>>,
+    col: column::Id,
+) -> Option<&mut SteeringColumn> {
+    let idx = col.slot();
+    if idx >= columns.len() {
+        columns.resize(idx.checked_add(1)?, None);
+    }
+    Some(columns.get_mut(idx)?.get_or_insert_with(Default::default))
 }
 
 impl SteeringTable {
@@ -209,7 +218,9 @@ impl SteeringTable {
         if !per_unit.is_finite() || per_unit < 0.0 {
             return;
         }
-        let slot = self.columns.entry(col).or_default();
+        let Some(slot) = ensure_steering_slot(&mut self.columns, col) else {
+            return;
+        };
         match dir {
             branch::BranchDirection::Down => {
                 let old_nano = slot.down.scaled_sum_nano();
@@ -251,7 +262,9 @@ impl SteeringTable {
             self.rescale_conflicts();
             self.conflict_bump * weight
         };
-        let slot = self.columns.entry(col).or_default();
+        let Some(slot) = ensure_steering_slot(&mut self.columns, col) else {
+            return;
+        };
         let next = slot.conflict + delta;
         slot.conflict = next;
         if !next.is_finite() || next >= RESCALE_LIMIT {
@@ -273,8 +286,9 @@ impl SteeringTable {
 
     /// Increments strong-branching closure counter for `col`.
     pub fn record_closure(&mut self, col: column::Id) {
-        let slot = self.columns.entry(col).or_default();
-        slot.closure_hits = slot.closure_hits.saturating_add(1);
+        if let Some(slot) = ensure_steering_slot(&mut self.columns, col) {
+            slot.closure_hits = slot.closure_hits.saturating_add(1);
+        }
     }
 
     /// Accumulates inference activity score for `col`.
@@ -282,26 +296,24 @@ impl SteeringTable {
         if !(count > 0.0 && count.is_finite()) {
             return;
         }
-        let slot = self.columns.entry(col).or_default();
+        let Some(slot) = ensure_steering_slot(&mut self.columns, col) else {
+            return;
+        };
         let next = slot.inference + count;
         if next.is_finite() && next < RESCALE_LIMIT {
             slot.inference = next;
-            if next > self.inference_max {
-                self.inference_max = next;
-            }
+            self.inference_max = self.inference_max.max(next);
             return;
         }
-        for entry in self.columns.values_mut() {
+        for entry in self.columns.iter_mut().flatten() {
             entry.inference *= RESCALE_FACTOR;
         }
         self.inference_max *= RESCALE_FACTOR;
-        let slot = self.columns.entry(col).or_default();
-        let updated = slot.inference + count;
-        if updated.is_finite() {
-            slot.inference = updated;
-            if updated > self.inference_max {
-                self.inference_max = updated;
-            }
+        if let Some(slot) = ensure_steering_slot(&mut self.columns, col)
+            && (slot.inference + count).is_finite()
+        {
+            slot.inference += count;
+            self.inference_max = self.inference_max.max(slot.inference);
         }
     }
 
@@ -315,12 +327,8 @@ impl SteeringTable {
         count: f64,
     ) {
         let side = direction_index(dir);
-        if let Some(rec) = self
-            .columns
-            .entry(col)
-            .or_default()
-            .branch_inferences
-            .get_mut(side)
+        if let Some(slot) = ensure_steering_slot(&mut self.columns, col)
+            && let Some(rec) = slot.branch_inferences.get_mut(side)
         {
             rec.observe(count);
         }
@@ -339,8 +347,7 @@ impl SteeringTable {
         col: column::Id,
     ) -> Option<branch::BranchDirection> {
         let [own_down, own_up] = self
-            .columns
-            .get(&col)
+            .column(col)
             .map_or([SideRecord::default(); 2], |c| c.branch_inferences);
         let [down, up] = if own_down.count > 0 && own_up.count > 0 {
             [own_down, own_up]
@@ -377,7 +384,7 @@ impl SteeringTable {
     /// Returns normalized conflict activity in `[0.0, 1.0]` for `col`.
     #[must_use]
     pub fn conflict_norm(&self, col: column::Id) -> f64 {
-        self.conflict_norm_of(self.columns.get(&col))
+        self.conflict_norm_of(self.column(col))
     }
 
     /// Returns normalized inference activity in `[0.0, 1.0]` for pre-fetched `col_rec`.
@@ -394,7 +401,7 @@ impl SteeringTable {
     /// Returns normalized inference activity in `[0.0, 1.0]` for `col`.
     #[must_use]
     pub fn inference_norm(&self, col: column::Id) -> f64 {
-        self.inference_norm_of(self.columns.get(&col))
+        self.inference_norm_of(self.column(col))
     }
 
     /// Returns `true` when any finite positive conflict bump has been recorded.
@@ -412,27 +419,26 @@ impl SteeringTable {
     /// Returns pre-fetched [`SteeringColumn`] record for `col`, if present.
     #[inline]
     pub(crate) fn column(&self, col: column::Id) -> Option<&SteeringColumn> {
-        self.columns.get(&col)
+        self.columns.get(col.slot()).and_then(Option::as_ref)
     }
 
     /// Returns saturating strong-branching closure bonus for pre-fetched `col_rec`.
     #[inline]
     pub(crate) fn closure_bonus_of(col_rec: Option<&SteeringColumn>) -> f64 {
         let hits = f64::from(col_rec.map_or(0, |c| c.closure_hits));
-
         hits / (1.0 + hits)
     }
 
     /// Returns saturating strong-branching closure bonus `hits / (1.0 + hits)` in `[0.0, 1.0)`.
     #[must_use]
     pub fn closure_bonus(&self, col: column::Id) -> f64 {
-        Self::closure_bonus_of(self.columns.get(&col))
+        Self::closure_bonus_of(self.column(col))
     }
 
     /// Returns raw strong-branching closure counter for `col`.
     #[must_use]
     pub fn closure_hits(&self, col: column::Id) -> u32 {
-        self.columns.get(&col).map_or(0, |c| c.closure_hits)
+        self.column(col).map_or(0, |c| c.closure_hits)
     }
 
     /// Returns `(mean, count)` for pre-fetched `col_rec` in `dir` when `count > 0`.
@@ -453,7 +459,7 @@ impl SteeringTable {
     /// Returns `(mean, count)` for `col` in `dir` when at least one observation was recorded.
     #[must_use]
     pub fn side_mean(&self, col: column::Id, dir: branch::BranchDirection) -> Option<(f64, u32)> {
-        Self::side_mean_of(self.columns.get(&col), dir)
+        Self::side_mean_of(self.column(col), dir)
     }
 
     /// Returns global `(mean, count)` in `dir` across all columns.
@@ -518,7 +524,7 @@ impl SteeringTable {
     }
 
     fn rescale_conflicts(&mut self) {
-        for slot in self.columns.values_mut() {
+        for slot in self.columns.iter_mut().flatten() {
             slot.conflict *= RESCALE_FACTOR;
         }
         self.conflict_bump *= RESCALE_FACTOR;
@@ -973,26 +979,20 @@ pub fn preferred_direction(
     cand: &branch::BranchCandidate,
     entry: Option<&branch::PseudocostEntry>,
 ) -> branch::BranchDirection {
-    let down_step = fractional_step(cand.lp_value, branch::BranchDirection::Down);
-    let up_step = fractional_step(cand.lp_value, branch::BranchDirection::Up);
-    let (d_cost, u_cost) = match entry {
-        Some(e) => (
-            (e.down_ema_ppm as f64) * down_step,
-            (e.up_ema_ppm as f64) * up_step,
-        ),
-        None => (down_step, up_step),
-    };
+    let d_step = fractional_step(cand.lp_value, branch::BranchDirection::Down);
+    let u_step = fractional_step(cand.lp_value, branch::BranchDirection::Up);
+    let (d_cost, u_cost) = entry.map_or((d_step, u_step), |e| {
+        (
+            (e.down_ema_ppm as f64) * d_step,
+            (e.up_ema_ppm as f64) * u_step,
+        )
+    });
     // Plunge toward the smaller expected bound deterioration (or nearest bound on exact ties).
     match d_cost.total_cmp(&u_cost) {
         std::cmp::Ordering::Less => branch::BranchDirection::Down,
         std::cmp::Ordering::Greater => branch::BranchDirection::Up,
-        std::cmp::Ordering::Equal => {
-            if down_step <= up_step {
-                branch::BranchDirection::Down
-            } else {
-                branch::BranchDirection::Up
-            }
-        }
+        std::cmp::Ordering::Equal if d_step <= u_step => branch::BranchDirection::Down,
+        std::cmp::Ordering::Equal => branch::BranchDirection::Up,
     }
 }
 

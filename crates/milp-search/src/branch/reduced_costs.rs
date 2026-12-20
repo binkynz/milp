@@ -1,8 +1,6 @@
 //! Reduced-cost bound tightening from verified LP dual gaps paired with deterministic
 //! global fixing synchronization across worker epochs.
 
-use std::collections::BTreeMap;
-
 use num_bigint::BigInt;
 use num_traits::Zero as _;
 
@@ -48,10 +46,18 @@ impl GlobalFixing {
     }
 }
 
+const fn side_slot(side: domain::Side) -> usize {
+    match side {
+        domain::Side::Lower => 0,
+        domain::Side::Upper => 1,
+    }
+}
+
 /// Synchronized table of global and subtree fixings deduplicated by tighter bound per `(column, side)`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GlobalFixingTable {
-    entries: BTreeMap<(column::Id, domain::Side), GlobalFixing>,
+    entries: Vec<[Option<GlobalFixing>; 2]>,
+    count: usize,
 }
 
 impl GlobalFixingTable {
@@ -68,10 +74,23 @@ impl GlobalFixingTable {
             if cand.validity.region() != validity::Region::Global {
                 continue;
             }
-            let key = (cand.column, cand.side);
-            match self.entries.get_mut(&key) {
+            let idx = cand.column.slot();
+            if idx >= self.entries.len() {
+                let Some(new_len) = idx.checked_add(1) else {
+                    continue;
+                };
+                self.entries.resize(new_len, [None, None]);
+            }
+            let Some(pair) = self.entries.get_mut(idx) else {
+                continue;
+            };
+            let Some(slot) = pair.get_mut(side_slot(cand.side)) else {
+                continue;
+            };
+            match slot {
                 None => {
-                    self.entries.insert(key, cand);
+                    *slot = Some(cand);
+                    self.count = self.count.saturating_add(1);
                     updated = updated.saturating_add(1);
                 }
                 Some(existing) => {
@@ -96,8 +115,23 @@ impl GlobalFixingTable {
 
     /// Removes level-local fixings that no longer apply once advancing to `active_level`.
     pub fn retain_for_level(&mut self, active_level: objective::LevelId) {
-        self.entries
-            .retain(|_, f| f.validity.reach().holds_at(active_level));
+        for pair in &mut self.entries {
+            for slot in pair {
+                if let Some(f) = slot
+                    && !f.validity.reach().holds_at(active_level)
+                {
+                    *slot = None;
+                    self.count = self.count.saturating_sub(1);
+                }
+            }
+        }
+        while self
+            .entries
+            .last()
+            .is_some_and(|pair| pair.iter().all(Option::is_none))
+        {
+            let _ = self.entries.pop();
+        }
     }
 
     /// Returns all active fixings valid at `(active_level, lineage)` in canonical column order.
@@ -109,7 +143,9 @@ impl GlobalFixingTable {
     ) -> Vec<GlobalFixing> {
         let _ = lineage;
         self.entries
-            .values()
+            .iter()
+            .flatten()
+            .flatten()
             .filter(|f| {
                 f.validity.region() == validity::Region::Global
                     && f.validity.reach().holds_at(active_level)
@@ -120,14 +156,14 @@ impl GlobalFixingTable {
 
     /// Number of stored global fixings.
     #[must_use]
-    pub fn len(&self) -> usize {
-        self.entries.len()
+    pub const fn len(&self) -> usize {
+        self.count
     }
 
     /// Returns `true` when empty.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+    pub const fn is_empty(&self) -> bool {
+        self.count == 0
     }
 }
 

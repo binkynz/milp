@@ -327,14 +327,13 @@ impl LexWorkingClone {
             self.carried_pseudocosts = None;
         }
         if !lex_policy.carry_valid_cuts_and_clauses.is_on() {
-            let mut empty_clauses = conflict::ConflictStore::with_limits(1, 1);
-            empty_clauses.retain_for_level(next_level, None);
-            self.carried_clauses = empty_clauses;
-            self.carried_cuts = pool::CutPool::with_capacity(0);
+            self.carried_clauses.clear();
+            self.carried_cuts.clear();
             self.carried_fixings.clear();
         } else {
             hold_table.retain_valid_cuts(&mut self.carried_cuts, next_level);
-            self.carried_clauses.retain_for_level(next_level, None);
+            self.carried_clauses
+                .retain_valid(|v| hold_table.is_validity_active_at(v, next_level));
             self.carried_fixings
                 .retain(|fix| hold_table.is_validity_active_at(fix.validity, next_level));
         }
@@ -549,5 +548,112 @@ mod tests {
         let overflow =
             number::Rational::from_big(num_rational::BigRational::from_integer(huge_num));
         assert!(super::rational_to_core_value(&overflow).is_err());
+    }
+
+    #[test]
+    fn filter_for_next_level_evicts_dropped_hold_clauses_and_keeps_global() {
+        use milp_core::{clock, domain};
+        use milp_model::kernel::trail;
+
+        let mut b = problem::builder::Builder::new();
+        let x = b.add_binary().expect("x");
+        let prob = b.build().expect("prob");
+        let mut mip = policy::MipPolicy::default();
+        mip.search.lex_hold.unsettled_exact = policy::UnsettledExactMode::DropHold;
+        mip.search.lex_hold.cascade_drop_invalidates_after = policy::Switch::On;
+        mip.search.lex_hold.carry_valid_cuts_and_clauses = policy::Switch::On;
+
+        let mut table = super::HoldTable::new(3, 1);
+        let _ = table
+            .install_level(
+                0,
+                problem::objective::HoldRule::Exact,
+                super::Combination::Sum,
+                true,
+                &[Some(number::Rational::from(10_i64))],
+                &mip.search.lex_hold,
+            )
+            .expect("lvl0");
+        let _ = table
+            .install_level(
+                1,
+                problem::objective::HoldRule::Exact,
+                super::Combination::Sum,
+                false,
+                &[Some(number::Rational::from(5_i64))],
+                &mip.search.lex_hold,
+            )
+            .expect("lvl1 dropped");
+
+        let l1 = problem::objective::LevelId::new(1);
+        let l2 = problem::objective::LevelId::new(2);
+        let dropped_val =
+            problem::objective::View::new(l1, problem::objective::Position::Earlier).after();
+        let global_val = prob.validity();
+
+        let mut clone = super::LexWorkingClone::new(prob, &mip);
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, mip.execution.family_weights());
+        let dropped_lit = trail::Literal::new(x, domain::Side::Lower, 1);
+        let y = problem::column::Id::new(1);
+        let global_lit = trail::Literal::new(y, domain::Side::Upper, 0);
+        let _ = clone
+            .carried_clauses
+            .insert_with_lbd(&[dropped_lit], dropped_val, 1, l1, None, &mut clk)
+            .expect("insert dropped");
+        let _ = clone
+            .carried_clauses
+            .insert_with_lbd(&[global_lit], global_val, 1, l1, None, &mut clk)
+            .expect("insert global");
+        assert_eq!(clone.carried_clauses.unit_count(), 2);
+
+        clone.filter_for_next_level(l2, &table, &mip.search.lex_hold);
+        assert_eq!(clone.carried_clauses.unit_count(), 1);
+        assert_eq!(
+            clone.carried_clauses.units().first().map(|u| u.literal),
+            Some(global_lit)
+        );
+    }
+
+    #[test]
+    fn filter_for_next_level_carry_off_preserves_pool_capacities() {
+        use milp_core::{clock, domain};
+        use milp_model::kernel::trail;
+
+        let mut b = problem::builder::Builder::new();
+        let x = b.add_binary().expect("x");
+        let prob = b.build().expect("prob");
+        let mut mip = policy::MipPolicy::default();
+        mip.kernel.max_clauses =
+            policy::PositiveCount::new(128, "max_clauses").expect("max_clauses");
+        mip.kernel.max_clause_width =
+            policy::PositiveCount::new(16, "max_clause_width").expect("max_width");
+        mip.cuts.pool_capacity = policy::PositiveCount::new(64, "pool_capacity").expect("pool_cap");
+        mip.search.lex_hold.carry_valid_cuts_and_clauses = policy::Switch::Off;
+
+        let global_val = prob.validity();
+        let mut clone = super::LexWorkingClone::new(prob, &mip);
+        let l0 = problem::objective::LevelId::new(0);
+        let l1 = problem::objective::LevelId::new(1);
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, mip.execution.family_weights());
+        let _ = clone
+            .carried_clauses
+            .insert_with_lbd(
+                &[trail::Literal::new(x, domain::Side::Lower, 1)],
+                global_val,
+                1,
+                l0,
+                None,
+                &mut clk,
+            )
+            .expect("insert clause");
+        assert_eq!(clone.carried_clauses.unit_count(), 1);
+
+        let table = super::HoldTable::new(2, 1);
+        clone.filter_for_next_level(l1, &table, &mip.search.lex_hold);
+        assert_eq!(clone.carried_clauses.unit_count(), 0);
+        assert_eq!(clone.carried_clauses.max_clauses(), 128);
+        assert_eq!(clone.carried_clauses.max_width(), 16);
+        assert_eq!(clone.carried_cuts.len(), 0);
+        assert_eq!(clone.carried_cuts.capacity(), 64);
     }
 }

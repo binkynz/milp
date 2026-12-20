@@ -657,6 +657,16 @@ mod tests {
         assert_eq!(slot0.state.relaxation.lp.dynamic_cut_count(), 1);
     }
 
+    impl barrier::BarrierRunner {
+        pub(crate) fn worker_slot_num_cols(&self, idx: usize) -> Option<usize> {
+            let slot_arc = self.slots.get(idx)?;
+            let slot = slot_arc
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Some(slot.lowered.col_map.len())
+        }
+    }
+
     #[test]
     fn root_completion_account_goes_to_worker_zero_only_across_worker_counts() {
         use milp_heur::heur::verify;

@@ -116,6 +116,27 @@ impl ConflictStore {
         }
     }
 
+    /// Returns the configured maximum number of stored clauses.
+    #[must_use]
+    pub const fn max_clauses(&self) -> usize {
+        self.max_clauses
+    }
+
+    /// Returns the configured maximum width for newly learned non-unit clauses.
+    #[must_use]
+    pub const fn max_width(&self) -> usize {
+        self.max_width
+    }
+
+    /// Clears all stored unit and multi-literal clauses while preserving configured limits and
+    /// monotonic clause identifiers.
+    pub fn clear(&mut self) {
+        self.units.clear();
+        self.local_units = 0;
+        self.unit_index.clear();
+        self.arena.clear();
+    }
+
     /// Number of stored unit clauses.
     #[must_use]
     pub fn unit_count(&self) -> usize {
@@ -281,13 +302,21 @@ impl ConflictStore {
         lineage: Option<&space_node::Lineage>,
     ) {
         let scope = conflict_watch::EvalScope { level, lineage };
+        self.retain_valid(|v| conflict_watch::is_clause_valid(v, scope));
+    }
+
+    /// Retains only clauses whose [`validity::Validity`] satisfies `keep`, compacting storage.
+    pub fn retain_valid(&mut self, mut keep: impl FnMut(validity::Validity) -> bool) {
+        self.retain_units(&mut keep);
+        self.arena.retain_where(keep);
+    }
+
+    fn retain_units(&mut self, mut keep: impl FnMut(validity::Validity) -> bool) {
         let before = self.units.len();
-        self.units
-            .retain(|u| conflict_watch::is_clause_valid(u.validity, scope));
+        self.units.retain(|u| keep(u.validity));
         if self.units.len() != before {
             self.rebuild_unit_index();
         }
-        self.arena.retain_valid(scope);
     }
 
     /// Immediately drops any subtree-local clauses scoped `Below(node_id)` when `node_id` closes.
@@ -298,12 +327,7 @@ impl ConflictStore {
             return;
         }
         if self.local_units > 0 {
-            let before = self.units.len();
-            self.units
-                .retain(|u| u.validity.region() != validity::Region::Below(node_id));
-            if self.units.len() != before {
-                self.rebuild_unit_index();
-            }
+            self.retain_units(|v| v.region() != validity::Region::Below(node_id));
         }
         self.arena.prune_closed_node(node_id);
     }
@@ -316,10 +340,7 @@ impl ConflictStore {
         level: objective::LevelId,
         lineage: Option<&space_node::Lineage>,
     ) {
-        match lineage {
-            Some(lin) => self.retain_for_open_lineages(level, &[lin]),
-            None => self.retain_for_open_lineages(level, &[]),
-        }
+        self.retain_for_open_lineages(level, lineage.as_slice());
     }
 
     /// Drops subtree-local `Below(_)` clauses invalid on every lineage in `lineages` (or at
@@ -334,13 +355,9 @@ impl ConflictStore {
             return;
         }
         if self.local_units > 0 {
-            let before = self.units.len();
-            self.units.retain(|u| {
-                conflict_watch::is_clause_valid_for_any_lineage(u.validity, level, lineages)
+            self.retain_units(|v| {
+                conflict_watch::is_clause_valid_for_any_lineage(v, level, lineages)
             });
-            if self.units.len() != before {
-                self.rebuild_unit_index();
-            }
         }
         self.arena.retain_for_open_lineages(level, lineages);
     }
@@ -667,11 +684,7 @@ impl Premise<'_> {
 
 fn fill_falsified_depths(resolvent: &[trail::Literal], trail: &trail::Trail, out: &mut Vec<u32>) {
     out.clear();
-    out.extend(
-        resolvent
-            .iter()
-            .map(|&lit| literal_falsified_depth(lit, trail)),
-    );
+    out.extend(resolvent.iter().map(|&l| literal_falsified_depth(l, trail)));
 }
 
 fn len_u64(len: usize) -> u64 {
