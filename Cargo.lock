@@ -549,6 +549,7 @@ dependencies = [
  "milp-format",
  "milp-mip",
  "milp-simplex",
+ "milp-testkit",
  "num-bigint",
  "num-rational",
  "num-traits",
@@ -618,6 +619,7 @@ dependencies = [
  "flate2",
  "milp-core",
  "milp-exact",
+ "milp-testkit",
  "num-bigint",
  "num-integer",
  "num-rational",
@@ -650,6 +652,7 @@ dependencies = [
  "milp-exact",
  "milp-format",
  "milp-simplex",
+ "milp-testkit",
  "num-bigint",
  "num-rational",
  "num-traits",
@@ -668,11 +671,24 @@ version = "0.1.0-dev"
 dependencies = [
  "milp-core",
  "milp-exact",
+ "milp-testkit",
  "proptest",
  "rand 0.8.8",
  "rand_chacha",
  "thiserror",
  "trybuild",
+]
+
+[[package]]
+name = "milp-testkit"
+version = "0.0.0"
+dependencies = [
+ "milp-core",
+ "milp-exact",
+ "num-bigint",
+ "num-rational",
+ "num-traits",
+ "proptest",
 ]
 
 [[package]]

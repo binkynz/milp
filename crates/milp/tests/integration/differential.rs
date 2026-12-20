@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 //! Differential oracle tests comparing [`milp`] against an independent exact brute-force
 //! solver (`oracle::BruteForce`) across LPs, MILPs, indicators, cardinalities,
 //! multi-objective holds, effort presets, and parallel execution.
@@ -8,11 +6,9 @@ use milp::{check, exact, exec, model, options, outcome};
 use milp_core::domain;
 use milp_core::problem::column as core_column;
 
-#[path = "support/generator.rs"]
-mod generator;
-#[path = "support/oracle.rs"]
-mod oracle;
-mod support;
+use crate::support;
+use crate::support::generator;
+use crate::support::oracle;
 
 fn check_against_oracle(
     label: &str,

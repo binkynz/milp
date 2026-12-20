@@ -22,6 +22,7 @@ milp-exact.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+milp-testkit = { path = "../milp-testkit" }
 proptest.workspace = true
 rand.workspace = true
 rand_chacha.workspace = true

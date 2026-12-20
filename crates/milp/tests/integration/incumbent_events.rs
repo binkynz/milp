@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 //! Incumbent progress events report only incumbents the outcome can justify: per level they
 //! strictly improve in the model sense, are stamped with nondecreasing work, and end at the
 //! level's final objective. Covered across a ladder of single- and multi-block models with fixed

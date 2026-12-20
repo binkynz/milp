@@ -1,6 +1,3 @@
-#![cfg(feature = "mps")]
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 //! Integration tests for exact `.mps` and `.mps.gz` parsing, scaling, indicators, pure-LP
 //! dispatch, and unscaled verification through [`milp::mps`].
 
@@ -8,7 +5,7 @@ use std::fs;
 
 use milp::{check, exact, model, mps, options, outcome};
 
-mod support;
+use crate::support;
 
 const SCALED_MAX_OFFSET_MPS: &str = "\
 NAME          SCALEDMAX

@@ -35,6 +35,7 @@ thiserror.workspace = true
 
 [dev-dependencies]
 milp-format = { workspace = true, features = ["vipr"] }
+milp-testkit = { path = "../milp-testkit" }
 proptest.workspace = true
 rand.workspace = true
 rand_chacha.workspace = true

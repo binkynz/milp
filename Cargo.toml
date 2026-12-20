@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/milp-exact", "crates/milp-core", "crates/milp-simplex", "crates/milp-format", "crates/milp-mip", "crates/milp", "crates/milp-cli", "bench", "microbench"]
+members = ["crates/milp-exact", "crates/milp-core", "crates/milp-simplex", "crates/milp-format", "crates/milp-mip", "crates/milp-testkit", "crates/milp", "crates/milp-cli", "bench", "microbench"]
 exclude = ["fuzz"]
 resolver = "3"
 
@@ -18,6 +18,7 @@ milp-exact = { version = "=0.1.0-dev", path = "crates/milp-exact", default-featu
 milp-format = { version = "=0.1.0-dev", path = "crates/milp-format" }
 milp-mip = { version = "=0.1.0-dev", path = "crates/milp-mip" }
 milp-simplex = { version = "=0.1.0-dev", path = "crates/milp-simplex" }
+milp-testkit = { path = "crates/milp-testkit" }
 
 arbitrary = { version = "1.4", features = ["derive"] }
 clap = { version = "4.5", features = ["derive"] }

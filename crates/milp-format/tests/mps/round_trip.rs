@@ -17,7 +17,7 @@ fn unwritable(model: &mps::Mps) -> Option<&str> {
 }
 
 proptest! {
-    #![proptest_config(super::config())]
+    #![proptest_config(milp_testkit::proptest_config(256))]
 
     #[test]
     fn a_written_model_reads_back_as_the_same_model(model in generate::mps()) {

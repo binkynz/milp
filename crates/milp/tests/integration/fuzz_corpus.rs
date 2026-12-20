@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 //! Deterministic fuzz corpus replay and `SplitMix64` byte-stream coverage across all 8 libFuzzer
 //! harnesses without requiring `cargo-fuzz`.
 
@@ -8,11 +6,8 @@ use std::path::PathBuf;
 
 use milp::options;
 
-#[path = "support/generator.rs"]
-mod generator;
-#[path = "support/oracle.rs"]
-mod oracle;
-mod support;
+use crate::support;
+use crate::support::generator;
 
 type HarnessFn = fn(&[u8]) -> Result<(), generator::FuzzFailure>;
 

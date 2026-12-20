@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 //! Determinism integration tests proving bit-exact single-thread and multi-thread (`ThreadPool`)
 //! repeatability, observer invariance, and strict work-budget prefix determinism (`L` vs `2*L`).
 
@@ -7,7 +5,7 @@ use std::thread;
 
 use milp::{check, exact, exec, lazy, model, options, outcome};
 
-mod support;
+use crate::support;
 
 struct PairCapCut {
     vars: [model::Var; 2],

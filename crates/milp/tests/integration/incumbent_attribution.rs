@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 //! First/final incumbent attribution tests: attribution is filled for solved models across a
 //! size ladder and reading it never changes deterministic work, node counts, or objectives.
 

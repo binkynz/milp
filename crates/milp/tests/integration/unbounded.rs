@@ -1,11 +1,9 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 //! Integration tests for unbounded LPs and MILPs: every entry point settles them as unbounded with
 //! an exact improving recession ray, including steered optima whose values rest on stand-ins.
 
 use milp::{exec, lp, model, options, outcome};
 
-mod support;
+use crate::support;
 
 #[derive(Clone, Copy, Debug)]
 enum Domain {

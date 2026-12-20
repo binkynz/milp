@@ -40,6 +40,9 @@ num-traits.workspace = true
 sha2 = { workspace = true, optional = true }
 thiserror.workspace = true
 
+[dev-dependencies]
+milp-testkit = { path = "../milp-testkit" }
+
 [[example]]
 name = "quickstart"
 path = "examples/quickstart.rs"

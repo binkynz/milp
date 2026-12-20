@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 //! Tree progress telemetry: searched trees report a progress fraction and remaining-work
 //! estimate across a size ladder, and the reported values are deterministic.
 

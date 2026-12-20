@@ -1,11 +1,9 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 //! Parametric continuity and scaling ladders across row counts (`500, 1500, 3000`), switch counts
 //! (`10, 25, 60`) x cardinality (`K = 1, 2, 3`), and wide-gap carried incumbents.
 
 use milp::{check, exact, lp, model, options, outcome};
 
-mod support;
+use crate::support;
 
 #[test]
 fn row_count_ladder_500_1500_3000_solves_and_verifies_smoothly() {

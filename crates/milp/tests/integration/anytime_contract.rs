@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 //! Anytime contract tests verifying that tight deterministic budgets, wall-clock limits, and
 //! cooperative cancellations NEVER return [`milp::outcome::Outcome::Feasible`] without a
 //! verified primal solution or report [`milp::outcome::Outcome::Optimal`] with unsettled levels.
@@ -10,7 +8,7 @@ use std::time::Duration;
 
 use milp::{check, exact, exec, model, options, outcome};
 
-mod support;
+use crate::support;
 
 fn build_hard_knapsack_pair(n: usize) -> model::BuiltModel {
     let mut m = model::Model::new();

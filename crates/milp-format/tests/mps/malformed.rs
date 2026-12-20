@@ -79,7 +79,7 @@ fn accepted_round_trips(text: &str) -> Result<(), TestCaseError> {
 }
 
 proptest! {
-    #![proptest_config(super::config())]
+    #![proptest_config(milp_testkit::proptest_config(256))]
 
     #[test]
     fn arbitrary_bytes_never_panic(bytes in prop::collection::vec(any::<u8>(), 0..512)) {

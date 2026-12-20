@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 //! Integration tests for pure LP auto-dispatch through [`milp::model`] and incremental
 //! warm-started LP solving through [`milp::lp`].
 
@@ -7,7 +5,7 @@ use std::str::FromStr as _;
 
 use milp::{check, exact, exec, lp, model, options, outcome};
 
-mod support;
+use crate::support;
 
 #[test]
 fn pure_lp_auto_dispatch_solves_optimal_infeasible_and_unbounded() {

@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 //! Integration tests for deterministic lazy constraint callbacks (`LazyCallback`, `LazyCut`,
 //! `LazyVerdict`, disjoint `support()`/`owned()`, `complete()`, `locks()`, `is_equivariant()`).
 
@@ -8,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use milp::{check, exact, exec, lazy, model, options, outcome};
 
-mod support;
+use crate::support;
 
 struct PairCapCut {
     vars: [model::Var; 2],

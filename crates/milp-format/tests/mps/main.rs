@@ -9,13 +9,9 @@ mod text;
 
 use std::fs;
 
-use proptest::test_runner::{Config, FileFailurePersistence, RngSeed};
-
 use milp_core::raw;
 use milp_exact::decimal;
 use milp_format::mps;
-
-const SEED: u64 = 0x5EED_0000_0000_000F;
 
 const SAMPLE_LP: &str = "\
 NAME          SAMPLELP
@@ -38,19 +34,6 @@ RHS
     RHS1      BAL1      0     CAP1      500
 ENDATA
 ";
-
-fn config() -> Config {
-    Config {
-        cases: std::env::var("PROPTEST_CASES")
-            .ok()
-            .and_then(|cases| cases.parse().ok())
-            .unwrap_or(256),
-        rng_seed: RngSeed::Fixed(SEED),
-        failure_persistence: Some(Box::new(FileFailurePersistence::WithSource("regressions"))),
-        source_file: Some(file!()),
-        ..Config::default()
-    }
-}
 
 #[test]
 fn round_trips_gzipped_mps_file() {

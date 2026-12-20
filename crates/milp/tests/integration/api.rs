@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 //! End-to-end integration tests covering the public `milp` facade API (`model`, `constraint!`,
 //! `options`, `outcome`, `exact`, and `check`).
 
@@ -9,7 +7,7 @@ use std::time::Duration;
 
 use milp::{check, exact, model, options, outcome};
 
-mod support;
+use crate::support;
 
 #[test]
 fn pure_continuous_lp_returns_exact_fractional_solution_and_passes_checker() {

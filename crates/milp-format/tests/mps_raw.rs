@@ -1,26 +1,10 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use proptest::prelude::*;
-use proptest::test_runner::{Config, FileFailurePersistence, RngSeed};
 
 use milp_core::{raw as core_raw, scale};
 use milp_exact::{decimal, number};
 use milp_format::mps;
-
-const SEED: u64 = 0x5EED_0000_0000_001F;
-
-fn config() -> Config {
-    Config {
-        cases: std::env::var("PROPTEST_CASES")
-            .ok()
-            .and_then(|cases| cases.parse().ok())
-            .unwrap_or(128),
-        rng_seed: RngSeed::Fixed(SEED),
-        failure_persistence: Some(Box::new(FileFailurePersistence::WithSource("regressions"))),
-        source_file: Some(file!()),
-        ..Config::default()
-    }
-}
 
 fn assert_scales_compat_cleanly(model: &mps::Mps) {
     let raw = mps::to_raw(model).expect("valid MPS lowers to RawModel");
@@ -292,7 +276,7 @@ fn raw_model_strategy() -> BoxedStrategy<core_raw::RawModel> {
 }
 
 proptest! {
-    #![proptest_config(config())]
+    #![proptest_config(milp_testkit::proptest_config(128))]
 
     #[test]
     fn raw_model_round_trips_through_mps(raw in raw_model_strategy(), seed in any::<u64>()) {

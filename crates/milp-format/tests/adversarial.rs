@@ -4,26 +4,10 @@ use std::collections::BTreeSet;
 
 use proptest::prelude::*;
 use proptest::sample;
-use proptest::test_runner::{Config, FileFailurePersistence, RngSeed};
 
 use milp_core::{raw, scale};
 use milp_exact::decimal;
 use milp_format::mps;
-
-const SEED: u64 = 0x5EED_0000_0000_AD01;
-
-fn config() -> Config {
-    Config {
-        cases: std::env::var("PROPTEST_CASES")
-            .ok()
-            .and_then(|cases| cases.parse().ok())
-            .unwrap_or(128),
-        rng_seed: RngSeed::Fixed(SEED),
-        failure_persistence: Some(Box::new(FileFailurePersistence::WithSource("regressions"))),
-        source_file: Some(file!()),
-        ..Config::default()
-    }
-}
 
 const ADVERSARIAL_TOKENS: [&str; 42] = [
     "NAME",
@@ -521,7 +505,7 @@ fn adversarial_mps_model() -> impl Strategy<Value = mps::Mps> {
 }
 
 proptest! {
-    #![proptest_config(config())]
+    #![proptest_config(milp_testkit::proptest_config(128))]
 
     #[test]
     fn arbitrary_utf8_and_mps_keywords_never_panic_or_oom(text in adversarial_mps_text()) {

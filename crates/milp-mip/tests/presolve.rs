@@ -2211,8 +2211,184 @@ fn build_proptest_mip(spec: &ProptestMipSpec<'_>) -> Option<problem::Problem> {
     b.build().ok()
 }
 
+fn check_presolve_equivalence_and_determinism(spec: &ProptestMipSpec<'_>) {
+    let Some(prob) = build_proptest_mip(spec) else {
+        return;
+    };
+
+    // 1. Verify strict determinism across identical presolve runs and verify_replay soundness.
+    let mut clk1 = test_clock();
+    let mut clk2 = test_clock();
+    let out1 = presolve::Presolve::run(
+        &prob,
+        policy::PresolvePolicy::default(),
+        space::Acceptance::Every,
+        None,
+        None,
+        &mut clk1,
+    )
+    .unwrap();
+    let out2 = presolve::Presolve::run(
+        &prob,
+        policy::PresolvePolicy::default(),
+        space::Acceptance::Every,
+        None,
+        None,
+        &mut clk2,
+    )
+    .unwrap();
+    assert_eq!(clk1.spent_sub_ticks(), clk2.spent_sub_ticks());
+    match (&out1, &out2) {
+        (presolve::record::Outcome::Reduced(r1), presolve::record::Outcome::Reduced(r2)) => {
+            assert_eq!(&r1.records, &r2.records);
+            let mut vclk = test_clock();
+            presolve::replay::verify_replay(&prob, &r1.records, None, &mut vclk).unwrap();
+        }
+        (
+            presolve::record::Outcome::Infeasible {
+                records,
+                contradiction,
+                ..
+            },
+            presolve::record::Outcome::Infeasible { .. },
+        ) => {
+            let mut vclk = test_clock();
+            let rep =
+                presolve::replay::verify_replay(&prob, records, Some(contradiction), &mut vclk)
+                    .unwrap();
+            assert!(rep.contradiction_confirmed);
+        }
+        _ => {}
+    }
+
+    // 2. Compare full MIP solve with presolve OFF vs default presolve ON.
+    let mut pol_off = policy::MipPolicy::default();
+    pol_off.presolve.enabled = policy::Switch::Off;
+    let pol_on = policy::MipPolicy::default();
+
+    let mut drv_off = search::KernelSearchDriver::new();
+    let mut drv_on = search::KernelSearchDriver::new();
+    let mut obs_off = search::NullObserver;
+    let mut obs_on = search::NullObserver;
+    let res_off = drv_off
+        .solve(
+            search::SearchRequest::new(&prob, &pol_off, exec::Execution::Inline),
+            &mut obs_off,
+        )
+        .unwrap();
+    let res_on = drv_on
+        .solve(
+            search::SearchRequest::new(&prob, &pol_on, exec::Execution::Inline),
+            &mut obs_on,
+        )
+        .unwrap();
+
+    let work_stopped = |st: search::SolveStatus| {
+        matches!(
+            st,
+            search::SolveStatus::FeasibleStopped {
+                reason: clock::StopReason::WorkLimit
+            } | search::SolveStatus::UnsettledStopped {
+                reason: clock::StopReason::WorkLimit
+            }
+        )
+    };
+    if !work_stopped(res_off.status) && !work_stopped(res_on.status) {
+        assert_eq!(res_off.status, res_on.status);
+    } else {
+        assert!(
+            res_off.status != search::SolveStatus::Infeasible
+                && res_on.status != search::SolveStatus::Infeasible,
+            "WorkLimit stop must not coexist with Infeasible: off={:?}, on={:?}",
+            res_off.status,
+            res_on.status
+        );
+    }
+    if let Some(inc_off) = res_off.incumbent.as_ref() {
+        check::check_problem(&prob, &inc_off.point.values, check::CheckMode::Integral).unwrap();
+    }
+    if let Some(inc_on) = res_on.incumbent.as_ref() {
+        check::check_problem(&prob, &inc_on.point.values, check::CheckMode::Integral).unwrap();
+    }
+    if res_off.status == search::SolveStatus::Optimal
+        && res_on.status == search::SolveStatus::Optimal
+    {
+        let inc_off = res_off.incumbent.as_ref().unwrap();
+        let inc_on = res_on.incumbent.as_ref().unwrap();
+        assert_eq!(&inc_off.point.objective, &inc_on.point.objective);
+        let rank_on =
+            check::check_problem(&prob, &inc_on.point.values, check::CheckMode::Integral).unwrap();
+        let rank_off =
+            check::check_problem(&prob, &inc_off.point.values, check::CheckMode::Integral).unwrap();
+        assert_eq!(rank_on, rank_off);
+    }
+}
+
+#[test]
+fn regression_presolve_equivalence_case_1() {
+    let is_int = [false, true, true, false, false, true, false];
+    let bounds = [(0, 0), (-1, 0), (1, -1), (0, 0), (0, 0), (0, 3), (0, 0)];
+    let raw_rows = [
+        (vec![(2, 5), (5, -7), (1, -6)], 2, -11),
+        (vec![(0, 0)], 0, 0),
+    ];
+    let obj1 = [0, 0, 0, 0, 0, 0, 0];
+    let obj2 = [0, 0, 0, 0, 0, 3, 10];
+    check_presolve_equivalence_and_determinism(&ProptestMipSpec {
+        n_cols: 6,
+        is_int: &is_int,
+        bounds: &bounds,
+        rows: &raw_rows,
+        ind_spec: Some((0, 0, 1, 0)),
+        card_cols: &[],
+        obj1: &obj1,
+        obj2: &obj2,
+    });
+}
+
+#[test]
+fn regression_presolve_equivalence_case_2() {
+    let is_int = [false, false, false, false, true, true, false];
+    let bounds = [(0, 0), (2, 0), (0, 0), (0, 0), (0, 1), (0, 0), (0, 0)];
+    let raw_rows = [(vec![(4, 1)], 1, 1), (vec![(0, 0)], 0, 0)];
+    let obj1 = [0, 0, 0, 0, 0, 0, 0];
+    let obj2 = [0, 0, 0, 0, 0, 0, 1];
+    check_presolve_equivalence_and_determinism(&ProptestMipSpec {
+        n_cols: 6,
+        is_int: &is_int,
+        bounds: &bounds,
+        rows: &raw_rows,
+        ind_spec: Some((4, 0, 1, -1)),
+        card_cols: &[],
+        obj1: &obj1,
+        obj2: &obj2,
+    });
+}
+
+#[test]
+fn regression_presolve_equivalence_case_3() {
+    let is_int = [false, true, false, false, false, false, false];
+    let bounds = [(0, 0), (0, 1), (1, 1), (0, 0), (0, 0), (-1, 0), (0, 0)];
+    let raw_rows = [
+        (vec![(5, 13), (2, -6), (1, 14)], 1, -6),
+        (vec![(0, 0)], 0, 0),
+    ];
+    let obj1 = [0, 0, 0, 0, 0, 0, 0];
+    let obj2 = [0, 5, 5, -2, -2, 6, -12];
+    check_presolve_equivalence_and_determinism(&ProptestMipSpec {
+        n_cols: 6,
+        is_int: &is_int,
+        bounds: &bounds,
+        rows: &raw_rows,
+        ind_spec: Some((2, 0, 1, 0)),
+        card_cols: &[],
+        obj1: &obj1,
+        obj2: &obj2,
+    });
+}
+
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(32))]
+    #![proptest_config(milp_testkit::proptest_config(32))]
     #[test]
     fn presolve_exact_equivalence_and_determinism(
         n_cols in 3_usize..=7,
@@ -2234,7 +2410,7 @@ proptest! {
         obj1 in prop::collection::vec(-20_i64..=20, 7),
         obj2 in prop::collection::vec(-20_i64..=20, 7),
     ) {
-        let Some(prob) = build_proptest_mip(&ProptestMipSpec {
+        check_presolve_equivalence_and_determinism(&ProptestMipSpec {
             n_cols,
             is_int: &is_int,
             bounds: &bounds,
@@ -2243,113 +2419,7 @@ proptest! {
             card_cols: &card_cols,
             obj1: &obj1,
             obj2: &obj2,
-        }) else {
-            return Ok(());
-        };
-
-        // 1. Verify strict determinism across identical presolve runs and verify_replay soundness.
-        let mut clk1 = test_clock();
-        let mut clk2 = test_clock();
-        let out1 = presolve::Presolve::run(
-            &prob,
-            policy::PresolvePolicy::default(),
-            space::Acceptance::Every,
-            None,
-            None,
-            &mut clk1,
-        )
-        .unwrap();
-        let out2 = presolve::Presolve::run(
-            &prob,
-            policy::PresolvePolicy::default(),
-            space::Acceptance::Every,
-            None,
-            None,
-            &mut clk2,
-        )
-        .unwrap();
-        prop_assert_eq!(clk1.spent_sub_ticks(), clk2.spent_sub_ticks());
-        match (&out1, &out2) {
-            (presolve::record::Outcome::Reduced(r1), presolve::record::Outcome::Reduced(r2)) => {
-                prop_assert_eq!(&r1.records, &r2.records);
-                let mut vclk = test_clock();
-                presolve::replay::verify_replay(&prob, &r1.records, None, &mut vclk).unwrap();
-            }
-            (
-                presolve::record::Outcome::Infeasible { records, contradiction, .. },
-                presolve::record::Outcome::Infeasible { .. },
-            ) => {
-                let mut vclk = test_clock();
-                let rep = presolve::replay::verify_replay(&prob, records, Some(contradiction), &mut vclk).unwrap();
-                prop_assert!(rep.contradiction_confirmed);
-            }
-            _ => {}
-        }
-
-        // 2. Compare full MIP solve with presolve OFF vs default presolve ON.
-        let mut pol_off = policy::MipPolicy::default();
-        pol_off.presolve.enabled = policy::Switch::Off;
-        let pol_on = policy::MipPolicy::default();
-
-        let mut drv_off = search::KernelSearchDriver::new();
-        let mut drv_on = search::KernelSearchDriver::new();
-        let mut obs_off = search::NullObserver;
-        let mut obs_on = search::NullObserver;
-        let res_off = drv_off
-            .solve(
-                search::SearchRequest::new(&prob, &pol_off, exec::Execution::Inline),
-                &mut obs_off,
-            )
-            .unwrap();
-        let res_on = drv_on
-            .solve(
-                search::SearchRequest::new(&prob, &pol_on, exec::Execution::Inline),
-                &mut obs_on,
-            )
-            .unwrap();
-
-        let work_stopped = |st: search::SolveStatus| {
-            matches!(
-                st,
-                search::SolveStatus::FeasibleStopped {
-                    reason: clock::StopReason::WorkLimit
-                } | search::SolveStatus::UnsettledStopped {
-                    reason: clock::StopReason::WorkLimit
-                }
-            )
-        };
-        if !work_stopped(res_off.status) && !work_stopped(res_on.status) {
-            prop_assert_eq!(res_off.status, res_on.status);
-        } else {
-            prop_assert!(
-                res_off.status != search::SolveStatus::Infeasible
-                    && res_on.status != search::SolveStatus::Infeasible,
-                "WorkLimit stop must not coexist with Infeasible: off={:?}, on={:?}",
-                res_off.status,
-                res_on.status
-            );
-        }
-        if let Some(inc_off) = res_off.incumbent.as_ref() {
-            check::check_problem(&prob, &inc_off.point.values, check::CheckMode::Integral)
-                .unwrap();
-        }
-        if let Some(inc_on) = res_on.incumbent.as_ref() {
-            check::check_problem(&prob, &inc_on.point.values, check::CheckMode::Integral).unwrap();
-        }
-        if res_off.status == search::SolveStatus::Optimal
-            && res_on.status == search::SolveStatus::Optimal
-        {
-            let inc_off = res_off.incumbent.as_ref().unwrap();
-            let inc_on = res_on.incumbent.as_ref().unwrap();
-            prop_assert_eq!(&inc_off.point.objective, &inc_on.point.objective);
-            let rank_on =
-                check::check_problem(&prob, &inc_on.point.values, check::CheckMode::Integral)
-                    .unwrap();
-            let rank_off =
-                check::check_problem(&prob, &inc_off.point.values, check::CheckMode::Integral)
-                    .unwrap();
-            prop_assert_eq!(rank_on, rank_off);
-        }
+        });
     }
 }
 

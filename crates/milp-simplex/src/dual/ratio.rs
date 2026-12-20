@@ -936,6 +936,42 @@ mod tests {
         })
     }
 
+    #[test]
+    fn regression_one_group_turn_within_rounding_matches_sorted_walk() {
+        let entries = [
+            (0_u32, 3_000_000_000_000_000.0_f64),
+            (6, 3_000_000_000_000_000.0),
+            (4, 220.730_084_646_669_9),
+            (7, 24.173_242_195_907_25),
+            (8, 3_000_000_000_000_000.0),
+            (2, 0.1),
+            (3, 864.230_929_244_104_9),
+            (5, 0.1),
+            (1, 5.854_700_035_225_489),
+        ];
+        let candidates: Vec<_> = entries
+            .into_iter()
+            .map(|(var, width)| {
+                breakpoint::Candidate::new(
+                    slot::Var::from_slot(var),
+                    1.0,
+                    1.0,
+                    (0.0, 1.0),
+                    policy::DUAL_FEASIBILITY,
+                    width,
+                )
+            })
+            .collect();
+        let given = (9_000_000_000_001_115.0_f64, 0.0, true);
+        let (deferred, choice) = walked(&candidates, breakpoint::EagerSort::Deferred, given, 0);
+        let (sorted, expected) = walked(&candidates, breakpoint::EagerSort::Eager, given, 0);
+
+        assert_eq!(choice, expected);
+        assert_eq!(deferred.flips(), sorted.flips());
+        assert_eq!(deferred.gain().to_bits(), sorted.gain().to_bits());
+        assert_eq!(deferred.tally, sorted.tally);
+    }
+
     proptest! {
         #[test]
         fn a_turn_within_rounding_of_the_drop_waits_for_the_order(

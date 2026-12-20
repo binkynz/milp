@@ -174,8 +174,142 @@ fn steered_row_retains_written_bound_against_dual_fixing_and_emission() {
     );
 }
 
+fn check_random_sparse_lp_presolve_matches_direct_solve(seed: u64, ncols: usize, nrows: usize) {
+    let mut rng = seed ^ 0x9E37_79B9_7F4A_7C15;
+    let mut next_u64 = || {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+
+    let mut b = builder::Builder::new();
+    let mut cols = Vec::with_capacity(ncols);
+    let mut col_bounds = Vec::with_capacity(ncols);
+    for _ in 0..ncols {
+        let kind = next_u64() % 5;
+        let (lo, hi, steer) = match kind {
+            0 => {
+                let v = (next_u64() % 7) as i64;
+                (v, v, column::Steering::NONE)
+            }
+            1 => (-1000, 1000, column::Steering::BOTH),
+            2 => (
+                0,
+                1000,
+                column::Steering::of(column::SideRole::Owned, column::SideRole::Steering),
+            ),
+            _ => {
+                let lo = -((next_u64() % 5) as i64);
+                let hi = lo + ((next_u64() % 10 + 1) as i64);
+                (lo, hi, column::Steering::NONE)
+            }
+        };
+        let boxed = fixture::bounds(lo, hi);
+        let id = if steer.any() {
+            b.steered(boxed, steer).unwrap()
+        } else {
+            b.column(boxed).unwrap()
+        };
+        cols.push(id);
+        col_bounds.push((lo, hi, steer));
+    }
+
+    let mut row_ok = true;
+    for _ in 0..nrows {
+        let mut pairs = Vec::new();
+        for &id in &cols {
+            if next_u64().is_multiple_of(3) {
+                let coeff = ((next_u64() % 9) as i64) - 4;
+                if coeff != 0 {
+                    pairs.push((id, coeff));
+                }
+            }
+        }
+        let rhs = ((next_u64() % 21) as i64) - 10;
+        let range = match next_u64() % 4 {
+            0 => row::Range::Equal(rhs),
+            1 => row::Range::AtLeast(rhs),
+            2 => row::Range::AtMost(rhs),
+            _ => fixture::between(rhs, rhs + 5),
+        };
+        if b.row(fixture::terms(pairs), range).is_err() {
+            row_ok = false;
+            break;
+        }
+    }
+    if !row_ok {
+        return;
+    }
+
+    let obj_pairs: Vec<_> = cols
+        .iter()
+        .filter_map(|&id| {
+            let c = ((next_u64() % 11) as i64) - 5;
+            (c != 0).then_some((id, c))
+        })
+        .collect();
+    let Ok((b, _)) = b.objective(fixture::terms(obj_pairs)) else {
+        return;
+    };
+    let orig = Arc::new(b.build());
+
+    let req = solve::Request::new(solve::Budget::new(solve::Pivots::new(10_000)));
+    let mut orig_eng = session::Session::new(Arc::clone(&orig), policy::SimplexPolicy::default());
+    let orig_out = orig_eng.solve(req).unwrap();
+
+    match presolve::presolve(&orig) {
+        presolve::Outcome::Infeasible => {
+            assert!(
+                !matches!(orig_out, solve::Outcome::Optimal(_)),
+                "presolve reported infeasible while direct solve was {orig_out:?}"
+            );
+        }
+        presolve::Outcome::Presolved(presolved) => {
+            let red = Arc::new(presolved.model().clone());
+            let mut red_eng =
+                session::Session::new(Arc::clone(&red), policy::SimplexPolicy::default());
+            let red_out = red_eng.solve(req).unwrap();
+            match (&orig_out, &red_out) {
+                (solve::Outcome::Infeasible(_), solve::Outcome::Infeasible(_)) => {}
+                (solve::Outcome::Optimal(vo), solve::Outcome::Optimal(vr)) => {
+                    let orig_safe = vo.safe().unwrap();
+                    let red_safe = vr.safe().unwrap();
+                    match (orig_safe, red_safe) {
+                        (Some(_), Some(_)) => {
+                            let orig_obj = vo.objective();
+                            let red_obj = vr.objective()
+                                * (presolved.stack().objective_gcd() as f64)
+                                + (presolved.stack().objective_offset() as f64);
+                            let tol = 1e-5 * (1.0 + orig_obj.abs().max(red_obj.abs()));
+                            assert!(
+                                (orig_obj - red_obj).abs() <= tol,
+                                "orig={orig_obj} vs red={red_obj}"
+                            );
+                        }
+                        (None, None) => {}
+                        (o, r) => {
+                            panic!("boundedness mismatch: orig_safe={o:?} vs red_safe={r:?}");
+                        }
+                    }
+                }
+                (solve::Outcome::Optimal(vo), solve::Outcome::Unsolved(_)) => {
+                    let _ = vo;
+                }
+                _ => {}
+            }
+        }
+        presolve::Outcome::Cancelled => unreachable!("uncancelled presolve never cancels"),
+    }
+}
+
+#[test]
+fn regression_sparse_lp_presolve_seed_8654_ncols_11_nrows_5() {
+    check_random_sparse_lp_presolve_matches_direct_solve(8654, 11, 5);
+}
+
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(64))]
+    #![proptest_config(milp_testkit::proptest_config(64))]
 
     #[test]
     fn random_sparse_lp_presolve_matches_direct_solve(
@@ -183,130 +317,7 @@ proptest! {
         ncols in 3_usize..16,
         nrows in 2_usize..12,
     ) {
-        let mut rng = seed ^ 0x9E37_79B9_7F4A_7C15;
-        let mut next_u64 = || {
-            rng ^= rng << 13;
-            rng ^= rng >> 7;
-            rng ^= rng << 17;
-            rng
-        };
-
-        let mut b = builder::Builder::new();
-        let mut cols = Vec::with_capacity(ncols);
-        let mut col_bounds = Vec::with_capacity(ncols);
-        for _ in 0..ncols {
-            let kind = next_u64() % 5;
-            let (lo, hi, steer) = match kind {
-                0 => {
-                    let v = (next_u64() % 7) as i64;
-                    (v, v, column::Steering::NONE)
-                }
-                1 => (-1000, 1000, column::Steering::BOTH),
-                2 => (0, 1000, column::Steering::of(column::SideRole::Owned, column::SideRole::Steering)),
-                _ => {
-                    let lo = -((next_u64() % 5) as i64);
-                    let hi = lo + ((next_u64() % 10 + 1) as i64);
-                    (lo, hi, column::Steering::NONE)
-                }
-            };
-            let boxed = fixture::bounds(lo, hi);
-            let id = if steer.any() {
-                b.steered(boxed, steer).unwrap()
-            } else {
-                b.column(boxed).unwrap()
-            };
-            cols.push(id);
-            col_bounds.push((lo, hi, steer));
-        }
-
-        let mut row_ok = true;
-        for _ in 0..nrows {
-            let mut pairs = Vec::new();
-            for &id in &cols {
-                if next_u64().is_multiple_of(3) {
-                    let coeff = ((next_u64() % 9) as i64) - 4;
-                    if coeff != 0 {
-                        pairs.push((id, coeff));
-                    }
-                }
-            }
-            let rhs = ((next_u64() % 21) as i64) - 10;
-            let range = match next_u64() % 4 {
-                0 => row::Range::Equal(rhs),
-                1 => row::Range::AtLeast(rhs),
-                2 => row::Range::AtMost(rhs),
-                _ => fixture::between(rhs, rhs + 5),
-            };
-            if b.row(fixture::terms(pairs), range).is_err() {
-                row_ok = false;
-                break;
-            }
-        }
-        if !row_ok {
-            return Ok(());
-        }
-
-        let obj_pairs: Vec<_> = cols
-            .iter()
-            .filter_map(|&id| {
-                let c = ((next_u64() % 11) as i64) - 5;
-                (c != 0).then_some((id, c))
-            })
-            .collect();
-        let Ok((b, _)) = b.objective(fixture::terms(obj_pairs)) else {
-            return Ok(());
-        };
-        let orig = Arc::new(b.build());
-
-        let req = solve::Request::new(solve::Budget::new(solve::Pivots::new(10_000)));
-        let mut orig_eng = session::Session::new(Arc::clone(&orig), policy::SimplexPolicy::default());
-        let orig_out = orig_eng.solve(req).unwrap();
-
-        match presolve::presolve(&orig) {
-            presolve::Outcome::Infeasible => {
-                prop_assert!(
-                    !matches!(orig_out, solve::Outcome::Optimal(_)),
-                    "presolve reported infeasible while direct solve was {orig_out:?}"
-                );
-            }
-            presolve::Outcome::Presolved(presolved) => {
-                let red = Arc::new(presolved.model().clone());
-                let mut red_eng = session::Session::new(Arc::clone(&red), policy::SimplexPolicy::default());
-                let red_out = red_eng.solve(req).unwrap();
-                match (&orig_out, &red_out) {
-                    (solve::Outcome::Infeasible(_), solve::Outcome::Infeasible(_)) => {}
-                    (solve::Outcome::Optimal(vo), solve::Outcome::Optimal(vr)) => {
-                        let orig_safe = vo.safe().unwrap();
-                        let red_safe = vr.safe().unwrap();
-                        match (orig_safe, red_safe) {
-                            (Some(_), Some(_)) => {
-                                let orig_obj = vo.objective();
-                                let red_obj = vr.objective()
-                                    * (presolved.stack().objective_gcd() as f64)
-                                    + (presolved.stack().objective_offset() as f64);
-                                let tol = 1e-5 * (1.0 + orig_obj.abs().max(red_obj.abs()));
-                                prop_assert!(
-                                    (orig_obj - red_obj).abs() <= tol,
-                                    "orig={orig_obj} vs red={red_obj}"
-                                );
-                            }
-                            (None, None) => {}
-                            (o, r) => {
-                                prop_assert!(
-                                    false,
-                                    "boundedness mismatch: orig_safe={o:?} vs red_safe={r:?}"
-                                );
-                            }
-                        }
-                    }
-                    (solve::Outcome::Optimal(vo), solve::Outcome::Unsolved(_)) => {
-                        let _ = vo;
-                    }
-                    _ => {}
-                }
-            }
-            presolve::Outcome::Cancelled => unreachable!("uncancelled presolve never cancels"),
-        }
+        check_random_sparse_lp_presolve_matches_direct_solve(seed, ncols, nrows);
     }
 }
 

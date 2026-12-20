@@ -1,11 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use proptest::prelude::*;
-use proptest::test_runner::{Config, FileFailurePersistence, RngSeed};
 
 use milp_simplex::model::{builder, column, objective, row, term};
-
-const SEED: u64 = 0x5EED_0000_0000_0001;
 
 #[derive(Clone, Copy, Debug)]
 enum Sides {
@@ -75,14 +72,6 @@ impl Stage {
                 (Stage::Ready(builder), built)
             }
         }
-    }
-}
-
-fn config() -> Config {
-    Config {
-        rng_seed: RngSeed::Fixed(SEED),
-        failure_persistence: Some(Box::new(FileFailurePersistence::WithSource("regressions"))),
-        ..Config::default()
     }
 }
 
@@ -319,7 +308,7 @@ fn range(sides: Sides) -> Result<row::Range, Failure> {
 }
 
 proptest! {
-    #![proptest_config(config())]
+    #![proptest_config(milp_testkit::proptest_config(256))]
 
     #[test]
     fn fuzzed_values_and_builder_input_match_the_reference(operations in prop::collection::vec(operation(), 0..40)) {

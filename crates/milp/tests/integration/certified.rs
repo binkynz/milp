@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 //! Integration tests for certified solving (`BuiltModel::solve_certified`), VIPR 1.0 proof
 //! verification (`verify_vipr` / `verify_vipr_str`), tamper detection, memory caps, and error paths.
 
@@ -12,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use milp::exec;
 use milp::{certificate, check, lazy, model, options, outcome};
 
-mod support;
+use crate::support;
 
 struct DummyLazy {
     vars: [model::Var; 1],

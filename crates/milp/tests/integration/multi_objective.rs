@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 //! Integration tests for lexicographic multi-objective optimization, [`milp::model::HoldRule`],
 //! [`milp::options::UnsettledPolicy`], [`milp::model::TieDirection`], and per-level overrides.
 
@@ -8,7 +6,7 @@ use std::num::NonZeroU64;
 
 use milp::{check, exact, model, options, outcome};
 
-mod support;
+use crate::support;
 
 #[test]
 fn lex_levels_hold_rules_exact_absolute_and_relative_produce_distinct_optima() {

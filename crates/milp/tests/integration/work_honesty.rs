@@ -1,12 +1,10 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 //! Work accounting honesty tests verifying `1 WorkUnit == 1,024 sub-ticks`, `DummyClockGuard`
 //! zero-leak isolation, consistent MILP/LP work scaling, and honest `Budget::Work` bounding.
 
 use milp::{check, lp, model, options};
 use milp_core::clock;
 
-mod support;
+use crate::support;
 
 #[test]
 fn work_unit_constant_matches_1024_sub_ticks_and_dummy_clock_guard_never_leaks() {
