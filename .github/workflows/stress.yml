@@ -48,6 +48,8 @@ jobs:
             echo "::error::proptest-cases must be a positive integer up to 9999999, not $PROPTEST_CASES"
             exit 1
           fi
+          # Runs workspace tests including `milp` integration `stability` permutation/ablation
+          # sweeps, whose iteration count scales automatically with PROPTEST_CASES.
           cargo nextest run --profile ci --cargo-profile ci --workspace --all-features
       - name: Upload any generated proptest regressions
         if: failure()

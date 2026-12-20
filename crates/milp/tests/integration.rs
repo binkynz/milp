@@ -38,6 +38,8 @@ mod lp;
 mod mps;
 #[path = "integration/multi_objective.rs"]
 mod multi_objective;
+#[path = "integration/stability.rs"]
+mod stability;
 #[path = "integration/tree_progress.rs"]
 mod tree_progress;
 #[path = "integration/unbounded.rs"]
