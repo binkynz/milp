@@ -215,9 +215,13 @@ pub(crate) fn run_bench(args: crate::RunArgs) -> Result<ExitCode, crate::BenchEr
         None => None,
     };
 
-    let base_options = match args.exec.settings.as_deref() {
-        Some(path) => crate::load_settings_json(path)?.apply_to(options::Options::default())?,
-        None => options::Options::default(),
+    let (base_options, ablation) = match args.exec.settings.as_deref() {
+        Some(path) => {
+            let settings = crate::load_settings_json(path)?;
+            let opts = settings.apply_to(options::Options::default())?;
+            (opts, settings.ablation)
+        }
+        None => (options::Options::default(), None),
     };
 
     let rows: Vec<crate::BenchRow> = match args.target.suite {
@@ -295,6 +299,7 @@ pub(crate) fn run_bench(args: crate::RunArgs) -> Result<ExitCode, crate::BenchEr
                         options: base_options.clone(),
                         timeout,
                         permutation: None,
+                        ablation: ablation.as_ref(),
                     };
                     miplib::run_instance(entry, &req)
                 })
@@ -313,6 +318,7 @@ pub(crate) fn run_bench(args: crate::RunArgs) -> Result<ExitCode, crate::BenchEr
                         options: base_options.clone(),
                         timeout,
                         permutation: Some(*perm_idx),
+                        ablation: ablation.as_ref(),
                     };
                     let mut row = miplib::run_instance(entry, &req);
                     row.id.instance = format!("{}#p{perm_idx}", entry.name);
@@ -338,6 +344,7 @@ pub(crate) fn run_bench(args: crate::RunArgs) -> Result<ExitCode, crate::BenchEr
                         options: base_options.clone(),
                         timeout,
                         permutation: None,
+                        ablation: ablation.clone(),
                     };
                     multilevel::run_instance(inst, &req)
                 })
@@ -354,6 +361,7 @@ pub(crate) fn run_bench(args: crate::RunArgs) -> Result<ExitCode, crate::BenchEr
                         options: base_options.clone(),
                         timeout,
                         permutation: Some(*perm_idx),
+                        ablation: ablation.clone(),
                     };
                     let mut row = multilevel::run_instance(inst, &req);
                     row.id.instance = format!("{}#p{perm_idx}", inst.name);
@@ -382,6 +390,7 @@ pub(crate) fn run_bench(args: crate::RunArgs) -> Result<ExitCode, crate::BenchEr
                 options: base_options,
                 timeout,
                 permutations,
+                ablation: ablation.as_ref(),
             };
             canary::run_canary(&req)?
         }
@@ -664,6 +673,7 @@ mod tests {
             options: milp::options::Options::default(),
             timeout: None,
             permutation: None,
+            ablation: None,
         };
         let row = multilevel::run_instance(inst, &req);
         let phase_row = runner::phases::PhaseRow::from_row(&row);
@@ -825,6 +835,7 @@ mod tests {
             options: milp::options::Options::default(),
             timeout: None,
             permutation: None,
+            ablation: None,
         };
         let row = multilevel::run_instance(inst, &req);
         assert_ne!(row.outcome.verdict, "wrong");

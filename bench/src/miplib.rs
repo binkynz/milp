@@ -184,6 +184,8 @@ pub struct MiplibRunRequest<'a> {
     pub timeout: Option<Duration>,
     /// Optional deterministic row/column permutation index.
     pub permutation: Option<u32>,
+    /// Optional per-component deterministic ablation overrides.
+    pub ablation: Option<&'a milp_model::ablation::AblationOverrides>,
 }
 
 /// Solves and independently checks one MIPLIB 2017 benchmark instance.
@@ -349,7 +351,12 @@ pub fn run_instance(entry: &manifest::MiplibEntry, req: &MiplibRunRequest<'_>) -
     };
     let cancel = exec::CancelToken::new();
     let timed = runner::run_with_timeout(req.timeout, &cancel, || {
-        loaded.solve_with(&opts, &[], Some(&cancel), Some(&mut recorder))
+        match (req.ablation, loaded.model()) {
+            (Some(ablation), Some(built)) => {
+                built.solve_with_ablation(&opts, ablation, Some(&cancel), Some(&mut recorder))
+            }
+            _ => loaded.solve_with(&opts, &[], Some(&cancel), Some(&mut recorder)),
+        }
     });
     let timed_out = timed.outcome == runner::TimeoutOutcome::TimedOut;
 

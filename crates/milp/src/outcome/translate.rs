@@ -513,15 +513,16 @@ fn build_certificate(
     #[cfg(feature = "vipr")]
     {
         let mut level_data = Vec::with_capacity(num_levels);
-        let emitted = raw.witnesses.vipr_proof.as_ref();
         for idx in 0..num_levels {
-            let is_proof_carrier = idx + 1 == num_levels;
-            let level_bytes = if is_proof_carrier {
-                emitted.map(|p| p.bytes.clone())
-            } else {
-                None
+            let (lvl_status, emitted) = match raw.witnesses.level_vipr_proofs.get(idx) {
+                Some((_, st, proof)) => (*st, proof.as_ref()),
+                None if idx + 1 == num_levels => {
+                    (raw.witnesses.vipr_status, raw.witnesses.vipr_proof.as_ref())
+                }
+                None => (raw.witnesses.vipr_status, None),
             };
-            let status = match raw.witnesses.vipr_status {
+            let level_bytes = emitted.map(|p| p.bytes.clone());
+            let status = match lvl_status {
                 mip_search::ViprStatus::Certified => {
                     if let (Some(bytes), Some(proof)) = (&level_bytes, emitted) {
                         if !proof.proven {

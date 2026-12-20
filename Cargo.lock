@@ -441,6 +441,7 @@ dependencies = [
  "milp-core",
  "milp-exact",
  "milp-format",
+ "milp-model",
  "num-bigint",
  "num-rational",
  "num-traits",

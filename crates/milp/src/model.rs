@@ -38,11 +38,9 @@ impl Var {
     pub(crate) const fn from_slot(slot: u32) -> Self {
         Self(slot)
     }
-
     pub(crate) fn to_column(self) -> column::Id {
         column::Id::new(self.0)
     }
-
     pub(crate) fn from_column(col: column::Id) -> Self {
         Self(col.get())
     }
@@ -90,7 +88,6 @@ impl LevelId {
     pub(crate) const fn from_slot(slot: u32) -> Self {
         Self(slot)
     }
-
     pub(crate) fn to_core(self) -> objective::LevelId {
         objective::LevelId::new(self.0)
     }
@@ -427,7 +424,6 @@ impl Model {
             return Err(BuildError::UnknownVar(var));
         };
         spec.name = Some(name.into());
-
         Ok(())
     }
 
@@ -440,7 +436,6 @@ impl Model {
         let pending = constraint.into_pending()?.0;
         let slot = u32::try_from(self.constraints.len()).map_err(|_| BuildError::Overflow)?;
         self.constraints.push(pending);
-
         Ok(Constraint::from_slot(slot))
     }
 
@@ -492,7 +487,6 @@ impl Model {
         callback: impl lazy::LazyCallback + 'static,
     ) -> Result<(), BuildError> {
         self.lazy.push(Arc::new(callback));
-
         Ok(())
     }
 
@@ -539,7 +533,6 @@ impl Model {
             constant,
             rule: hold,
         });
-
         Ok(LevelId::from_slot(slot))
     }
 
@@ -551,7 +544,6 @@ impl Model {
     /// Appends a deterministic tie-break rule applied after all explicit objective levels settle.
     pub fn add_tie_break(&mut self, var: Var, direction: TieDirection) -> Result<(), BuildError> {
         self.ties.push(PendingTie { var, direction });
-
         Ok(())
     }
 
@@ -569,7 +561,6 @@ impl Model {
     ) -> Result<Var, BuildError> {
         let slot = u32::try_from(self.vars.len()).map_err(|_| BuildError::Overflow)?;
         self.vars.push(VarSpec { bounds, kind, name });
-
         Ok(Var::from_slot(slot))
     }
 }
@@ -710,6 +701,17 @@ impl BuiltModel {
         driver::solve(self, opts, warm_starts, cancel, observer)
     }
 
+    #[doc(hidden)]
+    pub fn solve_with_ablation(
+        &self,
+        opts: &options::Options,
+        ablation: &milp_model::ablation::AblationOverrides,
+        cancel: Option<&exec::CancelToken>,
+        observer: Option<&mut dyn outcome::Observer>,
+    ) -> Result<outcome::Outcome, outcome::SolveError> {
+        driver::solve_with_ablation(self, opts, ablation, cancel, observer)
+    }
+
     /// Solves this model with proof checking and (when feature `vipr` is enabled) VIPR 1.0 proof
     /// emission (defaults `opts.certification` when `None`).
     pub fn solve_certified(
@@ -744,11 +746,9 @@ impl BuiltModel {
     pub(crate) fn core_problem(&self) -> &Arc<problem::Problem> {
         &self.problem
     }
-
     pub(crate) fn senses(&self) -> &[Sense] {
         &self.senses
     }
-
     pub(crate) fn lazy_callbacks(&self) -> &[RegisteredLazy] {
         &self.lazy
     }

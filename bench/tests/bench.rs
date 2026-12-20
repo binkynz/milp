@@ -924,3 +924,71 @@ fn bench_diff_reports_integrals_tree_estimates_and_budget_overruns() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn settings_json_ablation_overrides_run_multilevel_exact() {
+    use milp_model::ablation::{ComponentId, CutFamily, HeurRuleId};
+
+    let dir = temp_dir("ablation_settings");
+    let settings_json = dir.join("ablation.json");
+    let out_tsv = dir.join("ablated.tsv");
+    let json = r#"{
+        "ablation": {
+            "disabled": ["cut:gomory", "heur:feasibility_pump"],
+            "effort_per_mille": {"cut:knapsack": 500}
+        }
+    }"#;
+    fs::write(&settings_json, json).unwrap();
+
+    let settings = milp_bench::load_settings_json(&settings_json).unwrap();
+    let ablation = settings.ablation.as_ref().unwrap();
+    assert!(!ablation.is_enabled(ComponentId::Cut(CutFamily::Gomory)));
+    assert!(!ablation.is_enabled(ComponentId::Heur(HeurRuleId::FeasibilityPump)));
+    assert_eq!(
+        ablation.scale_per_mille(ComponentId::Cut(CutFamily::Knapsack)),
+        500
+    );
+    let default_opts = milp::options::Options::default();
+    let applied_opts = settings.apply_to(default_opts.clone()).unwrap();
+    assert_eq!(applied_opts.emphasis, default_opts.emphasis);
+    assert_eq!(applied_opts.seed, default_opts.seed);
+    assert_eq!(applied_opts.limits, default_opts.limits);
+    assert_eq!(applied_opts.unsettled, default_opts.unsettled);
+
+    let res = run_bench_cli(&[
+        "run",
+        "--suite",
+        "multilevel",
+        "--only",
+        "cond_card_cover_30x15",
+        "--raw-work-limit",
+        "500000",
+        "--workers",
+        "1",
+        "--threads",
+        "1",
+        "--settings",
+        settings_json.to_str().unwrap(),
+        "--out",
+        out_tsv.to_str().unwrap(),
+    ]);
+    assert!(
+        res.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+
+    let rows = milp_bench::diff::read_tsv(&out_tsv).unwrap();
+    assert_eq!(rows.len(), 1);
+    let wrong = rows.iter().filter(|r| r.outcome.verdict == "wrong").count();
+    let error = rows.iter().filter(|r| r.outcome.verdict == "error").count();
+    assert_eq!(wrong, 0);
+    assert_eq!(error, 0);
+    let row = rows.first().unwrap();
+    assert_eq!(row.id.instance, "cond_card_cover_30x15");
+    assert_eq!(row.outcome.check, "met");
+    assert!(row.anytime.has_incumbent);
+    assert_eq!(row.outcome.objective, "1");
+
+    let _ = fs::remove_dir_all(&dir);
+}

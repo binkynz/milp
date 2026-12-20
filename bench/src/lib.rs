@@ -279,6 +279,8 @@ pub struct BenchSettings {
     pub tree_memory_mib: Option<u64>,
     /// Lexicographic unsettled policy (`"stop"`, `"drop_hold"`).
     pub unsettled: Option<String>,
+    /// Optional per-component deterministic ablation overrides (not stored on `milp::Options`).
+    pub ablation: Option<milp_model::ablation::AblationOverrides>,
 }
 
 impl BenchSettings {

@@ -24,6 +24,7 @@ milp = { workspace = true, features = ["mps", "num-rational-interop"] }
 milp-core = { workspace = true, features = ["bigint"] }
 milp-exact = { workspace = true, features = ["bigint"] }
 milp-format = { workspace = true, features = ["mps", "vipr"] }
+milp-model = { workspace = true, features = ["serde"] }
 num-bigint.workspace = true
 num-rational.workspace = true
 num-traits.workspace = true

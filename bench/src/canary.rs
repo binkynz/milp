@@ -43,6 +43,8 @@ pub struct CanaryRequest<'a> {
     pub timeout: Option<Duration>,
     /// Number of permutations per instance (`>= 1`).
     pub permutations: u32,
+    /// Optional per-component deterministic ablation overrides.
+    pub ablation: Option<&'a milp_model::ablation::AblationOverrides>,
 }
 
 #[derive(Clone)]
@@ -193,6 +195,7 @@ fn execute_canary_item(
                 options: req.options.clone(),
                 timeout: req.timeout,
                 permutation,
+                ablation: req.ablation,
             };
             miplib::run_instance(entry, &mreq)
         }
@@ -204,6 +207,7 @@ fn execute_canary_item(
                 options: req.options.clone(),
                 timeout: req.timeout,
                 permutation,
+                ablation: req.ablation.cloned(),
             };
             multilevel::run_instance(inst, &mreq)
         }

@@ -27,10 +27,39 @@ pub(crate) fn solve(
 
     if let Some(cert) = opts.certification {
         validate_certification_model(built)?;
-        return dispatch(built, opts, Some(cert), warm_starts, cancel, observer);
+        return dispatch(built, opts, Some(cert), warm_starts, cancel, observer, None);
     }
 
-    dispatch(built, opts, None, warm_starts, cancel, observer)
+    dispatch(built, opts, None, warm_starts, cancel, observer, None)
+}
+
+pub(crate) fn solve_with_ablation(
+    built: &model::BuiltModel,
+    opts: &options::Options,
+    ablation: &milp_model::ablation::AblationOverrides,
+    cancel: Option<&exec::CancelToken>,
+    observer: Option<&mut dyn outcome::Observer>,
+) -> Result<outcome::Outcome, outcome::SolveError> {
+    for &lvl in opts.level_overrides.keys() {
+        if lvl.index() >= built.num_levels() {
+            return Err(outcome::SolveError::UnknownLevel(lvl));
+        }
+    }
+
+    if let Some(cert) = opts.certification {
+        validate_certification_model(built)?;
+        return dispatch(
+            built,
+            opts,
+            Some(cert),
+            &[],
+            cancel,
+            observer,
+            Some(ablation),
+        );
+    }
+
+    dispatch(built, opts, None, &[], cancel, observer, Some(ablation))
 }
 
 pub(crate) fn solve_certified(
@@ -47,7 +76,7 @@ pub(crate) fn solve_certified(
     validate_certification_model(built)?;
 
     let cert = opts.certification.unwrap_or_default();
-    dispatch(built, opts, Some(cert), &[], cancel, observer)
+    dispatch(built, opts, Some(cert), &[], cancel, observer, None)
 }
 
 fn validate_certification_model(built: &model::BuiltModel) -> Result<(), outcome::SolveError> {
@@ -74,6 +103,7 @@ fn dispatch(
     warm_starts: &[outcome::WarmStart],
     cancel: Option<&exec::CancelToken>,
     observer: Option<&mut dyn outcome::Observer>,
+    ablation: Option<&milp_model::ablation::AblationOverrides>,
 ) -> Result<outcome::Outcome, outcome::SolveError> {
     let derived = options::derive_policies(opts, cert.as_ref()).map_err(|e| {
         outcome::SolveError::InvalidOptions {
@@ -98,6 +128,7 @@ fn dispatch(
             cancel_opt: opts.cancel.as_ref(),
             cert_cap_bytes: cert.map(|c| c.proof_memory.as_bytes()),
             pure_lp,
+            ablation,
         },
         observer,
     )
@@ -118,6 +149,7 @@ struct SolveInput<'a> {
     cert_cap_bytes: Option<u64>,
     /// Set when the model is a pure LP solved on the exact LP path instead of the MIP search.
     pure_lp: Option<pure_lp::PureLpRoute>,
+    ablation: Option<&'a milp_model::ablation::AblationOverrides>,
 }
 
 fn run_solve(
@@ -215,10 +247,14 @@ fn run_solve(
         );
     }
 
-    let req = mip_search::SearchRequest::new(prob_ref, input.mip_policy, input.execution.to_core())
-        .with_cancel(Some(&internal_cancel))
-        .with_initial_starts(&scaled_starts)
-        .with_level_overrides(input.level_policies);
+    let mut req =
+        mip_search::SearchRequest::new(prob_ref, input.mip_policy, input.execution.to_core())
+            .with_cancel(Some(&internal_cancel))
+            .with_initial_starts(&scaled_starts)
+            .with_level_overrides(input.level_policies);
+    if let Some(ablation) = input.ablation {
+        req = req.with_ablation(ablation.clone());
+    }
 
     let rescale_opt = prob_ref.rescale();
     let senses = input.built.senses();

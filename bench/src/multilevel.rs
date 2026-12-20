@@ -211,6 +211,8 @@ pub struct MultilevelRunRequest {
     pub timeout: Option<Duration>,
     /// Optional deterministic row/column permutation index.
     pub permutation: Option<u32>,
+    /// Optional per-component deterministic ablation overrides.
+    pub ablation: Option<milp_model::ablation::AblationOverrides>,
 }
 
 pub(super) struct SplitMix64(u64);

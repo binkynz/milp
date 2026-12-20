@@ -87,8 +87,9 @@ pub(super) fn run_instance(
     }
 
     let cancel = exec::CancelToken::new();
-    let timed = runner::run_with_timeout(req.timeout, &cancel, || {
-        built.solve_with(&opts, &[], Some(&cancel), None)
+    let timed = runner::run_with_timeout(req.timeout, &cancel, || match req.ablation.as_ref() {
+        Some(ablation) => built.solve_with_ablation(&opts, ablation, Some(&cancel), None),
+        None => built.solve_with(&opts, &[], Some(&cancel), None),
     });
     let timed_out = timed.outcome == runner::TimeoutOutcome::TimedOut;
 
@@ -553,6 +554,7 @@ mod tests {
             options: options::Options::default(),
             timeout: None,
             permutation: None,
+            ablation: None,
         };
         let row = multilevel::run_instance(ccc_small, &req);
         assert_ne!(row.outcome.verdict, "wrong");
