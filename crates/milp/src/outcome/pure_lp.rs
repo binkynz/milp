@@ -69,117 +69,11 @@ pub(crate) fn solve(
     lp_opts.work_limit = route.work_limit;
     lp_opts.seed = route.seed;
     let sol = solver.solve_with(&lp_opts).map_err(lp_err)?;
-
-    let level = model::LevelId::from_slot(0);
-    let work_units = sol.work_units();
-    let stats = outcome::Stats {
-        lp_solves: 1,
-        simplex_pivots: sol.pivots(),
-        work_units,
-        phases: outcome::PhaseWork {
-            root_lp: work_units,
-            node_lp_work_units: work_units,
-            ..outcome::PhaseWork::default()
-        },
-        ..outcome::Stats::default()
-    };
-    let level_outcome =
-        |status, objective: Option<&exact::Rational>, dual_bound| outcome::LevelOutcome {
-            level,
-            status,
-            objective: objective.cloned(),
-            dual_bound,
-            hold: outcome::LevelHold::None,
-            nodes: 0,
-            work_units,
-        };
-
-    let out = match (sol.status(), sol.objective()) {
-        (lp::Status::Optimal, Some(obj)) => {
-            if sol.primals().len() < built.num_vars() {
-                return Err(outcome::SolveError::InvalidOptions {
-                    detail: format!(
-                        "pure-LP solution returned {} values for {} variables",
-                        sol.primals().len(),
-                        built.num_vars()
-                    ),
-                });
-            }
-            let values = sol
-                .primals()
-                .iter()
-                .take(built.num_vars())
-                .cloned()
-                .collect();
-            outcome::Outcome::Optimal(outcome::Optimal {
-                objectives: vec![obj.clone()],
-                solution: outcome::Solution::new(values),
-                levels: vec![level_outcome(
-                    outcome::LevelStatus::Optimal,
-                    Some(obj),
-                    Some(obj.clone()),
-                )],
-                stats,
-                certificate: None,
-            })
-        }
-        (lp::Status::Infeasible, _) => outcome::Outcome::Infeasible(outcome::Infeasible {
-            level: Some(level),
-            ray: None,
-            levels: vec![level_outcome(outcome::LevelStatus::Infeasible, None, None)],
-            stats,
-            certificate: None,
-        }),
-        (lp::Status::Unbounded, _) => {
-            let ray = sol.ray().and_then(|r| {
-                let entries: Vec<(model::Var, i128)> = r
-                    .entries()
-                    .iter()
-                    .filter(|&&(_, step)| step != 0)
-                    .filter_map(|&(var, step)| {
-                        u32::try_from(var.index())
-                            .ok()
-                            .map(|slot| (model::Var::from_slot(slot), step))
-                    })
-                    .collect();
-                (!entries.is_empty()).then(|| outcome::Ray::new(level, entries))
-            });
-            outcome::Outcome::Unbounded(outcome::Unbounded {
-                level: Some(level),
-                ray,
-                base_solution: None,
-                levels: vec![level_outcome(outcome::LevelStatus::Unbounded, None, None)],
-                stats,
-                certificate: None,
-            })
-        }
-        _ => {
-            let reason = match sol.stop_reason() {
-                Some(outcome::StopReason::Cancelled) if timed_out() => {
-                    outcome::StopReason::TimeLimit
-                }
-                Some(
-                    reason @ (outcome::StopReason::WorkLimit | outcome::StopReason::Cancelled),
-                ) => reason,
-                _ => outcome::StopReason::Aborted,
-            };
-            let dual_bound = sol.safe_dual_bound().cloned();
-            outcome::Outcome::Unknown(outcome::Unknown {
-                reason,
-                dual_bound: dual_bound.clone(),
-                ray: None,
-                levels: vec![level_outcome(
-                    outcome::LevelStatus::Unknown,
-                    None,
-                    dual_bound,
-                )],
-                stats,
-                certificate: None,
-            })
-        }
-    };
+    let out = map_solution(built.num_vars(), &sol, timed_out)?;
 
     if let Some(obs) = observer {
+        let level = model::LevelId::from_slot(0);
+        let work_units = sol.work_units();
         let stopped_by_work_limit = matches!(
             &out,
             outcome::Outcome::Unknown(u) if u.reason() == outcome::StopReason::WorkLimit
@@ -208,4 +102,133 @@ pub(crate) fn solve(
     }
 
     Ok(out)
+}
+
+fn map_solution(
+    num_vars: usize,
+    sol: &lp::LpSolution,
+    timed_out: impl Fn() -> bool,
+) -> Result<outcome::Outcome, outcome::SolveError> {
+    let level = model::LevelId::from_slot(0);
+    let work_units = sol.work_units();
+    let stats = outcome::Stats {
+        lp_solves: 1,
+        simplex_pivots: sol.pivots(),
+        work_units,
+        phases: outcome::PhaseWork {
+            root_lp: work_units,
+            node_lp_work_units: work_units,
+            ..outcome::PhaseWork::default()
+        },
+        ..outcome::Stats::default()
+    };
+    let level_outcome =
+        |status, objective: Option<&exact::Rational>, dual_bound| outcome::LevelOutcome {
+            level,
+            status,
+            objective: objective.cloned(),
+            dual_bound,
+            hold: outcome::LevelHold::None,
+            nodes: 0,
+            work_units,
+        };
+
+    match (sol.status(), sol.objective()) {
+        (lp::Status::Optimal, Some(obj)) => {
+            if sol.primals().len() < num_vars {
+                return Err(outcome::SolveError::InvalidOptions {
+                    detail: format!(
+                        "pure-LP solution returned {} values for {num_vars} variables",
+                        sol.primals().len()
+                    ),
+                });
+            }
+            let values = sol.primals().iter().take(num_vars).cloned().collect();
+            Ok(outcome::Outcome::Optimal(outcome::Optimal {
+                objectives: vec![obj.clone()],
+                solution: outcome::Solution::new(values),
+                levels: vec![level_outcome(
+                    outcome::LevelStatus::Optimal,
+                    Some(obj),
+                    Some(obj.clone()),
+                )],
+                stats,
+                certificate: None,
+            }))
+        }
+        (lp::Status::Infeasible, _) => Ok(outcome::Outcome::Infeasible(outcome::Infeasible {
+            level: Some(level),
+            ray: None,
+            levels: vec![level_outcome(outcome::LevelStatus::Infeasible, None, None)],
+            stats,
+            certificate: None,
+        })),
+        (lp::Status::Unbounded, _) => {
+            let ray = sol.ray().and_then(|r| {
+                let entries: Vec<(model::Var, i128)> = r
+                    .entries()
+                    .iter()
+                    .filter(|&&(_, step)| step != 0)
+                    .filter_map(|&(var, step)| {
+                        u32::try_from(var.index())
+                            .ok()
+                            .map(|slot| (model::Var::from_slot(slot), step))
+                    })
+                    .collect();
+                (!entries.is_empty()).then(|| outcome::Ray::new(level, entries))
+            });
+            Ok(outcome::Outcome::Unbounded(outcome::Unbounded {
+                level: Some(level),
+                ray,
+                base_solution: None,
+                levels: vec![level_outcome(outcome::LevelStatus::Unbounded, None, None)],
+                stats,
+                certificate: None,
+            }))
+        }
+        _ => {
+            let reason = match sol.stop_reason() {
+                Some(outcome::StopReason::Cancelled) if timed_out() => {
+                    outcome::StopReason::TimeLimit
+                }
+                Some(
+                    reason @ (outcome::StopReason::WorkLimit | outcome::StopReason::Cancelled),
+                ) => reason,
+                _ => outcome::StopReason::Aborted,
+            };
+            let dual_bound = sol.safe_dual_bound().cloned();
+            Ok(outcome::Outcome::Unknown(outcome::Unknown {
+                reason,
+                dual_bound: dual_bound.clone(),
+                ray: None,
+                levels: vec![level_outcome(
+                    outcome::LevelStatus::Unknown,
+                    None,
+                    dual_bound,
+                )],
+                stats,
+                certificate: None,
+            }))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_exact::number;
+
+    use crate::{lp, outcome};
+
+    #[test]
+    fn short_primal_vector_on_optimal_returns_invalid_options() {
+        let raw = milp_lp::LpSolution::optimal_primals_only(
+            number::Rational::from(0),
+            vec![number::Rational::from(1)],
+            0,
+            0,
+        );
+        let sol = lp::LpSolution::from_lp(raw);
+        let err = super::map_solution(2, &sol, || false).expect_err("short primal rejected");
+        assert!(matches!(err, outcome::SolveError::InvalidOptions { .. }));
+    }
 }

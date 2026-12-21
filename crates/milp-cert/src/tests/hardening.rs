@@ -1278,3 +1278,485 @@ fn record_branch_overflow_leaves_no_orphaned_assumption() {
     assert_eq!(err, Err(cert::ViprError::CapacityOverflow));
     assert_eq!(rec.dag().nodes().len(), len_before);
 }
+
+#[test]
+fn record_branch_proof_cap_exceeded_leaves_dag_unchanged() {
+    let (prob, x0, _x1, _c0, lvl) = binary_cover_problem();
+    let pol = vipr_policy();
+    let base = cert::ViprRecorder::new(&prob, lvl, &pol, 1 << 20).expect("base");
+    let tight_cap = base.live_bytes().saturating_add(10);
+    let mut rec = cert::ViprRecorder::new(&prob, lvl, &pol, tight_cap).expect("rec");
+    let len_before = rec.dag().nodes().len();
+
+    let err = rec.record_branch(
+        cert::root_node_id(),
+        x0,
+        0,
+        space_node::NodeId::new(0, 1),
+        space_node::NodeId::new(0, 2),
+    );
+    assert_eq!(
+        err,
+        Err(cert::ViprError::ProofCapExceeded { cap: tight_cap })
+    );
+    assert_eq!(rec.dag().nodes().len(), len_before);
+
+    // Also test a cap that fits the two BranchRecords but not the two assumption nodes.
+    let root_bounds = base
+        .node_bounds(cert::root_node_id())
+        .cloned()
+        .expect("root bounds");
+    let rec_bytes = cert::estimate_branch_record_bytes(&cert::BranchRecord {
+        parent: None,
+        asm_step: None,
+        children: None,
+        leaf_claim: None,
+        active_bounds: root_bounds,
+    });
+    let rec_only_cap = base.live_bytes().saturating_add(2 * rec_bytes);
+    let mut rec2 = cert::ViprRecorder::new(&prob, lvl, &pol, rec_only_cap).expect("rec2");
+    let len_before2 = rec2.dag().nodes().len();
+    let err2 = rec2.record_branch(
+        cert::root_node_id(),
+        x0,
+        0,
+        space_node::NodeId::new(0, 1),
+        space_node::NodeId::new(0, 2),
+    );
+    assert_eq!(
+        err2,
+        Err(cert::ViprError::ProofCapExceeded { cap: rec_only_cap })
+    );
+    assert_eq!(rec2.dag().nodes().len(), len_before2);
+}
+
+#[test]
+fn record_branch_accounts_dag_mut_before_pre_push_cap_check() {
+    let (prob, x0, _x1, _c0, lvl) = binary_cover_problem();
+    let pol = vipr_policy();
+    let base = cert::ViprRecorder::new(&prob, lvl, &pol, 1 << 20).expect("base");
+    let root_bounds = base
+        .node_bounds(cert::root_node_id())
+        .cloned()
+        .expect("root bounds");
+    let rec_bytes = cert::estimate_branch_record_bytes(&cert::BranchRecord {
+        parent: None,
+        asm_step: None,
+        children: None,
+        leaf_claim: None,
+        active_bounds: root_bounds,
+    });
+    // Room for two records + two assumptions + small margin, so pre-push check passes *unless*
+    // steps pushed directly via dag_mut() are accounted beforehand.
+    let cap = base
+        .live_bytes()
+        .saturating_add(2 * rec_bytes)
+        .saturating_add(250);
+    let mut rec = cert::ViprRecorder::new(&prob, lvl, &pol, cap).expect("rec");
+    let _ = rec
+        .dag_mut()
+        .assume_bound(x0, domain::Side::Upper, 1)
+        .expect("uncounted asm 1");
+    let _ = rec
+        .dag_mut()
+        .assume_bound(x0, domain::Side::Lower, 0)
+        .expect("uncounted asm 2");
+    let len_before = rec.dag().nodes().len();
+    let open_before = rec.open_leaf_ids();
+
+    let err = rec.record_branch(
+        cert::root_node_id(),
+        x0,
+        0,
+        space_node::NodeId::new(0, 1),
+        space_node::NodeId::new(0, 2),
+    );
+    assert_eq!(err, Err(cert::ViprError::ProofCapExceeded { cap }));
+    assert_eq!(rec.dag().nodes().len(), len_before);
+    assert_eq!(rec.open_leaf_ids(), open_before);
+}
+
+#[test]
+fn remap_ref_enforces_cross_scope_isolation() {
+    use basis::ProofSink as _;
+
+    let (prob, x0, _x1, _c0, lvl) = binary_cover_problem();
+    let pol = vipr_policy();
+    let r_id = cert::root_node_id();
+    let n1 = space_node::NodeId::new(0, 1);
+    let n2 = space_node::NodeId::new(0, 2);
+
+    let mut rec = cert::ViprRecorder::new(&prob, lvl, &pol, 1 << 20).expect("rec");
+    let (cutoff_step, _) = rec
+        .assume_gridded_cutoff(&core_rat(2, 1))
+        .expect("cutoff")
+        .expect("gridded cutoff");
+    rec.record_branch(r_id, x0, 0, n1, n2).expect("branch");
+    let n1_asm = rec
+        .node_bounds(n1)
+        .and_then(|b| b.upper.get(x0.slot()))
+        .and_then(|e| e.as_ref())
+        .map(|ab| ab.step)
+        .expect("n1 asm");
+    let spec = basis::ViprConstraintSpec::new(basis::ViprSense::AtMost, rat_i(1), Some(Vec::new()));
+
+    // 1. Global -> Cutoff must be rejected.
+    {
+        let snap = rec
+            .snapshot_for_nodes(&[(clock::WorkerId::new(0), Some(r_id))])
+            .expect("snap");
+        let mut frag = snap.start_builder(clock::WorkerId::new(0), Some(r_id));
+        frag.set_scope(dag::StepScope::Global);
+        frag.push_linear(
+            spec.clone(),
+            vec![(stitch::FragStepRef::Global(cutoff_step), rat_i(1))],
+        )
+        .expect("push");
+        assert!(matches!(
+            rec.stitch_fragments(vec![frag.finish()]),
+            Err(cert::ViprError::ConflictingTreeUpdate(_))
+        ));
+    }
+
+    // 2. Global -> Node(_) must be rejected.
+    {
+        let snap = rec
+            .snapshot_for_nodes(&[(clock::WorkerId::new(0), Some(r_id))])
+            .expect("snap");
+        let mut frag = snap.start_builder(clock::WorkerId::new(0), Some(r_id));
+        frag.set_scope(dag::StepScope::Global);
+        frag.push_linear(
+            spec.clone(),
+            vec![(stitch::FragStepRef::Global(n1_asm), rat_i(1))],
+        )
+        .expect("push");
+        assert!(matches!(
+            rec.stitch_fragments(vec![frag.finish()]),
+            Err(cert::ViprError::ConflictingTreeUpdate(_))
+        ));
+    }
+
+    // 3. Cutoff -> Node(_) must be rejected.
+    {
+        let snap = rec
+            .snapshot_for_nodes(&[(clock::WorkerId::new(0), Some(r_id))])
+            .expect("snap");
+        let mut frag = snap.start_builder(clock::WorkerId::new(0), Some(r_id));
+        frag.set_scope(dag::StepScope::Cutoff);
+        frag.push_linear(
+            spec.clone(),
+            vec![(stitch::FragStepRef::Global(n1_asm), rat_i(1))],
+        )
+        .expect("push");
+        assert!(matches!(
+            rec.stitch_fragments(vec![frag.finish()]),
+            Err(cert::ViprError::ConflictingTreeUpdate(_))
+        ));
+    }
+
+    // 4. Sibling Node(n2) -> Node(n1) must be rejected.
+    {
+        let snap = rec
+            .snapshot_for_nodes(&[(clock::WorkerId::new(0), Some(n2))])
+            .expect("snap");
+        let mut frag = snap.start_builder(clock::WorkerId::new(0), Some(n2));
+        frag.set_scope(dag::StepScope::Node(n2));
+        frag.push_linear(
+            spec.clone(),
+            vec![(stitch::FragStepRef::Global(n1_asm), rat_i(1))],
+        )
+        .expect("push");
+        assert!(matches!(
+            rec.stitch_fragments(vec![frag.finish()]),
+            Err(cert::ViprError::ConflictingTreeUpdate(_))
+        ));
+    }
+
+    // 5. Local ref cross-scope violations must be rejected.
+    for (src_scope, dst_scope, node) in [
+        (dag::StepScope::Cutoff, dag::StepScope::Global, r_id),
+        (dag::StepScope::Node(n1), dag::StepScope::Global, n1),
+        (dag::StepScope::Node(n1), dag::StepScope::Cutoff, n1),
+        (dag::StepScope::Node(n1), dag::StepScope::Node(n2), n1),
+    ] {
+        let snap = rec
+            .snapshot_for_nodes(&[(clock::WorkerId::new(0), Some(node))])
+            .expect("snap");
+        let mut frag = snap.start_builder(clock::WorkerId::new(0), Some(node));
+        frag.set_scope(src_scope);
+        let local0 = frag.push_assumption(spec.clone()).expect("push local0");
+        frag.set_scope(dst_scope);
+        frag.push_linear(spec.clone(), vec![(local0, rat_i(1))])
+            .expect("push local1");
+        assert!(
+            matches!(
+                rec.stitch_fragments(vec![frag.finish()]),
+                Err(cert::ViprError::ConflictingTreeUpdate(_))
+            ),
+            "expected rejection for Local {src_scope:?} -> {dst_scope:?}"
+        );
+    }
+
+    // 6. Positive: same-node (Global + Local) and Node(n1)-scoped Unsplit referencing Node(n1).
+    let n1_child = space_node::NodeId::new(0, 3);
+    let n1_child2 = space_node::NodeId::new(0, 4);
+    rec.record_branch(n1, _x1, 0, n1_child, n1_child2)
+        .expect("branch n1");
+    {
+        let snap = rec
+            .snapshot_for_nodes(&[(clock::WorkerId::new(0), Some(n1))])
+            .expect("snap");
+        let mut frag = snap.start_builder(clock::WorkerId::new(0), Some(n1));
+        frag.set_scope(dag::StepScope::Node(n1));
+        let arm0 = frag.push_assumption(spec.clone()).expect("arm0");
+        let arm1 = frag.push_assumption(spec.clone()).expect("arm1");
+        let d0 = frag
+            .push_linear(
+                spec.clone(),
+                vec![
+                    (stitch::FragStepRef::Global(n1_asm), rat_i(1)),
+                    (arm0, rat_i(1)),
+                ],
+            )
+            .expect("d0");
+        let d1 = frag
+            .push_linear(spec.clone(), vec![(arm1, rat_i(1))])
+            .expect("d1");
+        frag.push_unsplit(spec.clone(), d0, arm0, d1, arm1)
+            .expect("unsplit same node");
+        rec.stitch_fragments(vec![frag.finish()])
+            .expect("same-node and node-scoped unsplit accepted");
+    }
+
+    // 7. Positive: child -> ancestor node scope.
+    {
+        let snap = rec
+            .snapshot_for_nodes(&[(clock::WorkerId::new(0), Some(n1_child))])
+            .expect("snap");
+        let mut frag = snap.start_builder(clock::WorkerId::new(0), Some(n1_child));
+        frag.set_scope(dag::StepScope::Node(n1_child));
+        frag.push_linear(
+            spec.clone(),
+            vec![(stitch::FragStepRef::Global(n1_asm), rat_i(1))],
+        )
+        .expect("child->ancestor");
+        rec.stitch_fragments(vec![frag.finish()])
+            .expect("child->ancestor accepted");
+    }
+
+    // 8. Negative: Node(n2)-scoped Unsplit referencing Node(n1) arm must be rejected.
+    {
+        let snap = rec
+            .snapshot_for_nodes(&[(clock::WorkerId::new(0), Some(n2))])
+            .expect("snap");
+        let mut frag = snap.start_builder(clock::WorkerId::new(0), Some(n2));
+        frag.set_scope(dag::StepScope::Node(n2));
+        let own = frag.push_assumption(spec.clone()).expect("own");
+        frag.push_unsplit(spec, own, stitch::FragStepRef::Global(n1_asm), own, own)
+            .expect("push bad unsplit");
+        assert!(matches!(
+            rec.stitch_fragments(vec![frag.finish()]),
+            Err(cert::ViprError::ConflictingTreeUpdate(_))
+        ));
+    }
+}
+
+#[test]
+fn merge_fragment_tree_rejects_closed_or_branched_parent() {
+    let (prob, x0, _x1, _c0, lvl) = binary_cover_problem();
+    let pol = vipr_policy();
+    let r_id = cert::root_node_id();
+    let n1 = space_node::NodeId::new(0, 1);
+    let n2 = space_node::NodeId::new(0, 2);
+    let n3 = space_node::NodeId::new(0, 3);
+    let n4 = space_node::NodeId::new(0, 4);
+
+    let mut rec = cert::ViprRecorder::new(&prob, lvl, &pol, 1 << 20).expect("rec");
+    rec.record_branch(r_id, x0, 0, n1, n2).expect("branch");
+    let c0_step = basis::ProofStepId::new(0);
+    rec.record_leaf(n1, basis::ProvedClaim::Absurd(c0_step))
+        .expect("close n1");
+
+    let empty_bounds = stitch::FragmentActiveBounds {
+        lower: vec![None; prob.columns().len()],
+        upper: vec![None; prob.columns().len()],
+    };
+
+    // Parent n1 is already closed.
+    let mut tree1 = std::collections::BTreeMap::new();
+    tree1.insert(
+        n3,
+        stitch::FragBranchRecord {
+            parent: Some(n1),
+            asm_step: None,
+            children: None,
+            leaf_claim: None,
+            active_bounds: empty_bounds.clone(),
+        },
+    );
+    let frag1 = stitch::WorkerProofFragment {
+        worker: clock::WorkerId::new(0),
+        committed_len: rec.dag().committed_len().expect("len"),
+        nodes: Vec::new(),
+        tree_nodes: tree1,
+    };
+    assert!(matches!(
+        rec.stitch_fragments(vec![frag1]),
+        Err(cert::ViprError::ConflictingTreeUpdate(_))
+    ));
+
+    // Parent r_id already has children [n1, n2], so n4 cannot attach to r_id.
+    let mut tree2 = std::collections::BTreeMap::new();
+    tree2.insert(
+        n4,
+        stitch::FragBranchRecord {
+            parent: Some(r_id),
+            asm_step: None,
+            children: None,
+            leaf_claim: None,
+            active_bounds: empty_bounds,
+        },
+    );
+    let frag2 = stitch::WorkerProofFragment {
+        worker: clock::WorkerId::new(0),
+        committed_len: rec.dag().committed_len().expect("len"),
+        nodes: Vec::new(),
+        tree_nodes: tree2,
+    };
+    assert!(matches!(
+        rec.stitch_fragments(vec![frag2]),
+        Err(cert::ViprError::ConflictingTreeUpdate(_))
+    ));
+}
+
+#[test]
+fn discharge_cutoff_tags_intermediate_cutoff_and_final_global() {
+    let (prob, _x0, _x1, _c0, lvl) = binary_cover_problem();
+    let mut d = dag::ProofDag::from_problem(&prob, lvl).expect("dag");
+    let (_, _) = d
+        .assume_gridded_cutoff(&core_rat(3, 1))
+        .expect("cutoff 1")
+        .expect("created 1");
+    let (c2, _) = d
+        .assume_gridded_cutoff(&core_rat(2, 1))
+        .expect("cutoff 2")
+        .expect("created 2");
+    let active = basis::NodeActiveBounds::from_dag(&d);
+    let claim = d
+        .derive_farkas_leaf(&prob, &active, &[])
+        .unwrap_or(basis::ProvedClaim::Absurd(c2));
+
+    let discharged = d
+        .discharge_cutoff(claim, &core_rat(2, 1))
+        .expect("discharge");
+    let unsplit_steps: Vec<(basis::ProofStepId, Option<dag::StepScope>)> = d
+        .nodes()
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| matches!(n.kind, basis::ProofNodeKind::Unsplit { .. }))
+        .map(|(i, _)| {
+            let id = basis::ProofStepId::new(u32::try_from(i).expect("fits"));
+            (id, d.step_scope(id))
+        })
+        .collect();
+    assert_eq!(unsplit_steps.len(), 2);
+    assert_eq!(
+        unsplit_steps.first().and_then(|x| x.1),
+        Some(dag::StepScope::Cutoff)
+    );
+    assert_eq!(
+        unsplit_steps.last().and_then(|x| x.1),
+        Some(dag::StepScope::Global)
+    );
+    assert_eq!(discharged.step(), unsplit_steps.last().expect("last").0);
+}
+
+#[test]
+fn finish_and_emit_discharges_fallback_root_claim() {
+    let (prob, _x0, _x1, _c0, lvl) = binary_cover_problem();
+    let pol = vipr_policy();
+    let mut rec = cert::ViprRecorder::new(&prob, lvl, &pol, 1 << 20).expect("rec");
+    let inc_obj = core_rat(1, 1);
+    let _ = rec
+        .assume_gridded_cutoff(&inc_obj)
+        .expect("cutoff")
+        .expect("created");
+    let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, pol.execution.family_weights());
+    let root_bounds = rec
+        .node_bounds(cert::root_node_id())
+        .cloned()
+        .expect("root bounds");
+    let fallback = leaf::derive_exact_leaf_with_hint_into_dag(
+        rec.dag_mut(),
+        &prob,
+        &root_bounds,
+        lvl,
+        &pol.lp_bridge,
+        None,
+        &mut clk,
+    )
+    .expect("fallback claim");
+    assert!(!rec.has_leaf_claim(cert::root_node_id()));
+
+    let inc_vals = [core_rat(1, 1), core_rat(0, 1)];
+    let emitted = rec
+        .finish_and_emit(Some(&inc_vals), Some(&inc_obj), Some(&fallback))
+        .expect("emit with fallback");
+    assert!(emitted.proven);
+    assert_vipr_accepted(&emitted.bytes);
+}
+
+#[test]
+fn derive_any_crossed_bound_with_propagates_sink_error() {
+    struct FailingSink;
+    impl basis::ProofSink for FailingSink {
+        type Ref = basis::ProofStepId;
+
+        fn global_ref(id: basis::ProofStepId) -> Self::Ref {
+            id
+        }
+
+        fn push_assumption(
+            &mut self,
+            _constraint: basis::ViprConstraintSpec,
+        ) -> Result<Self::Ref, cert::ViprError> {
+            Err(cert::ViprError::ProofCapExceeded { cap: 7 })
+        }
+
+        fn push_linear(
+            &mut self,
+            _constraint: basis::ViprConstraintSpec,
+            _terms: Vec<(Self::Ref, num_rational::BigRational)>,
+        ) -> Result<Self::Ref, cert::ViprError> {
+            Err(cert::ViprError::ProofCapExceeded { cap: 7 })
+        }
+
+        fn push_rounded(
+            &mut self,
+            _constraint: basis::ViprConstraintSpec,
+            _terms: Vec<(Self::Ref, num_rational::BigRational)>,
+        ) -> Result<Self::Ref, cert::ViprError> {
+            Err(cert::ViprError::ProofCapExceeded { cap: 7 })
+        }
+
+        fn push_unsplit(
+            &mut self,
+            _constraint: basis::ViprConstraintSpec,
+            _first_derived: Self::Ref,
+            _first_asm: Self::Ref,
+            _second_derived: Self::Ref,
+            _second_asm: Self::Ref,
+        ) -> Result<Self::Ref, cert::ViprError> {
+            Err(cert::ViprError::ProofCapExceeded { cap: 7 })
+        }
+    }
+
+    let step = basis::ProofStepId::new(0);
+    let active = basis::NodeActiveBounds {
+        lower: vec![Some(basis::ActiveBound::new(step, rat_i(2)))],
+        upper: vec![Some(basis::ActiveBound::new(step, rat_i(1)))],
+    };
+    let mut sink = FailingSink;
+    let err = crate::derive::derive_any_crossed_bound_with(&active, &mut sink);
+    assert_eq!(err, Err(cert::ViprError::ProofCapExceeded { cap: 7 }));
+}

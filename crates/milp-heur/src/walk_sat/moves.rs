@@ -137,7 +137,14 @@ impl<'a> WalkSatState<'a> {
                 }
             }
             for other in skipped_ind_card {
+                if frame.is_expired() {
+                    break;
+                }
                 chunk_work = chunk_work.saturating_add(self.reland_col(other));
+                if chunk_work >= 1_024 {
+                    frame.record(clock::CounterFamily::Polish, chunk_work);
+                    chunk_work = 0;
+                }
             }
             if chunk_work > 0 {
                 frame.record(clock::CounterFamily::Polish, chunk_work);
@@ -205,7 +212,14 @@ impl<'a> WalkSatState<'a> {
                     }
                 }
                 for other in skipped_cut {
+                    if frame.is_expired() {
+                        break;
+                    }
                     chunk_work = chunk_work.saturating_add(self.reland_col(other));
+                    if chunk_work >= 1_024 {
+                        frame.record(clock::CounterFamily::Polish, chunk_work);
+                        chunk_work = 0;
+                    }
                 }
                 if chunk_work > 0 {
                     frame.record(clock::CounterFamily::Polish, chunk_work);
@@ -219,8 +233,7 @@ impl<'a> WalkSatState<'a> {
         self.inc
             .update_column(self.prob.km, col, cur_val, new_val, &self.vals, frame);
 
-        let reland_work = self.reland_after_move(col, frame);
-        frame.record(clock::CounterFamily::Polish, reland_work.max(1));
+        self.reland_after_move(col, frame);
         true
     }
 
@@ -357,11 +370,7 @@ impl<'a> WalkSatState<'a> {
         }
     }
 
-    pub(super) fn reland_after_move(
-        &mut self,
-        col: usize,
-        frame: &mut clock::ClockFrame<'_>,
-    ) -> u64 {
+    pub(super) fn reland_after_move(&mut self, col: usize, frame: &mut clock::ClockFrame<'_>) {
         let mut work = 0_u64;
         if let Some(col_id) = self.prob.km.columns().get(col).map(|s| s.id)
             && (!self.prob.km.indicators().is_empty() || !self.prob.km.cardinalities().is_empty())
@@ -401,12 +410,18 @@ impl<'a> WalkSatState<'a> {
                 }
             }
             for n_col in ind_card_neighbors {
-                if !frame.is_expired() {
-                    work = work.saturating_add(self.reland_col(n_col));
+                if frame.is_expired() {
+                    break;
+                }
+                work = work.saturating_add(self.reland_col(n_col));
+                if work >= 1_024 {
+                    frame.record(clock::CounterFamily::Polish, work);
+                    work = 0;
                 }
             }
         }
-        work.saturating_add(self.reland_col(col))
+        let final_work = work.saturating_add(self.reland_col(col));
+        frame.record(clock::CounterFamily::Polish, final_work.max(1));
     }
 
     /// Recomputes [`HubCover`] in `O(violated row terms + guard in-edges)`, priced like the

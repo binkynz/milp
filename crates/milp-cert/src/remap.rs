@@ -38,7 +38,7 @@ pub(crate) fn stitch_epoch_fragments(
 
     let mut new_node_bytes = 0_u64;
     for frag in fragments {
-        let local_to_global = append_fragment_steps(dag, &frag)?;
+        let local_to_global = append_fragment_steps(dag, tree_nodes, &frag)?;
         new_node_bytes =
             new_node_bytes.saturating_add(merge_fragment_tree(tree_nodes, frag, &local_to_global)?);
     }
@@ -46,22 +46,59 @@ pub(crate) fn stitch_epoch_fragments(
     Ok(new_node_bytes)
 }
 
+struct RemapCtx<'a> {
+    dag: &'a dag::ProofDag,
+    tree_nodes: &'a BTreeMap<space_node::NodeId, cert::BranchRecord>,
+    frag_nodes: &'a BTreeMap<space_node::NodeId, stitch::FragBranchRecord>,
+    committed_len: u32,
+}
+
+fn is_strict_ancestor(
+    ctx: &RemapCtx<'_>,
+    ancestor: space_node::NodeId,
+    descendant: space_node::NodeId,
+) -> bool {
+    let mut cur = descendant;
+    let max_hops = ctx
+        .tree_nodes
+        .len()
+        .saturating_add(ctx.frag_nodes.len())
+        .saturating_add(1);
+    for _ in 0..max_hops {
+        let parent = ctx
+            .tree_nodes
+            .get(&cur)
+            .and_then(|r| r.parent)
+            .or_else(|| ctx.frag_nodes.get(&cur).and_then(|r| r.parent));
+        let Some(p) = parent else {
+            return false;
+        };
+        if p == ancestor {
+            return true;
+        }
+        cur = p;
+    }
+    false
+}
+
 fn append_fragment_steps(
     dag: &mut dag::ProofDag,
+    tree_nodes: &BTreeMap<space_node::NodeId, cert::BranchRecord>,
     frag: &stitch::WorkerProofFragment,
 ) -> Result<Vec<basis::ProofStepId>, cert::ViprError> {
     let committed_len = frag.committed_len();
     let mut local_to_global: Vec<basis::ProofStepId> = Vec::with_capacity(frag.nodes().len());
 
     for (cur_idx, step) in frag.nodes().iter().enumerate() {
-        let kind = remap_step_kind(
-            dag,
-            &step.kind,
-            step.scope,
-            cur_idx,
-            committed_len,
-            &local_to_global,
-        )?;
+        let kind = {
+            let ctx = RemapCtx {
+                dag,
+                tree_nodes,
+                frag_nodes: &frag.tree_nodes,
+                committed_len,
+            };
+            remap_step_kind(&ctx, &step.kind, step.scope, cur_idx, &local_to_global)?
+        };
         let global_id = dag.push_with_scope(kind, step.scope)?;
         local_to_global.push(global_id);
     }
@@ -69,28 +106,48 @@ fn append_fragment_steps(
     Ok(local_to_global)
 }
 
+fn check_scope_access(
+    ctx: &RemapCtx<'_>,
+    step_scope: dag::StepScope,
+    target_scope: dag::StepScope,
+) -> Result<(), cert::ViprError> {
+    match (step_scope, target_scope) {
+        (dag::StepScope::Global, dag::StepScope::Global)
+        | (_, dag::StepScope::Global)
+        | (dag::StepScope::Cutoff, dag::StepScope::Cutoff)
+        | (dag::StepScope::Node(_), dag::StepScope::Cutoff) => Ok(()),
+        (dag::StepScope::Global, _) => Err(cert::ViprError::ConflictingTreeUpdate(
+            "global step cannot reference scoped assumption",
+        )),
+        (dag::StepScope::Cutoff, dag::StepScope::Node(_)) => Err(
+            cert::ViprError::ConflictingTreeUpdate("cutoff step cannot reference node-scoped step"),
+        ),
+        (dag::StepScope::Node(a), dag::StepScope::Node(b))
+            if a == b || is_strict_ancestor(ctx, b, a) =>
+        {
+            Ok(())
+        }
+        (dag::StepScope::Node(_), dag::StepScope::Node(_)) => {
+            Err(cert::ViprError::ConflictingTreeUpdate(
+                "node step cannot reference unrelated node scope",
+            ))
+        }
+    }
+}
+
 fn remap_ref(
-    dag: &dag::ProofDag,
+    ctx: &RemapCtx<'_>,
     step_ref: stitch::FragStepRef,
     step_scope: dag::StepScope,
     cur_idx: usize,
-    committed_len: u32,
     local_to_global: &[basis::ProofStepId],
 ) -> Result<basis::ProofStepId, cert::ViprError> {
-    match step_ref {
+    let global_id = match step_ref {
         stitch::FragStepRef::Global(id) => {
-            if id.get() >= committed_len {
+            if id.get() >= ctx.committed_len {
                 return Err(cert::ViprError::UnknownReference);
             }
-            let target_scope = dag
-                .step_scope(id)
-                .ok_or(cert::ViprError::UnknownReference)?;
-            if step_scope == dag::StepScope::Global && target_scope != dag::StepScope::Global {
-                return Err(cert::ViprError::ConflictingTreeUpdate(
-                    "global step cannot reference scoped assumption",
-                ));
-            }
-            Ok(id)
+            id
         }
         stitch::FragStepRef::Local(local) => {
             if local.index() >= cur_idx {
@@ -99,9 +156,15 @@ fn remap_ref(
             local_to_global
                 .get(local.index())
                 .copied()
-                .ok_or(cert::ViprError::UnknownReference)
+                .ok_or(cert::ViprError::UnknownReference)?
         }
-    }
+    };
+    let target_scope = ctx
+        .dag
+        .step_scope(global_id)
+        .ok_or(cert::ViprError::UnknownReference)?;
+    check_scope_access(ctx, step_scope, target_scope)?;
+    Ok(global_id)
 }
 
 fn remap_completed_ref(
@@ -124,11 +187,10 @@ fn remap_completed_ref(
 }
 
 fn remap_step_kind(
-    dag: &dag::ProofDag,
+    ctx: &RemapCtx<'_>,
     kind: &stitch::FragStepKind,
     step_scope: dag::StepScope,
     cur_idx: usize,
-    committed_len: u32,
     local_to_global: &[basis::ProofStepId],
 ) -> Result<basis::ProofNodeKind, cert::ViprError> {
     match kind {
@@ -140,8 +202,7 @@ fn remap_step_kind(
         stitch::FragStepKind::Linear { constraint, terms } => {
             let mut mapped = Vec::with_capacity(terms.len());
             for (r, mult) in terms {
-                let global =
-                    remap_ref(dag, *r, step_scope, cur_idx, committed_len, local_to_global)?;
+                let global = remap_ref(ctx, *r, step_scope, cur_idx, local_to_global)?;
                 mapped.push((global, mult.clone()));
             }
             Ok(basis::ProofNodeKind::Linear {
@@ -152,8 +213,7 @@ fn remap_step_kind(
         stitch::FragStepKind::Rounded { constraint, terms } => {
             let mut mapped = Vec::with_capacity(terms.len());
             for (r, mult) in terms {
-                let global =
-                    remap_ref(dag, *r, step_scope, cur_idx, committed_len, local_to_global)?;
+                let global = remap_ref(ctx, *r, step_scope, cur_idx, local_to_global)?;
                 mapped.push((global, mult.clone()));
             }
             Ok(basis::ProofNodeKind::Rounded {
@@ -167,41 +227,31 @@ fn remap_step_kind(
             first_asm,
             second_derived,
             second_asm,
-        } => Ok(basis::ProofNodeKind::Unsplit {
-            constraint: constraint.clone(),
-            first_derived: remap_ref(
-                dag,
-                *first_derived,
-                dag::StepScope::Cutoff,
-                cur_idx,
-                committed_len,
-                local_to_global,
-            )?,
-            first_asm: remap_ref(
-                dag,
-                *first_asm,
-                dag::StepScope::Cutoff,
-                cur_idx,
-                committed_len,
-                local_to_global,
-            )?,
-            second_derived: remap_ref(
-                dag,
-                *second_derived,
-                dag::StepScope::Cutoff,
-                cur_idx,
-                committed_len,
-                local_to_global,
-            )?,
-            second_asm: remap_ref(
-                dag,
-                *second_asm,
-                dag::StepScope::Cutoff,
-                cur_idx,
-                committed_len,
-                local_to_global,
-            )?,
-        }),
+        } => {
+            let operand_scope = match step_scope {
+                dag::StepScope::Global => dag::StepScope::Cutoff,
+                other => other,
+            };
+            Ok(basis::ProofNodeKind::Unsplit {
+                constraint: constraint.clone(),
+                first_derived: remap_ref(
+                    ctx,
+                    *first_derived,
+                    operand_scope,
+                    cur_idx,
+                    local_to_global,
+                )?,
+                first_asm: remap_ref(ctx, *first_asm, operand_scope, cur_idx, local_to_global)?,
+                second_derived: remap_ref(
+                    ctx,
+                    *second_derived,
+                    operand_scope,
+                    cur_idx,
+                    local_to_global,
+                )?,
+                second_asm: remap_ref(ctx, *second_asm, operand_scope, cur_idx, local_to_global)?,
+            })
+        }
     }
 }
 
@@ -292,6 +342,24 @@ fn merge_fragment_tree(
             return Err(cert::ViprError::ConflictingTreeUpdate(
                 "new node cannot have both branch children and a leaf claim",
             ));
+        }
+
+        if let Some(parent_id) = rec.parent
+            && let Some(existing_parent) = tree_nodes.get(&parent_id)
+        {
+            if existing_parent.leaf_claim.is_some() {
+                return Err(cert::ViprError::ConflictingTreeUpdate(
+                    "new node cannot attach to a closed leaf parent",
+                ));
+            }
+            if let Some([(c0, _), (c1, _)]) = existing_parent.children
+                && nid != c0
+                && nid != c1
+            {
+                return Err(cert::ViprError::ConflictingTreeUpdate(
+                    "new node parent already has different branch children",
+                ));
+            }
         }
 
         let new_rec = cert::BranchRecord {

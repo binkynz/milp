@@ -7,8 +7,9 @@ use super::guard::build_guard_graph_and_prios;
 use super::pass::{EscapeWork, verify_then_complete};
 use super::rows::{IdleRule, JumpScratch, ScoreView};
 use super::scoring::{
-    charge_dense_scan, charge_scan_backlog, compute_best_jump_with_scratch, evaluate_i64_obj,
-    exact_interval_ceil, exact_interval_floor, linear_row_saving,
+    SweepAccum, charge_dense_scan, charge_scan_backlog, compute_best_jump_with_scratch,
+    evaluate_i64_obj, exact_interval_ceil, exact_interval_floor, linear_row_saving,
+    push_linear_interval_events,
 };
 use crate::{row_eval, verify};
 
@@ -2088,5 +2089,274 @@ fn exact_interval_floor_and_ceil_match_euclid_reference() {
         assert_eq!(exact_interval_ceil(n, 0), None);
         assert_eq!(exact_interval_floor(n, -1), None);
         assert_eq!(exact_interval_ceil(n, -1), None);
+    }
+}
+
+#[test]
+fn push_linear_interval_events_sets_skipped_on_overflow_and_bad_denom() {
+    let run = |range, act, coeff, least, most| {
+        let mut events = Vec::new();
+        let mut candidates = Vec::new();
+        let mut accum = SweepAccum {
+            start: 0,
+            slope: 0,
+            events: &mut events,
+            candidates: &mut candidates,
+        };
+        let skipped = push_linear_interval_events(range, act, coeff, 1, least, most, &mut accum);
+        (skipped, events.len(), candidates.len())
+    };
+
+    // checked_sub returning None in all four branches sets skipped = true.
+    assert_eq!(run((Some(i128::MIN), None), 1, 2, -10, 10), (true, 0, 0));
+    assert_eq!(run((None, Some(i128::MAX)), -1, 2, -10, 10), (true, 0, 0));
+    assert_eq!(run((None, Some(i128::MIN)), 1, -2, -10, 10), (true, 0, 0));
+    assert_eq!(run((Some(i128::MIN), None), 1, -2, -10, 10), (true, 0, 0));
+
+    // exact_interval_ceil / exact_interval_floor returning None (denom == 0) sets skipped = true.
+    assert_eq!(run((None, Some(0)), 5, 0, -10, 10), (true, 0, 0));
+    assert_eq!(run((Some(0), None), 5, 0, -10, 10), (true, 0, 0));
+
+    // gap == i128::MIN must not panic in debug or wrap in release (unsigned_abs > JUMP_LARGEST_VIOL).
+    assert_eq!(run((Some(i128::MIN), None), 0, 2, -10, 10), (true, 0, 0));
+    assert_eq!(run((None, Some(i128::MIN)), 0, 2, -10, 10), (true, 0, 0));
+    assert_eq!(run((None, Some(0)), i128::MIN, -2, -10, 10), (true, 0, 0));
+    assert_eq!(run((Some(0), None), i128::MIN, -2, -10, 10), (true, 0, 0));
+
+    // Normal gap within limit does not skip and records events and candidates.
+    let (skipped_pos, ev_pos, cand_pos) = run((Some(2), Some(6)), 0, 2, -5, 5);
+    assert!(!skipped_pos);
+    assert!(ev_pos > 0 && cand_pos > 0);
+    let (skipped_neg, ev_neg, cand_neg) = run((Some(2), Some(6)), 8, -2, -5, 5);
+    assert!(!skipped_neg);
+    assert!(ev_neg > 0 && cand_neg > 0);
+}
+
+fn build_walk_state<'a>(
+    km: &'a model::Model,
+    boxes: &'a [milp_model::kernel::trail::ColBox],
+    obj_coeffs: &'a [i64],
+    guard: &'a super::GuardGraph,
+    cutoff: Option<super::rows::CutoffRow>,
+    clk: &mut clock::DetClock,
+) -> super::WalkSatState<'a> {
+    let ncols = km.num_cols();
+    let mut frame = clk.push_frame(clock::QuantizedCap::from_ticks(1_000_000));
+    let vals = vec![0_i64; ncols];
+    let inc = row_eval::IncrementalRows::from_model_with_mode(
+        km,
+        &vals,
+        row_eval::RowFilterMode::AllColumns,
+        &mut frame,
+    )
+    .expect("inc");
+    let mut scores = super::JumpScores::new(km, boxes, false, &mut frame);
+    let lin_weights = vec![1_u64; km.num_linear()];
+    {
+        let view = ScoreView {
+            km,
+            inc: &inc,
+            lin_weights: &lin_weights,
+            obj_coeffs,
+            cutoff,
+        };
+        for (c, cbox) in boxes.iter().enumerate() {
+            let _ = scores.reland(&view, c, 0, cbox);
+        }
+    }
+    let _ = frame.finish();
+    super::WalkSatState {
+        prob: super::WalkProblem {
+            km,
+            active_slot: 0,
+            boxes,
+            obj_coeffs,
+            guard,
+        },
+        vals,
+        inc,
+        penalty: super::WalkPenalty {
+            lin_weights,
+            cutoff,
+            scores,
+        },
+        scratch: super::WalkScratch {
+            eq_zeros: None,
+            hub_cover: super::HubCover::new(ncols),
+            visited: super::StampSet::new(ncols),
+        },
+    }
+}
+
+#[test]
+fn skipped_and_neighbor_reland_loops_flush_and_expire() {
+    let m = 256_usize;
+    let tag = problem::constraint::Origin::Model(problem::constraint::Tag::new(0));
+
+    // 1. skipped_ind_card loop in apply_value_move.
+    {
+        let mut b = problem::builder::Builder::new();
+        let z = b.add_binary().expect("z");
+        let xs: Vec<_> = (0..m).map(|_| b.add_binary().expect("x")).collect();
+        b.add_linear(
+            xs.iter().map(|&x| (x, 1_i64)),
+            problem::scalar::LinearRange::le(1_i64),
+            tag,
+        )
+        .expect("lin");
+        b.add_indicator_domain(
+            z,
+            problem::constraint::ActiveOn::One,
+            problem::constraint::IndicatorMode::If,
+            xs.iter().map(|&x| (x, 1_i64)).collect(),
+            domain::Range::AtLeast(1),
+            tag,
+        )
+        .expect("ind");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            xs.iter().map(|&x| (x, 0_i64)),
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+        let km = model::Model::from_problem(&b.build().expect("prob")).expect("km");
+        let boxes = model_boxes(&km);
+        let obj = vec![0_i64; km.num_cols()];
+        let guard = super::GuardGraph::empty(km.num_cols());
+
+        let run = |cap_ops: u64| {
+            let weights = clock::FamilyWeights::default();
+            let polish_rate = u64::from(weights.rate(clock::CounterFamily::Polish));
+            let mut clk = clock::DetClock::new(clock::WorkerId::new(0), weights);
+            let mut state = build_walk_state(&km, &boxes, &obj, &guard, None, &mut clk);
+            let before = clk.family_count(clock::CounterFamily::Polish);
+            let mut f = clk.push_frame_sub_ticks(cap_ops.saturating_mul(polish_rate));
+            let _ = state.apply_value_move(1, 0, 1, &mut f);
+            let expired = f.is_expired();
+            let _ = f.finish();
+            (
+                clk.family_count(clock::CounterFamily::Polish) - before,
+                expired,
+            )
+        };
+        let (full_ops, full_expired) = run(1_000_000);
+        let (tight_ops, tight_expired) = run(1_000);
+        assert!(!full_expired);
+        assert!(full_ops > 2_000, "full_ops={full_ops}");
+        assert!(tight_expired);
+        assert!(
+            tight_ops >= 1_024 && tight_ops < full_ops,
+            "tight_ops={tight_ops} full_ops={full_ops}"
+        );
+    }
+
+    // 2. skipped_cut loop in apply_value_move (no linear row on moved col, active cutoff).
+    {
+        let mut b = problem::builder::Builder::new();
+        let z = b.add_binary().expect("z");
+        let xs: Vec<_> = (0..m).map(|_| b.add_binary().expect("x")).collect();
+        b.add_indicator_domain(
+            z,
+            problem::constraint::ActiveOn::One,
+            problem::constraint::IndicatorMode::If,
+            xs.iter().map(|&x| (x, 1_i64)).collect(),
+            domain::Range::AtLeast(1),
+            tag,
+        )
+        .expect("ind");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            xs.iter().map(|&x| (x, 1_i64)),
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+        let km = model::Model::from_problem(&b.build().expect("prob")).expect("km");
+        let boxes = model_boxes(&km);
+        let mut obj = vec![0_i64; km.num_cols()];
+        for v in obj.iter_mut().skip(1) {
+            *v = 1;
+        }
+        let guard = super::GuardGraph::empty(km.num_cols());
+        let cutoff = Some(super::rows::CutoffRow {
+            target: 0,
+            act: 2,
+            weight: 1,
+        });
+
+        let run = |cap_ops: u64| {
+            let weights = clock::FamilyWeights::default();
+            let polish_rate = u64::from(weights.rate(clock::CounterFamily::Polish));
+            let mut clk = clock::DetClock::new(clock::WorkerId::new(0), weights);
+            let mut state = build_walk_state(&km, &boxes, &obj, &guard, cutoff, &mut clk);
+            let before = clk.family_count(clock::CounterFamily::Polish);
+            let mut f = clk.push_frame_sub_ticks(cap_ops.saturating_mul(polish_rate));
+            let _ = state.apply_value_move(1, 0, 1, &mut f);
+            let expired = f.is_expired();
+            let _ = f.finish();
+            (
+                clk.family_count(clock::CounterFamily::Polish) - before,
+                expired,
+            )
+        };
+        let (full_ops, full_expired) = run(1_000_000);
+        let (tight_ops, tight_expired) = run(1_000);
+        assert!(!full_expired);
+        assert!(full_ops > 2_000, "full_ops={full_ops}");
+        assert!(tight_expired);
+        assert!(
+            tight_ops >= 1_024 && tight_ops < full_ops,
+            "tight_ops={tight_ops} full_ops={full_ops}"
+        );
+    }
+
+    // 3. ind_card_neighbors loop in reland_after_move.
+    {
+        let mut b = problem::builder::Builder::new();
+        let xs: Vec<_> = (0..(m * 2)).map(|_| b.add_binary().expect("x")).collect();
+        b.add_cardinality(
+            xs.clone(),
+            problem::constraint::CardinalitySense::AtMost,
+            1,
+            tag,
+        )
+        .expect("card");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            xs.iter().map(|&x| (x, 0_i64)),
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+        let km = model::Model::from_problem(&b.build().expect("prob")).expect("km");
+        let boxes = model_boxes(&km);
+        let obj = vec![0_i64; km.num_cols()];
+        let guard = super::GuardGraph::empty(km.num_cols());
+
+        let run = |cap_ops: u64| {
+            let weights = clock::FamilyWeights::default();
+            let polish_rate = u64::from(weights.rate(clock::CounterFamily::Polish));
+            let mut clk = clock::DetClock::new(clock::WorkerId::new(0), weights);
+            let mut state = build_walk_state(&km, &boxes, &obj, &guard, None, &mut clk);
+            let before = clk.family_count(clock::CounterFamily::Polish);
+            let mut f = clk.push_frame_sub_ticks(cap_ops.saturating_mul(polish_rate));
+            state.reland_after_move(0, &mut f);
+            let expired = f.is_expired();
+            let _ = f.finish();
+            (
+                clk.family_count(clock::CounterFamily::Polish) - before,
+                expired,
+            )
+        };
+        let (full_ops, full_expired) = run(1_000_000);
+        let (tight_ops, tight_expired) = run(1_000);
+        assert!(!full_expired);
+        assert!(full_ops > 1_500, "full_ops={full_ops}");
+        assert!(tight_expired);
+        assert!(
+            tight_ops >= 1_024 && tight_ops < full_ops,
+            "tight_ops={tight_ops} full_ops={full_ops}"
+        );
     }
 }

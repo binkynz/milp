@@ -299,7 +299,7 @@ impl<'a> WalkSatState<'a> {
                                 .act
                                 .saturating_add(i128::from(cost).saturating_mul(shift));
                         }
-                        let _ = self.reland_after_move(col, &mut p_frame);
+                        self.reland_after_move(col, &mut p_frame);
                         improved = true;
                         break;
                     }

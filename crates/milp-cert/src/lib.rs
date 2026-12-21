@@ -276,6 +276,20 @@ impl ViprRecorder {
         };
 
         let up_val = below.checked_add(1).ok_or(ViprError::CapacityOverflow)?;
+        self.account_and_check_cap()?;
+        let rec_bytes = estimate_bounds_record_bytes(&parent_bounds);
+        let next_live = self
+            .live_bytes
+            .saturating_add(rec_bytes)
+            .saturating_add(rec_bytes);
+        let asm_bytes = estimate_bound_assumption_bytes(below)
+            .saturating_add(estimate_bound_assumption_bytes(up_val));
+        if next_live.saturating_add(asm_bytes) > self.proof_cap {
+            return Err(ViprError::ProofCapExceeded {
+                cap: self.proof_cap,
+            });
+        }
+
         let down_asm = self
             .dag
             .assume_bound_for(col, domain::Side::Upper, below, down_id)?;
@@ -302,15 +316,6 @@ impl ViprRecorder {
             leaf_claim: None,
             active_bounds: up_bounds,
         };
-        let next_live = self
-            .live_bytes
-            .saturating_add(estimate_branch_record_bytes(&down_rec))
-            .saturating_add(estimate_branch_record_bytes(&up_rec));
-        if next_live > self.proof_cap {
-            return Err(ViprError::ProofCapExceeded {
-                cap: self.proof_cap,
-            });
-        }
         if let Some(parent_rec) = self.tree_nodes.get_mut(&parent_id) {
             parent_rec.children =
                 Some([(down_id, domain::Side::Upper), (up_id, domain::Side::Lower)]);
@@ -548,10 +553,21 @@ impl ViprRecorder {
     }
 }
 
-pub(crate) fn estimate_branch_record_bytes(rec: &BranchRecord) -> u64 {
-    let lower_len = u64::try_from(rec.active_bounds.lower.len()).unwrap_or(u64::MAX);
-    let upper_len = u64::try_from(rec.active_bounds.upper.len()).unwrap_or(u64::MAX);
+fn estimate_bounds_record_bytes(bounds: &basis::NodeActiveBounds) -> u64 {
+    let lower_len = u64::try_from(bounds.lower.len()).unwrap_or(u64::MAX);
+    let upper_len = u64::try_from(bounds.upper.len()).unwrap_or(u64::MAX);
     64u64.saturating_add(lower_len.saturating_add(upper_len).saturating_mul(32))
+}
+
+pub(crate) fn estimate_branch_record_bytes(rec: &BranchRecord) -> u64 {
+    estimate_bounds_record_bytes(&rec.active_bounds)
+}
+
+fn estimate_bound_assumption_bytes(val: i64) -> u64 {
+    let numer_bits = u64::from(64 - val.unsigned_abs().leading_zeros());
+    let rhs_bytes = numer_bits.saturating_add(1).div_ceil(8);
+    // 32 (node header) + 24 (constraint header) + rhs_bytes + 24 (single term) + 1 (coeff = 1)
+    81u64.saturating_add(rhs_bytes)
 }
 
 fn estimate_rational_bytes(q: &BigRational) -> u64 {

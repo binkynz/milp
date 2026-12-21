@@ -552,4 +552,60 @@ mod tests {
         );
         let _ = frame.finish();
     }
+
+    #[test]
+    fn widened_genuine_i128_overflow_recovers_on_zeroing() {
+        let x0 = problem::column::Id::new(0);
+        let x1 = problem::column::Id::new(1);
+        let x2 = problem::column::Id::new(2);
+        let bnd = domain::Bounds::new(0_i64, domain::BOUND_LIMIT).unwrap();
+        let cols = problem::column::Columns::new(vec![
+            problem::column::Column::new(bnd, problem::column::Integrality::Integer),
+            problem::column::Column::new(bnd, problem::column::Integrality::Integer),
+            problem::column::Column::new(bnd, problem::column::Integrality::Integer),
+        ]);
+        let cons =
+            problem::constraint::Constraints::new(vec![problem::constraint::Constraint::new(
+                problem::constraint::ConstraintKind::Linear(
+                    problem::constraint::LinearConstraint::new(
+                        vec![(x0, i64::MAX), (x1, i64::MAX), (x2, i64::MAX)],
+                        domain::Range::AtLeast(1),
+                    ),
+                ),
+                problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+            )]);
+        let prob = problem::Problem::new(
+            cols,
+            cons,
+            problem::objective::Objectives::default(),
+            problem::metadata::TieOrder::default(),
+            problem::metadata::PriorityOrder::default(),
+            problem::metadata::Annotations::default(),
+        );
+        let km = model::Model::from_problem(&prob).expect("km");
+        let mut clk =
+            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+        let mut frame = clk.push_frame(clock::QuantizedCap::from_ticks(100_000));
+
+        // 3 * (i64::MAX * i64::MAX) overflows i128 inside from_model_widened_continuous.
+        let mut vals = [i64::MAX, i64::MAX, i64::MAX];
+        let mut inc = super::IncrementalRows::from_model_widened_continuous(&km, &vals, &mut frame)
+            .expect("built");
+        assert_eq!(inc.linear.overflowed.first().copied(), Some(true));
+        assert!(inc.linear_activity(0).is_none());
+        assert_eq!(inc.linear_row_violation(0), 1);
+
+        // Zeroing all three variables must recover exact activity = 0 (still violating >= 1).
+        vals[0] = 0;
+        inc.update_column(&km, 0, i64::MAX, 0, &vals, &mut frame);
+        vals[1] = 0;
+        inc.update_column(&km, 1, i64::MAX, 0, &vals, &mut frame);
+        vals[2] = 0;
+        inc.update_column(&km, 2, i64::MAX, 0, &vals, &mut frame);
+        assert_eq!(inc.linear.overflowed.first().copied(), Some(false));
+        assert_eq!(inc.linear_activity(0), Some(0));
+        assert_eq!(inc.linear_row_violation(0), 1);
+        assert!(!inc.is_all_satisfied());
+        let _ = frame.finish();
+    }
 }

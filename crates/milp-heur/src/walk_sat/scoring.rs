@@ -44,84 +44,100 @@ pub(super) fn push_linear_interval_events(
     let mut skipped = false;
     let (r_lo, r_hi) = range;
     if coeff > 0 {
-        if let Some(lo) = r_lo
-            && let Some(gap) = lo.checked_sub(act)
-        {
-            if gap.abs() > JUMP_LARGEST_VIOL {
-                skipped = true;
-            } else if let Some(end) = exact_interval_ceil(gap, coeff) {
-                let bw = weight.saturating_mul(gap);
-                let rw = weight.saturating_mul(-coeff);
-                if least < end {
-                    state.start = state.start.saturating_add(bw);
-                    state.slope = state.slope.saturating_add(rw);
-                    if end <= most {
-                        state
-                            .events
-                            .push((end, bw.saturating_neg(), rw.saturating_neg()));
+        if let Some(lo) = r_lo {
+            if let Some(gap) = lo.checked_sub(act) {
+                if gap.unsigned_abs() > JUMP_LARGEST_VIOL as u128 {
+                    skipped = true;
+                } else if let Some(end) = exact_interval_ceil(gap, coeff) {
+                    let bw = weight.saturating_mul(gap);
+                    let rw = weight.saturating_mul(-coeff);
+                    if least < end {
+                        state.start = state.start.saturating_add(bw);
+                        state.slope = state.slope.saturating_add(rw);
+                        if end <= most {
+                            state
+                                .events
+                                .push((end, bw.saturating_neg(), rw.saturating_neg()));
+                        }
                     }
+                    state.candidates.push(end.saturating_sub(1));
+                    state.candidates.push(end);
+                } else {
+                    skipped = true;
                 }
-                state.candidates.push(end.saturating_sub(1));
-                state.candidates.push(end);
+            } else {
+                skipped = true;
             }
         }
-        if let Some(hi) = r_hi
-            && let Some(gap) = hi.checked_sub(act)
-        {
-            if gap.abs() > JUMP_LARGEST_VIOL {
-                skipped = true;
-            } else if let Some(end) = exact_interval_floor(gap, coeff) {
-                let bw = weight.saturating_mul(gap.saturating_neg());
-                let rw = weight.saturating_mul(coeff);
-                if least > end {
-                    state.start = state.start.saturating_add(bw);
-                    state.slope = state.slope.saturating_add(rw);
-                } else if end < most {
-                    state.events.push((end.saturating_add(1), bw, rw));
+        if let Some(hi) = r_hi {
+            if let Some(gap) = hi.checked_sub(act) {
+                if gap.unsigned_abs() > JUMP_LARGEST_VIOL as u128 {
+                    skipped = true;
+                } else if let Some(end) = exact_interval_floor(gap, coeff) {
+                    let bw = weight.saturating_mul(gap.saturating_neg());
+                    let rw = weight.saturating_mul(coeff);
+                    if least > end {
+                        state.start = state.start.saturating_add(bw);
+                        state.slope = state.slope.saturating_add(rw);
+                    } else if end < most {
+                        state.events.push((end.saturating_add(1), bw, rw));
+                    }
+                    state.candidates.push(end);
+                    state.candidates.push(end.saturating_add(1));
+                } else {
+                    skipped = true;
                 }
-                state.candidates.push(end);
-                state.candidates.push(end.saturating_add(1));
+            } else {
+                skipped = true;
             }
         }
     } else {
         let a = coeff.abs();
-        if let Some(hi) = r_hi
-            && let Some(gap) = act.checked_sub(hi)
-        {
-            if gap.abs() > JUMP_LARGEST_VIOL {
-                skipped = true;
-            } else if let Some(end) = exact_interval_ceil(gap, a) {
-                let bw = weight.saturating_mul(gap);
-                let rw = weight.saturating_mul(coeff);
-                if least < end {
-                    state.start = state.start.saturating_add(bw);
-                    state.slope = state.slope.saturating_add(rw);
-                    if end <= most {
-                        state
-                            .events
-                            .push((end, bw.saturating_neg(), rw.saturating_neg()));
+        if let Some(hi) = r_hi {
+            if let Some(gap) = act.checked_sub(hi) {
+                if gap.unsigned_abs() > JUMP_LARGEST_VIOL as u128 {
+                    skipped = true;
+                } else if let Some(end) = exact_interval_ceil(gap, a) {
+                    let bw = weight.saturating_mul(gap);
+                    let rw = weight.saturating_mul(coeff);
+                    if least < end {
+                        state.start = state.start.saturating_add(bw);
+                        state.slope = state.slope.saturating_add(rw);
+                        if end <= most {
+                            state
+                                .events
+                                .push((end, bw.saturating_neg(), rw.saturating_neg()));
+                        }
                     }
+                    state.candidates.push(end.saturating_sub(1));
+                    state.candidates.push(end);
+                } else {
+                    skipped = true;
                 }
-                state.candidates.push(end.saturating_sub(1));
-                state.candidates.push(end);
+            } else {
+                skipped = true;
             }
         }
-        if let Some(lo) = r_lo
-            && let Some(gap) = act.checked_sub(lo)
-        {
-            if gap.abs() > JUMP_LARGEST_VIOL {
-                skipped = true;
-            } else if let Some(end) = exact_interval_floor(gap, a) {
-                let bw = weight.saturating_mul(gap.saturating_neg());
-                let rw = weight.saturating_mul(-coeff);
-                if least > end {
-                    state.start = state.start.saturating_add(bw);
-                    state.slope = state.slope.saturating_add(rw);
-                } else if end < most {
-                    state.events.push((end.saturating_add(1), bw, rw));
+        if let Some(lo) = r_lo {
+            if let Some(gap) = act.checked_sub(lo) {
+                if gap.unsigned_abs() > JUMP_LARGEST_VIOL as u128 {
+                    skipped = true;
+                } else if let Some(end) = exact_interval_floor(gap, a) {
+                    let bw = weight.saturating_mul(gap.saturating_neg());
+                    let rw = weight.saturating_mul(-coeff);
+                    if least > end {
+                        state.start = state.start.saturating_add(bw);
+                        state.slope = state.slope.saturating_add(rw);
+                    } else if end < most {
+                        state.events.push((end.saturating_add(1), bw, rw));
+                    }
+                    state.candidates.push(end);
+                    state.candidates.push(end.saturating_add(1));
+                } else {
+                    skipped = true;
                 }
-                state.candidates.push(end);
-                state.candidates.push(end.saturating_add(1));
+            } else {
+                skipped = true;
             }
         }
     }

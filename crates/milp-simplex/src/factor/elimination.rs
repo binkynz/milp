@@ -628,3 +628,41 @@ impl Kernel {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Cancel, Completion, Prepass};
+    use crate::factor::{active, eta, upper};
+    use crate::index::Key as _;
+    use crate::{index, slot};
+
+    #[test]
+    fn column_singletons_rejects_non_finite_pivot_values() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut act = active::Active::new();
+            act.reset(1);
+            let r0 = slot::Row::from_slot(0);
+            let p0 = slot::Position::from_slot(0);
+            act.insert(r0, p0, bad).expect("insert");
+            act.activate(r0, p0).expect("activate");
+            act.sort().expect("sort");
+
+            let mut basic = index::Vec::new();
+            basic.fill(1, slot::Var::from_slot(0));
+            let mut u = upper::Upper::new();
+            u.reset(1);
+            let mut _l = eta::Etas::new();
+            let mut pre = Prepass::new();
+            let mut cancel = Cancel { flag: None };
+            let status = pre
+                .column_singletons(1, &basic, &mut act, &mut u, &mut cancel)
+                .expect("column_singletons");
+            assert_eq!(status, Completion::Complete);
+            assert_eq!(
+                act.remaining(),
+                1,
+                "non-finite pivot {bad} must not be eliminated"
+            );
+        }
+    }
+}

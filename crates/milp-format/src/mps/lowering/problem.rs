@@ -438,3 +438,31 @@ fn try_cardinality_from_linear(
 
     Ok(Some((cols, sense, rhs)))
 }
+
+#[cfg(test)]
+mod tests {
+    use milp_core::problem::{column, scalar};
+    use milp_exact::decimal;
+
+    #[test]
+    fn try_cardinality_from_linear_handles_min_signed_rhs() {
+        // domain::Range stores i64, so i64::MIN is the minimum representable RHS hitting checked_neg() == None.
+        let c0 = column::Id::new(0);
+        let c1 = column::Id::new(1);
+        let neg_one = decimal::Decimal::integer(-1_i128);
+        let min_rhs = decimal::Decimal::integer(i128::from(i64::MIN));
+        let terms = vec![(c0, neg_one.clone()), (c1, neg_one)];
+        let is_binary = [true, true];
+        for range in [
+            scalar::LinearRange::le(min_rhs.clone()),
+            scalar::LinearRange::ge(min_rhs.clone()),
+            scalar::LinearRange::eq(min_rhs),
+        ] {
+            assert!(
+                super::try_cardinality_from_linear(&terms, &range, &is_binary)
+                    .expect("no error")
+                    .is_none()
+            );
+        }
+    }
+}

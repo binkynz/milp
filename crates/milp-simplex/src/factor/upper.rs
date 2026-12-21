@@ -323,4 +323,36 @@ mod tests {
             self.order.set_diagonal(pivot.row, pivot.diagonal * times)
         }
     }
+
+    #[test]
+    fn replace_preserves_nan_in_spike_norm_and_off_diagonal_entries() {
+        use crate::factor::eta;
+        use crate::index::Key as _;
+        use crate::sparse::scattered;
+
+        let mut u = Upper::new();
+        u.reset(2);
+        let r0 = slot::Row::from_slot(0);
+        let r1 = slot::Row::from_slot(1);
+        let p0 = slot::Position::from_slot(0);
+        let p1 = slot::Position::from_slot(1);
+        u.pivot(r0, p0, 1.0).expect("pivot 0");
+        u.pivot(r1, p1, 1.0).expect("pivot 1");
+
+        let mut work = scattered::Scattered::new(2);
+        let mut etas = eta::Etas::new();
+        // p1 owns leaving row r1, so r0 is an off-diagonal spike entry and r1 is the diagonal.
+        let spike = [(r0, f64::NAN), (r1, 1.0)];
+        let replaced = u
+            .replace(p1, &spike, &mut work, &mut etas)
+            .expect("replace");
+        assert!(replaced.spike.is_nan(), "spike norm must preserve NaN");
+        let (cols, vals) = u.entries.row(r0).expect("row 0");
+        assert_eq!(cols, &[p1]);
+        assert_eq!(vals.len(), 1);
+        assert!(
+            vals.first().is_some_and(|v| v.is_nan()),
+            "off-diagonal NaN must be preserved in U"
+        );
+    }
 }
