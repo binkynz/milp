@@ -196,7 +196,7 @@ impl Recompute {
         self.primal(inverse, scaling, state)?;
         let dual = self.duals(inverse, scaling, state, tolerances.acceptance.residual)?;
         if self.flip_infeasible(state, tolerances)? > 0 {
-            self.primal(inverse, scaling, state)?;
+            self.apply_flips(inverse, scaling, state)?;
         }
 
         let primal = match self.basic_residual(scaling, state, tolerances.acceptance.residual)? {
@@ -731,5 +731,276 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn build_single_flip_problem(
+        rows: u32,
+        cols: u32,
+        flip_col: u32,
+        flip_hi: i64,
+    ) -> (scale::Scaling, state::State) {
+        build_single_flip_problem_bounds(rows, cols, flip_col, 0, flip_hi)
+    }
+
+    fn build_single_flip_problem_bounds(
+        rows: u32,
+        cols: u32,
+        flip_col: u32,
+        flip_lo: i64,
+        flip_hi: i64,
+    ) -> (scale::Scaling, state::State) {
+        let mut b = builder::Builder::new();
+        let mut vars = Vec::new();
+        for c in 0..cols {
+            let (lo, hi) = if c == flip_col {
+                (flip_lo, flip_hi)
+            } else {
+                (0, 6)
+            };
+            vars.push(b.column(fixture::bounds(lo, hi)).unwrap());
+        }
+        for r in 0..rows {
+            let mut terms = Vec::new();
+            for (c, &v) in vars.iter().enumerate() {
+                let c_u32 = u32::try_from(c).unwrap();
+                if c_u32 == r % cols || c_u32 == (r + 1) % cols {
+                    terms.push((v, 2));
+                }
+            }
+            b.row(fixture::terms(terms), fixture::between(-4, 20))
+                .unwrap();
+        }
+        let obj = vars.iter().enumerate().map(|(c, &v)| {
+            (
+                v,
+                if u32::try_from(c).unwrap() == flip_col {
+                    -2
+                } else {
+                    1
+                },
+            )
+        });
+        let (b, _) = b.objective(fixture::terms(obj)).unwrap();
+        let model = b.build();
+        let scaling = scale::Scaling::new(&model);
+        let st = state::State::slack(&model, &scaling);
+        (scaling, st)
+    }
+
+    #[test]
+    fn check_routine_ignores_preexisting_dirty_moved_and_applies_sparse_flip() {
+        let (scaling, mut st) = build_single_flip_problem(16, 20, 1, 6);
+        let mut inv = inverse::Inverse::new(&scaling, policy::SimplexPolicy::default());
+        inv.refactor(&mut st, &scaling, None).unwrap();
+
+        // Establish a clean tracked baseline first.
+        let mut recompute = recompute::Recompute::new(scaling.rows());
+        let policy = policy::SimplexPolicy::default();
+        recompute.primal(&mut inv, &scaling, &mut st).unwrap();
+        let _ = recompute.take_passed();
+        let _ = inv.take_touched();
+
+        // Dirty `state.moved` before `check_routine` by moving nonbasic x0 from Lower (0) to
+        // Upper (6). Inside `check_routine`, the initial `primal()` settles `state.moved`
+        // (discarding this pre-existing dirty entry) and computes `x` with x0 = 6, x1 = 0; then
+        // `flip_infeasible` flips x0 back to Lower (0) because d_0 = +1 > 0 and flips x1 to
+        // Upper (6) because d_1 = -2 < 0, and `apply_flips` applies only those flips.
+        let x0 = slot::Var::from_slot(0);
+        let x1 = slot::Var::from_slot(1);
+        st.placement().rest(x0, partition::Status::Upper).unwrap();
+        assert!(st.moved().has_nonbasics());
+        assert_eq!(st.moved().tracking(), state::primal::Tracking::Tracked);
+
+        let health = recompute
+            .check_routine(&mut inv, &scaling, &mut st, &policy)
+            .unwrap();
+        assert_eq!(health, maintenance::Health::Clean);
+        let routine_touched = inv.take_touched();
+        assert!(
+            routine_touched.linear.by_purpose.ftran.moved > 0,
+            "expected normal sparse flip to use Purpose::Moved FTRAN"
+        );
+        assert!(
+            st.moved().is_empty(),
+            "check_routine must settle moved after incremental flips"
+        );
+        assert_eq!(st.moved().tracking(), state::primal::Tracking::Tracked);
+        assert_eq!(st.partition().status(x0).unwrap(), partition::Status::Lower);
+        assert_eq!(st.partition().status(x1).unwrap(), partition::Status::Upper);
+
+        // Compare every basic variable against a fresh from-scratch `primal()` (proving neither
+        // the pre-existing dirty move on x0 nor the flip on x1 was double-applied).
+        let got: Vec<u64> = st
+            .partition()
+            .positions()
+            .map(|(_, v)| st.primal().value(v).unwrap().to_bits())
+            .collect();
+        let _ = recompute.take_passed();
+        recompute.primal(&mut inv, &scaling, &mut st).unwrap();
+        let expected: Vec<u64> = st
+            .partition()
+            .positions()
+            .map(|(_, v)| st.primal().value(v).unwrap().to_bits())
+            .collect();
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn check_routine_falls_back_to_full_primal_on_large_bound_flip() {
+        // `1 << 46` triggers `Width::Wide` where column scaling is capped at `2^16`, so the
+        // scaled flip delta (`>= 2^30`) exceeds the `1.0e4` jump guard.
+        let (scaling, mut st) = build_single_flip_problem(8, 10, 1, 1_i64 << 46);
+        let x1 = slot::Var::from_slot(1);
+        let scaled_span = (1_i64 << 46) as f64 * scaling.box_factor(x1);
+        assert!(scaled_span > 1.0e4);
+        let mut inv = inverse::Inverse::new(&scaling, policy::SimplexPolicy::default());
+        inv.refactor(&mut st, &scaling, None).unwrap();
+
+        let mut recompute = recompute::Recompute::new(scaling.rows());
+        let policy = policy::SimplexPolicy::default();
+        let _ = inv.take_touched();
+        let _ = recompute.take_passed();
+
+        let health = recompute
+            .check_routine(&mut inv, &scaling, &mut st, &policy)
+            .unwrap();
+        assert_eq!(health, maintenance::Health::Clean);
+        let touched = inv.take_touched();
+        let routine_passes = recompute.take_passed();
+        assert_eq!(
+            touched.linear.by_purpose.ftran.moved, 0,
+            "large bound flip must fall back to full primal instead of Purpose::Moved"
+        );
+        assert_eq!(st.partition().status(x1).unwrap(), partition::Status::Upper);
+        assert!(st.moved().is_empty());
+        assert_eq!(st.moved().tracking(), state::primal::Tracking::Tracked);
+
+        // Residual matches fresh full recompute exactly.
+        assert_eq!(
+            recompute
+                .primal_residual(&scaling, &st, policy.acceptance.residual)
+                .unwrap(),
+            maintenance::Residual::Within
+        );
+        let full_pass = u64::from(st.partition().vars()) + scaling.by_column().nonzeros() as u64;
+        assert!(
+            routine_passes >= 3 * full_pass + u64::from(st.partition().vars()),
+            "expected fallback check_routine to charge two primal passes, duals, and flip scan"
+        );
+    }
+
+    #[test]
+    fn check_routine_falls_back_to_full_primal_on_symmetric_wide_box_flip() {
+        // Symmetric wide bounds `[-2^46, 2^46]` trigger `Width::Wide` while bypassing
+        // `has_large_jump(1.0e4)` because `|current - origin| = 2|origin| << 1e4 * (1 + |origin|)`.
+        let half_span = 1_i64 << 46;
+        let (scaling, mut st) = build_single_flip_problem_bounds(8, 10, 1, -half_span, half_span);
+        assert_eq!(scaling.width(), scale::Width::Wide);
+        let x1 = slot::Var::from_slot(1);
+        assert_eq!(st.partition().status(x1).unwrap(), partition::Status::Lower);
+
+        let mut inv = inverse::Inverse::new(&scaling, policy::SimplexPolicy::default());
+        inv.refactor(&mut st, &scaling, None).unwrap();
+        let mut recompute = recompute::Recompute::new(scaling.rows());
+        let policy = policy::SimplexPolicy::default();
+        recompute.primal(&mut inv, &scaling, &mut st).unwrap();
+
+        // Confirm `has_large_jump(1.0e4)` alone does not flag this symmetric flip.
+        st.placement().rest(x1, partition::Status::Upper).unwrap();
+        assert_eq!(st.moved().tracking(), state::primal::Tracking::Tracked);
+        assert!(st.moved().has_nonbasics());
+        assert!(
+            !st.moved().has_large_jump(1.0e4),
+            "symmetric wide-box flip must bypass the jump guard"
+        );
+        st.placement().rest(x1, partition::Status::Lower).unwrap();
+        st.settle_moved();
+
+        let _ = inv.take_touched();
+        let _ = recompute.take_passed();
+
+        let health = recompute
+            .check_routine(&mut inv, &scaling, &mut st, &policy)
+            .unwrap();
+        assert_eq!(health, maintenance::Health::Clean);
+        let touched = inv.take_touched();
+        let routine_passes = recompute.take_passed();
+        assert_eq!(
+            touched.linear.by_purpose.ftran.moved, 0,
+            "Width::Wide symmetric flip must fall back to compensated full primal"
+        );
+        assert_eq!(st.partition().status(x1).unwrap(), partition::Status::Upper);
+        assert!(st.moved().is_empty());
+        assert_eq!(st.moved().tracking(), state::primal::Tracking::Tracked);
+
+        assert_eq!(
+            recompute
+                .primal_residual(&scaling, &st, policy.acceptance.residual)
+                .unwrap(),
+            maintenance::Residual::Within
+        );
+        let full_pass = u64::from(st.partition().vars()) + scaling.by_column().nonzeros() as u64;
+        assert!(
+            routine_passes >= 3 * full_pass + u64::from(st.partition().vars()),
+            "expected Width::Wide fallback check_routine to charge two primal passes, duals, and flip scan"
+        );
+
+        let got: Vec<u64> = st
+            .partition()
+            .positions()
+            .map(|(_, v)| st.primal().value(v).unwrap().to_bits())
+            .collect();
+        recompute.primal(&mut inv, &scaling, &mut st).unwrap();
+        let expected: Vec<u64> = st
+            .partition()
+            .positions()
+            .map(|(_, v)| st.primal().value(v).unwrap().to_bits())
+            .collect();
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn check_routine_sparse_flip_skips_second_full_primal_pass() {
+        let (scaling, mut st) = build_single_flip_problem(24, 30, 0, 6);
+        let mut inv = inverse::Inverse::new(&scaling, policy::SimplexPolicy::default());
+        inv.refactor(&mut st, &scaling, None).unwrap();
+        let mut recompute = recompute::Recompute::new(scaling.rows());
+        let policy = policy::SimplexPolicy::default();
+        let _ = inv.take_touched();
+        let _ = recompute.take_passed();
+
+        let health = recompute
+            .check_routine(&mut inv, &scaling, &mut st, &policy)
+            .unwrap();
+        assert_eq!(health, maintenance::Health::Clean);
+        let touched = inv.take_touched();
+        let routine_passes = recompute.take_passed();
+        assert!(
+            touched.linear.by_purpose.ftran.moved > 0,
+            "single sparse flip must take incremental Purpose::Moved path"
+        );
+        assert_eq!(
+            st.partition().status(slot::Var::from_slot(0)).unwrap(),
+            partition::Status::Upper
+        );
+        let full_pass = u64::from(st.partition().vars()) + scaling.by_column().nonzeros() as u64;
+        let old_two_primal_floor = 3 * full_pass + u64::from(st.partition().vars());
+        assert!(
+            routine_passes < old_two_primal_floor,
+            "sparse flip path must not charge a second full primal pass ({routine_passes} vs {old_two_primal_floor})"
+        );
+
+        let got: Vec<u64> = st
+            .partition()
+            .positions()
+            .map(|(_, v)| st.primal().value(v).unwrap().to_bits())
+            .collect();
+        recompute.primal(&mut inv, &scaling, &mut st).unwrap();
+        let expected: Vec<u64> = st
+            .partition()
+            .positions()
+            .map(|(_, v)| st.primal().value(v).unwrap().to_bits())
+            .collect();
+        assert_eq!(got, expected);
     }
 }

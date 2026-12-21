@@ -4,6 +4,7 @@ use milp_core::index::Key as _;
 
 use crate::basis::{inverse, maintenance};
 use crate::factor::route;
+use crate::sparse::scattered;
 use crate::{counter, scale, session, slot, state};
 
 /// Nonbasic settlement mode during `Recompute::primal`.
@@ -211,6 +212,65 @@ impl super::Recompute {
 
         inverse.ftran(&self.rows, &mut self.solved, route::Purpose::Primal)?;
         state.load_basics(&self.solved)?;
+        state.settle_moved();
+        Ok(())
+    }
+
+    /// Applies dual-infeasible nonbasic flips recorded since the immediately preceding `primal`
+    /// incrementally via a single `Purpose::Moved` FTRAN while keeping `self.rows` synchronized
+    /// with `-N x_N`, falling back to full `primal` whenever move tracking was lost, the scaling
+    /// width is `Width::Wide`, or any flip exceeds the jump guard.
+    pub(super) fn apply_flips(
+        &mut self,
+        inverse: &mut inverse::Inverse,
+        scaling: &scale::Scaling,
+        state: &mut state::State,
+    ) -> Result<(), session::InvariantError> {
+        if state.moved().tracking() != state::primal::Tracking::Tracked
+            || scaling.width() == scale::Width::Wide
+            || state.moved().has_large_jump(1.0e4)
+        {
+            return self.primal(inverse, scaling, state);
+        }
+        if !state.moved().has_nonbasics() {
+            state.settle_moved();
+            return Ok(());
+        }
+
+        let missing = session::InvariantError {
+            at: "recompute::apply_flips",
+        };
+        let mut scanned: u64 = 0;
+        self.duals.clear();
+        for (var, delta) in state.moved().nonbasics() {
+            if delta != 0.0 {
+                scanned = scanned.saturating_add(1);
+                for (row, value) in scaling.entries(var)? {
+                    scanned = scanned.saturating_add(1);
+                    self.duals
+                        .add(row, value * delta, scattered::Mode::Sparse)?;
+                }
+            }
+        }
+        self.duals.tidy();
+        let touched = self.duals.count() as u64;
+        self.charge(counter::Pass::over(scanned.saturating_add(touched)));
+
+        if touched == 0 {
+            self.duals.clear();
+            state.settle_moved();
+            return Ok(());
+        }
+
+        inverse.ftran(&self.duals, &mut self.solved, route::Purpose::Moved)?;
+        state.placement().follow(&self.solved)?;
+
+        let row_values = self.rows.values_mut();
+        for (row, delta) in self.duals.entries() {
+            let dst = row_values.get_mut(row.slot()).ok_or(missing)?;
+            *dst -= delta;
+        }
+        self.duals.clear();
         state.settle_moved();
         Ok(())
     }
