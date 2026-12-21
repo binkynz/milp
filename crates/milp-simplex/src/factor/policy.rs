@@ -185,7 +185,10 @@ impl Policy {
         self.window.updates = self.window.updates.saturating_add(1);
         let amortised = self.amortised();
 
-        if diagonal.is_nan() || diagonal.abs() < simplex_policy::FT_DIAGONAL_MIN * spike {
+        if diagonal.is_nan()
+            || spike.is_nan()
+            || diagonal.abs() < simplex_policy::FT_DIAGONAL_MIN * spike
+        {
             Some(Reason::SmallDiagonal)
         } else if self.window.updates >= self.window.limit {
             Some(Reason::UpdateLimit)
@@ -462,5 +465,18 @@ mod tests {
                 "rows={rows}"
             );
         }
+    }
+
+    #[test]
+    fn updated_rejects_nan_spike_and_nan_diagonal() {
+        let mut pol = factor_policy::Policy::new(simplex_policy::RefactorTrigger::Amortised, 100);
+        assert_eq!(
+            pol.updated(1.0, f64::NAN, 10),
+            Some(factor_policy::Reason::SmallDiagonal)
+        );
+        assert_eq!(
+            pol.updated(f64::NAN, 1.0, 10),
+            Some(factor_policy::Reason::SmallDiagonal)
+        );
     }
 }

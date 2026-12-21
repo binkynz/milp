@@ -410,18 +410,24 @@ fn try_cardinality_from_linear(
         (true, domain::Range::AtMost(k)) => (constraint::CardinalitySense::AtMost, k),
         (true, domain::Range::AtLeast(k)) => (constraint::CardinalitySense::AtLeast, k),
         (true, domain::Range::Equal(k)) => (constraint::CardinalitySense::Equal, k),
-        (false, domain::Range::AtMost(k)) => (
-            constraint::CardinalitySense::AtLeast,
-            k.checked_neg().unwrap_or(-1),
-        ),
-        (false, domain::Range::AtLeast(k)) => (
-            constraint::CardinalitySense::AtMost,
-            k.checked_neg().unwrap_or(-1),
-        ),
-        (false, domain::Range::Equal(k)) => (
-            constraint::CardinalitySense::Equal,
-            k.checked_neg().unwrap_or(-1),
-        ),
+        (false, domain::Range::AtMost(k)) => {
+            let Some(neg) = k.checked_neg() else {
+                return Ok(None);
+            };
+            (constraint::CardinalitySense::AtLeast, neg)
+        }
+        (false, domain::Range::AtLeast(k)) => {
+            let Some(neg) = k.checked_neg() else {
+                return Ok(None);
+            };
+            (constraint::CardinalitySense::AtMost, neg)
+        }
+        (false, domain::Range::Equal(k)) => {
+            let Some(neg) = k.checked_neg() else {
+                return Ok(None);
+            };
+            (constraint::CardinalitySense::Equal, neg)
+        }
         (_, domain::Range::Between(_)) => return Ok(None),
     };
 

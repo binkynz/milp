@@ -469,3 +469,44 @@ fn cancel_token_and_deterministic_rng_behave_deterministically() {
     stats.record(clock::CounterFamily::Polish, 10);
     assert_eq!(stats.total(), 10);
 }
+
+#[test]
+fn clock_and_nested_frames_saturate_cleanly_at_u64_max() {
+    assert_eq!(
+        clock::QuantizedCap::from_ticks(u64::MAX),
+        clock::QuantizedCap::UNBOUNDED
+    );
+    assert_eq!(
+        clock::QuantizedCap::from_sub_ticks(u64::MAX),
+        clock::QuantizedCap::UNBOUNDED
+    );
+
+    let mut clk = clock::DetClock::new(
+        clock::WorkerId::MAIN,
+        clock::FamilyWeights::unit_sub_ticks(),
+    );
+    clk.charge_sub_ticks(u64::MAX - 2);
+    assert_eq!(clk.spent_sub_ticks(), u64::MAX - 2);
+
+    {
+        let mut outer = clk.push_frame_sub_ticks(10);
+        assert!(!outer.is_expired());
+        assert_eq!(outer.budget_remaining_sub_ticks(), Some(2));
+        {
+            let mut inner = outer.push_frame_sub_ticks(u64::MAX);
+            assert!(!inner.is_expired());
+            inner.tick(u64::MAX, 63);
+            assert_eq!(inner.view().spent_sub_ticks(), u64::MAX);
+            assert!(inner.is_expired());
+            inner.tick(1, u32::MAX);
+            assert_eq!(inner.view().spent_sub_ticks(), u64::MAX);
+        }
+        assert!(outer.is_expired());
+        assert_eq!(outer.budget_remaining_sub_ticks(), Some(0));
+    }
+
+    // Zero-cap frame pushed at u64::MAX is immediately expired without overflow.
+    let zero_frame = clk.push_frame_sub_ticks(0);
+    assert!(zero_frame.is_expired());
+    assert_eq!(zero_frame.finish(), 0);
+}

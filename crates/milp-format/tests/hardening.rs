@@ -62,6 +62,51 @@ fn sol_json_parses_unquoted_numbers_and_rejects_malformed_numbers() {
 }
 
 #[test]
+fn sol_json_rejects_escaped_duplicate_keys_null_values_and_handles_extreme_exponents() {
+    assert!(matches!(
+        sol::parse_json(r#"{"values": {"x": 1, "\u0078": 2}}"#),
+        Err(sol::SolError::DuplicateVariable { ref name }) if name == "x"
+    ));
+    assert!(matches!(
+        sol::parse_json(r#"{"\u006fbjective": 1, "objective": 2}"#),
+        Err(sol::SolError::DuplicateDirective { ref name }) if name == "objective"
+    ));
+    assert!(matches!(
+        sol::parse_json(r#"{"values": {"x": null}}"#),
+        Err(sol::SolError::MalformedJson { .. })
+    ));
+
+    assert!(matches!(
+        sol::parse_json(r#"{"values": {"x": 1e9999}}"#),
+        Err(sol::SolError::InvalidNumber { .. })
+    ));
+    assert!(matches!(
+        sol::parse_json(r#"{"values": {"x": -1e-9999}}"#),
+        Err(sol::SolError::InvalidNumber { .. })
+    ));
+
+    let large = sol::parse_json(r#"{"values": {"x": 1e100}}"#).unwrap();
+    let expected_large = format!("1{}", "0".repeat(100))
+        .parse::<number::Rational>()
+        .unwrap();
+    assert_eq!(large.values.get("x"), Some(&expected_large));
+
+    let tiny = sol::parse_json(r#"{"values": {"x": -1e-100}}"#).unwrap();
+    let expected_tiny = format!("-1/1{}", "0".repeat(100))
+        .parse::<number::Rational>()
+        .unwrap();
+    assert_eq!(tiny.values.get("x"), Some(&expected_tiny));
+
+    let huge_int = format!("9{}", "8".repeat(199));
+    let huge_doc = format!(r#"{{"values": {{"x": {huge_int}}}}}"#);
+    let parsed_huge = sol::parse_json(&huge_doc).unwrap();
+    assert_eq!(
+        parsed_huge.values.get("x"),
+        Some(&huge_int.parse::<number::Rational>().unwrap())
+    );
+}
+
+#[test]
 fn sol_json_rejects_nan_infinity_and_zero_denominator_literals() {
     for bad in [
         r#"{"objective": NaN, "values": {}}"#,
@@ -192,6 +237,127 @@ ENDATA
             mps::to_problem(&parsed).is_err(),
             "expected duplicate column/row entry rejection in to_problem"
         );
+    }
+
+    #[test]
+    fn mps_rejects_trailing_objsense_sc_si_duplicate_objname_and_bad_indicators() {
+        // Trailing garbage after one-line OBJSENSE must be rejected.
+        let trailing_sense = "OBJSENSE MAX EXTRA\nROWS\n N OBJ\nENDATA\n";
+        assert!(matches!(
+            mps::Mps::parse(trailing_sense),
+            Err(mps::Error::Malformed { .. })
+        ));
+
+        // Duplicate OBJNAME rejected.
+        let dup_objname = "OBJNAME\n    A\n    B\nROWS\n N A\n N B\nENDATA\n";
+        assert!(matches!(
+            mps::Mps::parse(dup_objname),
+            Err(mps::Error::Malformed { .. })
+        ));
+
+        // OBJNAME naming an E (non-free) row yields no objective rather than falling back to another N row.
+        let objname_eq = "OBJNAME\n    EQROW\nROWS\n N FREE1\n E EQROW\nENDATA\n";
+        let parsed_eq = mps::Mps::parse(objname_eq).unwrap();
+        assert_eq!(parsed_eq.objective(), None);
+
+        // SC and SI bounds rejected in both free and fixed formats.
+        for semi in [
+            "ROWS\n N OBJ\n L R1\nCOLUMNS\n X1 OBJ 1 R1 1\nBOUNDS\n SC BND X1 5\nENDATA\n",
+            "ROWS\n N OBJ\n L R1\nCOLUMNS\n X1 OBJ 1 R1 1\nBOUNDS\n SI BND X1 5\nENDATA\n",
+            "ROWS\n N  OBJ\n L  R   1\nCOLUMNS\n    X   1     OBJ                 1.   R   1               1.\nBOUNDS\n SC BND 1     X   1               5.\nENDATA\n",
+            "ROWS\n N  OBJ\n L  R   1\nCOLUMNS\n    X   1     OBJ                 1.   R   1               1.\nBOUNDS\n SI BND 1     X   1               5.\nENDATA\n",
+        ] {
+            assert!(
+                matches!(mps::Mps::parse(semi), Err(mps::Error::Unsupported { .. })),
+                "expected Unsupported for semi-continuous/semi-integer bound:\n{semi}"
+            );
+        }
+
+        // Non-numeric value on FR/MI/PL rejected.
+        let bad_fr = "ROWS\n N OBJ\nCOLUMNS\n X1 OBJ 1\nBOUNDS\n FR BND X1 abc\nENDATA\n";
+        assert!(mps::Mps::parse(bad_fr).is_err());
+
+        // Zero and negative RANGES semantics and infinity overflow rejection.
+        let ranges_text = "\
+NAME RNG_EDGE
+ROWS
+ N OBJ
+ E E_NEG
+ L L_ZERO
+ G G_NEG
+COLUMNS
+ X OBJ 1 E_NEG 1 L_ZERO 1 G_NEG 1
+RHS
+ RHS E_NEG 5 L_ZERO 4 G_NEG -3
+RANGES
+ RNG E_NEG -2 L_ZERO 0 G_NEG -7
+ENDATA
+";
+        let rng = mps::Mps::parse(ranges_text).unwrap();
+        let raw_rng = mps::to_raw(&rng).unwrap();
+        let d = |v: i64| Some(milp_exact::decimal::Decimal::integer(v));
+        assert_eq!(raw_rng.rows.first().unwrap().lower, d(3));
+        assert_eq!(raw_rng.rows.first().unwrap().upper, d(5));
+        assert_eq!(raw_rng.rows.get(1).unwrap().lower, d(4));
+        assert_eq!(raw_rng.rows.get(1).unwrap().upper, d(4));
+        assert_eq!(raw_rng.rows.get(2).unwrap().lower, d(-3));
+        assert_eq!(raw_rng.rows.get(2).unwrap().upper, d(4));
+
+        // Indicator trigger must be 0 or 1; indicator on N row rejected by to_problem.
+        let bad_ind_val = "\
+ROWS
+ N OBJ
+ L R1
+COLUMNS
+ Z OBJ 0 R1 1
+INDICATORS
+ IF R1 Z 2
+ENDATA
+";
+        assert!(mps::Mps::parse(bad_ind_val).is_err());
+
+        let ind_on_free = "\
+ROWS
+ N OBJ
+ L R1
+COLUMNS
+ Z R1 1
+BOUNDS
+ BV BND Z
+INDICATORS
+ IF OBJ Z 1
+ENDATA
+";
+        let parsed_ind = mps::Mps::parse(ind_on_free).unwrap();
+        assert!(matches!(
+            mps::to_problem(&parsed_ind),
+            Err(mps::MpsProblemError::InvalidIndicator { .. })
+        ));
+
+        // Multiple indicators targeting the same row both lower cleanly.
+        let multi_ind = "\
+ROWS
+ N OBJ
+ L R1
+COLUMNS
+ Z1 OBJ 1 R1 0
+ Z2 OBJ 1 R1 0
+ X  OBJ 1 R1 1
+RHS
+ RHS R1 3
+BOUNDS
+ BV BND Z1
+ BV BND Z2
+ LO BND X 0
+ UP BND X 5
+INDICATORS
+ IF R1 Z1 1
+ IF R1 Z2 0
+ENDATA
+";
+        let parsed_multi = mps::Mps::parse(multi_ind).unwrap();
+        let prob = mps::to_problem(&parsed_multi).unwrap();
+        assert_eq!(prob.constraints().len(), 2);
     }
 }
 
@@ -338,5 +504,52 @@ D2 G 1 OBJ { rnd 1 1 1/2 } -1
                 "expected rejection for malformed proof:\n{proof}"
             );
         }
+    }
+
+    #[test]
+    fn vipr_rejects_non_assumption_uns_bad_lifetimes_oob_lin_and_non_integer_disjunction() {
+        let base = "VER 1.0\nVAR 1 x\nINT 1 0\nOBJ min 1 0 1\nCON 2 1\nB0 L 0 1 0 1\nR0 G 1 1 0 1\nRTP infeas\nSOL 0\nDER ";
+        let bad_proofs = [
+            // `uns` referencing axiom lines (0 and 1) instead of `asm` lines.
+            format!(
+                "{base}3\nd0 G 1 0 {{ lin 1 0 0 }} -1\nd1 G 1 0 {{ lin 1 1 0 }} -1\nd2 G 1 0 {{ uns 2 0 3 1 }} -1"
+            ),
+            // `uns` referencing derived `lin` lines instead of `asm` lines.
+            format!(
+                "{base}5\nd0 L 0 1 0 1 {{ lin 1 0 1 }} -1\nd1 G 1 1 0 1 {{ lin 1 1 1 }} -1\nd2 G 1 0 {{ lin 1 2 0 }} -1\nd3 G 1 0 {{ lin 1 3 0 }} -1\nd4 G 1 0 {{ uns 4 2 5 3 }} -1"
+            ),
+            // Invalid lifetime < -1.
+            format!("{base}1\nd0 G 1 0 {{ lin 1 0 0 }} -2"),
+            // Negative line index in `lin`.
+            format!("{base}1\nd0 G 1 0 {{ lin 1 -1 1 }} -1"),
+            // Out-of-bounds line index in `lin`.
+            format!("{base}1\nd0 G 1 0 {{ lin 1 99 1 }} -1"),
+            // Duplicate assumption reference in `lin`.
+            format!(
+                "{base}2\na0 G 0 1 0 1 {{ asm }} -1\nd0 G 0 1 0 2 {{ lin 2 2 1 2 1 }} -1"
+            ),
+            // Non-integer disjunction in `uns` (1/2 and 3/2).
+            format!(
+                "{base}5\na0 L 1/2 1 0 1 {{ asm }} -1\na1 G 3/2 1 0 1 {{ asm }} -1\nd0 G 1 0 {{ lin 1 2 1 }} -1\nd1 G 1 0 {{ lin 1 3 1 }} -1\nd2 G 1 0 {{ uns 4 2 5 3 }} -1"
+            ),
+            // Duplicate variable index in SOL.
+            "VER 1.0\nVAR 1 x\nINT 1 0\nOBJ min 1 0 1\nCON 1 0\nC0 G 0 1 0 1\nRTP range 0 0\nSOL 1\np 2 0 1 0 1\nDER 1\nd0 G 0 1 0 1 { lin 1 0 1 } -1".to_owned(),
+            // Duplicate variable index in OBJ.
+            "VER 1.0\nVAR 1 x\nINT 1 0\nOBJ min 2 0 1 0 2\nCON 0 0\nRTP range 0 0\nSOL 0\nDER 0".to_owned(),
+        ];
+
+        for proof in bad_proofs {
+            assert!(
+                matches!(Checker::new(&proof).check(), Verdict::Rejected(_)),
+                "expected rejection for:\n{proof}"
+            );
+        }
+
+        // Huge exact rational weights cancel cleanly without overflow to prove infeasibility.
+        let big = format!("1{}", "0".repeat(120));
+        let huge_proof = format!(
+            "VER 1.0\nVAR 1 x\nINT 0\nOBJ min 0\nCON 2 0\nC0 G 1 1 0 1\nC1 L 0 1 0 1\nRTP infeas\nSOL 0\nDER 1\nd0 G {big}/3 0 {{ lin 2 0 {big}/3 1 -{big}/3 }} -1"
+        );
+        assert_eq!(Checker::new(&huge_proof).check(), Verdict::Accepted);
     }
 }

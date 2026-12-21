@@ -1143,3 +1143,315 @@ mod sifting_continuity {
         }
     }
 }
+
+mod adversarial_edge_cases {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    use milp_core::clock;
+    use milp_simplex::model::{builder, column, row, term};
+    use milp_simplex::{policy, session, solve};
+
+    fn policy_for(method: policy::Method) -> policy::SimplexPolicy {
+        policy::SimplexPolicy {
+            method,
+            ..policy::SimplexPolicy::default()
+        }
+    }
+
+    #[test]
+    fn zero_objective_feasibility_and_infeasibility_match_across_engines() {
+        // Feasible empty-objective LP: x0 + x1 >= 3, x0 <= 2, x1 <= 2, x0,x1 in [0, 5].
+        let mut fb = builder::Builder::new();
+        let x0 = fb.column(column::Bounds::new(0, 5).unwrap()).unwrap();
+        let x1 = fb.column(column::Bounds::new(0, 5).unwrap()).unwrap();
+        fb.row(
+            term::Terms::from_values([(x0, 1), (x1, 1)]).unwrap(),
+            row::Range::AtLeast(3),
+        )
+        .unwrap();
+        fb.row(
+            term::Terms::from_values([(x0, 1)]).unwrap(),
+            row::Range::AtMost(2),
+        )
+        .unwrap();
+        fb.row(
+            term::Terms::from_values([(x1, 1)]).unwrap(),
+            row::Range::AtMost(2),
+        )
+        .unwrap();
+        let (fb, _) = fb.objective(term::Terms::from_values([]).unwrap()).unwrap();
+        let feas = Arc::new(fb.build());
+
+        // Infeasible empty-objective LP: x0 + x1 >= 5, x0 <= 2, x1 <= 2.
+        let mut ib = builder::Builder::new();
+        let y0 = ib.column(column::Bounds::new(0, 5).unwrap()).unwrap();
+        let y1 = ib.column(column::Bounds::new(0, 5).unwrap()).unwrap();
+        ib.row(
+            term::Terms::from_values([(y0, 1), (y1, 1)]).unwrap(),
+            row::Range::AtLeast(5),
+        )
+        .unwrap();
+        ib.row(
+            term::Terms::from_values([(y0, 1)]).unwrap(),
+            row::Range::AtMost(2),
+        )
+        .unwrap();
+        ib.row(
+            term::Terms::from_values([(y1, 1)]).unwrap(),
+            row::Range::AtMost(2),
+        )
+        .unwrap();
+        let (ib, _) = ib.objective(term::Terms::from_values([]).unwrap()).unwrap();
+        let infeas = Arc::new(ib.build());
+
+        for method in [
+            policy::Method::Dual,
+            policy::Method::Primal,
+            policy::Method::Sifting,
+        ] {
+            let mut fs = session::Session::new(Arc::clone(&feas), policy_for(method));
+            let solve::Outcome::Optimal(view) = fs.solve(super::request(None)).unwrap() else {
+                panic!("{method:?}: expected Optimal on zero-objective feasible LP");
+            };
+            assert_eq!(view.objective(), 0.0);
+            let safe = view.safe().unwrap().unwrap();
+            assert_eq!(safe.value().approximate(), 0.0);
+
+            let mut ins = session::Session::new(Arc::clone(&infeas), policy_for(method));
+            let solve::Outcome::Infeasible(farkas) = ins.solve(super::request(None)).unwrap()
+            else {
+                panic!("{method:?}: expected Infeasible on zero-objective infeasible LP");
+            };
+            assert!(ins.verify(&farkas).unwrap());
+        }
+    }
+
+    #[test]
+    fn all_fixed_and_empty_row_and_empty_column_models_verify_exactly() {
+        // All-fixed model with an empty row (0 <= 0) and an empty column (x_empty in [3, 3]).
+        let mut b = builder::Builder::new();
+        let x0 = b.column(column::Bounds::new(2, 2).unwrap()).unwrap();
+        let x1 = b.column(column::Bounds::new(-4, -4).unwrap()).unwrap();
+        let x_empty = b.column(column::Bounds::new(3, 3).unwrap()).unwrap();
+        // Empty feasible row: 0 in [-1, 1].
+        b.row(
+            term::Terms::from_values([]).unwrap(),
+            row::Range::between(-1, 1).unwrap(),
+        )
+        .unwrap();
+        // Tight equality matching fixed vars: 3*x0 + x1 == 2.
+        b.row(
+            term::Terms::from_values([(x0, 3), (x1, 1)]).unwrap(),
+            row::Range::Equal(2),
+        )
+        .unwrap();
+        // Ranged row: x0 - x1 in [5, 8] (activity = 6).
+        b.row(
+            term::Terms::from_values([(x0, 1), (x1, -1)]).unwrap(),
+            row::Range::between(5, 8).unwrap(),
+        )
+        .unwrap();
+        let (b, _) = b
+            .objective(term::Terms::from_values([(x0, 5), (x1, -2), (x_empty, 7)]).unwrap())
+            .unwrap();
+        let model = Arc::new(b.build());
+        // Exact objective = 5*2 + (-2)*(-4) + 7*3 = 10 + 8 + 21 = 39.
+
+        for method in [
+            policy::Method::Dual,
+            policy::Method::Primal,
+            policy::Method::Sifting,
+        ] {
+            let mut s = session::Session::new(Arc::clone(&model), policy_for(method));
+            let solve::Outcome::Optimal(view) = s.solve(super::request(None)).unwrap() else {
+                panic!("{method:?}: expected Optimal on all-fixed model");
+            };
+            let safe = view.safe().unwrap().unwrap();
+            assert_eq!(safe.value().approximate(), 39.0);
+        }
+
+        // Empty inconsistent row (0 >= 1) is loudly refused at model build time.
+        let mut eb = builder::Builder::new();
+        let _z = eb.column(column::Bounds::new(0, 1).unwrap()).unwrap();
+        assert!(matches!(
+            eb.row(
+                term::Terms::from_values([]).unwrap(),
+                row::Range::AtLeast(1)
+            ),
+            Err(builder::Error::UnreachableRange { .. })
+        ));
+
+        // All-fixed infeasible LP (x0 = 2, x1 = 2 via tighten, x0 + x1 <= 3) certifies Farkas across all engines.
+        let mut ib = builder::Builder::new();
+        let fx0 = ib.column(column::Bounds::new(0, 3).unwrap()).unwrap();
+        let fx1 = ib.column(column::Bounds::new(0, 3).unwrap()).unwrap();
+        ib.row(
+            term::Terms::from_values([(fx0, 1), (fx1, 1)]).unwrap(),
+            row::Range::AtMost(3),
+        )
+        .unwrap();
+        let (ib, _) = ib
+            .objective(term::Terms::from_values([(fx0, 1)]).unwrap())
+            .unwrap();
+        let fixed_inf = Arc::new(ib.build());
+        for method in [
+            policy::Method::Dual,
+            policy::Method::Primal,
+            policy::Method::Sifting,
+        ] {
+            let mut s = session::Session::new(Arc::clone(&fixed_inf), policy_for(method));
+            let _ = s.tighten(fx0, milp_simplex::bound::Side::Lower, 2).unwrap();
+            let _ = s.tighten(fx0, milp_simplex::bound::Side::Upper, 2).unwrap();
+            let _ = s.tighten(fx1, milp_simplex::bound::Side::Lower, 2).unwrap();
+            let _ = s.tighten(fx1, milp_simplex::bound::Side::Upper, 2).unwrap();
+            let solve::Outcome::Infeasible(farkas) = s.solve(super::request(None)).unwrap() else {
+                panic!("{method:?}: expected Infeasible on all-fixed infeasible LP");
+            };
+            assert!(s.verify(&farkas).unwrap());
+        }
+    }
+
+    #[test]
+    fn extreme_scaling_exact_bound_and_steered_ray_sign_across_engines() {
+        // Extreme coefficient and bound scaling near safe limits.
+        let mut b = builder::Builder::new();
+        let big = 1_i64 << 30;
+        let x0 = b.column(column::Bounds::new(0, big).unwrap()).unwrap();
+        let x1 = b.column(column::Bounds::new(-100, 100).unwrap()).unwrap();
+        b.row(
+            term::Terms::from_values([(x0, 1), (x1, big)]).unwrap(),
+            row::Range::Equal(big),
+        )
+        .unwrap();
+        b.row(
+            term::Terms::from_values([(x0, 1)]).unwrap(),
+            row::Range::AtLeast(0),
+        )
+        .unwrap();
+        let (b, _) = b
+            .objective(term::Terms::from_values([(x0, 1), (x1, -1)]).unwrap())
+            .unwrap();
+        let model = Arc::new(b.build());
+        // With x1 = 1 => x0 = 0 => obj = -1 (minimum since x0 = big*(1 - x1) >= 0 => x1 <= 1).
+
+        for method in [policy::Method::Dual, policy::Method::Primal] {
+            let mut s = session::Session::new(Arc::clone(&model), policy_for(method));
+            let solve::Outcome::Optimal(view) = s.solve(super::request(None)).unwrap() else {
+                panic!("{method:?}: expected Optimal on extreme-scaled LP");
+            };
+            let safe = view.safe().unwrap().unwrap().value().approximate();
+            assert!(
+                (safe - (-1.0)).abs() <= 1e-6,
+                "{method:?}: expected safe bound -1.0, got {safe}"
+            );
+        }
+
+        // Unbounded ray sign check: min -x0 - 2*x1 s.t. x0 - x1 <= 1, x0, x1 >= 0 (steered upper).
+        // Improving direction must have strictly negative dot product with c = (-1, -2).
+        let mut rb = builder::Builder::new();
+        let steered = column::Steering::of(column::SideRole::Owned, column::SideRole::Steering);
+        let u0 = rb
+            .steered(column::Bounds::new(0, 1 << 40).unwrap(), steered)
+            .unwrap();
+        let u1 = rb
+            .steered(column::Bounds::new(0, 1 << 40).unwrap(), steered)
+            .unwrap();
+        rb.row(
+            term::Terms::from_values([(u0, 1), (u1, -1)]).unwrap(),
+            row::Range::AtMost(1),
+        )
+        .unwrap();
+        let (rb, _) = rb
+            .objective(term::Terms::from_values([(u0, -1), (u1, -2)]).unwrap())
+            .unwrap();
+        let ray_model = Arc::new(rb.build());
+
+        for method in [policy::Method::Dual, policy::Method::Primal] {
+            let mut s = session::Session::new(Arc::clone(&ray_model), policy_for(method));
+            let solve::Outcome::Optimal(view) = s.solve(super::request(None)).unwrap() else {
+                panic!("{method:?}: expected steered Optimal with ray candidate");
+            };
+            let rays: Vec<_> = view
+                .ray_candidates()
+                .filter_map(|(col, _)| view.ray(col))
+                .collect();
+            assert!(
+                !rays.is_empty(),
+                "{method:?}: expected at least one edge ray"
+            );
+            let improving = rays.iter().any(|ray| {
+                let mut obj_delta = 0_i128;
+                for &(col, val) in ray.entries() {
+                    if col == u0 {
+                        obj_delta -= val;
+                    } else if col == u1 {
+                        obj_delta -= 2 * val;
+                    }
+                }
+                obj_delta < 0
+            });
+            assert!(
+                improving,
+                "{method:?}: expected improving ray with negative objective slope, got {rays:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cancellation_stops_all_engines_cleanly_and_preserves_resumability() {
+        let mut b = builder::Builder::new();
+        let cols: Vec<_> = (0..12_u32)
+            .map(|_| b.column(column::Bounds::new(0, 10).unwrap()).unwrap())
+            .collect();
+        for r in 0..12_usize {
+            let mut terms = Vec::new();
+            for k in 0..3_usize {
+                if let Some(&cid) = cols.get((r + k) % cols.len()) {
+                    terms.push((cid, 1 + i64::try_from(k).unwrap_or(0)));
+                }
+            }
+            b.row(
+                term::Terms::from_values(terms).unwrap(),
+                row::Range::AtMost(15),
+            )
+            .unwrap();
+        }
+        let obj: Vec<_> = cols.iter().map(|&cid| (cid, -1_i64)).collect();
+        let (b, _) = b.objective(term::Terms::from_values(obj).unwrap()).unwrap();
+        let model = Arc::new(b.build());
+
+        for method in [
+            policy::Method::Dual,
+            policy::Method::Primal,
+            policy::Method::Sifting,
+        ] {
+            let mut s = session::Session::new(Arc::clone(&model), policy_for(method));
+            let cancel = AtomicBool::new(true);
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+            let out = s
+                .solve_with_clock(super::request(None), Some(&cancel), &mut clk)
+                .unwrap();
+            assert!(
+                matches!(
+                    out,
+                    solve::Outcome::Unsolved(solve::Unsolved {
+                        cause: solve::Cause::Cancelled,
+                        bound: None,
+                        ..
+                    })
+                ),
+                "{method:?}: expected Cancelled"
+            );
+            cancel.store(false, std::sync::atomic::Ordering::Relaxed);
+            let resumed = s
+                .solve_with_clock(super::request(None), Some(&cancel), &mut clk)
+                .unwrap();
+            assert!(
+                matches!(resumed, solve::Outcome::Optimal(_)),
+                "{method:?}: expected Optimal after clearing cancel flag"
+            );
+        }
+    }
+}

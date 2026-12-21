@@ -350,7 +350,7 @@ impl ProofDag {
                     set
                 }
                 ProofStepKind::Assumption(AssumptionKind::Cutoff(lvl_id)) => {
-                    if !claim.validity().reach().holds_at(*lvl_id) {
+                    if !validity::Reach::Level(*lvl_id).covers(claim.validity().reach()) {
                         return Err(ViprError::CutoffValidityMismatch {
                             step: step.id(),
                             level: *lvl_id,

@@ -306,6 +306,71 @@ fn send_and_sync_compile_and_transfer() {
     assert_eq!(val.to_string(), "7/11");
 }
 
+#[test]
+fn from_value_preserves_full_odd_denominator_when_shift_overflows_u128() {
+    // 1 / (3 * 2^127): u128::checked_shl(127) previously truncated bit 1 of 3.
+    let val = value::Value::fraction(wide::Wide::ONE, 127, wide::Wide::from_i128(3)).unwrap();
+    let expected = BigRational::new(BigInt::from(1), BigInt::from(3) << 127_u32);
+    assert_eq!(
+        number::Rational::from_value(val).to_big_rational(),
+        expected
+    );
+
+    // -1 / ((2^100 + 1) * 2^50): shifting 101-bit odd denominator left by 50 exceeds u128.
+    let big_odd_i128 = (1_i128 << 100) + 1;
+    let val_wide = value::Value::fraction(
+        wide::Wide::from_i128(-1),
+        50,
+        wide::Wide::from_i128(big_odd_i128),
+    )
+    .unwrap();
+    let expected_wide = BigRational::new(BigInt::from(-1), BigInt::from(big_odd_i128) << 50_u32);
+    assert_eq!(
+        number::Rational::from_value(val_wide).to_big_rational(),
+        expected_wide
+    );
+
+    // Exact boundary that fits in u128: (2^100 + 1) * 2^27 has 128 bits.
+    let val_fit =
+        value::Value::fraction(wide::Wide::ONE, 27, wide::Wide::from_i128(big_odd_i128)).unwrap();
+    let expected_fit = BigRational::new(BigInt::from(1), BigInt::from(big_odd_i128) << 27_u32);
+    assert_eq!(
+        number::Rational::from_value(val_fit).to_big_rational(),
+        expected_fit
+    );
+
+    // i128::MIN negation, abs, division, floor, ceil, and zero denominator invariants.
+    let min_rat = number::Rational::new(i128::MIN, 1).unwrap();
+    assert_eq!(min_rat.as_i128(), Some(i128::MIN));
+    assert_eq!(
+        min_rat.negated().to_big_rational(),
+        BigRational::from_integer(-BigInt::from(i128::MIN))
+    );
+    assert_eq!(
+        min_rat.abs().to_big_rational(),
+        BigRational::from_integer(-BigInt::from(i128::MIN))
+    );
+    assert_eq!(min_rat.floor_bigint(), BigInt::from(i128::MIN));
+    assert_eq!(min_rat.ceil_bigint(), BigInt::from(i128::MIN));
+    assert_eq!(
+        number::Rational::one().checked_div(&number::Rational::zero()),
+        None
+    );
+    assert_eq!(
+        number::Rational::new(1, 0),
+        Err(number::NumericError::ZeroDenominator)
+    );
+    assert_eq!(
+        number::Rational::new(i128::MIN, i128::MIN).unwrap(),
+        number::Rational::one()
+    );
+    let inv_min = number::Rational::one().checked_div(&min_rat).unwrap();
+    assert_eq!(
+        inv_min.to_big_rational(),
+        BigRational::new(BigInt::from(1), BigInt::from(i128::MIN))
+    );
+}
+
 proptest! {
     #[test]
     fn arithmetic_floor_ceil_and_ord_match_big_rational(

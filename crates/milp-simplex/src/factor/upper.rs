@@ -151,10 +151,13 @@ impl Upper {
         let mut spike_norm = 0.0_f64;
         for &(row, value) in spike {
             entries = entries.saturating_add(1);
-            spike_norm = spike_norm.max(value.abs());
+            let mag = value.abs();
+            if mag.is_nan() || mag > spike_norm {
+                spike_norm = mag;
+            }
             if row == leaving {
                 diagonal = value;
-            } else if value.abs() >= policy::ZERO {
+            } else if mag >= policy::ZERO || mag.is_nan() {
                 self.entries.push(row, position, value)?;
             }
         }

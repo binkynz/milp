@@ -44,6 +44,9 @@ impl Rational {
         if denominator == 0 {
             return None;
         }
+        if numerator == 0 {
+            return Some(BigRational::zero());
+        }
         let base = BigRational::new(BigInt::from(numerator), BigInt::from(denominator));
         let power = BigRational::from_integer(BigInt::one() << exponent.unsigned_abs());
 
@@ -781,6 +784,14 @@ mod tests {
         assert_eq!(
             rational::Rational::scaled(3, 4, -2),
             Some(BigRational::new(BigInt::from(3), BigInt::from(16)))
+        );
+        assert_eq!(
+            rational::Rational::scaled(0, 7, i32::MIN),
+            Some(BigRational::zero())
+        );
+        assert_eq!(
+            rational::Rational::scaled(0, -7, i32::MAX),
+            Some(BigRational::zero())
         );
 
         let dyad = rational::Dyadic::from_float(0.25).unwrap();

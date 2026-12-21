@@ -706,3 +706,209 @@ fn ray_checks_only_if_inactive_iff_and_held_levels() {
             .is_ok()
     );
 }
+
+#[test]
+fn vipr_cutoff_assumption_cannot_widen_to_all_levels_or_after() {
+    let mut b = builder::Builder::new();
+    let x = b.add_integer(0, 10).unwrap();
+    let tag = constraint::Origin::Model(constraint::Tag::new(0));
+    b.add_linear(vec![(x, 1)], scalar::LinearRange::ge(5), tag)
+        .unwrap();
+    let o0 = b.objective(vec![(x, 1)]).unwrap();
+    let o1 = b.objective(vec![(x, 2)]).unwrap();
+    b.level(objective::Level::new(
+        o0,
+        0,
+        None,
+        objective::HoldRule::Exact,
+        None,
+        objective::Position::Earlier,
+    ))
+    .unwrap();
+    b.level(objective::Level::new(
+        o1,
+        0,
+        None,
+        objective::HoldRule::Exact,
+        None,
+        objective::Position::Last,
+    ))
+    .unwrap();
+    let problem = b.build().unwrap();
+    let lvl0 = objective::LevelId::new(0);
+    let lvl1 = objective::LevelId::new(1);
+    let sid = vipr::ProofStepId::new;
+    let one = number::Rational::one();
+
+    // Derive contradiction from axiom x >= 5 and cutoff assumption x <= 4 at level 1.
+    let dag = vipr::ProofDag::new(vec![
+        vipr::ProofStep::new(
+            sid(0),
+            vipr::ProofConstraint::new(
+                vec![(x, one.clone())],
+                vipr::ProofSense::GreaterEqual,
+                number::Rational::from(5),
+            ),
+            vipr::ProofStepKind::Axiom(vipr::AxiomSource::Constraint(cid(0))),
+        ),
+        vipr::ProofStep::new(
+            sid(1),
+            vipr::ProofConstraint::new(
+                vec![(x, one.clone())],
+                vipr::ProofSense::LessEqual,
+                number::Rational::from(4),
+            ),
+            vipr::ProofStepKind::Assumption(vipr::AssumptionKind::Cutoff(lvl1)),
+        ),
+        vipr::ProofStep::new(
+            sid(2),
+            vipr::ProofConstraint::new(vec![], vipr::ProofSense::GreaterEqual, one.clone()),
+            vipr::ProofStepKind::Derived(vipr::Derivation::new(
+                vec![(sid(0), one.clone()), (sid(1), number::Rational::from(-1))],
+                false,
+            )),
+        ),
+    ]);
+
+    // Reject widening to AllLevels.
+    let claim_all = vipr::ProofClaim::Infeasible {
+        proof_step: sid(2),
+        validity: problem.validity(),
+    };
+    assert_eq!(
+        dag.verify(&problem, &claim_all),
+        Err(vipr::ViprError::CutoffValidityMismatch {
+            step: sid(1),
+            level: lvl1,
+        })
+    );
+
+    // Reject widening to After(lvl0), which covers lvl1, lvl2, ...
+    let view0 = objective::View::new(lvl0, objective::Position::Earlier);
+    let claim_after0 = vipr::ProofClaim::Infeasible {
+        proof_step: sid(2),
+        validity: view0.after(),
+    };
+    assert_eq!(
+        dag.verify(&problem, &claim_after0),
+        Err(vipr::ViprError::CutoffValidityMismatch {
+            step: sid(1),
+            level: lvl1,
+        })
+    );
+
+    // Accept strictly scoped Reach::Level(lvl1).
+    let view1 = objective::View::new(lvl1, objective::Position::Last);
+    let claim_lvl1 = vipr::ProofClaim::Infeasible {
+        proof_step: sid(2),
+        validity: view1.at_cutoff(),
+    };
+    assert_eq!(dag.verify(&problem, &claim_lvl1), Ok(()));
+}
+
+#[test]
+fn farkas_and_ray_reject_zero_duplicate_out_of_range_wrong_sign_and_overflow() {
+    let mut b = builder::Builder::new();
+    let x = b
+        .sided(
+            column::Column::sided(
+                column::Side::Free,
+                column::Side::Free,
+                column::Integrality::Continuous,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let tag = constraint::Origin::Model(constraint::Tag::new(0));
+    b.add_linear(vec![(x, 1)], scalar::LinearRange::le(5), tag)
+        .unwrap();
+    let o0 = b.objective(vec![(x, 1)]).unwrap();
+    b.level(objective::Level::new(
+        o0,
+        0,
+        None,
+        objective::HoldRule::Exact,
+        None,
+        objective::Position::Last,
+    ))
+    .unwrap();
+    let problem = b.build().unwrap();
+    let one = number::Rational::one();
+
+    // Zero multiplier rejected.
+    assert_eq!(
+        farkas::FarkasCertificate::new(
+            vec![(cid(0), number::Rational::zero())],
+            vec![],
+            problem.validity(),
+        )
+        .verify(&problem),
+        Err(farkas::FarkasError::ZeroMultiplier(cid(0)))
+    );
+
+    // Duplicate constraint ID rejected.
+    assert_eq!(
+        farkas::FarkasCertificate::new(
+            vec![(cid(0), one.clone()), (cid(0), one.clone())],
+            vec![],
+            problem.validity(),
+        )
+        .verify(&problem),
+        Err(farkas::FarkasError::Order)
+    );
+
+    // Out-of-range constraint ID rejected.
+    assert_eq!(
+        farkas::FarkasCertificate::new(vec![(cid(9), one.clone())], vec![], problem.validity(),)
+            .verify(&problem),
+        Err(farkas::FarkasError::UnknownConstraint(cid(9)))
+    );
+
+    // Negative multiplier on AtMost row lacks finite lower side.
+    assert_eq!(
+        farkas::FarkasCertificate::new(
+            vec![(cid(0), number::Rational::from(-1))],
+            vec![],
+            problem.validity(),
+        )
+        .verify(&problem),
+        Err(farkas::FarkasError::InfiniteConstraintSide(cid(0)))
+    );
+
+    // Positive multiplier on AtMost row leaves free variable coefficient non-zero.
+    assert_eq!(
+        farkas::FarkasCertificate::new(vec![(cid(0), one.clone())], vec![], problem.validity(),)
+            .verify(&problem),
+        Err(farkas::FarkasError::InfiniteColumnBound(x))
+    );
+
+    // Ray with i128::MIN step on row/obj with coefficient -1 overflows cleanly.
+    let mut bo = builder::Builder::new();
+    let fx = bo
+        .sided(
+            column::Column::sided(
+                column::Side::Free,
+                column::Side::Free,
+                column::Integrality::Continuous,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    bo.add_linear(vec![(fx, -1)], scalar::LinearRange::le(0), tag)
+        .unwrap();
+    let ob = bo.objective(vec![(fx, 1)]).unwrap();
+    bo.level(objective::Level::new(
+        ob,
+        0,
+        None,
+        objective::HoldRule::Exact,
+        None,
+        objective::Position::Last,
+    ))
+    .unwrap();
+    let prob_ovf = bo.build().unwrap();
+    assert_eq!(
+        proof::Ray::new(vec![(fx, i128::MIN)]).check(&prob_ovf, first_level(), &[], &[]),
+        Err(proof::Refusal::Overflow)
+    );
+}

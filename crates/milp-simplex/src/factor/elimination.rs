@@ -337,7 +337,7 @@ impl Prepass {
                 let Some(value) = active.at(position, (row, slot)) else {
                     continue;
                 };
-                if value.abs() < policy::LU_PIVOT_ABSOLUTE {
+                if !value.is_finite() || value.abs() < policy::LU_PIVOT_ABSOLUTE {
                     continue;
                 }
                 *seen = generation;

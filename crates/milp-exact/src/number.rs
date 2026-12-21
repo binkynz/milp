@@ -226,9 +226,8 @@ impl Rational {
             let shared = mag.trailing_zeros().min(exp);
             let reduced_mag = mag >> shared;
             let rem_exp = exp - shared;
-            if rem_exp < 128
-                && let Some(den_shifted) = den_odd.checked_shl(rem_exp)
-            {
+            if den_odd != 0 && rem_exp < den_odd.leading_zeros() {
+                let den_shifted = den_odd << rem_exp;
                 return Rational::from_u128_parts(reduced_mag, den_shifted, negative);
             }
         }

@@ -258,3 +258,227 @@ fn verifies_native_indicator_zero_one_modes_and_cardinality_constraints() {
         Err(check::Violation::Cardinality(m)) if m.constraint == 2 && m.rhs == 2
     ));
 }
+
+#[test]
+fn handles_free_sides_empty_rows_crossed_bounds_only_if_and_cardinality_senses() {
+    let mut b = builder::Builder::new();
+    let free_x = b
+        .sided(
+            column::Column::sided(
+                column::Side::Free,
+                column::Side::Free,
+                column::Integrality::Continuous,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let z = b.add_binary().unwrap();
+    let k0 = b.add_binary().unwrap();
+    let k1 = b.add_binary().unwrap();
+    let tag = constraint::Origin::Model(constraint::Tag::new(0));
+
+    // Empty row 0 <= 0 (always feasible) and indicator OnlyIf: (free_x >= 5) => (z == 1).
+    b.add_linear(vec![], scalar::LinearRange::le(0), tag)
+        .unwrap();
+    b.add_indicator(
+        z,
+        constraint::ActiveOn::One,
+        constraint::IndicatorMode::OnlyIf,
+        vec![(free_x, 1)],
+        scalar::LinearRange::ge(5),
+        tag,
+    )
+    .unwrap();
+    b.add_cardinality(vec![k0, k1], constraint::CardinalitySense::AtMost, 1, tag)
+        .unwrap();
+    b.add_cardinality(vec![k0, k1], constraint::CardinalitySense::AtLeast, 1, tag)
+        .unwrap();
+    let o0 = b.objective(vec![(free_x, 1)]).unwrap();
+    b.level(objective::Level::new(
+        o0,
+        0,
+        None,
+        objective::HoldRule::Exact,
+        None,
+        objective::Position::Last,
+    ))
+    .unwrap();
+    let prob = b.build().unwrap();
+
+    // Valid: free_x = -1_000_000_000, z = 0 (payload -1e9 < 5 is false, OnlyIf holds), k0+k1 = 1.
+    let ok = vec![
+        number::Rational::from(-1_000_000_000_i64),
+        number::Rational::zero(),
+        number::Rational::one(),
+        number::Rational::zero(),
+    ];
+    assert!(check::check_problem(&prob, &ok, check::CheckMode::Integral).is_ok());
+
+    // Violate OnlyIf: free_x = 5 satisfies payload while z = 0 is inactive.
+    let bad_only_if = vec![
+        number::Rational::from(5),
+        number::Rational::zero(),
+        number::Rational::one(),
+        number::Rational::zero(),
+    ];
+    assert!(matches!(
+        check::check_problem(&prob, &bad_only_if, check::CheckMode::Integral),
+        Err(check::Violation::Indicator(m)) if m.mode == constraint::IndicatorMode::OnlyIf
+    ));
+
+    // Violate AtMost cardinality (sum = 2 > 1).
+    let bad_at_most = vec![
+        number::Rational::zero(),
+        number::Rational::zero(),
+        number::Rational::one(),
+        number::Rational::one(),
+    ];
+    assert!(matches!(
+        check::check_problem(&prob, &bad_at_most, check::CheckMode::Integral),
+        Err(check::Violation::Cardinality(m)) if m.sense == constraint::CardinalitySense::AtMost
+    ));
+
+    // Violate AtLeast cardinality (sum = 0 < 1).
+    let bad_at_least = vec![
+        number::Rational::zero(),
+        number::Rational::zero(),
+        number::Rational::zero(),
+        number::Rational::zero(),
+    ];
+    assert!(matches!(
+        check::check_problem(&prob, &bad_at_least, check::CheckMode::Integral),
+        Err(check::Violation::Cardinality(m)) if m.sense == constraint::CardinalitySense::AtLeast
+    ));
+
+    // Empty infeasible row in raw model and crossed bounds.
+    let raw_cols = vec![raw::RawColumn::new(
+        "x",
+        raw::RawVarKind::Continuous,
+        raw::RawBounds::new(Some(dec("5")), Some(dec("2"))),
+    )];
+    let raw_crossed = raw::RawModel::new("crossed", raw_cols, vec![], vec![]).unwrap();
+    assert!(matches!(
+        check::check_raw(
+            &raw_crossed,
+            &[number::Rational::from(3)],
+            check::CheckMode::Relaxed
+        ),
+        Err(check::Violation::ColumnLower(_))
+    ));
+
+    let raw_empty_infeas = raw::RawModel::new(
+        "empty_infeas",
+        vec![raw::RawColumn::new(
+            "x",
+            raw::RawVarKind::Continuous,
+            raw::RawBounds::free(),
+        )],
+        vec![raw::RawRow::at_least("r", vec![], dec("1"))],
+        vec![],
+    )
+    .unwrap();
+    assert!(matches!(
+        check::check_raw(
+            &raw_empty_infeas,
+            &[number::Rational::zero()],
+            check::CheckMode::Relaxed
+        ),
+        Err(check::Violation::RowLower(_))
+    ));
+
+    // Wide rational candidate exercises check_raw_scaled_bigint with extreme decimal scales.
+    let wide_val = number::Rational::from_bigint_parts(
+        (num_bigint::BigInt::from(1) << 140_u32) + 1_u32,
+        num_bigint::BigInt::from(1) << 140_u32,
+    )
+    .unwrap();
+    let extreme_model = raw::RawModel::new(
+        "extreme",
+        vec![raw::RawColumn::new(
+            "x",
+            raw::RawVarKind::Continuous,
+            raw::RawBounds::free(),
+        )],
+        vec![
+            raw::RawRow::at_least("lo", vec![(0, dec("1e-20"))], dec("1e-20")),
+            raw::RawRow::at_most("hi", vec![(0, dec("1e20"))], dec("2e20")),
+        ],
+        vec![raw::RawObjective::new(
+            "obj",
+            raw::RawSense::Minimize,
+            vec![(0, dec("1e-20"))],
+            dec("3"),
+        )],
+    )
+    .unwrap();
+    let vals = check::check_raw(
+        &extreme_model,
+        std::slice::from_ref(&wide_val),
+        check::CheckMode::Relaxed,
+    )
+    .unwrap();
+    assert_eq!(
+        vals,
+        vec![number::Rational::from(3) + wide_val * number::Rational::from_decimal(&dec("1e-20"))]
+    );
+}
+
+#[test]
+fn check_problem_original_unscales_reordered_multi_objective_levels() {
+    use crate::scale;
+
+    let mut b = builder::Builder::new();
+    let x = b.add_integer(0, 10).unwrap();
+    // Objective 0: x (Minimize, sigma = 2, const = 10)
+    let o0 = b.objective(vec![(x, 1)]).unwrap();
+    // Objective 1: -x (Maximize, sigma = 5, const = 100)
+    let o1 = b.objective(vec![(x, -1)]).unwrap();
+    // Reorder: level 0 optimizes o1, level 1 optimizes o0.
+    b.level(objective::Level::new(
+        o1,
+        0,
+        None,
+        objective::HoldRule::Exact,
+        None,
+        objective::Position::Earlier,
+    ))
+    .unwrap();
+    b.level(objective::Level::new(
+        o0,
+        0,
+        None,
+        objective::HoldRule::Exact,
+        None,
+        objective::Position::Last,
+    ))
+    .unwrap();
+    let rescale = scale::Rescale::new(
+        vec![number::Rational::one()],
+        vec![
+            scale::ObjectiveRescale::new(
+                raw::RawSense::Minimize,
+                number::Rational::from(2),
+                number::Rational::from(10),
+            ),
+            scale::ObjectiveRescale::new(
+                raw::RawSense::Maximize,
+                number::Rational::from(5),
+                number::Rational::from(100),
+            ),
+        ],
+    );
+    let prob = b.build().unwrap().with_rescale(rescale);
+
+    // At x = 10: scaled o1 = -10 => unscaled = -(-10/5) + 100 = 102;
+    //            scaled o0 = 10  => unscaled = (10/2) + 10 = 15.
+    let vals = check::check_problem_original(
+        &prob,
+        &[number::Rational::from(10)],
+        check::CheckMode::Integral,
+    )
+    .unwrap();
+    assert_eq!(
+        vals,
+        vec![number::Rational::from(102), number::Rational::from(15)]
+    );
+}

@@ -561,17 +561,28 @@ pub fn check_problem_original(
         }
     }
 
+    let levels: Vec<_> = problem.objectives().levels().collect();
     let scaled_values = check_problem(problem, &scaled_point, mode)?;
     let mut unscaled = Vec::with_capacity(scaled_values.len());
     for (idx, val) in scaled_values.iter().enumerate() {
-        if idx < rescale.objectives().len() {
-            let orig =
-                rescale
-                    .unscale_objective(idx, val)
-                    .map_err(|_| Violation::UnknownObjective {
-                        level: idx,
-                        objective: idx,
-                    })?;
+        let obj_idx = if levels.is_empty() {
+            idx
+        } else {
+            levels
+                .get(idx)
+                .map(|(_, lvl)| lvl.objective().slot())
+                .ok_or(Violation::UnknownObjective {
+                    level: idx,
+                    objective: idx,
+                })?
+        };
+        if obj_idx < rescale.objectives().len() {
+            let orig = rescale.unscale_objective(obj_idx, val).map_err(|_| {
+                Violation::UnknownObjective {
+                    level: idx,
+                    objective: obj_idx,
+                }
+            })?;
             unscaled.push(orig);
         } else {
             unscaled.push(val.clone());

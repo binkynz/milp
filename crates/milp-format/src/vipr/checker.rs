@@ -243,7 +243,10 @@ impl<'t> Checker<'t> {
             let at = lines.len();
             let stated = Checker::constraint(&mut words, variables, &objective)?;
             let reason = Checker::reason(&mut words)?;
-            words.signed()?;
+            let lifetime = words.signed()?;
+            if lifetime < -1 {
+                return Err(format!("derived line {at}: invalid lifetime {lifetime}"));
+            }
             let assumed = Checker::follows(&lines, &integer, at, &stated, &reason)
                 .map_err(|why| format!("derived line {at}: {why}"))?;
             lines.push((stated, assumed));
@@ -345,7 +348,11 @@ impl<'t> Checker<'t> {
                 .ok_or_else(|| format!("no line {index} before it"))
         };
         let (first, second) = (read(i1)?, read(i2)?);
-        let (left, right) = (&read(l1)?.0, &read(l2)?.0);
+        let (left_entry, right_entry) = (read(l1)?, read(l2)?);
+        if !left_entry.1.contains(&l1) || !right_entry.1.contains(&l2) {
+            return Err("the split's references are not assumptions".to_owned());
+        }
+        let (left, right) = (&left_entry.0, &right_entry.0);
         if !first.0.dominates(stated) || !second.0.dominates(stated) {
             return Err("a side of the split does not dominate it".to_owned());
         }

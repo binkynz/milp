@@ -1533,4 +1533,75 @@ mod tests {
         assert!(res.is_none());
         assert_eq!(calls.load(Ordering::Relaxed), 2);
     }
+
+    #[test]
+    fn dixon_handles_i64_min_i128_min_zero_rhs_and_malformed_inputs() {
+        use std::sync::atomic::AtomicBool;
+
+        // Diagonal/triangular system with i64::MIN entries and i128::MIN RHS.
+        let min_rows = vec![vec![(0_u32, i64::MIN), (1, 1)], vec![(0, 1), (1, i64::MIN)]];
+        let min_rhs = vec![BigInt::from(i128::MIN), BigInt::from(i128::MIN)];
+        let (nums, den) = super::solve_i64_scaled(2, &min_rows, &min_rhs).unwrap();
+        assert!(lift::verify_common_den_i64(
+            &min_rows, &min_rhs, &nums, &den
+        ));
+        assert!(den.is_positive());
+
+        // Zero RHS returns exact zero vector with denominator 1.
+        let zero_rhs = vec![BigInt::zero(), BigInt::zero()];
+        let (z_nums, z_den) = super::solve_i64_scaled(2, &min_rows, &zero_rhs).unwrap();
+        assert_eq!(z_nums, vec![BigInt::zero(), BigInt::zero()]);
+        assert_eq!(z_den, BigInt::one());
+
+        // BigInt path with i128::MIN entries.
+        let big_min_rows = vec![
+            vec![(0_usize, BigInt::from(i128::MIN)), (1, BigInt::from(3))],
+            vec![(0, BigInt::from(-5)), (1, BigInt::from(i128::MIN))],
+        ];
+        let (b_nums, b_den) = super::solve_bigint_scaled(2, &big_min_rows, &min_rhs).unwrap();
+        let big_eqs = vec![
+            (
+                BTreeMap::from([(0, int_big(i128::MIN)), (1, int(3))]),
+                int_big(i128::MIN),
+            ),
+            (
+                BTreeMap::from([(0, int(-5)), (1, int_big(i128::MIN))]),
+                int_big(i128::MIN),
+            ),
+        ];
+        assert_eq!(
+            rational::Rational::to_rationals(&b_nums, &b_den),
+            solve_dense_rational(2, &big_eqs).unwrap()
+        );
+
+        // Zero dimension, mismatched lengths, out-of-range column, empty row, and zero column.
+        assert_eq!(super::solve_i64_scaled(0, &[], &[]), None);
+        assert_eq!(
+            super::solve_i64_scaled(2, &min_rows, &[BigInt::one()]),
+            None
+        );
+        assert_eq!(
+            super::solve_i64_scaled(1, &[vec![(1_u32, 1)]], &[BigInt::one()]),
+            None
+        );
+        assert_eq!(
+            super::solve_i64_scaled(2, &[vec![], vec![(1_u32, 1)]], &zero_rhs),
+            None
+        );
+        assert_eq!(
+            super::solve_i64_scaled(2, &[vec![(0_u32, 1)], vec![(0_u32, 2)]], &zero_rhs),
+            None
+        );
+
+        // Duplicate cancelling entries making a row zero return None cleanly.
+        let cancel_rows = vec![vec![(0_u32, 5_i64), (0, -5)], vec![(0, 1), (1, 1)]];
+        assert_eq!(super::solve_i64_scaled(2, &cancel_rows, &zero_rhs), None);
+
+        // Pre-set abort during Factor::build returns None without panic or partial factor.
+        let abort = AtomicBool::new(true);
+        let mod_rows = super::build_rows_mod_i64::<modular::PrimaryPrime>(2, &min_rows);
+        assert!(
+            modular::Factor::build::<modular::PrimaryPrime>(2, mod_rows, Some(&abort)).is_none()
+        );
+    }
 }

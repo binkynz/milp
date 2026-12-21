@@ -220,6 +220,12 @@ impl<'a> Parser<'a> {
                 lexer::Section::Start
             }
             (lexer::Section::Sense, Some(sense)) => {
+                if tokens.len() > 2 {
+                    return Err(mps::Error::Malformed {
+                        line: number,
+                        reason: "unexpected tokens after objective sense",
+                    });
+                }
                 self.sense(number, &[sense])?;
                 lexer::Section::Start
             }

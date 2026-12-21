@@ -492,3 +492,56 @@ fn integer_columns_past_the_coefficient_limit_are_refused_at_their_least_value()
         }
     }
 }
+
+#[test]
+fn handles_zero_rows_zero_columns_singletons_and_extreme_exponents() {
+    // Model with a zero column, a singleton row, a vacuous empty row, and extreme decimal scales.
+    let cols = vec![
+        raw::RawColumn::new(
+            "zero_col",
+            raw::RawVarKind::Continuous,
+            raw::RawBounds::free(),
+        ),
+        raw::RawColumn::new(
+            "singleton",
+            raw::RawVarKind::Continuous,
+            raw::RawBounds::new(Some(dec("0")), Some(dec("100"))),
+        ),
+    ];
+    let rows = vec![
+        raw::RawRow::equal("empty_ok", vec![], dec("0")),
+        raw::RawRow::at_most("single", vec![(1, dec("1e-10"))], dec("5e-10")),
+    ];
+    let objs = vec![raw::RawObjective::minimize("obj", vec![(1, dec("1e10"))])];
+    let model = raw::RawModel::new("edge_scale", cols, rows, objs).unwrap();
+    let spec = scale::ExactScaler::exact().scale(&model, None).unwrap();
+    assert_eq!(spec.num_original_columns(), 2);
+    assert!(spec.rows.first().unwrap().terms.is_empty());
+    assert_eq!(spec.rows.first().unwrap().range, domain::Range::Equal(0));
+
+    // Singleton with extreme spread on continuous column scales cleanly.
+    let orig = vec![number::Rational::zero(), number::Rational::from(5)];
+    let scaled = spec.rescale.scale_primal(&orig).unwrap();
+    assert_eq!(spec.rescale.unscale_primal(&scaled).unwrap(), orig);
+
+    // Vacuously infeasible empty row preserves Equal(1) range for downstream detection.
+    let infeas_empty = raw::RawModel::new(
+        "empty_infeas",
+        vec![raw::RawColumn::new(
+            "x",
+            raw::RawVarKind::Continuous,
+            raw::RawBounds::nonnegative(),
+        )],
+        vec![raw::RawRow::equal("r_infeas", vec![], dec("1"))],
+        vec![],
+    )
+    .unwrap();
+    let infeas_spec = scale::ExactScaler::exact()
+        .scale(&infeas_empty, None)
+        .unwrap();
+    assert!(infeas_spec.rows.first().unwrap().terms.is_empty());
+    assert_eq!(
+        infeas_spec.rows.first().unwrap().range,
+        domain::Range::Equal(1)
+    );
+}
