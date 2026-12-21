@@ -23,14 +23,16 @@ cargo run --release -p milp-bench -- diff miplib-base.tsv miplib-cand.tsv --gate
 ```
 
 Key `run` flags: `--data <dir>`, `--netlib-data <dir>`, `--only`, `--workers <N>`, `--threads <M>`,
-`--budget <K>` (`441,706` work units/budget unit), `--raw-work-limit <W>`, `--permutations <P>`,
-`--scale`, `--settings <json>`, `--timeout <secs>`, `--phases-out <path>`, `--out <path>`.
+`--budget <K>` (`441,706` work units/budget unit), `--raw-work-limit <W>`, `--node-limit <N>`,
+`--permutations <P>`, `--scale`, `--method dual|primal|sifting|auto`, `--settings <json>`,
+`--timeout <secs>`, `--phases-out <path>`, `--out <path>`.
 
 ## Gates & Telemetry
 
-Every row records 25-column anytime telemetry (`BenchRow`/`BenchAnytime`) and exact rational checks
-(`wrong`/`error` fail unconditionally). The last four `--out` columns attribute incumbents (`-` when
-none was found; earlier 16- and 21-column files still parse):
+Every row records 29-column anytime telemetry (`BenchRow`/`BenchAnytime`) and exact rational checks
+(`wrong`/`error` fail unconditionally). Columns 22–25 attribute incumbents and columns 26–29 record
+integrals and tree-size estimates (`-` when absent; earlier 16-, 21-, 25-, and 27-column files still
+parse):
 
 | Column | Meaning |
 |---|---|
@@ -38,8 +40,17 @@ none was found; earlier 16- and 21-column files still parse):
 | `first_inc_stage` | Stage that found it: `pre_lp`, `root_lp`, `root_cuts`, `root_heuristics`, `tree`, or `sub_mip` |
 | `first_inc_work` | Cumulative deterministic work units at which it was verified (compare with `work`) |
 | `final_inc_source` | Producer of the final reported incumbent (same vocabulary as `first_inc_source`) |
+| `gap_integral` | Primal-dual gap integral over the work budget (`integral::Integrals::gap`) |
+| `primal_integral` | Primal gap integral against the published value (`integral::Integrals::primal`) |
+| `tree_progress_final` | Final estimated tree progress (`estimate::TreeEstimate::progress_final`) |
+| `tree_estimate_error` | Tree-size estimate error (`estimate::TreeEstimate::error`) |
 
 Attribution is pure telemetry: recording it charges no work and never steers search.
 
-Paired `diff` gates (`--gate-netlib`, `--gate-miplib`, `--gate-panel`, `--gate-low-budget`)
-enforce zero soundness regressions and non-regressing gap/work.
+Paired `diff` gates (`--gate-netlib`, `--gate-miplib`, `--gate-panel`, `--gate-low-budget`,
+`--gate-dev`, with optional `--max-inc-drop`, `--budget`, and `--raw-work-limit`) enforce zero
+soundness regressions and non-regressing gap/work.
+
+## License
+
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.

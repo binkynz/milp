@@ -29,3 +29,7 @@ Run the sparse exact linear solver example with `bigint`:
 ```sh
 cargo run -p milp-exact --features bigint --example exact_linear
 ```
+
+## License
+
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.

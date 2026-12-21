@@ -1112,13 +1112,17 @@ mod tests {
             let ws_before = working::Working::from_problem(&prob, None, &mut clk).expect("ws");
             let mut ws_after = working::Working::from_problem(&prob, None, &mut clk).expect("ws");
 
-            if replay_equality_substitution(&mut ws_after, x, r_eq, Some(1), &mut clk, 0).is_ok() {
-                for yv in 0..=4_i64 {
-                    let xv = rhs - b_coeff * yv;
-                    let before_ok = ws_feasible(&ws_before, &[xv, yv]);
-                    let after_ok = ws_feasible(&ws_after, &[xv, yv]);
-                    prop_assert_eq!(before_ok, after_ok, "mismatch at (x={}, y={})", xv, yv);
-                }
+            let replay_res =
+                replay_equality_substitution(&mut ws_after, x, r_eq, Some(1), &mut clk, 0);
+            prop_assert!(
+                replay_res.is_ok(),
+                "expected equality substitution to succeed: {replay_res:?}"
+            );
+            for yv in 0..=4_i64 {
+                let xv = rhs - b_coeff * yv;
+                let before_ok = ws_feasible(&ws_before, &[xv, yv]);
+                let after_ok = ws_feasible(&ws_after, &[xv, yv]);
+                prop_assert_eq!(before_ok, after_ok, "mismatch at (x={}, y={})", xv, yv);
             }
         }
     }

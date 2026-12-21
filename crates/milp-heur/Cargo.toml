@@ -7,7 +7,7 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 description = "Deterministic primal heuristics, sub-MIP neighborhoods, and ROI scheduling for milp"
-readme = "../../README.md"
+readme = "README.md"
 keywords = ["milp", "mip", "heuristics", "optimization", "exact-arithmetic"]
 categories = ["algorithms", "mathematics", "science"]
 

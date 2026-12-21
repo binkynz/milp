@@ -29,7 +29,7 @@ ENDATA
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let path = env::temp_dir().join(format!("milp_v3_example_{stamp}.mps"));
+    let path = env::temp_dir().join(format!("milp_example_{stamp}.mps"));
     fs::write(&path, sample_mps)?;
 
     let loaded = mps::load_file(&path)?;

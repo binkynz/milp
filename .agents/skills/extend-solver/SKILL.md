@@ -11,7 +11,7 @@ shadow constants, or Layer-1 knobs. Check `ARCHITECTURE.md` for crate ownership.
 
 ## 1. Choose the Right Layer & Trait
 
-- **`PresolveRule` (`milp_presolve::rule`):** Implement `id(&self) -> PresolveRuleId`,
+- **`PresolveRule` (crate-root re-exports under `milp_presolve`):** Implement `id(&self) -> PresolveRuleId`,
   `cost_class(&self) -> CostClass`, and `run(&self, working, ctx, clock) -> Result<ReductionYield,
   record::PresolveError>`. Credit fixings, bounds, coefficients, removed rows, and implications in
   `ReductionYield` for the continuous ROI `PresolvePacer`. Emit lossless `postsolve::Postsolve`
@@ -49,8 +49,11 @@ shadow constants, or Layer-1 knobs. Check `ARCHITECTURE.md` for crate ownership.
    `ClockView`; never remaining global budget or wall-clock time). Use `TrailScope` for infallible
    lexical probes and `DummyClockGuard` for read-only verification probes.
 5. Follow Rust 2024 module layout (`foo.rs` + `foo/bar.rs`, zero `mod.rs`), `pub(super)`, zero
-   `pub use super::...` shims, Rule-4 imports (`scripts/check_imports.py`), new prod files
-   `<= 700` LOC, new prod structs `<= 12` fields, and `#![warn(missing_docs)]` clean.
+   `pub use super::...` shims, Rule-4 imports (`scripts/check_imports.py`), module-qualified
+   non-`std` imports (refer to non-`std`/`core`/`alloc` types, enums, and free functions via their
+   owning module, e.g. `domain::Bounds`, `foo::Bar`, never bare `use path::Type;`; traits for
+   method resolution — prefer `Trait as _` — and macros exempt), new prod files `<= 700` LOC, new
+   prod structs `<= 12` fields, and `#![warn(missing_docs)]` clean.
 
 ## 3. Verify with Contract & Continuity Tests
 

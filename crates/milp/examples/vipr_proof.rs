@@ -35,7 +35,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let path = env::temp_dir().join(format!("milp_v3_example_{stamp}.vipr"));
+    let path = env::temp_dir().join(format!("milp_example_{stamp}.vipr"));
     cert.write_vipr(&path)?;
     certificate::verify_vipr(&path)?;
     let _ = fs::remove_file(&path);

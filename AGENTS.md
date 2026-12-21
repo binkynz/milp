@@ -41,8 +41,11 @@ python3 scripts/check_clean_room.py # Clean-room, AI-free, jargon-free, path-fre
 4. **Module, import & ratchet hygiene:** Rust 2024 layout `foo.rs` + `foo/bar.rs` (zero `mod.rs`),
    `pub(super)` over verbose `pub(in crate::parent)`, zero `pub use super::...` shims, Rule-4
    imports (no blank line splitting group-4 `use crate::`/`use super::` imports), and
-   `#![warn(missing_docs)]` clean. New prod files `<= 700` LOC, new prod structs `<= 12` fields;
-   ratchets hold `cfg_test_prod_hooks = 0` and `untested_subsystems = 0`.
+   `#![warn(missing_docs)]` clean. Always refer to non-`std` (`std`/`core`/`alloc`) types, enums,
+   and free functions via their owning module (e.g. `domain::Bounds`, `foo::Bar`), never bare
+   `use path::Type;` (traits for method resolution, preferably `Trait as _`, and macros exempt).
+   New prod files `<= 700` LOC, new prod structs `<= 12` fields; ratchets hold
+   `cfg_test_prod_hooks = 0` and `untested_subsystems = 0`.
 
 ## Preferred Idioms (GOOD vs BAD)
 

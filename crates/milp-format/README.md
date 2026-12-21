@@ -8,6 +8,9 @@ native `Indicator` and binary `SOS` `S1` sets as `Cardinality`), exact rational 
 codecs (`sol`), and optional VIPR 1.0 certificate formatting, `ProofDag` export, SHA-256 hashing,
 and exact verification (`vipr` feature). Independent of `milp-simplex` and the MIP crates.
 
+Feature split: `default = ["mps"]` (`mps` enables `flate2` for gzip I/O); `--no-default-features
+--features vipr` pulls `sha2` without `flate2`.
+
 ## Example
 
 ```rust
@@ -40,3 +43,7 @@ Run the crate examples (`vipr_verify` requires `--features vipr`):
 cargo run -p milp-format --example mps_round_trip
 cargo run -p milp-format --features vipr --example vipr_verify
 ```
+
+## License
+
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.

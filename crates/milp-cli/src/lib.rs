@@ -90,7 +90,7 @@ pub enum SolveMode {
 #[non_exhaustive]
 #[derive(Debug, Args)]
 pub struct SolveOutputArgs {
-    /// Write the exact primal solution to `<path>` (`.sol`, `.sol.gz`, or `.json`).
+    /// Write the exact primal solution to `<path>` (`.sol`, `.sol.gz`, `.json`, or `.json.gz`).
     #[arg(long)]
     pub solution: Option<PathBuf>,
     /// Record and write an exact VIPR 1.0 proof certificate to `<path>`.

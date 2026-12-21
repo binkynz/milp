@@ -41,7 +41,11 @@ lint suppression in `git diff`, and classify it strictly:
 4. **Module & import hygiene:** Rust 2024 layout `foo.rs` + `foo/bar.rs` (zero `mod.rs`),
    `pub(super)` over verbose `pub(in crate::parent)`, zero `pub use super::...` shims, Rule-4
    imports (`scripts/check_imports.py` — no blank line splitting group-4 imports), zero
-   `HashMap`/`HashSet`, and `#![warn(missing_docs)]` clean.
+   `HashMap`/`HashSet`, and `#![warn(missing_docs)]` clean. Refer to non-`std`
+   (`std`/`core`/`alloc`) types, enums, and free functions via their owning module (e.g.
+   `use milp_core::domain; ... domain::Bounds`, `use crate::foo; ... foo::Bar`), never bare
+   `use path::Type;`; exempt: `std`/`core`/`alloc`, traits required in scope for method
+   resolution (prefer `Trait as _` when not named), and macros.
 5. **Zero `#[cfg(test)]` production hooks:** Expose narrow trait seams (`ExactLpRelaxation`,
    `CutSink`, `SearchObserver`, `DetClock`) instead of test-only fields or branches in prod structs.
 

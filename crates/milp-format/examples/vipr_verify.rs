@@ -3,21 +3,21 @@
 
 use std::error::Error;
 
-use num_bigint::BigInt;
-use num_rational::BigRational;
-
 use milp_core::problem::{builder, constraint, objective, scalar, value};
 use milp_core::proof::vipr as core_vipr;
 use milp_core::space;
 use milp_exact::number;
 use milp_format::vipr;
 
-fn rat(numer: i64, denom: i64) -> BigRational {
-    BigRational::new(BigInt::from(numer), BigInt::from(denom))
+fn rat(numer: i64, denom: i64) -> num_rational::BigRational {
+    num_rational::BigRational::new(
+        num_bigint::BigInt::from(numer),
+        num_bigint::BigInt::from(denom),
+    )
 }
 
-fn core_rat(numer: i128, denom: i128) -> number::Rational {
-    number::Rational::new(numer, denom).unwrap_or_else(|_| number::Rational::zero())
+fn core_rat(numer: i128, denom: i128) -> Result<number::Rational, Box<dyn Error>> {
+    Ok(number::Rational::new(numer, denom)?)
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -89,21 +89,21 @@ fn main() -> Result<(), Box<dyn Error>> {
     let s0 = core_vipr::ProofStep::new(
         core_vipr::ProofStepId::new(0),
         core_vipr::ProofConstraint::new(
-            vec![(x, core_rat(2, 1))],
+            vec![(x, core_rat(2, 1)?)],
             core_vipr::ProofSense::GreaterEqual,
-            core_rat(1, 1),
+            core_rat(1, 1)?,
         ),
         core_vipr::ProofStepKind::Axiom(core_vipr::AxiomSource::Constraint(row)),
     );
     let s1 = core_vipr::ProofStep::new(
         core_vipr::ProofStepId::new(1),
         core_vipr::ProofConstraint::new(
-            vec![(x, core_rat(1, 1))],
+            vec![(x, core_rat(1, 1)?)],
             core_vipr::ProofSense::GreaterEqual,
-            core_rat(1, 1),
+            core_rat(1, 1)?,
         ),
         core_vipr::ProofStepKind::Derived(core_vipr::Derivation::new(
-            vec![(core_vipr::ProofStepId::new(0), core_rat(1, 2))],
+            vec![(core_vipr::ProofStepId::new(0), core_rat(1, 2)?)],
             true,
         )),
     );

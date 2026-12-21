@@ -8,6 +8,7 @@ repository.workspace = true
 homepage.workspace = true
 publish = false
 description = "Command-line interface for solving, checking, and verifying VIPR proofs on exact LP and MILP instances"
+readme = "README.md"
 
 [[bin]]
 name = "milp"

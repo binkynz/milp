@@ -39,7 +39,7 @@ Options:
           [default: 0]
 
       --solution <SOLUTION>
-          Write the exact primal solution to `<path>` (`.sol`, `.sol.gz`, or `.json`)
+          Write the exact primal solution to `<path>` (`.sol`, `.sol.gz`, `.json`, or `.json.gz`)
 
       --vipr <VIPR>
           Record and write an exact VIPR 1.0 proof certificate to `<path>`

@@ -1,6 +1,6 @@
 //! Proof checking, exact leaf verification, and VIPR 1.0 proof DAG stitching.
 //!
-//! Provides certification policies and, when the optional `vipr` feature is enabled, coordinates
+//! Provides certification policies and coordinates
 //! parallel worker-local proof fragment recording, canonical epoch-barrier stitching, cut-pool
 //! independent `ProofStepId` commitment, gridded cutoff discharge, and explicit-stack iterative
 //! two-pass VIPR 1.0 emission.

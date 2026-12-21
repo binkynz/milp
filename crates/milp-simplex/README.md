@@ -26,3 +26,7 @@ cargo run -p milp-simplex --example simplex_quickstart
 cargo run -p milp-simplex --example incremental
 cargo run -p milp-simplex --example certificates
 ```
+
+## License
+
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.

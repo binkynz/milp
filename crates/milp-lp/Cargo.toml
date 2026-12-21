@@ -1,6 +1,7 @@
 [package]
 name = "milp-lp"
 description = "Exact-rational LP relaxation, verification, scaling, basis reconstruction, and incremental session engine for milp"
+readme = "README.md"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

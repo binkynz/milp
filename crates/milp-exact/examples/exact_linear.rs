@@ -4,9 +4,6 @@
 use std::collections::BTreeMap;
 use std::error::Error;
 
-use num_bigint::BigInt;
-use num_rational::BigRational;
-
 use milp_exact::{dixon, linear, number};
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -22,17 +19,47 @@ fn main() -> Result<(), Box<dyn Error>> {
     let rational_system = vec![
         (
             BTreeMap::from([
-                (0, BigRational::new(BigInt::from(1), BigInt::from(2))),
-                (1, BigRational::new(BigInt::from(1), BigInt::from(3))),
+                (
+                    0,
+                    num_rational::BigRational::new(
+                        num_bigint::BigInt::from(1),
+                        num_bigint::BigInt::from(2),
+                    ),
+                ),
+                (
+                    1,
+                    num_rational::BigRational::new(
+                        num_bigint::BigInt::from(1),
+                        num_bigint::BigInt::from(3),
+                    ),
+                ),
             ]),
-            BigRational::new(BigInt::from(5), BigInt::from(6)),
+            num_rational::BigRational::new(
+                num_bigint::BigInt::from(5),
+                num_bigint::BigInt::from(6),
+            ),
         ),
         (
             BTreeMap::from([
-                (0, BigRational::new(BigInt::from(3), BigInt::from(4))),
-                (1, BigRational::new(BigInt::from(-1), BigInt::from(2))),
+                (
+                    0,
+                    num_rational::BigRational::new(
+                        num_bigint::BigInt::from(3),
+                        num_bigint::BigInt::from(4),
+                    ),
+                ),
+                (
+                    1,
+                    num_rational::BigRational::new(
+                        num_bigint::BigInt::from(-1),
+                        num_bigint::BigInt::from(2),
+                    ),
+                ),
             ]),
-            BigRational::new(BigInt::from(1), BigInt::from(4)),
+            num_rational::BigRational::new(
+                num_bigint::BigInt::from(1),
+                num_bigint::BigInt::from(4),
+            ),
         ),
     ];
     let solved = linear::solve_rational(rational_system, linear::Limit::Unlimited, None)
@@ -49,7 +76,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let p1 = i64::try_from(dixon::PRIME)?;
     let p2 = i64::try_from(dixon::SECONDARY_PRIME)?;
     let fallback_rows = vec![vec![(0_u32, p1), (1, 0)], vec![(0, 1), (1, p2)]];
-    let fallback_rhs = vec![BigInt::from(3), BigInt::from(2)];
+    let fallback_rhs = vec![num_bigint::BigInt::from(3), num_bigint::BigInt::from(2)];
     let fallback = linear::solve_i64_scaled(
         2,
         &fallback_rows,

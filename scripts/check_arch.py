@@ -1032,6 +1032,68 @@ def check_no_prod_dead_code() -> list[str]:
     return errors
 
 
+def check_crate_licenses_and_readme(metadata: dict) -> list[str]:
+    """Verify every workspace crate has byte-identical dual licenses, README.md, and matching metadata."""
+    errors: list[str] = []
+    license_names = ("LICENSE-APACHE", "LICENSE-MIT")
+    root_licenses: dict[str, bytes] = {}
+    for lic_name in license_names:
+        root_lic = WORKSPACE_ROOT / lic_name
+        if not root_lic.is_file():
+            errors.append(
+                f"missing root `{lic_name}`\n"
+                f"  fix: restore `{lic_name}` at the repository root."
+            )
+            continue
+        root_licenses[lic_name] = root_lic.read_bytes()
+
+    root_manifest = tomllib.loads((WORKSPACE_ROOT / "Cargo.toml").read_text(encoding="utf-8"))
+    expected_license = root_manifest.get("workspace", {}).get("package", {}).get("license")
+    if not expected_license:
+        errors.append(
+            "missing `[workspace.package].license` in root `Cargo.toml`\n"
+            "  fix: set `license = \"MIT OR Apache-2.0\"` under `[workspace.package]`."
+        )
+
+    for pkg in sorted(metadata.get("packages", []), key=lambda p: p["name"]):
+        pkg_name = pkg["name"]
+        pkg_dir = pathlib.Path(pkg["manifest_path"]).parent
+        rel_dir = pkg_dir.relative_to(WORKSPACE_ROOT)
+
+        for lic_name, expected_bytes in root_licenses.items():
+            crate_lic = pkg_dir / lic_name
+            if not crate_lic.is_file():
+                errors.append(
+                    f"{rel_dir}/{lic_name}: missing dual license file for `{pkg_name}`\n"
+                    f"  fix: copy root `{lic_name}` to `{rel_dir}/{lic_name}`."
+                )
+            elif crate_lic.read_bytes() != expected_bytes:
+                errors.append(
+                    f"{rel_dir}/{lic_name}: differs from root `{lic_name}`\n"
+                    f"  fix: overwrite `{rel_dir}/{lic_name}` with a byte-identical copy of root `{lic_name}`."
+                )
+
+        if expected_license and pkg.get("license") != expected_license:
+            errors.append(
+                f"{rel_dir}/Cargo.toml: `license` is `{pkg.get('license')!r}`, expected `{expected_license!r}`\n"
+                f"  fix: set `license.workspace = true` under `[package]` in `{rel_dir}/Cargo.toml`."
+            )
+
+        readme_path = pkg_dir / "README.md"
+        if not readme_path.is_file():
+            errors.append(
+                f"{rel_dir}/README.md: missing crate README for `{pkg_name}`\n"
+                f"  fix: add a concise clean-room `{rel_dir}/README.md`."
+            )
+        if pkg.get("readme") != "README.md":
+            errors.append(
+                f"{rel_dir}/Cargo.toml: `readme` metadata is `{pkg.get('readme')!r}`, expected `'README.md'`\n"
+                f"  fix: set `readme = \"README.md\"` under `[package]` in `{rel_dir}/Cargo.toml`."
+            )
+
+    return errors
+
+
 def check_boundary_sync() -> list[str]:
     """Verify `scripts/ci.sh`, `.github/workflows/ci.yml`, and `flake.nix` share 13-crate boundary checks."""
     targets = [
@@ -1226,6 +1288,7 @@ def main(argv: list[str] | None = None) -> int:
 
     errors: list[str] = []
     errors.extend(check_crate_dag(metadata))
+    errors.extend(check_crate_licenses_and_readme(metadata))
     errors.extend(check_ratchet(prod_lines, large_structs, cfg_test_hooks, untested))
     errors.extend(check_test_hygiene())
     errors.extend(check_skills_sync())
