@@ -337,18 +337,34 @@ fn tree_cuts_gate_uses_eligibility_and_work_share_without_node_count_cliff() {
 
 #[test]
 fn tree_cut_controller_honors_all_configured_families() {
-    use milp_cuts::control as scheduler;
+    use milp_cuts::control::{self as scheduler, tree_policy};
     use milp_cuts::settings;
     use milp_model::kernel::cut;
     use milp_model::policy;
+
+    let can_separate = |ctrl: &mut tree_cuts::TreeCutController,
+                        pol: policy::CutsPolicy,
+                        depth: u32,
+                        sched: &mut scheduler::CutSchedulerState| {
+        let decision = ctrl.evaluate_node(
+            pol,
+            depth,
+            None,
+            None,
+            tree_policy::IncumbentDominationMode::EqualPermitted,
+            sched,
+        );
+        decision
+            .is_eligible()
+            .then_some(decision.active_family_bits)
+    };
 
     let mut cuts_pol = policy::CutsPolicy::default();
     cuts_pol.family_bits = settings::FamilyMask::ALL.bits();
     let mut sched = scheduler::CutSchedulerState::new(cuts_pol.strategy);
     let mut ctrl = tree_cuts::TreeCutController::default();
 
-    let active = ctrl
-        .can_separate_node(cuts_pol, 1, &mut sched)
+    let active = can_separate(&mut ctrl, cuts_pol, 1, &mut sched)
         .expect("all configured families should be active");
     let mask = settings::FamilyMask::new(active);
     for slot in cut::SeparatorSlot::ALL {
@@ -363,7 +379,7 @@ fn tree_cut_controller_honors_all_configured_families() {
         | (1_u32 << cut::SeparatorSlot::Implied.bit());
     cuts_pol.family_bits = aux_bits;
     assert_eq!(
-        ctrl.can_separate_node(cuts_pol, 1, &mut sched),
+        can_separate(&mut ctrl, cuts_pol, 1, &mut sched),
         Some(aux_bits)
     );
 }

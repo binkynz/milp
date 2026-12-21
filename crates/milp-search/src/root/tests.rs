@@ -16,7 +16,7 @@ impl search::SearchObserver for NoopObserver {
 
 fn dummy_incumbent(obj: i64, n_cols: usize) -> search::IncumbentRecord {
     let rat = number::Rational::from(obj);
-    search::IncumbentRecord::for_test(
+    crate::test_support::incumbent(
         heur::PrimalCandidate {
             values: vec![number::Rational::zero(); n_cols],
             objective: rat.clone(),
@@ -67,7 +67,10 @@ fn smooth_gap_scale_tapers_continuously_below_one_percent() {
     let mut prev = -1.0_f64;
     for (ub, expected) in gaps_and_expected {
         let inc = dummy_incumbent(ub, 1);
-        let scale = super::smooth_gap_scale(Some(&lb), Some(&inc));
+        let scale = super::budgets::smooth_gap_scale_from_ratio(super::budgets::rel_gap_ratio(
+            Some(&lb),
+            Some(&inc),
+        ));
         assert!(
             (scale - expected).abs() < 1e-6,
             "ub={ub}: expected scale {expected}, got {scale}"
@@ -111,9 +114,10 @@ fn minimal_root_init_skips_heavy_stage4_and_small_gap_tapers_stage4() {
     init_policy.search.budgets.root_stage_cap = Some(policy::DetBudget::from_ticks(1));
 
     let mut obs = NoopObserver;
-    let out = super::super::levels::solve_all_levels(
+    let out = super::super::levels::solve_all_levels_with_overrides(
         &prob,
         &init_policy,
+        &[],
         &exec::Execution::Inline,
         &[],
         None,
@@ -437,9 +441,10 @@ fn stage4_pass0_runs_when_positive_gap_is_below_one_percent() {
         number::Rational::from(1_i64),
     ]];
     let mut obs = NoopObserver;
-    let out = super::super::levels::solve_all_levels(
+    let out = super::super::levels::solve_all_levels_with_overrides(
         &prob,
         &mip_policy,
+        &[],
         &exec::Execution::Inline,
         &warm,
         None,

@@ -53,7 +53,7 @@ use crate::branch::state;
 use crate::{self as search, node_tasks};
 
 mod job;
-use self::job::{JobOutput, JobRequest, JobSpec};
+use self::job::{JobOutput, JobRequest, JobSpec, absorb_job};
 
 /// Share of [`policy::BeforeLpGatePolicy::total_work_cap`] available to the combined early
 /// stages (root propagation, box repair, fix-and-propagate, and constructive search); the
@@ -131,14 +131,6 @@ pub(crate) struct PreLpStagePlan {
 }
 
 impl PreLpStagePlan {
-    /// Equal per-job share of the stage limit.
-    #[cfg(test)]
-    pub(crate) fn job_budget_sub_ticks(self) -> u64 {
-        let jobs = u64::try_from(self.stage.jobs().len()).unwrap_or(1).max(1);
-
-        (self.limit_sub_ticks / jobs).max(1)
-    }
-
     /// Fractional `(numerator, denominator)` share of the stage budget for `job_index`.
     pub(crate) fn job_weight_fraction(self, _job_index: usize) -> (u64, u64) {
         let jobs = self.stage.jobs().len();
@@ -404,6 +396,10 @@ impl BeforeLpGate {
         }
 
         let mut seed: Option<Arc<[i64]>> = None;
+        let mut heur_manager = heur::manager::HeurManager::from_heur_policy(&mip_policy.heur);
+        let mut gate_clk =
+            clock::DetClock::new(clock::WorkerId::MAIN, mip_policy.execution.family_weights());
+        gate_clk.charge_sub_ticks(pipeline_spent);
         let walk_floor_sub_ticks = plan
             .total_cap_sub_ticks
             .saturating_sub(early_stage_cap_sub_ticks(plan.total_cap_sub_ticks));
@@ -446,6 +442,8 @@ impl BeforeLpGate {
                 global_clock,
                 (
                     &mut heur_scheduler,
+                    &mut heur_manager,
+                    &mut gate_clk,
                     &mut heur_delta,
                     &mut delta,
                     &mut pipeline_spent,
@@ -504,12 +502,14 @@ fn run_stage(
     global_clock: &mut clock::GlobalClock,
     accounting: (
         &mut scheduler::HeurScheduler,
+        &mut heur::manager::HeurManager,
+        &mut clock::DetClock,
         &mut scheduler::SchedulerDelta,
         &mut metrics::MetricsDelta,
         &mut u64,
     ),
 ) -> Result<StageRunOutput, search::SearchError> {
-    let (heur_scheduler, heur_delta, delta, pipeline_spent) = accounting;
+    let (heur_scheduler, heur_manager, gate_clk, heur_delta, delta, pipeline_spent) = accounting;
     let km = &req.ctx.problems.kernel_model;
     let jobs = req.stage_plan.stage.jobs();
     let stage_plan = req.stage_plan;
@@ -568,10 +568,15 @@ fn run_stage(
     };
 
     if req.plan.race_workers <= 1 || jobs.len() <= 1 {
-        for job_index in 0..jobs.len() {
+        for (job_index, &rule) in jobs.iter().enumerate() {
             if clock::CancelToken::any_cancelled(req.cancel) {
                 break;
             }
+            let view = gate_clk.view();
+            if !heur_manager.can_run(rule, &view) {
+                continue;
+            }
+            heur_manager.begin_call(rule, &view);
             let job_spec = job_spec_for(job_index);
             let job_out = run_pre_lp_job(JobRequest {
                 job_index,
@@ -586,6 +591,7 @@ fn run_stage(
                 seed: req.seed.as_deref(),
                 cancel: req.cancel,
             })?;
+            let job_spent = job_out.spent_sub_ticks;
             let candidates = absorb_job(
                 job_out,
                 req.seed.as_deref(),
@@ -593,10 +599,13 @@ fn run_stage(
                 &mut out.seed,
                 global_clock,
             );
+            gate_clk.charge_sub_ticks(job_spent);
             if limit_reached(&req, global_clock) {
+                heur_manager.finish_call(rule, job_spent, false, &gate_clk.view());
                 break;
             }
             out.incumbent = verify_first(&req, candidates, delta, global_clock);
+            heur_manager.finish_call(rule, job_spent, out.incumbent.is_some(), &gate_clk.view());
             if out.incumbent.is_some() {
                 break;
             }
@@ -604,7 +613,18 @@ fn run_stage(
         return Ok(out);
     }
 
-    let workers = req.plan.race_workers.min(jobs.len()).max(1);
+    let eligible_indices: Vec<usize> = {
+        let stage_view = gate_clk.view();
+        jobs.iter()
+            .enumerate()
+            .filter_map(|(idx, &rule)| heur_manager.can_run(rule, &stage_view).then_some(idx))
+            .collect()
+    };
+    if eligible_indices.is_empty() {
+        return Ok(out);
+    }
+
+    let workers = req.plan.race_workers.min(eligible_indices.len()).max(1);
     let wcount = exec::WorkerCount::new(u16::try_from(workers).unwrap_or(1))
         .map_err(|source| search::SearchError::Exec { source })?;
     let race_exec = match req.execution {
@@ -620,17 +640,17 @@ fn run_stage(
         req.ctx.objective.active_slot,
         *req.mip_policy,
     );
-    let (ablation_owned, cancel_owned, seed_arc, job_count) = (
+    let (ablation_owned, cancel_owned, seed_arc) = (
         heur_scheduler.ablation_overrides().clone(),
         req.cancel.cloned(),
         req.seed.clone(),
-        jobs.len(),
     );
     let stop_sub_ticks = search::remaining_work_sub_ticks(req.mip_policy, global_clock);
+    let eligible_arc = Arc::new(eligible_indices);
     let raw_res = race_exec.execute_epoch(exec::SolveId::new(1), req.cancel, move |wid| {
         let mut outs = Vec::new();
         let mut worker_spent = 0_u64;
-        for job_index in (wid.index()..job_count).step_by(workers) {
+        for &job_index in eligible_arc.iter().skip(wid.index()).step_by(workers) {
             let job_stop = stop_sub_ticks.map(|rem| rem.saturating_sub(worker_spent));
             if job_stop == Some(0) {
                 break;
@@ -673,6 +693,11 @@ fn run_stage(
     // no later candidate is verified: it was discovered past the limit.
     let mut past_limit = false;
     for job_out in job_outs {
+        let rule = jobs.get(job_out.job_index).copied();
+        let job_spent = job_out.spent_sub_ticks;
+        if let Some(r) = rule {
+            heur_manager.begin_call(r, &gate_clk.view());
+        }
         let candidates = absorb_job(
             job_out,
             req.seed.as_deref(),
@@ -680,14 +705,24 @@ fn run_stage(
             &mut out.seed,
             global_clock,
         );
+        gate_clk.charge_sub_ticks(job_spent);
         if out.incumbent.is_some() || past_limit {
+            if let Some(r) = rule {
+                heur_manager.finish_call(r, job_spent, false, &gate_clk.view());
+            }
             continue;
         }
         if limit_reached(&req, global_clock) {
             past_limit = true;
+            if let Some(r) = rule {
+                heur_manager.finish_call(r, job_spent, false, &gate_clk.view());
+            }
             continue;
         }
         out.incumbent = verify_first(&req, candidates, delta, global_clock);
+        if let Some(r) = rule {
+            heur_manager.finish_call(r, job_spent, out.incumbent.is_some(), &gate_clk.view());
+        }
     }
 
     Ok(out)
@@ -698,54 +733,6 @@ fn run_stage(
 /// are never verified or emitted, and the pipeline stops.
 fn limit_reached(req: &StageRunRequest<'_>, global_clock: &clock::GlobalClock) -> bool {
     !search::check_budget(req.mip_policy, global_clock, req.cancel).is_continue()
-}
-
-/// Charges one finished job to the scheduler, metrics, global clock, and pipeline total, keeps
-/// the first new seed in canonical job order, and returns its candidates ranked by objective.
-fn absorb_job(
-    job_out: JobOutput,
-    stage_seed: Option<&[i64]>,
-    accounting: (
-        &mut scheduler::HeurScheduler,
-        &mut scheduler::SchedulerDelta,
-        &mut metrics::MetricsDelta,
-        &mut u64,
-    ),
-    stage_out_seed: &mut Option<Arc<[i64]>>,
-    global_clock: &mut clock::GlobalClock,
-) -> Vec<heur::PrimalCandidate> {
-    let (heur_scheduler, heur_delta, delta, pipeline_spent) = accounting;
-    global_clock.merge_deltas([job_out.clock_delta]);
-    *pipeline_spent = pipeline_spent.saturating_add(job_out.spent_sub_ticks);
-    let sub_mip = job_out.sub_mip_sub_ticks.min(job_out.spent_sub_ticks);
-    delta.add_phase_sub_ticks(
-        metrics::Phase::RootHeuristics,
-        job_out.spent_sub_ticks.saturating_sub(sub_mip),
-    );
-    if sub_mip > 0 {
-        delta.add_phase_sub_ticks(metrics::Phase::SubMip, sub_mip);
-    }
-    delta.heur_lp_sub_ticks = delta
-        .heur_lp_sub_ticks
-        .saturating_add(job_out.heur_lp_sub_ticks);
-    heur_scheduler.merge_delta(&job_out.heur_delta);
-    heur_delta.merge(&job_out.heur_delta);
-    if stage_out_seed.is_none()
-        && let Some(new_seed) = job_out.seed
-        && stage_seed != Some(new_seed.as_slice())
-    {
-        *stage_out_seed = Some(Arc::from(new_seed));
-    }
-    let mut candidates = job_out.candidates;
-    candidates.sort_by(|a, b| {
-        a.objective.cmp(&b.objective).then_with(|| {
-            a.rule
-                .map(heur::RuleFamily::index)
-                .cmp(&b.rule.map(heur::RuleFamily::index))
-        })
-    });
-
-    candidates
 }
 
 /// Verifies `candidates` in order against the original model and returns the first accepted.
@@ -862,6 +849,12 @@ mod tests {
 
     use crate::before_lp;
     use crate::branch::state;
+
+    fn job_budget_sub_ticks(plan: before_lp::PreLpStagePlan) -> u64 {
+        let jobs = u64::try_from(plan.stage.jobs().len()).unwrap_or(1).max(1);
+
+        (plan.limit_sub_ticks / jobs).max(1)
+    }
 
     fn replay_delta(delta: &scheduler::SchedulerDelta) -> scheduler::HeurScheduler {
         let mut sched = scheduler::HeurScheduler::default();
@@ -1059,7 +1052,7 @@ mod tests {
                     Some(&stage_plan.stage),
                     before_lp::PreLpStage::CANONICAL.get(idx)
                 );
-                assert!(stage_plan.job_budget_sub_ticks() > 0);
+                assert!(job_budget_sub_ticks(*stage_plan) > 0);
             }
             if let Some(p) = prev {
                 for (a, b) in p.stages.iter().zip(one.stages.iter()) {
@@ -1693,7 +1686,7 @@ mod tests {
                     .iter()
                     .find(|s| s.stage == stage)
                     .expect("stage plan");
-                let cap = stage_plan.job_budget_sub_ticks();
+                let cap = job_budget_sub_ticks(*stage_plan);
                 let spec = super::JobSpec {
                     stage,
                     budget_sub_ticks: cap,

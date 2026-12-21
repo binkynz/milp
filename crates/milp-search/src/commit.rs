@@ -13,49 +13,25 @@ use milp_model::kernel::{cert_policy, conflict, estimate, metrics};
 use milp_model::policy;
 
 use crate::branch::{self, candidate, eval, learn, pseudocost, reduced_costs, state, store};
-use crate::{self as search, epoch, node_tasks};
+use crate::{self as search, node_tasks};
 
 mod cache;
+mod records;
 use self::cache::ActiveGlobalFixingsCache;
+pub(crate) use self::records::{
+    GlobalFixingsState, PrimalDualState, RestartBaseline, SearchTreeState, SharedTables,
+    SnapshotLedger, VersionedTable, push_distinct_incumbent_entry,
+};
 
 /// Mutable coordinator-owned shared search state conserved across barrier commits.
 pub(crate) struct CoordinatorState {
     pub(crate) epoch_index: u64,
-    pub(crate) pool_rev: u64,
-    pub(crate) clauses_rev: u64,
-    pub(crate) pseudocost_rev: u64,
-    pub(crate) incumbent_rev: u64,
-    pub(crate) global_fixings_rev: u64,
-    pub(crate) pool_last_writer: Option<(clock::WorkerId, u64)>,
-    pub(crate) clauses_last_writer: Option<(clock::WorkerId, u64)>,
-    pub(crate) pseudocost_last_writer: Option<(clock::WorkerId, u64)>,
-    pub(crate) frontier: store::FrontierQueue,
-    pub(crate) node_allocator: store::NodeAllocator,
-    pub(crate) cut_pool: Arc<pool::CutPool>,
-    pub(crate) conflict_store: Arc<conflict::ConflictStore>,
-    pub(crate) global_fixings: reduced_costs::GlobalFixingTable,
-    active_global_fixings_cache: Mutex<Option<ActiveGlobalFixingsCache>>,
-    pub(crate) orig_fixings: Vec<reduced_costs::GlobalFixing>,
-    pub(crate) pseudocost_table: Arc<branch::PseudocostTable>,
-    pub(crate) pseudocosts: pseudocost::PendingPseudocostUpdates,
-    pub(crate) incumbent: Option<search::IncumbentRecord>,
-    pub(crate) incumbent_kernel_pool: Vec<Arc<heur::PrimalCandidate>>,
-    pub(crate) best_dual_bound: Option<number::Rational>,
-    pub(crate) held_limits: Vec<number::Rational>,
-    pub(crate) held_level_ids: Vec<problem::objective::LevelId>,
-    pub(crate) paused_tasks: Vec<epoch::PausedNodeRecord>,
-    pub(crate) last_primals: Option<Arc<Vec<f64>>>,
-    pub(crate) last_frac_snapshot: Option<Arc<node_tasks::FractionalNodeSnapshot>>,
-    pub(crate) last_frac_snapshot_rev: u64,
-    pub(crate) last_rens_frac_snapshot_rev: u64,
-    pub(crate) generation: u64,
-    pub(crate) nodes_processed_at_restart: u64,
-    pub(crate) node_lp_at_restart: u64,
-    pub(crate) fixings_at_restart: usize,
-    pub(crate) solutions_found: u32,
-    pub(crate) tree_estimate: estimate::TreeEstimator,
-    pub(crate) leaf_closure_proof: eval::LeafClosureProof,
-    pub(crate) candidate_ray: Option<proof::Ray>,
+    pub(crate) tables: SharedTables,
+    pub(crate) fixings: GlobalFixingsState,
+    pub(crate) tree: SearchTreeState,
+    pub(crate) primal_dual: PrimalDualState,
+    pub(crate) restart: RestartBaseline,
+    pub(crate) snapshots: SnapshotLedger,
 }
 
 impl CoordinatorState {
@@ -72,48 +48,54 @@ impl CoordinatorState {
 
         Self {
             epoch_index: 0,
-            pool_rev: 1,
-            clauses_rev: 1,
-            pseudocost_rev: 1,
-            incumbent_rev: inc_rev,
-            global_fixings_rev: 0,
-            pool_last_writer: None,
-            clauses_last_writer: None,
-            pseudocost_last_writer: None,
-            frontier: init.frontier,
-            node_allocator: allocator,
-            cut_pool: Arc::new(init.cut_pool),
-            conflict_store: Arc::new(conflict_store),
-            global_fixings: init.fixings,
-            active_global_fixings_cache: Mutex::new(None),
-            orig_fixings: Vec::new(),
-            pseudocost_table: Arc::new(branch::PseudocostTable::new(0x9e37_79b9_7f4a_7c15)),
-            pseudocosts: pseudocost::PendingPseudocostUpdates::new(),
-            incumbent: init.incumbent,
-            incumbent_kernel_pool: pool,
-            best_dual_bound: init.best_dual_bound,
-            held_limits: init.held_limits,
-            held_level_ids: Vec::new(),
-            paused_tasks: Vec::new(),
-            last_primals: init.root_primals.map(Arc::new),
-            last_frac_snapshot: None,
-            last_frac_snapshot_rev: 0,
-            last_rens_frac_snapshot_rev: 0,
-            generation: 0,
-            nodes_processed_at_restart: 0,
-            node_lp_at_restart: 0,
-            fixings_at_restart: 0,
-            solutions_found: 0,
-            tree_estimate: estimate::TreeEstimator::default(),
-            leaf_closure_proof: eval::LeafClosureProof::Proven,
-            candidate_ray: None,
+            tables: SharedTables {
+                cuts: VersionedTable::new(init.cut_pool),
+                clauses: VersionedTable::new(conflict_store),
+                pseudocosts: VersionedTable::new(branch::PseudocostTable::new(
+                    0x9e37_79b9_7f4a_7c15,
+                )),
+                pending_pseudocosts: pseudocost::PendingPseudocostUpdates::new(),
+            },
+            fixings: GlobalFixingsState {
+                table: init.fixings,
+                rev: 0,
+                active_cache: Mutex::new(None),
+                orig_fixings: Vec::new(),
+            },
+            tree: SearchTreeState {
+                frontier: init.frontier,
+                node_allocator: allocator,
+                paused_tasks: Vec::new(),
+                tree_estimate: estimate::TreeEstimator::default(),
+                leaf_closure_proof: eval::LeafClosureProof::Proven,
+            },
+            primal_dual: PrimalDualState {
+                incumbent: init.incumbent,
+                incumbent_rev: inc_rev,
+                incumbent_kernel_pool: pool,
+                best_dual_bound: init.best_dual_bound,
+                held_limits: init.held_limits,
+                held_level_ids: Vec::new(),
+                solutions_found: 0,
+                candidate_ray: None,
+            },
+            restart: RestartBaseline::default(),
+            snapshots: SnapshotLedger {
+                last_primals: init.root_primals.map(Arc::new),
+                last_frac_snapshot: None,
+                last_frac_snapshot_rev: 0,
+                last_rens_frac_snapshot_rev: 0,
+            },
         }
     }
 
     /// Returns `true` if any closed integral leaf lacked a confirmed dual bound.
     #[must_use]
     pub(crate) const fn has_unproved_leaf_closure(&self) -> bool {
-        matches!(self.leaf_closure_proof, eval::LeafClosureProof::Unproved)
+        matches!(
+            self.tree.leaf_closure_proof,
+            eval::LeafClosureProof::Unproved
+        )
     }
 
     /// Returns the cached active global fixings slice for `active_level`, recomputing only
@@ -122,27 +104,28 @@ impl CoordinatorState {
         &self,
         active_level: problem::objective::LevelId,
     ) -> Arc<Vec<reduced_costs::GlobalFixing>> {
-        let len = self.global_fixings.len();
+        let len = self.fixings.table.len();
         let mut guard = self
-            .active_global_fixings_cache
+            .fixings
+            .active_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(cached) = guard.as_ref()
             && cached.level == active_level
-            && cached.rev == self.global_fixings_rev
-            && cached.generation == self.generation
-            && cached.pool_rev == self.pool_rev
+            && cached.rev == self.fixings.rev
+            && cached.generation == self.restart.generation
+            && cached.pool_rev == self.tables.cuts.rev
             && cached.len == len
         {
             return Arc::clone(&cached.slice);
         }
 
-        let slice = Arc::new(self.global_fixings.active_slice(active_level, None));
+        let slice = Arc::new(self.fixings.table.active_slice(active_level, None));
         *guard = Some(ActiveGlobalFixingsCache {
             level: active_level,
-            rev: self.global_fixings_rev,
-            generation: self.generation,
-            pool_rev: self.pool_rev,
+            rev: self.fixings.rev,
+            generation: self.restart.generation,
+            pool_rev: self.tables.cuts.rev,
             len,
             slice: Arc::clone(&slice),
         });
@@ -153,14 +136,15 @@ impl CoordinatorState {
     /// Tree still open, frontier nodes plus paused worker tasks, as the estimator sees it.
     pub(crate) fn open_frontier(&self) -> estimate::FrontierView {
         let mut frontier = estimate::FrontierView {
-            weight: self.frontier.open_weight(),
-            bounds: self.frontier.open_bounds(),
+            weight: self.tree.frontier.open_weight(),
+            bounds: self.tree.frontier.open_bounds(),
             incumbent: self
+                .primal_dual
                 .incumbent
                 .as_ref()
                 .map(|inc| inc.point.objective.to_f64_lossy()),
         };
-        for p in &self.paused_tasks {
+        for p in &self.tree.paused_tasks {
             frontier.insert(
                 p.node.tree.depth,
                 estimate::bound_value(p.node.bound.lower.as_ref()),
@@ -177,26 +161,12 @@ impl CoordinatorState {
         cumulative_sub_ticks: u64,
     ) -> estimate::TreeProgress {
         let frontier = self.open_frontier();
-        self.tree_estimate
-            .close_by_proof(self.generation, cumulative_sub_ticks, &frontier)
+        self.tree.tree_estimate.close_by_proof(
+            self.restart.generation,
+            cumulative_sub_ticks,
+            &frontier,
+        )
     }
-}
-
-/// Inserts a distinct entry into a canonically ordered incumbent pool without an arbitrary count cliff.
-pub(crate) fn push_distinct_incumbent_entry<T>(
-    pool: &mut Vec<T>,
-    item: T,
-    same_values: impl Fn(&T, &T) -> bool,
-    cmp_items: impl Fn(&T, &T) -> std::cmp::Ordering,
-) -> bool {
-    if pool.iter().any(|existing| same_values(existing, &item)) {
-        return false;
-    }
-
-    pool.push(item);
-    pool.sort_by(cmp_items);
-
-    true
 }
 
 /// Inserts a distinct kernel-space primal candidate into the canonically sorted coordinator pool.
@@ -273,10 +243,11 @@ pub(crate) fn commit_barrier_epoch(
     results.sort_by_key(|r| r.worker_id);
 
     let prev_inc_obj = coord
+        .primal_dual
         .incumbent
         .as_ref()
         .map(|inc| inc.point.objective.clone());
-    let prev_lb = coord.best_dual_bound.clone();
+    let prev_lb = coord.primal_dual.best_dual_bound.clone();
 
     let single_worker_id = if results.len() == 1 {
         results.first().map(|r| r.worker_id)
@@ -301,8 +272,8 @@ pub(crate) fn commit_barrier_epoch(
         targets.global_clock.cumulative_sub_ticks(),
         u64::saturating_add,
     );
-    coord.tree_estimate.begin_barrier(
-        coord.generation,
+    coord.tree.tree_estimate.begin_barrier(
+        coord.restart.generation,
         targets.global_clock.cumulative_sub_ticks(),
         estimate::bound_value(prev_lb.as_ref()),
     );
@@ -313,8 +284,11 @@ pub(crate) fn commit_barrier_epoch(
         .checked_sub(targets.global_metrics.total_phase_sub_ticks());
     for res in results {
         record_node_overhead(targets.global_metrics, &res);
-        coord.tree_estimate.merge_barrier_delta(res.tree_delta);
-        coord.leaf_closure_proof = coord.leaf_closure_proof.combine(res.leaf_closure_proof);
+        coord.tree.tree_estimate.merge_barrier_delta(res.tree_delta);
+        coord.tree.leaf_closure_proof = coord
+            .tree
+            .leaf_closure_proof
+            .combine(res.leaf_closure_proof);
         clk_deltas.push(res.clock_delta);
         targets.global_metrics.merge_delta(&res.epoch_delta.metrics);
         let rens_ran = res.heur_delta.events.iter().any(|ev| {
@@ -335,7 +309,7 @@ pub(crate) fn commit_barrier_epoch(
         }
 
         if let Some(primals) = res.last_primals {
-            coord.last_primals = Some(Arc::new(primals));
+            coord.snapshots.last_primals = Some(Arc::new(primals));
         }
         if let Some(snap) = res.frac_snapshot
             && node_tasks::is_better_frac_snapshot(&snap, best_epoch_snap.as_ref())
@@ -346,18 +320,19 @@ pub(crate) fn commit_barrier_epoch(
         // Merge verified incumbent candidates deterministically.
         for cand in res.candidates {
             if let Some(crushed) = crush_incumbent_for_pool(ctx, &cand)
-                && push_incumbent_kernel_pool(&mut coord.incumbent_kernel_pool, crushed)
+                && push_incumbent_kernel_pool(&mut coord.primal_dual.incumbent_kernel_pool, crushed)
             {
-                coord.incumbent_rev = coord.incumbent_rev.saturating_add(1);
+                coord.primal_dual.incumbent_rev = coord.primal_dual.incumbent_rev.saturating_add(1);
             }
-            let better = coord.incumbent.as_ref().is_none_or(|old| {
+            let better = coord.primal_dual.incumbent.as_ref().is_none_or(|old| {
                 cand.point.objective < old.point.objective
                     || (ctx.objective.position == problem::objective::Position::Earlier
                         && cand.point.objective == old.point.objective
                         && cand.rank_objectives < old.rank_objectives)
             });
             if better {
-                coord.solutions_found = coord.solutions_found.saturating_add(1);
+                coord.primal_dual.solutions_found =
+                    coord.primal_dual.solutions_found.saturating_add(1);
                 targets
                     .observer
                     .on_event(&search::SearchEvent::IncumbentAccepted {
@@ -366,21 +341,24 @@ pub(crate) fn commit_barrier_epoch(
                         source: cand.point.source,
                         cumulative_sub_ticks: epoch_end_sub_ticks,
                     });
-                coord.incumbent_rev = coord.incumbent_rev.saturating_add(1);
-                search::adopt_incumbent(&mut coord.incumbent, cand);
-                coord.frontier.set_incumbent_present(policy::Switch::On);
+                coord.primal_dual.incumbent_rev = coord.primal_dual.incumbent_rev.saturating_add(1);
+                search::adopt_incumbent(&mut coord.primal_dual.incumbent, cand);
+                coord
+                    .tree
+                    .frontier
+                    .set_incumbent_present(policy::Switch::On);
             }
         }
 
         for mut child in res.spawned {
             if child.id.sequence() == 0 && child.id.epoch() == 0 {
-                child.id = coord.node_allocator.next_id();
+                child.id = coord.tree.node_allocator.next_id();
             }
-            coord.frontier.push(child);
+            coord.tree.frontier.push(child);
         }
 
         if let Some(paused) = res.paused_task {
-            coord.paused_tasks.push(paused);
+            coord.tree.paused_tasks.push(paused);
         }
 
         if !res.epoch_delta.learned_clauses.is_empty() {
@@ -388,9 +366,10 @@ pub(crate) fn commit_barrier_epoch(
         }
         if !res.epoch_delta.global_fixings.is_empty() {
             let _ = coord
-                .global_fixings
+                .fixings
+                .table
                 .merge_fixings(&res.epoch_delta.global_fixings);
-            coord.global_fixings_rev = coord.global_fixings_rev.saturating_add(1);
+            coord.fixings.rev = coord.fixings.rev.saturating_add(1);
         }
         let mut ps_delta = res.epoch_delta.pseudocosts;
         if !ps_delta.observations.is_empty()
@@ -411,7 +390,7 @@ pub(crate) fn commit_barrier_epoch(
                 }
             }
         }
-        coord.pseudocosts.merge_from(ps_delta);
+        coord.tables.pending_pseudocosts.merge_from(ps_delta);
 
         if !res.separated_cuts.is_empty() {
             separated_cuts_batch.extend(res.separated_cuts);
@@ -424,42 +403,49 @@ pub(crate) fn commit_barrier_epoch(
     }
 
     if rens_ran_in_epoch {
-        coord.last_rens_frac_snapshot_rev = coord.last_frac_snapshot_rev;
+        coord.snapshots.last_rens_frac_snapshot_rev = coord.snapshots.last_frac_snapshot_rev;
     }
     if let Some(snap) = best_epoch_snap {
-        coord.last_frac_snapshot = Some(Arc::new(snap));
-        coord.last_frac_snapshot_rev = coord.last_frac_snapshot_rev.saturating_add(1);
+        coord.snapshots.last_frac_snapshot = Some(Arc::new(snap));
+        coord.snapshots.last_frac_snapshot_rev =
+            coord.snapshots.last_frac_snapshot_rev.saturating_add(1);
     }
-    coord.pseudocosts.cooldown_steps = coord.pseudocosts.cooldown_steps.max(max_cooldown_steps);
+    coord.tables.pending_pseudocosts.cooldown_steps = coord
+        .tables
+        .pending_pseudocosts
+        .cooldown_steps
+        .max(max_cooldown_steps);
     if epoch_sb_improved > 0 || epoch_sb_zero_gain > 0 {
         if epoch_sb_improved >= epoch_sb_zero_gain {
             coord
-                .pseudocosts
+                .tables
+                .pending_pseudocosts
                 .sb_rounds
                 .push(branch::SbRoundOutcome::ImprovedBoundOrCutoff);
         } else {
             coord
-                .pseudocosts
+                .tables
+                .pending_pseudocosts
                 .sb_rounds
                 .push(branch::SbRoundOutcome::ZeroGain);
         }
     }
-    if !coord.pseudocosts.observations.is_empty()
-        || !coord.pseudocosts.sb_rounds.is_empty()
-        || coord.pseudocosts.cooldown_steps > 0
-        || !coord.pseudocosts.conflict_bumps.is_empty()
-        || !coord.pseudocosts.inference_bumps.is_empty()
+    if !coord.tables.pending_pseudocosts.observations.is_empty()
+        || !coord.tables.pending_pseudocosts.sb_rounds.is_empty()
+        || coord.tables.pending_pseudocosts.cooldown_steps > 0
+        || !coord.tables.pending_pseudocosts.conflict_bumps.is_empty()
+        || !coord.tables.pending_pseudocosts.inference_bumps.is_empty()
     {
-        coord.pseudocosts.flush_into(
-            Arc::make_mut(&mut coord.pseudocost_table),
+        coord.tables.pending_pseudocosts.flush_into(
+            Arc::make_mut(&mut coord.tables.pseudocosts.table),
             mip_policy.branch.scoring,
             mip_policy.branch.sb_backoff,
         );
     }
     if ps_updated {
-        let prev_rev = coord.pseudocost_rev;
-        coord.pseudocost_rev = coord.pseudocost_rev.saturating_add(1);
-        coord.pseudocost_last_writer = single_worker_id.map(|w| (w, prev_rev));
+        let prev_rev = coord.tables.pseudocosts.rev;
+        coord.tables.pseudocosts.rev = coord.tables.pseudocosts.rev.saturating_add(1);
+        coord.tables.pseudocosts.last_writer = single_worker_id.map(|w| (w, prev_rev));
     }
 
     targets.global_clock.merge_deltas(clk_deltas);
@@ -468,15 +454,15 @@ pub(crate) fn commit_barrier_epoch(
         let mut dummy_clk =
             clock::DetClock::new(clock::WorkerId::MAIN, mip_policy.execution.family_weights());
         learn::ConflictAnalyzer::apply_epoch_clauses(
-            Arc::make_mut(&mut coord.conflict_store),
+            Arc::make_mut(&mut coord.tables.clauses.table),
             &learned_clauses_batch,
             ctx.objective.active_level,
             None,
             &mut dummy_clk,
         );
-        let prev_rev = coord.clauses_rev;
-        coord.clauses_rev = coord.clauses_rev.saturating_add(1);
-        coord.clauses_last_writer = single_worker_id.map(|w| (w, prev_rev));
+        let prev_rev = coord.tables.clauses.rev;
+        coord.tables.clauses.rev = coord.tables.clauses.rev.saturating_add(1);
+        coord.tables.clauses.last_writer = single_worker_id.map(|w| (w, prev_rev));
         let d = dummy_clk.take_delta();
         targets
             .global_metrics
@@ -495,7 +481,7 @@ pub(crate) fn commit_barrier_epoch(
     );
 
     if !separated_cuts_batch.is_empty() {
-        let pool_mut = Arc::make_mut(&mut coord.cut_pool);
+        let pool_mut = Arc::make_mut(&mut coord.tables.cuts.table);
         let mut inserted_any = false;
         for c in separated_cuts_batch {
             if single_worker_id.is_none()
@@ -518,23 +504,24 @@ pub(crate) fn commit_barrier_epoch(
                 .len()
                 .saturating_sub(mip_policy.cuts.pool_capacity.get() as usize);
             let _trimmed = pool_mut.purge_oldest(excess);
-            let prev_rev = coord.pool_rev;
-            coord.pool_rev = coord.pool_rev.saturating_add(1);
-            coord.pool_last_writer = single_worker_id.map(|w| (w, prev_rev));
+            let prev_rev = coord.tables.cuts.rev;
+            coord.tables.cuts.rev = coord.tables.cuts.rev.saturating_add(1);
+            coord.tables.cuts.last_writer = single_worker_id.map(|w| (w, prev_rev));
         }
     }
 
     let strict_eq_cutoff = ctx.objective.position == milp_core::problem::objective::Position::Last
         && ctx.problems.problem.tie().entries().is_empty();
-    if let Some(ref inc) = coord.incumbent {
-        let open_before = coord.frontier.open_weight();
+    if let Some(ref inc) = coord.primal_dual.incumbent {
+        let open_before = coord.tree.frontier.open_weight();
         let pruned = coord
+            .tree
             .frontier
             .prune_dominated(&inc.point.objective, strict_eq_cutoff);
-        let mut pruned_weight = open_before.saturating_sub(coord.frontier.open_weight());
+        let mut pruned_weight = open_before.saturating_sub(coord.tree.frontier.open_weight());
         let mut pruned_count = pruned;
-        let mut kept_paused = Vec::with_capacity(coord.paused_tasks.len());
-        for p in coord.paused_tasks.drain(..) {
+        let mut kept_paused = Vec::with_capacity(coord.tree.paused_tasks.len());
+        for p in coord.tree.paused_tasks.drain(..) {
             let dominated = p.node.bound.lower.as_ref().is_some_and(|lb| {
                 if strict_eq_cutoff {
                     *lb >= inc.point.objective
@@ -550,32 +537,34 @@ pub(crate) fn commit_barrier_epoch(
                 kept_paused.push(p);
             }
         }
-        coord.paused_tasks = kept_paused;
+        coord.tree.paused_tasks = kept_paused;
         let mut fathomed = estimate::TreeDelta::default();
         fathomed.record_pruned(pruned_weight, pruned_count);
-        coord.tree_estimate.merge_barrier_delta(fathomed);
+        coord.tree.tree_estimate.merge_barrier_delta(fathomed);
     }
     let frontier = coord.open_frontier();
     let progress = coord
+        .tree
         .tree_estimate
         .end_barrier(targets.global_clock.cumulative_sub_ticks(), &frontier);
     targets.global_metrics.record_tree_progress(progress);
 
-    let mut candidate_lb = coord.frontier.min_dual_bound();
-    if coord.frontier.is_empty()
-        && coord.paused_tasks.is_empty()
+    let mut candidate_lb = coord.tree.frontier.min_dual_bound();
+    if coord.tree.frontier.is_empty()
+        && coord.tree.paused_tasks.is_empty()
         && !coord.has_unproved_leaf_closure()
-        && let Some(ref inc) = coord.incumbent
+        && let Some(ref inc) = coord.primal_dual.incumbent
     {
         candidate_lb = Some(inc.point.objective.clone());
     }
     if let Some(next_lb) = candidate_lb
         && coord
+            .primal_dual
             .best_dual_bound
             .as_ref()
             .is_none_or(|old| next_lb > *old)
     {
-        coord.best_dual_bound = Some(next_lb);
+        coord.primal_dual.best_dual_bound = Some(next_lb);
     }
 
     #[cfg(feature = "vipr")]
@@ -590,17 +579,18 @@ pub(crate) fn commit_barrier_epoch(
             level: ctx.objective.active_level,
             epoch: coord.epoch_index,
             nodes_explored: targets.global_metrics.nodes_processed(),
-            best_dual_bound: coord.best_dual_bound.clone(),
+            best_dual_bound: coord.primal_dual.best_dual_bound.clone(),
             cumulative_sub_ticks: targets.global_clock.cumulative_sub_ticks(),
             tree_progress: progress,
         });
 
     let new_inc_obj = coord
+        .primal_dual
         .incumbent
         .as_ref()
         .map(|inc| inc.point.objective.clone());
     let incumbent_improved = new_inc_obj != prev_inc_obj;
-    let dual_bound_improved = coord.best_dual_bound != prev_lb;
+    let dual_bound_improved = coord.primal_dual.best_dual_bound != prev_lb;
 
     Ok(CommitSummary {
         incumbent_improved,
@@ -699,7 +689,7 @@ pub(crate) struct PolishCallContext<'a> {
 pub(crate) fn maybe_run_polish(call: PolishCallContext<'_>) -> Option<search::IncumbentRecord> {
     let ep = &call.mip_policy.search.epoch;
     let inc = call.current_incumbent.as_ref()?;
-    if cert_policy::CertificationPolicy::from_policy(call.mip_policy.cert).is_vipr()
+    if cert_policy::CertificationPolicy::from_policy(call.mip_policy.cert).emit_vipr_certificate
         || ep.polish_mode == policy::PolishMode::Off
         || search::check_budget(call.mip_policy, call.global_clock, call.cancel)
             != clock::CheckOutcome::Continue
@@ -1007,10 +997,10 @@ pub(crate) fn apply_incumbent_reduced_cost_fixings(
     mip_policy: &policy::MipPolicy,
     root_reduced_costs: Option<&reduced_costs::SafeReducedCostTable>,
 ) -> usize {
-    if cert_policy::CertificationPolicy::from_policy(mip_policy.cert).is_vipr() {
+    if cert_policy::CertificationPolicy::from_policy(mip_policy.cert).emit_vipr_certificate {
         return 0;
     }
-    let (Some(inc), Some(rc_table)) = (&coord.incumbent, root_reduced_costs) else {
+    let (Some(inc), Some(rc_table)) = (&coord.primal_dual.incumbent, root_reduced_costs) else {
         return 0;
     };
     let validity = rc_table.validity();
@@ -1033,8 +1023,8 @@ pub(crate) fn apply_incumbent_reduced_cost_fixings(
         .map(|(col, side, val)| reduced_costs::GlobalFixing::new(col, side, val, cutoff_val))
         .collect();
 
-    let merged = coord.global_fixings.merge_fixings(&incoming);
-    coord.global_fixings_rev = coord.global_fixings_rev.saturating_add(1);
+    let merged = coord.fixings.table.merge_fixings(&incoming);
+    coord.fixings.rev = coord.fixings.rev.saturating_add(1);
 
     merged
 }
@@ -1103,7 +1093,7 @@ mod tests {
             frontier: store::FrontierQueue::new(mip.branch.node_selection),
             cut_pool: pool::CutPool::with_capacity(4),
             fixings: reduced_costs::GlobalFixingTable::new(),
-            incumbent: Some(search::IncumbentRecord::for_test(
+            incumbent: Some(crate::test_support::incumbent(
                 heur::PrimalCandidate {
                     values: vec![number::Rational::from(1_i64), number::Rational::from(1_i64)],
                     objective: number::Rational::from(12_i64),
@@ -1123,7 +1113,7 @@ mod tests {
         );
 
         // Improved incumbent (obj = 9, gap = 7 < 8) fixes x1 <= 0 globally.
-        coord.incumbent = Some(search::IncumbentRecord::for_test(
+        coord.primal_dual.incumbent = Some(crate::test_support::incumbent(
             heur::PrimalCandidate {
                 values: vec![number::Rational::from(1_i64), number::Rational::from(0_i64)],
                 objective: number::Rational::from(9_i64),
@@ -1137,7 +1127,8 @@ mod tests {
         assert_eq!(added, 1);
         assert!(
             coord
-                .global_fixings
+                .fixings
+                .table
                 .active_slice(ctx.objective.active_level, None)
                 .iter()
                 .any(|f| {
@@ -1202,7 +1193,7 @@ mod tests {
             .expect("ctx"),
             other => panic!("expected Reduced presolve outcome, got {other:?}"),
         };
-        let inc = search::IncumbentRecord::for_test(
+        let inc = crate::test_support::incumbent(
             heur::PrimalCandidate {
                 values: vec![number::Rational::from(1_i64), number::Rational::from(1_i64)],
                 objective: number::Rational::from(105_i64),
@@ -1332,10 +1323,10 @@ mod tests {
         .expect("commit1");
         assert_eq!(heur_scheduler.account(heur::RuleFamily::Rens).calls, 1);
         assert_eq!(
-            coord.last_rens_frac_snapshot_rev,
-            coord.last_frac_snapshot_rev
+            coord.snapshots.last_rens_frac_snapshot_rev,
+            coord.snapshots.last_frac_snapshot_rev
         );
-        assert!(!coord.pseudocost_table.in_cooldown());
+        assert!(!coord.tables.pseudocosts.table.in_cooldown());
 
         // Epoch 2: 3 ZeroGain + 1 ImprovedBoundOrCutoff reaches trigger=2 -> enters cooldown (4 nodes).
         let r2 = vec![
@@ -1364,7 +1355,7 @@ mod tests {
             },
         )
         .expect("commit2");
-        assert!(coord.pseudocost_table.in_cooldown());
+        assert!(coord.tables.pseudocosts.table.in_cooldown());
 
         // Epoch 3: 4 workers each step 1 node during cooldown -> cooldown steps by max (1), not sum (4).
         let r3 = vec![
@@ -1389,7 +1380,7 @@ mod tests {
         )
         .expect("commit3");
         assert!(
-            coord.pseudocost_table.in_cooldown(),
+            coord.tables.pseudocosts.table.in_cooldown(),
             "cooldown of 4 must remain active after 1 parallel epoch (max=1, not sum=4)"
         );
 
@@ -1426,7 +1417,7 @@ mod tests {
         )
         .expect("commit4");
         assert!(
-            !coord.pseudocost_table.in_cooldown(),
+            !coord.tables.pseudocosts.table.in_cooldown(),
             "improved >= zero_gain must clear SB cooldown"
         );
     }
@@ -1458,11 +1449,11 @@ mod tests {
             });
             // One barrier settled the rest of the root's weight.
             let open = coord.open_frontier();
-            coord.tree_estimate.begin_barrier(0, 0, Some(5.0));
+            coord.tree.tree_estimate.begin_barrier(0, 0, Some(5.0));
             let mut settled = estimate::TreeDelta::default();
             settled.record_pruned(estimate::node_weight(0) - open.weight, 1);
-            coord.tree_estimate.merge_barrier_delta(settled);
-            let before = coord.tree_estimate.end_barrier(10, &open);
+            coord.tree.tree_estimate.merge_barrier_delta(settled);
+            let before = coord.tree.tree_estimate.end_barrier(10, &open);
             assert!(before.ppm() < 1_000_000, "n={n}");
 
             let proven = coord.close_tree_by_proof(20);
@@ -1503,7 +1494,7 @@ mod tests {
                 frontier: store::FrontierQueue::new(mip.branch.node_selection),
                 cut_pool: pool::CutPool::with_capacity(4),
                 fixings: reduced_costs::GlobalFixingTable::new(),
-                incumbent: Some(search::IncumbentRecord::for_test(
+                incumbent: Some(crate::test_support::incumbent(
                     heur::PrimalCandidate {
                         values: vec![number::Rational::from(1_i64)],
                         objective: number::Rational::from(10_i64),
@@ -1526,7 +1517,7 @@ mod tests {
                 // Half have lower bound >= incumbent (dominated), half < incumbent (open).
                 let lb = if i % 2 == 0 { 12_i64 } else { 4_i64 };
                 node.bound.lower = Some(number::Rational::from(lb));
-                coord.paused_tasks.push(epoch::PausedNodeRecord {
+                coord.tree.paused_tasks.push(epoch::PausedNodeRecord {
                     task: store::PausedTask::new(
                         clock::WorkerId::new(0),
                         node.id,
@@ -1577,7 +1568,7 @@ mod tests {
             .expect("commit");
 
             assert!(
-                coord.paused_tasks.iter().all(|p| {
+                coord.tree.paused_tasks.iter().all(|p| {
                     p.node
                         .bound
                         .lower
@@ -1586,7 +1577,7 @@ mod tests {
                 }),
                 "paused_count={paused_count}"
             );
-            assert_eq!(coord.paused_tasks.len(), paused_count / 2);
+            assert_eq!(coord.tree.paused_tasks.len(), paused_count / 2);
         }
     }
 }

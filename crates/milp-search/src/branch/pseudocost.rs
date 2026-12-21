@@ -649,23 +649,6 @@ pub(crate) fn merge_capped_ppm_side(
     *mean = u64::try_from(*sum / u128::from((*obs).max(1))).unwrap_or(u64::MAX);
 }
 
-impl branch::PseudocostTable {
-    /// Returns the global directional fallback average in float units, floored at
-    /// `GLOBAL_FALLBACK_FLOOR` (or `1.0` prior to any global observations).
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn global_fallback_mean(&self, dir: branch::BranchDirection) -> f64 {
-        let observed = match dir {
-            branch::BranchDirection::Down => self.global_down_mean_ppm(),
-            branch::BranchDirection::Up => self.global_up_mean_ppm(),
-        };
-        observed.map_or_else(
-            || 1.0_f64.max(GLOBAL_FALLBACK_FLOOR),
-            |p| ((p as f64) / PPM_SCALE).max(GLOBAL_FALLBACK_FLOOR),
-        )
-    }
-}
-
 /// Converts a parent-to-child objective gain `(child_obj - parent_obj).max(0)` and LP fractional
 /// displacement into full-precision `f64` per-unit pseudocost gain, guarding against non-finite or
 /// overflowed big-M values.
@@ -1035,6 +1018,17 @@ mod tests {
     use milp_model::policy;
 
     use crate::branch::{self, pseudocost};
+
+    fn global_fallback_mean(table: &branch::PseudocostTable, dir: branch::BranchDirection) -> f64 {
+        let observed = match dir {
+            branch::BranchDirection::Down => table.global_down_mean_ppm(),
+            branch::BranchDirection::Up => table.global_up_mean_ppm(),
+        };
+        observed.map_or_else(
+            || 1.0_f64.max(super::GLOBAL_FALLBACK_FLOOR),
+            |p| ((p as f64) / super::PPM_SCALE).max(super::GLOBAL_FALLBACK_FLOOR),
+        )
+    }
 
     #[test]
     fn inference_direction_explores_then_follows_history_across_ladder() {
@@ -1414,7 +1408,7 @@ mod tests {
         );
         assert!(est > 0.0);
         assert!(
-            table.global_fallback_mean(branch::BranchDirection::Down)
+            global_fallback_mean(&table, branch::BranchDirection::Down)
                 >= pseudocost::GLOBAL_FALLBACK_FLOOR
         );
 

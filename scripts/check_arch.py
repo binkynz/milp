@@ -731,7 +731,9 @@ def scan_codebase() -> tuple[dict[str, int], dict[str, int], int, dict[str, int]
             for sname, nfields in find_large_structs(prod_clean):
                 large_structs[f"{rel_str}::{sname}"] = nfields
 
-            cfg_test_hooks += count_cfg_test_prod_hooks(prod_clean)
+            # Dev-only crate: `contract_suite!` macro legitimately emits `#[cfg(test)] mod ...`.
+            if crate_dir.name != "milp-testkit":
+                cfg_test_hooks += count_cfg_test_prod_hooks(prod_clean)
 
     untested: dict[str, int] = {}
     for key, loc in sorted(subsystem_loc.items()):

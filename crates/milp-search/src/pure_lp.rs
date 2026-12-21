@@ -84,27 +84,6 @@ pub(crate) use self::eligibility::is_pure_lp_eligible;
 
 mod eligibility;
 
-/// Like [`solve_pure_lp_with_held_levels`], enforcing holds on all earlier levels (unit tests).
-#[cfg(test)]
-pub(crate) fn solve_pure_lp(
-    problem: &Arc<problem::Problem>,
-    active_level: problem::objective::LevelId,
-    mip_policy: &policy::MipPolicy,
-    warm_basis: Option<&basis::BasisState>,
-    cancel: Option<&clock::CancelToken>,
-    global_clock: &mut clock::GlobalClock,
-    global_metrics: &mut metrics::Metrics,
-) -> Result<PureLpResult, search::SearchError> {
-    solve_pure_lp_with_held_levels(
-        problem,
-        active_level,
-        proof::HeldLevels::AllEarlier,
-        mip_policy,
-        warm_basis,
-        (cancel, global_clock, global_metrics),
-    )
-}
-
 /// Solves a pure continuous single-level problem cleanly through simplex, restricting
 /// earlier-level recession checks to `held_levels`.
 pub(crate) fn solve_pure_lp_with_held_levels(
@@ -1478,6 +1457,25 @@ mod tests {
 
     use crate as search;
 
+    fn solve_pure_lp(
+        problem: &Arc<problem::Problem>,
+        active_level: problem::objective::LevelId,
+        mip_policy: &policy::MipPolicy,
+        warm_basis: Option<&milp_model::lp_bridge::basis::BasisState>,
+        cancel: Option<&clock::CancelToken>,
+        global_clock: &mut clock::GlobalClock,
+        global_metrics: &mut metrics::Metrics,
+    ) -> Result<super::PureLpResult, search::SearchError> {
+        super::solve_pure_lp_with_held_levels(
+            problem,
+            active_level,
+            milp_core::proof::HeldLevels::AllEarlier,
+            mip_policy,
+            warm_basis,
+            (cancel, global_clock, global_metrics),
+        )
+    }
+
     /// `min x + y` over free `x, y` with `3x + y >= 5` and `x + 2y >= 4`, whose optimum `13/5` at
     /// `(6/5, 7/5)` is non-dyadic, so no dyadic safe bound can reach it.
     fn free_column_lp() -> Arc<problem::Problem> {
@@ -1520,7 +1518,7 @@ mod tests {
         let level = prob.objectives().levels().next().unwrap().0;
         let mut global_clock = clock::GlobalClock::new(mip_policy.execution.family_weights());
         let mut global_metrics = metrics::Metrics::new();
-        let res = super::solve_pure_lp(
+        let res = solve_pure_lp(
             &prob,
             level,
             &mip_policy,

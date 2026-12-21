@@ -13,7 +13,7 @@ pub(crate) fn should_polish_dual_bound(
     incumbent: Option<&number::Rational>,
     node_lb: Option<&number::Rational>,
 ) -> bool {
-    if cert_policy::CertificationPolicy::from_mode(certified).is_vipr() {
+    if cert_policy::CertificationPolicy::from_mode(certified).emit_vipr_certificate {
         return false;
     }
     let (Some(inc), Some(lb)) = (incumbent, node_lb) else {

@@ -11,7 +11,9 @@ use milp_core::domain;
 use milp_core::problem::{self, column, constraint, objective};
 use milp_core::space::{node as space_node, validity};
 use milp_exact::integer;
-use milp_model::kernel::{cert_policy, conflict, metrics, model, structure, trail as kernel_trail};
+use milp_model::kernel::{
+    cert_policy::CertificationPolicy, conflict, metrics, model, structure, trail as kernel_trail,
+};
 use milp_model::lp_bridge::session;
 use milp_model::policy;
 
@@ -270,9 +272,8 @@ impl ConflictAnalyzer {
             }
         }
 
-        let is_certified = cert_policy::CertificationPolicy::from_mode(ctx.certified).is_vipr();
-        let mut clause_id = None;
-        let mut delta_clause = None;
+        let is_certified = CertificationPolicy::from_mode(ctx.certified).emit_vipr_certificate;
+        let (mut clause_id, mut delta_clause) = (None, None);
         if validity_ok && !is_certified && ctx.clauses_enabled.is_on() {
             clause_id = store.insert_with_lbd(
                 &norm_lits,
@@ -314,17 +315,14 @@ impl ConflictAnalyzer {
         pending_delta_clauses: &mut Vec<LearnedClauseRecord>,
         clock: &mut clock::DetClock,
     ) -> LearnSummary {
-        if cert_policy::CertificationPolicy::from_mode(ctx.certified).is_vipr()
+        if CertificationPolicy::from_mode(ctx.certified).emit_vipr_certificate
             || !ctx.clauses_enabled.is_on()
             || ctx.max_clause_len == 0
         {
             return LearnSummary::default();
         }
-        let mut lits = Vec::new();
-        let mut any_taint = false;
+        let (mut lits, mut any_taint, mut visited, mut aborted) = (Vec::new(), false, 0_u64, false);
         let mut clause_validity = ctx.base_validity;
-        let mut visited = 0_u64;
-        let mut aborted = false;
 
         for entry in branch_trail.kernel().entries() {
             visited = visited.saturating_add(1);

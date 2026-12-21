@@ -363,8 +363,8 @@ impl submip::SubSolveRunner for SearchSubSolveRunner {
         // `cumulative_sub_ticks` is already weighted; charge directly to avoid double-weighting.
         frame
             .clock_mut()
-            .charge_sub_ticks(solved.cumulative_sub_ticks);
-        let lp_solves = solved.metrics.lp_solves();
+            .charge_sub_ticks(solved.telemetry.cumulative_sub_ticks);
+        let lp_solves = solved.telemetry.metrics.lp_solves();
         let root_sub_ticks = [
             metrics::Phase::Presolve,
             metrics::Phase::RootLp,
@@ -373,9 +373,12 @@ impl submip::SubSolveRunner for SearchSubSolveRunner {
         ]
         .into_iter()
         .fold(0_u64, |acc, phase| {
-            acc.saturating_add(solved.metrics.phase_sub_ticks(phase))
+            acc.saturating_add(solved.telemetry.metrics.phase_sub_ticks(phase))
         });
-        let after_root_sub_ticks = solved.cumulative_sub_ticks.saturating_sub(root_sub_ticks);
+        let after_root_sub_ticks = solved
+            .telemetry
+            .cumulative_sub_ticks
+            .saturating_sub(root_sub_ticks);
 
         let (candidate, to_first_leaf_sub_ticks, presolve_infeasible) =
             match (solved.incumbent, solved.outcome.status) {

@@ -1133,7 +1133,7 @@ pub fn propagate_remaining_fixpoints(
         }
     }
 
-    if !cert_policy::CertificationPolicy::from_policy(st.mip.cert).is_vipr()
+    if !cert_policy::CertificationPolicy::from_policy(st.mip.cert).emit_vipr_certificate
         && let Some(incumbent) = st.incumbent_bound
     {
         let prune_ties = st.ctx.objective.position == objective::Position::Last

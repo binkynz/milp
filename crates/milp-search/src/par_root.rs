@@ -71,17 +71,6 @@ pub(crate) enum ParRootOutcome {
     },
 }
 
-/// Runs sequential opening root LP (when configured or single-worker) followed by deterministic
-/// parallel root portfolio rounds (`CutLoop`, `AuxLp`, `DiveWorker`), adopting settled auxiliary
-/// LP outcomes (`aux_settle_adopt_settled`) and merging strictly in canonical `WorkerId` order.
-#[cfg(test)]
-pub(crate) fn run_par_root(
-    req_in: ParRootRequest<'_>,
-    targets: ParRootTargets<'_>,
-) -> Result<ParRootOutcome, search::SearchError> {
-    run_par_root_with_pre_lp_seed(req_in, targets, None)
-}
-
 /// Runs the opening LP and parallel root portfolio carrying an optional pre-LP integer seed.
 pub(crate) fn run_par_root_with_pre_lp_seed(
     req_in: ParRootRequest<'_>,
@@ -1852,6 +1841,13 @@ mod tests {
     use crate::branch::{reduced_costs, state};
     use crate::{self as search, root_cuts};
 
+    fn run_par_root(
+        req_in: super::ParRootRequest<'_>,
+        targets: super::ParRootTargets<'_>,
+    ) -> Result<super::ParRootOutcome, search::SearchError> {
+        super::run_par_root_with_pre_lp_seed(req_in, targets, None)
+    }
+
     #[test]
     fn par_root_transfers_worker0_live_lp_when_cut_loop_settles() {
         let mut mb = builder::Builder::new();
@@ -1890,7 +1886,7 @@ mod tests {
         let mut heur_delta = scheduler::SchedulerDelta::new();
         let execution = exec::Execution::Dedicated(exec::WorkerCount::new(2).expect("2"));
 
-        let out = super::run_par_root(
+        let out = run_par_root(
             super::ParRootRequest {
                 ctx: &ctx,
                 mip_policy: &mip_policy,
@@ -1967,7 +1963,7 @@ mod tests {
         let mut heur_delta = scheduler::SchedulerDelta::new();
         let execution = exec::Execution::Dedicated(exec::WorkerCount::new(4).expect("4"));
 
-        let out = super::run_par_root(
+        let out = run_par_root(
             super::ParRootRequest {
                 ctx: &ctx,
                 mip_policy: &mip_policy,
@@ -2086,7 +2082,7 @@ mod tests {
         let mut rec = Recorder::default();
         let execution = exec::Execution::Dedicated(exec::WorkerCount::new(2).expect("2"));
 
-        let out = super::run_par_root(
+        let out = run_par_root(
             super::ParRootRequest {
                 ctx: &ctx,
                 mip_policy: &mip_policy,
@@ -2166,7 +2162,7 @@ mod tests {
         let mut heur_delta = scheduler::SchedulerDelta::new();
         let execution = exec::Execution::Dedicated(exec::WorkerCount::new(1).expect("1"));
 
-        let out = super::run_par_root(
+        let out = run_par_root(
             super::ParRootRequest {
                 ctx: &ctx,
                 mip_policy: &mip_policy,
@@ -2355,7 +2351,7 @@ mod tests {
                 let execution =
                     exec::Execution::Dedicated(exec::WorkerCount::new(workers).expect("w"));
 
-                let out = super::run_par_root(
+                let out = run_par_root(
                     super::ParRootRequest {
                         ctx: &ctx,
                         mip_policy: &mip_policy,
@@ -2524,7 +2520,7 @@ mod tests {
                 let mut heur_delta = scheduler::SchedulerDelta::new();
                 let execution = exec::Execution::Dedicated(exec::WorkerCount::new(1).expect("1"));
 
-                let out = super::run_par_root(
+                let out = run_par_root(
                     super::ParRootRequest {
                         ctx: &ctx,
                         mip_policy: &mip_policy,
@@ -2734,7 +2730,7 @@ mod tests {
             let execution = exec::Execution::Dedicated(exec::WorkerCount::new(4).expect("4"));
             let mut rec = StopTestObserver::default();
 
-            let out = super::run_par_root(
+            let out = run_par_root(
                 super::ParRootRequest {
                     ctx: &ctx,
                     mip_policy: &mip_policy,
@@ -3228,7 +3224,7 @@ mod tests {
             let mut heur_delta = scheduler::SchedulerDelta::new();
             let execution = exec::Execution::Dedicated(exec::WorkerCount::new(2).expect("2"));
 
-            let out = super::run_par_root(
+            let out = run_par_root(
                 super::ParRootRequest {
                     ctx: &ctx,
                     mip_policy: &mip_policy,

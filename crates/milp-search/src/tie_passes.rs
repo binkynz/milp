@@ -128,19 +128,19 @@ pub(crate) fn resolve_optimal_face_ties(
             // The coordinate objective is a synthetic tie key, not a user objective level.
             &mut search::NullObserver,
         )?;
-        *req.cumulative_sub_ticks = res.cumulative_sub_ticks;
-        *req.cumulative_stats = res.cumulative_stats;
+        *req.cumulative_sub_ticks = res.telemetry.cumulative_sub_ticks;
+        *req.cumulative_stats = res.telemetry.cumulative_stats;
         let delta = metrics::MetricsDelta {
-            phase_sub_ticks: *res.metrics.all_phase_sub_ticks(),
-            heur_lp_sub_ticks: res.metrics.heur_lp_sub_ticks(),
-            node_lp_sub_ticks: res.metrics.node_lp_sub_ticks(),
-            nodes_processed: res.metrics.nodes_processed(),
-            lp_solves: res.metrics.lp_solves(),
-            simplex_pivots: res.metrics.simplex_pivots(),
-            cuts_applied: res.metrics.cuts_applied(),
-            clauses_learned: res.metrics.clauses_learned(),
-            tightenings: res.metrics.tightenings(),
-            restarts: res.metrics.restarts(),
+            phase_sub_ticks: *res.telemetry.metrics.all_phase_sub_ticks(),
+            heur_lp_sub_ticks: res.telemetry.metrics.heur_lp_sub_ticks(),
+            node_lp_sub_ticks: res.telemetry.metrics.node_lp_sub_ticks(),
+            nodes_processed: res.telemetry.metrics.nodes_processed(),
+            lp_solves: res.telemetry.metrics.lp_solves(),
+            simplex_pivots: res.telemetry.metrics.simplex_pivots(),
+            cuts_applied: res.telemetry.metrics.cuts_applied(),
+            clauses_learned: res.telemetry.metrics.clauses_learned(),
+            tightenings: res.telemetry.metrics.tightenings(),
+            restarts: res.telemetry.metrics.restarts(),
         };
         req.metrics_acc.merge_delta(&delta);
         req.heur_acc.merge_delta(&res.heur_delta);
@@ -455,8 +455,6 @@ mod tests {
     use milp_model::kernel::metrics;
     use milp_model::policy;
 
-    use crate as search;
-
     #[test]
     fn full_tie_coordinate_finds_global_tie_winner_without_lex_splitting() {
         // Minimize 0 subject to x0 + x1 <= 1, x0 + x2 <= 1 (all binary).
@@ -510,7 +508,7 @@ mod tests {
         mip.search.lex_hold.optimal_face_tie_resolution = policy::Switch::On;
         mip.search.lex_hold.superincreasing_chunk_shift = policy::ShiftCap::const_clamped(2);
         let execution = exec::Execution::Dedicated(exec::WorkerCount::new(1).expect("w1"));
-        let start = search::IncumbentRecord::for_test(
+        let start = crate::test_support::incumbent(
             heur::PrimalCandidate {
                 values: vec![
                     number::Rational::from(1_i64),
@@ -577,7 +575,7 @@ mod tests {
 
         assert!(super::build_single_tie_problem(&prob, &[(x0, i64::MIN)]).is_err());
 
-        let frac_inc = search::IncumbentRecord::for_test(
+        let frac_inc = crate::test_support::incumbent(
             heur::PrimalCandidate {
                 values: vec![number::Rational::new(1, 2).expect("1/2")],
                 objective: number::Rational::new(1, 2).expect("1/2"),
@@ -625,7 +623,7 @@ mod tests {
         assert_eq!(obj0.sigma(), &number::Rational::one());
         assert_eq!(obj0.constant(), &number::Rational::zero());
 
-        let inc = search::IncumbentRecord::for_test(
+        let inc = crate::test_support::incumbent(
             heur::PrimalCandidate {
                 values: vec![number::Rational::from(1_i64)],
                 objective: number::Rational::from(1_i64),

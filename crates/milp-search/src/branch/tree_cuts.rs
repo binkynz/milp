@@ -146,26 +146,6 @@ impl TreeCutController {
         decision
     }
 
-    #[cfg(test)]
-    pub(super) fn can_separate_node(
-        &mut self,
-        cuts_policy: policy::CutsPolicy,
-        depth: u32,
-        state: &mut scheduler::CutSchedulerState,
-    ) -> Option<u32> {
-        let decision = self.evaluate_node(
-            cuts_policy,
-            depth,
-            None,
-            None,
-            tree_policy::IncumbentDominationMode::EqualPermitted,
-            state,
-        );
-        decision
-            .is_eligible()
-            .then_some(decision.active_family_bits)
-    }
-
     pub(super) fn build_node_controller(
         &self,
         cuts_policy: policy::CutsPolicy,

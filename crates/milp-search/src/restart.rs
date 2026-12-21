@@ -18,6 +18,7 @@ use crate::branch::{pseudocost, reduced_costs, state, store, trail};
 use crate::{barrier, commit, coordinator, root};
 
 mod finalize;
+use self::finalize::{fixing_restart_decision, restart_allowed};
 pub(crate) use finalize::{
     TableRetention, TreeExit, TreeFinalizeInput, TreeRootState, finalize_early_result,
     finalize_tree_search,
@@ -291,7 +292,7 @@ pub(crate) fn evaluate_restart(
 
     let lp_work_since = global_metrics
         .phase_sub_ticks(metrics::Phase::NodeLp)
-        .saturating_sub(coord.node_lp_at_restart);
+        .saturating_sub(coord.restart.node_lp_at_restart);
 
     let prob = &ctx.problems.problem;
     let sqrt_scale = u64::from(mip_policy.search.epoch.restart_sqrt_scale_per_mille.get());
@@ -337,7 +338,7 @@ fn clairvoyant_stall_restart_decision(
 ) -> RestartDecision {
     let lp_work_since = global_metrics
         .phase_sub_ticks(metrics::Phase::NodeLp)
-        .saturating_sub(coord.node_lp_at_restart);
+        .saturating_sub(coord.restart.node_lp_at_restart);
     let escalated_work_sub = base_min_work_sub.saturating_mul(2_u64 << restarts_done.min(4));
     if lp_work_since < escalated_work_sub || monitor.stalled_work_sub < escalated_work_sub {
         return RestartDecision::None;
@@ -379,14 +380,14 @@ fn clairvoyant_stall_restart_decision(
     let observed_stall = monitor.peak_velocity_ema > 1e-12
         && combined_vel <= stall_ratio * monitor.peak_velocity_ema;
     let stalled_without_progress = monitor.peak_velocity_ema <= 1e-12
-        && (has_mappable || coord.conflict_store.unit_count() > 0);
+        && (has_mappable || coord.tables.clauses.table.unit_count() > 0);
     if !(observed_stall || stalled_without_progress) {
         return RestartDecision::None;
     }
 
     if has_mappable {
         RestartDecision::RestartRoot
-    } else if (coord.incumbent.is_none() || monitor.peak_velocity_ema > 1e-12)
+    } else if (coord.primal_dual.incumbent.is_none() || monitor.peak_velocity_ema > 1e-12)
         && has_learned_restart_state(coord)
     {
         RestartDecision::CleanFrontier
@@ -396,13 +397,14 @@ fn clairvoyant_stall_restart_decision(
 }
 
 fn has_learned_restart_state(coord: &commit::CoordinatorState) -> bool {
-    if coord.incumbent.is_none() {
-        coord.conflict_store.unit_count() > 0 || coord.conflict_store.live_multi_count() >= 16
+    if coord.primal_dual.incumbent.is_none() {
+        coord.tables.clauses.table.unit_count() > 0
+            || coord.tables.clauses.table.live_multi_count() >= 16
     } else {
-        coord.conflict_store.unit_count() > 0
-            || coord.conflict_store.live_multi_count() >= 8
-            || !coord.cut_pool.is_empty()
-            || coord.pseudocost_rev >= 64
+        coord.tables.clauses.table.unit_count() > 0
+            || coord.tables.clauses.table.live_multi_count() >= 8
+            || !coord.tables.cuts.table.is_empty()
+            || coord.tables.pseudocosts.rev >= 64
     }
 }
 
@@ -423,64 +425,6 @@ pub(crate) fn should_restart_at_tree_entry(
         .len();
     fixing_restart_decision(coord, ctx, mip_policy, None, total_valid_fixings)
         == RestartDecision::RestartRoot
-}
-
-fn restart_allowed(
-    coord: &commit::CoordinatorState,
-    mip_policy: &policy::MipPolicy,
-    restarts_done: u32,
-) -> bool {
-    mip_policy.execution.restart_rule != policy::RestartRule::Off
-        && !cert_policy::CertificationPolicy::from_policy(mip_policy.cert).is_vipr()
-        && !coord.frontier.is_empty()
-        && restarts_done < mip_policy.search.epoch.restarts_max.get()
-}
-
-/// Classifies the global fixings committed since the last restart.
-fn fixing_restart_decision(
-    coord: &commit::CoordinatorState,
-    ctx: &state::LevelContext,
-    mip_policy: &policy::MipPolicy,
-    initial_dual: Option<&number::Rational>,
-    total_valid_fixings: usize,
-) -> RestartDecision {
-    let prob = &ctx.problems.problem;
-    let valid_fixings = total_valid_fixings.saturating_sub(coord.fixings_at_restart);
-    let total_cols = prob.columns().len().max(1);
-    let fixing_ratio_pm =
-        u32::try_from(valid_fixings.saturating_mul(1_000) / total_cols).unwrap_or(1_000);
-
-    let par_pol = &mip_policy.search.par_root;
-    let high_fixings = fixing_ratio_pm >= par_pol.restart_fixing_ratio_per_mille.get()
-        || (fixing_ratio_pm >= par_pol.restart_fixing_minor_per_mille.get()
-            && valid_fixings >= par_pol.restart_fixing_minor_offset.get() as usize);
-    let progress_pm = mip_policy.search.epoch.restart_progress_per_mille.get();
-    let dual_progress_met = match (initial_dual, &coord.best_dual_bound, &coord.incumbent) {
-        (Some(d0), Some(d_cur), Some(inc)) if *d_cur > *d0 && inc.point.objective > *d0 => {
-            let closed = d_cur - d0;
-            let span = &inc.point.objective - d0;
-            closed * number::Rational::from(1_000_i64)
-                >= span * number::Rational::from(i64::from(progress_pm))
-        }
-        (Some(d0), Some(d_cur), None) if *d_cur > *d0 && *d0 != number::Rational::zero() => {
-            let denom = d0.abs().max(number::Rational::one());
-            let closed = d_cur - d0;
-            closed * number::Rational::from(1_000_i64)
-                >= denom * number::Rational::from(i64::from(progress_pm))
-        }
-        _ => false,
-    };
-
-    if high_fixings && valid_fixings > 0 && (dual_progress_met || fixing_ratio_pm >= progress_pm) {
-        RestartDecision::RestartRoot
-    } else if valid_fixings > 0
-        && (high_fixings
-            || eq_row_ratio_pm(prob) >= mip_policy.search.epoch.restart_eq_ratio_per_mille.get())
-    {
-        RestartDecision::CleanFrontier
-    } else {
-        RestartDecision::None
-    }
 }
 
 /// Runs presolve bounded by remaining global/level work limits and merges work into `global_clock`.
@@ -547,9 +491,10 @@ fn execute_restart(
     global_metrics: &mut metrics::Metrics,
 ) -> Result<ExecuteRestartOutcome, search::SearchError> {
     let cur_fixings = coord
-        .global_fixings
+        .fixings
+        .table
         .active_slice(ctx.objective.active_level, None);
-    let mut all_orig_fixings = coord.orig_fixings.clone();
+    let mut all_orig_fixings = coord.fixings.orig_fixings.clone();
     let mut mapped_any = false;
     for fix in &cur_fixings {
         if let Some(orig_col) = ctx.problems.postsolve.unmerged_original_column(fix.column) {
@@ -656,17 +601,18 @@ fn record_restart_bookkeeping(
     coord: &mut commit::CoordinatorState,
     global_metrics: &mut metrics::Metrics,
 ) {
-    coord.generation = coord.generation.saturating_add(1);
-    coord.nodes_processed_at_restart = global_metrics.nodes_processed();
-    coord.node_lp_at_restart = global_metrics.phase_sub_ticks(metrics::Phase::NodeLp);
+    coord.restart.generation = coord.restart.generation.saturating_add(1);
+    coord.restart.nodes_processed_at_restart = global_metrics.nodes_processed();
+    coord.restart.node_lp_at_restart = global_metrics.phase_sub_ticks(metrics::Phase::NodeLp);
     let restart_delta = metrics::MetricsDelta {
         restarts: 1,
         ..metrics::MetricsDelta::new()
     };
     global_metrics.merge_delta(&restart_delta);
-    coord
-        .node_allocator
-        .reset_epoch(u32::try_from(coord.generation).unwrap_or(u32::MAX), 1);
+    coord.tree.node_allocator.reset_epoch(
+        u32::try_from(coord.restart.generation).unwrap_or(u32::MAX),
+        1,
+    );
 }
 
 enum TightenOutcome {
@@ -886,7 +832,7 @@ pub(crate) fn apply_root_restart(
         ExecuteRestartOutcome::Infeasible => return Ok(close_under_cutoff(coord, mip_policy)),
         ExecuteRestartOutcome::Skipped => return Ok(RootRestartOutcome::Skipped),
         ExecuteRestartOutcome::Restarted { ctx, orig_fixings } => {
-            coord.orig_fixings = orig_fixings;
+            coord.fixings.orig_fixings = orig_fixings;
             ctx
         }
     };
@@ -899,10 +845,10 @@ pub(crate) fn apply_root_restart(
         pre_restart_symmetry,
     )?;
     let col_map = |old_col| restarted_column(ctx_arc, &new_ctx, old_col);
-    coord.pseudocost_table = Arc::new(coord.pseudocost_table.remapped(col_map));
-    coord.pseudocost_rev = coord.pseudocost_rev.saturating_add(1);
-    coord.pseudocosts = match coordinator::remap_pending_pseudocosts(
-        std::mem::take(&mut coord.pseudocosts),
+    coord.tables.pseudocosts.table = Arc::new(coord.tables.pseudocosts.table.remapped(col_map));
+    coord.tables.pseudocosts.rev = coord.tables.pseudocosts.rev.saturating_add(1);
+    coord.tables.pending_pseudocosts = match coordinator::remap_pending_pseudocosts(
+        std::mem::take(&mut coord.tables.pending_pseudocosts),
         col_map,
     ) {
         Some(mapped) => mapped,
@@ -910,19 +856,19 @@ pub(crate) fn apply_root_restart(
     };
     *ctx_arc = new_ctx;
 
-    coord.global_fixings = reduced_costs::GlobalFixingTable::new();
-    coord.pool_rev = coord.pool_rev.saturating_add(1);
-    coord.conflict_store = Arc::new(milp_model::kernel::conflict::ConflictStore::from_policy(
-        &mip_policy.kernel,
-    ));
-    coord.clauses_rev = coord.clauses_rev.saturating_add(1);
-    coord.paused_tasks.clear();
-    coord.last_primals = None;
-    coord.last_frac_snapshot = None;
-    coord.last_frac_snapshot_rev = 0;
-    coord.last_rens_frac_snapshot_rev = 0;
-    coord.fixings_at_restart = 0;
-    coord.cut_pool = Arc::new(pool::CutPool::with_capacity(
+    coord.fixings.table = reduced_costs::GlobalFixingTable::new();
+    coord.tables.cuts.rev = coord.tables.cuts.rev.saturating_add(1);
+    coord.tables.clauses.table = Arc::new(
+        milp_model::kernel::conflict::ConflictStore::from_policy(&mip_policy.kernel),
+    );
+    coord.tables.clauses.rev = coord.tables.clauses.rev.saturating_add(1);
+    coord.tree.paused_tasks.clear();
+    coord.snapshots.last_primals = None;
+    coord.snapshots.last_frac_snapshot = None;
+    coord.snapshots.last_frac_snapshot_rev = 0;
+    coord.snapshots.last_rens_frac_snapshot_rev = 0;
+    coord.restart.fixings_at_restart = 0;
+    coord.tables.cuts.table = Arc::new(pool::CutPool::with_capacity(
         usize::try_from(mip_policy.cuts.pool_capacity.get()).unwrap_or(4_096),
     ));
 
@@ -980,22 +926,22 @@ pub(crate) fn run_restarted_root(
             pre_restart_symmetry,
         )?;
     }
-    let epoch_gen = u32::try_from(coord.generation).unwrap_or(u32::MAX);
+    let epoch_gen = u32::try_from(coord.restart.generation).unwrap_or(u32::MAX);
     let mut cut_pool = std::mem::replace(
-        &mut coord.cut_pool,
+        &mut coord.tables.cuts.table,
         Arc::new(pool::CutPool::with_capacity(0)),
     );
     let mut root_metrics = metrics::Metrics::new();
     let clock_before = hooks.global_clock.cumulative_sub_ticks();
     let execution = barrier_runner.execution().clone();
-    let held_limits = coord.held_limits.clone();
-    let held_level_ids = coord.held_level_ids.clone();
+    let held_limits = coord.primal_dual.held_limits.clone();
+    let held_level_ids = coord.primal_dual.held_level_ids.clone();
     let root_out = root::run_root_stage(
         root::RootStageRequest {
             ctx: ctx_arc,
             mip_policy,
             execution: &execution,
-            carried_incumbent: coord.incumbent.clone(),
+            carried_incumbent: coord.primal_dual.incumbent.clone(),
             exact_held: &held_limits,
             held_levels: proof::HeldLevels::Only(&held_level_ids),
             warm_basis: None,
@@ -1008,7 +954,7 @@ pub(crate) fn run_restarted_root(
         },
         root::RootStageTargets {
             cut_pool: Arc::make_mut(&mut cut_pool),
-            fixings: &mut coord.global_fixings,
+            fixings: &mut coord.fixings.table,
             global_clock: hooks.global_clock,
             global_metrics: &mut root_metrics,
             heur_scheduler: hooks.heur_scheduler,
@@ -1026,7 +972,7 @@ pub(crate) fn run_restarted_root(
         .saturating_sub(root_metrics.total_phase_sub_ticks());
     root_metrics.record_phase(metrics::Phase::RestartLexHandoff, unattributed);
     coordinator::merge_into_metrics(hooks.global_metrics, &root_metrics);
-    coord.cut_pool = cut_pool;
+    coord.tables.cuts.table = cut_pool;
 
     let (incumbents, root_dual, next) = match root_out {
         root::RootStageOutcome::Infeasible => {
@@ -1049,7 +995,7 @@ pub(crate) fn run_restarted_root(
             dual_bound,
             root_reduced_costs,
         } => {
-            coord.frontier = store::FrontierQueue::new(mip_policy.branch.node_selection);
+            coord.tree.frontier = store::FrontierQueue::new(mip_policy.branch.node_selection);
             barrier_runner.rebuild_slots(ctx_arc, mip_policy, epoch_gen)?;
             barrier_runner.sync_symmetry(ctx_arc.symmetry.as_ref());
             (
@@ -1063,17 +1009,18 @@ pub(crate) fn run_restarted_root(
             )
         }
         root::RootStageOutcome::Unbounded { ray, incumbent } => {
-            coord.frontier = store::FrontierQueue::new(mip_policy.branch.node_selection);
-            coord.paused_tasks.clear();
-            coord.candidate_ray = ray.or_else(|| coord.candidate_ray.take());
-            coord.best_dual_bound = None;
+            coord.tree.frontier = store::FrontierQueue::new(mip_policy.branch.node_selection);
+            coord.tree.paused_tasks.clear();
+            coord.primal_dual.candidate_ray =
+                ray.or_else(|| coord.primal_dual.candidate_ray.take());
+            coord.primal_dual.best_dual_bound = None;
             barrier_runner.rebuild_slots(ctx_arc, mip_policy, epoch_gen)?;
             barrier_runner.sync_symmetry(ctx_arc.symmetry.as_ref());
             (
                 incumbent.into_iter().collect(),
                 None,
                 RootRestartOutcome::Unbounded {
-                    ray: coord.candidate_ray.clone(),
+                    ray: coord.primal_dual.candidate_ray.clone(),
                 },
             )
         }
@@ -1106,10 +1053,10 @@ pub(crate) fn run_restarted_root(
         }
         root::RootStageOutcome::ReadyForTree(ready) => {
             let ready = *ready;
-            coord.frontier = remap_restarted_frontier(
+            coord.tree.frontier = remap_restarted_frontier(
                 ready.frontier,
-                &mut coord.node_allocator,
-                coord.generation,
+                &mut coord.tree.node_allocator,
+                coord.restart.generation,
                 mip_policy.branch.node_selection,
             );
             barrier_runner.reseed_from_root(
@@ -1125,7 +1072,7 @@ pub(crate) fn run_restarted_root(
                 epoch_gen,
             )?;
             barrier_runner.sync_symmetry(ctx_arc.symmetry.as_ref());
-            coord.last_primals = ready.root_primals.map(Arc::new);
+            coord.snapshots.last_primals = ready.root_primals.map(Arc::new);
             let mut incumbents = ready.verified_incumbents;
             incumbents.extend(ready.incumbent);
             (
@@ -1141,38 +1088,49 @@ pub(crate) fn run_restarted_root(
     };
 
     if let Some(d) = root_dual
-        && coord.best_dual_bound.as_ref().is_none_or(|cur| d > *cur)
+        && coord
+            .primal_dual
+            .best_dual_bound
+            .as_ref()
+            .is_none_or(|cur| d > *cur)
     {
-        coord.best_dual_bound = Some(d);
+        coord.primal_dual.best_dual_bound = Some(d);
     }
-    let mut merged = coord.incumbent.take();
+    let mut merged = coord.primal_dual.incumbent.take();
     for inc in incumbents {
         merged = commit::merge_inc(merged, Some(inc));
     }
-    coord.incumbent = merged;
+    coord.primal_dual.incumbent = merged;
     coord
+        .tree
         .frontier
         .sync_selection_context(store::SelectionContext {
             incumbent_obj: coord
+                .primal_dual
                 .incumbent
                 .as_ref()
                 .map(|i| i.point.objective.to_f64_lossy()),
             best_dual_bound: coord
+                .primal_dual
                 .best_dual_bound
                 .as_ref()
                 .map(number::Rational::to_f64_lossy),
             nodes_processed: hooks.global_metrics.nodes_processed(),
             dual_stall_epochs: 0,
         });
-    coord.incumbent_kernel_pool.clear();
+    coord.primal_dual.incumbent_kernel_pool.clear();
     if let Some(crushed) = coord
+        .primal_dual
         .incumbent
         .as_ref()
         .and_then(|inc| commit::crush_incumbent_for_pool(ctx_arc, inc))
     {
-        let _ = commit::push_incumbent_kernel_pool(&mut coord.incumbent_kernel_pool, crushed);
+        let _ = commit::push_incumbent_kernel_pool(
+            &mut coord.primal_dual.incumbent_kernel_pool,
+            crushed,
+        );
     }
-    coord.incumbent_rev = coord.incumbent_rev.saturating_add(1);
+    coord.primal_dual.incumbent_rev = coord.primal_dual.incumbent_rev.saturating_add(1);
 
     Ok(next)
 }
@@ -1226,12 +1184,12 @@ fn close_under_cutoff(
     coord: &mut commit::CoordinatorState,
     mip_policy: &policy::MipPolicy,
 ) -> RootRestartOutcome {
-    let Some(inc) = coord.incumbent.as_ref() else {
+    let Some(inc) = coord.primal_dual.incumbent.as_ref() else {
         return RootRestartOutcome::Infeasible;
     };
-    coord.best_dual_bound = Some(inc.point.objective.clone());
-    coord.frontier = store::FrontierQueue::new(mip_policy.branch.node_selection);
-    coord.paused_tasks.clear();
+    coord.primal_dual.best_dual_bound = Some(inc.point.objective.clone());
+    coord.tree.frontier = store::FrontierQueue::new(mip_policy.branch.node_selection);
+    coord.tree.paused_tasks.clear();
     RootRestartOutcome::Closed
 }
 
@@ -1242,13 +1200,16 @@ fn reset_bare_root(
     mip_policy: &policy::MipPolicy,
 ) {
     let mut frontier = store::FrontierQueue::new(mip_policy.branch.node_selection);
-    let mut r_node = store::StoredNode::root(coord.node_allocator.next_id(), coord.generation);
-    r_node.bound.lower = match (bound, coord.best_dual_bound.clone()) {
+    let mut r_node = store::StoredNode::root(
+        coord.tree.node_allocator.next_id(),
+        coord.restart.generation,
+    );
+    r_node.bound.lower = match (bound, coord.primal_dual.best_dual_bound.clone()) {
         (Some(b), Some(cur)) => Some(if b > cur { b } else { cur }),
         (b, cur) => b.or(cur),
     };
     frontier.push(r_node);
-    coord.frontier = frontier;
+    coord.tree.frontier = frontier;
 }
 
 /// Maps a column of the pre-restart reduced space onto the restarted one when both keep it as
@@ -1312,30 +1273,35 @@ pub(crate) fn apply_clean_frontier_restart(
     }
 
     record_restart_bookkeeping(coord, global_metrics);
-    coord.fixings_at_restart = active_fixings.len();
+    coord.restart.fixings_at_restart = active_fixings.len();
 
     let mut restarted_frontier = store::FrontierQueue::new(mip_policy.branch.node_selection);
     restarted_frontier.sync_selection_context(store::SelectionContext {
         incumbent_obj: coord
+            .primal_dual
             .incumbent
             .as_ref()
             .map(|i| i.point.objective.to_f64_lossy()),
         best_dual_bound: coord
+            .primal_dual
             .best_dual_bound
             .as_ref()
             .map(number::Rational::to_f64_lossy),
         nodes_processed: global_metrics.nodes_processed(),
         dual_stall_epochs: 0,
     });
-    let mut r_node = store::StoredNode::root(coord.node_allocator.next_id(), coord.generation);
-    r_node.bound.lower = coord.best_dual_bound.clone();
+    let mut r_node = store::StoredNode::root(
+        coord.tree.node_allocator.next_id(),
+        coord.restart.generation,
+    );
+    r_node.bound.lower = coord.primal_dual.best_dual_bound.clone();
     r_node.payload.deltas = deltas;
     r_node.payload.basis = root_basis.cloned();
     restarted_frontier.push(r_node);
 
-    coord.frontier = restarted_frontier;
-    coord.paused_tasks.clear();
-    coord.last_frac_snapshot = None;
+    coord.tree.frontier = restarted_frontier;
+    coord.tree.paused_tasks.clear();
+    coord.snapshots.last_frac_snapshot = None;
 
     Some(true)
 }
@@ -1414,7 +1380,7 @@ mod tests {
             frontier,
             cut_pool: pool::CutPool::with_capacity(8),
             fixings,
-            incumbent: Some(search::IncumbentRecord::for_test(
+            incumbent: Some(crate::test_support::incumbent(
                 heur::PrimalCandidate {
                     values: vec![number::Rational::from(1_i64); n],
                     objective: number::Rational::from(total),
@@ -1428,7 +1394,7 @@ mod tests {
             held_limits: Vec::new(),
             root_primals: None,
         });
-        let table = Arc::make_mut(&mut coord.pseudocost_table);
+        let table = Arc::make_mut(&mut coord.tables.pseudocosts.table);
         for &c in &cols {
             table.record_observation(c, branch::BranchDirection::Up, 1_000, 1, mip.branch.scoring);
         }
@@ -1498,6 +1464,7 @@ mod tests {
             let old_ctx = Arc::clone(&fx.ctx);
             let old_inc = fx
                 .coord
+                .primal_dual
                 .incumbent
                 .as_ref()
                 .map(|i| i.point.objective.clone());
@@ -1505,18 +1472,22 @@ mod tests {
             let outcome = run_restart(&mut fx);
             assert!(matches!(outcome, super::RootRestartOutcome::Restarted(_)));
             assert!(!Arc::ptr_eq(&old_ctx, &fx.ctx));
-            assert_eq!(fx.coord.generation, 1);
+            assert_eq!(fx.coord.restart.generation, 1);
             let inc = fx
                 .coord
+                .primal_dual
                 .incumbent
                 .as_ref()
                 .map(|i| i.point.objective.clone());
             assert!(inc.is_some() && inc <= old_inc);
             // The re-solved root either closes the level or opens the restarted generation.
-            if fx.coord.frontier.is_empty() {
-                assert!(fx.coord.best_dual_bound.is_some() && fx.coord.best_dual_bound >= inc);
+            if fx.coord.tree.frontier.is_empty() {
+                assert!(
+                    fx.coord.primal_dual.best_dual_bound.is_some()
+                        && fx.coord.primal_dual.best_dual_bound >= inc
+                );
             }
-            while let Some(node) = fx.coord.frontier.pop_next() {
+            while let Some(node) = fx.coord.tree.frontier.pop_next() {
                 assert_eq!(node.tree.generation, 1);
             }
             for (i, &c) in fx.cols.iter().enumerate() {
@@ -1528,10 +1499,13 @@ mod tests {
                     let col = fx.ctx.problems.problem.columns().get(m).expect("col");
                     assert_eq!(col.upper(), problem::column::Side::Finite(0));
                 }
-                let carried = mapped.and_then(|m| fx.coord.pseudocost_table.entry(m));
+                let carried = mapped.and_then(|m| fx.coord.tables.pseudocosts.table.entry(m));
                 assert_eq!(carried.is_some(), mapped.is_some());
             }
-            assert_eq!(fx.coord.pseudocost_table.global_up_mean_ppm(), Some(1_000));
+            assert_eq!(
+                fx.coord.tables.pseudocosts.table.global_up_mean_ppm(),
+                Some(1_000)
+            );
         }
     }
 
@@ -1549,16 +1523,17 @@ mod tests {
             });
             let inc = fx
                 .coord
+                .primal_dual
                 .incumbent
                 .as_ref()
                 .map(|i| i.point.objective.clone());
 
             let outcome = run_restart(&mut fx);
             assert!(matches!(outcome, super::RootRestartOutcome::Closed));
-            assert!(fx.coord.frontier.is_empty());
-            assert_eq!(fx.coord.best_dual_bound, inc);
+            assert!(fx.coord.tree.frontier.is_empty());
+            assert_eq!(fx.coord.primal_dual.best_dual_bound, inc);
 
-            fx.coord.incumbent = None;
+            fx.coord.primal_dual.incumbent = None;
             assert!(matches!(
                 run_restart(&mut fx),
                 super::RootRestartOutcome::Infeasible
@@ -1618,7 +1593,7 @@ mod tests {
             frontier,
             cut_pool: pool,
             fixings,
-            incumbent: Some(search::IncumbentRecord::for_test(
+            incumbent: Some(crate::test_support::incumbent(
                 heur::PrimalCandidate {
                     values: vec![number::Rational::from(1_i64), number::Rational::from(1_i64)],
                     objective: number::Rational::from(3_i64),
@@ -1687,8 +1662,8 @@ mod tests {
 
         let applied = super::apply_clean_frontier_restart(&mut coord, &ctx, None, &mip, &mut m);
         assert_eq!(applied, Some(true));
-        assert_eq!(coord.cut_pool.len(), 1);
-        assert_eq!(coord.fixings_at_restart, 1);
+        assert_eq!(coord.tables.cuts.table.len(), 1);
+        assert_eq!(coord.restart.fixings_at_restart, 1);
         assert_eq!(
             super::evaluate_restart(
                 &coord,
@@ -1877,7 +1852,7 @@ mod tests {
             frontier,
             cut_pool: pool::CutPool::with_capacity(8),
             fixings,
-            incumbent: Some(search::IncumbentRecord::for_test(
+            incumbent: Some(crate::test_support::incumbent(
                 heur::PrimalCandidate {
                     values: vec![number::Rational::from(1_i64); 16],
                     objective: number::Rational::from(16_i64),
@@ -1892,8 +1867,11 @@ mod tests {
             root_primals: None,
         });
 
-        let mut monitor =
-            super::RestartMonitor::new(0, coord.best_dual_bound.as_ref(), coord.incumbent.as_ref());
+        let mut monitor = super::RestartMonitor::new(
+            0,
+            coord.primal_dual.best_dual_bound.as_ref(),
+            coord.primal_dual.incumbent.as_ref(),
+        );
         // Simulate an initial productive epoch followed by sustained dual/primal stall.
         let mut m = metrics::Metrics::new();
         m.record_phase(metrics::Phase::RootLp, wu(1_000));
@@ -1901,7 +1879,7 @@ mod tests {
         monitor.record_epoch(
             wu(1_000),
             Some(&number::Rational::from(6_i64)),
-            coord.incumbent.as_ref(),
+            coord.primal_dual.incumbent.as_ref(),
             super::EpochProgress {
                 dual: super::DualProgress::Improved,
                 primal: super::PrimalProgress::Unchanged,
@@ -1912,7 +1890,7 @@ mod tests {
         monitor.record_epoch(
             wu(11_000),
             Some(&number::Rational::from(6_i64)),
-            coord.incumbent.as_ref(),
+            coord.primal_dual.incumbent.as_ref(),
             super::EpochProgress {
                 dual: super::DualProgress::Unchanged,
                 primal: super::PrimalProgress::Unchanged,
@@ -1992,8 +1970,8 @@ mod tests {
         );
 
         // With zero global fixings and matured pseudocosts, clairvoyant stall triggers CleanFrontier.
-        coord.global_fixings = reduced_costs::GlobalFixingTable::new();
-        coord.pseudocost_rev = 64;
+        coord.fixings.table = reduced_costs::GlobalFixingTable::new();
+        coord.tables.pseudocosts.rev = 64;
         assert_eq!(
             super::evaluate_restart(
                 &coord,
@@ -2015,12 +1993,12 @@ mod tests {
             0,
             ctx.problems.problem.validity(),
         )]);
-        coord.global_fixings = fixed_again;
+        coord.fixings.table = fixed_again;
         assert_eq!(
             super::apply_clean_frontier_restart(&mut coord, &ctx, None, &mip, &mut m),
             Some(true)
         );
-        let cleaned_root = coord.frontier.pop_next().expect("cleaned root");
+        let cleaned_root = coord.tree.frontier.pop_next().expect("cleaned root");
         assert!(
             cleaned_root
                 .payload
@@ -2040,7 +2018,7 @@ mod tests {
         let big_neg =
             number::Rational::from_bigint_parts(-mag.clone(), BigInt::from(1)).expect("-1e308");
         let big_pos = number::Rational::from_bigint_parts(mag, BigInt::from(1)).expect("1e308");
-        let inc_pos = search::IncumbentRecord::for_test(
+        let inc_pos = crate::test_support::incumbent(
             heur::PrimalCandidate {
                 values: Vec::new(),
                 objective: big_pos.clone(),
@@ -2049,7 +2027,7 @@ mod tests {
             },
             vec![big_pos.clone()],
         );
-        let inc_neg = search::IncumbentRecord::for_test(
+        let inc_neg = crate::test_support::incumbent(
             heur::PrimalCandidate {
                 values: Vec::new(),
                 objective: big_neg.clone(),
@@ -2126,7 +2104,7 @@ mod tests {
                 frontier,
                 cut_pool: pool::CutPool::with_capacity(8),
                 fixings: reduced_costs::GlobalFixingTable::new(),
-                incumbent: Some(search::IncumbentRecord::for_test(
+                incumbent: Some(crate::test_support::incumbent(
                     heur::PrimalCandidate {
                         values: vec![number::Rational::from(1_i64); cols_n],
                         objective: number::Rational::from(i128::try_from(cols_n).expect("cols")),
@@ -2142,7 +2120,7 @@ mod tests {
                 held_limits: Vec::new(),
                 root_primals: None,
             });
-            coord.pseudocost_rev = 64;
+            coord.tables.pseudocosts.rev = 64;
 
             for restarts_done in 0..=5_u32 {
                 let threshold_wu = base_wu.saturating_mul(2_u64 << restarts_done.min(4));
@@ -2161,13 +2139,13 @@ mod tests {
 
                 let mut mon_below = super::RestartMonitor::new(
                     0,
-                    coord.best_dual_bound.as_ref(),
-                    coord.incumbent.as_ref(),
+                    coord.primal_dual.best_dual_bound.as_ref(),
+                    coord.primal_dual.incumbent.as_ref(),
                 );
                 mon_below.record_epoch(
                     wu(1),
                     Some(&number::Rational::from(5_i64)),
-                    coord.incumbent.as_ref(),
+                    coord.primal_dual.incumbent.as_ref(),
                     super::EpochProgress {
                         dual: super::DualProgress::Improved,
                         primal: super::PrimalProgress::Unchanged,
@@ -2177,7 +2155,7 @@ mod tests {
                 mon_below.record_epoch(
                     wu(below_wu),
                     Some(&number::Rational::from(5_i64)),
-                    coord.incumbent.as_ref(),
+                    coord.primal_dual.incumbent.as_ref(),
                     super::EpochProgress {
                         dual: super::DualProgress::Unchanged,
                         primal: super::PrimalProgress::Unchanged,
@@ -2203,13 +2181,13 @@ mod tests {
 
                 let mut mon_at = super::RestartMonitor::new(
                     0,
-                    coord.best_dual_bound.as_ref(),
-                    coord.incumbent.as_ref(),
+                    coord.primal_dual.best_dual_bound.as_ref(),
+                    coord.primal_dual.incumbent.as_ref(),
                 );
                 mon_at.record_epoch(
                     wu(1),
                     Some(&number::Rational::from(5_i64)),
-                    coord.incumbent.as_ref(),
+                    coord.primal_dual.incumbent.as_ref(),
                     super::EpochProgress {
                         dual: super::DualProgress::Improved,
                         primal: super::PrimalProgress::Unchanged,
@@ -2219,7 +2197,7 @@ mod tests {
                 mon_at.record_epoch(
                     wu(threshold_wu.saturating_add(1)),
                     Some(&number::Rational::from(5_i64)),
-                    coord.incumbent.as_ref(),
+                    coord.primal_dual.incumbent.as_ref(),
                     super::EpochProgress {
                         dual: super::DualProgress::Unchanged,
                         primal: super::PrimalProgress::Unchanged,
@@ -2589,7 +2567,7 @@ mod tests {
             // orbitope lex order). Both worker slots must fathom by symmetry with 0 LP solves.
             let x00 = mat.first().and_then(|r| r.first()).copied().expect("x00");
             let x01 = mat.first().and_then(|r| r.get(1)).copied().expect("x01");
-            coord.frontier = store::FrontierQueue::new(mip.branch.node_selection);
+            coord.tree.frontier = store::FrontierQueue::new(mip.branch.node_selection);
             for seq in 10_u64..12_u64 {
                 let nid = space::node::NodeId::new(1, seq);
                 let mut node = store::StoredNode::root(nid, 1);
@@ -2610,14 +2588,14 @@ mod tests {
                     )
                     .with_depth(2),
                 ];
-                coord.frontier.push(node);
+                coord.tree.frontier.push(node);
             }
             let mut paused = Vec::new();
             let sched = heur::scheduler::HeurScheduler::default();
             let reg = milp_model::kernel::regime::SearchRegime::from_bounds_and_metrics(
                 None,
                 None,
-                coord.best_dual_bound.as_ref(),
+                coord.primal_dual.best_dual_bound.as_ref(),
                 &global_metrics,
                 sched.global_consecutive_misses(),
                 milp_model::kernel::regime::RegimeConfig::default(),
@@ -2625,11 +2603,11 @@ mod tests {
             let plan = epoch::plan_epoch(epoch::EpochPlanInput {
                 epoch_index: 1,
                 num_workers: runner.num_workers(),
-                frontier: &mut coord.frontier,
+                frontier: &mut coord.tree.frontier,
                 paused_tasks: &mut paused,
                 best_incumbent: None,
-                best_dual_bound: coord.best_dual_bound.as_ref(),
-                incumbent_pool_len: coord.incumbent_kernel_pool.len(),
+                best_dual_bound: coord.primal_dual.best_dual_bound.as_ref(),
+                incumbent_pool_len: coord.primal_dual.incumbent_kernel_pool.len(),
                 search_regime: reg,
                 search_metrics: &global_metrics,
                 heur_scheduler: &sched,
@@ -3136,8 +3114,8 @@ mod tests {
             out,
             super::RootRestartOutcome::Unbounded { ray: Some(_) }
         ));
-        assert!(coord.best_dual_bound.is_none());
-        assert!(coord.frontier.is_empty());
+        assert!(coord.primal_dual.best_dual_bound.is_none());
+        assert!(coord.tree.frontier.is_empty());
     }
 
     #[test]
@@ -3199,7 +3177,7 @@ mod tests {
             frontier,
             cut_pool: pool::CutPool::with_capacity(8),
             fixings: reduced_costs::GlobalFixingTable::new(),
-            incumbent: Some(search::IncumbentRecord::for_test(
+            incumbent: Some(crate::test_support::incumbent(
                 heur::PrimalCandidate {
                     values: vec![number::Rational::from(1_i64), number::Rational::from(1_i64)],
                     objective: number::Rational::from(2_i64),
@@ -3213,7 +3191,7 @@ mod tests {
             held_limits: Vec::new(),
             root_primals: None,
         });
-        coord.generation = 2;
+        coord.restart.generation = 2;
         let lowered_old =
             Arc::new(direct::lower_kernel_model(&old_ctx.problems.kernel_model).expect("lowered"));
         let mut runner = barrier::BarrierRunner::new_with_lowered(
@@ -3253,8 +3231,11 @@ mod tests {
         )
         .expect("infeasible with incumbent restarted root");
         assert!(matches!(out, super::RootRestartOutcome::Restarted(_)));
-        assert_eq!(coord.best_dual_bound, Some(number::Rational::from(2_i64)));
-        assert!(coord.frontier.is_empty());
+        assert_eq!(
+            coord.primal_dual.best_dual_bound,
+            Some(number::Rational::from(2_i64))
+        );
+        assert!(coord.tree.frontier.is_empty());
         // Verify worker slot was rebuilt to the 2-column restarted problem, not the stale 3-col one.
         let slot_cols = runner.worker_slot_num_cols(0);
         assert_eq!(slot_cols, Some(2));
@@ -3311,9 +3292,9 @@ mod tests {
             held_limits: Vec::new(),
             root_primals: None,
         });
-        coord.conflict_store = Arc::new(milp_model::kernel::conflict::ConflictStore::from_policy(
-            &mip.kernel,
-        ));
+        coord.tables.clauses.table = Arc::new(
+            milp_model::kernel::conflict::ConflictStore::from_policy(&mip.kernel),
+        );
         let res = super::finalize_tree_search(
             super::TreeFinalizeInput {
                 ctx: &ctx,
@@ -3330,7 +3311,7 @@ mod tests {
                 exit: Some(super::TreeExit::Infeasible),
                 candidate_ray: None,
                 #[cfg(not(feature = "vipr"))]
-                is_vipr: false,
+                cert_pol: milp_model::kernel::cert_policy::CertificationPolicy::default(),
                 table_retention: super::TableRetention::OnlyWhenIdentity,
                 cancel: None,
             },
@@ -3346,8 +3327,8 @@ mod tests {
             &mut search::NullObserver,
         )
         .expect("finalize");
-        assert_eq!(res.surviving_cuts.capacity(), 48);
-        assert_eq!(res.surviving_clauses.max_clauses(), 96);
-        assert_eq!(res.surviving_clauses.max_width(), 12);
+        assert_eq!(res.carryover.surviving_cuts.capacity(), 48);
+        assert_eq!(res.carryover.surviving_clauses.max_clauses(), 96);
+        assert_eq!(res.carryover.surviving_clauses.max_width(), 12);
     }
 }

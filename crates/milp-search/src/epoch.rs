@@ -192,11 +192,11 @@ pub(crate) fn epoch_regime(
     m: &metrics::Metrics,
     sched: &scheduler::HeurScheduler,
 ) -> regime::SearchRegime {
-    let inc = coord.incumbent.as_ref();
+    let inc = coord.primal_dual.incumbent.as_ref();
     regime::SearchRegime::from_bounds_and_metrics(
         inc.map(|r| &r.point.objective),
         inc.map(|r| r.found_work_sub_ticks),
-        coord.best_dual_bound.as_ref(),
+        coord.primal_dual.best_dual_bound.as_ref(),
         m,
         sched.global_consecutive_misses(),
         regime::RegimeConfig::default(),
@@ -267,16 +267,6 @@ pub(crate) struct EpochPlanInput<'a> {
     pub(crate) has_fresh_tree_frac_snapshot: bool,
     pub(crate) mip_policy: &'a policy::MipPolicy,
     pub(crate) rule_costs: TreeRuleCosts,
-}
-
-/// Evaluates cumulative tree-cut work share eligibility via [`milp_cuts::control::tree_policy::TreeCutPolicy`]
-/// (replacing legacy hardcoded `/ 8 + 16_384` walls).
-#[cfg(test)]
-pub(crate) fn tree_cuts_budget_allows(
-    search_metrics: &metrics::Metrics,
-    cuts_policy: &policy::CutsPolicy,
-) -> bool {
-    tree_cuts_budget_allows_with_regime(search_metrics, cuts_policy, None)
 }
 
 /// Evaluates cumulative tree-cut work share eligibility modulated continuously by
@@ -366,9 +356,9 @@ pub(crate) fn plan_epoch_with_tracker(
     let node_lp_sub = input.search_metrics.phase_sub_ticks(metrics::Phase::NodeLp);
     let root_lp_sub = input.search_metrics.phase_sub_ticks(metrics::Phase::RootLp);
     let deferred_gate_sub = (root_lp_sub / 4).max(clock::DetClock::work_units_to_sub_ticks(16_384));
-    let is_vipr = cert_policy::CertificationPolicy::from_policy(input.mip_policy.cert).is_vipr();
+    let cert_pol = cert_policy::CertificationPolicy::from_policy(input.mip_policy.cert);
     let deferred_root_pass = if input.mip_policy.heur.enabled.is_on()
-        && !is_vipr
+        && !cert_pol.emit_vipr_certificate
         && input.epoch_index > 0
         && input.best_incumbent.is_none()
         && node_lp_sub >= deferred_gate_sub
@@ -385,7 +375,10 @@ pub(crate) fn plan_epoch_with_tracker(
     let (trailing_heur_rule, trailing_heur_mode, worker0_std_rule) =
         if let Some(pair) = deferred_root_pass {
             (Some(pair), TreeHeurMode::DeferredRoot, None)
-        } else if input.mip_policy.heur.enabled.is_on() && !is_vipr && input.epoch_index > 0 {
+        } else if input.mip_policy.heur.enabled.is_on()
+            && !cert_pol.emit_vipr_certificate
+            && input.epoch_index > 0
+        {
             if workers == 1 {
                 let single = select_due_tree_rule(&input, None);
                 (single, TreeHeurMode::SingleSlot, None)
@@ -616,6 +609,13 @@ mod tests {
 
     use crate as search;
     use crate::branch::store;
+
+    fn tree_cuts_budget_allows(
+        search_metrics: &metrics::Metrics,
+        cuts_policy: &policy::CutsPolicy,
+    ) -> bool {
+        super::tree_cuts_budget_allows_with_regime(search_metrics, cuts_policy, None)
+    }
 
     /// Builds an `n`-column binary conflict chain (`x_i + x_{i+1} <= 1`, maximize the sum), so
     /// rows, columns, and nonzeros all grow linearly with `n`.
@@ -1023,7 +1023,7 @@ mod tests {
         frontier.push(store::StoredNode::root(space_node::NodeId::new(0, 2), 0));
         m.record_phase(metrics::Phase::NodeLp, wu(16_384));
         m.record_phase(metrics::Phase::TreeHeuristics, wu(100_000));
-        let inc = search::IncumbentRecord::for_test(
+        let inc = crate::test_support::incumbent(
             heur::PrimalCandidate {
                 values: Vec::new(),
                 objective: number::Rational::from(200_i128),
@@ -1202,7 +1202,7 @@ mod tests {
             );
         }
 
-        let inc = search::IncumbentRecord::for_test(
+        let inc = crate::test_support::incumbent(
             heur::PrimalCandidate {
                 values: Vec::new(),
                 objective: number::Rational::from(200_i128),
@@ -1245,16 +1245,16 @@ mod tests {
         let mut m = metrics::Metrics::new();
         let wu = clock::DetClock::work_units_to_sub_ticks;
         m.record_phase(metrics::Phase::RootLp, wu(400_000));
-        assert!(!super::tree_cuts_budget_allows(&m, &mip_policy.cuts));
+        assert!(!tree_cuts_budget_allows(&m, &mip_policy.cuts));
 
         m.record_phase(metrics::Phase::NodeLp, wu(50_000));
         assert!(
-            !super::tree_cuts_budget_allows(&m, &mip_policy.cuts),
+            !tree_cuts_budget_allows(&m, &mip_policy.cuts),
             "tree cuts must wait until NodeLp >= RootLp / 4"
         );
 
         m.record_phase(metrics::Phase::NodeLp, wu(50_000));
-        assert!(super::tree_cuts_budget_allows(&m, &mip_policy.cuts));
+        assert!(tree_cuts_budget_allows(&m, &mip_policy.cuts));
     }
 
     #[test]
@@ -1350,7 +1350,7 @@ mod tests {
         let wu = clock::DetClock::work_units_to_sub_ticks;
         m.record_phase(metrics::Phase::RootLp, wu(64_000));
 
-        let inc = search::IncumbentRecord::for_test(
+        let inc = crate::test_support::incumbent(
             heur::PrimalCandidate {
                 values: Vec::new(),
                 objective: number::Rational::from(200_i128),
@@ -1646,7 +1646,7 @@ mod tests {
     fn tree_lns_admission_tracks_measured_useful_call_across_a_ladder() {
         let mip_policy = policy::MipPolicy::default();
         let wu = clock::DetClock::work_units_to_sub_ticks;
-        let inc = search::IncumbentRecord::for_test(
+        let inc = crate::test_support::incumbent(
             heur::PrimalCandidate {
                 values: Vec::new(),
                 objective: number::Rational::from(200_i128),
@@ -1767,7 +1767,7 @@ mod tests {
         m.record_phase(metrics::Phase::RootLp, wu(64_000));
         m.record_phase(metrics::Phase::NodeLp, wu(64_000));
 
-        let inc = search::IncumbentRecord::for_test(
+        let inc = crate::test_support::incumbent(
             heur::PrimalCandidate {
                 values: Vec::new(),
                 objective: number::Rational::from(110_i128),
@@ -1991,7 +1991,7 @@ mod tests {
         m.record_phase(metrics::Phase::TreeCuts, wu(40_000));
         let base_sched = tree_scheduler();
         let lb = number::Rational::from(100_i128);
-        let inc = search::IncumbentRecord::for_test(
+        let inc = crate::test_support::incumbent(
             heur::PrimalCandidate {
                 values: Vec::new(),
                 objective: number::Rational::from(200_i128),
@@ -2053,7 +2053,7 @@ mod tests {
         m.record_phase(metrics::Phase::RootLp, wu(100_000));
         m.record_phase(metrics::Phase::NodeLp, wu(100_000));
         let lb = number::Rational::from(100_i128);
-        let inc = search::IncumbentRecord::for_test(
+        let inc = crate::test_support::incumbent(
             heur::PrimalCandidate {
                 values: Vec::new(),
                 objective: number::Rational::from(150_i128),

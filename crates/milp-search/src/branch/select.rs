@@ -1810,15 +1810,6 @@ fn compute_near_best_tie_score(
     tie_infer * infer_norm + tie_conflict * conflict_norm + TIE_WEIGHT_LOCK * lock_norm
 }
 
-#[cfg(test)]
-fn probe_arm_estimate(
-    arm: &probe::ProbeArmOutcome,
-    objective: Option<&state::ObjectiveState>,
-    obj_offset: i128,
-) -> number::Rational {
-    strong_cache::CachedArmOutcome::from_probe_arm(arm).model_bound_estimate(objective, obj_offset)
-}
-
 #[derive(Clone, Copy, Debug)]
 struct SbBudget {
     allow_sb: bool,
@@ -1870,57 +1861,6 @@ struct SbBudgetContext {
     zero_gain_streak: u32,
     active_workers: usize,
     top_unreliable_frac_ppm: u64,
-}
-
-#[cfg(test)]
-fn compute_sb_budget(
-    input: &branch::BranchInput<'_>,
-    resolve_pass: usize,
-    was_in_cooldown: bool,
-    total_eligible: usize,
-    unreliable_count: usize,
-) -> SbBudget {
-    compute_sb_budget_with_streak(
-        input,
-        resolve_pass,
-        was_in_cooldown,
-        total_eligible,
-        unreliable_count,
-        0,
-    )
-}
-
-#[cfg(test)]
-fn compute_sb_budget_with_streak(
-    input: &branch::BranchInput<'_>,
-    resolve_pass: usize,
-    was_in_cooldown: bool,
-    total_eligible: usize,
-    unreliable_count: usize,
-    zero_gain_streak: u32,
-) -> SbBudget {
-    let top_unreliable_frac_ppm = if unreliable_count == 0 {
-        0
-    } else {
-        (u64::try_from(unreliable_count)
-            .unwrap_or(1)
-            .saturating_mul(PPM_SCALE)
-            / u64::try_from(total_eligible.max(1)).unwrap_or(1))
-        .min(PPM_SCALE)
-    };
-    compute_sb_budget_with_context(
-        input,
-        SbBudgetContext {
-            resolve_pass,
-            was_in_cooldown,
-            total_eligible,
-            unreliable_count,
-            total_integer_cols: total_eligible,
-            zero_gain_streak,
-            active_workers: 1,
-            top_unreliable_frac_ppm,
-        },
-    )
 }
 
 fn compute_sb_budget_with_context(
@@ -2078,14 +2018,6 @@ fn cached_arm_is_productive(arm: &strong_cache::CachedArmOutcome, parent_obj: f6
 }
 
 #[cfg(test)]
-fn arm_is_productive(arm: &probe::ProbeArmOutcome, parent_obj: f64) -> bool {
-    cached_arm_is_productive(
-        &strong_cache::CachedArmOutcome::from_probe_arm(arm),
-        parent_obj,
-    )
-}
-
-#[cfg(test)]
 mod tests {
     use milp_core::clock;
     use milp_core::domain;
@@ -2098,6 +2030,71 @@ mod tests {
     use crate::branch::{
         self, BranchSelector as _, probe, pseudocost, select, state, strong_cache,
     };
+
+    fn probe_arm_estimate(
+        arm: &probe::ProbeArmOutcome,
+        objective: Option<&state::ObjectiveState>,
+        obj_offset: i128,
+    ) -> number::Rational {
+        strong_cache::CachedArmOutcome::from_probe_arm(arm)
+            .model_bound_estimate(objective, obj_offset)
+    }
+
+    fn compute_sb_budget(
+        input: &branch::BranchInput<'_>,
+        resolve_pass: usize,
+        was_in_cooldown: bool,
+        total_eligible: usize,
+        unreliable_count: usize,
+    ) -> super::SbBudget {
+        compute_sb_budget_with_streak(
+            input,
+            resolve_pass,
+            was_in_cooldown,
+            total_eligible,
+            unreliable_count,
+            0,
+        )
+    }
+
+    fn compute_sb_budget_with_streak(
+        input: &branch::BranchInput<'_>,
+        resolve_pass: usize,
+        was_in_cooldown: bool,
+        total_eligible: usize,
+        unreliable_count: usize,
+        zero_gain_streak: u32,
+    ) -> super::SbBudget {
+        let top_unreliable_frac_ppm = if unreliable_count == 0 {
+            0
+        } else {
+            (u64::try_from(unreliable_count)
+                .unwrap_or(1)
+                .saturating_mul(super::PPM_SCALE)
+                / u64::try_from(total_eligible.max(1)).unwrap_or(1))
+            .min(super::PPM_SCALE)
+        };
+        super::compute_sb_budget_with_context(
+            input,
+            super::SbBudgetContext {
+                resolve_pass,
+                was_in_cooldown,
+                total_eligible,
+                unreliable_count,
+                total_integer_cols: total_eligible,
+                zero_gain_streak,
+                active_workers: 1,
+                top_unreliable_frac_ppm,
+            },
+        )
+    }
+
+    fn arm_is_productive(arm: &probe::ProbeArmOutcome, parent_obj: f64) -> bool {
+        super::cached_arm_is_productive(
+            &strong_cache::CachedArmOutcome::from_probe_arm(arm),
+            parent_obj,
+        )
+    }
 
     #[test]
     fn first_index_cursor_matches_linear_find_across_ladder() {
@@ -2501,7 +2498,7 @@ mod tests {
                         candidates: &cands,
                         metrics: &m,
                     };
-                    let b = select::compute_sb_budget(&input, 0, false, 4, 4);
+                    let b = compute_sb_budget(&input, 0, false, 4, 4);
                     assert!(
                         b.allow_sb,
                         "lp={node_lp_wu} depth={depth} sb={sb_per_mille}"
@@ -2552,7 +2549,7 @@ mod tests {
             candidates: &cands,
             metrics: &m,
         };
-        let b0 = select::compute_sb_budget(&depth0_input, 0, false, 4, 4);
+        let b0 = compute_sb_budget(&depth0_input, 0, false, 4, 4);
         assert!(b0.allow_sb);
         assert!(b0.work_cap >= select::MIN_SB_WORK_CAP_SUB_TICKS);
         assert!(b0.work_cap <= select::DEFAULT_SB_WORK_CAP_SUB_TICKS);
@@ -2562,18 +2559,18 @@ mod tests {
             depth: 1,
             ..depth0_input
         };
-        let b_single = select::compute_sb_budget(&depth1_input, 0, false, 1, 1);
+        let b_single = compute_sb_budget(&depth1_input, 0, false, 1, 1);
         assert!(!b_single.allow_sb);
-        let b_single_root = select::compute_sb_budget(&depth0_input, 0, false, 1, 1);
+        let b_single_root = compute_sb_budget(&depth0_input, 0, false, 1, 1);
         assert!(b_single_root.allow_sb);
-        let b1_multi = select::compute_sb_budget(&depth1_input, 0, false, 4, 4);
+        let b1_multi = compute_sb_budget(&depth1_input, 0, false, 4, 4);
         assert!(b1_multi.allow_sb);
 
         let depth2_input = branch::BranchInput {
             depth: 2,
             ..depth0_input
         };
-        let b2 = select::compute_sb_budget(&depth2_input, 0, false, 4, 4);
+        let b2 = compute_sb_budget(&depth2_input, 0, false, 4, 4);
         assert!(b2.allow_sb);
         assert_eq!(b2.work_cap, select::MIN_SB_WORK_CAP_SUB_TICKS);
 
@@ -2591,8 +2588,8 @@ mod tests {
             candidates: &cands,
             metrics: &m_with_node,
         };
-        let depth3_unrel = select::compute_sb_budget(&depth3_input, 0, false, 4, 4);
-        let depth3_half_rel = select::compute_sb_budget(&depth3_input, 0, false, 4, 2);
+        let depth3_unrel = compute_sb_budget(&depth3_input, 0, false, 4, 4);
+        let depth3_half_rel = compute_sb_budget(&depth3_input, 0, false, 4, 2);
         assert!(depth3_unrel.allow_sb);
         assert!(depth3_half_rel.max_probes < depth3_unrel.max_probes);
         assert!(depth3_unrel.work_cap <= select::DEFAULT_SB_WORK_CAP_SUB_TICKS);
@@ -2603,10 +2600,10 @@ mod tests {
         };
 
         // Resolve pass 1 halves max_probes cleanly while resolve_pass >= 2 disables SB.
-        let pass0 = select::compute_sb_budget(&depth8_input, 0, false, 4, 4);
-        let pass1_within = select::compute_sb_budget(&depth8_input, 1, false, 4, 4);
-        let pass2_within = select::compute_sb_budget(&depth8_input, 2, false, 4, 4);
-        let pass2_depth0 = select::compute_sb_budget(&depth0_input, 2, false, 4, 4);
+        let pass0 = compute_sb_budget(&depth8_input, 0, false, 4, 4);
+        let pass1_within = compute_sb_budget(&depth8_input, 1, false, 4, 4);
+        let pass2_within = compute_sb_budget(&depth8_input, 2, false, 4, 4);
+        let pass2_depth0 = compute_sb_budget(&depth0_input, 2, false, 4, 4);
         assert!(pass1_within.allow_sb);
         assert!(pass1_within.max_probes < pass0.max_probes);
         assert!(!pass2_within.allow_sb);
@@ -2623,7 +2620,7 @@ mod tests {
             milp_model::kernel::metrics::Phase::StrongBranching,
             clock::DetClock::work_units_to_sub_ticks(110_000),
         );
-        let b_root_rich = select::compute_sb_budget(
+        let b_root_rich = compute_sb_budget(
             &branch::BranchInput {
                 metrics: &m_root_rich,
                 ..depth2_input
@@ -2647,7 +2644,7 @@ mod tests {
             milp_model::kernel::metrics::Phase::RootLp,
             clock::DetClock::work_units_to_sub_ticks(640_000),
         );
-        let b_small = select::compute_sb_budget(
+        let b_small = compute_sb_budget(
             &branch::BranchInput {
                 metrics: &m_small,
                 ..depth0_input
@@ -2657,7 +2654,7 @@ mod tests {
             4,
             4,
         );
-        let b_large = select::compute_sb_budget(
+        let b_large = compute_sb_budget(
             &branch::BranchInput {
                 metrics: &m_large,
                 ..depth0_input
@@ -2778,7 +2775,7 @@ mod tests {
             safe_bound: None,
             gain: 0.0,
         };
-        assert!(!select::arm_is_productive(&zero_arm, 10.0));
+        assert!(!arm_is_productive(&zero_arm, 10.0));
         for _ in 0..pol.sb_backoff.zero_gain_trigger_rounds.get() {
             sel.table_mut()
                 .note_sb_round_outcome(branch::SbRoundOutcome::ZeroGain, pol.sb_backoff);
@@ -2787,7 +2784,7 @@ mod tests {
 
         // Root (depth 0) keeps full lookahead, while deeper nodes decay smoothly by depth and
         // `combined_scale_ppm`.
-        let root_budget = select::compute_sb_budget(
+        let root_budget = compute_sb_budget(
             &branch::BranchInput {
                 node_id: space_node::NodeId::new(0, 0),
                 depth: 0,
@@ -2803,7 +2800,7 @@ mod tests {
         assert_eq!(root_budget.eff_lookahead, 8);
         assert_eq!(root_budget.max_probes, 32);
 
-        let shallow_budget = select::compute_sb_budget(
+        let shallow_budget = compute_sb_budget(
             &branch::BranchInput {
                 node_id: space_node::NodeId::new(0, 0),
                 depth: 2,
@@ -2819,7 +2816,7 @@ mod tests {
         assert!(shallow_budget.eff_lookahead < root_budget.eff_lookahead);
         assert!(shallow_budget.max_probes < root_budget.max_probes);
 
-        let mid_budget = select::compute_sb_budget(
+        let mid_budget = compute_sb_budget(
             &branch::BranchInput {
                 node_id: space_node::NodeId::new(0, 0),
                 depth: 6,
@@ -2835,7 +2832,7 @@ mod tests {
         assert!(mid_budget.eff_lookahead <= shallow_budget.eff_lookahead);
         assert!(mid_budget.max_probes < shallow_budget.max_probes);
 
-        let deep_budget = select::compute_sb_budget(
+        let deep_budget = compute_sb_budget(
             &branch::BranchInput {
                 node_id: space_node::NodeId::new(0, 0),
                 depth: 7,
@@ -2851,7 +2848,7 @@ mod tests {
         assert!(deep_budget.eff_lookahead <= mid_budget.eff_lookahead);
         assert!(deep_budget.max_probes <= mid_budget.max_probes);
 
-        let shallow_reliable = select::compute_sb_budget(
+        let shallow_reliable = compute_sb_budget(
             &branch::BranchInput {
                 node_id: space_node::NodeId::new(0, 0),
                 depth: 2,
@@ -2869,7 +2866,7 @@ mod tests {
 
         // At depth >= 9, lookahead and probe counts remain >= 1 so SB stays active when unreliable
         // candidates remain.
-        let very_deep_budget = select::compute_sb_budget(
+        let very_deep_budget = compute_sb_budget(
             &branch::BranchInput {
                 node_id: space_node::NodeId::new(0, 0),
                 depth: 9,
@@ -2892,7 +2889,7 @@ mod tests {
             milp_model::kernel::metrics::Phase::NodeLp,
             clock::DetClock::work_units_to_sub_ticks(32_768),
         );
-        let streak0 = select::compute_sb_budget_with_streak(
+        let streak0 = compute_sb_budget_with_streak(
             &branch::BranchInput {
                 node_id: space_node::NodeId::new(0, 0),
                 depth: 0,
@@ -2906,7 +2903,7 @@ mod tests {
             cands.len(),
             0,
         );
-        let streak2 = select::compute_sb_budget_with_streak(
+        let streak2 = compute_sb_budget_with_streak(
             &branch::BranchInput {
                 node_id: space_node::NodeId::new(0, 0),
                 depth: 0,
@@ -2920,7 +2917,7 @@ mod tests {
             cands.len(),
             2,
         );
-        let streak8 = select::compute_sb_budget_with_streak(
+        let streak8 = compute_sb_budget_with_streak(
             &branch::BranchInput {
                 node_id: space_node::NodeId::new(0, 0),
                 depth: 0,
@@ -3240,7 +3237,7 @@ mod tests {
             gain: 1.0,
         };
         // 7/2 + 3 = 13/2 = 6.5 -> snapped to grid=3 => 9.
-        let est = select::probe_arm_estimate(&arm, Some(&obj_state), obj_state.offset);
+        let est = probe_arm_estimate(&arm, Some(&obj_state), obj_state.offset);
         assert_eq!(est, number::Rational::from(9_i128));
 
         // Partial safe bound on Unsolved also snaps cleanly.
@@ -3248,7 +3245,7 @@ mod tests {
             partial_bound: Some(number::Rational::new(7, 2).unwrap()),
         };
         assert_eq!(
-            select::probe_arm_estimate(&partial, Some(&obj_state), obj_state.offset),
+            probe_arm_estimate(&partial, Some(&obj_state), obj_state.offset),
             number::Rational::from(9_i128)
         );
     }

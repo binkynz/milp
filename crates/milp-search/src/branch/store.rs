@@ -8,7 +8,6 @@
 //! Management Science 20(5):736-773) and continuous gap-scaled plunge bound tolerances.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet};
 
 use milp_core::problem::column;
 use milp_core::space::node as space_node;
@@ -18,6 +17,12 @@ use milp_model::lp_bridge::basis;
 use milp_model::policy;
 
 use crate::branch::{self, trail};
+
+mod state;
+use self::state::{
+    DfsKey, EstimateKey, ExactBoundOrd, FrontierIndices, LowerKey, MemoryDfsGuard, OpenTreeStats,
+    PlungeTracker, ProjectionKey, SelectionState,
+};
 
 /// Default open-node watermark above which selection temporarily switches to DFS plunging.
 pub const DEFAULT_MEMORY_SWITCH_NODES: usize = 16_384;
@@ -111,6 +116,10 @@ pub struct StoredNode {
     pub bound: NodeBoundMeta,
     /// Cumulative bound changes and warm-start basis snapshot.
     pub payload: NodePayload,
+    /// Queue-internal ordered projection score bits cached on insertion.
+    pub(super) proj_bits: u64,
+    /// Queue-internal insertion sequence cached on insertion for DFS key removal.
+    pub(super) dfs_seq: u64,
 }
 
 impl StoredNode {
@@ -132,6 +141,8 @@ impl StoredNode {
                 branch_lp_value: None,
                 completion_basis: None,
             },
+            proj_bits: 0,
+            dfs_seq: 0,
         }
     }
 
@@ -256,6 +267,8 @@ impl StoredNode {
                 branch_lp_value: None,
                 completion_basis: None,
             },
+            proj_bits: 0,
+            dfs_seq: 0,
         }
     }
 }
@@ -310,39 +323,6 @@ impl PausedTask {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct LowerKey {
-    lower: ExactBoundOrd,
-    depth: Reverse<u32>,
-    est_bits: u64,
-    id: space_node::NodeId,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct EstimateKey {
-    approx_bits: u64,
-    depth: Reverse<u32>,
-    lower: ExactBoundOrd,
-    id: space_node::NodeId,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct ProjectionKey {
-    proj_bits: u64,
-    depth: Reverse<u32>,
-    lower: ExactBoundOrd,
-    id: space_node::NodeId,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct DfsKey {
-    neg_depth: u32,
-    est_bits: u64,
-    lower: ExactBoundOrd,
-    neg_seq: u64,
-    id: space_node::NodeId,
-}
-
 /// Domain-named incumbent availability guiding continuous gap-aware frontier selection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum IncumbentState {
@@ -384,51 +364,11 @@ enum OpenPickReason {
 #[derive(Clone, Debug)]
 pub struct FrontierQueue {
     policy: policy::NodeSelectionPolicy,
-    incumbent_state: IncumbentState,
-    selection_ctx: SelectionContext,
-    regime: Option<regime::SearchRegime>,
-    nodes: BTreeMap<space_node::NodeId, StoredNode>,
-    by_lower: BTreeSet<LowerKey>,
-    by_estimate: BTreeSet<EstimateKey>,
-    by_projection: BTreeSet<ProjectionKey>,
-    proj_bits: BTreeMap<space_node::NodeId, u64>,
-    by_dfs: BTreeSet<DfsKey>,
-    dfs_seqs: BTreeMap<space_node::NodeId, u64>,
-    memory_dfs_active: bool,
-    memory_switch_limit: usize,
-    memory_resume_limit: usize,
-    insert_seq: u64,
-    pop_count: u64,
-    plunge_run: u64,
-    dip_count: u64,
-    last_popped_id: Option<space_node::NodeId>,
-    last_children: [Option<space_node::NodeId>; 2],
-    last_sibling: Option<space_node::NodeId>,
-    root_dual_bound: Option<f64>,
-    avg_step_deg: f64,
-    step_deg_obs: u64,
-    open_weight: u128,
-    open_bounds: estimate::BoundSum,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct ExactBoundOrd(Option<number::Rational>);
-
-impl Ord for ExactBoundOrd {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        match (&self.0, &other.0) {
-            (None, None) => std::cmp::Ordering::Equal,
-            (None, Some(_)) => std::cmp::Ordering::Less,
-            (Some(_), None) => std::cmp::Ordering::Greater,
-            (Some(a), Some(b)) => a.cmp(b),
-        }
-    }
-}
-
-impl PartialOrd for ExactBoundOrd {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
+    selection: SelectionState,
+    indices: FrontierIndices,
+    memory: MemoryDfsGuard,
+    plunge: PlungeTracker,
+    stats: OpenTreeStats,
 }
 
 impl FrontierQueue {
@@ -437,31 +377,11 @@ impl FrontierQueue {
     pub fn new(policy: policy::NodeSelectionPolicy) -> Self {
         Self {
             policy,
-            incumbent_state: IncumbentState::Absent,
-            selection_ctx: SelectionContext::default(),
-            regime: None,
-            nodes: BTreeMap::new(),
-            by_lower: BTreeSet::new(),
-            by_estimate: BTreeSet::new(),
-            by_projection: BTreeSet::new(),
-            proj_bits: BTreeMap::new(),
-            by_dfs: BTreeSet::new(),
-            dfs_seqs: BTreeMap::new(),
-            memory_dfs_active: false,
-            memory_switch_limit: DEFAULT_MEMORY_SWITCH_NODES,
-            memory_resume_limit: DEFAULT_MEMORY_RESUME_NODES,
-            insert_seq: 0,
-            pop_count: 0,
-            plunge_run: 0,
-            dip_count: 0,
-            last_popped_id: None,
-            last_children: [None, None],
-            last_sibling: None,
-            root_dual_bound: None,
-            avg_step_deg: 0.0,
-            step_deg_obs: 0,
-            open_weight: 0,
-            open_bounds: estimate::BoundSum::default(),
+            selection: SelectionState::default(),
+            indices: FrontierIndices::default(),
+            memory: MemoryDfsGuard::default(),
+            plunge: PlungeTracker::default(),
+            stats: OpenTreeStats::default(),
         }
     }
 
@@ -469,11 +389,11 @@ impl FrontierQueue {
     pub const fn set_incumbent_present(&mut self, present: policy::Switch) {
         match present {
             policy::Switch::Off => {
-                self.incumbent_state = IncumbentState::Absent;
-                self.selection_ctx.incumbent_obj = None;
+                self.selection.incumbent_state = IncumbentState::Absent;
+                self.selection.selection_ctx.incumbent_obj = None;
             }
             policy::Switch::On => {
-                self.incumbent_state = IncumbentState::Present;
+                self.selection.incumbent_state = IncumbentState::Present;
             }
             _ => {}
         }
@@ -481,78 +401,76 @@ impl FrontierQueue {
 
     /// Synchronizes continuous gap, dual-stall, and processed-node context across barriers.
     pub(crate) fn sync_selection_context(&mut self, ctx: SelectionContext) {
-        self.incumbent_state = if ctx.incumbent_obj.is_some() {
+        self.selection.incumbent_state = if ctx.incumbent_obj.is_some() {
             IncumbentState::Present
         } else {
             IncumbentState::Absent
         };
-        self.selection_ctx = ctx;
+        self.selection.selection_ctx = ctx;
     }
 
     /// Synchronizes deterministic [`regime::SearchRegime`] snapshot for regime-scaled
     /// projection weighting and stall-sensitive plunge tolerances.
     pub(crate) const fn sync_regime(&mut self, search_regime: regime::SearchRegime) {
-        self.regime = Some(search_regime);
+        self.selection.regime = Some(search_regime);
     }
 
     /// Configures deterministic open-node memory hysteresis watermarks `(switch_at, resume_at)`.
     #[must_use]
     pub const fn with_memory_watermarks(mut self, switch_at: usize, resume_at: usize) -> Self {
-        self.memory_switch_limit = if switch_at < 2 { 2 } else { switch_at };
-        self.memory_resume_limit = if resume_at >= self.memory_switch_limit {
-            self.memory_switch_limit.saturating_sub(1)
-        } else {
-            resume_at
-        };
+        self.memory = self.memory.with_watermarks(switch_at, resume_at);
         self
     }
 
     /// Returns whether memory-pressure DFS plunging mode is currently active.
     #[must_use]
     pub const fn is_memory_dfs_active(&self) -> bool {
-        self.memory_dfs_active
+        self.memory.active
     }
 
     /// Returns the number of open nodes waiting in the queue.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.nodes.len()
+        self.indices.nodes.len()
     }
 
     /// Returns `true` when no open nodes remain.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.nodes.is_empty()
+        self.indices.nodes.is_empty()
     }
 
     /// Exact fixed-point tree weight of all open nodes ([`estimate`]), maintained in `O(1)` per
     /// insertion and removal.
     #[must_use]
     pub(crate) const fn open_weight(&self) -> u128 {
-        self.open_weight
+        self.stats.open_weight
     }
 
     /// Open-node count and compensated sum of open lower bounds ([`estimate`]), maintained in
     /// `O(1)` per insertion and removal.
     #[must_use]
     pub(crate) const fn open_bounds(&self) -> estimate::BoundSum {
-        self.open_bounds
+        self.stats.open_bounds
     }
 
     /// Exact minimum verified lower bound across all open nodes in `O(1)`.
     #[must_use]
     pub fn min_dual_bound(&self) -> Option<number::Rational> {
-        self.by_lower.first().and_then(|k| k.lower.0.clone())
+        self.indices
+            .by_lower
+            .first()
+            .and_then(|k| k.lower.0.clone())
     }
 
     /// Inserts a open child node into all deterministic priority indices.
-    pub fn push(&mut self, node: StoredNode) {
+    pub fn push(&mut self, mut node: StoredNode) {
         let id = node.id;
-        if let Some(old) = self.nodes.remove(&id) {
+        if let Some(old) = self.indices.nodes.remove(&id) {
             self.remove_index_entries(&old);
         }
-        let seq = self.insert_seq;
-        self.insert_seq = self.insert_seq.saturating_add(1);
+        let seq = self.plunge.insert_seq;
+        self.plunge.insert_seq = self.plunge.insert_seq.saturating_add(1);
 
         let est_bits = ordered_f64_bits(node.bound.estimate.to_f64_lossy());
         if let Some(lb) = node
@@ -562,7 +480,8 @@ impl FrontierQueue {
             .map(number::Rational::to_f64_lossy)
             .filter(|v| v.is_finite())
         {
-            self.root_dual_bound = Some(self.root_dual_bound.map_or(lb, |cur| cur.min(lb)));
+            self.stats.root_dual_bound =
+                Some(self.stats.root_dual_bound.map_or(lb, |cur| cur.min(lb)));
             if let Some(parent_lp) = node.bound.parent_lp_obj.filter(|v| v.is_finite()) {
                 self.record_step_degradation((lb - parent_lp).max(0.0));
             } else {
@@ -573,65 +492,69 @@ impl FrontierQueue {
             }
         }
         let proj_bits = ordered_f64_bits(self.compute_projection_score(&node));
+        node.proj_bits = proj_bits;
+        node.dfs_seq = seq;
         let lower = ExactBoundOrd(node.bound.lower.clone());
-        self.by_lower.insert(LowerKey {
+        self.indices.by_lower.insert(LowerKey {
             lower: lower.clone(),
             depth: Reverse(node.tree.depth),
             est_bits,
             id,
         });
-        self.by_estimate.insert(EstimateKey {
+        self.indices.by_estimate.insert(EstimateKey {
             approx_bits: est_bits,
             depth: Reverse(node.tree.depth),
             lower: lower.clone(),
             id,
         });
-        self.by_projection.insert(ProjectionKey {
+        self.indices.by_projection.insert(ProjectionKey {
             proj_bits,
             depth: Reverse(node.tree.depth),
             lower: lower.clone(),
             id,
         });
-        self.proj_bits.insert(id, proj_bits);
-        self.by_dfs.insert(DfsKey {
+        self.indices.by_dfs.insert(DfsKey {
             neg_depth: u32::MAX.saturating_sub(node.tree.depth),
             est_bits,
             lower,
             neg_seq: u64::MAX.saturating_sub(seq),
             id,
         });
-        self.dfs_seqs.insert(id, seq);
-        self.open_weight = self
+        self.stats.open_weight = self
+            .stats
             .open_weight
             .saturating_add(estimate::node_weight(node.tree.depth));
-        self.open_bounds
+        self.stats
+            .open_bounds
             .insert(estimate::bound_value(node.bound.lower.as_ref()));
-        if node.tree.parent.is_some() && node.tree.parent == self.last_popped_id {
-            if self.last_children[0].is_none() {
-                self.last_children[0] = Some(id);
-            } else if self.last_children[1].is_none() {
-                self.last_children[1] = Some(id);
+        if node.tree.parent.is_some() && node.tree.parent == self.plunge.last_popped_id {
+            if self.plunge.last_children[0].is_none() {
+                self.plunge.last_children[0] = Some(id);
+            } else if self.plunge.last_children[1].is_none() {
+                self.plunge.last_children[1] = Some(id);
             }
         }
-        self.nodes.insert(id, node);
+        self.indices.nodes.insert(id, node);
         self.update_memory_state();
     }
 
     /// Selects and removes the next node to explore under the configured selection policy
     /// (falling back to DFS plunging while under memory pressure).
     pub fn pop_next(&mut self) -> Option<StoredNode> {
-        if self.nodes.is_empty() {
+        if self.indices.nodes.is_empty() {
             return None;
         }
         let (id, pick) = self.pick_next_id()?;
-        let node = self.nodes.remove(&id)?;
+        let node = self.indices.nodes.remove(&id)?;
         self.remove_index_entries(&node);
-        self.pop_count = self.pop_count.saturating_add(1);
-        self.last_sibling = self
+        self.plunge.pop_count = self.plunge.pop_count.saturating_add(1);
+        self.plunge.last_sibling = self
+            .plunge
             .last_children
             .contains(&Some(id))
             .then(|| {
-                self.last_children
+                self.plunge
+                    .last_children
                     .iter()
                     .flatten()
                     .copied()
@@ -640,23 +563,23 @@ impl FrontierQueue {
             .flatten();
         match pick {
             PlungePick::Plunge => {
-                self.plunge_run = self.plunge_run.saturating_add(1);
-                self.last_popped_id = Some(id);
-                self.last_children = [None, None];
+                self.plunge.plunge_run = self.plunge.plunge_run.saturating_add(1);
+                self.plunge.last_popped_id = Some(id);
+                self.plunge.last_children = [None, None];
             }
             PlungePick::Dip => {
-                self.plunge_run = 0;
-                self.dip_count = self.dip_count.saturating_add(1);
+                self.plunge.plunge_run = 0;
+                self.plunge.dip_count = self.plunge.dip_count.saturating_add(1);
                 if self.first_live_last_child().is_none() {
-                    self.last_popped_id = Some(id);
-                    self.last_children = [None, None];
+                    self.plunge.last_popped_id = Some(id);
+                    self.plunge.last_children = [None, None];
                 }
             }
             PlungePick::Backtrack => {
-                self.plunge_run = 0;
-                self.dip_count = self.dip_count.saturating_add(1);
-                self.last_popped_id = Some(id);
-                self.last_children = [None, None];
+                self.plunge.plunge_run = 0;
+                self.plunge.dip_count = self.plunge.dip_count.saturating_add(1);
+                self.plunge.last_popped_id = Some(id);
+                self.plunge.last_children = [None, None];
             }
         }
         self.update_memory_state();
@@ -673,7 +596,7 @@ impl FrontierQueue {
         let mut to_remove = Vec::new();
         // `by_lower` is sorted with `None` first, then ascending `Some(lb)`. Iterating in reverse
         // visits largest bounds first and stops cleanly at the first non-dominated node.
-        for key in self.by_lower.iter().rev() {
+        for key in self.indices.by_lower.iter().rev() {
             let Some(lb) = &key.lower.0 else {
                 break;
             };
@@ -690,7 +613,7 @@ impl FrontierQueue {
         }
         let mut pruned = 0_usize;
         for id in to_remove {
-            if let Some(node) = self.nodes.remove(&id) {
+            if let Some(node) = self.indices.nodes.remove(&id) {
                 self.remove_index_entries(&node);
                 pruned = pruned.saturating_add(1);
             }
@@ -701,29 +624,33 @@ impl FrontierQueue {
     }
 
     fn first_live_last_child(&self) -> Option<space_node::NodeId> {
-        self.last_children
+        self.plunge
+            .last_children
             .iter()
             .flatten()
             .copied()
-            .find(|cid| self.nodes.contains_key(cid))
+            .find(|cid| self.indices.nodes.contains_key(cid))
     }
 
     fn first_live_plunge_node(&self) -> Option<space_node::NodeId> {
-        self.first_live_last_child()
-            .or_else(|| self.last_sibling.filter(|s| self.nodes.contains_key(s)))
+        self.first_live_last_child().or_else(|| {
+            self.plunge
+                .last_sibling
+                .filter(|s| self.indices.nodes.contains_key(s))
+        })
     }
 
     fn record_step_degradation(&mut self, deg: f64) {
         if !deg.is_finite() || deg < 0.0 {
             return;
         }
-        self.step_deg_obs = self.step_deg_obs.saturating_add(1);
-        let alpha = if self.step_deg_obs <= 4 {
-            1.0 / (self.step_deg_obs as f64)
+        self.stats.step_deg_obs = self.stats.step_deg_obs.saturating_add(1);
+        let alpha = if self.stats.step_deg_obs <= 4 {
+            1.0 / (self.stats.step_deg_obs as f64)
         } else {
             0.15
         };
-        self.avg_step_deg = (1.0 - alpha) * self.avg_step_deg + alpha * deg;
+        self.stats.avg_step_deg = (1.0 - alpha) * self.stats.avg_step_deg + alpha * deg;
     }
 
     fn effective_best_dual_bound(&self) -> Option<f64> {
@@ -731,7 +658,11 @@ impl FrontierQueue {
             .min_dual_bound()
             .map(|r| r.to_f64_lossy())
             .filter(|v| v.is_finite());
-        let ctx_lb = self.selection_ctx.best_dual_bound.filter(|v| v.is_finite());
+        let ctx_lb = self
+            .selection
+            .selection_ctx
+            .best_dual_bound
+            .filter(|v| v.is_finite());
         match (ctx_lb, queue_lb) {
             (Some(c), Some(q)) => Some(c.max(q)),
             (c, q) => c.or(q),
@@ -739,10 +670,15 @@ impl FrontierQueue {
     }
 
     fn gap_fraction(&self) -> f64 {
-        let Some(inc) = self.selection_ctx.incumbent_obj.filter(|v| v.is_finite()) else {
+        let Some(inc) = self
+            .selection
+            .selection_ctx
+            .incumbent_obj
+            .filter(|v| v.is_finite())
+        else {
             return 1.0;
         };
-        if self.incumbent_state == IncumbentState::Absent {
+        if self.selection.incumbent_state == IncumbentState::Absent {
             return 1.0;
         }
         let Some(best_lb) = self.effective_best_dual_bound() else {
@@ -755,7 +691,7 @@ impl FrontierQueue {
         if !gap.is_finite() {
             return 1.0;
         }
-        let root_abs = self.root_dual_bound.map_or(0.0, f64::abs);
+        let root_abs = self.stats.root_dual_bound.map_or(0.0, f64::abs);
         let denom = best_lb.abs().max(root_abs).max(1.0);
         let rel = gap / denom;
         if !rel.is_finite() {
@@ -765,23 +701,24 @@ impl FrontierQueue {
     }
 
     fn stall_factor(&self) -> f64 {
-        let s = f64::from(self.selection_ctx.dual_stall_epochs);
+        let s = f64::from(self.selection.selection_ctx.dual_stall_epochs);
         let dual_stall = (s / (s + 4.0)).clamp(0.0, 1.0);
-        match self.regime {
+        match self.selection.regime {
             Some(reg) => dual_stall.max(0.5 * reg.primal_stall_ema()).clamp(0.0, 1.0),
             None => dual_stall,
         }
     }
 
     fn queue_pressure(&self) -> f64 {
-        let open = self.nodes.len() as f64;
+        let open = self.indices.nodes.len() as f64;
         let processed = self
+            .selection
             .selection_ctx
             .nodes_processed
-            .max(self.pop_count)
+            .max(self.plunge.pop_count)
             .max(1) as f64;
         let ratio = open / (open + processed);
-        let mem_ratio = (open / (self.memory_switch_limit.max(1) as f64)).clamp(0.0, 1.0);
+        let mem_ratio = (open / (self.memory.switch_limit.max(1) as f64)).clamp(0.0, 1.0);
         ratio.max(mem_ratio).clamp(0.0, 1.0)
     }
 
@@ -799,16 +736,17 @@ impl FrontierQueue {
 
     fn plunge_cadence(&self) -> u64 {
         let gap_pm = fraction_to_per_mille(self.gap_fraction());
-        let stall_epochs = u64::from(self.selection_ctx.dual_stall_epochs);
+        let stall_epochs = u64::from(self.selection.selection_ctx.dual_stall_epochs);
         let stall_pm = (stall_epochs.saturating_mul(1_000)) / stall_epochs.saturating_add(4);
-        let open = u64::try_from(self.nodes.len()).unwrap_or(u64::MAX);
+        let open = u64::try_from(self.indices.nodes.len()).unwrap_or(u64::MAX);
         let processed = self
+            .selection
             .selection_ctx
             .nodes_processed
-            .max(self.pop_count)
+            .max(self.plunge.pop_count)
             .max(1);
         let ratio_pm = open.saturating_mul(1_000) / open.saturating_add(processed);
-        let mem_limit = u64::try_from(self.memory_switch_limit.max(1)).unwrap_or(u64::MAX);
+        let mem_limit = u64::try_from(self.memory.switch_limit.max(1)).unwrap_or(u64::MAX);
         let mem_pm = (open.saturating_mul(1_000) / mem_limit).min(1_000);
         let pressure_pm = ratio_pm.max(mem_pm);
 
@@ -840,7 +778,7 @@ impl FrontierQueue {
         };
         let depth_f = f64::from(node.tree.depth);
         let root_slope = if node.tree.depth > 0
-            && let Some(root_lb) = self.root_dual_bound
+            && let Some(root_lb) = self.stats.root_dual_bound
         {
             let diff = lb - root_lb;
             if diff.is_finite() {
@@ -851,8 +789,8 @@ impl FrontierQueue {
         } else {
             0.0
         };
-        let blended_rate = if self.step_deg_obs > 0 {
-            0.5 * self.avg_step_deg + 0.5 * root_slope
+        let blended_rate = if self.stats.step_deg_obs > 0 {
+            0.5 * self.stats.avg_step_deg + 0.5 * root_slope
         } else {
             root_slope
         };
@@ -879,12 +817,13 @@ impl FrontierQueue {
             return lb;
         }
         let gap = self.gap_fraction();
-        let stall_decay = 1.0 / (1.0 + 0.5 * f64::from(self.selection_ctx.dual_stall_epochs));
+        let stall_decay =
+            1.0 / (1.0 + 0.5 * f64::from(self.selection.selection_ctx.dual_stall_epochs));
         let dip_scale = match reason {
             OpenPickReason::PeriodicDip => 0.5,
             OpenPickReason::Backtrack => 1.0,
         };
-        let regime_scale = match self.regime {
+        let regime_scale = match self.selection.regime {
             Some(reg) => (0.50 + reg.steering().primal_weight).clamp(0.50, 1.35),
             None => 1.0,
         };
@@ -894,7 +833,7 @@ impl FrontierQueue {
     }
 
     fn within_plunge_tolerance(&self, cid: space_node::NodeId) -> bool {
-        let Some(child) = self.nodes.get(&cid) else {
+        let Some(child) = self.indices.nodes.get(&cid) else {
             return false;
         };
         let Some(child_lb) = child
@@ -909,10 +848,15 @@ impl FrontierQueue {
         let Some(best_lb) = self.effective_best_dual_bound() else {
             return true;
         };
-        let Some(inc) = self.selection_ctx.incumbent_obj.filter(|v| v.is_finite()) else {
+        let Some(inc) = self
+            .selection
+            .selection_ctx
+            .incumbent_obj
+            .filter(|v| v.is_finite())
+        else {
             return true;
         };
-        if self.incumbent_state == IncumbentState::Absent {
+        if self.selection.incumbent_state == IncumbentState::Absent {
             return true;
         }
         let span = inc - best_lb;
@@ -930,7 +874,7 @@ impl FrontierQueue {
 
     fn try_pop_plunge_child(&self) -> Option<space_node::NodeId> {
         let cid = self.first_live_plunge_node()?;
-        if self.plunge_run < self.plunge_cadence() && self.within_plunge_tolerance(cid) {
+        if self.plunge.plunge_run < self.plunge_cadence() && self.within_plunge_tolerance(cid) {
             Some(cid)
         } else {
             None
@@ -938,7 +882,7 @@ impl FrontierQueue {
     }
 
     fn best_bound_dip_period(&self) -> u64 {
-        if self.incumbent_state == IncumbentState::Absent {
+        if self.selection.incumbent_state == IncumbentState::Absent {
             return 4;
         }
         let gap = self.gap_fraction();
@@ -957,19 +901,24 @@ impl FrontierQueue {
 
     fn pick_best_open(&self, reason: OpenPickReason) -> Option<space_node::NodeId> {
         let dip_period = self.best_bound_dip_period();
-        if self.dip_count.saturating_add(1).is_multiple_of(dip_period) {
-            return self.by_lower.first().map(|k| k.id);
+        if self
+            .plunge
+            .dip_count
+            .saturating_add(1)
+            .is_multiple_of(dip_period)
+        {
+            return self.indices.by_lower.first().map(|k| k.id);
         }
 
         let candidates = [
-            self.by_lower.first().map(|k| k.id),
-            self.by_projection.first().map(|k| k.id),
-            self.by_estimate.first().map(|k| k.id),
+            self.indices.by_lower.first().map(|k| k.id),
+            self.indices.by_projection.first().map(|k| k.id),
+            self.indices.by_estimate.first().map(|k| k.id),
         ];
         let mut best_node: Option<&StoredNode> = None;
         let mut best_score = f64::INFINITY;
         for cid in candidates.into_iter().flatten() {
-            let Some(node) = self.nodes.get(&cid) else {
+            let Some(node) = self.indices.nodes.get(&cid) else {
                 continue;
             };
             let score = self.live_projection_score(node, reason);
@@ -993,17 +942,25 @@ impl FrontierQueue {
     }
 
     fn pick_next_id(&self) -> Option<(space_node::NodeId, PlungePick)> {
-        if self.memory_dfs_active {
-            return self.by_dfs.first().map(|k| (k.id, PlungePick::Plunge));
+        if self.memory.active {
+            return self
+                .indices
+                .by_dfs
+                .first()
+                .map(|k| (k.id, PlungePick::Plunge));
         }
 
         match self.policy.mode {
-            policy::NodeSelectionMode::BestBound => {
-                self.by_lower.first().map(|k| (k.id, PlungePick::Plunge))
-            }
-            policy::NodeSelectionMode::BestEstimate => {
-                self.by_estimate.first().map(|k| (k.id, PlungePick::Plunge))
-            }
+            policy::NodeSelectionMode::BestBound => self
+                .indices
+                .by_lower
+                .first()
+                .map(|k| (k.id, PlungePick::Plunge)),
+            policy::NodeSelectionMode::BestEstimate => self
+                .indices
+                .by_estimate
+                .first()
+                .map(|k| (k.id, PlungePick::Plunge)),
             policy::NodeSelectionMode::HybridPlungeEstimate => {
                 if let Some(cid) = self.try_pop_plunge_child() {
                     return Some((cid, PlungePick::Plunge));
@@ -1018,56 +975,54 @@ impl FrontierQueue {
                 self.pick_best_open(OpenPickReason::Backtrack)
                     .map(|id| (id, PlungePick::Backtrack))
             }
-            _ => self.by_lower.first().map(|k| (k.id, PlungePick::Plunge)),
+            _ => self
+                .indices
+                .by_lower
+                .first()
+                .map(|k| (k.id, PlungePick::Plunge)),
         }
     }
 
     fn remove_index_entries(&mut self, node: &StoredNode) {
-        self.open_weight = self
+        self.stats.open_weight = self
+            .stats
             .open_weight
             .saturating_sub(estimate::node_weight(node.tree.depth));
-        self.open_bounds
+        self.stats
+            .open_bounds
             .remove(estimate::bound_value(node.bound.lower.as_ref()));
         let est_bits = ordered_f64_bits(node.bound.estimate.to_f64_lossy());
         let lower = ExactBoundOrd(node.bound.lower.clone());
-        self.by_lower.remove(&LowerKey {
+        self.indices.by_lower.remove(&LowerKey {
             lower: lower.clone(),
             depth: Reverse(node.tree.depth),
             est_bits,
             id: node.id,
         });
-        self.by_estimate.remove(&EstimateKey {
+        self.indices.by_estimate.remove(&EstimateKey {
             approx_bits: est_bits,
             depth: Reverse(node.tree.depth),
             lower: lower.clone(),
             id: node.id,
         });
-        if let Some(p_bits) = self.proj_bits.remove(&node.id) {
-            self.by_projection.remove(&ProjectionKey {
-                proj_bits: p_bits,
-                depth: Reverse(node.tree.depth),
-                lower: lower.clone(),
-                id: node.id,
-            });
-        }
+        self.indices.by_projection.remove(&ProjectionKey {
+            proj_bits: node.proj_bits,
+            depth: Reverse(node.tree.depth),
+            lower: lower.clone(),
+            id: node.id,
+        });
         let neg_depth = u32::MAX.saturating_sub(node.tree.depth);
-        if let Some(seq) = self.dfs_seqs.remove(&node.id) {
-            self.by_dfs.remove(&DfsKey {
-                neg_depth,
-                est_bits,
-                lower,
-                neg_seq: u64::MAX.saturating_sub(seq),
-                id: node.id,
-            });
-        }
+        self.indices.by_dfs.remove(&DfsKey {
+            neg_depth,
+            est_bits,
+            lower,
+            neg_seq: u64::MAX.saturating_sub(node.dfs_seq),
+            id: node.id,
+        });
     }
 
     fn update_memory_state(&mut self) {
-        if self.nodes.len() >= self.memory_switch_limit {
-            self.memory_dfs_active = true;
-        } else if self.nodes.len() <= self.memory_resume_limit {
-            self.memory_dfs_active = false;
-        }
+        self.memory.update(self.indices.nodes.len());
     }
 }
 

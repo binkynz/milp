@@ -391,7 +391,7 @@ pub fn is_exact_integral_rejection(
         )
     );
     exact_rejected
-        && (!cert_policy::CertificationPolicy::from_mode(certified).is_vipr()
+        && (!cert_policy::CertificationPolicy::from_mode(certified).emit_vipr_certificate
             || matches!(
                 rejection,
                 Some(
@@ -492,8 +492,8 @@ pub(crate) fn solve_relaxation_with_tree_cuts_and_basis(
 ) -> Result<(session::LpOutcome, Option<basis::BasisState>), branch::BranchError> {
     let (tree_cuts, cut_scheduler) = cut_state;
     tree_cuts.sync_reset_if_cleared(cut_scheduler);
-    let is_vipr = cert_policy::CertificationPolicy::from_policy(req.mip.cert).is_vipr();
-    let rc_raw_cutoff = (!is_vipr)
+    let cert_pol = cert_policy::CertificationPolicy::from_policy(req.mip.cert);
+    let rc_raw_cutoff = (!cert_pol.emit_vipr_certificate)
         .then_some(req.incumbent_bound)
         .flatten()
         .map(|inc| {
@@ -528,7 +528,7 @@ pub(crate) fn solve_relaxation_with_tree_cuts_and_basis(
     let mut pre_cut_basis: Option<basis::BasisState> = None;
     if req.tree_cuts_enabled.is_on()
         && req.mip.cuts.enabled.is_on()
-        && !is_vipr
+        && !cert_pol.require_certified_cuts
         && let session::LpOutcome::Optimal {
             ref primal,
             ref safe_bound,

@@ -389,28 +389,6 @@ impl IncumbentRecord {
     }
 }
 
-#[cfg(test)]
-impl IncumbentRecord {
-    /// Test-only record with neutral heuristic attribution at zero work.
-    pub(crate) fn for_test(
-        point: heur::PrimalCandidate,
-        rank_objectives: Vec<number::Rational>,
-    ) -> Self {
-        Self::new(
-            point,
-            0,
-            0,
-            rank_objectives,
-            space::lazy::Source::Heuristic,
-            Discovery::new(
-                heur::ExecutionStage::Tree,
-                metrics::Phase::TreeHeuristics,
-                0,
-            ),
-        )
-    }
-}
-
 /// Reports `bound`, capped at `incumbent`, as a [`SearchEvent::DualBoundImproved`] on `level`.
 /// Incumbent-based reductions make a restricted bound valid only below the incumbent.
 pub(crate) fn report_dual_bound(
@@ -834,4 +812,32 @@ pub(crate) const fn execution_limit_reached(
     cumulative_sub_ticks: u64,
 ) -> bool {
     matches!(mip_policy.execution.work_limit, Some(limit) if cumulative_sub_ticks >= limit.sub_ticks())
+}
+
+#[cfg(test)]
+mod test_support {
+    use milp_core::space;
+    use milp_exact::number;
+    use milp_heur as heur;
+    use milp_model::kernel::metrics;
+
+    use crate::{Discovery, IncumbentRecord};
+
+    pub(crate) fn incumbent(
+        point: heur::PrimalCandidate,
+        rank_objectives: Vec<number::Rational>,
+    ) -> IncumbentRecord {
+        IncumbentRecord::new(
+            point,
+            0,
+            0,
+            rank_objectives,
+            space::lazy::Source::Heuristic,
+            Discovery::new(
+                heur::ExecutionStage::Tree,
+                metrics::Phase::TreeHeuristics,
+                0,
+            ),
+        )
+    }
 }

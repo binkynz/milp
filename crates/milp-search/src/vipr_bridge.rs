@@ -9,6 +9,8 @@ use milp_cert as cert;
 #[cfg(feature = "vipr")]
 use milp_core::clock;
 use milp_core::problem;
+#[cfg(feature = "vipr")]
+use milp_model::kernel::cert_policy;
 use milp_model::{ablation, policy};
 use milp_sym as symmetry;
 
@@ -90,12 +92,12 @@ impl TreeViprState {
 /// Initializes an optional [`TreeViprState`] when VIPR certification is active.
 #[cfg(feature = "vipr")]
 pub(crate) fn init_tree_vipr_state(
-    is_vipr: bool,
+    cert_pol: cert_policy::CertificationPolicy,
     prob: &problem::Problem,
     active_level: problem::objective::LevelId,
     mip_policy: &policy::MipPolicy,
 ) -> Result<Option<TreeViprState>, search::SearchError> {
-    if !is_vipr {
+    if !cert_pol.emit_vipr_certificate {
         return Ok(None);
     }
     Ok(Some(TreeViprState::Active(Box::new(
@@ -172,14 +174,16 @@ pub(crate) fn emit_root_vipr_claim(
     incumbent: Option<&search::IncumbentRecord>,
     global_clock: &mut clock::GlobalClock,
 ) -> Result<(Option<cert::EmittedProof>, search::ViprStatus), search::SearchError> {
+    let cached_model = cert::leaf::CachedLeafModel::from_problem(prob)?;
     let mut clk =
         clock::DetClock::new(clock::WorkerId::MAIN, mip_policy.execution.family_weights());
-    let claim_res = cert::leaf::derive_exact_root_claim_into_dag(
+    let claim_res = cert::leaf::derive_exact_root_claim_cached_into_dag(
         rec.dag_mut(),
         prob,
         active_level,
         &mip_policy.lp_bridge,
         None,
+        Some(&cached_model),
         &mut clk,
     );
     global_clock.merge_deltas([clk.take_delta()]);
@@ -273,17 +277,23 @@ pub(crate) fn finalize_tree_vipr(
         return Ok((None, search::ViprStatus::NotProven));
     }
 
-    for open_id in rec.open_leaf_ids() {
+    let open_ids = rec.open_leaf_ids();
+    let mut cached_model: Option<cert::leaf::CachedLeafModel> = None;
+    for open_id in open_ids {
         if let Some(active_bounds) = rec.node_bounds(open_id).cloned() {
+            if cached_model.is_none() {
+                cached_model = Some(cert::leaf::CachedLeafModel::from_problem(prob)?);
+            }
             let mut leaf_clk =
                 clock::DetClock::new(clock::WorkerId::MAIN, mip_policy.execution.family_weights());
-            let claim_res = cert::leaf::derive_exact_leaf_with_hint_into_dag(
+            let claim_res = cert::leaf::derive_exact_leaf_with_hint_cached_into_dag(
                 rec.dag_mut(),
                 prob,
                 &active_bounds,
                 active_level,
                 &mip_policy.lp_bridge,
                 None,
+                cached_model.as_ref(),
                 &mut leaf_clk,
             );
             global_clock.merge_deltas([leaf_clk.take_delta()]);

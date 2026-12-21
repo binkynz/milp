@@ -56,14 +56,6 @@ pub(super) fn smooth_gap_scale_from_ratio(rel_gap: Option<f64>) -> f64 {
     }
 }
 
-#[cfg(test)]
-pub(super) fn smooth_gap_scale(
-    lb: Option<&number::Rational>,
-    inc: Option<&search::IncumbentRecord>,
-) -> f64 {
-    smooth_gap_scale_from_ratio(rel_gap_ratio(lb, inc))
-}
-
 pub(super) fn effective_root_stage_cap_sub(mip_policy: &policy::MipPolicy) -> Option<u64> {
     mip_policy
         .search

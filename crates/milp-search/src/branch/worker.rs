@@ -1680,7 +1680,7 @@ fn run_node_step_inner(
                 }
                 if let Some(inc) = spec.incumbent_bound
                     && !cert_policy::CertificationPolicy::from_policy(worker.policies.mip.cert)
-                        .is_vipr()
+                        .emit_vipr_certificate
                     && let Some(raw_rc) = worker.relaxation.lp.take_reduced_costs()
                 {
                     let rc_lb = number::Rational::from_value(raw_rc.lp_bound)
@@ -2209,8 +2209,8 @@ fn handle_optimal_node(
 
     let br_before = worker.runtime.clock.spent_sub_ticks();
     let combined_metrics = branch_metrics(spec.metrics, &worker.pending.metrics);
-    let is_vipr = cert_policy::CertificationPolicy::from_policy(worker.policies.mip.cert).is_vipr();
-    let dominance = match (is_vipr, spec.incumbent_bound) {
+    let cert_pol = cert_policy::CertificationPolicy::from_policy(worker.policies.mip.cert);
+    let dominance = match (cert_pol.emit_vipr_certificate, spec.incumbent_bound) {
         (true, _) | (_, None) => None,
         (false, Some(incumbent)) => {
             let tie_pruning = if spec.ctx.objective.position == objective::Position::Last
@@ -2269,7 +2269,7 @@ fn handle_optimal_node(
             &mut worker.runtime.clock,
         );
     let mut proof_bounds = select_rt.proof_bounds;
-    if is_vipr {
+    if cert_pol.emit_vipr_certificate {
         proof_bounds = select::StrongBranchProofBounds::default();
     }
     let sel_out = match sel_res {

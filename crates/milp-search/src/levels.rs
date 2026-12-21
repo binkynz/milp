@@ -49,29 +49,6 @@ enum InitialBlocks {
     },
 }
 
-/// Orchestrates all declared lexicographic objective levels on `problem` using persistent
-/// [`holds::LexWorkingClone`], root/dynamic component analysis, optimal-face fixing extraction,
-/// strict hold verification, tie resolution, and fail-closed cancel reassembly.
-#[cfg(test)]
-pub(crate) fn solve_all_levels(
-    problem: &problem::Problem,
-    mip_policy: &policy::MipPolicy,
-    execution: &exec::Execution,
-    warm_starts: &[Vec<number::Rational>],
-    cancel: Option<&clock::CancelToken>,
-    observer: &mut dyn search::SearchObserver,
-) -> Result<search::SolveOutcome, search::SearchError> {
-    solve_all_levels_with_overrides(
-        problem,
-        mip_policy,
-        &[],
-        execution,
-        warm_starts,
-        cancel,
-        observer,
-    )
-}
-
 /// Orchestrates all declared lexicographic objective levels on `problem` applying independent
 /// per-level [`policy::MipPolicy`] overrides keyed by [`problem::objective::LevelId`] without
 /// cross-level squashing.
@@ -436,9 +413,13 @@ pub(crate) fn solve_all_levels_with_ablation(
                 block.resumable = controlled.resumable;
                 let res = controlled.result;
                 let hard_reached =
-                    search::execution_limit_reached(mip_policy, res.cumulative_sub_ticks)
-                        || search::execution_limit_reached(level_policy, res.cumulative_sub_ticks)
-                        || level_cap_sub.is_some_and(|cap| res.cumulative_sub_ticks >= cap);
+                    search::execution_limit_reached(mip_policy, res.telemetry.cumulative_sub_ticks)
+                        || search::execution_limit_reached(
+                            level_policy,
+                            res.telemetry.cumulative_sub_ticks,
+                        )
+                        || level_cap_sub
+                            .is_some_and(|cap| res.telemetry.cumulative_sub_ticks >= cap);
                 let stopped_by_hard_limit = matches!(
                     res.outcome.status,
                     search::SolveStatus::FeasibleStopped {
@@ -454,25 +435,25 @@ pub(crate) fn solve_all_levels_with_ablation(
                         b_idx,
                         res.outcome.best_dual_bound.as_ref(),
                         observer,
-                        res.cumulative_sub_ticks,
+                        res.telemetry.cumulative_sub_ticks,
                     );
                 }
-                cumulative_sub_ticks = res.cumulative_sub_ticks;
-                cumulative_stats = res.cumulative_stats;
+                cumulative_sub_ticks = res.telemetry.cumulative_sub_ticks;
+                cumulative_stats = res.telemetry.cumulative_stats;
                 let delta = metrics::MetricsDelta {
-                    phase_sub_ticks: *res.metrics.all_phase_sub_ticks(),
-                    heur_lp_sub_ticks: res.metrics.heur_lp_sub_ticks(),
-                    node_lp_sub_ticks: res.metrics.node_lp_sub_ticks(),
-                    nodes_processed: res.metrics.nodes_processed(),
-                    lp_solves: res.metrics.lp_solves(),
-                    simplex_pivots: res.metrics.simplex_pivots(),
-                    cuts_applied: res.metrics.cuts_applied(),
-                    clauses_learned: res.metrics.clauses_learned(),
-                    tightenings: res.metrics.tightenings(),
-                    restarts: res.metrics.restarts(),
+                    phase_sub_ticks: *res.telemetry.metrics.all_phase_sub_ticks(),
+                    heur_lp_sub_ticks: res.telemetry.metrics.heur_lp_sub_ticks(),
+                    node_lp_sub_ticks: res.telemetry.metrics.node_lp_sub_ticks(),
+                    nodes_processed: res.telemetry.metrics.nodes_processed(),
+                    lp_solves: res.telemetry.metrics.lp_solves(),
+                    simplex_pivots: res.telemetry.metrics.simplex_pivots(),
+                    cuts_applied: res.telemetry.metrics.cuts_applied(),
+                    clauses_learned: res.telemetry.metrics.clauses_learned(),
+                    tightenings: res.telemetry.metrics.tightenings(),
+                    restarts: res.telemetry.metrics.restarts(),
                 };
                 total_metrics.merge_delta(&delta);
-                let tp = res.metrics.tree_progress();
+                let tp = res.telemetry.metrics.tree_progress();
                 if tp.is_closed() {
                     closed_tree_progress = Some(tp);
                 } else {
@@ -482,12 +463,12 @@ pub(crate) fn solve_all_levels_with_ablation(
                 level_nodes = level_nodes.saturating_add(res.outcome.nodes_explored);
                 level_work = level_work.saturating_add(res.outcome.work_spent_sub_ticks);
 
-                block.working.carried_basis = res.final_basis;
-                block.working.carried_cuts = res.surviving_cuts;
-                block.working.carried_clauses = res.surviving_clauses;
-                block.working.carried_fixings = res.surviving_fixings;
-                block.working.carried_pseudocosts = res.surviving_pseudocosts;
-                block.cached_reduced = res.cached_reduced;
+                block.working.carried_basis = res.carryover.final_basis;
+                block.working.carried_cuts = res.carryover.surviving_cuts;
+                block.working.carried_clauses = res.carryover.surviving_clauses;
+                block.working.carried_fixings = res.carryover.surviving_fixings;
+                block.working.carried_pseudocosts = res.carryover.surviving_pseudocosts;
+                block.cached_reduced = res.carryover.cached_reduced;
                 if res.incumbent.is_some() {
                     block.working.carried_incumbent = res.incumbent;
                 }
@@ -495,17 +476,17 @@ pub(crate) fn solve_all_levels_with_ablation(
                     final_opt = res.optimality;
                 }
                 final_vipr_status =
-                    vipr_bridge::combine_vipr_status(final_vipr_status, res.vipr_status);
+                    vipr_bridge::combine_vipr_status(final_vipr_status, res.cert.vipr_status);
                 #[cfg(feature = "vipr")]
                 {
-                    if res.vipr_proof.is_some() {
-                        final_vipr_proof = res.vipr_proof.clone();
+                    if res.cert.vipr_proof.is_some() {
+                        final_vipr_proof = res.cert.vipr_proof.clone();
                     }
                     vipr_bridge::record_level_vipr(
                         &mut level_vipr_proofs,
                         lvl_id,
-                        res.vipr_status,
-                        res.vipr_proof,
+                        res.cert.vipr_status,
+                        res.cert.vipr_proof,
                     );
                 }
 
@@ -516,11 +497,11 @@ pub(crate) fn solve_all_levels_with_ablation(
                     *slot = Some(inc.clone());
                     block.last_reading = Some(inc.clone());
                 }
-                if res.root_postsolve.is_some() {
-                    block.last_postsolve = res.root_postsolve;
+                if res.carryover.root_postsolve.is_some() {
+                    block.last_postsolve = res.carryover.root_postsolve;
                 }
-                if res.root_reduced_costs.is_some() {
-                    block.last_reduced_costs = res.root_reduced_costs;
+                if res.carryover.root_reduced_costs.is_some() {
+                    block.last_reduced_costs = res.carryover.root_reduced_costs;
                 }
                 if let Some(ref db) = res.outcome.best_dual_bound
                     && let Some(slot) = block_duals.get_mut(b_idx)
@@ -1103,7 +1084,7 @@ fn can_auto_split_from(
 ) -> bool {
     if mip_policy.search.epoch.component_decomposition.is_off()
         || !problem.families().is_empty()
-        || cert_policy::CertificationPolicy::from_policy(mip_policy.cert).is_vipr()
+        || cert_policy::CertificationPolicy::from_policy(mip_policy.cert).emit_vipr_certificate
         || mip_policy.presolve.enabled.is_off()
     {
         return false;
@@ -2099,6 +2080,25 @@ mod tests {
 
     use crate as search;
 
+    fn solve_all_levels(
+        problem: &milp_core::problem::Problem,
+        mip_policy: &policy::MipPolicy,
+        execution: &exec::Execution,
+        warm_starts: &[Vec<number::Rational>],
+        cancel: Option<&milp_core::clock::CancelToken>,
+        observer: &mut dyn search::SearchObserver,
+    ) -> Result<search::SolveOutcome, search::SearchError> {
+        super::solve_all_levels_with_overrides(
+            problem,
+            mip_policy,
+            &[],
+            execution,
+            warm_starts,
+            cancel,
+            observer,
+        )
+    }
+
     struct NoopObserver;
 
     impl search::SearchObserver for NoopObserver {
@@ -2150,7 +2150,7 @@ mod tests {
         let mip_policy = policy::MipPolicy::default();
         let execution = exec::Execution::Inline;
         let mut obs = NoopObserver;
-        let outcome = super::solve_all_levels(&prob, &mip_policy, &execution, &[], None, &mut obs)
+        let outcome = solve_all_levels(&prob, &mip_policy, &execution, &[], None, &mut obs)
             .expect("lex solve succeeds");
 
         assert_eq!(outcome.status, search::SolveStatus::Optimal);
@@ -2213,7 +2213,7 @@ mod tests {
         let mip_policy = policy::MipPolicy::default();
         let execution = exec::Execution::Inline;
         let mut obs = NoopObserver;
-        let outcome = super::solve_all_levels(&prob, &mip_policy, &execution, &[], None, &mut obs)
+        let outcome = solve_all_levels(&prob, &mip_policy, &execution, &[], None, &mut obs)
             .expect("lex solve succeeds");
 
         assert_eq!(outcome.status, search::SolveStatus::Optimal);
@@ -2275,7 +2275,7 @@ mod tests {
         mip_policy.execution.restart_rule = policy::RestartRule::Off;
         let execution = exec::Execution::Inline;
         let mut obs = NoopObserver;
-        let outcome = super::solve_all_levels(&prob, &mip_policy, &execution, &[], None, &mut obs)
+        let outcome = solve_all_levels(&prob, &mip_policy, &execution, &[], None, &mut obs)
             .expect("solve with component_decomposition=Off succeeds");
         assert_eq!(outcome.status, search::SolveStatus::Optimal);
         let inc = outcome.incumbent.expect("incumbent");
@@ -2335,9 +2335,9 @@ mod tests {
         let execution = exec::Execution::Inline;
         let mut obs = NoopObserver;
 
-        let out_on = super::solve_all_levels(&prob, &mip_on, &execution, &[], None, &mut obs)
+        let out_on = solve_all_levels(&prob, &mip_on, &execution, &[], None, &mut obs)
             .expect("decomp on succeeds");
-        let out_off = super::solve_all_levels(&prob, &mip_off, &execution, &[], None, &mut obs)
+        let out_off = solve_all_levels(&prob, &mip_off, &execution, &[], None, &mut obs)
             .expect("decomp off succeeds");
         assert_eq!(out_on.status, search::SolveStatus::Optimal);
         assert_eq!(out_off.status, search::SolveStatus::Optimal);
@@ -2456,9 +2456,8 @@ mod tests {
             let execution = exec::Execution::Inline;
             let mut obs = NoopObserver;
 
-            let outcome =
-                super::solve_all_levels(&prob, &mip_policy, &execution, &[], None, &mut obs)
-                    .expect("tight multi-block solve succeeds");
+            let outcome = solve_all_levels(&prob, &mip_policy, &execution, &[], None, &mut obs)
+                .expect("tight multi-block solve succeeds");
 
             let lvl0 = outcome.levels.first().expect("level 0 outcome");
             assert!(
@@ -2482,7 +2481,7 @@ mod tests {
                 let mut mip_policy = policy::MipPolicy::default();
                 mip_policy.execution.work_limit = Some(policy::DetBudget::from_ticks(2_048));
                 let mut obs = NoopObserver;
-                let outcome = super::solve_all_levels(
+                let outcome = solve_all_levels(
                     &prob,
                     &mip_policy,
                     &exec::Execution::Inline,
@@ -2522,13 +2521,12 @@ mod tests {
         let mut obs_2l = RecordingObserver::new();
         let mut obs_unlim = RecordingObserver::new();
 
-        let out_l = super::solve_all_levels(&prob, &pol_l, &execution, &[], None, &mut obs_l)
+        let out_l = solve_all_levels(&prob, &pol_l, &execution, &[], None, &mut obs_l)
             .expect("L solve succeeds");
-        let out_2l = super::solve_all_levels(&prob, &pol_2l, &execution, &[], None, &mut obs_2l)
+        let out_2l = solve_all_levels(&prob, &pol_2l, &execution, &[], None, &mut obs_2l)
             .expect("2L solve succeeds");
-        let out_unlim =
-            super::solve_all_levels(&prob, &pol_unlim, &execution, &[], None, &mut obs_unlim)
-                .expect("unlimited solve succeeds");
+        let out_unlim = solve_all_levels(&prob, &pol_unlim, &execution, &[], None, &mut obs_unlim)
+            .expect("unlimited solve succeeds");
 
         let prefix_len = obs_l
             .events
@@ -2581,13 +2579,12 @@ mod tests {
         let mut obs_2l = RecordingObserver::new();
         let mut obs_unlim = RecordingObserver::new();
 
-        let out_l = super::solve_all_levels(&prob, &pol_l, &execution, &[], None, &mut obs_l)
+        let out_l = solve_all_levels(&prob, &pol_l, &execution, &[], None, &mut obs_l)
             .expect("L solve succeeds");
-        let out_2l = super::solve_all_levels(&prob, &pol_2l, &execution, &[], None, &mut obs_2l)
+        let out_2l = solve_all_levels(&prob, &pol_2l, &execution, &[], None, &mut obs_2l)
             .expect("2L solve succeeds");
-        let out_unlim =
-            super::solve_all_levels(&prob, &pol_unlim, &execution, &[], None, &mut obs_unlim)
-                .expect("unlimited solve succeeds");
+        let out_unlim = solve_all_levels(&prob, &pol_unlim, &execution, &[], None, &mut obs_unlim)
+            .expect("unlimited solve succeeds");
 
         let prefix_len = obs_l
             .events
@@ -2653,7 +2650,7 @@ mod tests {
         let execution = exec::Execution::Inline;
         let mut obs = NoopObserver;
 
-        let outcome = super::solve_all_levels(&prob, &mip_policy, &execution, &[], None, &mut obs)
+        let outcome = solve_all_levels(&prob, &mip_policy, &execution, &[], None, &mut obs)
             .expect("level_work_limit multi-block solve succeeds");
         let lvl0 = outcome.levels.first().expect("level 0");
         // Level 0 must stop near level_work_limit rather than multiplying it by 12+ slices.
@@ -2675,7 +2672,7 @@ mod tests {
         let execution = exec::Execution::Inline;
         let mut obs = RecordingObserver::new();
 
-        let outcome = super::solve_all_levels(&prob, &mip_policy, &execution, &[], None, &mut obs)
+        let outcome = solve_all_levels(&prob, &mip_policy, &execution, &[], None, &mut obs)
             .expect("multi-block solve succeeds");
         assert_eq!(outcome.status, search::SolveStatus::Optimal);
         assert!(
@@ -2841,9 +2838,9 @@ mod tests {
         let mut obs_on = RecordingObserver::new();
         let mut obs_off = NoopObserver;
 
-        let out_on = super::solve_all_levels(&prob, &mip_on, &execution, &[], None, &mut obs_on)
+        let out_on = solve_all_levels(&prob, &mip_on, &execution, &[], None, &mut obs_on)
             .expect("split solve succeeds");
-        let out_off = super::solve_all_levels(&prob, &mip_off, &execution, &[], None, &mut obs_off)
+        let out_off = solve_all_levels(&prob, &mip_off, &execution, &[], None, &mut obs_off)
             .expect("unsplit solve succeeds");
 
         assert_eq!(out_on.status, search::SolveStatus::Optimal);

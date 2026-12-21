@@ -346,14 +346,6 @@ impl NodeProbeCache {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn with_max_entries(max_entries: usize) -> Self {
-        Self {
-            max_entries: max_entries.max(1),
-            ..Self::with_defaults()
-        }
-    }
-
     /// Number of cached `(NodeKey, column::Id)` probe records.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -736,7 +728,8 @@ mod tests {
     #[test]
     fn lru_eviction_and_bounded_range_generation_eviction_behave_smoothly() {
         for cap in [2_usize, 4, 8] {
-            let mut cache = strong_cache::NodeProbeCache::with_max_entries(cap);
+            let mut cache = strong_cache::NodeProbeCache::with_defaults();
+            cache.max_entries = cap.max(1);
             let node = strong_cache::NodeKey::new(0, space_node::NodeId::new(0, 1));
             let stamp = strong_cache::LpChangeStamp::new(0, 0, None, 0);
             for i in 0..cap {

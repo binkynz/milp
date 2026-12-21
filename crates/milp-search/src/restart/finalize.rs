@@ -5,7 +5,7 @@ use std::sync::Arc;
 use milp_core::{clock, problem, proof};
 use milp_exact::number;
 use milp_heur as heur;
-use milp_model::kernel::metrics;
+use milp_model::kernel::{cert_policy, metrics};
 use milp_model::lp_bridge::basis;
 use milp_model::policy;
 use milp_presolve::postsolve;
@@ -24,7 +24,7 @@ pub(crate) fn finalize_early_result(
     heur_delta: heur::scheduler::SchedulerDelta,
     global_metrics: metrics::Metrics,
     global_clock: &clock::GlobalClock,
-    is_vipr: bool,
+    cert_pol: cert_policy::CertificationPolicy,
 ) -> coordinator::SingleLevelResult {
     coordinator::SingleLevelResult {
         outcome: search::LevelOutcome {
@@ -40,25 +40,31 @@ pub(crate) fn finalize_early_result(
         incumbent: None,
         ray: None,
         optimality: None,
-        final_basis: input.clone_state.carried_basis,
-        surviving_cuts: input.clone_state.carried_cuts,
-        surviving_clauses: input.clone_state.carried_clauses,
-        surviving_fixings: input.clone_state.carried_fixings,
-        surviving_pseudocosts: input.clone_state.carried_pseudocosts,
-        heur_delta,
-        metrics: global_metrics,
-        cumulative_sub_ticks: global_clock.cumulative_sub_ticks(),
-        cumulative_stats: global_clock.cumulative_stats(),
-        vipr_status: if is_vipr {
-            crate::ViprStatus::NotProven
-        } else {
-            crate::ViprStatus::NotRequested
+        carryover: coordinator::LevelCarryover {
+            final_basis: input.clone_state.carried_basis,
+            surviving_cuts: input.clone_state.carried_cuts,
+            surviving_clauses: input.clone_state.carried_clauses,
+            surviving_fixings: input.clone_state.carried_fixings,
+            surviving_pseudocosts: input.clone_state.carried_pseudocosts,
+            root_postsolve: None,
+            root_reduced_costs: None,
+            cached_reduced: None,
         },
-        #[cfg(feature = "vipr")]
-        vipr_proof: None,
-        root_postsolve: None,
-        root_reduced_costs: None,
-        cached_reduced: None,
+        heur_delta,
+        telemetry: coordinator::LevelTelemetry {
+            metrics: global_metrics,
+            cumulative_sub_ticks: global_clock.cumulative_sub_ticks(),
+            cumulative_stats: global_clock.cumulative_stats(),
+        },
+        cert: coordinator::LevelCertResult {
+            vipr_status: if cert_pol.emit_vipr_certificate {
+                crate::ViprStatus::NotProven
+            } else {
+                crate::ViprStatus::NotRequested
+            },
+            #[cfg(feature = "vipr")]
+            vipr_proof: None,
+        },
     }
 }
 
@@ -104,7 +110,7 @@ pub(crate) struct TreeFinalizeInput<'a> {
     /// Candidate linear recession ray detected at the root prior to tree search.
     pub(crate) candidate_ray: Option<proof::Ray>,
     #[cfg(not(feature = "vipr"))]
-    pub(crate) is_vipr: bool,
+    pub(crate) cert_pol: cert_policy::CertificationPolicy,
     pub(crate) table_retention: TableRetention,
     pub(crate) cancel: Option<&'a clock::CancelToken>,
 }
@@ -123,13 +129,13 @@ fn settle_exhausted_tree(
 ) -> (search::SolveStatus, Option<proof::Ray>) {
     if status != search::SolveStatus::Optimal
         || (!coord.has_unproved_leaf_closure()
-            && (input.root.dual_bound.is_some() || coord.best_dual_bound.is_some()))
+            && (input.root.dual_bound.is_some() || coord.primal_dual.best_dual_bound.is_some()))
     {
         return (status, None);
     }
     let orig_prob = &input.ctx.problems.original_problem;
     let base_pt = incumbent.map(|inc| inc.point.values.as_slice());
-    let held_levels = proof::HeldLevels::Only(&coord.held_level_ids);
+    let held_levels = proof::HeldLevels::Only(&coord.primal_dual.held_level_ids);
     let mut clk = clock::DetClock::new(
         clock::WorkerId::MAIN,
         input.mip_policy.execution.family_weights(),
@@ -149,7 +155,7 @@ fn settle_exhausted_tree(
             let valid_at_orig = base_pt.is_some()
                 || !search::recession::has_unfixed_indicators_or_families(orig_prob);
             if incumbent.is_some() && valid_at_orig {
-                coord.best_dual_bound = None;
+                coord.primal_dual.best_dual_bound = None;
                 (search::SolveStatus::Unbounded, Some(ray))
             } else {
                 (
@@ -184,7 +190,7 @@ fn certify_candidate_ray(
         cand_ray.cloned(),
         &input.ctx.problems.original_problem,
         input.active_level,
-        proof::HeldLevels::Only(&coord.held_level_ids),
+        proof::HeldLevels::Only(&coord.primal_dual.held_level_ids),
         base_pt,
         (input.mip_policy, input.cancel),
         &mut ray_clk,
@@ -210,7 +216,7 @@ fn resolve_ray_status(
         global_clock,
     ) {
         Ok(r) if incumbent.is_some() && valid_at_orig => {
-            coord.best_dual_bound = None;
+            coord.primal_dual.best_dual_bound = None;
             (search::SolveStatus::Unbounded, Some(r))
         }
         Ok(r) if incumbent.is_none() => (search::SolveStatus::InfeasibleOrUnbounded, Some(r)),
@@ -239,11 +245,11 @@ pub(crate) fn finalize_tree_search(
     let polished_inc = commit::maybe_run_polish(commit::PolishCallContext {
         ctx: input.ctx,
         mip_policy: input.mip_policy,
-        current_incumbent: coord.incumbent.take(),
-        held_limits: &coord.held_limits,
-        best_dual: coord.best_dual_bound.as_ref(),
+        current_incumbent: coord.primal_dual.incumbent.take(),
+        held_limits: &coord.primal_dual.held_limits,
+        best_dual: coord.primal_dual.best_dual_bound.as_ref(),
         global_metrics: &mut global_metrics,
-        solutions_found: coord.solutions_found,
+        solutions_found: coord.primal_dual.solutions_found,
         global_clock: &mut global_clock,
         heur_scheduler: &mut heur_scheduler,
         heur_delta: &mut heur_delta,
@@ -269,7 +275,7 @@ pub(crate) fn finalize_tree_search(
                 )
             {
                 if polished_inc.is_some() {
-                    coord.best_dual_bound = None;
+                    coord.primal_dual.best_dual_bound = None;
                     (search::SolveStatus::Unbounded, Some(orig_ray))
                 } else {
                     (search::SolveStatus::InfeasibleOrUnbounded, Some(orig_ray))
@@ -325,7 +331,7 @@ pub(crate) fn finalize_tree_search(
         &mut global_clock,
     )?;
     #[cfg(not(feature = "vipr"))]
-    let vipr_status = if input.is_vipr {
+    let vipr_status = if input.cert_pol.emit_vipr_certificate {
         crate::ViprStatus::NotProven
     } else {
         crate::ViprStatus::NotRequested
@@ -333,9 +339,9 @@ pub(crate) fn finalize_tree_search(
 
     let best_inc_val = polished_inc.as_ref().map(|i| i.point.objective.clone());
     let final_dual = if final_status == search::SolveStatus::Optimal {
-        best_inc_val.clone().or(coord.best_dual_bound)
+        best_inc_val.clone().or(coord.primal_dual.best_dual_bound)
     } else {
-        coord.best_dual_bound
+        coord.primal_dual.best_dual_bound
     };
 
     let keep_reduced = match input.table_retention {
@@ -344,9 +350,9 @@ pub(crate) fn finalize_tree_search(
     };
     let cached_reduced = Some(coordinator::CachedReducedState {
         ctx: Arc::clone(input.ctx),
-        pseudocost_table: keep_reduced.then_some(coord.pseudocost_table),
+        pseudocost_table: keep_reduced.then_some(coord.tables.pseudocosts.table),
         orig_fixings: if keep_reduced {
-            coord.orig_fixings
+            coord.fixings.orig_fixings
         } else {
             Vec::new()
         },
@@ -355,15 +361,15 @@ pub(crate) fn finalize_tree_search(
         if keep_reduced {
             (
                 input.root.basis,
-                Arc::unwrap_or_clone(coord.cut_pool),
-                Arc::unwrap_or_clone(coord.conflict_store),
-                coord.global_fixings.active_slice(input.active_level, None),
-                Some(coord.pseudocosts),
+                Arc::unwrap_or_clone(coord.tables.cuts.table),
+                Arc::unwrap_or_clone(coord.tables.clauses.table),
+                coord.fixings.table.active_slice(input.active_level, None),
+                Some(coord.tables.pending_pseudocosts),
             )
         } else {
-            let mut cleared_cuts = Arc::unwrap_or_clone(coord.cut_pool);
+            let mut cleared_cuts = Arc::unwrap_or_clone(coord.tables.cuts.table);
             cleared_cuts.clear();
-            let mut cleared_clauses = Arc::unwrap_or_clone(coord.conflict_store);
+            let mut cleared_clauses = Arc::unwrap_or_clone(coord.tables.clauses.table);
             cleared_clauses.clear();
             (None, cleared_cuts, cleared_clauses, Vec::new(), None)
         };
@@ -382,20 +388,90 @@ pub(crate) fn finalize_tree_search(
         incumbent: polished_inc,
         ray,
         optimality: opt_witness,
-        final_basis,
-        surviving_cuts,
-        surviving_clauses,
-        surviving_fixings,
-        surviving_pseudocosts,
+        carryover: coordinator::LevelCarryover {
+            final_basis,
+            surviving_cuts,
+            surviving_clauses,
+            surviving_fixings,
+            surviving_pseudocosts,
+            root_postsolve: input.root.postsolve,
+            root_reduced_costs: input.root.reduced_costs,
+            cached_reduced,
+        },
         heur_delta,
-        metrics: global_metrics,
-        cumulative_sub_ticks: global_clock.cumulative_sub_ticks(),
-        cumulative_stats: global_clock.cumulative_stats(),
-        vipr_status,
-        #[cfg(feature = "vipr")]
-        vipr_proof,
-        root_postsolve: input.root.postsolve,
-        root_reduced_costs: input.root.reduced_costs,
-        cached_reduced,
+        telemetry: coordinator::LevelTelemetry {
+            metrics: global_metrics,
+            cumulative_sub_ticks: global_clock.cumulative_sub_ticks(),
+            cumulative_stats: global_clock.cumulative_stats(),
+        },
+        cert: coordinator::LevelCertResult {
+            vipr_status,
+            #[cfg(feature = "vipr")]
+            vipr_proof,
+        },
     })
+}
+
+/// Returns `true` when restarts are permitted under the active policy, frontier, and restart cap.
+pub(super) fn restart_allowed(
+    coord: &commit::CoordinatorState,
+    mip_policy: &policy::MipPolicy,
+    restarts_done: u32,
+) -> bool {
+    mip_policy.execution.restart_rule != policy::RestartRule::Off
+        && !cert_policy::CertificationPolicy::from_policy(mip_policy.cert).emit_vipr_certificate
+        && !coord.tree.frontier.is_empty()
+        && restarts_done < mip_policy.search.epoch.restarts_max.get()
+}
+
+/// Classifies the global fixings committed since the last restart.
+pub(super) fn fixing_restart_decision(
+    coord: &commit::CoordinatorState,
+    ctx: &state::LevelContext,
+    mip_policy: &policy::MipPolicy,
+    initial_dual: Option<&number::Rational>,
+    total_valid_fixings: usize,
+) -> super::RestartDecision {
+    let prob = &ctx.problems.problem;
+    let valid_fixings = total_valid_fixings.saturating_sub(coord.restart.fixings_at_restart);
+    let total_cols = prob.columns().len().max(1);
+    let fixing_ratio_pm =
+        u32::try_from(valid_fixings.saturating_mul(1_000) / total_cols).unwrap_or(1_000);
+
+    let par_pol = &mip_policy.search.par_root;
+    let high_fixings = fixing_ratio_pm >= par_pol.restart_fixing_ratio_per_mille.get()
+        || (fixing_ratio_pm >= par_pol.restart_fixing_minor_per_mille.get()
+            && valid_fixings >= par_pol.restart_fixing_minor_offset.get() as usize);
+    let progress_pm = mip_policy.search.epoch.restart_progress_per_mille.get();
+    let dual_progress_met = match (
+        initial_dual,
+        &coord.primal_dual.best_dual_bound,
+        &coord.primal_dual.incumbent,
+    ) {
+        (Some(d0), Some(d_cur), Some(inc)) if *d_cur > *d0 && inc.point.objective > *d0 => {
+            let closed = d_cur - d0;
+            let span = &inc.point.objective - d0;
+            closed * number::Rational::from(1_000_i64)
+                >= span * number::Rational::from(i64::from(progress_pm))
+        }
+        (Some(d0), Some(d_cur), None) if *d_cur > *d0 && *d0 != number::Rational::zero() => {
+            let denom = d0.abs().max(number::Rational::one());
+            let closed = d_cur - d0;
+            closed * number::Rational::from(1_000_i64)
+                >= denom * number::Rational::from(i64::from(progress_pm))
+        }
+        _ => false,
+    };
+
+    if high_fixings && valid_fixings > 0 && (dual_progress_met || fixing_ratio_pm >= progress_pm) {
+        super::RestartDecision::RestartRoot
+    } else if valid_fixings > 0
+        && (high_fixings
+            || super::eq_row_ratio_pm(prob)
+                >= mip_policy.search.epoch.restart_eq_ratio_per_mille.get())
+    {
+        super::RestartDecision::CleanFrontier
+    } else {
+        super::RestartDecision::None
+    }
 }

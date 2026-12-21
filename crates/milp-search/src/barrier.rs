@@ -262,10 +262,10 @@ impl BarrierRunner {
             } else {
                 self.steering_rev.load(Ordering::Relaxed)
             };
-            if slot.synced_steering_rev == 0 {
+            if slot.cursors.steering_rev == 0 {
                 slot.state.sync_steering(steering);
             }
-            slot.synced_steering_rev = rev;
+            slot.cursors.steering_rev = rev;
             return;
         }
 
@@ -291,9 +291,9 @@ impl BarrierRunner {
             let mut slot = slot_arc
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if slot.synced_steering_rev != target_rev {
+            if slot.cursors.steering_rev != target_rev {
                 slot.state.sync_steering(steering);
-                slot.synced_steering_rev = target_rev;
+                slot.cursors.steering_rev = target_rev;
             }
         }
     }
@@ -333,93 +333,124 @@ impl BarrierRunner {
             worker::ExecutionTopology::Parallel
         };
         #[cfg(feature = "vipr")]
-        let vipr_snapshot = if let Some(rec) = input.vipr_rec {
+        let vipr = if let Some(rec) = input.vipr_rec {
             let ids: Vec<_> = input
                 .plan
                 .assignments
                 .iter()
                 .map(|a| (a.worker_id, a.node.as_ref().map(|n| n.id)))
                 .collect();
-            Some(Arc::new(rec.snapshot_for_nodes(&ids)?))
+            let snapshot = Arc::new(rec.snapshot_for_nodes(&ids)?);
+            let leaf_model = Arc::new(
+                milp_cert::leaf::CachedLeafModel::from_problem(&input.ctx.problems.problem)
+                    .map_err(search::SearchError::from)?,
+            );
+            node_tasks::EpochViprContext {
+                snapshot: Some(snapshot),
+                leaf_model: Some(leaf_model),
+            }
         } else {
-            None
+            node_tasks::EpochViprContext {
+                snapshot: None,
+                leaf_model: None,
+            }
         };
 
-        let (shared_pool, shared_clauses, shared_pseudocosts) =
-            if let Some(sole_arc) = self.slots.first().filter(|_| self.slots.len() == 1) {
-                let (sole_id, synced_pool_rev, synced_clauses_rev, synced_ps_rev) = {
-                    let slot = sole_arc
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    (
-                        slot.worker_id,
-                        slot.synced_local_pool_rev,
-                        slot.synced_clauses_rev,
-                        slot.synced_pseudocost_rev,
-                    )
-                };
-                let pool_caught_up = synced_pool_rev == input.coord.pool_rev
-                    || input.coord.pool_last_writer == Some((sole_id, synced_pool_rev));
-                let clauses_caught_up = synced_clauses_rev == input.coord.clauses_rev
-                    || input.coord.clauses_last_writer == Some((sole_id, synced_clauses_rev));
-                let ps_caught_up = synced_ps_rev == input.coord.pseudocost_rev
-                    || input.coord.pseudocost_last_writer == Some((sole_id, synced_ps_rev));
-
+        let (shared_pool, shared_clauses, shared_pseudocosts) = if let Some(sole_arc) =
+            self.slots.first().filter(|_| self.slots.len() == 1)
+        {
+            let (sole_id, synced_pool_rev, synced_clauses_rev, synced_ps_rev) = {
+                let slot = sole_arc
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 (
-                    (!pool_caught_up).then(|| Arc::clone(&input.coord.cut_pool)),
-                    (!clauses_caught_up).then(|| Arc::clone(&input.coord.conflict_store)),
-                    (!ps_caught_up).then(|| Arc::clone(&input.coord.pseudocost_table)),
-                )
-            } else {
-                (
-                    Some(Arc::clone(&input.coord.cut_pool)),
-                    Some(Arc::clone(&input.coord.conflict_store)),
-                    Some(Arc::clone(&input.coord.pseudocost_table)),
+                    slot.worker_id,
+                    slot.cursors.local_pool_rev,
+                    slot.cursors.clauses_rev,
+                    slot.cursors.pseudocost_rev,
                 )
             };
+            let pool_caught_up = synced_pool_rev == input.coord.tables.cuts.rev
+                || input.coord.tables.cuts.last_writer == Some((sole_id, synced_pool_rev));
+            let clauses_caught_up = synced_clauses_rev == input.coord.tables.clauses.rev
+                || input.coord.tables.clauses.last_writer == Some((sole_id, synced_clauses_rev));
+            let ps_caught_up = synced_ps_rev == input.coord.tables.pseudocosts.rev
+                || input.coord.tables.pseudocosts.last_writer == Some((sole_id, synced_ps_rev));
+
+            (
+                (!pool_caught_up).then(|| Arc::clone(&input.coord.tables.cuts.table)),
+                (!clauses_caught_up).then(|| Arc::clone(&input.coord.tables.clauses.table)),
+                (!ps_caught_up).then(|| Arc::clone(&input.coord.tables.pseudocosts.table)),
+            )
+        } else {
+            (
+                Some(Arc::clone(&input.coord.tables.cuts.table)),
+                Some(Arc::clone(&input.coord.tables.clauses.table)),
+                Some(Arc::clone(&input.coord.tables.pseudocosts.table)),
+            )
+        };
 
         Ok(Arc::new(node_tasks::EpochSharedView {
             ctx: Arc::clone(input.ctx),
             mip_policy: *input.mip_policy,
-            shared_pool,
-            pool_rev: input.coord.pool_rev,
-            pool_last_writer: input.coord.pool_last_writer,
-            shared_clauses,
-            clauses_rev: input.coord.clauses_rev,
-            clauses_last_writer: input.coord.clauses_last_writer,
-            shared_pseudocosts,
-            pseudocost_rev: input.coord.pseudocost_rev,
-            pseudocost_last_writer: input.coord.pseudocost_last_writer,
-            global_fixings: input
-                .coord
-                .active_global_fixings_slice(input.ctx.objective.active_level),
-            best_dual_bound: input.coord.best_dual_bound.clone(),
-            incumbent_bound: input
-                .coord
-                .incumbent
-                .as_ref()
-                .map(|i| i.point.objective.clone()),
-            incumbent_kernel_pool: Arc::new(input.coord.incumbent_kernel_pool.clone()),
-            incumbent_rev: input.coord.incumbent_rev,
-            incumbent_rank: None,
-            held_limits: Arc::new(input.coord.held_limits.clone()),
-            heur_scheduler: Arc::new(input.heur_scheduler.clone()),
-            search_regime: input.search_regime,
-            topology,
-            num_workers: self.num_workers(),
-            remaining_work_sub_ticks: search::remaining_work_sub_ticks(
-                input.mip_policy,
-                input.global_clock,
-            ),
-            root_primals: input.coord.last_primals.clone(),
-            frac_snapshot: input.coord.last_frac_snapshot.clone(),
-            nodes_explored: input.metrics.nodes_processed(),
-            epoch_index: input.coord.epoch_index,
-            metrics: input.metrics.clone(),
-            level_sub_ticks_at_epoch_start: input.global_clock.level_sub_ticks(),
-            cumulative_sub_ticks_at_epoch_start: input.global_clock.cumulative_sub_ticks(),
+            tables: node_tasks::EpochSharedTables {
+                pool: node_tasks::SharedTableSnapshot {
+                    table: shared_pool,
+                    rev: input.coord.tables.cuts.rev,
+                    last_writer: input.coord.tables.cuts.last_writer,
+                },
+                clauses: node_tasks::SharedTableSnapshot {
+                    table: shared_clauses,
+                    rev: input.coord.tables.clauses.rev,
+                    last_writer: input.coord.tables.clauses.last_writer,
+                },
+                pseudocosts: node_tasks::SharedTableSnapshot {
+                    table: shared_pseudocosts,
+                    rev: input.coord.tables.pseudocosts.rev,
+                    last_writer: input.coord.tables.pseudocosts.last_writer,
+                },
+            },
+            bounds: node_tasks::EpochBoundsSnapshot {
+                global_fixings: input
+                    .coord
+                    .active_global_fixings_slice(input.ctx.objective.active_level),
+                best_dual_bound: input.coord.primal_dual.best_dual_bound.clone(),
+                incumbent_bound: input
+                    .coord
+                    .primal_dual
+                    .incumbent
+                    .as_ref()
+                    .map(|i| i.point.objective.clone()),
+                incumbent_rank: None,
+                held_limits: Arc::new(input.coord.primal_dual.held_limits.clone()),
+                nodes_explored: input.metrics.nodes_processed(),
+            },
+            primals: node_tasks::EpochPrimalSnapshots {
+                incumbent_kernel_pool: Arc::new(
+                    input.coord.primal_dual.incumbent_kernel_pool.clone(),
+                ),
+                incumbent_rev: input.coord.primal_dual.incumbent_rev,
+                root_primals: input.coord.snapshots.last_primals.clone(),
+                frac_snapshot: input.coord.snapshots.last_frac_snapshot.clone(),
+            },
+            clock_ctx: node_tasks::EpochClockContext {
+                remaining_work_sub_ticks: search::remaining_work_sub_ticks(
+                    input.mip_policy,
+                    input.global_clock,
+                ),
+                epoch_index: input.coord.epoch_index,
+                metrics: input.metrics.clone(),
+                level_sub_ticks_at_epoch_start: input.global_clock.level_sub_ticks(),
+                cumulative_sub_ticks_at_epoch_start: input.global_clock.cumulative_sub_ticks(),
+            },
+            runtime: node_tasks::EpochRuntimeMeta {
+                heur_scheduler: Arc::new(input.heur_scheduler.clone()),
+                search_regime: input.search_regime,
+                topology,
+                num_workers: self.num_workers(),
+            },
             #[cfg(feature = "vipr")]
-            vipr_snapshot,
+            vipr,
         }))
     }
 
