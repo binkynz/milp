@@ -37,7 +37,6 @@ mod scc;
 mod tests;
 mod tighten;
 
-use coeff::*;
 pub(super) use coeff::{drop_redundant_row_side, verify_row_coeff_tighten_with_cliques};
 use cover::*;
 pub(crate) use cover_index::CoverIndex;
@@ -440,12 +439,15 @@ pub fn run(
     // Run Tarjan SCC over `0..lit_count`: check `comp[x] == comp[!x]` (contradiction) and
     // contract equivalent literals `(target = source)` / `(target = 1 - source)` without losing
     // partial work discovered prior to any budget expiration!
-    let mut modified = subsumption_modified
-        | harvest_tarjan_equivalences(ws, lit_count, &graph, acceptance, cancel, clock)?;
+    let tarjan_modified =
+        harvest_tarjan_equivalences(ws, lit_count, &graph, acceptance, cancel, clock)?;
+    let mut modified = subsumption_modified | tarjan_modified;
 
     // Also run clique-partitioned activity check on linear rows for extra bound tightening!
+    // If Tarjan modified columns/rows, defer clique coefficient tightening until the next
+    // extraction so emitted `CoefficientTightened` records match replay-time cliques.
     if !clock::CancelToken::any_cancelled(cancel) && !clock.is_frame_expired() {
-        modified |= tighten_with_cliques(ws, &cliques, acceptance, cancel, clock)?;
+        modified |= tighten_with_cliques(ws, &cliques, acceptance, tarjan_modified, cancel, clock)?;
     }
 
     Ok(CliqueAnalysis {

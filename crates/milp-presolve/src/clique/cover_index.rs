@@ -6,7 +6,9 @@ use std::collections::BTreeSet;
 use milp_core::{clock, domain, problem};
 use milp_model::kernel;
 
-use super::*;
+use super::cover::{
+    FamilyMember, FamilyTag, OpMeter, StarFamily, StarRun, ceil_log2, member_position, record_ops,
+};
 
 /// Covering-clique index over a [`kernel::structure::CliqueTable`].
 ///

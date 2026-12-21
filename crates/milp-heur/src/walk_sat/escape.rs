@@ -2,7 +2,10 @@
 
 use milp_core::clock;
 
-use super::*;
+use super::guard::implied_partner_target;
+use super::rows::CutoffRow;
+use super::scoring::column_touches;
+use super::{JUMP_SAMPLE_SIZE, WalkSatState};
 use crate::verify;
 
 impl<'a> WalkSatState<'a> {

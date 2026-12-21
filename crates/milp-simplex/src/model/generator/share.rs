@@ -1,3 +1,5 @@
+//! Deterministic multi-source share fixture generator with reachable or unreachable floors.
+
 use rand::{Rng as _, SeedableRng as _};
 use rand_chacha::ChaCha8Rng;
 

@@ -11,7 +11,7 @@ use std::sync::atomic::AtomicBool;
 use milp_core::clock;
 use milp_exact::value;
 
-use crate::basis::{self as shared_basis, inverse, recovery, verification};
+use crate::basis::{self as shared_basis, inverse, recovery, unscaled, verification};
 use crate::bound::vertex;
 use crate::cert as certificate;
 use crate::counter::{self, diagnostics as counter_diag};
@@ -31,7 +31,7 @@ pub(in crate::dual) struct Session {
     pub(in crate::dual) retry: verification::Retry,
     // The exact bound of the optimum the retry first rejected, while the solve that rejected it
     // stands.
-    pub(in crate::dual) held: Option<verification::Held>,
+    pub(in crate::dual) held: Option<unscaled::Held>,
 }
 
 impl dual::Dual {
@@ -40,12 +40,12 @@ impl dual::Dual {
         basis: &mut shared_basis::Basis,
         state: &state::State,
         scaling: &scale::Scaling,
-    ) -> Result<verification::Ruling, crate::session::InvariantError> {
+    ) -> Result<unscaled::Ruling, crate::session::InvariantError> {
         let tolerance = basis.tolerances().numerical.feasibility.dual;
         let retry_pass = if self.session.retry.exponent().is_some() {
-            verification::RetryPass::Retrying
+            unscaled::RetryPass::Retrying
         } else {
-            verification::RetryPass::Initial
+            unscaled::RetryPass::Initial
         };
         let origin = if self.session.acceptance.branch() == acceptance::Branch::Carried {
             verification::CarryOrigin::Carried
@@ -57,7 +57,7 @@ impl dual::Dual {
             .telemetry
             .unscaled
             .check(state, scaling, tolerance, origin, retry_pass)?;
-        if ruling == verification::Ruling::Recheck {
+        if ruling == unscaled::Ruling::Recheck {
             self.telemetry.retried.rechecked();
             basis.distrust_from_trouble();
         }
@@ -88,7 +88,7 @@ impl dual::Dual {
         self.telemetry.retried.round(round);
         self.session.retry = self.session.retry.round(exponent);
         self.session.vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
-        verification::Retry::rescale(state, counters, exponent, verification::Prices::Recomputed);
+        verification::Retry::rescale(state, counters, exponent, unscaled::Prices::Recomputed);
         self.step.progress.rescale(factor);
 
         basis.distrust();
@@ -239,7 +239,7 @@ impl dual::Dual {
         self.session.retry.exponent().is_some()
     }
 
-    pub(crate) fn hold(&mut self, held: Option<verification::Held>) {
+    pub(crate) fn hold(&mut self, held: Option<unscaled::Held>) {
         self.session.held = held;
     }
 

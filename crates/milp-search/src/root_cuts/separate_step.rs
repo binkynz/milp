@@ -247,6 +247,7 @@ pub(super) fn separate_and_apply_round(
             })
             .collect();
         if !promoted.is_empty() {
+            // Updated entry count is informational; all promoted integer bounds are merged.
             let _ = muts.fixings.merge_fixings(&promoted);
         }
     }

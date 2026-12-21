@@ -6,7 +6,10 @@ use std::collections::BTreeMap;
 use milp_core::{clock, domain, problem};
 use milp_model::kernel;
 
-use super::*;
+use super::RawClique;
+use super::cover::{FamilyMember, FamilyTag};
+use super::cover_index::CoverIndex;
+use super::fix::literal_node_id;
 use crate::working;
 
 pub(super) struct KnapsackRowMeta {

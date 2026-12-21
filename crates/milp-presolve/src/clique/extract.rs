@@ -5,7 +5,9 @@ use std::collections::BTreeSet;
 use milp_core::{clock, domain, problem};
 use milp_model::kernel;
 
-use super::*;
+use super::RawClique;
+use super::cover_index::{CoverIndex, push_unique_implication};
+use super::extract_cards::{KnapsackRowMeta, emit_knapsack_cliques};
 use crate::{math, working};
 
 pub(super) struct LinearImplicationCtx<'a> {

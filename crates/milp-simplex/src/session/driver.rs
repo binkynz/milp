@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
 use milp_core::clock;
 
-use crate::basis::{self as shared_basis, verification};
+use crate::basis::{self as shared_basis, unscaled, verification};
 use crate::bound::{self, evaluation, proof, vertex};
 use crate::dual::{self, iteration};
 use crate::session::{self, auto, engine};
@@ -597,7 +597,7 @@ fn resolve_stopped_bound<E: engine::SimplexEngine>(
                 policy,
                 ctx.clock,
             )?;
-            let (value, held) = verification::Held::better(current, engine.held(binding));
+            let (value, held) = unscaled::Held::better(current, engine.held(binding));
             if held {
                 proof.unbind();
             }
@@ -632,13 +632,13 @@ fn step_engine<E: engine::SimplexEngine>(
             };
             match settled {
                 dual::session::Settlement::Settled => match engine.check(ctx)? {
-                    verification::Ruling::Optimal => Step::Optimal,
-                    verification::Ruling::Recheck => Step::Continue,
-                    verification::Ruling::Retry(exponent) => {
+                    unscaled::Ruling::Optimal => Step::Optimal,
+                    unscaled::Ruling::Recheck => Step::Continue,
+                    unscaled::Ruling::Retry(exponent) => {
                         if !engine.retrying() {
                             let value =
                                 proof.leaving(ctx.model, ctx.scaling, ctx.state, ctx.counters)?;
-                            let held = value.map(|value| verification::Held::new(value, binding));
+                            let held = value.map(|value| unscaled::Held::new(value, binding));
                             engine.hold_bound(held);
                         }
                         match engine.retry(ctx, exponent, cutoff)? {
@@ -648,7 +648,7 @@ fn step_engine<E: engine::SimplexEngine>(
                         }
                     }
                     // Stopped here rather than in the solver loop, so distrusted here.
-                    verification::Ruling::Exhausted => {
+                    unscaled::Ruling::Exhausted => {
                         ctx.basis.distrust();
                         Step::Stop(solve::Cause::Numerical(solve::Trouble::Dual))
                     }

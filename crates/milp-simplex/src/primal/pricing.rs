@@ -16,14 +16,12 @@ use milp_core::clock;
 use self::score::{
     ScoreTable, insert_ranked, scan_contiguous_chunk8, score_candidate, update_best,
 };
-use crate::basis::{self, verification};
+use crate::basis::{self, unscaled};
 use crate::index::Key as _;
 use crate::primal::{ratio, weights};
 use crate::sparse::bitmap;
 use crate::state::{self, partition};
 use crate::{policy, scale, session, slot};
-
-pub(crate) use super::weights::StepBoundary;
 
 /// Bounded shortlist cache size kept warm across cyclic partial pricing slices.
 const SHORTLIST_CAP: usize = 32;
@@ -63,7 +61,7 @@ pub(crate) struct PickEnv<'a> {
     pub(crate) structurals: u32,
     pub(crate) dual_tol: f64,
     pub(crate) polish: ratio::PolishMode,
-    pub(crate) retry_guard: Option<verification::RetryDualGuard<'a>>,
+    pub(crate) retry_guard: Option<unscaled::RetryDualGuard<'a>>,
 }
 
 /// Drained pricing operation counters broken down for `DetClock` vs `Touched.linear.chuzr`.
@@ -498,7 +496,7 @@ impl Pricing {
         scaling: &scale::Scaling,
         state: &state::State,
         step_class: ratio::StepClass,
-        boundary: StepBoundary,
+        boundary: weights::StepBoundary,
         scope: partition::ColumnScope<'_>,
     ) -> Result<(), session::InvariantError> {
         let scans = self

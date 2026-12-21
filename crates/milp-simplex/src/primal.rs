@@ -30,7 +30,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use milp_core::clock;
 
-use crate::basis::{self, verification};
+use crate::basis::{self, unscaled, verification};
 use crate::bound::vertex;
 use crate::cert as certificate;
 use crate::counter::{self, diagnostics as counter_diag};
@@ -128,7 +128,7 @@ impl Primal {
                 refine_attempts: 0,
                 vertex_confirmation: solve::solution::VertexConfirmation::Confirmed,
                 retry: verification::Retry::default(),
-                unscaled: verification::Unscaled::default(),
+                unscaled: unscaled::Unscaled::default(),
                 pending_diagnostics: counter_diag::Diagnostics::default(),
                 held: None,
             },
@@ -263,7 +263,7 @@ impl Primal {
         self.verify.held.and_then(|held| held.value(binding))
     }
 
-    pub(crate) fn hold(&mut self, held: Option<verification::Held>) {
+    pub(crate) fn hold(&mut self, held: Option<unscaled::Held>) {
         self.verify.held = held;
     }
 

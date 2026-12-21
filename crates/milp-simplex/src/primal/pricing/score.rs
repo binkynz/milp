@@ -1,7 +1,7 @@
 //! Candidate scoring, contiguous chunked scan, and bounded shortlist ranking for pricing.
 
 use super::{Entering, SHORTLIST_CAP};
-use crate::basis::{price, verification};
+use crate::basis::{price, unscaled};
 use crate::index::Key as _;
 use crate::primal::{ratio, weights};
 use crate::sparse::bitmap;
@@ -16,7 +16,7 @@ pub(super) struct ScoreTable<'a> {
     pub(super) primals: &'a [f64],
     pub(super) domain: &'a domain::Domain,
     pub(super) fixed: (&'a bitmap::Bitmap, u32),
-    pub(super) retry_guard: Option<verification::RetryDualGuard<'a>>,
+    pub(super) retry_guard: Option<unscaled::RetryDualGuard<'a>>,
 }
 
 pub(super) fn score_candidate(

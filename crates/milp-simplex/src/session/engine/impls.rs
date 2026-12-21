@@ -1,7 +1,9 @@
+//! `SimplexEngine` trait implementations for dual, primal, and sifting drivers.
+
 use milp_exact::value;
 
 use super::{EngineCtx, EngineRequest, SimplexEngine};
-use crate::basis::{self as shared_basis, verification};
+use crate::basis::{self as shared_basis, unscaled, verification};
 use crate::bound::vertex;
 use crate::cert;
 use crate::counter::diagnostics as counter_diag;
@@ -72,14 +74,14 @@ impl SimplexEngine for dual::Dual {
         dual::Dual::held(self, binding)
     }
 
-    fn hold_bound(&mut self, held: Option<verification::Held>) {
+    fn hold_bound(&mut self, held: Option<unscaled::Held>) {
         dual::Dual::hold(self, held);
     }
 
     fn check(
         &mut self,
         ctx: &mut EngineCtx<'_>,
-    ) -> Result<verification::Ruling, session::InvariantError> {
+    ) -> Result<unscaled::Ruling, session::InvariantError> {
         dual::Dual::check(self, ctx.basis, ctx.state, ctx.scaling)
     }
 
@@ -192,14 +194,14 @@ impl SimplexEngine for primal::Primal {
         primal::Primal::held(self, binding)
     }
 
-    fn hold_bound(&mut self, held: Option<verification::Held>) {
+    fn hold_bound(&mut self, held: Option<unscaled::Held>) {
         primal::Primal::hold(self, held);
     }
 
     fn check(
         &mut self,
         ctx: &mut EngineCtx<'_>,
-    ) -> Result<verification::Ruling, session::InvariantError> {
+    ) -> Result<unscaled::Ruling, session::InvariantError> {
         primal::Primal::check(self, ctx.basis, ctx.state, ctx.scaling)
     }
 
@@ -366,7 +368,7 @@ impl SimplexEngine for SiftingDriver<'_> {
         }
     }
 
-    fn hold_bound(&mut self, held: Option<verification::Held>) {
+    fn hold_bound(&mut self, held: Option<unscaled::Held>) {
         if self.uses_dual_terminal() {
             self.dual.hold(held);
         } else {
@@ -377,7 +379,7 @@ impl SimplexEngine for SiftingDriver<'_> {
     fn check(
         &mut self,
         ctx: &mut EngineCtx<'_>,
-    ) -> Result<verification::Ruling, session::InvariantError> {
+    ) -> Result<unscaled::Ruling, session::InvariantError> {
         if self.uses_dual_terminal() {
             SimplexEngine::check(self.dual, ctx)
         } else {

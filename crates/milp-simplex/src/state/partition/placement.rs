@@ -28,7 +28,7 @@ pub(crate) struct PrimalExchange {
 }
 
 impl<'s> Placement<'s> {
-    pub(crate) fn new(
+    pub(in crate::state) fn new(
         domain: &'s mut domain::Domain,
         partition: &'s mut Partition,
         nonbasic: &'s mut nonbasic::Nonbasic,

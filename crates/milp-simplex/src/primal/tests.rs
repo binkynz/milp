@@ -8,7 +8,7 @@ use super as primal;
 use crate::bound::proof;
 use crate::index::Key as _;
 use crate::model::{builder, column, fixture, row};
-use crate::primal::{acceptance, pricing, ratio};
+use crate::primal::{acceptance, pricing, ratio, weights};
 use crate::state::{self, partition};
 use crate::{basis, counter, dual, policy, scale, session, slot, solve};
 
@@ -222,7 +222,7 @@ fn perturbation_off_degeneracy_triggers_bland_and_stall_exits_trouble_dual() {
             crate::primal::ratio::StepClass::Degenerate,
             (
                 allowance,
-                primal::pricing::StepBoundary::InPlace,
+                weights::StepBoundary::InPlace,
                 crate::state::partition::ColumnScope::All,
             ),
             &mut clk,

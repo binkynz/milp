@@ -4,7 +4,10 @@ use milp_core::clock;
 use milp_model::kernel::{model, structure, trail};
 use milp_model::policy;
 
-use super::*;
+use super::guard::{GuardGraph, RunMemo, build_guard_graph_and_prios};
+use super::rows::{CutoffRow, HubCover, IdleRule, JumpScores, ScoreView, StampSet};
+use super::scoring::charge_dense_scan;
+use super::{WalkPenalty, WalkProblem, WalkSatConfig, WalkSatMode, WalkSatState, WalkScratch};
 use crate::{self as heur, adapter, interval_sweep, row_eval, verify};
 
 /// Walk work of one pass, split into moves and failed compound-escape searches.

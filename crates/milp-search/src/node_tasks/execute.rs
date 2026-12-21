@@ -1,3 +1,5 @@
+//! Per-worker epoch task execution with metered heuristics, cuts, and conflict sync.
+
 #[cfg(feature = "vipr")]
 use milp_cert::stitch;
 use milp_core::{clock, space};

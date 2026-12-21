@@ -3,7 +3,8 @@
 use milp_core::{clock, domain, problem};
 use milp_model::kernel::{model, trail};
 
-use super::*;
+use super::scoring::{compute_best_jump_with_scratch, evaluate_i64_obj};
+use super::{JUMP_BREAKOUT_PATIENCE, JUMP_IDLE_SWEEPS};
 use crate::{row_eval, verify};
 
 /// Sweep-relative stopping rule of one walk pass: the pass ends after `idle_sweeps` sweeps

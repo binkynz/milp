@@ -313,44 +313,21 @@ pub(super) fn run_stage_heuristics(
                         if let (Some(lb), Some(inc)) =
                             (&entry.root_lb, rmut.best_incumbent.as_ref())
                             && *lb >= inc.point.objective
-                            && !rctx.has_frac_lazy
                         {
-                            return Ok(HeuristicsStageOutcome::EarlyReturn(Box::new(
-                                RootStageOutcome::Optimal {
-                                    dual_bound: inc.point.objective.clone(),
-                                    incumbent: inc.clone(),
-                                    root_reduced_costs: build_safe_reduced_cost_table(
-                                        ctx,
-                                        entry.root_rc_raw.as_ref(),
-                                        rmut.fixings,
-                                        &entry.before_lp_fixings,
-                                    ),
-                                },
-                            )));
-                        }
-                        if let Some(ref inc) = *rmut.best_incumbent
-                            && let Some(ref ray) = *rmut.candidate_ray
-                            && let Some(orig_ray) = try_certify_unbounded_at_incumbent(
-                                ctx,
-                                active_level,
-                                Some(ray),
-                                inc,
-                                rctx.held_levels,
-                                (mip_policy, rctx.cancel),
-                                (rmut.main_clk, rmut.global_clock),
-                            )
-                        {
-                            return Ok(HeuristicsStageOutcome::EarlyReturn(Box::new(
-                                RootStageOutcome::Unbounded {
-                                    ray: Some(orig_ray),
-                                    incumbent: Some(inc.clone()),
-                                },
-                            )));
-                        }
-                        if let (Some(lb), Some(inc)) =
-                            (&entry.root_lb, rmut.best_incumbent.as_ref())
-                            && *lb >= inc.point.objective
-                        {
+                            if !rctx.has_frac_lazy {
+                                return Ok(HeuristicsStageOutcome::EarlyReturn(Box::new(
+                                    RootStageOutcome::Optimal {
+                                        dual_bound: inc.point.objective.clone(),
+                                        incumbent: inc.clone(),
+                                        root_reduced_costs: build_safe_reduced_cost_table(
+                                            ctx,
+                                            entry.root_rc_raw.as_ref(),
+                                            rmut.fixings,
+                                            &entry.before_lp_fixings,
+                                        ),
+                                    },
+                                )));
+                            }
                             break;
                         }
                         if let clock::CheckOutcome::Stop(reason) =

@@ -14,11 +14,9 @@
 
 use std::sync::Arc;
 
-use crate::basis::{self, recovery};
+use crate::basis::{self, recompute, recovery};
 use crate::state::partition;
 use crate::{session, state};
-
-pub(crate) use super::recompute::Recompute;
 
 /// Controls whether basis verification flips dual-infeasible nonbasic variables (`Dual`) or
 /// strictly preserves nonbasic bound assignments (`Primal`).
@@ -43,7 +41,7 @@ pub(crate) enum WeightTag {
 /// carry-drift trust tracking.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Maintenance {
-    pub(crate) recompute: Recompute,
+    pub(crate) recompute: recompute::Recompute,
     pub(crate) fallback: Fallback,
     pub(crate) trust: Trust,
 }
@@ -51,7 +49,7 @@ pub(crate) struct Maintenance {
 impl Maintenance {
     pub(crate) fn new(rows: u32, drift_limit: u32) -> Maintenance {
         Maintenance {
-            recompute: Recompute::new(rows),
+            recompute: recompute::Recompute::new(rows),
             fallback: Fallback::Empty,
             trust: Trust::new(drift_limit),
         }

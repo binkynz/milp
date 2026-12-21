@@ -3,7 +3,8 @@
 use milp_core::{clock, domain, problem};
 use milp_model::kernel::{model, structure, trail};
 
-use super::*;
+use super::rows::{EqZeroTable, JumpScores, StampSet};
+use super::scoring::{charge_dense_scan, charge_scan_backlog, evaluate_i64_obj};
 use crate::{row_eval, verify};
 
 pub(super) fn collect_mixed_int_columns(

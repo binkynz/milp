@@ -13,7 +13,7 @@ use std::sync::atomic::AtomicBool;
 
 use milp_core::clock;
 
-use crate::basis::{self, inverse, verification};
+use crate::basis::{self, inverse, unscaled, verification};
 use crate::factor::policy as factor_policy;
 use crate::index::Key as _;
 use crate::primal::{perturbation, phase, pricing};
@@ -152,7 +152,7 @@ pub(crate) fn verify_phase2_optimum(
         let dual_tol = basis.tolerances().numerical.feasibility.dual;
         let structurals = ctx.scaling.structurals();
         let retry_guard = (ctx.dual_scope == DualCheckScope::RetryUnscaled)
-            .then(|| verification::RetryDualGuard::new(state, ctx.scaling));
+            .then(|| unscaled::RetryDualGuard::new(state, ctx.scaling));
         let (improving, scan_ops) =
             has_improving_dual(state, (ctx.scope, structurals), dual_tol, retry_guard)?;
         pricing.record_external_scans(scan_ops, clock);
@@ -172,7 +172,7 @@ pub(crate) fn has_improving_dual(
     state: &state::State,
     (scope, structurals): (partition::ColumnScope<'_>, u32),
     dual_tol: f64,
-    retry_guard: Option<verification::RetryDualGuard<'_>>,
+    retry_guard: Option<unscaled::RetryDualGuard<'_>>,
 ) -> Result<(bool, u64), session::InvariantError> {
     let missing = session::InvariantError {
         at: "primal_acceptance::has_improving_dual",
@@ -228,19 +228,19 @@ pub(crate) fn has_improving_dual(
     Ok((false, scanned))
 }
 
-/// Verifies model-unit reduced costs once scaled vertex checks pass (sharing [`verification::Unscaled`]).
+/// Verifies model-unit reduced costs once scaled vertex checks pass (sharing [`unscaled::Unscaled`]).
 pub(crate) fn check_unscaled(
     basis: &basis::Basis,
     state: &mut state::State,
     scaling: &scale::Scaling,
     retry: &verification::Retry,
-    unscaled: &mut verification::Unscaled,
-) -> Result<verification::Ruling, session::InvariantError> {
+    unscaled: &mut unscaled::Unscaled,
+) -> Result<unscaled::Ruling, session::InvariantError> {
     let tolerance = basis.tolerances().numerical.feasibility.dual;
     let retry_pass = if retry.exponent().is_some() {
-        verification::RetryPass::Retrying
+        unscaled::RetryPass::Retrying
     } else {
-        verification::RetryPass::Initial
+        unscaled::RetryPass::Initial
     };
     let ruling = unscaled.check(
         state,
@@ -249,7 +249,7 @@ pub(crate) fn check_unscaled(
         verification::CarryOrigin::Full,
         retry_pass,
     )?;
-    if let verification::Ruling::Retry(_) = ruling
+    if let unscaled::Ruling::Retry(_) = ruling
         && !basis
             .tolerances()
             .numerical
@@ -259,7 +259,7 @@ pub(crate) fn check_unscaled(
             .is_empty()
         && basis.inverse().status() == inverse::Status::Unfactored
     {
-        return Ok(verification::Ruling::Recheck);
+        return Ok(unscaled::Ruling::Recheck);
     }
     Ok(ruling)
 }

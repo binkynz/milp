@@ -209,8 +209,7 @@ impl super::Session {
             correction,
             clock,
         )?;
-        let (value, held) =
-            shared_basis::verification::Held::better(current, self.last_held(binding));
+        let (value, held) = shared_basis::unscaled::Held::better(current, self.last_held(binding));
         if held {
             self.proofs.proof.unbind();
         }
@@ -327,7 +326,7 @@ impl super::Session {
         self.stats.counters.corrected(effort);
         self.stats.diagnostics.read(reading);
 
-        let (value, _) = shared_basis::verification::Held::better(reading.value(), deferred.held());
+        let (value, _) = shared_basis::unscaled::Held::better(reading.value(), deferred.held());
         Ok(value.map(|value| bound::Safe::new(value, deferred.binding())))
     }
 

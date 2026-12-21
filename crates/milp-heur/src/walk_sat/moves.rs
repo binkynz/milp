@@ -2,7 +2,10 @@
 
 use milp_core::clock;
 
-use super::*;
+use super::rows::{CutoffRow, ScoreView};
+use super::scoring::{charge_dense_scan, linear_row_saving};
+use super::seed::gather_ind_neighbors;
+use super::{JUMP_WEIGHT_CAP, WalkSatState};
 use crate::verify;
 
 impl<'a> WalkSatState<'a> {

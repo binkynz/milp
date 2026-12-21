@@ -1,6 +1,6 @@
 //! Borrow-cadence state sub-structs owned by [`super::Primal`] and [`super::HeldPrimal`].
 
-use crate::basis::{self, verification};
+use crate::basis::{self, unscaled, verification};
 use crate::counter::{self, diagnostics as counter_diag};
 use crate::dual::iteration as dual_iter;
 use crate::primal::{
@@ -36,9 +36,9 @@ pub(super) struct VerifyState {
     pub(super) refine_attempts: u8,
     pub(super) vertex_confirmation: solve::solution::VertexConfirmation,
     pub(super) retry: verification::Retry,
-    pub(super) unscaled: verification::Unscaled,
+    pub(super) unscaled: unscaled::Unscaled,
     pub(super) pending_diagnostics: counter_diag::Diagnostics,
-    pub(super) held: Option<verification::Held>,
+    pub(super) held: Option<unscaled::Held>,
 }
 
 /// Degeneracy, Bland-burst, and Phase I dual-scale tracking held across checkpoints.

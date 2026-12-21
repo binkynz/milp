@@ -5,7 +5,12 @@ use std::cmp::Reverse;
 use milp_core::{clock, problem};
 use milp_model::kernel;
 
-use super::*;
+use super::extract_dedup_cliques;
+use super::tighten::{
+    CliqueRowGroup, ColumnIndexCoverage, TermCoeffStep, clique_backing_rows,
+    compute_clique_term_slack, finish_clique_group, index_clique_columns, literal_weight,
+    update_tightened_clique_state,
+};
 use crate::{math, record, working};
 
 pub(super) fn tighten_row_coefficients(

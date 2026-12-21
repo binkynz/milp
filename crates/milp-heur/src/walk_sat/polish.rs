@@ -3,7 +3,9 @@
 use milp_core::{clock, problem};
 use milp_model::kernel::model;
 
-use super::*;
+use super::WalkSatState;
+use super::scoring::{charge_dense_scan, column_touches};
+use super::seed::{collect_eq_zeros, collect_mixed_int_columns};
 use crate::{row_eval, verify};
 
 impl<'a> WalkSatState<'a> {

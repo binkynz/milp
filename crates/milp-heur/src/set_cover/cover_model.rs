@@ -1,3 +1,5 @@
+//! Compact cover and packing submodel extraction for set-covering primal heuristics.
+
 use std::collections::BTreeSet;
 
 use milp_core::{clock, problem};

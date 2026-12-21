@@ -3,7 +3,9 @@
 use milp_core::{clock, problem, space};
 use milp_model::kernel;
 
-use super::*;
+use super::coeff::{assign_row_clique_groups, compute_clique_row_span, tighten_row_coefficients};
+use super::cover::ceil_log2;
+use super::fix::{apply_clique_group_fixings, apply_non_clique_implied_bounds};
 use crate::{record, working};
 
 pub(super) struct CliqueRowGroup {
@@ -94,6 +96,7 @@ pub(super) fn tighten_with_cliques(
     ws: &mut working::Working,
     cliques: &kernel::structure::CliqueTable,
     acceptance: space::Acceptance,
+    mut cliques_stale: bool,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Result<bool, record::Contradiction> {
@@ -143,6 +146,12 @@ pub(super) fn tighten_with_cliques(
             continue;
         };
         progress |= row_progress;
+        // Tightened bounds or fixings can invalidate the extracted clique table
+        // (e.g. reducing a knapsack RHS to zero or fixing a cardinality member to 1),
+        // so defer coefficient tightening to the next fresh extraction round.
+        if row_progress {
+            cliques_stale = true;
+        }
 
         // Retire redundant open rows (or drop one redundant side) only when every supporting
         // clique comes from another live row that keeps its sides: a clique derived from a row
@@ -197,15 +206,23 @@ pub(super) fn tighten_with_cliques(
                 ws.cliques.weakened_rows.insert(r_idx);
                 ws.cliques.backing_rows.extend(backing);
                 progress = true;
+                // Mark `cliques` stale before attempting coefficient tightening on this row,
+                // since retiring or dropping a side changes the workspace clique extraction.
+                cliques_stale = true;
             }
         }
 
         // Tighten one-sided open linear row coefficients using clique-partitioned activity spans.
-        if !clock::CancelToken::any_cancelled(cancel)
+        // Only run while `cliques` matches the current workspace state so replay re-extraction
+        // reproduces the exact clique justification and step size; any mutation to this row
+        // marks `cliques` stale for subsequent rows.
+        if !cliques_stale
+            && !clock::CancelToken::any_cancelled(cancel)
             && !clock.is_frame_expired()
             && tighten_row_coefficients(ws, r_idx, &col_cliques, cliques, cancel, clock)
         {
             progress = true;
+            cliques_stale = true;
         }
     }
 

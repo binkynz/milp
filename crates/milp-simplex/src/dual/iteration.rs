@@ -10,7 +10,7 @@
 
 use std::sync::atomic::AtomicBool;
 
-use crate::basis::{self, inverse, recovery, verification};
+use crate::basis::{self, inverse, recovery, unscaled};
 use crate::counter::{self, diagnostics as counter_diag};
 use crate::dual::{basis as dual_basis, devex_weight as weight, perturbation, pivot, ratio, trace};
 use crate::factor::policy as factor_policy;
@@ -35,7 +35,7 @@ pub(crate) struct Telemetry {
     pub(crate) tally: perturbation::Tally,
     pub(crate) trace: trace::Trace,
     pub(crate) sample: trace::Sample,
-    pub(crate) unscaled: verification::Unscaled,
+    pub(crate) unscaled: unscaled::Unscaled,
     pub(crate) retried: counter_diag::Retried,
 }
 

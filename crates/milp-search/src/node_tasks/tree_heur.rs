@@ -1,3 +1,5 @@
+//! Deferred root and in-tree heuristic pass execution over live or detached worker LPs.
+
 use milp_core::clock;
 use milp_exact::number;
 use milp_heur::{self as heur, dive, scheduler, suite};

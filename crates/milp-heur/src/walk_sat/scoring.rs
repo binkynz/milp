@@ -3,7 +3,8 @@
 use milp_core::clock;
 use milp_model::kernel::{model, trail};
 
-use super::*;
+use super::rows::{JumpScratch, ScoreView};
+use super::{JUMP_LARGEST_COEFF, JUMP_LARGEST_VIOL};
 use crate::{row_eval, verify};
 
 #[inline]

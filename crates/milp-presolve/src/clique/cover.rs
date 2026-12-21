@@ -3,7 +3,7 @@
 use milp_core::{clock, problem};
 use milp_model::kernel;
 
-use super::*;
+use super::cover_index::{CoverIndex, clique_cover_gap};
 
 /// Covering-clique queries of one row against a clique table and its [`CoverIndex`].
 #[derive(Clone, Copy)]

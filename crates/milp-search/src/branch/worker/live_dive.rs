@@ -1,3 +1,5 @@
+//! Credit-gated warm-basis live-node diving request, result, and step execution.
+
 use std::sync::atomic::AtomicBool;
 
 use milp_core::problem::column;

@@ -1,3 +1,5 @@
+//! Main epoch-based tree search loop, restart dispatch, and level completion handling.
+
 use std::sync::Arc;
 
 use milp_core::{clock, problem, space};

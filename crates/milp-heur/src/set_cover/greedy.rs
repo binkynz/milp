@@ -1,3 +1,5 @@
+//! Priority-ordered greedy cover construction and scoring for set-covering heuristics.
+
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 

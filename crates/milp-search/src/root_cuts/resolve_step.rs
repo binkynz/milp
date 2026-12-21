@@ -198,6 +198,9 @@ pub(super) fn resolve_after_cuts_step(
                                     false,
                                 ) {
                                     Ok(kernel_trail::TightenOutcome::Tightened) => {
+                                        // `Tightened::Empty` leaves the LP interval unmodified;
+                                        // `root_trail` holds the exact fixing and any crossed LP
+                                        // box is caught on the next solve or trail sync.
                                         let _ = muts.lp.tighten_column(col, side, val)?;
                                         rc_fixings.push(reduced_costs::GlobalFixing::new(
                                             col, side, val, cutoff_val,
@@ -226,6 +229,7 @@ pub(super) fn resolve_after_cuts_step(
                                 }
                             }
                             if !rc_fixings.is_empty() {
+                                // Updated entry count is informational; all face fixings are merged.
                                 let _ = muts.fixings.merge_fixings(&rc_fixings);
                             }
                         }

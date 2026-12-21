@@ -14,7 +14,7 @@ use milp_core::clock;
 use milp_exact::value;
 
 pub(in crate::session) use self::impls::SiftingDriver;
-use crate::basis::{self as shared_basis, verification};
+use crate::basis::{self as shared_basis, unscaled};
 use crate::bound::vertex;
 use crate::cert;
 use crate::counter::{self, diagnostics as counter_diag};
@@ -65,12 +65,12 @@ pub(in crate::session) trait SimplexEngine {
 
     fn held(&self, binding: cert::Binding) -> Option<value::Value>;
 
-    fn hold_bound(&mut self, held: Option<verification::Held>);
+    fn hold_bound(&mut self, held: Option<unscaled::Held>);
 
     fn check(
         &mut self,
         ctx: &mut EngineCtx<'_>,
-    ) -> Result<verification::Ruling, session::InvariantError>;
+    ) -> Result<unscaled::Ruling, session::InvariantError>;
 
     fn unconfirmed(
         &mut self,

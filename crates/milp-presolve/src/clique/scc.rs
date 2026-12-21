@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use milp_core::{clock, problem, space};
 use milp_model::kernel;
 
-use super::*;
+use super::extract_cards::binary_literal_node;
 use crate::{record, working};
 
 /// Runs Tarjan SCC contradiction, self-forcing, and binary-equivalence extraction

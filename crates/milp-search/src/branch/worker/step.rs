@@ -1,3 +1,5 @@
+//! Single branch-and-bound node step execution, propagation, LP solve, and outcome types.
+
 use std::sync::atomic::AtomicBool;
 
 use milp_core::problem::column;

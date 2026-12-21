@@ -1,3 +1,5 @@
+//! Deterministic chain-covering fixture generator with extreme source-share targets.
+
 use rand::{Rng as _, SeedableRng as _};
 use rand_chacha::ChaCha8Rng;
 

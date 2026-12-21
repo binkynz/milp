@@ -5,7 +5,7 @@ use milp_core::clock;
 use crate::basis::{self, inverse, recovery};
 use crate::dual::iteration as dual_iter;
 use crate::factor::policy as factor_policy;
-use crate::primal::{self, acceptance, phase, pricing, ratio};
+use crate::primal::{self, acceptance, phase, pricing, ratio, weights};
 use crate::state::{self, domain, partition};
 use crate::{bound, model, policy, session, slot, solve};
 
@@ -76,7 +76,7 @@ impl primal::Primal {
             state,
             env,
             class,
-            (allowance, pricing::StepBoundary::InPlace, scope),
+            (allowance, weights::StepBoundary::InPlace, scope),
             clock,
         )
     }
@@ -240,7 +240,7 @@ impl primal::Primal {
                 return Ok(Some(exit));
             }
             self.refresh_phase_duals(basis, state, env, (post.allowance, post.scope), clock)?;
-            pricing::StepBoundary::Refactored
+            weights::StepBoundary::Refactored
         } else if let Some(reason) = post.refactor_reason {
             let mut adapter = acceptance::PricingAdapter::new(&mut self.core.pricing, vars);
             let Some(work) = basis.refactor(
@@ -262,7 +262,7 @@ impl primal::Primal {
                 basis.refine_primals(env.scaling, state)?;
             }
             self.refresh_phase_duals(basis, state, env, (post.allowance, post.scope), clock)?;
-            pricing::StepBoundary::Refactored
+            weights::StepBoundary::Refactored
         } else {
             if post.phase_mode == phase::PhaseMode::PhaseI {
                 let done_p1 = self.core.phase.update_after_step(
@@ -287,7 +287,7 @@ impl primal::Primal {
                     self.handoff_to_phase2(basis, state, (env, post.scope), clock)?;
                 }
             }
-            pricing::StepBoundary::InPlace
+            weights::StepBoundary::InPlace
         };
 
         self.advance_step_bookkeeping(
@@ -309,7 +309,7 @@ impl primal::Primal {
         class: ratio::StepClass,
         (allowance, boundary, scope): (
             domain::Allowance,
-            pricing::StepBoundary,
+            weights::StepBoundary,
             partition::ColumnScope<'_>,
         ),
         clock: &mut clock::DetClock,

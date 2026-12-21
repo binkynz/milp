@@ -9,8 +9,7 @@ use milp_model::kernel::{metrics, regime};
 use milp_model::lp_bridge::{session, verify};
 use milp_model::policy;
 
-use super::budgets::is_better_incumbent;
-use super::*;
+use super::budgets::{is_better_incumbent, record_verified_incumbent};
 use crate::branch::{reduced_costs, state};
 use crate::{self as search, commit, node_tasks, pure_lp};
 

@@ -6,6 +6,7 @@ use milp_model::kernel;
 use super::super::clique;
 use super::super::record;
 use super::super::working;
+use super::coeff;
 
 fn test_clock() -> clock::DetClock {
     clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform())
@@ -59,6 +60,7 @@ fn rows_cannot_drop_each_others_side_through_their_own_cliques_across_ladder() {
             &mut ws,
             &cliques,
             space::Acceptance::Every,
+            false,
             None,
             &mut clk,
         )
@@ -863,7 +865,7 @@ fn row_clique_partition_matches_rescanning_oracle_and_charges_near_linear_work()
             );
 
             let before = clk.spent_sub_ticks();
-            let groups = clique::assign_row_clique_groups(
+            let groups = coeff::assign_row_clique_groups(
                 &ws,
                 row.orig_id,
                 &row.terms,
@@ -924,7 +926,7 @@ fn row_clique_partition_and_index_stop_smoothly_on_expiry_or_cancellation() {
         let expired = frame.clock_mut();
         assert!(clique::index_clique_columns(ws.cols.boxes.len(), &table, None, expired).is_none());
         assert!(
-            clique::assign_row_clique_groups(
+            coeff::assign_row_clique_groups(
                 &ws,
                 row.orig_id,
                 &row.terms,
@@ -944,7 +946,7 @@ fn row_clique_partition_and_index_stop_smoothly_on_expiry_or_cancellation() {
             .is_none()
     );
     assert!(
-        clique::assign_row_clique_groups(
+        coeff::assign_row_clique_groups(
             &ws,
             row.orig_id,
             &row.terms,
@@ -1505,7 +1507,7 @@ fn tighten_row_coefficients_avoids_duplicate_sweep_zero_clock_charge_ladder() {
         let mut clk = test_clock();
         let before = clk.spent_sub_ticks();
         let changed =
-            clique::tighten_row_coefficients(&mut ws, 1, &col_cliques, &cliques, None, &mut clk);
+            coeff::tighten_row_coefficients(&mut ws, 1, &col_cliques, &cliques, None, &mut clk);
         assert!(!changed, "len={len}");
         let spent = clk.spent_sub_ticks().saturating_sub(before);
 

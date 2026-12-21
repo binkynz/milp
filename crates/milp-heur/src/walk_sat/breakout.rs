@@ -3,7 +3,8 @@
 use milp_core::{clock, problem};
 use milp_model::kernel::{model, trail};
 
-use super::*;
+use super::JUMP_WEIGHT_CAP;
+use super::scoring::{charge_dense_scan, column_touches};
 use crate::{row_eval, verify};
 
 pub(super) fn breakout_weighted_penalty(

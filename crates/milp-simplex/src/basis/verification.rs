@@ -10,8 +10,9 @@
 //! - István Maros (2003). Computational Techniques of the Simplex Method. International Series in Operations Research & Management Science 61. Kluwer, Boston.
 //! - Arnold Neumaier, Oleg Shcherbina (2004). Safe bounds in linear and mixed-integer linear programming. Mathematical Programming 99(2):283-296.
 
+use crate::basis::unscaled;
 #[cfg(any(test, debug_assertions))]
-use crate::basis::{inverse, maintenance};
+use crate::basis::{inverse, maintenance, recompute};
 #[cfg(any(test, debug_assertions))]
 use crate::factor::route;
 #[cfg(any(test, debug_assertions))]
@@ -21,8 +22,6 @@ use crate::index::Key as _;
 use crate::sparse::scattered;
 use crate::state::{domain, partition};
 use crate::{counter, model, policy, scale, session, slot, solve, state};
-
-pub(crate) use super::unscaled::{Held, Prices, RetryDualGuard, RetryPass, Ruling, Unscaled};
 
 /// Origin of the iterate read by the unscaled model-unit reduced-cost check.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -231,7 +230,7 @@ impl Retry {
     /// A continued solve goes back to the lowered exponent its last chunk left at.
     pub(crate) fn resume(self, state: &mut state::State, counters: &mut counter::Counters) {
         if let Some(exponent) = self.exponent() {
-            Retry::rescale(state, counters, exponent, Prices::Scaled);
+            Retry::rescale(state, counters, exponent, unscaled::Prices::Scaled);
         }
     }
 
@@ -243,7 +242,7 @@ impl Retry {
             .exponent()
             .is_some_and(|exponent| exponent != activated)
         {
-            Retry::rescale(state, counters, activated, Prices::Scaled);
+            Retry::rescale(state, counters, activated, unscaled::Prices::Scaled);
         }
     }
 
@@ -258,11 +257,11 @@ impl Retry {
         state: &mut state::State,
         counters: &mut counter::Counters,
         exponent: i32,
-        prices: Prices,
+        prices: unscaled::Prices,
     ) {
         let factor = scale::Scaling::power(state.costs().exponent().saturating_sub(exponent));
         counters.passed(state.rescale_costs(exponent));
-        if prices == Prices::Scaled {
+        if prices == unscaled::Prices::Scaled {
             counters.passed(state.scale_prices(factor));
         }
     }
@@ -291,7 +290,7 @@ impl Audit {
     pub(crate) fn carried(
         &mut self,
         inverse: &mut inverse::Inverse,
-        recompute: &mut maintenance::Recompute,
+        recompute: &mut recompute::Recompute,
         scaling: &scale::Scaling,
         state: &state::State,
         tolerances: &policy::SimplexPolicy,
@@ -341,7 +340,7 @@ impl Audit {
                 continue;
             }
             let value = state.primal().value(var)?;
-            largest = maintenance::Recompute::larger(largest, value);
+            largest = recompute::Recompute::larger(largest, value);
             if value != 0.0 {
                 scaling.add_column(var, -value, &mut self.rows)?;
             }
@@ -379,7 +378,7 @@ impl Audit {
         let mut largest_cost: f64 = 0.0;
         for (position, var) in state.partition().positions() {
             let cost = state.costs().working(var)?;
-            largest_cost = maintenance::Recompute::larger(largest_cost, cost);
+            largest_cost = recompute::Recompute::larger(largest_cost, cost);
             if cost != 0.0 {
                 self.positions
                     .add(position, cost, scattered::Mode::Sparse)?;
@@ -413,8 +412,8 @@ impl Audit {
             }
             let d = cost - dot;
             let carried = state.price().reduced(var)?;
-            let scale = maintenance::Recompute::larger(
-                maintenance::Recompute::larger(largest_cost, cost),
+            let scale = recompute::Recompute::larger(
+                recompute::Recompute::larger(largest_cost, cost),
                 abs_dot,
             );
             if maintenance::Residual::of((d - carried).abs(), tolerance * (1.0 + d.abs() + scale))
@@ -436,11 +435,9 @@ impl Audit {
 
         for (_, var) in state.partition().positions() {
             let cost = state.costs().working(var)?;
-            largest = maintenance::Recompute::larger(largest, cost);
-            residual = maintenance::Recompute::larger(
-                residual,
-                cost - scaling.dot(var, state.price().y())?,
-            );
+            largest = recompute::Recompute::larger(largest, cost);
+            residual =
+                recompute::Recompute::larger(residual, cost - scaling.dot(var, state.price().y())?);
         }
         Ok(maintenance::Residual::of(
             residual,
@@ -454,7 +451,7 @@ mod tests {
     use std::sync::Arc;
 
     use super as verification;
-    use crate::basis::{inverse, maintenance};
+    use crate::basis::{inverse, recompute};
     use crate::index::Key as _;
     use crate::model::{
         row, {builder, fixture},
@@ -567,7 +564,7 @@ mod tests {
             },
         );
         inv.refactor(&mut state, scaling, None).unwrap();
-        let mut recompute = maintenance::Recompute::new(scaling.rows());
+        let mut recompute = recompute::Recompute::new(scaling.rows());
         let tolerances = policy::SimplexPolicy::default();
         recompute
             .check(&mut inv, scaling, &mut state, &tolerances)

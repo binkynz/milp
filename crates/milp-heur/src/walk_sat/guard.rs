@@ -1,9 +1,11 @@
 //! Structural guard-graph construction and implied-partner target calculation.
 
+use std::collections::BTreeSet;
+
 use milp_core::{clock, domain};
 use milp_model::kernel::{model, structure};
 
-use super::*;
+use super::rows::{GuardRule, ImpliedGuardEdge, JumpScores};
 
 /// Guard edges between movable columns, with structural column priorities.
 pub(super) struct GuardGraph {

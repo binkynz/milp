@@ -3,7 +3,7 @@
 use milp_core::clock;
 
 use super::{BLAND_BURST_LEN, Primal, RunEnv, acceptance};
-use crate::basis::{self, inverse, recovery, verification};
+use crate::basis::{self, inverse, recovery, unscaled, verification};
 use crate::factor::policy as factor_policy;
 use crate::state::{self, domain, partition};
 use crate::{dual, model, scale, session, slot, solve};
@@ -16,7 +16,7 @@ impl Primal {
         basis: &mut basis::Basis,
         state: &mut state::State,
         scaling: &scale::Scaling,
-    ) -> Result<verification::Ruling, session::InvariantError> {
+    ) -> Result<unscaled::Ruling, session::InvariantError> {
         let ruling = acceptance::check_unscaled(
             basis,
             state,
@@ -24,7 +24,7 @@ impl Primal {
             &self.verify.retry,
             &mut self.verify.unscaled,
         )?;
-        if ruling == verification::Ruling::Recheck {
+        if ruling == unscaled::Ruling::Recheck {
             basis.distrust();
         }
         Ok(ruling)

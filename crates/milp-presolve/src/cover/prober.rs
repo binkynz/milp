@@ -1,3 +1,5 @@
+//! Stamped switch-group bound prober for conditional cover presolve reductions.
+
 use milp_core::{clock, domain, problem};
 use milp_model::kernel;
 

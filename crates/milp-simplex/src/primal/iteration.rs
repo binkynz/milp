@@ -14,7 +14,7 @@ mod step;
 use milp_core::clock;
 
 use super::{acceptance, long_step, phase, pricing, ratio};
-use crate::basis::{self, verification};
+use crate::basis::{self, unscaled};
 use crate::dual::iteration as dual_iter;
 use crate::factor::policy as factor_policy;
 use crate::primal;
@@ -165,7 +165,7 @@ impl primal::Primal {
         };
         let retry_guard = (self.core.phase.mode() == phase::PhaseMode::PhaseII
             && self.verify.retry.exponent().is_some())
-        .then(|| verification::RetryDualGuard::new(state, scaling));
+        .then(|| unscaled::RetryDualGuard::new(state, scaling));
         self.core.pricing.pick_entering(
             pricing::PickEnv {
                 state,

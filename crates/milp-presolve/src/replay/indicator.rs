@@ -47,17 +47,39 @@ pub(super) fn replay_indicator_reduced_step(
         }
     }
 
-    if let Some(span) = math::Span::over(&ind.terms, &ws.cols.boxes, &ws.cols.opens)
-        && (span.always_satisfied(ind.lower, ind.upper) || span.is_infeasible(ind.lower, ind.upper))
-    {
-        indicator::retire_indicator_and_shadow_with_log(
-            ws,
-            i_idx,
-            ind.shadow_row,
-            ind.orig_id,
-            working::RecordLog::Suppress,
-        );
-        return Ok(());
+    if let Some(span) = math::Span::over(&ind.terms, &ws.cols.boxes, &ws.cols.opens) {
+        let always = span.always_satisfied(ind.lower, ind.upper);
+        let infeasible = span.is_infeasible(ind.lower, ind.upper);
+        if (always && !ind.mode.includes_only_if()) || (infeasible && !ind.mode.includes_if()) {
+            indicator::retire_indicator_and_shadow_with_log(
+                ws,
+                i_idx,
+                ind.shadow_row,
+                ind.orig_id,
+                working::RecordLog::Suppress,
+            );
+            return Ok(());
+        }
+        // Without a preceding witness fixing the trigger literal (handled above),
+        // retiring a tautological `OnlyIf`/`Iff` would drop its implied fixing, and
+        // `try_linearize_single_var_if` only accepts `If`.
+        if always && ind.mode.includes_only_if() {
+            return Err(ReplayError::InvalidRecord { index: idx });
+        }
+        // Likewise, an infeasible `If`/`Iff` can only retire via single-var `If`
+        // linearization, which preserves the implied fixing of the trigger literal.
+        if infeasible && ind.mode.includes_if() {
+            return if indicator_shadow::try_linearize_single_var_if(
+                ws,
+                i_idx,
+                i128::from(u64::MAX),
+                working::RecordLog::Suppress,
+            ) {
+                Ok(())
+            } else {
+                Err(ReplayError::InvalidRecord { index: idx })
+            };
+        }
     }
 
     if indicator::fold_indicator_payload_in_place(ws, i_idx) == working::BoundUpdate::Updated {

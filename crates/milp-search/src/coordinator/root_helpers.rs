@@ -1,3 +1,5 @@
+//! Root restart orchestration, reduced-state carryover, and level-stop handoff helpers.
+
 use std::sync::Arc;
 
 use milp_core::{clock, domain, problem, space};

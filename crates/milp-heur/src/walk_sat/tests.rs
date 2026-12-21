@@ -3,8 +3,13 @@ use milp_model::kernel::{model, structure};
 use milp_model::policy;
 
 use super::breakout::run_breakout_repair_with_rows;
+use super::guard::build_guard_graph_and_prios;
 use super::pass::{EscapeWork, verify_then_complete};
-use super::scoring::{exact_interval_ceil, exact_interval_floor};
+use super::rows::{IdleRule, JumpScratch, ScoreView};
+use super::scoring::{
+    charge_dense_scan, charge_scan_backlog, compute_best_jump_with_scratch, evaluate_i64_obj,
+    exact_interval_ceil, exact_interval_floor, linear_row_saving,
+};
 use crate::{row_eval, verify};
 
 fn run_walk_sat(
@@ -139,7 +144,7 @@ fn piecewise_sweep_matches_brute_force_landing_scores() {
                 .expect("inc");
             let _ = f.finish();
             let obj = vec![0_i64; 2];
-            let view = super::ScoreView {
+            let view = ScoreView {
                 km: &km,
                 inc: &inc,
                 lin_weights: &weights,
@@ -151,9 +156,9 @@ fn piecewise_sweep_matches_brute_force_landing_scores() {
                 upper: domain::Endpoint::Finite(7),
                 integrality: problem::column::Integrality::Integer,
             };
-            let mut jump_scratch = super::JumpScratch::default();
+            let mut jump_scratch = JumpScratch::default();
             let (got_shift, got_score, got_work) =
-                super::compute_best_jump_with_scratch(&view, 0, x_cur, &cbox, &mut jump_scratch);
+                compute_best_jump_with_scratch(&view, 0, x_cur, &cbox, &mut jump_scratch);
             // Four incidences priced by the sorted sweep: `3 * deg + 1`.
             assert_eq!(got_work, 13, "x={x_cur}, y={y_cur}");
             let mut expected: Option<(i128, i128)> = None;
@@ -903,7 +908,7 @@ fn dense_row_above_4096_cols_receives_score_updates_and_scaled_completion_cap() 
     )
     .expect("inc");
     let mut scores = super::JumpScores::new(&km, &boxes, false, &mut frame);
-    let init_view = super::ScoreView {
+    let init_view = ScoreView {
         km: &km,
         inc: &inc,
         lin_weights: &[1_u64],
@@ -1075,7 +1080,7 @@ fn dense_scan_charge_is_one_scan_op_per_eight_entries_across_lengths() {
         let mut clk =
             clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
         let mut frame = clk.push_frame(clock::QuantizedCap::from_ticks(1_000));
-        super::charge_dense_scan(&mut frame, len);
+        charge_dense_scan(&mut frame, len);
         let _ = frame.finish();
         assert_eq!(
             clk.family_count(clock::CounterFamily::Scan),
@@ -1099,7 +1104,7 @@ fn scan_backlog_charges_whole_ops_and_carries_remainder_across_lengths() {
             clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
         let mut frame = clk.push_frame(clock::QuantizedCap::from_ticks(1_000));
         let mut backlog = len;
-        let expired = super::charge_scan_backlog(&mut frame, &mut backlog);
+        let expired = charge_scan_backlog(&mut frame, &mut backlog);
         let _ = frame.finish();
         assert!(!expired, "len={len}");
         assert_eq!(backlog, rem, "len={len}");
@@ -1167,7 +1172,7 @@ fn reland_work_scales_with_column_incidences_and_cutoff_term() {
         let x_box = boxes.first().copied().expect("x box");
         let y_box = boxes.get(1).copied().expect("y box");
 
-        let plain = super::ScoreView {
+        let plain = ScoreView {
             km: &km,
             inc: &inc,
             lin_weights: &weights,
@@ -1177,7 +1182,7 @@ fn reland_work_scales_with_column_incidences_and_cutoff_term() {
         assert_eq!(scores.reland(&plain, 0, 0, &x_box), 3 * k_u64 + 1, "k={k}");
         assert_eq!(scores.reland(&plain, 1, 0, &y_box), 4, "k={k}");
 
-        let with_cutoff = super::ScoreView {
+        let with_cutoff = ScoreView {
             km: &km,
             inc: &inc,
             lin_weights: &weights,
@@ -1267,10 +1272,7 @@ fn cutoff_pass_stops_at_first_feasible_point_with_linear_charged_work_across_sca
         for pair in vals.chunks_exact(2) {
             assert!(pair.iter().sum::<i64>() >= 1, "n={n}: uncovered pair");
         }
-        assert!(
-            super::evaluate_i64_obj(&obj, &vals) <= 1,
-            "n={n}: cutoff violated"
-        );
+        assert!(evaluate_i64_obj(&obj, &vals) <= 1, "n={n}: cutoff violated");
         // Repairing n/2 two-column rows costs O(n) priced operations. Continuing to iterate
         // after the point is feasible would add at least one priced op (80 sub-ticks) per
         // idle iteration over `192 * n` iterations, i.e. more than 15 work units per column.
@@ -1394,7 +1396,7 @@ fn hub_cover_matches_violated_long_rows_reached_through_partners_across_ladder()
         )
         .expect("inc");
         let scores = super::JumpScores::new(&km, &boxes, false, &mut frame);
-        let guard = super::build_guard_graph_and_prios(&km, &st, &scores, &mut frame);
+        let guard = build_guard_graph_and_prios(&km, &st, &scores, &mut frame);
         let lin_weights: Vec<u64> = (0..km.num_linear()).map(|r| 1 + (r as u64 % 4)).collect();
         let mut state = super::WalkSatState {
             prob: super::WalkProblem {
@@ -1558,12 +1560,8 @@ fn idle_rule_counts_sweeps_of_movable_columns_or_rows_across_ladder() {
     for &movable in &[1_usize, 7, 64, 1_000, 100_000] {
         for &rows in &[1_usize, 36, 5_000, 1_000_000] {
             for &sweeps in &[1_u64, 2, 4, 9] {
-                let rule = super::IdleRule::with_sweeps(
-                    movable,
-                    rows,
-                    sweeps,
-                    super::JUMP_BREAKOUT_PATIENCE,
-                );
+                let rule =
+                    IdleRule::with_sweeps(movable, rows, sweeps, super::JUMP_BREAKOUT_PATIENCE);
                 let horizon = u64::try_from(super::JUMP_BREAKOUT_PATIENCE * 2).unwrap_or(0);
                 let sweep = u64::try_from(movable.min(rows)).unwrap_or(u64::MAX);
                 let steps = sweep * sweeps + horizon;
@@ -1586,10 +1584,10 @@ fn idle_rule_counts_sweeps_of_movable_columns_or_rows_across_ladder() {
         }
     }
     // A zero idle-sweep setting or an empty model still stops after one step per sweep.
-    assert_eq!(super::IdleRule::with_sweeps(5, 9, 0, 0).idle_steps, 5);
-    assert_eq!(super::IdleRule::with_sweeps(5, 0, 0, 0).idle_steps, 1);
+    assert_eq!(IdleRule::with_sweeps(5, 9, 0, 0).idle_steps, 5);
+    assert_eq!(IdleRule::with_sweeps(5, 0, 0, 0).idle_steps, 1);
     assert_eq!(
-        super::IdleRule::new(5, 9).idle_steps,
+        IdleRule::new(5, 9).idle_steps,
         5 * super::JUMP_IDLE_SWEEPS + u64::try_from(super::JUMP_BREAKOUT_PATIENCE * 2).unwrap_or(0)
     );
 }
@@ -1895,7 +1893,7 @@ fn value_moves_keep_every_landed_score_exact_across_ladder() {
         let mut scores = super::JumpScores::new(&km, &boxes, false, &mut frame);
         let lin_weights: Vec<u64> = (0..km.num_linear()).map(|r| 1 + (r as u64 % 4)).collect();
         {
-            let view = super::ScoreView {
+            let view = ScoreView {
                 km: &km,
                 inc: &inc,
                 lin_weights: &lin_weights,
@@ -1906,7 +1904,7 @@ fn value_moves_keep_every_landed_score_exact_across_ladder() {
                 let _ = scores.reland(&view, c, 0, cbox);
             }
         }
-        let guard = super::build_guard_graph_and_prios(&km, &st, &scores, &mut frame);
+        let guard = build_guard_graph_and_prios(&km, &st, &scores, &mut frame);
         let mut state = super::WalkSatState {
             prob: super::WalkProblem {
                 km: &km,
@@ -1945,7 +1943,7 @@ fn value_moves_keep_every_landed_score_exact_across_ladder() {
                             .copied()
                             .unwrap_or(1);
                         let range = state.inc.linear_range(e.row_slot);
-                        super::linear_row_saving(range, w, act, e.coeff, shift)
+                        linear_row_saving(range, w, act, e.coeff, shift)
                     })
                     .sum();
                 let got = state.penalty.scores.scores.get(c).copied().unwrap_or(0);

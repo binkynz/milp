@@ -32,7 +32,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use milp_core::clock;
 
-use crate::basis::{self as shared_basis, inverse, maintenance, verification};
+use crate::basis::{self as shared_basis, inverse, maintenance, unscaled, verification};
 use crate::counter::{self, diagnostics as counter_diag};
 use crate::session::rowset;
 use crate::{policy, scale, solve, state};
@@ -122,7 +122,7 @@ impl Dual {
                 tally: perturbation::Tally::default(),
                 trace: trace::Trace::new(),
                 sample: trace::Sample::new(scaling.rows(), settings.diagnostics),
-                unscaled: verification::Unscaled::default(),
+                unscaled: unscaled::Unscaled::default(),
                 retried: counter_diag::Retried::default(),
             },
             clocked_touched: counter::Touched::default(),

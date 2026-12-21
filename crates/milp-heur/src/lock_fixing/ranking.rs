@@ -1,3 +1,5 @@
+//! Column ordering metrics and partial-assignment repair helpers for lock fixing.
+
 use milp_core::{clock, domain, problem};
 use milp_model::kernel::{model, propagation, structure, trail};
 use milp_model::policy;

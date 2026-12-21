@@ -3,7 +3,7 @@
 use milp_core::{domain, problem};
 use milp_model::kernel;
 
-use super::*;
+use super::tighten::CliqueRowGroup;
 use crate::{math, record, working};
 
 pub(super) fn apply_clique_group_fixings(
