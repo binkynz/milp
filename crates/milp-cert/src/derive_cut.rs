@@ -84,14 +84,21 @@ pub(crate) fn derive_linear_or_rounded_cut<S: basis::ProofSink, B: basis::BoundT
 
     let div_rat = BigRational::from_integer(BigInt::from(spec.divisor));
     let mut target_by_col: BTreeMap<usize, BigRational> = BTreeMap::new();
-    let mut final_terms: Vec<(usize, BigRational)> = Vec::with_capacity(spec.cut_terms.len());
     for &(col, coeff) in spec.cut_terms {
-        let rat = BigRational::from_integer(BigInt::from(coeff));
-        if !rat.is_zero() {
-            target_by_col.insert(col.slot(), rat.clone());
-            final_terms.push((col.slot(), rat));
+        if coeff == 0 {
+            continue;
         }
+        let rat = BigRational::from_integer(BigInt::from(coeff));
+        let entry = target_by_col
+            .entry(col.slot())
+            .or_insert_with(BigRational::zero);
+        *entry += rat;
     }
+    target_by_col.retain(|_, v| !v.is_zero());
+    let final_terms: Vec<(usize, BigRational)> = target_by_col
+        .iter()
+        .map(|(&slot, v)| (slot, v.clone()))
+        .collect();
 
     let mut all_cols: BTreeMap<usize, ()> = BTreeMap::new();
     for &c in base_terms.keys() {

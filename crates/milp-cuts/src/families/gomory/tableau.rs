@@ -519,9 +519,9 @@ pub(super) fn unscale_rem_comp(
     col_premises: &mut [(cut_proof::ColumnPremise, i128)],
     row_premises: &mut [(cut_proof::RowPremise, i128)],
     rem_comp: i128,
-) -> bool {
+) {
     if rem_comp <= 1 {
-        return true;
+        return;
     }
     if rhs.rem_euclid(rem_comp) != 0
         || terms.iter().any(|&(_, c)| c.rem_euclid(rem_comp) != 0)
@@ -532,7 +532,7 @@ pub(super) fn unscale_rem_comp(
             .iter()
             .any(|&(_, w)| w.rem_euclid(rem_comp) != 0)
     {
-        return false;
+        return;
     }
     for (_, c) in terms {
         *c /= rem_comp;
@@ -544,7 +544,6 @@ pub(super) fn unscale_rem_comp(
     for (_, w) in row_premises {
         *w /= rem_comp;
     }
-    true
 }
 
 #[cfg(test)]

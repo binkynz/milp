@@ -414,7 +414,7 @@ pub(super) fn derive_gmi_cut_from_multipliers(
         // Both branches keep denominator `divisor`: `unscale_rem_comp` either divides all four
         // arrays (`x_terms`, `rhs`, `col_premises`, `local_row_premises`) by `rem_comp` together
         // or leaves all four scaled by `rem_comp`.
-        let _ = gomory_tableau::unscale_rem_comp(
+        gomory_tableau::unscale_rem_comp(
             &mut x_terms,
             &mut rhs,
             &mut col_premises,
@@ -526,7 +526,7 @@ mod tests {
     fn finalize_repaired_vipr_preserves_divisor_and_round_mode_when_rem_comp_unscaled() {
         // 5*x0 + 500*x1 + 2*x2 <= 6, x in [0, 10] integer.
         // For k = 1, divisor = 5, rhs = 6 => q0 = 1, r0 = 1, rem_comp = 4.
-        // MIR terms are 4*x0 + 400*x1 + 1*x2 <= 4 (unscale_rem_comp returns false since 1 % 4 != 0).
+        // MIR terms are 4*x0 + 400*x1 + 1*x2 <= 4 (unscale_rem_comp leaves terms scaled since 1 % 4 != 0).
         // With max_range = 100, finalize_repaired relaxes x2 >= 0 to 4*x0 + 400*x1 <= 4,
         // GCD-reduces by 4 to x0 + 100*x1 <= 1 with CombinedProof.divisor = 5 * 4 = 20,
         // rows = [(r0, 4)], and RoundMode::IntegerRounded.

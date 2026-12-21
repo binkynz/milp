@@ -1760,3 +1760,55 @@ fn derive_any_crossed_bound_with_propagates_sink_error() {
     let err = crate::derive::derive_any_crossed_bound_with(&active, &mut sink);
     assert_eq!(err, Err(cert::ViprError::ProofCapExceeded { cap: 7 }));
 }
+
+#[test]
+fn derive_cut_sums_duplicate_cut_terms_and_cancels_zero_sums() {
+    // 2000*x0 + 2000*x1 <= 3000 with row_div = 1000, divisor = 2 -> x0 + x1 <= 1.
+    let (prob, x0, x1, c0, lvl) = scaled_upper_problem(2000, 3000);
+    let mut d = dag::ProofDag::from_problem(&prob, lvl).expect("dag");
+    let rp_gcd = cut_proof::RowPremise::problem(c0, domain::Side::Upper, 1000, 1);
+
+    // Duplicate entries sum: (x0, 2) + (x0, -1) => (x0, 1); (x1, 4) + (x1, -3) => (x1, 1).
+    let step = derive_linear_spec(
+        &mut d,
+        Some(c0),
+        &[(x0, 2), (x0, -1), (x1, 4), (x1, -3)],
+        1,
+        true,
+        2,
+        &[(rp_gcd, 1)],
+    )
+    .expect("duplicate cut_terms should sum cleanly to x0 + x1 <= 1");
+    let rec = d.get(step).expect("derived step");
+    match &rec.kind {
+        basis::ProofNodeKind::Rounded { constraint, .. } => {
+            assert_eq!(
+                constraint.terms.as_deref(),
+                Some(&[(x0.slot(), rat_i(1)), (x1.slot(), rat_i(1))][..])
+            );
+        }
+        other => panic!("expected Rounded proof node, got {other:?}"),
+    }
+
+    // Duplicate entries that cancel to 0 must be omitted canonically.
+    let cancel_step = derive_linear_spec(
+        &mut d,
+        Some(c0),
+        &[(x0, 1), (x1, 1), (x1, 5), (x1, -5)],
+        1,
+        true,
+        2,
+        &[(rp_gcd, 1)],
+    )
+    .expect("canceling duplicate cut_terms should sum cleanly to x0 + x1 <= 1");
+    let cancel_rec = d.get(cancel_step).expect("cancel step");
+    match &cancel_rec.kind {
+        basis::ProofNodeKind::Rounded { constraint, .. } => {
+            assert_eq!(
+                constraint.terms.as_deref(),
+                Some(&[(x0.slot(), rat_i(1)), (x1.slot(), rat_i(1))][..])
+            );
+        }
+        other => panic!("expected Rounded proof node, got {other:?}"),
+    }
+}
