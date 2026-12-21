@@ -15,6 +15,7 @@ use crate::branch::{state, store, trail};
 impl ConflictAnalyzer {
     /// Resolves `conflict_lits` along `trail`, inserts valid clauses into `clauses`, and records
     /// metrics, pseudocost bumps, and exported delta clauses into `targets`.
+    #[expect(dead_code, reason = "retained conflict analyzer entry point")]
     pub fn record_conflict(
         spec: (&state::LevelContext, &store::StoredNode, policy::MipPolicy),
         conflict_lits: &[kernel_trail::Literal],

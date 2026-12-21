@@ -43,6 +43,7 @@ pub struct SpawnContext<'a> {
 
 impl<'a> SpawnContext<'a> {
     /// Attaches a full-precision [`pseudocost::SteeringTable`] for child bound estimation.
+    #[expect(dead_code, reason = "retained spawn context builder")]
     #[must_use]
     pub const fn with_steering(mut self, steering: Option<&'a pseudocost::SteeringTable>) -> Self {
         self.steering = steering;
@@ -205,6 +206,7 @@ pub fn tie_branch_children(
 }
 
 /// Computes preferred plunge direction given candidate and pseudocost entry.
+#[expect(dead_code, reason = "retained plunge direction helper")]
 #[must_use]
 pub fn choose_plunge_direction(
     cand: Option<&branch::BranchCandidate>,

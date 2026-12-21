@@ -406,6 +406,10 @@ pub struct NodeCutRoundResult {
 
 /// Executes one cutting-plane and fractional-lazy separation pass on `lp`, returning a resolved
 /// LP outcome when any violated inequalities were appended.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "test compatibility entry point")
+)]
 pub fn run_node_cut_round(
     req: NodeCutRoundRequest<'_>,
     trail: &trail::BranchTrail,

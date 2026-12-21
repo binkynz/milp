@@ -195,6 +195,10 @@ impl StoredNode {
     }
 
     /// Converts this stored node into the public [`branch::NodeRecord`] summary view.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "test compatibility entry point")
+    )]
     #[must_use]
     pub fn to_node_record(&self) -> branch::NodeRecord {
         branch::NodeRecord {
@@ -217,6 +221,7 @@ impl StoredNode {
     }
 
     /// Wraps a [`branch::NodeRecord`] into a [`StoredNode`].
+    #[expect(dead_code, reason = "retained node record conversion helper")]
     #[must_use]
     pub fn from_node_record(rec: branch::NodeRecord, generation: u64) -> Self {
         let deltas = rec
@@ -258,6 +263,7 @@ pub enum PausedTaskKind {
     /// Node LP relaxation interrupted by chunk work or pivot slice limits.
     NodeLp,
     /// Strong-branching probe interrupted at budget ceiling.
+    #[expect(dead_code, reason = "reserved paused task variant")]
     Probe,
 }
 

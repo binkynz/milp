@@ -38,6 +38,7 @@ pub enum LazyCutApplyOutcome {
         /// Cuts newly emitted cleanly for epoch synchronization.
         newly_minted_cuts: Vec<cut::Cut>,
         /// Number of inequality rows generated prior to filtering.
+        #[expect(dead_code, reason = "diagnostic field retained on outcome")]
         generated_count: u64,
     },
     /// At least one crushed lazy row proved the subproblem infeasible or was rejected.
@@ -171,6 +172,7 @@ impl LazyEvaluator {
 
     /// Requests exact owned-column completion across registered families, charging the reported
     /// [`lazy::Meter`] work to `clock` as [`clock::CounterFamily::Polish`] units.
+    #[expect(dead_code, reason = "retained lazy-family completion helper")]
     #[must_use]
     pub fn complete_owned_columns(
         prob: &problem::Problem,

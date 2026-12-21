@@ -117,6 +117,7 @@ pub struct WorkerEpochDelta {
     /// Global domain fixings deduced during this epoch.
     pub global_fixings: Vec<reduced_costs::GlobalFixing>,
     /// Globally valid cuts minted during this epoch.
+    #[expect(dead_code, reason = "retained epoch-delta cut field")]
     pub emitted_cuts: Vec<cut::Cut>,
 }
 
@@ -137,6 +138,10 @@ pub struct WorkerState {
 
 impl WorkerState {
     /// Initializes a [`WorkerState`] for `ctx` and `mip` bound to `worker_id`.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "test compatibility entry point")
+    )]
     pub fn from_context(
         ctx: &state::LevelContext,
         mip: policy::MipPolicy,

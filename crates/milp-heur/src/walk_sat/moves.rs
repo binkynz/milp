@@ -91,6 +91,7 @@ impl<'a> WalkSatState<'a> {
             return false;
         };
 
+        let mut skipped_ind_card = std::mem::take(&mut self.scratch.skipped_ind_card);
         for entry in self.prob.km.col_linear_entries(col_id) {
             if frame.is_expired() {
                 break;
@@ -103,7 +104,7 @@ impl<'a> WalkSatState<'a> {
             let after = before.saturating_add(i128::from(entry.coeff).saturating_mul(exact_shift));
             let range = self.inc.linear_range(r);
             let w = self.penalty.lin_weights.get(r).copied().unwrap_or(1);
-            let mut skipped_ind_card = Vec::new();
+            skipped_ind_card.clear();
             let mut chunk_work = 0_u64;
             for term in terms {
                 let other = term.column.slot();
@@ -136,7 +137,7 @@ impl<'a> WalkSatState<'a> {
                     }
                 }
             }
-            for other in skipped_ind_card {
+            for &other in &skipped_ind_card {
                 if frame.is_expired() {
                     break;
                 }
@@ -150,6 +151,8 @@ impl<'a> WalkSatState<'a> {
                 frame.record(clock::CounterFamily::Polish, chunk_work);
             }
         }
+        skipped_ind_card.clear();
+        self.scratch.skipped_ind_card = skipped_ind_card;
 
         if let Some(ref mut cut) = self.penalty.cutoff {
             let oc = self.prob.obj_coeffs.get(col).copied().unwrap_or(0);
@@ -162,7 +165,8 @@ impl<'a> WalkSatState<'a> {
                 let mut after_cut = before_cut;
                 after_cut.act = after_act;
                 let obj_terms = self.prob.km.level_terms(self.prob.active_slot);
-                let mut skipped_cut = Vec::new();
+                let mut skipped_cut = std::mem::take(&mut self.scratch.skipped_cut);
+                skipped_cut.clear();
                 let mut chunk_work = 0_u64;
                 for t in obj_terms {
                     if frame.is_expired() {
@@ -211,7 +215,7 @@ impl<'a> WalkSatState<'a> {
                         chunk_work = 0;
                     }
                 }
-                for other in skipped_cut {
+                for &other in &skipped_cut {
                     if frame.is_expired() {
                         break;
                     }
@@ -221,6 +225,8 @@ impl<'a> WalkSatState<'a> {
                         chunk_work = 0;
                     }
                 }
+                skipped_cut.clear();
+                self.scratch.skipped_cut = skipped_cut;
                 if chunk_work > 0 {
                     frame.record(clock::CounterFamily::Polish, chunk_work);
                 }

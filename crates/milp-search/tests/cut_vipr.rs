@@ -25,9 +25,8 @@ use milp_model::kernel::{cut, cut_proof, model as kernel_model, structure};
 use milp_model::lp_bridge::{basis, session};
 use milp_model::policy;
 use milp_testkit::SplitMix64;
-use milp_testkit::oracle::{
-    ColumnSpec, HoldSpec, ObjectiveSpec, RowSpec, SmallMilp, eval_terms_i128, range_holds_i128,
-};
+use milp_testkit::diverse::{DiverseArchetype, build_diverse_spec};
+use milp_testkit::oracle::SmallMilp;
 use milp_testkit::proptest_config;
 #[cfg(feature = "vipr")]
 #[test]
@@ -1261,16 +1260,6 @@ fn vipr_conservation_chain_cuts_pass_checker_across_k_ladder() {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-enum ViprArchetype {
-    PureInteger,
-    MixedVubFlow,
-    RangedNegative,
-    ExtremeRhs,
-    CliqueParity,
-    GubImplied,
-}
-
 fn eval_terms_bigint(terms: &[(usize, i64)], point: &[i128]) -> BigInt {
     let mut sum = BigInt::zero();
     for &(col, coeff) in terms {
@@ -1278,493 +1267,6 @@ fn eval_terms_bigint(terms: &[(usize, i64)], point: &[i128]) -> BigInt {
         sum += BigInt::from(coeff) * BigInt::from(val);
     }
     sum
-}
-
-fn check_spec_feasible_i64(spec: &SmallMilp, point: &[i64]) -> bool {
-    if point.len() != spec.columns.len() {
-        return false;
-    }
-    for (col, &val) in spec.columns.iter().zip(point.iter()) {
-        if val < col.lower || val > col.upper {
-            return false;
-        }
-    }
-    for row in &spec.rows {
-        let act = eval_terms_i128(&row.terms, point);
-        if !range_holds_i128(row.range, act) {
-            return false;
-        }
-    }
-    true
-}
-
-fn push_vipr_row_from_anchor(
-    rows: &mut Vec<RowSpec>,
-    terms: Vec<(usize, i64)>,
-    anchor: &[i64],
-    kind: u64,
-    slack_lo: i64,
-    slack_hi: i64,
-) {
-    let terms: Vec<(usize, i64)> = terms.into_iter().filter(|&(_, c)| c != 0).collect();
-    if terms.is_empty() {
-        return;
-    }
-    let Some(act) = i64::try_from(eval_terms_i128(&terms, anchor)).ok() else {
-        return;
-    };
-    let s_lo = slack_lo.max(0);
-    let s_hi = slack_hi.max(0);
-    let range = match kind % 4 {
-        0 => {
-            let Some(hi) = act.checked_add(s_hi) else {
-                return;
-            };
-            domain::Range::AtMost(hi)
-        }
-        1 => {
-            let Some(lo) = act.checked_sub(s_lo) else {
-                return;
-            };
-            domain::Range::AtLeast(lo)
-        }
-        2 => {
-            let Some(lo) = act.checked_sub(s_lo) else {
-                return;
-            };
-            let Some(hi) = act.checked_add(s_hi) else {
-                return;
-            };
-            match domain::Between::new(lo, hi) {
-                Ok(b) => domain::Range::Between(b),
-                Err(_) => return,
-            }
-        }
-        _ => domain::Range::Equal(act),
-    };
-    rows.push(RowSpec { terms, range });
-}
-
-fn build_vipr_diverse_spec(
-    archetype: ViprArchetype,
-    seed: u64,
-) -> (SmallMilp, Vec<Vec<i128>>, Vec<f64>) {
-    let mut rng = SplitMix64::new(seed);
-    let mut columns = Vec::new();
-    let mut rows = Vec::new();
-    let mut anchor = Vec::new();
-    let mut fallback_pt = Vec::new();
-
-    match archetype {
-        ViprArchetype::PureInteger => {
-            let n_vars = rng.range_usize(3, 5);
-            for idx in 0..n_vars {
-                let (lo, hi) = if idx < 2 || rng.range_usize(0, 1) == 0 {
-                    (0_i64, 1_i64)
-                } else {
-                    (rng.range_i64(-2, 0), rng.range_i64(1, 3))
-                };
-                columns.push(ColumnSpec {
-                    lower: lo,
-                    upper: hi,
-                    kind: column::Integrality::Integer,
-                });
-                anchor.push(rng.range_i64(lo, hi));
-                let frac = (rng.range_i64(15, 85) as f64) / 100.0;
-                fallback_pt.push((lo as f64) + ((hi - lo) as f64) * frac);
-            }
-            let n_rows = rng.range_usize(2, 5);
-            let scale_first = rng.range_i64(2, 5);
-            for r in 0..n_rows {
-                let terms: Vec<(usize, i64)> = if r == 0 && rng.range_usize(0, 1) == 0 {
-                    (0..n_vars)
-                        .filter_map(|i| {
-                            if i < 3 || rng.range_usize(0, 1) == 0 {
-                                let sgn = if rng.range_usize(0, 3) == 0 { -1 } else { 1 };
-                                Some((i, sgn * scale_first))
-                            } else {
-                                None
-                            }
-                        })
-                        .collect()
-                } else {
-                    (0..n_vars)
-                        .filter_map(|i| {
-                            let c = rng.range_i64(-5, 5);
-                            (c != 0).then_some((i, c))
-                        })
-                        .collect()
-                };
-                push_vipr_row_from_anchor(
-                    &mut rows,
-                    terms,
-                    &anchor,
-                    rng.next_u64(),
-                    rng.range_i64(0, 3),
-                    rng.range_i64(0, 3),
-                );
-            }
-        }
-        ViprArchetype::MixedVubFlow => {
-            let n_bin = rng.range_usize(2, 3);
-            let n_flow = rng.range_usize(1, 2);
-            let cont_mode = rng.range_usize(0, 2);
-            for _ in 0..n_bin {
-                columns.push(ColumnSpec {
-                    lower: 0,
-                    upper: 1,
-                    kind: column::Integrality::Integer,
-                });
-                anchor.push(rng.range_i64(0, 1));
-                fallback_pt.push((rng.range_i64(20, 80) as f64) / 100.0);
-            }
-            for j in 0..n_flow {
-                let cap = rng.range_i64(3, 8);
-                let kind = if cont_mode == 0 || (cont_mode == 1 && j == 0) {
-                    column::Integrality::Continuous
-                } else {
-                    column::Integrality::Integer
-                };
-                let b_val = anchor.get(j).copied().unwrap_or(0);
-                let lo = if rng.range_usize(0, 3) == 0 { -2 } else { 0 };
-                let y_lo = if b_val == 0 { lo.max(0) } else { 0 };
-                let y_hi = if b_val == 0 { 0 } else { cap };
-                columns.push(ColumnSpec {
-                    lower: lo,
-                    upper: cap,
-                    kind,
-                });
-                let y_a = rng.range_i64(y_lo, y_hi.max(y_lo));
-                anchor.push(y_a);
-                fallback_pt.push((rng.range_i64(1, cap - 1) as f64) + 0.3);
-                let comp = rng.range_usize(0, 3) == 0;
-                if !comp {
-                    rows.push(RowSpec {
-                        terms: vec![(n_bin + j, 1), (j, -cap)],
-                        range: domain::Range::AtMost(0),
-                    });
-                } else {
-                    let off = (y_a - cap * (1 - b_val)).max(0);
-                    rows.push(RowSpec {
-                        terms: vec![(n_bin + j, 1), (j, cap)],
-                        range: domain::Range::AtMost(cap + off),
-                    });
-                }
-                if rng.range_usize(0, 1) == 0 {
-                    let vlb_f = rng.range_i64(1, 2);
-                    if y_a >= vlb_f * b_val {
-                        rows.push(RowSpec {
-                            terms: vec![(n_bin + j, 1), (j, -vlb_f)],
-                            range: domain::Range::AtLeast(0),
-                        });
-                    }
-                }
-            }
-            let mut flow_terms = Vec::new();
-            for j in 0..n_flow {
-                let sgn = if j > 0 && rng.range_usize(0, 2) == 0 {
-                    -1
-                } else {
-                    1
-                };
-                flow_terms.push((n_bin + j, sgn * rng.range_i64(1, 3)));
-            }
-            if rng.range_usize(0, 1) == 0 && n_bin > n_flow {
-                flow_terms.push((n_bin - 1, rng.range_i64(-3, 3)));
-            }
-            let slack = rng.range_i64(0, 3);
-            push_vipr_row_from_anchor(
-                &mut rows,
-                flow_terms,
-                &anchor,
-                rng.next_u64(),
-                slack,
-                slack + 1,
-            );
-        }
-        ViprArchetype::RangedNegative => {
-            let n_int = rng.range_usize(2, 4);
-            let has_cont = rng.range_usize(0, 1) == 0;
-            for idx in 0..n_int {
-                let lo = rng.range_i64(-3, 0);
-                let hi = if idx == 0 { 1 } else { rng.range_i64(1, 3) };
-                columns.push(ColumnSpec {
-                    lower: lo,
-                    upper: hi,
-                    kind: column::Integrality::Integer,
-                });
-                anchor.push(rng.range_i64(lo, hi));
-                let frac = (rng.range_i64(15, 85) as f64) / 100.0;
-                fallback_pt.push((lo as f64) + ((hi - lo) as f64) * frac);
-            }
-            if has_cont {
-                let lo = rng.range_i64(-2, 0);
-                let hi = rng.range_i64(2, 5);
-                columns.push(ColumnSpec {
-                    lower: lo,
-                    upper: hi,
-                    kind: column::Integrality::Continuous,
-                });
-                anchor.push(rng.range_i64(lo, hi));
-                fallback_pt.push((lo as f64) + ((hi - lo) as f64) * 0.43);
-            }
-            let total = columns.len();
-            let n_rows = rng.range_usize(2, 4);
-            for r in 0..n_rows {
-                let terms: Vec<(usize, i64)> = (0..total)
-                    .filter_map(|i| {
-                        let mag = rng.range_i64(1, 6);
-                        let sgn = if rng.range_usize(0, 1) == 0 { -1 } else { 1 };
-                        let keep = i < 2 || rng.range_usize(0, 2) > 0;
-                        keep.then_some((i, sgn * mag))
-                    })
-                    .collect();
-                let kind = if r == 0 { 2 } else { rng.next_u64() };
-                push_vipr_row_from_anchor(
-                    &mut rows,
-                    terms,
-                    &anchor,
-                    kind,
-                    rng.range_i64(0, 4),
-                    rng.range_i64(0, 4),
-                );
-            }
-        }
-        ViprArchetype::ExtremeRhs => {
-            let n_int = rng.range_usize(2, 3);
-            let has_cont = rng.range_usize(0, 1) == 0;
-            let scales = [100_i64, 1_000, 10_000, 100_000, 1_000_000, 10_000_000];
-            let scale = scales
-                .get(rng.range_usize(0, scales.len() - 1))
-                .copied()
-                .unwrap_or(10_000);
-            for idx in 0..n_int {
-                let (lo, hi) = if idx == 0 {
-                    (0_i64, 1_i64)
-                } else {
-                    (rng.range_i64(-1, 0), rng.range_i64(1, 3))
-                };
-                columns.push(ColumnSpec {
-                    lower: lo,
-                    upper: hi,
-                    kind: column::Integrality::Integer,
-                });
-                anchor.push(rng.range_i64(lo, hi));
-                let frac = (rng.range_i64(20, 80) as f64) / 100.0;
-                fallback_pt.push((lo as f64) + ((hi - lo) as f64) * frac);
-            }
-            if has_cont {
-                columns.push(ColumnSpec {
-                    lower: 0,
-                    upper: 5,
-                    kind: column::Integrality::Continuous,
-                });
-                anchor.push(rng.range_i64(0, 2));
-                fallback_pt.push(0.75);
-            }
-            let total = columns.len();
-            let terms0: Vec<(usize, i64)> = (0..total)
-                .map(|i| {
-                    let sgn = if rng.range_usize(0, 2) == 0 { -1 } else { 1 };
-                    let mag = rng.range_i64(1, 4) * scale;
-                    (i, sgn * mag)
-                })
-                .collect();
-            let odd_hi = (scale / 2).max(1);
-            let odd_lo = (scale / 3).max(1);
-            push_vipr_row_from_anchor(&mut rows, terms0, &anchor, rng.next_u64(), odd_lo, odd_hi);
-            let terms1: Vec<(usize, i64)> = (0..total)
-                .map(|i| {
-                    let sgn = if rng.range_usize(0, 2) == 0 { -1 } else { 1 };
-                    let mag = if i == 0 {
-                        rng.range_i64(1, 3) * scale
-                    } else {
-                        rng.range_i64(1, 5)
-                    };
-                    (i, sgn * mag)
-                })
-                .collect();
-            push_vipr_row_from_anchor(
-                &mut rows,
-                terms1,
-                &anchor,
-                rng.next_u64(),
-                rng.range_i64(0, 3),
-                rng.range_i64(0, 3),
-            );
-        }
-        ViprArchetype::CliqueParity => {
-            let n_bin = rng.range_usize(3, 5);
-            for _ in 0..n_bin {
-                columns.push(ColumnSpec {
-                    lower: 0,
-                    upper: 1,
-                    kind: column::Integrality::Integer,
-                });
-                anchor.push(0);
-                fallback_pt.push(0.5);
-            }
-            let active_idx = rng.range_usize(0, n_bin - 1);
-            if let Some(slot) = anchor.get_mut(active_idx) {
-                *slot = 1;
-            }
-            let polarity: Vec<i64> = (0..n_bin)
-                .map(|_| if rng.range_usize(0, 2) == 0 { -1 } else { 1 })
-                .collect();
-            for (i, j) in [(0, 1), (1, 2), (0, 2)] {
-                let pi = polarity.get(i).copied().unwrap_or(1);
-                let pj = polarity.get(j).copied().unwrap_or(1);
-                let li = if pi > 0 {
-                    anchor.get(i).copied().unwrap_or(0)
-                } else {
-                    1 - anchor.get(i).copied().unwrap_or(0)
-                };
-                let lj = if pj > 0 {
-                    anchor.get(j).copied().unwrap_or(0)
-                } else {
-                    1 - anchor.get(j).copied().unwrap_or(0)
-                };
-                let offset = i64::from(pi < 0) + i64::from(pj < 0);
-                let rhs = (1_i64).max(li + lj) - offset;
-                if rng.range_usize(0, 2) == 0 {
-                    let act = pi * anchor.get(i).copied().unwrap_or(0)
-                        + pj * anchor.get(j).copied().unwrap_or(0);
-                    rows.push(RowSpec {
-                        terms: vec![(i, 2 * pi), (j, 2 * pj)],
-                        range: domain::Range::AtMost((2 * rhs).max(2 * act + 1)),
-                    });
-                } else {
-                    rows.push(RowSpec {
-                        terms: vec![(i, pi), (j, pj)],
-                        range: domain::Range::AtMost(rhs),
-                    });
-                }
-            }
-            if n_bin >= 4 {
-                let terms: Vec<(usize, i64)> = (0..n_bin)
-                    .map(|i| {
-                        (
-                            i,
-                            polarity.get(i).copied().unwrap_or(1) * rng.range_i64(1, 3),
-                        )
-                    })
-                    .collect();
-                push_vipr_row_from_anchor(&mut rows, terms, &anchor, rng.next_u64(), 1, 2);
-            }
-        }
-        ViprArchetype::GubImplied => {
-            let n_bin = rng.range_usize(2, 3);
-            let active = rng.range_usize(0, n_bin - 1);
-            for i in 0..n_bin {
-                columns.push(ColumnSpec {
-                    lower: 0,
-                    upper: 1,
-                    kind: column::Integrality::Integer,
-                });
-                anchor.push(i64::from(i == active));
-                fallback_pt.push(1.0 / (n_bin as f64));
-            }
-            let z_lo = rng.range_i64(-2, 0);
-            let z_hi = rng.range_i64(6, 12);
-            let z_cont = rng.range_usize(0, 1) == 0;
-            columns.push(ColumnSpec {
-                lower: z_lo,
-                upper: z_hi,
-                kind: if z_cont {
-                    column::Integrality::Continuous
-                } else {
-                    column::Integrality::Integer
-                },
-            });
-            let z_idx = n_bin;
-            let z_anchor = rng.range_i64(z_lo, (z_lo + 3).min(z_hi));
-            anchor.push(z_anchor);
-            fallback_pt.push((z_hi as f64) * 0.65);
-
-            let gub_terms: Vec<(usize, i64)> = (0..n_bin).map(|i| (i, 1)).collect();
-            let gub_range = if rng.range_usize(0, 2) == 0 {
-                domain::Range::Equal(1)
-            } else {
-                domain::Range::AtMost(1)
-            };
-            rows.push(RowSpec {
-                terms: gub_terms,
-                range: gub_range,
-            });
-            for i in 0..n_bin {
-                let coeff = rng.range_i64(2, 7);
-                let sign = if rng.range_usize(0, 3) == 0 { -1 } else { 1 };
-                let terms = vec![(z_idx, 1), (i, sign * coeff)];
-                let act = i64::try_from(eval_terms_i128(&terms, &anchor)).unwrap_or(0);
-                let rhs = if sign > 0 {
-                    act.max(z_hi - rng.range_i64(0, 2))
-                } else {
-                    act
-                };
-                let range = if sign > 0 {
-                    domain::Range::AtMost(rhs)
-                } else {
-                    domain::Range::AtLeast(rhs)
-                };
-                rows.push(RowSpec { terms, range });
-            }
-        }
-    }
-
-    if rows.is_empty() {
-        let terms: Vec<(usize, i64)> = (0..columns.len()).map(|i| (i, 1)).collect();
-        let act = i64::try_from(eval_terms_i128(&terms, &anchor)).unwrap_or(0);
-        rows.push(RowSpec {
-            terms,
-            range: domain::Range::AtMost(act.saturating_add(1)),
-        });
-    }
-
-    let obj_terms: Vec<(usize, i64)> = (0..columns.len())
-        .map(|i| (i, rng.range_i64(-2, 2)))
-        .collect();
-    let spec = SmallMilp {
-        name: format!("vipr_{archetype:?}"),
-        columns,
-        rows,
-        indicators: Vec::new(),
-        cardinalities: Vec::new(),
-        objectives: vec![ObjectiveSpec {
-            sense: if rng.range_usize(0, 1) == 0 {
-                objective::Sense::Minimize
-            } else {
-                objective::Sense::Maximize
-            },
-            terms: obj_terms,
-            offset: 0,
-            hold: HoldSpec::Exact,
-        }],
-        ties: Vec::new(),
-    };
-    assert!(
-        check_spec_feasible_i64(&spec, &anchor),
-        "anchor witness must be feasible for {archetype:?} seed={seed}"
-    );
-
-    let has_cont = spec
-        .columns
-        .iter()
-        .any(|c| c.kind == column::Integrality::Continuous);
-    let mut witnesses = Vec::new();
-    if !has_cont && let Some(all_feas) = spec.enumerate_feasible_integer_points(512) {
-        for pt in all_feas {
-            witnesses.push(pt.into_iter().map(i128::from).collect());
-        }
-    }
-    if witnesses.is_empty() {
-        witnesses.push(anchor.iter().copied().map(i128::from).collect());
-        let zeros = vec![0_i64; spec.columns.len()];
-        if check_spec_feasible_i64(&spec, &zeros) {
-            witnesses.push(zeros.into_iter().map(i128::from).collect());
-        }
-    }
-
-    (spec, witnesses, fallback_pt)
 }
 
 fn verify_cut_exact_and_vipr_checker(
@@ -1905,20 +1407,175 @@ fn verify_cut_exact_and_vipr_checker(
     );
 }
 
-fn arb_vipr_diverse_model()
--> impl Strategy<Value = (ViprArchetype, SmallMilp, Vec<Vec<i128>>, Vec<f64>)> {
-    (0_usize..6, any::<u64>()).prop_map(|(kind, seed)| {
-        let archetype = match kind {
-            0 => ViprArchetype::PureInteger,
-            1 => ViprArchetype::MixedVubFlow,
-            2 => ViprArchetype::RangedNegative,
-            3 => ViprArchetype::ExtremeRhs,
-            4 => ViprArchetype::CliqueParity,
-            _ => ViprArchetype::GubImplied,
-        };
-        let (spec, witnesses, fallback_pt) = build_vipr_diverse_spec(archetype, seed);
+fn arb_diverse_model()
+-> impl Strategy<Value = (DiverseArchetype, SmallMilp, Vec<Vec<i128>>, Vec<f64>)> {
+    (0_usize..DiverseArchetype::ALL.len(), any::<u64>()).prop_map(|(kind, seed)| {
+        let archetype = DiverseArchetype::from_index(kind);
+        let (spec, witnesses, fallback_pt) = build_diverse_spec(archetype, seed);
         (archetype, spec, witnesses, fallback_pt)
     })
+}
+
+#[test]
+fn all_nine_families_emit_vipr_checked_cuts_on_diverse_suite() {
+    const SEEDS_PER_ARCHETYPE: u64 = 32;
+
+    let all_slots = [
+        cut::SeparatorSlot::Knapsack,
+        cut::SeparatorSlot::Mir,
+        cut::SeparatorSlot::Clique,
+        cut::SeparatorSlot::ZeroHalf,
+        cut::SeparatorSlot::Flow,
+        cut::SeparatorSlot::StrongCg,
+        cut::SeparatorSlot::Implied,
+        cut::SeparatorSlot::Cglp,
+    ];
+    let mut slot_counts = [0_usize; 8];
+    let mut gomory_session_cuts = 0_usize;
+    let mut gomory_explicit_cuts = 0_usize;
+
+    let lvl = objective::LevelId::new(0);
+    let mut cuts_pol = policy::CutsPolicy::default();
+    cuts_pol.family_bits = settings::FamilyMask::ALL.bits();
+    let cut_settings = settings::CutSettings::from_policy(cuts_pol);
+    let lp_pol = policy::LpBridgePolicy::default();
+    let rho_choices = [0.5_f64, -0.5, 0.25, 0.75, 1.0 / 3.0];
+
+    for archetype in DiverseArchetype::ALL {
+        for seed in 0_u64..SEEDS_PER_ARCHETYPE {
+            let (spec, witnesses, fallback_pt) = build_diverse_spec(archetype, seed);
+            let prob = spec.to_problem().expect("problem");
+            let km = kernel_model::Model::from_problem(&prob).expect("kernel model");
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+            let st = structure::Structure::extract_from_model(&km, &mut clk);
+            let col_sides = exact::read_col_bound_sides(&prob);
+            let row_sides = exact::read_row_bound_sides(&prob);
+            let bases = separate::collect_base_inequalities(&prob, &row_sides, prob.validity());
+
+            let mut sess = session::LpSession::from_kernel_model(&km, lp_pol).expect("lp session");
+            let req = session::LpRequest::from_policy(&lp_pol)
+                .with_budget(
+                    policy::PositiveCount::const_new(200),
+                    policy::DetBudget::from_ticks(8),
+                )
+                .with_bound_mode(policy::BoundEvalMode::Direct);
+            let (lp_point, lp_optimal) = match sess.solve(req, None, &mut clk) {
+                Ok(session::LpOutcome::Optimal { primal, .. }) => (primal, true),
+                _ => (fallback_pt.clone(), false),
+            };
+            let points: Vec<(&str, &[f64])> = if lp_optimal {
+                vec![("lp", &lp_point), ("frac", &fallback_pt)]
+            } else {
+                vec![("frac", &fallback_pt)]
+            };
+
+            for (pt_tag, pt) in points {
+                let env = separate::SeparationEnv::new(
+                    separate::ModelContext::new(&prob, &st),
+                    separate::RelaxationState::new(&col_sides, &row_sides, pt),
+                    separate::SeparationScope::root(prob.validity(), lvl),
+                )
+                .with_control(separate::PassControl::new(cut_settings, 64_000, None))
+                .with_certified(policy::CertifiedMode::Vipr);
+
+                for (slot_idx, &slot) in all_slots.iter().enumerate() {
+                    let res = test_support::separate_family(slot, &env, &bases);
+                    for cut_obj in &res.cuts {
+                        let ctx = format!("{archetype:?}/{pt_tag}/{slot:?}/seed={seed}");
+                        verify_cut_exact_and_vipr_checker(&prob, lvl, cut_obj, &witnesses, &ctx);
+                    }
+                    if let Some(c) = slot_counts.get_mut(slot_idx) {
+                        *c = c.saturating_add(res.cuts.len());
+                    }
+                }
+
+                if lp_optimal && pt_tag == "lp" {
+                    let mapping = milp_cuts::TableauRowMapping::empty();
+                    let res = test_support::separate_gomory_session(&mut sess, &mapping, &env);
+                    for cut_obj in &res.cuts {
+                        let ctx = format!("{archetype:?}/lp/GomorySession/seed={seed}");
+                        verify_cut_exact_and_vipr_checker(&prob, lvl, cut_obj, &witnesses, &ctx);
+                    }
+                    gomory_session_cuts = gomory_session_cuts.saturating_add(res.cuts.len());
+                }
+
+                let linear_ids: Vec<constraint::Id> = prob
+                    .constraints()
+                    .iter()
+                    .filter_map(|(cid, con)| con.as_linear().map(|_| cid))
+                    .collect();
+                if pt_tag == "frac"
+                    && let Some(&r0) = linear_ids.first()
+                {
+                    let mut rng = SplitMix64::new(seed);
+                    let basic_col =
+                        column::Id::new(rng.range_usize(0, prob.columns().len() - 1) as u32);
+                    let col_statuses: Vec<Option<basis::BasisStatus>> = (0..prob.columns().len())
+                        .map(|i| {
+                            if i == basic_col.slot() {
+                                Some(basis::BasisStatus::Basic)
+                            } else if col_sides.get(i).and_then(|s| s.exact_lower()).is_some() {
+                                Some(basis::BasisStatus::Lower)
+                            } else if col_sides.get(i).and_then(|s| s.exact_upper()).is_some() {
+                                Some(basis::BasisStatus::Upper)
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    let row_statuses: Vec<Option<basis::BasisStatus>> = (0..linear_ids.len())
+                        .map(|i| {
+                            if row_sides.get(i).and_then(|s| s.exact_upper()).is_some() {
+                                Some(basis::BasisStatus::Upper)
+                            } else if row_sides.get(i).and_then(|s| s.exact_lower()).is_some() {
+                                Some(basis::BasisStatus::Lower)
+                            } else {
+                                Some(basis::BasisStatus::Basic)
+                            }
+                        })
+                        .collect();
+                    let rho_w = rho_choices
+                        .get(rng.range_usize(0, rho_choices.len() - 1))
+                        .copied()
+                        .unwrap_or(0.5);
+                    let rho = [(milp_cuts::TableauRowOrigin::Problem(r0), rho_w)];
+                    if let Some(gmi_cut) = test_support::separate_explicit_gomory_row(
+                        &env,
+                        milp_cuts::TableauVar::Column(basic_col),
+                        &rho,
+                        &col_statuses,
+                        &row_statuses,
+                        &[],
+                    ) {
+                        let ctx = format!("{archetype:?}/frac/GomoryExplicit/seed={seed}");
+                        verify_cut_exact_and_vipr_checker(&prob, lvl, &gmi_cut, &witnesses, &ctx);
+                        gomory_explicit_cuts = gomory_explicit_cuts.saturating_add(1);
+                    }
+                }
+            }
+        }
+    }
+
+    for (slot_idx, &slot) in all_slots.iter().enumerate() {
+        let count = slot_counts.get(slot_idx).copied().unwrap_or(0);
+        eprintln!("vipr slot={slot:?} checked={count}");
+        assert!(
+            count >= 1,
+            "expected slot {slot:?} to emit >= 1 VIPR-checked cut on diverse suite"
+        );
+    }
+    eprintln!(
+        "vipr slot=Gomory session_checked={gomory_session_cuts} explicit_checked={gomory_explicit_cuts}"
+    );
+    assert!(
+        gomory_session_cuts >= 1,
+        "expected Gomory session path to emit >= 1 VIPR-checked cut on diverse suite"
+    );
+    assert!(
+        gomory_explicit_cuts >= 1,
+        "expected Gomory explicit-row path to emit >= 1 VIPR-checked cut on diverse suite"
+    );
 }
 
 proptest! {
@@ -1926,7 +1583,7 @@ proptest! {
 
     #[test]
     fn all_nine_families_vipr_derive_cut_and_checker_property(
-        (archetype, spec, witnesses, fallback_pt) in arb_vipr_diverse_model(),
+        (archetype, spec, witnesses, fallback_pt) in arb_diverse_model(),
         seed in any::<u64>(),
     ) {
         let prob = spec.to_problem().expect("problem");

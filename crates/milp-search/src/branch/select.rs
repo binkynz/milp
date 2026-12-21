@@ -182,6 +182,7 @@ impl LpSelectContext {
     }
 
     /// Attaches a parent hot-start hold captured before strong-branching probes run.
+    #[expect(dead_code, reason = "retained select context builder")]
     #[must_use]
     pub const fn with_lp_hold(mut self, lp_hold: Option<session::LpHold>) -> Self {
         self.lp_hold = lp_hold;
@@ -241,6 +242,10 @@ impl ReliabilitySelector {
     }
 
     /// Borrows the per-node strong-branching [`strong_cache::NodeProbeCache`].
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "test compatibility entry point")
+    )]
     #[must_use]
     pub const fn probe_cache(&self) -> &strong_cache::NodeProbeCache {
         &self.probe_cache
@@ -380,12 +385,20 @@ impl ReliabilitySelector {
     }
 
     /// Advances node counter by one step (updating strong-branching zero-gain cooldown).
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "test compatibility entry point")
+    )]
     pub fn step_node(&mut self) {
         self.table.step_node();
     }
 
     /// Selects the highest-scoring candidate using reliability strong-branching probes on `lp` and `trail`,
     /// applying forced bound deductions directly onto `trail` and `lp`.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "test compatibility entry point")
+    )]
     pub fn select_with_lp(
         &mut self,
         input: branch::BranchInput<'_>,

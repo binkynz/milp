@@ -2229,4 +2229,70 @@ mod remedies {
             .unwrap();
         assert_eq!(exit, iteration::Exit::Optimal);
     }
+
+    #[test]
+    fn start_audits_carried_iterate_under_guarded_trust() {
+        let (mut state, scaling) = core::covering();
+        let (mut basis, mut dual, mut counters) =
+            core::started(&mut state, &scaling, policy::Perturbation::Off);
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let exit = dual
+            .iterate(
+                &mut basis,
+                &mut state,
+                &scaling,
+                &mut counters,
+                None,
+                &mut clk,
+            )
+            .unwrap();
+        assert_eq!(exit, iteration::Exit::Optimal);
+
+        // Next solve starts with guarded trust and carries the verified iterate.
+        dual.begin(&mut basis, crate::solve::Pivots::new(1_000), None);
+        assert_eq!(
+            basis.trust().check(),
+            crate::basis::maintenance::Check::Guarded
+        );
+        assert_eq!(
+            basis.trust().accept(),
+            crate::basis::maintenance::Accept::Carry
+        );
+
+        let clean = dual
+            .start(
+                &mut basis,
+                &mut state,
+                &scaling,
+                &mut counters,
+                None,
+                &mut clk,
+            )
+            .unwrap();
+        assert_eq!(clean, dual::StartOutcome::Started);
+
+        // Drift a nonbasic reduced cost in its dual-feasible direction so `ensure_feasible`
+        // keeps it and the debug `Accept::Carry` audit guard in `dual.rs` catches the mismatch.
+        let drifted_var = (0..4)
+            .map(slot::Var::from_slot)
+            .find(|&v| state.partition().status(v).ok() == Some(partition::Status::Lower))
+            .expect("at least one nonbasic variable at lower bound");
+        let fresh_d = state.price().reduced(drifted_var).unwrap();
+        state.set_reduced(drifted_var, fresh_d + 1.0).unwrap();
+        let res = dual.start(
+            &mut basis,
+            &mut state,
+            &scaling,
+            &mut counters,
+            None,
+            &mut clk,
+        );
+        #[cfg(debug_assertions)]
+        assert_eq!(
+            res,
+            Err(crate::session::InvariantError { at: "audit::duals" })
+        );
+        #[cfg(not(debug_assertions))]
+        assert_eq!(res, Ok(dual::StartOutcome::Started));
+    }
 }

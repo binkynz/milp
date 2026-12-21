@@ -114,6 +114,7 @@ impl GlobalFixingTable {
     }
 
     /// Removes level-local fixings that no longer apply once advancing to `active_level`.
+    #[expect(dead_code, reason = "retained level-fixing maintenance helper")]
     pub fn retain_for_level(&mut self, active_level: objective::LevelId) {
         for pair in &mut self.entries {
             for slot in pair {
@@ -161,6 +162,7 @@ impl GlobalFixingTable {
     }
 
     /// Returns `true` when empty.
+    #[expect(dead_code, reason = "retained fixing-table query")]
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.count == 0
@@ -302,6 +304,7 @@ impl SafeReducedCostTable {
     }
 
     /// Returns the unrounded exact root LP dual lower bound (including objective offset).
+    #[expect(dead_code, reason = "retained reduced-cost table accessor")]
     #[must_use]
     pub const fn raw_lp_lb(&self) -> &number::Rational {
         &self.raw_lp_lb
@@ -400,6 +403,10 @@ impl ReducedCostFixer {
     ///
     /// Returns [`GlobalFixing`] candidates valid in `scope_validity` (`Global` at root depth 0
     /// when `has_exact_bound` is `true`, otherwise node-scoped), charging work onto `clock`.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "test compatibility entry point")
+    )]
     #[must_use]
     pub fn deduce_fixings(
         prob: &problem::Problem,

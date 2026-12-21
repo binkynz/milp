@@ -12,10 +12,6 @@ use milp_heur as heur;
 use milp_model::kernel::metrics;
 use milp_model::policy;
 
-#[expect(
-    dead_code,
-    reason = "internal branching module retains contract traits and helpers"
-)]
 pub(crate) mod branch;
 
 mod barrier;

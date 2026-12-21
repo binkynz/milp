@@ -1630,6 +1630,132 @@ fn merge_fragment_tree_rejects_closed_or_branched_parent() {
 }
 
 #[test]
+fn merge_fragment_tree_rejects_cross_node_and_conflicting_parent() {
+    let (prob, x0, _x1, _c0, lvl) = binary_cover_problem();
+    let pol = vipr_policy();
+    let r_id = cert::root_node_id();
+    let n1 = space_node::NodeId::new(0, 1);
+    let n2 = space_node::NodeId::new(0, 2);
+    let n3 = space_node::NodeId::new(0, 3);
+    let n4 = space_node::NodeId::new(0, 4);
+
+    let mut rec = cert::ViprRecorder::new(&prob, lvl, &pol, 1 << 20).expect("rec");
+    rec.record_branch(r_id, x0, 0, n1, n2).expect("branch");
+    let committed_len = rec.dag().committed_len().expect("len");
+    let empty_bounds = stitch::FragmentActiveBounds {
+        lower: vec![None; prob.columns().len()],
+        upper: vec![None; prob.columns().len()],
+    };
+    let n1_bounds = {
+        let existing = rec.tree_nodes.get(&n1).expect("n1");
+        stitch::FragmentActiveBounds {
+            lower: existing
+                .active_bounds
+                .lower
+                .iter()
+                .map(|b| {
+                    b.as_ref()
+                        .map(|a| (stitch::FragStepRef::Global(a.step), a.value.clone()))
+                })
+                .collect(),
+            upper: existing
+                .active_bounds
+                .upper
+                .iter()
+                .map(|b| {
+                    b.as_ref()
+                        .map(|a| (stitch::FragStepRef::Global(a.step), a.value.clone()))
+                })
+                .collect(),
+        }
+    };
+    let make_frag = |nid, record| stitch::WorkerProofFragment {
+        worker: clock::WorkerId::new(0),
+        committed_len,
+        nodes: Vec::new(),
+        tree_nodes: std::collections::BTreeMap::from([(nid, record)]),
+    };
+
+    // 1. Existing child n1 cannot be claimed as a branch child of sibling n2.
+    let cross_child = make_frag(
+        n2,
+        stitch::FragBranchRecord {
+            parent: Some(r_id),
+            asm_step: None,
+            children: Some([(n1, domain::Side::Upper), (n3, domain::Side::Lower)]),
+            leaf_claim: None,
+            active_bounds: empty_bounds.clone(),
+        },
+    );
+    assert!(matches!(
+        rec.stitch_fragments(vec![cross_child]),
+        Err(cert::ViprError::ConflictingTreeUpdate(_))
+    ));
+
+    // 2. Existing node n1 cannot be re-parented under sibling n2.
+    let reparent = make_frag(
+        n1,
+        stitch::FragBranchRecord {
+            parent: Some(n2),
+            asm_step: None,
+            children: None,
+            leaf_claim: None,
+            active_bounds: n1_bounds,
+        },
+    );
+    assert!(matches!(
+        rec.stitch_fragments(vec![reparent]),
+        Err(cert::ViprError::ConflictingTreeUpdate(_))
+    ));
+
+    // 3. Branch children must be distinct from each other and their parent.
+    let duplicate_kids = make_frag(
+        n3,
+        stitch::FragBranchRecord {
+            parent: None,
+            asm_step: None,
+            children: Some([(n4, domain::Side::Upper), (n4, domain::Side::Lower)]),
+            leaf_claim: None,
+            active_bounds: empty_bounds.clone(),
+        },
+    );
+    assert!(matches!(
+        rec.stitch_fragments(vec![duplicate_kids]),
+        Err(cert::ViprError::ConflictingTreeUpdate(_))
+    ));
+    let self_child = make_frag(
+        n3,
+        stitch::FragBranchRecord {
+            parent: None,
+            asm_step: None,
+            children: Some([(n3, domain::Side::Upper), (n4, domain::Side::Lower)]),
+            leaf_claim: None,
+            active_bounds: empty_bounds.clone(),
+        },
+    );
+    assert!(matches!(
+        rec.stitch_fragments(vec![self_child]),
+        Err(cert::ViprError::ConflictingTreeUpdate(_))
+    ));
+
+    // 4. Already-branched parent r_id rejects a duplicate branch children update.
+    let duplicate_branch = make_frag(
+        r_id,
+        stitch::FragBranchRecord {
+            parent: None,
+            asm_step: None,
+            children: Some([(n3, domain::Side::Upper), (n4, domain::Side::Lower)]),
+            leaf_claim: None,
+            active_bounds: empty_bounds,
+        },
+    );
+    assert!(matches!(
+        rec.stitch_fragments(vec![duplicate_branch]),
+        Err(cert::ViprError::ConflictingTreeUpdate(_))
+    ));
+}
+
+#[test]
 fn discharge_cutoff_tags_intermediate_cutoff_and_final_global() {
     let (prob, _x0, _x1, _c0, lvl) = binary_cover_problem();
     let mut d = dag::ProofDag::from_problem(&prob, lvl).expect("dag");

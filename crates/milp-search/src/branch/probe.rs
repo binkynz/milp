@@ -45,6 +45,10 @@ pub enum ProbeArmOutcome {
 
 impl ProbeArmOutcome {
     /// Returns `true` when this arm proved node/arm infeasibility or cutoff fathom.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "test compatibility entry point")
+    )]
     #[must_use]
     pub const fn is_fathomed(&self) -> bool {
         matches!(self, Self::Infeasible { .. } | Self::Cutoff { .. })
@@ -75,12 +79,17 @@ pub struct StrongProbeOutcome {
 
 impl StrongProbeOutcome {
     /// Returns `true` if both branching arms proved infeasible/cutoff, closing the parent node.
+    #[expect(dead_code, reason = "retained probe outcome helper")]
     #[must_use]
     pub const fn both_fathomed(&self) -> bool {
         self.down.is_fathomed() && self.up.is_fathomed()
     }
 
     /// If exactly one arm is fathomed, returns the surviving forced `(side, bound)` tightening.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "test compatibility entry point")
+    )]
     #[must_use]
     pub const fn single_forced_fixing(&self) -> Option<(domain::Side, i64)> {
         match (self.down.is_fathomed(), self.up.is_fathomed()) {
@@ -131,6 +140,7 @@ pub struct ProbeRequest<'a> {
 
 impl<'a> ProbeRequest<'a> {
     /// Attaches an optional per-arm deterministic work ceiling in sub-ticks.
+    #[expect(dead_code, reason = "retained probe request builder")]
     #[must_use]
     pub const fn with_arm_work_cap_sub_ticks(mut self, cap_sub_ticks: Option<u64>) -> Self {
         self.arm_work_cap_sub_ticks = cap_sub_ticks;
@@ -138,6 +148,7 @@ impl<'a> ProbeRequest<'a> {
     }
 
     /// Attaches a parent hot-start hold restored before solving each probe arm.
+    #[expect(dead_code, reason = "retained probe request builder")]
     #[must_use]
     pub const fn with_lp_hold(mut self, lp_hold: Option<session::LpHold>) -> Self {
         self.lp_hold = lp_hold;
@@ -147,6 +158,10 @@ impl<'a> ProbeRequest<'a> {
 
 /// Executes a symmetric two-arm strong-branching probe using `lp` and `trail`,
 /// rewinding both reversible trails cleanly before returning.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "test compatibility entry point")
+)]
 pub fn probe_candidate(
     lp: &mut session::LpSession,
     trail: &mut trail::BranchTrail,

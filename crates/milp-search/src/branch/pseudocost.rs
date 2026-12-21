@@ -197,6 +197,10 @@ pub(crate) fn update_capped_ppm_side(
     *mean = u64::try_from(*sum / u128::from((*obs).max(1))).unwrap_or(u64::MAX);
 }
 
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "test compatibility entry point")
+)]
 pub(crate) fn merge_capped_ppm_side(
     mean: &mut u64,
     sum: &mut u128,

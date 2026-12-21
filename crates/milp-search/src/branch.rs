@@ -153,8 +153,10 @@ pub enum PruneReason {
     /// Exact dual bound exceeded active incumbent cutoff.
     ObjectiveCutoff,
     /// Relaxation point proved integral and incumbent feasibility checks finished.
+    #[expect(dead_code, reason = "reserved branching contract variant")]
     IntegralIncumbent,
     /// Global bound fixings closed the active node domain.
+    #[expect(dead_code, reason = "reserved branching contract variant")]
     GlobalFixing,
 }
 
@@ -211,15 +213,27 @@ pub struct BranchStep {
 /// Outcome returned by [`BranchSelector::select_branch`].
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "test compatibility entry point")
+)]
 pub enum BranchDecision {
     /// Split node into two disjoint child branches.
     Branch(Box<BranchStep>),
     /// Fathom current node immediately due to infeasibility or dominance.
+    #[cfg_attr(
+        test,
+        expect(dead_code, reason = "reserved branching contract variant")
+    )]
     PruneNode {
         /// Exact pruning diagnosis.
         reason: PruneReason,
     },
     /// Current relaxation candidate contains no remaining fractional integer variables.
+    #[cfg_attr(
+        test,
+        expect(dead_code, reason = "reserved branching contract variant")
+    )]
     IntegralRelaxation,
 }
 
@@ -245,6 +259,10 @@ pub struct PseudocostEntry {
 
 impl PseudocostEntry {
     /// Builds a [`PseudocostEntry`] directly from directional means and observation counts.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "test compatibility entry point")
+    )]
     #[must_use]
     pub const fn from_means(
         down_mean_ppm: u64,
@@ -292,6 +310,10 @@ impl PseudocostEntry {
     }
 
     /// Deterministically merges a peer worker's observation stats within the forgetting cap.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "test compatibility entry point")
+    )]
     pub fn merge_peer(&mut self, peer: Self) {
         pseudocost::merge_capped_ppm_side(
             &mut self.down_ema_ppm,
@@ -361,6 +383,7 @@ impl PseudocostTable {
     }
 
     /// Returns the deterministic perturbation/tie-break seed.
+    #[expect(dead_code, reason = "retained branching contract accessor")]
     #[must_use]
     pub const fn seed(&self) -> u64 {
         self.seed
@@ -430,6 +453,10 @@ impl PseudocostTable {
     }
 
     /// Global directional `(down_mean_ppm, up_mean_ppm)` priors across all observed columns.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "test compatibility entry point")
+    )]
     #[must_use]
     pub fn global_directional_means_ppm(&self) -> (Option<u64>, Option<u64>) {
         (self.global_down_mean_ppm(), self.global_up_mean_ppm())
@@ -523,6 +550,10 @@ impl PseudocostTable {
     }
 
     /// Merges a peer worker's pseudocost table cleanly without hash nondeterminism.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "test compatibility entry point")
+    )]
     pub fn merge_peer(&mut self, peer: &Self) {
         if peer.entries.len() > self.entries.len() {
             self.entries.resize(peer.entries.len(), None);
@@ -582,6 +613,10 @@ impl milp_model::kernel::pseudocost::PseudocostView for PseudocostTable {
 /// Queued branch-and-bound node record holding exact domain deltas and dual bounds.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "test compatibility entry point")
+)]
 pub struct NodeRecord {
     /// Deterministic tree node identifier.
     pub id: space_node::NodeId,
@@ -614,6 +649,10 @@ pub struct BranchInput<'a> {
 }
 
 /// Interface for deterministic variable branching selection.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "test compatibility entry point")
+)]
 pub trait BranchSelector: Send {
     /// Selects a branching step or fathoming decision deterministically while billing [`clock::DetClock`].
     fn select_branch(
@@ -624,6 +663,7 @@ pub trait BranchSelector: Send {
 }
 
 /// Interface for deterministic node selection queues tracking dual lower bound guarantees.
+#[expect(dead_code, reason = "retained internal node-queue contract trait")]
 pub trait NodeQueue: Send {
     /// Enqueues an open node record.
     fn push(&mut self, node: NodeRecord);

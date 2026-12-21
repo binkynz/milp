@@ -84,6 +84,7 @@ pub enum NodeStepKind {
     /// Fractional LP relaxation selected a branching variable and spawned open children.
     Branched {
         /// Selected branching step summary.
+        #[cfg_attr(not(test), expect(dead_code, reason = "test compatibility field"))]
         step: Box<branch::BranchStep>,
         /// Child nodes ordered by preferred plunge direction.
         children: Vec<store::StoredNode>,
@@ -106,6 +107,7 @@ pub struct NodeStepResult {
     /// Newly generated globally valid cuts from this step.
     pub emitted_cuts: Vec<cut::Cut>,
     /// Pool row references activated during this step.
+    #[expect(dead_code, reason = "retained step diagnostic field")]
     pub applied_cut_refs: Vec<row_origin::RowRef>,
     /// Optimal LP primal iterate from this node when branching continued.
     pub last_primals: Option<Vec<f64>>,

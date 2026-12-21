@@ -45,6 +45,7 @@ pub fn compute_unit_gain_f64(
 
 /// Converts a parent-to-child objective gain `(child_obj - parent_obj).max(0)` and LP fractional
 /// displacement into parts-per-million unit pseudocost gain.
+#[expect(dead_code, reason = "retained pseudocost scoring helper")]
 #[must_use]
 pub fn compute_unit_gain_ppm(
     lp_value: f64,
@@ -163,6 +164,10 @@ pub fn estimate(
 
 /// Computes full-precision `f64` branching score `d.max(1e-6) * u.max(1e-6)` plus additive
 /// normalized auxiliary tie-breaking from conflict, closure, inference, and fractionality.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "test compatibility entry point")
+)]
 #[must_use]
 pub fn score_candidate(
     cand: &branch::BranchCandidate,
@@ -311,6 +316,10 @@ pub fn score_from_gains(
 
 /// Computes canonical product score in parts-per-million using observed directional means
 /// (falling back per unobserved side to `global_priors_ppm`), preserving external compatibility.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "test compatibility entry point")
+)]
 #[must_use]
 pub fn score_candidate_ppm(
     cand: &branch::BranchCandidate,

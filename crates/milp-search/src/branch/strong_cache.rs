@@ -167,6 +167,10 @@ impl CachedArmOutcome {
 
     /// Converts any stored rational safe bound into model objective space using `objective`
     /// and `obj_offset`.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "test compatibility entry point")
+    )]
     #[must_use]
     pub fn model_bound_estimate(
         &self,
@@ -347,18 +351,30 @@ impl NodeProbeCache {
     }
 
     /// Number of cached `(NodeKey, column::Id)` probe records.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "test compatibility entry point")
+    )]
     #[must_use]
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
     /// Returns `true` when zero entries are cached.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "test compatibility entry point")
+    )]
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
     /// Cumulative deterministic cache telemetry.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "test compatibility entry point")
+    )]
     #[must_use]
     pub const fn stats(&self) -> NodeProbeCacheStats {
         self.stats
@@ -448,6 +464,10 @@ impl NodeProbeCache {
 
     /// Reads conservative cached child dual bounds for `(node_key, col)` matching `(floor_val, ceil_val)`
     /// without mutating LRU state or requiring an exact LP-stamp match.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "test compatibility entry point")
+    )]
     #[must_use]
     pub fn peek_child_bounds(
         &self,

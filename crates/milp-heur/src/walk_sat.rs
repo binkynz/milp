@@ -144,6 +144,8 @@ struct WalkScratch {
     eq_zeros: Option<EqZeroTable>,
     hub_cover: HubCover,
     visited: StampSet,
+    skipped_ind_card: Vec<usize>,
+    skipped_cut: Vec<usize>,
 }
 
 struct WalkSatState<'a> {

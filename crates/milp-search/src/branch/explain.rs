@@ -597,6 +597,7 @@ fn compute_row_extrema(
 }
 
 /// Finds the dense zero-based linear constraint index matching canonical constraint identifier `cid`.
+#[expect(dead_code, reason = "retained conflict explanation helper")]
 #[must_use]
 pub fn find_linear_row_slot(prob: &problem::Problem, cid: constraint::Id) -> Option<usize> {
     let mut slot = 0_usize;

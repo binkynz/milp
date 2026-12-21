@@ -266,6 +266,8 @@ pub(super) fn run_walk_sat_pass_with_completion(
             eq_zeros: None,
             hub_cover: HubCover::new(ncols),
             visited: StampSet::new(ncols),
+            skipped_ind_card: Vec::new(),
+            skipped_cut: Vec::new(),
         },
     };
 

@@ -288,6 +288,10 @@ impl SteeringTable {
     }
 
     /// Returns normalized conflict activity in `[0.0, 1.0]` for `col`.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "test compatibility entry point")
+    )]
     #[must_use]
     pub fn conflict_norm(&self, col: column::Id) -> f64 {
         self.conflict_norm_of(self.column(col))
@@ -305,6 +309,10 @@ impl SteeringTable {
     }
 
     /// Returns normalized inference activity in `[0.0, 1.0]` for `col`.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "test compatibility entry point")
+    )]
     #[must_use]
     pub fn inference_norm(&self, col: column::Id) -> f64 {
         self.inference_norm_of(self.column(col))
@@ -336,12 +344,17 @@ impl SteeringTable {
     }
 
     /// Returns saturating strong-branching closure bonus `hits / (1.0 + hits)` in `[0.0, 1.0)`.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "test compatibility entry point")
+    )]
     #[must_use]
     pub fn closure_bonus(&self, col: column::Id) -> f64 {
         Self::closure_bonus_of(self.column(col))
     }
 
     /// Returns raw strong-branching closure counter for `col`.
+    #[expect(dead_code, reason = "retained steering telemetry accessor")]
     #[must_use]
     pub fn closure_hits(&self, col: column::Id) -> u32 {
         self.column(col).map_or(0, |c| c.closure_hits)

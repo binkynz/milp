@@ -64,6 +64,7 @@ pub fn node_validity(ctx: &state::LevelContext, node: &store::StoredNode) -> val
 }
 
 /// Returns total LP primal integrality gap scaled in parts-per-million (`0` when integral).
+#[expect(dead_code, reason = "retained branching evaluation helper")]
 #[must_use]
 pub fn compute_fractionality_ppm(prob: &problem::Problem, primals: &[f64]) -> u64 {
     let mut sum_frac = 0.0_f64;
@@ -94,6 +95,7 @@ pub fn compute_fractionality_ppm(prob: &problem::Problem, primals: &[f64]) -> u6
 }
 
 /// Builds a [`scheduler::WorkerRoundSummary`] recording cuts, nonzeros, and work after a cut round.
+#[expect(dead_code, reason = "retained branching evaluation helper")]
 #[must_use]
 pub const fn build_worker_round_summary(
     cuts_applied: usize,
@@ -105,6 +107,7 @@ pub const fn build_worker_round_summary(
 }
 
 /// Evaluates whether a candidate rejection closes an integral relaxation leaf permanently.
+#[expect(dead_code, reason = "retained branching evaluation helper")]
 #[must_use]
 pub fn is_exact_integral_rejection(
     certified: policy::CertifiedMode,
@@ -167,6 +170,7 @@ pub struct RelaxSolveRequest<'a> {
 }
 
 /// Solves the current LP relaxation and conditionally triggers one in-tree cut/lazy separation round.
+#[expect(dead_code, reason = "retained branching evaluation helper")]
 pub fn solve_relaxation_with_optional_cuts(
     req: RelaxSolveRequest<'_>,
     trail: &trail::BranchTrail,
@@ -188,6 +192,10 @@ pub fn solve_relaxation_with_optional_cuts(
     )
 }
 
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "test compatibility entry point")
+)]
 pub(crate) fn solve_relaxation_with_tree_cuts(
     req: RelaxSolveRequest<'_>,
     trail: &trail::BranchTrail,

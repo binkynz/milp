@@ -22,6 +22,7 @@ pub enum BoxOrigin {
 
 /// Origin category for global or search-node bound tightenings applied to the trail.
 #[non_exhaustive]
+#[expect(dead_code, reason = "retained fixing-origin contract enum")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FixingOrigin {
     /// Root relaxation or branching-node reduced-cost domain tightening.
@@ -36,12 +37,14 @@ pub enum FixingOrigin {
 
 impl FixingOrigin {
     /// Returns whether this origin introduces subtree/orbital symmetry taint.
+    #[expect(dead_code, reason = "retained fixing-origin helper")]
     #[must_use]
     pub const fn is_symmetry_tainted(self) -> bool {
         matches!(self, Self::SymmetryOrder | Self::SymmetryDynamic)
     }
 
     /// Maps into [`kernel_trail::TrailReason`] for unified conflict analysis.
+    #[expect(dead_code, reason = "retained fixing-origin helper")]
     #[must_use]
     pub const fn to_trail_reason(
         self,
@@ -103,6 +106,7 @@ impl PendingBoundDelta {
     }
 
     /// Records whether the sibling subtree opposite this decision delta has been closed.
+    #[expect(dead_code, reason = "retained bound-delta builder")]
     #[must_use]
     pub const fn with_sibling_explored(mut self, sibling_explored: bool) -> Self {
         self.sibling_explored = sibling_explored;
@@ -205,6 +209,7 @@ pub struct BranchTrail {
     inner: kernel_trail::Trail,
     col_meta: Vec<ColSideMeta>,
     meta_undo: Vec<MetaUndo>,
+    #[expect(dead_code, reason = "retained root validity anchor on trail")]
     base_validity: validity::Validity,
 }
 
@@ -249,6 +254,10 @@ impl BranchTrail {
     }
 
     /// Initializes a root trail directly from a [`problem::Problem`].
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "test compatibility entry point")
+    )]
     pub fn from_problem(prob: &problem::Problem) -> Result<Self, model::ModelError> {
         let km = model::Model::from_problem(prob)?;
 
@@ -268,6 +277,7 @@ impl BranchTrail {
     }
 
     /// Returns the root [`validity::Validity`] anchored to this trail.
+    #[expect(dead_code, reason = "retained trail validity accessor")]
     #[must_use]
     pub const fn base_validity(&self) -> validity::Validity {
         self.base_validity
@@ -300,6 +310,10 @@ impl BranchTrail {
     }
 
     /// Returns all active intervals as finite `(lower, upper)` pairs in column slot order.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "test compatibility entry point")
+    )]
     #[must_use]
     pub fn all_finite_bounds(&self) -> Vec<(i64, i64)> {
         self.inner

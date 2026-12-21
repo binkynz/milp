@@ -941,6 +941,8 @@ fn dense_row_above_4096_cols_receives_score_updates_and_scaled_completion_cap() 
             eq_zeros: None,
             hub_cover: super::HubCover::new(n),
             visited: super::StampSet::new(n),
+            skipped_ind_card: Vec::new(),
+            skipped_cut: Vec::new(),
         },
     };
     let moved = state.apply_jump_move(0, &mut frame);
@@ -1418,6 +1420,8 @@ fn hub_cover_matches_violated_long_rows_reached_through_partners_across_ladder()
                 eq_zeros: None,
                 hub_cover: super::HubCover::new(ncols),
                 visited: super::StampSet::new(ncols),
+                skipped_ind_card: Vec::new(),
+                skipped_cut: Vec::new(),
             },
         };
         for round in 0..2_u64 {
@@ -1925,6 +1929,8 @@ fn value_moves_keep_every_landed_score_exact_across_ladder() {
                 eq_zeros: None,
                 hub_cover: super::HubCover::new(ncols),
                 visited: super::StampSet::new(ncols),
+                skipped_ind_card: Vec::new(),
+                skipped_cut: Vec::new(),
             },
         };
         let check = |state: &super::WalkSatState<'_>, step: usize| {
@@ -2184,6 +2190,8 @@ fn build_walk_state<'a>(
             eq_zeros: None,
             hub_cover: super::HubCover::new(ncols),
             visited: super::StampSet::new(ncols),
+            skipped_ind_card: Vec::new(),
+            skipped_cut: Vec::new(),
         },
     }
 }

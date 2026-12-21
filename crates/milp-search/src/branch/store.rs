@@ -112,6 +112,10 @@ impl FrontierQueue {
     }
 
     /// Configures deterministic open-node memory hysteresis watermarks `(switch_at, resume_at)`.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "test compatibility entry point")
+    )]
     #[must_use]
     pub const fn with_memory_watermarks(mut self, switch_at: usize, resume_at: usize) -> Self {
         self.memory = self.memory.with_watermarks(switch_at, resume_at);
@@ -119,6 +123,10 @@ impl FrontierQueue {
     }
 
     /// Returns whether memory-pressure DFS plunging mode is currently active.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "test compatibility entry point")
+    )]
     #[must_use]
     pub const fn is_memory_dfs_active(&self) -> bool {
         self.memory.active

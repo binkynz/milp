@@ -4,6 +4,7 @@
 
 #![warn(missing_docs)]
 
+pub mod diverse;
 pub mod oracle;
 pub mod prng;
 
