@@ -882,7 +882,7 @@ mod tests {
 
         let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
         let stage_cap = wu(8_192);
-        let headroom = adapter::sibling_completion_cap_sub(&km, &m, None).min(stage_cap);
+        let headroom = adapter::context::sibling_completion_cap_sub(&km, &m, None).min(stage_cap);
         let mut outer = clk.push_frame_sub_ticks(stage_cap.saturating_add(headroom));
         let rel = milp_core::space::Relaxed::new(vec![0.4, 0.7, 1.4]);
         let _ = suite
@@ -1740,7 +1740,7 @@ mod tests {
                 1,
                 km.total_nnz(),
             ));
-            let seed = adapter::sibling_completion_cap_sub(&km, &m, None);
+            let seed = adapter::context::sibling_completion_cap_sub(&km, &m, None);
             let mut suite = super::HeurSuite::new(policy::HeurPolicy::default(), lp_pol);
             // Each call runs one attempt: (grant, spent, end).
             let mut attempts: Vec<(u64, u64, verify::AttemptEnd)> = Vec::new();
@@ -1819,7 +1819,7 @@ mod tests {
             let nnz = u64::try_from(km.total_nnz()).expect("nnz");
             let empty = metrics::Metrics::default();
             assert_eq!(
-                adapter::sibling_completion_cap_sub(&km, &empty, None),
+                adapter::context::sibling_completion_cap_sub(&km, &empty, None),
                 clock::DetClock::work_units_to_sub_ticks(nnz.saturating_mul(64))
             );
             for root_lp in [1_u64, 1_000, 1_000_000, 1_u64 << 33] {
@@ -1832,8 +1832,11 @@ mod tests {
                     root_lp,
                     km.total_nnz(),
                 ));
-                assert_eq!(adapter::warm_resolve_cost_sub(&m), None);
-                assert_eq!(adapter::sibling_completion_cap_sub(&km, &m, None), root_lp);
+                assert_eq!(adapter::context::warm_resolve_cost_sub(&m), None);
+                assert_eq!(
+                    adapter::context::sibling_completion_cap_sub(&km, &m, None),
+                    root_lp
+                );
             }
         }
         // After nodes: the mean node-LP solve, without a ceiling.
@@ -1845,11 +1848,11 @@ mod tests {
             1_000_000, 1_000_000, 1,
         ));
         m.record_phase(metrics::Phase::NodeLp, 4_000);
-        assert_eq!(adapter::warm_resolve_cost_sub(&m), Some(1_000));
+        assert_eq!(adapter::context::warm_resolve_cost_sub(&m), Some(1_000));
         m.record_phase(metrics::Phase::NodeLp, 1_u64 << 40);
         let km = facility_model(4);
         assert_eq!(
-            adapter::sibling_completion_cap_sub(&km, &m, None),
+            adapter::context::sibling_completion_cap_sub(&km, &m, None),
             (4_000_u64 + (1_u64 << 40)) / 4
         );
     }
