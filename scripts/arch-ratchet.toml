@@ -10,30 +10,6 @@ cfg_test_prod_hooks = 0
 "crates/milp-search/src/levels.rs" = 1064
 "crates/milp-search/src/root.rs" = 2072
 "crates/milp-search/src/root_cuts.rs" = 1122
-"crates/milp-simplex/src/basis/recompute.rs" = 838
-"crates/milp-simplex/src/bound/proof.rs" = 785
-"crates/milp-simplex/src/bound/vertex.rs" = 847
-"crates/milp-simplex/src/counter.rs" = 883
-"crates/milp-simplex/src/dual/basis.rs" = 756
-"crates/milp-simplex/src/dual/ratio_collect.rs" = 795
-"crates/milp-simplex/src/factor/eta.rs" = 818
-"crates/milp-simplex/src/factor/route.rs" = 987
-"crates/milp-simplex/src/factor/upper.rs" = 885
-"crates/milp-simplex/src/model/generator.rs" = 935
-"crates/milp-simplex/src/policy.rs" = 855
-"crates/milp-simplex/src/presolve/aggregate.rs" = 912
-"crates/milp-simplex/src/presolve/passes.rs" = 923
-"crates/milp-simplex/src/presolve/postsolve.rs" = 851
-"crates/milp-simplex/src/primal.rs" = 965
-"crates/milp-simplex/src/primal/iteration.rs" = 763
-"crates/milp-simplex/src/primal/pricing.rs" = 759
-"crates/milp-simplex/src/primal/weights.rs" = 731
-"crates/milp-simplex/src/scale.rs" = 712
-"crates/milp-simplex/src/session/engine.rs" = 766
-"crates/milp-simplex/src/sifting/dual_sub.rs" = 719
-"crates/milp-simplex/src/state.rs" = 755
-"crates/milp-simplex/src/state/partition.rs" = 884
-"crates/milp-simplex/src/state/price.rs" = 959
 
 # Production named structs exceeding 12 fields.
 [max_struct_fields]
