@@ -5,6 +5,8 @@
 //! [`num_bigint::BigInt`] / [`num_rational::BigRational`] arithmetic so no rounding error can ever
 //! accept an infeasible solution or reject a valid one.
 
+use std::collections::BTreeSet;
+
 use num_traits::{One as _, Signed as _, ToPrimitive as _, Zero as _};
 
 use milp_core::raw;
@@ -371,15 +373,21 @@ impl<'m> MpsChecker<'m> {
         &self,
         values: &[num_rational::BigRational],
     ) -> Option<(Vec<num_bigint::BigInt>, Vec<u32>, num_bigint::BigInt)> {
+        let denoms: BTreeSet<&num_bigint::BigInt> = values
+            .iter()
+            .filter(|v| !v.is_zero() && !v.is_integer())
+            .map(num_rational::BigRational::denom)
+            .collect();
         let mut common_den = num_bigint::BigInt::one();
-        for v in values {
-            if v.is_zero() || v.is_integer() {
+        for d in denoms {
+            if common_den.is_one() {
+                common_den = d.clone();
                 continue;
             }
-            let d = v.denom();
-            if !(&common_den % d).is_zero() {
-                common_den = rational::Rational::lcm(&common_den, d);
+            if d == &common_den || (&common_den % d).is_zero() {
+                continue;
             }
+            common_den = rational::Rational::lcm(&common_den, d);
         }
 
         let scaled_values: Vec<num_bigint::BigInt> = values
@@ -388,7 +396,13 @@ impl<'m> MpsChecker<'m> {
                 if v.is_zero() {
                     num_bigint::BigInt::zero()
                 } else if v.is_integer() {
-                    v.numer() * &common_den
+                    if common_den.is_one() {
+                        v.numer().clone()
+                    } else {
+                        v.numer() * &common_den
+                    }
+                } else if v.denom() == &common_den {
+                    v.numer().clone()
                 } else {
                     (&common_den / v.denom()) * v.numer()
                 }
@@ -432,10 +446,18 @@ impl<'m> MpsChecker<'m> {
                 let shift = *row_shifts.get(entry.row)?;
                 let scaled_c = decimal_scaled_pow10(&entry.value, shift)?;
                 let slot = sums.get_mut(entry.row)?;
-                if let Some(c_i64) = scaled_c.to_i64() {
-                    *slot += sx * c_i64;
-                } else {
-                    *slot += sx * scaled_c;
+                match scaled_c {
+                    ScaledCoeff::Small(0) => {}
+                    ScaledCoeff::Small(1) => *slot += sx,
+                    ScaledCoeff::Small(-1) => *slot -= sx,
+                    ScaledCoeff::Small(c) => {
+                        if let Ok(c_i64) = i64::try_from(c) {
+                            *slot += sx * c_i64;
+                        } else {
+                            *slot += sx * num_bigint::BigInt::from(c);
+                        }
+                    }
+                    ScaledCoeff::Big(c) => *slot += sx * c,
                 }
             }
         }
@@ -475,22 +497,47 @@ impl<'m> MpsChecker<'m> {
     }
 }
 
-fn decimal_scaled_pow10(dec: &decimal::Decimal, shift: u32) -> Option<num_bigint::BigInt> {
+enum ScaledCoeff {
+    Small(i128),
+    Big(num_bigint::BigInt),
+}
+
+fn pow10_bigint(exp: u32) -> num_bigint::BigInt {
+    if let Some(pow) = 10_i128.checked_pow(exp) {
+        return num_bigint::BigInt::from(pow);
+    }
+
+    num_bigint::BigInt::from(10_u32).pow(exp)
+}
+
+fn decimal_scaled_pow10(dec: &decimal::Decimal, shift: u32) -> Option<ScaledCoeff> {
     if dec.is_zero() {
-        return Some(num_bigint::BigInt::zero());
+        return Some(ScaledCoeff::Small(0));
     }
     let shift_i32 = i32::try_from(shift).ok()?;
     let total_exp = dec.exponent().checked_add(shift_i32)?;
     let exp_u32 = u32::try_from(total_exp).ok()?;
-    if exp_u32 <= 18
-        && let Some(m) = dec.mantissa_i128()
-        && let Some(pow) = 10_i128.checked_pow(exp_u32)
-        && let Some(prod) = m.checked_mul(pow)
-    {
-        return Some(num_bigint::BigInt::from(prod));
+    if let Some(m) = dec.mantissa_i128() {
+        if exp_u32 == 0 {
+            return Some(ScaledCoeff::Small(m));
+        }
+        if let Some(pow) = 10_i128.checked_pow(exp_u32)
+            && let Some(prod) = m.checked_mul(pow)
+        {
+            return Some(ScaledCoeff::Small(prod));
+        }
+
+        return Some(ScaledCoeff::Big(
+            num_bigint::BigInt::from(m) * pow10_bigint(exp_u32),
+        ));
     }
 
-    Some(dec.mantissa() * num_bigint::BigInt::from(10_u32).pow(exp_u32))
+    let mant = dec.mantissa();
+    if exp_u32 == 0 {
+        return Some(ScaledCoeff::Big(mant));
+    }
+
+    Some(ScaledCoeff::Big(mant * pow10_bigint(exp_u32)))
 }
 
 fn scaled_denom(
@@ -562,5 +609,157 @@ impl ColumnLimits {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_exact::decimal;
+    use milp_format::mps;
+
+    use crate::checker::{self, mps as mps_checker};
+
+    fn rat(n: i128, d: i128) -> num_rational::BigRational {
+        num_rational::BigRational::new(num_bigint::BigInt::from(n), num_bigint::BigInt::from(d))
+    }
+
+    fn dec(s: &str) -> decimal::Decimal {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn handles_heterogeneous_coprime_denoms_and_integer_only_rows() {
+        let text = "\
+NAME          COPRIME
+ROWS
+ N  OBJ
+ G  RINT
+ G  RFRAC
+COLUMNS
+    X0        OBJ       1           RFRAC     1
+    X1        OBJ       2           RFRAC     1
+    X2        OBJ       0.5         RFRAC     1
+    X3        OBJ       -1          RFRAC     1
+    X4        OBJ       1           RFRAC     1
+    XI        OBJ       3           RINT      2
+    XONE      OBJ       1           RINT      1
+    XNEG      OBJ       -1          RINT      -1
+RHS
+    RHS1      OBJ       0.25        RINT      10
+    RHS1      RFRAC     0.5
+BOUNDS
+ FR BND1      X0
+ FR BND1      X1
+ FR BND1      X2
+ FR BND1      X3
+ FR BND1      X4
+ FR BND1      XI
+ FR BND1      XONE
+ FR BND1      XNEG
+ENDATA
+";
+        let file = mps::Mps::parse(text).unwrap();
+        let chk = mps_checker::MpsChecker::new(&file);
+        // Distinct coprime denominators (3, 5, 7, 11) plus a duplicate 11 and integers.
+        let values = vec![
+            rat(1, 3),
+            rat(1, 5),
+            rat(1, 7),
+            rat(1, 11),
+            rat(2, 11),
+            rat(5, 1),
+            rat(1, 1),
+            rat(-1, 1),
+        ];
+        // RINT = 2*5 + 1 - (-1) = 12 >= 10
+        // RFRAC = 1/3 + 1/5 + 1/7 + 1/11 + 2/11 = 1097/1155 >= 1/2
+        // OBJ = 1/3 + 2/5 + 1/14 - 1/11 + 2/11 + 15 + 1 + 1 - 1/4
+        let expected_obj =
+            rat(1, 3) + rat(2, 5) + rat(1, 14) + rat(-1, 11) + rat(2, 11) + rat(17, 1) - rat(1, 4);
+
+        chk.check_point(&values, &expected_obj).unwrap();
+
+        let mut bad = values;
+        *bad.get_mut(5).unwrap() = rat(3, 1); // RINT = 8 < 10
+        assert!(matches!(
+            chk.check_feasible(&bad),
+            Err(checker::Rejection::Row { row, .. }) if row == "RINT"
+        ));
+    }
+
+    #[test]
+    fn handles_wide_decimal_mantissas_i128_overflow_and_negative_exponents() {
+        let wide_zero_exp = "123456789012345678901234567890123456789012345";
+        let wide_neg_exp = "-987654321098765432109876543210987654321098765e-20";
+        let mid_i128 = "1234567890123456789012345";
+        let overflow_after_shift = "1e30";
+
+        assert!(matches!(
+            mps_checker::decimal_scaled_pow10(&dec(wide_zero_exp), 0),
+            Some(mps_checker::ScaledCoeff::Big(_))
+        ));
+        assert!(matches!(
+            mps_checker::decimal_scaled_pow10(&dec(wide_neg_exp), 20),
+            Some(mps_checker::ScaledCoeff::Big(_))
+        ));
+        assert!(matches!(
+            mps_checker::decimal_scaled_pow10(&dec(mid_i128), 0),
+            Some(mps_checker::ScaledCoeff::Small(_))
+        ));
+        assert!(matches!(
+            mps_checker::decimal_scaled_pow10(&dec(overflow_after_shift), 20),
+            Some(mps_checker::ScaledCoeff::Big(_))
+        ));
+
+        let text = format!(
+            "\
+NAME          WIDEDEC
+ROWS
+ N  OBJ
+ G  R1
+COLUMNS
+    X0        OBJ       {wide_zero_exp}   R1        {wide_zero_exp}
+    X1        OBJ       {wide_neg_exp}    R1        {wide_neg_exp}
+    X2        OBJ       {mid_i128}        R1        {mid_i128}
+    X3        OBJ       {overflow_after_shift}  R1  {overflow_after_shift}
+RHS
+    RHS1      R1        0
+BOUNDS
+ FR BND1      X0
+ FR BND1      X1
+ FR BND1      X2
+ FR BND1      X3
+ENDATA
+"
+        );
+        let file = mps::Mps::parse(&text).unwrap();
+        let chk = mps_checker::MpsChecker::new(&file);
+        let values = vec![rat(1, 3), rat(2, 1), rat(1, 5), rat(1, 7)];
+
+        let expected = dec(wide_zero_exp).rational() * values.first().unwrap()
+            + dec(wide_neg_exp).rational() * values.get(1).unwrap()
+            + dec(mid_i128).rational() * values.get(2).unwrap()
+            + dec(overflow_after_shift).rational() * values.get(3).unwrap();
+        chk.check_point(&values, &expected).unwrap();
+
+        // Shift > 64 falls back cleanly from activities_scaled_bigint to exact rational path.
+        let deep_text = "\
+NAME          DEEPEXP
+ROWS
+ N  OBJ
+ G  R1
+COLUMNS
+    X0        OBJ       1e-70       R1        1e-70
+BOUNDS
+ FR BND1      X0
+ENDATA
+";
+        let deep_file = mps::Mps::parse(deep_text).unwrap();
+        let deep_chk = mps_checker::MpsChecker::new(&deep_file);
+        let deep_val = vec![rat(1, 3)];
+        assert_eq!(
+            deep_chk.check_feasible(&deep_val).unwrap(),
+            dec("1e-70").rational() * rat(1, 3)
+        );
     }
 }
