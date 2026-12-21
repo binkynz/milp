@@ -73,14 +73,14 @@ pub struct BeforeLpGatePolicy {
     /// Maximum concurrent workers executing the jobs of one pre-LP stage.
     pub max_race_workers: super::WorkerCount,
     /// Model-local ceiling bounding the combined pre-LP pipeline (root propagation, primal
-    /// stages, and continuous skeleton completions), defaulting to `5_632` ticks (`~5.77M`
+    /// stages, and continuous skeleton completions), defaulting to `4_224` ticks (`~4.33M`
     /// work units).
     ///
     /// When the unscaled early stages (root propagation, box repair, fix-and-propagate, and
-    /// constructive search) exceed `66%` of this ceiling, `BeforeLpGate::decide` scales the
+    /// constructive search) exceed `88%` of this ceiling, `BeforeLpGate::decide` scales the
     /// early stages proportionally (without inflating any stage past its unclipped limit) to
-    /// fit within that `66%` share while capping root propagation at `1/8` of the early share,
-    /// and `BeforeLpGate::execute` reserves the remaining `34%` floor for `WalkRepair` (while
+    /// fit within that `88%` share while capping root propagation at `1/8` of the early share,
+    /// and `BeforeLpGate::execute` reserves the remaining `12%` floor for `WalkRepair` (while
     /// letting unused early slack flow forward to `WalkRepair`). Total pre-LP spend never
     /// exceeds this ceiling so large-nonzero models retain ample root LP budget.
     pub total_work_cap: super::DetBudget,
@@ -181,7 +181,7 @@ impl Default for BeforeLpGatePolicy {
             enabled: super::Switch::On,
             skip_when_incumbent_present: super::Switch::On,
             max_race_workers: super::WorkerCount::const_clamped(4),
-            total_work_cap: super::DetBudget::from_ticks(5_632),
+            total_work_cap: super::DetBudget::from_ticks(4_224),
             propagation: PreLpStageLimit::new(1_024, 1, 0),
             box_repair: PreLpStageLimit::new(2_048, 6, 2),
             fix_propagate: PreLpStageLimit::new(16_384, 9, 4),

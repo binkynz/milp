@@ -16,10 +16,10 @@
 //! size-relative limit ([`policy::PreLpStageLimit`], affine in nonzeros and integer
 //! columns), and [`policy::BeforeLpGatePolicy::total_work_cap`] bounds the combined pre-LP
 //! pipeline in deterministic model-local work units. Whenever the unscaled early stages
-//! (root propagation, box repair, fix-and-propagate, and constructive search) exceed `66%`
-//! of that ceiling, they scale proportionally into that `66%` share (bounded above by each
+//! (root propagation, box repair, fix-and-propagate, and constructive search) exceed `88%`
+//! of that ceiling, they scale proportionally into that `88%` share (bounded above by each
 //! stage's own model-local limit) while keeping root propagation within `1/8` of it;
-//! execution reserves the remaining `34%` floor for [`PreLpStage::WalkRepair`] (passing any
+//! execution reserves the remaining `12%` floor for [`PreLpStage::WalkRepair`] (passing any
 //! unused early slack forward) so neither early stages nor the root LP are starved on large-nonzero models. Each stage distributes its limit
 //! evenly across its jobs and charges honestly to the deterministic clock; the optional root
 //! stage cap (a policy constant) combines with the model-local ceiling to bound the whole
@@ -56,8 +56,8 @@ mod stage;
 
 /// Share of [`policy::BeforeLpGatePolicy::total_work_cap`] available to the combined early
 /// stages (root propagation, box repair, fix-and-propagate, and constructive search); the
-/// remaining `34%` is reserved as a guaranteed floor for [`PreLpStage::WalkRepair`].
-const EARLY_CAP_PERCENT: u64 = 66;
+/// remaining `12%` is reserved as a guaranteed floor for [`PreLpStage::WalkRepair`].
+const EARLY_CAP_PERCENT: u64 = 88;
 
 const fn early_stage_cap_sub_ticks(total_cap_sub_ticks: u64) -> u64 {
     let scaled = total_cap_sub_ticks.saturating_mul(EARLY_CAP_PERCENT) / 100;
@@ -1403,9 +1403,9 @@ mod tests {
     fn total_work_cap_bounds_stages_and_pipeline_across_size_ladder() {
         // Parametric continuity: across small, medium, large, and huge models,
         // `BeforeLpGate::decide` keeps `total_cap_sub_ticks <= total_work_cap`, keeps
-        // `propagation + early stages` within the 66% early share without inflating any stage
+        // `propagation + early stages` within the 88% early share without inflating any stage
         // past its model-local limit or starving any early stage or `WalkRepair` (which retains
-        // its >= 34% share), bounds `WalkRepair` by `total_work_cap`, and stays strictly
+        // its >= 12% share), bounds `WalkRepair` by `total_work_cap`, and stays strictly
         // invariant to worker count.
         let mut gate = policy::BeforeLpGatePolicy::default();
         gate.total_work_cap = policy::DetBudget::from_ticks(128);
@@ -1570,8 +1570,8 @@ mod tests {
     #[test]
     fn walk_repair_retains_guaranteed_share_when_early_stages_saturate_across_ladder() {
         // Parametric continuity: even when `total_work_cap` is tight relative to model size so
-        // early stages hit their proportional 66% ceiling without solving, `WalkRepair` retains
-        // its guaranteed >= 34% share (`FeasibilityJump` still runs) and total spend stays
+        // early stages hit their proportional 88% ceiling without solving, `WalkRepair` retains
+        // its guaranteed >= 12% share (`FeasibilityJump` still runs) and total spend stays
         // bounded by `total_work_cap`.
         let mut gate_policy = policy::BeforeLpGatePolicy::default();
         gate_policy.total_work_cap = policy::DetBudget::from_ticks(16);
