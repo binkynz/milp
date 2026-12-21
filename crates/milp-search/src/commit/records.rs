@@ -6,7 +6,7 @@ use milp_core::{clock, problem, proof};
 use milp_cuts::pool;
 use milp_exact::number;
 use milp_heur as heur;
-use milp_model::kernel::{conflict, estimate};
+use milp_model::kernel::{conflict, estimate, metrics};
 
 use super::cache::ActiveGlobalFixingsCache;
 use crate::branch::{self, eval, pseudocost, reduced_costs, store};
@@ -99,4 +99,17 @@ pub(crate) fn push_distinct_incumbent_entry<T>(
     pool.sort_by(cmp_items);
 
     true
+}
+
+/// Records the worker clock work of `res` that no phase window covered as
+/// [`metrics::Phase::NodeOverhead`].
+pub(super) fn record_node_overhead(
+    global_metrics: &mut metrics::Metrics,
+    res: &node_tasks::WorkerTaskResult,
+) {
+    let residual = res
+        .clock_delta
+        .sub_ticks()
+        .saturating_sub(res.epoch_delta.metrics.total_phase_sub_ticks());
+    global_metrics.record_phase(metrics::Phase::NodeOverhead, residual);
 }

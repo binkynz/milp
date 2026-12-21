@@ -1,8 +1,9 @@
 //! Post-loop tree search finalization, ray certification, and early-exit result construction.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use milp_core::{clock, problem, proof};
+use milp_core::{clock, problem, proof, space};
 use milp_exact::number;
 use milp_heur as heur;
 use milp_model::kernel::{cert_policy, metrics};
@@ -11,10 +12,53 @@ use milp_model::policy;
 use milp_presolve::postsolve;
 
 use crate as search;
-use crate::branch::{reduced_costs, state};
+use crate::branch::{reduced_costs, state, store};
 #[cfg(feature = "vipr")]
 use crate::vipr_bridge;
 use crate::{commit, coordinator};
+
+/// Remaps every node in a restarted root's frontier into `node_allocator`'s epoch while
+/// preserving non-root `depth`, `parent`, `lineage` ancestry sharing, and `last_branch_col`.
+pub(super) fn remap_restarted_frontier(
+    mut frontier: store::FrontierQueue,
+    node_allocator: &mut store::NodeAllocator,
+    generation: u64,
+    selection: policy::NodeSelectionPolicy,
+) -> store::FrontierQueue {
+    let mut restarted_frontier = store::FrontierQueue::new(selection);
+    let mut id_map: BTreeMap<space::node::NodeId, space::node::NodeId> = BTreeMap::new();
+    let mut remap_id = |old: space::node::NodeId| -> space::node::NodeId {
+        *id_map
+            .entry(old)
+            .or_insert_with(|| node_allocator.next_id())
+    };
+    while let Some(node) = frontier.pop_next() {
+        let mut tree = node.tree;
+        let fresh_id = remap_id(node.id);
+        let mut rebuilt_lineage = space::node::Lineage::default();
+        for old_lin_id in tree.lineage.ids() {
+            let mapped_id = remap_id(old_lin_id);
+            rebuilt_lineage = if rebuilt_lineage.is_empty() {
+                space::node::Lineage::root(mapped_id)
+            } else {
+                rebuilt_lineage.child(mapped_id)
+            };
+        }
+        if rebuilt_lineage.is_empty() {
+            rebuilt_lineage = space::node::Lineage::root(fresh_id);
+        }
+        tree.generation = generation;
+        tree.parent = tree.parent.map(&mut remap_id);
+        tree.lineage = rebuilt_lineage;
+        let mut fresh = store::StoredNode::new(fresh_id, tree, node.bound, node.payload.deltas);
+        fresh.payload.basis = node.payload.basis;
+        fresh.payload.branch_lp_value = node.payload.branch_lp_value;
+        fresh.payload.completion_basis = node.payload.completion_basis;
+        restarted_frontier.push(fresh);
+    }
+
+    restarted_frontier
+}
 
 /// Constructs an unsettled early stop [`coordinator::SingleLevelResult`] without running Node 0.
 pub(crate) fn finalize_early_result(

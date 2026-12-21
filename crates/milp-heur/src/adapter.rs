@@ -32,35 +32,49 @@ pub(crate) struct RunControl<'a> {
     pub(crate) sub_solver: Option<&'a dyn submip::SubSolveRunner>,
 }
 
-pub(crate) struct SharedLpArtifacts<'a> {
+#[derive(Clone, Copy, Default)]
+pub(crate) struct LpRelaxationRefs<'a> {
     pub(crate) shared_model: Option<&'a Arc<model::Model>>,
     pub(crate) warm_basis: Option<&'a basis::BasisState>,
     pub(crate) lowered: Option<&'a Arc<direct::LoweredModel>>,
     pub(crate) root_point: Option<&'a [f64]>,
+    pub(crate) root_row_duals: Option<&'a [f64]>,
     pub(crate) pseudocosts: Option<&'a dyn pseudocost::PseudocostView>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct LpDomainHints<'a> {
     pub(crate) local_boxes: Option<&'a [trail::ColBox]>,
     pub(crate) pre_lp_seed: Option<&'a [i64]>,
-    pub(crate) live_lp: Option<&'a mut session::LpSession>,
-    pub(crate) root_row_duals: Option<&'a [f64]>,
     pub(crate) lp_cost_hint_sub_ticks: Option<u64>,
+}
+
+pub(crate) struct SharedLpArtifacts<'a> {
+    pub(crate) lp: LpRelaxationRefs<'a>,
+    pub(crate) hints: LpDomainHints<'a>,
+    pub(crate) live_lp: Option<&'a mut session::LpSession>,
     pub(crate) defer_completion: bool,
     pub(crate) active_slot: usize,
     pub(crate) incumbent_state: regime::IncumbentState,
 }
 
 impl<'a> SharedLpArtifacts<'a> {
+    pub(crate) fn empty(incumbent_state: regime::IncumbentState) -> SharedLpArtifacts<'a> {
+        SharedLpArtifacts {
+            lp: LpRelaxationRefs::default(),
+            hints: LpDomainHints::default(),
+            live_lp: None,
+            defer_completion: false,
+            active_slot: 0,
+            incumbent_state,
+        }
+    }
+
     pub(crate) fn reborrow(&mut self) -> SharedLpArtifacts<'_> {
         SharedLpArtifacts {
-            shared_model: self.shared_model,
-            warm_basis: self.warm_basis,
-            lowered: self.lowered,
-            root_point: self.root_point,
-            pseudocosts: self.pseudocosts,
-            local_boxes: self.local_boxes,
-            pre_lp_seed: self.pre_lp_seed,
+            lp: self.lp,
+            hints: self.hints,
             live_lp: self.live_lp.as_deref_mut(),
-            root_row_duals: self.root_row_duals,
-            lp_cost_hint_sub_ticks: self.lp_cost_hint_sub_ticks,
             defer_completion: self.defer_completion,
             active_slot: self.active_slot,
             incumbent_state: self.incumbent_state,
@@ -256,25 +270,11 @@ impl RuleAdapter {
             st,
             pool,
             input,
-            SharedLpArtifacts {
-                shared_model: None,
-                warm_basis: None,
-                lowered: None,
-                root_point: None,
-                pseudocosts: None,
-                local_boxes: None,
-                pre_lp_seed: None,
-                live_lp: None,
-                root_row_duals: None,
-                lp_cost_hint_sub_ticks: None,
-                defer_completion: false,
-                active_slot: 0,
-                incumbent_state: if input.incumbent.is_some() {
-                    regime::IncumbentState::Present
-                } else {
-                    regime::IncumbentState::Absent
-                },
-            },
+            SharedLpArtifacts::empty(if input.incumbent.is_some() {
+                regime::IncumbentState::Present
+            } else {
+                regime::IncumbentState::Absent
+            }),
             RunControl {
                 cancel,
                 sub_presolver: None,
@@ -314,9 +314,9 @@ impl RuleAdapter {
                 u64::try_from(inc.len().max(1)).unwrap_or(u64::MAX),
             );
         }
-        let warm_hint = artifacts.warm_basis.map(|b| submip::WarmBasisHint {
+        let warm_hint = artifacts.lp.warm_basis.map(|b| submip::WarmBasisHint {
             basis: b,
-            parent_lowered: artifacts.lowered.map(Arc::as_ref),
+            parent_lowered: artifacts.lp.lowered.map(Arc::as_ref),
         });
         let sub_heur_policy = if self.rule.lns_class() == heur::LnsClass::Lns {
             cap_submip_policy(*input.policy, input.budget.sub_ticks())
@@ -324,10 +324,10 @@ impl RuleAdapter {
             *input.policy
         };
         let sub_ctx = neighborhood::SubMipContext {
-            shared_model: artifacts.shared_model,
+            shared_model: artifacts.lp.shared_model,
             structure: Some(st),
             warm_basis: warm_hint,
-            local_boxes: artifacts.local_boxes,
+            local_boxes: artifacts.hints.local_boxes,
             heur_policy: &sub_heur_policy,
             lp_policy: &self.lp_policy,
             active_slot: artifacts.active_slot,
@@ -348,9 +348,9 @@ impl RuleAdapter {
                     input.relaxation,
                     &self.lp_policy,
                     rounding::RoundingSuiteOpts {
-                        shared_model: artifacts.shared_model,
+                        shared_model: artifacts.lp.shared_model,
                         stage: input.stage,
-                        local_boxes: artifacts.local_boxes,
+                        local_boxes: artifacts.hints.local_boxes,
                         frame_budget_sub_ticks: frame_budget,
                         defer_completion: artifacts.defer_completion,
                         active_slot: artifacts.active_slot,
@@ -372,8 +372,8 @@ impl RuleAdapter {
                     Some(st),
                     &self.lp_policy,
                     lock_fixing::LockFixingSuiteOpts {
-                        shared_model: artifacts.shared_model,
-                        local_boxes: artifacts.local_boxes,
+                        shared_model: artifacts.lp.shared_model,
+                        local_boxes: artifacts.hints.local_boxes,
                         frame_budget_sub_ticks: frame_budget,
                         defer_completion: artifacts.defer_completion,
                         active_slot: artifacts.active_slot,
@@ -405,8 +405,8 @@ impl RuleAdapter {
                     &self.lp_policy,
                     shift::ShiftSuiteOpts {
                         cfg: shift::ShiftConfig::default().with_frame_budget(frame_budget),
-                        shared_model: artifacts.shared_model,
-                        local_boxes: artifacts.local_boxes,
+                        shared_model: artifacts.lp.shared_model,
+                        local_boxes: artifacts.hints.local_boxes,
                         defer_completion: artifacts.defer_completion,
                         active_slot: artifacts.active_slot,
                     },
@@ -427,8 +427,8 @@ impl RuleAdapter {
                     Some(st),
                     &self.lp_policy,
                     dep_graph::DepGraphSuiteOpts {
-                        shared_model: artifacts.shared_model,
-                        local_boxes: artifacts.local_boxes,
+                        shared_model: artifacts.lp.shared_model,
+                        local_boxes: artifacts.hints.local_boxes,
                         defer_completion: artifacts.defer_completion,
                         active_slot: artifacts.active_slot,
                     },
@@ -449,8 +449,8 @@ impl RuleAdapter {
                     Some(st),
                     &self.lp_policy,
                     rapid_clique::RapidCliqueSuiteOpts {
-                        shared_model: artifacts.shared_model,
-                        local_boxes: artifacts.local_boxes,
+                        shared_model: artifacts.lp.shared_model,
+                        local_boxes: artifacts.hints.local_boxes,
                         defer_completion: artifacts.defer_completion,
                         active_slot: artifacts.active_slot,
                     },
@@ -471,7 +471,7 @@ impl RuleAdapter {
                 input.relaxation,
                 &self.lp_policy,
                 interval_sweep::IntervalSweepSuiteOpts {
-                    shared_model: artifacts.shared_model,
+                    shared_model: artifacts.lp.shared_model,
                     active_slot: artifacts.active_slot,
                 },
                 cancel,
@@ -484,11 +484,11 @@ impl RuleAdapter {
                     input.relaxation,
                     &self.lp_policy,
                     set_cover::SetCoverSuiteOpts {
-                        shared_model: artifacts.shared_model,
-                        local_boxes: artifacts.local_boxes,
+                        shared_model: artifacts.lp.shared_model,
+                        local_boxes: artifacts.hints.local_boxes,
                         defer_completion: artifacts.defer_completion,
                         active_slot: artifacts.active_slot,
-                        row_duals: artifacts.root_row_duals,
+                        row_duals: artifacts.lp.root_row_duals,
                     },
                     cancel,
                     frame.clock_mut(),
@@ -511,15 +511,15 @@ impl RuleAdapter {
                 let jump_opts = walk_sat::WalkSatSuiteOpts {
                     cfg: walk_sat::WalkSatConfig::default()
                         .with_frame_budget(frame_budget)
-                        .with_lp_cost_hint(artifacts.lp_cost_hint_sub_ticks)
+                        .with_lp_cost_hint(artifacts.hints.lp_cost_hint_sub_ticks)
                         .with_relaxed_reserve(relaxed_reserve),
-                    local_boxes: artifacts.local_boxes,
+                    local_boxes: artifacts.hints.local_boxes,
                     defer_completion: artifacts.defer_completion,
                     active_slot: artifacts.active_slot,
-                    pre_lp_seed: artifacts.pre_lp_seed,
+                    pre_lp_seed: artifacts.hints.pre_lp_seed,
                 };
                 let outcome = if input.relaxation.is_none()
-                    && let Some(seed) = artifacts.pre_lp_seed
+                    && let Some(seed) = artifacts.hints.pre_lp_seed
                 {
                     walk_sat::run_walk_sat_from_seed_in_suite(
                         input.model,
@@ -588,8 +588,8 @@ impl RuleAdapter {
                             ..Default::default()
                         }
                         .with_frame_budget(frame_budget)
-                        .with_lp_cost_hint(artifacts.lp_cost_hint_sub_ticks),
-                        local_boxes: artifacts.local_boxes,
+                        .with_lp_cost_hint(artifacts.hints.lp_cost_hint_sub_ticks),
+                        local_boxes: artifacts.hints.local_boxes,
                         defer_completion: artifacts.defer_completion,
                         active_slot: artifacts.active_slot,
                         pre_lp_seed: None,
@@ -612,15 +612,15 @@ impl RuleAdapter {
                     relaxation: input.relaxation,
                     heur_policy: input.policy,
                     lp_policy: &self.lp_policy,
-                    warm_basis: artifacts.warm_basis,
-                    lowered: artifacts.lowered,
+                    warm_basis: artifacts.lp.warm_basis,
+                    lowered: artifacts.lp.lowered,
                     cfg: pump::PumpConfig::default()
                         .with_frame_budget(frame_budget)
-                        .with_lp_cost_hint(artifacts.lp_cost_hint_sub_ticks),
+                        .with_lp_cost_hint(artifacts.hints.lp_cost_hint_sub_ticks),
                 },
                 pump::PumpSuiteOpts {
-                    shared_model: artifacts.shared_model,
-                    local_boxes: artifacts.local_boxes,
+                    shared_model: artifacts.lp.shared_model,
+                    local_boxes: artifacts.hints.local_boxes,
                     defer_completion: artifacts.defer_completion,
                     active_slot: artifacts.active_slot,
                 },
@@ -645,18 +645,18 @@ impl RuleAdapter {
                         incumbent_f64: inc_f64.as_deref(),
                         heur_policy: input.policy,
                         lp_policy: &self.lp_policy,
-                        warm_basis: artifacts.warm_basis,
-                        lowered: artifacts.lowered,
+                        warm_basis: artifacts.lp.warm_basis,
+                        lowered: artifacts.lp.lowered,
                         cfg: dive::DiveConfig::default()
                             .with_frame_budget(frame_budget)
-                            .with_lp_cost_hint(artifacts.lp_cost_hint_sub_ticks),
+                            .with_lp_cost_hint(artifacts.hints.lp_cost_hint_sub_ticks),
                     },
                     dive::DiveSuiteOpts {
-                        shared_model: artifacts.shared_model,
+                        shared_model: artifacts.lp.shared_model,
                         hints: dive::DiveHints::new()
-                            .with_root_point(artifacts.root_point)
-                            .with_pseudocosts(artifacts.pseudocosts),
-                        local_boxes: artifacts.local_boxes,
+                            .with_root_point(artifacts.lp.root_point)
+                            .with_pseudocosts(artifacts.lp.pseudocosts),
+                        local_boxes: artifacts.hints.local_boxes,
                         defer_completion: artifacts.defer_completion,
                         active_slot: artifacts.active_slot,
                     },

@@ -5,18 +5,17 @@ use milp_core::clock;
 use milp_core::domain;
 use milp_core::problem::{self, column, constraint, objective};
 use milp_core::space::validity;
-use milp_exact::number;
 use milp_model::kernel::{
     cert_policy, conflict, metrics, model, propagation, structure, trail as kernel_trail,
 };
-use milp_model::lp_bridge::session;
-use milp_model::policy;
 use milp_sym::propagate as sym_prop;
 
-use crate::branch::{self, learn, pseudocost, reduced_costs, state, store, trail, validity_guard};
+use crate::branch::{self, learn, state, store, trail, validity_guard};
 
 mod conflicts;
+mod context;
 use conflicts::explain_clique_conflict;
+pub use context::{PropagateBounds, PropagateEngine, PropagateOutput};
 
 /// Result of explaining a single bound tightening on [`trail::BranchTrail`].
 #[non_exhaustive]
@@ -831,30 +830,12 @@ pub struct PropagateNodeState<'a> {
     pub ctx: &'a state::LevelContext,
     /// Active search node record.
     pub node: &'a store::StoredNode,
-    /// Shared active global domain fixings valid across workers.
-    pub global_fixings: &'a [reduced_costs::GlobalFixing],
-    /// Active verified incumbent objective bound, if available.
-    pub incumbent_bound: Option<&'a number::Rational>,
-    /// Active solver policy bundle.
-    pub mip: policy::MipPolicy,
-    /// Worker domain trail.
-    pub trail: &'a mut trail::BranchTrail,
-    /// Worker simplex session.
-    pub lp: &'a mut session::LpSession,
-    /// Kernel propagation engine.
-    pub propagator: &'a mut propagation::Propagation,
-    /// Worker-local symmetry propagator (if symmetry is enabled).
-    pub sym_prop: Option<&'a mut sym_prop::SymmetryPropagator>,
-    /// Conflict clause store (if enabled).
-    pub clauses: Option<&'a mut conflict::ConflictStore>,
-    /// Accumulated worker metrics delta.
-    pub metrics: &'a mut metrics::MetricsDelta,
-    /// Accumulated pseudocost conflict bumps.
-    pub pseudocosts: &'a mut pseudocost::PendingPseudocostUpdates,
-    /// Epoch-barrier learned clause queue.
-    pub learned_clauses: &'a mut Vec<learn::LearnedClauseRecord>,
-    /// Cumulative search nodes processed so far (for symmetry orbital gate checks).
-    pub nodes_explored: u64,
+    /// Active bounds, global fixings, policy, and explored node counter.
+    pub bounds: PropagateBounds<'a>,
+    /// Mutable trail, LP session, and propagators updated in place.
+    pub engine: PropagateEngine<'a>,
+    /// Mutable metrics, pseudocost, and learned-clause sinks.
+    pub output: PropagateOutput<'a>,
 }
 
 fn propagation_work_units(depth: u32) -> (u64, u64, u64) {
@@ -876,11 +857,11 @@ fn run_kernel_propagation_pass(
     clock: &mut clock::DetClock,
 ) -> Result<bool, branch::BranchError> {
     let prop_before = clock.spent_sub_ticks();
-    let entries_before_prop = st.trail.kernel().len();
+    let entries_before_prop = st.engine.trail.kernel().len();
     let outcome = {
         let mut pframe = clock.push_frame_sub_ticks(cap_sub_ticks);
-        let out = st.propagator.propagate(
-            st.trail.kernel_mut(),
+        let out = st.engine.propagator.propagate(
+            st.engine.trail.kernel_mut(),
             &st.ctx.problems.structure,
             st.ctx.objective.active_level,
             Some(&st.node.tree.lineage),
@@ -889,9 +870,11 @@ fn run_kernel_propagation_pass(
         let _ = pframe.finish();
         out
     };
-    st.trail
+    st.engine
+        .trail
         .sync_propagated_entries_from(entries_before_prop, trail::BoxOrigin::Exact);
-    st.metrics
+    st.output
+        .metrics
         .record_phase_elapsed(metrics::Phase::PropagationConflict, prop_before, clock);
 
     if let propagation::PropagateOutcome::Conflict {
@@ -900,40 +883,43 @@ fn run_kernel_propagation_pass(
     } = outcome
     {
         let learn_before = clock.spent_sub_ticks();
-        if let Some(clauses) = st.clauses.as_deref_mut()
+        if let Some(clauses) = st.engine.clauses.as_deref_mut()
             && let Some((conf_lits, tainted)) = explain_propagation_conflict(
                 &st.ctx.problems.kernel_model,
                 Some(&st.ctx.problems.structure),
-                st.trail,
+                st.engine.trail,
                 constraint,
                 witness,
             )
         {
             let scope = tainted.then_some(validity::Validity::below(st.node.id));
             learn::ConflictAnalyzer::record_conflict_with_scope(
-                (st.ctx, st.node, st.mip),
+                (st.ctx, st.node, st.bounds.mip),
                 &conf_lits,
                 scope,
-                st.trail,
+                st.engine.trail,
                 clauses,
                 learn::ConflictRecordingTargets {
-                    metrics: st.metrics,
-                    pseudocosts: st.pseudocosts,
-                    learned_clauses: st.learned_clauses,
+                    metrics: st.output.metrics,
+                    pseudocosts: st.output.pseudocosts,
+                    learned_clauses: st.output.learned_clauses,
                 },
                 clock,
             );
         }
-        st.metrics
-            .record_phase_elapsed(metrics::Phase::PropagationConflict, learn_before, clock);
+        st.output.metrics.record_phase_elapsed(
+            metrics::Phase::PropagationConflict,
+            learn_before,
+            clock,
+        );
         return Ok(false);
     }
 
     trail::sync_trail_entries_to_lp(
-        st.trail,
+        st.engine.trail,
         entries_before_prop,
-        st.lp,
-        &mut st.metrics.tightenings,
+        st.engine.lp,
+        &mut st.output.metrics.tightenings,
     )
 }
 
@@ -942,7 +928,7 @@ pub fn tighten_and_propagate_node(
     st: &mut PropagateNodeState<'_>,
     clock: &mut clock::DetClock,
 ) -> Result<bool, branch::BranchError> {
-    for fixing in st.global_fixings {
+    for fixing in st.bounds.global_fixings {
         if !fixing
             .validity
             .reach()
@@ -952,9 +938,9 @@ pub fn tighten_and_propagate_node(
             continue;
         }
         if !trail::tighten_trail_and_lp(
-            st.trail,
-            st.lp,
-            &mut st.metrics.tightenings,
+            st.engine.trail,
+            st.engine.lp,
+            &mut st.output.metrics.tightenings,
             (fixing.column, fixing.side, fixing.value),
             kernel_trail::TrailReason::ObjectiveCutoff {
                 level: st.ctx.objective.active_level,
@@ -970,21 +956,24 @@ pub fn tighten_and_propagate_node(
     for (idx, &delta) in st.node.payload.deltas.iter().enumerate() {
         let target_depth = delta.resolved_depth(idx, prev_depth, node_depth);
         prev_depth = target_depth;
-        if target_depth > st.trail.depth() {
+        if target_depth > st.engine.trail.depth() {
             let lit = kernel_trail::Literal::new(delta.column, delta.side, delta.value);
-            let out = st.trail.push_decision(lit, delta.origin).map_err(|_| {
-                branch::BranchError::InvalidDomainBound {
+            let out = st
+                .engine
+                .trail
+                .push_decision(lit, delta.origin)
+                .map_err(|_| branch::BranchError::InvalidDomainBound {
                     col: delta.column,
                     lower: delta.value,
                     upper: delta.value,
-                }
-            })?;
+                })?;
             if out == kernel_trail::TightenOutcome::Conflict {
                 return Ok(false);
             }
             if out == kernel_trail::TightenOutcome::Tightened {
-                st.metrics.tightenings = st.metrics.tightenings.saturating_add(1);
+                st.output.metrics.tightenings = st.output.metrics.tightenings.saturating_add(1);
                 if st
+                    .engine
                     .lp
                     .column_bounds(delta.column)
                     .is_some_and(|cur| match delta.side {
@@ -995,14 +984,15 @@ pub fn tighten_and_propagate_node(
                     return Ok(false);
                 }
                 let _ = st
+                    .engine
                     .lp
                     .tighten_column(delta.column, delta.side, delta.value)
                     .map_err(branch::BranchError::Session)?;
             }
         } else if !trail::tighten_trail_and_lp(
-            st.trail,
-            st.lp,
-            &mut st.metrics.tightenings,
+            st.engine.trail,
+            st.engine.lp,
+            &mut st.output.metrics.tightenings,
             (delta.column, delta.side, delta.value),
             kernel_trail::TrailReason::Decision,
             delta.origin,
@@ -1029,54 +1019,57 @@ pub fn propagate_remaining_fixpoints(
         return Ok(false);
     }
 
-    if cert_policy::CertificationPolicy::from_policy(st.mip.cert)
-        .permits_symmetry(st.mip.symmetry.enabled)
-        && let Some(sym_prop_local) = st.sym_prop.as_deref_mut()
+    if cert_policy::CertificationPolicy::from_policy(st.bounds.mip.cert)
+        .permits_symmetry(st.bounds.mip.symmetry.enabled)
+        && let Some(sym_prop_local) = st.engine.sym_prop.as_deref_mut()
     {
         let sym_before = clock.spent_sub_ticks();
-        let entries_before_sym = st.trail.kernel().len();
+        let entries_before_sym = st.engine.trail.kernel().len();
         let branch_path = build_symmetry_branch_path(st.node, &st.ctx.problems.kernel_model);
         let sym_out = {
             let mut sframe = clock.push_frame_sub_ticks(sym_cap);
             let out = sym_prop_local.propagate_trail(
-                &st.mip.symmetry,
-                st.trail.kernel_mut(),
+                &st.bounds.mip.symmetry,
+                st.engine.trail.kernel_mut(),
                 &branch_path,
-                st.nodes_explored,
+                st.bounds.nodes_explored,
                 None,
                 sframe.clock_mut(),
             );
             let _ = sframe.finish();
             out
         };
-        st.trail.sync_propagated_entries_with_taint(
+        st.engine.trail.sync_propagated_entries_with_taint(
             entries_before_sym,
             trail::BoxOrigin::Exact,
             true,
         );
-        st.metrics
-            .record_phase_elapsed(metrics::Phase::PropagationConflict, sym_before, clock);
+        st.output.metrics.record_phase_elapsed(
+            metrics::Phase::PropagationConflict,
+            sym_before,
+            clock,
+        );
         if matches!(sym_out, sym_prop::PropagationOutcome::Infeasible)
             || !trail::sync_trail_entries_to_lp(
-                st.trail,
+                st.engine.trail,
                 entries_before_sym,
-                st.lp,
-                &mut st.metrics.tightenings,
+                st.engine.lp,
+                &mut st.output.metrics.tightenings,
             )?
         {
             return Ok(false);
         }
     }
 
-    if st.mip.kernel.conflict_clauses.is_on()
-        && let Some(clauses) = st.clauses.as_deref_mut()
+    if st.bounds.mip.kernel.conflict_clauses.is_on()
+        && let Some(clauses) = st.engine.clauses.as_deref_mut()
     {
         let clause_before = clock.spent_sub_ticks();
-        let entries_before_cl = st.trail.kernel().len();
+        let entries_before_cl = st.engine.trail.kernel().len();
         let c_out = {
             let mut cframe = clock.push_frame_sub_ticks(clause_cap);
             let out = clauses.propagate(
-                st.trail.kernel_mut(),
+                st.engine.trail.kernel_mut(),
                 st.ctx.objective.active_level,
                 Some(&st.node.tree.lineage),
                 cframe.clock_mut(),
@@ -1084,10 +1077,14 @@ pub fn propagate_remaining_fixpoints(
             let _ = cframe.finish();
             out
         };
-        st.trail
+        st.engine
+            .trail
             .sync_propagated_entries_from(entries_before_cl, trail::BoxOrigin::Exact);
-        st.metrics
-            .record_phase_elapsed(metrics::Phase::PropagationConflict, clause_before, clock);
+        st.output.metrics.record_phase_elapsed(
+            metrics::Phase::PropagationConflict,
+            clause_before,
+            clock,
+        );
 
         match c_out {
             conflict::ConflictPropOutcome::Conflict {
@@ -1098,20 +1095,20 @@ pub fn propagate_remaining_fixpoints(
                 let learn_before = clock.spent_sub_ticks();
                 if let Some(clause_val) = clauses.clause_validity(clause_id) {
                     learn::ConflictAnalyzer::record_conflict_with_scope(
-                        (st.ctx, st.node, st.mip),
+                        (st.ctx, st.node, st.bounds.mip),
                         &literals,
                         Some(clause_val),
-                        st.trail,
+                        st.engine.trail,
                         clauses,
                         learn::ConflictRecordingTargets {
-                            metrics: st.metrics,
-                            pseudocosts: st.pseudocosts,
-                            learned_clauses: st.learned_clauses,
+                            metrics: st.output.metrics,
+                            pseudocosts: st.output.pseudocosts,
+                            learned_clauses: st.output.learned_clauses,
                         },
                         clock,
                     );
                 }
-                st.metrics.record_phase_elapsed(
+                st.output.metrics.record_phase_elapsed(
                     metrics::Phase::PropagationConflict,
                     learn_before,
                     clock,
@@ -1121,10 +1118,10 @@ pub fn propagate_remaining_fixpoints(
             conflict::ConflictPropOutcome::Consistent { applied }
                 if applied > 0
                     && !trail::sync_trail_entries_to_lp(
-                        st.trail,
+                        st.engine.trail,
                         entries_before_cl,
-                        st.lp,
-                        &mut st.metrics.tightenings,
+                        st.engine.lp,
+                        &mut st.output.metrics.tightenings,
                     )? =>
             {
                 return Ok(false);
@@ -1133,8 +1130,8 @@ pub fn propagate_remaining_fixpoints(
         }
     }
 
-    if !cert_policy::CertificationPolicy::from_policy(st.mip.cert).emit_vipr_certificate
-        && let Some(incumbent) = st.incumbent_bound
+    if !cert_policy::CertificationPolicy::from_policy(st.bounds.mip.cert).emit_vipr_certificate
+        && let Some(incumbent) = st.bounds.incumbent_bound
     {
         let prune_ties = st.ctx.objective.position == objective::Position::Last
             && st.ctx.problems.problem.tie().entries().is_empty();
@@ -1148,7 +1145,7 @@ pub fn propagate_remaining_fixpoints(
                 break;
             }
             if !first_round
-                && st.propagator.is_objective_cutoff_clean(
+                && st.engine.propagator.is_objective_cutoff_clean(
                     st.ctx.objective.active_slot,
                     incumbent,
                     prune_ties,
@@ -1158,22 +1155,23 @@ pub fn propagate_remaining_fixpoints(
             }
             first_round = false;
             let obj_before = obj_loop_frame.clock_mut().spent_sub_ticks();
-            let entries_before_obj = st.trail.kernel().len();
+            let entries_before_obj = st.engine.trail.kernel().len();
             let obj_out = {
                 let mut oframe = obj_loop_frame.push_frame_sub_ticks(follow_cap);
-                let out = st.propagator.propagate_objective_cutoff(
+                let out = st.engine.propagator.propagate_objective_cutoff(
                     st.ctx.objective.active_slot,
                     incumbent,
                     prune_ties,
-                    st.trail.kernel_mut(),
+                    st.engine.trail.kernel_mut(),
                     oframe.clock_mut(),
                 );
                 let _ = oframe.finish();
                 out
             };
-            st.trail
+            st.engine
+                .trail
                 .sync_propagated_entries_from(entries_before_obj, trail::BoxOrigin::Exact);
-            st.metrics.record_phase_elapsed(
+            st.output.metrics.record_phase_elapsed(
                 metrics::Phase::PropagationConflict,
                 obj_before,
                 obj_loop_frame.clock_mut(),
@@ -1187,14 +1185,14 @@ pub fn propagate_remaining_fixpoints(
                         break;
                     }
                     if !trail::sync_trail_entries_to_lp(
-                        st.trail,
+                        st.engine.trail,
                         entries_before_obj,
-                        st.lp,
-                        &mut st.metrics.tightenings,
+                        st.engine.lp,
+                        &mut st.output.metrics.tightenings,
                     )? {
                         return Ok(false);
                     }
-                    if obj_loop_frame.is_expired() || !st.propagator.has_pending_work() {
+                    if obj_loop_frame.is_expired() || !st.engine.propagator.has_pending_work() {
                         break;
                     }
                     if !run_kernel_propagation_pass(st, follow_cap, obj_loop_frame.clock_mut())? {
@@ -1482,21 +1480,27 @@ mod tests {
         let mut st = explain::PropagateNodeState {
             ctx: &ctx,
             node: &node,
-            global_fixings: &[],
-            incumbent_bound: None,
-            mip,
-            trail: &mut tr,
-            lp: &mut lp,
-            propagator: &mut prop,
-            sym_prop: None,
-            clauses: Some(&mut clauses),
-            metrics: &mut metrics,
-            pseudocosts: &mut ps,
-            learned_clauses: &mut learned,
-            nodes_explored: 5,
+            bounds: explain::PropagateBounds {
+                global_fixings: &[],
+                incumbent_bound: None,
+                mip,
+                nodes_explored: 5,
+            },
+            engine: explain::PropagateEngine {
+                trail: &mut tr,
+                lp: &mut lp,
+                propagator: &mut prop,
+                sym_prop: None,
+                clauses: Some(&mut clauses),
+            },
+            output: explain::PropagateOutput {
+                metrics: &mut metrics,
+                pseudocosts: &mut ps,
+                learned_clauses: &mut learned,
+            },
         };
         assert!(explain::tighten_and_propagate_node(&mut st, &mut clk).unwrap());
-        assert_eq!(st.trail.depth(), 2);
+        assert_eq!(st.engine.trail.depth(), 2);
         let bp = explain::build_symmetry_branch_path(&node, &ctx.problems.kernel_model);
         assert_eq!(bp.len(), 2);
         assert_eq!(bp.first().unwrap().branched_val, 1);
@@ -2082,18 +2086,24 @@ mod tests {
             let mut st = explain::PropagateNodeState {
                 ctx: &ctx,
                 node: &node,
-                global_fixings: &[],
-                incumbent_bound: None,
-                mip,
-                trail: &mut tr,
-                lp: &mut lp,
-                propagator: &mut prop,
-                sym_prop: None,
-                clauses: Some(&mut clauses),
-                metrics: &mut metrics,
-                pseudocosts: &mut ps,
-                learned_clauses: &mut learned,
-                nodes_explored: 1,
+                bounds: explain::PropagateBounds {
+                    global_fixings: &[],
+                    incumbent_bound: None,
+                    mip,
+                    nodes_explored: 1,
+                },
+                engine: explain::PropagateEngine {
+                    trail: &mut tr,
+                    lp: &mut lp,
+                    propagator: &mut prop,
+                    sym_prop: None,
+                    clauses: Some(&mut clauses),
+                },
+                output: explain::PropagateOutput {
+                    metrics: &mut metrics,
+                    pseudocosts: &mut ps,
+                    learned_clauses: &mut learned,
+                },
             };
             assert!(!explain::tighten_and_propagate_node(&mut st, &mut clk).unwrap());
             assert_eq!(metrics.clauses_learned, 1);

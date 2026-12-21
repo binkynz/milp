@@ -281,13 +281,18 @@ fn solve_tiny_integer_component(
     }
     for &i_idx in &comp.indicators {
         if ws.retire_indicator(i_idx) {
-            ws.log.counts.indicators_reduced = ws.log.counts.indicators_reduced.saturating_add(1);
+            ws.log.counts.special.indicators_reduced =
+                ws.log.counts.special.indicators_reduced.saturating_add(1);
         }
     }
     for &k_idx in &comp.cardinalities {
         if ws.retire_cardinality(k_idx) {
-            ws.log.counts.cardinalities_reduced =
-                ws.log.counts.cardinalities_reduced.saturating_add(1);
+            ws.log.counts.special.cardinalities_reduced = ws
+                .log
+                .counts
+                .special
+                .cardinalities_reduced
+                .saturating_add(1);
         }
     }
 

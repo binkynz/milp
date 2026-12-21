@@ -12,10 +12,11 @@ impl<'a> WalkSatState<'a> {
         max_pairs: usize,
         frame: &mut clock::ClockFrame<'_>,
     ) -> bool {
-        if self.eq_zeros.is_none() {
-            self.eq_zeros = Some(collect_eq_zeros(self.km, &self.vals, &self.inc, frame));
+        if self.scratch.eq_zeros.is_none() {
+            self.scratch.eq_zeros =
+                Some(collect_eq_zeros(self.prob.km, &self.vals, &self.inc, frame));
         }
-        let Some(eq_zeros) = self.eq_zeros.as_ref() else {
+        let Some(eq_zeros) = self.scratch.eq_zeros.as_ref() else {
             return false;
         };
         if eq_zeros.rows.is_empty() {
@@ -46,7 +47,8 @@ impl<'a> WalkSatState<'a> {
                     checked += 1;
                     frame.record(
                         clock::CounterFamily::Polish,
-                        column_touches(self.km, c_a).saturating_add(column_touches(self.km, c_b)),
+                        column_touches(self.prob.km, c_a)
+                            .saturating_add(column_touches(self.prob.km, c_b)),
                     );
 
                     let old_a = self.vals.get(c_a).copied().unwrap_or(0);
@@ -54,45 +56,45 @@ impl<'a> WalkSatState<'a> {
                     let new_a = old_a.saturating_add(1);
                     let step_b = if a_coeff == b_coeff { -1_i64 } else { 1_i64 };
                     let new_b = old_b.saturating_add(step_b);
-                    let ok_a = self
-                        .boxes
-                        .get(c_a)
-                        .is_some_and(|bx| verify::in_endpoint_box_i64(bx.lower, bx.upper, new_a));
-                    let ok_b = self
-                        .boxes
-                        .get(c_b)
-                        .is_some_and(|bx| verify::in_endpoint_box_i64(bx.lower, bx.upper, new_b));
+                    let ok_a =
+                        self.prob.boxes.get(c_a).is_some_and(|bx| {
+                            verify::in_endpoint_box_i64(bx.lower, bx.upper, new_a)
+                        });
+                    let ok_b =
+                        self.prob.boxes.get(c_b).is_some_and(|bx| {
+                            verify::in_endpoint_box_i64(bx.lower, bx.upper, new_b)
+                        });
                     if !ok_a || !ok_b {
                         continue;
                     }
 
                     let dv_a = self.inc.delta_weighted_violation(
-                        self.km,
+                        self.prob.km,
                         c_a,
                         old_a,
                         new_a,
-                        &self.lin_weights,
+                        &self.penalty.lin_weights,
                     );
                     if let Some(sa) = self.vals.get_mut(c_a) {
                         *sa = new_a;
                     }
                     self.inc
-                        .update_column(self.km, c_a, old_a, new_a, &self.vals, frame);
+                        .update_column(self.prob.km, c_a, old_a, new_a, &self.vals, frame);
                     let dv_b = self.inc.delta_weighted_violation(
-                        self.km,
+                        self.prob.km,
                         c_b,
                         old_b,
                         new_b,
-                        &self.lin_weights,
+                        &self.penalty.lin_weights,
                     );
                     let do_a = row_eval::IncrementalRows::delta_objective(
-                        self.obj_coeffs,
+                        self.prob.obj_coeffs,
                         c_a,
                         old_a,
                         new_a,
                     );
                     let do_b = row_eval::IncrementalRows::delta_objective(
-                        self.obj_coeffs,
+                        self.prob.obj_coeffs,
                         c_b,
                         old_b,
                         new_b,
@@ -103,10 +105,10 @@ impl<'a> WalkSatState<'a> {
                             *sb = new_b;
                         }
                         self.inc
-                            .update_column(self.km, c_b, old_b, new_b, &self.vals, frame);
-                        if let Some(ref mut cut) = self.cutoff {
-                            let oc_a = self.obj_coeffs.get(c_a).copied().unwrap_or(0);
-                            let oc_b = self.obj_coeffs.get(c_b).copied().unwrap_or(0);
+                            .update_column(self.prob.km, c_b, old_b, new_b, &self.vals, frame);
+                        if let Some(ref mut cut) = self.penalty.cutoff {
+                            let oc_a = self.prob.obj_coeffs.get(c_a).copied().unwrap_or(0);
+                            let oc_b = self.prob.obj_coeffs.get(c_b).copied().unwrap_or(0);
                             cut.act = cut.act.saturating_add(i128::from(oc_a)).saturating_add(
                                 i128::from(oc_b).saturating_mul(i128::from(step_b)),
                             );
@@ -124,7 +126,7 @@ impl<'a> WalkSatState<'a> {
                         *sa = old_a;
                     }
                     self.inc
-                        .update_column(self.km, c_a, new_a, old_a, &self.vals, frame);
+                        .update_column(self.prob.km, c_a, new_a, old_a, &self.vals, frame);
                 }
             }
         }
@@ -169,7 +171,7 @@ impl<'a> WalkSatState<'a> {
         charge_dense_scan(frame, self.vals.len());
         let before = self.vals.clone();
         self.polish_feasible_objective(cancel, frame);
-        let mut d_frame = frame.push_frame(Self::polish_budget_cap(self.km, frame));
+        let mut d_frame = frame.push_frame(Self::polish_budget_cap(self.prob.km, frame));
         while self.total_violated() == 0
             && !d_frame.is_expired()
             && !clock::CancelToken::any_cancelled(cancel)
@@ -195,14 +197,14 @@ impl<'a> WalkSatState<'a> {
         if self.inc.total_violated() != 0 {
             return;
         }
-        let mut p_frame = frame.push_frame(Self::polish_budget_cap(self.km, frame));
+        let mut p_frame = frame.push_frame(Self::polish_budget_cap(self.prob.km, frame));
         // Every row is satisfied and every learned weight is at least 1, so a weighted delta of
         // zero under `lin_weights` is exactly "no row becomes violated"; this avoids an `O(rows)`
         // unit-weight table per call.
         for _pass in 0..2 {
             let mut improved = false;
             let mut scan_ops = 0_u64;
-            for col in 0..self.km.num_cols() {
+            for col in 0..self.prob.km.num_cols() {
                 scan_ops = scan_ops.saturating_add(1);
                 if scan_ops >= 64 {
                     p_frame.record(clock::CounterFamily::Scan, scan_ops.div_ceil(8));
@@ -215,21 +217,21 @@ impl<'a> WalkSatState<'a> {
                     let _ = p_frame.finish();
                     return;
                 }
-                if !self.scores.is_movable(col) {
+                if !self.penalty.scores.is_movable(col) {
                     continue;
                 }
-                let cost = self.obj_coeffs.get(col).copied().unwrap_or(0);
+                let cost = self.prob.obj_coeffs.get(col).copied().unwrap_or(0);
                 if cost == 0 {
                     continue;
                 }
-                let Some(spec) = self.km.columns().get(col) else {
+                let Some(spec) = self.prob.km.columns().get(col) else {
                     continue;
                 };
                 if spec.integrality != problem::column::Integrality::Integer {
                     continue;
                 }
                 let mut has_untracked_row = false;
-                for e in self.km.col_linear_entries(spec.id) {
+                for e in self.prob.km.col_linear_entries(spec.id) {
                     scan_ops = scan_ops.saturating_add(1);
                     if scan_ops >= 64 {
                         p_frame.record(clock::CounterFamily::Scan, scan_ops.div_ceil(8));
@@ -249,7 +251,7 @@ impl<'a> WalkSatState<'a> {
                 if has_untracked_row {
                     continue;
                 }
-                let Some(cbox) = self.boxes.get(col) else {
+                let Some(cbox) = self.prob.boxes.get(col) else {
                     continue;
                 };
                 let (blo, bhi) = verify::box_bounds_i64(cbox);
@@ -265,20 +267,29 @@ impl<'a> WalkSatState<'a> {
                         continue;
                     }
                     let dv = self.inc.delta_weighted_violation(
-                        self.km,
+                        self.prob.km,
                         col,
                         cur,
                         cand,
-                        &self.lin_weights,
+                        &self.penalty.lin_weights,
                     );
-                    p_frame.record(clock::CounterFamily::Polish, column_touches(self.km, col));
+                    p_frame.record(
+                        clock::CounterFamily::Polish,
+                        column_touches(self.prob.km, col),
+                    );
                     if dv == 0 {
                         if let Some(slot_ref) = self.vals.get_mut(col) {
                             *slot_ref = cand;
                         }
-                        self.inc
-                            .update_column(self.km, col, cur, cand, &self.vals, &mut p_frame);
-                        if let Some(ref mut cut) = self.cutoff {
+                        self.inc.update_column(
+                            self.prob.km,
+                            col,
+                            cur,
+                            cand,
+                            &self.vals,
+                            &mut p_frame,
+                        );
+                        if let Some(ref mut cut) = self.penalty.cutoff {
                             let shift = i128::from(cand) - i128::from(cur);
                             cut.act = cut
                                 .act
@@ -305,8 +316,9 @@ impl<'a> WalkSatState<'a> {
         rng: &mut clock::DeterministicRng,
         frame: &mut clock::ClockFrame<'_>,
     ) -> bool {
-        let pool = mixed_int_cols_cache
-            .get_or_insert_with(|| collect_mixed_int_columns(self.km, &self.scores, frame));
+        let pool = mixed_int_cols_cache.get_or_insert_with(|| {
+            collect_mixed_int_columns(self.prob.km, &self.penalty.scores, frame)
+        });
         if pool.is_empty() {
             return false;
         }
@@ -318,7 +330,7 @@ impl<'a> WalkSatState<'a> {
                 .max(1_024),
         );
         let mut pframe = frame.push_frame_sub_ticks(perturb_cap);
-        self.visited.reset();
+        self.scratch.visited.reset();
         let mut chosen_cols = Vec::with_capacity(target_flips);
         let max_draws = target_flips.saturating_mul(4).max(pool.len().min(32));
         let mut draw_ops = 0_u64;
@@ -333,7 +345,7 @@ impl<'a> WalkSatState<'a> {
             }
             let idx = usize::try_from(rng.next_bounded(pool.len() as u64)).unwrap_or(0);
             if let Some(&c) = pool.get(idx)
-                && self.visited.insert(c)
+                && self.scratch.visited.insert(c)
             {
                 chosen_cols.push(c);
             }
@@ -352,7 +364,7 @@ impl<'a> WalkSatState<'a> {
             if moved_any && pframe.is_expired() {
                 break;
             }
-            let Some(cbox) = self.boxes.get(c) else {
+            let Some(cbox) = self.prob.boxes.get(c) else {
                 continue;
             };
             let (blo, bhi) = verify::box_bounds_i64(cbox);

@@ -346,7 +346,8 @@ fn normalize_indicator_payloads(
                     .records
                     .push(record::Record::IndicatorReduced { constraint: id });
             }
-            ws.log.counts.indicators_reduced = ws.log.counts.indicators_reduced.saturating_add(1);
+            ws.log.counts.special.indicators_reduced =
+                ws.log.counts.special.indicators_reduced.saturating_add(1);
             progress = true;
         }
 
@@ -378,7 +379,8 @@ fn normalize_indicator_payloads(
                     .records
                     .push(record::Record::RowScaled { row: id, gcd });
             }
-            ws.log.counts.indicators_reduced = ws.log.counts.indicators_reduced.saturating_add(1);
+            ws.log.counts.special.indicators_reduced =
+                ws.log.counts.special.indicators_reduced.saturating_add(1);
             progress = true;
         }
 
@@ -649,7 +651,8 @@ fn simplify_spans_and_dual_locks(
                     .records
                     .push(record::Record::IndicatorReduced { constraint: id });
             }
-            ws.log.counts.indicators_reduced = ws.log.counts.indicators_reduced.saturating_add(1);
+            ws.log.counts.special.indicators_reduced =
+                ws.log.counts.special.indicators_reduced.saturating_add(1);
             progress = true;
         }
         if try_compress_iff_equivalence(ws, i_idx, working::RecordLog::Emit) {
@@ -677,8 +680,8 @@ fn simplify_spans_and_dual_locks(
             };
             if push_off_safe && let Some(ind_mut) = ws.form.indicators.get_mut(i_idx) {
                 ind_mut.mode = problem::constraint::IndicatorMode::If;
-                ws.log.counts.indicators_reduced =
-                    ws.log.counts.indicators_reduced.saturating_add(1);
+                ws.log.counts.special.indicators_reduced =
+                    ws.log.counts.special.indicators_reduced.saturating_add(1);
                 if let Some(id) = orig_id {
                     ws.log
                         .records

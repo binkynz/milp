@@ -516,25 +516,11 @@ impl<'a> HeurContext<'a> {
             input,
             pool,
             structure,
-            artifacts: adapter::SharedLpArtifacts {
-                shared_model: None,
-                warm_basis: None,
-                lowered: None,
-                root_point: None,
-                pseudocosts: None,
-                local_boxes: None,
-                pre_lp_seed: None,
-                live_lp: None,
-                root_row_duals: None,
-                lp_cost_hint_sub_ticks: None,
-                defer_completion: false,
-                active_slot: 0,
-                incumbent_state: if input.incumbent.is_some() {
-                    kernel::regime::IncumbentState::Present
-                } else {
-                    kernel::regime::IncumbentState::Absent
-                },
-            },
+            artifacts: adapter::SharedLpArtifacts::empty(if input.incumbent.is_some() {
+                kernel::regime::IncumbentState::Present
+            } else {
+                kernel::regime::IncumbentState::Absent
+            }),
             ctrl: adapter::RunControl::default(),
         }
     }

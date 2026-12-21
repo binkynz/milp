@@ -77,8 +77,8 @@ impl RoundSnapshot {
             records: ws.log.records.len(),
             bounds_tightened: ws.log.counts.bounds_tightened,
             coeffs_tightened: ws.log.counts.coeffs_tightened,
-            indicators_reduced: ws.log.counts.indicators_reduced,
-            cardinalities_reduced: ws.log.counts.cardinalities_reduced,
+            indicators_reduced: ws.log.counts.special.indicators_reduced,
+            cardinalities_reduced: ws.log.counts.special.cardinalities_reduced,
             probing_fixings: ws.log.counts.probing_fixings,
             implications: imp_edges
                 .saturating_add(ws.cliques.weakened_rows.len())

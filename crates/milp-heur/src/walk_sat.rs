@@ -123,20 +123,33 @@ impl Default for WalkSatConfig {
     }
 }
 
-struct WalkSatState<'a> {
+#[derive(Clone, Copy)]
+struct WalkProblem<'a> {
     km: &'a model::Model,
     active_slot: usize,
     boxes: &'a [trail::ColBox],
     obj_coeffs: &'a [i64],
-    vals: Vec<i64>,
-    inc: row_eval::IncrementalRows,
+    guard: &'a GuardGraph,
+}
+
+struct WalkPenalty {
     lin_weights: Vec<u64>,
     cutoff: Option<CutoffRow>,
     scores: JumpScores,
+}
+
+struct WalkScratch {
     eq_zeros: Option<EqZeroTable>,
-    guard: &'a GuardGraph,
     hub_cover: HubCover,
     visited: StampSet,
+}
+
+struct WalkSatState<'a> {
+    prob: WalkProblem<'a>,
+    vals: Vec<i64>,
+    inc: row_eval::IncrementalRows,
+    penalty: WalkPenalty,
+    scratch: WalkScratch,
 }
 
 pub(super) enum WalkSatSeed<'a> {

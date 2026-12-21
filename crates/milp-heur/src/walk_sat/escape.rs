@@ -29,7 +29,7 @@ impl<'a> WalkSatState<'a> {
             .map_or(base_cap, |rem| (rem / 4).max(base_cap.min(rem / 2)))
             .max(1);
         let mut escape_frame = frame.push_frame_sub_ticks(gather_cap);
-        self.visited.reset();
+        self.scratch.visited.reset();
         let mut row_cols: Vec<usize> = Vec::new();
         let mut sampled_lin: Option<usize> = None;
         let mut scan_ops = 0_u64;
@@ -50,7 +50,7 @@ impl<'a> WalkSatState<'a> {
                 if record_scan(&mut scan_ops, &mut escape_frame) {
                     break;
                 }
-                let w = self.lin_weights.get(r).copied().unwrap_or(1);
+                let w = self.penalty.lin_weights.get(r).copied().unwrap_or(1);
                 if w > max_w {
                     max_w = w;
                     max_r = Some(r);
@@ -64,14 +64,14 @@ impl<'a> WalkSatState<'a> {
             }
             if let Some(r) = max_r {
                 sampled_lin = Some(r);
-                for term in self.km.linear_terms(r) {
+                for term in self.prob.km.linear_terms(r) {
                     if record_scan(&mut scan_ops, &mut escape_frame) {
                         break;
                     }
                     let c = term.column.slot();
-                    if self.scores.is_movable(c)
-                        && !self.guard.edges.get(c).is_none_or(Vec::is_empty)
-                        && self.visited.insert(c)
+                    if self.penalty.scores.is_movable(c)
+                        && !self.prob.guard.edges.get(c).is_none_or(Vec::is_empty)
+                        && self.scratch.visited.insert(c)
                     {
                         row_cols.push(c);
                     }
@@ -88,14 +88,14 @@ impl<'a> WalkSatState<'a> {
                 if let Some(&r) = self.inc.violated_linear_rows().get(draw)
                     && sampled_lin != Some(r)
                 {
-                    for term in self.km.linear_terms(r) {
+                    for term in self.prob.km.linear_terms(r) {
                         if record_scan(&mut scan_ops, &mut escape_frame) {
                             break;
                         }
                         let c = term.column.slot();
-                        if self.scores.is_movable(c)
-                            && !self.guard.edges.get(c).is_none_or(Vec::is_empty)
-                            && self.visited.insert(c)
+                        if self.penalty.scores.is_movable(c)
+                            && !self.prob.guard.edges.get(c).is_none_or(Vec::is_empty)
+                            && self.scratch.visited.insert(c)
                         {
                             row_cols.push(c);
                         }
@@ -103,24 +103,24 @@ impl<'a> WalkSatState<'a> {
                 }
             } else if draw < lin_len + ind_len {
                 if let Some(&ind_slot) = self.inc.violated_indicator_rows().get(draw - lin_len)
-                    && let Some(ind) = self.km.indicators().get(ind_slot)
+                    && let Some(ind) = self.prob.km.indicators().get(ind_slot)
                 {
                     let _ = record_scan(&mut scan_ops, &mut escape_frame);
                     let lc = ind.literal.slot();
-                    if self.scores.is_movable(lc)
-                        && !self.guard.edges.get(lc).is_none_or(Vec::is_empty)
-                        && self.visited.insert(lc)
+                    if self.penalty.scores.is_movable(lc)
+                        && !self.prob.guard.edges.get(lc).is_none_or(Vec::is_empty)
+                        && self.scratch.visited.insert(lc)
                     {
                         row_cols.push(lc);
                     }
-                    for term in self.km.indicator_terms(ind_slot) {
+                    for term in self.prob.km.indicator_terms(ind_slot) {
                         if record_scan(&mut scan_ops, &mut escape_frame) {
                             break;
                         }
                         let c = term.column.slot();
-                        if self.scores.is_movable(c)
-                            && !self.guard.edges.get(c).is_none_or(Vec::is_empty)
-                            && self.visited.insert(c)
+                        if self.penalty.scores.is_movable(c)
+                            && !self.prob.guard.edges.get(c).is_none_or(Vec::is_empty)
+                            && self.scratch.visited.insert(c)
                         {
                             row_cols.push(c);
                         }
@@ -131,14 +131,14 @@ impl<'a> WalkSatState<'a> {
                 .violated_cardinality_rows()
                 .get(draw - lin_len - ind_len)
             {
-                for cid in self.km.cardinality_columns(card_slot) {
+                for cid in self.prob.km.cardinality_columns(card_slot) {
                     if record_scan(&mut scan_ops, &mut escape_frame) {
                         break;
                     }
                     let c = cid.slot();
-                    if self.scores.is_movable(c)
-                        && !self.guard.edges.get(c).is_none_or(Vec::is_empty)
-                        && self.visited.insert(c)
+                    if self.penalty.scores.is_movable(c)
+                        && !self.prob.guard.edges.get(c).is_none_or(Vec::is_empty)
+                        && self.scratch.visited.insert(c)
                     {
                         row_cols.push(c);
                     }
@@ -159,19 +159,19 @@ impl<'a> WalkSatState<'a> {
                 break;
             }
             let mut best_cov = 0_u64;
-            if let Some(edges) = self.guard.edges.get(c) {
+            if let Some(edges) = self.prob.guard.edges.get(c) {
                 escape_frame.record(
                     clock::CounterFamily::Polish,
                     u64::try_from(edges.len().div_ceil(16).max(1)).unwrap_or(1),
                 );
                 for edge in edges {
-                    let cov = self.hub_cover.get(edge.partner);
+                    let cov = self.scratch.hub_cover.get(edge.partner);
                     if cov > best_cov {
                         best_cov = cov;
                     }
                 }
             }
-            let prio = self.guard.prio.get(c).copied().unwrap_or(0);
+            let prio = self.prob.guard.prio.get(c).copied().unwrap_or(0);
             let tie = rng.next_u64();
             best_cov_for_col.push((c, best_cov, prio, tie));
         }
@@ -194,7 +194,7 @@ impl<'a> WalkSatState<'a> {
             if best.is_some() {
                 break;
             }
-            let Some(cbox_a) = self.boxes.get(c_a) else {
+            let Some(cbox_a) = self.prob.boxes.get(c_a) else {
                 continue;
             };
             let (lo_a, hi_a) = verify::box_bounds_i64(cbox_a);
@@ -207,7 +207,7 @@ impl<'a> WalkSatState<'a> {
                     (old_a > lo_a).then_some(old_a.saturating_sub(1)),
                 ]
             };
-            let edges_len = self.guard.edges.get(c_a).map_or(0, Vec::len);
+            let edges_len = self.prob.guard.edges.get(c_a).map_or(0, Vec::len);
 
             // `c_a` moves once per candidate value; each partner is scored on the moved state.
             for new_a in cand_a_vals.into_iter().flatten() {
@@ -218,6 +218,7 @@ impl<'a> WalkSatState<'a> {
                     }
                     escape_frame.record(clock::CounterFamily::Polish, 1);
                     let Some(edge) = self
+                        .prob
                         .guard
                         .edges
                         .get(c_a)
@@ -227,10 +228,10 @@ impl<'a> WalkSatState<'a> {
                         break;
                     };
                     let c_b = edge.partner;
-                    if c_b == c_a || !self.scores.is_movable(c_b) {
+                    if c_b == c_a || !self.penalty.scores.is_movable(c_b) {
                         continue;
                     }
-                    let Some(cbox_b) = self.boxes.get(c_b) else {
+                    let Some(cbox_b) = self.prob.boxes.get(c_b) else {
                         continue;
                     };
                     let (lo_b, hi_b) = verify::box_bounds_i64(cbox_b);
@@ -246,20 +247,22 @@ impl<'a> WalkSatState<'a> {
                     let dv_a = match dv_a {
                         Some(d) => d,
                         None => {
-                            escape_frame
-                                .record(clock::CounterFamily::Polish, column_touches(self.km, c_a));
+                            escape_frame.record(
+                                clock::CounterFamily::Polish,
+                                column_touches(self.prob.km, c_a),
+                            );
                             let d = self.inc.delta_weighted_violation(
-                                self.km,
+                                self.prob.km,
                                 c_a,
                                 old_a,
                                 new_a,
-                                &self.lin_weights,
+                                &self.penalty.lin_weights,
                             );
                             if let Some(sa) = self.vals.get_mut(c_a) {
                                 *sa = new_a;
                             }
                             self.inc.update_column(
-                                self.km,
+                                self.prob.km,
                                 c_a,
                                 old_a,
                                 new_a,
@@ -270,18 +273,21 @@ impl<'a> WalkSatState<'a> {
                             d
                         }
                     };
-                    escape_frame.record(clock::CounterFamily::Polish, column_touches(self.km, c_b));
+                    escape_frame.record(
+                        clock::CounterFamily::Polish,
+                        column_touches(self.prob.km, c_b),
+                    );
                     let dv_b = self.inc.delta_weighted_violation(
-                        self.km,
+                        self.prob.km,
                         c_b,
                         old_b,
                         new_b,
-                        &self.lin_weights,
+                        &self.penalty.lin_weights,
                     );
                     let mut saving = -(dv_a.saturating_add(dv_b));
-                    if let Some(cut) = self.cutoff {
-                        let oc_a = self.obj_coeffs.get(c_a).copied().unwrap_or(0);
-                        let oc_b = self.obj_coeffs.get(c_b).copied().unwrap_or(0);
+                    if let Some(cut) = self.penalty.cutoff {
+                        let oc_a = self.prob.obj_coeffs.get(c_a).copied().unwrap_or(0);
+                        let oc_b = self.prob.obj_coeffs.get(c_b).copied().unwrap_or(0);
                         let shift_a = i128::from(new_a) - i128::from(old_a);
                         let shift_b = i128::from(new_b) - i128::from(old_b);
                         let cut_after = cut
@@ -297,14 +303,15 @@ impl<'a> WalkSatState<'a> {
 
                     if saving > 0 {
                         escape_frame.record(clock::CounterFamily::Polish, 1);
-                        let b_cov = self.hub_cover.get(c_b);
+                        let b_cov = self.scratch.hub_cover.get(c_b);
                         let prio = self
+                            .prob
                             .guard
                             .prio
                             .get(c_a)
                             .copied()
                             .unwrap_or(0)
-                            .saturating_add(self.guard.prio.get(c_b).copied().unwrap_or(0));
+                            .saturating_add(self.prob.guard.prio.get(c_b).copied().unwrap_or(0));
                         let better = best.is_none_or(|(bs, bc_cov, bp, ba, _, bb, _)| {
                             saving > bs
                                 || (saving == bs
@@ -323,7 +330,7 @@ impl<'a> WalkSatState<'a> {
                         *sa = old_a;
                     }
                     self.inc.update_column(
-                        self.km,
+                        self.prob.km,
                         c_a,
                         new_a,
                         old_a,
@@ -356,7 +363,7 @@ impl<'a> WalkSatState<'a> {
         let lin_len = self.inc.violated_linear_rows().len();
         let ind_len = self.inc.violated_indicator_rows().len();
         let card_len = self.inc.violated_cardinality_rows().len();
-        let cut_broken = usize::from(self.cutoff.is_some_and(CutoffRow::is_violated));
+        let cut_broken = usize::from(self.penalty.cutoff.is_some_and(CutoffRow::is_violated));
         let total = lin_len
             .saturating_add(ind_len)
             .saturating_add(card_len)
@@ -366,16 +373,16 @@ impl<'a> WalkSatState<'a> {
         }
 
         let draw = usize::try_from(rng.next_u64() % (total as u64)).unwrap_or(0);
-        self.visited.reset();
+        self.scratch.visited.reset();
         let mut row_cols: Vec<usize> = Vec::new();
         let mut scan_ops = 0_u64;
 
         if draw < lin_len {
             if let Some(&r) = self.inc.violated_linear_rows().get(draw) {
-                for term in self.km.linear_terms(r) {
+                for term in self.prob.km.linear_terms(r) {
                     scan_ops = scan_ops.saturating_add(1);
                     let c = term.column.slot();
-                    if self.scores.is_movable(c) && self.visited.insert(c) {
+                    if self.penalty.scores.is_movable(c) && self.scratch.visited.insert(c) {
                         row_cols.push(c);
                     }
                     if scan_ops.is_multiple_of(1_024) {
@@ -388,17 +395,17 @@ impl<'a> WalkSatState<'a> {
             }
         } else if draw < lin_len + ind_len {
             if let Some(&ind_slot) = self.inc.violated_indicator_rows().get(draw - lin_len)
-                && let Some(ind) = self.km.indicators().get(ind_slot)
+                && let Some(ind) = self.prob.km.indicators().get(ind_slot)
             {
                 scan_ops = scan_ops.saturating_add(1);
                 let lc = ind.literal.slot();
-                if self.scores.is_movable(lc) && self.visited.insert(lc) {
+                if self.penalty.scores.is_movable(lc) && self.scratch.visited.insert(lc) {
                     row_cols.push(lc);
                 }
-                for term in self.km.indicator_terms(ind_slot) {
+                for term in self.prob.km.indicator_terms(ind_slot) {
                     scan_ops = scan_ops.saturating_add(1);
                     let c = term.column.slot();
-                    if self.scores.is_movable(c) && self.visited.insert(c) {
+                    if self.penalty.scores.is_movable(c) && self.scratch.visited.insert(c) {
                         row_cols.push(c);
                     }
                     if scan_ops >= 64 {
@@ -416,10 +423,10 @@ impl<'a> WalkSatState<'a> {
                 .violated_cardinality_rows()
                 .get(draw - lin_len - ind_len)
             {
-                for cid in self.km.cardinality_columns(card_slot) {
+                for cid in self.prob.km.cardinality_columns(card_slot) {
                     scan_ops = scan_ops.saturating_add(1);
                     let c = cid.slot();
-                    if self.scores.is_movable(c) && self.visited.insert(c) {
+                    if self.penalty.scores.is_movable(c) && self.scratch.visited.insert(c) {
                         row_cols.push(c);
                     }
                     if scan_ops >= 64 {
@@ -432,10 +439,10 @@ impl<'a> WalkSatState<'a> {
                 }
             }
         } else {
-            for t in self.km.level_terms(self.active_slot) {
+            for t in self.prob.km.level_terms(self.prob.active_slot) {
                 scan_ops = scan_ops.saturating_add(1);
                 let c = t.column.slot();
-                if self.scores.is_movable(c) && self.visited.insert(c) {
+                if self.penalty.scores.is_movable(c) && self.scratch.visited.insert(c) {
                     row_cols.push(c);
                 }
                 if scan_ops >= 64 {
@@ -466,8 +473,16 @@ impl<'a> WalkSatState<'a> {
                 frame.record(clock::CounterFamily::Polish, rel_work);
                 rel_work = 0;
             }
-            if self.scores.landings.get(c).copied().flatten().is_some() {
-                let s = self.scores.scores.get(c).copied().unwrap_or(0);
+            if self
+                .penalty
+                .scores
+                .landings
+                .get(c)
+                .copied()
+                .flatten()
+                .is_some()
+            {
+                let s = self.penalty.scores.scores.get(c).copied().unwrap_or(0);
                 if best.is_none_or(|(bs, bc)| s > bs || (s == bs && c < bc)) {
                     best = Some((s, c));
                 }
@@ -486,10 +501,10 @@ impl<'a> WalkSatState<'a> {
     /// Best of up to [`JUMP_SAMPLE_SIZE`] uniform draws from the positive-score pool (all of
     /// it when smaller), ties to the lower column index, as in feasibility jump.
     pub(super) fn sample_good_column(&self, rng: &mut clock::DeterministicRng) -> Option<usize> {
-        let pool = &self.scores.good_cols;
+        let pool = &self.penalty.scores.good_cols;
         let mut best: Option<(i128, usize)> = None;
         let mut consider = |c: usize| {
-            let s = self.scores.scores.get(c).copied().unwrap_or(0);
+            let s = self.penalty.scores.scores.get(c).copied().unwrap_or(0);
             if best.is_none_or(|(bs, bc)| s > bs || (s == bs && c < bc)) {
                 best = Some((s, c));
             }

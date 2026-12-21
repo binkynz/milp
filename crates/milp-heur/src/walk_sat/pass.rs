@@ -245,19 +245,25 @@ pub(super) fn run_walk_sat_pass_with_completion(
     };
 
     let mut state = WalkSatState {
-        km,
-        active_slot: ctx.active_slot,
-        boxes: ctx.boxes,
-        obj_coeffs: ctx.obj_coeffs,
+        prob: WalkProblem {
+            km,
+            active_slot: ctx.active_slot,
+            boxes: ctx.boxes,
+            obj_coeffs: ctx.obj_coeffs,
+            guard,
+        },
         vals: seed_vals,
         inc,
-        lin_weights,
-        cutoff,
-        scores,
-        eq_zeros: None,
-        guard,
-        hub_cover: HubCover::new(ncols),
-        visited: StampSet::new(ncols),
+        penalty: WalkPenalty {
+            lin_weights,
+            cutoff,
+            scores,
+        },
+        scratch: WalkScratch {
+            eq_zeros: None,
+            hub_cover: HubCover::new(ncols),
+            visited: StampSet::new(ncols),
+        },
     };
 
     let mut rng = clock::DeterministicRng::new(
@@ -289,8 +295,8 @@ pub(super) fn run_walk_sat_pass_with_completion(
         .num_linear()
         .saturating_add(km.indicators().len())
         .saturating_add(km.cardinalities().len())
-        .saturating_add(usize::from(state.cutoff.is_some()));
-    let idle = IdleRule::new(state.scores.movable_count, walk_rows);
+        .saturating_add(usize::from(state.penalty.cutoff.is_some()));
+    let idle = IdleRule::new(state.penalty.scores.movable_count, walk_rows);
     let mut step = 0_u64;
     let mut completion_work = 0_u64;
     let mut last_progress_step = 0_u64;
@@ -467,7 +473,7 @@ pub(super) fn run_walk_sat_pass_with_completion(
     }
     let search_expired = frame.is_expired();
     let _ = frame.finish();
-    let cutoff_violated = state.cutoff.is_some_and(CutoffRow::is_violated);
+    let cutoff_violated = state.penalty.cutoff.is_some_and(CutoffRow::is_violated);
     let all_sat = state.inc.total_violated() == 0 && !cutoff_violated;
     let can_complete_after_search = ctx.has_completion_reserve && !clock.is_frame_expired();
     let ready_continuous = (!search_expired || can_complete_after_search)

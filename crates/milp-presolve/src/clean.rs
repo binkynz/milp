@@ -537,8 +537,8 @@ pub fn reduce_cardinalities(
                 card_mut.rhs = rhs;
             }
             ws.replace_cardinality_columns(k_idx, free_cols.clone());
-            ws.log.counts.cardinalities_reduced =
-                ws.log.counts.cardinalities_reduced.saturating_add(1);
+            let sp = &mut ws.log.counts.special;
+            sp.cardinalities_reduced = sp.cardinalities_reduced.saturating_add(1);
             if let Some(id) = orig_id {
                 ws.log
                     .records

@@ -18,6 +18,7 @@ use crate::{self as search, node_tasks};
 mod cache;
 mod records;
 use self::cache::ActiveGlobalFixingsCache;
+use self::records::record_node_overhead;
 pub(crate) use self::records::{
     GlobalFixingsState, PrimalDualState, RestartBaseline, SearchTreeState, SharedTables,
     SnapshotLedger, VersionedTable, push_distinct_incumbent_entry,
@@ -220,16 +221,6 @@ pub(crate) struct CommitTargets<'a> {
     pub(crate) observer: &'a mut dyn search::SearchObserver,
 }
 
-/// Records the worker clock work of `res` that no phase window covered as
-/// [`metrics::Phase::NodeOverhead`].
-fn record_node_overhead(global_metrics: &mut metrics::Metrics, res: &node_tasks::WorkerTaskResult) {
-    let residual = res
-        .clock_delta
-        .sub_ticks()
-        .saturating_sub(res.epoch_delta.metrics.total_phase_sub_ticks());
-    global_metrics.record_phase(metrics::Phase::NodeOverhead, residual);
-}
-
 /// Commits all worker deltas from a completed barrier epoch strictly in canonical `WorkerId` order,
 /// conserving `GlobalLowerBound`, advancing `GlobalClock`, syncing learned clauses/cuts, and
 /// stitching VIPR proof fragments (`#[cfg(feature = "vipr")]`).
@@ -284,14 +275,17 @@ pub(crate) fn commit_barrier_epoch(
         .checked_sub(targets.global_metrics.total_phase_sub_ticks());
     for res in results {
         record_node_overhead(targets.global_metrics, &res);
-        coord.tree.tree_estimate.merge_barrier_delta(res.tree_delta);
+        coord
+            .tree
+            .tree_estimate
+            .merge_barrier_delta(res.tree.tree_delta);
         coord.tree.leaf_closure_proof = coord
             .tree
             .leaf_closure_proof
             .combine(res.leaf_closure_proof);
         clk_deltas.push(res.clock_delta);
         targets.global_metrics.merge_delta(&res.epoch_delta.metrics);
-        let rens_ran = res.heur_delta.events.iter().any(|ev| {
+        let rens_ran = res.primal.heur_delta.events.iter().any(|ev| {
             matches!(
                 ev.lane,
                 scheduler::RuleLane::Rule {
@@ -303,22 +297,22 @@ pub(crate) fn commit_barrier_epoch(
         if rens_ran {
             rens_ran_in_epoch = true;
         }
-        if !res.heur_delta.is_empty() {
-            targets.heur_scheduler.merge_delta(&res.heur_delta);
-            epoch_heur_delta.merge(&res.heur_delta);
+        if !res.primal.heur_delta.is_empty() {
+            targets.heur_scheduler.merge_delta(&res.primal.heur_delta);
+            epoch_heur_delta.merge(&res.primal.heur_delta);
         }
 
-        if let Some(primals) = res.last_primals {
+        if let Some(primals) = res.primal.last_primals {
             coord.snapshots.last_primals = Some(Arc::new(primals));
         }
-        if let Some(snap) = res.frac_snapshot
+        if let Some(snap) = res.primal.frac_snapshot
             && node_tasks::is_better_frac_snapshot(&snap, best_epoch_snap.as_ref())
         {
             best_epoch_snap = Some(snap);
         }
 
         // Merge verified incumbent candidates deterministically.
-        for cand in res.candidates {
+        for cand in res.primal.candidates {
             if let Some(crushed) = crush_incumbent_for_pool(ctx, &cand)
                 && push_incumbent_kernel_pool(&mut coord.primal_dual.incumbent_kernel_pool, crushed)
             {
@@ -350,14 +344,14 @@ pub(crate) fn commit_barrier_epoch(
             }
         }
 
-        for mut child in res.spawned {
+        for mut child in res.tree.spawned {
             if child.id.sequence() == 0 && child.id.epoch() == 0 {
                 child.id = coord.tree.node_allocator.next_id();
             }
             coord.tree.frontier.push(child);
         }
 
-        if let Some(paused) = res.paused_task {
+        if let Some(paused) = res.tree.paused_task {
             coord.tree.paused_tasks.push(paused);
         }
 
@@ -1275,15 +1269,19 @@ mod tests {
             super::node_tasks::WorkerTaskResult {
                 worker_id: clock::WorkerId::new(wid),
                 epoch_delta: ep_delta,
-                spawned: Vec::new(),
-                paused_task: None,
-                candidates: Vec::new(),
+                tree: super::node_tasks::WorkerTreeOutput {
+                    spawned: Vec::new(),
+                    paused_task: None,
+                    tree_delta: super::estimate::TreeDelta::default(),
+                },
+                primal: super::node_tasks::WorkerPrimalOutput {
+                    candidates: Vec::new(),
+                    heur_delta: wd,
+                    last_primals: None,
+                    frac_snapshot: None,
+                },
                 separated_cuts: Vec::new(),
-                heur_delta: wd,
-                tree_delta: super::estimate::TreeDelta::default(),
                 leaf_closure_proof: super::super::branch::eval::LeafClosureProof::Proven,
-                last_primals: None,
-                frac_snapshot: None,
                 clock_delta: clock::ClockDelta::zero(clock::WorkerId::new(wid)),
                 #[cfg(feature = "vipr")]
                 vipr_fragment: None,
@@ -1533,15 +1531,19 @@ mod tests {
             let worker = node_tasks::WorkerTaskResult {
                 worker_id: clock::WorkerId::new(0),
                 epoch_delta: crate::branch::worker::WorkerEpochDelta::default(),
-                leaf_closure_proof: super::super::branch::eval::LeafClosureProof::Proven,
-                spawned: Vec::new(),
-                paused_task: None,
-                candidates: Vec::new(),
+                tree: node_tasks::WorkerTreeOutput {
+                    spawned: Vec::new(),
+                    paused_task: None,
+                    tree_delta: estimate::TreeDelta::default(),
+                },
+                primal: node_tasks::WorkerPrimalOutput {
+                    candidates: Vec::new(),
+                    heur_delta: scheduler::SchedulerDelta::new(),
+                    last_primals: None,
+                    frac_snapshot: None,
+                },
                 separated_cuts: Vec::new(),
-                heur_delta: scheduler::SchedulerDelta::new(),
-                tree_delta: estimate::TreeDelta::default(),
-                last_primals: None,
-                frac_snapshot: None,
+                leaf_closure_proof: super::super::branch::eval::LeafClosureProof::Proven,
                 clock_delta: clock::ClockDelta::zero(clock::WorkerId::new(0)),
                 #[cfg(feature = "vipr")]
                 vipr_fragment: None,

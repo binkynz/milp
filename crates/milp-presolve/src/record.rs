@@ -305,6 +305,18 @@ pub struct ProbeObservation {
     pub implied: Vec<(u32, milp_core::domain::Side, i64)>,
 }
 
+/// Summary reduction counters for native indicator, cardinality, and shadow rows.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct SpecialCounts {
+    /// Native indicators simplified, promoted, or retired.
+    pub indicators_reduced: usize,
+    /// Native cardinalities tightened or retired.
+    pub cardinalities_reduced: usize,
+    /// Big-M LP shadow rows materialized or strengthened.
+    pub shadows_materialized: usize,
+}
+
 /// Summary reduction counters collected across presolve rounds.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -319,12 +331,8 @@ pub struct Counts {
     pub bounds_tightened: usize,
     /// Coefficients tightened cleanly.
     pub coeffs_tightened: usize,
-    /// Native indicators simplified, promoted, or retired.
-    pub indicators_reduced: usize,
-    /// Native cardinalities tightened or retired.
-    pub cardinalities_reduced: usize,
-    /// Big-M LP shadow rows materialized or strengthened.
-    pub shadows_materialized: usize,
+    /// Native indicator, cardinality, and shadow reduction counters.
+    pub special: SpecialCounts,
     /// Disconnected trivial blocks solved directly.
     pub trivial_blocks_solved: usize,
     /// Probing pairs evaluated.

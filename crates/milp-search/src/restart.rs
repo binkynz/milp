@@ -1,7 +1,6 @@
 //! Deterministic fixed-coordinate, clairvoyant tree-estimate, and stall-EMA restart evaluation
 //! with escalated re-presolve and symmetry preservation across restarts.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use milp_core::{clock, domain, problem, proof, space};
@@ -18,7 +17,7 @@ use crate::branch::{pseudocost, reduced_costs, state, store, trail};
 use crate::{barrier, commit, coordinator, root};
 
 mod finalize;
-use self::finalize::{fixing_restart_decision, restart_allowed};
+use self::finalize::{fixing_restart_decision, remap_restarted_frontier, restart_allowed};
 pub(crate) use finalize::{
     TableRetention, TreeExit, TreeFinalizeInput, TreeRootState, finalize_early_result,
     finalize_tree_search,
@@ -944,13 +943,17 @@ pub(crate) fn run_restarted_root(
             carried_incumbent: coord.primal_dual.incumbent.clone(),
             exact_held: &held_limits,
             held_levels: proof::HeldLevels::Only(&held_level_ids),
-            warm_basis: None,
             cancel,
-            resume: stage,
-            prior_root_lp_sub_ticks,
-            prior_lp_cost: hooks.global_metrics.lp_cost(),
-            cut_schedule,
-            pre_lp_cap: mip_policy.search.budgets.root_stage_cap,
+            state: root::RootStageResume {
+                warm_basis: None,
+                resume: stage,
+                prior_root_lp_sub_ticks,
+                prior_lp_cost: hooks.global_metrics.lp_cost(),
+            },
+            schedule: root::RootStageSchedule {
+                cut_schedule,
+                pre_lp_cap: mip_policy.search.budgets.root_stage_cap,
+            },
         },
         root::RootStageTargets {
             cut_pool: Arc::make_mut(&mut cut_pool),
@@ -1062,25 +1065,25 @@ pub(crate) fn run_restarted_root(
             barrier_runner.reseed_from_root(
                 ctx_arc,
                 barrier::RootSeed {
-                    lowered: ready.lowered,
-                    root_basis: ready.root_basis.clone(),
-                    worker0_lp: ready.initial_worker0_lp,
+                    lowered: ready.model.lowered,
+                    root_basis: ready.model.root_basis.clone(),
+                    worker0_lp: ready.handoff.initial_worker0_lp,
                     completion: ready.completion,
-                    zero_root_flags: ready.zero_root_flags,
+                    zero_root_flags: ready.handoff.zero_root_flags,
                 },
                 mip_policy,
                 epoch_gen,
             )?;
             barrier_runner.sync_symmetry(ctx_arc.symmetry.as_ref());
-            coord.snapshots.last_primals = ready.root_primals.map(Arc::new);
-            let mut incumbents = ready.verified_incumbents;
-            incumbents.extend(ready.incumbent);
+            coord.snapshots.last_primals = ready.model.root_primals.map(Arc::new);
+            let mut incumbents = ready.bounds.verified_incumbents;
+            incumbents.extend(ready.bounds.incumbent);
             (
                 incumbents,
-                ready.best_dual_bound,
+                ready.bounds.best_dual_bound,
                 RootRestartOutcome::Restarted(Box::new(RestartedRoot {
-                    root_basis: ready.root_basis,
-                    root_reduced_costs: ready.root_reduced_costs,
+                    root_basis: ready.model.root_basis,
+                    root_reduced_costs: ready.model.root_reduced_costs,
                     symmetry_status: sym_status,
                 })),
             )
@@ -1133,49 +1136,6 @@ pub(crate) fn run_restarted_root(
     coord.primal_dual.incumbent_rev = coord.primal_dual.incumbent_rev.saturating_add(1);
 
     Ok(next)
-}
-
-/// Remaps every node in a restarted root's frontier into `node_allocator`'s epoch while
-/// preserving non-root `depth`, `parent`, `lineage` ancestry sharing, and `last_branch_col`.
-fn remap_restarted_frontier(
-    mut frontier: store::FrontierQueue,
-    node_allocator: &mut store::NodeAllocator,
-    generation: u64,
-    selection: policy::NodeSelectionPolicy,
-) -> store::FrontierQueue {
-    let mut restarted_frontier = store::FrontierQueue::new(selection);
-    let mut id_map: BTreeMap<space::node::NodeId, space::node::NodeId> = BTreeMap::new();
-    let mut remap_id = |old: space::node::NodeId| -> space::node::NodeId {
-        *id_map
-            .entry(old)
-            .or_insert_with(|| node_allocator.next_id())
-    };
-    while let Some(node) = frontier.pop_next() {
-        let mut tree = node.tree;
-        let fresh_id = remap_id(node.id);
-        let mut rebuilt_lineage = space::node::Lineage::default();
-        for old_lin_id in tree.lineage.ids() {
-            let mapped_id = remap_id(old_lin_id);
-            rebuilt_lineage = if rebuilt_lineage.is_empty() {
-                space::node::Lineage::root(mapped_id)
-            } else {
-                rebuilt_lineage.child(mapped_id)
-            };
-        }
-        if rebuilt_lineage.is_empty() {
-            rebuilt_lineage = space::node::Lineage::root(fresh_id);
-        }
-        tree.generation = generation;
-        tree.parent = tree.parent.map(&mut remap_id);
-        tree.lineage = rebuilt_lineage;
-        let mut fresh = store::StoredNode::new(fresh_id, tree, node.bound, node.payload.deltas);
-        fresh.payload.basis = node.payload.basis;
-        fresh.payload.branch_lp_value = node.payload.branch_lp_value;
-        fresh.payload.completion_basis = node.payload.completion_basis;
-        restarted_frontier.push(fresh);
-    }
-
-    restarted_frontier
 }
 
 /// Settles a fixed formulation proven infeasible: the fixings only exclude solutions no better
@@ -2605,13 +2565,17 @@ mod tests {
                 num_workers: runner.num_workers(),
                 frontier: &mut coord.tree.frontier,
                 paused_tasks: &mut paused,
-                best_incumbent: None,
-                best_dual_bound: coord.primal_dual.best_dual_bound.as_ref(),
-                incumbent_pool_len: coord.primal_dual.incumbent_kernel_pool.len(),
-                search_regime: reg,
-                search_metrics: &global_metrics,
-                heur_scheduler: &sched,
-                has_fresh_tree_frac_snapshot: false,
+                bounds: epoch::EpochPlanBounds {
+                    best_incumbent: None,
+                    best_dual_bound: coord.primal_dual.best_dual_bound.as_ref(),
+                    incumbent_pool_len: coord.primal_dual.incumbent_kernel_pool.len(),
+                },
+                telemetry: epoch::EpochPlanTelemetry {
+                    search_regime: reg,
+                    search_metrics: &global_metrics,
+                    heur_scheduler: &sched,
+                    has_fresh_tree_frac_snapshot: false,
+                },
                 mip_policy: &mip,
                 rule_costs: epoch::TreeRuleCosts::default(),
             });
@@ -2808,13 +2772,17 @@ mod tests {
                     carried_incumbent: None,
                     exact_held: &[],
                     held_levels: proof::HeldLevels::AllEarlier,
-                    warm_basis: None,
                     cancel: None,
-                    resume: None,
-                    prior_root_lp_sub_ticks: 0,
-                    prior_lp_cost: milp_model::kernel::lp_cost::LpCostRecord::default(),
-                    cut_schedule: root::RootCutSchedule::DeferToNextSlice,
-                    pre_lp_cap: mip.search.budgets.root_stage_cap,
+                    state: root::RootStageResume {
+                        warm_basis: None,
+                        resume: None,
+                        prior_root_lp_sub_ticks: 0,
+                        prior_lp_cost: milp_model::kernel::lp_cost::LpCostRecord::default(),
+                    },
+                    schedule: root::RootStageSchedule {
+                        cut_schedule: root::RootCutSchedule::DeferToNextSlice,
+                        pre_lp_cap: mip.search.budgets.root_stage_cap,
+                    },
                 },
                 root::RootStageTargets {
                     cut_pool: &mut cut_pool,

@@ -111,18 +111,22 @@ pub(super) fn dispatch_rule_in_frame(
         shared.pool,
         st,
         adapter::SharedLpArtifacts {
-            shared_model: shared.shared_model,
-            warm_basis: shared.warm_basis,
-            lowered: shared.lowered,
-            root_point: shared.root_point,
-            pseudocosts: shared.pseudocosts,
-            local_boxes: shared.local_boxes,
-            pre_lp_seed: shared.pre_lp_seed,
+            lp: adapter::LpRelaxationRefs {
+                shared_model: shared.shared_model,
+                warm_basis: shared.warm_basis,
+                lowered: shared.lowered,
+                root_point: shared.root_point,
+                root_row_duals: (spec.use_live_lp && req.relaxation.is_some())
+                    .then_some(shared.root_row_duals)
+                    .flatten(),
+                pseudocosts: shared.pseudocosts,
+            },
+            hints: adapter::LpDomainHints {
+                local_boxes: shared.local_boxes,
+                pre_lp_seed: shared.pre_lp_seed,
+                lp_cost_hint_sub_ticks: shared.lp_cost_hint_sub_ticks,
+            },
             live_lp: shared.live_lp,
-            root_row_duals: (spec.use_live_lp && req.relaxation.is_some())
-                .then_some(shared.root_row_duals)
-                .flatten(),
-            lp_cost_hint_sub_ticks: shared.lp_cost_hint_sub_ticks,
             defer_completion: spec.defer_completion,
             active_slot: req.active_slot,
             incumbent_state: spec.incumbent_state,

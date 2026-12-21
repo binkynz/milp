@@ -1,0 +1,848 @@
+use std::collections::BTreeMap;
+
+use milp_core::problem::{builder, constraint, objective};
+use milp_core::{check, clock, domain, space};
+use milp_exact::number;
+use milp_model::kernel;
+use milp_model::policy;
+
+use crate::{cover, emit, postsolve, record, replay, working};
+
+#[test]
+fn probe_cost_declines_units_projected_past_the_frame_budget() {
+    let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+    let mut cost = cover::ProbeCost::default();
+    assert!(cost.fits(1_000_000, &clk));
+    cost.record(10);
+    cost.record(30);
+    // No budget frame open: nothing to project against.
+    assert!(cost.fits(1_000_000, &clk));
+    for remaining in [20_u64, 200, 2_000] {
+        let mut frame = clk.push_frame_sub_ticks(remaining);
+        let per_probe = 20_usize;
+        let max_fit = usize::try_from(remaining).unwrap() / per_probe;
+        assert!(cost.fits(max_fit, frame.clock_mut()));
+        assert!(!cost.fits(max_fit + 1, frame.clock_mut()));
+        let _ = frame.finish();
+    }
+}
+
+#[test]
+fn compute_cover_margins_uses_weakest_len_minus_k_bound_not_kth() {
+    // Reproduce the 4-switch K=3 case for `x_95 - x_43 <= -1` (super::margins::SideGoal::AtMost(-1)):
+    // When `y_s == 0`, switches 0..2 enforce (x_43 <= 17, x_95 >= 5) and switches 2..4 enforce
+    // (x_43 <= 6, x_95 >= 10). Since at most K=3 switches equal 1, at least 1 switch MUST
+    // equal 0; the adversary sets switches 1,2,3 to 1 and only switch 0 to 0, giving
+    // min(x_95) = 5 and max(x_43) = 17 -> reachable min(x_95 - x_43) = -12 <= -1 (FEASIBLE).
+    let mut mb = builder::Builder::new();
+    let x43 = mb.add_integer(0, 17).unwrap();
+    let x95 = mb.add_integer(0, 20).unwrap();
+    let tag = constraint::Tag::new(0);
+    mb.add_linear_domain(
+        vec![(x43, -1), (x95, 1)],
+        domain::Range::AtMost(-1),
+        constraint::Origin::Model(tag),
+    )
+    .unwrap();
+    mb.add_linear_domain(
+        vec![(x43, 1), (x95, -1)],
+        domain::Range::AtLeast(1),
+        constraint::Origin::Model(tag),
+    )
+    .unwrap();
+    mb.add_level(
+        objective::Sense::Minimize,
+        vec![(x43, 1)],
+        0_i64,
+        objective::HoldRule::exact(),
+    )
+    .unwrap();
+    let prob = mb.build().unwrap();
+    let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+    let ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
+
+    let active_switches = vec![(0, 10, 0), (1, 11, 0), (2, 12, 0), (3, 13, 0)];
+    let make_map = |x43_hi: i64, x95_lo: i64| -> BTreeMap<u32, (i64, i64)> {
+        let mut mp = BTreeMap::new();
+        mp.insert(0, (0, x43_hi));
+        mp.insert(1, (x95_lo, 20));
+        mp
+    };
+    let off_maps = vec![
+        make_map(17, 5),
+        make_map(17, 5),
+        make_map(6, 10),
+        make_map(6, 10),
+    ];
+    let on_maps = vec![BTreeMap::new(); 4];
+    let table = super::margins::CoverSwitchTable {
+        budget_k: 3,
+        active_switches: &active_switches,
+        off_maps: &off_maps,
+        on_maps: &on_maps,
+        cover_source: None,
+    };
+
+    let at_most = super::margins::compute_cover_margins(
+        &ws,
+        ws.form.rows.first().unwrap(),
+        &table,
+        None,
+        super::margins::SideGoal::AtMost(-1),
+    )
+    .expect("summary");
+    assert_eq!(at_most.overall_reachable, -12);
+    assert!(at_most.overall_reachable <= -1);
+
+    // Symmetric AtLeast case: `-x_95 + x_43 >= 1`: adversary makes x_95 - x_43 >= -12 <=>
+    // -x_95 + x_43 <= 12 >= 1 (also FEASIBLE, NOT refuted!).
+    let at_least = super::margins::compute_cover_margins(
+        &ws,
+        ws.form.rows.get(1).unwrap(),
+        &table,
+        None,
+        super::margins::SideGoal::AtLeast(1),
+    )
+    .expect("rev summary");
+    assert_eq!(at_least.overall_reachable, 12);
+    assert!(at_least.overall_reachable >= 1);
+}
+
+#[test]
+fn exactly_one_disjunctive_bounds_parametric_and_replay_sound() {
+    for k in [3_usize, 4, 5] {
+        for use_linear_eq in [false, true] {
+            for use_exactly_one in [true, false] {
+                if use_linear_eq && !use_exactly_one {
+                    continue;
+                }
+                let mut mb = builder::Builder::new();
+                let tag = constraint::Tag::new(0);
+                let mut ys = Vec::with_capacity(k);
+                for _ in 0..k {
+                    ys.push(mb.add_binary().unwrap());
+                }
+                let z = mb.add_integer(0, 100).unwrap();
+                let partial_z = mb.add_integer(0, 100).unwrap();
+
+                if use_linear_eq {
+                    // `-y0 + y1 + ... + y_{k-1} == 0` -> `(1 - y0) + sum_{s>=1} y_s == 1`.
+                    let terms: Vec<_> = ys
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &y)| (y, if i == 0 { -1_i64 } else { 1_i64 }))
+                        .collect();
+                    mb.add_linear_domain(
+                        terms,
+                        domain::Range::Equal(0),
+                        constraint::Origin::Model(tag),
+                    )
+                    .unwrap();
+                } else {
+                    let sense = if use_exactly_one {
+                        constraint::CardinalitySense::Equal
+                    } else {
+                        constraint::CardinalitySense::AtMost
+                    };
+                    mb.add_cardinality(ys.clone(), sense, 1, constraint::Origin::Model(tag))
+                        .unwrap();
+                }
+
+                // Each active branch constrains `z`:
+                // branch s: z >= 10 + s and z <= 80 - s -> global intersection [10, 80].
+                // `partial_z` is only tightened on switches 1..k, leaving switch 0 untightened.
+                for (s, &y) in ys.iter().enumerate() {
+                    let lo_s = 10_i64 + i64::try_from(s).unwrap();
+                    let hi_s = 80_i64 - i64::try_from(s).unwrap();
+                    let trig_is_zero = use_linear_eq && s == 0;
+                    if trig_is_zero {
+                        // Active when y == 0: z + lo_s * y >= lo_s; z - (100 - hi_s) * y <= hi_s.
+                        mb.add_linear_domain(
+                            vec![(z, 1), (y, lo_s)],
+                            domain::Range::AtLeast(lo_s),
+                            constraint::Origin::Model(tag),
+                        )
+                        .unwrap();
+                        mb.add_linear_domain(
+                            vec![(z, 1), (y, -(100 - hi_s))],
+                            domain::Range::AtMost(hi_s),
+                            constraint::Origin::Model(tag),
+                        )
+                        .unwrap();
+                    } else {
+                        mb.add_linear_domain(
+                            vec![(z, 1), (y, -lo_s)],
+                            domain::Range::AtLeast(0),
+                            constraint::Origin::Model(tag),
+                        )
+                        .unwrap();
+                        mb.add_linear_domain(
+                            vec![(z, 1), (y, 100 - hi_s)],
+                            domain::Range::AtMost(100),
+                            constraint::Origin::Model(tag),
+                        )
+                        .unwrap();
+                        if s > 0 {
+                            mb.add_linear_domain(
+                                vec![(partial_z, 1), (y, -25)],
+                                domain::Range::AtLeast(0),
+                                constraint::Origin::Model(tag),
+                            )
+                            .unwrap();
+                        }
+                    }
+                }
+
+                mb.add_level(
+                    objective::Sense::Minimize,
+                    vec![(z, 1), (partial_z, 1)],
+                    0_i64,
+                    objective::HoldRule::exact(),
+                )
+                .unwrap();
+                let prob = mb.build().unwrap();
+                let mut clk =
+                    clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+                let mut ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
+                let imp = kernel::structure::ImplicationTable::new();
+                let groups = cover::extract_covering_groups(&ws);
+                assert_eq!(groups.len(), 1);
+                let expected_sense = if use_exactly_one {
+                    cover::GroupSense::ExactlyOne
+                } else {
+                    cover::GroupSense::AtMost
+                };
+                assert_eq!(groups.first().map(|g| g.sense), Some(expected_sense));
+
+                let mut cost = cover::ProbeCost::default();
+                let progressed = cover::run_cardinality_covering_refutations(
+                    &mut ws,
+                    &imp,
+                    &groups,
+                    &mut cost,
+                    policy::Switch::On,
+                    None,
+                    &mut clk,
+                )
+                .unwrap();
+
+                let z_box = *ws.cols.boxes.get(z.slot()).unwrap();
+                let p_box = *ws.cols.boxes.get(partial_z.slot()).unwrap();
+                if use_exactly_one {
+                    assert!(progressed, "k={k} linear={use_linear_eq}");
+                    assert_eq!((z_box.lower(), z_box.upper()), (10, 80));
+                    assert_eq!((p_box.lower(), p_box.upper()), (0, 100));
+                    let mut rclk = clock::DetClock::new(
+                        clock::WorkerId::MAIN,
+                        clock::FamilyWeights::uniform(),
+                    );
+                    let rep = replay::verify_replay(&prob, &ws.log.records, None, &mut rclk)
+                        .expect("replay verify");
+                    assert_eq!(rep.records_checked, ws.log.records.len());
+                } else {
+                    assert!(!progressed);
+                    assert_eq!((z_box.lower(), z_box.upper()), (0, 100));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn exactly_one_sole_survivor_and_all_infeasible_parametric() {
+    for k in [3_usize, 4, 5] {
+        for survive_idx in [None, Some(0), Some(k - 1)] {
+            let mut mb = builder::Builder::new();
+            let tag = constraint::Tag::new(0);
+            let mut ys = Vec::with_capacity(k);
+            for _ in 0..k {
+                ys.push(mb.add_binary().unwrap());
+            }
+            let conflict_z = mb.add_integer(0, 10).unwrap();
+            let payload_z = mb.add_integer(0, 100).unwrap();
+
+            mb.add_cardinality(
+                ys.clone(),
+                constraint::CardinalitySense::Equal,
+                1,
+                constraint::Origin::Model(tag),
+            )
+            .unwrap();
+
+            for (s, &y) in ys.iter().enumerate() {
+                if survive_idx == Some(s) {
+                    // Sole survivor sets payload_z in [17, 42].
+                    mb.add_linear_domain(
+                        vec![(payload_z, 1), (y, -17)],
+                        domain::Range::AtLeast(0),
+                        constraint::Origin::Model(tag),
+                    )
+                    .unwrap();
+                    mb.add_linear_domain(
+                        vec![(payload_z, 1), (y, 58)],
+                        domain::Range::AtMost(100),
+                        constraint::Origin::Model(tag),
+                    )
+                    .unwrap();
+                } else {
+                    // When y == 1: conflict_z >= 6 and conflict_z <= 3 -> infeasible.
+                    mb.add_linear_domain(
+                        vec![(conflict_z, 1), (y, -6)],
+                        domain::Range::AtLeast(0),
+                        constraint::Origin::Model(tag),
+                    )
+                    .unwrap();
+                    mb.add_linear_domain(
+                        vec![(conflict_z, 1), (y, 7)],
+                        domain::Range::AtMost(10),
+                        constraint::Origin::Model(tag),
+                    )
+                    .unwrap();
+                }
+            }
+
+            mb.add_level(
+                objective::Sense::Minimize,
+                vec![(payload_z, 1)],
+                0_i64,
+                objective::HoldRule::exact(),
+            )
+            .unwrap();
+            let prob = mb.build().unwrap();
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+            let mut ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
+            let imp = kernel::structure::ImplicationTable::new();
+            let groups = cover::extract_covering_groups(&ws);
+            assert_eq!(groups.len(), 1);
+            assert_eq!(
+                groups.first().map(|g| g.sense),
+                Some(cover::GroupSense::ExactlyOne)
+            );
+
+            let mut cost = cover::ProbeCost::default();
+            let res = cover::run_cardinality_covering_refutations(
+                &mut ws,
+                &imp,
+                &groups,
+                &mut cost,
+                policy::Switch::On,
+                None,
+                &mut clk,
+            );
+
+            let mut rclk =
+                clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+            if let Some(winner) = survive_idx {
+                assert!(res.unwrap());
+                for (s, &y) in ys.iter().enumerate() {
+                    assert_eq!(
+                        ws.fixed_value(u32::try_from(y.slot()).unwrap()),
+                        Some(i64::from(s == winner))
+                    );
+                }
+                let pz = *ws.cols.boxes.get(payload_z.slot()).unwrap();
+                assert_eq!((pz.lower(), pz.upper()), (17, 42));
+                let rep = replay::verify_replay(&prob, &ws.log.records, None, &mut rclk)
+                    .expect("sole survivor replay");
+                assert_eq!(rep.records_checked, ws.log.records.len());
+            } else {
+                let err = res.expect_err("all switches infeasible must refute ExactlyOne");
+                assert!(matches!(
+                    err,
+                    record::Contradiction::ProbeBothInfeasible { .. }
+                        | record::Contradiction::DisjunctiveCover {
+                            budget_k: 1,
+                            reachable_bound: 0,
+                            ..
+                        }
+                ));
+                let rep = replay::verify_replay(&prob, &ws.log.records, Some(&err), &mut rclk)
+                    .expect("all-infeasible replay");
+                assert!(rep.contradiction_confirmed);
+
+                // Also exercise the direct `active_switches.is_empty()` `DisjunctiveCover` branch.
+                let mut clk2 =
+                    clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+                let mut ws2 = working::Working::from_problem(&prob, None, &mut clk2).unwrap();
+                let groups2 = cover::extract_covering_groups(&ws2);
+                for &y in &ys {
+                    let _ = ws2.fix_column(
+                        u32::try_from(y.slot()).unwrap(),
+                        0,
+                        record::Fixing::Probed,
+                        None,
+                    );
+                }
+                let mut cost2 = cover::ProbeCost::default();
+                let err2 = cover::run_cardinality_covering_refutations(
+                    &mut ws2,
+                    &imp,
+                    &groups2,
+                    &mut cost2,
+                    policy::Switch::On,
+                    None,
+                    &mut clk2,
+                )
+                .expect_err("all switches fixed off must emit DisjunctiveCover");
+                assert!(matches!(
+                    err2,
+                    record::Contradiction::DisjunctiveCover {
+                        budget_k: 1,
+                        reachable_bound: 0,
+                        ..
+                    }
+                ));
+                let mut rclk2 =
+                    clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+                let rep2 = replay::verify_replay(&prob, &ws2.log.records, Some(&err2), &mut rclk2)
+                    .expect("direct DisjunctiveCover replay");
+                assert!(rep2.contradiction_confirmed);
+            }
+        }
+    }
+}
+
+#[test]
+fn exactly_one_does_not_misclassify_prefixed_one_or_incomplete_budget() {
+    // Case 1: y0 is forced to 1 (y0 = 0 infeasible), so remaining switches have budget 0
+    // and must NOT be treated as an infeasible ExactlyOne when active_switches is empty.
+    let mut mb = builder::Builder::new();
+    let tag = constraint::Tag::new(0);
+    let y0 = mb.add_binary().unwrap();
+    let y1 = mb.add_binary().unwrap();
+    let y2 = mb.add_binary().unwrap();
+    let aux = mb.add_integer(0, 10).unwrap();
+    mb.add_cardinality(
+        [y0, y1, y2],
+        constraint::CardinalitySense::Equal,
+        1,
+        constraint::Origin::Model(tag),
+    )
+    .unwrap();
+    // Force y0 = 0 infeasible: aux >= 6 - 6*y0 and aux <= 3 + 7*y0.
+    mb.add_linear_domain(
+        vec![(aux, 1), (y0, 6)],
+        domain::Range::AtLeast(6),
+        constraint::Origin::Model(tag),
+    )
+    .unwrap();
+    mb.add_linear_domain(
+        vec![(aux, 1), (y0, -7)],
+        domain::Range::AtMost(3),
+        constraint::Origin::Model(tag),
+    )
+    .unwrap();
+    mb.add_level(
+        objective::Sense::Minimize,
+        vec![(y0, 1), (y1, 1), (y2, 1)],
+        0_i64,
+        objective::HoldRule::exact(),
+    )
+    .unwrap();
+    let prob = mb.build().unwrap();
+
+    let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+    let mut ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
+    let imp = kernel::structure::ImplicationTable::new();
+    let groups = cover::extract_covering_groups(&ws);
+    let mut cost = cover::ProbeCost::default();
+    let progressed = cover::run_cardinality_covering_refutations(
+        &mut ws,
+        &imp,
+        &groups,
+        &mut cost,
+        policy::Switch::On,
+        None,
+        &mut clk,
+    )
+    .expect("forced y0 = 1 must stay feasible");
+    assert!(progressed);
+    assert_eq!(ws.fixed_value(u32::try_from(y0.slot()).unwrap()), Some(1));
+    assert_eq!(ws.fixed_value(u32::try_from(y1.slot()).unwrap()), Some(0));
+    assert_eq!(ws.fixed_value(u32::try_from(y2.slot()).unwrap()), Some(0));
+
+    // Case 2: tight budget abandons mid-group (`!complete`) -> must NOT falsely refute.
+    let mut clk_tight =
+        clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+    let mut ws_tight = working::Working::from_problem(&prob, None, &mut clk_tight).unwrap();
+    let mut cost_tight = cover::ProbeCost::default();
+    cost_tight.record(100);
+    let mut frame = clk_tight.push_frame_sub_ticks(150);
+    let res = cover::run_cardinality_covering_refutations(
+        &mut ws_tight,
+        &imp,
+        &groups,
+        &mut cost_tight,
+        policy::Switch::On,
+        None,
+        frame.clock_mut(),
+    )
+    .expect("tight budget must skip cleanly");
+    let _ = frame.finish();
+    assert!(!res);
+}
+
+#[test]
+fn at_least_cardinality_and_linear_complemented_covering_parametric_and_replay_sound() {
+    #[derive(Clone, Copy)]
+    enum Variant {
+        NativeCard,
+        LinearAtLeast,
+        LinearMixedSign,
+        LinearRangedLooseUpper,
+    }
+
+    for k in [3_usize, 4, 5] {
+        for variant in [
+            Variant::NativeCard,
+            Variant::LinearAtLeast,
+            Variant::LinearMixedSign,
+            Variant::LinearRangedLooseUpper,
+        ] {
+            let mut mb = builder::Builder::new();
+            let tag = constraint::Tag::new(0);
+            let n_vars = k + 1;
+            let mut xs = Vec::with_capacity(n_vars);
+            for _ in 0..n_vars {
+                xs.push(mb.add_binary().unwrap());
+            }
+
+            // `n_vars = k + 1` binaries with `rhs = k - 1` => complemented `budget_k = 2` (`<= 2`):
+            // `sum_{s=0..n_vars} y_s <= 2` where `y_s == 1` iff `x_s == trig_s`.
+            // With `budget_k = 2`, fixing any single switch never forces another switch in
+            // `SwitchProber`, so forcing `y_0 == 1` exercises `evaluate_cover_side` directly.
+            let mixed_flipped = matches!(variant, Variant::LinearMixedSign);
+            match variant {
+                Variant::NativeCard => {
+                    mb.add_cardinality(
+                        xs.clone(),
+                        constraint::CardinalitySense::AtLeast,
+                        u32::try_from(k - 1).unwrap(),
+                        constraint::Origin::Model(tag),
+                    )
+                    .unwrap();
+                }
+                Variant::LinearAtLeast => {
+                    let terms: Vec<_> = xs.iter().map(|&x| (x, 1_i64)).collect();
+                    mb.add_linear_domain(
+                        terms,
+                        domain::Range::AtLeast(i64::try_from(k - 1).unwrap()),
+                        constraint::Origin::Model(tag),
+                    )
+                    .unwrap();
+                }
+                Variant::LinearMixedSign => {
+                    let terms: Vec<_> = xs
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &x)| (x, if i == 1 { -1_i64 } else { 1_i64 }))
+                        .collect();
+                    mb.add_linear_domain(
+                        terms,
+                        domain::Range::AtLeast(i64::try_from(k - 2).unwrap()),
+                        constraint::Origin::Model(tag),
+                    )
+                    .unwrap();
+                }
+                Variant::LinearRangedLooseUpper => {
+                    let terms: Vec<_> = xs.iter().map(|&x| (x, 1_i64)).collect();
+                    mb.add_linear_domain(
+                        terms,
+                        domain::Range::Between(
+                            domain::Between::new(
+                                i64::try_from(k - 1).unwrap(),
+                                i64::try_from(n_vars + 2).unwrap(),
+                            )
+                            .unwrap(),
+                        ),
+                        constraint::Origin::Model(tag),
+                    )
+                    .unwrap();
+                }
+            }
+
+            // Couple `x_s` to `zs`:
+            // `y_0 == 0` -> `z_0 >= 10` (`on`: `z_0 >= 0`, delta = 10);
+            // `y_s == 0` (`s >= 1`) -> `z_s >= 10` (`on`: `z_s >= 4`, delta = 6).
+            // With `sum zs <= 10*(k - 1) + 7`:
+            // - If `y_0 == 0`, top-2 deltas among `s >= 1` give `6 + 6 = 12`, so min reachable
+            //   sum is `10*(k + 1) - 12 = 10*(k - 1) + 8 > 10*(k - 1) + 7` -> forces `y_0 == 1`.
+            // - With `y_0 == 1` and `y_1 == 1`, sum is `10*(k - 1) + 4 <= 10*(k - 1) + 7`.
+            let mut zs = Vec::with_capacity(n_vars);
+            let mut sum_terms = Vec::with_capacity(n_vars);
+            for (s, &x) in xs.iter().enumerate() {
+                let zs_col = mb.add_integer(0, 10).unwrap();
+                zs.push(zs_col);
+                sum_terms.push((zs_col, 1_i64));
+                let off_is_one = !(mixed_flipped && s == 1);
+                let on_floor = if s == 0 { 0_i64 } else { 4_i64 };
+                if off_is_one {
+                    mb.add_linear_domain(
+                        vec![(zs_col, 1), (x, -(10 - on_floor))],
+                        domain::Range::AtLeast(on_floor),
+                        constraint::Origin::Model(tag),
+                    )
+                    .unwrap();
+                } else {
+                    mb.add_linear_domain(
+                        vec![(zs_col, 1), (x, 10 - on_floor)],
+                        domain::Range::AtLeast(10),
+                        constraint::Origin::Model(tag),
+                    )
+                    .unwrap();
+                }
+            }
+            mb.add_linear_domain(
+                sum_terms,
+                domain::Range::AtMost(i64::try_from(10 * (k - 1) + 7).unwrap()),
+                constraint::Origin::Model(tag),
+            )
+            .unwrap();
+
+            let obj_terms: Vec<_> = xs.iter().map(|&x| (x, 1_i64)).collect();
+            mb.add_level(
+                objective::Sense::Minimize,
+                obj_terms,
+                0_i64,
+                objective::HoldRule::exact(),
+            )
+            .unwrap();
+            let prob = mb.build().unwrap();
+
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+            let mut ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
+            let imp = kernel::structure::ImplicationTable::new();
+            let groups = cover::extract_covering_groups(&ws);
+            assert_eq!(groups.len(), 1);
+            let g = groups.first().unwrap();
+            assert_eq!(g.budget_k, 2);
+            assert_eq!(g.sense, cover::GroupSense::AtMost);
+            for (i, &(_, trig)) in g.literals.iter().enumerate() {
+                let expected_trig = i64::from(mixed_flipped && i == 1);
+                assert_eq!(trig, expected_trig);
+            }
+
+            let mut cost = cover::ProbeCost::default();
+            let progressed = cover::run_cardinality_covering_refutations(
+                &mut ws,
+                &imp,
+                &groups,
+                &mut cost,
+                policy::Switch::On,
+                None,
+                &mut clk,
+            )
+            .unwrap();
+            let x0 = *xs.first().unwrap();
+            assert!(progressed);
+            assert_eq!(ws.fixed_value(u32::try_from(x0.slot()).unwrap()), Some(0));
+
+            // Verify replay soundness and Postsolve emission/uncrushing.
+            let mut rclk =
+                clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+            let rep = replay::verify_replay(&prob, &ws.log.records, None, &mut rclk)
+                .expect("replay verify");
+            assert_eq!(rep.records_checked, ws.log.records.len());
+
+            let mut eclk =
+                clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+            let emitted = emit::emit_reduced(&ws, &prob, None, &mut eclk).expect("emit");
+            let fates = emitted.postsolve.column_fates().unwrap();
+            let mut red_vals = vec![0_i64; emitted.problem.columns().len()];
+            match fates.get(x0.slot()) {
+                Some(postsolve::Fate::Fixed { value: 0, .. }) => {}
+                Some(postsolve::Fate::Kept(rc)) => {
+                    let col = emitted.problem.columns().get(*rc).unwrap();
+                    assert_eq!((col.bounds().lower(), col.bounds().upper()), (0, 0));
+                    if let Some(slot) = red_vals.get_mut(rc.slot()) {
+                        *slot = 0;
+                    }
+                }
+                other => panic!("unexpected fate for x0: {other:?}"),
+            }
+            for (s, (&x_s, &z_s)) in xs.iter().zip(zs.iter()).enumerate().skip(1) {
+                let off_val = i64::from(!(mixed_flipped && s == 1));
+                let on_val = 1 - off_val;
+                // Set `y_1 == 1` (`s == 1` active) and `y_s == 0` for `s >= 2` so `sum x >= k - 1`
+                // and `sum zs = 10*(k - 1) + 4 <= 10*(k - 1) + 7`.
+                let x_val = if s == 1 { on_val } else { off_val };
+                let z_val = if s == 1 { 4 } else { 10 };
+                if let Some(postsolve::Fate::Kept(rc)) = fates.get(x_s.slot())
+                    && let Some(slot) = red_vals.get_mut(rc.slot())
+                {
+                    *slot = x_val;
+                }
+                if let Some(postsolve::Fate::Kept(rc)) = fates.get(z_s.slot())
+                    && let Some(slot) = red_vals.get_mut(rc.slot())
+                {
+                    *slot = z_val;
+                }
+            }
+            if let Some(&z0) = zs.first()
+                && let Some(postsolve::Fate::Kept(rc)) = fates.get(z0.slot())
+                && let Some(slot) = red_vals.get_mut(rc.slot())
+            {
+                *slot = 0;
+            }
+            let red_pt = space::Point::new(red_vals);
+            let orig_pt = emitted.postsolve.try_uncrush(&red_pt).expect("uncrush");
+            assert_eq!(orig_pt.values().get(x0.slot()).copied(), Some(0));
+            let rats: Vec<number::Rational> = orig_pt
+                .values()
+                .iter()
+                .map(|&v| number::Rational::from(v))
+                .collect();
+            check::check_problem(&prob, &rats, check::CheckMode::Integral).unwrap();
+        }
+    }
+}
+
+#[test]
+fn at_least_cardinality_accounts_for_prefixed_ones_and_complemented_budget_k_gt_1() {
+    for k in [3_usize, 4, 5] {
+        // `x0 + ... + x_{k} >= k - 1` with `x_{k}` pre-fixed to 1 reduces to
+        // `x0 + ... + x_{k-1} >= k - 2` => `sum_{i=0..k} (1 - x_i) <= 2`.
+        let mut mb = builder::Builder::new();
+        let tag = constraint::Tag::new(0);
+        let mut xs = Vec::with_capacity(k + 1);
+        for _ in 0..=k {
+            xs.push(mb.add_binary().unwrap());
+        }
+        mb.add_cardinality(
+            xs.clone(),
+            constraint::CardinalitySense::AtLeast,
+            u32::try_from(k - 1).unwrap(),
+            constraint::Origin::Model(tag),
+        )
+        .unwrap();
+        let x0 = *xs.first().unwrap();
+        let xk = *xs.last().unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x0, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = mb.build().unwrap();
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let mut ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
+        let _ = ws.fix_column(
+            u32::try_from(xk.slot()).unwrap(),
+            1,
+            record::Fixing::Probed,
+            None,
+        );
+
+        let groups = cover::extract_covering_groups(&ws);
+        assert_eq!(groups.len(), 1);
+        let g = groups.first().unwrap();
+        assert_eq!(g.literals.len(), k);
+        assert_eq!(g.budget_k, 2);
+        assert_eq!(g.sense, cover::GroupSense::AtMost);
+        assert!(g.literals.iter().all(|&(_, trig)| trig == 0));
+    }
+}
+
+#[test]
+fn conditional_linear_at_least_and_ranged_covering_refutation_parametric() {
+    for k in [3_usize, 4, 5] {
+        for use_ranged in [false, true] {
+            let mut mb = builder::Builder::new();
+            let tag = constraint::Tag::new(0);
+            let trigger = mb.add_binary().unwrap();
+            let gate = mb.add_integer(0, 5).unwrap();
+            let mut xs = Vec::with_capacity(k);
+            let mut zs = Vec::with_capacity(k);
+            for _ in 0..k {
+                xs.push(mb.add_binary().unwrap());
+                zs.push(mb.add_integer(0, 10).unwrap());
+            }
+
+            // When `trigger == 1`, `gate == 0` is implied; otherwise `gate in [0, 5]` keeps
+            // the row non-binary so unconditional extraction returns `None`.
+            mb.add_linear_domain(
+                vec![(gate, 1), (trigger, 5)],
+                domain::Range::AtMost(5),
+                constraint::Origin::Model(tag),
+            )
+            .unwrap();
+
+            let mut row_terms: Vec<_> = xs.iter().map(|&x| (x, 1_i64)).collect();
+            row_terms.push((gate, 1_i64));
+            let range = if use_ranged {
+                domain::Range::Between(
+                    domain::Between::new(
+                        i64::try_from(k - 1).unwrap(),
+                        i64::try_from(k + 5).unwrap(),
+                    )
+                    .unwrap(),
+                )
+            } else {
+                domain::Range::AtLeast(i64::try_from(k - 1).unwrap())
+            };
+            mb.add_linear_domain(row_terms, range, constraint::Origin::Model(tag))
+                .unwrap();
+
+            // Under `gate == 0`: `sum_{s=0..k} (1 - x_s) <= 1`, so at least `k - 1` of `x_s`
+            // must equal `1`. Each `x_s == 1` forces `z_s >= 10`, contradicting `sum z_s <= 10*(k-1)-1`.
+            let mut sum_terms = Vec::with_capacity(k);
+            for (&x_s, &z_s) in xs.iter().zip(zs.iter()) {
+                mb.add_linear_domain(
+                    vec![(z_s, 1), (x_s, -10)],
+                    domain::Range::AtLeast(0),
+                    constraint::Origin::Model(tag),
+                )
+                .unwrap();
+                sum_terms.push((z_s, 1_i64));
+            }
+            mb.add_linear_domain(
+                sum_terms,
+                domain::Range::AtMost(i64::try_from(10 * (k - 1) - 1).unwrap()),
+                constraint::Origin::Model(tag),
+            )
+            .unwrap();
+
+            mb.add_level(
+                objective::Sense::Minimize,
+                vec![(trigger, 1)],
+                0_i64,
+                objective::HoldRule::exact(),
+            )
+            .unwrap();
+            let prob = mb.build().unwrap();
+
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+            let ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
+            assert!(cover::extract_covering_groups(&ws).is_empty());
+
+            let imp = kernel::structure::ImplicationTable::new();
+            let mut eng = crate::disjunctive::SparseBranchEngine::new(&ws, &mut clk);
+            let t_slot = u32::try_from(trigger.slot()).unwrap();
+            let out = eng.probe_branch(&ws, &imp, t_slot, 1, None, &mut clk);
+            let crate::disjunctive::BranchOutcome::Feasible { changes } = out else {
+                panic!("expected feasible probe before conditional covering refutation");
+            };
+            let ref_res = cover::check_conditional_covering_refutation(
+                &ws,
+                &mut eng,
+                &imp,
+                cover::ProbeRefutationContext {
+                    probe_col: t_slot,
+                    probe_val: 1,
+                    changes: &changes,
+                },
+                None,
+                &mut clk,
+            )
+            .expect("cond cover ok");
+            assert!(
+                ref_res.is_some(),
+                "expected conditional covering refutation for k={k} use_ranged={use_ranged}"
+            );
+        }
+    }
+}

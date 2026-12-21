@@ -13,22 +13,34 @@ use milp_model::policy;
 use crate as search;
 use crate::branch::{reduced_costs, state};
 
-/// Output returned by a single parallel root task execution ordered canonically by `worker_id`.
-pub(crate) struct RootTaskOutput {
-    pub(crate) worker_id: clock::WorkerId,
-    pub(crate) role: search::RootTaskRole,
+/// LP outcome, basis, primal iterate, reduced costs, and optional session from a root task.
+#[derive(Default)]
+pub(crate) struct RootLpResult {
     pub(crate) lp_outcome: Option<session::LpOutcome>,
     pub(crate) aux_settlement: Option<basis::AuxSettlement>,
-    pub(crate) candidates: Vec<heur::PrimalCandidate>,
-    pub(crate) separated_cuts: Vec<cut::Cut>,
-    pub(crate) fixings: Vec<reduced_costs::GlobalFixing>,
-    pub(crate) heur_delta: scheduler::SchedulerDelta,
-    pub(crate) metrics_delta: metrics::MetricsDelta,
-    pub(crate) clock_delta: clock::ClockDelta,
     pub(crate) primals: Option<Vec<f64>>,
     pub(crate) basis: Option<basis::BasisState>,
     pub(crate) reduced_costs: Option<verify::RawReducedCostBundle>,
     pub(crate) lp_session: Option<Box<session::LpSession>>,
+}
+
+/// Primal candidates, separated cuts, fixings, and heuristic delta emitted by a root task.
+#[derive(Default)]
+pub(crate) struct RootTaskArtifacts {
+    pub(crate) candidates: Vec<heur::PrimalCandidate>,
+    pub(crate) separated_cuts: Vec<cut::Cut>,
+    pub(crate) fixings: Vec<reduced_costs::GlobalFixing>,
+    pub(crate) heur_delta: scheduler::SchedulerDelta,
+}
+
+/// Output returned by a single parallel root task execution ordered canonically by `worker_id`.
+pub(crate) struct RootTaskOutput {
+    pub(crate) worker_id: clock::WorkerId,
+    pub(crate) role: search::RootTaskRole,
+    pub(crate) lp: RootLpResult,
+    pub(crate) artifacts: RootTaskArtifacts,
+    pub(crate) metrics_delta: metrics::MetricsDelta,
+    pub(crate) clock_delta: clock::ClockDelta,
 }
 
 /// Shared read-only environment passed to all parallel root workers (`Send + Sync`).
@@ -116,18 +128,21 @@ pub(crate) fn run_root_worker_task(
             Ok(RootTaskOutput {
                 worker_id,
                 role,
-                lp_outcome: Some(out),
-                aux_settlement: None,
-                candidates: Vec::new(),
-                separated_cuts,
-                fixings,
-                heur_delta: scheduler::SchedulerDelta::new(),
+                lp: RootLpResult {
+                    lp_outcome: Some(out),
+                    aux_settlement: None,
+                    primals,
+                    basis: bas,
+                    reduced_costs: rc_bundle,
+                    lp_session: Some(Box::new(lp)),
+                },
+                artifacts: RootTaskArtifacts {
+                    separated_cuts,
+                    fixings,
+                    ..RootTaskArtifacts::default()
+                },
                 metrics_delta: delta,
                 clock_delta: clk_delta,
-                primals,
-                basis: bas,
-                reduced_costs: rc_bundle,
-                lp_session: Some(Box::new(lp)),
             })
         }
         search::RootTaskRole::AuxLp => {
@@ -170,18 +185,17 @@ pub(crate) fn run_root_worker_task(
             Ok(RootTaskOutput {
                 worker_id,
                 role,
-                lp_outcome: Some(out),
-                aux_settlement: settlement,
-                candidates: Vec::new(),
-                separated_cuts: Vec::new(),
-                fixings: Vec::new(),
-                heur_delta: scheduler::SchedulerDelta::new(),
+                lp: RootLpResult {
+                    lp_outcome: Some(out),
+                    aux_settlement: settlement,
+                    primals,
+                    basis: bas,
+                    reduced_costs: aux_rc,
+                    lp_session: None,
+                },
+                artifacts: RootTaskArtifacts::default(),
                 metrics_delta: delta,
                 clock_delta: clk_delta,
-                primals,
-                basis: bas,
-                reduced_costs: aux_rc,
-                lp_session: None,
             })
         }
         search::RootTaskRole::DiveWorker => {
@@ -206,20 +220,12 @@ fn run_dive_worker_task(
     let dive_budget = dive_worker_budget_for_env(env, setup_sub);
     if dive_budget == 0 {
         return Ok(RootTaskOutput {
-            role: search::RootTaskRole::DiveWorker,
             worker_id,
-            lp_outcome: None,
-            aux_settlement: None,
-            candidates: Vec::new(),
-            separated_cuts: Vec::new(),
-            fixings: Vec::new(),
-            heur_delta: scheduler::SchedulerDelta::new(),
+            role: search::RootTaskRole::DiveWorker,
+            lp: RootLpResult::default(),
+            artifacts: RootTaskArtifacts::default(),
             metrics_delta: delta,
             clock_delta: clk.take_delta(),
-            primals: None,
-            basis: None,
-            reduced_costs: None,
-            lp_session: None,
         });
     }
     let stage_cap =
@@ -285,18 +291,14 @@ fn run_dive_worker_task(
     Ok(RootTaskOutput {
         worker_id,
         role: search::RootTaskRole::DiveWorker,
-        lp_outcome: None,
-        aux_settlement: None,
-        candidates,
-        separated_cuts: Vec::new(),
-        fixings: Vec::new(),
-        heur_delta,
+        lp: RootLpResult::default(),
+        artifacts: RootTaskArtifacts {
+            candidates,
+            heur_delta,
+            ..RootTaskArtifacts::default()
+        },
         metrics_delta: delta,
         clock_delta: clk_delta,
-        primals: None,
-        basis: None,
-        reduced_costs: None,
-        lp_session: None,
     })
 }
 

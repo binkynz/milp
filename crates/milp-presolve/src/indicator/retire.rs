@@ -68,7 +68,8 @@ pub(crate) fn try_drop_non_binding_indicator_side(
         if drop_hi {
             ind_mut.upper = None;
         }
-        ws.log.counts.indicators_reduced = ws.log.counts.indicators_reduced.saturating_add(1);
+        ws.log.counts.special.indicators_reduced =
+            ws.log.counts.special.indicators_reduced.saturating_add(1);
         if matches!(log, working::RecordLog::Emit)
             && let Some(id) = orig_id
         {
@@ -104,7 +105,8 @@ pub(crate) fn retire_indicator_and_shadow_with_log(
     if let Some(sr) = shadow_row {
         ws.retire_row(sr);
     }
-    ws.log.counts.indicators_reduced = ws.log.counts.indicators_reduced.saturating_add(1);
+    ws.log.counts.special.indicators_reduced =
+        ws.log.counts.special.indicators_reduced.saturating_add(1);
     if matches!(log, working::RecordLog::Emit)
         && let Some(id) = orig_id
     {

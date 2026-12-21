@@ -106,13 +106,15 @@ fn finish_yield(
         indicators_reduced: ws
             .log
             .counts
+            .special
             .indicators_reduced
-            .saturating_sub(before.counts.indicators_reduced),
+            .saturating_sub(before.counts.special.indicators_reduced),
         cardinalities_reduced: ws
             .log
             .counts
+            .special
             .cardinalities_reduced
-            .saturating_sub(before.counts.cardinalities_reduced),
+            .saturating_sub(before.counts.special.cardinalities_reduced),
         probing_fixings: ws
             .log
             .counts

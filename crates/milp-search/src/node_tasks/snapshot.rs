@@ -5,14 +5,16 @@ use std::sync::Arc;
 
 #[cfg(feature = "vipr")]
 use milp_cert::{leaf as cert_leaf, stitch};
-use milp_core::{clock, space};
+use milp_core::problem::column;
+use milp_core::{clock, domain, space};
 use milp_cuts::pool;
 use milp_exact::number;
 use milp_heur::{self as heur, scheduler};
-use milp_model::kernel::{conflict, metrics, regime};
+use milp_model::kernel::{conflict, estimate, metrics, regime, trail};
 
 use super::FractionalNodeSnapshot;
-use crate::branch::{self, reduced_costs, worker};
+use crate::branch::{self, reduced_costs, store, worker};
+use crate::{self as search, epoch};
 
 /// Per-worker revision cursors tracking synchronized snapshots across barrier epochs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -96,4 +98,61 @@ pub(crate) struct EpochRuntimeMeta {
 pub(crate) struct EpochViprContext {
     pub(crate) snapshot: Option<Arc<stitch::ViprEpochSnapshot>>,
     pub(crate) leaf_model: Option<Arc<cert_leaf::CachedLeafModel>>,
+}
+
+/// Tree-frontier outputs emitted by one worker task execution.
+pub(crate) struct WorkerTreeOutput {
+    pub(crate) spawned: Vec<store::StoredNode>,
+    pub(crate) paused_task: Option<epoch::PausedNodeRecord>,
+    pub(crate) tree_delta: estimate::TreeDelta,
+}
+
+/// Primal candidates, relaxation snapshots, and heuristic telemetry from one worker task.
+pub(crate) struct WorkerPrimalOutput {
+    pub(crate) candidates: Vec<search::IncumbentRecord>,
+    pub(crate) heur_delta: scheduler::SchedulerDelta,
+    pub(crate) last_primals: Option<Vec<f64>>,
+    pub(crate) frac_snapshot: Option<FractionalNodeSnapshot>,
+}
+
+pub(super) fn tighten_box(
+    boxes: &mut [trail::ColBox],
+    col: column::Id,
+    side: domain::Side,
+    value: i64,
+) {
+    if let Some(cbox) = boxes.get_mut(col.slot())
+        && let trail::TightenBoxOutcome::Tightened { next, .. } = cbox.tighten(side, value)
+    {
+        *cbox = next;
+    }
+}
+
+/// Returns `true` when `(depth, lower_bound)` is strictly deeper (or strictly tighter at equal
+/// depth) than `current`.
+pub(crate) fn is_better_frac_snapshot_key(
+    depth: u32,
+    lower_bound: Option<&number::Rational>,
+    current: Option<&FractionalNodeSnapshot>,
+) -> bool {
+    let Some(cur) = current else {
+        return true;
+    };
+    if depth != cur.depth {
+        return depth > cur.depth;
+    }
+
+    match (lower_bound, &cur.lower_bound) {
+        (Some(c_lb), Some(cur_lb)) => c_lb > cur_lb,
+        (Some(_), None) => true,
+        _ => false,
+    }
+}
+
+/// Returns `true` when `cand` is strictly deeper (or strictly tighter at equal depth) than `current`.
+pub(crate) fn is_better_frac_snapshot(
+    cand: &FractionalNodeSnapshot,
+    current: Option<&FractionalNodeSnapshot>,
+) -> bool {
+    is_better_frac_snapshot_key(cand.depth, cand.lower_bound.as_ref(), current)
 }

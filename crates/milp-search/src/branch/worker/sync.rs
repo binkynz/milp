@@ -3,9 +3,47 @@
 use milp_cuts::control::tree_policy;
 use milp_exact::number;
 use milp_model::ablation;
-use milp_model::kernel::regime;
+use milp_model::kernel::{conflict, metrics, regime};
+use milp_model::policy;
 
-use super::{WorkerState, pseudocost};
+use super::{NodeRunSpec, PendingWorkerOutput, WorkerRelaxation, WorkerState, pseudocost};
+use crate::branch::{explain, store};
+
+pub(super) fn build_propagate_state<'a>(
+    spec: &'a NodeRunSpec<'a>,
+    node: &'a store::StoredNode,
+    relaxation: &'a mut WorkerRelaxation,
+    mip: policy::MipPolicy,
+    pending: &'a mut PendingWorkerOutput,
+    clauses: Option<&'a mut conflict::ConflictStore>,
+) -> explain::PropagateNodeState<'a> {
+    let nodes_explored = spec
+        .metrics
+        .map_or(0, metrics::Metrics::nodes_processed)
+        .saturating_add(pending.metrics.nodes_processed);
+    explain::PropagateNodeState {
+        ctx: spec.ctx,
+        node,
+        bounds: explain::PropagateBounds {
+            global_fixings: spec.global_fixings,
+            incumbent_bound: spec.incumbent_bound,
+            mip,
+            nodes_explored,
+        },
+        engine: explain::PropagateEngine {
+            trail: &mut relaxation.trail,
+            lp: &mut relaxation.lp,
+            propagator: &mut relaxation.propagator,
+            sym_prop: relaxation.sym_prop.as_mut(),
+            clauses,
+        },
+        output: explain::PropagateOutput {
+            metrics: &mut pending.metrics,
+            pseudocosts: &mut pending.pseudocosts,
+            learned_clauses: &mut pending.learned_clauses,
+        },
+    }
+}
 
 impl WorkerState {
     /// Synchronizes coordinator best global dual bound into worker-local tree cut controller.

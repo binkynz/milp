@@ -853,12 +853,12 @@ pub(crate) fn run_par_root_with_pre_lp_seed(
             // Never poison tree LNS cooldowns with misses from unsettled par_root steering rounds,
             // while still preserving CutoffJump outcomes, LNS hits, and sub-MIP cost samples.
             if wout.role == search::RootTaskRole::DiveWorker {
-                let filtered = wout.heur_delta.without_lns_misses();
+                let filtered = wout.artifacts.heur_delta.without_lns_misses();
                 heur_scheduler.merge_delta(&filtered);
                 heur_delta.merge(&filtered);
             } else {
-                heur_scheduler.merge_delta(&wout.heur_delta);
-                heur_delta.merge(&wout.heur_delta);
+                heur_scheduler.merge_delta(&wout.artifacts.heur_delta);
+                heur_delta.merge(&wout.artifacts.heur_delta);
             }
 
             if batch_within_stop
@@ -867,7 +867,7 @@ pub(crate) fn run_par_root_with_pre_lp_seed(
                     clock::CheckOutcome::Continue
                 )
             {
-                for cand in wout.candidates {
+                for cand in wout.artifacts.candidates {
                     let cand_rem = search::remaining_work_sub_ticks(mip_policy, global_clock);
                     if cand_rem == Some(0) || clock::CancelToken::any_cancelled(cancel) {
                         break;
@@ -925,16 +925,16 @@ pub(crate) fn run_par_root_with_pre_lp_seed(
                 }
             }
 
-            if !wout.fixings.is_empty() {
-                let _ = fixings.merge_fixings(&wout.fixings);
+            if !wout.artifacts.fixings.is_empty() {
+                let _ = fixings.merge_fixings(&wout.artifacts.fixings);
             }
-            for c in wout.separated_cuts {
+            for c in wout.artifacts.separated_cuts {
                 let _ = cut_pool.insert(c);
             }
 
             match wout.role {
                 search::RootTaskRole::CutLoop => {
-                    if let Some(out) = wout.lp_outcome {
+                    if let Some(out) = wout.lp.lp_outcome {
                         if let Some(sb) = outcome_safe_bound(&out) {
                             let r = ctx.objective.bound_from_safe(sb.value());
                             if best_safe_bound.as_ref().is_none_or(|old| r > *old) {
@@ -985,18 +985,18 @@ pub(crate) fn run_par_root_with_pre_lp_seed(
                         }
                         let is_terminal = is_outcome_settled(&out);
                         if is_terminal || !round_cut_loop_settled {
-                            if wout.primals.is_some() {
-                                steering_primals = wout.primals.clone();
+                            if wout.lp.primals.is_some() {
+                                steering_primals = wout.lp.primals.clone();
                                 if matches!(out, session::LpOutcome::Optimal { .. }) {
-                                    settled_primals = wout.primals;
+                                    settled_primals = wout.lp.primals;
                                 }
                             }
-                            if wout.basis.is_some() {
-                                best_basis = wout.basis;
+                            if wout.lp.basis.is_some() {
+                                best_basis = wout.lp.basis;
                                 cut_loop_advanced = true;
                             }
-                            if wout.lp_session.is_some() {
-                                cut_loop_lp = wout.lp_session;
+                            if wout.lp.lp_session.is_some() {
+                                cut_loop_lp = wout.lp.lp_session;
                                 cut_loop_advanced = true;
                             }
                             if is_terminal
@@ -1004,8 +1004,8 @@ pub(crate) fn run_par_root_with_pre_lp_seed(
                             {
                                 last_lp_outcome = Some(out);
                             }
-                            if wout.reduced_costs.is_some() {
-                                best_reduced_costs = wout.reduced_costs;
+                            if wout.lp.reduced_costs.is_some() {
+                                best_reduced_costs = wout.lp.reduced_costs;
                             }
                             if is_terminal {
                                 round_cut_loop_settled = true;
@@ -1014,10 +1014,10 @@ pub(crate) fn run_par_root_with_pre_lp_seed(
                     }
                 }
                 search::RootTaskRole::AuxLp => {
-                    if let Some(settle) = wout.aux_settlement
+                    if let Some(settle) = wout.lp.aux_settlement
                         && aux_settlement.is_none()
                     {
-                        aux_settlement = Some((settle, wout.reduced_costs));
+                        aux_settlement = Some((settle, wout.lp.reduced_costs));
                     }
                 }
                 search::RootTaskRole::DiveWorker => {}

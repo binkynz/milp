@@ -22,12 +22,16 @@ mod parallel;
 mod schedule;
 #[cfg(test)]
 mod tests;
+mod types;
 
 use budgets::*;
 use heur_pass::*;
 use parallel::*;
 pub(crate) use schedule::lp_role_setup_sub_ticks;
 use schedule::*;
+pub(crate) use types::{
+    RootModelState, RootPrimalDual, RootStageResume, RootStageSchedule, RootTreeHandoff,
+};
 
 /// Persistent LP session, trail, and cut-loop state across `RootCuts` quantum slices.
 pub(crate) struct ResumableRootCutSession {
@@ -91,21 +95,12 @@ pub(crate) struct SuspendedRootStage {
 
 /// Frontier handoff payload returned inside [`RootStageOutcome::ReadyForTree`].
 pub(crate) struct RootReadyState {
-    pub(crate) lowered: Arc<direct::LoweredModel>,
+    pub(crate) model: RootModelState,
     pub(crate) frontier: store::FrontierQueue,
-    pub(crate) root_basis: Option<basis::BasisState>,
-    pub(crate) root_primals: Option<Vec<f64>>,
-    pub(crate) best_dual_bound: Option<number::Rational>,
-    pub(crate) incumbent: Option<search::IncumbentRecord>,
-    pub(crate) verified_incumbents: Vec<search::IncumbentRecord>,
-    pub(crate) root_reduced_costs: Option<reduced_costs::SafeReducedCostTable>,
-    pub(crate) zero_root_flags: bool,
-    pub(crate) root_deltas: Vec<(problem::column::Id, domain::Side, i64)>,
-    pub(crate) root_cuts: Vec<(pool::StampedRowRef, milp_model::kernel::cut::Cut)>,
-    pub(crate) initial_worker0_lp: Option<(Box<session::LpSession>, Vec<pool::WorkerCutRecord>)>,
+    pub(crate) bounds: RootPrimalDual,
+    pub(crate) handoff: RootTreeHandoff,
     /// Completion account the tree heuristics of worker 0 adopt.
     pub(crate) completion: heur_verify::CompletionAccount,
-    pub(crate) candidate_ray: Option<proof::Ray>,
 }
 
 /// Outcome produced after completing Node 0 before entering the epoch tree search loop.
@@ -156,16 +151,9 @@ pub(crate) struct RootStageRequest<'a> {
     pub(crate) carried_incumbent: Option<search::IncumbentRecord>,
     pub(crate) exact_held: &'a [number::Rational],
     pub(crate) held_levels: proof::HeldLevels<'a>,
-    pub(crate) warm_basis: Option<&'a basis::BasisState>,
     pub(crate) cancel: Option<&'a clock::CancelToken>,
-    pub(crate) resume: Option<Box<SuspendedRootStage>>,
-    pub(crate) prior_root_lp_sub_ticks: u64,
-    /// Cold root LP cost measured by earlier slices and epochs.
-    pub(crate) prior_lp_cost: lp_cost::LpCostRecord,
-    pub(crate) cut_schedule: RootCutSchedule,
-    /// Outer cap of the pre-LP gate: the caller's root stage cap, which a root-init slice's
-    /// stage-4 sentinel cap must not replace, since a resumed slice never re-enters the gate.
-    pub(crate) pre_lp_cap: Option<policy::DetBudget>,
+    pub(crate) state: RootStageResume<'a>,
+    pub(crate) schedule: RootStageSchedule,
 }
 
 /// Mutable search targets updated during [`run_root_stage`].
@@ -188,7 +176,7 @@ pub(crate) fn run_root_stage(
     let ctx = req_in.ctx;
     let mip_policy = req_in.mip_policy;
     let execution = req_in.execution;
-    let warm_basis = req_in.warm_basis;
+    let warm_basis = req_in.state.warm_basis;
     let cancel = req_in.cancel;
     let cut_pool = targets.cut_pool;
     let fixings = targets.fixings;
@@ -201,7 +189,7 @@ pub(crate) fn run_root_stage(
     let mut best_incumbent = req_in.carried_incumbent;
     let mut resumed_completion = heur_verify::CompletionAccount::default();
     let mut candidate_ray: Option<proof::Ray> = None;
-    let mut resume_point = req_in.resume.map(|r| {
+    let mut resume_point = req_in.state.resume.map(|r| {
         best_incumbent = merge_best_incumbent_for_ctx(ctx, best_incumbent.take(), r.incumbent);
         resumed_completion = r.completion;
         candidate_ray = r.candidate_ray;
@@ -211,8 +199,8 @@ pub(crate) fn run_root_stage(
     if let Some(ref inc) = best_incumbent {
         record_verified_incumbent(&mut verified_incumbents, inc.clone());
     }
-    let prior_root_lp_sub_ticks = req_in.prior_root_lp_sub_ticks;
-    global_metrics.merge_lp_cost(req_in.prior_lp_cost);
+    let prior_root_lp_sub_ticks = req_in.state.prior_root_lp_sub_ticks;
+    global_metrics.merge_lp_cost(req_in.state.prior_lp_cost);
     let prob = &ctx.problems.problem;
     let orig_prob = &ctx.problems.original_problem;
     let km = &ctx.problems.kernel_model;
@@ -451,6 +439,7 @@ pub(crate) fn run_root_stage(
                                         decision: gate_decision,
                                         exact_held: req_in.exact_held,
                                         outer_cap_sub_ticks: req_in
+                                            .schedule
                                             .pre_lp_cap
                                             .map(|cap| cap.sub_ticks().max(1)),
                                         cancel,
@@ -911,7 +900,7 @@ pub(crate) fn run_root_stage(
                         }
                     }
 
-                    if req_in.cut_schedule != RootCutSchedule::DeferToNextSlice
+                    if req_in.schedule.cut_schedule != RootCutSchedule::DeferToNextSlice
                         && !has_frac_lazy
                         && let (Some(lb), Some(inc)) = (&root_lb, &best_incumbent)
                         && *lb >= inc.point.objective
@@ -1032,7 +1021,7 @@ pub(crate) fn run_root_stage(
                         }
                     }
 
-                    if req_in.cut_schedule == RootCutSchedule::DeferToNextSlice {
+                    if req_in.schedule.cut_schedule == RootCutSchedule::DeferToNextSlice {
                         let rc_table = build_safe_reduced_cost_table(
                             ctx,
                             root_rc_raw.as_ref(),
@@ -1095,8 +1084,8 @@ pub(crate) fn run_root_stage(
             } else {
                 None
             };
-            let use_resumable_cuts =
-                resumed_into_cuts || req_in.cut_schedule == RootCutSchedule::RunInStage3Resumable;
+            let use_resumable_cuts = resumed_into_cuts
+                || req_in.schedule.cut_schedule == RootCutSchedule::RunInStage3Resumable;
             let epoch_root_lp = prior_root_lp_sub_ticks
                 .saturating_add(global_metrics.phase_sub_ticks(metrics::Phase::RootLp));
             let total_root_lp_sub_ticks = global_metrics
@@ -1763,18 +1752,22 @@ pub(crate) fn run_root_stage(
                                     ctx,
                                     mip_policy,
                                     execution,
-                                    lowered: &lowered,
-                                    warm_basis: warm_b.as_ref(),
-                                    final_primals: final_primals.as_ref(),
                                     exact_held: req_in.exact_held,
-                                    root_lb: root_lb.as_ref(),
-                                    best_incumbent: best_inc_snap.as_ref(),
-                                    pool_entries: &pool_snapshot,
-                                    roles: &roles,
-                                    w_ref: post_p0_budgets.w_ref,
-                                    rem_stage4_comp,
-                                    remaining_root_cap,
                                     cancel,
+                                    relax: Stage4Relaxation {
+                                        lowered: &lowered,
+                                        warm_basis: warm_b.as_ref(),
+                                        final_primals: final_primals.as_ref(),
+                                        root_lb: root_lb.as_ref(),
+                                        best_incumbent: best_inc_snap.as_ref(),
+                                    },
+                                    plan: Stage4WorkPlan {
+                                        pool_entries: &pool_snapshot,
+                                        roles: &roles,
+                                        w_ref: post_p0_budgets.w_ref,
+                                        rem_stage4_comp,
+                                        remaining_root_cap,
+                                    },
                                 },
                                 RootIncumbentTargets {
                                     suite: &mut suite_driver,
@@ -2090,37 +2083,25 @@ pub(crate) fn run_root_stage(
         .unwrap_or_default();
 
     Ok(RootStageOutcome::ReadyForTree(Box::new(RootReadyState {
-        lowered,
+        model: RootModelState {
+            lowered,
+            root_basis,
+            root_primals: final_primals,
+            root_reduced_costs: safe_rc_table,
+        },
         frontier,
-        root_basis,
-        root_primals: final_primals,
-        best_dual_bound: root_lb,
-        incumbent: best_incumbent,
-        verified_incumbents,
-        root_reduced_costs: safe_rc_table,
-        zero_root_flags,
-        root_deltas,
-        root_cuts,
-        initial_worker0_lp,
+        bounds: RootPrimalDual {
+            best_dual_bound: root_lb,
+            incumbent: best_incumbent,
+            verified_incumbents,
+            candidate_ray,
+        },
+        handoff: RootTreeHandoff {
+            zero_root_flags,
+            root_deltas,
+            root_cuts,
+            initial_worker0_lp,
+        },
         completion: suite_driver.take_completion_account(),
-        candidate_ray,
     })))
-}
-
-struct Stage4ParallelContext<'a> {
-    ctx: &'a Arc<state::LevelContext>,
-    mip_policy: &'a policy::MipPolicy,
-    execution: &'a exec::Execution,
-    lowered: &'a Arc<direct::LoweredModel>,
-    warm_basis: Option<&'a basis::BasisState>,
-    final_primals: Option<&'a Vec<f64>>,
-    exact_held: &'a [number::Rational],
-    root_lb: Option<&'a number::Rational>,
-    best_incumbent: Option<&'a search::IncumbentRecord>,
-    pool_entries: &'a [heur::PrimalCandidate],
-    roles: &'a [Stage4WorkerRole],
-    w_ref: u64,
-    rem_stage4_comp: u64,
-    remaining_root_cap: Option<u64>,
-    cancel: Option<&'a clock::CancelToken>,
 }

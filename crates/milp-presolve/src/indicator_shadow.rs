@@ -63,8 +63,8 @@ pub(super) fn synchronize_big_m_shadows(
                         r.upper = spec.upper;
                     }
                     ws.replace_row_terms(existing_r, spec.terms);
-                    ws.log.counts.shadows_materialized =
-                        ws.log.counts.shadows_materialized.saturating_add(1);
+                    ws.log.counts.special.shadows_materialized =
+                        ws.log.counts.special.shadows_materialized.saturating_add(1);
                     progress = true;
                 }
             } else {
@@ -82,8 +82,8 @@ pub(super) fn synchronize_big_m_shadows(
                 if let Some(ind_mut) = ws.form.indicators.get_mut(i_idx) {
                     ind_mut.shadow_row = Some(r_idx);
                 }
-                ws.log.counts.shadows_materialized =
-                    ws.log.counts.shadows_materialized.saturating_add(1);
+                ws.log.counts.special.shadows_materialized =
+                    ws.log.counts.special.shadows_materialized.saturating_add(1);
                 if let Some(id) = ind.orig_id {
                     ws.log.records.push(record::Record::ShadowMaterialized {
                         indicator: id,

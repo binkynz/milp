@@ -5,18 +5,19 @@ use std::sync::Arc;
 
 #[cfg(feature = "vipr")]
 use milp_cert as cert;
-use milp_core::clock;
+use milp_core::{clock, problem, proof};
 use milp_cuts::pool;
 use milp_exact::number;
 use milp_heur as heur;
-use milp_model::kernel::{conflict, metrics};
+use milp_model::kernel::{cert_policy, conflict, metrics};
 use milp_model::lp_bridge::basis;
+use milp_model::policy;
 use milp_presolve::postsolve;
 
 use super::{CachedReducedState, DeferredRootPolish, StaticLexEmission};
 #[cfg(feature = "vipr")]
 use crate::vipr_bridge;
-use crate::{branch, restart};
+use crate::{self as search, branch, restart};
 
 /// Runtime symmetry-detection scheduling state carried across tree-search slices.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,6 +94,36 @@ pub(crate) struct LevelCertResult {
     pub(crate) vipr_status: crate::ViprStatus,
     #[cfg(feature = "vipr")]
     pub(crate) vipr_proof: Option<cert::EmittedProof>,
+}
+
+/// Outcome fields finalized when returning early from Node 0.
+pub(super) struct RootStopOutcomeState {
+    pub(super) reason: clock::StopReason,
+    pub(super) best_dual_bound: Option<number::Rational>,
+    pub(super) final_inc: Option<search::IncumbentRecord>,
+    pub(super) infeasible_or_unbounded_ray: Option<proof::Ray>,
+    pub(super) root_reduced_costs: Option<branch::reduced_costs::SafeReducedCostTable>,
+}
+
+/// Carried reduced-space state and retention mode finalized on a Node 0 stop.
+pub(super) struct RootStopCarryover {
+    pub(super) initial_postsolve: Arc<postsolve::Postsolve>,
+    pub(super) table_retention: restart::TableRetention,
+    pub(super) carried_pseudocost_table: Option<Arc<branch::PseudocostTable>>,
+    pub(super) carried_orig_fixings: Vec<branch::reduced_costs::GlobalFixing>,
+}
+
+/// Certification context used when finalizing a Node 0 stop.
+pub(super) struct RootStopCert<'a> {
+    pub(super) cert_pol: cert_policy::CertificationPolicy,
+    #[cfg(feature = "vipr")]
+    pub(super) prob: &'a problem::Problem,
+    #[cfg(feature = "vipr")]
+    pub(super) mip_policy: &'a policy::MipPolicy,
+    #[cfg(feature = "vipr")]
+    pub(super) vipr_recorder: Option<&'a mut cert::ViprRecorder>,
+    #[cfg(not(feature = "vipr"))]
+    pub(super) _marker: std::marker::PhantomData<&'a ()>,
 }
 
 /// Surviving working tables selected at single-level exit.
@@ -174,4 +205,45 @@ pub(crate) fn is_column_identity(ps: &postsolve::Postsolve) -> bool {
         .iter()
         .enumerate()
         .all(|(idx, fate)| matches!(fate, postsolve::Fate::Kept(red) if red.slot() == idx))
+}
+
+pub(crate) fn remap_pending_pseudocosts(
+    pending: branch::pseudocost::PendingPseudocostUpdates,
+    mut remap: impl FnMut(problem::column::Id) -> Option<problem::column::Id>,
+) -> Option<branch::pseudocost::PendingPseudocostUpdates> {
+    let observations = pending
+        .observations
+        .into_iter()
+        .filter_map(|mut obs| {
+            obs.col = remap(obs.col)?;
+            Some(obs)
+        })
+        .collect::<Vec<_>>();
+    let conflict_bumps = pending
+        .conflict_bumps
+        .into_iter()
+        .filter_map(|(col, v)| Some((remap(col)?, v)))
+        .collect::<Vec<_>>();
+    let inference_bumps = pending
+        .inference_bumps
+        .into_iter()
+        .filter_map(|(col, v)| Some((remap(col)?, v)))
+        .collect::<Vec<_>>();
+
+    if observations.is_empty()
+        && conflict_bumps.is_empty()
+        && inference_bumps.is_empty()
+        && pending.sb_rounds.is_empty()
+        && pending.cooldown_steps == 0
+    {
+        return None;
+    }
+
+    Some(branch::pseudocost::PendingPseudocostUpdates {
+        observations,
+        conflict_bumps,
+        inference_bumps,
+        sb_rounds: pending.sb_rounds,
+        cooldown_steps: pending.cooldown_steps,
+    })
 }

@@ -914,19 +914,25 @@ fn dense_row_above_4096_cols_receives_score_updates_and_scaled_completion_cap() 
     }
     let guard = super::GuardGraph::empty(n);
     let mut state = super::WalkSatState {
-        km: &km,
-        active_slot: 0,
-        boxes: &boxes,
-        obj_coeffs: &obj,
+        prob: super::WalkProblem {
+            km: &km,
+            active_slot: 0,
+            boxes: &boxes,
+            obj_coeffs: &obj,
+            guard: &guard,
+        },
         vals,
         inc,
-        lin_weights: vec![1_u64],
-        cutoff: None,
-        scores,
-        eq_zeros: None,
-        guard: &guard,
-        hub_cover: super::HubCover::new(n),
-        visited: super::StampSet::new(n),
+        penalty: super::WalkPenalty {
+            lin_weights: vec![1_u64],
+            cutoff: None,
+            scores,
+        },
+        scratch: super::WalkScratch {
+            eq_zeros: None,
+            hub_cover: super::HubCover::new(n),
+            visited: super::StampSet::new(n),
+        },
     };
     let moved = state.apply_jump_move(0, &mut frame);
     let _ = frame.finish();
@@ -1388,19 +1394,25 @@ fn hub_cover_matches_violated_long_rows_reached_through_partners_across_ladder()
         let guard = super::build_guard_graph_and_prios(&km, &st, &scores, &mut frame);
         let lin_weights: Vec<u64> = (0..km.num_linear()).map(|r| 1 + (r as u64 % 4)).collect();
         let mut state = super::WalkSatState {
-            km: &km,
-            active_slot: 0,
-            boxes: &boxes,
-            obj_coeffs: &obj,
+            prob: super::WalkProblem {
+                km: &km,
+                active_slot: 0,
+                boxes: &boxes,
+                obj_coeffs: &obj,
+                guard: &guard,
+            },
             vals,
             inc,
-            lin_weights,
-            cutoff: None,
-            scores,
-            eq_zeros: None,
-            guard: &guard,
-            hub_cover: super::HubCover::new(ncols),
-            visited: super::StampSet::new(ncols),
+            penalty: super::WalkPenalty {
+                lin_weights,
+                cutoff: None,
+                scores,
+            },
+            scratch: super::WalkScratch {
+                eq_zeros: None,
+                hub_cover: super::HubCover::new(ncols),
+                visited: super::StampSet::new(ncols),
+            },
         };
         for round in 0..2_u64 {
             state.refresh_hub_cover(&mut frame);
@@ -1429,17 +1441,21 @@ fn hub_cover_matches_violated_long_rows_reached_through_partners_across_ladder()
                                 .iter()
                                 .any(|t| edges.iter().any(|e| e.partner == t.column.slot()))
                         })
-                        .map(|&r| state.lin_weights.get(r).copied().unwrap_or(1))
+                        .map(|&r| state.penalty.lin_weights.get(r).copied().unwrap_or(1))
                         .sum()
                 } else {
                     0
                 };
-                assert_eq!(state.hub_cover.get(p), expect, "n={n} p={p} round={round}");
+                assert_eq!(
+                    state.scratch.hub_cover.get(p),
+                    expect,
+                    "n={n} p={p} round={round}"
+                );
                 hubs += usize::from(expect > 0);
             }
             assert!(hubs > 0, "n={n}: no hub reaches a violated long row");
             // A weight change must be reflected after the next refresh.
-            if let Some(w) = state.lin_weights.iter_mut().rev().find(|w| **w > 0) {
+            if let Some(w) = state.penalty.lin_weights.iter_mut().rev().find(|w| **w > 0) {
                 *w += 7;
             }
         }
@@ -1891,23 +1907,29 @@ fn value_moves_keep_every_landed_score_exact_across_ladder() {
         }
         let guard = super::build_guard_graph_and_prios(&km, &st, &scores, &mut frame);
         let mut state = super::WalkSatState {
-            km: &km,
-            active_slot: 0,
-            boxes: &boxes,
-            obj_coeffs: &obj,
+            prob: super::WalkProblem {
+                km: &km,
+                active_slot: 0,
+                boxes: &boxes,
+                obj_coeffs: &obj,
+                guard: &guard,
+            },
             vals,
             inc,
-            lin_weights,
-            cutoff: None,
-            scores,
-            eq_zeros: None,
-            guard: &guard,
-            hub_cover: super::HubCover::new(ncols),
-            visited: super::StampSet::new(ncols),
+            penalty: super::WalkPenalty {
+                lin_weights,
+                cutoff: None,
+                scores,
+            },
+            scratch: super::WalkScratch {
+                eq_zeros: None,
+                hub_cover: super::HubCover::new(ncols),
+                visited: super::StampSet::new(ncols),
+            },
         };
         let check = |state: &super::WalkSatState<'_>, step: usize| {
             for (c, spec) in km.columns().iter().enumerate() {
-                let Some(shift) = state.scores.landings.get(c).copied().flatten() else {
+                let Some(shift) = state.penalty.scores.landings.get(c).copied().flatten() else {
                     continue;
                 };
                 let expect: i128 = km
@@ -1915,14 +1937,26 @@ fn value_moves_keep_every_landed_score_exact_across_ladder() {
                     .iter()
                     .map(|e| {
                         let act = state.inc.linear_activity(e.row_slot).unwrap_or(0);
-                        let w = state.lin_weights.get(e.row_slot).copied().unwrap_or(1);
+                        let w = state
+                            .penalty
+                            .lin_weights
+                            .get(e.row_slot)
+                            .copied()
+                            .unwrap_or(1);
                         let range = state.inc.linear_range(e.row_slot);
                         super::linear_row_saving(range, w, act, e.coeff, shift)
                     })
                     .sum();
-                let got = state.scores.scores.get(c).copied().unwrap_or(0);
+                let got = state.penalty.scores.scores.get(c).copied().unwrap_or(0);
                 assert_eq!(got, expect, "n={n} step={step} c={c}");
-                let pooled = state.scores.good_pos.get(c).copied().flatten().is_some();
+                let pooled = state
+                    .penalty
+                    .scores
+                    .good_pos
+                    .get(c)
+                    .copied()
+                    .flatten()
+                    .is_some();
                 assert_eq!(pooled, got > 0, "n={n} step={step} c={c}");
             }
         };

@@ -30,6 +30,32 @@ pub(super) struct Stage4ParallelSpend {
     pub(super) ran_roles: bool,
 }
 
+pub(super) struct Stage4Relaxation<'a> {
+    pub(super) lowered: &'a Arc<direct::LoweredModel>,
+    pub(super) warm_basis: Option<&'a basis::BasisState>,
+    pub(super) final_primals: Option<&'a Vec<f64>>,
+    pub(super) root_lb: Option<&'a number::Rational>,
+    pub(super) best_incumbent: Option<&'a search::IncumbentRecord>,
+}
+
+pub(super) struct Stage4WorkPlan<'a> {
+    pub(super) pool_entries: &'a [heur::PrimalCandidate],
+    pub(super) roles: &'a [Stage4WorkerRole],
+    pub(super) w_ref: u64,
+    pub(super) rem_stage4_comp: u64,
+    pub(super) remaining_root_cap: Option<u64>,
+}
+
+pub(super) struct Stage4ParallelContext<'a> {
+    pub(super) ctx: &'a Arc<state::LevelContext>,
+    pub(super) mip_policy: &'a policy::MipPolicy,
+    pub(super) execution: &'a exec::Execution,
+    pub(super) exact_held: &'a [number::Rational],
+    pub(super) cancel: Option<&'a clock::CancelToken>,
+    pub(super) relax: Stage4Relaxation<'a>,
+    pub(super) plan: Stage4WorkPlan<'a>,
+}
+
 pub(super) fn run_parallel_stage4_workers(
     par: Stage4ParallelContext<'_>,
     targets: RootIncumbentTargets<'_>,
@@ -44,7 +70,7 @@ pub(super) fn run_parallel_stage4_workers(
         observer,
     } = targets;
     let num_workers = usize::from(par.execution.workers().get()).max(1);
-    if par.roles.is_empty() || clock::CancelToken::any_cancelled(par.cancel) {
+    if par.plan.roles.is_empty() || clock::CancelToken::any_cancelled(par.cancel) {
         return Ok(Stage4ParallelSpend::default());
     }
     let global_rem = search::remaining_work_sub_ticks(par.mip_policy, global_clock);
@@ -53,50 +79,50 @@ pub(super) fn run_parallel_stage4_workers(
     }
 
     let has_continuous = heur::verify::has_continuous_columns(&par.ctx.problems.kernel_model);
-    let sibling_cap = if par.remaining_root_cap.is_none() && has_continuous {
+    let sibling_cap = if par.plan.remaining_root_cap.is_none() && has_continuous {
         milp_heur::adapter::sibling_completion_cap_for_policy(
             &par.ctx.problems.kernel_model,
             global_metrics,
             &par.mip_policy.lp_bridge,
-            Some(par.w_ref),
+            Some(par.plan.w_ref),
         )
     } else {
         0
     };
     let comp_headroom = parallel_stage4_per_role_comp(
-        par.roles,
+        par.plan.roles,
         sibling_cap,
-        par.rem_stage4_comp,
+        par.plan.rem_stage4_comp,
         has_continuous,
-        par.remaining_root_cap.is_none(),
+        par.plan.remaining_root_cap.is_none(),
     );
 
     let ctx_arc = Arc::clone(par.ctx);
-    let lowered_arc = Arc::clone(par.lowered);
-    let warm_basis = par.warm_basis.cloned();
-    let final_primals = par.final_primals.cloned();
+    let lowered_arc = Arc::clone(par.relax.lowered);
+    let warm_basis = par.relax.warm_basis.cloned();
+    let final_primals = par.relax.final_primals.cloned();
     let exact_held: Arc<[number::Rational]> = Arc::from(par.exact_held);
-    let inc_bound = par.best_incumbent.map(|i| i.point.objective.clone());
-    let root_lb = par.root_lb.cloned();
-    let pool_entries: Arc<[heur::PrimalCandidate]> = Arc::from(par.pool_entries);
+    let inc_bound = par.relax.best_incumbent.map(|i| i.point.objective.clone());
+    let root_lb = par.relax.root_lb.cloned();
+    let pool_entries: Arc<[heur::PrimalCandidate]> = Arc::from(par.plan.pool_entries);
     let mip_policy = *par.mip_policy;
     let metrics_snap = global_metrics.clone();
     let cancel_owned = par.cancel.cloned();
     let search_regime = root_heur_regime(
-        par.root_lb,
-        par.best_incumbent,
+        par.relax.root_lb,
+        par.relax.best_incumbent,
         global_metrics,
         heur_scheduler,
     );
     let base_scheduler = heur_scheduler.clone();
-    let roles: Arc<[Stage4WorkerRole]> = Arc::from(par.roles);
+    let roles: Arc<[Stage4WorkerRole]> = Arc::from(par.plan.roles);
     let workers = num_workers.min(roles.len()).max(1);
     let worker_stop = global_rem.map(|rem| {
         rem.div_ceil(u64::try_from(workers.max(1)).unwrap_or(1))
             .max(1)
     });
-    let w_ref = par.w_ref;
-    let no_root_stage_cap = par.remaining_root_cap.is_none();
+    let w_ref = par.plan.w_ref;
+    let no_root_stage_cap = par.plan.remaining_root_cap.is_none();
     let found_work_sub_ticks = global_clock.level_sub_ticks();
     let discovery = search::Discovery::new(
         heur::ExecutionStage::Root,

@@ -252,19 +252,29 @@ pub(crate) struct EpochPlan {
     pub(crate) assignments: Vec<WorkerEpochAssignment>,
 }
 
+/// Incumbent, dual bound, and pool count read by [`plan_epoch`].
+pub(crate) struct EpochPlanBounds<'a> {
+    pub(crate) best_incumbent: Option<&'a search::IncumbentRecord>,
+    pub(crate) best_dual_bound: Option<&'a number::Rational>,
+    pub(crate) incumbent_pool_len: usize,
+}
+
+/// Regime estimate, metrics, scheduler, and snapshot freshness read by [`plan_epoch`].
+pub(crate) struct EpochPlanTelemetry<'a> {
+    pub(crate) search_regime: regime::SearchRegime,
+    pub(crate) search_metrics: &'a metrics::Metrics,
+    pub(crate) heur_scheduler: &'a scheduler::HeurScheduler,
+    pub(crate) has_fresh_tree_frac_snapshot: bool,
+}
+
 /// Bundled deterministic coordinator state consumed by [`plan_epoch`].
 pub(crate) struct EpochPlanInput<'a> {
     pub(crate) epoch_index: u64,
     pub(crate) num_workers: usize,
     pub(crate) frontier: &'a mut store::FrontierQueue,
     pub(crate) paused_tasks: &'a mut Vec<PausedNodeRecord>,
-    pub(crate) best_incumbent: Option<&'a search::IncumbentRecord>,
-    pub(crate) best_dual_bound: Option<&'a number::Rational>,
-    pub(crate) incumbent_pool_len: usize,
-    pub(crate) search_regime: regime::SearchRegime,
-    pub(crate) search_metrics: &'a metrics::Metrics,
-    pub(crate) heur_scheduler: &'a scheduler::HeurScheduler,
-    pub(crate) has_fresh_tree_frac_snapshot: bool,
+    pub(crate) bounds: EpochPlanBounds<'a>,
+    pub(crate) telemetry: EpochPlanTelemetry<'a>,
     pub(crate) mip_policy: &'a policy::MipPolicy,
     pub(crate) rule_costs: TreeRuleCosts,
 }
@@ -293,9 +303,13 @@ fn is_tree_node_eligible(
     node: &store::StoredNode,
     tracker: &milp_cuts::control::tree_policy::TreeFamilyTracker,
 ) -> bool {
-    let inc_bound = input.best_incumbent.map(|i| &i.point.objective);
-    let node_lp_sub = input.search_metrics.phase_sub_ticks(metrics::Phase::NodeLp);
+    let inc_bound = input.bounds.best_incumbent.map(|i| &i.point.objective);
+    let node_lp_sub = input
+        .telemetry
+        .search_metrics
+        .phase_sub_ticks(metrics::Phase::NodeLp);
     let tree_cuts_sub = input
+        .telemetry
         .search_metrics
         .phase_sub_ticks(metrics::Phase::TreeCuts);
     let elig_in = milp_cuts::control::tree_policy::TreeCutEligibilityInput::new(
@@ -303,10 +317,14 @@ fn is_tree_node_eligible(
         node.tree.depth,
         0,
     )
-    .with_bounds(node.bound.lower.as_ref(), input.best_dual_bound, inc_bound)
+    .with_bounds(
+        node.bound.lower.as_ref(),
+        input.bounds.best_dual_bound,
+        inc_bound,
+    )
     .with_domination_mode(milp_cuts::control::tree_policy::IncumbentDominationMode::StrictOnly)
     .with_work(node_lp_sub, tree_cuts_sub)
-    .with_regime(Some(input.search_regime));
+    .with_regime(Some(input.telemetry.search_regime));
 
     milp_cuts::control::CutLoopController::is_node_eligible(&elig_in, tracker).is_eligible()
 }
@@ -330,7 +348,7 @@ pub(crate) fn plan_epoch_with_tracker(
 ) -> EpochPlan {
     input
         .frontier
-        .set_incumbent_present(if input.best_incumbent.is_some() {
+        .set_incumbent_present(if input.bounds.best_incumbent.is_some() {
             policy::Switch::On
         } else {
             policy::Switch::Off
@@ -348,21 +366,27 @@ pub(crate) fn plan_epoch_with_tracker(
     let cuts_enabled_in_tree = input.mip_policy.cuts.enabled.is_on()
         && input.mip_policy.cuts.node_rounds.get() > 0
         && tree_cuts_budget_allows_with_regime(
-            input.search_metrics,
+            input.telemetry.search_metrics,
             &input.mip_policy.cuts,
-            Some(&input.search_regime),
+            Some(&input.telemetry.search_regime),
         );
 
-    let node_lp_sub = input.search_metrics.phase_sub_ticks(metrics::Phase::NodeLp);
-    let root_lp_sub = input.search_metrics.phase_sub_ticks(metrics::Phase::RootLp);
+    let node_lp_sub = input
+        .telemetry
+        .search_metrics
+        .phase_sub_ticks(metrics::Phase::NodeLp);
+    let root_lp_sub = input
+        .telemetry
+        .search_metrics
+        .phase_sub_ticks(metrics::Phase::RootLp);
     let deferred_gate_sub = (root_lp_sub / 4).max(clock::DetClock::work_units_to_sub_ticks(16_384));
     let cert_pol = cert_policy::CertificationPolicy::from_policy(input.mip_policy.cert);
     let deferred_root_pass = if input.mip_policy.heur.enabled.is_on()
         && !cert_pol.emit_vipr_certificate
         && input.epoch_index > 0
-        && input.best_incumbent.is_none()
+        && input.bounds.best_incumbent.is_none()
         && node_lp_sub >= deferred_gate_sub
-        && !input.heur_scheduler.is_deferred_root_fired()
+        && !input.telemetry.heur_scheduler.is_deferred_root_fired()
     {
         let wu = clock::DetClock::work_units_to_sub_ticks;
         let lp_ref = node_lp_sub.saturating_add(root_lp_sub / 2);
@@ -561,7 +585,7 @@ fn select_due_tree_rule(
     input: &EpochPlanInput<'_>,
     class_filter: Option<heur::LnsClass>,
 ) -> Option<(heur::RuleFamily, u64)> {
-    let search_regime = input.search_regime;
+    let search_regime = input.telemetry.search_regime;
     if search_regime.is_gap_closed() {
         return None;
     }
@@ -569,11 +593,11 @@ fn select_due_tree_rule(
     let heur_pol = &input.mip_policy.heur;
     let cost_model = EpochTreeCostModel {
         costs: input.rule_costs,
-        metrics: input.search_metrics,
-        heur_scheduler: input.heur_scheduler,
+        metrics: input.telemetry.search_metrics,
+        heur_scheduler: input.telemetry.heur_scheduler,
         heur_policy: heur_pol,
     };
-    let frac_snapshot_freshness = if input.has_fresh_tree_frac_snapshot {
+    let frac_snapshot_freshness = if input.telemetry.has_fresh_tree_frac_snapshot {
         scheduler::SnapshotFreshness::Fresh
     } else {
         scheduler::SnapshotFreshness::Stale
@@ -581,16 +605,23 @@ fn select_due_tree_rule(
 
     let req = scheduler::TreeSelectionRequest {
         class_filter,
-        node_lp_sub_ticks: input.search_metrics.phase_sub_ticks(metrics::Phase::NodeLp),
-        root_lp_sub_ticks: input.search_metrics.phase_sub_ticks(metrics::Phase::RootLp),
+        node_lp_sub_ticks: input
+            .telemetry
+            .search_metrics
+            .phase_sub_ticks(metrics::Phase::NodeLp),
+        root_lp_sub_ticks: input
+            .telemetry
+            .search_metrics
+            .phase_sub_ticks(metrics::Phase::RootLp),
         frac_snapshot_freshness,
         regime: &search_regime,
         heur_policy: heur_pol,
         cost_model: &cost_model,
-        incumbent_pool_len: input.incumbent_pool_len,
+        incumbent_pool_len: input.bounds.incumbent_pool_len,
     };
 
     input
+        .telemetry
         .heur_scheduler
         .select_best_tree_rule(&req)
         .map(|picked| (picked.rule, picked.cap_sub_ticks))
@@ -724,13 +755,17 @@ mod tests {
             num_workers: 1,
             frontier: &mut frontier,
             paused_tasks: &mut paused,
-            best_incumbent: None,
-            best_dual_bound: None,
-            incumbent_pool_len: 0,
-            search_regime: test_regime(None, None, m, &sched),
-            search_metrics: m,
-            heur_scheduler: &sched,
-            has_fresh_tree_frac_snapshot: false,
+            bounds: super::EpochPlanBounds {
+                best_incumbent: None,
+                best_dual_bound: None,
+                incumbent_pool_len: 0,
+            },
+            telemetry: super::EpochPlanTelemetry {
+                search_regime: test_regime(None, None, m, &sched),
+                search_metrics: m,
+                heur_scheduler: &sched,
+                has_fresh_tree_frac_snapshot: false,
+            },
             mip_policy,
             rule_costs: costs,
         });
@@ -1000,13 +1035,17 @@ mod tests {
             num_workers: 1,
             frontier: &mut frontier,
             paused_tasks: &mut paused,
-            best_incumbent: None,
-            best_dual_bound: None,
-            incumbent_pool_len: 0,
-            search_regime: test_regime(None, None, &m, &s0),
-            search_metrics: &m,
-            heur_scheduler: &s0,
-            has_fresh_tree_frac_snapshot: false,
+            bounds: super::EpochPlanBounds {
+                best_incumbent: None,
+                best_dual_bound: None,
+                incumbent_pool_len: 0,
+            },
+            telemetry: super::EpochPlanTelemetry {
+                search_regime: test_regime(None, None, &m, &s0),
+                search_metrics: &m,
+                heur_scheduler: &s0,
+                has_fresh_tree_frac_snapshot: false,
+            },
             mip_policy: &mip_policy,
             rule_costs: super::TreeRuleCosts::default(),
         });
@@ -1039,13 +1078,17 @@ mod tests {
             num_workers: 1,
             frontier: &mut frontier,
             paused_tasks: &mut paused,
-            best_incumbent: Some(&inc),
-            best_dual_bound: Some(&lb),
-            incumbent_pool_len: 1,
-            search_regime: test_regime(Some(&inc), Some(&lb), &m, &s1),
-            search_metrics: &m,
-            heur_scheduler: &s1,
-            has_fresh_tree_frac_snapshot: false,
+            bounds: super::EpochPlanBounds {
+                best_incumbent: Some(&inc),
+                best_dual_bound: Some(&lb),
+                incumbent_pool_len: 1,
+            },
+            telemetry: super::EpochPlanTelemetry {
+                search_regime: test_regime(Some(&inc), Some(&lb), &m, &s1),
+                search_metrics: &m,
+                heur_scheduler: &s1,
+                has_fresh_tree_frac_snapshot: false,
+            },
             mip_policy: &mip_policy,
             rule_costs: super::TreeRuleCosts::default(),
         });
@@ -1083,13 +1126,17 @@ mod tests {
             num_workers: 1,
             frontier: &mut frontier,
             paused_tasks: &mut paused,
-            best_incumbent: Some(&inc),
-            best_dual_bound: Some(&lb),
-            incumbent_pool_len: 1,
-            search_regime: test_regime(Some(&inc), Some(&lb), &m, &s2),
-            search_metrics: &m,
-            heur_scheduler: &s2,
-            has_fresh_tree_frac_snapshot: false,
+            bounds: super::EpochPlanBounds {
+                best_incumbent: Some(&inc),
+                best_dual_bound: Some(&lb),
+                incumbent_pool_len: 1,
+            },
+            telemetry: super::EpochPlanTelemetry {
+                search_regime: test_regime(Some(&inc), Some(&lb), &m, &s2),
+                search_metrics: &m,
+                heur_scheduler: &s2,
+                has_fresh_tree_frac_snapshot: false,
+            },
             mip_policy: &mip_policy,
             rule_costs: super::TreeRuleCosts::default(),
         });
@@ -1126,13 +1173,17 @@ mod tests {
             num_workers: 1,
             frontier: &mut frontier,
             paused_tasks: &mut paused,
-            best_incumbent: None,
-            best_dual_bound: None,
-            incumbent_pool_len: 0,
-            search_regime: test_regime(None, None, &m, &s1),
-            search_metrics: &m,
-            heur_scheduler: &s1,
-            has_fresh_tree_frac_snapshot: true,
+            bounds: super::EpochPlanBounds {
+                best_incumbent: None,
+                best_dual_bound: None,
+                incumbent_pool_len: 0,
+            },
+            telemetry: super::EpochPlanTelemetry {
+                search_regime: test_regime(None, None, &m, &s1),
+                search_metrics: &m,
+                heur_scheduler: &s1,
+                has_fresh_tree_frac_snapshot: true,
+            },
             mip_policy: &mip_policy,
             rule_costs: super::TreeRuleCosts::default(),
         });
@@ -1153,13 +1204,17 @@ mod tests {
             num_workers: 1,
             frontier: &mut frontier,
             paused_tasks: &mut paused,
-            best_incumbent: None,
-            best_dual_bound: None,
-            incumbent_pool_len: 0,
-            search_regime: test_regime(None, None, &m, &s2),
-            search_metrics: &m,
-            heur_scheduler: &s2,
-            has_fresh_tree_frac_snapshot: false,
+            bounds: super::EpochPlanBounds {
+                best_incumbent: None,
+                best_dual_bound: None,
+                incumbent_pool_len: 0,
+            },
+            telemetry: super::EpochPlanTelemetry {
+                search_regime: test_regime(None, None, &m, &s2),
+                search_metrics: &m,
+                heur_scheduler: &s2,
+                has_fresh_tree_frac_snapshot: false,
+            },
             mip_policy: &mip_policy,
             rule_costs: super::TreeRuleCosts::default(),
         });
@@ -1219,13 +1274,17 @@ mod tests {
             num_workers: 1,
             frontier: &mut frontier,
             paused_tasks: &mut paused,
-            best_incumbent: Some(&inc),
-            best_dual_bound: Some(&lb),
-            incumbent_pool_len: 1,
-            search_regime: test_regime(Some(&inc), Some(&lb), &m, &s1),
-            search_metrics: &m,
-            heur_scheduler: &s1,
-            has_fresh_tree_frac_snapshot: true,
+            bounds: super::EpochPlanBounds {
+                best_incumbent: Some(&inc),
+                best_dual_bound: Some(&lb),
+                incumbent_pool_len: 1,
+            },
+            telemetry: super::EpochPlanTelemetry {
+                search_regime: test_regime(Some(&inc), Some(&lb), &m, &s1),
+                search_metrics: &m,
+                heur_scheduler: &s1,
+                has_fresh_tree_frac_snapshot: true,
+            },
             mip_policy: &mip_policy,
             rule_costs: super::TreeRuleCosts::default(),
         });
@@ -1276,13 +1335,17 @@ mod tests {
             num_workers: 1,
             frontier: &mut frontier,
             paused_tasks: &mut paused,
-            best_incumbent: None,
-            best_dual_bound: None,
-            incumbent_pool_len: 0,
-            search_regime: test_regime(None, None, &m, &s0),
-            search_metrics: &m,
-            heur_scheduler: &s0,
-            has_fresh_tree_frac_snapshot: false,
+            bounds: super::EpochPlanBounds {
+                best_incumbent: None,
+                best_dual_bound: None,
+                incumbent_pool_len: 0,
+            },
+            telemetry: super::EpochPlanTelemetry {
+                search_regime: test_regime(None, None, &m, &s0),
+                search_metrics: &m,
+                heur_scheduler: &s0,
+                has_fresh_tree_frac_snapshot: false,
+            },
             mip_policy: &mip_policy,
             rule_costs: super::TreeRuleCosts::default(),
         });
@@ -1300,13 +1363,17 @@ mod tests {
             num_workers: 1,
             frontier: &mut frontier,
             paused_tasks: &mut paused,
-            best_incumbent: None,
-            best_dual_bound: None,
-            incumbent_pool_len: 0,
-            search_regime: test_regime(None, None, &m, &s1),
-            search_metrics: &m,
-            heur_scheduler: &s1,
-            has_fresh_tree_frac_snapshot: false,
+            bounds: super::EpochPlanBounds {
+                best_incumbent: None,
+                best_dual_bound: None,
+                incumbent_pool_len: 0,
+            },
+            telemetry: super::EpochPlanTelemetry {
+                search_regime: test_regime(None, None, &m, &s1),
+                search_metrics: &m,
+                heur_scheduler: &s1,
+                has_fresh_tree_frac_snapshot: false,
+            },
             mip_policy: &mip_policy,
             rule_costs: super::TreeRuleCosts::default(),
         });
@@ -1323,13 +1390,17 @@ mod tests {
             num_workers: 1,
             frontier: &mut frontier,
             paused_tasks: &mut paused,
-            best_incumbent: None,
-            best_dual_bound: None,
-            incumbent_pool_len: 0,
-            search_regime: test_regime(None, None, &m, &s2),
-            search_metrics: &m,
-            heur_scheduler: &s2,
-            has_fresh_tree_frac_snapshot: false,
+            bounds: super::EpochPlanBounds {
+                best_incumbent: None,
+                best_dual_bound: None,
+                incumbent_pool_len: 0,
+            },
+            telemetry: super::EpochPlanTelemetry {
+                search_regime: test_regime(None, None, &m, &s2),
+                search_metrics: &m,
+                heur_scheduler: &s2,
+                has_fresh_tree_frac_snapshot: false,
+            },
             mip_policy: &mip_policy,
             rule_costs: super::TreeRuleCosts::default(),
         });
@@ -1366,13 +1437,17 @@ mod tests {
             num_workers: 1,
             frontier: &mut frontier,
             paused_tasks: &mut paused,
-            best_incumbent: Some(&inc),
-            best_dual_bound: Some(&lb),
-            incumbent_pool_len: 1,
-            search_regime: test_regime(Some(&inc), Some(&lb), &m, &sched),
-            search_metrics: &m,
-            heur_scheduler: &sched,
-            has_fresh_tree_frac_snapshot: true,
+            bounds: super::EpochPlanBounds {
+                best_incumbent: Some(&inc),
+                best_dual_bound: Some(&lb),
+                incumbent_pool_len: 1,
+            },
+            telemetry: super::EpochPlanTelemetry {
+                search_regime: test_regime(Some(&inc), Some(&lb), &m, &sched),
+                search_metrics: &m,
+                heur_scheduler: &sched,
+                has_fresh_tree_frac_snapshot: true,
+            },
             mip_policy: &mip_policy,
             rule_costs: super::TreeRuleCosts::default(),
         });
@@ -1424,13 +1499,17 @@ mod tests {
             num_workers: 2,
             frontier: &mut frontier,
             paused_tasks: &mut paused,
-            best_incumbent: None,
-            best_dual_bound: None,
-            incumbent_pool_len: 0,
-            search_regime: test_regime(None, None, &m, &s_stale),
-            search_metrics: &m,
-            heur_scheduler: &s_stale,
-            has_fresh_tree_frac_snapshot: false,
+            bounds: super::EpochPlanBounds {
+                best_incumbent: None,
+                best_dual_bound: None,
+                incumbent_pool_len: 0,
+            },
+            telemetry: super::EpochPlanTelemetry {
+                search_regime: test_regime(None, None, &m, &s_stale),
+                search_metrics: &m,
+                heur_scheduler: &s_stale,
+                has_fresh_tree_frac_snapshot: false,
+            },
             mip_policy: &mip_policy,
             rule_costs: super::TreeRuleCosts::default(),
         });
@@ -1460,13 +1539,17 @@ mod tests {
             num_workers: 2,
             frontier: &mut frontier,
             paused_tasks: &mut paused,
-            best_incumbent: None,
-            best_dual_bound: None,
-            incumbent_pool_len: 0,
-            search_regime: test_regime(None, None, &m, &s_allowed),
-            search_metrics: &m,
-            heur_scheduler: &s_allowed,
-            has_fresh_tree_frac_snapshot: true,
+            bounds: super::EpochPlanBounds {
+                best_incumbent: None,
+                best_dual_bound: None,
+                incumbent_pool_len: 0,
+            },
+            telemetry: super::EpochPlanTelemetry {
+                search_regime: test_regime(None, None, &m, &s_allowed),
+                search_metrics: &m,
+                heur_scheduler: &s_allowed,
+                has_fresh_tree_frac_snapshot: true,
+            },
             mip_policy: &mip_policy,
             rule_costs: super::TreeRuleCosts::default(),
         });
@@ -1492,13 +1575,17 @@ mod tests {
             num_workers: 2,
             frontier: &mut frontier,
             paused_tasks: &mut paused,
-            best_incumbent: None,
-            best_dual_bound: None,
-            incumbent_pool_len: 0,
-            search_regime: test_regime(None, None, &m, &s_cooled),
-            search_metrics: &m,
-            heur_scheduler: &s_cooled,
-            has_fresh_tree_frac_snapshot: true,
+            bounds: super::EpochPlanBounds {
+                best_incumbent: None,
+                best_dual_bound: None,
+                incumbent_pool_len: 0,
+            },
+            telemetry: super::EpochPlanTelemetry {
+                search_regime: test_regime(None, None, &m, &s_cooled),
+                search_metrics: &m,
+                heur_scheduler: &s_cooled,
+                has_fresh_tree_frac_snapshot: true,
+            },
             mip_policy: &mip_policy,
             rule_costs: super::TreeRuleCosts::default(),
         });
@@ -1536,13 +1623,17 @@ mod tests {
             num_workers: 4,
             frontier: &mut frontier,
             paused_tasks: &mut paused,
-            best_incumbent: None,
-            best_dual_bound: None,
-            incumbent_pool_len: 0,
-            search_regime: test_regime(None, None, &m, &sched),
-            search_metrics: &m,
-            heur_scheduler: &sched,
-            has_fresh_tree_frac_snapshot: true,
+            bounds: super::EpochPlanBounds {
+                best_incumbent: None,
+                best_dual_bound: None,
+                incumbent_pool_len: 0,
+            },
+            telemetry: super::EpochPlanTelemetry {
+                search_regime: test_regime(None, None, &m, &sched),
+                search_metrics: &m,
+                heur_scheduler: &sched,
+                has_fresh_tree_frac_snapshot: true,
+            },
             mip_policy: &mip_policy,
             rule_costs: super::TreeRuleCosts::default(),
         });
@@ -1571,13 +1662,17 @@ mod tests {
             num_workers: 4,
             frontier: &mut single_frontier,
             paused_tasks: &mut paused,
-            best_incumbent: None,
-            best_dual_bound: None,
-            incumbent_pool_len: 0,
-            search_regime: test_regime(None, None, &m, &sched),
-            search_metrics: &m,
-            heur_scheduler: &sched,
-            has_fresh_tree_frac_snapshot: true,
+            bounds: super::EpochPlanBounds {
+                best_incumbent: None,
+                best_dual_bound: None,
+                incumbent_pool_len: 0,
+            },
+            telemetry: super::EpochPlanTelemetry {
+                search_regime: test_regime(None, None, &m, &sched),
+                search_metrics: &m,
+                heur_scheduler: &sched,
+                has_fresh_tree_frac_snapshot: true,
+            },
             mip_policy: &mip_policy,
             rule_costs: super::TreeRuleCosts::default(),
         });
@@ -1621,13 +1716,17 @@ mod tests {
             num_workers: 4,
             frontier: &mut frontier,
             paused_tasks: &mut paused,
-            best_incumbent: None,
-            best_dual_bound: None,
-            incumbent_pool_len: 0,
-            search_regime: test_regime(None, None, &m, &sched),
-            search_metrics: &m,
-            heur_scheduler: &sched,
-            has_fresh_tree_frac_snapshot: true,
+            bounds: super::EpochPlanBounds {
+                best_incumbent: None,
+                best_dual_bound: None,
+                incumbent_pool_len: 0,
+            },
+            telemetry: super::EpochPlanTelemetry {
+                search_regime: test_regime(None, None, &m, &sched),
+                search_metrics: &m,
+                heur_scheduler: &sched,
+                has_fresh_tree_frac_snapshot: true,
+            },
             mip_policy: &mip_policy,
             rule_costs: super::TreeRuleCosts::default(),
         });
@@ -1706,13 +1805,17 @@ mod tests {
                     num_workers: 1,
                     frontier: &mut frontier,
                     paused_tasks: &mut paused,
-                    best_incumbent: Some(&inc),
-                    best_dual_bound: Some(&lb),
-                    incumbent_pool_len: 1,
-                    search_regime: test_regime(Some(&inc), Some(&lb), &m, &sched),
-                    search_metrics: &m,
-                    heur_scheduler: &sched,
-                    has_fresh_tree_frac_snapshot: true,
+                    bounds: super::EpochPlanBounds {
+                        best_incumbent: Some(&inc),
+                        best_dual_bound: Some(&lb),
+                        incumbent_pool_len: 1,
+                    },
+                    telemetry: super::EpochPlanTelemetry {
+                        search_regime: test_regime(Some(&inc), Some(&lb), &m, &sched),
+                        search_metrics: &m,
+                        heur_scheduler: &sched,
+                        has_fresh_tree_frac_snapshot: true,
+                    },
                     mip_policy: &mip_policy,
                     rule_costs: super::TreeRuleCosts::default(),
                 };
@@ -1797,13 +1900,17 @@ mod tests {
             num_workers: 2,
             frontier: &mut frontier,
             paused_tasks: &mut paused,
-            best_incumbent: Some(&inc),
-            best_dual_bound: Some(&lb),
-            incumbent_pool_len: 1,
-            search_regime: test_regime(Some(&inc), Some(&lb), &m, &s0),
-            search_metrics: &m,
-            heur_scheduler: &s0,
-            has_fresh_tree_frac_snapshot: true,
+            bounds: super::EpochPlanBounds {
+                best_incumbent: Some(&inc),
+                best_dual_bound: Some(&lb),
+                incumbent_pool_len: 1,
+            },
+            telemetry: super::EpochPlanTelemetry {
+                search_regime: test_regime(Some(&inc), Some(&lb), &m, &s0),
+                search_metrics: &m,
+                heur_scheduler: &s0,
+                has_fresh_tree_frac_snapshot: true,
+            },
             mip_policy: &mip_policy,
             rule_costs: super::TreeRuleCosts::default(),
         });
@@ -1838,13 +1945,17 @@ mod tests {
             num_workers: 2,
             frontier: &mut frontier,
             paused_tasks: &mut paused,
-            best_incumbent: Some(&inc),
-            best_dual_bound: Some(&lb),
-            incumbent_pool_len: 1,
-            search_regime: test_regime(Some(&inc), Some(&lb), &m, &s1),
-            search_metrics: &m,
-            heur_scheduler: &s1,
-            has_fresh_tree_frac_snapshot: true,
+            bounds: super::EpochPlanBounds {
+                best_incumbent: Some(&inc),
+                best_dual_bound: Some(&lb),
+                incumbent_pool_len: 1,
+            },
+            telemetry: super::EpochPlanTelemetry {
+                search_regime: test_regime(Some(&inc), Some(&lb), &m, &s1),
+                search_metrics: &m,
+                heur_scheduler: &s1,
+                has_fresh_tree_frac_snapshot: true,
+            },
             mip_policy: &mip_policy,
             rule_costs: super::TreeRuleCosts::default(),
         });
@@ -1876,13 +1987,17 @@ mod tests {
             num_workers: 2,
             frontier: &mut frontier,
             paused_tasks: &mut paused,
-            best_incumbent: Some(&inc),
-            best_dual_bound: Some(&lb),
-            incumbent_pool_len: 1,
-            search_regime: test_regime(Some(&inc), Some(&lb), &m, &s2),
-            search_metrics: &m,
-            heur_scheduler: &s2,
-            has_fresh_tree_frac_snapshot: true,
+            bounds: super::EpochPlanBounds {
+                best_incumbent: Some(&inc),
+                best_dual_bound: Some(&lb),
+                incumbent_pool_len: 1,
+            },
+            telemetry: super::EpochPlanTelemetry {
+                search_regime: test_regime(Some(&inc), Some(&lb), &m, &s2),
+                search_metrics: &m,
+                heur_scheduler: &s2,
+                has_fresh_tree_frac_snapshot: true,
+            },
             mip_policy: &mip_policy,
             rule_costs: super::TreeRuleCosts::default(),
         });
@@ -1940,13 +2055,17 @@ mod tests {
             num_workers: 1,
             frontier: &mut f1,
             paused_tasks: &mut p1,
-            best_incumbent: None,
-            best_dual_bound: None,
-            incumbent_pool_len: 0,
-            search_regime: test_regime(None, None, &m, &s1),
-            search_metrics: &m,
-            heur_scheduler: &s1,
-            has_fresh_tree_frac_snapshot: false,
+            bounds: super::EpochPlanBounds {
+                best_incumbent: None,
+                best_dual_bound: None,
+                incumbent_pool_len: 0,
+            },
+            telemetry: super::EpochPlanTelemetry {
+                search_regime: test_regime(None, None, &m, &s1),
+                search_metrics: &m,
+                heur_scheduler: &s1,
+                has_fresh_tree_frac_snapshot: false,
+            },
             mip_policy: &mip_policy,
             rule_costs: super::TreeRuleCosts::default(),
         });
@@ -1965,13 +2084,17 @@ mod tests {
             num_workers: 1,
             frontier: &mut f2,
             paused_tasks: &mut p2,
-            best_incumbent: None,
-            best_dual_bound: None,
-            incumbent_pool_len: 0,
-            search_regime: test_regime(None, None, &m, &s2),
-            search_metrics: &m,
-            heur_scheduler: &s2,
-            has_fresh_tree_frac_snapshot: false,
+            bounds: super::EpochPlanBounds {
+                best_incumbent: None,
+                best_dual_bound: None,
+                incumbent_pool_len: 0,
+            },
+            telemetry: super::EpochPlanTelemetry {
+                search_regime: test_regime(None, None, &m, &s2),
+                search_metrics: &m,
+                heur_scheduler: &s2,
+                has_fresh_tree_frac_snapshot: false,
+            },
             mip_policy: &high_limit_policy,
             rule_costs: super::TreeRuleCosts::default(),
         });
@@ -2018,13 +2141,17 @@ mod tests {
                 num_workers: 1,
                 frontier: &mut frontier,
                 paused_tasks: &mut paused,
-                best_incumbent: Some(&inc),
-                best_dual_bound: Some(&lb),
-                incumbent_pool_len: 1,
-                search_regime: reg,
-                search_metrics: &m,
-                heur_scheduler: &sched,
-                has_fresh_tree_frac_snapshot: false,
+                bounds: super::EpochPlanBounds {
+                    best_incumbent: Some(&inc),
+                    best_dual_bound: Some(&lb),
+                    incumbent_pool_len: 1,
+                },
+                telemetry: super::EpochPlanTelemetry {
+                    search_regime: reg,
+                    search_metrics: &m,
+                    heur_scheduler: &sched,
+                    has_fresh_tree_frac_snapshot: false,
+                },
                 mip_policy: &mip_policy,
                 rule_costs: super::TreeRuleCosts::default(),
             });
@@ -2095,13 +2222,17 @@ mod tests {
                 num_workers: 2,
                 frontier: &mut frontier,
                 paused_tasks: &mut paused,
-                best_incumbent: Some(&inc),
-                best_dual_bound: Some(&lb),
-                incumbent_pool_len: pool_len,
-                search_regime: reg,
-                search_metrics: &m,
-                heur_scheduler: &sched,
-                has_fresh_tree_frac_snapshot: true,
+                bounds: super::EpochPlanBounds {
+                    best_incumbent: Some(&inc),
+                    best_dual_bound: Some(&lb),
+                    incumbent_pool_len: pool_len,
+                },
+                telemetry: super::EpochPlanTelemetry {
+                    search_regime: reg,
+                    search_metrics: &m,
+                    heur_scheduler: &sched,
+                    has_fresh_tree_frac_snapshot: true,
+                },
                 mip_policy: &mip_policy,
                 rule_costs: super::TreeRuleCosts::default(),
             });
