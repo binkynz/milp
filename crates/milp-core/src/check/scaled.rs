@@ -26,7 +26,7 @@ fn decimal_scaled_pow10(dec: &decimal::Decimal, extra_exp: i32) -> Option<BigInt
     let exp_u32 = u32::try_from(total_exp).ok()?;
     let mant = dec.mantissa();
     if exp_u32 == 0 {
-        return Some(mant.clone());
+        return Some(mant);
     }
     if exp_u32 <= 18
         && let Some(pow) = 10_i64.checked_pow(exp_u32)

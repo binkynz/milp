@@ -336,7 +336,7 @@ impl Weights {
         let is_full = slots.start == 0 && slots.end == self.count();
         let mut spent = 0_u64;
         let mut done = 0_u32;
-        for slot in slots.clone() {
+        for slot in slots {
             if let Some(budget) = work_budget
                 && spent >= budget
             {

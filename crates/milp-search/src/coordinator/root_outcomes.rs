@@ -584,7 +584,7 @@ pub(super) fn handle_root_init_ready(
             ResumableReadyState {
                 ready: *ready,
                 prior_metrics,
-                prior_heur: heur_scheduler.clone(),
+                prior_heur: heur_scheduler,
             },
         )))
     } else {

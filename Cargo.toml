@@ -59,6 +59,9 @@ unused_imports = "warn"
 
 [workspace.lints.clippy]
 cloned_instead_of_copied = "warn"
+large_stack_frames = "warn"
+large_stack_arrays = "warn"
+large_enum_variant = "warn"
 unwrap_used = "deny"
 expect_used = "deny"
 panic = "deny"

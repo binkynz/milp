@@ -339,7 +339,7 @@ proptest! {
         let scale = number::Rational::from_big(BigRational::from_integer(BigInt::from(1) << shift));
         let s1 = &r1 * &scale;
         let sb1 = &b1 * BigRational::from_integer(BigInt::from(1) << shift);
-        prop_assert_eq!(s1.to_big_rational(), sb1.clone());
+        prop_assert_eq!(&s1.to_big_rational(), &sb1);
         prop_assert_eq!(s1.cmp(&r2), sb1.cmp(&b2));
         prop_assert_eq!(r2.cmp(&s1), b2.cmp(&sb1));
         prop_assert_eq!(

@@ -1103,7 +1103,7 @@ fn live_node_dive_linesearch_uses_root_point_when_incumbent_missing() {
         trail::BranchTrail::from_model(&ctx.problems.kernel_model, ctx.objective.base_validity);
     let pc_table = branch::PseudocostTable::new(0);
     let obj_coeffs = [1.0, 1.0];
-    let open = vec![0, 1];
+    let mut open = vec![0, 1];
     let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, mip.execution.family_weights());
     let primal = [1.5_f64, 1.5_f64];
 
@@ -1142,7 +1142,7 @@ fn live_node_dive_linesearch_uses_root_point_when_incumbent_missing() {
             pc_table: &pc_table,
             obj_coeffs: &obj_coeffs,
         },
-        &mut open.clone(),
+        &mut open,
         &mut clk,
     );
     let first_b = choices_b.first().copied().expect("choices_b non-empty");

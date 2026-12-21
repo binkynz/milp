@@ -237,7 +237,7 @@ fn knapsack_cuts_and_branch_determinism_inline_vs_parallel() {
 
     let (out_inline, _) = solve_prob(&prob, &pol, exec::Execution::Inline, &[], None);
     assert_eq!(out_inline.status, search::SolveStatus::Optimal);
-    let inc_inline = out_inline.incumbent.clone().unwrap();
+    let inc_inline = out_inline.incumbent.unwrap();
     assert!(
         check::check_problem(&prob, &inc_inline.point.values, check::CheckMode::Integral).is_ok()
     );

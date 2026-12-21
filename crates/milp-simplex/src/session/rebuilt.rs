@@ -100,7 +100,7 @@ impl Rebuilt {
                 problem,
                 old.state.clone(),
                 old.basis.clone(),
-                (old.dual().clone(), old.engines.clone_primal()),
+                (old.engines.clone_dual(), old.engines.clone_primal()),
                 (old.spec.settings, old.last_engine),
             );
             engine.history.continuation = old.history.continuation;

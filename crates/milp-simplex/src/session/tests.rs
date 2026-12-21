@@ -7180,7 +7180,10 @@ pub(super) mod rebuilt {
         };
         let mut recalled = solved(Arc::clone(&model), policy::SimplexPolicy::default());
         recalled.engines.dual_mut().pricing_mut().recall();
-        for engine in [stopped(Arc::clone(&model), devex), recalled] {
+        for engine in [
+            Box::new(stopped(Arc::clone(&model), devex)),
+            Box::new(recalled),
+        ] {
             assert_ne!(
                 (
                     engine.dual().pricing().weights().provenance(),

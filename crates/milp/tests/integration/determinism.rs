@@ -161,10 +161,7 @@ fn single_thread_and_multi_thread_thread_pool_produce_bit_exact_repeats() {
     let pool = exec::ThreadPool::with_config(cfg).unwrap();
     let pool_opts = options::Options::new()
         .with_emphasis(options::Emphasis::Thorough)
-        .with_execution(exec::Execution::Pool {
-            pool: pool.clone(),
-            workers: w4,
-        })
+        .with_execution(exec::Execution::Pool { pool, workers: w4 })
         .with_seed(555);
     let pool_ref = built.solve(&pool_opts).unwrap();
     check::check_outcome(&built, &pool_ref).unwrap();

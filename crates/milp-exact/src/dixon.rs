@@ -1143,7 +1143,7 @@ mod tests {
     #[test]
     fn lehmer_wang_reconstruct_matches_euclidean_on_wide_moduli() {
         let p_big = BigInt::from(modular::PRIME);
-        let mut p_powers = vec![p_big.clone()];
+        let mut p_powers = vec![p_big];
         let modulus = digits::modulus_pow(36, &mut p_powers);
         let bound = (&modulus >> 1_u32).sqrt();
 
@@ -1336,7 +1336,7 @@ mod tests {
                 .expect("asymmetric Wang should recover small extra denominator");
         assert_eq!(
             BigRational::new(r_num, r_den),
-            BigRational::new(second_num.clone(), extra.clone())
+            BigRational::new(second_num.clone(), extra)
         );
 
         let mut p_digits = vec![vec![0_u64; true_nums.len()]; k];

@@ -494,8 +494,8 @@ mod tests {
             let exact = make(numerator, exponent, denominator);
             let x = rational(&exact);
             proptest::prop_assert_eq!(
-                x.clone(),
-                BigRational::new(numerator.into(), (num_bigint::BigInt::from(denominator)) << exponent)
+                &x,
+                &BigRational::new(numerator.into(), (num_bigint::BigInt::from(denominator)) << exponent)
             );
             proptest::prop_assert_eq!(exact.sign(), numerator.cmp(&0));
             proptest::prop_assert_eq!(exact.floor(), x.floor().to_integer().to_i128());

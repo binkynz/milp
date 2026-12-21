@@ -818,7 +818,7 @@ mod tests {
         fn products_gcds_and_wrapping_agree_with_big_integers(a in wide(), b in wide()) {
             let exact = big(a) * big(b);
             match a.checked_mul(b) {
-                Some(product) => prop_assert_eq!(big(product), exact.clone()),
+                Some(product) => prop_assert_eq!(&big(product), &exact),
                 None => prop_assert!(exact.bits() >= 383),
             }
             let modulus = BigInt::from(1) << 384;

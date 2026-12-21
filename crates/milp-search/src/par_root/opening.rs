@@ -398,7 +398,7 @@ pub(super) fn run_opening_lp(
                     reason,
                     best_dual_bound: best_safe_bound,
                     incumbent: best_incumbent,
-                    candidate_ray: candidate_ray.clone(),
+                    candidate_ray,
                 }));
             }
             if can_short_circuit_to_cuts(prob, best_safe_bound.as_ref(), best_incumbent.as_ref()) {
@@ -443,7 +443,7 @@ pub(super) fn run_opening_lp(
                     reason,
                     best_dual_bound: best_safe_bound,
                     incumbent: best_incumbent,
-                    candidate_ray: candidate_ray.clone(),
+                    candidate_ray,
                 }));
             }
             if can_short_circuit_to_cuts(prob, best_safe_bound.as_ref(), best_incumbent.as_ref()) {
@@ -660,7 +660,7 @@ pub(super) fn run_opening_lp(
                     reason,
                     best_dual_bound: best_safe_bound,
                     incumbent: best_incumbent,
-                    candidate_ray: candidate_ray.clone(),
+                    candidate_ray,
                 }));
             }
         }

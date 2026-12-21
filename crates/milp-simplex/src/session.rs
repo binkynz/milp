@@ -381,7 +381,7 @@ impl Session {
             state.reposition_for_primal_cold(model);
         }
         let mut basis = shared_basis::Basis::new(scaling, settings);
-        let mut dual = dual::Dual::new(scaling, settings);
+        let mut dual = Box::new(dual::Dual::new(scaling, settings));
         if state.partition().has_structurals(model.columns()) {
             dual.mark_unweighed();
             basis.mark_crashed();
@@ -404,7 +404,7 @@ impl Session {
             state.reposition_for_primal_cold(model);
         }
         let basis = shared_basis::Basis::new(scaling, settings);
-        let dual = dual::Dual::new(scaling, settings);
+        let dual = Box::new(dual::Dual::new(scaling, settings));
 
         Session::assembled(
             problem,
@@ -421,12 +421,12 @@ impl Session {
         problem: Problem,
         state: state::State,
         basis: shared_basis::Basis,
-        (dual, primal): (dual::Dual, Option<Box<primal::Primal>>),
+        (dual, primal): (Box<dual::Dual>, Option<Box<primal::Primal>>),
         (settings, last_engine): (policy::SimplexPolicy, ActiveEngine),
     ) -> Session {
         let model = problem.model();
         let identity = slot::Identity::fresh();
-        let engines = engine::EngineBank::from_parts(Box::new(dual), primal);
+        let engines = engine::EngineBank::from_parts(dual, primal);
 
         Session {
             proofs: Proofs {

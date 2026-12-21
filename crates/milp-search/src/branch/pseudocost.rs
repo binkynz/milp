@@ -334,7 +334,7 @@ mod tests {
         };
         let cand_mid_with_infer = branch::BranchCandidate {
             inference_gain_ppm: 500_000,
-            ..cand_mid.clone()
+            ..cand_mid
         };
 
         let (mid_score, mid_origin) =
@@ -382,11 +382,11 @@ mod tests {
         steering.observe_per_unit(c_small_b, branch::BranchDirection::Up, 2e-5);
         let cand_a = branch::BranchCandidate {
             col: c_small_a,
-            ..cand_mid.clone()
+            ..cand_mid
         };
         let cand_b = branch::BranchCandidate {
             col: c_small_b,
-            ..cand_mid.clone()
+            ..cand_mid
         };
         let (sc_a, _) = score_candidate(&cand_a, None, (None, None), Some(&steering), &scoring);
         let (sc_b, _) = score_candidate(&cand_b, None, (None, None), Some(&steering), &scoring);
@@ -453,11 +453,11 @@ mod tests {
         // (`base >= 1e3`) and for zero-gain bases (`base = 1e-12`).
         let cand_low_conf = branch::BranchCandidate {
             conflict_score_ppm: 100_000,
-            ..cand_mid.clone()
+            ..cand_mid
         };
         let cand_high_conf = branch::BranchCandidate {
             conflict_score_ppm: 900_000,
-            ..cand_mid.clone()
+            ..cand_mid
         };
         let large_lo = pseudocost::score_from_gains(&cand_low_conf, 1e3, 1e3, None, &scoring);
         let large_hi = pseudocost::score_from_gains(&cand_high_conf, 1e3, 1e3, None, &scoring);
@@ -630,7 +630,7 @@ mod tests {
         let cand_near = branch::BranchCandidate {
             col: column::Id::new(5),
             lp_value: 0.02,
-            ..cand_mid.clone()
+            ..cand_mid
         };
         let (s_mid, _) = score_candidate(
             &cand_mid,

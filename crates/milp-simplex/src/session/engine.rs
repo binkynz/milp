@@ -344,6 +344,10 @@ impl EngineBank {
         }
     }
 
+    pub(in crate::session) fn clone_dual(&self) -> Box<dual::Dual> {
+        self.dual.clone()
+    }
+
     pub(in crate::session) fn clone_primal(&self) -> Option<Box<primal::Primal>> {
         self.primal.clone()
     }
