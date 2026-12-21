@@ -17,7 +17,7 @@ mod relations;
 use std::collections::BTreeMap;
 
 use milp_core::problem::column;
-use milp_model::kernel::{cut, cut_proof as pf, structure};
+use milp_model::kernel::{cut, structure};
 
 use self::clique_vub::{
     CliqueAnchorTarget, emit_lower_anchored_clique_vub, emit_upper_anchored_clique_vub,
@@ -178,10 +178,7 @@ fn try_direct_vub(
     let ((bin_col, bin_coeff), bin_cnst) = separate::literal_restore(rel.lit, -cap)?;
     let upper = rel.lo_off.checked_sub(bin_cnst)?;
     let deriv = exact::Derivation::raw_exact(vec![(col, 1), (bin_col, bin_coeff)], upper)?;
-    let proof = pf::CutProof::combined(
-        validity,
-        pf::CombinedProof::new(rel.rows.clone(), rel.cols.clone(), 1, pf::RoundMode::Exact),
-    );
+    let proof = rel.to_cut_proof(validity);
     let cut =
         separate::finalize_cut_with_fallback(&deriv, cut::SeparatorSlot::Implied, env, &[], proof)?;
     let ok_dyn = cut.dynamism().is_some_and(|d| d <= MAX_DYNAMISM);
@@ -208,10 +205,7 @@ fn try_direct_vlb(
     let ((bin_col, bin_coeff), bin_cnst) = separate::literal_restore(rel.lit, jump)?;
     let upper = rel.lo_off.checked_neg()?.checked_sub(bin_cnst)?;
     let deriv = exact::Derivation::raw_exact(vec![(col, -1), (bin_col, bin_coeff)], upper)?;
-    let proof = pf::CutProof::combined(
-        validity,
-        pf::CombinedProof::new(rel.rows.clone(), rel.cols.clone(), 1, pf::RoundMode::Exact),
-    );
+    let proof = rel.to_cut_proof(validity);
     let cut =
         separate::finalize_cut_with_fallback(&deriv, cut::SeparatorSlot::Implied, env, &[], proof)?;
     let ok_dyn = cut.dynamism().is_some_and(|d| d <= MAX_DYNAMISM);

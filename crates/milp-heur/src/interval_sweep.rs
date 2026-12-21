@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use milp_core::{clock, problem, space};
+use milp_core::{clock, problem, space, util};
 use milp_model::kernel::{model, propagation, structure, trail};
 use milp_model::policy;
 
@@ -101,48 +101,14 @@ fn divide_interval(a: i128, min_rhs: i128, max_rhs: i128) -> (i128, i128) {
 
 #[inline]
 fn floor_div_i128(num: i128, den: i128) -> i128 {
-    if den == 1 {
-        return num;
-    }
-    if den == -1 && num != i128::MIN {
-        return -num;
-    }
-    if let (Ok(n), Ok(d)) = (i64::try_from(num), i64::try_from(den)) {
-        let q = n / d;
-        let r = n % d;
-        if r < 0 {
-            return i128::from(if d > 0 { q - 1 } else { q + 1 });
-        }
-        return i128::from(q);
-    }
-    num.div_euclid(den)
+    // Callers enforce `den != 0`; the sole `None` is `i128::MIN / -1 = +2^127 > i64::MAX`.
+    util::floor_div_i128(num, den).unwrap_or(i128::MAX)
 }
 
 #[inline]
 fn ceil_div_i128(num: i128, den: i128) -> i128 {
-    if den == 1 {
-        return num;
-    }
-    if den == -1 && num != i128::MIN {
-        return -num;
-    }
-    if let (Ok(n), Ok(d)) = (i64::try_from(num), i64::try_from(den)) {
-        let q = n / d;
-        let r = n % d;
-        if r > 0 {
-            return i128::from(if d > 0 { q + 1 } else { q - 1 });
-        }
-        return i128::from(q);
-    }
-    let q = num.div_euclid(den);
-    let r = num.rem_euclid(den);
-    if r == 0 {
-        q
-    } else if den > 0 {
-        q + 1
-    } else {
-        q - 1
-    }
+    // Callers enforce `den != 0`; the sole `None` is `i128::MIN / -1 = +2^127 > i64::MAX`.
+    util::ceil_div_i128(num, den).unwrap_or(i128::MAX)
 }
 
 /// Repairs and polishes `vals` in place within `boxes` across up to
@@ -485,11 +451,13 @@ mod tests {
     }
 
     #[test]
-    fn floor_and_ceil_div_i128_match_euclid_for_both_signs() {
+    fn floor_and_ceil_div_i128_satisfy_rational_inequalities_for_both_signs() {
         let nums = [
             0_i128,
             1,
             -1,
+            5,
+            -5,
             6,
             -6,
             7,
@@ -516,18 +484,65 @@ mod tests {
         ];
         for &n in &nums {
             for &d in &dens {
-                let q = n.div_euclid(d);
-                let r = n.rem_euclid(d);
-                let ref_ceil = if r == 0 {
-                    q
-                } else if d > 0 {
-                    q + 1
+                let fl = super::floor_div_i128(n, d);
+                let cl = super::ceil_div_i128(n, d);
+                let fl_d = fl.checked_mul(d).expect("fl*d fits");
+                let cl_d = cl.checked_mul(d).expect("cl*d fits");
+                if d > 0 {
+                    assert!(fl_d <= n && n < fl_d + d, "floor {n}/{d} -> {fl}");
+                    assert!(cl_d - d < n && n <= cl_d, "ceil {n}/{d} -> {cl}");
                 } else {
-                    q - 1
-                };
-                assert_eq!(super::floor_div_i128(n, d), q, "floor {n}/{d}");
-                assert_eq!(super::ceil_div_i128(n, d), ref_ceil, "ceil {n}/{d}");
+                    assert!(fl_d >= n && n > fl_d + d, "floor {n}/{d} -> {fl}");
+                    assert!(cl_d - d > n && n >= cl_d, "ceil {n}/{d} -> {cl}");
+                }
             }
         }
+        assert_eq!(super::floor_div_i128(i128::MIN, -1), i128::MAX);
+        assert_eq!(super::ceil_div_i128(i128::MIN, -1), i128::MAX);
+    }
+
+    #[test]
+    fn feasible_linear_interval_tightens_negative_coefficients_exactly() {
+        let mut b = problem::builder::Builder::new();
+        let x = b.add_integer(-10, 10).expect("x");
+        // -2x >= 5  ==>  x <= -3
+        b.add_linear(
+            [(x, -2_i64)],
+            problem::scalar::LinearRange::ge(5_i64),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .expect("ge");
+        // -2x <= 11  ==>  x >= -5
+        b.add_linear(
+            [(x, -2_i64)],
+            problem::scalar::LinearRange::le(11_i64),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(1)),
+        )
+        .expect("le");
+        // -5 <= -2x <= 9  ==>  -4 <= x <= 2
+        b.add_linear(
+            [(x, -2_i64)],
+            problem::scalar::LinearRange::between(-5_i64, 9_i64).expect("between"),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(2)),
+        )
+        .expect("rng");
+        let prob = b.build().expect("prob");
+        let km = model::Model::from_problem(&prob).expect("km");
+        let vals = [0_i64];
+        let spec = km.columns().first().expect("col 0");
+        let cbox = milp_model::kernel::trail::ColBox {
+            lower: spec.lower,
+            upper: spec.upper,
+            integrality: spec.integrality,
+        };
+        let mut clk =
+            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+        let mut frame = clk.push_frame(clock::QuantizedCap::from_ticks(10_000));
+        let inc =
+            crate::row_eval::IncrementalRows::from_model_widened_continuous(&km, &vals, &mut frame)
+                .expect("inc");
+        let interval = super::feasible_linear_interval_for_col(&km, 0, 0, &cbox, &inc, &mut frame);
+        let _ = frame.finish();
+        assert_eq!(interval, Some((-4, -3)));
     }
 }

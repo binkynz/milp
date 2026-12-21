@@ -231,6 +231,9 @@ pub enum ProofEvidence {
     Split(SplitProof),
     /// Post-derivation coarsened or mixed-integer relaxed witness.
     Relaxed(Box<RelaxedProof>),
+    /// Uncertified cut emitted only outside VIPR mode when no explicit derivation premises are
+    /// available.
+    Uncertified,
 }
 
 impl ProofEvidence {
@@ -254,6 +257,7 @@ impl ProofEvidence {
                         .iter()
                         .all(|(rp, _)| !matches!(rp, RowPremise::Cut { .. }))
             }
+            Self::Uncertified => false,
         }
     }
 }
@@ -295,6 +299,16 @@ impl CutProof {
         }
     }
 
+    /// Constructs an uncertified [`CutProof`] with explicit scope `validity` for cuts emitted
+    /// outside VIPR mode when no explicit derivation premises are available.
+    #[must_use]
+    pub const fn uncertified(validity: validity::Validity) -> Self {
+        Self {
+            validity,
+            evidence: ProofEvidence::Uncertified,
+        }
+    }
+
     /// Returns the cut's validity scope.
     #[must_use]
     pub const fn validity(&self) -> validity::Validity {
@@ -306,7 +320,9 @@ impl CutProof {
     pub const fn as_combined(&self) -> Option<&CombinedProof> {
         match &self.evidence {
             ProofEvidence::Combined(c) => Some(c),
-            ProofEvidence::Split(_) | ProofEvidence::Relaxed(_) => None,
+            ProofEvidence::Split(_) | ProofEvidence::Relaxed(_) | ProofEvidence::Uncertified => {
+                None
+            }
         }
     }
 
@@ -315,7 +331,9 @@ impl CutProof {
     pub const fn as_split(&self) -> Option<&SplitProof> {
         match &self.evidence {
             ProofEvidence::Split(s) => Some(s),
-            ProofEvidence::Combined(_) | ProofEvidence::Relaxed(_) => None,
+            ProofEvidence::Combined(_) | ProofEvidence::Relaxed(_) | ProofEvidence::Uncertified => {
+                None
+            }
         }
     }
 
@@ -361,6 +379,8 @@ pub enum ViprDerivationKind {
     },
     /// Post-derivation coarsened or mixed-integer relaxed witness not certifiable as a single step.
     Relaxed,
+    /// Uncertified cut emitted outside VIPR mode without explicit derivation premises.
+    Uncertified,
 }
 
 /// Complete self-contained VIPR-ready derivation metadata attached directly to each cut.
@@ -393,6 +413,7 @@ impl ViprCutMetadata {
                 arms: split.arms.clone(),
             },
             ProofEvidence::Relaxed(_) => ViprDerivationKind::Relaxed,
+            ProofEvidence::Uncertified => ViprDerivationKind::Uncertified,
         };
 
         Self {

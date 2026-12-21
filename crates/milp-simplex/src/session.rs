@@ -161,9 +161,15 @@ impl Session {
             && self.stats.counters.solves == 0
             && self.history.continuation == driver::Continuation::Fresh
             && self.basis.inverse().status() == shared_basis::inverse::Status::Unfactored
+            && let Err(err) = self
+                .state
+                .reposition_for_primal_cold(self.spec.problem.model())
         {
-            self.state
-                .reposition_for_primal_cold(self.spec.problem.model());
+            debug_assert!(
+                false,
+                "cold primal reposition invariant failed at {}",
+                err.at
+            );
         }
     }
 
@@ -377,8 +383,14 @@ impl Session {
             policy::Crash::Triangular => state::State::crash(model, scaling),
             policy::Crash::Auto => state::State::crash_auto(model, scaling),
         };
-        if settings.method == policy::Method::Primal {
-            state.reposition_for_primal_cold(model);
+        if settings.method == policy::Method::Primal
+            && let Err(err) = state.reposition_for_primal_cold(model)
+        {
+            debug_assert!(
+                false,
+                "cold primal reposition invariant failed at {}",
+                err.at
+            );
         }
         let mut basis = shared_basis::Basis::new(scaling, settings);
         let mut dual = Box::new(dual::Dual::new(scaling, settings));
@@ -400,8 +412,14 @@ impl Session {
     fn from_slack(problem: Problem, settings: policy::SimplexPolicy) -> Session {
         let (model, scaling) = (problem.model(), problem.scaling());
         let mut state = state::State::slack(model, scaling);
-        if settings.method == policy::Method::Primal {
-            state.reposition_for_primal_cold(model);
+        if settings.method == policy::Method::Primal
+            && let Err(err) = state.reposition_for_primal_cold(model)
+        {
+            debug_assert!(
+                false,
+                "cold primal reposition invariant failed at {}",
+                err.at
+            );
         }
         let basis = shared_basis::Basis::new(scaling, settings);
         let dual = Box::new(dual::Dual::new(scaling, settings));

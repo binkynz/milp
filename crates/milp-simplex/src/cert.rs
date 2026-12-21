@@ -199,10 +199,15 @@ impl Ray {
         &self.entries
     }
 
-    pub(crate) fn edge(engine: &session::Session, column: column::Id) -> Option<Ray> {
+    pub(crate) fn edge(
+        engine: &session::Session,
+        column: column::Id,
+    ) -> Result<Option<Ray>, session::InvariantError> {
         let partition = engine.state().partition();
         let entering = slot::Var::from(column);
-        let step = outward_step(snapshot::Status::from(partition.status(entering).ok()?))?;
+        let Some(step) = outward_step(snapshot::Status::from(partition.status(entering)?)) else {
+            return Ok(None);
+        };
 
         Ray::edge_along(
             engine,
@@ -214,15 +219,22 @@ impl Ray {
         )
     }
 
-    pub(crate) fn row_edge(engine: &session::Session, row: row::Id) -> Option<Ray> {
+    pub(crate) fn row_edge(
+        engine: &session::Session,
+        row: row::Id,
+    ) -> Result<Option<Ray>, session::InvariantError> {
         let model = engine.model();
         if row.get() >= model.rows() {
-            return None;
+            return Ok(None);
         }
         let partition = engine.state().partition();
         let row_slot = slot::Row::from(row);
-        let logical = engine.scaling().logical_of(row_slot)?;
-        let step = outward_step(snapshot::Status::from(partition.status(logical).ok()?))?;
+        let Some(logical) = engine.scaling().logical_of(row_slot) else {
+            return Ok(None);
+        };
+        let Some(step) = outward_step(snapshot::Status::from(partition.status(logical)?)) else {
+            return Ok(None);
+        };
 
         Ray::edge_along(
             engine,
@@ -233,29 +245,48 @@ impl Ray {
         )
     }
 
-    fn edge_along(engine: &session::Session, source: EdgeSource) -> Option<Ray> {
+    fn edge_along(
+        engine: &session::Session,
+        source: EdgeSource,
+    ) -> Result<Option<Ray>, session::InvariantError> {
         let model = engine.model();
         let partition = engine.state().partition();
 
-        let mut unknown_of = vec![None; usize::try_from(model.columns()).ok()?];
+        let Some(column_count) = usize::try_from(model.columns()).ok() else {
+            return Ok(None);
+        };
+        let mut unknown_of = vec![None; column_count];
         let mut basic = Vec::new();
         for slot in 0..model.columns() {
-            if partition.is_basic(slot::Var::from_slot(slot)).ok()? {
-                *unknown_of.get_mut(usize::try_from(slot).ok()?)? =
-                    Some(u32::try_from(basic.len()).ok()?);
+            if partition.is_basic(slot::Var::from_slot(slot))? {
+                let Some(slot_index) = usize::try_from(slot).ok() else {
+                    return Ok(None);
+                };
+                let Some(entry) = unknown_of.get_mut(slot_index) else {
+                    return Ok(None);
+                };
+                let Some(unknown) = u32::try_from(basic.len()).ok() else {
+                    return Ok(None);
+                };
+                *entry = Some(unknown);
                 basic.push(slot);
             }
         }
 
         let mut equations = Vec::new();
         for row in 0..model.rows() {
-            let logical = engine.scaling().logical_of(slot::Row::from_slot(row))?;
-            if partition.is_basic(logical).ok()? {
+            let Some(logical) = engine.scaling().logical_of(slot::Row::from_slot(row)) else {
+                return Ok(None);
+            };
+            if partition.is_basic(logical)? {
                 continue;
             }
+            let Some(line) = model.by_row().line(row) else {
+                return Ok(None);
+            };
             let mut terms = Vec::new();
             let mut moved = 0_i64;
-            for (var, value) in model.by_row().line(row)? {
+            for (var, value) in line {
                 if let EdgeSource::Column { var: entering, .. } = source
                     && var == entering
                 {
@@ -278,16 +309,21 @@ impl Ray {
             equations.push((terms, integer::Fraction::integer(rhs)));
         }
         if equations.len() != basic.len() {
-            return None;
+            return Ok(None);
         }
 
+        let Some(basic_count) = u32::try_from(basic.len()).ok() else {
+            return Ok(None);
+        };
         // Exact edge extraction never consumes search budget ticks.
         let mut allowance = kernel::LARGEST;
-        let solved = kernel::solve(
+        let Some(solved) = kernel::solve(
             &equations,
-            u32::try_from(basic.len()).ok()?,
+            basic_count,
             (&mut allowance, &mut effort::Effort::default()),
-        )?;
+        ) else {
+            return Ok(None);
+        };
         let mut values: Vec<(u32, integer::Fraction<wide::Wide>)> = basic
             .into_iter()
             .zip(solved)
@@ -300,7 +336,7 @@ impl Ray {
             ));
         }
 
-        Ray::integral(values)
+        Ok(Ray::integral(values))
     }
 
     fn integral(mut values: Vec<(u32, integer::Fraction<wide::Wide>)>) -> Option<Ray> {
@@ -537,5 +573,21 @@ mod tests {
         }
         assert_eq!(cap_frame.elapsed_sub_ticks(), before);
         assert!(!cap_frame.is_expired());
+    }
+
+    #[test]
+    fn ray_edge_reports_invariant_error_for_out_of_range_column() {
+        let mut build = builder::Builder::new();
+        let x = build.column(fixture::bounds(0, 1)).unwrap();
+        build
+            .row(fixture::terms([(x, 1)]), row::Range::AtMost(1))
+            .unwrap();
+        let (build, _) = build.objective(fixture::terms([(x, 1)])).unwrap();
+        let solver =
+            session::Session::new(Arc::new(build.build()), policy::SimplexPolicy::default());
+
+        let err = cert::Ray::edge(&solver, column::Id::new(999))
+            .expect_err("out-of-range column must surface typed InvariantError");
+        assert_eq!(err.at, "partition::status");
     }
 }

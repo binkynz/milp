@@ -19,6 +19,11 @@ const I64_LOWER_INCLUSIVE: f64 = i64::MIN as f64;
 
 /// Computes exact mathematical `floor(a / b)`, returning `None` when `b == 0` or on `i128`
 /// overflow (`i128::MIN / -1`).
+///
+/// When `Some(q)` is returned:
+/// - for `b > 0`: `q * b <= a < (q + 1) * b`;
+/// - for `b < 0`: `q * b >= a > (q + 1) * b`.
+#[must_use]
 pub const fn floor_div_i128(a: i128, b: i128) -> Option<i128> {
     if b == 0 {
         return None;
@@ -38,6 +43,11 @@ pub const fn floor_div_i128(a: i128, b: i128) -> Option<i128> {
 
 /// Computes exact mathematical `ceil(a / b)`, returning `None` when `b == 0` or on `i128`
 /// overflow (`i128::MIN / -1`).
+///
+/// When `Some(q)` is returned:
+/// - for `b > 0`: `(q - 1) * b < a <= q * b`;
+/// - for `b < 0`: `(q - 1) * b > a >= q * b`.
+#[must_use]
 pub const fn ceil_div_i128(a: i128, b: i128) -> Option<i128> {
     if b == 0 {
         return None;

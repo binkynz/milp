@@ -20,10 +20,13 @@ pub(super) fn update_proof_for_coarsening(
     extra_cols: &[(pf::ColumnPremise, i128)],
     certified: policy::CertifiedMode,
 ) -> Option<pf::CutProof> {
+    let is_vipr = matches!(certified, policy::CertifiedMode::Vipr);
+    if matches!(proof.evidence, pf::ProofEvidence::Uncertified) {
+        return if is_vipr { None } else { Some(proof.clone()) };
+    }
     if div == 1 && extra_rows.is_empty() && extra_cols.is_empty() {
         return Some(proof.clone());
     }
-    let is_vipr = matches!(certified, policy::CertifiedMode::Vipr);
     let mut updated = proof.clone();
     if let pf::ProofEvidence::Combined(ref mut comb) = updated.evidence {
         let fresh = comb.divisor == 1 && comb.round == pf::RoundMode::Exact;
@@ -353,9 +356,33 @@ pub(crate) fn certifiable_combined_proof(
 mod tests {
     use milp_core::domain;
     use milp_core::problem::{builder, constraint, objective};
+    use milp_core::space::{node, validity};
     use milp_model::kernel::cut_proof as pf;
+    use milp_model::policy;
 
     use crate::exact;
+
+    #[test]
+    fn update_proof_for_coarsening_rejects_uncertified_noop_in_vipr_mode() {
+        let proof = pf::CutProof::uncertified(validity::Validity::below(node::NodeId::new(0, 0)));
+        assert!(
+            super::update_proof_for_coarsening(
+                &proof,
+                1,
+                false,
+                true,
+                &[],
+                &[],
+                policy::CertifiedMode::Vipr,
+            )
+            .is_none()
+        );
+        for mode in [policy::CertifiedMode::Off, policy::CertifiedMode::Checked] {
+            let kept = super::update_proof_for_coarsening(&proof, 1, false, true, &[], &[], mode)
+                .expect("non-VIPR mode preserves uncertified proof");
+            assert!(matches!(kept.evidence, pf::ProofEvidence::Uncertified));
+        }
+    }
 
     #[test]
     fn certifiable_combined_proof_finds_cg_divisor_and_rejects_invalid_exact_claim() {

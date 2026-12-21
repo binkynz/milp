@@ -333,7 +333,13 @@ impl<'e> View<'e> {
             return None;
         }
 
-        cert::Ray::edge(self.engine, column)
+        match cert::Ray::edge(self.engine, column) {
+            Ok(ray) => ray,
+            Err(err) => {
+                debug_assert!(false, "ray invariant failure at {}", err.at);
+                None
+            }
+        }
     }
 
     /// Iterates over nonbasic row logicals resting at an active steering stand-in side whose
@@ -375,7 +381,13 @@ impl<'e> View<'e> {
     /// or its logical is basic, if the exact basis system exceeds kernel size or 384-bit limits,
     /// or if any reduced integral entry does not fit in `i128`.
     pub fn row_ray(&self, row: row::Id) -> Option<cert::Ray> {
-        cert::Ray::row_edge(self.engine, row)
+        match cert::Ray::row_edge(self.engine, row) {
+            Ok(ray) => ray,
+            Err(err) => {
+                debug_assert!(false, "row ray invariant failure at {}", err.at);
+                None
+            }
+        }
     }
 
     /// Returns the floating-point dual multiplier of `row` in model units (steering only), or

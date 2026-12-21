@@ -114,8 +114,23 @@ impl ProjectionLp {
     }
 
     /// Attempts to install or adapt `state` onto the underlying projection simplex session.
-    pub fn load_basis_or_adapt(&mut self, state: &basis::BasisState) {
-        let _ = basis::apply_or_adapt(state, &self.lowered, &mut self.simplex);
+    ///
+    /// Returns `Ok(true)` if the basis snapshot was applied or adapted, `Ok(false)` if it was
+    /// incompatible with this lowered model (leaving the current basis intact), or `Err` on an
+    /// internal simplex invariant failure.
+    pub fn load_basis_or_adapt(
+        &mut self,
+        state: &basis::BasisState,
+    ) -> Result<bool, session::SessionError> {
+        match basis::apply_or_adapt(state, &self.lowered, &mut self.simplex) {
+            Ok(()) => Ok(true),
+            Err(
+                err @ basis::BridgeBasisError::RestoreFailed {
+                    error: simplex_session::snapshot::Error::Invariant(_),
+                },
+            ) => Err(err.into()),
+            Err(_) => Ok(false),
+        }
     }
 
     /// Captures a reversible simplex trail mark before fixing Stage-A columns.
@@ -132,12 +147,15 @@ impl ProjectionLp {
     }
 
     /// Fixes MIP column `col` permanently within the current mark scope.
-    pub fn fix_column(&mut self, col: problem::column::Id, val: i64) {
+    pub fn fix_column(
+        &mut self,
+        col: problem::column::Id,
+        val: i64,
+    ) -> Result<(), session::SessionError> {
         if let Some(&sid) = self.lowered.col_map.get(col.slot()) {
-            let low = self.simplex.tighten(sid, domain::Side::Lower, val);
-            let high = self.simplex.tighten(sid, domain::Side::Upper, val);
-            if matches!(low, Ok(bound::Tightened::Applied))
-                || matches!(high, Ok(bound::Tightened::Applied))
+            let low = self.simplex.tighten(sid, domain::Side::Lower, val)?;
+            let high = self.simplex.tighten(sid, domain::Side::Upper, val)?;
+            if matches!(low, bound::Tightened::Applied) || matches!(high, bound::Tightened::Applied)
             {
                 // Bound tightenings can introduce primal infeasibility, so let Auto/Strict
                 // recover via dual until the next optimal projection solve restores Primal.
@@ -147,9 +165,14 @@ impl ProjectionLp {
         if let Some(ref mut interior) = self.interior
             && let Some(&sid) = interior.orig_col_map.get(col.slot())
         {
-            let _ = interior.simplex.tighten(sid, domain::Side::Lower, val);
-            let _ = interior.simplex.tighten(sid, domain::Side::Upper, val);
+            let low = interior.simplex.tighten(sid, domain::Side::Lower, val)?;
+            let high = interior.simplex.tighten(sid, domain::Side::Upper, val)?;
+            if matches!(low, bound::Tightened::Applied) || matches!(high, bound::Tightened::Applied)
+            {
+                interior.simplex.set_method(simplex_policy::Method::Auto);
+            }
         }
+        Ok(())
     }
 
     /// Solves the original primary relaxation LP once to obtain a warm starting iterate.
@@ -324,7 +347,12 @@ impl ProjectionLp {
             let out = match out_res {
                 Ok(out) => out,
                 Err(err) => {
-                    let _ = undo_simplex(&mut interior.simplex, mark);
+                    if let Err(undo_err) = undo_simplex(&mut interior.simplex, mark) {
+                        debug_assert!(
+                            false,
+                            "interior simplex undo failed while unwinding solve error: {undo_err}"
+                        );
+                    }
                     return Err(err.into());
                 }
             };
@@ -517,6 +545,7 @@ fn finish_primal_extract(
 mod tests {
     use milp_core::{clock, problem};
     use milp_model::kernel::model;
+    use milp_model::lp_bridge::{basis, session};
     use milp_model::policy;
 
     #[test]
@@ -892,5 +921,91 @@ mod tests {
                 cur_lp = proj;
             }
         }
+    }
+
+    #[test]
+    fn load_basis_or_adapt_distinguishes_compatible_and_incompatible_snapshots() {
+        let mut b1 = problem::builder::Builder::new();
+        let x0 = b1.add_binary().expect("x0");
+        let x1 = b1.add_binary().expect("x1");
+        b1.add_linear(
+            [(x0, 1_i64), (x1, 1_i64)],
+            problem::scalar::LinearRange::ge(1_i64),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .expect("cover");
+        b1.add_level(
+            problem::objective::Sense::Minimize,
+            [(x0, 1_i64), (x1, 2_i64)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+        let km1 = model::Model::from_problem(&b1.build().expect("p1")).expect("km1");
+        let mut lp1 =
+            super::ProjectionLp::new(&km1, policy::LpBridgePolicy::default()).expect("lp1");
+        let mut clk =
+            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+        let _opt = lp1
+            .solve_original(64, None, &mut clk)
+            .expect("opt ok")
+            .expect("opt");
+        let compat = basis::BasisState::capture(&lp1.simplex, basis::CaptureWeights::Include);
+        assert!(
+            lp1.load_basis_or_adapt(&compat)
+                .expect("compatible basis loads")
+        );
+
+        let mut b2 = problem::builder::Builder::new();
+        let y0 = b2.add_binary().expect("y0");
+        b2.add_linear(
+            [(y0, 1_i64)],
+            problem::scalar::LinearRange::ge(0_i64),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .expect("r0");
+        b2.add_level(
+            problem::objective::Sense::Minimize,
+            [(y0, 1_i64)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj2");
+        let km2 = model::Model::from_problem(&b2.build().expect("p2")).expect("km2");
+        let lp2 = super::ProjectionLp::new(&km2, policy::LpBridgePolicy::default()).expect("lp2");
+        let foreign = basis::BasisState::capture(&lp2.simplex, basis::CaptureWeights::Include);
+        assert!(
+            !lp1.load_basis_or_adapt(&foreign)
+                .expect("foreign basis returns Ok(false)")
+        );
+    }
+
+    #[test]
+    fn fix_column_propagates_widening_bound_error() {
+        let mut b = problem::builder::Builder::new();
+        let x0 = b.add_binary().expect("x0");
+        b.add_linear(
+            [(x0, 1_i64)],
+            problem::scalar::LinearRange::ge(0_i64),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .expect("r0");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            [(x0, 1_i64)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+        let km = model::Model::from_problem(&b.build().expect("prob")).expect("km");
+        let mut lp = super::ProjectionLp::new(&km, policy::LpBridgePolicy::default()).expect("lp");
+
+        let err = lp
+            .fix_column(x0, 2)
+            .expect_err("fixing binary column outside [0, 1] must return Bound error");
+        assert!(
+            matches!(err, session::SessionError::Bound { .. }),
+            "{err:?}"
+        );
     }
 }

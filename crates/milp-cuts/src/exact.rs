@@ -501,7 +501,7 @@ pub(super) fn verify_vipr_cut(ctx: &FallbackContext<'_>, built: cut::Cut) -> Opt
                 Some(built)
             }
         }
-        pf::ProofEvidence::Relaxed(_) => None,
+        pf::ProofEvidence::Relaxed(_) | pf::ProofEvidence::Uncertified => None,
         _ => Some(built),
     }
 }

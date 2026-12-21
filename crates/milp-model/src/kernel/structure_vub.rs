@@ -1,30 +1,9 @@
-//! Exact integer rounding and variable-upper-bound pair extraction helpers.
+//! Variable-upper-bound pair extraction helpers.
 
 use milp_core::space::validity;
+use milp_core::util;
 
 use crate::kernel::{model, structure};
-
-pub(super) fn floor_div_i128(num: i128, den: i128) -> Option<i128> {
-    if den == 0 {
-        return None;
-    }
-    if den > 0 {
-        num.checked_div_euclid(den)
-    } else {
-        num.checked_neg()?.checked_div_euclid(den.checked_neg()?)
-    }
-}
-
-pub(super) fn ceil_div_i128(num: i128, den: i128) -> Option<i128> {
-    if den == 0 {
-        return None;
-    }
-    if den > 0 {
-        num.checked_neg()?.checked_div_euclid(den)?.checked_neg()
-    } else {
-        num.checked_div_euclid(den.checked_neg()?)?.checked_neg()
-    }
-}
 
 pub(super) fn try_extract_vub_pair(
     bin_term: model::CsrTerm,
@@ -49,11 +28,14 @@ pub(super) fn try_extract_vub_pair(
     let rhs1 = rhs0.checked_sub(eff_a_bin)?;
     let (u0, u1) = if var_is_int {
         (
-            floor_div_i128(rhs0, pos_var)?,
-            floor_div_i128(rhs1, pos_var)?,
+            util::floor_div_i128(rhs0, pos_var)?,
+            util::floor_div_i128(rhs1, pos_var)?,
         )
     } else {
-        (ceil_div_i128(rhs0, pos_var)?, ceil_div_i128(rhs1, pos_var)?)
+        (
+            util::ceil_div_i128(rhs0, pos_var)?,
+            util::ceil_div_i128(rhs1, pos_var)?,
+        )
     };
     let factor = u1.checked_sub(u0)?;
     if factor == 0 {

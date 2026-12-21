@@ -508,7 +508,7 @@ impl session::Session {
             policy::Method::Primal | policy::Method::Sifting
         ) && !crashed
         {
-            renewed.reposition_for_primal_cold(model);
+            renewed.reposition_for_primal_cold(model)?;
         }
         self.proofs.proof.forget(&mut self.stats.counters);
         let path = self.stats.diagnostics.trace.path;

@@ -36,6 +36,20 @@ impl State {
         scaling: &scale::Scaling,
         placed: &[Option<slot::Var>],
     ) -> State {
+        match State::try_from_placed(model, scaling, placed) {
+            Ok(state) => state,
+            Err(err) => {
+                debug_assert!(false, "crash partition invariant failed at {}", err.at);
+                State::slack(model, scaling)
+            }
+        }
+    }
+
+    fn try_from_placed(
+        model: &model::Model,
+        scaling: &scale::Scaling,
+        placed: &[Option<slot::Var>],
+    ) -> Result<State, session::InvariantError> {
         let mut partition = partition::Partition::crash(model.columns(), model.rows(), placed);
         let mut raw_cost = vec![0_i64; model.columns() as usize];
         if let Some(entries) = model.objective(objective::Id::new(0)) {
@@ -47,7 +61,7 @@ impl State {
         }
         for slot in 0..model.columns() {
             let var = slot::Var::from_slot(slot);
-            if partition.is_basic(var).unwrap_or(true) {
+            if partition.is_basic(var)? {
                 continue;
             }
             let steering = model
@@ -58,12 +72,12 @@ impl State {
             let rest_upper = (steering.lower.is_steering() && !steering.upper.is_steering())
                 || (!steering.any() && raw_cost.get(slot as usize).copied().unwrap_or(0) < 0);
             if rest_upper {
-                let _ = partition.rest(var, partition::Status::Upper);
+                partition.rest(var, partition::Status::Upper)?;
             }
         }
         for r_slot in 0..model.rows() {
             let logical = slot::Var::from_slot(model.columns().saturating_add(r_slot));
-            if partition.is_basic(logical).unwrap_or(true) {
+            if partition.is_basic(logical)? {
                 continue;
             }
             let steering = model
@@ -71,27 +85,29 @@ impl State {
                 .get(slot::Row::from_slot(r_slot))
                 .map_or(column::Steering::NONE, |c| c.steering());
             if steering.lower.is_steering() && !steering.upper.is_steering() {
-                let _ = partition.rest(logical, partition::Status::Upper);
+                partition.rest(logical, partition::Status::Upper)?;
             }
         }
 
         let mut nonbasic = nonbasic::Nonbasic::new(scaling.by_row(), model.columns());
-        if nonbasic.refill(&partition).is_err() {
-            return State::slack(model, scaling);
-        }
-        let _ = nonbasic.take_upkeep();
+        nonbasic.refill(&partition)?;
+        // Cold crash construction must not bill initial refill work as pivot upkeep.
+        nonbasic.clear_upkeep();
 
-        State::from_partition(model, scaling, partition, nonbasic)
+        Ok(State::from_partition(model, scaling, partition, nonbasic))
     }
 
     /// Moves nonbasic variables to their nearest owned bound endpoint (`|l| <= |u|` when both
     /// finite, or the single owned endpoint on half-steered variables), leaving doubly-steered
     /// variables unchanged, and settles primal values to match the updated nonbasic sides.
-    pub(crate) fn reposition_for_primal_cold(&mut self, model: &model::Model) {
+    pub(crate) fn reposition_for_primal_cold(
+        &mut self,
+        model: &model::Model,
+    ) -> Result<(), session::InvariantError> {
         let vars = self.partition.vars();
         for slot in 0..vars {
             let var = slot::Var::from_slot(slot);
-            if self.partition.is_basic(var).unwrap_or(true) {
+            if self.partition.is_basic(var)? {
                 continue;
             }
             let raw_steering = if slot < model.columns() {
@@ -107,9 +123,7 @@ impl State {
                     .get(row)
                     .map_or(column::Steering::NONE, |c| c.steering())
             };
-            let Ok(now_bounds) = self.domain.bounds(var) else {
-                continue;
-            };
+            let now_bounds = self.domain.bounds(var)?;
             let steering = match model.bounds(var) {
                 Some(built) => raw_steering.in_force(built, now_bounds),
                 None => raw_steering,
@@ -118,7 +132,7 @@ impl State {
                 (false, true) => partition::Status::Lower,
                 (true, false) => partition::Status::Upper,
                 (true, true) => {
-                    let _ = self.primal.set(var, 0.0);
+                    self.primal.set(var, 0.0)?;
                     continue;
                 }
                 (false, false) => {
@@ -129,12 +143,12 @@ impl State {
                     }
                 }
             };
-            let _ = self.partition.rest(var, side);
+            self.partition.rest(var, side)?;
         }
-        if self.nonbasic.refill(&self.partition).is_ok() {
-            let _ = self.nonbasic.take_upkeep();
-        }
-        let _ = self.placement().settle_nonbasics_preserving_free();
+        self.nonbasic.refill(&self.partition)?;
+        // Cold repositioning must not bill initial refill work as pivot upkeep.
+        self.nonbasic.clear_upkeep();
+        self.placement().settle_nonbasics_preserving_free()
     }
 
     fn from_partition(

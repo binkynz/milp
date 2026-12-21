@@ -30,15 +30,6 @@ fn verify_cut_metadata_and_witnesses(
     expected_slot: cut::SeparatorSlot,
     witnesses: &[Vec<i128>],
 ) {
-    verify_cut_metadata_and_witnesses_opts(candidate, expected_slot, witnesses, false);
-}
-
-fn verify_cut_metadata_and_witnesses_opts(
-    candidate: &cut::Cut,
-    expected_slot: cut::SeparatorSlot,
-    witnesses: &[Vec<i128>],
-    allow_empty_premises: bool,
-) {
     assert_eq!(candidate.slot(), expected_slot);
     assert!(candidate.support() > 0, "cut must have non-empty support");
 
@@ -59,7 +50,7 @@ fn verify_cut_metadata_and_witnesses_opts(
         cp::ProofEvidence::Combined(comb) => {
             assert!(comb.divisor >= 1, "combined proof divisor must be >= 1");
             assert!(
-                allow_empty_premises || !comb.rows.is_empty() || !comb.columns.is_empty(),
+                !comb.rows.is_empty() || !comb.columns.is_empty(),
                 "combined proof must carry at least one premise"
             );
             assert!(matches!(
@@ -79,6 +70,9 @@ fn verify_cut_metadata_and_witnesses_opts(
         }
         cp::ProofEvidence::Relaxed(_) => {
             assert!(matches!(meta.kind, cp::ViprDerivationKind::Relaxed));
+        }
+        cp::ProofEvidence::Uncertified => {
+            assert!(matches!(meta.kind, cp::ViprDerivationKind::Uncertified));
         }
         other => {
             unreachable!("unhandled ProofEvidence variant: {other:?}");
@@ -552,7 +546,7 @@ fn all_nine_families_emit_cuts_on_diverse_suite() {
 
     let mut off_counts = [0_usize; CutFamily::COUNT];
     let mut vipr_counts = [0_usize; CutFamily::COUNT];
-    let mut off_implied_empty_combined = 0_usize;
+    let mut off_implied_uncertified = 0_usize;
 
     for archetype in DiverseArchetype::ALL {
         for seed in 0_u64..SEEDS_PER_ARCHETYPE {
@@ -595,27 +589,19 @@ fn all_nine_families_emit_cuts_on_diverse_suite() {
                     for cut_obj in sink.cuts() {
                         if matches!(mode, policy::CertifiedMode::Vipr) {
                             assert!(
-                                !matches!(cut_obj.proof().evidence, cp::ProofEvidence::Relaxed(_)),
-                                "{archetype:?} {family:?} seed={seed} emitted Relaxed proof in Vipr"
+                                !matches!(
+                                    cut_obj.proof().evidence,
+                                    cp::ProofEvidence::Relaxed(_) | cp::ProofEvidence::Uncertified
+                                ),
+                                "{archetype:?} {family:?} seed={seed} emitted uncertifiable proof in Vipr: {:?}",
+                                cut_obj.proof().evidence
                             );
-                            verify_cut_metadata_and_witnesses(cut_obj, slot, &witnesses);
                         } else if slot == cut::SeparatorSlot::Implied
-                            && matches!(
-                                &cut_obj.proof().evidence,
-                                cp::ProofEvidence::Combined(comb)
-                                    if comb.rows.is_empty() && comb.columns.is_empty()
-                            )
+                            && matches!(cut_obj.proof().evidence, cp::ProofEvidence::Uncertified)
                         {
-                            // In CertifiedMode::Off, Implied may construct a CombinedProof
-                            // without premises for derived VUB/VLB entries lacking row support;
-                            // still enforce canonical term order, nonzero coeffs, divisor >= 1,
-                            // metadata consistency, and exact witness validity.
-                            verify_cut_metadata_and_witnesses_opts(cut_obj, slot, &witnesses, true);
-                            off_implied_empty_combined =
-                                off_implied_empty_combined.saturating_add(1);
-                        } else {
-                            verify_cut_metadata_and_witnesses(cut_obj, slot, &witnesses);
+                            off_implied_uncertified = off_implied_uncertified.saturating_add(1);
                         }
+                        verify_cut_metadata_and_witnesses(cut_obj, slot, &witnesses);
                     }
                     if let Some(c) = counts.get_mut(family.index()) {
                         *c = c.saturating_add(sink.accepted_count());
@@ -670,8 +656,11 @@ fn all_nine_families_emit_cuts_on_diverse_suite() {
                     ) {
                         if matches!(mode, policy::CertifiedMode::Vipr) {
                             assert!(
-                                !matches!(gmi_cut.proof().evidence, cp::ProofEvidence::Relaxed(_)),
-                                "{archetype:?} Gomory seed={seed} emitted Relaxed proof in Vipr"
+                                !matches!(
+                                    gmi_cut.proof().evidence,
+                                    cp::ProofEvidence::Relaxed(_) | cp::ProofEvidence::Uncertified
+                                ),
+                                "{archetype:?} Gomory seed={seed} emitted uncertifiable proof in Vipr"
                             );
                         }
                         verify_cut_metadata_and_witnesses(
@@ -701,7 +690,7 @@ fn all_nine_families_emit_cuts_on_diverse_suite() {
             "expected family {family:?} to emit >= 1 cut in Vipr mode across diverse suite (off={off}, vipr={vipr})"
         );
     }
-    eprintln!("off_implied_empty_combined={off_implied_empty_combined}");
+    eprintln!("off_implied_uncertified={off_implied_uncertified}");
 }
 
 proptest! {
@@ -735,8 +724,11 @@ proptest! {
                 let res = test_support::separate_family(slot, &env, &bases);
                 for cut_obj in &res.cuts {
                     prop_assert!(
-                        !matches!(cut_obj.proof().evidence, cp::ProofEvidence::Relaxed(_)),
-                        "{archetype:?} {family:?} emitted Relaxed proof in CertifiedMode::Vipr: {:?}",
+                        !matches!(
+                            cut_obj.proof().evidence,
+                            cp::ProofEvidence::Relaxed(_) | cp::ProofEvidence::Uncertified
+                        ),
+                        "{archetype:?} {family:?} emitted uncertifiable proof in CertifiedMode::Vipr: {:?}",
                         cut_obj.proof()
                     );
                     verify_cut_metadata_and_witnesses(cut_obj, slot, &witnesses);
@@ -756,8 +748,11 @@ proptest! {
             prop_assert_eq!(out.emitted_cuts, sink.accepted_count());
             for cut_obj in sink.cuts() {
                 prop_assert!(
-                    !matches!(cut_obj.proof().evidence, cp::ProofEvidence::Relaxed(_)),
-                    "{archetype:?} {family:?} CutSeparator emitted Relaxed proof in Vipr"
+                    !matches!(
+                        cut_obj.proof().evidence,
+                        cp::ProofEvidence::Relaxed(_) | cp::ProofEvidence::Uncertified
+                    ),
+                    "{archetype:?} {family:?} CutSeparator emitted uncertifiable proof in Vipr"
                 );
                 verify_cut_metadata_and_witnesses(cut_obj, slot, &witnesses);
             }
@@ -811,8 +806,11 @@ proptest! {
                 &[],
             ) {
                 prop_assert!(
-                    !matches!(gmi_cut.proof().evidence, cp::ProofEvidence::Relaxed(_)),
-                    "{archetype:?} Gomory emitted Relaxed proof in Vipr"
+                    !matches!(
+                        gmi_cut.proof().evidence,
+                        cp::ProofEvidence::Relaxed(_) | cp::ProofEvidence::Uncertified
+                    ),
+                    "{archetype:?} Gomory emitted uncertifiable proof in Vipr"
                 );
                 verify_cut_metadata_and_witnesses(
                     &gmi_cut,

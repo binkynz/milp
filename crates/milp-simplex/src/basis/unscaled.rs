@@ -791,7 +791,7 @@ mod tests {
         let model = build.build();
         let scaling = scale::Scaling::new(&model);
         let mut st = state::State::slack(&model, &scaling);
-        st.reposition_for_primal_cold(&model);
+        st.reposition_for_primal_cold(&model).expect("reposition");
         for slot in 0..st.partition().vars() {
             let var = slot::Var::from_slot(slot);
             let cost = st.costs().base(var).unwrap();

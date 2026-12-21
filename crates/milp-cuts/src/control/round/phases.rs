@@ -571,7 +571,12 @@ pub(super) fn select_and_insert_cuts(
     );
 
     for (old_rref, new_cut) in selected.replaced_pool_refs {
-        let _ = cut_pool.update_in_place(old_rref, new_cut);
+        if cut_pool.update_in_place(old_rref, new_cut).is_none() {
+            round_error = Some(separator::CutError::SinkRejected(
+                "in-place pool update missed superseded handle",
+            ));
+            break;
+        }
     }
 
     let mut pool_budget = separator::CutPassBudget::new(
@@ -581,20 +586,27 @@ pub(super) fn select_and_insert_cuts(
     );
     let mut pool_sink =
         separator::PoolCutSink::new(cut_pool, &mut pool_budget, selected.accepted.len());
-    for c in selected.accepted {
-        if let Err(err) =
-            <separator::PoolCutSink<'_> as separator::CutSink>::push_cut(&mut pool_sink, c)
-        {
-            round_error = Some(err);
-            break;
+    if round_error.is_none() {
+        for c in selected.accepted {
+            if let Err(err) =
+                <separator::PoolCutSink<'_> as separator::CutSink>::push_cut(&mut pool_sink, c)
+            {
+                round_error = Some(err);
+                break;
+            }
         }
     }
     let (accepted, pool_refs, accepted_rrefs) = pool_sink.finish();
-    for c in selected.unselected_valid {
-        if cut_pool.len() >= cut_pool.capacity() {
-            break;
+    if round_error.is_none() {
+        for c in selected.unselected_valid {
+            if cut_pool.len() >= cut_pool.capacity() {
+                break;
+            }
+            if cut_pool.insert_dormant(c).is_none() {
+                // Pool capacity is exhausted or slot index space is saturated; stop caching unselected cuts.
+                break;
+            }
         }
-        let _ = cut_pool.insert_dormant(c);
     }
     let nnz_cap = pool_select::pool_nnz_cap(input.orig_nnz);
     if cut_pool.total_nnz() > nnz_cap {

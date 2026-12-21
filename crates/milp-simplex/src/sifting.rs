@@ -353,7 +353,13 @@ impl Sifting {
             return SubproblemMode::Dual;
         }
         if !state.partition().has_structurals(model.columns()) {
-            state.reposition_for_primal_cold(model);
+            if let Err(err) = state.reposition_for_primal_cold(model) {
+                debug_assert!(
+                    false,
+                    "cold primal reposition invariant failed at {}",
+                    err.at
+                );
+            }
             let ops = u64::from(model.columns()).saturating_add(u64::from(model.rows()));
             if ops > 0 {
                 clock.record(clock::CounterFamily::Scan, ops);
@@ -473,7 +479,13 @@ impl Sifting {
     ) {
         self.divert_to_direct_dual(basis, primal, clock);
         if session::auto::should_fallback_to_primal_sifting(model, &self.policy) {
-            state.reposition_for_primal_cold(model);
+            if let Err(err) = state.reposition_for_primal_cold(model) {
+                debug_assert!(
+                    false,
+                    "cold primal reposition invariant failed at {}",
+                    err.at
+                );
+            }
             let ops = u64::from(model.columns()).saturating_add(u64::from(model.rows()));
             if ops > 0 {
                 clock.record(clock::CounterFamily::Scan, ops);

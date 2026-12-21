@@ -263,7 +263,7 @@ impl SolveDriver {
         {
             session
                 .state
-                .reposition_for_primal_cold(session.spec.problem.model());
+                .reposition_for_primal_cold(session.spec.problem.model())?;
         }
         Ok(active)
     }
@@ -301,7 +301,7 @@ impl SolveDriver {
         let (model, scaling) = (session.spec.problem.model(), session.spec.problem.scaling());
         let mut renewed = state::State::renewed(model, scaling, &session.state)?;
         if active == session::ActiveEngine::Primal {
-            renewed.reposition_for_primal_cold(model);
+            renewed.reposition_for_primal_cold(model)?;
         }
         session.proofs.proof.forget(&mut session.stats.counters);
         let path = session.stats.diagnostics.trace.path;

@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use milp_core::domain;
 use milp_core::problem::{column, constraint};
 use milp_core::space::validity;
+use milp_core::util;
 
 use super::{
     BinaryLiteral, BinaryPolarity, CliqueSense, ImplicationEdge, ImplicationTable, Structure,
@@ -173,9 +174,9 @@ pub(super) fn extract_two_var_vubs_and_implications(
             let lb_num = if a_var > 0 { rem_lo } else { rem_hi };
             if let Some(num) = lb_num
                 && let Some(raw_lb) = if is_int {
-                    structure_vub::ceil_div_i128(num, a_var)
+                    util::ceil_div_i128(num, a_var)
                 } else {
-                    structure_vub::floor_div_i128(num, a_var)
+                    util::floor_div_i128(num, a_var)
                 }
                 && domain::Bounds::admits(raw_lb)
                 && let Ok(val) = i64::try_from(raw_lb)
@@ -196,9 +197,9 @@ pub(super) fn extract_two_var_vubs_and_implications(
             let ub_num = if a_var > 0 { rem_hi } else { rem_lo };
             if let Some(num) = ub_num
                 && let Some(raw_ub) = if is_int {
-                    structure_vub::floor_div_i128(num, a_var)
+                    util::floor_div_i128(num, a_var)
                 } else {
-                    structure_vub::ceil_div_i128(num, a_var)
+                    util::ceil_div_i128(num, a_var)
                 }
                 && domain::Bounds::admits(raw_ub)
                 && let Ok(val) = i64::try_from(raw_ub)

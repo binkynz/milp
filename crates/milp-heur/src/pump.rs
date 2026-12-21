@@ -169,14 +169,14 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
         lp_engine.activate_objective(opts.active_slot)?;
     }
     if let Some(basis_state) = req.warm_basis.or(live_basis.as_ref()) {
-        lp_engine.load_basis_or_adapt(basis_state);
+        lp_engine.load_basis_or_adapt(basis_state)?;
     }
     if opts.local_boxes.is_some() {
         for spec in km.columns() {
             if let Some(cbox) = trial_trail.box_of(spec.id)
                 && let Some(fv) = cbox.fixed_value()
             {
-                lp_engine.fix_column(spec.id, fv);
+                lp_engine.fix_column(spec.id, fv)?;
             }
         }
         clock.record(

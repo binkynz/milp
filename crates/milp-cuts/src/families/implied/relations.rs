@@ -20,6 +20,24 @@ pub(super) struct VarBoundRelation {
     pub(super) validity: validity::Validity,
 }
 
+impl VarBoundRelation {
+    pub(super) fn to_cut_proof(&self, validity: validity::Validity) -> pf::CutProof {
+        if self.rows.is_empty() {
+            pf::CutProof::uncertified(validity)
+        } else {
+            pf::CutProof::combined(
+                validity,
+                pf::CombinedProof::new(
+                    self.rows.clone(),
+                    self.cols.clone(),
+                    1,
+                    pf::RoundMode::Exact,
+                ),
+            )
+        }
+    }
+}
+
 pub(super) type RelationMap = BTreeMap<column::Id, Vec<VarBoundRelation>>;
 
 pub(super) fn collect_relations(

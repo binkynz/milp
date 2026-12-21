@@ -294,6 +294,10 @@ impl Nonbasic {
         std::mem::take(&mut self.upkeep)
     }
 
+    pub(crate) fn clear_upkeep(&mut self) {
+        self.upkeep = 0;
+    }
+
     // The entries a copy of the nonbasic activity writes: its row blocks, the pooled kept
     // entries, the matrix entries and the column map, every array `clone_from` copies.
     pub(crate) fn footprint(&self) -> u64 {

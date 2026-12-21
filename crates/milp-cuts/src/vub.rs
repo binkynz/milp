@@ -5,6 +5,7 @@ mod derive;
 use milp_core::domain;
 use milp_core::problem::{self, column, constraint, objective};
 use milp_core::space::{node as space_node, validity};
+use milp_core::util;
 use milp_model::kernel::{cut_proof as cp, structure};
 
 pub use self::derive::{DerivedVubIndex, DerivedWorkMeter};
@@ -262,9 +263,7 @@ pub(super) fn ceil_div_i128(num: i128, den: i128) -> Option<i128> {
     if den <= 0 {
         return None;
     }
-    let q = num.div_euclid(den);
-    let r = num.rem_euclid(den);
-    if r == 0 { Some(q) } else { q.checked_add(1) }
+    util::ceil_div_i128(num, den)
 }
 
 fn scale_vub_rows_ceil(

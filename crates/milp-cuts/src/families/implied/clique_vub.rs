@@ -136,29 +136,13 @@ pub(super) fn emit_lower_anchored_clique_vub(
         else {
             return;
         };
-        pf::CutProof::combined(
-            val,
-            pf::CombinedProof::new(
-                rel_a.rows.clone(),
-                rel_a.cols.clone(),
-                1,
-                pf::RoundMode::Exact,
-            ),
-        )
+        rel_a.to_cut_proof(val)
     } else if cap_b == 0 {
         let Some(val) = separate::join_validity(target.base_val, rel_b.validity, env.scope.lineage)
         else {
             return;
         };
-        pf::CutProof::combined(
-            val,
-            pf::CombinedProof::new(
-                rel_b.rows.clone(),
-                rel_b.cols.clone(),
-                1,
-                pf::RoundMode::Exact,
-            ),
-        )
+        rel_b.to_cut_proof(val)
     } else if cap_a > 0 && cap_b > 0 {
         let Some(val) = separate::join_validity(target.base_val, rel_a.validity, env.scope.lineage)
             .and_then(|v| separate::join_validity(v, rel_b.validity, env.scope.lineage))
@@ -285,22 +269,26 @@ pub(super) fn emit_upper_anchored_clique_vub(
             upper = next_u;
         }
         if ok && let Some(deriv) = exact::Derivation::raw_exact(raw_terms, upper) {
-            let base_ev = pf::ProofEvidence::Combined(pf::CombinedProof::new(
-                all_rows,
-                all_cols,
-                1,
-                pf::RoundMode::Exact,
-            ));
-            let proof = pf::CutProof::relaxed(
-                val,
-                pf::RelaxedProof::new(
-                    Box::new(base_ev),
+            let proof = if all_rows.is_empty() && all_cols.is_empty() {
+                pf::CutProof::uncertified(val)
+            } else {
+                let base_ev = pf::ProofEvidence::Combined(pf::CombinedProof::new(
+                    all_rows,
+                    all_cols,
                     1,
-                    Vec::new(),
-                    Vec::new(),
                     pf::RoundMode::Exact,
-                ),
-            );
+                ));
+                pf::CutProof::relaxed(
+                    val,
+                    pf::RelaxedProof::new(
+                        Box::new(base_ev),
+                        1,
+                        Vec::new(),
+                        Vec::new(),
+                        pf::RoundMode::Exact,
+                    ),
+                )
+            };
             if let Some(cut_obj) = separate::finalize_cut_with_fallback(
                 &deriv,
                 cut::SeparatorSlot::Implied,

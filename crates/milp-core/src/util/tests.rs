@@ -1,13 +1,89 @@
 use std::time::{Duration, Instant};
 
+use proptest::prelude::*;
+
 use crate::clock;
 use crate::util::{
     TimeoutWatchdog, ceil_div_i128, f64_to_i64_clamped, f64_to_u64_clamped, floor_div_i128,
     fnv1a_64, fnv1a_64_update,
 };
 
+fn from_i128(x: i128) -> (i128, u128) {
+    (if x < 0 { -1 } else { 0 }, x as u128)
+}
+
+fn neg_i256(a: (i128, u128)) -> (i128, u128) {
+    let lo = (!a.1).wrapping_add(1);
+    let hi = (!a.0).wrapping_add(i128::from(lo == 0));
+    (hi, lo)
+}
+
+fn add_i256(a: (i128, u128), b: (i128, u128)) -> (i128, u128) {
+    let (lo, carry) = a.1.overflowing_add(b.1);
+    (a.0.wrapping_add(b.0).wrapping_add(i128::from(carry)), lo)
+}
+
+fn mul_i128_wide(a: i128, b: i128) -> (i128, u128) {
+    let ua = a.unsigned_abs();
+    let ub = b.unsigned_abs();
+    let (a_lo, a_hi) = (ua & u128::from(u64::MAX), ua >> 64);
+    let (b_lo, b_hi) = (ub & u128::from(u64::MAX), ub >> 64);
+    let p0 = a_lo * b_lo;
+    let p1 = a_lo * b_hi;
+    let p2 = a_hi * b_lo;
+    let p3 = a_hi * b_hi;
+    let mid = (p0 >> 64) + (p1 & u128::from(u64::MAX)) + (p2 & u128::from(u64::MAX));
+    let lo = (p0 & u128::from(u64::MAX)) | (mid << 64);
+    let hi = p3 + (p1 >> 64) + (p2 >> 64) + (mid >> 64);
+    let pos = (hi as i128, lo);
+    if (a < 0) != (b < 0) {
+        neg_i256(pos)
+    } else {
+        pos
+    }
+}
+
+fn assert_exact_floor_ceil(a: i128, b: i128) {
+    let fl = floor_div_i128(a, b);
+    let cl = ceil_div_i128(a, b);
+    if b == 0 || (a == i128::MIN && b == -1) {
+        assert_eq!(fl, None, "floor {a}/{b}");
+        assert_eq!(cl, None, "ceil {a}/{b}");
+        return;
+    }
+    let fl = fl.unwrap_or_else(|| panic!("floor {a}/{b} unexpectedly None"));
+    let cl = cl.unwrap_or_else(|| panic!("ceil {a}/{b} unexpectedly None"));
+
+    let a_w = from_i128(a);
+    let b_w = from_i128(b);
+
+    let fl_b = mul_i128_wide(fl, b);
+    let fl1_b = add_i256(fl_b, b_w);
+    if b > 0 {
+        assert!(fl_b <= a_w && a_w < fl1_b, "floor bound {a}/{b} -> {fl}");
+    } else {
+        assert!(fl_b >= a_w && a_w > fl1_b, "floor bound {a}/{b} -> {fl}");
+    }
+
+    let cl_b = mul_i128_wide(cl, b);
+    let clm1_b = add_i256(cl_b, neg_i256(b_w));
+    if b > 0 {
+        assert!(clm1_b < a_w && a_w <= cl_b, "ceil bound {a}/{b} -> {cl}");
+    } else {
+        assert!(clm1_b > a_w && a_w >= cl_b, "ceil bound {a}/{b} -> {cl}");
+    }
+
+    if fl_b == a_w {
+        assert_eq!(fl, cl, "exact division {a}/{b}");
+    } else {
+        assert_eq!(cl, fl + 1, "inexact division {a}/{b}");
+    }
+}
+
 #[test]
 fn floor_and_ceil_div_i128_handle_signs_zero_and_overflow() {
+    assert_eq!(floor_div_i128(5, -2), Some(-3));
+    assert_eq!(floor_div_i128(-5, -2), Some(2));
     assert_eq!(floor_div_i128(7, 3), Some(2));
     assert_eq!(floor_div_i128(-7, 3), Some(-3));
     assert_eq!(floor_div_i128(7, -3), Some(-3));
@@ -17,7 +93,13 @@ fn floor_and_ceil_div_i128_handle_signs_zero_and_overflow() {
     assert_eq!(floor_div_i128(1, 0), None);
     assert_eq!(floor_div_i128(i128::MIN, -1), None);
     assert_eq!(floor_div_i128(i128::MIN, 1), Some(i128::MIN));
+    assert_eq!(floor_div_i128(i128::MAX, -1), Some(i128::MIN + 1));
+    assert_eq!(floor_div_i128(i128::MIN, i128::MIN), Some(1));
+    assert_eq!(floor_div_i128(i128::MAX, i128::MIN), Some(-1));
+    assert_eq!(floor_div_i128(i128::MIN, i128::MAX), Some(-2));
 
+    assert_eq!(ceil_div_i128(5, -2), Some(-2));
+    assert_eq!(ceil_div_i128(-5, -2), Some(3));
     assert_eq!(ceil_div_i128(7, 3), Some(3));
     assert_eq!(ceil_div_i128(-7, 3), Some(-2));
     assert_eq!(ceil_div_i128(7, -3), Some(-2));
@@ -27,6 +109,67 @@ fn floor_and_ceil_div_i128_handle_signs_zero_and_overflow() {
     assert_eq!(ceil_div_i128(1, 0), None);
     assert_eq!(ceil_div_i128(i128::MIN, -1), None);
     assert_eq!(ceil_div_i128(i128::MAX, 1), Some(i128::MAX));
+    assert_eq!(ceil_div_i128(i128::MAX, -1), Some(i128::MIN + 1));
+    assert_eq!(ceil_div_i128(i128::MIN, i128::MIN), Some(1));
+    assert_eq!(ceil_div_i128(i128::MAX, i128::MIN), Some(0));
+    assert_eq!(ceil_div_i128(i128::MIN, i128::MAX), Some(-1));
+}
+
+#[test]
+fn floor_and_ceil_div_i128_satisfy_exact_grid_and_extremes() {
+    let extremes = [
+        0_i128,
+        1,
+        -1,
+        2,
+        -2,
+        3,
+        -3,
+        5,
+        -5,
+        6,
+        -6,
+        7,
+        -7,
+        i128::from(i64::MIN),
+        i128::from(i64::MIN) + 1,
+        i128::from(i64::MIN) - 3,
+        i128::from(i64::MAX),
+        i128::from(i64::MAX) - 1,
+        i128::from(i64::MAX) + 7,
+        i128::MIN,
+        i128::MIN + 1,
+        i128::MAX,
+        i128::MAX - 1,
+    ];
+    for &a in &extremes {
+        for &b in &extremes {
+            assert_exact_floor_ceil(a, b);
+        }
+    }
+    for a in -17_i128..=17 {
+        for b in -17_i128..=17 {
+            assert_exact_floor_ceil(a, b);
+        }
+    }
+}
+
+proptest! {
+    #[test]
+    fn floor_and_ceil_div_i128_exact_for_arbitrary_i128(
+        a in any::<i128>(),
+        b in any::<i128>(),
+    ) {
+        assert_exact_floor_ceil(a, b);
+    }
+
+    #[test]
+    fn floor_and_ceil_div_i128_exact_for_small_divisors(
+        a in -1_000_i128..=1_000,
+        b in -100_i128..=100,
+    ) {
+        assert_exact_floor_ceil(a, b);
+    }
 }
 
 #[test]

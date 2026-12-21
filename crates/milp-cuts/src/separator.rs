@@ -273,7 +273,10 @@ impl CutSink for CandidateSink {
             return Err(CutError::InvalidCut("empty cut support"));
         }
         if matches!(self.certified, policy::CertifiedMode::Vipr)
-            && matches!(candidate.proof().evidence, cp::ProofEvidence::Relaxed(_))
+            && matches!(
+                candidate.proof().evidence,
+                cp::ProofEvidence::Relaxed(_) | cp::ProofEvidence::Uncertified
+            )
         {
             return Ok(false);
         }
