@@ -1,0 +1,409 @@
+//! Single-level exact hold lowering, attached-row elision, and GCD coefficient scaling.
+
+use num_bigint::BigInt;
+use num_rational::BigRational;
+use num_traits::{Signed as _, ToPrimitive as _, Zero as _};
+
+use milp_core::{domain, problem};
+use milp_exact::{integer, number};
+
+use super::face_fixings::{fixed_col_value, tighten_column_side};
+use crate as search;
+
+pub(super) fn lower_single_hold(
+    source: &problem::Problem,
+    cols: &mut [problem::column::Column],
+    constraints: &mut Vec<Option<problem::constraint::Constraint>>,
+    lvl_id: problem::objective::LevelId,
+    limit: &number::Rational,
+) -> Result<bool, search::SearchError> {
+    let Some(listed) = source.objectives().level(lvl_id) else {
+        return Ok(true);
+    };
+    let Some(obj) = source.objectives().objective(listed.objective()) else {
+        return Ok(true);
+    };
+
+    let mut rhs_rat =
+        limit.to_big_rational() - BigRational::from_integer(BigInt::from(listed.offset()));
+    let mut unfixed_terms = Vec::with_capacity(obj.terms().len());
+    for &(col_id, coeff) in obj.terms() {
+        if coeff == 0 {
+            continue;
+        }
+        if let Some(fixed_val) = fixed_col_value(cols, col_id) {
+            let delta = BigInt::from(coeff) * BigInt::from(fixed_val);
+            rhs_rat -= BigRational::from_integer(delta);
+        } else {
+            unfixed_terms.push((col_id, coeff));
+        }
+    }
+
+    if unfixed_terms.is_empty() {
+        clear_level_rows(constraints, lvl_id);
+        return Ok(!rhs_rat.is_negative());
+    }
+
+    let all_integer = unfixed_terms.iter().all(|&(c, _)| {
+        cols.get(c.slot())
+            .is_some_and(|col| col.integrality() == problem::column::Integrality::Integer)
+    });
+
+    let (scaled_terms, rhs_i64) = if all_integer {
+        simplify_integer_hold_row(&unfixed_terms, &rhs_rat)?
+    } else {
+        scale_fractional_hold_row(&unfixed_terms, &rhs_rat)?
+    };
+
+    if scaled_terms.len() == 1
+        && let Some(&(col_id, coeff)) = scaled_terms.first()
+        && let Some(col) = cols.get(col_id.slot())
+    {
+        let exact_singleton = if col.integrality() == problem::column::Integrality::Integer {
+            Some(if coeff > 0 {
+                (
+                    domain::Side::Upper,
+                    floor_div_i128(i128::from(rhs_i64), i128::from(coeff)),
+                )
+            } else {
+                (
+                    domain::Side::Lower,
+                    ceil_div_i128(-i128::from(rhs_i64), -i128::from(coeff)),
+                )
+            })
+        } else if i128::from(rhs_i64) % i128::from(coeff) == 0 {
+            let bound_128 = i128::from(rhs_i64) / i128::from(coeff);
+            Some(if coeff > 0 {
+                (domain::Side::Upper, bound_128)
+            } else {
+                (domain::Side::Lower, bound_128)
+            })
+        } else {
+            None
+        };
+
+        if let Some((side, bound_128)) = exact_singleton
+            && let Ok(bound_i64) = i64::try_from(bound_128)
+            && domain::Bounds::admits(bound_128)
+            && let Some(col_mut) = cols.get_mut(col_id.slot())
+        {
+            clear_level_rows(constraints, lvl_id);
+            return tighten_column_side(col_mut, side, bound_i64);
+        }
+    }
+
+    if update_existing_level_row(constraints, lvl_id, &scaled_terms, rhs_i64) {
+        return Ok(true);
+    }
+    if let Some(attached_id) = listed.row()
+        && try_elide_attached_row(cols, constraints, attached_id, &scaled_terms, rhs_i64)
+    {
+        return Ok(true);
+    }
+
+    let lin =
+        problem::constraint::LinearConstraint::new(scaled_terms, domain::Range::AtMost(rhs_i64));
+    constraints.push(Some(problem::constraint::Constraint::linear(
+        lin,
+        problem::constraint::Origin::Level(lvl_id),
+    )));
+
+    Ok(true)
+}
+
+fn clear_level_rows(
+    constraints: &mut [Option<problem::constraint::Constraint>],
+    lvl_id: problem::objective::LevelId,
+) {
+    for slot in constraints.iter_mut() {
+        if let Some(con) = slot
+            && con.origin() == problem::constraint::Origin::Level(lvl_id)
+        {
+            *slot = None;
+        }
+    }
+}
+
+fn update_existing_level_row(
+    constraints: &mut [Option<problem::constraint::Constraint>],
+    lvl_id: problem::objective::LevelId,
+    scaled_terms: &[(problem::column::Id, i64)],
+    rhs_i64: i64,
+) -> bool {
+    let mut updated = false;
+    for slot in constraints.iter_mut() {
+        let Some(con) = slot.as_ref() else {
+            continue;
+        };
+        if con.origin() != problem::constraint::Origin::Level(lvl_id) {
+            continue;
+        }
+        if !updated {
+            let effective_rhs = if let Some(cur_lin) = con.as_linear()
+                && cur_lin.terms() == scaled_terms
+                && let domain::Range::AtMost(cur_hi) = cur_lin.range()
+            {
+                cur_hi.min(rhs_i64)
+            } else {
+                rhs_i64
+            };
+            let lin = problem::constraint::LinearConstraint::new(
+                scaled_terms.to_vec(),
+                domain::Range::AtMost(effective_rhs),
+            );
+            *slot = Some(problem::constraint::Constraint::linear(
+                lin,
+                problem::constraint::Origin::Level(lvl_id),
+            ));
+            updated = true;
+        } else {
+            *slot = None;
+        }
+    }
+
+    updated
+}
+
+fn try_elide_attached_row(
+    cols: &[problem::column::Column],
+    constraints: &mut [Option<problem::constraint::Constraint>],
+    attached_id: problem::constraint::Id,
+    held_terms: &[(problem::column::Id, i64)],
+    held_rhs: i64,
+) -> bool {
+    let Some(slot) = constraints.get_mut(attached_id.slot()) else {
+        return false;
+    };
+    let Some(con) = slot.as_ref() else {
+        return false;
+    };
+    let Some(lin) = con.as_linear() else {
+        return false;
+    };
+
+    let mut fixed_shift = 0_i128;
+    let mut att_unfixed = Vec::with_capacity(lin.terms().len());
+    for &(col_id, coeff) in lin.terms() {
+        if coeff == 0 {
+            continue;
+        }
+        if let Some(fixed_val) = fixed_col_value(cols, col_id) {
+            let Some(prod) = i128::from(coeff).checked_mul(i128::from(fixed_val)) else {
+                return false;
+            };
+            let Some(next) = fixed_shift.checked_add(prod) else {
+                return false;
+            };
+            fixed_shift = next;
+        } else {
+            att_unfixed.push((col_id, coeff));
+        }
+    }
+
+    let Some(scale_rat) = proportional_positive_ratio(&att_unfixed, held_terms) else {
+        return false;
+    };
+    let (rhs_num, rhs_den) = (
+        scale_rat.numer() * BigInt::from(held_rhs),
+        scale_rat.denom().clone(),
+    );
+    let (lo, hi) = lin.range().bounds();
+
+    let unfixed_all_int = att_unfixed.iter().all(|&(c, _)| {
+        cols.get(c.slot())
+            .is_some_and(|col| col.integrality() == problem::column::Integrality::Integer)
+    });
+    let adj_ub_big = if unfixed_all_int {
+        floor_div_bigint(&rhs_num, &rhs_den)
+    } else if (&rhs_num % &rhs_den).is_zero() {
+        &rhs_num / &rhs_den
+    } else {
+        return false;
+    };
+
+    let Some(adj_ub) = BigInt::to_i128(&adj_ub_big) else {
+        return false;
+    };
+    let Some(full_ub) = adj_ub.checked_add(fixed_shift) else {
+        return false;
+    };
+    let Ok(full_ub_i64) = i64::try_from(full_ub) else {
+        return false;
+    };
+
+    let new_hi = Some(hi.map_or(full_ub_i64, |cur| cur.min(full_ub_i64)));
+    let next_range = match (lo, new_hi) {
+        (Some(l), Some(u)) if l > u => return false,
+        (Some(l), Some(u)) if l == u => domain::Range::Equal(l),
+        (Some(l), Some(u)) => match domain::Range::between(l, u) {
+            Ok(r) => r,
+            Err(_) => return false,
+        },
+        (None, Some(u)) => domain::Range::AtMost(u),
+        (Some(l), None) => domain::Range::AtLeast(l),
+        (None, None) => return false,
+    };
+
+    let updated = problem::constraint::LinearConstraint::new(lin.terms().to_vec(), next_range);
+    *slot = Some(problem::constraint::Constraint::linear(
+        updated,
+        con.origin(),
+    ));
+
+    true
+}
+
+fn proportional_positive_ratio(
+    att_terms: &[(problem::column::Id, i64)],
+    held_terms: &[(problem::column::Id, i64)],
+) -> Option<BigRational> {
+    if att_terms.len() != held_terms.len() || att_terms.is_empty() {
+        return None;
+    }
+    let mut ratio: Option<BigRational> = None;
+    for (&(c_a, v_a), &(c_h, v_h)) in att_terms.iter().zip(held_terms.iter()) {
+        if c_a != c_h || v_h == 0 || v_a == 0 {
+            return None;
+        }
+        let r = BigRational::new(BigInt::from(v_a), BigInt::from(v_h));
+        if !r.is_positive() {
+            return None;
+        }
+        match &ratio {
+            None => ratio = Some(r),
+            Some(expected) if *expected != r => return None,
+            Some(_) => {}
+        }
+    }
+
+    ratio
+}
+
+fn simplify_integer_hold_row(
+    terms: &[(problem::column::Id, i64)],
+    rhs_rat: &BigRational,
+) -> Result<(Vec<(problem::column::Id, i64)>, i64), search::SearchError> {
+    let rhs_floor = floor_big_rational(rhs_rat);
+    let g = gcd_coeffs_bigint(terms);
+    let div_rhs = if g > BigInt::from(1_i64) {
+        floor_div_bigint(&rhs_floor, &g)
+    } else {
+        rhs_floor
+    };
+    let div_terms: Option<Vec<(problem::column::Id, i64)>> = terms
+        .iter()
+        .map(|&(c, a)| {
+            let scaled = BigInt::from(a) / &g;
+            i64::try_from(&scaled)
+                .ok()
+                .filter(|&v| domain::Coefficient::admits(i128::from(v)))
+                .map(|v| (c, v))
+        })
+        .collect();
+    if let (Some(st), Ok(rhs_i64)) = (div_terms, i64::try_from(&div_rhs))
+        && domain::Bounds::admits(i128::from(rhs_i64))
+    {
+        return Ok((st, rhs_i64));
+    }
+
+    Err(search::SearchError::Model {
+        detail: "integer lexicographic hold RHS exceeds representable i64 range".to_owned(),
+    })
+}
+
+fn scale_fractional_hold_row(
+    terms: &[(problem::column::Id, i64)],
+    rhs_rat: &BigRational,
+) -> Result<(Vec<(problem::column::Id, i64)>, i64), search::SearchError> {
+    let n = rhs_rat.numer().clone();
+    let d = rhs_rat.denom().clone();
+    let row_gcd = gcd_coeffs_bigint(terms);
+    let g_all = integer::gcd_bigint(&row_gcd, &n);
+    let g_all = if g_all.is_zero() {
+        BigInt::from(1_i64)
+    } else {
+        g_all
+    };
+
+    let scaled_rhs = &n / &g_all;
+    let Some(rhs_i64) = i64::try_from(&scaled_rhs)
+        .ok()
+        .filter(|&rhs| domain::Bounds::admits(i128::from(rhs)))
+    else {
+        return Err(search::SearchError::Model {
+            detail: "fractional lexicographic hold RHS exceeds the row-side limit".to_owned(),
+        });
+    };
+
+    let mut out_terms = Vec::with_capacity(terms.len());
+    for &(col, a) in terms {
+        let num = BigInt::from(a) * &d;
+        let coeff_big = num / &g_all;
+        let Ok(coeff_i64) = i64::try_from(&coeff_big) else {
+            return Err(search::SearchError::Model {
+                detail: "fractional lexicographic hold scaling exceeds coefficient range"
+                    .to_owned(),
+            });
+        };
+        if !domain::Coefficient::admits(i128::from(coeff_i64)) {
+            return Err(search::SearchError::Model {
+                detail: "fractional lexicographic hold coefficient exceeds 2^46 limit".to_owned(),
+            });
+        }
+        out_terms.push((col, coeff_i64));
+    }
+
+    Ok((out_terms, rhs_i64))
+}
+
+fn gcd_coeffs_bigint(terms: &[(problem::column::Id, i64)]) -> BigInt {
+    let mut g = BigInt::zero();
+    for &(_, coeff) in terms {
+        if coeff == 0 {
+            continue;
+        }
+        g = if g.is_zero() {
+            BigInt::from(coeff).abs()
+        } else {
+            integer::gcd_bigint(&g, &BigInt::from(coeff))
+        };
+        if g == BigInt::from(1_i64) {
+            return g;
+        }
+    }
+
+    if g.is_zero() { BigInt::from(1_i64) } else { g }
+}
+
+fn floor_big_rational(r: &BigRational) -> BigInt {
+    floor_div_bigint(r.numer(), r.denom())
+}
+
+fn floor_div_bigint(num: &BigInt, den: &BigInt) -> BigInt {
+    let (q, rem) = (num / den, num % den);
+    if !rem.is_zero() && (num.is_negative() != den.is_negative()) {
+        q - 1_i64
+    } else {
+        q
+    }
+}
+
+pub(super) const fn floor_div_i128(num: i128, den: i128) -> i128 {
+    let q = num / den;
+    let r = num % den;
+    if r != 0 && ((num < 0) != (den < 0)) {
+        q - 1
+    } else {
+        q
+    }
+}
+
+pub(super) const fn ceil_div_i128(num: i128, den: i128) -> i128 {
+    let q = num / den;
+    let r = num % den;
+    if r != 0 && ((num > 0) == (den > 0)) {
+        q + 1
+    } else {
+        q
+    }
+}

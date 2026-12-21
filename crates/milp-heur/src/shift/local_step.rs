@@ -1,0 +1,263 @@
+//! Priority-queue breakpoint neighborhood step and width synchronization helpers.
+
+use milp_core::{clock, problem};
+use milp_model::kernel::{model, trail};
+
+use crate::{row_eval, verify};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct ShiftQueueItem {
+    pub(super) score_improvement: i128,
+    pub(super) neg_obj_gain: i128,
+    pub(super) rev_col: usize,
+    pub(super) stamp: u64,
+    pub(super) col: usize,
+    pub(super) next_val: i64,
+}
+
+pub(super) struct WidthSyncCursor {
+    cursor: usize,
+    stride: usize,
+}
+
+pub(super) struct DirtyColTracker {
+    pub(super) cols: Vec<usize>,
+    mark: Vec<u32>,
+    pub(super) epoch: u32,
+}
+
+impl DirtyColTracker {
+    pub(super) fn new(ncols: usize) -> Self {
+        Self {
+            cols: Vec::new(),
+            mark: vec![0_u32; ncols],
+            epoch: 1,
+        }
+    }
+
+    pub(super) fn push(&mut self, col: usize) -> bool {
+        if let Some(slot) = self.mark.get_mut(col)
+            && *slot != self.epoch
+        {
+            *slot = self.epoch;
+            self.cols.push(col);
+            return true;
+        }
+
+        false
+    }
+
+    pub(super) fn clear_and_advance(&mut self) {
+        self.cols.clear();
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.mark.fill(0);
+            self.epoch = 1;
+        }
+    }
+}
+
+pub(super) struct SyncBuffers<'a> {
+    pub(super) vals: &'a mut [i64],
+    pub(super) inc: &'a mut row_eval::IncrementalRows,
+    pub(super) col_stamps: &'a mut [u64],
+    pub(super) dirty: &'a mut DirtyColTracker,
+}
+
+impl WidthSyncCursor {
+    pub(super) fn new(stride: usize) -> Self {
+        Self {
+            cursor: 0,
+            stride: stride.max(1),
+        }
+    }
+
+    pub(super) fn sync_chunk(
+        &mut self,
+        km: &model::Model,
+        trail_state: &trail::Trail,
+        buf: &mut SyncBuffers<'_>,
+        frame: &mut clock::ClockFrame<'_>,
+    ) {
+        let ncols = km.num_cols();
+        if ncols == 0 {
+            return;
+        }
+        let steps = self.stride.min(ncols);
+        for _ in 0..steps {
+            if frame.is_expired() {
+                break;
+            }
+            let c = self.cursor % ncols;
+            self.cursor = (c + 1) % ncols;
+            let Some(spec) = km.columns().get(c) else {
+                continue;
+            };
+            if spec.integrality != problem::column::Integrality::Integer {
+                continue;
+            }
+            let Some(cbox) = trail_state.box_of(spec.id) else {
+                continue;
+            };
+            let cur_v = buf.vals.get(c).copied().unwrap_or(0);
+            let clamped = verify::clamp_i64_to_box(cbox.lower, cbox.upper, cur_v);
+            if clamped != cur_v {
+                if let Some(slot) = buf.vals.get_mut(c) {
+                    *slot = clamped;
+                }
+                buf.inc
+                    .update_column(km, c, cur_v, clamped, buf.vals, frame);
+                bump_neighbors(km, c, buf.col_stamps, buf.dirty, frame);
+            }
+            frame.record(clock::CounterFamily::Polish, 1);
+        }
+    }
+}
+
+pub(super) fn bump_neighbors(
+    km: &model::Model,
+    col: usize,
+    col_stamps: &mut [u64],
+    dirty: &mut DirtyColTracker,
+    frame: &mut clock::ClockFrame<'_>,
+) {
+    let Some(spec) = km.columns().get(col) else {
+        return;
+    };
+    if dirty.push(col)
+        && let Some(s) = col_stamps.get_mut(col)
+    {
+        *s = s.saturating_add(1);
+    }
+    for entry in km.col_linear_entries(spec.id) {
+        if frame.is_expired() {
+            break;
+        }
+        let terms = km.linear_terms(entry.row_slot);
+        frame.record(
+            clock::CounterFamily::Scan,
+            u64::try_from(terms.len().max(1)).unwrap_or(1),
+        );
+        for term in terms {
+            let nb = term.column.slot();
+            if dirty.push(nb)
+                && let Some(s) = col_stamps.get_mut(nb)
+            {
+                *s = s.saturating_add(1);
+            }
+        }
+    }
+}
+
+pub(super) struct IntegerStepView<'a> {
+    pub(super) km: &'a model::Model,
+    pub(super) inc: &'a row_eval::IncrementalRows,
+    pub(super) obj_coeffs: &'a [i64],
+    pub(super) lin_weights: &'a [u64],
+}
+
+pub(super) fn best_integer_step_for_col(
+    view: &IntegerStepView<'_>,
+    col: usize,
+    cur_val: i64,
+    cbox: &trail::ColBox,
+    frame: &mut clock::ClockFrame<'_>,
+) -> Option<(i128, i128, i64)> {
+    let km = view.km;
+    let inc = view.inc;
+    let obj_coeffs = view.obj_coeffs;
+    let lin_weights = view.lin_weights;
+    let spec = km.columns().get(col)?;
+    if spec.integrality != problem::column::Integrality::Integer {
+        return None;
+    }
+    let (lo, hi) = verify::box_bounds_i64(cbox);
+    if lo >= hi {
+        return None;
+    }
+
+    let mut candidates: Vec<i64> = Vec::with_capacity(8);
+    for cand in [
+        lo,
+        hi,
+        cur_val.saturating_sub(1),
+        cur_val.saturating_add(1),
+        0,
+    ] {
+        let clamped = verify::clamp_i64_to_box(cbox.lower, cbox.upper, cand);
+        if clamped != cur_val && !candidates.contains(&clamped) {
+            candidates.push(clamped);
+        }
+    }
+
+    let entries = km.col_linear_entries(spec.id);
+    frame.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(entries.len().div_ceil(8).max(1)).unwrap_or(1),
+    );
+    let act_map = |r: usize| inc.linear_activity(r);
+    for entry in entries {
+        if frame.is_expired() {
+            break;
+        }
+        if entry.row_slot >= km.num_linear() {
+            continue;
+        }
+        let Some(act) = act_map(entry.row_slot) else {
+            continue;
+        };
+        let a = i128::from(entry.coeff);
+        if a == 0 {
+            continue;
+        }
+        let (r_lo, r_hi) = inc.linear_range(entry.row_slot);
+        for rhs in [r_lo, r_hi].into_iter().flatten() {
+            let slack = rhs.saturating_sub(act);
+            let step_floor = slack.div_euclid(a);
+            let step_ceil = if slack % a == 0 {
+                step_floor
+            } else {
+                step_floor + if (slack > 0) == (a > 0) { 1 } else { 0 }
+            };
+            for delta in [step_floor, step_ceil] {
+                if let Ok(d_i64) = i64::try_from(delta) {
+                    let cand = verify::clamp_i64_to_box(
+                        cbox.lower,
+                        cbox.upper,
+                        cur_val.saturating_add(d_i64),
+                    );
+                    if cand != cur_val && !candidates.contains(&cand) {
+                        candidates.push(cand);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut best: Option<(i128, i128, i64)> = None;
+    let deg_work = u64::try_from(entries.len().div_ceil(4).max(1)).unwrap_or(1);
+    for cand in candidates {
+        if frame.is_expired() {
+            break;
+        }
+        frame.record(clock::CounterFamily::Polish, deg_work);
+        let delta_v = inc.delta_weighted_violation(km, col, cur_val, cand, lin_weights);
+        let obj_d = row_eval::IncrementalRows::delta_objective(obj_coeffs, col, cur_val, cand);
+        let improv = -delta_v;
+        let better = if improv > 0 {
+            true
+        } else {
+            improv == 0 && inc.total_violated() == 0 && obj_d < 0
+        };
+        if !better {
+            continue;
+        }
+        let neg_obj = -obj_d;
+        let take = best.is_none_or(|(bi, bo, _)| (improv, neg_obj) > (bi, bo));
+        if take {
+            best = Some((improv, neg_obj, cand));
+        }
+    }
+
+    best
+}

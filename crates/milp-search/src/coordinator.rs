@@ -6,10 +6,9 @@ use milp_core::{clock, domain, exec, problem, proof, space};
 use milp_cuts::pool;
 use milp_exact::number;
 use milp_heur as heur;
-use milp_model::kernel::{cert_policy, conflict, cut, metrics};
+use milp_model::kernel::{cert_policy, cut, metrics};
 use milp_model::lp_bridge::{basis, direct};
 use milp_model::policy;
-use milp_presolve::{postsolve, record as presolve_record};
 
 use crate::branch::{self, pseudocost, reduced_costs, state};
 #[cfg(feature = "vipr")]
@@ -17,6 +16,9 @@ use crate::vipr_bridge;
 
 mod metrics_merge;
 mod root_helpers;
+mod root_outcomes;
+mod root_stage;
+mod setup;
 mod slice_policy;
 mod tree_loop;
 
@@ -24,11 +26,16 @@ mod tree_loop;
 mod tests;
 
 pub(crate) use self::metrics_merge::merge_into_metrics;
-use self::root_helpers::{
-    RootStopAccounting, RootStopPayload, emit_static_lex_cuts_into_coord,
-    finalize_root_stop_result, map_pseudocosts_to_reduced, run_root_restart,
+use self::root_helpers::{emit_static_lex_cuts_into_coord, run_root_restart};
+use self::root_stage::{
+    ReadyForTreeData, RootStageAccounting, RootStageDispatch, RootStageExecEnv, RootStageInputs,
+    run_root_stage_or_resume,
 };
-use self::slice_policy::{RestartStep, retain_tables, root_init_policy};
+use self::setup::{
+    LevelSetupAccounting, LevelSetupEnv, SetupOutcome, build_or_reuse_level_ctx,
+    run_pure_lp_fast_path,
+};
+use self::slice_policy::RestartStep;
 use self::tree_loop::{TreeResumeEnv, resume_tree_search, run_tree_search_loop};
 use crate::{self as search, barrier, commit, holds, pure_lp, restart, root};
 
@@ -88,9 +95,6 @@ pub(crate) use self::records::{
     LevelCarryover, LevelCertResult, LevelTelemetry, PriorTreeState, ReducedCostHandoff,
     RestartRuntime, RootCarryover, SymmetryRuntime, is_column_identity, remap_pending_pseudocosts,
     run_bounded_symmetry,
-};
-use self::records::{
-    RootStopCarryover, RootStopCert, RootStopOutcomeState, select_surviving_tables,
 };
 
 /// Suspended `EpochTreeSearch` state preserved across `TreeQuantum` slices.
@@ -211,7 +215,7 @@ pub(crate) fn solve_single_level(
 /// Runs one full or root-init slice of a single objective level while optionally reusing a
 /// cached reduced-space formulation and preserving working-space tables across quantum slices.
 pub(crate) fn solve_single_level_with_control(
-    mut input: SingleLevelInput,
+    input: SingleLevelInput,
     mut control: SliceControl,
     mip_policy: &policy::MipPolicy,
     execution: &exec::Execution,
@@ -226,13 +230,13 @@ pub(crate) fn solve_single_level_with_control(
         input.historical_stats,
     );
     let mut global_metrics = metrics::Metrics::new();
-    let mut heur_scheduler = match &control.resumable {
+    let heur_scheduler = match &control.resumable {
         Some(ResumableBlockState::RootStage(s)) => s.prior_heur.clone(),
         Some(ResumableBlockState::ReadyForTree(s)) => s.prior_heur.clone(),
         Some(ResumableBlockState::TreeSearch(s)) => s.prior.heur.clone(),
         None => heur::scheduler::HeurScheduler::from_heur_policy(&mip_policy.heur),
     };
-    let mut heur_delta = heur::scheduler::SchedulerDelta::new();
+    let heur_delta = heur::scheduler::SchedulerDelta::new();
     let cert_pol = cert_policy::CertificationPolicy::from_policy(mip_policy.cert);
 
     if let clock::CheckOutcome::Stop(reason) =
@@ -285,906 +289,107 @@ pub(crate) fn solve_single_level_with_control(
     if control.resumable.is_none()
         && pure_lp::is_pure_lp_eligible(&prob, mip_policy, &input.held_limits)
     {
-        let held_ids: Vec<problem::objective::LevelId> =
-            input.held_limits.iter().map(|h| h.level()).collect();
-        let lp_res = pure_lp::solve_pure_lp_with_held_levels(
-            &prob,
-            active_level,
-            proof::HeldLevels::Only(&held_ids),
-            mip_policy,
-            input.clone_state.carried_basis.as_ref(),
-            (cancel, &mut global_clock, &mut global_metrics),
-        )?;
-        let stopped_by_work_limit = matches!(
-            lp_res.outcome.status,
-            search::SolveStatus::FeasibleStopped {
-                reason: clock::StopReason::WorkLimit
-            } | search::SolveStatus::UnsettledStopped {
-                reason: clock::StopReason::WorkLimit
-            }
-        );
-        if !stopped_by_work_limit {
-            search::report_dual_bound(
-                observer,
+        return run_pure_lp_fast_path(
+            input,
+            LevelSetupEnv {
+                prob: &prob,
                 active_level,
-                lp_res.outcome.best_dual_bound.as_ref(),
-                lp_res.incumbent.as_ref().map(|i| &i.point.objective),
-                global_clock.cumulative_sub_ticks(),
-            );
-        }
-        if let Some(inc) = lp_res.incumbent.as_ref() {
-            commit::announce_incumbent(
-                observer,
-                active_level,
-                inc,
-                global_clock.cumulative_sub_ticks(),
-            );
-        }
-        let surviving_cuts = input.clone_state.carried_cuts;
-        let surviving_clauses = input.clone_state.carried_clauses;
-        let surviving_fixings = input.clone_state.carried_fixings;
-        let surviving_pseudocosts = input.clone_state.carried_pseudocosts;
-        return Ok(ControlledSliceResult {
-            result: SingleLevelResult {
-                outcome: lp_res.outcome,
-                incumbent: lp_res.incumbent,
-                ray: lp_res.ray,
-                optimality: lp_res.optimality,
-                carryover: LevelCarryover {
-                    final_basis: lp_res.basis,
-                    surviving_cuts,
-                    surviving_clauses,
-                    surviving_fixings,
-                    surviving_pseudocosts,
-                    root_postsolve: Some(Arc::new(postsolve::Postsolve::identity())),
-                    root_reduced_costs: lp_res.reduced_costs,
-                    cached_reduced: control.cached_reduced,
-                },
-                heur_delta,
-                telemetry: LevelTelemetry {
-                    metrics: global_metrics,
-                    cumulative_sub_ticks: global_clock.cumulative_sub_ticks(),
-                    cumulative_stats: global_clock.cumulative_stats(),
-                },
-                cert: LevelCertResult {
-                    vipr_status: crate::ViprStatus::NotRequested,
-                    #[cfg(feature = "vipr")]
-                    vipr_proof: None,
-                },
+                mip_policy,
+                cert_pol,
+                cancel,
+                cached_reduced: control.cached_reduced,
             },
-            resumable: None,
-        });
+            &mut global_clock,
+            &mut global_metrics,
+            heur_delta,
+            observer,
+        );
     }
 
     let mut pre_clk =
         clock::DetClock::new(clock::WorkerId::MAIN, mip_policy.execution.family_weights());
-    let mut fixings_table = reduced_costs::GlobalFixingTable::new();
-    let (ctx_arc, carried_pseudocost_table, carried_orig_fixings) = if let Some(cached) =
-        control.cached_reduced
-    {
-        let _ = fixings_table.merge_fixings(&input.clone_state.carried_fixings);
-        (cached.ctx, cached.pseudocost_table, cached.orig_fixings)
-    } else {
-        observer.on_event(&search::SearchEvent::StageEntered {
-            stage: search::DriverStage::Presolve,
-            level: active_level,
-        });
-        let acceptance = if prob.families().is_empty() {
-            space::Acceptance::Every
-        } else {
-            space::Acceptance::Refusing
-        };
-        let mut presolve_pol = mip_policy.presolve;
-        if cert_pol.emit_vipr_certificate {
-            presolve_pol.enabled = policy::Switch::Off;
-        }
-        let (presolve_out, pre_spent) = restart::run_bounded_presolve(
-            &prob,
-            presolve_pol,
-            acceptance,
+    let prepared = match build_or_reuse_level_ctx(
+        input,
+        LevelSetupEnv {
+            prob: &prob,
+            active_level,
             mip_policy,
-            heur_scheduler.ablation_overrides(),
-            (&mut global_clock, &mut pre_clk),
+            cert_pol,
             cancel,
-        )?;
-        global_metrics.record_phase(metrics::Phase::Presolve, pre_spent);
-
-        let mut level_ctx = match presolve_out {
-            presolve_record::Outcome::Infeasible { .. } => {
-                #[cfg(feature = "vipr")]
-                let (vipr_proof, vipr_status) = vipr_bridge::emit_root_vipr_opt(
-                    vipr_recorder
-                        .as_mut()
-                        .and_then(vipr_bridge::TreeViprState::as_active_mut),
-                    &prob,
-                    active_level,
-                    mip_policy,
-                    None,
-                    &mut global_clock,
-                )?;
-                #[cfg(not(feature = "vipr"))]
-                let vipr_status = if cert_pol.emit_vipr_certificate {
-                    crate::ViprStatus::NotProven
-                } else {
-                    crate::ViprStatus::NotRequested
-                };
-                return Ok(ControlledSliceResult {
-                    result: SingleLevelResult {
-                        outcome: search::LevelOutcome {
-                            level: active_level,
-                            status: search::SolveStatus::Infeasible,
-                            best_dual_bound: None,
-                            best_incumbent: None,
-                            hold_state: search::HoldState::None,
-                            nodes_explored: 0,
-                            work_spent_sub_ticks: global_clock.level_sub_ticks(),
-                            incumbent_trail: search::IncumbentTrail::default(),
-                        },
-                        incumbent: None,
-                        ray: None,
-                        optimality: None,
-                        carryover: LevelCarryover {
-                            final_basis: input.clone_state.carried_basis,
-                            surviving_cuts: input.clone_state.carried_cuts,
-                            surviving_clauses: input.clone_state.carried_clauses,
-                            surviving_fixings: input.clone_state.carried_fixings,
-                            surviving_pseudocosts: input.clone_state.carried_pseudocosts,
-                            root_postsolve: None,
-                            root_reduced_costs: None,
-                            cached_reduced: None,
-                        },
-                        heur_delta,
-                        telemetry: LevelTelemetry {
-                            metrics: global_metrics,
-                            cumulative_sub_ticks: global_clock.cumulative_sub_ticks(),
-                            cumulative_stats: global_clock.cumulative_stats(),
-                        },
-                        cert: LevelCertResult {
-                            vipr_status,
-                            #[cfg(feature = "vipr")]
-                            vipr_proof,
-                        },
-                    },
-                    resumable: None,
-                });
-            }
-            presolve_record::Outcome::Reduced(reduced) => restart::build_level_ctx(
-                Arc::new(reduced.problem),
-                Arc::clone(&prob),
-                reduced.postsolve,
-                reduced.structure,
-                active_level.slot(),
-            )?,
-            presolve_record::Outcome::Stopped(stopped) => restart::build_level_ctx(
-                Arc::new(stopped.partial.problem),
-                Arc::clone(&prob),
-                stopped.partial.postsolve,
-                stopped.partial.structure,
-                active_level.slot(),
-            )?,
-            presolve_record::Outcome::Unchanged {
-                postsolve: ps,
-                structure: st,
-                ..
-            } => restart::build_level_ctx(
-                Arc::clone(&prob),
-                Arc::clone(&prob),
-                *ps,
-                *st,
-                active_level.slot(),
-            )?,
-        };
-
-        if cert_pol.permits_symmetry(mip_policy.symmetry.enabled)
-            && mip_policy.symmetry.trigger == policy::SymmetryTrigger::Root
-            && matches!(
-                search::check_budget(mip_policy, &global_clock, cancel),
-                clock::CheckOutcome::Continue
-            )
-        {
-            let rem_sym = search::remaining_work_sub_ticks(mip_policy, &global_clock);
-            let sym_det = run_bounded_symmetry(
-                &level_ctx.problems.problem,
-                mip_policy,
-                rem_sym,
-                cancel,
-                &mut pre_clk,
-            )?;
-            let sd = pre_clk.take_delta();
-            global_metrics.record_phase(metrics::Phase::PropagationConflict, sd.sub_ticks());
-            global_clock.merge_deltas([sd]);
-            if !sym_det.propagator.is_empty() {
-                level_ctx.symmetry = Some(Arc::new(sym_det.propagator));
-            }
-        }
-
-        let built_ctx = Arc::new(level_ctx);
-        if built_ctx.problems.postsolve.is_identity() {
-            let _ = fixings_table.merge_fixings(&input.clone_state.carried_fixings);
-        } else {
-            input.clone_state.carried_cuts = pool::CutPool::with_capacity(
-                usize::try_from(mip_policy.cuts.pool_capacity.get()).unwrap_or(4_096),
-            );
-            if !is_column_identity(&built_ctx.problems.postsolve) {
-                input.clone_state.carried_basis = None;
-            }
-            input.clone_state.carried_clauses =
-                conflict::ConflictStore::from_policy(&mip_policy.kernel);
-            input.clone_state.carried_pseudocosts = input
-                .clone_state
-                .carried_pseudocosts
-                .take()
-                .and_then(|pending| {
-                    map_pseudocosts_to_reduced(pending, &built_ctx.problems.postsolve)
-                });
-            if let Some(fates) = built_ctx.problems.postsolve.column_fates() {
-                let mapped: Vec<_> = input
-                    .clone_state
-                    .carried_fixings
-                    .iter()
-                    .filter_map(|fix| {
-                        let &postsolve::Fate::Kept(red_col) = fates.get(fix.column.slot())? else {
-                            return None;
-                        };
-                        (built_ctx
-                            .problems
-                            .postsolve
-                            .unmerged_original_column(red_col)
-                            == Some(fix.column))
-                        .then(|| {
-                            reduced_costs::GlobalFixing::new(
-                                red_col,
-                                fix.side,
-                                fix.value,
-                                fix.validity,
-                            )
-                        })
-                    })
-                    .collect();
-                let _ = fixings_table.merge_fixings(&mapped);
-            }
-        }
-        (built_ctx, None, Vec::new())
+            cached_reduced: control.cached_reduced,
+        },
+        LevelSetupAccounting {
+            global_clock: &mut global_clock,
+            global_metrics: &mut global_metrics,
+            heur_scheduler: &heur_scheduler,
+            heur_delta,
+            pre_clk: &mut pre_clk,
+            #[cfg(feature = "vipr")]
+            vipr_recorder: &mut vipr_recorder,
+            observer,
+        },
+    )? {
+        SetupOutcome::Finished(done) => return Ok(*done),
+        SetupOutcome::Ready(ready) => *ready,
     };
 
-    let initial_postsolve = Arc::clone(&ctx_arc.problems.postsolve);
-
-    let (ready, prior_metrics, prior_heur) = match control.resumable.take() {
-        Some(ResumableBlockState::ReadyForTree(mut ready_state)) => {
-            ready_state.ready.bounds.incumbent = commit::merge_inc(
-                input.clone_state.carried_incumbent.take(),
-                ready_state.ready.bounds.incumbent,
-            );
-            (
-                ready_state.ready,
-                ready_state.prior_metrics,
-                ready_state.prior_heur,
-            )
-        }
-        other_resumable => {
-            let (resume_root, mut prior_metrics, prior_heur, initial_incumbent) =
-                match other_resumable {
-                    Some(ResumableBlockState::RootStage(root_state)) => {
-                        let inc = commit::merge_inc(
-                            input.clone_state.carried_incumbent.take(),
-                            root_state.suspended.incumbent.clone(),
-                        );
-                        (
-                            Some(Box::new(root_state.suspended)),
-                            root_state.prior_metrics,
-                            root_state.prior_heur,
-                            inc,
-                        )
-                    }
-                    _ => {
-                        let inc = commit::verify_carried_or_warm_incumbent(
-                            &ctx_arc,
-                            mip_policy,
-                            commit::StartOffers {
-                                carried: input.clone_state.carried_incumbent.take(),
-                                warm_starts: &input.warm_start_points,
-                                discovery: search::Discovery::new(
-                                    heur::ExecutionStage::PreLp,
-                                    metrics::Phase::RootHeuristics,
-                                    global_clock.cumulative_sub_ticks(),
-                                ),
-                            },
-                            &input.exact_held,
-                            cancel,
-                            &mut pre_clk,
-                        );
-                        let wd = pre_clk.take_delta();
-                        global_clock.merge_deltas([wd]);
-                        if let Some(ref inc_rec) = inc {
-                            observer.on_event(&search::SearchEvent::IncumbentAccepted {
-                                level: active_level,
-                                objective: inc_rec.point.objective.clone(),
-                                source: inc_rec.point.source,
-                                cumulative_sub_ticks: global_clock.cumulative_sub_ticks(),
-                            });
-                        }
-                        (None, metrics::Metrics::new(), heur_scheduler.clone(), inc)
-                    }
-                };
-
-            if let clock::CheckOutcome::Stop(reason) =
-                search::check_budget(mip_policy, &global_clock, cancel)
-            {
-                let status = commit::strict_anytime_stop_status(initial_incumbent.as_ref(), reason);
-                let inc_obj = initial_incumbent
-                    .as_ref()
-                    .map(|i| i.point.objective.clone());
-                let keep_reduced = retain_tables(control.table_retention, &ctx_arc);
-                let surviving = select_surviving_tables(
-                    keep_reduced,
-                    input.clone_state,
-                    &fixings_table,
-                    active_level,
-                );
-                let cached_reduced = Some(CachedReducedState {
-                    ctx: ctx_arc,
-                    pseudocost_table: keep_reduced.then_some(carried_pseudocost_table).flatten(),
-                    orig_fixings: if keep_reduced {
-                        carried_orig_fixings
-                    } else {
-                        Vec::new()
-                    },
-                });
-                let resumable = resume_root.map(|suspended| {
-                    ResumableBlockState::RootStage(Box::new(ResumableRootStageState {
-                        suspended: *suspended,
-                        prior_metrics,
-                        prior_heur: heur_scheduler.clone(),
-                    }))
-                });
-                return Ok(ControlledSliceResult {
-                    result: SingleLevelResult {
-                        outcome: search::LevelOutcome {
-                            level: active_level,
-                            status,
-                            best_dual_bound: None,
-                            best_incumbent: inc_obj,
-                            hold_state: search::HoldState::None,
-                            nodes_explored: 0,
-                            work_spent_sub_ticks: global_clock.level_sub_ticks(),
-                            incumbent_trail: search::IncumbentTrail::default(),
-                        },
-                        incumbent: initial_incumbent,
-                        ray: None,
-                        optimality: None,
-                        carryover: LevelCarryover {
-                            final_basis: surviving.final_basis,
-                            surviving_cuts: surviving.surviving_cuts,
-                            surviving_clauses: surviving.surviving_clauses,
-                            surviving_fixings: surviving.surviving_fixings,
-                            surviving_pseudocosts: surviving.surviving_pseudocosts,
-                            root_postsolve: Some(Arc::clone(&initial_postsolve)),
-                            root_reduced_costs: None,
-                            cached_reduced,
-                        },
-                        heur_delta,
-                        telemetry: LevelTelemetry {
-                            metrics: global_metrics,
-                            cumulative_sub_ticks: global_clock.cumulative_sub_ticks(),
-                            cumulative_stats: global_clock.cumulative_stats(),
-                        },
-                        cert: LevelCertResult {
-                            vipr_status: if cert_pol.emit_vipr_certificate {
-                                crate::ViprStatus::NotProven
-                            } else {
-                                crate::ViprStatus::NotRequested
-                            },
-                            #[cfg(feature = "vipr")]
-                            vipr_proof: None,
-                        },
-                    },
-                    resumable,
-                });
-            }
-
-            let prior_root_lp_sub_ticks = prior_metrics.phase_sub_ticks(metrics::Phase::RootLp);
-            let root_policy = match control.mode {
-                SolvePhaseMode::Full | SolvePhaseMode::TreeQuantum => *mip_policy,
-                SolvePhaseMode::RootInit => root_init_policy(mip_policy),
-            };
-            let cut_schedule = if control.mode == SolvePhaseMode::RootInit
-                && mip_policy.cuts.enabled.is_on()
-                && !cert_pol.require_certified_cuts
-                && mip_policy.cuts.root_rounds.get() > 0
-                && mip_policy.search.cut_loop.adaptive_root_pass_base.get() > 0
-            {
-                root::RootCutSchedule::DeferToNextSlice
-            } else if control.mode == SolvePhaseMode::TreeQuantum {
-                root::RootCutSchedule::RunInStage3Resumable
-            } else {
-                root::RootCutSchedule::RunInStage3
-            };
-            let held_level_ids: Vec<problem::objective::LevelId> =
-                input.held_limits.iter().map(|h| h.level()).collect();
-            let root_out = root::run_root_stage(
-                root::RootStageRequest {
-                    ctx: &ctx_arc,
-                    mip_policy: &root_policy,
-                    execution,
-                    carried_incumbent: initial_incumbent.clone(),
-                    exact_held: &input.exact_held,
-                    held_levels: proof::HeldLevels::Only(&held_level_ids),
-                    cancel,
-                    state: root::RootStageResume {
-                        warm_basis: input.clone_state.carried_basis.as_ref(),
-                        resume: resume_root,
-                        prior_root_lp_sub_ticks,
-                        prior_lp_cost: prior_metrics.lp_cost(),
-                    },
-                    schedule: root::RootStageSchedule {
-                        cut_schedule,
-                        pre_lp_cap: mip_policy.search.budgets.root_stage_cap,
-                    },
-                },
-                root::RootStageTargets {
-                    cut_pool: &mut input.clone_state.carried_cuts,
-                    fixings: &mut fixings_table,
-                    global_clock: &mut global_clock,
-                    global_metrics: &mut global_metrics,
-                    heur_scheduler: &mut heur_scheduler,
-                    heur_delta: &mut heur_delta,
-                    observer,
-                },
-            )?;
-
-            match root_out {
-                root::RootStageOutcome::Infeasible => {
-                    #[cfg(feature = "vipr")]
-                    let (vipr_proof, vipr_status) = vipr_bridge::emit_root_vipr_opt(
-                        vipr_recorder
-                            .as_mut()
-                            .and_then(vipr_bridge::TreeViprState::as_active_mut),
-                        &prob,
-                        active_level,
-                        mip_policy,
-                        None,
-                        &mut global_clock,
-                    )?;
-                    #[cfg(not(feature = "vipr"))]
-                    let vipr_status = if cert_pol.emit_vipr_certificate {
-                        crate::ViprStatus::NotProven
-                    } else {
-                        crate::ViprStatus::NotRequested
-                    };
-                    let mut res = restart::finalize_early_result(
-                        active_level,
-                        search::SolveStatus::Infeasible,
-                        input,
-                        heur_delta,
-                        global_metrics,
-                        &global_clock,
-                        cert_pol,
-                    );
-                    res.cert.vipr_status = vipr_status;
-                    #[cfg(feature = "vipr")]
-                    {
-                        res.cert.vipr_proof = vipr_proof;
-                    }
-                    return Ok(ControlledSliceResult {
-                        result: res,
-                        resumable: None,
-                    });
-                }
-                root::RootStageOutcome::Unbounded { ray, incumbent } => {
-                    let final_inc = commit::merge_inc(initial_incumbent, incumbent);
-                    let orig_prob = &ctx_arc.problems.original_problem;
-                    let base_pt = final_inc.as_ref().map(|inc| inc.point.values.as_slice());
-                    let held_ids: Vec<problem::objective::LevelId> =
-                        input.held_limits.iter().map(|h| h.level()).collect();
-                    // The root's ray lives in the presolved columns; the result's in this block's.
-                    // Without one verified at a feasible point (or indicator/lazy-free linear
-                    // ray), the level never claims unboundedness.
-                    let mut ray_clock = clock::DetClock::new(
-                        clock::WorkerId::MAIN,
-                        mip_policy.execution.family_weights(),
-                    );
-                    let ray = pure_lp::original_ray_at_with_held_levels(
-                        ray,
-                        orig_prob,
-                        active_level,
-                        proof::HeldLevels::Only(&held_ids),
-                        base_pt,
-                        (mip_policy, cancel),
-                        &mut ray_clock,
-                    );
-                    global_clock.merge_deltas([ray_clock.take_delta()]);
-                    let valid_at_orig = base_pt.is_some()
-                        || !search::recession::has_unfixed_indicators_or_families(orig_prob);
-                    let (status, verified_ray) = match ray {
-                        Ok(r) if final_inc.is_some() && valid_at_orig => {
-                            (search::SolveStatus::Unbounded, Some(r))
-                        }
-                        Ok(r) if final_inc.is_none() => {
-                            (search::SolveStatus::InfeasibleOrUnbounded, Some(r))
-                        }
-                        Ok(_) => (
-                            commit::strict_anytime_stop_status(
-                                final_inc.as_ref(),
-                                clock::StopReason::Fault,
-                            ),
-                            None,
-                        ),
-                        Err(reason) => (
-                            commit::strict_anytime_stop_status(final_inc.as_ref(), reason),
-                            None,
-                        ),
-                    };
-                    return Ok(ControlledSliceResult {
-                        result: SingleLevelResult {
-                            outcome: search::LevelOutcome {
-                                level: active_level,
-                                status,
-                                best_dual_bound: None,
-                                best_incumbent: final_inc
-                                    .as_ref()
-                                    .map(|i| i.point.objective.clone()),
-                                hold_state: search::HoldState::None,
-                                nodes_explored: global_metrics.nodes_processed().max(1),
-                                work_spent_sub_ticks: global_clock.level_sub_ticks(),
-                                incumbent_trail: search::IncumbentTrail::default(),
-                            },
-                            incumbent: final_inc,
-                            ray: verified_ray,
-                            optimality: None,
-                            carryover: LevelCarryover {
-                                final_basis: input.clone_state.carried_basis,
-                                surviving_cuts: input.clone_state.carried_cuts,
-                                surviving_clauses: input.clone_state.carried_clauses,
-                                surviving_fixings: fixings_table.active_slice(active_level, None),
-                                surviving_pseudocosts: input.clone_state.carried_pseudocosts,
-                                root_postsolve: None,
-                                root_reduced_costs: None,
-                                cached_reduced: None,
-                            },
-                            heur_delta,
-                            telemetry: LevelTelemetry {
-                                metrics: global_metrics,
-                                cumulative_sub_ticks: global_clock.cumulative_sub_ticks(),
-                                cumulative_stats: global_clock.cumulative_stats(),
-                            },
-                            cert: LevelCertResult {
-                                vipr_status: if cert_pol.emit_vipr_certificate {
-                                    crate::ViprStatus::NotProven
-                                } else {
-                                    crate::ViprStatus::NotRequested
-                                },
-                                #[cfg(feature = "vipr")]
-                                vipr_proof: None,
-                            },
-                        },
-                        resumable: None,
-                    });
-                }
-                root::RootStageOutcome::Optimal {
-                    incumbent,
-                    dual_bound,
-                    root_reduced_costs,
-                } => {
-                    search::report_dual_bound(
-                        observer,
-                        active_level,
-                        Some(&dual_bound),
-                        Some(&incumbent.point.objective),
-                        global_clock.cumulative_sub_ticks(),
-                    );
-                    let final_inc = commit::maybe_run_polish(commit::PolishCallContext {
-                        ctx: &ctx_arc,
-                        mip_policy: &root_policy,
-                        current_incumbent: Some(incumbent),
-                        held_limits: &input.exact_held,
-                        best_dual: Some(&dual_bound),
-                        global_metrics: &mut global_metrics,
-                        solutions_found: 1,
-                        global_clock: &mut global_clock,
-                        heur_scheduler: &mut heur_scheduler,
-                        heur_delta: &mut heur_delta,
-                        cancel,
-                        observer,
-                    });
-                    let opt_w = final_inc.as_ref().and_then(|inc| {
-                        commit::build_opt_witness(
-                            &ctx_arc.problems.original_problem,
-                            inc,
-                            active_level,
-                        )
-                    });
-                    #[cfg(feature = "vipr")]
-                    let (vipr_proof, vipr_status) = vipr_bridge::emit_root_vipr_opt(
-                        vipr_recorder
-                            .as_mut()
-                            .and_then(vipr_bridge::TreeViprState::as_active_mut),
-                        &prob,
-                        active_level,
-                        mip_policy,
-                        final_inc.as_ref(),
-                        &mut global_clock,
-                    )?;
-                    #[cfg(not(feature = "vipr"))]
-                    let vipr_status = if cert_pol.emit_vipr_certificate {
-                        crate::ViprStatus::NotProven
-                    } else {
-                        crate::ViprStatus::NotRequested
-                    };
-                    let inc_obj = final_inc.as_ref().map(|i| i.point.objective.clone());
-                    let keep_reduced = retain_tables(control.table_retention, &ctx_arc);
-                    let surviving = select_surviving_tables(
-                        keep_reduced,
-                        input.clone_state,
-                        &fixings_table,
-                        active_level,
-                    );
-                    let cached_reduced = Some(CachedReducedState {
-                        ctx: ctx_arc,
-                        pseudocost_table: keep_reduced
-                            .then_some(carried_pseudocost_table)
-                            .flatten(),
-                        orig_fixings: if keep_reduced {
-                            carried_orig_fixings
-                        } else {
-                            Vec::new()
-                        },
-                    });
-                    return Ok(ControlledSliceResult {
-                        result: SingleLevelResult {
-                            outcome: search::LevelOutcome {
-                                level: active_level,
-                                status: search::SolveStatus::Optimal,
-                                best_dual_bound: inc_obj.clone().or(Some(dual_bound)),
-                                best_incumbent: inc_obj,
-                                hold_state: search::HoldState::None,
-                                nodes_explored: global_metrics.nodes_processed().max(1),
-                                work_spent_sub_ticks: global_clock.level_sub_ticks(),
-                                incumbent_trail: search::IncumbentTrail::default(),
-                            },
-                            incumbent: final_inc,
-                            ray: None,
-                            optimality: opt_w,
-                            carryover: LevelCarryover {
-                                final_basis: surviving.final_basis,
-                                surviving_cuts: surviving.surviving_cuts,
-                                surviving_clauses: surviving.surviving_clauses,
-                                surviving_fixings: surviving.surviving_fixings,
-                                surviving_pseudocosts: surviving.surviving_pseudocosts,
-                                root_postsolve: Some(initial_postsolve),
-                                root_reduced_costs,
-                                cached_reduced,
-                            },
-                            heur_delta,
-                            telemetry: LevelTelemetry {
-                                metrics: global_metrics,
-                                cumulative_sub_ticks: global_clock.cumulative_sub_ticks(),
-                                cumulative_stats: global_clock.cumulative_stats(),
-                            },
-                            cert: LevelCertResult {
-                                vipr_status,
-                                #[cfg(feature = "vipr")]
-                                vipr_proof,
-                            },
-                        },
-                        resumable: None,
-                    });
-                }
-                root::RootStageOutcome::Stopped {
-                    reason,
-                    best_dual_bound,
-                    incumbent,
-                    root_reduced_costs,
-                    suspended,
-                    candidate_ray,
-                } => {
-                    let merged_inc = commit::merge_inc(initial_incumbent, incumbent);
-                    let final_inc = if control.mode == SolvePhaseMode::Full
-                        && !matches!(
-                            reason,
-                            clock::StopReason::WorkLimit | clock::StopReason::Cancelled
-                        ) {
-                        let sol_count = u32::from(merged_inc.is_some());
-                        commit::maybe_run_polish(commit::PolishCallContext {
-                            ctx: &ctx_arc,
-                            mip_policy: &root_policy,
-                            current_incumbent: merged_inc,
-                            held_limits: &input.exact_held,
-                            best_dual: best_dual_bound.as_ref(),
-                            global_metrics: &mut global_metrics,
-                            solutions_found: sol_count,
-                            global_clock: &mut global_clock,
-                            heur_scheduler: &mut heur_scheduler,
-                            heur_delta: &mut heur_delta,
-                            cancel,
-                            observer,
-                        })
-                    } else {
-                        merged_inc
-                    };
-                    let root_lazy_frac = ctx_arc
-                        .problems
-                        .original_problem
-                        .families()
-                        .iter()
-                        .any(|f| f.capabilities() == space::lazy::Capabilities::Fractional);
-                    let gap_closed = !root_lazy_frac
-                        && match (&best_dual_bound, &final_inc) {
-                            (Some(lb), Some(inc)) => *lb >= inc.point.objective,
-                            _ => false,
-                        };
-                    let resumable = if control.mode != SolvePhaseMode::Full && !gap_closed {
-                        suspended.map(|mut susp| {
-                            susp.incumbent = commit::merge_inc(susp.incumbent, final_inc.clone());
-                            if let root::RootResumePoint::ParRoot {
-                                root_basis: Some(ref bas),
-                                ..
-                            }
-                            | root::RootResumePoint::RootCuts {
-                                root_basis: Some(ref bas),
-                                ..
-                            }
-                            | root::RootResumePoint::Stage4 {
-                                root_basis: Some(ref bas),
-                                ..
-                            } = susp.point
-                            {
-                                input.clone_state.carried_basis = Some(bas.clone());
-                            }
-                            merge_into_metrics(&mut prior_metrics, &global_metrics);
-                            ResumableBlockState::RootStage(Box::new(ResumableRootStageState {
-                                suspended: *susp,
-                                prior_metrics,
-                                prior_heur: heur_scheduler.clone(),
-                            }))
-                        })
-                    } else {
-                        None
-                    };
-                    let inf_or_unb_ray = if final_inc.is_none()
-                        && resumable.is_none()
-                        && reason != clock::StopReason::Cancelled
-                        && let Some(ray) = candidate_ray
-                    {
-                        let held_ids: Vec<problem::objective::LevelId> =
-                            input.held_limits.iter().map(|h| h.level()).collect();
-                        let mut ray_clock = clock::DetClock::new(
-                            clock::WorkerId::MAIN,
-                            mip_policy.execution.family_weights(),
-                        );
-                        let orig = pure_lp::original_ray_at_with_held_levels(
-                            Some(ray),
-                            &ctx_arc.problems.original_problem,
-                            active_level,
-                            proof::HeldLevels::Only(&held_ids),
-                            None,
-                            (mip_policy, cancel),
-                            &mut ray_clock,
-                        )
-                        .ok();
-                        global_clock.merge_deltas([ray_clock.take_delta()]);
-                        orig
-                    } else {
-                        None
-                    };
-                    return finalize_root_stop_result(
-                        RootStopPayload {
-                            active_level,
-                            outcome: RootStopOutcomeState {
-                                reason,
-                                best_dual_bound,
-                                final_inc,
-                                infeasible_or_unbounded_ray: inf_or_unb_ray,
-                                root_reduced_costs,
-                            },
-                            carryover: RootStopCarryover {
-                                initial_postsolve,
-                                table_retention: control.table_retention,
-                                carried_pseudocost_table,
-                                carried_orig_fixings,
-                            },
-                            resumable,
-                            cert: RootStopCert {
-                                cert_pol,
-                                #[cfg(feature = "vipr")]
-                                prob: &prob,
-                                #[cfg(feature = "vipr")]
-                                mip_policy,
-                                #[cfg(feature = "vipr")]
-                                vipr_recorder: vipr_recorder
-                                    .as_mut()
-                                    .and_then(vipr_bridge::TreeViprState::as_active_mut),
-                                #[cfg(not(feature = "vipr"))]
-                                _marker: std::marker::PhantomData,
-                            },
-                        },
-                        ctx_arc,
-                        input.clone_state,
-                        &fixings_table,
-                        RootStopAccounting {
-                            global_metrics,
-                            heur_delta,
-                            global_clock,
-                        },
-                    );
-                }
-                root::RootStageOutcome::ReadyForTree(ready) => {
-                    if control.mode == SolvePhaseMode::RootInit {
-                        input.clone_state.carried_basis = ready.model.root_basis.clone();
-                        let root_lazy_frac = ctx_arc
-                            .problems
-                            .original_problem
-                            .families()
-                            .iter()
-                            .any(|f| f.capabilities() == space::lazy::Capabilities::Fractional);
-                        let gap_closed = !root_lazy_frac
-                            && match (&ready.bounds.best_dual_bound, &ready.bounds.incumbent) {
-                                (Some(lb), Some(inc)) => *lb >= inc.point.objective,
-                                _ => false,
-                            };
-                        let best_dual_bound = ready.bounds.best_dual_bound.clone();
-                        let final_inc = ready.bounds.incumbent.clone();
-                        let root_reduced_costs = if gap_closed {
-                            ready.model.root_reduced_costs.clone()
-                        } else {
-                            None
-                        };
-                        let resumable = if !gap_closed {
-                            merge_into_metrics(&mut prior_metrics, &global_metrics);
-                            Some(ResumableBlockState::ReadyForTree(Box::new(
-                                ResumableReadyState {
-                                    ready: *ready,
-                                    prior_metrics,
-                                    prior_heur: heur_scheduler.clone(),
-                                },
-                            )))
-                        } else {
-                            None
-                        };
-                        return finalize_root_stop_result(
-                            RootStopPayload {
-                                active_level,
-                                outcome: RootStopOutcomeState {
-                                    reason: clock::StopReason::WorkLimit,
-                                    best_dual_bound,
-                                    final_inc,
-                                    infeasible_or_unbounded_ray: None,
-                                    root_reduced_costs,
-                                },
-                                carryover: RootStopCarryover {
-                                    initial_postsolve,
-                                    table_retention: control.table_retention,
-                                    carried_pseudocost_table,
-                                    carried_orig_fixings,
-                                },
-                                resumable,
-                                cert: RootStopCert {
-                                    cert_pol,
-                                    #[cfg(feature = "vipr")]
-                                    prob: &prob,
-                                    #[cfg(feature = "vipr")]
-                                    mip_policy,
-                                    #[cfg(feature = "vipr")]
-                                    vipr_recorder: vipr_recorder
-                                        .as_mut()
-                                        .and_then(vipr_bridge::TreeViprState::as_active_mut),
-                                    #[cfg(not(feature = "vipr"))]
-                                    _marker: std::marker::PhantomData,
-                                },
-                            },
-                            ctx_arc,
-                            input.clone_state,
-                            &fixings_table,
-                            RootStopAccounting {
-                                global_metrics,
-                                heur_delta,
-                                global_clock,
-                            },
-                        );
-                    }
-                    (*ready, prior_metrics, prior_heur)
-                }
-            }
-        }
+    let initial_postsolve = Arc::clone(&prepared.ctx_arc.problems.postsolve);
+    let ReadyForTreeData {
+        ready,
+        context:
+            self::root_stage::ReadyContext {
+                ctx_arc,
+                input,
+                fixings_table,
+                initial_postsolve,
+                carried_pseudocost_table,
+                carried_orig_fixings,
+            },
+        accounting:
+            self::root_stage::ReadyAccounting {
+                prior_metrics,
+                prior_heur,
+                mut global_clock,
+                mut global_metrics,
+                mut heur_scheduler,
+                mut heur_delta,
+                #[cfg(feature = "vipr")]
+                vipr_recorder,
+            },
+    } = match run_root_stage_or_resume(
+        RootStageExecEnv {
+            #[cfg(feature = "vipr")]
+            prob: &prob,
+            active_level,
+            mode: control.mode,
+            table_retention: control.table_retention,
+            mip_policy,
+            cert_pol,
+            execution,
+            cancel,
+        },
+        RootStageInputs {
+            ctx_arc: prepared.ctx_arc,
+            input: prepared.input,
+            fixings_table: prepared.fixings_table,
+            initial_postsolve,
+            carried_pseudocost_table: prepared.carried_pseudocost_table,
+            carried_orig_fixings: prepared.carried_orig_fixings,
+            resumable: control.resumable.take(),
+        },
+        RootStageAccounting {
+            global_clock,
+            global_metrics,
+            heur_scheduler,
+            heur_delta: prepared.heur_delta,
+            pre_clk,
+            #[cfg(feature = "vipr")]
+            vipr_recorder,
+        },
+        observer,
+    )? {
+        RootStageDispatch::Finished(done) => return Ok(*done),
+        RootStageDispatch::Ready(data) => *data,
     };
 
     let lowered = ready.model.lowered;

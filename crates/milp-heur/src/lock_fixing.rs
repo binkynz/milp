@@ -22,18 +22,21 @@ use crate::{self as heur, interval_sweep, row_eval, verify};
 
 mod corners;
 mod guard_cover;
+mod order_loop;
 mod ranking;
+mod sweep_pass;
 
 #[cfg(test)]
 mod tests;
 
-use self::corners::{evaluate_five_box_corners, seed_vals_from_boxes};
+use self::corners::seed_vals_from_boxes;
 use self::guard_cover::GuardCoverTracker;
+use self::order_loop::{OrderLoopEnv, OrderLoopState, run_fixing_order_loop};
 use self::ranking::{
-    FixCounter, PropStepCtx, choose_decision, complement_literal, compute_order_metrics,
-    count_new_fixes, order_budget_cap, projected_overrun, rank_free_integers,
-    try_emit_partial_or_repaired, try_push_and_propagate, usize_ops,
+    FixCounter, compute_order_metrics, order_budget_cap, rank_free_integers,
+    try_emit_partial_or_repaired, usize_ops,
 };
+use self::sweep_pass::{InitSweepCtx, run_initial_sweep_pass};
 
 pub(crate) struct LockFixingSuiteOpts<'a> {
     pub(crate) shared_model: Option<&'a Arc<model::Model>>,
@@ -283,101 +286,25 @@ fn run_lock_fixing_observed(
     // Evaluate the 5 standard box corners (lower, upper, midpoint, obj-min, obj-max)
     // and run an unwidened exact interval sweep (plus widened completion check on mixed
     // models) before entering the 5 propagation fixing orders.
-    let init_sweep_rem = mixed_split
-        .map(|(cap, _)| cap.saturating_sub(clock.spent_sub_ticks().saturating_sub(frame_start)));
-    if !clock.is_frame_expired()
-        && init_sweep_rem != Some(0)
-        && frame_budget_sub_ticks.is_none_or(|fb| fb >= 4)
-        && !clock::CancelToken::any_cancelled(cancel)
-    {
-        let nnz = u64::try_from(km.total_nnz().max(1)).unwrap_or(1);
-        let raw_sweep_cap =
-            clock::DetClock::work_units_to_sub_ticks(nnz.saturating_mul(4).max(1_024));
-        let frame_capped_sweep =
-            frame_budget_sub_ticks.map_or(raw_sweep_cap, |fb| raw_sweep_cap.min(fb / 4));
-        let sweep_cap =
-            init_sweep_rem.map_or(frame_capped_sweep, |rem| frame_capped_sweep.min(rem).max(1));
-        let mut sweep_frame = clock.push_frame_sub_ticks(sweep_cap);
-        let has_continuous = verify::has_continuous_columns(km);
-        let mut swept_sat_vals: Option<Vec<i64>> = None;
-
-        let mut best_corner = evaluate_five_box_corners(
-            km,
-            st,
-            &metrics.obj_coeffs,
-            base_trail.boxes(),
-            &mut sweep_frame,
-        );
-        let unwidened_sat = if !sweep_frame.is_expired()
-            && let Some(mut inc) =
-                row_eval::IncrementalRows::from_model(km, &best_corner, &mut sweep_frame)
-        {
-            if !inc.is_all_satisfied() {
-                let _ = interval_sweep::sweep_in_place(
-                    km,
-                    base_trail.boxes(),
-                    &mut best_corner,
-                    &mut inc,
-                    &metrics.obj_coeffs,
-                    2,
-                    &mut sweep_frame,
-                );
-            }
-            let viol = inc.total_violated();
-            if viol > 0 && best_partial.as_ref().is_none_or(|(bv, _)| viol < *bv) {
-                best_partial = Some((viol, best_corner.clone()));
-            }
-            inc.is_all_satisfied()
-        } else {
-            false
-        };
-        if unwidened_sat {
-            swept_sat_vals = Some(best_corner.clone());
-        } else if !sweep_frame.is_expired() && has_continuous {
-            let mut widened_vals = best_corner;
-            if let Some(mut inc) = row_eval::IncrementalRows::from_model_widened_continuous(
-                km,
-                &widened_vals,
-                &mut sweep_frame,
-            ) {
-                if !inc.is_all_satisfied() {
-                    let _ = interval_sweep::sweep_in_place(
-                        km,
-                        base_trail.boxes(),
-                        &mut widened_vals,
-                        &mut inc,
-                        &metrics.obj_coeffs,
-                        2,
-                        &mut sweep_frame,
-                    );
-                }
-                let viol = inc.total_violated();
-                if viol > 0 && best_partial.as_ref().is_none_or(|(bv, _)| viol < *bv) {
-                    best_partial = Some((viol, widened_vals.clone()));
-                }
-                if inc.is_all_satisfied() {
-                    swept_sat_vals = Some(widened_vals);
-                }
-            }
-        }
-        let _ = sweep_frame.finish();
-
-        if let Some(sat_vals) = swept_sat_vals {
-            match verify::complete_or_defer_i64(km, &sat_vals, lp_policy, target, cancel, clock)? {
-                verify::RuleOutcome::Candidate(cand) => {
-                    return Ok(LockFixingSuiteResult {
-                        candidate: Some(cand),
-                        ..LockFixingSuiteResult::default()
-                    });
-                }
-                verify::RuleOutcome::PendingSkeletons(list) => {
-                    for skel in list {
-                        verify::push_unique_skeleton(&mut skeletons, skel, clock);
-                    }
-                }
-                verify::RuleOutcome::None => {}
-            }
-        }
+    let init_sweep_ctx = InitSweepCtx {
+        km,
+        st,
+        metrics: &metrics,
+        base_boxes: base_trail.boxes(),
+        lp_policy,
+        target,
+        frame_start,
+        frame_budget_sub_ticks,
+        mixed_split,
+    };
+    if let Some(early) = run_initial_sweep_pass(
+        &init_sweep_ctx,
+        &mut best_partial,
+        &mut skeletons,
+        cancel,
+        clock,
+    )? {
+        return Ok(early);
     }
 
     let mut prop = base_prop;
@@ -429,20 +356,6 @@ fn run_lock_fixing_observed(
         let prop_budget_sub_ticks = order_cap;
         let backtrack_budget_sub_ticks = (prop_budget_sub_ticks / 16).max(1);
         obs.on_order_start(ranked.len(), backtrack_budget_sub_ticks);
-        let mut prop_spent_sub_ticks = 0_u64;
-        let mut backtrack_spent_sub_ticks = 0_u64;
-        let mut in_backtrack_revisit = false;
-        let mut prop_active = initial_prop_ok;
-
-        let mut stack: Vec<PropFrame> = Vec::new();
-        let mut backtracks = 0_usize;
-        let mut cur_fixed = 0_usize;
-        let mut deepest_fixed = 0_usize;
-        let mut pos = 0_usize;
-        let mut deepest_pos = 0_usize;
-        // Deepest-state boxes are copied only when a backtrack drops below their mark.
-        let mut deepest_mark = cur_trail.mark();
-        let mut deepest_boxes: Option<Vec<trail::ColBox>> = None;
         // Per-order setup: the dense position map (`ncols` fill plus one store per
         // ranked column), the trail copy, and the guard reset.
         let ncols_ops = u64::try_from(ncols).unwrap_or(u64::MAX);
@@ -454,340 +367,38 @@ fn run_lock_fixing_observed(
                 .saturating_add(guard_ops),
         );
 
-        {
-            let mut order_frame = clock.push_frame_sub_ticks(order_cap);
-            let o_clk = order_frame.clock_mut();
-
-            while pos < ranked.len() {
-                if o_clk.is_frame_expired() || clock::CancelToken::any_cancelled(cancel) {
-                    break;
-                }
-                if pos > deepest_pos {
-                    deepest_pos = pos;
-                    deepest_mark = cur_trail.mark();
-                    deepest_boxes = None;
-                    in_backtrack_revisit = false;
-                }
-
-                guard_tracker.sync_from_trail(&cur_trail, o_clk);
-                let mut forced_enable_val: Option<i64> = None;
-                if let Some(&cur_c) = ranked.get(pos)
-                    && guard_tracker.is_hub(cur_c)
-                    && guard_tracker.uncovered_rows > 0
-                    && let Some((best_pos, enable_val)) =
-                        guard_tracker.pick_best_guard(&pos_of_col, pos, &cur_trail, km, o_clk)
-                {
-                    if best_pos != pos
-                        && let (Some(&c_a), Some(&c_b)) = (ranked.get(pos), ranked.get(best_pos))
-                    {
-                        ranked.swap(pos, best_pos);
-                        if let Some(pa) = pos_of_col.get_mut(c_a) {
-                            *pa = best_pos;
-                        }
-                        if let Some(pb) = pos_of_col.get_mut(c_b) {
-                            *pb = pos;
-                        }
-                        obs.on_swap(pos, best_pos);
-                    }
-                    forced_enable_val = Some(enable_val);
-                }
-
-                let Some(&col) = ranked.get(pos) else {
-                    break;
-                };
-                let Some(spec) = km.columns().get(col) else {
-                    obs.on_attempted(pos);
-                    pos = pos.saturating_add(1);
-                    continue;
-                };
-                let Some(cbox) = cur_trail.box_of(spec.id) else {
-                    obs.on_attempted(pos);
-                    pos = pos.saturating_add(1);
-                    continue;
-                };
-                let (lo, hi) = verify::box_bounds_i64(&cbox);
-                if lo >= hi {
-                    obs.on_attempted(pos);
-                    pos = pos.saturating_add(1);
-                    continue;
-                }
-                // The pass price covers one refuted value per column; once a chronological
-                // backtrack re-spends undone cascades, the order must still project to finish.
-                // If an order stalls in backtracks before fixing half of the free integers
-                // (`deepest_fixed * 2 < ranked.len()`), keep `deepest_boxes` intact and yield the
-                // remaining budget to later orders; once past half, sweep forward greedily.
-                if !prop_active
-                    || prop_spent_sub_ticks >= prop_budget_sub_ticks
-                    || (in_backtrack_revisit
-                        && backtrack_spent_sub_ticks >= backtrack_budget_sub_ticks
-                        && deepest_fixed.saturating_mul(2) < ranked.len())
-                    || backtracks > 0
-                        && projected_overrun(
-                            prop_spent_sub_ticks,
-                            deepest_fixed,
-                            ranked.len(),
-                            prop_budget_sub_ticks,
-                        )
-                {
-                    break;
-                }
-
-                let locks = st.locks.get(spec.id);
-                let obj_c = metrics.obj_coeffs.get(col).copied().unwrap_or(0);
-                let pull_v = metrics.pull.get(col).copied().unwrap_or(0);
-                let (side, val, extra_lit, can_complement) = if let Some(ev) = forced_enable_val
-                    && obj_c == 0
-                    && verify::in_endpoint_box_i64(cbox.lower, cbox.upper, ev)
-                {
-                    let s = if ev == hi {
-                        domain::Side::Lower
-                    } else {
-                        domain::Side::Upper
-                    };
-                    (s, ev, None, true)
-                } else {
-                    choose_decision(&cbox, spec.id, obj_c, locks, pull_v, cfg.pref)
-                };
-
-                let trail_mark = cur_trail.mark();
-                let trail_len = cur_trail.len();
-                let prop_mark = prop.mark();
-                let lit = trail::Literal::new(spec.id, side, val);
-                let prop_before_step = prop_spent_sub_ticks;
-                let mut step_ctx = PropStepCtx {
-                    cur_trail: &mut cur_trail,
-                    prop: &mut prop,
-                    st,
-                    level_id,
-                    prop_budget_sub_ticks,
-                    prop_spent_sub_ticks: &mut prop_spent_sub_ticks,
-                    clock: o_clk,
-                };
-                let outcome = try_push_and_propagate(&mut step_ctx, lit, extra_lit);
-                if in_backtrack_revisit {
-                    backtrack_spent_sub_ticks = backtrack_spent_sub_ticks
-                        .saturating_add(prop_spent_sub_ticks.saturating_sub(prop_before_step));
-                    obs.on_revisit_step();
-                }
-
-                match outcome {
-                    PushOutcome::Ok => {
-                        let fixed_before = cur_fixed;
-                        cur_fixed = cur_fixed.saturating_add(count_new_fixes(
-                            &cur_trail,
-                            trail_len,
-                            &pos_of_col,
-                            &mut fix_counter,
-                            o_clk,
-                        ));
-                        deepest_fixed = deepest_fixed.max(cur_fixed);
-                        if can_complement {
-                            stack.push(PropFrame {
-                                pos,
-                                fixed_before,
-                                col: spec.id,
-                                side,
-                                val,
-                                trail_mark,
-                                prop_mark,
-                            });
-                        }
-                        obs.on_attempted(pos);
-                        pos = pos.saturating_add(1);
-                    }
-                    PushOutcome::BudgetExpired => {
-                        cur_trail.rollback_to(trail_mark);
-                        prop.rollback_to(prop_mark);
-                        break;
-                    }
-                    PushOutcome::Conflict => {
-                        cur_trail.rollback_to(trail_mark);
-                        prop.rollback_to(prop_mark);
-
-                        let cur_flipped = can_complement
-                            && complement_literal(spec.id, side, val).is_some_and(|comp_lit| {
-                                let f_tmark = cur_trail.mark();
-                                let f_pmark = prop.mark();
-                                let prop_before_flip = prop_spent_sub_ticks;
-                                let mut flip_ctx = PropStepCtx {
-                                    cur_trail: &mut cur_trail,
-                                    prop: &mut prop,
-                                    st,
-                                    level_id,
-                                    prop_budget_sub_ticks,
-                                    prop_spent_sub_ticks: &mut prop_spent_sub_ticks,
-                                    clock: o_clk,
-                                };
-                                let flip_out =
-                                    try_push_and_propagate(&mut flip_ctx, comp_lit, None);
-                                if in_backtrack_revisit {
-                                    backtrack_spent_sub_ticks = backtrack_spent_sub_ticks
-                                        .saturating_add(
-                                            prop_spent_sub_ticks.saturating_sub(prop_before_flip),
-                                        );
-                                    obs.on_revisit_flip_step();
-                                }
-                                match flip_out {
-                                    PushOutcome::Ok => {
-                                        cur_fixed = cur_fixed.saturating_add(count_new_fixes(
-                                            &cur_trail,
-                                            trail_len,
-                                            &pos_of_col,
-                                            &mut fix_counter,
-                                            o_clk,
-                                        ));
-                                        deepest_fixed = deepest_fixed.max(cur_fixed);
-                                        true
-                                    }
-                                    PushOutcome::BudgetExpired => {
-                                        cur_trail.rollback_to(f_tmark);
-                                        prop.rollback_to(f_pmark);
-                                        prop_active = false;
-                                        false
-                                    }
-                                    PushOutcome::Conflict => {
-                                        cur_trail.rollback_to(f_tmark);
-                                        prop.rollback_to(f_pmark);
-                                        false
-                                    }
-                                }
-                            });
-
-                        if cur_flipped {
-                            continue;
-                        }
-                        if !prop_active {
-                            break;
-                        }
-                        if prop_spent_sub_ticks >= prop_budget_sub_ticks
-                            || backtrack_spent_sub_ticks >= backtrack_budget_sub_ticks
-                            || (backtracks > 0
-                                && projected_overrun(
-                                    prop_spent_sub_ticks,
-                                    deepest_fixed,
-                                    ranked.len(),
-                                    prop_budget_sub_ticks,
-                                ))
-                        {
-                            if backtrack_spent_sub_ticks >= backtrack_budget_sub_ticks {
-                                stack.clear();
-                                obs.on_backtrack_budget_hit();
-                            }
-                            obs.on_attempted(pos);
-                            pos = pos.saturating_add(1);
-                            continue;
-                        }
-
-                        let mut unwound = false;
-                        while let Some(prev) = stack.pop() {
-                            if prev.pos < deepest_pos && deepest_boxes.is_none() {
-                                cur_trail.rollback_to(deepest_mark);
-                                deepest_boxes = Some(cur_trail.boxes().to_vec());
-                                obs.on_snapshot_deepest();
-                                o_clk.record(clock::CounterFamily::Scan, ncols_ops);
-                            }
-                            cur_trail.rollback_to(prev.trail_mark);
-                            prop.rollback_to(prev.prop_mark);
-                            obs.on_unwind_from(prev.pos);
-                            cur_fixed = prev.fixed_before;
-                            backtracks = backtracks.saturating_add(1);
-                            if o_clk.is_frame_expired() || clock::CancelToken::any_cancelled(cancel)
-                            {
-                                break;
-                            }
-                            if let Some(comp_lit) =
-                                complement_literal(prev.col, prev.side, prev.val)
-                            {
-                                let u_tmark = cur_trail.mark();
-                                let u_len = cur_trail.len();
-                                let u_pmark = prop.mark();
-                                let prop_before_unwind = prop_spent_sub_ticks;
-                                let mut unwind_ctx = PropStepCtx {
-                                    cur_trail: &mut cur_trail,
-                                    prop: &mut prop,
-                                    st,
-                                    level_id,
-                                    prop_budget_sub_ticks,
-                                    prop_spent_sub_ticks: &mut prop_spent_sub_ticks,
-                                    clock: o_clk,
-                                };
-                                let unwind_out =
-                                    try_push_and_propagate(&mut unwind_ctx, comp_lit, None);
-                                backtrack_spent_sub_ticks = backtrack_spent_sub_ticks
-                                    .saturating_add(
-                                        prop_spent_sub_ticks.saturating_sub(prop_before_unwind),
-                                    );
-                                match unwind_out {
-                                    PushOutcome::Ok => {
-                                        cur_fixed = cur_fixed.saturating_add(count_new_fixes(
-                                            &cur_trail,
-                                            u_len,
-                                            &pos_of_col,
-                                            &mut fix_counter,
-                                            o_clk,
-                                        ));
-                                        deepest_fixed = deepest_fixed.max(cur_fixed);
-                                        obs.on_attempted(prev.pos);
-                                        pos = prev.pos.saturating_add(1);
-                                        in_backtrack_revisit = pos <= deepest_pos;
-                                        unwound = true;
-                                        break;
-                                    }
-                                    PushOutcome::BudgetExpired => {
-                                        cur_trail.rollback_to(u_tmark);
-                                        prop.rollback_to(u_pmark);
-                                        prop_active = false;
-                                        break;
-                                    }
-                                    PushOutcome::Conflict => {
-                                        cur_trail.rollback_to(u_tmark);
-                                        prop.rollback_to(u_pmark);
-                                    }
-                                }
-                            }
-                            if prop_spent_sub_ticks >= prop_budget_sub_ticks
-                                || backtrack_spent_sub_ticks >= backtrack_budget_sub_ticks
-                                || projected_overrun(
-                                    prop_spent_sub_ticks,
-                                    deepest_fixed,
-                                    ranked.len(),
-                                    prop_budget_sub_ticks,
-                                )
-                            {
-                                if backtrack_spent_sub_ticks >= backtrack_budget_sub_ticks {
-                                    stack.clear();
-                                    obs.on_backtrack_budget_hit();
-                                }
-                                obs.on_attempted(prev.pos);
-                                pos = prev.pos.saturating_add(1);
-                                in_backtrack_revisit = pos <= deepest_pos;
-                                unwound = true;
-                                break;
-                            }
-                        }
-
-                        if !prop_active || !unwound {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
+        let loop_env = OrderLoopEnv {
+            km,
+            st,
+            metrics: &metrics,
+            level_id,
+            cfg,
+            order_cap,
+            prop_budget_sub_ticks,
+            backtrack_budget_sub_ticks,
+            initial_prop_ok,
+            ncols_ops,
+        };
+        let mut loop_state = OrderLoopState {
+            ranked: &mut ranked,
+            pos_of_col: &mut pos_of_col,
+            cur_trail: &mut cur_trail,
+            prop: &mut prop,
+            guard_tracker: &mut guard_tracker,
+            fix_counter: &mut fix_counter,
+        };
+        let loop_res = run_fixing_order_loop(&loop_env, &mut loop_state, obs, cancel, clock);
 
         let frame_stopped = clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel);
-
-        let _ = prop_active;
-        let use_deepest =
-            deepest_boxes.is_some() && pos <= deepest_pos && cur_fixed <= deepest_fixed;
         obs.on_order_finish(
-            backtracks,
-            backtrack_spent_sub_ticks,
-            use_deepest,
-            deepest_pos,
-            pos,
+            loop_res.backtracks,
+            loop_res.backtrack_spent_sub_ticks,
+            loop_res.use_deepest,
+            loop_res.deepest_pos,
+            loop_res.pos,
         );
-        let eval_boxes = match deepest_boxes.as_deref() {
-            Some(boxes) if use_deepest => boxes,
+        let eval_boxes = match loop_res.deepest_boxes.as_deref() {
+            Some(boxes) if loop_res.use_deepest => boxes,
             _ => cur_trail.boxes(),
         };
         let free_integers = ranked.len();

@@ -9,10 +9,11 @@ use milp_exact::number;
 use milp_model::kernel::model;
 use milp_model::policy;
 
+use super::build::{RowActivityStatus, classify_linear_row};
 use super::{
-    ProjectedSubModel, RowActivityStatus, SubMipExtraInput, SubMipOutcome, SubMipReach, SubMipSpec,
-    SubMipStopMode, SubSolveRequest, SubSolveRunner, build_sub_model, classify_linear_row,
-    compute_cutoff_bound_i64, run_submip, run_submip_with_extras, submip_presolve_cap_sub_ticks,
+    ProjectedSubModel, SubMipExtraInput, SubMipOutcome, SubMipReach, SubMipSpec, SubMipStopMode,
+    SubSolveRequest, SubSolveRunner, build_sub_model, compute_cutoff_bound_i64, run_submip,
+    run_submip_with_extras, submip_presolve_cap_sub_ticks,
 };
 use crate as heur;
 
