@@ -185,8 +185,8 @@ impl Policy {
         self.window.updates = self.window.updates.saturating_add(1);
         let amortised = self.amortised();
 
-        if diagonal.is_nan()
-            || spike.is_nan()
+        if !diagonal.is_finite()
+            || !spike.is_finite()
             || diagonal.abs() < simplex_policy::FT_DIAGONAL_MIN * spike
         {
             Some(Reason::SmallDiagonal)
@@ -468,7 +468,7 @@ mod tests {
     }
 
     #[test]
-    fn updated_rejects_nan_spike_and_nan_diagonal() {
+    fn updated_rejects_non_finite_spike_and_diagonal() {
         let mut pol = factor_policy::Policy::new(simplex_policy::RefactorTrigger::Amortised, 100);
         assert_eq!(
             pol.updated(1.0, f64::NAN, 10),
@@ -476,6 +476,18 @@ mod tests {
         );
         assert_eq!(
             pol.updated(f64::NAN, 1.0, 10),
+            Some(factor_policy::Reason::SmallDiagonal)
+        );
+        assert_eq!(
+            pol.updated(f64::INFINITY, f64::INFINITY, 10),
+            Some(factor_policy::Reason::SmallDiagonal)
+        );
+        assert_eq!(
+            pol.updated(f64::INFINITY, 1.0, 10),
+            Some(factor_policy::Reason::SmallDiagonal)
+        );
+        assert_eq!(
+            pol.updated(1.0, f64::NEG_INFINITY, 10),
             Some(factor_policy::Reason::SmallDiagonal)
         );
     }

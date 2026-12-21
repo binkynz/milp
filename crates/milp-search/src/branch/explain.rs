@@ -481,10 +481,34 @@ fn explain_cardinality(
     let Some(card) = km.cardinalities().get(card_slot) else {
         return ExplainOutcome::Unexplainable;
     };
+    let (sense_ok, val_ok) = match derived_lit.side {
+        domain::Side::Upper => (
+            matches!(
+                card.sense,
+                constraint::CardinalitySense::AtMost | constraint::CardinalitySense::Equal
+            ),
+            derived_lit.value == 0,
+        ),
+        domain::Side::Lower => (
+            matches!(
+                card.sense,
+                constraint::CardinalitySense::AtLeast | constraint::CardinalitySense::Equal
+            ),
+            derived_lit.value == 1,
+        ),
+    };
+    if !sense_ok || !val_ok || !cols.contains(&derived_lit.column) {
+        return ExplainOutcome::Unexplainable;
+    }
     let mut lits = vec![derived_lit];
     let mut tainted = false;
+    let mut fixed_ones = 0_u32;
+    let mut fixed_zeros = 0_u32;
 
     for &col in cols {
+        if !km.columns().get(col.slot()).is_some_and(|c| c.binary) {
+            return ExplainOutcome::Unexplainable;
+        }
         if col == derived_lit.column {
             continue;
         }
@@ -499,6 +523,7 @@ fn explain_cardinality(
                     {
                         return ExplainOutcome::Unexplainable;
                     }
+                    fixed_ones = fixed_ones.saturating_add(1);
                     tainted |= branch_trail.is_sym_tainted(col, domain::Side::Lower);
                     lits.push(kernel_trail::Literal::upper(col, 0));
                 }
@@ -510,6 +535,7 @@ fn explain_cardinality(
                     {
                         return ExplainOutcome::Unexplainable;
                     }
+                    fixed_zeros = fixed_zeros.saturating_add(1);
                     tainted |= branch_trail.is_sym_tainted(col, domain::Side::Upper);
                     lits.push(kernel_trail::Literal::lower(col, 1));
                 }
@@ -517,7 +543,14 @@ fn explain_cardinality(
         }
     }
 
-    let _ = card;
+    let forced = match derived_lit.side {
+        domain::Side::Upper => fixed_ones >= card.rhs,
+        domain::Side::Lower => usize::try_from(fixed_zeros)
+            .is_ok_and(|z| cols.len().saturating_sub(z) <= card.rhs as usize),
+    };
+    if !forced {
+        return ExplainOutcome::Unexplainable;
+    }
 
     ExplainOutcome::Antecedent {
         literals: kernel_trail::normalize_disjunction(&lits),
@@ -1902,6 +1935,95 @@ mod tests {
         assert!(matches!(
             lvl_row,
             explain::ExplainOutcome::Antecedent { tainted: true, .. }
+        ));
+    }
+
+    #[test]
+    fn explain_cardinality_rejects_wrong_sense_value_membership_and_unforced_counts() {
+        let mut mb = builder::Builder::new();
+        let x0 = mb.add_binary().unwrap();
+        let x1 = mb.add_binary().unwrap();
+        let outside = mb.add_binary().unwrap();
+        // x0 + x1 <= 1
+        let cid = mb
+            .add_cardinality(
+                vec![x0, x1],
+                constraint::CardinalitySense::AtMost,
+                1,
+                constraint::Origin::Model(constraint::Tag::new(0)),
+            )
+            .unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x0, 1), (x1, 1), (outside, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = mb.build().unwrap();
+        let km = model::Model::from_problem(&prob).unwrap();
+
+        let tr_empty = trail::BranchTrail::from_model(&km, prob.validity());
+        // Unforced (zero fixed ones for AtMost(1)).
+        assert_eq!(
+            explain::explain_trail_bound(
+                &km,
+                None,
+                &tr_empty,
+                kernel_trail::Literal::upper(x1, 0),
+                kernel_trail::TrailReason::Constraint { id: cid },
+            ),
+            explain::ExplainOutcome::Unexplainable
+        );
+
+        let mut tr = trail::BranchTrail::from_model(&km, prob.validity());
+        let _ = tr
+            .push_decision(kernel_trail::Literal::lower(x0, 1), trail::BoxOrigin::Exact)
+            .unwrap();
+        // Wrong sense: AtMost cannot force Lower(1).
+        assert_eq!(
+            explain::explain_trail_bound(
+                &km,
+                None,
+                &tr,
+                kernel_trail::Literal::lower(x1, 1),
+                kernel_trail::TrailReason::Constraint { id: cid },
+            ),
+            explain::ExplainOutcome::Unexplainable
+        );
+        // Wrong value: Upper(1) does not match binary upper bound 0.
+        assert_eq!(
+            explain::explain_trail_bound(
+                &km,
+                None,
+                &tr,
+                kernel_trail::Literal::upper(x1, 1),
+                kernel_trail::TrailReason::Constraint { id: cid },
+            ),
+            explain::ExplainOutcome::Unexplainable
+        );
+        // Column not in cardinality constraint.
+        assert_eq!(
+            explain::explain_trail_bound(
+                &km,
+                None,
+                &tr,
+                kernel_trail::Literal::upper(outside, 0),
+                kernel_trail::TrailReason::Constraint { id: cid },
+            ),
+            explain::ExplainOutcome::Unexplainable
+        );
+        // Valid forced Upper(0) on x1 when x0 == 1.
+        let ok = explain::explain_trail_bound(
+            &km,
+            None,
+            &tr,
+            kernel_trail::Literal::upper(x1, 0),
+            kernel_trail::TrailReason::Constraint { id: cid },
+        );
+        assert!(matches!(
+            ok,
+            explain::ExplainOutcome::Antecedent { tainted: false, .. }
         ));
     }
 }

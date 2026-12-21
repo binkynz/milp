@@ -54,7 +54,14 @@ fn append_fragment_steps(
     let mut local_to_global: Vec<basis::ProofStepId> = Vec::with_capacity(frag.nodes().len());
 
     for (cur_idx, step) in frag.nodes().iter().enumerate() {
-        let kind = remap_step_kind(dag, &step.kind, cur_idx, committed_len, &local_to_global)?;
+        let kind = remap_step_kind(
+            dag,
+            &step.kind,
+            step.scope,
+            cur_idx,
+            committed_len,
+            &local_to_global,
+        )?;
         let global_id = dag.push_with_scope(kind, step.scope)?;
         local_to_global.push(global_id);
     }
@@ -65,14 +72,23 @@ fn append_fragment_steps(
 fn remap_ref(
     dag: &dag::ProofDag,
     step_ref: stitch::FragStepRef,
+    step_scope: dag::StepScope,
     cur_idx: usize,
     committed_len: u32,
     local_to_global: &[basis::ProofStepId],
 ) -> Result<basis::ProofStepId, cert::ViprError> {
     match step_ref {
         stitch::FragStepRef::Global(id) => {
-            if id.get() >= committed_len || dag.step_scope(id).is_none() {
+            if id.get() >= committed_len {
                 return Err(cert::ViprError::UnknownReference);
+            }
+            let target_scope = dag
+                .step_scope(id)
+                .ok_or(cert::ViprError::UnknownReference)?;
+            if step_scope == dag::StepScope::Global && target_scope != dag::StepScope::Global {
+                return Err(cert::ViprError::ConflictingTreeUpdate(
+                    "global step cannot reference scoped assumption",
+                ));
             }
             Ok(id)
         }
@@ -110,6 +126,7 @@ fn remap_completed_ref(
 fn remap_step_kind(
     dag: &dag::ProofDag,
     kind: &stitch::FragStepKind,
+    step_scope: dag::StepScope,
     cur_idx: usize,
     committed_len: u32,
     local_to_global: &[basis::ProofStepId],
@@ -123,7 +140,8 @@ fn remap_step_kind(
         stitch::FragStepKind::Linear { constraint, terms } => {
             let mut mapped = Vec::with_capacity(terms.len());
             for (r, mult) in terms {
-                let global = remap_ref(dag, *r, cur_idx, committed_len, local_to_global)?;
+                let global =
+                    remap_ref(dag, *r, step_scope, cur_idx, committed_len, local_to_global)?;
                 mapped.push((global, mult.clone()));
             }
             Ok(basis::ProofNodeKind::Linear {
@@ -134,7 +152,8 @@ fn remap_step_kind(
         stitch::FragStepKind::Rounded { constraint, terms } => {
             let mut mapped = Vec::with_capacity(terms.len());
             for (r, mult) in terms {
-                let global = remap_ref(dag, *r, cur_idx, committed_len, local_to_global)?;
+                let global =
+                    remap_ref(dag, *r, step_scope, cur_idx, committed_len, local_to_global)?;
                 mapped.push((global, mult.clone()));
             }
             Ok(basis::ProofNodeKind::Rounded {
@@ -150,16 +169,38 @@ fn remap_step_kind(
             second_asm,
         } => Ok(basis::ProofNodeKind::Unsplit {
             constraint: constraint.clone(),
-            first_derived: remap_ref(dag, *first_derived, cur_idx, committed_len, local_to_global)?,
-            first_asm: remap_ref(dag, *first_asm, cur_idx, committed_len, local_to_global)?,
-            second_derived: remap_ref(
+            first_derived: remap_ref(
                 dag,
-                *second_derived,
+                *first_derived,
+                dag::StepScope::Cutoff,
                 cur_idx,
                 committed_len,
                 local_to_global,
             )?,
-            second_asm: remap_ref(dag, *second_asm, cur_idx, committed_len, local_to_global)?,
+            first_asm: remap_ref(
+                dag,
+                *first_asm,
+                dag::StepScope::Cutoff,
+                cur_idx,
+                committed_len,
+                local_to_global,
+            )?,
+            second_derived: remap_ref(
+                dag,
+                *second_derived,
+                dag::StepScope::Cutoff,
+                cur_idx,
+                committed_len,
+                local_to_global,
+            )?,
+            second_asm: remap_ref(
+                dag,
+                *second_asm,
+                dag::StepScope::Cutoff,
+                cur_idx,
+                committed_len,
+                local_to_global,
+            )?,
         }),
     }
 }

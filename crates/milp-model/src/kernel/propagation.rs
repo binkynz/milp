@@ -5,6 +5,7 @@
 use std::sync::Arc;
 
 use milp_core::clock;
+use milp_core::domain;
 use milp_core::problem::constraint;
 
 use crate::kernel::{model, trail};
@@ -477,11 +478,36 @@ impl Propagation {
                 ) else {
                     continue;
                 };
-                let widened = new_box.lower < old_box.lower || new_box.upper > old_box.upper;
+                let lower_widened = match (new_box.lower, old_box.lower) {
+                    (domain::Endpoint::Free, domain::Endpoint::Finite(_)) => true,
+                    (domain::Endpoint::Finite(n), domain::Endpoint::Finite(o)) => n < o,
+                    _ => false,
+                };
+                let upper_widened = match (new_box.upper, old_box.upper) {
+                    (domain::Endpoint::Free, domain::Endpoint::Finite(_)) => true,
+                    (domain::Endpoint::Finite(n), domain::Endpoint::Finite(o)) => n > o,
+                    _ => false,
+                };
+                let lower_tightened = match (new_box.lower, old_box.lower) {
+                    (domain::Endpoint::Finite(_), domain::Endpoint::Free) => true,
+                    (domain::Endpoint::Finite(n), domain::Endpoint::Finite(o)) => n > o,
+                    _ => false,
+                };
+                let upper_tightened = match (new_box.upper, old_box.upper) {
+                    (domain::Endpoint::Finite(_), domain::Endpoint::Free) => true,
+                    (domain::Endpoint::Finite(n), domain::Endpoint::Finite(o)) => n < o,
+                    _ => false,
+                };
+                let widened = lower_widened || upper_widened;
+                let tightened = lower_tightened || upper_tightened;
                 let ops = if widened {
                     // An unlogged widening: later shrinks below here compare every column.
                     self.sync.log_base_len = self.sync.log_base_len.max(new_len);
-                    self.restore_col_box_without_enqueue(col, new_box)
+                    if tightened {
+                        self.adjust_col_activities(col, old_box, new_box, true)
+                    } else {
+                        self.restore_col_box_without_enqueue(col, new_box)
+                    }
                 } else {
                     self.apply_col_change(col, new_box, tag)
                 };
@@ -2246,5 +2272,90 @@ mod tests {
             propagation::PropagateOutcome::Consistent { applied: 1 }
         ));
         assert_eq!(tr.box_of(x1).unwrap().upper.finite(), Some(0));
+    }
+
+    #[test]
+    fn sync_from_trail_detects_free_to_finite_lower_tightening_conflict() {
+        let mut b = builder::Builder::new();
+        let x = b
+            .sided(
+                column::Column::sided(
+                    column::Side::Free,
+                    column::Side::Finite(10),
+                    column::Integrality::Integer,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let y = b.add_integer(6, 6).unwrap();
+        let r0 = b
+            .add_linear_domain(
+                vec![(x, 1), (y, 1)],
+                domain::Range::AtMost(10),
+                constraint::Origin::Model(constraint::Tag::new(0)),
+            )
+            .unwrap();
+        let km = Arc::new(model::Model::from_problem(&b.build().unwrap()).unwrap());
+        let st = structure::Structure::new();
+        let mut prop = propagation::Propagation::new(Arc::clone(&km));
+        let mut tr1 = trail::Trail::from_model(&km);
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+
+        // Sync `prop` against a trail that tightens `x >= 2`, then diverge a fresh trail to `x >= 5`.
+        let mut tr2 = tr1.clone();
+        assert_eq!(
+            tr1.push_decision(trail::Literal::lower(x, 2)).unwrap(),
+            trail::TightenOutcome::Tightened
+        );
+        prop.sync_from_trail(&tr1);
+        assert_eq!(
+            tr2.push_decision(trail::Literal::lower(x, 5)).unwrap(),
+            trail::TightenOutcome::Tightened
+        );
+        // `5 + 6 = 11 > 10` must enqueue `r0` and report conflict even though `old.lower == Free`.
+        let outcome = prop.propagate(&mut tr2, &st, objective::LevelId::new(0), None, &mut clk);
+        assert!(matches!(
+            outcome,
+            propagation::PropagateOutcome::Conflict {
+                constraint: Some(id),
+                ..
+            } if id == r0
+        ));
+    }
+
+    #[test]
+    fn sync_from_trail_mixed_widen_and_tighten_still_enqueues_tightened_side() {
+        let mut b = builder::Builder::new();
+        let x = b.add_integer(0, 30).unwrap();
+        let r0 = b
+            .add_linear_domain(
+                vec![(x, 1)],
+                domain::Range::AtLeast(25),
+                constraint::Origin::Model(constraint::Tag::new(0)),
+            )
+            .unwrap();
+        let km = Arc::new(model::Model::from_problem(&b.build().unwrap()).unwrap());
+        let st = structure::Structure::new();
+        let mut prop = propagation::Propagation::new(Arc::clone(&km));
+        let mut tr1 = trail::Trail::from_model(&km);
+        let mut tr2 = tr1.clone();
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+
+        // tr1 tightens x in [10, 30]; tr2 diverges to [5, 20] (widens lower, tightens upper).
+        tr1.push_decision(trail::Literal::lower(x, 10)).unwrap();
+        prop.sync_from_trail(&tr1);
+        // Clear queues from initial sync.
+        let _ = prop.propagate(&mut tr1, &st, objective::LevelId::new(0), None, &mut clk);
+
+        tr2.push_decision(trail::Literal::lower(x, 5)).unwrap();
+        tr2.push_decision(trail::Literal::upper(x, 20)).unwrap();
+        let outcome = prop.propagate(&mut tr2, &st, objective::LevelId::new(0), None, &mut clk);
+        assert!(matches!(
+            outcome,
+            propagation::PropagateOutcome::Conflict {
+                constraint: Some(id),
+                ..
+            } if id == r0
+        ));
     }
 }

@@ -99,6 +99,9 @@ pub enum ViprError {
     /// Missing or non-linear cut proof premise prevented translating a cut into VIPR steps.
     #[error("cut proof {0:?} cannot be lowered into a self-contained VIPR derivation")]
     UnsupportedCutProof(Option<constraint::Id>),
+    /// Problem contains a constraint kind (such as an indicator) unsupported by VIPR emission.
+    #[error("constraint {0:?} has a kind unsupported by VIPR certification")]
+    UnsupportedConstraintKind(constraint::Id),
     /// LP lowering or simplex solve error occurred while proving a leaf.
     #[error("LP verification error: {0}")]
     Lp(String),
@@ -272,23 +275,19 @@ impl ViprRecorder {
             parent_rec.active_bounds.clone()
         };
 
+        let up_val = below.checked_add(1).ok_or(ViprError::CapacityOverflow)?;
         let down_asm = self
             .dag
             .assume_bound_for(col, domain::Side::Upper, below, down_id)?;
         let mut down_bounds = parent_bounds.clone();
         down_bounds.tighten(col.slot(), domain::Side::Upper, down_asm, below);
 
-        let up_val = below.checked_add(1).ok_or(ViprError::CapacityOverflow)?;
         let up_asm = self
             .dag
             .assume_bound_for(col, domain::Side::Lower, up_val, up_id)?;
         let mut up_bounds = parent_bounds;
         up_bounds.tighten(col.slot(), domain::Side::Lower, up_asm, up_val);
 
-        if let Some(parent_rec) = self.tree_nodes.get_mut(&parent_id) {
-            parent_rec.children =
-                Some([(down_id, domain::Side::Upper), (up_id, domain::Side::Lower)]);
-        }
         let down_rec = BranchRecord {
             parent: Some(parent_id),
             asm_step: Some(down_asm),
@@ -303,10 +302,20 @@ impl ViprRecorder {
             leaf_claim: None,
             active_bounds: up_bounds,
         };
-        self.live_bytes = self
+        let next_live = self
             .live_bytes
             .saturating_add(estimate_branch_record_bytes(&down_rec))
             .saturating_add(estimate_branch_record_bytes(&up_rec));
+        if next_live > self.proof_cap {
+            return Err(ViprError::ProofCapExceeded {
+                cap: self.proof_cap,
+            });
+        }
+        if let Some(parent_rec) = self.tree_nodes.get_mut(&parent_id) {
+            parent_rec.children =
+                Some([(down_id, domain::Side::Upper), (up_id, domain::Side::Lower)]);
+        }
+        self.live_bytes = next_live;
         self.tree_nodes.insert(down_id, down_rec);
         self.tree_nodes.insert(up_id, up_rec);
         self.account_and_check_cap()?;
@@ -411,13 +420,13 @@ impl ViprRecorder {
     ) -> Result<EmittedProof, ViprError> {
         self.account_and_check_cap()?;
         let root_claim = self.collapse_tree_iteratively(root_node_id())?;
-        let discharged = match root_claim {
+        let discharged = match root_claim.or_else(|| fallback_root_claim.cloned()) {
             Some(claim) => {
                 let fallback_inc = number::Rational::from(0);
                 let inc_ref = incumbent_active_value.unwrap_or(&fallback_inc);
                 Some(self.dag.discharge_cutoff(claim, inc_ref)?)
             }
-            None => fallback_root_claim.cloned(),
+            None => None,
         };
         self.account_and_check_cap()?;
         let claim_state = if discharged.is_some() {
@@ -540,17 +549,26 @@ impl ViprRecorder {
 }
 
 pub(crate) fn estimate_branch_record_bytes(rec: &BranchRecord) -> u64 {
-    let lower_len = u64::try_from(rec.active_bounds.lower.len()).unwrap_or(0);
-    let upper_len = u64::try_from(rec.active_bounds.upper.len()).unwrap_or(0);
+    let lower_len = u64::try_from(rec.active_bounds.lower.len()).unwrap_or(u64::MAX);
+    let upper_len = u64::try_from(rec.active_bounds.upper.len()).unwrap_or(u64::MAX);
     64u64.saturating_add(lower_len.saturating_add(upper_len).saturating_mul(32))
 }
 
+fn estimate_rational_bytes(q: &BigRational) -> u64 {
+    let bits = q.numer().bits().saturating_add(q.denom().bits());
+    bits.div_ceil(8)
+}
+
 fn estimate_constraint_bytes(spec: &basis::ViprConstraintSpec) -> u64 {
-    let terms_len = spec
-        .terms
-        .as_ref()
-        .map_or(0, |terms| u64::try_from(terms.len()).unwrap_or(0));
-    24u64.saturating_add(terms_len.saturating_mul(24))
+    let mut bytes = 24u64.saturating_add(estimate_rational_bytes(&spec.rhs));
+    if let Some(terms) = spec.terms.as_ref() {
+        let terms_len = u64::try_from(terms.len()).unwrap_or(u64::MAX);
+        bytes = bytes.saturating_add(terms_len.saturating_mul(24));
+        for (_, coeff) in terms {
+            bytes = bytes.saturating_add(estimate_rational_bytes(coeff));
+        }
+    }
+    bytes
 }
 
 fn estimate_proof_node_bytes(node: &basis::ProofNode) -> u64 {
@@ -559,8 +577,13 @@ fn estimate_proof_node_bytes(node: &basis::ProofNode) -> u64 {
         basis::ProofNodeKind::Assumption { constraint } => estimate_constraint_bytes(constraint),
         basis::ProofNodeKind::Linear { constraint, terms }
         | basis::ProofNodeKind::Rounded { constraint, terms } => {
-            let t_len = u64::try_from(terms.len()).unwrap_or(0);
-            estimate_constraint_bytes(constraint).saturating_add(t_len.saturating_mul(32))
+            let t_len = u64::try_from(terms.len()).unwrap_or(u64::MAX);
+            let mut bytes =
+                estimate_constraint_bytes(constraint).saturating_add(t_len.saturating_mul(32));
+            for (_, mult) in terms {
+                bytes = bytes.saturating_add(estimate_rational_bytes(mult));
+            }
+            bytes
         }
         basis::ProofNodeKind::Unsplit { constraint, .. } => {
             estimate_constraint_bytes(constraint).saturating_add(32)

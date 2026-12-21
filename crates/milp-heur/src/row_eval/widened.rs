@@ -127,6 +127,7 @@ pub(super) fn eval_widened_terms(
 ) -> (WidenedRangeInfo, i128, bool) {
     let cols = km.columns();
     let mut act = 0_i128;
+    let mut int_ovf = false;
     let mut cont_min: Option<i128> = Some(0);
     let mut cont_max: Option<i128> = Some(0);
 
@@ -139,20 +140,16 @@ pub(super) fn eval_widened_terms(
             continue;
         };
         if spec.integrality == problem::column::Integrality::Integer {
+            if int_ovf {
+                continue;
+            }
             let v = vals.get(slot).copied().unwrap_or(0);
             if let Some(prod) = i128::from(term.coeff).checked_mul(i128::from(v))
                 && let Some(next) = act.checked_add(prod)
             {
                 act = next;
             } else {
-                return (
-                    WidenedRangeInfo {
-                        can_range: (None, None),
-                        must_range: None,
-                    },
-                    act,
-                    true,
-                );
+                int_ovf = true;
             }
         } else {
             let c = i128::from(term.coeff);
@@ -179,22 +176,62 @@ pub(super) fn eval_widened_terms(
     }
 
     let (lo, hi) = range.bounds();
+    let mut can_unsat = false;
     let eff_lo = match (lo, cont_max) {
-        (Some(l), Some(cm)) => Some(i128::from(l).saturating_sub(cm)),
+        (Some(l), Some(cm)) => {
+            let l128 = i128::from(l);
+            match l128.checked_sub(cm) {
+                Some(v) => Some(v),
+                None if cm < 0 => {
+                    can_unsat = true;
+                    Some(i128::MAX)
+                }
+                None => None,
+            }
+        }
         _ => None,
     };
     let eff_hi = match (hi, cont_min) {
-        (Some(h), Some(cm)) => Some(i128::from(h).saturating_sub(cm)),
+        (Some(h), Some(cm)) => {
+            let h128 = i128::from(h);
+            match h128.checked_sub(cm) {
+                Some(v) => Some(v),
+                None if cm > 0 => {
+                    can_unsat = true;
+                    Some(i128::MIN)
+                }
+                None => None,
+            }
+        }
         _ => None,
+    };
+    let can_range = if can_unsat {
+        (Some(i128::MAX), Some(i128::MIN))
+    } else {
+        (eff_lo, eff_hi)
     };
 
     let must_lo = match (lo, cont_min) {
-        (Some(l), Some(cm)) => Some(Some(i128::from(l).saturating_sub(cm))),
+        (Some(l), Some(cm)) => {
+            let l128 = i128::from(l);
+            match l128.checked_sub(cm) {
+                Some(v) => Some(Some(v)),
+                None if cm < 0 => None,
+                None => Some(None),
+            }
+        }
         (Some(_), None) => None,
         (None, _) => Some(None),
     };
     let must_hi = match (hi, cont_max) {
-        (Some(h), Some(cm)) => Some(Some(i128::from(h).saturating_sub(cm))),
+        (Some(h), Some(cm)) => {
+            let h128 = i128::from(h);
+            match h128.checked_sub(cm) {
+                Some(v) => Some(Some(v)),
+                None if cm > 0 => None,
+                None => Some(None),
+            }
+        }
         (Some(_), None) => None,
         (None, _) => Some(None),
     };
@@ -205,11 +242,11 @@ pub(super) fn eval_widened_terms(
 
     (
         WidenedRangeInfo {
-            can_range: (eff_lo, eff_hi),
+            can_range,
             must_range,
         },
         act,
-        false,
+        int_ovf,
     )
 }
 

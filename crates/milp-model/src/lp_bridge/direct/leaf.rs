@@ -105,10 +105,20 @@ pub fn solve_leaf_lp(
         Arc::clone(&lowered.simplex_model),
         request.lp_policy.to_simplex_policy(),
     );
-    if obj_slot > 0
-        && let Some(&oid) = lowered.objective_ids.get(obj_slot)
-    {
-        let _ = sess.activate(oid);
+    if obj_slot > 0 {
+        let &oid =
+            lowered
+                .objective_ids
+                .get(obj_slot)
+                .ok_or(DirectError::InvalidObjectiveSlot {
+                    slot: obj_slot,
+                    available: lowered.objective_ids.len(),
+                })?;
+        sess.activate(oid)
+            .map_err(|_| DirectError::InvalidObjectiveSlot {
+                slot: obj_slot,
+                available: lowered.objective_ids.len(),
+            })?;
     }
     if let Some(warm) = request.warm_state {
         match sess.load(&warm.snapshot) {
@@ -120,10 +130,21 @@ pub fn solve_leaf_lp(
         }
     }
     for &(col, side, val) in request.tightenings {
-        if let Some(&sid) = lowered.col_map.get(col.slot()) {
-            let _ = sess
-                .tighten(sid, side, val)
-                .map_err(|_| DirectError::UnexpectedOutcome)?;
+        let &sid = lowered
+            .col_map
+            .get(col.slot())
+            .ok_or(DirectError::UnexpectedOutcome)?;
+        match sess
+            .tighten(sid, side, val)
+            .map_err(|_| DirectError::UnexpectedOutcome)?
+        {
+            bound::Tightened::Empty => {
+                let _ = dummy.finish();
+                return Ok(LeafSolveOutcome::NonCertifiable(
+                    "conflicting leaf tightening",
+                ));
+            }
+            bound::Tightened::Applied | bound::Tightened::Unchanged => {}
         }
     }
 
@@ -153,7 +174,7 @@ pub fn solve_leaf_lp(
                     Ok(None) => None,
                     Err(_) => {
                         let _ = dummy.finish();
-                        return Ok(LeafSolveOutcome::NonCertifiable("safe_multipliers error"));
+                        return Err(DirectError::UnexpectedOutcome);
                     }
                 };
                 RawLeaf::Optimal(duals)

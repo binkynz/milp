@@ -316,6 +316,7 @@ pub(super) fn run_fixing_order_loop(
                         }
                         state.cur_trail.rollback_to(prev.trail_mark);
                         state.prop.rollback_to(prev.prop_mark);
+                        state.guard_tracker.on_rollback(state.cur_trail.len());
                         obs.on_unwind_from(prev.pos);
                         cur_fixed = prev.fixed_before;
                         backtracks = backtracks.saturating_add(1);

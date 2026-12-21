@@ -323,7 +323,7 @@ impl Propagation {
 
         for &edge_idx in st.implications.edges_of(col) {
             if clock.is_frame_expired() {
-                break;
+                return StepOutcome::BudgetExpired(added);
             }
             let Some(&edge) = st.implications.edges().get(edge_idx) else {
                 continue;
@@ -348,7 +348,7 @@ impl Propagation {
         if cbox.fixed_value().is_some() {
             for &clique_idx in st.cliques.cliques_of(col) {
                 if clock.is_frame_expired() {
-                    break;
+                    return StepOutcome::BudgetExpired(added);
                 }
                 let Some(rec) = st.cliques.records().get(clique_idx) else {
                     continue;

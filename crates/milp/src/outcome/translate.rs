@@ -514,12 +514,17 @@ fn build_certificate(
     {
         let mut level_data = Vec::with_capacity(num_levels);
         for idx in 0..num_levels {
-            let (lvl_status, emitted) = match raw.witnesses.level_vipr_proofs.get(idx) {
+            let (lvl_status, emitted) = match raw
+                .witnesses
+                .level_vipr_proofs
+                .iter()
+                .find(|(id, _, _)| id.slot() == idx)
+            {
                 Some((_, st, proof)) => (*st, proof.as_ref()),
-                None if idx + 1 == num_levels => {
+                None if raw.witnesses.level_vipr_proofs.is_empty() && idx + 1 == num_levels => {
                     (raw.witnesses.vipr_status, raw.witnesses.vipr_proof.as_ref())
                 }
-                None => (raw.witnesses.vipr_status, None),
+                None => (mip_search::ViprStatus::NotProven, None),
             };
             let level_bytes = emitted.map(|p| p.bytes.clone());
             let status = match lvl_status {

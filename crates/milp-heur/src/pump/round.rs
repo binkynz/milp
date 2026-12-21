@@ -91,7 +91,12 @@ pub(super) fn build_rounded_target(
             verify::round_f64_in_box(cbox.lower, cbox.upper, lp_v)
         };
         if active_mask.get(c).copied().unwrap_or(false) {
-            max_frac_err = max_frac_err.max((lp_v - (rounded as f64)).abs());
+            let err = if lp_v.is_finite() {
+                (lp_v - (rounded as f64)).abs()
+            } else {
+                0.5
+            };
+            max_frac_err = max_frac_err.max(err);
         }
         if let Some(slot_ref) = target.get_mut(c) {
             *slot_ref = rounded;

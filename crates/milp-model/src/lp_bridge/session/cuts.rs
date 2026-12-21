@@ -366,6 +366,7 @@ impl session::LpSession {
             .simplex
             .rebuild(extra_drop, simplex_session::snapshot::Weights::Keep)
         {
+            let clear_restricted = rebuilt.start() != simplex_session::rebuilt::Start::Whole;
             let (mut fresh_simplex, renumbering) = rebuilt.into_parts();
             fresh_simplex
                 .activate(active_obj)
@@ -391,7 +392,9 @@ impl session::LpSession {
             self.simplex = fresh_simplex;
             self.cuts.cuts = kept_cuts;
             self.cuts.index = new_index;
-            self.row_origins.clear_restricted();
+            if clear_restricted {
+                self.row_origins.clear_restricted();
+            }
             self.diag.reduced_costs = None;
             self.basis.basis_epoch.advance();
             self.basis.structure_epoch.advance();
@@ -409,6 +412,9 @@ impl session::LpSession {
                 super::warm::capture_entries(&prior_basis).saturating_add(cut_ref_count);
 
             let mut fresh = Self::from_lowered(Arc::clone(&self.lowered), self.policy);
+            fresh.basis.basis_epoch = self.basis.basis_epoch;
+            fresh.basis.structure_epoch = self.basis.structure_epoch;
+            fresh.basis.presolve_warm_state = session::PresolveWarmState::Attempted;
             fresh
                 .simplex
                 .activate(active_obj)
@@ -429,6 +435,8 @@ impl session::LpSession {
             }
 
             let _ = fresh.load_basis_or_adapt(&prior_basis);
+            fresh.basis.basis_epoch.advance();
+            fresh.basis.structure_epoch.advance();
             fresh.diag.unrecorded_captures = self
                 .diag
                 .unrecorded_captures

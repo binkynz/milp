@@ -113,8 +113,8 @@ pub struct CliqueRecord {
 #[non_exhaustive]
 #[derive(Clone, Debug, Default)]
 pub struct CliqueTable {
-    records: Vec<CliqueRecord>,
-    by_col: Vec<Vec<usize>>,
+    pub(super) records: Vec<CliqueRecord>,
+    pub(super) by_col: Vec<Vec<usize>>,
 }
 
 impl PartialEq for CliqueTable {
@@ -158,22 +158,13 @@ impl CliqueTable {
     }
 
     /// Retains cliques satisfying `pred` and rebuilds bipartite column links.
-    pub fn retain_with<F>(&mut self, mut pred: F)
-    where
-        F: FnMut(validity::Validity) -> bool,
-    {
-        self.records.retain(|rec| pred(rec.validity));
-        self.by_col.clear();
-        for (idx, rec) in self.records.iter().enumerate() {
-            for member in &rec.members {
-                link_column(&mut self.by_col, member.column, idx);
-            }
-        }
+    pub fn retain_with<F: FnMut(validity::Validity) -> bool>(&mut self, pred: F) {
+        let _ = self.retain_with_map(pred);
     }
 }
 
 /// Appends clique `idx` to the dense incidence list of `col`, growing the table on demand.
-fn link_column(by_col: &mut Vec<Vec<usize>>, col: column::Id, idx: usize) {
+pub(super) fn link_column(by_col: &mut Vec<Vec<usize>>, col: column::Id, idx: usize) {
     let slot = col.slot();
     if slot >= by_col.len()
         && let Some(len) = slot.checked_add(1)
@@ -204,7 +195,7 @@ pub struct GubLink {
 #[non_exhaustive]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GubTable {
-    links: Vec<GubLink>,
+    pub(super) links: Vec<GubLink>,
 }
 
 impl GubTable {
@@ -226,10 +217,7 @@ impl GubTable {
     }
 
     /// Retains entries matching `pred`.
-    pub fn retain_with<F>(&mut self, mut pred: F)
-    where
-        F: FnMut(validity::Validity) -> bool,
-    {
+    pub fn retain_with<F: FnMut(validity::Validity) -> bool>(&mut self, mut pred: F) {
         self.links.retain(|link| pred(link.validity));
     }
 }
@@ -655,11 +643,11 @@ impl Structure {
         level: objective::LevelId,
         lineage: Option<&space_node::Lineage>,
     ) {
-        let pred = |v| is_valid_at(v, level, lineage);
-        self.cliques.retain_with(pred);
-        self.gubs.retain_with(pred);
-        self.implications.retain_with(pred);
-        self.vubs.retain_with(pred);
+        let mut pred = |v| is_valid_at(v, level, lineage);
+        let clique_map = self.cliques.retain_with_map(&mut pred);
+        self.gubs.retain_with_clique_map(&mut pred, &clique_map);
+        self.implications.retain_with(&mut pred);
+        self.vubs.retain_with(&mut pred);
     }
 }
 
@@ -1404,5 +1392,39 @@ mod tests {
         }
         assert_eq!(rebuilt, table);
         assert_eq!(rebuilt.by_col, table.by_col);
+    }
+
+    #[test]
+    fn retain_for_level_remaps_and_drops_gub_clique_indices() {
+        let mut st = structure::Structure::new();
+        let all = structure::global_validity();
+        let scoped =
+            milp_core::space::validity::Validity::below(milp_core::space::node::NodeId::new(1, 7));
+        for (k, v) in [(1_u32, scoped), (2_u32, all), (3_u32, all)] {
+            st.cliques.insert(structure::CliqueRecord {
+                members: vec![lit(k, true), lit(10 + k, true)],
+                sense: structure::CliqueSense::AtMostOne,
+                support: None,
+                validity: v,
+            });
+        }
+        // Linked to dropped clique 0, surviving clique 1 (-> 0), and surviving clique 2 (-> 1).
+        for (target, clique_index) in [(20_u32, 0), (21_u32, 1), (22_u32, 2)] {
+            st.gubs.insert(structure::GubLink {
+                target: column::Id::new(target),
+                clique_index,
+                support: None,
+                validity: all,
+            });
+        }
+
+        st.retain_for_level(objective::LevelId::new(1), None);
+        assert_eq!(st.cliques.records().len(), 2);
+        let links = st.gubs.links();
+        let pairs: Vec<_> = links.iter().map(|l| (l.target, l.clique_index)).collect();
+        assert_eq!(
+            pairs,
+            vec![(column::Id::new(21), 0), (column::Id::new(22), 1)]
+        );
     }
 }

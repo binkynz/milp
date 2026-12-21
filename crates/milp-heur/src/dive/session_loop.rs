@@ -186,7 +186,7 @@ pub(super) fn run_dive_with_session(
                     );
                     obj_dot(&obj_coeffs, &primal)
                 };
-                if lp_cutoff.is_some_and(|cut| obj > (cut as f64) + 1e-6) {
+                if !obj.is_finite() || lp_cutoff.is_some_and(|cut| obj > (cut as f64) + 1e-6) {
                     return Ok(verify::RuleOutcome::None);
                 }
                 (primal, obj)

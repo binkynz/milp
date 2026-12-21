@@ -717,4 +717,61 @@ mod tests {
             .with_limits(options::Limits::nodes(NonZeroU64::new(1).expect("1")));
         let _ = built.solve(&budget_opts).expect("node-limited solve runs");
     }
+
+    #[test]
+    fn outcome_unscales_max_offset_and_reports_cert_and_stop_honesty() {
+        use crate::{certificate, exec};
+
+        let mut m = model::Model::new();
+        let x = m.int_var(0..=4).expect("x");
+        m.constrain(x.le(3)).expect("c1");
+        m.maximize(3 * x + 5).expect("max with offset");
+        let built = m.build().expect("builds");
+
+        let out = built.solve(&options::Options::default()).expect("solves");
+        assert_eq!(out.objective(), Some(&exact::Rational::from(14)));
+        assert!(out.certificate().is_none());
+
+        // Pre-cancelled solve must report Unknown with StopReason::Cancelled.
+        let tok = exec::CancelToken::new();
+        tok.cancel();
+        let cancelled = built
+            .solve_with(&options::Options::default(), &[], Some(&tok), None)
+            .expect("cancelled solve returns Outcome::Unknown");
+        match cancelled {
+            outcome::Outcome::Unknown(u) => {
+                assert_eq!(u.reason(), outcome::StopReason::Cancelled);
+            }
+            other => panic!("expected Unknown(Cancelled), got {other:?}"),
+        }
+
+        // Certified solve on maximized model with non-zero offset is honestly rejected.
+        assert!(matches!(
+            built.solve_certified(&options::Options::default()),
+            Err(outcome::SolveError::UnsupportedForCertification { .. })
+        ));
+
+        // Certified solve on unscaled minimization model attaches honest Certificate status.
+        let mut cm = model::Model::new();
+        let b = cm.bin_var().expect("b");
+        cm.constrain(b.ge(1)).expect("ge1");
+        cm.minimize(b).expect("min");
+        let cbuilt = cm.build().expect("builds");
+        let cout = cbuilt
+            .solve_certified(&options::Options::default())
+            .expect("certified solve");
+        let cert = cout.certificate().expect("certificate attached");
+        #[cfg(feature = "vipr")]
+        assert_eq!(
+            cert.level_status(model::LevelId::from_slot(0)),
+            certificate::LevelCertification::Certified
+        );
+        #[cfg(not(feature = "vipr"))]
+        assert_eq!(
+            cert.level_status(model::LevelId::from_slot(0)),
+            certificate::LevelCertification::Uncertified(
+                certificate::UncertifiedReason::FeatureDisabled
+            )
+        );
+    }
 }

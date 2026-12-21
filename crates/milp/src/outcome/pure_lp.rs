@@ -96,13 +96,20 @@ pub(crate) fn solve(
 
     let out = match (sol.status(), sol.objective()) {
         (lp::Status::Optimal, Some(obj)) => {
-            let values = (0..built.num_vars())
-                .map(|slot| {
-                    sol.primals()
-                        .get(slot)
-                        .cloned()
-                        .unwrap_or_else(exact::Rational::zero)
-                })
+            if sol.primals().len() < built.num_vars() {
+                return Err(outcome::SolveError::InvalidOptions {
+                    detail: format!(
+                        "pure-LP solution returned {} values for {} variables",
+                        sol.primals().len(),
+                        built.num_vars()
+                    ),
+                });
+            }
+            let values = sol
+                .primals()
+                .iter()
+                .take(built.num_vars())
+                .cloned()
                 .collect();
             outcome::Outcome::Optimal(outcome::Optimal {
                 objectives: vec![obj.clone()],

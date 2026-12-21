@@ -73,7 +73,7 @@ pub(super) struct CoverSolution {
 pub(super) fn breaks_blocked_complement(
     model: &cover_model::CoverModel,
     col: usize,
-    cov_sum: &[i64],
+    cov_sum: &[i128],
     unblocked_coverers: &[usize],
 ) -> bool {
     model.col_cover_rows.get(col).is_some_and(|adj| {
@@ -81,9 +81,9 @@ pub(super) fn breaks_blocked_complement(
             if occ.sense_one {
                 return false;
             }
-            let r_rhs = model.cover_rows.get(occ.row).map_or(0, |r| r.rhs);
+            let r_rhs = i128::from(model.cover_rows.get(occ.row).map_or(0, |r| r.rhs));
             let cur_cs = cov_sum.get(occ.row).copied().unwrap_or(0);
-            let next_cs = cur_cs.saturating_sub(occ.weight);
+            let next_cs = cur_cs.saturating_sub(i128::from(occ.weight));
             next_cs < r_rhs && unblocked_coverers.get(occ.row).copied().unwrap_or(0) == 0
         })
     })
@@ -101,8 +101,8 @@ pub(super) fn run_greedy_and_prune(
     let m_pack = model.pack_rows.len();
 
     let mut selected = vec![false; n_cov];
-    let mut cov_sum = vec![0_i64; m_cov];
-    let mut rem_def = vec![0_i64; m_cov];
+    let mut cov_sum = vec![0_i128; m_cov];
+    let mut rem_def = vec![0_i128; m_cov];
     let mut uncovered_count = 0_usize;
     let init_ops: usize = model
         .cover_rows
@@ -118,16 +118,16 @@ pub(super) fn run_greedy_and_prune(
     );
 
     for (r_idx, r_spec) in model.cover_rows.iter().enumerate() {
-        let mut init_cov = 0_i64;
+        let mut init_cov = 0_i128;
         for &t in &r_spec.terms {
             if !t.sense_one {
-                init_cov = init_cov.saturating_add(t.weight);
+                init_cov = init_cov.saturating_add(i128::from(t.weight));
             }
         }
         if let Some(cs) = cov_sum.get_mut(r_idx) {
             *cs = init_cov;
         }
-        let def = r_spec.rhs.saturating_sub(init_cov).max(0);
+        let def = i128::from(r_spec.rhs).saturating_sub(init_cov).max(0);
         if let Some(ds) = rem_def.get_mut(r_idx) {
             *ds = def;
         }
@@ -186,7 +186,8 @@ pub(super) fn run_greedy_and_prune(
             for &occ in adj {
                 if occ.sense_one {
                     let def = rem_def.get(occ.row).copied().unwrap_or(0);
-                    let contrib = occ.weight.min(def);
+                    let contrib =
+                        i64::try_from(i128::from(occ.weight).min(def)).unwrap_or(i64::MAX);
                     g = g.saturating_add(contrib);
                     let rw = row_weights
                         .and_then(|w| w.get(occ.row).copied())
@@ -291,9 +292,9 @@ pub(super) fn run_greedy_and_prune(
             for &occ in adj {
                 let r_idx = occ.row;
                 let signed_delta = if occ.sense_one {
-                    occ.weight
+                    i128::from(occ.weight)
                 } else {
-                    -occ.weight
+                    -i128::from(occ.weight)
                 };
                 let new_cs = cov_sum
                     .get(r_idx)
@@ -304,7 +305,7 @@ pub(super) fn run_greedy_and_prune(
                     *cs = new_cs;
                 }
                 let old_def = rem_def.get(r_idx).copied().unwrap_or(0);
-                let rhs = model.cover_rows.get(r_idx).map_or(0, |r| r.rhs);
+                let rhs = i128::from(model.cover_rows.get(r_idx).map_or(0, |r| r.rhs));
                 let new_def = rhs.saturating_sub(new_cs).max(0);
                 if old_def == new_def {
                     continue;
@@ -329,10 +330,10 @@ pub(super) fn run_greedy_and_prune(
                         if !ot.sense_one || selected.get(ot.col).copied().unwrap_or(true) {
                             continue;
                         }
-                        let delta_g = ot
-                            .weight
-                            .min(new_def)
-                            .saturating_sub(ot.weight.min(old_def));
+                        let w128 = i128::from(ot.weight);
+                        let delta_g =
+                            i64::try_from(w128.min(new_def).saturating_sub(w128.min(old_def)))
+                                .unwrap_or(i64::MAX);
                         if delta_g == 0 {
                             continue;
                         }
@@ -457,29 +458,29 @@ pub(super) fn run_greedy_and_prune(
         .filter(|&c| selected.get(c).copied().unwrap_or(false))
         .collect();
 
-    let can_drop = |col: usize, cov_sum: &[i64]| -> bool {
+    let can_drop = |col: usize, cov_sum: &[i128]| -> bool {
         model.col_cover_rows.get(col).is_some_and(|adj| {
             adj.iter().all(|&occ| {
                 if !occ.sense_one {
                     return true;
                 }
                 let cs = cov_sum.get(occ.row).copied().unwrap_or(0);
-                let rhs = model.cover_rows.get(occ.row).map_or(0, |r| r.rhs);
-                cs.saturating_sub(occ.weight) >= rhs
+                let rhs = i128::from(model.cover_rows.get(occ.row).map_or(0, |r| r.rhs));
+                cs.saturating_sub(i128::from(occ.weight)) >= rhs
             })
         })
     };
     let apply_drop =
-        |col: usize, selected: &mut [bool], cov_sum: &mut [i64], rem_slack: &mut [i64]| {
+        |col: usize, selected: &mut [bool], cov_sum: &mut [i128], rem_slack: &mut [i64]| {
             if let Some(s) = selected.get_mut(col) {
                 *s = false;
             }
             if let Some(adj) = model.col_cover_rows.get(col) {
                 for &occ in adj {
                     let delta = if occ.sense_one {
-                        -occ.weight
+                        -i128::from(occ.weight)
                     } else {
-                        occ.weight
+                        i128::from(occ.weight)
                     };
                     if let Some(cs) = cov_sum.get_mut(occ.row) {
                         *cs = cs.saturating_add(delta);
@@ -561,7 +562,7 @@ pub(super) fn run_greedy_and_prune(
     let cover_violations = cov_sum
         .iter()
         .zip(&model.cover_rows)
-        .filter(|&(&cs, r)| cs < r.rhs)
+        .filter(|&(&cs, r)| cs < i128::from(r.rhs))
         .count();
     let pack_violations = rem_slack.iter().filter(|&&s| s < 0).count();
     let orig_obj: f64 = selected

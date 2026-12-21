@@ -319,20 +319,21 @@ fn count_violations_inner(
     let mut violations = 0_usize;
     let mut scan_ops = 0_usize;
 
-    if stop_on_first {
-        for (spec, &val) in cols.iter().zip(vals.iter()) {
-            if clock.is_frame_expired() {
+    for (spec, &val) in cols.iter().zip(vals.iter()) {
+        if clock.is_frame_expired() {
+            flush_scan_ops(&mut scan_ops, clock);
+            return None;
+        }
+        scan_ops = scan_ops.saturating_add(1);
+        if in_scope(spec) && !in_endpoint_box_i64(spec.lower, spec.upper, val) {
+            violations = violations.saturating_add(1);
+            if stop_on_first {
                 flush_scan_ops(&mut scan_ops, clock);
-                return None;
+                return Some(violations);
             }
-            scan_ops = scan_ops.saturating_add(1);
-            if in_scope(spec) && !in_endpoint_box_i64(spec.lower, spec.upper, val) {
-                flush_scan_ops(&mut scan_ops, clock);
-                return Some(1);
-            }
-            if scan_ops >= 64 {
-                flush_scan_ops(&mut scan_ops, clock);
-            }
+        }
+        if scan_ops >= 64 {
+            flush_scan_ops(&mut scan_ops, clock);
         }
     }
 
@@ -404,7 +405,7 @@ fn count_violations_inner(
         let mut invalid_bin = false;
         for c in members {
             let v = vals.get(c.slot()).copied().unwrap_or(0);
-            if stop_on_first && v != 0 && v != 1 {
+            if v != 0 && v != 1 {
                 invalid_bin = true;
                 break;
             }
@@ -445,9 +446,13 @@ fn count_violations_inner(
             continue;
         }
         let lit_v = vals.get(ind.literal.slot()).copied().unwrap_or(0);
-        if stop_on_first && lit_v != 0 && lit_v != 1 {
-            flush_scan_ops(&mut scan_ops, clock);
-            return Some(violations.saturating_add(1));
+        if lit_v != 0 && lit_v != 1 {
+            violations = violations.saturating_add(1);
+            if stop_on_first {
+                flush_scan_ops(&mut scan_ops, clock);
+                return Some(violations);
+            }
+            continue;
         }
         let lit_active = ind.active_on.matches_i64(lit_v);
         let mut act = Some(0_i128);
@@ -512,4 +517,57 @@ pub(crate) fn hash_int_columns(km: &model::Model, vals: &[i64]) -> u64 {
     }
 
     h
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::{clock, domain, problem};
+    use milp_model::kernel::model;
+
+    #[test]
+    fn count_pure_int_violations_checks_bounds_and_binary_domains() {
+        let mut b = problem::builder::Builder::new();
+        let x0 = b.add_binary().unwrap();
+        let x1 = b.add_binary().unwrap();
+        let z = b.add_binary().unwrap();
+        let y = b.add_integer(0, 5).unwrap();
+        b.add_cardinality(
+            [x0, x1],
+            problem::constraint::CardinalitySense::AtMost,
+            1,
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .unwrap();
+        b.add_indicator_domain(
+            z,
+            problem::constraint::ActiveOn::One,
+            problem::constraint::IndicatorMode::If,
+            vec![(y, 1)],
+            domain::Range::AtLeast(3),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(1)),
+        )
+        .unwrap();
+        let km = model::Model::from_problem(&b.build().unwrap()).unwrap();
+        let mut clk =
+            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+
+        // Valid assignment: x0=1, x1=0, z=0, y=0.
+        assert_eq!(
+            super::count_pure_int_violations_metered(&km, &[1, 0, 0, 0], &mut clk),
+            Some(0)
+        );
+        // Out-of-bounds integer y=6 must count as a violation even when all rows pass.
+        assert_eq!(
+            super::count_pure_int_violations_metered(&km, &[1, 0, 0, 6], &mut clk),
+            Some(1)
+        );
+        // Non-binary cardinality members [2, -1] sum to 1 <= 1, but must fail domain check.
+        assert!(
+            super::count_pure_int_violations_metered(&km, &[2, -1, 0, 0], &mut clk).unwrap() >= 1
+        );
+        // Non-binary indicator literal z=2 must fail binary domain check.
+        assert!(
+            super::count_pure_int_violations_metered(&km, &[0, 0, 2, 0], &mut clk).unwrap() >= 1
+        );
+    }
 }

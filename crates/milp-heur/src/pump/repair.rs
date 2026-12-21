@@ -268,12 +268,19 @@ pub(super) fn quick_violated_local_repair(
                     }
                     let (r_lo, r_hi) = inc.linear_range(entry.row_slot);
                     for rhs in [r_lo, r_hi].into_iter().flatten() {
-                        let slack = rhs - act;
-                        let step_floor = slack.div_euclid(a);
-                        let step_ceil = if slack % a == 0 {
+                        let Some(slack) = rhs.checked_sub(act) else {
+                            continue;
+                        };
+                        let (Some(step_floor), Some(rem)) =
+                            (slack.checked_div_euclid(a), slack.checked_rem_euclid(a))
+                        else {
+                            continue;
+                        };
+                        let step_ceil = if rem == 0 {
                             step_floor
                         } else {
-                            step_floor + if (slack > 0) == (a > 0) { 1 } else { 0 }
+                            let step_dir = if a > 0 { 1_i128 } else { -1_i128 };
+                            step_floor.checked_add(step_dir).unwrap_or(step_floor)
                         };
                         for delta in [step_floor, step_ceil] {
                             if let Ok(d_i64) = i64::try_from(delta) {

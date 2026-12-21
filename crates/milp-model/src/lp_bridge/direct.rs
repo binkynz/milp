@@ -318,7 +318,11 @@ pub fn solve_direct(
         },
     )?;
     if request.obj_slot > 0 {
-        let _ = sess.activate(obj_id);
+        sess.activate(obj_id)
+            .map_err(|_| DirectError::InvalidObjectiveSlot {
+                slot: request.obj_slot,
+                available: lowered.objective_ids.len(),
+            })?;
     }
 
     let simplex_bound = map_bound_eval_mode(request.bound_mode);
@@ -646,6 +650,33 @@ mod tests {
                 }
             }
         ));
+    }
+
+    #[test]
+    fn solve_leaf_lp_reports_conflicting_tightening_and_unmapped_column() {
+        let (prob, lvl) = build_two_col_lp(4);
+        let km = model::Model::from_problem(&prob).unwrap();
+        let lowered = direct::lower_kernel_model(&km).unwrap();
+        let lp_pol = policy::LpBridgePolicy::default();
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+
+        // Conflicting tightenings (x >= 3 and x <= 1) must not silently solve without the bound.
+        let x0 = column::Id::new(0);
+        let tight = [(x0, domain::Side::Lower, 3), (x0, domain::Side::Upper, 1)];
+        let req = direct::LeafSolveRequest::new(&km, &lowered, lvl, &lp_pol, &tight, None);
+        let out = direct::solve_leaf_lp(&req, &mut clk).unwrap();
+        assert!(matches!(
+            out,
+            direct::LeafSolveOutcome::NonCertifiable("conflicting leaf tightening")
+        ));
+
+        // Unmapped column must return an error rather than being skipped.
+        let bad = [(column::Id::new(99), domain::Side::Lower, 1)];
+        let req_bad = direct::LeafSolveRequest::new(&km, &lowered, lvl, &lp_pol, &bad, None);
+        assert_eq!(
+            direct::solve_leaf_lp(&req_bad, &mut clk).unwrap_err(),
+            direct::DirectError::UnexpectedOutcome
+        );
     }
 
     #[test]

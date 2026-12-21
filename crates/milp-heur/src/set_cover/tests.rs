@@ -482,3 +482,72 @@ fn finalize_ranked_solutions_scales_across_one_to_four_without_repair_limit_clif
     }
     let _ = frame.finish();
 }
+
+#[test]
+fn mixed_sign_binary_row_avoids_i64_saturation_above_i64_max() {
+    use super::cover_model::{CoverColOcc, CoverModel, CoverRow, CoverTerm};
+    let w = 5_000_000_000_000_000_000_i64;
+    // x1 - 5e18*y1 - 5e18*y2 >= -5e18 => sum of complemented weights is 10e18 > i64::MAX,
+    // while shifted RHS = -5e18 + 10e18 = 5e18 fits in i64.
+    let cm = CoverModel {
+        cover_cols: vec![0, 1, 2],
+        col_to_local: vec![Some(0), Some(1), Some(2)],
+        costs: vec![10.0, 1.0, 100.0],
+        cover_rows: vec![CoverRow {
+            terms: vec![
+                CoverTerm {
+                    col: 0,
+                    sense_one: true,
+                    weight: 1,
+                },
+                CoverTerm {
+                    col: 1,
+                    sense_one: false,
+                    weight: w,
+                },
+                CoverTerm {
+                    col: 2,
+                    sense_one: false,
+                    weight: w,
+                },
+            ],
+            rhs: w,
+        }],
+        pack_rows: Vec::new(),
+        cover_row_duals: vec![0.0],
+        pack_row_duals: Vec::new(),
+        col_cover_rows: vec![
+            vec![CoverColOcc {
+                row: 0,
+                sense_one: true,
+                weight: 1,
+            }],
+            vec![CoverColOcc {
+                row: 0,
+                sense_one: false,
+                weight: w,
+            }],
+            vec![CoverColOcc {
+                row: 0,
+                sense_one: false,
+                weight: w,
+            }],
+        ],
+        col_pack_rows: vec![Vec::new(), Vec::new(), Vec::new()],
+    };
+    let mut clk = clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+    let mut frame = clk.push_frame(clock::QuantizedCap::from_ticks(100_000));
+    let sol = super::greedy::run_greedy_and_prune(&cm, &[10.0, 1.0, 100.0], None, &mut frame, None);
+    let _ = frame.finish();
+    // Selecting y1=1 alone keeps cov_sum = 5e18 >= rhs (5e18), and y1=1 is strictly optimal or
+    // empty selection leaves cov_sum = 10e18 >= 5e18 (cost 0, feasible!).
+    assert_eq!(sol.cover_violations, 0);
+    assert_eq!(sol.pack_violations, 0);
+    // Also verify `breaks_blocked_complement` does not falsely fire when selecting y1=1.
+    assert!(!super::greedy::breaks_blocked_complement(
+        &cm,
+        1,
+        &[i128::from(w) * 2],
+        &[0],
+    ));
+}

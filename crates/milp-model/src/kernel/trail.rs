@@ -54,8 +54,6 @@ pub struct TrailMark {
 struct SideMeta {
     depth: u32,
     reason: TrailReason,
-    previous_depth: u32,
-    previous_reason: TrailReason,
     head: Option<usize>,
 }
 
@@ -64,8 +62,6 @@ impl Default for SideMeta {
         Self {
             depth: 0,
             reason: TrailReason::Root,
-            previous_depth: 0,
-            previous_reason: TrailReason::Root,
             head: None,
         }
     }
@@ -252,6 +248,13 @@ impl Trail {
 
     /// Opens a new decision level and applies `literal` with [`TrailReason::Decision`].
     pub fn push_decision(&mut self, literal: Literal) -> Result<TightenOutcome, TrailError> {
+        let slot = literal.column.slot();
+        if slot >= self.boxes.len() {
+            return Err(TrailError::InvalidColumn {
+                column_slot: slot,
+                num_cols: self.boxes.len(),
+            });
+        }
         self.decision_marks.push(self.mark());
         self.depth = self.depth.saturating_add(1);
 
@@ -287,8 +290,6 @@ impl Trail {
                     let old_d = sm.depth;
                     let old_r = sm.reason;
                     let old_head = sm.head;
-                    sm.previous_depth = old_d;
-                    sm.previous_reason = old_r;
                     sm.depth = self.depth;
                     sm.reason = reason;
                     sm.head = Some(entry_idx);
@@ -844,5 +845,28 @@ mod tests {
                 assert_eq!(buf, reference_normalize(&lits));
             }
         }
+    }
+
+    #[test]
+    fn push_decision_invalid_column_leaves_depth_and_marks_unchanged() {
+        let mut b = builder::Builder::new();
+        let x = b.add_binary().unwrap();
+        let km = model::Model::from_problem(&b.build().unwrap()).unwrap();
+        let mut tr = trail::Trail::from_model(&km);
+        let before = tr.clone();
+
+        let err = tr.push_decision(trail::Literal::lower(column::Id::new(99), 1));
+        assert!(matches!(err, Err(trail::TrailError::InvalidColumn { .. })));
+        assert_eq!(tr.depth(), 0);
+        assert_eq!(tr, before);
+
+        // Also check `PartialEq` round-trips cleanly after push + rollback (SideMeta hygiene).
+        let mark = tr.mark();
+        assert_eq!(
+            tr.push_decision(trail::Literal::lower(x, 1)).unwrap(),
+            trail::TightenOutcome::Tightened
+        );
+        tr.rollback_to(mark);
+        assert_eq!(tr, before);
     }
 }

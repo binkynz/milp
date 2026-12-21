@@ -5,11 +5,11 @@ use std::sync::Arc;
 use milp_core::problem::{self, builder, column, constraint, metadata, objective, scalar};
 use milp_core::space::node as space_node;
 use milp_core::{clock, domain, row_origin};
-use milp_model::kernel::cut_proof;
+use milp_model::kernel::{cut, cut_proof};
 
 use super::{
-    assert_vipr_accepted, binary_cover_problem, core_rat, rat_i, simple_infeasible_box_problem,
-    vipr_policy,
+    assert_vipr_accepted, binary_cover_problem, core_rat, global_combined_cut_proof, rat_i,
+    simple_infeasible_box_problem, vipr_policy,
 };
 use crate::{self as cert, basis, dag, derive_cut, emit, leaf, stitch};
 
@@ -1174,4 +1174,107 @@ fn cached_leaf_model_reuses_identical_problem_and_rebuilds_on_switch() {
         .expect("emit prob_same_shape");
     assert!(emitted_s.proven);
     assert_vipr_accepted(&emitted_s.bytes);
+}
+
+#[test]
+fn rounded_cut_from_equality_row_passes_exact_checker() {
+    let mut b = builder::Builder::new();
+    let x0 = b.add_binary().expect("x0");
+    let x1 = b.add_binary().expect("x1");
+    let c0 = b
+        .add_linear_domain(
+            vec![(x0, 2_i64), (x1, 2_i64)],
+            domain::Range::Equal(3),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .expect("eq");
+    let lvl = b
+        .add_level(
+            objective::Sense::Minimize,
+            vec![(x0, 1_i64), (x1, 1_i64)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("lvl");
+    let prob = b.build().expect("build");
+
+    let mut d = dag::ProofDag::from_problem(&prob, lvl).expect("dag");
+    let active = basis::NodeActiveBounds::from_dag(&d);
+    let rp = cut_proof::RowPremise::problem(c0, domain::Side::Upper, 1, 3);
+    let proof = global_combined_cut_proof(cut_proof::CombinedProof::new(
+        vec![(rp, 1)],
+        Vec::new(),
+        2,
+        cut_proof::RoundMode::IntegerRounded,
+    ));
+    let cut_obj =
+        cut::Cut::new(cut::SeparatorSlot::Gomory, vec![(x0, 1), (x1, 1)], 1, proof).expect("cut");
+    let cut_step = d
+        .record_cut(&cut_obj, &active, dag::StepScope::Global)
+        .expect("record cut from equality");
+    let rec_bytes = emit::emit_vipr_bytes(&d, None, None, 1 << 20).expect("emit");
+    assert_vipr_accepted(&rec_bytes);
+    assert!(matches!(
+        d.get(cut_step).map(|n| &n.kind),
+        Some(basis::ProofNodeKind::Rounded { .. })
+    ));
+}
+
+#[test]
+fn from_problem_rejects_indicator_constraint() {
+    let mut b = builder::Builder::new();
+    let z = b.add_binary().expect("z");
+    let x = b.add_binary().expect("x");
+    let ind_id = b
+        .add_indicator_domain(
+            z,
+            constraint::ActiveOn::One,
+            constraint::IndicatorMode::If,
+            vec![(x, 1_i64)],
+            domain::Range::AtLeast(1),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .expect("ind");
+    let lvl = b
+        .add_level(
+            objective::Sense::Minimize,
+            vec![(x, 1_i64)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("lvl");
+    let prob = b.build().expect("build");
+
+    assert_eq!(
+        dag::ProofDag::from_problem(&prob, lvl).unwrap_err(),
+        cert::ViprError::UnsupportedConstraintKind(ind_id)
+    );
+}
+
+#[test]
+fn record_branch_overflow_leaves_no_orphaned_assumption() {
+    let mut b = builder::Builder::new();
+    let x = b.add_binary().expect("x");
+    let lvl = b
+        .add_level(
+            objective::Sense::Minimize,
+            vec![(x, 1_i64)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("lvl");
+    let prob = b.build().expect("build");
+    let pol = vipr_policy();
+    let mut rec = cert::ViprRecorder::new(&prob, lvl, &pol, 1 << 20).expect("rec");
+    let len_before = rec.dag().nodes().len();
+
+    let err = rec.record_branch(
+        cert::root_node_id(),
+        x,
+        i64::MAX,
+        space_node::NodeId::new(0, 1),
+        space_node::NodeId::new(0, 2),
+    );
+    assert_eq!(err, Err(cert::ViprError::CapacityOverflow));
+    assert_eq!(rec.dag().nodes().len(), len_before);
 }

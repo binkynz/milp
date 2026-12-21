@@ -190,6 +190,9 @@ fn solve_completion_inner(
     }
 
     let km = request.model;
+    if request.objective_slot > 0 && request.objective_slot >= km.levels().len() {
+        return CompletionStatus::Undecided;
+    }
     let num_cols = km.num_cols();
     clock.record(
         clock::CounterFamily::Scan,

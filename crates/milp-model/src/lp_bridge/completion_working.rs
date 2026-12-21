@@ -291,11 +291,6 @@ fn fix_and_resolve(
             lp.solve(strict_req, cancel, solve_frame.clock_mut())
         };
         match strict_out {
-            Ok(session::LpOutcome::Infeasible { .. }) => Ok(WorkingCompletion {
-                status: completion::CompletionStatus::Infeasible,
-                resume_basis: None,
-                cutoff_dominated: false,
-            }),
             Ok(ref out) => {
                 Ok(evaluate_working_solve_outcome(lp, km, options.cutoff, out, cancel, clock).0)
             }
@@ -304,7 +299,11 @@ fn fix_and_resolve(
     } else {
         Ok(primary)
     };
-    let _ = lp.simplex.finish_polish(backup, None, clock);
+    lp.simplex
+        .finish_polish(backup, None, clock)
+        .map_err(|error| session::SessionError::Basis {
+            error: error.into(),
+        })?;
     strict_res
 }
 

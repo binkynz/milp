@@ -6,7 +6,7 @@ use milp_core::clock;
 use milp_core::problem::{column, constraint};
 use milp_core::space::validity;
 
-use super::{CliqueRecord, CliqueSense, CliqueTable, GubLink, Structure};
+use super::{CliqueRecord, CliqueSense, CliqueTable, GubLink, GubTable, Structure, link_column};
 use crate::kernel::model;
 
 pub(super) fn extract_structure_gubs(
@@ -422,4 +422,51 @@ pub(super) fn find_covering_clique(
     }
 
     best.map(|(_, _, _, _, c_idx)| c_idx)
+}
+
+impl CliqueTable {
+    pub(super) fn retain_with_map<F: FnMut(validity::Validity) -> bool>(
+        &mut self,
+        mut pred: F,
+    ) -> Vec<Option<usize>> {
+        let mut next = 0_usize;
+        let mut remap = Vec::with_capacity(self.records.len());
+        self.records.retain(|rec| {
+            let keep = pred(rec.validity);
+            remap.push(keep.then(|| {
+                let id = next;
+                next = next.saturating_add(1);
+                id
+            }));
+            keep
+        });
+        self.by_col.clear();
+        for (idx, rec) in self.records.iter().enumerate() {
+            for member in &rec.members {
+                link_column(&mut self.by_col, member.column, idx);
+            }
+        }
+        remap
+    }
+}
+
+impl GubTable {
+    pub(super) fn retain_with_clique_map<F: FnMut(validity::Validity) -> bool>(
+        &mut self,
+        mut pred: F,
+        map: &[Option<usize>],
+    ) {
+        self.links.retain_mut(|link| {
+            if !pred(link.validity) {
+                return false;
+            }
+            match map.get(link.clique_index).copied().flatten() {
+                Some(new_idx) => {
+                    link.clique_index = new_idx;
+                    true
+                }
+                None => false,
+            }
+        });
+    }
 }

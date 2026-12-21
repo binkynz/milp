@@ -438,9 +438,10 @@ pub fn verify_farkas(
     }
 }
 
-/// Independently verifies exact rational assignments `values` against all bounds and linear
-/// constraints in `km`, charging one [`clock::CounterFamily::Propagation`] unit per column and
-/// per row nonzero to `clock`: acceptance decisions steer the search, so they are priced.
+/// Independently verifies exact rational assignments `values` against all bounds, linear
+/// constraints, indicators, and cardinalities in `km`, charging one
+/// [`clock::CounterFamily::Propagation`] unit per column and per constraint nonzero to `clock`:
+/// acceptance decisions steer the search, so they are priced.
 pub fn verify_exact_rational_candidate(
     km: &model::Model,
     values: &[number::Rational],
@@ -552,7 +553,11 @@ pub fn verify_exact_rational_candidate(
         }
     }
 
-    if all_int_i128 && km.check_candidate(&integer_vals) != model::CandidateVerdict::Satisfied {
+    if all_int_i128 {
+        if km.check_candidate(&integer_vals) != model::CandidateVerdict::Satisfied {
+            return Err(VerifyError::RationalCandidateInvalid);
+        }
+    } else if !super::completion::verify_indicators_and_cardinalities_exact(km, values, clock) {
         return Err(VerifyError::RationalCandidateInvalid);
     }
 
@@ -807,5 +812,61 @@ mod tests {
             verify::verify_exact_rational_candidate(&km, &invalid_vals, &mut clk),
             Err(verify::VerifyError::RationalCandidateInvalid)
         );
+    }
+
+    #[test]
+    fn verify_exact_rational_candidate_checks_indicators_and_cardinalities_on_mixed_model() {
+        let mut mb = builder::Builder::new();
+        let b = mb.add_binary().unwrap();
+        let c = mb.add_binary().unwrap();
+        let x = mb.add_continuous(0, 10).unwrap();
+        mb.add_indicator_domain(
+            b,
+            constraint::ActiveOn::One,
+            constraint::IndicatorMode::If,
+            vec![(x, 1)],
+            domain::Range::AtLeast(5),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .unwrap();
+        mb.add_cardinality(
+            [b, c],
+            constraint::CardinalitySense::AtMost,
+            1,
+            constraint::Origin::Model(constraint::Tag::new(1)),
+        )
+        .unwrap();
+        let km = model::Model::from_problem(&mb.build().unwrap()).unwrap();
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+
+        // Indicator violated on mixed model (b=1, c=0, x=2.5 < 5).
+        let bad_ind = [
+            number::Rational::from(1_i64),
+            number::Rational::from(0_i64),
+            number::Rational::new(5_i128, 2_i128).unwrap(),
+        ];
+        assert_eq!(
+            verify::verify_exact_rational_candidate(&km, &bad_ind, &mut clk),
+            Err(verify::VerifyError::RationalCandidateInvalid)
+        );
+
+        // Cardinality violated on mixed model (b=1, c=1, x=6.5).
+        let bad_card = [
+            number::Rational::from(1_i64),
+            number::Rational::from(1_i64),
+            number::Rational::new(13_i128, 2_i128).unwrap(),
+        ];
+        assert_eq!(
+            verify::verify_exact_rational_candidate(&km, &bad_card, &mut clk),
+            Err(verify::VerifyError::RationalCandidateInvalid)
+        );
+
+        // Satisfies both indicator and cardinality (b=1, c=0, x=5.5).
+        let good = [
+            number::Rational::from(1_i64),
+            number::Rational::from(0_i64),
+            number::Rational::new(11_i128, 2_i128).unwrap(),
+        ];
+        assert!(verify::verify_exact_rational_candidate(&km, &good, &mut clk).is_ok());
     }
 }

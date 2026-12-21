@@ -412,7 +412,7 @@ impl IncrementalRows {
 
 #[cfg(test)]
 mod tests {
-    use milp_core::{clock, problem};
+    use milp_core::{clock, domain, problem};
     use milp_model::kernel::model;
 
     #[test]
@@ -478,5 +478,78 @@ mod tests {
         set.set(4, true);
         set.set(3, false);
         assert_eq!(set.as_slice(), &[4]);
+    }
+
+    #[test]
+    fn widened_initial_overflow_preserves_range_after_recovery() {
+        let mut b = problem::builder::Builder::new();
+        let x1 = b.add_integer(0, 1).unwrap();
+        let coeff = 1_i64 << 40;
+        b.add_linear_domain(
+            vec![(x1, coeff)],
+            domain::Range::AtLeast(1),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .unwrap();
+        let km = model::Model::from_problem(&b.build().unwrap()).unwrap();
+        let mut clk =
+            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+        let mut frame = clk.push_frame(clock::QuantizedCap::from_ticks(100_000));
+
+        let mut vals = vec![0_i64];
+        let mut inc = super::IncrementalRows::from_model_widened_continuous(&km, &vals, &mut frame)
+            .expect("built");
+        assert_eq!(inc.linear.ranges.first().copied(), Some((Some(1), None)));
+
+        // Simulate recovery from overflowed activity: preserved range must still reject 0 < 1.
+        if let Some(flag) = inc.linear.overflowed.first_mut() {
+            *flag = true;
+        }
+        if let Some(act) = inc.linear.acts.first_mut() {
+            *act = i128::MAX;
+        }
+        inc.linear.violated.insert(0);
+        if let Some(v) = vals.first_mut() {
+            *v = 0;
+        }
+        inc.update_column(&km, 0, i64::MAX, 0, &vals, &mut frame);
+        assert!(!inc.is_all_satisfied());
+        assert_eq!(inc.linear_row_violation(0), 1);
+        let _ = frame.finish();
+    }
+
+    #[test]
+    fn delta_weighted_violation_overflow_is_never_an_improvement() {
+        let coeff = 1_i64 << 40;
+        let mut b2 = problem::builder::Builder::new();
+        let a1 = b2.add_integer(0, 1).unwrap();
+        b2.add_linear_domain(
+            vec![(a1, coeff)],
+            domain::Range::AtMost(0),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .unwrap();
+        let km2 = model::Model::from_problem(&b2.build().unwrap()).unwrap();
+        let mut clk =
+            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+        let mut frame = clk.push_frame(clock::QuantizedCap::from_ticks(100_000));
+        let vals = [0_i64];
+        let mut inc =
+            super::IncrementalRows::from_model_widened_continuous(&km2, &vals, &mut frame)
+                .expect("built");
+        // Current activity = i128::MAX - 10 (positive violation); adding `coeff * 1` overflows i128.
+        if let Some(act) = inc.linear.acts.first_mut() {
+            *act = i128::MAX - 10;
+        }
+        if let Some(flag) = inc.linear.overflowed.first_mut() {
+            *flag = false;
+        }
+        let w = [1_u64];
+        let dv = inc.delta_weighted_violation(&km2, 0, 0, 1, &w);
+        assert!(
+            dv > 0,
+            "moving into overflow must score strictly worse than non-overflowed violation (got {dv})"
+        );
+        let _ = frame.finish();
     }
 }

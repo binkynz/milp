@@ -250,7 +250,7 @@ impl IncrementalRows {
             {
                 range_exact_violation_i128(range, new_act)
             } else {
-                1
+                u128::MAX
             };
             if new_v == old_v {
                 continue;

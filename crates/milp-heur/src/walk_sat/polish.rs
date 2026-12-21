@@ -102,7 +102,9 @@ impl<'a> WalkSatState<'a> {
                         new_b,
                     );
 
-                    if dv_a + dv_b < 0 || (dv_a + dv_b == 0 && do_a + do_b < 0) {
+                    let dv = dv_a.saturating_add(dv_b);
+                    let d_obj = do_a.saturating_add(do_b);
+                    if dv < 0 || (dv == 0 && d_obj < 0) {
                         if let Some(sb) = self.vals.get_mut(c_b) {
                             *sb = new_b;
                         }
@@ -297,6 +299,7 @@ impl<'a> WalkSatState<'a> {
                                 .act
                                 .saturating_add(i128::from(cost).saturating_mul(shift));
                         }
+                        let _ = self.reland_after_move(col, &mut p_frame);
                         improved = true;
                         break;
                     }

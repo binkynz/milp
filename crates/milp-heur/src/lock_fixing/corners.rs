@@ -48,7 +48,7 @@ pub(super) fn evaluate_five_box_corners(
         let lo_val = cbox.lower.finite().unwrap_or(zero_clamped);
         let hi_val = cbox.upper.finite().unwrap_or(zero_clamped);
         let mid_val = match (cbox.lower.finite(), cbox.upper.finite()) {
-            (Some(lo), Some(hi)) => lo.saturating_add(hi.saturating_sub(lo) / 2),
+            (Some(lo), Some(hi)) => ((i128::from(lo) + i128::from(hi)) / 2) as i64,
             _ => zero_clamped,
         };
         let obj_c = obj_coeffs.get(c).copied().unwrap_or(0);

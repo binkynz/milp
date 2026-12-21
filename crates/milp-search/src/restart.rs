@@ -2449,4 +2449,82 @@ mod tests {
         assert_eq!(res.carryover.surviving_clauses.max_clauses(), 96);
         assert_eq!(res.carryover.surviving_clauses.max_width(), 12);
     }
+
+    #[test]
+    fn exhausted_tree_with_unproved_leaf_closure_never_reports_infeasible() {
+        let mut b = problem::builder::Builder::new();
+        let x0 = b.add_binary().expect("x0");
+        b.add_linear_domain(
+            vec![(x0, 1)],
+            domain::Range::AtLeast(0),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .expect("c0");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            vec![(x0, 1)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+        let prob = Arc::new(b.build().expect("prob"));
+        let mip = policy::MipPolicy::default();
+        let ps = postsolve::Postsolve::identity();
+        let st = structure::Structure::default();
+        let ctx = Arc::new(
+            super::build_level_ctx(Arc::clone(&prob), Arc::clone(&prob), ps, st, 0).expect("ctx"),
+        );
+        let mut coord = commit::CoordinatorState::new(commit::CoordinatorInit {
+            mip_policy: mip,
+            frontier: store::FrontierQueue::new(mip.branch.node_selection),
+            cut_pool: pool::CutPool::with_capacity(8),
+            fixings: reduced_costs::GlobalFixingTable::new(),
+            incumbent: None,
+            incumbent_kernel_pool: Vec::new(),
+            best_dual_bound: None,
+            held_limits: Vec::new(),
+            root_primals: None,
+        });
+        coord.tree.leaf_closure_proof = branch::eval::LeafClosureProof::Unproved;
+
+        let res = super::finalize_tree_search(
+            super::TreeFinalizeInput {
+                ctx: &ctx,
+                #[cfg(feature = "vipr")]
+                prob: &prob,
+                active_level: problem::objective::LevelId::new(0),
+                mip_policy: &mip,
+                root: super::TreeRootState {
+                    basis: None,
+                    postsolve: None,
+                    reduced_costs: None,
+                    dual_bound: None,
+                },
+                exit: None,
+                candidate_ray: None,
+                #[cfg(not(feature = "vipr"))]
+                cert_pol: milp_model::kernel::cert_policy::CertificationPolicy::default(),
+                table_retention: super::TableRetention::OnlyWhenIdentity,
+                cancel: None,
+            },
+            coord,
+            clock::GlobalClock::new(mip.execution.family_weights()),
+            metrics::Metrics::new(),
+            (
+                heur::scheduler::HeurScheduler::default(),
+                heur::scheduler::SchedulerDelta::new(),
+            ),
+            #[cfg(feature = "vipr")]
+            None,
+            &mut search::NullObserver,
+        )
+        .expect("finalize");
+        assert_eq!(
+            res.outcome.status,
+            search::SolveStatus::UnsettledStopped {
+                reason: clock::StopReason::Fault,
+            }
+        );
+        assert!(res.optimality.is_none());
+    }
 }

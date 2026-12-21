@@ -323,6 +323,9 @@ pub(super) fn collect_branch_candidates(
             continue;
         };
         let x = inp.primal.get(c).copied().unwrap_or(0.0);
+        if !x.is_finite() {
+            continue;
+        }
         let Some(cbox) = inp.cur_trail.box_of(spec.id) else {
             continue;
         };

@@ -171,6 +171,12 @@ fn settle_exhausted_tree(
     coord: &mut commit::CoordinatorState,
     global_clock: &mut clock::GlobalClock,
 ) -> (search::SolveStatus, Option<proof::Ray>) {
+    if status == search::SolveStatus::Infeasible && coord.has_unproved_leaf_closure() {
+        return (
+            commit::strict_anytime_stop_status(incumbent, clock::StopReason::Fault),
+            None,
+        );
+    }
     if status != search::SolveStatus::Optimal
         || (!coord.has_unproved_leaf_closure()
             && (input.root.dual_bound.is_some() || coord.primal_dual.best_dual_bound.is_some()))

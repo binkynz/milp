@@ -237,8 +237,12 @@ impl SafeReducedCostTable {
             }
         }
 
+        let zero_rc = num_rational::BigRational::zero();
         let mut entries = Vec::with_capacity(raw.entries.len());
         for src in &raw.entries {
+            if src.abs_rc.approximate() <= 0.0 && src.abs_rc.to_big_rational() <= zero_rc {
+                continue;
+            }
             let Some(col) = prob.columns().get(src.column) else {
                 continue;
             };
@@ -328,6 +332,9 @@ impl SafeReducedCostTable {
 
         for entry in &self.entries {
             if gap <= zero {
+                if entry.abs_rc.approximate() <= 0.0 && entry.abs_rc.to_big_rational() <= zero {
+                    continue;
+                }
                 out.push((entry.column, entry.anchor_side.other(), entry.anchor_value));
                 continue;
             }
@@ -1128,6 +1135,61 @@ mod tests {
         assert_eq!(
             verify::ReducedCostMagnitude::from_positive_value(value::Value::from_i128(8)),
             verify::ReducedCostMagnitude::from_rational(number::Rational::from(8_i64)),
+        );
+    }
+
+    #[test]
+    fn optimal_face_fixings_ignores_zero_reduced_cost_at_zero_gap() {
+        let mut mb = builder::Builder::new();
+        let x = mb.add_binary().unwrap();
+        let _ = mb
+            .add_level(
+                objective::Sense::Minimize,
+                vec![(x, 0)],
+                0_i64,
+                objective::HoldRule::exact(),
+            )
+            .unwrap();
+        let prob = mb.build().unwrap();
+        let raw = verify::RawReducedCostBundle {
+            lp_bound: value::Value::from_i128(0),
+            entries: vec![verify::RawReducedCost {
+                column: x,
+                anchor_side: domain::Side::Lower,
+                session_lower: 0,
+                session_upper: 1,
+                abs_rc: verify::ReducedCostMagnitude::from_rational(number::Rational::zero()),
+            }],
+        };
+        let (level, _) = prob.objectives().levels().next().unwrap();
+        assert!(
+            reduced_costs::SafeReducedCostTable::from_root_outcome(
+                level,
+                prob.validity(),
+                0,
+                &prob,
+                &raw,
+                &[],
+            )
+            .is_none()
+        );
+
+        let direct_table = reduced_costs::SafeReducedCostTable {
+            raw_lp_lb: number::Rational::zero(),
+            validity: prob.validity(),
+            entries: vec![super::SafeReducedCostEntry {
+                column: x,
+                anchor_side: domain::Side::Lower,
+                anchor_value: 0,
+                opposite_bound: Some(1),
+                is_integer: true,
+                abs_rc: verify::ReducedCostMagnitude::from_rational(number::Rational::zero()),
+            }],
+        };
+        assert!(
+            direct_table
+                .exact_optimal_face_fixings(&number::Rational::zero())
+                .is_empty()
         );
     }
 }

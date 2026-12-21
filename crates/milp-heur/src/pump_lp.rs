@@ -317,10 +317,17 @@ impl ProjectionLp {
             let req =
                 projection_solve_request(max_pivots, self.lp_policy, self.projection_work_cap);
             let cancel_flag = cancel.map(clock::CancelToken::as_atomic);
-            let out = interior
+            let out_res = interior
                 .simplex
                 .solve_with_clock(req, cancel_flag, clock)
-                .map_err(direct::DirectError::from)?;
+                .map_err(direct::DirectError::from);
+            let out = match out_res {
+                Ok(out) => out,
+                Err(err) => {
+                    let _ = undo_simplex(&mut interior.simplex, mark);
+                    return Err(err.into());
+                }
+            };
             let action = classify_outcome(&interior.orig_col_map, out);
             let res = finish_primal_extract(&interior.orig_col_map, &interior.simplex, action);
             undo_simplex(&mut interior.simplex, mark)?;

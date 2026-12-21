@@ -60,6 +60,12 @@ impl Propagation {
             if let Some(row_slot) = self.queues.linear_queue.pop_first() {
                 match self.propagate_linear_row(row_slot, trail, clock) {
                     StepOutcome::Ok(added) => applied = applied.saturating_add(added),
+                    StepOutcome::BudgetExpired(added) => {
+                        self.queues.linear_queue.insert(row_slot);
+                        return PropagateOutcome::BudgetExpired {
+                            applied: applied.saturating_add(added),
+                        };
+                    }
                     StepOutcome::Conflict {
                         constraint,
                         witness,
@@ -76,6 +82,12 @@ impl Propagation {
             if let Some(ind_slot) = self.queues.ind_queue.pop_first() {
                 match self.propagate_indicator(ind_slot, trail, clock) {
                     StepOutcome::Ok(added) => applied = applied.saturating_add(added),
+                    StepOutcome::BudgetExpired(added) => {
+                        self.queues.ind_queue.insert(ind_slot);
+                        return PropagateOutcome::BudgetExpired {
+                            applied: applied.saturating_add(added),
+                        };
+                    }
                     StepOutcome::Conflict {
                         constraint,
                         witness,
@@ -92,6 +104,12 @@ impl Propagation {
             if let Some(card_slot) = self.queues.card_queue.pop_first() {
                 match self.propagate_cardinality(card_slot, trail, clock) {
                     StepOutcome::Ok(added) => applied = applied.saturating_add(added),
+                    StepOutcome::BudgetExpired(added) => {
+                        self.queues.card_queue.insert(card_slot);
+                        return PropagateOutcome::BudgetExpired {
+                            applied: applied.saturating_add(added),
+                        };
+                    }
                     StepOutcome::Conflict {
                         constraint,
                         witness,
@@ -111,6 +129,12 @@ impl Propagation {
                 let col = column::Id::new(slot_u32);
                 match self.propagate_structure_col(col, trail, st, level, lineage, clock) {
                     StepOutcome::Ok(added) => applied = applied.saturating_add(added),
+                    StepOutcome::BudgetExpired(added) => {
+                        self.queues.col_struct_queue.insert(col_slot);
+                        return PropagateOutcome::BudgetExpired {
+                            applied: applied.saturating_add(added),
+                        };
+                    }
                     StepOutcome::Conflict {
                         constraint,
                         witness,

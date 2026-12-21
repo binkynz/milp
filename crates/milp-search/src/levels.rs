@@ -1520,4 +1520,61 @@ mod tests {
         pol.unsettled_exact = policy::UnsettledExactMode::DropHold;
         assert!(search::LevelCoordinator::advance_level(&mut coord, outcome, &pol).is_ok());
     }
+
+    #[test]
+    fn finalize_levels_outcome_never_reports_infeasible_on_missing_incumbent() {
+        let mut mb = builder::Builder::new();
+        let x = mb.add_binary().expect("x");
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj");
+        let prob = mb.build().expect("prob");
+        let level_defs: Vec<_> = prob.objectives().levels().map(|(id, l)| (id, *l)).collect();
+        let mip = policy::MipPolicy::default();
+        let execution = exec::Execution::Inline;
+        let hold_table = crate::holds::HoldTable::new(1, 1);
+        let acc = super::loop_step::LevelAccumulators {
+            cumulative_sub_ticks: 0,
+            cumulative_stats: milp_core::clock::UnweightedStats::new(
+                [0; milp_core::clock::CounterFamily::COUNT],
+            ),
+            total_metrics: milp_model::kernel::metrics::Metrics::new(),
+            total_heur: milp_heur::scheduler::HeurScheduler::from_heur_policy(&mip.heur),
+            final_ray: None,
+            final_opt: None,
+            final_vipr_status: crate::ViprStatus::NotRequested,
+            #[cfg(feature = "vipr")]
+            final_vipr_proof: None,
+            #[cfg(feature = "vipr")]
+            level_vipr_proofs: Vec::new(),
+        };
+        let out = super::finalize::finalize_levels_outcome(
+            super::finalize::FinalizeContext {
+                problem: &prob,
+                level_defs: &level_defs,
+                mip_policy: &mip,
+                execution: &execution,
+                cancel: None,
+                final_status: search::SolveStatus::Optimal,
+                first_unsettled_reason: None,
+            },
+            &[],
+            &[None],
+            &hold_table,
+            Vec::new(),
+            acc,
+        )
+        .expect("finalize");
+        assert_eq!(
+            out.status,
+            search::SolveStatus::UnsettledStopped {
+                reason: milp_core::clock::StopReason::Fault,
+            }
+        );
+        assert!(out.witnesses.optimality.is_none());
+    }
 }

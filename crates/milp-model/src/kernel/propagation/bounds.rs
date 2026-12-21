@@ -20,6 +20,7 @@ pub(super) enum WatchState {
 
 pub(super) enum StepOutcome {
     Ok(usize),
+    BudgetExpired(usize),
     Conflict {
         constraint: Option<constraint::Id>,
         witness: Option<ConflictWitness>,

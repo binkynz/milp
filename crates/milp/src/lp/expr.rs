@@ -245,6 +245,14 @@ macro_rules! impl_lp_scalar_mul {
             fn mul(self, mut expr: LpExpr) -> Self::Output {
                 match model::coerce_coeff(self) {
                     Ok(c) => {
+                        if expr.error.is_some() {
+                            return expr;
+                        }
+                        if c.is_zero() {
+                            expr.terms.clear();
+                            expr.constant = exact::Rational::ZERO;
+                            return expr;
+                        }
                         for val in expr.terms.values_mut() {
                             *val = val.clone() * &c;
                         }

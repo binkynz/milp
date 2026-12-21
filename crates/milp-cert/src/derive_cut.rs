@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use num_bigint::BigInt;
 use num_rational::BigRational;
-use num_traits::{Signed as _, Zero as _};
+use num_traits::{One as _, Signed as _, Zero as _};
 
 use milp_core::domain;
 use milp_core::problem::{column, constraint};
@@ -148,12 +148,20 @@ pub(crate) fn derive_linear_or_rounded_cut<S: basis::ProofSink, B: basis::BoundT
         if rounded_rhs > cut_upper_rat {
             return Err(cert::ViprError::UnsupportedCutProof(spec.origin_id));
         }
+        // Equality axioms have sign 0; emit an explicit AtMost linear step first so the exact
+        // VIPR checker accepts the subsequent rounding inference.
+        let lin_spec = basis::ViprConstraintSpec::new(
+            basis::ViprSense::AtMost,
+            rhs_acc,
+            Some(final_terms.clone()),
+        );
+        let lin_step = sink.push_linear(lin_spec, ref_terms)?;
         let c_spec = basis::ViprConstraintSpec::new(
             basis::ViprSense::AtMost,
             rounded_rhs,
             Some(final_terms),
         );
-        sink.push_rounded(c_spec, ref_terms)
+        sink.push_rounded(c_spec, vec![(lin_step, BigRational::one())])
     } else {
         if rhs_acc > cut_upper_rat {
             return Err(cert::ViprError::UnsupportedCutProof(spec.origin_id));

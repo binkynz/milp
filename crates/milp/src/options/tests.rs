@@ -190,3 +190,76 @@ fn per_level_overrides_resolve_independently_and_can_override_unsettled_to_stop(
     );
     assert_eq!(derived.simplex.method, simplex_policy::Method::Auto);
 }
+
+#[test]
+fn options_limits_reject_zero_and_overflowing_values_and_validate_oob_levels() {
+    use std::time::Duration;
+
+    use crate::outcome;
+
+    assert!(matches!(
+        options::WorkUnits::new(0),
+        Err(options::OptionsError::InvalidWorkUnits(0))
+    ));
+    assert!(matches!(
+        options::TimeLimit::from_millis(0),
+        Err(options::OptionsError::InvalidTimeLimit(_))
+    ));
+    assert!(matches!(
+        options::TimeLimit::new(Duration::from_secs(24 * 60 * 60 + 1)),
+        Err(options::OptionsError::InvalidTimeLimit(_))
+    ));
+    assert!(matches!(
+        options::ByteLimit::from_bytes(0),
+        Err(options::OptionsError::InvalidMemoryLimit { .. })
+    ));
+    assert!(matches!(
+        options::ByteLimit::from_mib(u64::MAX),
+        Err(options::OptionsError::InvalidMemoryLimit { .. })
+    ));
+    assert!(matches!(
+        options::ByteLimit::from_gib(u64::MAX),
+        Err(options::OptionsError::InvalidMemoryLimit { .. })
+    ));
+    assert!(matches!(
+        options::ToleranceRatio::new(1, 0),
+        Err(options::OptionsError::InvalidTolerance { .. })
+    ));
+    assert!(matches!(
+        options::ToleranceRatio::new(3, 2),
+        Err(options::OptionsError::InvalidTolerance { .. })
+    ));
+    assert!(matches!(
+        options::AbsoluteTolerance::new(exact::Rational::from_i64(-1)),
+        Err(options::OptionsError::InvalidTolerance { .. })
+    ));
+
+    // Emphasis::Thorough combined with certification produces a validated policy.
+    let cert_opts = options::Options::new()
+        .with_emphasis(options::Emphasis::Thorough)
+        .with_certification(options::Certification::new());
+    let cert_derived = options::derive_policies(&cert_opts, cert_opts.certification.as_ref())
+        .expect("thorough + cert derives cleanly");
+    assert!(cert_derived.mip.cert.verify_closed_leaves.is_on());
+    #[cfg(feature = "vipr")]
+    {
+        assert!(cert_derived.mip.presolve.enabled.is_off());
+        assert!(cert_derived.mip.cuts.enabled.is_off());
+        assert!(cert_derived.mip.symmetry.enabled.is_off());
+        assert!(cert_derived.mip.kernel.conflict_clauses.is_off());
+    }
+
+    // Out-of-bounds level_overrides must fail cleanly with SolveError::UnknownLevel.
+    let mut m = model::Model::new();
+    let x = m.bin_var().expect("x");
+    m.minimize(x).expect("obj");
+    let built = m.build().expect("builds");
+    let oob_opts = options::Options::new().with_level_override(
+        model::LevelId::from_slot(1),
+        options::LevelOptions::new().with_emphasis(options::Emphasis::Fast),
+    );
+    assert!(matches!(
+        built.solve(&oob_opts),
+        Err(outcome::SolveError::UnknownLevel(lvl)) if lvl.index() == 1
+    ));
+}

@@ -325,4 +325,31 @@ mod tests {
         let sol2 = solver.solve().expect("solve 2");
         assert_eq!(sol2.objective(), Some(&exact::Rational::from(0)));
     }
+
+    #[test]
+    fn lp_expr_zero_scale_clears_terms_and_duplicate_terms_sum() {
+        let mut lm = lp::LpModel::new();
+        let x = lm.real_var(0.0..=10.0).expect("x");
+        let y = lm.real_var(0.0..=10.0).expect("y");
+        let zero = 0_i64;
+        let zeroed = zero * (3 * x + 2 * y);
+        let (terms, constant) = zeroed.into_parts().expect("parts");
+        assert!(terms.is_empty());
+        assert!(constant.is_zero());
+
+        // Duplicate variable terms in add_le and set_objective must sum, not overwrite.
+        lm.add_le([(x, 1_i64), (x, 2_i64)], 6_i64).expect("dup row");
+        lm.add_le([(y, 1_i64)], 4_i64).expect("y row");
+        lm.set_objective(model::Sense::Maximize, [(x, 2_i64), (x, 3_i64)])
+            .expect("dup obj");
+        let mut solver = lm.build().expect("build");
+        let sol = solver.solve().expect("solve");
+        assert_eq!(sol.status(), lp::Status::Optimal);
+        assert_eq!(sol.primal(x), Some(&exact::Rational::from(2)));
+        assert_eq!(sol.objective(), Some(&exact::Rational::from(10)));
+
+        // Crossed bounds rejected.
+        let mut bad = lp::LpModel::new();
+        assert!(bad.real_var(5.0..=1.0).is_err());
+    }
 }

@@ -36,7 +36,11 @@ impl session::LpSession {
             )
             .is_err()
         {
-            let _ = self.simplex.finish_polish(backup, None, clock);
+            self.simplex
+                .finish_polish(backup, None, clock)
+                .map_err(|error| session::SessionError::Basis {
+                    error: error.into(),
+                })?;
             return Ok(session::LpOutcome::Unsolved {
                 cause: solve::Cause::Numerical(solve::Trouble::Residual),
                 bound: None,
@@ -51,7 +55,11 @@ impl session::LpSession {
         self.basis.basis_epoch.advance();
         self.basis.loaded_basis = None;
         self.basis.held_basis = None;
-        let _ = self.simplex.finish_polish(backup, opt_snap.as_ref(), clock);
+        self.simplex
+            .finish_polish(backup, opt_snap.as_ref(), clock)
+            .map_err(|error| session::SessionError::Basis {
+                error: error.into(),
+            })?;
         outcome
     }
 

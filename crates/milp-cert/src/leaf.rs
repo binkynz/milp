@@ -342,7 +342,7 @@ fn derive_leaf_core<S: basis::ProofSink, B: basis::BoundTable<S::Ref>>(
     let problem = input.problem;
     let active = input.active;
 
-    if let Some(step) = derive::derive_any_crossed_bound_with(active, sink) {
+    if let Some(step) = derive::derive_any_crossed_bound_with(active, sink)? {
         return Ok((LeafOutcome::Absurd(step), None));
     }
 

@@ -1,7 +1,7 @@
 //! Exact VIPR 1.0 derivation combinators for Farkas rays, dual bounds, crossed boxes,
 //! unreachable rows, and separated cutting planes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::AtomicBool;
 
 use num_bigint::BigInt;
@@ -88,17 +88,17 @@ pub fn derive_crossed_bound_with<S: basis::ProofSink, B: basis::BoundTable<S::Re
 pub fn derive_any_crossed_bound_with<S: basis::ProofSink, B: basis::BoundTable<S::Ref>>(
     active: &B,
     sink: &mut S,
-) -> Option<S::Ref> {
+) -> Result<Option<S::Ref>, cert::ViprError> {
     for col_slot in 0..active.col_count() {
         if let (Some((_, lo)), Some((_, hi))) =
             (active.lower_bound(col_slot), active.upper_bound(col_slot))
             && lo > hi
         {
-            return derive_crossed_bound_with(active, col_slot, sink).ok();
+            return derive_crossed_bound_with(active, col_slot, sink).map(Some);
         }
     }
 
-    None
+    Ok(None)
 }
 
 /// Derives a 1-row Farkas contradiction when column bounds alone make `constraint_id` impossible.
@@ -437,8 +437,9 @@ fn derive_dual_bound_rational_with<S: basis::ProofSink, B: basis::BoundTable<S::
         *entry += coeff;
     }
 
-    let num_cols = active.col_count();
-    for col_slot in 0..num_cols {
+    let mut all_cols: BTreeSet<usize> = c_by_col.keys().copied().collect();
+    all_cols.extend(s_by_col.keys().copied());
+    for col_slot in all_cols {
         let c_val = c_by_col
             .get(&col_slot)
             .cloned()

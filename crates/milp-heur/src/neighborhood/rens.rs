@@ -286,12 +286,16 @@ pub(crate) fn run_rens_with_context(
             .collect();
         let engine_before = clock.family_count(clock::CounterFamily::Engine);
         let fact_before = clock.family_count(clock::CounterFamily::Factorisation);
-        let cand = verify::complete_and_verify_i64(
+        let cand = verify::complete_and_verify_target(
             km,
             &vals,
             lp_policy,
-            heur::CandidateSource::Rens,
-            Some(heur::RuleFamily::Rens),
+            verify::CompletionTarget::new(
+                heur::CandidateSource::Rens,
+                Some(heur::RuleFamily::Rens),
+                false,
+                ctx.active_slot,
+            ),
             cancel,
             clock,
         )?;

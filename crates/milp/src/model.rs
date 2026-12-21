@@ -646,4 +646,46 @@ mod tests {
         assert_eq!(trig.literal(), a);
         assert_eq!(trig.active_on(), model::ActiveOn::Zero);
     }
+
+    #[test]
+    fn model_dsl_handles_duplicate_terms_constant_rows_empty_obj_crossed_and_extreme_bounds() {
+        // Crossed and overflowing bounds are rejected immediately.
+        let mut bad = model::Model::new();
+        let (lo, hi) = (10_i64, 5_i64);
+        assert_eq!(bad.int_var(lo..=hi), Err(model::BuildError::EmptyBounds));
+        assert_eq!(bad.int_var(5..5), Err(model::BuildError::EmptyBounds));
+        assert_eq!(bad.int_var(i64::MAX..), Ok(model::Var::from_slot(0)));
+        assert_eq!(
+            bad.int_var((
+                std::ops::Bound::Excluded(i64::MAX),
+                std::ops::Bound::Unbounded
+            )),
+            Err(model::BuildError::Overflow)
+        );
+        assert_eq!(bad.int_var(..i64::MIN), Err(model::BuildError::Overflow));
+        bad.feasibility().expect("empty obj");
+        assert_eq!(bad.build().err(), Some(model::BuildError::BoundOutOfRange));
+
+        // Duplicate terms sum (x + 2*x - x == 2*x) and constant-only feasible row + empty objective.
+        let mut m = model::Model::new();
+        let x = m.int_var(0..=5).expect("x");
+        m.constrain((x + 2 * x - x).ge(6)).expect("dup terms");
+        m.constrain(model::LinearExpr::zero().le(5))
+            .expect("const ok");
+        m.constrain((x - x).eq(0)).expect("cancel");
+        m.minimize(x + 2 * x).expect("dup obj");
+        let built = m.build().expect("builds");
+        let out = built.solve(&options::Options::default()).expect("solves");
+        assert_eq!(out.objective(), Some(&exact::Rational::from(9)));
+        assert_eq!(out.solution().and_then(|s| s.int_value(x)), Some(3));
+
+        // Constant-only infeasible row (0 <= -1) is rejected at build time as UnreachableRow.
+        let mut inf_m = model::Model::new();
+        let _y = inf_m.bin_var().expect("y");
+        inf_m
+            .constrain(model::LinearExpr::zero().le(-1))
+            .expect("const bad");
+        inf_m.feasibility().expect("empty obj");
+        assert_eq!(inf_m.build().err(), Some(model::BuildError::UnreachableRow));
+    }
 }

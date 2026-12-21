@@ -321,6 +321,10 @@ impl GuardCoverTracker {
         u64::try_from(touched).unwrap_or(u64::MAX)
     }
 
+    pub(super) fn on_rollback(&mut self, new_len: usize) {
+        self.synced_entries = self.synced_entries.min(new_len);
+    }
+
     pub(super) fn sync_from_trail(
         &mut self,
         cur_trail: &trail::Trail,
@@ -331,8 +335,17 @@ impl GuardCoverTracker {
         }
         let entries = cur_trail.entries();
         let mut ops = 1_usize;
-        if entries.len() < self.synced_entries {
-            let target = entries.len().max(self.base_entries_len);
+        let unwind_to = entries.len().min(self.synced_entries);
+        if self
+            .undo_log
+            .last()
+            .is_some_and(|&(e_idx, _)| e_idx >= unwind_to)
+            || self
+                .hub_undo
+                .last()
+                .is_some_and(|&(e_idx, _)| e_idx >= unwind_to)
+        {
+            let target = unwind_to.max(self.base_entries_len);
             while let Some(&(e_idx, tr)) = self.undo_log.last() {
                 if e_idx < target {
                     break;

@@ -67,11 +67,11 @@ pub enum ConflictPropOutcome {
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LearnedClause {
-    /// Normalized clause disjunction (first entry is asserting UIP literal when present).
+    /// Normalized disjunction (first entry is highest-level; 1-UIP when unique at current depth).
     pub literals: Vec<trail::Literal>,
-    /// Asserting 1-UIP literal forced at `backtrack_level`.
+    /// Pivot literal (asserting 1-UIP only when `backtrack_level` is below current depth).
     pub asserting: trail::Literal,
-    /// Assertion backtrack decision level.
+    /// Backtrack level (below current depth only when a unique current-level literal remained).
     pub backtrack_level: u32,
     /// Literal block distance across trail decision levels.
     pub lbd: u16,

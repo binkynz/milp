@@ -125,7 +125,7 @@ impl ProofDag {
                         let (l, h) = card.range().bounds();
                         (t, l, h)
                     }
-                    _ => continue,
+                    _ => return Err(cert::ViprError::UnsupportedConstraintKind(cid)),
                 };
             match (lo, hi) {
                 (Some(l), Some(u)) if l == u => {
@@ -391,37 +391,54 @@ impl ProofDag {
             )
         };
 
-        for premise in premises.into_iter().rev() {
+        let premise_count = premises.len();
+        for (idx, premise) in premises.into_iter().rev().enumerate() {
             let above_k = &premise.k_rhs + BigRational::one();
             let above_rhs = &above_k * &g_rat;
-            let above_asm = self.push(basis::ProofNodeKind::Assumption {
-                constraint: basis::ViprConstraintSpec::new(
-                    basis::ViprSense::AtLeast,
-                    above_k,
-                    scaled_terms.clone(),
-                ),
-            })?;
+            let above_asm = self.push_with_scope(
+                basis::ProofNodeKind::Assumption {
+                    constraint: basis::ViprConstraintSpec::new(
+                        basis::ViprSense::AtLeast,
+                        above_k,
+                        scaled_terms.clone(),
+                    ),
+                },
+                StepScope::Cutoff,
+            )?;
             let above_derived = if grid == 1 {
                 above_asm
             } else {
-                self.push(basis::ProofNodeKind::Linear {
-                    constraint: basis::ViprConstraintSpec::objective_at_least(above_rhs.clone()),
-                    terms: vec![(above_asm, g_rat.clone())],
-                })?
+                self.push_with_scope(
+                    basis::ProofNodeKind::Linear {
+                        constraint: basis::ViprConstraintSpec::objective_at_least(
+                            above_rhs.clone(),
+                        ),
+                        terms: vec![(above_asm, g_rat.clone())],
+                    },
+                    StepScope::Cutoff,
+                )?
             };
 
             let final_rhs = match &proved {
                 basis::ProvedClaim::Absurd(_) => above_rhs,
                 basis::ProvedClaim::Bound { bound, .. } => bound.min(&above_rhs).clone(),
             };
+            let scope = if idx + 1 == premise_count {
+                StepScope::Global
+            } else {
+                StepScope::Cutoff
+            };
 
-            let step = self.push(basis::ProofNodeKind::Unsplit {
-                constraint: basis::ViprConstraintSpec::objective_at_least(final_rhs.clone()),
-                first_derived: proved.step(),
-                first_asm: premise.below_asm,
-                second_derived: above_derived,
-                second_asm: above_asm,
-            })?;
+            let step = self.push_with_scope(
+                basis::ProofNodeKind::Unsplit {
+                    constraint: basis::ViprConstraintSpec::objective_at_least(final_rhs.clone()),
+                    first_derived: proved.step(),
+                    first_asm: premise.below_asm,
+                    second_derived: above_derived,
+                    second_asm: above_asm,
+                },
+                scope,
+            )?;
 
             proved = basis::ProvedClaim::Bound {
                 step,

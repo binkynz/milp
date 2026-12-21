@@ -105,14 +105,14 @@ pub(super) fn lagrangian_lb(
     let mut z_l = 0.0_f64;
     let mut ops = 0_u64;
     for (i, r) in model.cover_rows.iter().enumerate() {
-        let mut neg_sum = 0_i64;
+        let mut neg_sum = 0_i128;
         ops = ops.saturating_add(u64::try_from(r.terms.len().saturating_add(1)).unwrap_or(1));
         for &t in &r.terms {
             if !t.sense_one {
-                neg_sum = neg_sum.saturating_add(t.weight);
+                neg_sum = neg_sum.saturating_add(i128::from(t.weight));
             }
         }
-        let eff_rhs = (r.rhs.saturating_sub(neg_sum)) as f64;
+        let eff_rhs = (i128::from(r.rhs).saturating_sub(neg_sum)) as f64;
         z_l += lambda.get(i).copied().unwrap_or(0.0) * eff_rhs;
     }
     ops = ops.saturating_add(
@@ -254,13 +254,13 @@ pub(super) fn run_lagrangian_cover_search(
 
         let mut z_l = 0.0_f64;
         for (i, r) in model.cover_rows.iter().enumerate() {
-            let mut neg_sum = 0_i64;
+            let mut neg_sum = 0_i128;
             for &t in &r.terms {
                 if !t.sense_one {
-                    neg_sum = neg_sum.saturating_add(t.weight);
+                    neg_sum = neg_sum.saturating_add(i128::from(t.weight));
                 }
             }
-            let eff_rhs = (r.rhs.saturating_sub(neg_sum)) as f64;
+            let eff_rhs = (i128::from(r.rhs).saturating_sub(neg_sum)) as f64;
             z_l += lambda.get(i).copied().unwrap_or(0.0) * eff_rhs;
             if let Some(slot) = cov_grad.get_mut(i) {
                 *slot = eff_rhs;

@@ -102,7 +102,10 @@ pub(super) fn finalize_levels_outcome(
             search::SolveStatus::UnsettledStopped { reason }
         }
         search::SolveStatus::Optimal if assembled_incumbent.is_none() => {
-            search::SolveStatus::Infeasible
+            acc.final_opt = None;
+            search::SolveStatus::UnsettledStopped {
+                reason: clock::StopReason::Fault,
+            }
         }
         other => other,
     };
