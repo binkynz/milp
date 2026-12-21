@@ -30,8 +30,9 @@ crate.
 
 ## Pre-Release Checklist
 
-1. Confirm the tree is clean on `main`, `python3 scripts/check_arch.py` and
-   `python3 scripts/check_clean_room.py` pass, and `./scripts/ci.sh --with-tla` is green.
+1. Confirm the tree is clean on `main`, `python3 scripts/check_arch.py`,
+   `python3 scripts/check_imports.py`, and `python3 scripts/check_clean_room.py` pass, and
+   `./scripts/ci.sh --with-tla` is green.
 2. Bump `[workspace.package].version` and internal `[workspace.dependencies]` `=` pins in root
    `Cargo.toml` from `X.Y.Z-dev` to `X.Y.Z`.
 3. Move `## [Unreleased]` entries in `CHANGELOG.md` into `## [X.Y.Z] - YYYY-MM-DD` (exact header

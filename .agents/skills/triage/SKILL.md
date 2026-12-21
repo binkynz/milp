@@ -26,8 +26,8 @@ Identify which phase expanded or lost dual/primal progress (`Dual/Primal W/L`,
 ## 2. Ablate First via JSON
 
 Before modifying Rust, isolate the responsible component with `--settings ablation.json`
-(`AblationOverrides`: `disabled` list and `effort_scales` map over `PresolveRuleId`, `CutFamily`,
-`HeurId`, and `SymmetryKind`) on the worst regressing instance:
+(`AblationOverrides`: `disabled` list and `effort_per_mille` integer per-mille map over
+`PresolveRuleId`, `CutFamily`, `HeurRuleId`, and `SymmetryKind`) on the worst regressing instance:
 
 ```sh
 target/release/milp-bench run --suite miplib --only <instance> \

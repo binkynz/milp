@@ -10,8 +10,10 @@ Use the lowest tier that catches the risk while iterating, then run full gates b
 ## Tier 0 — Inner Loop (`< 5s`)
 
 ```sh
-python3 scripts/check_arch.py      # DAG, LOC/field ratchets, traits, AblationOverrides, skill sync
-./scripts/dev.sh fast              # Fast arch check + targeted contract_suite! and unit tests
+python3 scripts/check_arch.py       # DAG, LOC/field ratchets, cfg_test_prod_hooks=0, untested_subsystems=0, traits, skill sync
+python3 scripts/check_imports.py    # Rule-4 import grouping + zero HashMap/HashSet
+python3 scripts/check_clean_room.py # Clean-room, AI-free, jargon-free, path-free check
+./scripts/dev.sh fast               # Fast arch check + hygiene/fmt/clippy/tests
 ```
 
 ## Tier 1 — Crate & Integration Suite (`< 30s`)
@@ -56,5 +58,5 @@ cargo +nightly fuzz run milp_exact -- -max_total_time=300
 - Never commit opaque `proptest-regressions/` files: promote shrunk counterexamples into named,
   self-contained regression tests.
 - Every property test must honor `PROPTEST_CASES` (no hardcoded `with_cases(N)` or `RngSeed::Fixed`).
-- Verify clean-room compliance with `python3 scripts/check_clean_room.py` and keep
-  `crates/milp-cli/tests/snapshots/` diffs deliberate.
+- Keep Rust 2024 layout (`foo.rs` + `foo/bar.rs`, zero `mod.rs`), `pub(super)`, zero
+  `pub use super::...` shims, and `crates/milp-cli/tests/snapshots/` diffs deliberate.

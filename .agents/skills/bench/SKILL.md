@@ -41,9 +41,9 @@ target/release/milp-bench run --suite netlib --scale equilibrated --workers 4 --
 target/release/milp-bench run --suite miplib --budget 16 --workers 4 --out miplib.tsv
 ```
 
-Pass `--settings ablation.json` (`AblationOverrides`: `disabled` / `effort_scales`) to ablate any
-registered rule, cut family, heuristic, or symmetry kind without recompiling. Use `--timeout` only
-as an external safety net.
+Pass `--settings ablation.json` (`AblationOverrides`: `disabled` list and `effort_per_mille`
+integer per-mille map, `1_000` = default, `0` = off) to ablate any registered rule, cut family,
+heuristic, or symmetry kind without recompiling. Use `--timeout` only as an external safety net.
 
 ## 3. Diff & Gate
 
