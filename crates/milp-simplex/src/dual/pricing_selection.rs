@@ -5,12 +5,18 @@
 //! Uses [`crate::crossover::Crossover`] over exact comparison and heap work units without
 //! changing the row picked.
 
-use crate::counter::{self, diagnostics as counter_diag};
+mod scoring;
+mod shortlist;
+
+pub(crate) use self::scoring::Choice;
+use self::scoring::{CrossBest, Order, Rows, Tally};
+use self::shortlist::{Shortlist, ShortlistFloor};
+use crate::counter::diagnostics as counter_diag;
 use crate::crossover;
 use crate::dual::{
     devex_weight as weight, pivot, pricing_candidates as candidate, pricing_ranking as ranking,
 };
-use crate::index::{self, Key as _};
+use crate::index::Key as _;
 use crate::policy;
 use crate::session;
 use crate::slot;
@@ -121,177 +127,6 @@ impl Regime {
             Transition::LeftHeap
         } else {
             Transition::Kept
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct ShortlistFloor {
-    score: f64,
-    // Smallest basic variable dropped at `score`; `None` requires strict `score > floor.score`.
-    var: Option<slot::Var>,
-}
-
-impl ShortlistFloor {
-    #[inline]
-    fn zero() -> ShortlistFloor {
-        ShortlistFloor {
-            score: 0.0,
-            var: None,
-        }
-    }
-
-    #[inline]
-    fn admits(self, score: f64, var: slot::Var) -> bool {
-        score > self.score || (score == self.score && self.var.is_some_and(|dv| var < dv))
-    }
-
-    #[inline]
-    fn raise(&mut self, score: f64, var: Option<slot::Var>) {
-        if score > self.score {
-            self.score = score;
-            self.var = var;
-        } else if score == self.score {
-            self.var = match (self.var, var) {
-                (None, _) | (_, None) => None,
-                (Some(a), Some(b)) => Some(a.min(b)),
-            };
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-struct Shortlist {
-    entries: Vec<slot::Position>,
-    in_entries: index::Vec<slot::Position, bool>,
-    dirty: Vec<slot::Position>,
-    in_dirty: index::Vec<slot::Position, bool>,
-    kept: Vec<slot::Position>,
-    work_entries: Vec<slot::Position>,
-    work_dirty: Vec<slot::Position>,
-    top_k: Vec<(f64, slot::Var, slot::Position)>,
-    floor: Option<ShortlistFloor>,
-}
-
-impl PartialEq for Shortlist {
-    fn eq(&self, other: &Shortlist) -> bool {
-        self.entries == other.entries
-            && self.in_entries == other.in_entries
-            && self.dirty == other.dirty
-            && self.in_dirty == other.in_dirty
-            && self.floor == other.floor
-    }
-}
-
-impl Shortlist {
-    const LIMIT: usize = 64;
-    const MAX_ENTRIES: usize = 256;
-    const MIN_MAX_DIRTY: usize = 1024;
-    const MIN_LISTED: u64 = 256;
-    const SCORE_MIN: f64 = 1.0e-290;
-    const SKIP_FACTOR: f64 = 0.5;
-    const EVICT_SAFETY: f64 = 0.55;
-    const TIE_REL_EPS: f64 = 1.0e-12;
-
-    // The entries a copy of the shortlist writes: its lists and per-row membership flags.
-    fn footprint(&self) -> u64 {
-        counter::copied([
-            self.entries.len(),
-            self.in_entries.len(),
-            self.dirty.len(),
-            self.in_dirty.len(),
-            self.kept.len(),
-        ])
-    }
-
-    fn new(_rows: u32) -> Shortlist {
-        Shortlist {
-            entries: Vec::new(),
-            in_entries: index::Vec::new(),
-            dirty: Vec::new(),
-            in_dirty: index::Vec::new(),
-            kept: Vec::new(),
-            work_entries: Vec::new(),
-            work_dirty: Vec::new(),
-            top_k: Vec::new(),
-            floor: None,
-        }
-    }
-
-    fn ensure_allocated(&mut self, rows: u32) {
-        if self.in_entries.count() < rows {
-            self.in_entries.fill(rows, false);
-        }
-        if self.in_dirty.count() < rows {
-            self.in_dirty.fill(rows, false);
-        }
-    }
-
-    fn clone_from(&mut self, source: &Shortlist) {
-        self.entries.clone_from(&source.entries);
-        self.in_entries.clone_from(&source.in_entries);
-        self.dirty.clone_from(&source.dirty);
-        self.in_dirty.clone_from(&source.in_dirty);
-        self.kept.clear();
-        self.work_entries.clear();
-        self.work_dirty.clear();
-        self.top_k.clear();
-        self.floor = source.floor;
-    }
-
-    fn append(&mut self) {
-        if self.in_entries.count() > 0 {
-            self.in_entries.push(false);
-        }
-        if self.in_dirty.count() > 0 {
-            self.in_dirty.push(false);
-        }
-        self.clear();
-    }
-
-    fn clear(&mut self) {
-        for pos in self.entries.drain(..) {
-            if let Some(flag) = self.in_entries.get_mut(pos) {
-                *flag = false;
-            }
-        }
-        for pos in self.dirty.drain(..) {
-            if let Some(flag) = self.in_dirty.get_mut(pos) {
-                *flag = false;
-            }
-        }
-        self.floor = None;
-    }
-
-    fn is_active(&self, listed: u64) -> bool {
-        let max_dirty =
-            Shortlist::MIN_MAX_DIRTY.max(usize::try_from(listed / 2).unwrap_or(usize::MAX));
-        self.floor.is_some()
-            && self.entries.len() <= Shortlist::MAX_ENTRIES
-            && self.dirty.len() <= max_dirty
-    }
-
-    #[inline]
-    fn mark(&mut self, position: slot::Position) {
-        if self.floor.is_none() {
-            return;
-        }
-        if let Some(flag) = self.in_dirty.get_mut(position)
-            && !*flag
-        {
-            *flag = true;
-            self.dirty.push(position);
-        }
-    }
-
-    fn touch(&mut self, moved: &[&scattered::Scattered<slot::Position>]) {
-        if self.floor.is_none() {
-            return;
-        }
-        for &vector in moved {
-            for &position in vector.keys_slice() {
-                self.mark(position);
-            }
         }
     }
 }
@@ -800,68 +635,6 @@ impl Selection {
     }
 }
 
-#[derive(Clone, Copy)]
-struct Rows<'a> {
-    basics: &'a [slot::Var],
-    primal: &'a [f64],
-    scaled: &'a [domain::Scaled],
-    strict: &'a [f64],
-    weights: &'a [f64],
-    allowance: domain::Allowance,
-    missing: session::InvariantError,
-}
-
-impl<'a> Rows<'a> {
-    fn new(
-        state: &'a state::State,
-        weights: &'a weight::Weights,
-        allowance: domain::Allowance,
-        at: &'static str,
-    ) -> Rows<'a> {
-        Rows {
-            basics: state.partition().basic_slice(),
-            primal: state.primal().values(),
-            scaled: state.domain().scaled_slice(),
-            strict: state.domain().strict_slice(),
-            weights: weights.values(),
-            allowance,
-            missing: session::InvariantError { at },
-        }
-    }
-
-    #[inline]
-    fn row_infeasibility(
-        &self,
-        position: slot::Position,
-    ) -> Result<(slot::Var, f64), session::InvariantError> {
-        let var = *self.basics.get(position.slot()).ok_or(self.missing)?;
-        let infeasibility = self.var_infeasibility(var)?;
-        Ok((var, infeasibility))
-    }
-
-    #[inline]
-    fn var_infeasibility(&self, var: slot::Var) -> Result<f64, session::InvariantError> {
-        let slot = var.slot();
-        let value = *self.primal.get(slot).ok_or(self.missing)?;
-        let bounds = *self.scaled.get(slot).ok_or(self.missing)?;
-        let tolerance = match self.allowance {
-            domain::Allowance::Loose(tolerance) => tolerance,
-            domain::Allowance::Strict(tolerance) => {
-                tolerance * *self.strict.get(slot).ok_or(self.missing)?
-            }
-        };
-        Ok(domain::Domain::violation_with(bounds, value, tolerance))
-    }
-
-    #[inline]
-    fn weight(&self, position: slot::Position) -> Result<f64, session::InvariantError> {
-        self.weights
-            .get(position.slot())
-            .copied()
-            .ok_or(self.missing)
-    }
-}
-
 // Field by field, so that copying into an existing value reuses its buffers.
 impl Clone for Selection {
     fn clone(&self) -> Selection {
@@ -882,204 +655,6 @@ impl Clone for Selection {
         self.tally = source.tally;
         self.regime = source.regime;
         self.allowance = source.allowance;
-    }
-}
-
-// The best leaving row so far, its steepest-edge score δ²/w, and whether another row met that
-// score, so that the second key decided between them.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct Choice {
-    score: f64,
-    leaving: pivot::Leaving,
-    tie: pivot::Tie,
-}
-
-impl Choice {
-    // The larger score, ties to the smaller basic variable.
-    pub(crate) fn better(
-        current: Option<Choice>,
-        position: slot::Position,
-        var: slot::Var,
-        (infeasibility, weight): (f64, f64),
-    ) -> Option<Choice> {
-        let score = Choice::score(infeasibility, weight);
-        let replaces = match &current {
-            None => true,
-            Some(top) => score > top.score || (score == top.score && var < top.leaving.var),
-        };
-        let tie = match &current {
-            Some(top) if score == top.score => pivot::Tie::Tied,
-            _ => pivot::Tie::Alone,
-        };
-        if !replaces {
-            return current.map(|top| Choice {
-                tie: top.tie.or(tie),
-                ..top
-            });
-        }
-
-        Some(Choice {
-            score,
-            leaving: pivot::Leaving {
-                position,
-                var,
-                infeasibility,
-            },
-            tie,
-        })
-    }
-
-    // The steepest-edge score δ²/w a row is chosen by.
-    pub(crate) fn score(infeasibility: f64, weight: f64) -> f64 {
-        infeasibility * infeasibility / weight
-    }
-
-    pub(crate) fn tie(&self) -> pivot::Tie {
-        self.tie
-    }
-
-    pub(crate) fn leaving(self) -> pivot::Leaving {
-        self.leaving
-    }
-}
-
-// Running best candidate maintained by division-free cross-multiplication within `[1e-75, 1e75]`,
-// lazily evaluating exact `sq / weight` division only when magnitudes exit that safe band or a
-// challenger lands within `Shortlist::TIE_REL_EPS`.
-#[derive(Clone, Copy, Debug)]
-struct CrossBest {
-    sq: f64,
-    weight: f64,
-    score: Option<f64>,
-    leaving: pivot::Leaving,
-    tie: pivot::Tie,
-    in_band: bool,
-}
-
-impl CrossBest {
-    const MIN_MAG: f64 = 1.0e-75;
-    const MAX_MAG: f64 = 1.0e75;
-
-    #[inline]
-    fn in_safe_band(sq: f64, weight: f64) -> bool {
-        (Self::MIN_MAG..=Self::MAX_MAG).contains(&sq)
-            && (Self::MIN_MAG..=Self::MAX_MAG).contains(&weight)
-    }
-
-    #[inline]
-    fn first(
-        position: slot::Position,
-        var: slot::Var,
-        infeasibility: f64,
-        weight: f64,
-        sq: f64,
-    ) -> CrossBest {
-        CrossBest {
-            sq,
-            weight,
-            score: None,
-            leaving: pivot::Leaving {
-                position,
-                var,
-                infeasibility,
-            },
-            tie: pivot::Tie::Alone,
-            in_band: Self::in_safe_band(sq, weight),
-        }
-    }
-
-    #[inline]
-    fn consider(
-        mut self,
-        position: slot::Position,
-        var: slot::Var,
-        infeasibility: f64,
-        weight: f64,
-        sq: f64,
-    ) -> CrossBest {
-        let cand_in_band = Self::in_safe_band(sq, weight);
-        if self.in_band && cand_in_band {
-            let lhs = sq * self.weight;
-            let rhs = self.sq * weight;
-            if lhs < rhs * (1.0 - Shortlist::TIE_REL_EPS) {
-                return self;
-            }
-            if lhs > rhs * (1.0 + Shortlist::TIE_REL_EPS) {
-                return CrossBest::first(position, var, infeasibility, weight, sq);
-            }
-        }
-
-        let top_score = *self
-            .score
-            .get_or_insert_with(|| Choice::score(self.leaving.infeasibility, self.weight));
-        let score = Choice::score(infeasibility, weight);
-        let tie = if score == top_score {
-            pivot::Tie::Tied
-        } else {
-            pivot::Tie::Alone
-        };
-        let replaces = score > top_score || (score == top_score && var < self.leaving.var);
-        if !replaces {
-            self.tie = self.tie.or(tie);
-            return self;
-        }
-
-        CrossBest {
-            sq,
-            weight,
-            score: Some(score),
-            leaving: pivot::Leaving {
-                position,
-                var,
-                infeasibility,
-            },
-            tie,
-            in_band: cand_in_band,
-        }
-    }
-
-    fn into_choice(self) -> Choice {
-        Choice {
-            score: self
-                .score
-                .unwrap_or_else(|| Choice::score(self.leaving.infeasibility, self.weight)),
-            leaving: self.leaving,
-            tie: self.tie,
-        }
-    }
-}
-
-// How CHUZR's choice was ordered: whatever order rows are looked at in, or only a scan in
-// position order gives it, as when a violation is not a number.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Order {
-    Free,
-    Positions,
-}
-
-// What CHUZR measured about itself since it was last taken: the ties it broke and the list
-// lengths it scanned. Only the counted scans add to it, never a debug check's.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Tally {
-    ties: u64,
-    listed: counter::Histogram,
-}
-
-impl Tally {
-    // The infeasibility list's length at one CHUZR.
-    fn listed(&mut self, listed: u64) {
-        self.listed.record(listed as f64);
-    }
-
-    // How one CHUZR decision was made: counted once per decision, by whichever scan made it.
-    fn chose(&mut self, tie: pivot::Tie) {
-        self.ties = self.ties.saturating_add(tie.count());
-    }
-
-    fn drain_into(&mut self, diagnostics: &mut counter_diag::Diagnostics) {
-        let tally = std::mem::take(self);
-        diagnostics.search.chuzr_ties = diagnostics.search.chuzr_ties.saturating_add(tally.ties);
-        diagnostics.trace.infeasible.absorb(&tally.listed);
     }
 }
 
@@ -1187,17 +762,17 @@ mod tests {
             .iter()
             .fold(
                 None,
-                |best: Option<selection::CrossBest>, &(slot, infeas, weight)| {
+                |best: Option<super::CrossBest>, &(slot, infeas, weight)| {
                     let sq = infeas * infeas;
                     let pos = slot::Position::from_slot(slot);
                     let var = slot::Var::from_slot(slot);
                     Some(match best {
-                        None => selection::CrossBest::first(pos, var, infeas, weight, sq),
+                        None => super::CrossBest::first(pos, var, infeas, weight, sq),
                         Some(cur) => cur.consider(pos, var, infeas, weight, sq),
                     })
                 },
             )
-            .map(selection::CrossBest::into_choice);
+            .map(super::CrossBest::into_choice);
         assert_eq!(actual, expected);
     }
     #[test]

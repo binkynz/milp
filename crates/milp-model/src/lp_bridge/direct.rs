@@ -11,7 +11,13 @@ use thiserror::Error;
 use milp_core::{clock, domain, problem};
 use milp_exact::{number, value};
 use milp_simplex::session::snapshot as simplex_snapshot;
-use milp_simplex::{bound, cert, model as simplex_model, policy as simplex_policy, session, solve};
+use milp_simplex::{bound, cert, model as simplex_model, session, solve};
+
+mod aux;
+
+pub use self::aux::{
+    AUX_COEFF_LIMIT, AuxColId, AuxLpBuilder, AuxLpModel, AuxLpOutcome, AuxLpRowBuilder,
+};
 
 use crate::kernel::model;
 use crate::lp_bridge::{basis, verify};
@@ -80,167 +86,13 @@ pub enum DirectError {
     /// Auxiliary or leaf multiplier referenced an unmapped simplex row identifier.
     #[error("simplex multiplier referenced an unknown model row")]
     UnknownRowReference,
-}
-
-/// Maximum absolute integer coefficient magnitude accepted by auxiliary continuous LP builders.
-pub const AUX_COEFF_LIMIT: i64 = simplex_model::term::Coefficient::LIMIT;
-
-/// Opaque auxiliary LP column handle paired with its dense slot index.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct AuxColId {
-    simplex: simplex_model::column::Id,
-    slot: usize,
-}
-
-impl AuxColId {
-    /// Returns the dense zero-based column index assigned during [`AuxLpBuilder::column`].
-    #[must_use]
-    pub const fn slot(self) -> usize {
-        self.slot
-    }
-}
-
-/// Staged column-and-objective builder for continuous auxiliary LP subproblems.
-pub struct AuxLpBuilder {
-    inner: simplex_model::builder::Builder<simplex_model::builder::Pending>,
-    cols: Vec<simplex_model::column::Id>,
-}
-
-impl Default for AuxLpBuilder {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl AuxLpBuilder {
-    /// Creates an empty auxiliary LP builder.
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            inner: simplex_model::builder::Builder::new(),
-            cols: Vec::new(),
-        }
-    }
-
-    /// Appends a bounded or steered auxiliary variable returning its [`AuxColId`].
-    pub fn column(&mut self, bounds: domain::Bounds) -> Result<AuxColId, DirectError> {
-        let sid = self.inner.column(bounds)?;
-        let slot = self.cols.len();
-        self.cols.push(sid);
-
-        Ok(AuxColId { simplex: sid, slot })
-    }
-
-    /// Commits minimization objective `terms` and advances into row construction.
-    pub fn objective(self, terms: Vec<(AuxColId, i64)>) -> Result<AuxLpRowBuilder, DirectError> {
-        let mapped = terms.into_iter().map(|(c, v)| (c.simplex, v));
-        let st = simplex_model::term::Terms::from_values(mapped)?;
-        let (rows, _) = self
-            .inner
-            .objective(st)
-            .map_err(|rej| DirectError::Builder { error: rej.error() })?;
-
-        Ok(AuxLpRowBuilder {
-            inner: rows,
-            cols: self.cols,
-        })
-    }
-}
-
-/// Staged row builder for continuous auxiliary LP subproblems.
-pub struct AuxLpRowBuilder {
-    inner: simplex_model::builder::Builder<simplex_model::builder::Objectives>,
-    cols: Vec<simplex_model::column::Id>,
-}
-
-impl AuxLpRowBuilder {
-    /// Appends one linear constraint row `terms in range`.
-    pub fn row(
-        &mut self,
-        terms: Vec<(AuxColId, i64)>,
-        range: domain::Range,
-    ) -> Result<(), DirectError> {
-        let mapped = terms.into_iter().map(|(c, v)| (c.simplex, v));
-        let st = simplex_model::term::Terms::from_values(mapped)?;
-        let _ = self.inner.row(st, range)?;
-
-        Ok(())
-    }
-
-    /// Finalizes the immutable [`AuxLpModel`].
-    #[must_use]
-    pub fn build(self) -> AuxLpModel {
-        AuxLpModel {
-            model: Arc::new(self.inner.build()),
-            cols: self.cols,
-        }
-    }
-}
-
-/// Compiled auxiliary LP subproblem executed with pivot/cancellation metering.
-#[derive(Clone, Debug)]
-pub struct AuxLpModel {
-    model: Arc<simplex_model::Model>,
-    cols: Vec<simplex_model::column::Id>,
-}
-
-/// Outcome returned by [`AuxLpModel::solve`].
-#[non_exhaustive]
-#[derive(Clone, Debug)]
-pub struct AuxLpOutcome {
-    /// Column primal values in [`AuxColId::slot`] order when solved to optimality.
-    pub values: Option<Vec<f64>>,
-    /// `true` when stopped due to cooperative cancellation.
-    pub cancelled: bool,
-    /// Simplex pivot count spent.
-    pub pivots: u64,
-    /// Linear FTRAN touches accumulated.
-    pub ftran: u64,
-    /// Linear BTRAN touches accumulated.
-    pub btran: u64,
-    /// Basis update touches accumulated.
-    pub update: u64,
-}
-
-impl AuxLpModel {
-    /// Solves this auxiliary LP up to `max_pivots` honoring `cancel`.
-    #[must_use]
-    pub fn solve(&self, max_pivots: u32, cancel: Option<&clock::CancelToken>) -> AuxLpOutcome {
-        let mut sub_sess = session::Session::new(
-            Arc::clone(&self.model),
-            simplex_policy::SimplexPolicy::default(),
-        );
-        let cancel_flag = cancel.map(clock::CancelToken::as_atomic);
-        let mut cancelled = false;
-        let req = solve::Request::new(solve::Budget::new(solve::Pivots::new(max_pivots.max(1))))
-            .with_bound(solve::Bound::Asked);
-
-        let values = match sub_sess.solve_with_cancel(req, cancel_flag) {
-            Ok(solve::Outcome::Optimal(view)) => Some(
-                self.cols
-                    .iter()
-                    .map(|&sid| view.value(sid).unwrap_or(0.0))
-                    .collect(),
-            ),
-            Ok(solve::Outcome::Unsolved(u)) if u.cause == solve::Cause::Cancelled => {
-                cancelled = true;
-                None
-            }
-            _ => None,
-        };
-
-        let counters = sub_sess.counters();
-
-        AuxLpOutcome {
-            values,
-            cancelled,
-            pivots: counters.pivots,
-            ftran: counters.touched.linear.ftran,
-            btran: counters.touched.linear.btran,
-            update: counters.touched.linear.update,
-        }
-    }
+    /// Restoring a compatible warm-start basis snapshot failed unexpectedly.
+    #[error("warm-start basis load failed: {error}")]
+    Snapshot {
+        /// Underlying snapshot load error.
+        #[from]
+        error: simplex_snapshot::Error,
+    },
 }
 
 /// Request parameters for certified leaf LP solve via [`solve_leaf_lp`].
@@ -773,7 +625,13 @@ pub fn solve_leaf_lp(
         let _ = sess.activate(oid);
     }
     if let Some(warm) = request.warm_state {
-        let _ = sess.load(&warm.snapshot);
+        match sess.load(&warm.snapshot) {
+            Ok(()) | Err(simplex_snapshot::Error::Foreign) => {}
+            Err(error) => {
+                let _ = dummy.finish();
+                return Err(DirectError::Snapshot { error });
+            }
+        }
     }
     for &(col, side, val) in request.tightenings {
         if let Some(&sid) = lowered.col_map.get(col.slot()) {
@@ -891,12 +749,108 @@ fn terms_to_simplex(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use milp_core::clock;
     use milp_core::domain;
     use milp_core::problem::{builder, column, constraint, objective};
+    use milp_simplex::session::snapshot as simplex_snapshot;
+    use milp_simplex::{model as simplex_model, policy as simplex_policy, session};
 
-    use crate::lp_bridge::direct;
+    use crate::kernel::model;
+    use crate::lp_bridge::{basis, direct};
     use crate::policy;
+
+    fn build_two_col_lp(rhs: i64) -> (milp_core::problem::Problem, objective::LevelId) {
+        let mut mb = builder::Builder::new();
+        let x0 = mb
+            .add_column(column::Column::bounded(0, 10, column::Integrality::Continuous).unwrap())
+            .unwrap();
+        let x1 = mb
+            .add_column(column::Column::bounded(0, 10, column::Integrality::Continuous).unwrap())
+            .unwrap();
+        mb.add_linear_domain(
+            vec![(x0, 1), (x1, 1)],
+            domain::Range::AtLeast(rhs),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .unwrap();
+        let lvl = mb
+            .add_level(
+                objective::Sense::Minimize,
+                vec![(x0, 2), (x1, 5)],
+                0_i64,
+                objective::HoldRule::exact(),
+            )
+            .unwrap();
+        (mb.build().unwrap(), lvl)
+    }
+
+    #[test]
+    fn solve_leaf_lp_skips_foreign_warm_state() {
+        let (prob_a, _) = build_two_col_lp(4);
+        let (prob_b, lvl_b) = build_two_col_lp(3);
+        let km_b = model::Model::from_problem(&prob_b).unwrap();
+        let lowered_a = direct::lower_problem(&prob_a).unwrap();
+        let lowered_b = direct::lower_kernel_model(&km_b).unwrap();
+        let lp_pol = policy::LpBridgePolicy::default();
+
+        let sess_a = session::Session::new(
+            Arc::clone(&lowered_a.simplex_model),
+            simplex_policy::SimplexPolicy::default(),
+        );
+        let foreign_warm =
+            basis::BasisState::from_snapshot_only(sess_a.basis(simplex_snapshot::Weights::Drop));
+
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let req = direct::LeafSolveRequest::new(
+            &km_b,
+            &lowered_b,
+            lvl_b,
+            &lp_pol,
+            &[],
+            Some(&foreign_warm),
+        );
+        let out = direct::solve_leaf_lp(&req, &mut clk).unwrap();
+        assert!(matches!(out, direct::LeafSolveOutcome::Optimal { .. }));
+    }
+
+    #[test]
+    fn solve_leaf_lp_propagates_incompatible_row_warm_state() {
+        let (prob, lvl) = build_two_col_lp(4);
+        let km = model::Model::from_problem(&prob).unwrap();
+        let lowered = direct::lower_kernel_model(&km).unwrap();
+        let lp_pol = policy::LpBridgePolicy::default();
+
+        let mut extended = session::Session::new(
+            Arc::clone(&lowered.simplex_model),
+            simplex_policy::SimplexPolicy::default(),
+        );
+        let extra_terms = simplex_model::term::Terms::from_values([(
+            lowered.col_map.first().copied().unwrap(),
+            1_i64,
+        )])
+        .unwrap();
+        extended
+            .append_row(extra_terms, domain::Range::AtLeast(1))
+            .unwrap();
+        let wider_warm =
+            basis::BasisState::from_snapshot_only(extended.basis(simplex_snapshot::Weights::Drop));
+
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let req =
+            direct::LeafSolveRequest::new(&km, &lowered, lvl, &lp_pol, &[], Some(&wider_warm));
+        let err = direct::solve_leaf_lp(&req, &mut clk).unwrap_err();
+        assert!(matches!(
+            err,
+            direct::DirectError::Snapshot {
+                error: simplex_snapshot::Error::Rows {
+                    snapshot: 2,
+                    engine: 1
+                }
+            }
+        ));
+    }
 
     #[test]
     fn direct_lowering_and_solve_finds_exact_lp_optimum() {

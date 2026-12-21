@@ -7,6 +7,7 @@ use std::sync::Arc;
 use milp_core::clock;
 
 use super::*;
+use crate::index::Key as _;
 use crate::model::{builder, column, fixture, row, term};
 use crate::session::snapshot;
 use crate::state;

@@ -61,6 +61,116 @@ fn sol_json_parses_unquoted_numbers_and_rejects_malformed_numbers() {
     assert_eq!(leading_zero_exp.values.get("x"), Some(&rat("100")));
 }
 
+#[test]
+fn sol_json_rejects_nan_infinity_and_zero_denominator_literals() {
+    for bad in [
+        r#"{"objective": NaN, "values": {}}"#,
+        r#"{"objective": Infinity, "values": {}}"#,
+        r#"{"objective": -Infinity, "values": {}}"#,
+        r#"{"objective": "NaN", "values": {}}"#,
+        r#"{"objective": "Infinity", "values": {}}"#,
+        r#"{"values": {"x": NaN}}"#,
+        r#"{"values": {"x": Infinity}}"#,
+        r#"{"values": {"x": -Infinity}}"#,
+        r#"{"values": {"x": "inf"}}"#,
+        r#"{"values": {"x": "-inf"}}"#,
+        r#"{"values": {"x": "1/0"}}"#,
+        r#"{"values": {"x": "0/0"}}"#,
+    ] {
+        assert!(
+            sol::parse_json(bad).is_err(),
+            "expected non-finite or zero-denominator rejection for: {bad}"
+        );
+    }
+}
+
+#[test]
+fn sol_json_parses_beyond_i128_rationals_without_overflow() {
+    let huge_num = "9".repeat(45);
+    let huge_den = format!("1{}3", "0".repeat(44));
+    let expected = format!("{huge_num}/{huge_den}")
+        .parse::<number::Rational>()
+        .unwrap();
+    let doc = format!(
+        r#"{{"objective": "-{huge_num}/{huge_den}", "values": {{"x": "{huge_num}/{huge_den}"}}}}"#
+    );
+    let record = sol::parse_json(&doc).unwrap();
+    assert_eq!(record.objective, Some(-expected.clone()));
+    assert_eq!(record.values.get("x"), Some(&expected));
+}
+
+#[cfg(feature = "mps")]
+mod mps_tests {
+    use std::env;
+    use std::fs;
+    use std::io::Write as _;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+
+    use milp_format::mps;
+
+    #[test]
+    fn mps_rejects_truncated_gzip_duplicate_rows_and_duplicate_entries() {
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder
+            .write_all(b"NAME TINY\nROWS\n N OBJ\n L R1\nCOLUMNS\n X1 OBJ 1 R1 1\nRHS\n RHS1 R1 5\nENDATA\n")
+            .unwrap();
+        let mut gz = encoder.finish().unwrap();
+        gz.truncate(gz.len() / 2);
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let path = env::temp_dir().join(format!(
+            "milp-format-hardening-trunc-{}-{stamp}.mps.gz",
+            std::process::id()
+        ));
+        fs::write(&path, &gz).unwrap();
+        let gz_err = mps::Mps::read(&path);
+        let _ = fs::remove_file(&path);
+        assert!(gz_err.is_err(), "expected truncated gzip MPS to fail");
+
+        let dup_row = "\
+NAME DUPROW
+ROWS
+ N OBJ
+ L R1
+ L R1
+COLUMNS
+ X1 OBJ 1 R1 1
+ENDATA
+";
+        assert!(
+            mps::Mps::parse(dup_row).is_err(),
+            "expected duplicate row name rejection"
+        );
+
+        let dup_entry = "\
+NAME DUPENTRY
+ROWS
+ N OBJ
+ L R1
+COLUMNS
+ X1 OBJ 1 R1 1
+ X1 R1 2
+RHS
+ RHS1 R1 5
+ENDATA
+";
+        let parsed = mps::Mps::parse(dup_entry).unwrap();
+        assert!(
+            mps::to_raw(&parsed).is_err(),
+            "expected duplicate column/row entry rejection in to_raw"
+        );
+        assert!(
+            mps::to_problem(&parsed).is_err(),
+            "expected duplicate column/row entry rejection in to_problem"
+        );
+    }
+}
+
 #[cfg(feature = "vipr")]
 mod vipr_tests {
     use milp_format::vipr::checker::{Checker, Tokens, Verdict};
@@ -153,5 +263,56 @@ D2 G 1 OBJ { rnd 1 1 1/2 } -1
 % trailing comment
 ";
         assert_eq!(Checker::new(proof).check(), Verdict::Accepted);
+    }
+
+    #[test]
+    fn vipr_rejects_malformed_lin_uns_and_undischarged_asm() {
+        let base = "VER 1.0\nVAR 1 x\nINT 1 0\nOBJ min 1 0 1\nCON 2 1\nB0 G 0 1 0 1\nR0 L 1 1 0 1\nRTP infeas\nSOL 0\nDER ";
+        let bad_proofs = [
+            // `lin` referencing a future line (index 2 on derived line 2).
+            format!("{base}1\nd0 G 1 0 1 0 {{ lin 1 2 1 }} -1"),
+            // `lin` referencing the same line twice.
+            format!("{base}1\nd0 G 1 0 2 0 {{ lin 2 0 1 0 1 }} -1"),
+            // `lin` with conflicting multiplier signs on G and L constraints.
+            format!("{base}1\nd0 G 0 0 {{ lin 2 0 1 1 1 }} -1"),
+            // `uns` whose assumptions are not opposite senses.
+            format!(
+                "{base}5\na0 G 0 1 0 1 {{ asm }} -1\na1 G 1 1 0 1 {{ asm }} -1\nd0 G 1 0 {{ lin 1 2 1 }} -1\nd1 G 1 0 {{ lin 1 3 1 }} -1\nd2 G 1 0 {{ uns 4 2 5 3 }} -1"
+            ),
+            // `uns` with a gap larger than 1 between integer disjunction bounds.
+            format!(
+                "{base}5\na0 L 0 1 0 1 {{ asm }} -1\na1 G 2 1 0 1 {{ asm }} -1\nd0 G 1 0 {{ lin 1 2 1 }} -1\nd1 G 1 0 {{ lin 1 3 1 }} -1\nd2 G 1 0 {{ uns 4 2 5 3 }} -1"
+            ),
+            // `asm` left undischarged at the final claim.
+            format!("{base}1\na0 G 1 0 {{ asm }} -1"),
+        ];
+
+        for proof in bad_proofs {
+            assert!(
+                matches!(Checker::new(&proof).check(), Verdict::Rejected(_)),
+                "expected rejection for malformed proof:\n{proof}"
+            );
+        }
+    }
+
+    #[test]
+    fn vipr_rejects_malformed_asm_clause_and_trailing_tokens() {
+        let base =
+            "VER 1.0\nVAR 1 x\nINT 0\nOBJ min 0\nCON 1 0\nC0 G 1 0\nRTP infeas\nSOL 0\nDER 1\n";
+        let malformed = [
+            // Unexpected token inside `{ asm ... }`.
+            format!("{base}a0 G 1 0 {{ asm 0 }} -1"),
+            // Missing closing brace on reason.
+            format!("{base}d0 G 1 0 {{ lin 1 0 1 -1"),
+            // Trailing text after the declared DER count.
+            format!("{base}d0 G 1 0 {{ lin 1 0 1 }} -1 extra"),
+        ];
+
+        for proof in malformed {
+            assert!(
+                matches!(Checker::new(&proof).check(), Verdict::Rejected(_)),
+                "expected rejection for malformed proof:\n{proof}"
+            );
+        }
     }
 }
