@@ -1080,14 +1080,14 @@ mod tests {
 
         #[test]
         fn equality_substitution_preserves_integer_feasible_set(
-            b_coeff in -3_i64..=3,
+            b_coeff in prop_oneof![-3_i64..=-1, 1_i64..=3],
             rhs in 0_i64..=8,
-            c_coeff in -3_i64..=3,
-            d_coeff in -3_i64..=3,
+            (c_coeff, d_coeff) in prop_oneof![
+                (prop_oneof![-3_i64..=-1, 1_i64..=3], -3_i64..=3),
+                (Just(0_i64), prop_oneof![-3_i64..=-1, 1_i64..=3]),
+            ],
             upper in 0_i64..=12,
         ) {
-            prop_assume!(b_coeff != 0);
-            prop_assume!(c_coeff != 0 || d_coeff != 0);
             let mut b = problem::builder::Builder::new();
             // Wide bounds on `x` guarantee `x = rhs - b_coeff * y` is implied-free for all y in [0, 4].
             let x = b.add_integer(-16, 24).expect("x");
