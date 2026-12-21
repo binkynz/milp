@@ -20,6 +20,7 @@ pub(crate) struct RunControl<'a> {
 #[derive(Clone, Copy, Default)]
 pub(crate) struct LpRelaxationRefs<'a> {
     pub(crate) shared_model: Option<&'a Arc<model::Model>>,
+    pub(crate) root_prop: Option<&'a Arc<crate::RootPropagationSnapshot>>,
     pub(crate) warm_basis: Option<&'a basis::BasisState>,
     pub(crate) lowered: Option<&'a Arc<direct::LoweredModel>>,
     pub(crate) root_point: Option<&'a [f64]>,

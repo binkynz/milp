@@ -158,6 +158,10 @@ impl BitQueue {
         self.len
     }
 
+    pub(super) fn clone_ops(&self) -> usize {
+        self.words.len().saturating_add(self.summary.len())
+    }
+
     pub(super) const fn is_empty(&self) -> bool {
         self.len == 0
     }

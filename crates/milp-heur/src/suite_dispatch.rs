@@ -15,6 +15,7 @@ pub(super) struct HeurLpContext {
     pub(super) warm_basis: Option<basis::BasisState>,
     pub(super) lowered: Option<std::sync::Arc<direct::LoweredModel>>,
     pub(super) shared_model: Option<std::sync::Arc<milp_model::kernel::model::Model>>,
+    pub(super) root_prop: Option<std::sync::Arc<heur::RootPropagationSnapshot>>,
     pub(super) root_point: Option<Vec<f64>>,
     pub(super) pre_lp_seed: Option<Vec<i64>>,
     pub(super) root_row_duals: Option<Vec<f64>>,
@@ -69,6 +70,7 @@ pub(super) struct RuleDispatchSpec<'a> {
 pub(super) struct DispatchShared<'a> {
     pub(super) pool: &'a pool::CandidatePool,
     pub(super) shared_model: Option<&'a std::sync::Arc<milp_model::kernel::model::Model>>,
+    pub(super) root_prop: Option<&'a std::sync::Arc<heur::RootPropagationSnapshot>>,
     pub(super) warm_basis: Option<&'a basis::BasisState>,
     pub(super) lowered: Option<&'a std::sync::Arc<direct::LoweredModel>>,
     pub(super) root_point: Option<&'a [f64]>,
@@ -113,6 +115,7 @@ pub(super) fn dispatch_rule_in_frame(
         adapter::context::SharedLpArtifacts {
             lp: adapter::context::LpRelaxationRefs {
                 shared_model: shared.shared_model,
+                root_prop: shared.root_prop,
                 warm_basis: shared.warm_basis,
                 lowered: shared.lowered,
                 root_point: shared.root_point,

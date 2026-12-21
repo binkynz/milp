@@ -23,6 +23,7 @@ use crate::{interval_sweep, row_eval, verify};
 
 pub(crate) struct RapidCliqueSuiteOpts<'a> {
     pub(crate) shared_model: Option<&'a Arc<model::Model>>,
+    pub(crate) root_prop: Option<&'a Arc<heur::RootPropagationSnapshot>>,
     pub(crate) local_boxes: Option<&'a [trail::ColBox]>,
     pub(crate) defer_completion: bool,
     pub(crate) active_slot: usize,
@@ -80,37 +81,54 @@ pub(crate) fn run_rapid_clique_in_suite(
         return Ok(verify::completion_stage::RuleOutcome::None);
     }
 
-    if !verify::completion_stage::setup_fits_frame(
-        clock,
-        verify::completion_stage::propagation_setup_ops(km, opts.shared_model, opts.local_boxes),
-    ) {
-        return Ok(verify::completion_stage::RuleOutcome::None);
-    }
-    let Some(mut base_trail) =
-        verify::completion_stage::trail_from_model_and_boxes(km, opts.local_boxes)
-    else {
-        return Ok(verify::completion_stage::RuleOutcome::None);
-    };
-    clock.record(
-        clock::CounterFamily::Scan,
-        verify::trail_setup_ops(km, opts.local_boxes),
-    );
     let obj_coeffs = verify::objective_coeffs_i64_at(km, opts.active_slot);
-    let km_arc = verify::completion_stage::shared_or_cloned_model(km, opts.shared_model, clock);
-    let mut base_prop = propagation::Propagation::new(Arc::clone(&km_arc));
-    clock.record(clock::CounterFamily::Scan, base_prop.setup_ops());
     let level_id = km
         .levels()
         .get(opts.active_slot)
         .map_or(problem::objective::LevelId::new(0), |l| l.id);
 
-    match base_prop.propagate(&mut base_trail, st, level_id, None, clock) {
-        propagation::PropagateOutcome::Consistent { .. } => {}
-        propagation::PropagateOutcome::Conflict { .. }
-        | propagation::PropagateOutcome::BudgetExpired { .. } => {
+    let (base_prop, base_trail) = if let Some(pair) =
+        verify::completion_stage::try_clone_root_propagation(
+            opts.root_prop,
+            km,
+            opts.local_boxes,
+            opts.active_slot,
+            clock,
+        ) {
+        pair
+    } else {
+        if !verify::completion_stage::setup_fits_frame(
+            clock,
+            verify::completion_stage::propagation_setup_ops(
+                km,
+                opts.shared_model,
+                opts.local_boxes,
+            ),
+        ) {
             return Ok(verify::completion_stage::RuleOutcome::None);
         }
-    }
+        let Some(mut fresh_trail) =
+            verify::completion_stage::trail_from_model_and_boxes(km, opts.local_boxes)
+        else {
+            return Ok(verify::completion_stage::RuleOutcome::None);
+        };
+        clock.record(
+            clock::CounterFamily::Scan,
+            verify::trail_setup_ops(km, opts.local_boxes),
+        );
+        let km_arc = verify::completion_stage::shared_or_cloned_model(km, opts.shared_model, clock);
+        let mut fresh_prop = propagation::Propagation::new(Arc::clone(&km_arc));
+        clock.record(clock::CounterFamily::Scan, fresh_prop.setup_ops());
+
+        match fresh_prop.propagate(&mut fresh_trail, st, level_id, None, clock) {
+            propagation::PropagateOutcome::Consistent { .. } => {}
+            propagation::PropagateOutcome::Conflict { .. }
+            | propagation::PropagateOutcome::BudgetExpired { .. } => {
+                return Ok(verify::completion_stage::RuleOutcome::None);
+            }
+        }
+        (fresh_prop, fresh_trail)
+    };
 
     let mut prop = base_prop;
     let base_prop_mark = prop.mark();
@@ -273,6 +291,7 @@ mod tests {
     ) -> Result<Option<crate::PrimalCandidate>, crate::HeurError> {
         let opts = super::RapidCliqueSuiteOpts {
             shared_model: None,
+            root_prop: None,
             local_boxes: None,
             defer_completion: false,
             active_slot: 0,

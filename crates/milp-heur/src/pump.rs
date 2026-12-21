@@ -76,6 +76,7 @@ pub struct PumpRequest<'a> {
 
 pub(crate) struct PumpSuiteOpts<'a> {
     pub(crate) shared_model: Option<&'a Arc<model::Model>>,
+    pub(crate) root_prop: Option<&'a Arc<heur::RootPropagationSnapshot>>,
     pub(crate) local_boxes: Option<&'a [trail::ColBox]>,
     pub(crate) defer_completion: bool,
     pub(crate) active_slot: usize,
@@ -126,15 +127,20 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
         return Ok(verify::completion_stage::RuleOutcome::None);
     }
 
-    let Some(mut trial_trail) =
-        verify::completion_stage::trail_from_model_and_boxes(km, opts.local_boxes)
-    else {
-        return Ok(verify::completion_stage::RuleOutcome::None);
+    let mut trial_trail = if opts.local_boxes.is_some() {
+        let Some(fresh) =
+            verify::completion_stage::trail_from_model_and_boxes(km, opts.local_boxes)
+        else {
+            return Ok(verify::completion_stage::RuleOutcome::None);
+        };
+        clock.record(
+            clock::CounterFamily::Scan,
+            verify::trail_setup_ops(km, opts.local_boxes),
+        );
+        Some(fresh)
+    } else {
+        None
     };
-    clock.record(
-        clock::CounterFamily::Scan,
-        verify::trail_setup_ops(km, opts.local_boxes),
-    );
 
     // ProjectionLp replaces objectives in place (non-trailed on simplex), so reuse
     // live_lp strictly read-only for its lowered model and warm basis without mutating it.
@@ -169,9 +175,11 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
     if let Some(basis_state) = req.warm_basis.or(live_basis.as_ref()) {
         lp_engine.load_basis_or_adapt(basis_state)?;
     }
-    if opts.local_boxes.is_some() {
+    if opts.local_boxes.is_some()
+        && let Some(ref cur_trail) = trial_trail
+    {
         for spec in km.columns() {
-            if let Some(cbox) = trial_trail.box_of(spec.id) {
+            if let Some(cbox) = cur_trail.box_of(spec.id) {
                 let lo = cbox
                     .lower
                     .finite()
@@ -281,19 +289,6 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
 
     let rounds_limit = heur_policy.dive_and_pump.feasibility_pump_rounds.get();
 
-    if !verify::completion_stage::setup_fits_frame(
-        clock,
-        verify::completion_stage::propagator_setup_ops(km, opts.shared_model),
-    ) {
-        return Ok(verify::completion_stage::RuleOutcome::None);
-    }
-    let km_arc = verify::completion_stage::shared_or_cloned_model(km, opts.shared_model, clock);
-    let mut prop = propagation::Propagation::new(Arc::clone(&km_arc));
-    clock.record(clock::CounterFamily::Scan, prop.setup_ops());
-    let level_id = km
-        .levels()
-        .get(opts.active_slot)
-        .map_or(problem::objective::LevelId::new(0), |l| l.id);
     let nnz = u64::try_from(km.total_nnz().max(1)).unwrap_or(1);
     let frame_total_budget = cfg
         .frame_budget_sub_ticks
@@ -303,29 +298,19 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
     if frame_rem_now == 0 || clock.is_frame_expired() {
         return Ok(verify::completion_stage::RuleOutcome::None);
     }
-    let init_prop_cap = verify::completion_stage::initial_propagation_cap_sub_ticks(clock, km)
-        .min(frame_rem_now)
-        .max(1);
-    {
-        let mut pframe = clock.push_frame_sub_ticks(init_prop_cap);
-        let out = prop.propagate(&mut trial_trail, st, level_id, None, pframe.clock_mut());
-        let _ = pframe.finish();
-        match out {
-            propagation::PropagateOutcome::Consistent { .. } => {}
-            propagation::PropagateOutcome::Conflict { .. } => {
-                return Ok(verify::completion_stage::RuleOutcome::None);
-            }
-            propagation::PropagateOutcome::BudgetExpired { .. } => {
-                if !verify::completion_stage::setup_fits_frame(
-                    clock,
-                    verify::completion_stage::propagation_setup_ops(
-                        km,
-                        Some(&km_arc),
-                        opts.local_boxes,
-                    ),
-                ) {
-                    return Ok(verify::completion_stage::RuleOutcome::None);
-                }
+    let (mut prop, mut trial_trail) = if let Some(pair) =
+        verify::completion_stage::try_clone_root_propagation(
+            opts.root_prop,
+            km,
+            opts.local_boxes,
+            opts.active_slot,
+            clock,
+        ) {
+        pair
+    } else {
+        let mut fresh_trail = match trial_trail.take() {
+            Some(t) => t,
+            None => {
                 let Some(fresh) =
                     verify::completion_stage::trail_from_model_and_boxes(km, opts.local_boxes)
                 else {
@@ -335,12 +320,72 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
                     clock::CounterFamily::Scan,
                     verify::trail_setup_ops(km, opts.local_boxes),
                 );
-                trial_trail = fresh;
-                prop = propagation::Propagation::new(Arc::clone(&km_arc));
-                clock.record(clock::CounterFamily::Scan, prop.setup_ops());
+                fresh
+            }
+        };
+        if !verify::completion_stage::setup_fits_frame(
+            clock,
+            verify::completion_stage::propagator_setup_ops(km, opts.shared_model),
+        ) {
+            return Ok(verify::completion_stage::RuleOutcome::None);
+        }
+        let km_arc = verify::completion_stage::shared_or_cloned_model(km, opts.shared_model, clock);
+        let mut fresh_prop = propagation::Propagation::new(Arc::clone(&km_arc));
+        clock.record(clock::CounterFamily::Scan, fresh_prop.setup_ops());
+        let level_id = km
+            .levels()
+            .get(opts.active_slot)
+            .map_or(problem::objective::LevelId::new(0), |l| l.id);
+        let frame_rem_now =
+            frame_total_budget.saturating_sub(clock.spent_sub_ticks().saturating_sub(frame_start));
+        if frame_rem_now == 0 || clock.is_frame_expired() {
+            return Ok(verify::completion_stage::RuleOutcome::None);
+        }
+        let init_prop_cap = verify::completion_stage::initial_propagation_cap_sub_ticks(clock, km)
+            .min(frame_rem_now)
+            .max(1);
+        {
+            let mut pframe = clock.push_frame_sub_ticks(init_prop_cap);
+            let out =
+                fresh_prop.propagate(&mut fresh_trail, st, level_id, None, pframe.clock_mut());
+            let _ = pframe.finish();
+            match out {
+                propagation::PropagateOutcome::Consistent { .. } => {}
+                propagation::PropagateOutcome::Conflict { .. } => {
+                    return Ok(verify::completion_stage::RuleOutcome::None);
+                }
+                propagation::PropagateOutcome::BudgetExpired { .. } => {
+                    if !verify::completion_stage::setup_fits_frame(
+                        clock,
+                        verify::completion_stage::propagation_setup_ops(
+                            km,
+                            Some(&km_arc),
+                            opts.local_boxes,
+                        ),
+                    ) {
+                        return Ok(verify::completion_stage::RuleOutcome::None);
+                    }
+                    let Some(fresh) =
+                        verify::completion_stage::trail_from_model_and_boxes(km, opts.local_boxes)
+                    else {
+                        return Ok(verify::completion_stage::RuleOutcome::None);
+                    };
+                    clock.record(
+                        clock::CounterFamily::Scan,
+                        verify::trail_setup_ops(km, opts.local_boxes),
+                    );
+                    fresh_trail = fresh;
+                    fresh_prop = propagation::Propagation::new(Arc::clone(&km_arc));
+                    clock.record(clock::CounterFamily::Scan, fresh_prop.setup_ops());
+                }
             }
         }
-    }
+        (fresh_prop, fresh_trail)
+    };
+    let level_id = km
+        .levels()
+        .get(opts.active_slot)
+        .map_or(problem::objective::LevelId::new(0), |l| l.id);
     let max_prop_sub = clock::DetClock::work_units_to_sub_ticks(262_144);
     let nnz_prop_sub = clock::DetClock::work_units_to_sub_ticks((nnz / 4).clamp(512, 262_144));
     let prop_round_cap = (frame_total_budget / 4)
@@ -531,6 +576,7 @@ mod tests {
     ) -> Result<Option<crate::PrimalCandidate>, crate::HeurError> {
         let opts = super::PumpSuiteOpts {
             shared_model: None,
+            root_prop: None,
             local_boxes: None,
             defer_completion: false,
             active_slot: 0,
@@ -1058,6 +1104,7 @@ mod tests {
             },
             super::PumpSuiteOpts {
                 shared_model: None,
+                root_prop: None,
                 local_boxes: None,
                 defer_completion: false,
                 active_slot: 0,

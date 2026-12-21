@@ -1,6 +1,9 @@
 //! Stage 1 of Node 0: `BeforeLpGate` implied-fixing propagation and pre-LP primal pipeline.
 
+use std::sync::Arc;
+
 use milp_core::{clock, domain, problem};
+use milp_heur as heur;
 
 use super::budgets;
 use super::parallel;
@@ -10,6 +13,7 @@ pub(super) struct BeforeLpReady {
     pub(super) before_lp_fixings: Vec<(problem::column::Id, domain::Side, i64)>,
     pub(super) root_heur_spent: u64,
     pub(super) pre_lp_seed: Option<Vec<i64>>,
+    pub(super) root_prop: Option<Arc<heur::RootPropagationSnapshot>>,
 }
 
 pub(super) enum BeforeLpStageOutcome {
@@ -27,6 +31,7 @@ pub(super) fn run_stage_before_lp(
     let mut blf: Vec<(problem::column::Id, domain::Side, i64)> = Vec::new();
     let mut blf_heur_spent = 0_u64;
     let mut blf_seed: Option<Vec<i64>> = None;
+    let mut blf_root_prop: Option<Arc<heur::RootPropagationSnapshot>> = None;
 
     // Stage 1: BeforeLpGate (implied-fixing propagation + staged
     // no-incumbent primal pipeline, skipped when an incumbent exists).
@@ -62,6 +67,7 @@ pub(super) fn run_stage_before_lp(
         rmut.heur_delta.merge(&gate_out.heur_delta);
         blf = gate_out.implied_fixings;
         blf_seed = gate_out.pre_lp_seed;
+        blf_root_prop = gate_out.root_prop;
         if gate_out.proved_infeasible {
             return Ok(BeforeLpStageOutcome::EarlyReturn(Box::new(
                 super::RootStageOutcome::Infeasible,
@@ -118,5 +124,6 @@ pub(super) fn run_stage_before_lp(
         before_lp_fixings: blf,
         root_heur_spent: blf_heur_spent,
         pre_lp_seed: blf_seed,
+        root_prop: blf_root_prop,
     }))
 }

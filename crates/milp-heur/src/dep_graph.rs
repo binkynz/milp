@@ -21,6 +21,7 @@ use crate::verify;
 
 pub(crate) struct DepGraphSuiteOpts<'a> {
     pub(crate) shared_model: Option<&'a Arc<model::Model>>,
+    pub(crate) root_prop: Option<&'a Arc<heur::RootPropagationSnapshot>>,
     pub(crate) local_boxes: Option<&'a [trail::ColBox]>,
     pub(crate) defer_completion: bool,
     pub(crate) active_slot: usize,
@@ -379,28 +380,21 @@ pub(crate) fn run_dep_graph_in_suite(
         return Ok(verify::completion_stage::RuleOutcome::None);
     }
 
-    if !verify::completion_stage::setup_fits_frame(
-        clock,
-        verify::completion_stage::propagation_setup_ops(km, opts.shared_model, opts.local_boxes),
-    ) {
-        return Ok(verify::completion_stage::RuleOutcome::None);
-    }
-    let Some(mut cur_trail) =
-        verify::completion_stage::trail_from_model_and_boxes(km, opts.local_boxes)
-    else {
-        return Ok(verify::completion_stage::RuleOutcome::None);
-    };
-    clock.record(
-        clock::CounterFamily::Scan,
-        verify::trail_setup_ops(km, opts.local_boxes),
-    );
-    let km_arc = verify::completion_stage::shared_or_cloned_model(km, opts.shared_model, clock);
-    let mut prop = propagation::Propagation::new(km_arc);
-    clock.record(clock::CounterFamily::Scan, prop.setup_ops());
     let level_id = km
         .levels()
         .get(opts.active_slot)
         .map_or(problem::objective::LevelId::new(0), |l| l.id);
+
+    let prop_setup_ops = verify::completion_stage::effective_prop_setup_ops(
+        km,
+        opts.shared_model,
+        opts.root_prop,
+        opts.local_boxes,
+        opts.active_slot,
+    );
+    if !verify::completion_stage::setup_fits_frame(clock, prop_setup_ops) {
+        return Ok(verify::completion_stage::RuleOutcome::None);
+    }
 
     let graph = {
         let mut setup_frame = clock.push_frame(clock::QuantizedCap::from_sub_ticks(u64::MAX / 4));
@@ -416,16 +410,49 @@ pub(crate) fn run_dep_graph_in_suite(
         return Ok(verify::completion_stage::RuleOutcome::None);
     }
 
-    // Propagate the root once; every restart then undoes back to this fixpoint through the
-    // trail and propagator undo logs, paying only for the entries it rolls back instead of a
-    // fresh trail copy and a full column re-sync.
-    match prop.propagate(&mut cur_trail, st, level_id, None, clock) {
-        propagation::PropagateOutcome::Conflict { .. }
-        | propagation::PropagateOutcome::BudgetExpired { .. } => {
+    // Propagate the root once (or clone the settled root snapshot); every restart then undoes
+    // back to this fixpoint through the trail and propagator undo logs.
+    let (mut prop, mut cur_trail) = if let Some(pair) =
+        verify::completion_stage::try_clone_root_propagation(
+            opts.root_prop,
+            km,
+            opts.local_boxes,
+            opts.active_slot,
+            clock,
+        ) {
+        pair
+    } else {
+        if !verify::completion_stage::setup_fits_frame(
+            clock,
+            verify::completion_stage::propagation_setup_ops(
+                km,
+                opts.shared_model,
+                opts.local_boxes,
+            ),
+        ) {
             return Ok(verify::completion_stage::RuleOutcome::None);
         }
-        propagation::PropagateOutcome::Consistent { .. } => {}
-    }
+        let Some(mut fresh_trail) =
+            verify::completion_stage::trail_from_model_and_boxes(km, opts.local_boxes)
+        else {
+            return Ok(verify::completion_stage::RuleOutcome::None);
+        };
+        clock.record(
+            clock::CounterFamily::Scan,
+            verify::trail_setup_ops(km, opts.local_boxes),
+        );
+        let km_arc = verify::completion_stage::shared_or_cloned_model(km, opts.shared_model, clock);
+        let mut fresh_prop = propagation::Propagation::new(km_arc);
+        clock.record(clock::CounterFamily::Scan, fresh_prop.setup_ops());
+        match fresh_prop.propagate(&mut fresh_trail, st, level_id, None, clock) {
+            propagation::PropagateOutcome::Conflict { .. }
+            | propagation::PropagateOutcome::BudgetExpired { .. } => {
+                return Ok(verify::completion_stage::RuleOutcome::None);
+            }
+            propagation::PropagateOutcome::Consistent { .. } => {}
+        }
+        (fresh_prop, fresh_trail)
+    };
     let root_mark = cur_trail.mark();
     let root_len = cur_trail.len();
     let root_prop_mark = prop.mark();
@@ -718,6 +745,7 @@ mod tests {
     ) -> Result<Option<crate::PrimalCandidate>, crate::HeurError> {
         let opts = super::DepGraphSuiteOpts {
             shared_model: None,
+            root_prop: None,
             local_boxes: None,
             defer_completion: false,
             active_slot: 0,

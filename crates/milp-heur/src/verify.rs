@@ -20,7 +20,9 @@ mod objective;
 pub use self::check::{
     pure_integer_rows_satisfied, verify_integer_values, verify_rational_candidate,
 };
-pub use self::completion_stage::{PendingSkeleton, objective_coeffs_ops, trail_setup_ops};
+pub use self::completion_stage::{
+    PendingSkeleton, RootPropagationSnapshot, objective_coeffs_ops, trail_setup_ops,
+};
 pub use self::objective::{
     box_bounds_i64, clamp_i64_to_box, col_bounds_i64, evaluate_all_objectives,
     evaluate_level_objective_exact, has_continuous_columns, in_endpoint_box_i64,

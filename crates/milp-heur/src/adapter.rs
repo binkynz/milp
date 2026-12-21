@@ -108,6 +108,7 @@ impl RuleAdapter {
         };
         let sub_ctx = neighborhood::SubMipContext {
             shared_model: artifacts.lp.shared_model,
+            root_prop: artifacts.lp.root_prop,
             structure: Some(st),
             warm_basis: warm_hint,
             local_boxes: artifacts.hints.local_boxes,
@@ -132,6 +133,7 @@ impl RuleAdapter {
                     &self.lp_policy,
                     rounding::RoundingSuiteOpts {
                         shared_model: artifacts.lp.shared_model,
+                        root_prop: artifacts.lp.root_prop,
                         stage: input.stage,
                         local_boxes: artifacts.hints.local_boxes,
                         frame_budget_sub_ticks: frame_budget,
@@ -156,6 +158,7 @@ impl RuleAdapter {
                     &self.lp_policy,
                     lock_fixing::LockFixingSuiteOpts {
                         shared_model: artifacts.lp.shared_model,
+                        root_prop: artifacts.lp.root_prop,
                         local_boxes: artifacts.hints.local_boxes,
                         frame_budget_sub_ticks: frame_budget,
                         defer_completion: artifacts.defer_completion,
@@ -189,6 +192,7 @@ impl RuleAdapter {
                     shift::ShiftSuiteOpts {
                         cfg: shift::ShiftConfig::default().with_frame_budget(frame_budget),
                         shared_model: artifacts.lp.shared_model,
+                        root_prop: artifacts.lp.root_prop,
                         local_boxes: artifacts.hints.local_boxes,
                         defer_completion: artifacts.defer_completion,
                         active_slot: artifacts.active_slot,
@@ -211,6 +215,7 @@ impl RuleAdapter {
                     &self.lp_policy,
                     dep_graph::DepGraphSuiteOpts {
                         shared_model: artifacts.lp.shared_model,
+                        root_prop: artifacts.lp.root_prop,
                         local_boxes: artifacts.hints.local_boxes,
                         defer_completion: artifacts.defer_completion,
                         active_slot: artifacts.active_slot,
@@ -233,6 +238,7 @@ impl RuleAdapter {
                     &self.lp_policy,
                     rapid_clique::RapidCliqueSuiteOpts {
                         shared_model: artifacts.lp.shared_model,
+                        root_prop: artifacts.lp.root_prop,
                         local_boxes: artifacts.hints.local_boxes,
                         defer_completion: artifacts.defer_completion,
                         active_slot: artifacts.active_slot,
@@ -255,6 +261,7 @@ impl RuleAdapter {
                 &self.lp_policy,
                 interval_sweep::IntervalSweepSuiteOpts {
                     shared_model: artifacts.lp.shared_model,
+                    root_prop: artifacts.lp.root_prop,
                     active_slot: artifacts.active_slot,
                 },
                 cancel,
@@ -403,6 +410,7 @@ impl RuleAdapter {
                 },
                 pump::PumpSuiteOpts {
                     shared_model: artifacts.lp.shared_model,
+                    root_prop: artifacts.lp.root_prop,
                     local_boxes: artifacts.hints.local_boxes,
                     defer_completion: artifacts.defer_completion,
                     active_slot: artifacts.active_slot,
@@ -436,6 +444,7 @@ impl RuleAdapter {
                     },
                     dive::DiveSuiteOpts {
                         shared_model: artifacts.lp.shared_model,
+                        root_prop: artifacts.lp.root_prop,
                         hints: dive::DiveHints::new()
                             .with_root_point(artifacts.lp.root_point)
                             .with_pseudocosts(artifacts.lp.pseudocosts),

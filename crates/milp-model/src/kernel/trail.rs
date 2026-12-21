@@ -154,6 +154,22 @@ impl PartialEq for Trail {
 impl Eq for Trail {}
 
 impl Trail {
+    /// Returns the number of elements touched when cloning this trail snapshot.
+    #[must_use]
+    pub fn clone_ops(&self) -> u64 {
+        let touched = self
+            .boxes
+            .len()
+            .saturating_add(self.entries.len())
+            .saturating_add(self.serials.len())
+            .saturating_add(self.links.len())
+            .saturating_add(self.meta_history.len())
+            .saturating_add(self.meta.len())
+            .saturating_add(self.decision_marks.len());
+
+        u64::try_from(touched).unwrap_or(u64::MAX).max(1)
+    }
+
     /// Builds a root-level trail initialized from [`model::Model`].
     #[must_use]
     pub fn from_model(km: &model::Model) -> Self {

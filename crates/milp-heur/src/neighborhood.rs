@@ -43,6 +43,7 @@ pub(super) fn restricting_locks(
 
 pub(crate) struct SubMipContext<'a> {
     pub(crate) shared_model: Option<&'a Arc<model::Model>>,
+    pub(crate) root_prop: Option<&'a Arc<heur::RootPropagationSnapshot>>,
     pub(crate) structure: Option<&'a structure::Structure>,
     pub(crate) warm_basis: Option<submip::WarmBasisHint<'a>>,
     pub(crate) local_boxes: Option<&'a [trail::ColBox]>,
@@ -199,6 +200,7 @@ mod tests {
     ) -> Result<Option<crate::PrimalCandidate>, crate::HeurError> {
         let ctx = super::SubMipContext {
             shared_model: None,
+            root_prop: None,
             structure: None,
             warm_basis: None,
             local_boxes: None,

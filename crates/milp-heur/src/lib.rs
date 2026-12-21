@@ -53,6 +53,7 @@ use milp_model::lp_bridge;
 use milp_model::policy;
 
 pub use self::rounding::ROUNDING_MODES;
+pub use self::verify::RootPropagationSnapshot;
 
 /// Errors returned by primal heuristics and exact verification gates.
 #[non_exhaustive]

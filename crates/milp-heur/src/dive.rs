@@ -134,6 +134,7 @@ pub struct DiveRequest<'a> {
 
 pub(crate) struct DiveSuiteOpts<'a> {
     pub(crate) shared_model: Option<&'a Arc<model::Model>>,
+    pub(crate) root_prop: Option<&'a Arc<heur::RootPropagationSnapshot>>,
     pub(crate) hints: DiveHints<'a>,
     pub(crate) local_boxes: Option<&'a [trail::ColBox]>,
     pub(crate) defer_completion: bool,
@@ -165,6 +166,7 @@ pub fn run_dive_with_hints(
 ) -> Result<Option<heur::PrimalCandidate>, heur::HeurError> {
     let opts = DiveSuiteOpts {
         shared_model: None,
+        root_prop: None,
         hints,
         local_boxes: None,
         defer_completion: false,
@@ -189,6 +191,7 @@ pub fn run_dive_shared(
 ) -> Result<Option<heur::PrimalCandidate>, heur::HeurError> {
     let opts = DiveSuiteOpts {
         shared_model: Some(km),
+        root_prop: None,
         hints,
         local_boxes: None,
         defer_completion: false,
@@ -1073,6 +1076,7 @@ mod tests {
             },
             super::DiveSuiteOpts {
                 shared_model: None,
+                root_prop: None,
                 hints: super::DiveHints::default(),
                 local_boxes: None,
                 defer_completion: true,
@@ -1164,6 +1168,7 @@ mod tests {
             },
             super::DiveSuiteOpts {
                 shared_model: None,
+                root_prop: None,
                 hints: super::DiveHints::default(),
                 local_boxes: None,
                 defer_completion: false,

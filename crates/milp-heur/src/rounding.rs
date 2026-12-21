@@ -19,6 +19,7 @@ pub const ROUNDING_MODES: usize = 3;
 
 pub(crate) struct RoundingSuiteOpts<'a> {
     pub(crate) shared_model: Option<&'a Arc<model::Model>>,
+    pub(crate) root_prop: Option<&'a Arc<heur::RootPropagationSnapshot>>,
     pub(crate) stage: heur::ExecutionStage,
     pub(crate) local_boxes: Option<&'a [trail::ColBox]>,
     pub(crate) frame_budget_sub_ticks: Option<u64>,
@@ -103,24 +104,6 @@ pub(crate) fn run_rounding_in_suite(
         }
     }
 
-    if !verify::completion_stage::setup_fits_frame(
-        clock,
-        verify::completion_stage::propagation_setup_ops(km, opts.shared_model, opts.local_boxes),
-    ) {
-        return Ok(finish_rounding_outcome(best, skeletons));
-    }
-    let km_arc = verify::completion_stage::shared_or_cloned_model(km, opts.shared_model, clock);
-    let mut prop = propagation::Propagation::new(Arc::clone(&km_arc));
-    clock.record(clock::CounterFamily::Scan, prop.setup_ops());
-    let Some(mut root_trail) =
-        verify::completion_stage::trail_from_model_and_boxes(km, opts.local_boxes)
-    else {
-        return Ok(finish_rounding_outcome(best, skeletons));
-    };
-    clock.record(
-        clock::CounterFamily::Scan,
-        verify::trail_setup_ops(km, opts.local_boxes),
-    );
     let level_id = km
         .levels()
         .get(opts.active_slot)
@@ -138,40 +121,76 @@ pub(crate) fn run_rounding_in_suite(
     let search_budget = mixed_split
         .map(|(search_cap, _)| search_cap)
         .or(opts.frame_budget_sub_ticks);
-
     let nnz_u64 = u64::try_from(km.total_nnz().max(1)).unwrap_or(1);
-    let policy_init_cap = (lp_policy.node_work_cap.sub_ticks() / 8).max(1);
-    let frame_init_cap = search_budget.map_or(policy_init_cap, |b| (b / 4).max(1));
-    let init_prop_cap = clock::DetClock::work_units_to_sub_ticks(nnz_u64.saturating_mul(4))
-        .max(clock::DetClock::work_units_to_sub_ticks(128))
-        .min(policy_init_cap)
-        .min(frame_init_cap)
-        .max(1);
-    let initial_prop_ok = {
-        let mut pframe = clock.push_frame_sub_ticks(init_prop_cap.max(1));
-        let out = prop.propagate(&mut root_trail, st, level_id, None, pframe.clock_mut());
-        let _ = pframe.finish();
-        match out {
-            propagation::PropagateOutcome::Consistent { .. } => true,
-            propagation::PropagateOutcome::BudgetExpired { .. } => {
-                let Some(fresh) =
-                    verify::completion_stage::trail_from_model_and_boxes(km, opts.local_boxes)
-                else {
-                    return Ok(finish_rounding_outcome(best, skeletons));
-                };
-                clock.record(
-                    clock::CounterFamily::Scan,
-                    verify::trail_setup_ops(km, opts.local_boxes),
-                );
-                root_trail = fresh;
-                prop.sync_root_boxes_idle(&root_trail);
-                prop.record_pending_work(clock);
-                false
-            }
-            propagation::PropagateOutcome::Conflict { .. } => {
-                return Ok(finish_rounding_outcome(best, skeletons));
-            }
+
+    let (mut prop, root_trail, initial_prop_ok) = if let Some((cloned_prop, cloned_trail)) =
+        verify::completion_stage::try_clone_root_propagation(
+            opts.root_prop,
+            km,
+            opts.local_boxes,
+            opts.active_slot,
+            clock,
+        ) {
+        (cloned_prop, cloned_trail, true)
+    } else {
+        if !verify::completion_stage::setup_fits_frame(
+            clock,
+            verify::completion_stage::propagation_setup_ops(
+                km,
+                opts.shared_model,
+                opts.local_boxes,
+            ),
+        ) {
+            return Ok(finish_rounding_outcome(best, skeletons));
         }
+        let km_arc = verify::completion_stage::shared_or_cloned_model(km, opts.shared_model, clock);
+        let mut fresh_prop = propagation::Propagation::new(Arc::clone(&km_arc));
+        clock.record(clock::CounterFamily::Scan, fresh_prop.setup_ops());
+        let Some(mut fresh_trail) =
+            verify::completion_stage::trail_from_model_and_boxes(km, opts.local_boxes)
+        else {
+            return Ok(finish_rounding_outcome(best, skeletons));
+        };
+        clock.record(
+            clock::CounterFamily::Scan,
+            verify::trail_setup_ops(km, opts.local_boxes),
+        );
+
+        let policy_init_cap = (lp_policy.node_work_cap.sub_ticks() / 8).max(1);
+        let frame_init_cap = search_budget.map_or(policy_init_cap, |b| (b / 4).max(1));
+        let init_prop_cap = clock::DetClock::work_units_to_sub_ticks(nnz_u64.saturating_mul(4))
+            .max(clock::DetClock::work_units_to_sub_ticks(128))
+            .min(policy_init_cap)
+            .min(frame_init_cap)
+            .max(1);
+        let ok = {
+            let mut pframe = clock.push_frame_sub_ticks(init_prop_cap.max(1));
+            let out =
+                fresh_prop.propagate(&mut fresh_trail, st, level_id, None, pframe.clock_mut());
+            let _ = pframe.finish();
+            match out {
+                propagation::PropagateOutcome::Consistent { .. } => true,
+                propagation::PropagateOutcome::BudgetExpired { .. } => {
+                    let Some(fresh) =
+                        verify::completion_stage::trail_from_model_and_boxes(km, opts.local_boxes)
+                    else {
+                        return Ok(finish_rounding_outcome(best, skeletons));
+                    };
+                    clock.record(
+                        clock::CounterFamily::Scan,
+                        verify::trail_setup_ops(km, opts.local_boxes),
+                    );
+                    fresh_trail = fresh;
+                    fresh_prop.sync_root_boxes_idle(&fresh_trail);
+                    fresh_prop.record_pending_work(clock);
+                    false
+                }
+                propagation::PropagateOutcome::Conflict { .. } => {
+                    return Ok(finish_rounding_outcome(best, skeletons));
+                }
+            }
+        };
+        (fresh_prop, fresh_trail, ok)
     };
 
     // Order integer columns least-fractional first with stronger lock-imbalance tie-break.
@@ -629,6 +648,7 @@ mod tests {
     ) -> Result<Option<heur::PrimalCandidate>, heur::HeurError> {
         let opts = super::RoundingSuiteOpts {
             shared_model: None,
+            root_prop: None,
             stage,
             local_boxes: None,
             frame_budget_sub_ticks: None,
@@ -939,6 +959,7 @@ mod tests {
             &policy::LpBridgePolicy::default(),
             super::RoundingSuiteOpts {
                 shared_model: None,
+                root_prop: None,
                 stage: heur::ExecutionStage::Root,
                 local_boxes: None,
                 frame_budget_sub_ticks: Some(budget),
@@ -1219,6 +1240,7 @@ mod tests {
             &policy::LpBridgePolicy::default(),
             super::RoundingSuiteOpts {
                 shared_model: Some(&km_arc),
+                root_prop: None,
                 stage: heur::ExecutionStage::Root,
                 local_boxes: None,
                 frame_budget_sub_ticks: Some(budget),

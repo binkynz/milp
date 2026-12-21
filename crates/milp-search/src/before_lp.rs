@@ -169,6 +169,7 @@ pub(crate) struct BeforeLpOutcome {
     pub(crate) implied_fixings: Vec<(problem::column::Id, domain::Side, i64)>,
     pub(crate) proved_infeasible: bool,
     pub(crate) pre_lp_seed: Option<Vec<i64>>,
+    pub(crate) root_prop: Option<Arc<heur::RootPropagationSnapshot>>,
 }
 
 impl BeforeLpOutcome {
@@ -184,6 +185,7 @@ impl BeforeLpOutcome {
             implied_fixings,
             proved_infeasible: false,
             pre_lp_seed: None,
+            root_prop: None,
         }
     }
 }
@@ -393,8 +395,19 @@ impl BeforeLpGate {
             });
         }
 
+        let root_prop =
+            matches!(prop_res, propagation::PropagateOutcome::Consistent { .. }).then(|| {
+                Arc::new(heur::RootPropagationSnapshot::new(
+                    root_trail,
+                    prop,
+                    req.ctx.objective.active_slot,
+                ))
+            });
         if mip_policy.heur.enabled.is_off() {
-            return Ok(BeforeLpOutcome::empty(heur_delta, delta, implied_fixings));
+            return Ok(BeforeLpOutcome {
+                root_prop,
+                ..BeforeLpOutcome::empty(heur_delta, delta, implied_fixings)
+            });
         }
 
         let mut seed: Option<Arc<[i64]>> = None;
@@ -435,6 +448,7 @@ impl BeforeLpGate {
                 stage_plan,
                 later_reserved_sub_ticks,
                 seed: seed.clone(),
+                root_prop: root_prop.as_ref(),
                 outer_cap_sub_ticks: effective_outer_cap,
                 exact_held: req.exact_held,
                 cancel,
@@ -457,6 +471,7 @@ impl BeforeLpGate {
             if let Some(best) = stage_out.incumbent {
                 return Ok(BeforeLpOutcome {
                     best_candidate: Some(best),
+                    root_prop,
                     ..BeforeLpOutcome::empty(heur_delta, delta, implied_fixings)
                 });
             }
@@ -464,6 +479,7 @@ impl BeforeLpGate {
 
         Ok(BeforeLpOutcome {
             pre_lp_seed: seed.map(|s| s.to_vec()),
+            root_prop,
             ..BeforeLpOutcome::empty(heur_delta, delta, implied_fixings)
         })
     }
@@ -1334,6 +1350,7 @@ mod tests {
                     active_slot: 0,
                     mip_policy: &mip_policy,
                     ablation: &milp_model::ablation::AblationOverrides::default(),
+                    root_prop: None,
                     seed: None,
                     cancel: None,
                 })

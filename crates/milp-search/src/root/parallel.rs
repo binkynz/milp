@@ -103,6 +103,7 @@ pub(super) fn run_parallel_stage4_workers(
     );
 
     let ctx_arc = Arc::clone(par.ctx);
+    let root_prop = suite_driver.root_propagation();
     let lowered_arc = Arc::clone(par.relax.lowered);
     let warm_basis = par.relax.warm_basis.cloned();
     let final_primals = par.relax.final_primals.cloned();
@@ -144,6 +145,7 @@ pub(super) fn run_parallel_stage4_workers(
                 suite::HeurSuite::new_boxed(mip_policy.heur, mip_policy.lp_bridge);
             worker_suite.scheduler = base_scheduler.clone();
             worker_suite.set_shared_model(Some(Arc::clone(&ctx_arc.problems.kernel_model)));
+            worker_suite.set_root_propagation(root_prop.clone());
             worker_suite.set_lowered_model(Some(Arc::clone(&lowered_arc)));
             worker_suite.set_warm_basis(warm_basis.clone());
             worker_suite.set_root_point(final_primals.clone());

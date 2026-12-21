@@ -85,65 +85,78 @@ pub(crate) fn run_rins_with_context(
         }
     };
 
-    if !verify::completion_stage::setup_fits_frame(
-        clock,
-        verify::completion_stage::propagation_setup_ops(km, ctx.shared_model, ctx.local_boxes),
-    ) {
-        return Ok(submip::SubMipOutcome::default());
-    }
-    let km_arc = verify::completion_stage::shared_or_cloned_model(km, ctx.shared_model, clock);
-    let mut prop = propagation::Propagation::new(Arc::clone(&km_arc));
-    clock.record(clock::CounterFamily::Scan, prop.setup_ops());
-    let Some(mut trial_trail) =
-        verify::completion_stage::trail_from_model_and_boxes(km, ctx.local_boxes)
-    else {
-        return Ok(submip::SubMipOutcome::default());
-    };
-    clock.record(
-        clock::CounterFamily::Scan,
-        verify::trail_setup_ops(km, ctx.local_boxes),
-    );
     let level_id = km
         .levels()
         .get(ctx.active_slot)
         .map_or(problem::objective::LevelId::new(0), |l| l.id);
     let prop_budget = prop::prop_budget_sub_ticks(km, heur_policy);
     let mut prop_spent = 0_u64;
-    let mut prop_active = {
-        let mut pframe = clock.push_frame_sub_ticks(prop_budget);
-        let out = prop.propagate(&mut trial_trail, st, level_id, None, pframe.clock_mut());
-        prop_spent = prop_spent.saturating_add(pframe.finish());
-        match out {
-            propagation::PropagateOutcome::Consistent { .. } => true,
-            propagation::PropagateOutcome::Conflict { .. } => {
-                return Ok(submip::SubMipOutcome::default());
-            }
-            propagation::PropagateOutcome::BudgetExpired { .. } => {
-                if !verify::completion_stage::setup_fits_frame(
-                    clock,
-                    verify::completion_stage::propagation_setup_ops(
-                        km,
-                        Some(&km_arc),
-                        ctx.local_boxes,
-                    ),
-                ) {
+    let (mut prop, mut trial_trail, mut prop_active) = if let Some((cloned_prop, cloned_trail)) =
+        verify::completion_stage::try_clone_root_propagation(
+            ctx.root_prop,
+            km,
+            ctx.local_boxes,
+            ctx.active_slot,
+            clock,
+        ) {
+        (cloned_prop, cloned_trail, true)
+    } else {
+        if !verify::completion_stage::setup_fits_frame(
+            clock,
+            verify::completion_stage::propagation_setup_ops(km, ctx.shared_model, ctx.local_boxes),
+        ) {
+            return Ok(submip::SubMipOutcome::default());
+        }
+        let km_arc = verify::completion_stage::shared_or_cloned_model(km, ctx.shared_model, clock);
+        let mut fresh_prop = propagation::Propagation::new(Arc::clone(&km_arc));
+        clock.record(clock::CounterFamily::Scan, fresh_prop.setup_ops());
+        let Some(mut fresh_trail) =
+            verify::completion_stage::trail_from_model_and_boxes(km, ctx.local_boxes)
+        else {
+            return Ok(submip::SubMipOutcome::default());
+        };
+        clock.record(
+            clock::CounterFamily::Scan,
+            verify::trail_setup_ops(km, ctx.local_boxes),
+        );
+        let active = {
+            let mut pframe = clock.push_frame_sub_ticks(prop_budget);
+            let out =
+                fresh_prop.propagate(&mut fresh_trail, st, level_id, None, pframe.clock_mut());
+            prop_spent = prop_spent.saturating_add(pframe.finish());
+            match out {
+                propagation::PropagateOutcome::Consistent { .. } => true,
+                propagation::PropagateOutcome::Conflict { .. } => {
                     return Ok(submip::SubMipOutcome::default());
                 }
-                let Some(fresh) =
-                    verify::completion_stage::trail_from_model_and_boxes(km, ctx.local_boxes)
-                else {
-                    return Ok(submip::SubMipOutcome::default());
-                };
-                clock.record(
-                    clock::CounterFamily::Scan,
-                    verify::trail_setup_ops(km, ctx.local_boxes),
-                );
-                trial_trail = fresh;
-                prop = propagation::Propagation::new(Arc::clone(&km_arc));
-                clock.record(clock::CounterFamily::Scan, prop.setup_ops());
-                false
+                propagation::PropagateOutcome::BudgetExpired { .. } => {
+                    if !verify::completion_stage::setup_fits_frame(
+                        clock,
+                        verify::completion_stage::propagation_setup_ops(
+                            km,
+                            Some(&km_arc),
+                            ctx.local_boxes,
+                        ),
+                    ) {
+                        return Ok(submip::SubMipOutcome::default());
+                    }
+                    let Some(fresh) =
+                        verify::completion_stage::trail_from_model_and_boxes(km, ctx.local_boxes)
+                    else {
+                        return Ok(submip::SubMipOutcome::default());
+                    };
+                    clock.record(
+                        clock::CounterFamily::Scan,
+                        verify::trail_setup_ops(km, ctx.local_boxes),
+                    );
+                    fresh_trail = fresh;
+                    fresh_prop = propagation::Propagation::new(Arc::clone(&km_arc));
+                    clock.record(clock::CounterFamily::Scan, fresh_prop.setup_ops());
+                    false
+                }
             }
-        }
+        };
+        (fresh_prop, fresh_trail, active)
     };
 
     let mut fixed = Vec::new();

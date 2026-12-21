@@ -283,6 +283,39 @@ impl Propagation {
         self.work.setup_ops
     }
 
+    /// Borrows the underlying shared model this propagator tracks.
+    #[must_use]
+    pub const fn model(&self) -> &Arc<model::Model> {
+        &self.model
+    }
+
+    /// Returns the number of elements touched when cloning this propagator snapshot.
+    #[must_use]
+    pub fn clone_ops(&self) -> u64 {
+        let mut touched = self
+            .sync
+            .boxes_cache
+            .len()
+            .saturating_add(self.sync.undo_log.len())
+            .saturating_add(self.activities.linear_act.len())
+            .saturating_add(self.activities.linear_max_spreads.len())
+            .saturating_add(self.activities.ind_act.len())
+            .saturating_add(self.activities.card_act.len())
+            .saturating_add(self.activities.clique_watches.len())
+            .saturating_add(self.queues.linear_queue.clone_ops())
+            .saturating_add(self.queues.ind_queue.clone_ops())
+            .saturating_add(self.queues.card_queue.clone_ops())
+            .saturating_add(self.queues.col_struct_queue.clone_ops());
+        if let Some(ref obj) = self.activities.objective_cache {
+            touched = touched
+                .saturating_add(obj.terms.len())
+                .saturating_add(obj.col_to_term.len())
+                .saturating_add(obj.active_spreads.len());
+        }
+
+        bounds::usize_ops(touched).max(1)
+    }
+
     /// Records work done by clock-free maintenance calls ([`Self::sync_from_trail`],
     /// [`Self::rollback_to`], and [`Self::sync_root_boxes_idle`]) on `clock` and resets the pending counters.
     ///
@@ -2352,5 +2385,75 @@ mod tests {
                 ..
             } if id == r0
         ));
+    }
+
+    #[test]
+    fn cloned_settled_propagation_and_trail_are_send_sync_and_match_fresh_decisions() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<propagation::Propagation>();
+        assert_send_sync::<trail::Trail>();
+
+        let mut b = builder::Builder::new();
+        let x = b.add_binary().unwrap();
+        let y = b.add_binary().unwrap();
+        let z = b.add_integer(0, 5).unwrap();
+        let origin = constraint::Origin::Model(constraint::Tag::new(0));
+        b.add_linear_domain(vec![(x, 1), (y, 1)], domain::Range::AtLeast(1), origin)
+            .unwrap();
+        b.add_linear_domain(
+            vec![(x, 2), (y, 2), (z, 1)],
+            domain::Range::AtMost(5),
+            origin,
+        )
+        .unwrap();
+        b.add_linear_domain(vec![(z, 1)], domain::Range::AtLeast(2), origin)
+            .unwrap();
+        let km = Arc::new(model::Model::from_problem(&b.build().unwrap()).unwrap());
+        let st = structure::Structure::new();
+        let lvl = objective::LevelId::new(0);
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+
+        let mut fresh_prop = propagation::Propagation::new(Arc::clone(&km));
+        let mut fresh_trail = trail::Trail::from_model(&km);
+        let root_out = fresh_prop.propagate(&mut fresh_trail, &st, lvl, None, &mut clk);
+        assert!(matches!(
+            root_out,
+            propagation::PropagateOutcome::Consistent { .. }
+        ));
+
+        let mut cloned_prop = fresh_prop.clone();
+        let mut cloned_trail = fresh_trail.clone();
+        assert!(fresh_prop.clone_ops() >= 1);
+        assert!(fresh_trail.clone_ops() >= 1);
+        assert_eq!(cloned_trail, fresh_trail);
+
+        // Apply matching decisions, check identical outcomes, then roll back identically.
+        let fm = fresh_trail.mark();
+        let fp = fresh_prop.mark();
+        let cm = cloned_trail.mark();
+        let cp = cloned_prop.mark();
+
+        let _ = fresh_trail.push_decision(trail::Literal::upper(x, 0));
+        let _ = cloned_trail.push_decision(trail::Literal::upper(x, 0));
+        let fo = fresh_prop.propagate(&mut fresh_trail, &st, lvl, None, &mut clk);
+        let co = cloned_prop.propagate(&mut cloned_trail, &st, lvl, None, &mut clk);
+        assert_eq!(fo, co);
+        assert_eq!(fresh_trail, cloned_trail);
+
+        fresh_trail.rollback_to(fm);
+        fresh_prop.rollback_to(fp);
+        cloned_trail.rollback_to(cm);
+        cloned_prop.rollback_to(cp);
+        assert_eq!(fresh_trail, cloned_trail);
+
+        // Diverging conflict decision produces identical Conflict witness on both.
+        let _ = fresh_trail.push_decision(trail::Literal::lower(x, 1));
+        let _ = fresh_trail.push_decision(trail::Literal::lower(y, 1));
+        let _ = cloned_trail.push_decision(trail::Literal::lower(x, 1));
+        let _ = cloned_trail.push_decision(trail::Literal::lower(y, 1));
+        let fc = fresh_prop.propagate(&mut fresh_trail, &st, lvl, None, &mut clk);
+        let cc = cloned_prop.propagate(&mut cloned_trail, &st, lvl, None, &mut clk);
+        assert!(matches!(fc, propagation::PropagateOutcome::Conflict { .. }));
+        assert_eq!(fc, cc);
     }
 }

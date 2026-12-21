@@ -26,6 +26,7 @@ pub(super) struct JobRequest<'a> {
     pub(super) active_slot: usize,
     pub(super) mip_policy: &'a policy::MipPolicy,
     pub(super) ablation: &'a ablation::AblationOverrides,
+    pub(super) root_prop: Option<&'a Arc<heur::RootPropagationSnapshot>>,
     pub(super) seed: Option<&'a [i64]>,
     pub(super) cancel: Option<&'a clock::CancelToken>,
 }

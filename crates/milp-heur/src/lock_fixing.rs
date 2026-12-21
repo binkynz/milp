@@ -31,6 +31,7 @@ mod tests;
 
 pub(crate) struct LockFixingSuiteOpts<'a> {
     pub(crate) shared_model: Option<&'a Arc<model::Model>>,
+    pub(crate) root_prop: Option<&'a Arc<heur::RootPropagationSnapshot>>,
     pub(crate) local_boxes: Option<&'a [trail::ColBox]>,
     pub(crate) frame_budget_sub_ticks: Option<u64>,
     pub(crate) defer_completion: bool,
@@ -211,65 +212,83 @@ fn run_lock_fixing_observed(
     if clock.is_frame_expired() {
         return Ok(LockFixingSuiteResult::default());
     }
-    if !verify::completion_stage::setup_fits_frame(
-        clock,
-        verify::completion_stage::propagation_setup_ops(km, opts.shared_model, opts.local_boxes),
-    ) {
-        return Ok(LockFixingSuiteResult::default());
-    }
-    let km_arc = verify::completion_stage::shared_or_cloned_model(km, opts.shared_model, clock);
-    let mut base_prop = propagation::Propagation::new(Arc::clone(&km_arc));
-    clock.record(clock::CounterFamily::Scan, base_prop.setup_ops());
-    let Some(mut base_trail) =
-        verify::completion_stage::trail_from_model_and_boxes(km, opts.local_boxes)
-    else {
-        return Ok(LockFixingSuiteResult::default());
-    };
-    clock.record(
-        clock::CounterFamily::Scan,
-        verify::trail_setup_ops(km, opts.local_boxes),
-    );
     let level_id = km
         .levels()
         .get(opts.active_slot)
         .map_or(problem::objective::LevelId::new(0), |l| l.id);
 
-    let init_prop_cap = verify::completion_stage::initial_propagation_cap_sub_ticks(clock, km);
-    let initial_prop_ok = {
-        let mut pframe = clock.push_frame_sub_ticks(init_prop_cap.max(1));
-        let out = base_prop.propagate(&mut base_trail, st, level_id, None, pframe.clock_mut());
-        let _ = pframe.finish();
-        match out {
-            propagation::PropagateOutcome::Consistent { .. } => true,
-            propagation::PropagateOutcome::BudgetExpired { .. } => {
-                if !verify::completion_stage::setup_fits_frame(
-                    clock,
-                    verify::completion_stage::propagation_setup_ops(
-                        km,
-                        Some(&km_arc),
-                        opts.local_boxes,
-                    ),
-                ) {
+    let (base_prop, base_trail, initial_prop_ok) = if let Some((cloned_prop, cloned_trail)) =
+        verify::completion_stage::try_clone_root_propagation(
+            opts.root_prop,
+            km,
+            opts.local_boxes,
+            opts.active_slot,
+            clock,
+        ) {
+        (cloned_prop, cloned_trail, true)
+    } else {
+        if !verify::completion_stage::setup_fits_frame(
+            clock,
+            verify::completion_stage::propagation_setup_ops(
+                km,
+                opts.shared_model,
+                opts.local_boxes,
+            ),
+        ) {
+            return Ok(LockFixingSuiteResult::default());
+        }
+        let km_arc = verify::completion_stage::shared_or_cloned_model(km, opts.shared_model, clock);
+        let mut fresh_prop = propagation::Propagation::new(Arc::clone(&km_arc));
+        clock.record(clock::CounterFamily::Scan, fresh_prop.setup_ops());
+        let Some(mut fresh_trail) =
+            verify::completion_stage::trail_from_model_and_boxes(km, opts.local_boxes)
+        else {
+            return Ok(LockFixingSuiteResult::default());
+        };
+        clock.record(
+            clock::CounterFamily::Scan,
+            verify::trail_setup_ops(km, opts.local_boxes),
+        );
+
+        let init_prop_cap = verify::completion_stage::initial_propagation_cap_sub_ticks(clock, km);
+        let ok = {
+            let mut pframe = clock.push_frame_sub_ticks(init_prop_cap.max(1));
+            let out =
+                fresh_prop.propagate(&mut fresh_trail, st, level_id, None, pframe.clock_mut());
+            let _ = pframe.finish();
+            match out {
+                propagation::PropagateOutcome::Consistent { .. } => true,
+                propagation::PropagateOutcome::BudgetExpired { .. } => {
+                    if !verify::completion_stage::setup_fits_frame(
+                        clock,
+                        verify::completion_stage::propagation_setup_ops(
+                            km,
+                            Some(&km_arc),
+                            opts.local_boxes,
+                        ),
+                    ) {
+                        return Ok(LockFixingSuiteResult::default());
+                    }
+                    let Some(fresh) =
+                        verify::completion_stage::trail_from_model_and_boxes(km, opts.local_boxes)
+                    else {
+                        return Ok(LockFixingSuiteResult::default());
+                    };
+                    clock.record(
+                        clock::CounterFamily::Scan,
+                        verify::trail_setup_ops(km, opts.local_boxes),
+                    );
+                    fresh_trail = fresh;
+                    fresh_prop = propagation::Propagation::new(Arc::clone(&km_arc));
+                    clock.record(clock::CounterFamily::Scan, fresh_prop.setup_ops());
+                    false
+                }
+                propagation::PropagateOutcome::Conflict { .. } => {
                     return Ok(LockFixingSuiteResult::default());
                 }
-                let Some(fresh) =
-                    verify::completion_stage::trail_from_model_and_boxes(km, opts.local_boxes)
-                else {
-                    return Ok(LockFixingSuiteResult::default());
-                };
-                clock.record(
-                    clock::CounterFamily::Scan,
-                    verify::trail_setup_ops(km, opts.local_boxes),
-                );
-                base_trail = fresh;
-                base_prop = propagation::Propagation::new(Arc::clone(&km_arc));
-                clock.record(clock::CounterFamily::Scan, base_prop.setup_ops());
-                false
             }
-            propagation::PropagateOutcome::Conflict { .. } => {
-                return Ok(LockFixingSuiteResult::default());
-            }
-        }
+        };
+        (fresh_prop, fresh_trail, ok)
     };
 
     struct PartialFixingSnapshot {

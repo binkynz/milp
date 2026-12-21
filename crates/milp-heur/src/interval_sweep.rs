@@ -223,6 +223,7 @@ pub fn sweep_in_place(
 
 pub(crate) struct IntervalSweepSuiteOpts<'a> {
     pub(crate) shared_model: Option<&'a Arc<model::Model>>,
+    pub(crate) root_prop: Option<&'a Arc<heur::RootPropagationSnapshot>>,
     pub(crate) active_slot: usize,
 }
 
@@ -265,30 +266,39 @@ pub(crate) fn run_interval_sweep_in_suite(
             .div_ceil(8)
             .max(1),
     );
-    if !verify::completion_stage::setup_fits_frame(
-        clock,
-        verify::completion_stage::propagation_setup_ops(km, opts.shared_model, None),
-    ) {
-        return Ok(None);
-    }
-    let km_arc = verify::completion_stage::shared_or_cloned_model(km, opts.shared_model, clock);
-    let mut prop = propagation::Propagation::new(km_arc);
-    clock.record(clock::CounterFamily::Scan, prop.setup_ops());
-    let mut base_trail = trail::Trail::from_model(km);
-    clock.record(
-        clock::CounterFamily::Scan,
-        verify::trail_setup_ops(km, None),
-    );
-    let level_id = km
-        .levels()
-        .get(opts.active_slot)
-        .map_or(problem::objective::LevelId::new(0), |l| l.id);
+    let owned_trail: trail::Trail;
+    let base_trail: &trail::Trail = if let Some(snap) =
+        opts.root_prop.filter(|s| s.matches(km, opts.active_slot))
+    {
+        snap.trail()
+    } else {
+        if !verify::completion_stage::setup_fits_frame(
+            clock,
+            verify::completion_stage::propagation_setup_ops(km, opts.shared_model, None),
+        ) {
+            return Ok(None);
+        }
+        let km_arc = verify::completion_stage::shared_or_cloned_model(km, opts.shared_model, clock);
+        let mut prop = propagation::Propagation::new(km_arc);
+        clock.record(clock::CounterFamily::Scan, prop.setup_ops());
+        let mut fresh_trail = trail::Trail::from_model(km);
+        clock.record(
+            clock::CounterFamily::Scan,
+            verify::trail_setup_ops(km, None),
+        );
+        let level_id = km
+            .levels()
+            .get(opts.active_slot)
+            .map_or(problem::objective::LevelId::new(0), |l| l.id);
 
-    match prop.propagate(&mut base_trail, st, level_id, None, clock) {
-        propagation::PropagateOutcome::Consistent { .. } => {}
-        propagation::PropagateOutcome::Conflict { .. }
-        | propagation::PropagateOutcome::BudgetExpired { .. } => return Ok(None),
-    }
+        match prop.propagate(&mut fresh_trail, st, level_id, None, clock) {
+            propagation::PropagateOutcome::Consistent { .. } => {}
+            propagation::PropagateOutcome::Conflict { .. }
+            | propagation::PropagateOutcome::BudgetExpired { .. } => return Ok(None),
+        }
+        owned_trail = fresh_trail;
+        &owned_trail
+    };
 
     let mut best: Option<heur::PrimalCandidate> = None;
 
@@ -395,6 +405,7 @@ mod tests {
             lp_policy,
             super::IntervalSweepSuiteOpts {
                 shared_model: None,
+                root_prop: None,
                 active_slot: 0,
             },
             cancel,

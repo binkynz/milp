@@ -9,22 +9,28 @@ use milp_model::policy;
 use crate as search;
 use crate::branch::state;
 
+pub(super) struct RootHeurSeed<'a> {
+    pub(super) lowered: &'a Arc<direct::LoweredModel>,
+    pub(super) root_basis: Option<&'a basis::BasisState>,
+    pub(super) root_point: Option<Vec<f64>>,
+    pub(super) best_incumbent: Option<&'a search::IncumbentRecord>,
+    pub(super) root_prop: Option<Arc<heur::RootPropagationSnapshot>>,
+}
+
 pub(super) fn init_root_heur_suite(
     ctx: &state::LevelContext,
     mip_policy: &policy::MipPolicy,
     heur_scheduler: &heur::scheduler::HeurScheduler,
-    lowered: &Arc<direct::LoweredModel>,
-    root_basis: Option<&basis::BasisState>,
-    root_point: Option<Vec<f64>>,
-    best_incumbent: Option<&search::IncumbentRecord>,
+    seed: RootHeurSeed<'_>,
 ) -> Box<suite::HeurSuite> {
     let mut sd = suite::HeurSuite::new_boxed(mip_policy.heur, mip_policy.lp_bridge);
     sd.set_ablation_overrides(heur_scheduler.ablation_overrides().clone());
     sd.set_shared_model(Some(Arc::clone(&ctx.problems.kernel_model)));
-    sd.set_lowered_model(Some(Arc::clone(lowered)));
-    sd.set_warm_basis(root_basis.cloned());
-    sd.set_root_point(root_point);
-    if let Some(inc) = best_incumbent
+    sd.set_root_propagation(seed.root_prop);
+    sd.set_lowered_model(Some(Arc::clone(seed.lowered)));
+    sd.set_warm_basis(seed.root_basis.cloned());
+    sd.set_root_point(seed.root_point);
+    if let Some(inc) = seed.best_incumbent
         && let Some(crushed) = super::super::commit::crush_incumbent_for_pool(ctx, inc)
     {
         sd.pool.insert(&ctx.problems.kernel_model, crushed);

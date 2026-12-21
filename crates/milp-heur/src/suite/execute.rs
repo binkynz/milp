@@ -332,6 +332,7 @@ impl super::HeurSuite {
                 suite_dispatch::DispatchShared {
                     pool: &self.pool,
                     shared_model: self.lp_ctx.shared_model.as_ref(),
+                    root_prop: self.lp_ctx.root_prop.as_ref(),
                     warm_basis: self.lp_ctx.warm_basis.as_ref(),
                     lowered: self.lp_ctx.lowered.as_ref(),
                     root_point: suite_dispatch::root_point_hint(

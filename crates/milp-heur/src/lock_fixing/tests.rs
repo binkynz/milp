@@ -34,6 +34,7 @@ fn run_lock_fixing_in_frame(
 ) -> Result<LockFixingOutcome, crate::HeurError> {
     let opts = super::LockFixingSuiteOpts {
         shared_model: None,
+        root_prop: None,
         local_boxes: None,
         frame_budget_sub_ticks,
         defer_completion: false,
@@ -150,6 +151,7 @@ fn lock_fixing_spend(
         &policy::LpBridgePolicy::default(),
         super::LockFixingSuiteOpts {
             shared_model: None,
+            root_prop: None,
             local_boxes: None,
             frame_budget_sub_ticks: Some(frame_budget_sub_ticks),
             defer_completion: false,
@@ -868,6 +870,7 @@ fn chronological_backtrack_budget_stops_thrashing_without_holes_across_ladder() 
             &policy::LpBridgePolicy::default(),
             super::LockFixingSuiteOpts {
                 shared_model: None,
+                root_prop: None,
                 local_boxes: None,
                 frame_budget_sub_ticks: Some(pass_cap),
                 defer_completion: false,
@@ -1033,6 +1036,7 @@ fn small_model_unwind_does_not_saturate_on_one_wu_floor() {
         &policy::LpBridgePolicy::default(),
         super::LockFixingSuiteOpts {
             shared_model: None,
+            root_prop: None,
             local_boxes: None,
             frame_budget_sub_ticks: None,
             defer_completion: false,

@@ -225,7 +225,25 @@ impl HeurSuite {
 
     /// Attaches an optional shared `Arc<model::Model>` reused by LP dives without cloning.
     pub fn set_shared_model(&mut self, model: Option<Arc<model::Model>>) {
+        let keep_root_prop = matches!(
+            (&self.lp_ctx.root_prop, &model),
+            (Some(rp), Some(m)) if rp.matches_model(m)
+        );
+        if !keep_root_prop {
+            self.lp_ctx.root_prop = None;
+        }
         self.lp_ctx.shared_model = model;
+    }
+
+    /// Attaches an optional settled root propagation snapshot shared across heuristic rules.
+    pub fn set_root_propagation(&mut self, root_prop: Option<Arc<heur::RootPropagationSnapshot>>) {
+        self.lp_ctx.root_prop = root_prop;
+    }
+
+    /// Returns a cloned handle to the attached settled root propagation snapshot, if any.
+    #[must_use]
+    pub fn root_propagation(&self) -> Option<Arc<heur::RootPropagationSnapshot>> {
+        self.lp_ctx.root_prop.clone()
     }
 
     /// Stores a pre-LP primal seed assignment consumed by subsequent root rules.
@@ -2094,6 +2112,134 @@ mod tests {
         assert!(
             suite.scheduler.account(heur::RuleFamily::CutoffJump).calls > 0,
             "post-incumbent CutoffJump must run smoothly below 5% open gap"
+        );
+    }
+
+    #[test]
+    fn shared_root_propagation_snapshot_reduces_pre_lp_work_and_preserves_candidates() {
+        use std::sync::Arc;
+
+        use milp_core::{domain, problem};
+        use milp_model::kernel::{propagation, structure, trail};
+
+        let mut b = problem::builder::Builder::new();
+        let origin = problem::constraint::Origin::Model(problem::constraint::Tag::new(0));
+        let vars: Vec<_> = (0..16).map(|_| b.add_binary().expect("bin")).collect();
+        for i in 0..14 {
+            let x = vars.get(i).copied().expect("x");
+            let y = vars.get(i + 1).copied().expect("y");
+            let z = vars.get(i + 2).copied().expect("z");
+            b.add_linear_domain(
+                vec![(x, 1), (y, 1), (z, 1)],
+                domain::Range::AtLeast(1),
+                origin,
+            )
+            .expect("cover");
+        }
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            vars.iter()
+                .enumerate()
+                .map(|(i, &v)| (v, i64::try_from((i % 5) + 1).unwrap_or(1))),
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+
+        let prob = b.build().expect("prob");
+        let km_arc = Arc::new(model::Model::from_problem(&prob).expect("km"));
+        let st = structure::Structure::extract_from_model(
+            &km_arc,
+            &mut clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default()),
+        );
+        let m = metrics::Metrics::default();
+        let rules = [
+            heur::RuleFamily::Rounding,
+            heur::RuleFamily::IntervalSweep,
+            heur::RuleFamily::LockFixing,
+            heur::RuleFamily::DepGraph,
+            heur::RuleFamily::RapidClique,
+            heur::RuleFamily::Shift,
+        ];
+
+        let mut prop = propagation::Propagation::new(Arc::clone(&km_arc));
+        let mut tr = trail::Trail::from_model(&km_arc);
+        let mut setup_clk =
+            clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        assert!(matches!(
+            prop.propagate(
+                &mut tr,
+                &st,
+                problem::objective::LevelId::new(0),
+                None,
+                &mut setup_clk
+            ),
+            propagation::PropagateOutcome::Consistent { .. }
+        ));
+        let snap = Arc::new(heur::RootPropagationSnapshot::new(tr, prop, 0));
+
+        let mut fresh_suite = super::HeurSuite::new(
+            policy::HeurPolicy::default(),
+            policy::LpBridgePolicy::default(),
+        );
+        fresh_suite.set_shared_model(Some(Arc::clone(&km_arc)));
+        let mut fresh_clk =
+            clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let fresh_cands = fresh_suite
+            .run_stage(
+                super::SuiteStageRequest {
+                    stage: heur::ExecutionStage::PreLp,
+                    model: &km_arc,
+                    relaxation: None,
+                    structure: Some(&st),
+                    regime: regime::SearchRegime::default(),
+                    metrics: &m,
+                    stage_budget_sub_ticks: None,
+                    cancel: None,
+                    selected_rules: Some(&rules),
+                    active_slot: 0,
+                    sub_presolver: None,
+                    sub_solver: None,
+                },
+                &mut fresh_clk,
+            )
+            .expect("fresh run ok");
+
+        let mut snap_suite = super::HeurSuite::new(
+            policy::HeurPolicy::default(),
+            policy::LpBridgePolicy::default(),
+        );
+        snap_suite.set_shared_model(Some(Arc::clone(&km_arc)));
+        snap_suite.set_root_propagation(Some(snap));
+        let mut snap_clk =
+            clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let snap_cands = snap_suite
+            .run_stage(
+                super::SuiteStageRequest {
+                    stage: heur::ExecutionStage::PreLp,
+                    model: &km_arc,
+                    relaxation: None,
+                    structure: Some(&st),
+                    regime: regime::SearchRegime::default(),
+                    metrics: &m,
+                    stage_budget_sub_ticks: None,
+                    cancel: None,
+                    selected_rules: Some(&rules),
+                    active_slot: 0,
+                    sub_presolver: None,
+                    sub_solver: None,
+                },
+                &mut snap_clk,
+            )
+            .expect("snapshot run ok");
+
+        assert!(!fresh_cands.is_empty());
+        assert_eq!(snap_cands.len(), fresh_cands.len());
+        assert!(
+            snap_clk.spent_sub_ticks() < fresh_clk.spent_sub_ticks(),
+            "shared snapshot ({}) must reduce pre-LP work vs fresh ({})",
+            snap_clk.spent_sub_ticks(),
+            fresh_clk.spent_sub_ticks()
         );
     }
 }

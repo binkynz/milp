@@ -90,6 +90,116 @@ impl CompletionTarget {
     }
 }
 
+/// Immutable snapshot of a settled root [`propagation::Propagation`] and [`trail::Trail`] pair
+/// shared across heuristic rules running on the same model and objective slot.
+#[derive(Clone, Debug)]
+pub struct RootPropagationSnapshot {
+    trail: trail::Trail,
+    prop: propagation::Propagation,
+    active_slot: usize,
+}
+
+impl RootPropagationSnapshot {
+    /// Wraps a consistently propagated root trail and propagator for `active_slot`.
+    #[must_use]
+    pub const fn new(
+        trail: trail::Trail,
+        prop: propagation::Propagation,
+        active_slot: usize,
+    ) -> Self {
+        Self {
+            trail,
+            prop,
+            active_slot,
+        }
+    }
+
+    /// Honest element count copied when cloning both the propagator and trail.
+    #[must_use]
+    pub fn clone_ops(&self) -> u64 {
+        self.prop
+            .clone_ops()
+            .saturating_add(self.trail.clone_ops())
+            .max(1)
+    }
+
+    /// Borrows the settled root trail.
+    #[must_use]
+    pub const fn trail(&self) -> &trail::Trail {
+        &self.trail
+    }
+
+    /// Borrows the settled root propagator.
+    #[must_use]
+    pub const fn prop(&self) -> &propagation::Propagation {
+        &self.prop
+    }
+
+    /// Returns the objective slot this snapshot was propagated for.
+    #[must_use]
+    pub const fn active_slot(&self) -> usize {
+        self.active_slot
+    }
+
+    /// Returns `true` when this snapshot targets the exact same `model::Model` allocation.
+    #[must_use]
+    pub fn matches_model(&self, km: &model::Model) -> bool {
+        std::ptr::eq(self.prop.model().as_ref(), km)
+    }
+
+    /// Returns `true` when this snapshot targets `km` and `active_slot`.
+    #[must_use]
+    pub fn matches(&self, km: &model::Model, active_slot: usize) -> bool {
+        self.active_slot == active_slot && self.matches_model(km)
+    }
+}
+
+/// Effective setup operations for a propagator built either from `root_prop` or fresh.
+#[must_use]
+pub(crate) fn effective_prop_setup_ops(
+    km: &model::Model,
+    shared_model: Option<&Arc<model::Model>>,
+    root_prop: Option<&Arc<RootPropagationSnapshot>>,
+    local_boxes: Option<&[trail::ColBox]>,
+    active_slot: usize,
+) -> u64 {
+    let fresh = propagation_setup_ops(km, shared_model, local_boxes);
+    if local_boxes.is_none()
+        && let Some(snap) = root_prop
+        && snap.matches(km, active_slot)
+    {
+        return snap.clone_ops().min(fresh);
+    }
+
+    fresh
+}
+
+/// Clones a shared settled root propagation snapshot when no local boxes override the model,
+/// charging its exact [`RootPropagationSnapshot::clone_ops`] cost as Scan work on `clock`.
+#[must_use]
+pub(crate) fn try_clone_root_propagation(
+    root_prop: Option<&Arc<RootPropagationSnapshot>>,
+    km: &model::Model,
+    local_boxes: Option<&[trail::ColBox]>,
+    active_slot: usize,
+    clock: &mut clock::DetClock,
+) -> Option<(propagation::Propagation, trail::Trail)> {
+    if local_boxes.is_some() {
+        return None;
+    }
+    let snap = root_prop?;
+    if !snap.matches(km, active_slot) {
+        return None;
+    }
+    let ops = snap.clone_ops();
+    if !setup_fits_frame(clock, ops) {
+        return None;
+    }
+    clock.record(clock::CounterFamily::Scan, ops);
+
+    Some((snap.prop().clone(), snap.trail().clone()))
+}
+
 /// Initializes a [`trail::Trail`] from `km`, tightening bounds from `local_boxes`
 /// when supplied (returning `None` if local bounds cross).
 #[must_use]

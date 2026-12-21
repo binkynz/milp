@@ -23,6 +23,7 @@ pub(super) struct ParRootEntry<'a> {
     pub(super) resumed_lb: Option<number::Rational>,
     pub(super) warm_basis: Option<&'a basis::BasisState>,
     pub(super) pre_lp_seed: Option<Vec<i64>>,
+    pub(super) root_prop: Option<Arc<heur::RootPropagationSnapshot>>,
     pub(super) root_heur_spent: u64,
 }
 
@@ -66,6 +67,7 @@ pub(super) fn run_stage_par_root(
         resumed_lb,
         warm_basis,
         pre_lp_seed,
+        root_prop,
         mut root_heur_spent,
     } = entry;
 
@@ -468,10 +470,13 @@ pub(super) fn run_stage_par_root(
         ctx,
         mip_policy,
         rmut.heur_scheduler,
-        &lowered,
-        root_basis.as_ref(),
-        lp_primals.clone().or_else(|| steering_primals.clone()),
-        rmut.best_incumbent.as_ref(),
+        heur_init::RootHeurSeed {
+            lowered: &lowered,
+            root_basis: root_basis.as_ref(),
+            root_point: lp_primals.clone().or_else(|| steering_primals.clone()),
+            best_incumbent: rmut.best_incumbent.as_ref(),
+            root_prop,
+        },
     );
     suite_driver.set_pre_lp_seed(pre_lp_seed);
 

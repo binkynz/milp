@@ -93,65 +93,84 @@ pub(super) fn run_dive_with_session(
         clock::CounterFamily::Scan,
         verify::objective_coeffs_ops(km, opts.active_slot).saturating_mul(2),
     );
-    if !verify::completion_stage::setup_fits_frame(
-        clock,
-        verify::completion_stage::propagation_setup_ops(km, opts.shared_model, opts.local_boxes),
-    ) {
-        return Ok(verify::completion_stage::RuleOutcome::None);
-    }
-    let km_arc = verify::completion_stage::shared_or_cloned_model(km, opts.shared_model, clock);
-    let mut prop = propagation::Propagation::new(Arc::clone(&km_arc));
-    clock.record(clock::CounterFamily::Scan, prop.setup_ops());
-    let Some(mut cur_trail) =
-        verify::completion_stage::trail_from_model_and_boxes(km, opts.local_boxes)
-    else {
-        return Ok(verify::completion_stage::RuleOutcome::None);
-    };
-    clock.record(
-        clock::CounterFamily::Scan,
-        verify::trail_setup_ops(km, opts.local_boxes),
-    );
     let level_id = km
         .levels()
         .get(opts.active_slot)
         .map_or(problem::objective::LevelId::new(0), |l| l.id);
 
-    if relaxation.is_none() || opts.local_boxes.is_some() {
-        let init_prop_cap = verify::completion_stage::initial_propagation_cap_sub_ticks(clock, km);
-        let mut pframe = clock.push_frame_sub_ticks(init_prop_cap.max(1));
-        let init_out = prop.propagate(&mut cur_trail, st, level_id, None, pframe.clock_mut());
-        let _ = pframe.finish();
-        match init_out {
-            propagation::PropagateOutcome::Consistent { .. } => {}
-            propagation::PropagateOutcome::BudgetExpired { .. } => {
-                if !verify::completion_stage::setup_fits_frame(
-                    clock,
-                    verify::completion_stage::propagation_setup_ops(
-                        km,
-                        Some(&km_arc),
-                        opts.local_boxes,
-                    ),
-                ) {
+    let (mut prop, mut cur_trail) = if let Some(pair) =
+        verify::completion_stage::try_clone_root_propagation(
+            opts.root_prop,
+            km,
+            opts.local_boxes,
+            opts.active_slot,
+            clock,
+        ) {
+        pair
+    } else {
+        if !verify::completion_stage::setup_fits_frame(
+            clock,
+            verify::completion_stage::propagation_setup_ops(
+                km,
+                opts.shared_model,
+                opts.local_boxes,
+            ),
+        ) {
+            return Ok(verify::completion_stage::RuleOutcome::None);
+        }
+        let km_arc = verify::completion_stage::shared_or_cloned_model(km, opts.shared_model, clock);
+        let mut fresh_prop = propagation::Propagation::new(Arc::clone(&km_arc));
+        clock.record(clock::CounterFamily::Scan, fresh_prop.setup_ops());
+        let Some(mut fresh_trail) =
+            verify::completion_stage::trail_from_model_and_boxes(km, opts.local_boxes)
+        else {
+            return Ok(verify::completion_stage::RuleOutcome::None);
+        };
+        clock.record(
+            clock::CounterFamily::Scan,
+            verify::trail_setup_ops(km, opts.local_boxes),
+        );
+
+        if relaxation.is_none() || opts.local_boxes.is_some() {
+            let init_prop_cap =
+                verify::completion_stage::initial_propagation_cap_sub_ticks(clock, km);
+            let mut pframe = clock.push_frame_sub_ticks(init_prop_cap.max(1));
+            let init_out =
+                fresh_prop.propagate(&mut fresh_trail, st, level_id, None, pframe.clock_mut());
+            let _ = pframe.finish();
+            match init_out {
+                propagation::PropagateOutcome::Consistent { .. } => {}
+                propagation::PropagateOutcome::BudgetExpired { .. } => {
+                    if !verify::completion_stage::setup_fits_frame(
+                        clock,
+                        verify::completion_stage::propagation_setup_ops(
+                            km,
+                            Some(&km_arc),
+                            opts.local_boxes,
+                        ),
+                    ) {
+                        return Ok(verify::completion_stage::RuleOutcome::None);
+                    }
+                    let Some(fresh) =
+                        verify::completion_stage::trail_from_model_and_boxes(km, opts.local_boxes)
+                    else {
+                        return Ok(verify::completion_stage::RuleOutcome::None);
+                    };
+                    clock.record(
+                        clock::CounterFamily::Scan,
+                        verify::trail_setup_ops(km, opts.local_boxes),
+                    );
+                    fresh_trail = fresh;
+                    fresh_prop = propagation::Propagation::new(Arc::clone(&km_arc));
+                    clock.record(clock::CounterFamily::Scan, fresh_prop.setup_ops());
+                }
+                propagation::PropagateOutcome::Conflict { .. } => {
                     return Ok(verify::completion_stage::RuleOutcome::None);
                 }
-                let Some(fresh) =
-                    verify::completion_stage::trail_from_model_and_boxes(km, opts.local_boxes)
-                else {
-                    return Ok(verify::completion_stage::RuleOutcome::None);
-                };
-                clock.record(
-                    clock::CounterFamily::Scan,
-                    verify::trail_setup_ops(km, opts.local_boxes),
-                );
-                cur_trail = fresh;
-                prop = propagation::Propagation::new(Arc::clone(&km_arc));
-                clock.record(clock::CounterFamily::Scan, prop.setup_ops());
-            }
-            propagation::PropagateOutcome::Conflict { .. } => {
-                return Ok(verify::completion_stage::RuleOutcome::None);
             }
         }
-    }
+        (fresh_prop, fresh_trail)
+    };
 
     let mut synced_lp_len = 0_usize;
     if !branch::sync_dive_trail_into_lp(&cur_trail, &mut synced_lp_len, lp, clock)? {

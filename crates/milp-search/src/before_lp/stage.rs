@@ -33,6 +33,7 @@ pub(super) struct StageRunRequest<'a> {
     pub(super) stage_plan: super::PreLpStagePlan,
     pub(super) later_reserved_sub_ticks: u64,
     pub(super) seed: Option<Arc<[i64]>>,
+    pub(super) root_prop: Option<&'a Arc<heur::RootPropagationSnapshot>>,
     pub(super) outer_cap_sub_ticks: Option<u64>,
     pub(super) exact_held: &'a [number::Rational],
     pub(super) cancel: Option<&'a clock::CancelToken>,
@@ -149,6 +150,7 @@ pub(super) fn run_stage(
                 active_slot: req.ctx.objective.active_slot,
                 mip_policy: req.mip_policy,
                 ablation: heur_scheduler.ablation_overrides(),
+                root_prop: req.root_prop,
                 seed: req.seed.as_deref(),
                 cancel: req.cancel,
             })?;
@@ -204,7 +206,11 @@ pub(super) fn run_stage(
         req.ctx.objective.active_slot,
         *req.mip_policy,
     );
-    let (cancel_owned, seed_arc) = (req.cancel.cloned(), req.seed.clone());
+    let (cancel_owned, seed_arc, root_prop_arc) = (
+        req.cancel.cloned(),
+        req.seed.clone(),
+        req.root_prop.cloned(),
+    );
     let stop_sub_ticks = search::remaining_work_sub_ticks(req.mip_policy, global_clock);
     let eligible_arc = Arc::new(eligible_indices);
     let raw_res = race_exec.execute_epoch(exec::SolveId::new(1), req.cancel, move |wid| {
@@ -229,6 +235,7 @@ pub(super) fn run_stage(
                 active_slot,
                 mip_policy: &policy_copy,
                 ablation: &ablation_arc,
+                root_prop: root_prop_arc.as_ref(),
                 seed: seed_arc.as_deref(),
                 cancel: cancel_owned.as_ref(),
             })?;
@@ -370,6 +377,7 @@ pub(super) fn run_pre_lp_job(
     let mut suite_driver = Box::new(suite::HeurSuite::new(mip_policy.heur, mip_policy.lp_bridge));
     suite_driver.set_ablation_overrides(req.ablation.clone());
     suite_driver.set_shared_model(Some(Arc::clone(req.km)));
+    suite_driver.set_root_propagation(req.root_prop.cloned());
     suite_driver.set_pre_lp_seed(req.seed.map(<[i64]>::to_vec));
     let m_snap = metrics::Metrics::new();
     let mut frame = clk.push_bounded_frame_sub_ticks(req.frame_cap_sub_ticks, req.stop_sub_ticks);

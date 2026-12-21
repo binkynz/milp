@@ -248,10 +248,13 @@ pub(crate) fn run_root_stage(
                 ctx,
                 mip_policy,
                 rmut.heur_scheduler,
-                &lowered,
-                root_basis.as_ref(),
-                final_primals.clone(),
-                rmut.best_incumbent.as_ref(),
+                heur_init::RootHeurSeed {
+                    lowered: &lowered,
+                    root_basis: root_basis.as_ref(),
+                    root_point: final_primals.clone(),
+                    best_incumbent: rmut.best_incumbent.as_ref(),
+                    root_prop: None,
+                },
             );
             let warm_heur_basis = root_basis.clone();
             stage_cuts::Stage4Entry {
@@ -324,10 +327,13 @@ pub(crate) fn run_root_stage(
                         ctx,
                         mip_policy,
                         rmut.heur_scheduler,
-                        &lowered,
-                        root_basis.as_ref(),
-                        lp_primals.clone().or_else(|| steering_primals.clone()),
-                        rmut.best_incumbent.as_ref(),
+                        heur_init::RootHeurSeed {
+                            lowered: &lowered,
+                            root_basis: root_basis.as_ref(),
+                            root_point: lp_primals.clone().or_else(|| steering_primals.clone()),
+                            best_incumbent: rmut.best_incumbent.as_ref(),
+                            root_prop: None,
+                        },
                     );
                     (
                         stage_par_root::Stage3Entry {
@@ -363,6 +369,7 @@ pub(crate) fn run_root_stage(
                             resumed_lb: root_lb,
                             warm_basis,
                             pre_lp_seed: None,
+                            root_prop: None,
                             root_heur_spent,
                         },
                         _ => match stage_before_lp::run_stage_before_lp(&rctx, &mut rmut)? {
@@ -374,6 +381,7 @@ pub(crate) fn run_root_stage(
                                     resumed_lb: None,
                                     warm_basis,
                                     pre_lp_seed: blp.pre_lp_seed,
+                                    root_prop: blp.root_prop,
                                     root_heur_spent: blp.root_heur_spent,
                                 }
                             }
