@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use num_traits::{ToPrimitive as _, Zero as _};
 
-use milp::{exec, lp, model};
-use milp_core::{check as core_check, domain, raw, scale};
+use milp::{exec, lp};
+use milp_core::{check as core_check, raw, scale};
 use milp_exact::{decimal, number};
 use milp_format::mps as fmt_mps;
 
@@ -363,57 +363,7 @@ pub fn run_instance(
 }
 
 fn build_lp_from_spec(spec: &scale::ScaledSpec) -> Result<lp::LpSolver, String> {
-    let mut lm = lp::LpModel::new();
-    let mut cols = Vec::with_capacity(spec.columns.len());
-    for col in &spec.columns {
-        let bounds = model::Bounds::new(col.lower_side.finite(), col.upper_side.finite())
-            .map_err(|e| format!("invalid column bounds on {}: {e}", col.name))?;
-        let var = lm
-            .real_var(bounds)
-            .map_err(|e| format!("adding LP variable {}: {e}", col.name))?;
-        cols.push(var);
-    }
-
-    for row in &spec.rows {
-        let terms = row
-            .terms
-            .iter()
-            .filter_map(|&(idx, coeff)| cols.get(idx).map(|&v| (v, coeff.get())));
-        match row.range {
-            domain::Range::Equal(v) => {
-                let _ = lm
-                    .add_eq(terms, v)
-                    .map_err(|e| format!("adding equality row {}: {e}", row.name))?;
-            }
-            domain::Range::AtLeast(v) => {
-                let _ = lm
-                    .add_ge(terms, v)
-                    .map_err(|e| format!("adding ge row {}: {e}", row.name))?;
-            }
-            domain::Range::AtMost(v) => {
-                let _ = lm
-                    .add_le(terms, v)
-                    .map_err(|e| format!("adding le row {}: {e}", row.name))?;
-            }
-            domain::Range::Between(b) => {
-                let _ = lm
-                    .add_range(terms, b.lower(), b.upper())
-                    .map_err(|e| format!("adding range row {}: {e}", row.name))?;
-            }
-        }
-    }
-
-    if let Some(obj) = spec.objectives.first() {
-        let obj_terms = obj
-            .terms
-            .iter()
-            .filter_map(|&(idx, coeff)| cols.get(idx).map(|&v| (v, coeff.get())));
-        lm.set_objective(model::Sense::Minimize, obj_terms)
-            .map_err(|e| format!("setting LP objective: {e}"))?;
-    }
-
-    lm.build()
-        .map_err(|e| format!("building LP solver model: {e}"))
+    lp::LpSolver::from_scaled_spec(spec).map_err(|e| format!("building LP solver model: {e}"))
 }
 
 struct OptimalEvalContext<'a> {

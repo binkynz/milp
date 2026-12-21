@@ -16,8 +16,8 @@ mod trail;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use milp_core::{clock, domain, problem};
-use milp_exact::number;
+use milp_core::{clock, domain, problem, raw, scale as core_scale};
+use milp_exact::{integer, number};
 use milp_simplex::{policy as simplex_policy, session as simplex_session};
 
 pub use self::model::SessionModel;
@@ -131,6 +131,120 @@ impl ExactLpSession {
             mapped_obj.push((v.index(), c.clone()));
         }
         let mirror_obj = scale::scale_objective(sense, &mapped_obj, obj_constant, &col_scales)?;
+
+        Self::from_parts(prime_bounds, mirror_rows, mirror_obj, col_scales, policy)
+    }
+
+    /// Constructs a session directly from a pre-scaled [`core_scale::ScaledSpec`].
+    ///
+    /// Coordinates remain **scaled** (callers must unscale primals, objectives, dual bounds, and
+    /// recession rays via `spec.rescale`), integrality is relaxed to continuous bounds, and
+    /// duplicate or out-of-range column indices and infeasible empty rows are rejected.
+    pub fn from_scaled_spec(
+        spec: &core_scale::ScaledSpec,
+        policy: simplex_policy::SimplexPolicy,
+    ) -> Result<Self, crate::LpError> {
+        if spec.objectives.len() > 1 {
+            return Err(crate::LpError::NotPureLp {
+                reason: "scaled spec defines multiple objectives",
+            });
+        }
+
+        let num_vars = spec.columns.len();
+        let prime_bounds: Vec<(Option<i64>, Option<i64>)> = spec
+            .columns
+            .iter()
+            .map(|col| (col.lower_side.finite(), col.upper_side.finite()))
+            .collect();
+
+        let mut seen = vec![0_u32; num_vars];
+        let mut stamp = 0_u32;
+
+        let mut mirror_rows = Vec::with_capacity(spec.rows.len());
+        for row in &spec.rows {
+            if row.terms.is_empty() {
+                let (lo, hi) = row.range.bounds();
+                if lo.is_some_and(|v| v > 0) || hi.is_some_and(|v| v < 0) {
+                    return Err(crate::LpError::UnreachableRow);
+                }
+                mirror_rows.push(crate::MirrorRow {
+                    terms: Vec::new(),
+                    range: None,
+                    scale: number::Rational::one(),
+                });
+                continue;
+            }
+            let mark = next_stamp(&mut stamp, &mut seen);
+            let mut terms = Vec::with_capacity(row.terms.len());
+            for &(idx, coeff) in &row.terms {
+                let Some(slot) = seen.get_mut(idx) else {
+                    return Err(out_of_range_var_err(idx));
+                };
+                if *slot == mark {
+                    return Err(crate::LpError::Simplex {
+                        detail: format!("duplicate column index {idx} in row"),
+                    });
+                }
+                *slot = mark;
+                terms.push((idx, coeff.get()));
+            }
+            mirror_rows.push(crate::MirrorRow {
+                terms,
+                range: Some(row.range),
+                scale: number::Rational::one(),
+            });
+        }
+
+        let (obj_terms, sigma) = match spec.objectives.first() {
+            None => (Vec::new(), number::Rational::one()),
+            Some(obj) => {
+                let mark = next_stamp(&mut stamp, &mut seen);
+                let mut g = 0_u64;
+                for &(idx, coeff) in &obj.terms {
+                    let Some(slot) = seen.get_mut(idx) else {
+                        return Err(out_of_range_var_err(idx));
+                    };
+                    if *slot == mark {
+                        return Err(crate::LpError::Simplex {
+                            detail: format!("duplicate column index {idx} in objective"),
+                        });
+                    }
+                    *slot = mark;
+                    if g != 1 {
+                        g = integer::gcd_u64(g, coeff.get().unsigned_abs());
+                    }
+                }
+                if g > 1 {
+                    let divisor = i64::try_from(g).map_err(|_| crate::LpError::Overflow)?;
+                    let terms = obj
+                        .terms
+                        .iter()
+                        .map(|&(idx, coeff)| (idx, coeff.get() / divisor))
+                        .collect();
+                    let sigma = number::Rational::new(1, i128::from(g))
+                        .map_err(|_| crate::LpError::Overflow)?;
+                    (terms, sigma)
+                } else {
+                    let terms = obj
+                        .terms
+                        .iter()
+                        .map(|&(idx, coeff)| (idx, coeff.get()))
+                        .collect();
+                    (terms, number::Rational::one())
+                }
+            }
+        };
+
+        let mirror_obj = crate::MirrorObjective {
+            sense: crate::LpSense::Minimize,
+            terms: obj_terms,
+            rescale: core_scale::ObjectiveRescale::new(
+                raw::RawSense::Minimize,
+                sigma,
+                number::Rational::zero(),
+            ),
+        };
+        let col_scales = vec![number::Rational::one(); num_vars];
 
         Self::from_parts(prime_bounds, mirror_rows, mirror_obj, col_scales, policy)
     }
@@ -415,5 +529,23 @@ impl crate::ExactLpRelaxation for ExactLpSession {
             self.model.row_ids(),
             &self.session,
         )
+    }
+}
+
+fn next_stamp(stamp: &mut u32, seen: &mut [u32]) -> u32 {
+    let next = stamp.wrapping_add(1);
+    if next == 0 {
+        seen.fill(0);
+        *stamp = 1;
+    } else {
+        *stamp = next;
+    }
+    *stamp
+}
+
+fn out_of_range_var_err(idx: usize) -> crate::LpError {
+    match u32::try_from(idx) {
+        Ok(raw_slot) => crate::LpError::UnknownVar(crate::Var::from_slot(raw_slot)),
+        Err(_) => crate::LpError::Overflow,
     }
 }

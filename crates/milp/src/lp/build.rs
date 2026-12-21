@@ -1,5 +1,6 @@
 //! Model construction and pure-LP lowering onto [`milp_lp::ExactLpSession`].
 
+use milp_core::scale;
 use milp_exact::number;
 
 use crate::{exact, lp, model, options};
@@ -229,6 +230,17 @@ impl LpModel {
         let model_rows = session.num_rows();
         Ok(lp::LpSolver::from_session(session, model_vars, model_rows))
     }
+}
+
+pub(super) fn build_from_scaled_spec(
+    spec: &scale::ScaledSpec,
+) -> Result<lp::LpSolver, lp::LpError> {
+    let derived = default_simplex_policy()?;
+    let session =
+        milp_lp::ExactLpSession::from_scaled_spec(spec, derived).map_err(lp::LpError::from_lp)?;
+    let model_vars = session.num_vars();
+    let model_rows = session.num_rows();
+    Ok(lp::LpSolver::from_session(session, model_vars, model_rows))
 }
 
 pub(super) fn build_from_built(built: &model::BuiltModel) -> Result<lp::LpSolver, lp::LpError> {

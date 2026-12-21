@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use milp_core::clock;
+use milp_core::{clock, scale};
 use milp_exact::number;
 use milp_lp::ExactLpRelaxation;
 
@@ -37,6 +37,15 @@ impl LpSolver {
             model_vars,
             model_rows,
         }
+    }
+
+    /// Lowers a pre-scaled [`scale::ScaledSpec`] into an incremental [`LpSolver`].
+    ///
+    /// Coordinates remain **scaled** (callers must unscale primals, objectives, dual bounds, and
+    /// recession rays via `spec.rescale`), integrality is relaxed to continuous bounds, and
+    /// duplicate or out-of-range column indices and infeasible empty rows are rejected.
+    pub fn from_scaled_spec(spec: &scale::ScaledSpec) -> Result<Self, lp::LpError> {
+        super::build::build_from_scaled_spec(spec)
     }
 
     /// Lowers a pure single-level continuous [`model::BuiltModel`] into an incremental

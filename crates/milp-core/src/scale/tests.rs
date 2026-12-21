@@ -579,3 +579,190 @@ fn handles_zero_rows_zero_columns_singletons_and_extreme_exponents() {
         domain::Range::Equal(1)
     );
 }
+
+#[test]
+fn unit_scale_fast_path_handles_exponents_maximize_and_overflow_coupled_scaling() {
+    // 1. Unit-scale integer columns with Maximize objective and integer row bounds.
+    let cols = vec![
+        raw::RawColumn::new("x", raw::RawVarKind::Integer, raw::RawBounds::binary()),
+        raw::RawColumn::new(
+            "y",
+            raw::RawVarKind::Continuous,
+            raw::RawBounds::new(Some(dec("0")), Some(dec("10"))),
+        ),
+    ];
+    let rows = vec![
+        raw::RawRow::between(
+            "r_int",
+            vec![(0, dec("3")), (1, dec("-2"))],
+            dec("1"),
+            dec("7"),
+        )
+        .unwrap(),
+        // Negative row exponent with integer terms MUST fall back to GcdPolicy::Always.
+        raw::RawRow::equal("r_neg_exp", vec![(0, dec("2")), (1, dec("4"))], dec("1.5")),
+        // Negative term exponent falls back to rational path and clears denominator.
+        raw::RawRow::at_most("r_term_neg", vec![(0, dec("1.5")), (1, dec("2"))], dec("5")),
+    ];
+    let objs = vec![
+        raw::RawObjective::maximize("obj_max", vec![(0, dec("4")), (1, dec("6"))]),
+        raw::RawObjective::minimize("obj_min_big", vec![(0, dec("1")), (1, dec("1e39"))]),
+    ];
+    let model = raw::RawModel::new("unit_fast", cols, rows, objs).unwrap();
+
+    // Verify lazy incidence starts empty and builds exact (row/obj, term_pos) order on demand.
+    let col_state = scale::exact::scale_columns(
+        &model,
+        scale::CompatPolicy {
+            zero_lower_neg_upper: scale::ZeroLowerNegUpper::Strict,
+        },
+        None,
+    )
+    .unwrap();
+    let mut matrix = scale::exact::build_integer_matrix(&model, &col_state, None).unwrap();
+    assert!(matrix.col_rows.is_empty());
+    assert!(matrix.col_objs.is_empty());
+    assert_eq!(
+        matrix.rows.first().unwrap().gcd,
+        scale::exact::GcdPolicy::OnOverflow
+    );
+    assert_eq!(
+        matrix.rows.get(1).unwrap().gcd,
+        scale::exact::GcdPolicy::Always
+    );
+    assert_eq!(
+        matrix.rows.get(2).unwrap().gcd,
+        scale::exact::GcdPolicy::Always
+    );
+    assert_eq!(
+        matrix.objs.first().unwrap().gcd,
+        scale::exact::GcdPolicy::OnOverflow
+    );
+    assert_eq!(
+        matrix.objs.first().unwrap().terms,
+        vec![
+            (0, num_bigint::BigInt::from(-4)),
+            (1, num_bigint::BigInt::from(-6))
+        ]
+    );
+    assert_eq!(
+        matrix.objs.get(1).unwrap().gcd,
+        scale::exact::GcdPolicy::OnOverflow
+    );
+    assert_eq!(
+        matrix.objs.get(1).unwrap().terms.get(1).unwrap().1,
+        num_bigint::BigInt::from(10_u32).pow(39)
+    );
+
+    scale::exact::ensure_column_incidence(&mut matrix, model.columns.len()).unwrap();
+    assert_eq!(
+        matrix.col_rows.first().unwrap(),
+        &vec![(0, 0), (1, 0), (2, 0)]
+    );
+    assert_eq!(
+        matrix.col_rows.get(1).unwrap(),
+        &vec![(0, 1), (1, 1), (2, 1)]
+    );
+    assert_eq!(matrix.col_objs.first().unwrap(), &vec![(0, 0), (1, 0)]);
+    assert_eq!(matrix.col_objs.get(1).unwrap(), &vec![(0, 1), (1, 1)]);
+
+    // 2. Unit-scale integer row with overflowing coefficient reduces via GCD & triggers coupled scaling.
+    let overflow_cols = vec![
+        raw::RawColumn::new("x", raw::RawVarKind::Continuous, raw::RawBounds::free()),
+        raw::RawColumn::new(
+            "y",
+            raw::RawVarKind::Continuous,
+            raw::RawBounds::new(Some(dec("0")), Some(dec("10"))),
+        ),
+    ];
+    let big_coeff = "100000000000000000000"; // 1e20 > 2^46
+    let overflow_rows = vec![
+        raw::RawRow::equal(
+            "r_over",
+            vec![(0, dec(big_coeff)), (1, dec("2"))],
+            dec("100000000000000000002"),
+        ),
+        raw::RawRow::equal(
+            "r_gcd",
+            vec![
+                (0, dec("200000000000000000000")),
+                (1, dec("400000000000000000000")),
+            ],
+            dec("600000000000000000000"),
+        ),
+    ];
+    let overflow_objs = vec![raw::RawObjective::maximize(
+        "obj_over",
+        vec![(0, dec(big_coeff)), (1, dec("3"))],
+    )];
+    let overflow_model =
+        raw::RawModel::new("unit_overflow", overflow_cols, overflow_rows, overflow_objs).unwrap();
+    let spec = scale::ExactScaler::exact()
+        .scale(&overflow_model, None)
+        .unwrap();
+    // Maximize sign preserved on objective terms and rescale round-trip exact.
+    let orig = vec![number::Rational::one(), number::Rational::from(2)];
+    let scaled_pt = spec.rescale.scale_primal(&orig).unwrap();
+    let obj_val: number::Rational = spec
+        .objectives
+        .first()
+        .unwrap()
+        .terms
+        .iter()
+        .map(|(c, coeff)| scaled_pt.get(*c).unwrap() * number::Rational::from(coeff.get()))
+        .fold(number::Rational::zero(), |acc, t| acc + t);
+    assert_eq!(
+        spec.rescale.unscale_objective(0, &obj_val).unwrap(),
+        number::Rational::from(100000000000000000006_i128)
+    );
+    // Negative row exponent with exact unit terms reduces cleanly via full ExactScaler::scale.
+    let neg_exp_model = raw::RawModel::new(
+        "neg_exp_gcd",
+        vec![
+            raw::RawColumn::new("x", raw::RawVarKind::Integer, raw::RawBounds::binary()),
+            raw::RawColumn::new("y", raw::RawVarKind::Integer, raw::RawBounds::binary()),
+        ],
+        vec![raw::RawRow::equal(
+            "r",
+            vec![(0, dec("2")), (1, dec("4"))],
+            dec("1.5"),
+        )],
+        vec![raw::RawObjective::maximize("obj", vec![(0, dec("5"))])],
+    )
+    .unwrap();
+    let neg_spec = scale::ExactScaler::exact()
+        .scale(&neg_exp_model, None)
+        .unwrap();
+    assert_eq!(
+        neg_spec
+            .rows
+            .first()
+            .unwrap()
+            .terms
+            .first()
+            .unwrap()
+            .1
+            .get(),
+        4
+    );
+    assert_eq!(
+        neg_spec.rows.first().unwrap().terms.get(1).unwrap().1.get(),
+        8
+    );
+    assert_eq!(
+        neg_spec.rows.first().unwrap().range,
+        domain::Range::Equal(3)
+    );
+    assert_eq!(
+        neg_spec
+            .objectives
+            .first()
+            .unwrap()
+            .terms
+            .first()
+            .unwrap()
+            .1
+            .get(),
+        -5
+    );
+}

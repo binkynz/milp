@@ -144,43 +144,153 @@ pub(super) fn scale_columns(
     Ok(ColumnScalingState { entries })
 }
 
+fn decimal_to_i128_unit(dec: &decimal::Decimal) -> Option<i128> {
+    let m = dec.mantissa_i128()?;
+    if m == 0 {
+        return Some(0);
+    }
+    let exp = dec.exponent();
+    (exp >= 0)
+        .then(|| 10_i128.checked_pow(exp.unsigned_abs()))
+        .flatten()?
+        .checked_mul(m)
+}
+
+fn try_build_unit_terms(
+    terms: &[(usize, decimal::Decimal)],
+    cols: &ColumnScalingState,
+    negate: bool,
+) -> Option<Vec<(usize, num_bigint::BigInt)>> {
+    terms
+        .iter()
+        .filter(|(_, d)| !d.is_zero())
+        .map(|&(c, ref dec)| {
+            if !cols.entries.get(c)?.scale.is_one() {
+                return None;
+            }
+            let raw = decimal_to_i128_unit(dec)?;
+            let val = if negate { raw.checked_neg()? } else { raw };
+            Some((c, num_bigint::BigInt::from(val)))
+        })
+        .collect()
+}
+
+fn shape_from_ints(
+    lo: Option<num_bigint::BigInt>,
+    hi: Option<num_bigint::BigInt>,
+) -> Option<RowShape> {
+    match (lo, hi) {
+        (Some(l), Some(h)) if l == h => Some(RowShape::Equal(l)),
+        (Some(l), Some(h)) => Some(RowShape::Between { lower: l, upper: h }),
+        (Some(l), None) => Some(RowShape::AtLeast(l)),
+        (None, Some(h)) => Some(RowShape::AtMost(h)),
+        (None, None) => None,
+    }
+}
+
+fn try_build_unit_row(row: &raw::RawRow, cols: &ColumnScalingState) -> Option<RowScalingEntry> {
+    let parse_side = |s: &Option<decimal::Decimal>| match s {
+        Some(d) => decimal_to_i128_unit(d).map(Some),
+        None => Some(None),
+    };
+    let shape = shape_from_ints(
+        parse_side(&row.lower)?.map(Into::into),
+        parse_side(&row.upper)?.map(Into::into),
+    )?;
+    let terms = try_build_unit_terms(&row.terms, cols, false)?;
+    Some(RowScalingEntry {
+        terms,
+        shape,
+        gcd: GcdPolicy::OnOverflow,
+    })
+}
+
+fn try_build_unit_obj(
+    obj: &raw::RawObjective,
+    cols: &ColumnScalingState,
+) -> Option<ObjectiveScalingEntry> {
+    let terms = try_build_unit_terms(&obj.terms, cols, obj.sense == raw::RawSense::Maximize)?;
+    Some(ObjectiveScalingEntry {
+        terms,
+        mul: num_bigint::BigInt::one(),
+        div: num_bigint::BigInt::one(),
+        gcd: GcdPolicy::OnOverflow,
+    })
+}
+
+fn scale_rat_terms(
+    context: &str,
+    terms: &[(usize, decimal::Decimal)],
+    cols: &ColumnScalingState,
+    negate: bool,
+    lcm: &mut num_bigint::BigInt,
+) -> Result<Vec<(usize, num_rational::BigRational)>, scale::ScaleError> {
+    let num_cols = cols.entries.len();
+    let mut rat_terms = Vec::with_capacity(terms.len());
+    for (c, dec) in terms {
+        if dec.is_zero() {
+            continue;
+        }
+        let Some(col_entry) = cols.entries.get(*c) else {
+            return Err(scale::ScaleError::InvalidModel(
+                raw::RawError::ColumnOutOfRange {
+                    context: context.to_owned(),
+                    column: *c,
+                    num_columns: num_cols,
+                },
+            ));
+        };
+        let mut rat = number::Rational::from_decimal(dec).into_big_rational() / &col_entry.scale;
+        if negate {
+            rat = -rat;
+        }
+        if !rat.denom().is_one() {
+            *lcm = integer::lcm_bigint(lcm, rat.denom());
+        }
+        rat_terms.push((*c, rat));
+    }
+    Ok(rat_terms)
+}
+
+fn scale_rat_val(
+    rat: num_rational::BigRational,
+    lcm_rat: Option<&num_rational::BigRational>,
+) -> num_bigint::BigInt {
+    match lcm_rat {
+        None => rat.into_raw().0,
+        Some(scale) => (rat * scale).to_integer(),
+    }
+}
+
+fn finalize_int_terms(
+    rat_terms: Vec<(usize, num_rational::BigRational)>,
+    lcm_rat: Option<&num_rational::BigRational>,
+) -> Vec<(usize, num_bigint::BigInt)> {
+    rat_terms
+        .into_iter()
+        .filter_map(|(c, rat)| {
+            let val = scale_rat_val(rat, lcm_rat);
+            (!val.is_zero()).then_some((c, val))
+        })
+        .collect()
+}
+
 pub(super) fn build_integer_matrix(
     model: &raw::RawModel,
     cols: &ColumnScalingState,
     abort: Option<&AtomicBool>,
 ) -> Result<MatrixScalingState, scale::ScaleError> {
-    let num_cols = model.columns.len();
-    let num_rows = model.rows.len();
-    let num_objs = model.objectives.len();
-
-    let mut rows = Vec::with_capacity(num_rows);
-    let mut col_rows = vec![Vec::new(); num_cols];
-
+    let mut rows = Vec::with_capacity(model.rows.len());
     for (r_idx, row) in model.rows.iter().enumerate() {
         if r_idx & 0x7F == 0 {
             check_abort(abort)?;
         }
-        let mut lcm = num_bigint::BigInt::one();
-        let mut rat_terms = Vec::with_capacity(row.terms.len());
-        for (c, dec) in &row.terms {
-            if dec.is_zero() {
-                continue;
-            }
-            let Some(col_entry) = cols.entries.get(*c) else {
-                return Err(scale::ScaleError::InvalidModel(
-                    raw::RawError::ColumnOutOfRange {
-                        context: row.name.clone(),
-                        column: *c,
-                        num_columns: num_cols,
-                    },
-                ));
-            };
-            let rat = number::Rational::from_decimal(dec).into_big_rational() / &col_entry.scale;
-            if !rat.denom().is_one() {
-                lcm = integer::lcm_bigint(&lcm, rat.denom());
-            }
-            rat_terms.push((*c, rat));
+        if let Some(entry) = try_build_unit_row(row, cols) {
+            rows.push(entry);
+            continue;
         }
+        let mut lcm = num_bigint::BigInt::one();
+        let rat_terms = scale_rat_terms(&row.name, &row.terms, cols, false, &mut lcm)?;
         let lo_rat = row
             .lower
             .as_ref()
@@ -194,128 +304,128 @@ pub(super) fn build_integer_matrix(
                 lcm = integer::lcm_bigint(&lcm, side.denom());
             }
         }
-
-        let gcd = if lcm.is_one() {
-            GcdPolicy::OnOverflow
-        } else {
-            GcdPolicy::Always
-        };
-        let lcm_rat = num_rational::BigRational::from_integer(lcm);
-        let mut int_terms = Vec::with_capacity(rat_terms.len());
-        for (c, rat) in rat_terms {
-            let val = (rat * &lcm_rat).to_integer();
-            if !val.is_zero() {
-                let term_pos = int_terms.len();
-                int_terms.push((c, val));
-                let Some(list) = col_rows.get_mut(c) else {
-                    return Err(scale::ScaleError::InvalidModel(
-                        raw::RawError::ColumnOutOfRange {
-                            context: row.name.clone(),
-                            column: c,
-                            num_columns: num_cols,
-                        },
-                    ));
-                };
-                list.push((r_idx, term_pos));
-            }
-        }
-
-        let lo_int = lo_rat.map(|r| (r * &lcm_rat).to_integer());
-        let hi_int = hi_rat.map(|r| (r * &lcm_rat).to_integer());
-        let shape = match (lo_int, hi_int) {
-            (Some(lo), Some(hi)) if lo == hi => RowShape::Equal(lo),
-            (Some(lo), Some(hi)) => RowShape::Between {
-                lower: lo,
-                upper: hi,
-            },
-            (Some(lo), None) => RowShape::AtLeast(lo),
-            (None, Some(hi)) => RowShape::AtMost(hi),
-            (None, None) => {
-                return Err(scale::ScaleError::InvalidModel(
-                    raw::RawError::InfiniteRow {
-                        row: row.name.clone(),
-                    },
-                ));
-            }
-        };
-
+        let is_unit = lcm.is_one();
+        let lcm_rat = (!is_unit).then(|| num_rational::BigRational::from_integer(lcm));
+        let terms = finalize_int_terms(rat_terms, lcm_rat.as_ref());
+        let lo_int = lo_rat.map(|r| scale_rat_val(r, lcm_rat.as_ref()));
+        let hi_int = hi_rat.map(|r| scale_rat_val(r, lcm_rat.as_ref()));
+        let shape = shape_from_ints(lo_int, hi_int).ok_or_else(|| {
+            scale::ScaleError::InvalidModel(raw::RawError::InfiniteRow {
+                row: row.name.clone(),
+            })
+        })?;
         rows.push(RowScalingEntry {
-            terms: int_terms,
+            terms,
             shape,
-            gcd,
+            gcd: if is_unit {
+                GcdPolicy::OnOverflow
+            } else {
+                GcdPolicy::Always
+            },
         });
     }
 
-    let mut objs = Vec::with_capacity(num_objs);
-    let mut col_objs = vec![Vec::new(); num_cols];
-
-    for (o_idx, obj) in model.objectives.iter().enumerate() {
+    let mut objs = Vec::with_capacity(model.objectives.len());
+    for obj in &model.objectives {
         check_abort(abort)?;
+        if let Some(entry) = try_build_unit_obj(obj, cols) {
+            objs.push(entry);
+            continue;
+        }
         let mut lcm = num_bigint::BigInt::one();
-        let mut rat_terms = Vec::with_capacity(obj.terms.len());
-        for (c, dec) in &obj.terms {
-            if dec.is_zero() {
-                continue;
-            }
-            let Some(col_entry) = cols.entries.get(*c) else {
-                return Err(scale::ScaleError::InvalidModel(
-                    raw::RawError::ColumnOutOfRange {
-                        context: obj.name.clone(),
-                        column: *c,
-                        num_columns: num_cols,
-                    },
-                ));
-            };
-            let mut rat =
-                number::Rational::from_decimal(dec).into_big_rational() / &col_entry.scale;
-            if obj.sense == raw::RawSense::Maximize {
-                rat = -rat;
-            }
-            if !rat.denom().is_one() {
-                lcm = integer::lcm_bigint(&lcm, rat.denom());
-            }
-            rat_terms.push((*c, rat));
-        }
-
-        let gcd = if lcm.is_one() {
-            GcdPolicy::OnOverflow
-        } else {
-            GcdPolicy::Always
-        };
-        let lcm_rat = num_rational::BigRational::from_integer(lcm.clone());
-        let mut int_terms = Vec::with_capacity(rat_terms.len());
-        for (c, rat) in rat_terms {
-            let val = (rat * &lcm_rat).to_integer();
-            if !val.is_zero() {
-                let term_pos = int_terms.len();
-                int_terms.push((c, val));
-                let Some(list) = col_objs.get_mut(c) else {
-                    return Err(scale::ScaleError::InvalidModel(
-                        raw::RawError::ColumnOutOfRange {
-                            context: obj.name.clone(),
-                            column: c,
-                            num_columns: num_cols,
-                        },
-                    ));
-                };
-                list.push((o_idx, term_pos));
-            }
-        }
-
+        let is_max = obj.sense == raw::RawSense::Maximize;
+        let rat_terms = scale_rat_terms(&obj.name, &obj.terms, cols, is_max, &mut lcm)?;
+        let is_unit = lcm.is_one();
+        let lcm_rat = (!is_unit).then(|| num_rational::BigRational::from_integer(lcm.clone()));
+        let terms = finalize_int_terms(rat_terms, lcm_rat.as_ref());
         objs.push(ObjectiveScalingEntry {
-            terms: int_terms,
+            terms,
             mul: lcm,
             div: num_bigint::BigInt::one(),
-            gcd,
+            gcd: if is_unit {
+                GcdPolicy::OnOverflow
+            } else {
+                GcdPolicy::Always
+            },
         });
     }
 
     Ok(MatrixScalingState {
         rows,
         objs,
-        col_rows,
-        col_objs,
+        col_rows: Vec::new(),
+        col_objs: Vec::new(),
     })
+}
+
+fn build_incidence<'a>(
+    num_cols: usize,
+    label: &str,
+    entries: impl Iterator<Item = (usize, &'a [(usize, num_bigint::BigInt)])>,
+) -> Result<Vec<Vec<(usize, usize)>>, scale::ScaleError> {
+    let mut lists = vec![Vec::new(); num_cols];
+    for (idx, terms) in entries {
+        for (term_pos, (c, _)) in terms.iter().enumerate() {
+            let Some(list) = lists.get_mut(*c) else {
+                return Err(scale::ScaleError::InvalidModel(
+                    raw::RawError::ColumnOutOfRange {
+                        context: format!("{label} {idx}"),
+                        column: *c,
+                        num_columns: num_cols,
+                    },
+                ));
+            };
+            list.push((idx, term_pos));
+        }
+    }
+    Ok(lists)
+}
+
+pub(super) fn ensure_column_incidence(
+    matrix: &mut MatrixScalingState,
+    num_cols: usize,
+) -> Result<(), scale::ScaleError> {
+    if !matrix.col_rows.is_empty() || !matrix.col_objs.is_empty() {
+        return Ok(());
+    }
+    matrix.col_rows = build_incidence(
+        num_cols,
+        "row",
+        matrix
+            .rows
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (i, r.terms.as_slice())),
+    )?;
+    matrix.col_objs = build_incidence(
+        num_cols,
+        "objective",
+        matrix
+            .objs
+            .iter()
+            .enumerate()
+            .map(|(i, o)| (i, o.terms.as_slice())),
+    )?;
+    Ok(())
+}
+
+fn max_abs_exceeds(terms: &[(usize, num_bigint::BigInt)], limit: &num_bigint::BigInt) -> bool {
+    let limit_mag = limit.magnitude();
+    terms.iter().any(|(_, v)| v.magnitude() > limit_mag)
+}
+
+fn terms_gcd(
+    terms: &[(usize, num_bigint::BigInt)],
+    one: &num_bigint::BigInt,
+) -> num_bigint::BigInt {
+    let mut g = num_bigint::BigInt::zero();
+    for (_, v) in terms {
+        g = integer::gcd_bigint(&g, v);
+        if g == *one {
+            break;
+        }
+    }
+    g
 }
 
 pub(super) fn reduce_rows_and_objectives(
@@ -331,32 +441,24 @@ pub(super) fn reduce_rows_and_objectives(
         if r_idx & 0x7F == 0 {
             check_abort(abort)?;
         }
-        let mut g = num_bigint::BigInt::zero();
-        let mut max_abs = num_bigint::BigInt::zero();
-        for (_, v) in row.terms.iter() {
-            let av = v.abs();
-            if av > max_abs {
-                max_abs = av.clone();
-            }
-            if g != one {
-                g = integer::gcd_bigint(&g, &av);
-            }
-        }
-        if !reduce_all && row.gcd == GcdPolicy::OnOverflow && max_abs <= coeff_big {
+        if !reduce_all
+            && row.gcd == GcdPolicy::OnOverflow
+            && !max_abs_exceeds(&row.terms, &coeff_big)
+        {
             continue;
         }
+        let mut g = terms_gcd(&row.terms, &one);
         if g <= one {
             continue;
         }
-        match &row.shape {
+        g = match &row.shape {
             RowShape::Equal(v) | RowShape::AtLeast(v) | RowShape::AtMost(v) => {
-                g = integer::gcd_bigint(&g, v);
+                integer::gcd_bigint(&g, v)
             }
             RowShape::Between { lower, upper } => {
-                g = integer::gcd_bigint(&g, lower);
-                g = integer::gcd_bigint(&g, upper);
+                integer::gcd_bigint(&integer::gcd_bigint(&g, lower), upper)
             }
-        }
+        };
         if g <= one {
             continue;
         }
@@ -376,20 +478,13 @@ pub(super) fn reduce_rows_and_objectives(
         if o_idx & 0x7F == 0 {
             check_abort(abort)?;
         }
-        let mut g = num_bigint::BigInt::zero();
-        let mut max_abs = num_bigint::BigInt::zero();
-        for (_, v) in obj.terms.iter() {
-            let av = v.abs();
-            if av > max_abs {
-                max_abs = av.clone();
-            }
-            if g != one {
-                g = integer::gcd_bigint(&g, &av);
-            }
-        }
-        if !reduce_all && obj.gcd == GcdPolicy::OnOverflow && max_abs <= coeff_big {
+        if !reduce_all
+            && obj.gcd == GcdPolicy::OnOverflow
+            && !max_abs_exceeds(&obj.terms, &coeff_big)
+        {
             continue;
         }
+        let g = terms_gcd(&obj.terms, &one);
         if g <= one {
             continue;
         }
@@ -400,6 +495,31 @@ pub(super) fn reduce_rows_and_objectives(
     }
 
     Ok(())
+}
+
+type SnappedTerms = (Option<i64>, Vec<(usize, decimal::Decimal)>);
+
+fn snap_terms(
+    terms: &[(usize, decimal::Decimal)],
+    digits: scale::SnapDigits,
+) -> Result<SnappedTerms, scale::ScaleError> {
+    let quantum = terms
+        .iter()
+        .filter_map(|(_, v)| decimal_order(v))
+        .max()
+        .map(|order| {
+            order
+                .saturating_sub(i64::from(digits.get()))
+                .saturating_add(1)
+        });
+    let mut out = Vec::with_capacity(terms.len());
+    for (c, v) in terms {
+        let snapped = snap_with_quantum(v, quantum, digits)?;
+        if !snapped.is_zero() {
+            out.push((*c, snapped));
+        }
+    }
+    Ok((quantum, out))
 }
 
 pub(super) fn snap_raw_model(
@@ -434,20 +554,7 @@ pub(super) fn snap_raw_model(
         if idx & 0x7F == 0 {
             check_abort(abort)?;
         }
-        let max_order = row.terms.iter().filter_map(|(_, v)| decimal_order(v)).max();
-        let quantum = max_order.map(|order| {
-            order
-                .saturating_sub(i64::from(digits.get()))
-                .saturating_add(1)
-        });
-        let terms = row
-            .terms
-            .iter()
-            .map(|(c, v)| Ok((*c, snap_with_quantum(v, quantum, digits)?)))
-            .collect::<Result<Vec<_>, scale::ScaleError>>()?
-            .into_iter()
-            .filter(|(_, v)| !v.is_zero())
-            .collect();
+        let (quantum, terms) = snap_terms(&row.terms, digits)?;
         let lo = row
             .lower
             .as_ref()
@@ -466,20 +573,7 @@ pub(super) fn snap_raw_model(
         if idx & 0x7F == 0 {
             check_abort(abort)?;
         }
-        let max_order = obj.terms.iter().filter_map(|(_, v)| decimal_order(v)).max();
-        let quantum = max_order.map(|order| {
-            order
-                .saturating_sub(i64::from(digits.get()))
-                .saturating_add(1)
-        });
-        let terms = obj
-            .terms
-            .iter()
-            .map(|(c, v)| Ok((*c, snap_with_quantum(v, quantum, digits)?)))
-            .collect::<Result<Vec<_>, scale::ScaleError>>()?
-            .into_iter()
-            .filter(|(_, v)| !v.is_zero())
-            .collect();
+        let (_, terms) = snap_terms(&obj.terms, digits)?;
         let constant = snap_own(&obj.constant, digits)?;
         objectives.push(raw::RawObjective::new(
             obj.name.clone(),

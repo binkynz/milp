@@ -296,3 +296,343 @@ fn from_problem_indexes_rescale_objectives_by_objective_slot() {
     // min 2 * y_scaled + 11 for y_scaled in [0, 3] = 11.
     assert_eq!(sol_raw.objective(), Some(&rat(11, 1)));
 }
+
+fn scale_raw_for_test(raw_model: &milp_core::raw::RawModel) -> milp_core::scale::ScaledSpec {
+    milp_core::scale::ExactScaler::exact()
+        .scale(raw_model, None)
+        .expect("scale raw model")
+}
+
+fn dec(v: i64) -> milp_exact::decimal::Decimal {
+    milp_exact::decimal::Decimal::integer(v)
+}
+
+fn coeff(v: i64) -> milp_core::domain::Coefficient {
+    milp_core::domain::Coefficient::try_from(v).expect("valid coeff")
+}
+
+fn raw_model_to_rational_session(
+    spec: &milp_core::scale::ScaledSpec,
+    policy: simplex_policy::SimplexPolicy,
+) -> super::ExactLpSession {
+    let var_bounds: Vec<(Option<number::Rational>, Option<number::Rational>)> = spec
+        .columns
+        .iter()
+        .map(|col| {
+            (
+                col.lower_side
+                    .finite()
+                    .map(|v| number::Rational::from(i128::from(v))),
+                col.upper_side
+                    .finite()
+                    .map(|v| number::Rational::from(i128::from(v))),
+            )
+        })
+        .collect();
+    let rows: Vec<super::RationalRowSpec> = spec
+        .rows
+        .iter()
+        .map(|row| {
+            let terms = row
+                .terms
+                .iter()
+                .map(|&(idx, c)| {
+                    (
+                        crate::Var::from_slot(u32::try_from(idx).expect("slot")),
+                        number::Rational::from(i128::from(c.get())),
+                    )
+                })
+                .collect();
+            let (lo, hi) = row.range.bounds();
+            (
+                terms,
+                lo.map(|v| number::Rational::from(i128::from(v))),
+                hi.map(|v| number::Rational::from(i128::from(v))),
+            )
+        })
+        .collect();
+    let obj_terms: Vec<(crate::Var, number::Rational)> = spec
+        .objectives
+        .first()
+        .map(|obj| {
+            obj.terms
+                .iter()
+                .map(|&(idx, c)| {
+                    (
+                        crate::Var::from_slot(u32::try_from(idx).expect("slot")),
+                        number::Rational::from(i128::from(c.get())),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    super::ExactLpSession::from_rational(
+        &var_bounds,
+        &rows,
+        crate::LpSense::Minimize,
+        &obj_terms,
+        &rat(0, 1),
+        policy,
+    )
+    .expect("from_rational")
+}
+
+#[test]
+fn from_scaled_spec_validation_rejects_bad_inputs_and_accepts_empty_feasible_row() {
+    use milp_core::{domain, raw};
+
+    let policy = simplex_policy::SimplexPolicy::default();
+    let base_model = raw::RawModel::new(
+        "base",
+        vec![
+            raw::RawColumn::new(
+                "x",
+                raw::RawVarKind::Continuous,
+                raw::RawBounds::new(Some(dec(0)), Some(dec(5))),
+            ),
+            raw::RawColumn::new(
+                "y",
+                raw::RawVarKind::Continuous,
+                raw::RawBounds::new(Some(dec(0)), Some(dec(5))),
+            ),
+        ],
+        vec![raw::RawRow::at_most(
+            "r0",
+            vec![(0, dec(1)), (1, dec(1))],
+            dec(4),
+        )],
+        vec![raw::RawObjective::minimize(
+            "obj",
+            vec![(0, dec(2)), (1, dec(4))],
+        )],
+    )
+    .expect("base model");
+    let base_spec = scale_raw_for_test(&base_model);
+
+    // 1. Empty feasible row is accepted and preserves row count.
+    let mut empty_ok = base_spec.clone();
+    let mut empty_row = base_spec.rows.first().expect("row 0").clone();
+    empty_row.terms.clear();
+    empty_row.range = domain::Range::between(-2, 3).expect("range");
+    empty_ok.rows.push(empty_row);
+    let mut sess_ok =
+        super::ExactLpSession::from_scaled_spec(&empty_ok, policy).expect("empty feasible row");
+    assert_eq!(sess_ok.num_rows(), 2);
+    let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+    let sol = sess_ok
+        .solve(&crate::LpOptions::new(), &mut clk)
+        .expect("solve");
+    assert_eq!(sol.status(), crate::Status::Optimal);
+    assert_eq!(sol.objective(), Some(&rat(0, 1)));
+
+    // 2. Empty infeasible rows return Err(UnreachableRow).
+    for bad_range in [
+        domain::Range::AtLeast(1),
+        domain::Range::AtMost(-1),
+        domain::Range::Equal(2),
+        domain::Range::between(1, 3).expect("range"),
+    ] {
+        let mut empty_bad = base_spec.clone();
+        let row0 = empty_bad.rows.first_mut().expect("row 0");
+        row0.terms.clear();
+        row0.range = bad_range;
+        assert_eq!(
+            super::ExactLpSession::from_scaled_spec(&empty_bad, policy).unwrap_err(),
+            crate::LpError::UnreachableRow,
+            "expected UnreachableRow for {bad_range:?}"
+        );
+    }
+
+    // 3. Out-of-range column index returns Err(UnknownVar) in row and objective.
+    let mut oor_row = base_spec.clone();
+    oor_row
+        .rows
+        .first_mut()
+        .expect("row 0")
+        .terms
+        .push((2, coeff(1)));
+    assert_eq!(
+        super::ExactLpSession::from_scaled_spec(&oor_row, policy).unwrap_err(),
+        crate::LpError::UnknownVar(crate::Var::from_slot(2))
+    );
+    let mut oor_obj = base_spec.clone();
+    oor_obj
+        .objectives
+        .first_mut()
+        .expect("obj 0")
+        .terms
+        .push((5, coeff(1)));
+    assert_eq!(
+        super::ExactLpSession::from_scaled_spec(&oor_obj, policy).unwrap_err(),
+        crate::LpError::UnknownVar(crate::Var::from_slot(5))
+    );
+
+    // 4. Duplicate column index is rejected in both row and objective (sorted and unsorted).
+    let mut dup_row_sorted = base_spec.clone();
+    dup_row_sorted.rows.first_mut().expect("row 0").terms = vec![(0, coeff(1)), (0, coeff(2))];
+    assert!(super::ExactLpSession::from_scaled_spec(&dup_row_sorted, policy).is_err());
+
+    let mut dup_row_unsorted = base_spec.clone();
+    dup_row_unsorted.rows.first_mut().expect("row 0").terms =
+        vec![(1, coeff(1)), (0, coeff(1)), (1, coeff(2))];
+    assert!(super::ExactLpSession::from_scaled_spec(&dup_row_unsorted, policy).is_err());
+
+    let mut dup_obj = base_spec.clone();
+    dup_obj.objectives.first_mut().expect("obj 0").terms =
+        vec![(1, coeff(2)), (0, coeff(2)), (1, coeff(4))];
+    assert!(super::ExactLpSession::from_scaled_spec(&dup_obj, policy).is_err());
+
+    // 5. Multiple objectives rejected with Err(NotPureLp).
+    let mut multi_obj = base_spec;
+    let extra = multi_obj.objectives.first().expect("obj 0").clone();
+    multi_obj.objectives.push(extra);
+    assert!(matches!(
+        super::ExactLpSession::from_scaled_spec(&multi_obj, policy),
+        Err(crate::LpError::NotPureLp { .. })
+    ));
+}
+
+#[test]
+fn from_scaled_spec_matches_from_rational_on_ranged_free_fixed_and_non_unit_gcd() {
+    use milp_core::raw;
+
+    let policy = simplex_policy::SimplexPolicy::default();
+
+    // Optimal: ranged row, free column, fixed column, non-unit GCD objective (gcd = 3).
+    let opt_model = raw::RawModel::new(
+        "opt",
+        vec![
+            raw::RawColumn::new(
+                "x_free",
+                raw::RawVarKind::Continuous,
+                raw::RawBounds::free(),
+            ),
+            raw::RawColumn::new(
+                "y_fixed",
+                raw::RawVarKind::Continuous,
+                raw::RawBounds::fixed(dec(2)),
+            ),
+            raw::RawColumn::new(
+                "z_nonneg",
+                raw::RawVarKind::Continuous,
+                raw::RawBounds::nonnegative(),
+            ),
+        ],
+        vec![
+            raw::RawRow::between("r_range", vec![(0, dec(1)), (1, dec(1))], dec(1), dec(5))
+                .expect("range"),
+            raw::RawRow::at_least("r_ge", vec![(0, dec(2)), (2, dec(1))], dec(3)),
+        ],
+        vec![raw::RawObjective::minimize(
+            "obj",
+            vec![(0, dec(6)), (1, dec(9)), (2, dec(12))],
+        )],
+    )
+    .expect("opt model");
+    let opt_spec = scale_raw_for_test(&opt_model);
+    let mut s_spec = super::ExactLpSession::from_scaled_spec(&opt_spec, policy).expect("spec");
+    let mut s_rat = raw_model_to_rational_session(&opt_spec, policy);
+    let mut c1 = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+    let mut c2 = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+    let r_spec = s_spec
+        .solve(&crate::LpOptions::new(), &mut c1)
+        .expect("sol spec");
+    let r_rat = s_rat
+        .solve(&crate::LpOptions::new(), &mut c2)
+        .expect("sol rat");
+    assert_eq!(r_spec.status(), crate::Status::Optimal);
+    assert_eq!(r_spec.status(), r_rat.status());
+    assert_eq!(r_spec.primals(), r_rat.primals());
+    assert_eq!(r_spec.objective(), r_rat.objective());
+    // x_free = 3/2, y_fixed = 2, z_nonneg = 0 -> 6*(3/2) + 9*2 + 12*0 = 27
+    assert_eq!(r_spec.objective(), Some(&rat(27, 1)));
+    assert_eq!(s_spec.mirror().objective().rescale.sigma(), &rat(1, 3));
+
+    // Infeasible: ranged row + fixed column contradiction, parity on status & farkas.
+    let inf_model = raw::RawModel::new(
+        "inf",
+        vec![
+            raw::RawColumn::new(
+                "x",
+                raw::RawVarKind::Continuous,
+                raw::RawBounds::new(Some(dec(0)), Some(dec(10))),
+            ),
+            raw::RawColumn::new(
+                "y",
+                raw::RawVarKind::Continuous,
+                raw::RawBounds::fixed(dec(1)),
+            ),
+            raw::RawColumn::new(
+                "z",
+                raw::RawVarKind::Continuous,
+                raw::RawBounds::new(Some(dec(0)), Some(dec(10))),
+            ),
+        ],
+        vec![
+            raw::RawRow::between("r1", vec![(0, dec(1)), (2, dec(1))], dec(1), dec(3)).expect("r1"),
+            raw::RawRow::at_least("r2", vec![(0, dec(1)), (1, dec(1)), (2, dec(1))], dec(5)),
+        ],
+        vec![raw::RawObjective::minimize(
+            "obj",
+            vec![(0, dec(6)), (1, dec(12)), (2, dec(18))],
+        )],
+    )
+    .expect("inf model");
+    let inf_spec = scale_raw_for_test(&inf_model);
+    let mut s_inf_spec =
+        super::ExactLpSession::from_scaled_spec(&inf_spec, policy).expect("inf spec");
+    let mut s_inf_rat = raw_model_to_rational_session(&inf_spec, policy);
+    let mut c3 = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+    let mut c4 = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+    let r_inf_spec = s_inf_spec
+        .solve(&crate::LpOptions::new(), &mut c3)
+        .expect("sol inf spec");
+    let r_inf_rat = s_inf_rat
+        .solve(&crate::LpOptions::new(), &mut c4)
+        .expect("sol inf rat");
+    assert_eq!(r_inf_spec.status(), crate::Status::Infeasible);
+    assert_eq!(r_inf_spec.status(), r_inf_rat.status());
+    assert_eq!(r_inf_spec.farkas(), r_inf_rat.farkas());
+
+    // Unbounded: free column + non-unit GCD objective, parity on status & ray.
+    let unb_model = raw::RawModel::new(
+        "unb",
+        vec![
+            raw::RawColumn::new(
+                "x_free",
+                raw::RawVarKind::Continuous,
+                raw::RawBounds::free(),
+            ),
+            raw::RawColumn::new(
+                "y",
+                raw::RawVarKind::Continuous,
+                raw::RawBounds::fixed(dec(1)),
+            ),
+        ],
+        vec![raw::RawRow::at_least(
+            "r1",
+            vec![(0, dec(1)), (1, dec(1))],
+            dec(0),
+        )],
+        vec![raw::RawObjective::minimize(
+            "obj",
+            vec![(0, dec(-6)), (1, dec(9))],
+        )],
+    )
+    .expect("unb model");
+    let unb_spec = scale_raw_for_test(&unb_model);
+    let mut s_unb_spec =
+        super::ExactLpSession::from_scaled_spec(&unb_spec, policy).expect("unb spec");
+    let mut s_unb_rat = raw_model_to_rational_session(&unb_spec, policy);
+    let mut c5 = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+    let mut c6 = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+    let r_unb_spec = s_unb_spec
+        .solve(&crate::LpOptions::new(), &mut c5)
+        .expect("sol unb spec");
+    let r_unb_rat = s_unb_rat
+        .solve(&crate::LpOptions::new(), &mut c6)
+        .expect("sol unb rat");
+    assert_eq!(r_unb_spec.status(), crate::Status::Unbounded);
+    assert_eq!(r_unb_spec.status(), r_unb_rat.status());
+    assert_eq!(r_unb_spec.ray(), r_unb_rat.ray());
+}

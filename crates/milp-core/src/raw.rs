@@ -4,7 +4,6 @@
 //! base-10 [`decimal::Decimal`] coordinates prior to rational scaling, free-side steering, or
 //! LP solver lowering.
 
-use std::collections::BTreeSet;
 use std::fmt;
 
 use thiserror::Error;
@@ -361,6 +360,8 @@ impl RawModel {
     /// Validates all column references, row ranges, and non-duplicate term indices.
     pub fn validate(&self) -> Result<(), RawError> {
         let num_cols = self.columns.len();
+        let mut seen = vec![0_u32; num_cols];
+        let mut stamp = 0_u32;
 
         for row in &self.rows {
             if row.lower.is_none() && row.upper.is_none() {
@@ -375,14 +376,23 @@ impl RawModel {
                     context: row.name.clone(),
                 });
             }
-            validate_terms(&row.name, &row.terms, num_cols)?;
+            validate_terms(&row.name, &row.terms, num_cols, &mut seen, &mut stamp)?;
         }
 
         for obj in &self.objectives {
-            validate_terms(&obj.name, &obj.terms, num_cols)?;
+            validate_terms(&obj.name, &obj.terms, num_cols, &mut seen, &mut stamp)?;
         }
 
         Ok(())
+    }
+}
+
+fn advance_stamp(seen: &mut [u32], stamp: &mut u32) {
+    if *stamp == u32::MAX {
+        seen.fill(0);
+        *stamp = 1;
+    } else {
+        *stamp += 1;
     }
 }
 
@@ -390,21 +400,26 @@ fn validate_terms(
     context: &str,
     terms: &[(usize, decimal::Decimal)],
     num_cols: usize,
+    seen: &mut [u32],
+    stamp: &mut u32,
 ) -> Result<(), RawError> {
-    let mut seen = BTreeSet::new();
+    advance_stamp(seen, stamp);
     for (col, val) in terms {
-        if *col >= num_cols {
+        let Some(slot) = seen.get_mut(*col) else {
             return Err(RawError::ColumnOutOfRange {
                 context: context.to_owned(),
                 column: *col,
                 num_columns: num_cols,
             });
-        }
-        if !val.is_zero() && !seen.insert(*col) {
-            return Err(RawError::DuplicateTerm {
-                context: context.to_owned(),
-                column: *col,
-            });
+        };
+        if !val.is_zero() {
+            if *slot == *stamp {
+                return Err(RawError::DuplicateTerm {
+                    context: context.to_owned(),
+                    column: *col,
+                });
+            }
+            *slot = *stamp;
         }
     }
 
@@ -517,5 +532,67 @@ mod tests {
             raw::RawModel::new("dup", cols, vec![dup], objs),
             Err(raw::RawError::DuplicateTerm { column: 0, .. })
         ));
+    }
+
+    #[test]
+    fn validate_terms_stamp_wraps_and_reports_first_duplicate_row() {
+        let mut seen = vec![u32::MAX, 7];
+        let mut stamp = u32::MAX;
+        raw::advance_stamp(&mut seen, &mut stamp);
+        assert_eq!(stamp, 1);
+        assert_eq!(seen, vec![0, 0]);
+        assert!(
+            raw::validate_terms(
+                "r",
+                &[
+                    (0, decimal::Decimal::integer(1)),
+                    (1, decimal::Decimal::integer(2))
+                ],
+                2,
+                &mut seen,
+                &mut stamp
+            )
+            .is_ok()
+        );
+        assert_eq!(stamp, 2);
+
+        let cols = vec![
+            raw::RawColumn::new("x", raw::RawVarKind::Continuous, raw::RawBounds::free()),
+            raw::RawColumn::new("y", raw::RawVarKind::Continuous, raw::RawBounds::free()),
+        ];
+        let rows = vec![
+            raw::RawRow::equal(
+                "r0",
+                vec![
+                    (0, decimal::Decimal::integer(1)),
+                    (1, decimal::Decimal::integer(0)),
+                    (1, decimal::Decimal::integer(2)),
+                ],
+                decimal::Decimal::integer(1),
+            ),
+            raw::RawRow::equal(
+                "r1",
+                vec![
+                    (1, decimal::Decimal::integer(3)),
+                    (1, decimal::Decimal::integer(4)),
+                ],
+                decimal::Decimal::integer(5),
+            ),
+            raw::RawRow::equal(
+                "r2",
+                vec![
+                    (0, decimal::Decimal::integer(1)),
+                    (0, decimal::Decimal::integer(2)),
+                ],
+                decimal::Decimal::integer(1),
+            ),
+        ];
+        assert_eq!(
+            raw::RawModel::new("dup_order", cols, rows, Vec::new()),
+            Err(raw::RawError::DuplicateTerm {
+                context: String::from("r1"),
+                column: 1,
+            })
+        );
     }
 }

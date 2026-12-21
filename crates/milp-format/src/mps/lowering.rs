@@ -9,8 +9,6 @@
 
 mod problem;
 
-use std::collections::BTreeSet;
-
 use num_traits::{Signed as _, ToPrimitive as _};
 
 use milp_core::problem::{self as core_problem, metadata};
@@ -468,16 +466,30 @@ pub(super) fn resolve_boxes(model: &mps::Mps) -> Result<Vec<mps::DecimalBounds>,
     model.boxes()
 }
 
+fn advance_stamp(seen: &mut [u32], stamp: &mut u32) {
+    if *stamp == u32::MAX {
+        seen.fill(0);
+        *stamp = 1;
+    } else {
+        *stamp += 1;
+    }
+}
+
 pub(super) fn validate_column_entries(model: &mps::Mps) -> Result<(), (String, usize, bool)> {
     let row_count = model.rows().len();
+    let mut seen = vec![0_u32; row_count];
+    let mut stamp = 0_u32;
     for column in model.columns() {
-        let mut seen_rows = BTreeSet::new();
+        advance_stamp(&mut seen, &mut stamp);
         for entry in &column.entries {
-            if entry.row >= row_count {
+            let Some(slot) = seen.get_mut(entry.row) else {
                 return Err((column.name.clone(), entry.row, true));
-            }
-            if !entry.value.is_zero() && !seen_rows.insert(entry.row) {
-                return Err((column.name.clone(), entry.row, false));
+            };
+            if !entry.value.is_zero() {
+                if *slot == stamp {
+                    return Err((column.name.clone(), entry.row, false));
+                }
+                *slot = stamp;
             }
         }
     }
@@ -583,6 +595,40 @@ mod tests {
         assert_eq!(
             implicit.boxes().unwrap(),
             vec![(None, Some(decimal::Decimal::integer(-5)))]
+        );
+    }
+
+    #[test]
+    fn validate_column_entries_stamp_wraps_and_reports_first_duplicate() {
+        let mut seen = vec![u32::MAX, 42, 0];
+        let mut stamp = u32::MAX;
+        lowering::advance_stamp(&mut seen, &mut stamp);
+        assert_eq!(stamp, 1);
+        assert_eq!(seen, vec![0, 0, 0]);
+        lowering::advance_stamp(&mut seen, &mut stamp);
+        assert_eq!(stamp, 2);
+
+        let text = "\
+NAME DUP
+ROWS
+ E R0
+ E R1
+COLUMNS
+ C0 R0 1
+ C0 R1 2
+ C1 R0 0
+ C1 R0 1
+ C1 R1 3
+ C1 R1 4
+ C1 R0 5
+ C2 R0 1
+ C2 R0 2
+ENDATA
+";
+        let model = crate::mps::Mps::parse(text).unwrap();
+        assert_eq!(
+            lowering::validate_column_entries(&model),
+            Err((String::from("C1"), 1, false))
         );
     }
 }
