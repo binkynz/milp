@@ -383,8 +383,8 @@ impl SteeringTable {
         }
     }
 
-    /// Applies carried [`PendingPseudocostUpdates`] conflict and inference bumps into `self`
-    /// in the same canonical `(col, dir)` observation order as [`PendingPseudocostUpdates::flush_into`].
+    /// Applies carried [`super::PendingPseudocostUpdates`] conflict and inference bumps into `self`
+    /// in the same canonical `(col, dir)` observation order as [`super::PendingPseudocostUpdates::flush_into`].
     pub fn apply_pending(&mut self, pending: &super::PendingPseudocostUpdates) {
         let mut sorted = pending.observations.clone();
         sorted.sort_by_key(|o| (o.col, matches!(o.dir, branch::BranchDirection::Up)));

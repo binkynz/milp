@@ -19,15 +19,15 @@ use crate::{model, scale, slot, solve, state};
 
 // Per-solve session status, acceptance state, debt, and retry state carried across resumes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::dual) struct Session {
-    pub(in crate::dual) debt: crate::basis::work::Debt,
-    pub(in crate::dual) acceptance: acceptance::Acceptance,
-    pub(in crate::dual) strictness: verification::Strictness,
-    pub(in crate::dual) vertex_confirmation: solve::solution::VertexConfirmation,
-    pub(in crate::dual) retry: verification::Retry,
+pub(super) struct Session {
+    pub(super) debt: crate::basis::work::Debt,
+    pub(super) acceptance: acceptance::Acceptance,
+    pub(super) strictness: verification::Strictness,
+    pub(super) vertex_confirmation: solve::solution::VertexConfirmation,
+    pub(super) retry: verification::Retry,
     // The exact bound of the optimum the retry first rejected, while the solve that rejected it
     // stands.
-    pub(in crate::dual) held: Option<unscaled::Held>,
+    pub(super) held: Option<unscaled::Held>,
 }
 
 impl dual::Dual {

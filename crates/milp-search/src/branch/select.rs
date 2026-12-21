@@ -116,7 +116,7 @@ pub(crate) struct LpSelectRuntime<'a> {
     pub(crate) proof_bounds: StrongBranchProofBounds,
 }
 
-/// Outcome returned by [`ReliabilitySelector::select_with_lp`], capturing forced strong-branching
+/// Outcome returned by [`ReliabilitySelector::select_with_lp_with_learning`], capturing forced strong-branching
 /// fixings that require re-solving the node relaxation before choosing a branching variable.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -189,7 +189,7 @@ impl LpSelectContext {
 }
 
 /// Deterministic reliability / strong / hybrid branching selector pairing
-/// [`branch::PseudocostTable`] with [`probe::probe_candidate`].
+/// [`branch::PseudocostTable`] with [`branch::probe::probe_candidate_with_learning`].
 #[derive(Clone, Debug)]
 pub struct ReliabilitySelector {
     table: branch::PseudocostTable,

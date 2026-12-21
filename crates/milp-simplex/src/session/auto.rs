@@ -22,7 +22,7 @@ pub(crate) enum BasisWarmth {
 }
 
 /// Selects the simplex execution engine for the next [`session::Session::solve`] call.
-pub(in crate::session) fn select_engine(
+pub(super) fn select_engine(
     model: &model::Model,
     state: &state::State,
     basis: &shared_basis::Basis,
@@ -382,7 +382,7 @@ fn select_cold(
 
 /// Evaluates the `O(1)` upper bound guarding cold sifting candidate scans and direct wide
 /// primal complement retries.
-pub(in crate::session) fn exceeds_sift_upper_bound(
+pub(super) fn exceeds_sift_upper_bound(
     model: &model::Model,
     sifting: &policy::SiftingPolicy,
 ) -> bool {

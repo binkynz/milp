@@ -35,12 +35,12 @@ pub(super) const JUMP_LARGEST_VIOL: i128 = 1_i128 << 50;
 pub(super) const JUMP_LARGEST_COEFF: i128 = 1_i128 << 40;
 pub(super) const JUMP_WEIGHT_CAP: u64 = 1_u64 << 20;
 pub(super) const JUMP_SAMPLE_SIZE: usize = 35;
-/// Default number of sweeps without progress that ends one walk pass (see [`IdleRule`]).
+/// Default number of sweeps without progress that ends one walk pass (see [`rows::IdleRule`]).
 pub(super) const JUMP_IDLE_SWEEPS: u64 = 4;
 /// Default plateau breakout patience (steps multiplier `2 * patience`) per walk pass.
 pub(super) const JUMP_BREAKOUT_PATIENCE: usize = 16;
 
-/// Operating regime governing [`run_walk_sat`].
+/// Operating regime governing [`run_walk_sat_inner`].
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WalkSatMode {
@@ -71,7 +71,7 @@ pub(crate) struct WalkSatSuiteOpts<'a> {
     pub(crate) pre_lp_seed: Option<&'a [i64]>,
 }
 
-/// Configuration parameters controlling [`run_walk_sat`].
+/// Configuration parameters controlling [`run_walk_sat_inner`].
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WalkSatConfig {
@@ -651,7 +651,7 @@ pub(super) fn walk_completion_reserve_sub(
     Some(one_completion.min(total / 2).max(1))
 }
 
-/// Charges one dense pass over `len` entries directly on `clock` (see [`charge_dense_scan`]).
+/// Charges one dense pass over `len` entries directly on `clock` (see [`scoring::charge_dense_scan`]).
 pub(super) fn charge_clock_dense_scan(clock: &mut clock::DetClock, len: usize) {
     clock.record(
         clock::CounterFamily::Scan,

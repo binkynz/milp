@@ -1,4 +1,4 @@
-//! Built-in [`PresolveRule`] implementations for every canonical [`PresolveRuleId`].
+//! Built-in [`super::PresolveRule`] implementations for every canonical [`milp_model::ablation::PresolveRuleId`].
 
 use milp_core::clock;
 use milp_model::ablation;

@@ -486,7 +486,7 @@ fn run_lock_fixing_observed(
 
         if frame_stopped {
             if !clock::CancelToken::any_cancelled(cancel) {
-                match ranking::try_emit_partial_or_repaired(
+                match verify::completion_stage::complete_current_or_partial_i64(
                     km,
                     &vals,
                     best_partial.as_ref().map(|(_, p)| p.as_slice()),

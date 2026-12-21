@@ -238,7 +238,12 @@ impl SparseBranchEngine {
             let (Some(&b), Some(&o)) = (ws.cols.boxes.get(c_idx), ws.cols.opens.get(c_idx)) else {
                 continue;
             };
-            let new_box = (b.lower(), b.upper(), o.lower_open, o.upper_open);
+            let new_box = stamp::TentativeBound {
+                lo: b.lower(),
+                hi: b.upper(),
+                lo_open: o.lower_open,
+                hi_open: o.upper_open,
+            };
             let Some(old_box) = self.base_bounds.get(c_idx) else {
                 continue;
             };
@@ -272,7 +277,12 @@ impl SparseBranchEngine {
                         continue;
                     };
                     if let Some(Some(span)) = self.base_row_spans.get_mut(r_idx) {
-                        let _ = disjunctive_eval::apply_coeff_delta(span, coeff, old_box, new_box);
+                        let _ = disjunctive_eval::apply_coeff_delta(
+                            span,
+                            coeff,
+                            old_box.as_tuple(),
+                            new_box.as_tuple(),
+                        );
                     }
                 }
             }

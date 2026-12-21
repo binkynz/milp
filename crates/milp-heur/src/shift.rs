@@ -321,7 +321,7 @@ pub(crate) fn run_shift_in_suite(
                 continue;
             }
             if !clock::CancelToken::any_cancelled(cancel) {
-                let emitted = emit_shift_partial_or_current(
+                let emitted = verify::completion_stage::complete_current_or_partial_i64(
                     km,
                     &vals,
                     best_partial.as_ref().map(|(_, p)| p.as_slice()),
@@ -462,7 +462,7 @@ pub(crate) fn run_shift_in_suite(
             break;
         }
         if clock.is_frame_expired() {
-            let emitted = emit_shift_partial_or_current(
+            let emitted = verify::completion_stage::complete_current_or_partial_i64(
                 km,
                 &vals,
                 best_partial.as_ref().map(|(_, p)| p.as_slice()),
@@ -543,42 +543,6 @@ fn start_slice_sub_ticks(
     let starts_left = u64::try_from(starts.saturating_sub(start_idx).max(1)).unwrap_or(1);
 
     (avail / starts_left).max(1)
-}
-
-fn emit_shift_partial_or_current(
-    km: &model::Model,
-    current_vals: &[i64],
-    best_partial: Option<&[i64]>,
-    lp_policy: &policy::LpBridgePolicy,
-    target: verify::completion_stage::CompletionTarget,
-    cancel: Option<&clock::CancelToken>,
-    clock: &mut clock::DetClock,
-) -> Result<verify::completion_stage::RuleOutcome, heur::HeurError> {
-    let first = verify::completion_stage::complete_or_defer_i64(
-        km,
-        current_vals,
-        lp_policy,
-        target,
-        cancel,
-        clock,
-    )?;
-    if !matches!(first, verify::completion_stage::RuleOutcome::None) {
-        return Ok(first);
-    }
-    if let Some(partial_vals) = best_partial
-        && partial_vals != current_vals
-    {
-        return verify::completion_stage::complete_or_defer_i64(
-            km,
-            partial_vals,
-            lp_policy,
-            target,
-            cancel,
-            clock,
-        );
-    }
-
-    Ok(verify::completion_stage::RuleOutcome::None)
 }
 
 fn record_shift_outcome(

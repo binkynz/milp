@@ -232,15 +232,16 @@ impl LpSession {
         self.diag.farkas_ray = None;
         self.diag.vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
         self.discard_pending_presolve_warm();
-        let oid = self
-            .lowered
-            .objective_ids
-            .get(obj_slot)
-            .copied()
-            .ok_or(SessionError::InvalidObjective { slot: obj_slot })?;
+        let oid = self.lowered.objective_ids.get(obj_slot).copied().ok_or(
+            SessionError::InvalidObjective {
+                slot: Some(obj_slot),
+            },
+        )?;
         self.simplex
             .activate(oid)
-            .map_err(|_| SessionError::InvalidObjective { slot: obj_slot })
+            .map_err(|_| SessionError::InvalidObjective {
+                slot: Some(obj_slot),
+            })
     }
 
     /// Captures a full simplex basis snapshot (including pricing weights) for warm re-solve ladders.

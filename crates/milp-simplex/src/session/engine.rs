@@ -6,7 +6,7 @@
 //! and Sifting engine state lazily on first dispatch so Dual and MIP child-node solves pay zero
 //! allocation or invalidation cost for unused engines.
 
-pub(in crate::session) mod impls;
+pub(super) mod impls;
 
 use milp_core::clock;
 use milp_exact::value;
@@ -20,24 +20,24 @@ use crate::{model, policy, primal, scale, session, sifting, slot, solve, state};
 
 /// Per-run budget and cutoff parameters supplied uniformly to every simplex engine.
 #[derive(Clone, Copy, Debug)]
-pub(in crate::session) struct EngineRequest {
-    pub(in crate::session) pivots: solve::Pivots,
-    pub(in crate::session) cutoff: Option<i64>,
+pub(super) struct EngineRequest {
+    pub(super) pivots: solve::Pivots,
+    pub(super) cutoff: Option<i64>,
 }
 
 /// Shared basis, iterate, model, counter, cancellation, and clock handles borrowed for one run.
-pub(in crate::session) struct EngineCtx<'a> {
-    pub(in crate::session) model: &'a model::Model,
-    pub(in crate::session) scaling: &'a scale::Scaling,
-    pub(in crate::session) state: &'a mut state::State,
-    pub(in crate::session) basis: &'a mut shared_basis::Basis,
-    pub(in crate::session) counters: &'a mut counter::Counters,
-    pub(in crate::session) cancel: Option<&'a clock::CancelToken>,
-    pub(in crate::session) clock: &'a mut clock::DetClock,
+pub(super) struct EngineCtx<'a> {
+    pub(super) model: &'a model::Model,
+    pub(super) scaling: &'a scale::Scaling,
+    pub(super) state: &'a mut state::State,
+    pub(super) basis: &'a mut shared_basis::Basis,
+    pub(super) counters: &'a mut counter::Counters,
+    pub(super) cancel: Option<&'a clock::CancelToken>,
+    pub(super) clock: &'a mut clock::DetClock,
 }
 
 /// Unified control-plane interface implemented by every solver engine under [`session::Session`].
-pub(in crate::session) trait SimplexEngine {
+pub(super) trait SimplexEngine {
     fn begin(&mut self, ctx: &mut EngineCtx<'_>, request: EngineRequest);
 
     fn start(
@@ -106,7 +106,7 @@ impl EngineBank {
         }
     }
 
-    pub(in crate::session) fn from_parts(
+    pub(super) fn from_parts(
         dual: Box<dual::Dual>,
         primal: Option<Box<primal::Primal>>,
     ) -> EngineBank {
@@ -125,7 +125,7 @@ impl EngineBank {
         &mut self.dual
     }
 
-    pub(in crate::session) fn primal_mut(
+    pub(super) fn primal_mut(
         &mut self,
         scaling: &scale::Scaling,
         settings: policy::SimplexPolicy,
@@ -134,7 +134,7 @@ impl EngineBank {
             .get_or_insert_with(|| Box::new(primal::Primal::new(scaling, settings)))
     }
 
-    pub(in crate::session) fn sifting_driver(
+    pub(super) fn sifting_driver(
         &mut self,
         scaling: &scale::Scaling,
         settings: policy::SimplexPolicy,
@@ -148,7 +148,7 @@ impl EngineBank {
         impls::SiftingDriver::new(sifting, &mut self.dual, primal)
     }
 
-    pub(in crate::session) fn grow(&mut self, scaling: &scale::Scaling) {
+    pub(super) fn grow(&mut self, scaling: &scale::Scaling) {
         if let Some(primal) = &mut self.primal {
             primal.grow(scaling);
         }
@@ -157,7 +157,7 @@ impl EngineBank {
         }
     }
 
-    pub(in crate::session) fn invalidate_non_dual(&mut self, scaling: &scale::Scaling) {
+    pub(super) fn invalidate_non_dual(&mut self, scaling: &scale::Scaling) {
         if let Some(primal) = &mut self.primal {
             primal.invalidate_after_mutation(scaling);
         }
@@ -166,10 +166,7 @@ impl EngineBank {
         }
     }
 
-    pub(in crate::session) fn preserve_primal_for_objective_replace(
-        &mut self,
-        scaling: &scale::Scaling,
-    ) {
+    pub(super) fn preserve_primal_for_objective_replace(&mut self, scaling: &scale::Scaling) {
         if let Some(primal) = &mut self.primal {
             primal.prepare_for_objective_replace(scaling);
         }
@@ -178,19 +175,19 @@ impl EngineBank {
         }
     }
 
-    pub(in crate::session) fn invalidate_primal_primals_for_box_change(&mut self) {
+    pub(super) fn invalidate_primal_primals_for_box_change(&mut self) {
         if let Some(primal) = &mut self.primal {
             primal.invalidate_primals_for_box_change();
         }
     }
 
-    pub(in crate::session) fn invalidate_primal_from_peer(&mut self) {
+    pub(super) fn invalidate_primal_from_peer(&mut self) {
         if let Some(primal) = &mut self.primal {
             primal.invalidate_from_peer_engine();
         }
     }
 
-    pub(in crate::session) fn apply_policy(
+    pub(super) fn apply_policy(
         &mut self,
         scaling: &scale::Scaling,
         settings: policy::SimplexPolicy,
@@ -206,7 +203,7 @@ impl EngineBank {
         }
     }
 
-    pub(in crate::session) fn invalidate_sifting_stage(&mut self) {
+    pub(super) fn invalidate_sifting_stage(&mut self) {
         if let Some(sifting) = &mut self.sifting {
             sifting.invalidate_stage();
         }
@@ -223,10 +220,7 @@ impl EngineBank {
         }
     }
 
-    pub(in crate::session) fn last_solve_baseline_scale(
-        &self,
-        last_engine: session::ActiveEngine,
-    ) -> f64 {
+    pub(super) fn last_solve_baseline_scale(&self, last_engine: session::ActiveEngine) -> f64 {
         if last_engine == session::ActiveEngine::Sifting {
             self.sifting
                 .as_deref()
@@ -236,7 +230,7 @@ impl EngineBank {
         }
     }
 
-    pub(in crate::session) fn vertex_confirmation(
+    pub(super) fn vertex_confirmation(
         &self,
         effective: session::ActiveEngine,
     ) -> solve::solution::VertexConfirmation {
@@ -251,7 +245,7 @@ impl EngineBank {
         }
     }
 
-    pub(in crate::session) fn held(
+    pub(super) fn held(
         &self,
         effective: session::ActiveEngine,
         binding: cert::Binding,
@@ -264,7 +258,7 @@ impl EngineBank {
         }
     }
 
-    pub(in crate::session) fn flush_touched(
+    pub(super) fn flush_touched(
         &mut self,
         effective: session::ActiveEngine,
         basis: &mut shared_basis::Basis,
@@ -280,7 +274,7 @@ impl EngineBank {
         }
     }
 
-    pub(in crate::session) fn tally_into(
+    pub(super) fn tally_into(
         &mut self,
         basis: &mut shared_basis::Basis,
         counters: &mut counter::Counters,
@@ -307,11 +301,11 @@ impl EngineBank {
         self.primal.as_deref().map_or(0, primal::Primal::footprint)
     }
 
-    pub(in crate::session) fn capture_primal_hold(&self) -> Option<primal::HeldPrimal> {
+    pub(super) fn capture_primal_hold(&self) -> Option<primal::HeldPrimal> {
         self.primal.as_deref().map(primal::Primal::capture_hold)
     }
 
-    pub(in crate::session) fn overwrite_primal_hold(&self, slot: &mut Option<primal::HeldPrimal>) {
+    pub(super) fn overwrite_primal_hold(&self, slot: &mut Option<primal::HeldPrimal>) {
         match (&self.primal, slot) {
             (Some(primal), Some(held)) => primal.overwrite_hold(held),
             (Some(primal), slot @ None) => *slot = Some(primal.capture_hold()),
@@ -319,7 +313,7 @@ impl EngineBank {
         }
     }
 
-    pub(in crate::session) fn resume_from(
+    pub(super) fn resume_from(
         &mut self,
         scaling: &scale::Scaling,
         settings: policy::SimplexPolicy,
@@ -341,15 +335,15 @@ impl EngineBank {
         }
     }
 
-    pub(in crate::session) fn clone_dual(&self) -> Box<dual::Dual> {
+    pub(super) fn clone_dual(&self) -> Box<dual::Dual> {
         self.dual.clone()
     }
 
-    pub(in crate::session) fn clone_primal(&self) -> Option<Box<primal::Primal>> {
+    pub(super) fn clone_primal(&self) -> Option<Box<primal::Primal>> {
         self.primal.clone()
     }
 
-    pub(in crate::session) fn carry_from(
+    pub(super) fn carry_from(
         &mut self,
         old: &EngineBank,
         scaling: &scale::Scaling,

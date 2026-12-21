@@ -1,4 +1,4 @@
-//! Incremental `O(deg)` column update and violation-delta evaluation for [`IncrementalRows`].
+//! Incremental `O(deg)` column update and violation-delta evaluation for [`super::IncrementalRows`].
 
 use milp_core::{clock, problem};
 use milp_model::kernel::model;

@@ -1,4 +1,4 @@
-//! Watch-list stepping, deduplication, tombstoning, and compaction for [`WatchArena`].
+//! Watch-list stepping, deduplication, tombstoning, and compaction for [`super::WatchArena`].
 
 use milp_core::clock;
 use milp_core::domain;

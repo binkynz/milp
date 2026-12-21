@@ -11,7 +11,7 @@ use super::cover;
 /// Covering-clique index over a [`kernel::structure::CliqueTable`].
 ///
 /// Knapsack star cliques number one per tail item and share their heavy prefix, so a column
-/// can sit in thousands of them. They are kept as one [`StarFamily`] per row, indexed per
+/// can sit in thousands of them. They are kept as one [`cover::StarFamily`] per row, indexed per
 /// column by `(family, position)`; every other kept clique stays in a per-column list. A cover
 /// lookup then costs the families of its terms times a binary search, not the stars.
 #[derive(Default)]

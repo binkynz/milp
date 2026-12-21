@@ -152,7 +152,6 @@ pub(super) fn evaluate_tree_candidates(
     cands: Vec<heur::PrimalCandidate>,
     cancel: Option<&clock::CancelToken>,
 ) -> Vec<search::IncumbentRecord> {
-    let cancel_flag = cancel;
     let mut accepted = Vec::new();
     for cand in cands {
         let Ok(orig_rats) = view.ctx.problems.postsolve.uncrush_rational(&cand.values) else {
@@ -170,7 +169,7 @@ pub(super) fn evaluate_tree_candidates(
         let eval_res = candidate::CandidateEvaluator::evaluate(
             eval_req,
             candidate::CandidatePoint::OriginalRational(orig_rats),
-            cancel_flag,
+            cancel,
             &mut slot.state.runtime.clock,
         );
         if let Some(inc_state) = eval_res.incumbent

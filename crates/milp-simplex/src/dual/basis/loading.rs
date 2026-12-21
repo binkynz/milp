@@ -1,4 +1,4 @@
-//! Initial, loaded, and cut basis weight synchronization for [`DualBasis`].
+//! Initial, loaded, and cut basis weight synchronization for [`super::DualBasis`].
 
 use milp_core::clock;
 

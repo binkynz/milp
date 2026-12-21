@@ -4,8 +4,20 @@ use milp_core::domain;
 
 use super::super::{disjunctive_eval, math, working};
 
-/// Compact `(lower, upper, lower_open, upper_open)` column bound state.
-pub(crate) type ColBoundState = (i64, i64, bool, bool);
+/// Compact tentative column bound and openness flags for branch probing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TentativeBound {
+    pub(crate) lo: i64,
+    pub(crate) hi: i64,
+    pub(crate) lo_open: bool,
+    pub(crate) hi_open: bool,
+}
+
+impl TentativeBound {
+    pub(crate) const fn as_tuple(self) -> (i64, i64, bool, bool) {
+        (self.lo, self.hi, self.lo_open, self.hi_open)
+    }
+}
 
 /// Flat snapshot of per-column bounds and openness flags.
 #[derive(Clone, Debug)]
@@ -58,33 +70,41 @@ impl ColBoundSnapshot {
     /// Overwrites every column entry from `ws`'s active boxes and openness flags.
     pub(crate) fn sync_from_working(&mut self, ws: &working::Working) {
         for (c_idx, (b, o)) in ws.cols.boxes.iter().zip(ws.cols.opens.iter()).enumerate() {
-            self.set(c_idx, (b.lower(), b.upper(), o.lower_open, o.upper_open));
+            self.set(
+                c_idx,
+                TentativeBound {
+                    lo: b.lower(),
+                    hi: b.upper(),
+                    lo_open: o.lower_open,
+                    hi_open: o.upper_open,
+                },
+            );
         }
     }
 
-    /// Reads `(lo, hi, lo_open, hi_open)` for column `idx` if in range.
-    pub(crate) fn get(&self, idx: usize) -> Option<(i64, i64, bool, bool)> {
-        Some((
-            *self.lo.get(idx)?,
-            *self.hi.get(idx)?,
-            *self.lo_open.get(idx)?,
-            *self.hi_open.get(idx)?,
-        ))
+    /// Reads the tentative bound for column `idx` if in range.
+    pub(crate) fn get(&self, idx: usize) -> Option<TentativeBound> {
+        Some(TentativeBound {
+            lo: *self.lo.get(idx)?,
+            hi: *self.hi.get(idx)?,
+            lo_open: *self.lo_open.get(idx)?,
+            hi_open: *self.hi_open.get(idx)?,
+        })
     }
 
-    /// Stores `(lo, hi, lo_open, hi_open)` for column `idx` if in range.
-    pub(crate) fn set(&mut self, idx: usize, bounds: (i64, i64, bool, bool)) {
+    /// Stores `bounds` for column `idx` if in range.
+    pub(crate) fn set(&mut self, idx: usize, bounds: TentativeBound) {
         if let Some(v) = self.lo.get_mut(idx) {
-            *v = bounds.0;
+            *v = bounds.lo;
         }
         if let Some(v) = self.hi.get_mut(idx) {
-            *v = bounds.1;
+            *v = bounds.hi;
         }
         if let Some(v) = self.lo_open.get_mut(idx) {
-            *v = bounds.2;
+            *v = bounds.lo_open;
         }
         if let Some(v) = self.hi_open.get_mut(idx) {
-            *v = bounds.3;
+            *v = bounds.hi_open;
         }
     }
 }
@@ -219,8 +239,15 @@ impl StampedColBounds {
             if let Some(st) = self.col_stamp.get_mut(idx) {
                 *st = self.cur_col_stamp;
             }
-            self.flushed
-                .set(idx, (cur_lo, cur_hi, cur_lo_open, cur_hi_open));
+            self.flushed.set(
+                idx,
+                TentativeBound {
+                    lo: cur_lo,
+                    hi: cur_hi,
+                    lo_open: cur_lo_open,
+                    hi_open: cur_hi_open,
+                },
+            );
             self.touched_cols.push(slot);
         }
 
@@ -253,12 +280,18 @@ impl StampedColBounds {
         &mut self,
         ws: &working::Working,
         c_slot: u32,
-    ) -> Option<(ColBoundState, ColBoundState)> {
+    ) -> Option<(TentativeBound, TentativeBound)> {
         let c_idx = c_slot as usize;
         if let Some(q) = self.queued.get_mut(c_idx) {
             *q = 0;
         }
-        let new_box = self.cur_box(ws, c_slot)?;
+        let (lo, hi, lo_open, hi_open) = self.cur_box(ws, c_slot)?;
+        let new_box = TentativeBound {
+            lo,
+            hi,
+            lo_open,
+            hi_open,
+        };
         let old_box = self.flushed.get(c_idx)?;
         self.flushed.set(c_idx, new_box);
         Some((old_box, new_box))

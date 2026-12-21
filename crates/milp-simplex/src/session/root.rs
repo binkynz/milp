@@ -29,7 +29,7 @@ use crate::{cert, policy, scale, slot, solve, state};
 // pairs it was combined from, so the multipliers behind it and the rows it moved can be handed
 // out on request; every other request drops it, and nothing is computed from it until asked.
 #[derive(Clone, Debug, Default)]
-pub(in crate::session) struct Root {
+pub(super) struct Root {
     found: Option<CachedInterior>,
     last: Option<LastShifted>,
 }
@@ -38,7 +38,7 @@ impl Root {
     // The shifted bound of `evaluated`'s refused reading, or none where it was not refused for
     // one of those causes or the shift gave none, each try counted; a point not yet found is
     // sought within `cap` pivots. The shift's combination is kept against `binding`.
-    pub(in crate::session) fn bound(
+    pub(super) fn bound(
         &mut self,
         evaluated: &proof::Evaluated,
         (model, scaling, state): (&model::Model, &scale::Scaling, &state::State),
@@ -171,14 +171,14 @@ impl Root {
 
     // Drops the last shift's combination: every root request starts with it, whether or not it
     // reaches a reading to shift.
-    pub(in crate::session) fn forget(&mut self) {
+    pub(super) fn forget(&mut self) {
         self.last = None;
     }
 
     // The exact multipliers behind the last shift's bound while `binding` is the one it was
     // proved against, each in lowest terms, with the rows the shift moved; none where a value
     // leaves 384 bits. Its work is counted in an effort of its own and never in the engine's.
-    pub(in crate::session) fn multipliers(
+    pub(super) fn multipliers(
         &self,
         binding: cert::Binding,
     ) -> Option<(cert::Binding, correction::Correction)> {

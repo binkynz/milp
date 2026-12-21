@@ -71,10 +71,10 @@ pub enum SessionError {
         slot: usize,
     },
     /// Objective activation failed.
-    #[error("invalid objective level slot {slot}")]
+    #[error("invalid objective level slot {slot:?}")]
     InvalidObjective {
-        /// Requested level index.
-        slot: usize,
+        /// Requested level index, or `None` when the active objective id is missing from the lowered map.
+        slot: Option<usize>,
     },
 }
 

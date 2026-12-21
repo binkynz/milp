@@ -1,4 +1,4 @@
-//! Lowering from validated [`problem::Problem`] into canonical CSR [`Model`].
+//! Lowering from validated [`problem::Problem`] into canonical CSR [`super::Model`].
 
 use milp_core::domain;
 use milp_core::problem::{self, column, constraint};

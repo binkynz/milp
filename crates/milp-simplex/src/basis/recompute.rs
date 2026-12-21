@@ -32,11 +32,11 @@ pub(crate) fn neumaier_add(sum: &mut f64, comp: &mut f64, term: f64) {
 /// so a non-finite value anywhere fails the check instead of slipping past it.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Recompute {
-    pub(in crate::basis) rows: scattered::Scattered<slot::Row>,
+    pub(super) rows: scattered::Scattered<slot::Row>,
     comp: Vec<f64>,
-    pub(in crate::basis) positions: scattered::Scattered<slot::Position>,
-    pub(in crate::basis) solved: scattered::Scattered<slot::Position>,
-    pub(in crate::basis) duals: scattered::Scattered<slot::Row>,
+    pub(super) positions: scattered::Scattered<slot::Position>,
+    pub(super) solved: scattered::Scattered<slot::Position>,
+    pub(super) duals: scattered::Scattered<slot::Row>,
     passed: counter::Pass,
 }
 
@@ -361,11 +361,11 @@ impl Recompute {
         }
     }
 
-    pub(in crate::basis) fn charge(&mut self, pass: counter::Pass) {
+    pub(super) fn charge(&mut self, pass: counter::Pass) {
         self.passed = self.passed.plus(pass);
     }
 
-    pub(in crate::basis) fn pass_over(&mut self, scaling: &scale::Scaling, state: &state::State) {
+    pub(super) fn pass_over(&mut self, scaling: &scale::Scaling, state: &state::State) {
         let nonzeros = scaling.by_column().nonzeros() as u64;
 
         self.charge(counter::Pass::over(
@@ -373,7 +373,7 @@ impl Recompute {
         ));
     }
 
-    pub(in crate::basis) fn pass_over_scoped(
+    pub(super) fn pass_over_scoped(
         &mut self,
         scaling: &scale::Scaling,
         state: &state::State,
@@ -429,7 +429,7 @@ impl Recompute {
     }
 }
 
-pub(in crate::basis) fn dot_col_y(
+pub(super) fn dot_col_y(
     col_rows: &[slot::Row],
     col_vals: &[f64],
     y_slice: &[f64],

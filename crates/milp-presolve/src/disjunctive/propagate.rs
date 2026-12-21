@@ -1,4 +1,4 @@
-//! Branch propagation loop and row-bound implied tightening for [`SparseBranchEngine`].
+//! Branch propagation loop and row-bound implied tightening for [`super::SparseBranchEngine`].
 
 use milp_core::{clock, domain, problem};
 use milp_model::kernel;
@@ -41,7 +41,7 @@ impl super::SparseBranchEngine {
             let Some((old_box, new_box)) = self.cols.flush_col(ws, c_slot) else {
                 continue;
             };
-            let (new_lo, new_hi, new_lo_o, new_hi_o) = new_box;
+            let (new_lo, new_hi, new_lo_o, new_hi_o) = new_box.as_tuple();
 
             // 1. Direct binary implication edges.
             if !new_lo_o && !new_hi_o && new_lo == new_hi {
@@ -97,7 +97,12 @@ impl super::SparseBranchEngine {
                     let Some(mut span) = self.ensure_row_span(r_idx) else {
                         continue;
                     };
-                    if !disjunctive_eval::apply_coeff_delta(&mut span, coeff, old_box, new_box) {
+                    if !disjunctive_eval::apply_coeff_delta(
+                        &mut span,
+                        coeff,
+                        old_box.as_tuple(),
+                        new_box.as_tuple(),
+                    ) {
                         continue;
                     }
                     self.rows.update(r_idx, span);

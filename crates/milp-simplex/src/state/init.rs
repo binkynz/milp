@@ -27,6 +27,14 @@ impl super::State {
         super::State::from_placed(model, scaling, &placed)
     }
 
+    pub(crate) fn try_crash(
+        model: &model::Model,
+        scaling: &scale::Scaling,
+    ) -> Result<super::State, session::InvariantError> {
+        let placed = crash::crash(model, scaling);
+        super::State::try_from_placed(model, scaling, &placed)
+    }
+
     pub(crate) fn crash_auto(model: &model::Model, scaling: &scale::Scaling) -> super::State {
         let placed = crash::crash(model, scaling);
         let placed_count = placed.iter().filter(|entry| entry.is_some()).count();
@@ -34,6 +42,19 @@ impl super::State {
             super::State::from_placed(model, scaling, &placed)
         } else {
             super::State::slack(model, scaling)
+        }
+    }
+
+    pub(crate) fn try_crash_auto(
+        model: &model::Model,
+        scaling: &scale::Scaling,
+    ) -> Result<super::State, session::InvariantError> {
+        let placed = crash::crash(model, scaling);
+        let placed_count = placed.iter().filter(|entry| entry.is_some()).count();
+        if placed_count > 0 && placed_count.saturating_mul(4) >= model.rows() as usize {
+            super::State::try_from_placed(model, scaling, &placed)
+        } else {
+            Ok(super::State::slack(model, scaling))
         }
     }
 
@@ -205,8 +226,8 @@ impl super::State {
         let mut state = match crash {
             policy::Crash::Off => super::State::slack(model, scaling),
             _ if has_deactivated => super::State::slack(model, scaling),
-            policy::Crash::Triangular => super::State::crash(model, scaling),
-            policy::Crash::Auto => super::State::crash_auto(model, scaling),
+            policy::Crash::Triangular => super::State::try_crash(model, scaling)?,
+            policy::Crash::Auto => super::State::try_crash_auto(model, scaling)?,
         };
         state.rows = old.rows.clone();
         if !state.activate(model, scaling, old.costs.objective()) {

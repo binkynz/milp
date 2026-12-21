@@ -11,6 +11,5 @@ pub(super) struct ActiveGlobalFixingsCache {
     pub(super) rev: u64,
     pub(super) generation: u64,
     pub(super) pool_rev: u64,
-    pub(super) len: usize,
     pub(super) slice: Arc<Vec<reduced_costs::GlobalFixing>>,
 }

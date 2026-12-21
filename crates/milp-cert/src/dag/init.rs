@@ -1,4 +1,4 @@
-//! Problem axiom initialization and gridded cutoff assumption/discharge for [`ProofDag`].
+//! Problem axiom initialization and gridded cutoff assumption/discharge for [`super::ProofDag`].
 
 use std::sync::Arc;
 

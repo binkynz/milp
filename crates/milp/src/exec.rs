@@ -102,6 +102,7 @@ impl WorkerCount {
     }
 
     #[doc(hidden)]
+    #[must_use]
     pub const fn const_new(count: u16) -> Option<Self> {
         if count < Self::MIN || count > Self::MAX {
             None

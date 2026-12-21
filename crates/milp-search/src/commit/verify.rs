@@ -31,7 +31,6 @@ pub(crate) fn verify_carried_or_warm_incumbent(
     clk: &mut clock::DetClock,
 ) -> Option<search::IncumbentRecord> {
     let mut best: Option<search::IncumbentRecord> = None;
-    let cancel_flag = cancel;
     let mut offer_rat = |pts: &[number::Rational],
                          src_tag: space::lazy::Source,
                          prior: Option<&search::IncumbentRecord>| {
@@ -50,7 +49,7 @@ pub(crate) fn verify_carried_or_warm_incumbent(
         let res = candidate::CandidateEvaluator::evaluate(
             req,
             candidate::CandidatePoint::OriginalRational(pts.to_vec()),
-            cancel_flag,
+            cancel,
             clk,
         );
         if let Some(inc_state) = res.incumbent
@@ -117,7 +116,7 @@ pub(crate) fn build_opt_witness(
 }
 
 /// Deduces exact global reduced-cost fixings from saved root reduced costs whenever the incumbent
-/// improves, merging any strictly tighter bounds into [`CoordinatorState::global_fixings`].
+/// improves, merging any strictly tighter bounds into [`super::CoordinatorState::fixings`].
 pub(crate) fn apply_incumbent_reduced_cost_fixings(
     coord: &mut super::CoordinatorState,
     ctx: &state::LevelContext,
@@ -151,7 +150,9 @@ pub(crate) fn apply_incumbent_reduced_cost_fixings(
         .collect();
 
     let merged = coord.fixings.table.merge_fixings(&incoming);
-    coord.fixings.rev = coord.fixings.rev.saturating_add(1);
+    if merged > 0 {
+        coord.fixings.rev = coord.fixings.rev.saturating_add(1);
+    }
 
     merged
 }

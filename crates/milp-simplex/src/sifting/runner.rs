@@ -1,4 +1,4 @@
-//! Chunk-resumable state-machine driver and direct-polish dispatch for [`Sifting`].
+//! Chunk-resumable state-machine driver and direct-polish dispatch for [`super::Sifting`].
 
 use milp_core::clock;
 

@@ -9,11 +9,11 @@ use milp_exact::decimal;
 
 use crate::mps;
 
-pub(in crate::mps) fn text(mps: &mps::Mps) -> Result<String, mps::Error> {
+pub(super) fn text(mps: &mps::Mps) -> Result<String, mps::Error> {
     Formatter::new(mps).text()
 }
 
-pub(in crate::mps) fn write(mps: &mps::Mps, path: &Path) -> Result<(), mps::Error> {
+pub(super) fn write(mps: &mps::Mps, path: &Path) -> Result<(), mps::Error> {
     let io = |source| mps::Error::Io {
         path: path.display().to_string(),
         source,

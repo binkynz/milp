@@ -1,4 +1,4 @@
-//! Arithmetic, assignment, and comparison operator implementations for [`LinearExpr`] and [`model::Var`].
+//! Arithmetic, assignment, and comparison operator implementations for [`super::LinearExpr`] and [`model::Var`].
 
 use std::iter::Sum;
 use std::ops::{Add, AddAssign, Mul, MulAssign, Neg, Sub, SubAssign};

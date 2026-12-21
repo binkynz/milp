@@ -1,4 +1,4 @@
-//! Construction of [`Working`] from a canonical [`problem::Problem`].
+//! Construction of [`super::Working`] from a canonical [`problem::Problem`].
 
 use std::collections::{BTreeMap, BTreeSet};
 

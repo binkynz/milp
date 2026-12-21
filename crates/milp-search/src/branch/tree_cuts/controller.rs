@@ -1,4 +1,4 @@
-//! Small state/regime sync helpers on [`TreeCutController`].
+//! Small state/regime sync helpers on [`super::TreeCutController`].
 
 use milp_cuts::control as scheduler;
 use milp_exact::number;

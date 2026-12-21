@@ -8,16 +8,18 @@
 //!   Weninger (2020). Presolve reductions in mixed integer programming. INFORMS
 //!   Journal on Computing 32(2):473-506.
 
+use std::cmp::Reverse;
+
 use milp_core::{clock, domain};
 
 use super::{math, working};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct ProbeCandidateKey {
-    ind_impact_inv: usize,
-    big_m_impact_inv: usize,
-    total_impact_inv: usize,
-    card_count_inv: usize,
+    ind_impact: Reverse<usize>,
+    big_m_impact: Reverse<usize>,
+    total_impact: Reverse<usize>,
+    card_count: Reverse<usize>,
     col_slot: u32,
 }
 
@@ -121,10 +123,10 @@ pub(super) fn rank_binary_probe_candidates_metered(
         }
 
         keyed.push(ProbeCandidateKey {
-            ind_impact_inv: usize::MAX.saturating_sub(ind_impact),
-            big_m_impact_inv: usize::MAX.saturating_sub(big_m_impact),
-            total_impact_inv: usize::MAX.saturating_sub(total_impact),
-            card_count_inv: usize::MAX.saturating_sub(card_cnt),
+            ind_impact: Reverse(ind_impact),
+            big_m_impact: Reverse(big_m_impact),
+            total_impact: Reverse(total_impact),
+            card_count: Reverse(card_cnt),
             col_slot,
         });
     }
@@ -137,12 +139,12 @@ pub(super) fn rank_binary_probe_candidates_metered(
     keyed.sort_unstable();
     let ind_triggers = keyed
         .iter()
-        .filter(|k| k.ind_impact_inv < usize::MAX || k.big_m_impact_inv < usize::MAX)
+        .filter(|k| k.ind_impact.0 > 0 || k.big_m_impact.0 > 0)
         .map(|k| k.col_slot)
         .collect();
     let rest_candidates = keyed
         .into_iter()
-        .filter(|k| k.ind_impact_inv == usize::MAX && k.big_m_impact_inv == usize::MAX)
+        .filter(|k| k.ind_impact.0 == 0 && k.big_m_impact.0 == 0)
         .map(|k| k.col_slot)
         .collect();
 

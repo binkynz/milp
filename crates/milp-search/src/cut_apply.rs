@@ -13,7 +13,7 @@ use milp_model::lp_bridge::{basis, session};
 
 /// Single queued cut candidate prepared for batched insertion into an LP session.
 pub(crate) struct QueuedCut {
-    /// Pool row reference when tracked in [`CutPool`].
+    /// Pool row reference when tracked in [`pool::CutPool`].
     pub(crate) row_ref: Option<row_origin::RowRef>,
     /// Owned cut inequality pending insertion.
     pub(crate) cut: cut::Cut,
@@ -35,7 +35,7 @@ pub(crate) struct AppliedCut {
     pub(crate) is_new: bool,
 }
 
-/// Builds borrowed [`ActiveCutSnapshot`] views for active [`PoolEntry`] records.
+/// Builds borrowed [`env::ActiveCutSnapshot`] views for active [`pool::PoolEntry`] records.
 pub(crate) fn active_snapshots(entries: &[pool::PoolEntry]) -> Vec<env::ActiveCutSnapshot<'_>> {
     entries
         .iter()
@@ -50,7 +50,7 @@ pub(crate) fn active_snapshots(entries: &[pool::PoolEntry]) -> Vec<env::ActiveCu
         .collect()
 }
 
-/// Builds a [`TableauRowMapping`] from explicit `(DynamicRowId, PoolEntry)` pairs.
+/// Builds a [`milp_cuts::TableauRowMapping`] from explicit `(DynamicRowId, PoolEntry)` pairs.
 pub(crate) fn tableau_mapping_from_pairs(
     entries: &[(basis::DynamicRowId, pool::PoolEntry)],
 ) -> milp_cuts::TableauRowMapping<'_> {
@@ -71,7 +71,7 @@ pub(crate) fn tableau_mapping_from_pairs(
     milp_cuts::TableauRowMapping::new(rows)
 }
 
-/// Builds a [`TableauRowMapping`] by matching live LP dynamic rows against active pool entries
+/// Builds a [`milp_cuts::TableauRowMapping`] by matching live LP dynamic rows against active pool entries
 /// by canonical `(terms, upper)` signature.
 pub(crate) fn tableau_mapping_by_signature<'a>(
     active_entries: &'a [pool::PoolEntry],

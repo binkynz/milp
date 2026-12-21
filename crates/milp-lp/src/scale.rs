@@ -372,7 +372,7 @@ pub(crate) fn scale_col_bounds(
     ))
 }
 
-/// Scales a linear objective under `col_scales` into a minimization [`MirrorObjective`].
+/// Scales a linear objective under `col_scales` into a minimization [`crate::MirrorObjective`].
 pub(crate) fn scale_objective(
     sense: crate::LpSense,
     terms: &[(usize, number::Rational)],
@@ -592,7 +592,7 @@ pub(crate) fn div_rem_euclid(
     (q, r)
 }
 
-/// Checks whether a [`BigInt`] lies within `domain::Bounds` and fits in `i64`.
+/// Checks whether a [`num_bigint::BigInt`] lies within `domain::Bounds` and fits in `i64`.
 pub(crate) fn checked_bound_i64(val: &num_bigint::BigInt) -> Result<i64, ScalingError> {
     let as_i128 = val.to_i128().ok_or(ScalingError::OutOfRange)?;
     if !domain::Bounds::admits(as_i128) {

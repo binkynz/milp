@@ -236,7 +236,9 @@ fn check_ray_with_held_levels(
             for slot in 0..num_vars {
                 let var = u32::try_from(slot)
                     .map(model::Var::from_slot)
-                    .unwrap_or_else(|_| model::Var::from_slot(0));
+                    .map_err(|_| Violation::InvalidInput {
+                        detail: String::from("column index overflowed u32"),
+                    })?;
                 let step = ray.step(var);
                 let col_scale =
                     rs.column_scales()

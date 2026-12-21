@@ -151,14 +151,14 @@ pub(super) fn apply_fixed_trigger_indicator(
             };
             ws.push_linear_row(promoted);
         }
-        retire::retire_indicator_and_shadow_with_log(ws, i_idx, ind.shadow_row, ind.orig_id, log);
+        retire::retire_indicator_and_shadow_with_log(ws, i_idx, log);
         return Ok(true);
     }
 
     // Trigger fixed OFF:
     if !ind.mode.includes_only_if() {
         // `If` is vacuously satisfied when trigger is off.
-        retire::retire_indicator_and_shadow_with_log(ws, i_idx, ind.shadow_row, ind.orig_id, log);
+        retire::retire_indicator_and_shadow_with_log(ws, i_idx, log);
         return Ok(true);
     }
 
@@ -179,7 +179,7 @@ pub(super) fn apply_fixed_trigger_indicator(
         return Err(c);
     }
     if span.is_infeasible(ind.lower, ind.upper) {
-        retire::retire_indicator_and_shadow_with_log(ws, i_idx, ind.shadow_row, ind.orig_id, log);
+        retire::retire_indicator_and_shadow_with_log(ws, i_idx, log);
         return Ok(true);
     }
     let all_int = ind.terms.iter().all(|&(s, _)| {
@@ -210,7 +210,7 @@ pub(super) fn apply_fixed_trigger_indicator(
             orig_id: ind.orig_id,
             shadow_of_indicator: None,
         });
-        retire::retire_indicator_and_shadow_with_log(ws, i_idx, ind.shadow_row, ind.orig_id, log);
+        retire::retire_indicator_and_shadow_with_log(ws, i_idx, log);
         return Ok(true);
     }
 
@@ -533,10 +533,8 @@ pub(super) fn try_compress_iff_equivalence(
         orig_id: ind.orig_id,
         shadow_of_indicator: None,
     };
-    let shadow_row = ind.shadow_row;
-    let orig_id = ind.orig_id;
     ws.push_linear_row(eq_row);
-    retire::retire_indicator_and_shadow_with_log(ws, i_idx, shadow_row, orig_id, log);
+    retire::retire_indicator_and_shadow_with_log(ws, i_idx, log);
 
     true
 }
@@ -597,7 +595,7 @@ fn simplify_spans_and_dual_locks(
                     working::BoundUpdate::Updated | working::BoundUpdate::Unchanged => {}
                 }
             }
-            retire::retire_indicator_and_shadow(ws, i_idx, ind.shadow_row, ind.orig_id);
+            retire::retire_indicator_and_shadow(ws, i_idx);
             progress = true;
             continue;
         }
@@ -623,7 +621,7 @@ fn simplify_spans_and_dual_locks(
                     working::BoundUpdate::Updated | working::BoundUpdate::Unchanged => {}
                 }
             }
-            retire::retire_indicator_and_shadow(ws, i_idx, ind.shadow_row, ind.orig_id);
+            retire::retire_indicator_and_shadow(ws, i_idx);
             progress = true;
             continue;
         }

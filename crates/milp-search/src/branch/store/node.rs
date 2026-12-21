@@ -82,7 +82,7 @@ pub struct NodePayload {
     pub completion_basis: Option<basis::BasisState>,
 }
 
-/// Complete queued search-tree node stored inside [`FrontierQueue`].
+/// Complete queued search-tree node stored inside [`super::FrontierQueue`].
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq)]
 pub struct StoredNode {

@@ -1,4 +1,4 @@
-//! Steepest-edge and Devex weight update and rectification kernels for [`EdgeWeights`].
+//! Steepest-edge and Devex weight update and rectification kernels for [`super::EdgeWeights`].
 
 use super::state;
 use crate::basis;

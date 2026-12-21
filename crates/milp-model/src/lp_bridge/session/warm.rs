@@ -83,9 +83,7 @@ impl session::LpSession {
                 .objective_ids
                 .iter()
                 .position(|&id| id == objective);
-            session::SessionError::InvalidObjective {
-                slot: slot.unwrap_or(usize::MAX),
-            }
+            session::SessionError::InvalidObjective { slot }
         })?;
         let mut copied = 0_u64;
         if pass.start() == simplex_policy::PolishStart::Warm {

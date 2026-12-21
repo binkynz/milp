@@ -351,7 +351,7 @@ pub fn rational_from_big_pair(
     rational_from_big_pair_with_scratch(num, den, &mut scratch)
 }
 
-/// Converts a `(num, den)` [`BigInt`] pair (`den != 0`) using a reusable [`rational::GcdScratch`].
+/// Converts a `(num, den)` [`num_bigint::BigInt`] pair (`den != 0`) using a reusable [`rational::GcdScratch`].
 #[must_use]
 pub(crate) fn rational_from_big_pair_with_scratch(
     num: &num_bigint::BigInt,

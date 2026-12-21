@@ -24,7 +24,7 @@ use crate::verify;
 
 /// Outcome of attempting an exact presolved solve before direct unpresolved fallback.
 pub(crate) enum PresolvedRun {
-    /// Presolved solve produced a certified terminal [`LpSolution`].
+    /// Presolved solve produced a certified terminal [`crate::LpSolution`].
     Done {
         /// Certified solution bundle.
         solution: Box<crate::LpSolution>,

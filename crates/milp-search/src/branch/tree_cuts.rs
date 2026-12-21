@@ -368,7 +368,7 @@ fn evaluate_tree_cut_round_value(
     (val, post_lb)
 }
 
-/// Bundled context for executing one tree-node separation and lazy-cut pass via [`run_node_cut_round`].
+/// Bundled context for executing one tree-node separation and lazy-cut pass via [`round::run_node_cut_round_with_controller`].
 #[non_exhaustive]
 #[derive(Clone, Copy)]
 pub struct NodeCutRoundRequest<'a> {

@@ -1083,6 +1083,7 @@ mod tests {
 
         // With zero global fixings and matured pseudocosts, clairvoyant stall triggers CleanFrontier.
         coord.fixings.table = reduced_costs::GlobalFixingTable::new();
+        coord.fixings.rev = coord.fixings.rev.saturating_add(1);
         coord.tables.pseudocosts.rev = 64;
         assert_eq!(
             super::evaluate_restart(
@@ -1106,6 +1107,7 @@ mod tests {
             ctx.problems.problem.validity(),
         )]);
         coord.fixings.table = fixed_again;
+        coord.fixings.rev = coord.fixings.rev.saturating_add(1);
         assert_eq!(
             super::root_restart::apply_clean_frontier_restart(&mut coord, &ctx, None, &mip, &mut m),
             Some(true)

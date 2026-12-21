@@ -66,15 +66,41 @@ pub(super) struct LevelAccumulators {
     )>,
 }
 
+pub(super) enum LevelPassStatus {
+    AllOptimal,
+    Infeasible,
+    Unbounded {
+        stop_reason: Option<clock::StopReason>,
+    },
+    InfeasibleOrUnbounded {
+        stop_reason: Option<clock::StopReason>,
+    },
+    Stopped {
+        reason: clock::StopReason,
+    },
+}
+
+impl LevelPassStatus {
+    pub(super) const fn is_all_optimal(&self) -> bool {
+        matches!(self, Self::AllOptimal)
+    }
+
+    pub(super) const fn stop_reason(&self) -> Option<clock::StopReason> {
+        match *self {
+            Self::AllOptimal | Self::Infeasible => None,
+            Self::Unbounded { stop_reason } | Self::InfeasibleOrUnbounded { stop_reason } => {
+                stop_reason
+            }
+            Self::Stopped { reason } => Some(reason),
+        }
+    }
+}
+
 pub(super) struct LevelPassResult {
     pub(super) block_readings: Vec<Option<number::Rational>>,
     pub(super) block_duals: Vec<Option<number::Rational>>,
     pub(super) block_unbounded: Vec<bool>,
-    pub(super) level_all_optimal: bool,
-    pub(super) level_infeasible: bool,
-    pub(super) level_unbounded: bool,
-    pub(super) level_inf_or_unb: bool,
-    pub(super) level_stop_reason: Option<clock::StopReason>,
+    pub(super) status: LevelPassStatus,
     pub(super) level_nodes: u64,
     pub(super) level_work: u64,
 }
@@ -88,7 +114,6 @@ pub(super) fn run_level_block_passes(
     let num_blocks = blocks.len();
     let mut block_readings: Vec<Option<number::Rational>> = vec![None; num_blocks];
     let mut block_duals: Vec<Option<number::Rational>> = vec![None; num_blocks];
-    let mut level_all_optimal = true;
     let mut level_infeasible = false;
     let mut level_unbounded = false;
     let mut level_inf_or_unb = false;
@@ -389,15 +414,29 @@ pub(super) fn run_level_block_passes(
         }
     }
 
-    if level_infeasible
-        || level_unbounded
-        || level_inf_or_unb
-        || !blocks.iter().all(|b| b.settled_optimal)
-    {
-        level_all_optimal = false;
-    }
-    if (level_all_optimal || level_infeasible)
-        && let Some(tp) = closed_tree_progress
+    let status = if level_infeasible {
+        LevelPassStatus::Infeasible
+    } else if level_unbounded {
+        LevelPassStatus::Unbounded {
+            stop_reason: level_stop_reason,
+        }
+    } else if level_inf_or_unb {
+        LevelPassStatus::InfeasibleOrUnbounded {
+            stop_reason: level_stop_reason,
+        }
+    } else if let Some(reason) = level_stop_reason {
+        LevelPassStatus::Stopped { reason }
+    } else if blocks.iter().all(|b| b.settled_optimal) {
+        LevelPassStatus::AllOptimal
+    } else {
+        LevelPassStatus::Stopped {
+            reason: clock::StopReason::WorkLimit,
+        }
+    };
+    if matches!(
+        status,
+        LevelPassStatus::AllOptimal | LevelPassStatus::Infeasible
+    ) && let Some(tp) = closed_tree_progress
     {
         acc.total_metrics.record_tree_progress(tp);
     }
@@ -406,11 +445,7 @@ pub(super) fn run_level_block_passes(
         block_readings,
         block_duals,
         block_unbounded,
-        level_all_optimal,
-        level_infeasible,
-        level_unbounded,
-        level_inf_or_unb,
-        level_stop_reason,
+        status,
         level_nodes,
         level_work,
     })

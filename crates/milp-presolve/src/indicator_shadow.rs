@@ -116,13 +116,7 @@ fn linearize_single_var_if_with_spec(
         shadow_of_indicator: None,
     };
     ws.push_linear_row(row);
-    indicator::retire::retire_indicator_and_shadow_with_log(
-        ws,
-        i_idx,
-        ind.shadow_row,
-        ind.orig_id,
-        log,
-    );
+    indicator::retire::retire_indicator_and_shadow_with_log(ws, i_idx, log);
     ws.dirty.binary_dirty = true;
 }
 

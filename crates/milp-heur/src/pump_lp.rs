@@ -99,14 +99,15 @@ impl ProjectionLp {
 
     /// Switches the active original objective on the projection LP session to `obj_slot`.
     pub(crate) fn activate_objective(&mut self, obj_slot: usize) -> Result<(), heur::HeurError> {
-        let oid = self
-            .lowered
-            .objective_ids
-            .get(obj_slot)
-            .copied()
-            .ok_or(session::SessionError::InvalidObjective { slot: obj_slot })?;
+        let oid = self.lowered.objective_ids.get(obj_slot).copied().ok_or(
+            session::SessionError::InvalidObjective {
+                slot: Some(obj_slot),
+            },
+        )?;
         self.simplex.activate(oid).map_err(|_| {
-            heur::HeurError::from(session::SessionError::InvalidObjective { slot: obj_slot })
+            heur::HeurError::from(session::SessionError::InvalidObjective {
+                slot: Some(obj_slot),
+            })
         })?;
 
         Ok(())

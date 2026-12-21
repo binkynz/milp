@@ -16,12 +16,12 @@ enum Format {
 }
 
 /// Parses MPS `text` (auto-detecting fixed vs free column format).
-pub(in crate::mps) fn parse(text: &str) -> Result<mps::Mps, mps::Error> {
+pub(super) fn parse(text: &str) -> Result<mps::Mps, mps::Error> {
     Parser::new().parse(text)
 }
 
 /// Reads and parses an MPS file (or `.gz` gzip-compressed MPS file) from `path`.
-pub(in crate::mps) fn read(path: &Path) -> Result<mps::Mps, mps::Error> {
+pub(super) fn read(path: &Path) -> Result<mps::Mps, mps::Error> {
     let io = |source| mps::Error::Io {
         path: path.display().to_string(),
         source,

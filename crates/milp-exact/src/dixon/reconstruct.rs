@@ -8,6 +8,7 @@
 use num_traits::{One as _, Signed as _, Zero as _};
 
 use super::{digits, modular};
+use crate::rational;
 
 const MIN_HINT_MARGIN: usize = 8;
 const MIN_SUB_DIGITS: usize = 2;
@@ -314,20 +315,20 @@ pub(super) fn reconstruct_bounded(
     let mut t1 = num_bigint::BigInt::one();
 
     while r1 > *num_bound {
-        if let Some((a, b, c, d, even)) = lehmer_cofactors(&r0, &r1, num_bound) {
-            let (nr0, nr1, nt0, nt1) = if even {
+        if let Some(m) = lehmer_cofactors(&r0, &r1, num_bound) {
+            let (nr0, nr1, nt0, nt1) = if m.even {
                 (
-                    &r0 * a - &r1 * b,
-                    &r1 * d - &r0 * c,
-                    &t0 * a - &t1 * b,
-                    &t1 * d - &t0 * c,
+                    &r0 * m.a - &r1 * m.b,
+                    &r1 * m.d - &r0 * m.c,
+                    &t0 * m.a - &t1 * m.b,
+                    &t1 * m.d - &t0 * m.c,
                 )
             } else {
                 (
-                    &r1 * b - &r0 * a,
-                    &r0 * c - &r1 * d,
-                    &t1 * b - &t0 * a,
-                    &t0 * c - &t1 * d,
+                    &r1 * m.b - &r0 * m.a,
+                    &r0 * m.c - &r1 * m.d,
+                    &t1 * m.b - &t0 * m.a,
+                    &t0 * m.c - &t1 * m.d,
                 )
             };
             r0 = nr0;
@@ -375,7 +376,7 @@ fn lehmer_cofactors(
     r0: &num_bigint::BigInt,
     r1: &num_bigint::BigInt,
     bound: &num_bigint::BigInt,
-) -> Option<(u64, u64, u64, u64, bool)> {
+) -> Option<rational::LehmerMatrix> {
     let bits = r0.bits();
     if bits <= 64 {
         return None;
@@ -434,5 +435,5 @@ fn lehmer_cofactors(
         steps += 1;
     }
 
-    (steps > 0).then_some((a, b, c, d, even))
+    (steps > 0).then_some(rational::LehmerMatrix { a, b, c, d, even })
 }

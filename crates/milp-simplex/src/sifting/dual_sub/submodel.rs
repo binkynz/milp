@@ -1,4 +1,4 @@
-//! Working-set submodel assembly and dual solution translation for [`DualSub`].
+//! Working-set submodel assembly and dual solution translation for [`super::DualSub`].
 
 use std::sync::Arc;
 

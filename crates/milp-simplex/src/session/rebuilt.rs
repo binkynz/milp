@@ -50,7 +50,7 @@ impl Rebuilt {
     // the unit column of its own row. For each dropped row whose logical is nonbasic one basic
     // leaves, picked so that the rest stays nonsingular; where none can be picked the new engine
     // starts from the slack basis. An inconsistent old engine is an error, never a slack start.
-    pub(in crate::session) fn of(
+    pub(super) fn of(
         old: &session::Session,
         drop: &[row::Id],
         weights: snapshot::Weights,

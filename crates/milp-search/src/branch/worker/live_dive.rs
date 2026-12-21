@@ -12,7 +12,7 @@ use super::step;
 use super::sync;
 use crate::branch::{self, explain, state, store, trail};
 
-/// Inputs configuring a credit-gated live-node warm-basis dive on [`WorkerState`].
+/// Inputs configuring a credit-gated live-node warm-basis dive on [`super::WorkerState`].
 #[non_exhaustive]
 #[derive(Clone, Copy)]
 pub struct LiveNodeDiveRequest<'a> {
@@ -36,7 +36,7 @@ pub struct LiveNodeDiveRequest<'a> {
     pub cancel: Option<&'a clock::CancelToken>,
 }
 
-/// Outcome returned by [`super::dive_runner::NodeDiveRunner::run_live_node_dive`].
+/// Outcome returned by [`branch::dive_runner::NodeDiveRunner::run_live_node_dive`].
 #[non_exhaustive]
 #[derive(Clone, Debug)]
 pub struct LiveNodeDiveResult {

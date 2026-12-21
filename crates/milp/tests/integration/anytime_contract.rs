@@ -3,8 +3,6 @@
 //! verified primal solution or report [`milp::outcome::Outcome::Optimal`] with unsettled levels.
 
 use std::num::{NonZeroU32, NonZeroU64};
-use std::thread;
-use std::time::Duration;
 
 use milp::{check, exact, exec, model, options, outcome};
 
@@ -99,22 +97,38 @@ fn pre_cancelled_and_mid_solve_cancelled_tokens_honor_anytime_contract() {
         .unwrap();
     verify_anytime_invariants("pre_cancel_with_ws", &built, &out_ws);
 
-    // 3. Background thread cancels mid-solve on shared ThreadPool
+    // 3. Deterministic mid-solve cancel fired from ProgressEvent observer on shared ThreadPool
     let w2 = exec::WorkerCount::new(2).unwrap();
     let pool = exec::ThreadPool::new(w2).unwrap();
-    let tok_bg = exec::CancelToken::new();
-    let tok_clone = tok_bg.clone();
-    let bg = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(2));
-        tok_clone.cancel();
+    let tok_cb = exec::CancelToken::new();
+    let tok_clone = tok_cb.clone();
+    let mut cancelled_on_event = false;
+    let mut observer = outcome::FnObserver::new(|event: &outcome::ProgressEvent| {
+        if !cancelled_on_event
+            && matches!(
+                event,
+                outcome::ProgressEvent::StageEntered {
+                    stage: outcome::DriverStage::EpochTreeSearch | outcome::DriverStage::ParRoot,
+                    ..
+                } | outcome::ProgressEvent::EpochCommitted { .. }
+            )
+        {
+            cancelled_on_event = true;
+            tok_clone.cancel();
+        }
     });
     let par_opts = options::Options::new()
         .with_emphasis(options::Emphasis::SearchOnly)
         .with_execution(exec::Execution::Pool { pool, workers: w2 })
-        .with_cancel(tok_bg);
-    let out_bg = built.solve(&par_opts).unwrap();
-    bg.join().unwrap();
-    verify_anytime_invariants("mid_solve_cancel", &built, &out_bg);
+        .with_cancel(tok_cb);
+    let out_cb = built
+        .solve_with(&par_opts, &[], None, Some(&mut observer))
+        .unwrap();
+    assert!(
+        cancelled_on_event,
+        "expected progress event to trigger mid-solve cancellation"
+    );
+    verify_anytime_invariants("mid_solve_cancel", &built, &out_cb);
 }
 
 #[test]

@@ -224,7 +224,7 @@ pub fn settle(
 }
 
 /// Scans candidate column and row rays from `view` and returns the first verified unscaled
-/// [`LpRay`].
+/// [`crate::LpRay`].
 #[must_use]
 pub(crate) fn extract_unbounded_ray_mirror(
     mirror: &crate::MirrorView<'_>,
@@ -329,7 +329,7 @@ pub fn verify_linear_recession_ray(
     obj_slope < 0
 }
 
-/// Unscales verified scaled-space `steps` into an original-coordinate [`LpRay`].
+/// Unscales verified scaled-space `steps` into an original-coordinate [`crate::LpRay`].
 #[must_use]
 pub(crate) fn validate_steps_mirror(
     mirror: &crate::MirrorView<'_>,

@@ -5,7 +5,7 @@ use milp_exact::decimal;
 
 use crate::mps;
 
-pub(in crate::mps) fn apply(model: &mps::Mps, seed: mps::PermuteSeed) -> mps::Mps {
+pub(super) fn apply(model: &mps::Mps, seed: mps::PermuteSeed) -> mps::Mps {
     let mut rng = clock::DeterministicRng::new(
         seed.instance_hash(),
         seed.perm_idx(),
@@ -15,12 +15,12 @@ pub(in crate::mps) fn apply(model: &mps::Mps, seed: mps::PermuteSeed) -> mps::Mp
     permute_with(model, &mut |slice| shuffle(&mut rng, slice), false)
 }
 
-pub(in crate::mps) fn apply_deterministic(model: &mps::Mps, seed: u64) -> mps::Mps {
+pub(super) fn apply_deterministic(model: &mps::Mps, seed: u64) -> mps::Mps {
     let mut rng = clock::DeterministicRng::new(seed, 0, 0, clock::WorkerId::MAIN);
     permute_with(model, &mut |slice| shuffle(&mut rng, slice), true)
 }
 
-pub(in crate::mps) fn shuffle(rng: &mut clock::DeterministicRng, values: &mut [usize]) {
+pub(super) fn shuffle(rng: &mut clock::DeterministicRng, values: &mut [usize]) {
     for i in (1..values.len()).rev() {
         let bound = u64::try_from(i.saturating_add(1)).unwrap_or(u64::MAX);
         let j = usize::try_from(rng.next_bounded(bound)).unwrap_or(0);

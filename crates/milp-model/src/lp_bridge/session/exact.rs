@@ -453,13 +453,16 @@ impl session::LpSession {
             .collect();
 
         let k = basic_cols.len();
-        let has_nonzero_basic_cost = basic_cols.iter().any(|&c_slot| {
-            usize::try_from(c_slot)
-                .ok()
-                .and_then(|idx| costs_min.get(idx).copied())
-                .unwrap_or(0)
-                != 0
-        });
+        let mut c_b_rhs: Vec<num_bigint::BigInt> = Vec::with_capacity(k);
+        let mut has_nonzero_basic_cost = false;
+        for &c_slot in &basic_cols {
+            let idx = usize::try_from(c_slot).ok()?;
+            let &cost = costs_min.get(idx)?;
+            if cost != 0 {
+                has_nonzero_basic_cost = true;
+            }
+            c_b_rhs.push(num_bigint::BigInt::from(cost));
+        }
         let (mut y_n_nums, mut y_den, nb_nnz) = if k == 0 || !has_nonzero_basic_cost {
             let nb_nnz: usize = nonbasic_rows
                 .iter()
@@ -497,16 +500,6 @@ impl session::LpSession {
                     bt_nnz = bt_nnz.saturating_add(1);
                 }
             }
-            let c_b_rhs: Vec<num_bigint::BigInt> = basic_cols
-                .iter()
-                .map(|&c_slot| {
-                    let cost = usize::try_from(c_slot)
-                        .ok()
-                        .and_then(|idx| costs_min.get(idx).copied())
-                        .unwrap_or(0);
-                    num_bigint::BigInt::from(cost)
-                })
-                .collect();
             let factor_ops = u64::try_from(k.saturating_add(bt_nnz))
                 .unwrap_or(u64::MAX)
                 .max(1);

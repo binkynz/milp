@@ -1,7 +1,7 @@
-//! Composable [`PresolveRule`] trait, yield accounting, and [`EnumTable`]-backed registry.
+//! Composable [`PresolveRule`] trait, yield accounting, and [`milp_model::kernel::enum_table::EnumTable`]-backed registry.
 //!
 //! Dispatches every primal presolve pass through a single canonical trait keyed by
-//! [`milp_model::ablation::PresolveRuleId`], honoring [`AblationOverrides`] for both
+//! [`milp_model::ablation::PresolveRuleId`], honoring [`milp_model::ablation::AblationOverrides`] for both
 //! per-rule enablement and deterministic integer effort scaling.
 
 mod builtins;

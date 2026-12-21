@@ -1,5 +1,5 @@
-//! Exact-equivalence property-based contract tests for [`PresolveRule`],
-//! [`PresolveRuleRegistry`], and [`AblationOverrides`].
+//! Exact-equivalence property-based contract tests for [`crate::rule::PresolveRule`],
+//! [`crate::rule::PresolveRuleRegistry`], and [`ablation::AblationOverrides`].
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 

@@ -29,16 +29,19 @@ impl LpExpr {
     }
 
     /// Builds `self <= rhs` row specification.
+    #[must_use]
     pub fn le(self, rhs: impl model::IntoCoeff) -> LpRowSpec {
         self.into_interval(None, Some(model::expr::coerce_coeff(rhs)))
     }
 
     /// Builds `self >= rhs` row specification.
+    #[must_use]
     pub fn ge(self, rhs: impl model::IntoCoeff) -> LpRowSpec {
         self.into_interval(Some(model::expr::coerce_coeff(rhs)), None)
     }
 
     /// Builds `self == rhs` row specification.
+    #[must_use]
     pub fn eq(self, rhs: impl model::IntoCoeff) -> LpRowSpec {
         match model::expr::coerce_coeff(rhs) {
             Ok(v) => self.into_interval(Some(Ok(v.clone())), Some(Ok(v))),
@@ -47,6 +50,7 @@ impl LpExpr {
     }
 
     /// Builds `lower <= self <= upper` row specification.
+    #[must_use]
     pub fn between(self, lower: impl model::IntoCoeff, upper: impl model::IntoCoeff) -> LpRowSpec {
         self.into_interval(
             Some(model::expr::coerce_coeff(lower)),
@@ -64,16 +68,10 @@ impl LpExpr {
     }
 
     fn add_term(&mut self, var: super::Var, coeff: exact::Rational) {
-        if coeff.is_zero() || self.error.is_some() {
+        if self.error.is_some() {
             return;
         }
-        let next = match self.terms.remove(&var) {
-            Some(prev) => prev + coeff,
-            None => coeff,
-        };
-        if !next.is_zero() {
-            self.terms.insert(var, next);
-        }
+        model::expr::insert_term(&mut self.terms, var, coeff);
     }
 
     fn add_expr(&mut self, other: &Self, positive: bool) {
@@ -285,16 +283,19 @@ impl_lp_scalar_mul!(
 
 impl super::Var {
     /// Builds `self <= rhs`.
+    #[must_use]
     pub fn le(self, rhs: impl model::IntoCoeff) -> LpRowSpec {
         LpExpr::from(self).le(rhs)
     }
 
     /// Builds `self >= rhs`.
+    #[must_use]
     pub fn ge(self, rhs: impl model::IntoCoeff) -> LpRowSpec {
         LpExpr::from(self).ge(rhs)
     }
 
     /// Builds `self == rhs`.
+    #[must_use]
     pub fn eq(self, rhs: impl model::IntoCoeff) -> LpRowSpec {
         LpExpr::from(self).eq(rhs)
     }

@@ -5,7 +5,7 @@ use milp_model::kernel;
 
 use super::cover_index;
 
-/// Covering-clique queries of one row against a clique table and its [`CoverIndex`].
+/// Covering-clique queries of one row against a clique table and its [`cover_index::CoverIndex`].
 #[derive(Clone, Copy)]
 pub(super) struct CoverSearch<'a> {
     pub(super) row_id: problem::constraint::Id,

@@ -15,7 +15,7 @@ pub(super) fn separate_odd_cycles(
     candidates: &[(structure::BinaryLiteral, f64)],
     min_viol: f64,
     min_eff: f64,
-    seen_cuts: &mut BTreeSet<(Vec<structure::BinaryLiteral>, i128)>,
+    seen_cuts: &mut BTreeMap<i128, BTreeSet<Vec<structure::BinaryLiteral>>>,
     work: &mut u64,
 ) -> Vec<cut::Cut> {
     let mut cuts = Vec::new();
@@ -148,11 +148,16 @@ pub(super) fn separate_odd_cycles(
                     continue;
                 }
                 cycle.sort();
-                if seen_cuts.insert((cycle.clone(), rhs))
-                    && let Some(cut_obj) =
-                        build_odd_cycle_cut(env, &cycle, row_premises, rhs, scope, min_eff)
+                if !seen_cuts
+                    .get(&rhs)
+                    .is_some_and(|set| set.contains(cycle.as_slice()))
                 {
-                    cuts.push(cut_obj);
+                    let cut_opt =
+                        build_odd_cycle_cut(env, &cycle, row_premises, rhs, scope, min_eff);
+                    seen_cuts.entry(rhs).or_default().insert(cycle);
+                    if let Some(cut_obj) = cut_opt {
+                        cuts.push(cut_obj);
+                    }
                 }
             }
         }

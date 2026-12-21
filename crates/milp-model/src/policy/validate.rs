@@ -1,4 +1,4 @@
-//! Cross-subsystem runtime validation for [`MipPolicy`].
+//! Cross-subsystem runtime validation for [`super::MipPolicy`].
 
 impl super::MipPolicy {
     /// Validates cross-subsystem policy invariants.

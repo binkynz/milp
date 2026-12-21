@@ -229,101 +229,101 @@ pub(crate) fn solve_all_levels_with_ablation(
                 .and_then(|l: &search::LevelOutcome| l.incumbent_trail.last),
         );
 
-        if pass_res.level_infeasible {
-            let lo = search::LevelOutcome {
-                level: lvl_id,
-                status: search::SolveStatus::Infeasible,
-                best_dual_bound: None,
-                best_incumbent: None,
-                hold_state: search::HoldState::None,
-                nodes_explored: pass_res.level_nodes,
-                work_spent_sub_ticks: level_work,
-                incumbent_trail: search::IncumbentTrail::default(),
-            };
-            observer.on_event(&search::SearchEvent::LexLevelSettled {
-                outcome: lo.clone(),
-            });
-            level_outcomes.push(lo);
-            final_status = search::SolveStatus::Infeasible;
-            break;
-        }
-        if pass_res.level_unbounded || pass_res.level_inf_or_unb {
-            let all_blocks_known_feasible = (0..num_blocks).all(|i| {
-                blocks
-                    .get(i)
-                    .is_some_and(|b| b.settled_optimal || b.working.carried_incumbent.is_some())
-                    || pass_res.block_unbounded.get(i).copied().unwrap_or(false)
-                    || pass_res.block_readings.get(i).is_some_and(Option::is_some)
-            });
-            let st = if pass_res.level_unbounded && all_blocks_known_feasible {
-                search::SolveStatus::Unbounded
-            } else if pass_res.level_stop_reason.is_some()
-                && (acc.final_ray.is_none()
-                    || blocks.iter().any(|b| {
-                        search::recession::has_unfixed_indicators_or_families(
-                            &b.working.current_problem,
-                        )
-                    }))
-            {
-                let reason = pass_res
-                    .level_stop_reason
-                    .unwrap_or(clock::StopReason::WorkLimit);
-                search::SolveStatus::UnsettledStopped { reason }
-            } else {
-                search::SolveStatus::InfeasibleOrUnbounded
-            };
-            let lo = search::LevelOutcome {
-                level: lvl_id,
-                status: st,
-                best_dual_bound: comb_dual,
-                best_incumbent: comb_inc,
-                hold_state: search::HoldState::None,
-                nodes_explored: pass_res.level_nodes,
-                work_spent_sub_ticks: level_work,
-                incumbent_trail: level_trail,
-            };
-            observer.on_event(&search::SearchEvent::LexLevelSettled {
-                outcome: lo.clone(),
-            });
-            level_outcomes.push(lo);
-            final_status = st;
-            break;
-        }
-
-        let level_status = if pass_res.level_all_optimal {
-            search::SolveStatus::Optimal
-        } else {
-            let reason = pass_res
-                .level_stop_reason
-                .unwrap_or(clock::StopReason::WorkLimit);
-            if first_unsettled_reason.is_none() {
-                first_unsettled_reason = Some(reason);
+        let level_status = match pass_res.status {
+            loop_step::LevelPassStatus::Infeasible => {
+                let lo = search::LevelOutcome {
+                    level: lvl_id,
+                    status: search::SolveStatus::Infeasible,
+                    best_dual_bound: None,
+                    best_incumbent: None,
+                    hold_state: search::HoldState::None,
+                    nodes_explored: pass_res.level_nodes,
+                    work_spent_sub_ticks: level_work,
+                    incumbent_trail: search::IncumbentTrail::default(),
+                };
+                observer.on_event(&search::SearchEvent::LexLevelSettled {
+                    outcome: lo.clone(),
+                });
+                level_outcomes.push(lo);
+                final_status = search::SolveStatus::Infeasible;
+                break;
             }
-            let all_have_inc = blocks.iter().all(|b| b.working.carried_incumbent.is_some());
-            if all_have_inc {
-                search::SolveStatus::FeasibleStopped { reason }
-            } else {
-                search::SolveStatus::UnsettledStopped { reason }
+            loop_step::LevelPassStatus::Unbounded { stop_reason }
+            | loop_step::LevelPassStatus::InfeasibleOrUnbounded { stop_reason } => {
+                let is_unbounded = matches!(
+                    pass_res.status,
+                    loop_step::LevelPassStatus::Unbounded { .. }
+                );
+                let all_blocks_known_feasible = (0..num_blocks).all(|i| {
+                    blocks
+                        .get(i)
+                        .is_some_and(|b| b.settled_optimal || b.working.carried_incumbent.is_some())
+                        || pass_res.block_unbounded.get(i).copied().unwrap_or(false)
+                        || pass_res.block_readings.get(i).is_some_and(Option::is_some)
+                });
+                let st = if is_unbounded && all_blocks_known_feasible {
+                    search::SolveStatus::Unbounded
+                } else if let Some(reason) = stop_reason
+                    && (acc.final_ray.is_none()
+                        || blocks.iter().any(|b| {
+                            search::recession::has_unfixed_indicators_or_families(
+                                &b.working.current_problem,
+                            )
+                        }))
+                {
+                    search::SolveStatus::UnsettledStopped { reason }
+                } else {
+                    search::SolveStatus::InfeasibleOrUnbounded
+                };
+                let lo = search::LevelOutcome {
+                    level: lvl_id,
+                    status: st,
+                    best_dual_bound: comb_dual,
+                    best_incumbent: comb_inc,
+                    hold_state: search::HoldState::None,
+                    nodes_explored: pass_res.level_nodes,
+                    work_spent_sub_ticks: level_work,
+                    incumbent_trail: level_trail,
+                };
+                observer.on_event(&search::SearchEvent::LexLevelSettled {
+                    outcome: lo.clone(),
+                });
+                level_outcomes.push(lo);
+                final_status = st;
+                break;
+            }
+            loop_step::LevelPassStatus::AllOptimal => search::SolveStatus::Optimal,
+            loop_step::LevelPassStatus::Stopped { reason } => {
+                if first_unsettled_reason.is_none() {
+                    first_unsettled_reason = Some(reason);
+                }
+                let all_have_inc = blocks.iter().all(|b| b.working.carried_incumbent.is_some());
+                if all_have_inc {
+                    search::SolveStatus::FeasibleStopped { reason }
+                } else {
+                    search::SolveStatus::UnsettledStopped { reason }
+                }
             }
         };
 
+        let level_all_optimal = pass_res.status.is_all_optimal();
         let global_stopped = search::execution_limit_reached(mip_policy, acc.cumulative_sub_ticks)
             || search::execution_limit_reached(level_policy, acc.cumulative_sub_ticks)
             || matches!(
-                pass_res.level_stop_reason,
+                pass_res.status.stop_reason(),
                 Some(clock::StopReason::Cancelled | clock::StopReason::MemoryLimit)
             );
         let mut hold_state_reported = search::HoldState::None;
         let advance_to_next = !is_last
             && !global_stopped
-            && (pass_res.level_all_optimal
+            && (level_all_optimal
                 || lex_pol.unsettled_exact == policy::UnsettledExactMode::DropHold);
         if advance_to_next {
             let kind = hold_table.install_level(
                 lvl_idx,
                 lvl_def.rule(),
                 holds::Combination::Sum,
-                pass_res.level_all_optimal,
+                level_all_optimal,
                 std::slice::from_ref(&comb_inc),
                 lex_pol,
             )?;
@@ -349,7 +349,7 @@ pub(crate) fn solve_all_levels_with_ablation(
                     lvl_id,
                     lvl_def,
                     fixed_offset_here,
-                    level_all_optimal: pass_res.level_all_optimal,
+                    level_all_optimal,
                     kind,
                     comb_inc: comb_inc.as_ref(),
                 },
@@ -378,9 +378,7 @@ pub(crate) fn solve_all_levels_with_ablation(
             work_spent_sub_ticks: level_work,
             incumbent_trail: level_trail,
         };
-        if pass_res.level_all_optimal
-            || lex_pol.unsettled_exact == policy::UnsettledExactMode::DropHold
-        {
+        if level_all_optimal || lex_pol.unsettled_exact == policy::UnsettledExactMode::DropHold {
             search::LevelCoordinator::advance_level(&mut lex_coordinator, lo.clone(), lex_pol)?;
         }
         observer.on_event(&search::SearchEvent::LexLevelSettled {
@@ -388,7 +386,7 @@ pub(crate) fn solve_all_levels_with_ablation(
         });
         level_outcomes.push(lo);
 
-        if !pass_res.level_all_optimal
+        if !level_all_optimal
             && (lex_pol.unsettled_exact == policy::UnsettledExactMode::Stop || global_stopped)
         {
             final_status = level_status;

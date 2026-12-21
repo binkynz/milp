@@ -1,4 +1,4 @@
-//! Public [`SearchRequest`] bundle accepted by [`search::SolveDriver::solve`].
+//! Public [`SearchRequest`] bundle accepted by [`crate::SolveDriver::solve`].
 
 use milp_core::{clock, exec, problem};
 use milp_exact::number;

@@ -66,6 +66,12 @@ pub(crate) enum ConservationPresence {
     Present,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct CachedDerivedVubs {
+    pub(crate) sig: (usize, u64),
+    pub(crate) index: vub::DerivedVubIndex,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RoundStaticCache {
     pub(crate) row_sides: Vec<exact::BoundSides>,
@@ -77,8 +83,7 @@ pub(crate) struct RoundStaticCache {
     pub(crate) combined_bases: Vec<env::BaseInequality>,
     pub(crate) combined_sig: (usize, u64),
     pub(crate) proj_ran: bool,
-    pub(crate) derived_vub_sig: Option<(usize, u64)>,
-    pub(crate) derived_vubs: Option<vub::DerivedVubIndex>,
+    pub(crate) derived_vubs: Option<CachedDerivedVubs>,
     pub(crate) cons_presence: Option<ConservationPresence>,
 }
 

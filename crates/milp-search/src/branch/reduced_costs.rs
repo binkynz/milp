@@ -56,7 +56,6 @@ const fn side_slot(side: domain::Side) -> usize {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GlobalFixingTable {
     entries: Vec<[Option<GlobalFixing>; 2]>,
-    count: usize,
 }
 
 impl GlobalFixingTable {
@@ -89,7 +88,6 @@ impl GlobalFixingTable {
             match slot {
                 None => {
                     *slot = Some(cand);
-                    self.count = self.count.saturating_add(1);
                     updated = updated.saturating_add(1);
                 }
                 Some(existing) => {
@@ -104,6 +102,7 @@ impl GlobalFixingTable {
                         && let Some(promoted) = promote_reach(existing.validity, cand.validity)
                     {
                         existing.validity = promoted;
+                        updated = updated.saturating_add(1);
                     }
                 }
             }
@@ -130,12 +129,6 @@ impl GlobalFixingTable {
             })
             .copied()
             .collect()
-    }
-
-    /// Number of stored global fixings.
-    #[must_use]
-    pub const fn len(&self) -> usize {
-        self.count
     }
 }
 
@@ -563,7 +556,10 @@ mod tests {
 
         let mut table = reduced_costs::GlobalFixingTable::new();
         assert_eq!(table.merge_fixings(&fixings), 2);
-        assert_eq!(table.len(), 2);
+        assert_eq!(
+            table.active_slice(objective::LevelId::new(0), None).len(),
+            2
+        );
     }
 
     #[test]

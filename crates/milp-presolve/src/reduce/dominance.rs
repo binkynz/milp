@@ -62,6 +62,10 @@ impl DomPacing<'_> {
     }
 }
 
+/// Fixes columns dominated by another column under the supplied ROI pacing policy.
+///
+/// When `open_only` is `true`, only open-ended dominators are accepted; when `false`, bounded
+/// dominators proved via activity headroom are also checked.
 pub(crate) fn fix_dominated_cols_with_policy(
     ws: &mut working::Working,
     acceptance: space::Acceptance,

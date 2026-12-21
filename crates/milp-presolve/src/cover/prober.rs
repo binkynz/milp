@@ -183,7 +183,7 @@ impl SwitchProber {
                 let Some((old_box, new_box)) = self.cols.flush_col(ws, c_slot) else {
                     continue;
                 };
-                let (new_lo, new_hi, new_lo_o, new_hi_o) = new_box;
+                let (new_lo, new_hi, new_lo_o, new_hi_o) = new_box.as_tuple();
 
                 if !new_lo_o && !new_hi_o && new_lo == new_hi {
                     let cid = problem::column::Id::new(c_slot);
@@ -237,8 +237,12 @@ impl SwitchProber {
                         let Some(mut span) = self.ensure_row_span(ws, r_idx, clock) else {
                             continue;
                         };
-                        if !disjunctive_eval::apply_coeff_delta(&mut span, coeff, old_box, new_box)
-                        {
+                        if !disjunctive_eval::apply_coeff_delta(
+                            &mut span,
+                            coeff,
+                            old_box.as_tuple(),
+                            new_box.as_tuple(),
+                        ) {
                             continue;
                         }
                         self.rows.update(r_idx, span);

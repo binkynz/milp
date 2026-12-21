@@ -160,6 +160,7 @@ pub(crate) fn apply_root_restart(
     *ctx_arc = new_ctx;
 
     coord.fixings.table = reduced_costs::GlobalFixingTable::new();
+    coord.fixings.rev = coord.fixings.rev.saturating_add(1);
     coord.tables.cuts.rev = coord.tables.cuts.rev.saturating_add(1);
     coord.tables.clauses.table = Arc::new(
         milp_model::kernel::conflict::ConflictStore::from_policy(&mip_policy.kernel),

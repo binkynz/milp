@@ -175,51 +175,13 @@ impl RuleFamily {
     /// Canonical dense `0..Self::COUNT` index matching [`Self::ALL`].
     #[must_use]
     pub const fn index(self) -> usize {
-        match self {
-            Self::Rounding => 0,
-            Self::LockFixing => 1,
-            Self::Shift => 2,
-            Self::DepGraph => 3,
-            Self::RapidClique => 4,
-            Self::IntervalSweep => 5,
-            Self::SetCover => 6,
-            Self::FeasibilityJump => 7,
-            Self::CutoffJump => 8,
-            Self::FeasibilityPump => 9,
-            Self::Dive(arm) => 10 + arm.index(),
-            Self::Rens => 18,
-            Self::Rins => 19,
-            Self::Crossover => 20,
-            Self::Dins => 21,
-            Self::LocalBranching => 22,
-            Self::Proximity => 23,
-            Self::Polish => 24,
-        }
+        self.to_ablation_id().index()
     }
 
     /// Stable snake-case rule identifier for diagnostics and telemetry.
     #[must_use]
     pub const fn name(self) -> &'static str {
-        match self {
-            Self::Rounding => "rounding",
-            Self::LockFixing => "lock_fixing",
-            Self::Shift => "shift",
-            Self::DepGraph => "dep_graph",
-            Self::RapidClique => "rapid_clique",
-            Self::IntervalSweep => "interval_sweep",
-            Self::SetCover => "set_cover",
-            Self::FeasibilityJump => "feasibility_jump",
-            Self::CutoffJump => "cutoff_jump",
-            Self::FeasibilityPump => "feasibility_pump",
-            Self::Dive(arm) => arm.name(),
-            Self::Rens => "rens",
-            Self::Rins => "rins",
-            Self::Crossover => "crossover",
-            Self::Dins => "dins",
-            Self::LocalBranching => "local_branching",
-            Self::Proximity => "proximity",
-            Self::Polish => "polish",
-        }
+        self.to_ablation_id().name()
     }
 
     /// Maps this rule uniformly to its [`CandidateSource`].

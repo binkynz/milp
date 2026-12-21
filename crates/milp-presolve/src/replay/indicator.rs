@@ -26,8 +26,6 @@ pub(super) fn replay_indicator_reduced_step(
         indicator::retire::retire_indicator_and_shadow_with_log(
             ws,
             i_idx,
-            ind.shadow_row,
-            ind.orig_id,
             working::RecordLog::Suppress,
         );
         return Ok(());
@@ -53,8 +51,6 @@ pub(super) fn replay_indicator_reduced_step(
             indicator::retire::retire_indicator_and_shadow_with_log(
                 ws,
                 i_idx,
-                ind.shadow_row,
-                ind.orig_id,
                 working::RecordLog::Suppress,
             );
             return Ok(());

@@ -82,26 +82,20 @@ pub(crate) fn try_drop_non_binding_indicator_side(
     false
 }
 
-pub(crate) fn retire_indicator_and_shadow(
-    ws: &mut working::Working,
-    i_idx: usize,
-    shadow_row: Option<usize>,
-    orig_id: Option<problem::constraint::Id>,
-) {
-    retire_indicator_and_shadow_with_log(ws, i_idx, shadow_row, orig_id, working::RecordLog::Emit);
+pub(crate) fn retire_indicator_and_shadow(ws: &mut working::Working, i_idx: usize) {
+    retire_indicator_and_shadow_with_log(ws, i_idx, working::RecordLog::Emit);
 }
 
 pub(crate) fn retire_indicator_and_shadow_with_log(
     ws: &mut working::Working,
     i_idx: usize,
-    shadow_row: Option<usize>,
-    orig_id: Option<problem::constraint::Id>,
     log: working::RecordLog,
 ) {
+    let (shadow_row, orig_id) = match ws.form.indicators.get_mut(i_idx) {
+        Some(ind_mut) => (ind_mut.shadow_row.take(), ind_mut.orig_id),
+        None => (None, None),
+    };
     ws.retire_indicator(i_idx);
-    if let Some(ind_mut) = ws.form.indicators.get_mut(i_idx) {
-        ind_mut.shadow_row = None;
-    }
     if let Some(sr) = shadow_row {
         ws.retire_row(sr);
     }

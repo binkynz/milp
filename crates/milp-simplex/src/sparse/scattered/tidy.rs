@@ -1,4 +1,4 @@
-//! Tidying, dense detection, summary-bitset sorting, and key extraction for [`Scattered`].
+//! Tidying, dense detection, summary-bitset sorting, and key extraction for [`super::Scattered`].
 
 use crate::sparse::bitmap;
 use crate::{index, policy};

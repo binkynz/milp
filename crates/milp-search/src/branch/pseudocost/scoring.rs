@@ -39,7 +39,7 @@ pub fn compute_unit_gain_f64(
     }
 }
 
-/// Pre-resolved global `(down_prior, up_prior)` unit pseudocost priors using [`SteeringTable`]
+/// Pre-resolved global `(down_prior, up_prior)` unit pseudocost priors using [`super::steering::SteeringTable`]
 /// first when populated and falling back to [`branch::PseudocostTable`] or `1.0`.
 #[inline]
 pub(crate) fn resolved_global_priors(
@@ -98,7 +98,7 @@ pub(crate) fn estimate_with_entries(
 }
 
 /// Estimates objective gain for branching `col` in `dir` over `distance`, consulting
-/// full-precision [`SteeringTable`] records first whenever `count > 0` and enforcing a positive
+/// full-precision [`super::steering::SteeringTable`] records first whenever `count > 0` and enforcing a positive
 /// floor on global per-direction fallback averages.
 #[must_use]
 pub fn estimate(

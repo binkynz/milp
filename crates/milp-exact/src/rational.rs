@@ -414,7 +414,17 @@ fn shift_right_top_u64_limbs(limbs: &[u64], shift: u64) -> u64 {
     }
 }
 
-fn lehmer_cofactors_limbs(a: &[u64], b: &[u64], a_bits: u64) -> Option<(u64, u64, u64, u64, bool)> {
+/// Unimodular 2x2 cofactor matrix accumulated during a Lehmer reduction step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LehmerMatrix {
+    pub(crate) a: u64,
+    pub(crate) b: u64,
+    pub(crate) c: u64,
+    pub(crate) d: u64,
+    pub(crate) even: bool,
+}
+
+fn lehmer_cofactors_limbs(a: &[u64], b: &[u64], a_bits: u64) -> Option<LehmerMatrix> {
     if a_bits <= 128 {
         return None;
     }
@@ -465,7 +475,13 @@ fn lehmer_cofactors_limbs(a: &[u64], b: &[u64], a_bits: u64) -> Option<(u64, u64
         steps += 1;
     }
 
-    (steps > 0).then_some((a0, b0, a1, b1, even))
+    (steps > 0).then_some(LehmerMatrix {
+        a: a0,
+        b: b0,
+        c: a1,
+        d: b1,
+        even,
+    })
 }
 
 fn fused_sub_mul_limbs(x: &[u64], kx: u64, y: &[u64], ky: u64, out: &mut Vec<u64>) {
@@ -537,15 +553,14 @@ pub(crate) fn gcd_biguint_ref_with_scratch(
         let a_bits = limbs_bit_len(&scratch.a);
         let b_bits = limbs_bit_len(&scratch.b);
         if a_bits.saturating_sub(b_bits) <= 32
-            && let Some((a0, b0, a1, b1, even)) =
-                lehmer_cofactors_limbs(&scratch.a, &scratch.b, a_bits)
+            && let Some(m) = lehmer_cofactors_limbs(&scratch.a, &scratch.b, a_bits)
         {
-            if even {
-                fused_sub_mul_limbs(&scratch.a, a0, &scratch.b, b0, &mut scratch.na);
-                fused_sub_mul_limbs(&scratch.b, b1, &scratch.a, a1, &mut scratch.nb);
+            if m.even {
+                fused_sub_mul_limbs(&scratch.a, m.a, &scratch.b, m.b, &mut scratch.na);
+                fused_sub_mul_limbs(&scratch.b, m.d, &scratch.a, m.c, &mut scratch.nb);
             } else {
-                fused_sub_mul_limbs(&scratch.b, b0, &scratch.a, a0, &mut scratch.na);
-                fused_sub_mul_limbs(&scratch.a, a1, &scratch.b, b1, &mut scratch.nb);
+                fused_sub_mul_limbs(&scratch.b, m.b, &scratch.a, m.a, &mut scratch.na);
+                fused_sub_mul_limbs(&scratch.a, m.c, &scratch.b, m.d, &mut scratch.nb);
             }
             mem::swap(&mut scratch.a, &mut scratch.na);
             mem::swap(&mut scratch.b, &mut scratch.nb);

@@ -329,7 +329,7 @@ pub(super) fn project_facility_bases(
         return (Vec::new(), ops);
     }
 
-    let mut seen_keys: BTreeSet<(Vec<(column::Id, i128)>, i128)> = BTreeSet::new();
+    let mut seen_keys: BTreeMap<i128, BTreeSet<Vec<(column::Id, i128)>>> = BTreeMap::new();
     for base in bases {
         if clock::CancelToken::any_cancelled(cancel) || ops >= op_limit {
             return (Vec::new(), ops);
@@ -349,7 +349,10 @@ pub(super) fn project_facility_bases(
             // The key copy plus the ordered-set insert comparing keys term by term.
             ops = ops.saturating_add(u64::try_from(base.derivation.len()).unwrap_or(u64::MAX));
             let terms: Vec<(column::Id, i128)> = base.derivation.terms().collect();
-            seen_keys.insert((terms, base.derivation.upper()));
+            seen_keys
+                .entry(base.derivation.upper())
+                .or_default()
+                .insert(terms);
         }
     }
 
@@ -493,10 +496,13 @@ pub(super) fn project_facility_bases(
             || active_bin_terms < 2
             || upper >= 0
             || !terms.iter().all(|&(_, v)| v < 0)
-            || !seen_keys.insert((terms.clone(), upper))
+            || seen_keys
+                .get(&upper)
+                .is_some_and(|set| set.contains(terms.as_slice()))
         {
             continue;
         }
+        seen_keys.entry(upper).or_default().insert(terms.clone());
         if let Some(deriv) = exact::Derivation::new(terms, upper) {
             projected.push(separate::BaseInequality::new(deriv, rows, cur_validity));
         }

@@ -45,7 +45,7 @@ pub fn separate(
         .max(MIN_VIOL);
 
     let mut cuts = Vec::new();
-    let mut seen_cuts: BTreeSet<(Vec<structure::BinaryLiteral>, i128)> = BTreeSet::new();
+    let mut seen_cuts: BTreeMap<i128, BTreeSet<Vec<structure::BinaryLiteral>>> = BTreeMap::new();
 
     // Pass 1: direct cliques stored in `Structure::cliques` and binary packing bases.
     for entry in &graph.cliques {
@@ -66,25 +66,28 @@ pub fn separate(
             .iter()
             .map(|&lit| separate::literal_value(lit, env.relaxation.point))
             .sum();
-        if sum > 1.0 + min_viol {
-            let key = (entry.members.clone(), 1_i128);
-            if !seen_cuts.contains(&key)
-                && let Some(cut_obj) = emit::build_clique_cut(
-                    env,
-                    &key.0,
-                    emit::CliqueProofSpec {
-                        rows: &entry.rows,
-                        col_premises: &entry.col_premises,
-                        divisor: entry.divisor,
-                        validity: scope,
-                        round_mode: cp::RoundMode::IntegerRounded,
-                    },
-                    min_eff,
-                )
-            {
-                seen_cuts.insert(key);
-                cuts.push(cut_obj);
-            }
+        if sum > 1.0 + min_viol
+            && !seen_cuts
+                .get(&1)
+                .is_some_and(|set| set.contains(entry.members.as_slice()))
+            && let Some(cut_obj) = emit::build_clique_cut(
+                env,
+                &entry.members,
+                emit::CliqueProofSpec {
+                    rows: &entry.rows,
+                    col_premises: &entry.col_premises,
+                    divisor: entry.divisor,
+                    validity: scope,
+                    round_mode: cp::RoundMode::IntegerRounded,
+                },
+                min_eff,
+            )
+        {
+            seen_cuts
+                .entry(1)
+                .or_default()
+                .insert(entry.members.clone());
+            cuts.push(cut_obj);
         }
     }
 
@@ -191,7 +194,10 @@ pub fn separate(
         if clique.len() >= 3 && sum > 1.0 + min_viol {
             clique.sort();
             let common_rows = emit::shared_clique_rows(&graph, &clique);
-            if seen_cuts.insert((clique.clone(), 1)) {
+            if !seen_cuts
+                .get(&1)
+                .is_some_and(|set| set.contains(clique.as_slice()))
+            {
                 if !common_rows.is_empty() {
                     if let Some(cut_obj) = emit::build_clique_cut(
                         env,
@@ -229,6 +235,7 @@ pub fn separate(
                 {
                     cuts.push(cut_obj);
                 }
+                seen_cuts.entry(1).or_default().insert(clique);
             }
         }
     }

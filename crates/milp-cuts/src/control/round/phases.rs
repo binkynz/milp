@@ -81,7 +81,6 @@ pub(super) fn prepare_round_bases(
             controller.round_cache.projected_bases.clear();
             controller.round_cache.combined_bases.clear();
             controller.round_cache.combined_sig = (0, 0);
-            controller.round_cache.derived_vub_sig = None;
             controller.round_cache.derived_vubs = None;
             controller.round_cache.cons_presence = None;
         }
@@ -127,7 +126,6 @@ pub(super) fn prepare_round_bases(
                     controller.round_cache.proj_ran = true;
                     controller.round_cache.combined_bases.clear();
                     controller.round_cache.combined_sig = (0, 0);
-                    controller.round_cache.derived_vub_sig = None;
                     controller.round_cache.derived_vubs = None;
                 }
             }
@@ -218,11 +216,14 @@ pub(super) fn prepare_round_bases(
     };
 
     let derived_vub_hit = can_cache
-        && controller.round_cache.derived_vub_sig == Some(len2_sig)
+        && controller
+            .round_cache
+            .derived_vubs
+            .as_ref()
+            .is_some_and(|c| c.sig == len2_sig)
         && controller.round_cache.row_sides.as_slice() == input.relaxation.row_sides
         && controller.round_cache.col_sides.as_slice() == input.relaxation.col_sides
-        && controller.round_cache.scope_validity == Some(input.scope.validity)
-        && controller.round_cache.derived_vubs.is_some();
+        && controller.round_cache.scope_validity == Some(input.scope.validity);
     if derived_vub_hit {
         prep::charge_round_work(
             clock,
@@ -264,8 +265,10 @@ pub(super) fn prepare_round_bases(
                     work_spent,
                 );
                 controller.round_cache.scope_validity = Some(input.scope.validity);
-                controller.round_cache.derived_vub_sig = Some(len2_sig);
-                controller.round_cache.derived_vubs = Some(built);
+                controller.round_cache.derived_vubs = Some(super::super::CachedDerivedVubs {
+                    sig: len2_sig,
+                    index: built,
+                });
             } else {
                 local_derived_vubs = Some(built);
             }

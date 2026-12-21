@@ -1,11 +1,11 @@
 //! Sequential MPS `BOUNDS` resolution, per-column decimal boxing, exact infinity-threshold
-//! classification, and direct [`problem::Problem`] IR lowering.
+//! classification, and direct [`core_problem::Problem`] IR lowering.
 //!
 //! Evaluates bound records in file order and validates infinite-magnitude sides only after the
 //! final line, so later overrides on the same side supersede earlier ones cleanly. Lowering to
-//! [`problem::Problem`] preserves parsed `INDICATORS` as native
-//! [`constraint::ConstraintKind::Indicator`] and binary `SOS` `S1` sets (and optionally matching
-//! unit-weight binary linear rows) as native [`constraint::ConstraintKind::Cardinality`].
+//! [`core_problem::Problem`] preserves parsed `INDICATORS` as native
+//! [`core_problem::constraint::ConstraintKind::Indicator`] and binary `SOS` `S1` sets (and optionally matching
+//! unit-weight binary linear rows) as native [`core_problem::constraint::ConstraintKind::Cardinality`].
 
 mod problem;
 
@@ -21,16 +21,16 @@ use crate::mps::{self, permute, raw};
 
 /// Evaluates sequential MPS `BOUNDS` resolution into per-column decimal boxes and integrality kinds.
 #[derive(Clone, Copy, Debug)]
-pub(in crate::mps) struct Boxing<'m> {
+pub(super) struct Boxing<'m> {
     mps: &'m mps::Mps,
 }
 
 impl<'m> Boxing<'m> {
-    pub(in crate::mps) fn new(mps: &'m mps::Mps) -> Boxing<'m> {
+    pub(super) fn new(mps: &'m mps::Mps) -> Boxing<'m> {
         Boxing { mps }
     }
 
-    pub(in crate::mps) fn boxes(&self) -> Result<Vec<mps::DecimalBounds>, mps::Error> {
+    pub(super) fn boxes(&self) -> Result<Vec<mps::DecimalBounds>, mps::Error> {
         let threshold = Threshold::new(self.mps.infinity());
         // Each side's value, and the line whose infinite value on that side is still to refuse.
         let mut boxes: Vec<[(Option<decimal::Decimal>, Option<mps::Limit>); 2]> = self
@@ -103,7 +103,7 @@ impl<'m> Boxing<'m> {
             .collect()
     }
 
-    pub(in crate::mps) fn kinds(&self) -> Vec<core_raw::RawVarKind> {
+    pub(super) fn kinds(&self) -> Vec<core_raw::RawVarKind> {
         let mut kinds: Vec<core_raw::RawVarKind> = self
             .mps
             .columns()
@@ -136,14 +136,14 @@ enum ZeroThreshold {
 // upper side at or above it; a lower side at or above it, or an upper side at or below its
 // negation, is no limit anything can meet, and the caller refuses it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(in crate::mps) struct Threshold {
+pub(super) struct Threshold {
     infinity: num_rational::BigRational,
     zero: ZeroThreshold,
     limit_u128: Option<u128>,
 }
 
 impl Threshold {
-    pub(in crate::mps) fn new(infinity: &decimal::Decimal) -> Threshold {
+    pub(super) fn new(infinity: &decimal::Decimal) -> Threshold {
         let rational = infinity.rational();
         let zero = if rational.is_positive() {
             ZeroThreshold::WithinLimit
@@ -163,7 +163,7 @@ impl Threshold {
         }
     }
 
-    pub(in crate::mps) fn reaches(&self, value: &decimal::Decimal) -> bool {
+    pub(super) fn reaches(&self, value: &decimal::Decimal) -> bool {
         if value.is_zero() {
             return self.zero == ZeroThreshold::ReachesLimit;
         }
@@ -193,10 +193,7 @@ impl Threshold {
     }
 
     // The lower side a value gives: Some(None) where it is no limit, None where it is refused.
-    pub(in crate::mps) fn lower(
-        &self,
-        value: &decimal::Decimal,
-    ) -> Option<Option<decimal::Decimal>> {
+    pub(super) fn lower(&self, value: &decimal::Decimal) -> Option<Option<decimal::Decimal>> {
         match (self.reaches(value), value.is_negative()) {
             (false, _) => Some(Some(value.clone())),
             (true, true) => Some(None),
@@ -205,10 +202,7 @@ impl Threshold {
     }
 
     // The upper side a value gives: Some(None) where it is no limit, None where it is refused.
-    pub(in crate::mps) fn upper(
-        &self,
-        value: &decimal::Decimal,
-    ) -> Option<Option<decimal::Decimal>> {
+    pub(super) fn upper(&self, value: &decimal::Decimal) -> Option<Option<decimal::Decimal>> {
         match (self.reaches(value), value.is_negative()) {
             (false, _) => Some(Some(value.clone())),
             (true, false) => Some(None),

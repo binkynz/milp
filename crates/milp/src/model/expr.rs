@@ -21,6 +21,23 @@ use crate::{exact, model};
 /// Sealed scalar coefficient conversion (`i64`, `f64`, [`exact::Rational`], [`exact::Decimal`]).
 pub trait IntoCoeff: sealed_coeff::Sealed {}
 
+pub(crate) fn insert_term<V: Ord>(
+    terms: &mut BTreeMap<V, exact::Rational>,
+    var: V,
+    coeff: exact::Rational,
+) {
+    if coeff.is_zero() {
+        return;
+    }
+    let next = match terms.remove(&var) {
+        Some(prev) => prev + coeff,
+        None => coeff,
+    };
+    if !next.is_zero() {
+        terms.insert(var, next);
+    }
+}
+
 pub(crate) fn coerce_coeff<C: IntoCoeff>(coeff: C) -> Result<exact::Rational, model::BuildError> {
     coeff.into_rational_coeff()
 }
@@ -385,16 +402,10 @@ impl LinearExpr {
     }
 
     pub(super) fn add_term(&mut self, var: model::Var, coeff: exact::Rational) {
-        if coeff.is_zero() || self.error.is_some() {
+        if self.error.is_some() {
             return;
         }
-        let next = match self.terms.remove(&var) {
-            Some(prev) => prev + coeff,
-            None => coeff,
-        };
-        if !next.is_zero() {
-            self.terms.insert(var, next);
-        }
+        insert_term(&mut self.terms, var, coeff);
     }
 
     pub(super) fn add_expr(&mut self, other: &Self, sign: bool) {

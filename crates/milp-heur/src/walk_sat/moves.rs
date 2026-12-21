@@ -438,7 +438,7 @@ impl<'a> super::WalkSatState<'a> {
         frame.record(clock::CounterFamily::Polish, final_work.max(1));
     }
 
-    /// Recomputes [`HubCover`] in `O(violated row terms + guard in-edges)`, priced like the
+    /// Recomputes [`super::rows::HubCover`] in `O(violated row terms + guard in-edges)`, priced like the
     /// walk's other list scans (one Polish operation per 16 entries).
     pub(super) fn refresh_hub_cover(&mut self, frame: &mut clock::ClockFrame<'_>) {
         let cover = &mut self.scratch.hub_cover;

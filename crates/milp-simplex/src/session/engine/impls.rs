@@ -258,7 +258,7 @@ impl super::SimplexEngine for primal::Primal {
 }
 
 /// Borrowed multi-engine coordinator adapting column sifting and its terminal subproblem family
-/// to [`SimplexEngine`].
+/// to [`super::SimplexEngine`].
 pub(in crate::session) struct SiftingDriver<'a> {
     sifting: &'a mut sifting::Sifting,
     dual: &'a mut dual::Dual,

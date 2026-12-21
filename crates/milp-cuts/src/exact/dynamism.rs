@@ -1,4 +1,4 @@
-//! Power-of-two dynamism relaxation and unbounded-remainder substitution for [`Derivation`].
+//! Power-of-two dynamism relaxation and unbounded-remainder substitution for [`super::Derivation`].
 
 use std::collections::BTreeMap;
 

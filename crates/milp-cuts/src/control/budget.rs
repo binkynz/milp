@@ -1,4 +1,4 @@
-//! Per-round and per-family deterministic work budget allocation for [`CutLoopController`].
+//! Per-round and per-family deterministic work budget allocation for [`super::CutLoopController`].
 
 use milp_model::kernel::cut;
 

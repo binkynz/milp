@@ -21,13 +21,13 @@ use crate::{cert, counter, policy, solve, state};
 /// Only a solve that stopped on its budget leaves an active continuation, and only until any box,
 /// row, objective, or basis change occurs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::session) enum Continuation {
+pub(super) enum Continuation {
     Fresh,
     Continuing,
 }
 
 impl Continuation {
-    pub(in crate::session) fn after(ended: &Ended) -> Continuation {
+    pub(super) fn after(ended: &Ended) -> Continuation {
         match ended {
             Ended::Unsolved(solve::Unsolved {
                 cause: solve::Cause::Budget,
@@ -43,7 +43,7 @@ impl Continuation {
 }
 
 /// Terminal exit of a single engine pass prior to session conclusion and outcome mapping.
-pub(in crate::session) enum Ended {
+pub(super) enum Ended {
     Optimal,
     Infeasible(cert::Farkas),
     Cutoff(bound::Safe),
@@ -53,12 +53,12 @@ pub(in crate::session) enum Ended {
 
 /// Unified multi-engine solve driver coordinating dispatch, warm fast path, retries, and clock
 /// settlement.
-pub(in crate::session) struct SolveDriver;
+pub(super) struct SolveDriver;
 
 impl SolveDriver {
     /// Executes one full or budget-chunked LP solve on `session` under `request`, `cancel`, and
     /// `clock`.
-    pub(in crate::session) fn drive<'s>(
+    pub(super) fn drive<'s>(
         session: &'s mut session::Session,
         request: solve::Request,
         cancel: Option<&clock::CancelToken>,
@@ -469,7 +469,7 @@ impl SolveDriver {
 
 /// Captures the tighter of two exact safe dual bounds when an `Auto` retry runs after a primary
 /// solve stopped with a partial safe bound.
-pub(in crate::session) fn merge_safe_bounds(
+pub(super) fn merge_safe_bounds(
     first: Option<bound::Safe>,
     second: Option<bound::Safe>,
 ) -> Option<bound::Safe> {

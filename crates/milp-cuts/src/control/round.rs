@@ -327,7 +327,11 @@ impl CutRound {
             prepared.local_bases.as_slice()
         };
         let derived_vubs_ref: Option<&crate::vub::DerivedVubIndex> = if can_cache {
-            controller.round_cache.derived_vubs.as_ref()
+            controller
+                .round_cache
+                .derived_vubs
+                .as_ref()
+                .map(|c| &c.index)
         } else {
             prepared.local_derived_vubs.as_ref()
         };
@@ -978,11 +982,12 @@ mod tests {
             &mut det,
         );
 
-        let cached = ctrl
+        let cached = &ctrl
             .round_cache
             .derived_vubs
             .as_ref()
-            .expect("derived_vubs cached");
+            .expect("derived_vubs cached")
+            .index;
         assert!(
             cached.table.entries_of(x).len() >= 2,
             "expected merged structure + derived VUBs on x, got {}",

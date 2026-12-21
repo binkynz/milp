@@ -1,4 +1,4 @@
-//! Barrier-epoch state synchronization helpers on [`WorkerState`].
+//! Barrier-epoch state synchronization helpers on [`super::WorkerState`].
 
 use milp_cuts::control::tree_policy;
 use milp_exact::number;

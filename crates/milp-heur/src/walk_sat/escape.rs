@@ -504,7 +504,7 @@ impl<'a> super::WalkSatState<'a> {
         }
     }
 
-    /// Best of up to [`JUMP_SAMPLE_SIZE`] uniform draws from the positive-score pool (all of
+    /// Best of up to [`super::JUMP_SAMPLE_SIZE`] uniform draws from the positive-score pool (all of
     /// it when smaller), ties to the lower column index, as in feasibility jump.
     pub(super) fn sample_good_column(&self, rng: &mut clock::DeterministicRng) -> Option<usize> {
         let pool = &self.penalty.scores.good_cols;

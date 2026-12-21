@@ -37,54 +37,41 @@ pub const fn gcd_u32(a: u32, b: u32) -> u32 {
     gcd_u64(a as u64, b as u64) as u32
 }
 
+macro_rules! binary_gcd {
+    ($a:ident, $b:ident) => {{
+        if $a == 0 {
+            return $b;
+        }
+        if $b == 0 {
+            return $a;
+        }
+        let shift = ($a | $b).trailing_zeros();
+        $a >>= $a.trailing_zeros();
+        loop {
+            $b >>= $b.trailing_zeros();
+            if $a > $b {
+                let tmp = $a;
+                $a = $b;
+                $b = tmp;
+            }
+            $b -= $a;
+            if $b == 0 {
+                return $a << shift;
+            }
+        }
+    }};
+}
+
 /// Computes `gcd(a, b)` via the binary GCD algorithm.
 #[inline]
 pub const fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
-    if a == 0 {
-        return b;
-    }
-    if b == 0 {
-        return a;
-    }
-    let shift = (a | b).trailing_zeros();
-    a >>= a.trailing_zeros();
-    loop {
-        b >>= b.trailing_zeros();
-        if a > b {
-            let tmp = a;
-            a = b;
-            b = tmp;
-        }
-        b -= a;
-        if b == 0 {
-            return a << shift;
-        }
-    }
+    binary_gcd!(a, b)
 }
 
 /// Computes `gcd(a, b)` for `u128` via the binary GCD algorithm.
 #[inline]
 pub const fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
-    if a == 0 {
-        return b;
-    }
-    if b == 0 {
-        return a;
-    }
-    let shift = (a | b).trailing_zeros();
-    a >>= a.trailing_zeros();
-    loop {
-        b >>= b.trailing_zeros();
-        if a > b {
-            let tmp = a;
-            a = b;
-            b = tmp;
-        }
-        b -= a;
-        if b == 0 {
-            return a << shift;
-        }
-    }
+    binary_gcd!(a, b)
 }
 
 /// Computes `gcd(|a|, |b|)` as a non-negative `u64` (avoiding overflow on `i64::MIN`).

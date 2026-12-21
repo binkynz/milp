@@ -1,4 +1,4 @@
-//! Slot-index bookkeeping for [`CutPool`] active, dormant, and reusable-dormant lists.
+//! Slot-index bookkeeping for [`super::CutPool`] active, dormant, and reusable-dormant lists.
 
 use std::collections::BTreeMap;
 

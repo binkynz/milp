@@ -1,4 +1,4 @@
-//! Pure mapping from public user-intent [`Options`] onto validated engine policies.
+//! Pure mapping from public user-intent [`super::Options`] onto validated engine policies.
 
 #![deny(dead_code)]
 
@@ -9,7 +9,7 @@ use milp_simplex::policy as simplex_policy;
 use crate::exec;
 use crate::options;
 
-/// Complete low-level policies derived purely from user [`Options`].
+/// Complete low-level policies derived purely from user [`super::Options`].
 #[derive(Clone, Debug)]
 pub(crate) struct DerivedPolicies {
     pub(crate) mip: mip_policy::MipPolicy,
@@ -70,7 +70,7 @@ fn build_mip_policy(
     Ok(mip)
 }
 
-/// Maps public user-intent [`Options`] (and optional [`Certification`] override) in one pure
+/// Maps public user-intent [`super::Options`] (and optional [`super::Certification`] override) in one pure
 /// function onto validated exhaustive [`mip_policy::MipPolicy`], per-level policy overrides, and
 /// [`simplex_policy::SimplexPolicy`].
 pub(crate) fn derive_policies(

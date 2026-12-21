@@ -310,6 +310,30 @@ pub(crate) fn rank_skeletons_by_int_obj(
     }
 }
 
+/// Attempts completion on `current_vals`, falling back to `best_partial` when present and
+/// distinct from `current_vals`.
+pub(crate) fn complete_current_or_partial_i64(
+    km: &model::Model,
+    current_vals: &[i64],
+    best_partial: Option<&[i64]>,
+    lp_policy: &policy::LpBridgePolicy,
+    target: CompletionTarget,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> Result<RuleOutcome, heur::HeurError> {
+    let first = complete_or_defer_i64(km, current_vals, lp_policy, target, cancel, clock)?;
+    if !matches!(first, RuleOutcome::None) {
+        return Ok(first);
+    }
+    if let Some(partial_vals) = best_partial
+        && partial_vals != current_vals
+    {
+        return complete_or_defer_i64(km, partial_vals, lp_policy, target, cancel, clock);
+    }
+
+    Ok(RuleOutcome::None)
+}
+
 pub(crate) fn complete_or_defer_i64(
     km: &model::Model,
     vals: &[i64],
@@ -400,7 +424,7 @@ pub(crate) fn completion_overhead_sub_ticks(
 /// Completes the continuous columns of a deferred integer skeleton.
 ///
 /// With a live LP the integers are fixed on its trail and re-solved warm
-/// ([`completion::complete_on_working_lp`]); the cold reduced completion runs without one or
+/// ([`milp_model::lp_bridge::completion_working::complete_on_working_lp`]); the cold reduced completion runs without one or
 /// when the warm vertex cannot be certified.
 pub(crate) fn complete_pending_skeleton(
     km: &model::Model,
@@ -430,7 +454,7 @@ pub(crate) fn complete_pending_skeleton(
 
     // The attempt frame holds the fixing scan too, so the grant bounds the whole attempt.
     let eff_work = ctx.work_cap;
-    let cancel_flag = ctx.cancel;
+    let cancel = ctx.cancel;
     let mut attempt = clock.push_frame(eff_work);
     let mut fixed = Vec::new();
     for (slot_idx, spec) in km.columns().iter().enumerate() {
@@ -466,7 +490,7 @@ pub(crate) fn complete_pending_skeleton(
                         .unwrap_or(eff_work.sub_ticks()),
                 ),
                 working_warm,
-                cancel_flag,
+                cancel,
                 attempt.clock_mut(),
             )?;
             resume_basis = done.resume_basis.map(super::CompletionBasis::Working);
@@ -499,7 +523,7 @@ pub(crate) fn complete_pending_skeleton(
                     pivot_cap: default_pivots,
                 },
                 cold_warm,
-                cancel_flag,
+                cancel,
                 attempt.clock_mut(),
             );
             resume_basis = done.resume_basis.map(super::CompletionBasis::Cold);

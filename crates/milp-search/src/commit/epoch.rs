@@ -175,11 +175,13 @@ pub(crate) fn commit_barrier_epoch(
         if !res.epoch_delta.learned_clauses.is_empty() {
             learned_clauses_batch.extend(res.epoch_delta.learned_clauses);
         }
-        if !res.epoch_delta.global_fixings.is_empty() {
-            let _ = coord
+        if !res.epoch_delta.global_fixings.is_empty()
+            && coord
                 .fixings
                 .table
-                .merge_fixings(&res.epoch_delta.global_fixings);
+                .merge_fixings(&res.epoch_delta.global_fixings)
+                > 0
+        {
             coord.fixings.rev = coord.fixings.rev.saturating_add(1);
         }
         let mut ps_delta = res.epoch_delta.pseudocosts;

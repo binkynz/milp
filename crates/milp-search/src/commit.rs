@@ -100,7 +100,6 @@ impl CoordinatorState {
         &self,
         active_level: problem::objective::LevelId,
     ) -> Arc<Vec<reduced_costs::GlobalFixing>> {
-        let len = self.fixings.table.len();
         let mut guard = self
             .fixings
             .active_cache
@@ -111,7 +110,6 @@ impl CoordinatorState {
             && cached.rev == self.fixings.rev
             && cached.generation == self.restart.generation
             && cached.pool_rev == self.tables.cuts.rev
-            && cached.len == len
         {
             return Arc::clone(&cached.slice);
         }
@@ -122,7 +120,6 @@ impl CoordinatorState {
             rev: self.fixings.rev,
             generation: self.restart.generation,
             pool_rev: self.tables.cuts.rev,
-            len,
             slice: Arc::clone(&slice),
         });
 

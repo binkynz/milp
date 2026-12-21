@@ -21,15 +21,15 @@ mod basis;
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PostsolveStack {
-    pub(in crate::presolve) orig_columns: u32,
-    pub(in crate::presolve) orig_rows: u32,
-    pub(in crate::presolve) col_map: Vec<Option<column::Id>>,
-    pub(in crate::presolve) row_map: Vec<Option<row::Id>>,
-    pub(in crate::presolve) objective_gcd: i128,
-    pub(in crate::presolve) objective_offset: i128,
-    pub(in crate::presolve) objective_gcds: Vec<i128>,
-    pub(in crate::presolve) objective_offsets: Vec<i128>,
-    pub(in crate::presolve) steps: Vec<Reduction>,
+    pub(super) orig_columns: u32,
+    pub(super) orig_rows: u32,
+    pub(super) col_map: Vec<Option<column::Id>>,
+    pub(super) row_map: Vec<Option<row::Id>>,
+    pub(super) objective_gcd: i128,
+    pub(super) objective_offset: i128,
+    pub(super) objective_gcds: Vec<i128>,
+    pub(super) objective_offsets: Vec<i128>,
+    pub(super) steps: Vec<Reduction>,
 }
 
 impl PostsolveStack {

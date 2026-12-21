@@ -131,12 +131,12 @@ impl session::LpSession {
                 .get(active_obj_slot)
                 .copied()
                 .ok_or(session::SessionError::InvalidObjective {
-                    slot: active_obj_slot,
+                    slot: Some(active_obj_slot),
                 })?;
             red_sess
                 .activate(oid)
                 .map_err(|_| session::SessionError::InvalidObjective {
-                    slot: active_obj_slot,
+                    slot: Some(active_obj_slot),
                 })?;
         }
         let red_req = solve::Request::new(

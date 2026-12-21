@@ -78,30 +78,38 @@ impl working::Working {
         self.mark_row_dirty(r_idx);
     }
 
-    /// Retires linear row `r_idx` cleanly and updates `live_nnz`.
-    pub fn retire_row(&mut self, r_idx: usize) -> bool {
+    fn set_row_live(&mut self, r_idx: usize, live: bool) -> bool {
         let Some(row) = self.form.rows.get_mut(r_idx) else {
             return false;
         };
-        if !row.live {
+        if row.live == live {
             return false;
         }
-        row.live = false;
-        self.form.live_nnz = self.form.live_nnz.saturating_sub(row.terms.len());
+        row.live = live;
+        let (shadow_of, nnz) = (row.shadow_of_indicator, row.terms.len());
+        self.form.live_nnz = if live {
+            self.form.live_nnz.saturating_add(nnz)
+        } else {
+            self.form.live_nnz.saturating_sub(nnz)
+        };
+        if let Some(ind) = shadow_of.and_then(|i| self.form.indicators.get_mut(i)) {
+            if !live && ind.shadow_row == Some(r_idx) {
+                ind.shadow_row = None;
+            } else if live && ind.live && ind.shadow_row.is_none() {
+                ind.shadow_row = Some(r_idx);
+            }
+        }
         true
     }
 
-    /// Revives a retired linear row `r_idx` cleanly and restores `live_nnz`.
+    /// Retires linear row `r_idx`, updates `live_nnz`, and clears any shadow back-link.
+    pub fn retire_row(&mut self, r_idx: usize) -> bool {
+        self.set_row_live(r_idx, false)
+    }
+
+    /// Revives linear row `r_idx`, restores `live_nnz`, and re-links any live shadow indicator.
     pub fn revive_row(&mut self, r_idx: usize) -> bool {
-        let Some(row) = self.form.rows.get_mut(r_idx) else {
-            return false;
-        };
-        if row.live {
-            return false;
-        }
-        row.live = true;
-        self.form.live_nnz = self.form.live_nnz.saturating_add(row.terms.len());
-        true
+        self.set_row_live(r_idx, true)
     }
 
     /// Removes `col_slot` from all linear rows on its incidence list while keeping `live_nnz` exact.
