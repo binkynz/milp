@@ -1,0 +1,194 @@
+//! Simplex recession-ray extraction and original-space ray verification for pure-LP solves.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use milp_core::{clock, problem, proof};
+use milp_exact::number;
+use milp_model::lp_bridge::direct;
+use milp_model::policy;
+use milp_simplex::{session as simplex_session, solve as simplex_solve};
+
+use crate as search;
+
+/// Checks steered boundary candidates via simplex view to build and validate an exact recession ray.
+pub(crate) fn detect_unbounded_ray_with_held_levels(
+    problem: &problem::Problem,
+    active_level: problem::objective::LevelId,
+    held_levels: proof::HeldLevels<'_>,
+    lowered: &direct::LoweredModel,
+    mip_policy: &policy::MipPolicy,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> Result<Option<proof::Ray>, search::SearchError> {
+    Ok(detect_unbounded_ray_with_confirmation(
+        problem,
+        active_level,
+        held_levels,
+        lowered,
+        mip_policy,
+        cancel,
+        clock,
+    )?
+    .map(|(ray, _)| ray))
+}
+
+pub(super) fn detect_unbounded_ray_with_confirmation(
+    problem: &problem::Problem,
+    active_level: problem::objective::LevelId,
+    held_levels: proof::HeldLevels<'_>,
+    lowered: &direct::LoweredModel,
+    mip_policy: &policy::MipPolicy,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> Result<Option<(proof::Ray, simplex_solve::solution::VertexConfirmation)>, search::SearchError>
+{
+    if problem.boxed() || search::recession::has_unfixed_indicators_or_families(problem) {
+        return Ok(None);
+    }
+    let mut sess = simplex_session::Session::new(
+        Arc::clone(&lowered.simplex_model),
+        mip_policy.lp_bridge.to_simplex_policy(),
+    );
+    if let Some(&oid) = lowered.objective_ids.get(active_level.slot()) {
+        // Never solve under the wrong objective if activation fails.
+        sess.activate(oid).map_err(|err| search::SearchError::Lp {
+            detail: format!("failed to activate objective for ray detection: {err}"),
+        })?;
+    }
+    let req = simplex_solve::Request::new(
+        simplex_solve::Budget::new(simplex_solve::Pivots::new(
+            mip_policy.lp_bridge.max_node_pivots.get(),
+        ))
+        .with_work(mip_policy.lp_bridge.node_work_cap.as_cap()),
+    )
+    .with_bound(direct::map_bound_eval_mode(policy::BoundEvalMode::Direct));
+    let cancel_atom = cancel.map(clock::CancelToken::as_atomic);
+    let Ok(out) = sess.solve_with_clock(req, cancel_atom, clock) else {
+        return Ok(None);
+    };
+    let simplex_solve::Outcome::Optimal(view) = out else {
+        return Ok(None);
+    };
+    let vc = view.vertex_confirmation();
+
+    // Invert lowered.col_map to translate simplex column IDs back to problem columns.
+    let mut s_to_p: BTreeMap<milp_simplex::model::column::Id, problem::column::Id> =
+        BTreeMap::new();
+    for (slot, &scol) in lowered.col_map.iter().enumerate() {
+        if let Ok(idx) = u32::try_from(slot) {
+            s_to_p.insert(scol, problem::column::Id::new(idx));
+        }
+    }
+
+    let mut steered = false;
+    for (scol, _) in view.ray_candidates() {
+        steered = true;
+        if let Some(s_ray) = view.ray(scol)
+            && let Some(ray) =
+                map_and_check_ray(&s_ray, &s_to_p, problem, active_level, held_levels)
+        {
+            return Ok(Some((ray, vc)));
+        }
+    }
+    for (srow, _) in view.row_ray_candidates() {
+        steered = true;
+        if let Some(s_ray) = view.row_ray(srow)
+            && let Some(ray) =
+                map_and_check_ray(&s_ray, &s_to_p, problem, active_level, held_levels)
+        {
+            return Ok(Some((ray, vc)));
+        }
+    }
+    if !steered {
+        return Ok(None);
+    }
+
+    Ok(search::recession::ray_with_held_levels(
+        problem,
+        active_level,
+        held_levels,
+        mip_policy,
+        cancel,
+        clock,
+    )
+    .map(|r| (r, vc)))
+}
+
+fn map_and_check_ray(
+    s_ray: &milp_simplex::cert::Ray,
+    s_to_p: &BTreeMap<milp_simplex::model::column::Id, problem::column::Id>,
+    problem: &problem::Problem,
+    active_level: problem::objective::LevelId,
+    held_levels: proof::HeldLevels<'_>,
+) -> Option<proof::Ray> {
+    let mut mapped: Vec<(problem::column::Id, i128)> = Vec::new();
+    for &(rc_col, step) in s_ray.entries() {
+        if let Some(&pcol) = s_to_p.get(&rc_col)
+            && step != 0
+        {
+            mapped.push((pcol, step));
+        }
+    }
+    mapped.sort_by_key(|(c, _)| *c);
+    let candidate_ray = proof::Ray::new(mapped);
+    let families = problem.families().listed();
+    candidate_ray
+        .check_with_held_levels(problem, active_level, &[], &families, held_levels)
+        .ok()
+        .map(|()| candidate_ray)
+}
+
+/// Validates a candidate recession ray in `original` column space or derives one directly at
+/// `base_point`, restricting earlier-level objective holds to `held_levels`.
+pub(crate) fn original_ray_at_with_held_levels(
+    ray: Option<proof::Ray>,
+    original: &problem::Problem,
+    active_level: problem::objective::LevelId,
+    held_levels: proof::HeldLevels<'_>,
+    base_point: Option<&[number::Rational]>,
+    opts: (&policy::MipPolicy, Option<&clock::CancelToken>),
+    clock: &mut clock::DetClock,
+) -> Result<proof::Ray, clock::StopReason> {
+    let (mip_policy, cancel) = opts;
+    let families = original.families().listed();
+    if let Some(ray) = ray {
+        let verified = match base_point {
+            Some(pt) => ray
+                .check_at_rationals_with_held_levels(
+                    original,
+                    pt,
+                    proof::RayCheck {
+                        level: active_level,
+                        effects: &[],
+                        families: &families,
+                        held_levels,
+                    },
+                )
+                .is_ok(),
+            None => {
+                !search::recession::has_unfixed_indicators_or_families(original)
+                    && ray
+                        .check_with_held_levels(original, active_level, &[], &families, held_levels)
+                        .is_ok()
+            }
+        };
+        if verified {
+            return Ok(ray);
+        }
+    }
+    match search::recession::settle_at_with_held_levels(
+        original,
+        active_level,
+        base_point,
+        held_levels,
+        mip_policy,
+        cancel,
+        clock,
+    ) {
+        search::recession::Recession::Ray(ray) => Ok(ray),
+        // The presolved relaxation recedes where the original provably does not.
+        search::recession::Recession::Bounded => Err(clock::StopReason::Fault),
+        search::recession::Recession::Undecided { reason } => Err(reason),
+    }
+}

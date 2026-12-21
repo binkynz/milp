@@ -1,0 +1,392 @@
+//! Propagation-guided rounding and interval-sweep tail completion for dives.
+
+use milp_core::{clock, problem};
+use milp_model::kernel::{model, propagation, structure, trail};
+use milp_model::policy;
+
+use crate as heur;
+use crate::{interval_sweep, row_eval, verify};
+
+pub(super) struct TailCompleteInput<'a> {
+    pub(super) km: &'a model::Model,
+    pub(super) st: &'a structure::Structure,
+    pub(super) level_id: problem::objective::LevelId,
+    pub(super) cur_trail: &'a trail::Trail,
+    pub(super) prop: &'a mut propagation::Propagation,
+    pub(super) primal: &'a [f64],
+    pub(super) obj_i64: &'a [i64],
+    pub(super) lp_policy: &'a policy::LpBridgePolicy,
+    pub(super) target: verify::CompletionTarget,
+    pub(super) sweep_cap: Option<u64>,
+    pub(super) cancel: Option<&'a clock::CancelToken>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TailStepOutcome {
+    Consistent,
+    Conflict,
+    BudgetExpired,
+}
+
+struct TailDecision {
+    t_mark: trail::TrailMark,
+    p_mark: propagation::Checkpoint,
+    col: usize,
+    alt_val: i64,
+    order_idx: usize,
+}
+
+struct TailPropCtx<'a> {
+    km: &'a model::Model,
+    st: &'a structure::Structure,
+    level_id: problem::objective::LevelId,
+    work_trail: &'a mut trail::Trail,
+    prop: &'a mut propagation::Propagation,
+}
+
+fn try_fix_and_propagate_tail(
+    ctx: &mut TailPropCtx<'_>,
+    col_id: problem::column::Id,
+    val: i64,
+    frame: &mut clock::ClockFrame<'_>,
+) -> TailStepOutcome {
+    if ctx
+        .work_trail
+        .push_decision(trail::Literal::lower(col_id, val))
+        == Ok(trail::TightenOutcome::Conflict)
+        || ctx.work_trail.propagate(
+            trail::Literal::upper(col_id, val),
+            trail::TrailReason::Decision,
+        ) == Ok(trail::TightenOutcome::Conflict)
+    {
+        return TailStepOutcome::Conflict;
+    }
+
+    match ctx.prop.propagate(
+        ctx.work_trail,
+        ctx.st,
+        ctx.level_id,
+        None,
+        frame.clock_mut(),
+    ) {
+        propagation::PropagateOutcome::Consistent { .. } => TailStepOutcome::Consistent,
+        propagation::PropagateOutcome::Conflict { .. } => TailStepOutcome::Conflict,
+        propagation::PropagateOutcome::BudgetExpired { .. } => TailStepOutcome::BudgetExpired,
+    }
+}
+
+fn backtrack_tail_decisions(
+    ctx: &mut TailPropCtx<'_>,
+    decisions: &mut Vec<TailDecision>,
+    pframe: &mut clock::ClockFrame<'_>,
+) -> Option<usize> {
+    while !pframe.is_expired() {
+        let prev = decisions.pop()?;
+        ctx.work_trail.rollback_to(prev.t_mark);
+        ctx.prop.rollback_to(prev.p_mark);
+        let prev_spec = ctx.km.columns().get(prev.col)?;
+        let rec_t_mark = ctx.work_trail.mark();
+        let rec_p_mark = ctx.prop.mark();
+        match try_fix_and_propagate_tail(ctx, prev_spec.id, prev.alt_val, pframe) {
+            TailStepOutcome::Consistent => {
+                return Some(prev.order_idx.saturating_add(1));
+            }
+            TailStepOutcome::BudgetExpired => {
+                ctx.work_trail.rollback_to(rec_t_mark);
+                ctx.prop.rollback_to(rec_p_mark);
+                return None;
+            }
+            TailStepOutcome::Conflict => {
+                ctx.work_trail.rollback_to(rec_t_mark);
+                ctx.prop.rollback_to(rec_p_mark);
+            }
+        }
+    }
+
+    None
+}
+
+fn tail_propagated_round(
+    ctx: &mut TailPropCtx<'_>,
+    primal: &[f64],
+    avail_sub_ticks: u64,
+    cancel: Option<&clock::CancelToken>,
+    frame: &mut clock::ClockFrame<'_>,
+) {
+    let ncols = ctx.km.num_cols();
+    let mut order: Vec<(f64, usize)> = Vec::new();
+    for (c, spec) in ctx.km.columns().iter().enumerate() {
+        if spec.integrality != problem::column::Integrality::Integer {
+            continue;
+        }
+        let Some(cbox) = ctx.work_trail.box_of(spec.id) else {
+            continue;
+        };
+        let (lo, hi) = verify::box_bounds_i64(&cbox);
+        if lo >= hi {
+            continue;
+        }
+        let rx = primal.get(c).copied().unwrap_or(0.0);
+        let rounded = verify::round_f64_in_box(cbox.lower, cbox.upper, rx);
+        let frac = if rx.is_finite() {
+            (rx - (rounded as f64)).abs()
+        } else {
+            0.5
+        };
+        order.push((frac, c));
+    }
+    // One op per column inspected plus one per candidate pushed.
+    frame.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(ncols.saturating_add(order.len()).max(1)).unwrap_or(u64::MAX),
+    );
+    if order.is_empty() {
+        return;
+    }
+    order.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    // Comparison sort: `len * ceil(log2 len)` comparisons.
+    let order_len = u64::try_from(order.len()).unwrap_or(u64::MAX);
+    frame.record(
+        clock::CounterFamily::Scan,
+        order_len.saturating_mul(u64::from(usize::BITS - order.len().leading_zeros())),
+    );
+
+    let nnz = u64::try_from(ctx.km.total_nnz().max(1)).unwrap_or(1);
+    let max_sub = clock::DetClock::work_units_to_sub_ticks(262_144);
+    let nnz_sub = clock::DetClock::work_units_to_sub_ticks((nnz / 2).clamp(1_024, 262_144));
+    let rem_cap = (avail_sub_ticks / 4).min(max_sub).max(1);
+    let prop_cap = nnz_sub.min(rem_cap).max(1);
+    let mut pframe = frame.push_frame_sub_ticks(prop_cap);
+
+    let mut decisions: Vec<TailDecision> = Vec::new();
+    let mut idx = 0_usize;
+
+    while idx < order.len() {
+        if pframe.is_expired() || clock::CancelToken::any_cancelled(cancel) {
+            break;
+        }
+        let Some(&(_, c)) = order.get(idx) else {
+            break;
+        };
+        let Some(spec) = ctx.km.columns().get(c) else {
+            idx = idx.saturating_add(1);
+            continue;
+        };
+        let Some(cbox) = ctx.work_trail.box_of(spec.id) else {
+            idx = idx.saturating_add(1);
+            continue;
+        };
+        let (lo, hi) = verify::box_bounds_i64(&cbox);
+        if lo > hi {
+            if let Some(next_idx) = backtrack_tail_decisions(ctx, &mut decisions, &mut pframe) {
+                idx = next_idx;
+                continue;
+            }
+            break;
+        }
+        if lo == hi {
+            idx = idx.saturating_add(1);
+            continue;
+        }
+
+        let rx = primal.get(c).copied().unwrap_or(0.0);
+        let primary = verify::round_f64_in_box(cbox.lower, cbox.upper, rx).clamp(lo, hi);
+        let alt_raw = if rx >= primary as f64 {
+            primary.saturating_add(1)
+        } else {
+            primary.saturating_sub(1)
+        }
+        .clamp(lo, hi);
+        let alt = if alt_raw == primary {
+            if primary > lo {
+                primary.saturating_sub(1)
+            } else {
+                primary.saturating_add(1)
+            }
+            .clamp(lo, hi)
+        } else {
+            alt_raw
+        };
+
+        let t_mark = ctx.work_trail.mark();
+        let p_mark = ctx.prop.mark();
+        match try_fix_and_propagate_tail(ctx, spec.id, primary, &mut pframe) {
+            TailStepOutcome::Consistent => {
+                if alt != primary {
+                    decisions.push(TailDecision {
+                        t_mark,
+                        p_mark,
+                        col: c,
+                        alt_val: alt,
+                        order_idx: idx,
+                    });
+                }
+                idx = idx.saturating_add(1);
+            }
+            TailStepOutcome::BudgetExpired => {
+                ctx.work_trail.rollback_to(t_mark);
+                ctx.prop.rollback_to(p_mark);
+                break;
+            }
+            TailStepOutcome::Conflict => {
+                ctx.work_trail.rollback_to(t_mark);
+                ctx.prop.rollback_to(p_mark);
+                if pframe.is_expired() {
+                    break;
+                }
+                if alt != primary {
+                    let alt_t_mark = ctx.work_trail.mark();
+                    let alt_p_mark = ctx.prop.mark();
+                    match try_fix_and_propagate_tail(ctx, spec.id, alt, &mut pframe) {
+                        TailStepOutcome::Consistent => {
+                            idx = idx.saturating_add(1);
+                            continue;
+                        }
+                        TailStepOutcome::BudgetExpired => {
+                            ctx.work_trail.rollback_to(alt_t_mark);
+                            ctx.prop.rollback_to(alt_p_mark);
+                            break;
+                        }
+                        TailStepOutcome::Conflict => {
+                            ctx.work_trail.rollback_to(alt_t_mark);
+                            ctx.prop.rollback_to(alt_p_mark);
+                        }
+                    }
+                }
+                if let Some(next_idx) = backtrack_tail_decisions(ctx, &mut decisions, &mut pframe) {
+                    idx = next_idx;
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+
+    let _ = pframe.finish();
+}
+
+fn round_values_from_trail(
+    km: &model::Model,
+    trail_state: &trail::Trail,
+    primal: &[f64],
+    clock: &mut clock::DetClock,
+) -> Vec<i64> {
+    clock.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(km.num_cols().div_ceil(8).max(1)).unwrap_or(1),
+    );
+    km.columns()
+        .iter()
+        .enumerate()
+        .map(|(c, spec)| {
+            let cbox = trail_state.box_of(spec.id).unwrap_or(trail::ColBox {
+                lower: spec.lower,
+                upper: spec.upper,
+                integrality: spec.integrality,
+            });
+            if let Some(fv) = cbox.fixed_value() {
+                fv
+            } else {
+                let rx = primal.get(c).copied().unwrap_or(0.0);
+                verify::round_f64_in_box(cbox.lower, cbox.upper, rx)
+            }
+        })
+        .collect()
+}
+
+pub(super) fn tail_complete(
+    inp: &mut TailCompleteInput<'_>,
+    clock: &mut clock::DetClock,
+) -> Result<verify::RuleOutcome, heur::HeurError> {
+    let vals = if inp.sweep_cap != Some(0) {
+        let mut frame = clock.push_frame_sub_ticks(inp.sweep_cap.unwrap_or(u64::MAX / 4));
+        let mut work_trail = inp.cur_trail.clone();
+        let mut prop_ctx = TailPropCtx {
+            km: inp.km,
+            st: inp.st,
+            level_id: inp.level_id,
+            work_trail: &mut work_trail,
+            prop: inp.prop,
+        };
+        let avail_sub_ticks = inp
+            .sweep_cap
+            .unwrap_or_else(|| inp.lp_policy.node_work_cap.sub_ticks());
+        tail_propagated_round(
+            &mut prop_ctx,
+            inp.primal,
+            avail_sub_ticks,
+            inp.cancel,
+            &mut frame,
+        );
+        let mut rounded =
+            round_values_from_trail(inp.km, &work_trail, inp.primal, frame.clock_mut());
+        if !frame.is_expired()
+            && let Some(mut inc) = row_eval::IncrementalRows::from_model_widened_continuous(
+                inp.km, &rounded, &mut frame,
+            )
+            && !inc.is_all_satisfied()
+        {
+            let _ = interval_sweep::sweep_in_place(
+                inp.km,
+                inp.cur_trail.boxes(),
+                &mut rounded,
+                &mut inc,
+                inp.obj_i64,
+                2,
+                &mut frame,
+            );
+        }
+        let expired = frame.is_expired();
+        let _ = frame.finish();
+        if expired && inp.sweep_cap.is_none() && !inp.target.defer_completion {
+            return Ok(verify::RuleOutcome::None);
+        }
+        rounded
+    } else {
+        round_values_from_trail(inp.km, inp.cur_trail, inp.primal, clock)
+    };
+
+    if clock.is_frame_expired() && !inp.target.defer_completion {
+        return Ok(verify::RuleOutcome::None);
+    }
+
+    verify::complete_or_defer_i64(inp.km, &vals, inp.lp_policy, inp.target, inp.cancel, clock)
+}
+
+pub(super) fn try_tail_on_unsolved(
+    inp: &mut TailCompleteInput<'_>,
+    clock: &mut clock::DetClock,
+) -> Result<Option<verify::RuleOutcome>, heur::HeurError> {
+    match tail_complete(inp, clock)? {
+        verify::RuleOutcome::Candidate(cand) => Ok(Some(verify::RuleOutcome::Candidate(cand))),
+        verify::RuleOutcome::PendingSkeletons(list) if !list.is_empty() => {
+            Ok(Some(verify::RuleOutcome::PendingSkeletons(list)))
+        }
+        verify::RuleOutcome::PendingSkeletons(_) | verify::RuleOutcome::None => Ok(None),
+    }
+}
+
+pub(super) fn try_unsolved_step_tail(
+    inp: &mut TailCompleteInput<'_>,
+    lp_cost_hint_sub_ticks: Option<u64>,
+    lp_cutoff: Option<i64>,
+    cur_obj: f64,
+    clock: &mut clock::DetClock,
+) -> Result<Option<verify::RuleOutcome>, heur::HeurError> {
+    if clock.is_frame_expired()
+        || clock::CancelToken::any_cancelled(inp.cancel)
+        || lp_cutoff.is_some_and(|cut| cur_obj > (cut as f64) + 1e-6)
+    {
+        return Ok(None);
+    }
+
+    let min_cap = clock::DetClock::work_units_to_sub_ticks(8_192);
+    let max_cap = clock::DetClock::work_units_to_sub_ticks(262_144);
+    let nnz_u64 = u64::try_from(inp.km.total_nnz().max(1)).unwrap_or(1);
+    let nnz_cap = clock::DetClock::work_units_to_sub_ticks(nnz_u64.saturating_mul(8));
+    let hint_cap = lp_cost_hint_sub_ticks.map_or(0, |h| h.saturating_mul(4));
+    let tail_cap = nnz_cap.max(hint_cap).clamp(min_cap, max_cap);
+    inp.sweep_cap = Some(tail_cap);
+
+    try_tail_on_unsolved(inp, clock)
+}

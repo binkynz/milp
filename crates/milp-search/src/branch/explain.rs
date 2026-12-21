@@ -1,21 +1,64 @@
 //! Conflict antecedent reconstruction translating kernel trail propagation reasons into
 //! normalized disjunctive conflict clauses for 1-UIP resolution.
 
-use milp_core::clock;
 use milp_core::domain;
-use milp_core::problem::{self, column, constraint, objective};
-use milp_core::space::validity;
-use milp_model::kernel::{
-    cert_policy, conflict, metrics, model, propagation, structure, trail as kernel_trail,
-};
-use milp_sym::propagate as sym_prop;
+use milp_core::problem::{self, column, constraint};
+use milp_model::kernel::{model, structure, trail as kernel_trail};
 
-use crate::branch::{self, learn, state, store, trail, validity_guard};
+use crate::branch::{trail, validity_guard};
 
 mod conflicts;
 mod context;
-use conflicts::explain_clique_conflict;
+mod propagate;
+pub use conflicts::explain_propagation_conflict;
 pub use context::{PropagateBounds, PropagateEngine, PropagateOutput};
+pub use propagate::{
+    PropagateNodeState, propagate_remaining_fixpoints, tighten_and_propagate_node,
+};
+
+/// Extracts an initial conflicting clause from an infeasible linear constraint `row_slot`.
+#[must_use]
+pub fn explain_linear_conflict(
+    km: &model::Model,
+    branch_trail: &trail::BranchTrail,
+    row_slot: usize,
+) -> Option<(Vec<kernel_trail::Literal>, bool)> {
+    let row = km.linear_rows().get(row_slot)?;
+    let terms = km.linear_terms(row_slot);
+    if terms.is_empty() {
+        return None;
+    }
+
+    let (min_act, free_min, max_act, free_max) = compute_row_extrema(terms, branch_trail)?;
+    let (lo, hi) = row.range.bounds();
+    let lower_violated = lo.is_some_and(|l| free_max == 0 && max_act < i128::from(l));
+    let upper_violated = hi.is_some_and(|h| free_min == 0 && min_act > i128::from(h));
+    if !lower_violated && !upper_violated {
+        return None;
+    }
+
+    let mut lits = Vec::with_capacity(terms.len());
+    let mut tainted = false;
+    for &term in terms {
+        if term.coeff == 0 {
+            continue;
+        }
+        let side_used = residual_bound_side(lower_violated, term.coeff);
+        match negate_residual_term(km, branch_trail, term.column, side_used)? {
+            TermAntecedent::OmittedRootContinuous => {}
+            TermAntecedent::Literal { lit, tainted: t } => {
+                tainted |= t;
+                lits.push(lit);
+            }
+        }
+    }
+
+    if lits.is_empty() {
+        None
+    } else {
+        Some((kernel_trail::normalize_disjunction(&lits), tainted))
+    }
+}
 
 /// Result of explaining a single bound tightening on [`trail::BranchTrail`].
 #[non_exhaustive]
@@ -274,293 +317,6 @@ fn negate_residual_term(
         lit: neg_lit,
         tainted,
     })
-}
-
-/// Extracts an initial conflicting clause from an infeasible constraint or structural witness.
-#[must_use]
-pub fn explain_propagation_conflict(
-    km: &model::Model,
-    st: Option<&structure::Structure>,
-    branch_trail: &trail::BranchTrail,
-    constraint: Option<constraint::Id>,
-    witness: Option<propagation::ConflictWitness>,
-) -> Option<(Vec<kernel_trail::Literal>, bool)> {
-    match witness {
-        Some(propagation::ConflictWitness::Constraint { id }) => {
-            explain_constraint_conflict(km, branch_trail, id)
-        }
-        Some(propagation::ConflictWitness::Implication { edge_index }) => {
-            explain_implication_conflict(km, st?, branch_trail, edge_index)
-        }
-        Some(propagation::ConflictWitness::Clique { clique_index }) => {
-            explain_clique_conflict(km, st?, branch_trail, clique_index)
-        }
-        None => explain_constraint_conflict(km, branch_trail, constraint?),
-    }
-}
-
-fn explain_constraint_conflict(
-    km: &model::Model,
-    branch_trail: &trail::BranchTrail,
-    cid: constraint::Id,
-) -> Option<(Vec<kernel_trail::Literal>, bool)> {
-    let level_scoped = validity_guard::constraint_is_level_scoped(km, cid);
-    let (lits, tainted) = match km.constraint_slot(cid)? {
-        model::ConstraintSlot::Linear(row_slot) => {
-            explain_linear_conflict(km, branch_trail, row_slot)?
-        }
-        model::ConstraintSlot::Indicator(ind_slot) => {
-            explain_indicator_conflict(km, branch_trail, ind_slot)?
-        }
-        model::ConstraintSlot::Cardinality(card_slot) => {
-            explain_cardinality_conflict(km, branch_trail, card_slot)?
-        }
-    };
-    Some((lits, tainted || level_scoped))
-}
-
-/// Extracts an initial conflicting clause from an infeasible linear constraint `row_slot`.
-#[must_use]
-pub fn explain_linear_conflict(
-    km: &model::Model,
-    branch_trail: &trail::BranchTrail,
-    row_slot: usize,
-) -> Option<(Vec<kernel_trail::Literal>, bool)> {
-    let row = km.linear_rows().get(row_slot)?;
-    let terms = km.linear_terms(row_slot);
-    if terms.is_empty() {
-        return None;
-    }
-
-    let (min_act, free_min, max_act, free_max) = compute_row_extrema(terms, branch_trail)?;
-    let (lo, hi) = row.range.bounds();
-    let lower_violated = lo.is_some_and(|l| free_max == 0 && max_act < i128::from(l));
-    let upper_violated = hi.is_some_and(|h| free_min == 0 && min_act > i128::from(h));
-    if !lower_violated && !upper_violated {
-        return None;
-    }
-
-    let mut lits = Vec::with_capacity(terms.len());
-    let mut tainted = false;
-    for &term in terms {
-        if term.coeff == 0 {
-            continue;
-        }
-        let side_used = residual_bound_side(lower_violated, term.coeff);
-        match negate_residual_term(km, branch_trail, term.column, side_used)? {
-            TermAntecedent::OmittedRootContinuous => {}
-            TermAntecedent::Literal { lit, tainted: t } => {
-                tainted |= t;
-                lits.push(lit);
-            }
-        }
-    }
-
-    if lits.is_empty() {
-        None
-    } else {
-        Some((kernel_trail::normalize_disjunction(&lits), tainted))
-    }
-}
-
-fn explain_indicator_conflict(
-    km: &model::Model,
-    branch_trail: &trail::BranchTrail,
-    ind_slot: usize,
-) -> Option<(Vec<kernel_trail::Literal>, bool)> {
-    let ind = km.indicators().get(ind_slot)?;
-    if !km
-        .columns()
-        .get(ind.literal.slot())
-        .is_some_and(|c| c.binary)
-    {
-        return None;
-    }
-    let lit_box = branch_trail.box_of(ind.literal)?;
-    let terms = km.indicator_terms(ind_slot);
-    let (min_act, free_min, max_act, free_max) = compute_row_extrema(terms, branch_trail)?;
-    let (lo, hi) = ind.range.bounds();
-
-    let active_lit = kernel_trail::Literal::from_indicator(ind.literal, ind.active_on);
-    let inactive_lit = kernel_trail::Literal::from_indicator(ind.literal, ind.active_on.other());
-
-    if ind.mode.includes_if() && active_lit.holds_in(lit_box) {
-        let lower_violated = lo.is_some_and(|l| free_max == 0 && max_act < i128::from(l));
-        let upper_violated = hi.is_some_and(|h| free_min == 0 && min_act > i128::from(h));
-        if lower_violated || upper_violated {
-            let active_side = active_lit.side;
-            if branch_trail.origin_of(ind.literal, active_side) == trail::BoxOrigin::Steered {
-                return None;
-            }
-            let mut lits = Vec::with_capacity(terms.len().saturating_add(1));
-            lits.push(inactive_lit);
-            let mut tainted = branch_trail.is_sym_tainted(ind.literal, active_side);
-            for &term in terms {
-                if term.coeff == 0 {
-                    continue;
-                }
-                let side_used = residual_bound_side(lower_violated, term.coeff);
-                match negate_residual_term(km, branch_trail, term.column, side_used)? {
-                    TermAntecedent::OmittedRootContinuous => {}
-                    TermAntecedent::Literal { lit, tainted: t } => {
-                        tainted |= t;
-                        lits.push(lit);
-                    }
-                }
-            }
-            return Some((kernel_trail::normalize_disjunction(&lits), tainted));
-        }
-    }
-
-    if ind.mode.includes_only_if() && inactive_lit.holds_in(lit_box) {
-        let lower_guaranteed = lo.is_none_or(|l| free_min == 0 && min_act >= i128::from(l));
-        let upper_guaranteed = hi.is_none_or(|h| free_max == 0 && max_act <= i128::from(h));
-        if lower_guaranteed && upper_guaranteed {
-            let inactive_side = inactive_lit.side;
-            if branch_trail.origin_of(ind.literal, inactive_side) == trail::BoxOrigin::Steered {
-                return None;
-            }
-            let mut lits = Vec::with_capacity(terms.len().saturating_mul(2).saturating_add(1));
-            lits.push(active_lit);
-            let mut tainted = branch_trail.is_sym_tainted(ind.literal, inactive_side);
-            for &term in terms {
-                if term.coeff == 0 {
-                    continue;
-                }
-                if lo.is_some() {
-                    let side_used = residual_bound_side(false, term.coeff);
-                    match negate_residual_term(km, branch_trail, term.column, side_used)? {
-                        TermAntecedent::OmittedRootContinuous => {}
-                        TermAntecedent::Literal { lit, tainted: t } => {
-                            tainted |= t;
-                            lits.push(lit);
-                        }
-                    }
-                }
-                if hi.is_some() {
-                    let side_used = residual_bound_side(true, term.coeff);
-                    match negate_residual_term(km, branch_trail, term.column, side_used)? {
-                        TermAntecedent::OmittedRootContinuous => {}
-                        TermAntecedent::Literal { lit, tainted: t } => {
-                            tainted |= t;
-                            lits.push(lit);
-                        }
-                    }
-                }
-            }
-            return Some((kernel_trail::normalize_disjunction(&lits), tainted));
-        }
-    }
-
-    None
-}
-
-fn explain_cardinality_conflict(
-    km: &model::Model,
-    branch_trail: &trail::BranchTrail,
-    card_slot: usize,
-) -> Option<(Vec<kernel_trail::Literal>, bool)> {
-    let card = km.cardinalities().get(card_slot)?;
-    let cols = km.cardinality_columns(card_slot);
-    let needs_at_most = matches!(
-        card.sense,
-        constraint::CardinalitySense::AtMost | constraint::CardinalitySense::Equal
-    );
-    let needs_at_least = matches!(
-        card.sense,
-        constraint::CardinalitySense::AtLeast | constraint::CardinalitySense::Equal
-    );
-
-    let mut fixed_ones = 0_u32;
-    let mut max_possible_ones = 0_u32;
-    for &col in cols {
-        let col_spec = km.columns().get(col.slot())?;
-        if col_spec.integrality != column::Integrality::Integer {
-            return None;
-        }
-        let cbox = branch_trail.box_of(col)?;
-        if matches!(cbox.lower, domain::Endpoint::Finite(v) if v >= 1) {
-            fixed_ones = fixed_ones.saturating_add(1);
-        }
-        if !matches!(cbox.upper, domain::Endpoint::Finite(v) if v <= 0) {
-            max_possible_ones = max_possible_ones.saturating_add(1);
-        }
-    }
-
-    if needs_at_most && fixed_ones > card.rhs {
-        let mut lits = Vec::with_capacity(cols.len());
-        let mut tainted = false;
-        for &col in cols {
-            let cbox = branch_trail.box_of(col)?;
-            if let Some(lo) = cbox.lower.finite()
-                && lo >= 1
-            {
-                if branch_trail.origin_of(col, domain::Side::Lower) == trail::BoxOrigin::Steered {
-                    return None;
-                }
-                tainted |= branch_trail.is_sym_tainted(col, domain::Side::Lower);
-                lits.push(kernel_trail::Literal::upper(col, lo.checked_sub(1)?));
-            }
-        }
-        return (!lits.is_empty()).then(|| (kernel_trail::normalize_disjunction(&lits), tainted));
-    }
-
-    if needs_at_least && max_possible_ones < card.rhs {
-        let mut lits = Vec::with_capacity(cols.len());
-        let mut tainted = false;
-        for &col in cols {
-            let cbox = branch_trail.box_of(col)?;
-            if let Some(hi) = cbox.upper.finite()
-                && hi <= 0
-            {
-                if branch_trail.origin_of(col, domain::Side::Upper) == trail::BoxOrigin::Steered {
-                    return None;
-                }
-                tainted |= branch_trail.is_sym_tainted(col, domain::Side::Upper);
-                lits.push(kernel_trail::Literal::lower(col, hi.checked_add(1)?));
-            }
-        }
-        return (!lits.is_empty()).then(|| (kernel_trail::normalize_disjunction(&lits), tainted));
-    }
-
-    None
-}
-
-fn explain_implication_conflict(
-    km: &model::Model,
-    st: &structure::Structure,
-    branch_trail: &trail::BranchTrail,
-    edge_index: usize,
-) -> Option<(Vec<kernel_trail::Literal>, bool)> {
-    let edge = st.implications.edges().get(edge_index)?;
-    if !validity_guard::is_global_all_levels(edge.validity) {
-        return None;
-    }
-    let tbox = branch_trail.box_of(edge.trigger.column)?;
-    if !edge.trigger.holds_in(tbox)
-        || branch_trail.origin_of(edge.trigger.column, edge.trigger.side)
-            == trail::BoxOrigin::Steered
-    {
-        return None;
-    }
-    let neg_trigger = edge.trigger.negated_integer(km.columns())?;
-
-    let ibox = branch_trail.box_of(edge.implied.column)?;
-    let implied_falsified_side = edge.implied.side.other();
-    if !edge.implied.falsified_by(ibox)
-        || branch_trail.origin_of(edge.implied.column, implied_falsified_side)
-            == trail::BoxOrigin::Steered
-    {
-        return None;
-    }
-
-    let tainted = branch_trail.is_sym_tainted(edge.trigger.column, edge.trigger.side)
-        | branch_trail.is_sym_tainted(edge.implied.column, implied_falsified_side);
-
-    Some((
-        kernel_trail::normalize_disjunction(&[neg_trigger, edge.implied]),
-        tainted,
-    ))
 }
 
 fn explain_clique_bound(
@@ -823,435 +579,13 @@ pub fn find_linear_row_slot(prob: &problem::Problem, cid: constraint::Id) -> Opt
     None
 }
 
-/// Mutable worker handles borrowed during initial node tightening and propagation.
-#[non_exhaustive]
-pub struct PropagateNodeState<'a> {
-    /// Active level context and structure tables.
-    pub ctx: &'a state::LevelContext,
-    /// Active search node record.
-    pub node: &'a store::StoredNode,
-    /// Active bounds, global fixings, policy, and explored node counter.
-    pub bounds: PropagateBounds<'a>,
-    /// Mutable trail, LP session, and propagators updated in place.
-    pub engine: PropagateEngine<'a>,
-    /// Mutable metrics, pseudocost, and learned-clause sinks.
-    pub output: PropagateOutput<'a>,
-}
-
-fn propagation_work_units(depth: u32) -> (u64, u64, u64) {
-    let prop_wu = if depth == 0 {
-        12_288_u64
-    } else {
-        let d = u64::from(depth);
-        256_u64.saturating_add(4_096_u64 / d.saturating_add(4))
-    };
-    let sym_wu = (prop_wu / 2).clamp(256, 4_096);
-    let clause_wu = (prop_wu / 2).clamp(256, 4_096);
-
-    (prop_wu, sym_wu, clause_wu)
-}
-
-fn run_kernel_propagation_pass(
-    st: &mut PropagateNodeState<'_>,
-    cap_sub_ticks: u64,
-    clock: &mut clock::DetClock,
-) -> Result<bool, branch::BranchError> {
-    let prop_before = clock.spent_sub_ticks();
-    let entries_before_prop = st.engine.trail.kernel().len();
-    let outcome = {
-        let mut pframe = clock.push_frame_sub_ticks(cap_sub_ticks);
-        let out = st.engine.propagator.propagate(
-            st.engine.trail.kernel_mut(),
-            &st.ctx.problems.structure,
-            st.ctx.objective.active_level,
-            Some(&st.node.tree.lineage),
-            pframe.clock_mut(),
-        );
-        let _ = pframe.finish();
-        out
-    };
-    st.engine
-        .trail
-        .sync_propagated_entries_from(entries_before_prop, trail::BoxOrigin::Exact);
-    st.output
-        .metrics
-        .record_phase_elapsed(metrics::Phase::PropagationConflict, prop_before, clock);
-
-    if let propagation::PropagateOutcome::Conflict {
-        constraint,
-        witness,
-    } = outcome
-    {
-        let learn_before = clock.spent_sub_ticks();
-        if let Some(clauses) = st.engine.clauses.as_deref_mut()
-            && let Some((conf_lits, tainted)) = explain_propagation_conflict(
-                &st.ctx.problems.kernel_model,
-                Some(&st.ctx.problems.structure),
-                st.engine.trail,
-                constraint,
-                witness,
-            )
-        {
-            let scope = tainted.then_some(validity::Validity::below(st.node.id));
-            learn::ConflictAnalyzer::record_conflict_with_scope(
-                (st.ctx, st.node, st.bounds.mip),
-                &conf_lits,
-                scope,
-                st.engine.trail,
-                clauses,
-                learn::ConflictRecordingTargets {
-                    metrics: st.output.metrics,
-                    pseudocosts: st.output.pseudocosts,
-                    learned_clauses: st.output.learned_clauses,
-                },
-                clock,
-            );
-        }
-        st.output.metrics.record_phase_elapsed(
-            metrics::Phase::PropagationConflict,
-            learn_before,
-            clock,
-        );
-        return Ok(false);
-    }
-
-    trail::sync_trail_entries_to_lp(
-        st.engine.trail,
-        entries_before_prop,
-        st.engine.lp,
-        &mut st.output.metrics.tightenings,
-    )
-}
-
-/// Applies valid global fixings and node bound deltas before running kernel/symmetry/clause propagation.
-pub fn tighten_and_propagate_node(
-    st: &mut PropagateNodeState<'_>,
-    clock: &mut clock::DetClock,
-) -> Result<bool, branch::BranchError> {
-    for fixing in st.bounds.global_fixings {
-        if !fixing
-            .validity
-            .reach()
-            .holds_at(st.ctx.objective.active_level)
-            || fixing.validity.region() != validity::Region::Global
-        {
-            continue;
-        }
-        if !trail::tighten_trail_and_lp(
-            st.engine.trail,
-            st.engine.lp,
-            &mut st.output.metrics.tightenings,
-            (fixing.column, fixing.side, fixing.value),
-            kernel_trail::TrailReason::ObjectiveCutoff {
-                level: st.ctx.objective.active_level,
-            },
-            trail::BoxOrigin::Exact,
-        )? {
-            return Ok(false);
-        }
-    }
-
-    let node_depth = st.node.tree.depth;
-    let mut prev_depth = 0_u32;
-    for (idx, &delta) in st.node.payload.deltas.iter().enumerate() {
-        let target_depth = delta.resolved_depth(idx, prev_depth, node_depth);
-        prev_depth = target_depth;
-        if target_depth > st.engine.trail.depth() {
-            let lit = kernel_trail::Literal::new(delta.column, delta.side, delta.value);
-            let out = st
-                .engine
-                .trail
-                .push_decision(lit, delta.origin)
-                .map_err(|_| branch::BranchError::InvalidDomainBound {
-                    col: delta.column,
-                    lower: delta.value,
-                    upper: delta.value,
-                })?;
-            if out == kernel_trail::TightenOutcome::Conflict {
-                return Ok(false);
-            }
-            if out == kernel_trail::TightenOutcome::Tightened {
-                st.output.metrics.tightenings = st.output.metrics.tightenings.saturating_add(1);
-                if st
-                    .engine
-                    .lp
-                    .column_bounds(delta.column)
-                    .is_some_and(|cur| match delta.side {
-                        domain::Side::Lower => delta.value > cur.upper(),
-                        domain::Side::Upper => delta.value < cur.lower(),
-                    })
-                {
-                    return Ok(false);
-                }
-                let _ = st
-                    .engine
-                    .lp
-                    .tighten_column(delta.column, delta.side, delta.value)
-                    .map_err(branch::BranchError::Session)?;
-            }
-        } else if !trail::tighten_trail_and_lp(
-            st.engine.trail,
-            st.engine.lp,
-            &mut st.output.metrics.tightenings,
-            (delta.column, delta.side, delta.value),
-            kernel_trail::TrailReason::Decision,
-            delta.origin,
-        )? {
-            return Ok(false);
-        }
-    }
-
-    propagate_remaining_fixpoints(st, clock)
-}
-
-/// Propagates activity, symmetry, learned conflict clauses, and objective cutoffs from current
-/// `trail` bounds to `lp`.
-pub fn propagate_remaining_fixpoints(
-    st: &mut PropagateNodeState<'_>,
-    clock: &mut clock::DetClock,
-) -> Result<bool, branch::BranchError> {
-    let (prop_wu, sym_wu, clause_wu) = propagation_work_units(st.node.tree.depth);
-    let prop_cap = clock::DetClock::work_units_to_sub_ticks(prop_wu);
-    let sym_cap = clock::DetClock::work_units_to_sub_ticks(sym_wu);
-    let clause_cap = clock::DetClock::work_units_to_sub_ticks(clause_wu);
-
-    if !run_kernel_propagation_pass(st, prop_cap, clock)? {
-        return Ok(false);
-    }
-
-    if cert_policy::CertificationPolicy::from_policy(st.bounds.mip.cert)
-        .permits_symmetry(st.bounds.mip.symmetry.enabled)
-        && let Some(sym_prop_local) = st.engine.sym_prop.as_deref_mut()
-    {
-        let sym_before = clock.spent_sub_ticks();
-        let entries_before_sym = st.engine.trail.kernel().len();
-        let branch_path = build_symmetry_branch_path(st.node, &st.ctx.problems.kernel_model);
-        let sym_out = {
-            let mut sframe = clock.push_frame_sub_ticks(sym_cap);
-            let out = sym_prop_local.propagate_trail(
-                &st.bounds.mip.symmetry,
-                st.engine.trail.kernel_mut(),
-                &branch_path,
-                st.bounds.nodes_explored,
-                None,
-                sframe.clock_mut(),
-            );
-            let _ = sframe.finish();
-            out
-        };
-        st.engine.trail.sync_propagated_entries_with_taint(
-            entries_before_sym,
-            trail::BoxOrigin::Exact,
-            true,
-        );
-        st.output.metrics.record_phase_elapsed(
-            metrics::Phase::PropagationConflict,
-            sym_before,
-            clock,
-        );
-        if matches!(sym_out, sym_prop::PropagationOutcome::Infeasible)
-            || !trail::sync_trail_entries_to_lp(
-                st.engine.trail,
-                entries_before_sym,
-                st.engine.lp,
-                &mut st.output.metrics.tightenings,
-            )?
-        {
-            return Ok(false);
-        }
-    }
-
-    if st.bounds.mip.kernel.conflict_clauses.is_on()
-        && let Some(clauses) = st.engine.clauses.as_deref_mut()
-    {
-        let clause_before = clock.spent_sub_ticks();
-        let entries_before_cl = st.engine.trail.kernel().len();
-        let c_out = {
-            let mut cframe = clock.push_frame_sub_ticks(clause_cap);
-            let out = clauses.propagate(
-                st.engine.trail.kernel_mut(),
-                st.ctx.objective.active_level,
-                Some(&st.node.tree.lineage),
-                cframe.clock_mut(),
-            );
-            let _ = cframe.finish();
-            out
-        };
-        st.engine
-            .trail
-            .sync_propagated_entries_from(entries_before_cl, trail::BoxOrigin::Exact);
-        st.output.metrics.record_phase_elapsed(
-            metrics::Phase::PropagationConflict,
-            clause_before,
-            clock,
-        );
-
-        match c_out {
-            conflict::ConflictPropOutcome::Conflict {
-                clause_id,
-                literals,
-            } => {
-                // Resolve 1-UIP clause and push into `learned_clauses` for delta sync.
-                let learn_before = clock.spent_sub_ticks();
-                if let Some(clause_val) = clauses.clause_validity(clause_id) {
-                    learn::ConflictAnalyzer::record_conflict_with_scope(
-                        (st.ctx, st.node, st.bounds.mip),
-                        &literals,
-                        Some(clause_val),
-                        st.engine.trail,
-                        clauses,
-                        learn::ConflictRecordingTargets {
-                            metrics: st.output.metrics,
-                            pseudocosts: st.output.pseudocosts,
-                            learned_clauses: st.output.learned_clauses,
-                        },
-                        clock,
-                    );
-                }
-                st.output.metrics.record_phase_elapsed(
-                    metrics::Phase::PropagationConflict,
-                    learn_before,
-                    clock,
-                );
-                return Ok(false);
-            }
-            conflict::ConflictPropOutcome::Consistent { applied }
-                if applied > 0
-                    && !trail::sync_trail_entries_to_lp(
-                        st.engine.trail,
-                        entries_before_cl,
-                        st.engine.lp,
-                        &mut st.output.metrics.tightenings,
-                    )? =>
-            {
-                return Ok(false);
-            }
-            _ => {}
-        }
-    }
-
-    if !cert_policy::CertificationPolicy::from_policy(st.bounds.mip.cert).emit_vipr_certificate
-        && let Some(incumbent) = st.bounds.incumbent_bound
-    {
-        let prune_ties = st.ctx.objective.position == objective::Position::Last
-            && st.ctx.problems.problem.tie().entries().is_empty();
-        let follow_cap = clock::DetClock::work_units_to_sub_ticks((prop_wu / 2).max(8));
-        let obj_loop_cap = follow_cap.saturating_mul(4);
-        let mut obj_loop_frame = clock.push_frame_sub_ticks(obj_loop_cap);
-        let mut first_round = true;
-
-        loop {
-            if obj_loop_frame.is_expired() {
-                break;
-            }
-            if !first_round
-                && st.engine.propagator.is_objective_cutoff_clean(
-                    st.ctx.objective.active_slot,
-                    incumbent,
-                    prune_ties,
-                )
-            {
-                break;
-            }
-            first_round = false;
-            let obj_before = obj_loop_frame.clock_mut().spent_sub_ticks();
-            let entries_before_obj = st.engine.trail.kernel().len();
-            let obj_out = {
-                let mut oframe = obj_loop_frame.push_frame_sub_ticks(follow_cap);
-                let out = st.engine.propagator.propagate_objective_cutoff(
-                    st.ctx.objective.active_slot,
-                    incumbent,
-                    prune_ties,
-                    st.engine.trail.kernel_mut(),
-                    oframe.clock_mut(),
-                );
-                let _ = oframe.finish();
-                out
-            };
-            st.engine
-                .trail
-                .sync_propagated_entries_from(entries_before_obj, trail::BoxOrigin::Exact);
-            st.output.metrics.record_phase_elapsed(
-                metrics::Phase::PropagationConflict,
-                obj_before,
-                obj_loop_frame.clock_mut(),
-            );
-
-            match obj_out {
-                propagation::PropagateOutcome::Conflict { .. } => return Ok(false),
-                propagation::PropagateOutcome::Consistent { applied }
-                | propagation::PropagateOutcome::BudgetExpired { applied } => {
-                    if applied == 0 {
-                        break;
-                    }
-                    if !trail::sync_trail_entries_to_lp(
-                        st.engine.trail,
-                        entries_before_obj,
-                        st.engine.lp,
-                        &mut st.output.metrics.tightenings,
-                    )? {
-                        return Ok(false);
-                    }
-                    if obj_loop_frame.is_expired() || !st.engine.propagator.has_pending_work() {
-                        break;
-                    }
-                    if !run_kernel_propagation_pass(st, follow_cap, obj_loop_frame.clock_mut())? {
-                        return Ok(false);
-                    }
-                }
-            }
-        }
-        let _ = obj_loop_frame.finish();
-    }
-
-    Ok(true)
-}
-
-fn build_symmetry_branch_path(
-    node: &store::StoredNode,
-    km: &model::Model,
-) -> Vec<sym_prop::BranchDecision> {
-    let node_depth = node.tree.depth;
-    let mut prev_depth = 0_u32;
-    let mut path = Vec::new();
-    for (idx, &delta) in node.payload.deltas.iter().enumerate() {
-        let target_depth = delta.resolved_depth(idx, prev_depth, node_depth);
-        let is_decision = target_depth > prev_depth;
-        prev_depth = target_depth;
-        if !is_decision {
-            continue;
-        }
-        if !km
-            .columns()
-            .get(delta.column.slot())
-            .is_some_and(|c| c.binary)
-        {
-            continue;
-        }
-        let branched_val = match delta.side {
-            domain::Side::Upper if delta.value == 0 => 0,
-            domain::Side::Lower if delta.value == 1 => 1,
-            _ => continue,
-        };
-        let Ok(col_slot) = u32::try_from(delta.column.slot()) else {
-            continue;
-        };
-        path.push(sym_prop::BranchDecision {
-            column: col_slot,
-            branched_val,
-            sibling_explored: delta.sibling_explored,
-        });
-    }
-
-    path
-}
-
 #[cfg(test)]
 mod tests {
     use milp_core::domain;
     use milp_core::problem::{builder, constraint, objective};
     use milp_model::kernel::{model, trail as kernel_trail};
 
+    use super::propagate::{build_symmetry_branch_path, propagation_work_units};
     use crate::branch::{explain, trail};
 
     #[test]
@@ -1391,18 +725,18 @@ mod tests {
 
     #[test]
     fn propagation_budgets_scale_smoothly_and_cap_sub_phases() {
-        let (root_prop, root_sym, root_cl) = explain::propagation_work_units(0);
+        let (root_prop, root_sym, root_cl) = propagation_work_units(0);
         assert_eq!(root_prop, 12_288);
         assert_eq!(root_sym, 4_096);
         assert_eq!(root_cl, 4_096);
 
-        let (d1_prop, d1_sym, d1_cl) = explain::propagation_work_units(1);
+        let (d1_prop, d1_sym, d1_cl) = propagation_work_units(1);
         assert_eq!(d1_prop, 1_075);
         assert!(d1_sym < d1_prop && d1_sym >= 256);
         assert!(d1_cl < d1_prop && d1_cl >= 256);
 
-        let (d8_prop, _, _) = explain::propagation_work_units(8);
-        let (deep_prop, deep_sym, deep_cl) = explain::propagation_work_units(10_000);
+        let (d8_prop, _, _) = propagation_work_units(8);
+        let (deep_prop, deep_sym, deep_cl) = propagation_work_units(10_000);
         assert!(d1_prop >= d8_prop && d8_prop >= deep_prop);
         assert_eq!(deep_prop, 256);
         assert_eq!(deep_sym, 256);
@@ -1501,7 +835,7 @@ mod tests {
         };
         assert!(explain::tighten_and_propagate_node(&mut st, &mut clk).unwrap());
         assert_eq!(st.engine.trail.depth(), 2);
-        let bp = explain::build_symmetry_branch_path(&node, &ctx.problems.kernel_model);
+        let bp = build_symmetry_branch_path(&node, &ctx.problems.kernel_model);
         assert_eq!(bp.len(), 2);
         assert_eq!(bp.first().unwrap().branched_val, 1);
         assert_eq!(bp.get(1).unwrap().branched_val, 0);
@@ -2439,13 +1773,13 @@ mod tests {
         let mut right = mk_child(2, x0, domain::Side::Lower, 1);
         let mut other = mk_child(3, x1, domain::Side::Lower, 1);
         assert!(
-            !explain::build_symmetry_branch_path(&left, &km)
+            !build_symmetry_branch_path(&left, &km)
                 .first()
                 .unwrap()
                 .sibling_explored
         );
         assert!(
-            !explain::build_symmetry_branch_path(&right, &km)
+            !build_symmetry_branch_path(&right, &km)
                 .first()
                 .unwrap()
                 .sibling_explored
@@ -2462,13 +1796,13 @@ mod tests {
             1,
         ));
         assert!(
-            explain::build_symmetry_branch_path(&right, &km)
+            build_symmetry_branch_path(&right, &km)
                 .first()
                 .unwrap()
                 .sibling_explored
         );
         assert!(
-            !explain::build_symmetry_branch_path(&other, &km)
+            !build_symmetry_branch_path(&other, &km)
                 .first()
                 .unwrap()
                 .sibling_explored

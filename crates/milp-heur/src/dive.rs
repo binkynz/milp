@@ -11,17 +11,15 @@
 //! Diploma thesis, TU Berlin, and Hendel (2022), *Adaptive Large Neighborhood
 //! Search for Mixed Integer Programming*, Mathematical Programming Computation.
 
-use std::cmp::Ordering;
 use std::sync::Arc;
 
-use milp_core::{clock, domain, problem, space};
-use milp_model::kernel::{model, propagation, pseudocost, structure, trail};
+use milp_core::{clock, space};
+use milp_model::kernel::{model, pseudocost, structure, trail};
 use milp_model::lp_bridge::{basis, direct, session};
 use milp_model::policy;
-use milp_simplex::bound;
 
 use crate as heur;
-use crate::{adapter_budget, dive_hints, interval_sweep, row_eval, verify};
+use crate::verify;
 
 /// Fewest LP re-solves a dive plans for; also the tree scheduler's smallest useful dive.
 pub(crate) const MIN_USEFUL_LP_STEPS: usize = 4;
@@ -278,1408 +276,11 @@ pub(crate) fn run_dive_with_live_lp(
     )
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DiveLpOwnership {
-    Live,
-    Owned,
-}
-
-struct DiveLpHandle<'a> {
-    session: &'a mut session::LpSession,
-    ownership: DiveLpOwnership,
-}
-
-fn run_dive_with_session(
-    km: &model::Model,
-    st: &structure::Structure,
-    req: DiveRequest<'_>,
-    opts: DiveSuiteOpts<'_>,
-    lp_handle: DiveLpHandle<'_>,
-    cancel: Option<&clock::CancelToken>,
-    clock: &mut clock::DetClock,
-) -> Result<verify::RuleOutcome, heur::HeurError> {
-    let lp = lp_handle.session;
-    let frame_start = clock.spent_sub_ticks();
-    let arm = req.arm;
-    let heur_policy = req.heur_policy;
-    let lp_policy = req.lp_policy;
-    let cfg = req.cfg;
-    let relaxation = req.relaxation;
-    let incumbent_f64 = req.incumbent_f64;
-    let hints = opts.hints;
-
-    let rule = Some(heur::RuleFamily::Dive(arm));
-    let ncols = km.num_cols();
-
-    if opts.active_slot > 0 {
-        lp.activate_objective(opts.active_slot)?;
-    }
-    if lp_handle.ownership == DiveLpOwnership::Owned
-        && let Some(basis_state) = req.warm_basis
-    {
-        let _ = lp.load_basis_or_adapt(basis_state);
-    }
-    let dive_pivots = u32::try_from(ncols).unwrap_or(u32::MAX).max(512);
-    let pivots_cap = lp_policy.max_node_pivots.get().min(dive_pivots);
-    let frame_wu = cfg.frame_budget_sub_ticks.map_or_else(
-        || clock::DetClock::sub_ticks_to_work_units(lp_policy.node_work_cap.sub_ticks()),
-        clock::DetClock::sub_ticks_to_work_units,
-    );
-    let hint_wu = cfg
-        .lp_cost_hint_sub_ticks
-        .map_or(0, |h| {
-            clock::DetClock::sub_ticks_to_work_units(h.saturating_mul(2))
-        })
-        .min((frame_wu / 2).max(32_768));
-    let step_wu = (frame_wu / 4).max(32_768).max(hint_wu);
-    let dive_work_cap =
-        policy::DetBudget::from_sub_ticks(clock::DetClock::work_units_to_sub_ticks(step_wu))
-            .min(lp_policy.node_work_cap);
-    let lp_cutoff =
-        incumbent_f64.and_then(|inc| cutoff_from_incumbent(km, opts.active_slot, inc, clock));
-    let dive_bound_mode = match heur_policy.dive_and_pump.dive_lp_bound_mode {
-        policy::BoundEvalMode::Asked => policy::BoundEvalMode::SteeringOnly,
-        mode => mode,
-    };
-    let req_template = session::LpRequest::from_policy(lp_policy)
-        .with_bound_mode(dive_bound_mode)
-        .with_cutoff(lp_cutoff)
-        .with_budget(
-            policy::PositiveCount::new(pivots_cap, "dive_pivots")
-                .unwrap_or(lp_policy.max_node_pivots),
-            dive_work_cap,
-        );
-
-    let obj_coeffs = verify::objective_coeffs_f64_at(km, opts.active_slot);
-    let obj_i64 = verify::objective_coeffs_i64_at(km, opts.active_slot);
-    // Two dense objective vectors, each an `ncols` fill plus one scatter per level term.
-    clock.record(
-        clock::CounterFamily::Scan,
-        verify::objective_coeffs_ops(km, opts.active_slot).saturating_mul(2),
-    );
-    if !verify::setup_fits_frame(
-        clock,
-        verify::propagation_setup_ops(km, opts.shared_model, opts.local_boxes),
-    ) {
-        return Ok(verify::RuleOutcome::None);
-    }
-    let km_arc = verify::shared_or_cloned_model(km, opts.shared_model, clock);
-    let mut prop = propagation::Propagation::new(Arc::clone(&km_arc));
-    clock.record(clock::CounterFamily::Scan, prop.setup_ops());
-    let Some(mut cur_trail) = verify::trail_from_model_and_boxes(km, opts.local_boxes) else {
-        return Ok(verify::RuleOutcome::None);
-    };
-    clock.record(
-        clock::CounterFamily::Scan,
-        verify::trail_setup_ops(km, opts.local_boxes),
-    );
-    let level_id = km
-        .levels()
-        .get(opts.active_slot)
-        .map_or(problem::objective::LevelId::new(0), |l| l.id);
-
-    if relaxation.is_none() || opts.local_boxes.is_some() {
-        let init_prop_cap = verify::initial_propagation_cap_sub_ticks(clock, km);
-        let mut pframe = clock.push_frame_sub_ticks(init_prop_cap.max(1));
-        let init_out = prop.propagate(&mut cur_trail, st, level_id, None, pframe.clock_mut());
-        let _ = pframe.finish();
-        match init_out {
-            propagation::PropagateOutcome::Consistent { .. } => {}
-            propagation::PropagateOutcome::BudgetExpired { .. } => {
-                if !verify::setup_fits_frame(
-                    clock,
-                    verify::propagation_setup_ops(km, Some(&km_arc), opts.local_boxes),
-                ) {
-                    return Ok(verify::RuleOutcome::None);
-                }
-                let Some(fresh) = verify::trail_from_model_and_boxes(km, opts.local_boxes) else {
-                    return Ok(verify::RuleOutcome::None);
-                };
-                clock.record(
-                    clock::CounterFamily::Scan,
-                    verify::trail_setup_ops(km, opts.local_boxes),
-                );
-                cur_trail = fresh;
-                prop = propagation::Propagation::new(Arc::clone(&km_arc));
-                clock.record(clock::CounterFamily::Scan, prop.setup_ops());
-            }
-            propagation::PropagateOutcome::Conflict { .. } => {
-                return Ok(verify::RuleOutcome::None);
-            }
-        }
-    }
-
-    let mut synced_lp_len = 0_usize;
-    if !sync_dive_trail_into_lp(&cur_trail, &mut synced_lp_len, lp, clock)? {
-        return Ok(verify::RuleOutcome::None);
-    }
-
-    let (mut cur_primal, mut cur_obj) = if let Some(rel) = relaxation {
-        let primal: Vec<f64> = km
-            .columns()
-            .iter()
-            .map(|spec| rel.value(spec.id).unwrap_or(0.0))
-            .collect();
-        let obj = obj_dot(&obj_coeffs, &primal);
-        // One relaxation lookup per column plus one objective product per column.
-        clock.record(
-            clock::CounterFamily::Scan,
-            u64::try_from(ncols.saturating_mul(2)).unwrap_or(u64::MAX),
-        );
-        (primal, obj)
-    } else {
-        match lp.solve(
-            req_template,
-            cancel.map(clock::CancelToken::as_atomic),
-            clock,
-        )? {
-            session::LpOutcome::Optimal {
-                objective_approx,
-                primal,
-                ..
-            } => {
-                let obj = if objective_approx.is_finite() {
-                    objective_approx
-                } else {
-                    clock.record(
-                        clock::CounterFamily::Scan,
-                        u64::try_from(obj_coeffs.len().div_ceil(8).max(1)).unwrap_or(1),
-                    );
-                    obj_dot(&obj_coeffs, &primal)
-                };
-                if lp_cutoff.is_some_and(|cut| obj > (cut as f64) + 1e-6) {
-                    return Ok(verify::RuleOutcome::None);
-                }
-                (primal, obj)
-            }
-            _ => return Ok(verify::RuleOutcome::None),
-        }
-    };
-
-    let initial_primal = cur_primal.clone();
-    clock.record(
-        clock::CounterFamily::Scan,
-        u64::try_from(initial_primal.len()).unwrap_or(u64::MAX),
-    );
-    let (mut up_pseudocosts, mut down_pseudocosts) =
-        dive_hints::seed_dive_pseudocosts(km, hints.pseudocosts, clock);
-    let has_seeded_pseudocosts = hints.pseudocosts.is_some();
-    let policy_depth = planning_depth(heur_policy);
-    let explicit_max_depth = heur_policy
-        .dive_and_pump
-        .dive_max_depth
-        .map(policy::PositiveCount::as_usize);
-    let mut batch_cap = ncols.max(1);
-    let mixed_split = (!opts.defer_completion)
-        .then(|| {
-            adapter_budget::split_mixed_integer_frame_budget_with_hint(
-                km,
-                lp_policy,
-                cfg.frame_budget_sub_ticks,
-                cfg.lp_cost_hint_sub_ticks,
-            )
-        })
-        .flatten();
-    let search_rem = mixed_split.map(|(search_cap, _)| {
-        search_cap.saturating_sub(clock.spent_sub_ticks().saturating_sub(frame_start))
-    });
-    let search_budget_cap = search_rem.unwrap_or_else(|| {
-        cfg.frame_budget_sub_ticks.map_or_else(
-            || lp_policy.node_work_cap.sub_ticks(),
-            |total| total.saturating_sub(clock.spent_sub_ticks().saturating_sub(frame_start)),
-        )
-    });
-    let lp_step_est = cfg
-        .lp_cost_hint_sub_ticks
-        .unwrap_or_else(|| {
-            (dive_work_cap.sub_ticks() / 8).max(clock::DetClock::work_units_to_sub_ticks(4_096))
-        })
-        .max(1);
-    let mut early_outcome: Option<verify::RuleOutcome> = None;
-    let target = verify::CompletionTarget::new(
-        heur::CandidateSource::Diving,
-        rule,
-        opts.defer_completion,
-        opts.active_slot,
-    );
-
-    if search_rem != Some(0) {
-        let search_start = clock.spent_sub_ticks();
-        let backtrack_work_cap = if incumbent_f64.is_none() {
-            search_budget_cap / 2
-        } else {
-            search_budget_cap / 4
-        };
-        let mut backtrack_work_used = 0_u64;
-        let mut search_frame = clock.push_frame_sub_ticks(search_rem.unwrap_or(u64::MAX / 4));
-        let s_clk = search_frame.clock_mut();
-        let mut open_cols = open_integer_columns(km, &cur_trail, s_clk);
-
-        for depth in 0_usize.. {
-            if let Some(limit) = explicit_max_depth
-                && depth >= limit
-            {
-                break;
-            }
-            if s_clk.is_frame_expired() || clock::CancelToken::any_cancelled(cancel) {
-                break;
-            }
-
-            let ray_ref = hints
-                .root_point
-                .or_else(|| (depth > 0).then_some(initial_primal.as_slice()));
-            let score_ctx = BranchScoreInput {
-                km,
-                st,
-                arm,
-                cur_trail: &cur_trail,
-                primal: &cur_primal,
-                root_point: ray_ref,
-                incumbent: incumbent_f64,
-                obj_coeffs: &obj_coeffs,
-                up_pc: &up_pseudocosts,
-                down_pc: &down_pseudocosts,
-                has_seeded_pseudocosts,
-            };
-            let mut choices = collect_branch_candidates(&score_ctx, &mut open_cols, s_clk);
-            if choices.is_empty() {
-                break;
-            }
-
-            let frac_count = choices.len();
-            let rem_search_sub = search_budget_cap
-                .saturating_sub(s_clk.spent_sub_ticks().saturating_sub(search_start));
-            let rem_lp_steps =
-                usize::try_from((rem_search_sub / lp_step_est).max(1)).unwrap_or(policy_depth);
-            let min_steps = MIN_USEFUL_LP_STEPS.min(policy_depth.max(1));
-            let target_steps = rem_lp_steps.clamp(min_steps, policy_depth.max(1));
-            let sqrt_cap = ((frac_count as f64).sqrt().round().max(0.0) as usize)
-                .saturating_mul(2)
-                .max(1);
-            let batch_div = if incumbent_f64.is_none() {
-                target_steps.min(16)
-            } else {
-                target_steps.min(32)
-            }
-            .max(4);
-            let depth_scaled = (frac_count / target_steps).max(1);
-            let mut cur_batch = (frac_count / batch_div)
-                .max(depth_scaled)
-                .min(sqrt_cap)
-                .clamp(1, batch_cap.min(frac_count).max(1));
-            order_top_choices(&mut choices, cur_batch);
-
-            let mut step_ok = false;
-            loop {
-                if s_clk.is_frame_expired() || clock::CancelToken::any_cancelled(cancel) {
-                    break;
-                }
-
-                let lp_mark = lp.mark();
-                let t_mark = cur_trail.mark();
-                let p_mark = prop.mark();
-                let prev_synced = synced_lp_len;
-
-                let mut push_ok = true;
-                let mut batch_prev = Vec::with_capacity(cur_batch);
-                for choice in choices.iter().take(cur_batch) {
-                    let Some(spec) = km.columns().get(choice.col) else {
-                        push_ok = false;
-                        break;
-                    };
-                    let outcome = cur_trail.push_decision(trail::Literal {
-                        column: spec.id,
-                        side: choice.primary_side,
-                        value: choice.primary_val,
-                    });
-                    if outcome == Ok(trail::TightenOutcome::Conflict) {
-                        push_ok = false;
-                        break;
-                    }
-                    let prev_x = cur_primal.get(choice.col).copied().unwrap_or(0.0);
-                    batch_prev.push((choice.col, choice.primary_side, choice.primary_val, prev_x));
-                }
-
-                let s_clk_rem = search_budget_cap
-                    .saturating_sub(s_clk.spent_sub_ticks().saturating_sub(search_start));
-                if push_ok
-                    && propagate_dive_step(
-                        &mut prop,
-                        &mut cur_trail,
-                        st,
-                        level_id,
-                        s_clk_rem,
-                        s_clk,
-                    )
-                    && sync_dive_trail_into_lp(&cur_trail, &mut synced_lp_len, lp, s_clk)?
-                {
-                    match lp.solve(
-                        req_template,
-                        cancel.map(clock::CancelToken::as_atomic),
-                        s_clk,
-                    )? {
-                        session::LpOutcome::Optimal {
-                            objective_approx,
-                            primal,
-                            ..
-                        } => {
-                            let next_obj = if objective_approx.is_finite() {
-                                objective_approx
-                            } else {
-                                s_clk.record(
-                                    clock::CounterFamily::Scan,
-                                    u64::try_from(obj_coeffs.len().div_ceil(8).max(1)).unwrap_or(1),
-                                );
-                                obj_dot(&obj_coeffs, &primal)
-                            };
-                            if lp_cutoff.is_none_or(|cut| next_obj <= (cut as f64) + 1e-6) {
-                                let delta_obj = (next_obj - cur_obj).max(0.0);
-                                let per_var_gain = delta_obj / (batch_prev.len().max(1) as f64);
-                                for &(col, side, branch_val, prev_x) in &batch_prev {
-                                    update_dive_pseudocost(
-                                        col,
-                                        side,
-                                        branch_val,
-                                        prev_x,
-                                        per_var_gain,
-                                        &mut up_pseudocosts,
-                                        &mut down_pseudocosts,
-                                    );
-                                }
-                                cur_obj = next_obj;
-                                cur_primal = primal;
-                                let max_batch = ncols.max(1);
-                                if cur_batch == batch_cap && batch_cap < max_batch {
-                                    batch_cap = batch_cap.saturating_add(1).min(max_batch);
-                                }
-                                step_ok = true;
-                                break;
-                            }
-                        }
-                        session::LpOutcome::Unsolved { .. } => {
-                            let mut tail_ctx = TailCompleteInput {
-                                km,
-                                st,
-                                level_id,
-                                cur_trail: &cur_trail,
-                                prop: &mut prop,
-                                primal: &cur_primal,
-                                obj_i64: &obj_i64,
-                                lp_policy,
-                                target,
-                                sweep_cap: None,
-                                cancel,
-                            };
-                            if let Some(found) = try_unsolved_step_tail(
-                                &mut tail_ctx,
-                                cfg.lp_cost_hint_sub_ticks,
-                                lp_cutoff,
-                                cur_obj,
-                                s_clk,
-                            )? {
-                                early_outcome = Some(found);
-                            }
-                        }
-                        session::LpOutcome::Infeasible { .. }
-                        | session::LpOutcome::Cutoff { .. } => {}
-                    }
-                }
-
-                cur_trail.rollback_to(t_mark);
-                prop.rollback_to(p_mark);
-                lp.undo(lp_mark)?;
-                synced_lp_len = prev_synced.min(cur_trail.entries().len());
-                if early_outcome.is_some() {
-                    break;
-                }
-
-                if cur_batch > 1 {
-                    cur_batch = (cur_batch / 2).max(1);
-                    batch_cap = batch_cap.min(cur_batch);
-                    continue;
-                }
-
-                // Single-variable primary branch failed: spend a backtrack on alternate value if budget allows.
-                if backtrack_work_used >= backtrack_work_cap || s_clk.is_frame_expired() {
-                    break;
-                }
-                let Some(top) = choices.first().copied() else {
-                    break;
-                };
-                if top.alt_side == top.primary_side && top.alt_val == top.primary_val {
-                    break;
-                }
-                let Some(spec) = km.columns().get(top.col) else {
-                    break;
-                };
-
-                let bt_start_sub = s_clk.spent_sub_ticks();
-                let alt_lp_mark = lp.mark();
-                let alt_t_mark = cur_trail.mark();
-                let alt_p_mark = prop.mark();
-                let alt_prev_synced = synced_lp_len;
-                let prev_x = cur_primal.get(top.col).copied().unwrap_or(0.0);
-
-                let alt_res = cur_trail.push_decision(trail::Literal {
-                    column: spec.id,
-                    side: top.alt_side,
-                    value: top.alt_val,
-                });
-                let alt_push_ok = alt_res != Ok(trail::TightenOutcome::Conflict);
-
-                let alt_clk_rem = search_budget_cap
-                    .saturating_sub(s_clk.spent_sub_ticks().saturating_sub(search_start));
-                if alt_push_ok
-                    && propagate_dive_step(
-                        &mut prop,
-                        &mut cur_trail,
-                        st,
-                        level_id,
-                        alt_clk_rem,
-                        s_clk,
-                    )
-                    && sync_dive_trail_into_lp(&cur_trail, &mut synced_lp_len, lp, s_clk)?
-                {
-                    match lp.solve(
-                        req_template,
-                        cancel.map(clock::CancelToken::as_atomic),
-                        s_clk,
-                    )? {
-                        session::LpOutcome::Optimal {
-                            objective_approx,
-                            primal,
-                            ..
-                        } => {
-                            let next_obj = if objective_approx.is_finite() {
-                                objective_approx
-                            } else {
-                                s_clk.record(
-                                    clock::CounterFamily::Scan,
-                                    u64::try_from(obj_coeffs.len().div_ceil(8).max(1)).unwrap_or(1),
-                                );
-                                obj_dot(&obj_coeffs, &primal)
-                            };
-                            if lp_cutoff.is_none_or(|cut| next_obj <= (cut as f64) + 1e-6) {
-                                let delta_obj = (next_obj - cur_obj).max(0.0);
-                                update_dive_pseudocost(
-                                    top.col,
-                                    top.alt_side,
-                                    top.alt_val,
-                                    prev_x,
-                                    delta_obj,
-                                    &mut up_pseudocosts,
-                                    &mut down_pseudocosts,
-                                );
-                                cur_obj = next_obj;
-                                cur_primal = primal;
-                                step_ok = true;
-                                break;
-                            }
-                        }
-                        session::LpOutcome::Unsolved { .. } => {
-                            let mut tail_ctx = TailCompleteInput {
-                                km,
-                                st,
-                                level_id,
-                                cur_trail: &cur_trail,
-                                prop: &mut prop,
-                                primal: &cur_primal,
-                                obj_i64: &obj_i64,
-                                lp_policy,
-                                target,
-                                sweep_cap: None,
-                                cancel,
-                            };
-                            if let Some(found) = try_unsolved_step_tail(
-                                &mut tail_ctx,
-                                cfg.lp_cost_hint_sub_ticks,
-                                lp_cutoff,
-                                cur_obj,
-                                s_clk,
-                            )? {
-                                early_outcome = Some(found);
-                            }
-                        }
-                        session::LpOutcome::Infeasible { .. }
-                        | session::LpOutcome::Cutoff { .. } => {}
-                    }
-                }
-
-                cur_trail.rollback_to(alt_t_mark);
-                prop.rollback_to(alt_p_mark);
-                lp.undo(alt_lp_mark)?;
-                synced_lp_len = alt_prev_synced.min(cur_trail.entries().len());
-                backtrack_work_used = backtrack_work_used
-                    .saturating_add(s_clk.spent_sub_ticks().saturating_sub(bt_start_sub));
-                break;
-            }
-
-            if early_outcome.is_some() || !step_ok {
-                break;
-            }
-        }
-
-        let _ = search_frame.finish();
-    }
-
-    if let Some(found) = early_outcome {
-        return Ok(found);
-    }
-
-    let mut outcome = verify::RuleOutcome::None;
-    if (!clock.is_frame_expired() || opts.defer_completion)
-        && !clock::CancelToken::any_cancelled(cancel)
-        && lp_cutoff.is_none_or(|cut| cur_obj <= (cut as f64) + 1e-6)
-    {
-        let sweep_cap = mixed_split.and_then(|(_, reserve)| {
-            cfg.frame_budget_sub_ticks.map(|total| {
-                let rem = total.saturating_sub(clock.spent_sub_ticks().saturating_sub(frame_start));
-                if opts.defer_completion {
-                    rem
-                } else {
-                    rem.saturating_sub(reserve)
-                }
-            })
-        });
-        let mut tail_ctx = TailCompleteInput {
-            km,
-            st,
-            level_id,
-            cur_trail: &cur_trail,
-            prop: &mut prop,
-            primal: &cur_primal,
-            obj_i64: &obj_i64,
-            lp_policy,
-            target,
-            sweep_cap,
-            cancel,
-        };
-        outcome = tail_complete(&mut tail_ctx, clock)?;
-    }
-
-    Ok(outcome)
-}
-
-/// Replays trail entries past `synced_len` into the LP bounds, charging one Node op
-/// per entry replayed (a bound lookup plus an optional tighten, like other trail replay).
-fn sync_dive_trail_into_lp(
-    trail_state: &trail::Trail,
-    synced_len: &mut usize,
-    lp: &mut session::LpSession,
-    clock: &mut clock::DetClock,
-) -> Result<bool, heur::HeurError> {
-    let entries = trail_state.entries();
-    let start = (*synced_len).min(entries.len());
-    let mut replayed = 0_u64;
-    let synced = replay_trail_entries(entries.get(start..).unwrap_or(&[]), lp, &mut replayed);
-    if replayed > 0 {
-        clock.record(clock::CounterFamily::Node, replayed);
-    }
-    if synced? {
-        *synced_len = entries.len();
-        return Ok(true);
-    }
-
-    Ok(false)
-}
-
-fn replay_trail_entries(
-    entries: &[trail::TrailEntry],
-    lp: &mut session::LpSession,
-    replayed: &mut u64,
-) -> Result<bool, heur::HeurError> {
-    for entry in entries {
-        *replayed = replayed.saturating_add(1);
-        if let Some(cur) = lp.column_bounds(entry.column) {
-            match entry.side {
-                domain::Side::Lower => {
-                    if entry.applied > cur.upper() {
-                        return Ok(false);
-                    }
-                    if entry.applied <= cur.lower() {
-                        continue;
-                    }
-                }
-                domain::Side::Upper => {
-                    if entry.applied < cur.lower() {
-                        return Ok(false);
-                    }
-                    if entry.applied >= cur.upper() {
-                        continue;
-                    }
-                }
-            }
-        }
-        if lp.tighten_column(entry.column, entry.side, entry.applied)? == bound::Tightened::Empty {
-            return Ok(false);
-        }
-    }
-
-    Ok(true)
-}
-
-fn propagate_dive_step(
-    prop: &mut propagation::Propagation,
-    cur_trail: &mut trail::Trail,
-    st: &structure::Structure,
-    level_id: problem::objective::LevelId,
-    s_clk_rem: u64,
-    s_clk: &mut clock::DetClock,
-) -> bool {
-    let step_prop_cap = (s_clk_rem / 16).max(1);
-    let mut pframe = s_clk.push_frame_sub_ticks(step_prop_cap);
-    let prop_out = prop.propagate(cur_trail, st, level_id, None, pframe.clock_mut());
-    let _ = pframe.finish();
-    if s_clk.is_frame_expired() {
-        return false;
-    }
-
-    match prop_out {
-        propagation::PropagateOutcome::Consistent { .. } => true,
-        propagation::PropagateOutcome::BudgetExpired { .. } => {
-            prop.sync_from_trail(cur_trail);
-            true
-        }
-        propagation::PropagateOutcome::Conflict { .. } => false,
-    }
-}
-
-fn cutoff_from_incumbent(
-    km: &model::Model,
-    active_slot: usize,
-    inc: &[f64],
-    clock: &mut clock::DetClock,
-) -> Option<i64> {
-    if inc.len() != km.num_cols() {
-        return None;
-    }
-    let level0 = km.levels().get(active_slot)?;
-    let terms = km.level_terms(active_slot);
-    if terms.is_empty() {
-        return None;
-    }
-    let term_scan_ops = u64::try_from(terms.len().div_ceil(8).max(1)).unwrap_or(1);
-    clock.record(clock::CounterFamily::Scan, term_scan_ops);
-    let cols = km.columns();
-    let all_int_obj = terms.iter().all(|t| {
-        cols.get(t.column.slot())
-            .is_some_and(|c| c.integrality == problem::column::Integrality::Integer)
-    });
-    let can_prune_ties = level0.position == problem::objective::Position::Last;
-    if all_int_obj {
-        let mut sum_i128 = Some(0_i128);
-        for t in terms {
-            let x = inc.get(t.column.slot()).copied().unwrap_or(f64::NAN);
-            if !x.is_finite() {
-                return None;
-            }
-            let rx = x.round();
-            if (x - rx).abs() > 1e-6 || rx < ((i64::MIN / 2) as f64) || rx > ((i64::MAX / 2) as f64)
-            {
-                sum_i128 = None;
-                break;
-            }
-            let xi = verify::round_f64_in_box(
-                domain::Endpoint::Finite(i64::MIN / 2),
-                domain::Endpoint::Finite(i64::MAX / 2),
-                rx,
-            );
-            sum_i128 = sum_i128.and_then(|acc| {
-                i128::from(t.coeff)
-                    .checked_mul(i128::from(xi))
-                    .and_then(|prod| acc.checked_add(prod))
-            });
-        }
-        clock.record(clock::CounterFamily::Scan, term_scan_ops);
-        if let Some(exact) = sum_i128 {
-            let cut = if can_prune_ties {
-                let step = level0
-                    .grid
-                    .filter(|&g| {
-                        g > 0
-                            && exact % g == 0
-                            && terms.iter().all(|t| i128::from(t.coeff) % g == 0)
-                    })
-                    .unwrap_or(1);
-                exact.checked_sub(step)?
-            } else {
-                exact
-            };
-
-            return i64::try_from(cut).ok();
-        }
-    }
-
-    clock.record(clock::CounterFamily::Scan, term_scan_ops);
-    let mut sum_f64 = 0.0_f64;
-    for t in terms {
-        let x = inc.get(t.column.slot()).copied().unwrap_or(f64::NAN);
-        if !x.is_finite() {
-            return None;
-        }
-        sum_f64 += (t.coeff as f64) * x;
-    }
-    if !sum_f64.is_finite() {
-        return None;
-    }
-    let ceil_f = sum_f64.ceil();
-    if ceil_f < ((i64::MIN / 4) as f64) || ceil_f > ((i64::MAX / 4) as f64) {
-        return None;
-    }
-    let base = verify::round_f64_in_box(
-        domain::Endpoint::Finite(i64::MIN / 4),
-        domain::Endpoint::Finite(i64::MAX / 4),
-        ceil_f,
-    );
-    let cut = if can_prune_ties && all_int_obj {
-        base.checked_sub(1)?
-    } else {
-        base
-    };
-
-    Some(cut)
-}
-
-fn obj_dot(obj_coeffs: &[f64], primal: &[f64]) -> f64 {
-    obj_coeffs
-        .iter()
-        .zip(primal.iter())
-        .map(|(&c, &x)| if x.is_finite() { c * x } else { 0.0 })
-        .sum()
-}
-
-fn update_dive_pseudocost(
-    col: usize,
-    side: domain::Side,
-    branch_val: i64,
-    prev_x: f64,
-    obj_gain: f64,
-    up_pseudocosts: &mut [f64],
-    down_pseudocosts: &mut [f64],
-) {
-    let frac = ((branch_val as f64) - prev_x).abs().max(1e-3);
-    let est_deg = obj_gain.max(0.0) / frac;
-    match side {
-        domain::Side::Lower => {
-            if let Some(up) = up_pseudocosts.get_mut(col) {
-                *up = (*up) * 0.5 + est_deg * 0.5;
-            }
-        }
-        domain::Side::Upper => {
-            if let Some(dn) = down_pseudocosts.get_mut(col) {
-                *dn = (*dn) * 0.5 + est_deg * 0.5;
-            }
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct BranchChoice {
-    score: f64,
-    col: usize,
-    primary_side: domain::Side,
-    primary_val: i64,
-    alt_side: domain::Side,
-    alt_val: i64,
-}
-
-fn cmp_branch_choice(a: &BranchChoice, b: &BranchChoice) -> Ordering {
-    a.score.total_cmp(&b.score).then_with(|| a.col.cmp(&b.col))
-}
-
-fn order_top_choices(choices: &mut [BranchChoice], count: usize) {
-    let take_n = count.min(choices.len());
-    if take_n <= 1 {
-        if let Some((min_idx, _)) = choices
-            .iter()
-            .enumerate()
-            .min_by(|(_, a), (_, b)| cmp_branch_choice(a, b))
-            && min_idx != 0
-        {
-            choices.swap(0, min_idx);
-        }
-        return;
-    }
-    if take_n < choices.len() {
-        choices.select_nth_unstable_by(take_n - 1, cmp_branch_choice);
-    }
-    if let Some(prefix) = choices.get_mut(..take_n) {
-        prefix.sort_by(cmp_branch_choice);
-    }
-}
-
-struct BranchScoreInput<'a> {
-    km: &'a model::Model,
-    st: &'a structure::Structure,
-    arm: milp_model::kernel::dive::DiveArm,
-    cur_trail: &'a trail::Trail,
-    primal: &'a [f64],
-    root_point: Option<&'a [f64]>,
-    incumbent: Option<&'a [f64]>,
-    obj_coeffs: &'a [f64],
-    up_pc: &'a [f64],
-    down_pc: &'a [f64],
-    has_seeded_pseudocosts: bool,
-}
-
-/// Integer columns still open (`lower < upper`) in `cur_trail`, in column order, for one Scan op
-/// per column. A dive only tightens its committed trail, so [`collect_branch_candidates`] compacts
-/// this list instead of rescanning every column per step.
-fn open_integer_columns(
-    km: &model::Model,
-    cur_trail: &trail::Trail,
-    clock: &mut clock::DetClock,
-) -> Vec<usize> {
-    clock.record(
-        clock::CounterFamily::Scan,
-        u64::try_from(km.num_cols().max(1)).unwrap_or(u64::MAX),
-    );
-    km.columns()
-        .iter()
-        .enumerate()
-        .filter(|(_, spec)| {
-            spec.integrality == problem::column::Integrality::Integer
-                && is_open_in(cur_trail, spec.id)
-        })
-        .map(|(c, _)| c)
-        .collect()
-}
-
-fn is_open_in(cur_trail: &trail::Trail, col: problem::column::Id) -> bool {
-    cur_trail.box_of(col).is_some_and(|cbox| {
-        let (lo, hi) = verify::box_bounds_i64(&cbox);
-        lo < hi
-    })
-}
-
-/// Scores the fractional columns of `open`, first dropping those the trail has since fixed, for
-/// one Scan op per open column plus one per candidate.
-fn collect_branch_candidates(
-    inp: &BranchScoreInput<'_>,
-    open: &mut Vec<usize>,
-    clock: &mut clock::DetClock,
-) -> Vec<BranchChoice> {
-    let mut choices = Vec::new();
-    let inspected = open.len();
-    let columns = inp.km.columns();
-
-    open.retain(|&c| {
-        columns
-            .get(c)
-            .is_some_and(|spec| is_open_in(inp.cur_trail, spec.id))
-    });
-    for &c in open.iter() {
-        let Some(spec) = columns.get(c) else {
-            continue;
-        };
-        let x = inp.primal.get(c).copied().unwrap_or(0.0);
-        let Some(cbox) = inp.cur_trail.box_of(spec.id) else {
-            continue;
-        };
-        let (lo, hi) = verify::box_bounds_i64(&cbox);
-        let nearest = verify::round_f64_in_box(cbox.lower, cbox.upper, x);
-        let frac = (x - (nearest as f64)).abs();
-        if frac <= 1e-6 {
-            continue;
-        }
-
-        let (fl, ce) = if cbox.lower.finite().is_some() && cbox.upper.finite().is_some() {
-            pseudocost::split_bounds_around_lp(x, lo, hi)
-        } else {
-            let raw_fl = verify::round_f64_in_box(cbox.lower, cbox.upper, x.floor());
-            let raw_ce = verify::round_f64_in_box(cbox.lower, cbox.upper, x.ceil());
-            if raw_fl < raw_ce {
-                (raw_fl, raw_ce)
-            } else if cbox.lower.finite().is_none_or(|l| raw_ce > l) {
-                (raw_ce.saturating_sub(1), raw_ce)
-            } else {
-                (raw_fl, raw_fl.saturating_add(1))
-            }
-        };
-        let locks = inp.st.locks.get(spec.id);
-        let obj_c = inp.obj_coeffs.get(c).copied().unwrap_or(0.0);
-        let deg = inp.km.col_linear_entries(spec.id).len().max(1) as f64;
-        let down_frac = (x - (fl as f64)).clamp(1e-6, 1.0);
-        let up_frac = ((ce as f64) - x).clamp(1e-6, 1.0);
-        let closer_up = x - (fl as f64) > 0.5;
-
-        let (score, prefer_up) = match inp.arm {
-            milp_model::kernel::dive::DiveArm::Fractional => (frac, closer_up),
-            milp_model::kernel::dive::DiveArm::Coefficient => {
-                let lock_w = f64::from(locks.down.min(locks.up)) + 1.0;
-                let s = (obj_c.abs() + 1.0) * lock_w * frac;
-                (
-                    s,
-                    locks.up < locks.down || (locks.up == locks.down && obj_c < 0.0),
-                )
-            }
-            milp_model::kernel::dive::DiveArm::VectorLength => {
-                let s = deg * (obj_c.abs() + 1.0) * frac;
-                (s, locks.up < locks.down)
-            }
-            milp_model::kernel::dive::DiveArm::Linesearch => {
-                if let Some(r_val) = inp.root_point.and_then(|rp| rp.get(c).copied()) {
-                    let diff = x - r_val;
-                    if diff > 1e-6 {
-                        (up_frac / diff, true)
-                    } else if diff < -1e-6 {
-                        (down_frac / (-diff), false)
-                    } else {
-                        // Prefer variables actively moving along the root-to-LP ray first,
-                        // falling back seamlessly to fractionality when no coordinate moved.
-                        (1e9 + frac, closer_up)
-                    }
-                } else if let Some(inc_x) = inp.incumbent.and_then(|inc| inc.get(c).copied())
-                    && (x - inc_x).abs() > 1e-6
-                {
-                    let ray = (x - inc_x).abs();
-                    (frac / ray.max(0.05), inc_x >= x)
-                } else {
-                    (frac, closer_up)
-                }
-            }
-            milp_model::kernel::dive::DiveArm::Guided => {
-                if let Some(inc_x) = inp.incumbent.and_then(|inc| inc.get(c).copied()) {
-                    ((x - inc_x).abs(), inc_x >= x)
-                } else if inp.has_seeded_pseudocosts {
-                    let du = inp.up_pc.get(c).copied().unwrap_or(1.0) * up_frac;
-                    let dd = inp.down_pc.get(c).copied().unwrap_or(1.0) * down_frac;
-                    (du.min(dd), du < dd)
-                } else {
-                    (frac, closer_up)
-                }
-            }
-            milp_model::kernel::dive::DiveArm::BasisRoom => {
-                let span = (hi - lo).max(1) as f64;
-                let margin = (x - (lo as f64)).min((hi as f64) - x) / span;
-                let lock_pen = f64::from(locks.down.min(locks.up)) + 1.0;
-                let s = lock_pen * (1.0 - margin) * (1.0 + obj_c.abs() * 0.01);
-                (
-                    s,
-                    locks.up < locks.down || (locks.up == locks.down && obj_c < 0.0),
-                )
-            }
-            milp_model::kernel::dive::DiveArm::Conflict => {
-                let conf_deg = inp.st.cliques.cliques_of(spec.id).len()
-                    + inp.st.implications.edges_of(spec.id).len()
-                    + inp.km.col_cardinality_slots(spec.id).len();
-                let s = frac / ((conf_deg as f64) + 1.0);
-                (s, x - (fl as f64) >= 0.5)
-            }
-            milp_model::kernel::dive::DiveArm::Pseudocost => {
-                let du = inp.up_pc.get(c).copied().unwrap_or(1.0) * up_frac;
-                let dd = inp.down_pc.get(c).copied().unwrap_or(1.0) * down_frac;
-                (du.min(dd), du < dd)
-            }
-        };
-
-        let (primary_side, primary_val, alt_side, alt_val) = if prefer_up {
-            (domain::Side::Lower, ce, domain::Side::Upper, fl)
-        } else {
-            (domain::Side::Upper, fl, domain::Side::Lower, ce)
-        };
-        choices.push(BranchChoice {
-            score,
-            col: c,
-            primary_side,
-            primary_val,
-            alt_side,
-            alt_val,
-        });
-    }
-    // One op per open column inspected (box and fractionality test) plus one per fractional
-    // candidate scored and pushed.
-    clock.record(
-        clock::CounterFamily::Scan,
-        u64::try_from(inspected.saturating_add(choices.len()).max(1)).unwrap_or(u64::MAX),
-    );
-
-    choices
-}
-
-struct TailCompleteInput<'a> {
-    km: &'a model::Model,
-    st: &'a structure::Structure,
-    level_id: problem::objective::LevelId,
-    cur_trail: &'a trail::Trail,
-    prop: &'a mut propagation::Propagation,
-    primal: &'a [f64],
-    obj_i64: &'a [i64],
-    lp_policy: &'a policy::LpBridgePolicy,
-    target: verify::CompletionTarget,
-    sweep_cap: Option<u64>,
-    cancel: Option<&'a clock::CancelToken>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TailStepOutcome {
-    Consistent,
-    Conflict,
-    BudgetExpired,
-}
-
-struct TailDecision {
-    t_mark: trail::TrailMark,
-    p_mark: propagation::Checkpoint,
-    col: usize,
-    alt_val: i64,
-    order_idx: usize,
-}
-
-struct TailPropCtx<'a> {
-    km: &'a model::Model,
-    st: &'a structure::Structure,
-    level_id: problem::objective::LevelId,
-    work_trail: &'a mut trail::Trail,
-    prop: &'a mut propagation::Propagation,
-}
-
-fn try_fix_and_propagate_tail(
-    ctx: &mut TailPropCtx<'_>,
-    col_id: problem::column::Id,
-    val: i64,
-    frame: &mut clock::ClockFrame<'_>,
-) -> TailStepOutcome {
-    if ctx
-        .work_trail
-        .push_decision(trail::Literal::lower(col_id, val))
-        == Ok(trail::TightenOutcome::Conflict)
-        || ctx.work_trail.propagate(
-            trail::Literal::upper(col_id, val),
-            trail::TrailReason::Decision,
-        ) == Ok(trail::TightenOutcome::Conflict)
-    {
-        return TailStepOutcome::Conflict;
-    }
-
-    match ctx.prop.propagate(
-        ctx.work_trail,
-        ctx.st,
-        ctx.level_id,
-        None,
-        frame.clock_mut(),
-    ) {
-        propagation::PropagateOutcome::Consistent { .. } => TailStepOutcome::Consistent,
-        propagation::PropagateOutcome::Conflict { .. } => TailStepOutcome::Conflict,
-        propagation::PropagateOutcome::BudgetExpired { .. } => TailStepOutcome::BudgetExpired,
-    }
-}
-
-fn backtrack_tail_decisions(
-    ctx: &mut TailPropCtx<'_>,
-    decisions: &mut Vec<TailDecision>,
-    pframe: &mut clock::ClockFrame<'_>,
-) -> Option<usize> {
-    while !pframe.is_expired() {
-        let prev = decisions.pop()?;
-        ctx.work_trail.rollback_to(prev.t_mark);
-        ctx.prop.rollback_to(prev.p_mark);
-        let prev_spec = ctx.km.columns().get(prev.col)?;
-        let rec_t_mark = ctx.work_trail.mark();
-        let rec_p_mark = ctx.prop.mark();
-        match try_fix_and_propagate_tail(ctx, prev_spec.id, prev.alt_val, pframe) {
-            TailStepOutcome::Consistent => {
-                return Some(prev.order_idx.saturating_add(1));
-            }
-            TailStepOutcome::BudgetExpired => {
-                ctx.work_trail.rollback_to(rec_t_mark);
-                ctx.prop.rollback_to(rec_p_mark);
-                return None;
-            }
-            TailStepOutcome::Conflict => {
-                ctx.work_trail.rollback_to(rec_t_mark);
-                ctx.prop.rollback_to(rec_p_mark);
-            }
-        }
-    }
-
-    None
-}
-
-fn tail_propagated_round(
-    ctx: &mut TailPropCtx<'_>,
-    primal: &[f64],
-    avail_sub_ticks: u64,
-    cancel: Option<&clock::CancelToken>,
-    frame: &mut clock::ClockFrame<'_>,
-) {
-    let ncols = ctx.km.num_cols();
-    let mut order: Vec<(f64, usize)> = Vec::new();
-    for (c, spec) in ctx.km.columns().iter().enumerate() {
-        if spec.integrality != problem::column::Integrality::Integer {
-            continue;
-        }
-        let Some(cbox) = ctx.work_trail.box_of(spec.id) else {
-            continue;
-        };
-        let (lo, hi) = verify::box_bounds_i64(&cbox);
-        if lo >= hi {
-            continue;
-        }
-        let rx = primal.get(c).copied().unwrap_or(0.0);
-        let rounded = verify::round_f64_in_box(cbox.lower, cbox.upper, rx);
-        let frac = if rx.is_finite() {
-            (rx - (rounded as f64)).abs()
-        } else {
-            0.5
-        };
-        order.push((frac, c));
-    }
-    // One op per column inspected plus one per candidate pushed.
-    frame.record(
-        clock::CounterFamily::Scan,
-        u64::try_from(ncols.saturating_add(order.len()).max(1)).unwrap_or(u64::MAX),
-    );
-    if order.is_empty() {
-        return;
-    }
-    order.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    // Comparison sort: `len * ceil(log2 len)` comparisons.
-    let order_len = u64::try_from(order.len()).unwrap_or(u64::MAX);
-    frame.record(
-        clock::CounterFamily::Scan,
-        order_len.saturating_mul(u64::from(usize::BITS - order.len().leading_zeros())),
-    );
-
-    let nnz = u64::try_from(ctx.km.total_nnz().max(1)).unwrap_or(1);
-    let max_sub = clock::DetClock::work_units_to_sub_ticks(262_144);
-    let nnz_sub = clock::DetClock::work_units_to_sub_ticks((nnz / 2).clamp(1_024, 262_144));
-    let rem_cap = (avail_sub_ticks / 4).min(max_sub).max(1);
-    let prop_cap = nnz_sub.min(rem_cap).max(1);
-    let mut pframe = frame.push_frame_sub_ticks(prop_cap);
-
-    let mut decisions: Vec<TailDecision> = Vec::new();
-    let mut idx = 0_usize;
-
-    while idx < order.len() {
-        if pframe.is_expired() || clock::CancelToken::any_cancelled(cancel) {
-            break;
-        }
-        let Some(&(_, c)) = order.get(idx) else {
-            break;
-        };
-        let Some(spec) = ctx.km.columns().get(c) else {
-            idx = idx.saturating_add(1);
-            continue;
-        };
-        let Some(cbox) = ctx.work_trail.box_of(spec.id) else {
-            idx = idx.saturating_add(1);
-            continue;
-        };
-        let (lo, hi) = verify::box_bounds_i64(&cbox);
-        if lo > hi {
-            if let Some(next_idx) = backtrack_tail_decisions(ctx, &mut decisions, &mut pframe) {
-                idx = next_idx;
-                continue;
-            }
-            break;
-        }
-        if lo == hi {
-            idx = idx.saturating_add(1);
-            continue;
-        }
-
-        let rx = primal.get(c).copied().unwrap_or(0.0);
-        let primary = verify::round_f64_in_box(cbox.lower, cbox.upper, rx).clamp(lo, hi);
-        let alt_raw = if rx >= primary as f64 {
-            primary.saturating_add(1)
-        } else {
-            primary.saturating_sub(1)
-        }
-        .clamp(lo, hi);
-        let alt = if alt_raw == primary {
-            if primary > lo {
-                primary.saturating_sub(1)
-            } else {
-                primary.saturating_add(1)
-            }
-            .clamp(lo, hi)
-        } else {
-            alt_raw
-        };
-
-        let t_mark = ctx.work_trail.mark();
-        let p_mark = ctx.prop.mark();
-        match try_fix_and_propagate_tail(ctx, spec.id, primary, &mut pframe) {
-            TailStepOutcome::Consistent => {
-                if alt != primary {
-                    decisions.push(TailDecision {
-                        t_mark,
-                        p_mark,
-                        col: c,
-                        alt_val: alt,
-                        order_idx: idx,
-                    });
-                }
-                idx = idx.saturating_add(1);
-            }
-            TailStepOutcome::BudgetExpired => {
-                ctx.work_trail.rollback_to(t_mark);
-                ctx.prop.rollback_to(p_mark);
-                break;
-            }
-            TailStepOutcome::Conflict => {
-                ctx.work_trail.rollback_to(t_mark);
-                ctx.prop.rollback_to(p_mark);
-                if pframe.is_expired() {
-                    break;
-                }
-                if alt != primary {
-                    let alt_t_mark = ctx.work_trail.mark();
-                    let alt_p_mark = ctx.prop.mark();
-                    match try_fix_and_propagate_tail(ctx, spec.id, alt, &mut pframe) {
-                        TailStepOutcome::Consistent => {
-                            idx = idx.saturating_add(1);
-                            continue;
-                        }
-                        TailStepOutcome::BudgetExpired => {
-                            ctx.work_trail.rollback_to(alt_t_mark);
-                            ctx.prop.rollback_to(alt_p_mark);
-                            break;
-                        }
-                        TailStepOutcome::Conflict => {
-                            ctx.work_trail.rollback_to(alt_t_mark);
-                            ctx.prop.rollback_to(alt_p_mark);
-                        }
-                    }
-                }
-                if let Some(next_idx) = backtrack_tail_decisions(ctx, &mut decisions, &mut pframe) {
-                    idx = next_idx;
-                    continue;
-                }
-                break;
-            }
-        }
-    }
-
-    let _ = pframe.finish();
-}
-
-fn round_values_from_trail(
-    km: &model::Model,
-    trail_state: &trail::Trail,
-    primal: &[f64],
-    clock: &mut clock::DetClock,
-) -> Vec<i64> {
-    clock.record(
-        clock::CounterFamily::Scan,
-        u64::try_from(km.num_cols().div_ceil(8).max(1)).unwrap_or(1),
-    );
-    km.columns()
-        .iter()
-        .enumerate()
-        .map(|(c, spec)| {
-            let cbox = trail_state.box_of(spec.id).unwrap_or(trail::ColBox {
-                lower: spec.lower,
-                upper: spec.upper,
-                integrality: spec.integrality,
-            });
-            if let Some(fv) = cbox.fixed_value() {
-                fv
-            } else {
-                let rx = primal.get(c).copied().unwrap_or(0.0);
-                verify::round_f64_in_box(cbox.lower, cbox.upper, rx)
-            }
-        })
-        .collect()
-}
-
-fn tail_complete(
-    inp: &mut TailCompleteInput<'_>,
-    clock: &mut clock::DetClock,
-) -> Result<verify::RuleOutcome, heur::HeurError> {
-    let vals = if inp.sweep_cap != Some(0) {
-        let mut frame = clock.push_frame_sub_ticks(inp.sweep_cap.unwrap_or(u64::MAX / 4));
-        let mut work_trail = inp.cur_trail.clone();
-        let mut prop_ctx = TailPropCtx {
-            km: inp.km,
-            st: inp.st,
-            level_id: inp.level_id,
-            work_trail: &mut work_trail,
-            prop: inp.prop,
-        };
-        let avail_sub_ticks = inp
-            .sweep_cap
-            .unwrap_or_else(|| inp.lp_policy.node_work_cap.sub_ticks());
-        tail_propagated_round(
-            &mut prop_ctx,
-            inp.primal,
-            avail_sub_ticks,
-            inp.cancel,
-            &mut frame,
-        );
-        let mut rounded =
-            round_values_from_trail(inp.km, &work_trail, inp.primal, frame.clock_mut());
-        if !frame.is_expired()
-            && let Some(mut inc) = row_eval::IncrementalRows::from_model_widened_continuous(
-                inp.km, &rounded, &mut frame,
-            )
-            && !inc.is_all_satisfied()
-        {
-            let _ = interval_sweep::sweep_in_place(
-                inp.km,
-                inp.cur_trail.boxes(),
-                &mut rounded,
-                &mut inc,
-                inp.obj_i64,
-                2,
-                &mut frame,
-            );
-        }
-        let expired = frame.is_expired();
-        let _ = frame.finish();
-        if expired && inp.sweep_cap.is_none() && !inp.target.defer_completion {
-            return Ok(verify::RuleOutcome::None);
-        }
-        rounded
-    } else {
-        round_values_from_trail(inp.km, inp.cur_trail, inp.primal, clock)
-    };
-
-    if clock.is_frame_expired() && !inp.target.defer_completion {
-        return Ok(verify::RuleOutcome::None);
-    }
-
-    verify::complete_or_defer_i64(inp.km, &vals, inp.lp_policy, inp.target, inp.cancel, clock)
-}
-
-fn try_tail_on_unsolved(
-    inp: &mut TailCompleteInput<'_>,
-    clock: &mut clock::DetClock,
-) -> Result<Option<verify::RuleOutcome>, heur::HeurError> {
-    match tail_complete(inp, clock)? {
-        verify::RuleOutcome::Candidate(cand) => Ok(Some(verify::RuleOutcome::Candidate(cand))),
-        verify::RuleOutcome::PendingSkeletons(list) if !list.is_empty() => {
-            Ok(Some(verify::RuleOutcome::PendingSkeletons(list)))
-        }
-        verify::RuleOutcome::PendingSkeletons(_) | verify::RuleOutcome::None => Ok(None),
-    }
-}
-
-fn try_unsolved_step_tail(
-    inp: &mut TailCompleteInput<'_>,
-    lp_cost_hint_sub_ticks: Option<u64>,
-    lp_cutoff: Option<i64>,
-    cur_obj: f64,
-    clock: &mut clock::DetClock,
-) -> Result<Option<verify::RuleOutcome>, heur::HeurError> {
-    if clock.is_frame_expired()
-        || clock::CancelToken::any_cancelled(inp.cancel)
-        || lp_cutoff.is_some_and(|cut| cur_obj > (cut as f64) + 1e-6)
-    {
-        return Ok(None);
-    }
-
-    let min_cap = clock::DetClock::work_units_to_sub_ticks(8_192);
-    let max_cap = clock::DetClock::work_units_to_sub_ticks(262_144);
-    let nnz_u64 = u64::try_from(inp.km.total_nnz().max(1)).unwrap_or(1);
-    let nnz_cap = clock::DetClock::work_units_to_sub_ticks(nnz_u64.saturating_mul(8));
-    let hint_cap = lp_cost_hint_sub_ticks.map_or(0, |h| h.saturating_mul(4));
-    let tail_cap = nnz_cap.max(hint_cap).clamp(min_cap, max_cap);
-    inp.sweep_cap = Some(tail_cap);
-
-    try_tail_on_unsolved(inp, clock)
-}
+mod branch;
+mod session_loop;
+mod tail;
+
+use self::session_loop::{DiveLpHandle, DiveLpOwnership, run_dive_with_session};
 
 #[cfg(test)]
 mod tests {
@@ -1688,7 +289,13 @@ mod tests {
     use milp_model::kernel::{model, pseudocost, structure, trail};
     use milp_model::policy;
 
+    use super::branch::{
+        BranchScoreInput, collect_branch_candidates, cutoff_from_incumbent, open_integer_columns,
+        order_top_choices,
+    };
+    use super::tail::{TailCompleteInput, tail_complete};
     use crate as heur;
+    use crate::dive_hints;
 
     #[test]
     fn all_eight_dive_arms_execute_cleanly_on_mixed_knapsack() {
@@ -1799,8 +406,7 @@ mod tests {
         pc_map.insert(x1, pseudocost::PseudocostSnapshot::new(0, 4_000_000, 0, 1));
         let pc_table = TestPseudocosts(pc_map);
 
-        let (up_pc, down_pc) =
-            super::dive_hints::seed_dive_pseudocosts(&km, Some(&pc_table), &mut clk);
+        let (up_pc, down_pc) = dive_hints::seed_dive_pseudocosts(&km, Some(&pc_table), &mut clk);
         assert!((up_pc.first().copied().unwrap_or(0.0) - 2.0).abs() <= 1e-9);
         assert!((down_pc.first().copied().unwrap_or(0.0) - 0.5).abs() <= 1e-9);
         assert!((up_pc.get(1).copied().unwrap_or(0.0) - 4.0).abs() <= 1e-9);
@@ -1810,9 +416,9 @@ mod tests {
         // Without incumbent or root_point, Linesearch falls back to fractionality (not constant 1.0).
         let primal = [0.4, 0.1, 0.3];
         let obj_coeffs = [1.0, 5.0, 9.0];
-        let mut open = super::open_integer_columns(&km, &cur_trail, &mut clk);
-        let mut no_ray_choices = super::collect_branch_candidates(
-            &super::BranchScoreInput {
+        let mut open = open_integer_columns(&km, &cur_trail, &mut clk);
+        let mut no_ray_choices = collect_branch_candidates(
+            &BranchScoreInput {
                 km: &km,
                 st: &st,
                 arm: milp_model::kernel::dive::DiveArm::Linesearch,
@@ -1828,14 +434,14 @@ mod tests {
             &mut open,
             &mut clk,
         );
-        super::order_top_choices(&mut no_ray_choices, 1);
+        order_top_choices(&mut no_ray_choices, 1);
         assert_eq!(no_ray_choices.first().map(|c| c.col), Some(1));
 
         // With root_point moving x0 up (0.1 -> 0.8), x0 has smaller ray step than x2 (0.25 -> 0.3).
         let root_p = [0.1, 0.1, 0.25];
         let primal_ray = [0.8, 0.1, 0.3];
-        let mut ray_choices = super::collect_branch_candidates(
-            &super::BranchScoreInput {
+        let mut ray_choices = collect_branch_candidates(
+            &BranchScoreInput {
                 km: &km,
                 st: &st,
                 arm: milp_model::kernel::dive::DiveArm::Linesearch,
@@ -1851,7 +457,7 @@ mod tests {
             &mut open,
             &mut clk,
         );
-        super::order_top_choices(&mut ray_choices, 1);
+        order_top_choices(&mut ray_choices, 1);
         assert_eq!(
             ray_choices
                 .first()
@@ -2095,7 +701,7 @@ mod tests {
         let mut cutoff_clk =
             clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
         assert_eq!(
-            super::cutoff_from_incumbent(&km, 0, &inc, &mut cutoff_clk),
+            cutoff_from_incumbent(&km, 0, &inc, &mut cutoff_clk),
             Some(2)
         );
 
@@ -2160,10 +766,10 @@ mod tests {
         let mut clk =
             clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
         assert_eq!(
-            super::cutoff_from_incumbent(&km, 0, &[0.0, 2.25], &mut clk),
+            cutoff_from_incumbent(&km, 0, &[0.0, 2.25], &mut clk),
             Some(3)
         );
-        assert_eq!(super::cutoff_from_incumbent(&km, 0, &[0.0], &mut clk), None);
+        assert_eq!(cutoff_from_incumbent(&km, 0, &[0.0], &mut clk), None);
     }
 
     #[test]
@@ -2187,11 +793,11 @@ mod tests {
         let up_pc = vec![1.0; n];
         let down_pc = vec![1.0; n];
 
-        let mut open = super::open_integer_columns(&km, &cur_trail, &mut clk);
+        let mut open = open_integer_columns(&km, &cur_trail, &mut clk);
         let before_polish = clk.family_count(clock::CounterFamily::Polish);
         let before_scan = clk.family_count(clock::CounterFamily::Scan);
-        let choices = super::collect_branch_candidates(
-            &super::BranchScoreInput {
+        let choices = collect_branch_candidates(
+            &BranchScoreInput {
                 km: &km,
                 st: &st,
                 arm: milp_model::kernel::dive::DiveArm::Fractional,
@@ -2237,7 +843,7 @@ mod tests {
             let mut cur_trail = trail::Trail::from_model(&km);
             let primal = vec![0.5; n];
             let ones = vec![1.0; n];
-            let mut open = super::open_integer_columns(&km, &cur_trail, &mut clk);
+            let mut open = open_integer_columns(&km, &cur_trail, &mut clk);
             assert_eq!(open.len(), n);
 
             // Fix the first three quarters, as a dive committing decisions would.
@@ -2250,7 +856,7 @@ mod tests {
                 });
                 assert_eq!(outcome, Ok(trail::TightenOutcome::Tightened));
             }
-            let inp = super::BranchScoreInput {
+            let inp = BranchScoreInput {
                 km: &km,
                 st: &st,
                 arm: milp_model::kernel::dive::DiveArm::Fractional,
@@ -2267,7 +873,7 @@ mod tests {
 
             // The first step after the fixes still inspects the stale list once and compacts it.
             let before = scan(&clk);
-            let first = super::collect_branch_candidates(&inp, &mut open, &mut clk);
+            let first = collect_branch_candidates(&inp, &mut open, &mut clk);
             assert_eq!(first.len(), n - fixed);
             assert_eq!(open.len(), n - fixed);
             let n_u64 = u64::try_from(n).unwrap_or(u64::MAX);
@@ -2276,7 +882,7 @@ mod tests {
 
             // Later steps pay for the open columns only, never the full column count.
             let before = scan(&clk);
-            let second = super::collect_branch_candidates(&inp, &mut open, &mut clk);
+            let second = collect_branch_candidates(&inp, &mut open, &mut clk);
             assert_eq!(second.len(), n - fixed);
             assert_eq!(scan(&clk) - before, 2 * open_u64);
         }
@@ -2382,7 +988,7 @@ mod tests {
         let primal = [0.8_f64, 0.3_f64, 0.6_f64];
         let obj_i64 = [1_i64, 1_i64, 2_i64];
         let mut frame = clk.push_frame(clock::QuantizedCap::from_ticks(1_000));
-        let mut inp = super::TailCompleteInput {
+        let mut inp = TailCompleteInput {
             km: &km,
             st: &st,
             level_id: problem::objective::LevelId::new(0),
@@ -2402,7 +1008,7 @@ mod tests {
             sweep_cap: None,
             cancel: None,
         };
-        let out = super::tail_complete(&mut inp, frame.clock_mut()).expect("tail_complete ok");
+        let out = tail_complete(&mut inp, frame.clock_mut()).expect("tail_complete ok");
         let _ = frame.finish();
         assert!(matches!(out, crate::verify::RuleOutcome::Candidate(_)));
     }

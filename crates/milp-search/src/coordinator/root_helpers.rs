@@ -231,10 +231,12 @@ pub(super) fn maybe_polish_deferred_root_dual_bound(
     if lp
         .activate_objective(tree.ctx_arc.objective.active_slot)
         .is_ok()
+        && rp
+            .deltas
+            .iter()
+            .try_for_each(|&(col, side, val)| lp.tighten_column(col, side, val).map(|_| ()))
+            .is_ok()
     {
-        for &(col, side, val) in &rp.deltas {
-            let _ = lp.tighten_column(col, side, val);
-        }
         if !rp.cuts.is_empty() {
             let batch_rows: Vec<(&[(problem::column::Id, i64)], domain::Range)> = rp
                 .cuts

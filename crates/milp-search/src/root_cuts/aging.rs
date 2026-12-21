@@ -1,6 +1,6 @@
 //! Root cut-round cap calculation, slack-streak aging, pool deactivation, and ledger resync.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use milp_core::{clock, domain, problem, row_origin};
 use milp_cuts::control::round;
@@ -212,12 +212,31 @@ pub(super) fn reapply_trail_fixings_to_lp(
     prob: &problem::Problem,
     root_trail: &trail::BranchTrail,
     lp: &mut session::LpSession,
-) {
+) -> Result<(), session::SessionError> {
+    // Apply net final bounds per touched column without attempting to widen already-tighter LP bounds.
+    let mut seen = BTreeSet::new();
     for entry in root_trail.kernel().entries() {
-        if prob.columns().get(entry.column).is_some() {
-            let _ = lp.tighten_column(entry.column, entry.side, entry.applied);
+        let col = entry.column;
+        if !seen.insert(col) || prob.columns().get(col).is_none() {
+            continue;
+        }
+        let Some(final_box) = root_trail.kernel().box_of(col) else {
+            continue;
+        };
+        let cur = lp.column_bounds(col);
+        if let Some(lo) = final_box.lower.finite()
+            && cur.is_none_or(|b| lo > b.lower())
+        {
+            let _ = lp.tighten_column(col, domain::Side::Lower, lo)?;
+        }
+        if let Some(hi) = final_box.upper.finite()
+            && cur.is_none_or(|b| hi < b.upper())
+        {
+            let _ = lp.tighten_column(col, domain::Side::Upper, hi)?;
         }
     }
+
+    Ok(())
 }
 
 pub(super) fn resync_ledger(

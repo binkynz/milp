@@ -1,0 +1,516 @@
+//! Trial bound-propagation committers, fixing-ratio gates, and neighborhood cut rows.
+
+use milp_core::{clock, domain, problem, space};
+use milp_exact::number;
+use milp_model::kernel::{model, propagation, structure, trail};
+use milp_model::policy;
+
+use crate::{submip, verify};
+
+pub(super) struct TrialPropCtx<'a> {
+    pub(super) trial_trail: &'a mut trail::Trail,
+    pub(super) prop: &'a mut propagation::Propagation,
+    pub(super) st: &'a structure::Structure,
+    pub(super) level_id: problem::objective::LevelId,
+    pub(super) prop_active: &'a mut bool,
+    pub(super) prop_budget: u64,
+    pub(super) prop_spent: &'a mut u64,
+    pub(super) clock: &'a mut clock::DetClock,
+}
+
+pub(super) struct UnfixedIntTracker {
+    fixed_flags: Vec<bool>,
+    free_ints: usize,
+}
+
+impl UnfixedIntTracker {
+    pub(super) fn new(km: &model::Model, trail_state: &trail::Trail) -> Self {
+        let mut fixed_flags = vec![true; km.num_cols()];
+        let mut free_ints = 0_usize;
+        for (slot, spec) in km.columns().iter().enumerate() {
+            if spec.integrality == problem::column::Integrality::Integer
+                && trail_state
+                    .box_of(spec.id)
+                    .is_some_and(|b| b.fixed_value().is_none())
+            {
+                if let Some(flag) = fixed_flags.get_mut(slot) {
+                    *flag = false;
+                }
+                free_ints = free_ints.saturating_add(1);
+            }
+        }
+
+        Self {
+            fixed_flags,
+            free_ints,
+        }
+    }
+
+    pub(super) const fn free_ints(&self) -> usize {
+        self.free_ints
+    }
+
+    pub(super) fn advance(
+        &mut self,
+        km: &model::Model,
+        trail_state: &trail::Trail,
+        prev_entries: usize,
+    ) {
+        let entries = trail_state.entries();
+        let start = prev_entries.min(entries.len());
+        for entry in entries.get(start..).unwrap_or(&[]) {
+            let slot = entry.column.slot();
+            if self.fixed_flags.get(slot).copied().unwrap_or(true) {
+                continue;
+            }
+            if km
+                .columns()
+                .get(slot)
+                .is_some_and(|s| s.integrality == problem::column::Integrality::Integer)
+                && trail_state
+                    .box_of(entry.column)
+                    .is_some_and(|b| b.fixed_value().is_some())
+                && let Some(flag) = self.fixed_flags.get_mut(slot)
+            {
+                *flag = true;
+                self.free_ints = self.free_ints.saturating_sub(1);
+            }
+        }
+    }
+}
+
+pub(super) fn prop_budget_sub_ticks(km: &model::Model, heur_policy: &policy::HeurPolicy) -> u64 {
+    let nnz = u64::try_from(km.total_nnz().max(1)).unwrap_or(u64::MAX);
+    let scaled_sub = clock::DetClock::work_units_to_sub_ticks((nnz / 2).max(1_024));
+    let cap_eighth = heur_policy.submip.submip_work_cap.sub_ticks() / 8;
+
+    scaled_sub.min(cap_eighth)
+}
+
+pub(super) fn try_commit_fixing(
+    ctx: &mut TrialPropCtx<'_>,
+    col_id: problem::column::Id,
+    val: i64,
+) -> Option<bool> {
+    let cbox = ctx.trial_trail.box_of(col_id)?;
+    if !verify::in_endpoint_box_i64(cbox.lower, cbox.upper, val) {
+        return None;
+    }
+    if cbox.fixed_value() == Some(val) {
+        return Some(false);
+    }
+
+    let trail_mark = ctx.trial_trail.mark();
+    let prop_mark = ctx.prop.mark();
+    if ctx
+        .trial_trail
+        .push_decision(trail::Literal::lower(col_id, val))
+        == Ok(trail::TightenOutcome::Conflict)
+        || ctx.trial_trail.propagate(
+            trail::Literal::upper(col_id, val),
+            trail::TrailReason::Decision,
+        ) == Ok(trail::TightenOutcome::Conflict)
+    {
+        ctx.trial_trail.rollback_to(trail_mark);
+        ctx.prop.rollback_to(prop_mark);
+        return None;
+    }
+
+    if !*ctx.prop_active {
+        return Some(true);
+    }
+
+    let rem = ctx.prop_budget.saturating_sub(*ctx.prop_spent);
+    if rem == 0 {
+        *ctx.prop_active = false;
+        return Some(true);
+    }
+
+    let mut pframe = ctx.clock.push_frame_sub_ticks(rem);
+    let out = ctx.prop.propagate(
+        ctx.trial_trail,
+        ctx.st,
+        ctx.level_id,
+        None,
+        pframe.clock_mut(),
+    );
+    *ctx.prop_spent = ctx.prop_spent.saturating_add(pframe.finish());
+
+    match out {
+        propagation::PropagateOutcome::Consistent { .. } => Some(true),
+        propagation::PropagateOutcome::Conflict { .. } => {
+            ctx.trial_trail.rollback_to(trail_mark);
+            ctx.prop.rollback_to(prop_mark);
+            None
+        }
+        propagation::PropagateOutcome::BudgetExpired { .. } => {
+            *ctx.prop_active = false;
+            ctx.trial_trail.rollback_to(trail_mark);
+            ctx.prop.rollback_to(prop_mark);
+            if ctx
+                .trial_trail
+                .push_decision(trail::Literal::lower(col_id, val))
+                == Ok(trail::TightenOutcome::Conflict)
+                || ctx.trial_trail.propagate(
+                    trail::Literal::upper(col_id, val),
+                    trail::TrailReason::Decision,
+                ) == Ok(trail::TightenOutcome::Conflict)
+            {
+                ctx.trial_trail.rollback_to(trail_mark);
+                return None;
+            }
+            Some(true)
+        }
+    }
+}
+
+pub(super) fn try_commit_interval(
+    ctx: &mut TrialPropCtx<'_>,
+    col_id: problem::column::Id,
+    fl: i64,
+    ce: i64,
+    tighten_lo: bool,
+    tighten_hi: bool,
+) -> bool {
+    let trail_mark = ctx.trial_trail.mark();
+    let prop_mark = ctx.prop.mark();
+
+    if tighten_lo
+        && ctx
+            .trial_trail
+            .push_decision(trail::Literal::lower(col_id, fl))
+            == Ok(trail::TightenOutcome::Conflict)
+    {
+        ctx.trial_trail.rollback_to(trail_mark);
+        ctx.prop.rollback_to(prop_mark);
+        return false;
+    }
+    if tighten_hi
+        && ctx.trial_trail.propagate(
+            trail::Literal::upper(col_id, ce),
+            trail::TrailReason::Decision,
+        ) == Ok(trail::TightenOutcome::Conflict)
+    {
+        ctx.trial_trail.rollback_to(trail_mark);
+        ctx.prop.rollback_to(prop_mark);
+        return false;
+    }
+
+    if !*ctx.prop_active {
+        return true;
+    }
+
+    let rem = ctx.prop_budget.saturating_sub(*ctx.prop_spent);
+    if rem == 0 {
+        *ctx.prop_active = false;
+        return true;
+    }
+
+    let mut pframe = ctx.clock.push_frame_sub_ticks(rem);
+    let out = ctx.prop.propagate(
+        ctx.trial_trail,
+        ctx.st,
+        ctx.level_id,
+        None,
+        pframe.clock_mut(),
+    );
+    *ctx.prop_spent = ctx.prop_spent.saturating_add(pframe.finish());
+
+    match out {
+        propagation::PropagateOutcome::Consistent { .. } => true,
+        propagation::PropagateOutcome::Conflict { .. } => {
+            ctx.trial_trail.rollback_to(trail_mark);
+            ctx.prop.rollback_to(prop_mark);
+            false
+        }
+        propagation::PropagateOutcome::BudgetExpired { .. } => {
+            *ctx.prop_active = false;
+            ctx.trial_trail.rollback_to(trail_mark);
+            ctx.prop.rollback_to(prop_mark);
+            false
+        }
+    }
+}
+
+pub(super) fn meets_fixing_ratio(
+    total_ints: usize,
+    fixed_count: usize,
+    min_ratio_per_mille: policy::PerMille,
+) -> bool {
+    if total_ints == 0 {
+        return false;
+    }
+    let ratio_ppm = u128::from(u64::try_from(fixed_count).unwrap_or(0)).saturating_mul(1_000)
+        / u128::from(u64::try_from(total_ints).unwrap_or(1));
+
+    ratio_ppm >= u128::from(min_ratio_per_mille.get()) && fixed_count < total_ints
+}
+
+pub(super) fn build_binary_hamming_row(
+    targets: &[(problem::column::Id, i64)],
+    radius: usize,
+) -> Option<submip::SubMipExtraRow> {
+    let mut terms = Vec::with_capacity(targets.len());
+    let mut ones_count: i64 = 0;
+
+    for &(col, val) in targets {
+        if val == 0 {
+            terms.push((col, 1_i64));
+        } else if val == 1 {
+            terms.push((col, -1_i64));
+            ones_count = ones_count.saturating_add(1);
+        }
+    }
+    if terms.is_empty() {
+        return None;
+    }
+
+    let k = i64::try_from(radius).ok()?;
+    let rhs = k.saturating_sub(ones_count);
+
+    Some(submip::SubMipExtraRow {
+        terms,
+        range: domain::Range::AtMost(rhs),
+    })
+}
+
+pub(super) struct DistanceTerms {
+    pub(super) terms: Vec<(problem::column::Id, i64)>,
+    pub(super) ones: i128,
+    pub(super) tracked_vars: usize,
+    pub(super) extra_cols: Vec<problem::column::Column>,
+    pub(super) extra_rows: Vec<submip::SubMipExtraRow>,
+}
+
+pub(super) fn derive_local_branching_radius(
+    km: &model::Model,
+    local_boxes: Option<&[trail::ColBox]>,
+    incumbent: &[number::Rational],
+    relaxation: Option<&space::Relaxed>,
+    tracked_vars: usize,
+    submip_policy: &policy::SubMipPolicy,
+    clock: &mut clock::DetClock,
+) -> usize {
+    let free_per_mille =
+        usize::try_from(1_000_u32.saturating_sub(submip_policy.min_fixing_ratio_per_mille.get()))
+            .unwrap_or(500);
+    let policy_k = tracked_vars
+        .saturating_mul(free_per_mille)
+        .checked_div(2_000)
+        .unwrap_or(2)
+        .max(2);
+
+    let Some(rel) = relaxation else {
+        return policy_k.min(tracked_vars);
+    };
+
+    clock.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(km.num_cols().div_ceil(16).max(1)).unwrap_or(1),
+    );
+    let mut frac_dist = 0.0_f64;
+    for (c, spec) in km.columns().iter().enumerate() {
+        if spec.integrality != problem::column::Integrality::Integer {
+            continue;
+        }
+        let lo_ep = local_boxes
+            .and_then(|boxes| boxes.get(c))
+            .map_or(spec.lower, |b| b.lower);
+        let hi_ep = local_boxes
+            .and_then(|boxes| boxes.get(c))
+            .map_or(spec.upper, |b| b.upper);
+        let (Some(lo), Some(hi)) = (lo_ep.finite(), hi_ep.finite()) else {
+            continue;
+        };
+        if lo >= hi {
+            continue;
+        }
+        let Some(rx) = rel.value(spec.id) else {
+            continue;
+        };
+        if !rx.is_finite() {
+            continue;
+        }
+        if let Some(iv) = incumbent
+            .get(c)
+            .and_then(|r| r.as_i128())
+            .and_then(|v| i64::try_from(v).ok())
+        {
+            let diff = ((rx - (iv as f64)).abs() / ((hi - lo) as f64).max(1.0)).clamp(0.0, 1.0);
+            if diff > 0.05 {
+                frac_dist += diff;
+            }
+        }
+    }
+
+    let frac_k = if frac_dist > 0.5 {
+        (frac_dist.ceil() as usize).saturating_mul(2).max(2)
+    } else {
+        policy_k
+    };
+
+    frac_k
+        .min(policy_k.max(frac_k / 2))
+        .clamp(2, tracked_vars.max(2))
+        .min(tracked_vars)
+}
+
+pub(super) fn collect_distance_slacks(
+    km: &model::Model,
+    local_boxes: Option<&[trail::ColBox]>,
+    incumbent: &[number::Rational],
+) -> Option<DistanceTerms> {
+    let base_cols = km.num_cols();
+    let mut terms = Vec::new();
+    let mut ones = 0_i128;
+    let mut tracked_vars = 0_usize;
+    let mut extra_cols = Vec::new();
+    let mut extra_rows = Vec::new();
+
+    for (c, spec) in km.columns().iter().enumerate() {
+        if spec.integrality != problem::column::Integrality::Integer {
+            continue;
+        }
+        let mut lo_ep = spec.lower;
+        let mut hi_ep = spec.upper;
+        if let Some(cbox) = local_boxes.and_then(|boxes| boxes.get(c)) {
+            if let Some(local_lo) = cbox.lower.finite()
+                && lo_ep.finite().is_none_or(|cur| local_lo > cur)
+            {
+                lo_ep = domain::Endpoint::Finite(local_lo);
+            }
+            if let Some(local_hi) = cbox.upper.finite()
+                && hi_ep.finite().is_none_or(|cur| local_hi < cur)
+            {
+                hi_ep = domain::Endpoint::Finite(local_hi);
+            }
+        }
+        let (Some(lo), Some(hi)) = (lo_ep.finite(), hi_ep.finite()) else {
+            continue;
+        };
+        if lo >= hi {
+            continue;
+        }
+        if lo == 0 && hi == 1 {
+            let Some(v) = incumbent
+                .get(c)
+                .and_then(|r| r.as_i128())
+                .and_then(|iv| i64::try_from(iv).ok())
+            else {
+                continue;
+            };
+            if v == 1 {
+                terms.push((spec.id, -1_i64));
+                ones = ones.saturating_add(1);
+                tracked_vars = tracked_vars.saturating_add(1);
+            } else if v == 0 {
+                terms.push((spec.id, 1_i64));
+                tracked_vars = tracked_vars.saturating_add(1);
+            }
+            continue;
+        }
+        let iv = incumbent
+            .get(c)
+            .and_then(|r| r.as_i128())
+            .and_then(|v| i64::try_from(v).ok())
+            .unwrap_or(lo)
+            .clamp(lo, hi);
+        let down_span = i128::from(iv).checked_sub(i128::from(lo))?;
+        let up_span = i128::from(hi).checked_sub(i128::from(iv))?;
+        let down_ok = down_span == 0 || domain::Coefficient::admits(down_span);
+        let up_ok = up_span == 0 || domain::Coefficient::admits(up_span);
+        if !down_ok || !up_ok {
+            continue;
+        }
+
+        let mut d_minus = None;
+        let mut d_plus = None;
+        if down_span > 0 {
+            let slot = u32::try_from(base_cols.checked_add(extra_cols.len())?).ok()?;
+            let d_id = problem::column::Id::new(slot);
+            extra_cols.push(problem::column::Column::binary().ok()?);
+            let span_i64 = i64::try_from(down_span).ok()?;
+            extra_rows.push(submip::SubMipExtraRow {
+                terms: vec![(spec.id, 1_i64), (d_id, span_i64)],
+                range: domain::Range::AtLeast(iv),
+            });
+            terms.push((d_id, 1_i64));
+            d_minus = Some(d_id);
+        }
+        if up_span > 0 {
+            let slot = u32::try_from(base_cols.checked_add(extra_cols.len())?).ok()?;
+            let d_id = problem::column::Id::new(slot);
+            extra_cols.push(problem::column::Column::binary().ok()?);
+            let neg_span_i64 = i64::try_from(up_span.checked_neg()?).ok()?;
+            extra_rows.push(submip::SubMipExtraRow {
+                terms: vec![(spec.id, 1_i64), (d_id, neg_span_i64)],
+                range: domain::Range::AtMost(iv),
+            });
+            terms.push((d_id, 1_i64));
+            d_plus = Some(d_id);
+        }
+        if let (Some(dm), Some(dp)) = (d_minus, d_plus) {
+            extra_rows.push(submip::SubMipExtraRow {
+                terms: vec![(dm, 1_i64), (dp, 1_i64)],
+                range: domain::Range::AtMost(1_i64),
+            });
+        }
+        tracked_vars = tracked_vars.saturating_add(1);
+    }
+
+    Some(DistanceTerms {
+        terms,
+        ones,
+        tracked_vars,
+        extra_cols,
+        extra_rows,
+    })
+}
+
+pub(super) fn build_strict_cutoff_rows(
+    km: &model::Model,
+    active_slot: usize,
+    incumbent_obj: &number::Rational,
+) -> Vec<submip::SubMipExtraRow> {
+    let Some(level) = km.levels().get(active_slot) else {
+        return Vec::new();
+    };
+    let terms_slice = km.level_terms(active_slot);
+    if terms_slice.is_empty() {
+        return Vec::new();
+    }
+
+    let shifted_obj = incumbent_obj.clone() - number::Rational::from(level.offset);
+    let Some(obj_f64) = verify::rational_to_f64(&shifted_obj) else {
+        return Vec::new();
+    };
+    if !obj_f64.is_finite() {
+        return Vec::new();
+    }
+
+    let eps = if level.grid.is_some() { 1.0 } else { 1e-4 };
+    let cutoff_i64 = if let Some(int_v) = shifted_obj.as_i128() {
+        let step = 1_i128;
+        let Ok(c) = i64::try_from(int_v.saturating_sub(step)) else {
+            return Vec::new();
+        };
+        c
+    } else {
+        let f = (obj_f64 - eps).floor();
+        if f >= (i64::MAX as f64) || f <= (i64::MIN as f64) {
+            return Vec::new();
+        }
+        verify::round_f64_in_box(
+            domain::Endpoint::Finite(i64::MIN / 4),
+            domain::Endpoint::Finite(i64::MAX / 4),
+            f,
+        )
+    };
+
+    let terms = terms_slice.iter().map(|t| (t.column, t.coeff)).collect();
+
+    vec![submip::SubMipExtraRow {
+        terms,
+        range: domain::Range::AtMost(cutoff_i64),
+    }]
+}

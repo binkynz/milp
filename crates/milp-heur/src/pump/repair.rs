@@ -1,0 +1,346 @@
+//! Exact completion staging and single-coordinate violated-row local repair for the Feasibility Pump.
+
+use std::collections::BTreeSet;
+
+use milp_core::{clock, problem};
+use milp_model::kernel::{model, trail};
+use milp_model::policy;
+
+use crate as heur;
+use crate::{adapter, interval_sweep, row_eval, verify};
+
+pub(super) struct PumpCompletionState {
+    pub(super) tried: BTreeSet<u64>,
+    pub(super) best_near: Option<(usize, Vec<i64>)>,
+}
+
+impl PumpCompletionState {
+    pub(super) fn record_near(&mut self, viol: usize, vals: &[i64]) {
+        if viol > 0 && self.best_near.as_ref().is_none_or(|(bv, _)| viol < *bv) {
+            self.best_near = Some((viol, vals.to_vec()));
+        }
+    }
+}
+
+pub(super) struct PumpVerifyCtx<'a> {
+    pub(super) km: &'a model::Model,
+    pub(super) lp_policy: &'a policy::LpBridgePolicy,
+    pub(super) comp_target: verify::CompletionTarget,
+    pub(super) lp_cost_hint_sub_ticks: Option<u64>,
+    pub(super) cancel: Option<&'a clock::CancelToken>,
+}
+
+pub(super) fn pump_completion_cap_sub(
+    nnz: usize,
+    policy_cap_sub: u64,
+    lp_cost_hint_sub_ticks: Option<u64>,
+) -> u64 {
+    adapter::inline_completion_cap_sub(nnz, nnz, policy_cap_sub, lp_cost_hint_sub_ticks)
+}
+
+pub(super) enum PumpCompletionOutcome {
+    Candidate(heur::PrimalCandidate),
+    PendingSkeletons(Vec<verify::PendingSkeleton>),
+    InfeasibleOrSkipped,
+    NotTried,
+}
+
+pub(super) fn try_complete_pump_point(
+    ctx: &PumpVerifyCtx<'_>,
+    vals: &[i64],
+    state: &mut PumpCompletionState,
+    clock: &mut clock::DetClock,
+) -> Result<PumpCompletionOutcome, heur::HeurError> {
+    if !verify::pure_integer_rows_satisfied(ctx.km, vals, clock) {
+        return Ok(PumpCompletionOutcome::NotTried);
+    }
+    if !verify::has_continuous_columns(ctx.km) || ctx.comp_target.defer_completion {
+        return Ok(
+            match verify::complete_or_defer_i64(
+                ctx.km,
+                vals,
+                ctx.lp_policy,
+                ctx.comp_target,
+                ctx.cancel,
+                clock,
+            )? {
+                verify::RuleOutcome::Candidate(cand) => PumpCompletionOutcome::Candidate(cand),
+                verify::RuleOutcome::PendingSkeletons(list) => {
+                    PumpCompletionOutcome::PendingSkeletons(list)
+                }
+                verify::RuleOutcome::None => PumpCompletionOutcome::InfeasibleOrSkipped,
+            },
+        );
+    }
+
+    let skel_hash = verify::hash_int_columns(ctx.km, vals);
+    clock.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(ctx.km.num_cols().div_ceil(16).max(1)).unwrap_or(1),
+    );
+    if state.tried.contains(&skel_hash) {
+        return Ok(PumpCompletionOutcome::InfeasibleOrSkipped);
+    }
+    if clock.is_frame_expired() {
+        return Ok(PumpCompletionOutcome::NotTried);
+    }
+
+    let skel_sub = pump_completion_cap_sub(
+        ctx.km.total_nnz(),
+        ctx.lp_policy.node_work_cap.sub_ticks(),
+        ctx.lp_cost_hint_sub_ticks,
+    );
+
+    let mut comp_frame = clock.push_frame_sub_ticks(skel_sub);
+    let res = verify::complete_and_verify_target(
+        ctx.km,
+        vals,
+        ctx.lp_policy,
+        verify::CompletionTarget {
+            defer_completion: false,
+            work_cap_override_sub_ticks: Some(skel_sub),
+            ..ctx.comp_target
+        },
+        ctx.cancel,
+        comp_frame.clock_mut(),
+    );
+    let _ = comp_frame.finish();
+
+    match res? {
+        Some(cand) => Ok(PumpCompletionOutcome::Candidate(cand)),
+        None => {
+            state.tried.insert(skel_hash);
+            Ok(PumpCompletionOutcome::InfeasibleOrSkipped)
+        }
+    }
+}
+
+pub(super) fn quick_violated_local_repair(
+    km: &model::Model,
+    boxes: &[trail::ColBox],
+    vals: &mut [i64],
+    inc: &mut row_eval::IncrementalRows,
+    obj_coeffs: &[i64],
+    frame: &mut clock::ClockFrame<'_>,
+) {
+    let mut sideways_used: BTreeSet<usize> = BTreeSet::new();
+    let mut cand_cols: Vec<usize> = Vec::new();
+    let mut step_cands: Vec<i64> = Vec::new();
+
+    while !frame.is_expired() && !inc.is_all_satisfied() {
+        cand_cols.clear();
+        let mut scan_ops = 0_usize;
+        for &r in inc.violated_linear_rows() {
+            if frame.is_expired() {
+                break;
+            }
+            let terms = km.linear_terms(r);
+            scan_ops = scan_ops.saturating_add(terms.len());
+            if scan_ops >= 64 {
+                frame.record(
+                    clock::CounterFamily::Scan,
+                    u64::try_from(scan_ops.div_ceil(16).max(1)).unwrap_or(1),
+                );
+                scan_ops = 0;
+            }
+            for t in terms {
+                cand_cols.push(t.column.slot());
+            }
+        }
+        for &ind_slot in inc.violated_indicator_rows() {
+            if frame.is_expired() {
+                break;
+            }
+            if let Some(ind) = km.indicators().get(ind_slot) {
+                cand_cols.push(ind.literal.slot());
+            }
+            let terms = km.indicator_terms(ind_slot);
+            scan_ops = scan_ops.saturating_add(terms.len().saturating_add(1));
+            if scan_ops >= 64 {
+                frame.record(
+                    clock::CounterFamily::Scan,
+                    u64::try_from(scan_ops.div_ceil(16).max(1)).unwrap_or(1),
+                );
+                scan_ops = 0;
+            }
+            for t in terms {
+                cand_cols.push(t.column.slot());
+            }
+        }
+        for &card_slot in inc.violated_cardinality_rows() {
+            if frame.is_expired() {
+                break;
+            }
+            let ccols = km.cardinality_columns(card_slot);
+            scan_ops = scan_ops.saturating_add(ccols.len());
+            if scan_ops >= 64 {
+                frame.record(
+                    clock::CounterFamily::Scan,
+                    u64::try_from(scan_ops.div_ceil(16).max(1)).unwrap_or(1),
+                );
+                scan_ops = 0;
+            }
+            for c in ccols {
+                cand_cols.push(c.slot());
+            }
+        }
+        if scan_ops > 0 {
+            frame.record(
+                clock::CounterFamily::Scan,
+                u64::try_from(scan_ops.div_ceil(16).max(1)).unwrap_or(1),
+            );
+        }
+        if cand_cols.is_empty() || frame.is_expired() {
+            break;
+        }
+        cand_cols.sort_unstable();
+        cand_cols.dedup();
+
+        let mut best_improving: Option<(i128, i128, usize, i64)> = None;
+        let mut best_sideways: Option<(i128, usize, i64)> = None;
+
+        for &col in &cand_cols {
+            if frame.is_expired() {
+                break;
+            }
+            let Some(spec) = km.columns().get(col) else {
+                continue;
+            };
+            if spec.integrality != problem::column::Integrality::Integer {
+                continue;
+            }
+            let Some(cbox) = boxes.get(col) else {
+                continue;
+            };
+            let (blo, bhi) = verify::box_bounds_i64(cbox);
+            if blo >= bhi {
+                continue;
+            }
+            let cur_v = vals.get(col).copied().unwrap_or(0);
+            frame.record(clock::CounterFamily::Polish, 1);
+
+            step_cands.clear();
+            for raw in [
+                blo,
+                bhi,
+                cur_v.saturating_sub(1),
+                cur_v.saturating_add(1),
+                0,
+            ] {
+                let clamped = verify::clamp_i64_to_box(cbox.lower, cbox.upper, raw);
+                if clamped != cur_v && !step_cands.contains(&clamped) {
+                    step_cands.push(clamped);
+                }
+            }
+            if let Some((ilo, ihi)) =
+                interval_sweep::feasible_linear_interval_for_col(km, col, cur_v, cbox, inc, frame)
+            {
+                let obj_c = obj_coeffs.get(col).copied().unwrap_or(0);
+                let preferred = if obj_c > 0 {
+                    ilo
+                } else if obj_c < 0 {
+                    ihi
+                } else if cur_v < ilo {
+                    ilo
+                } else if cur_v > ihi {
+                    ihi
+                } else {
+                    cur_v
+                };
+                for v in [preferred, ilo, ihi] {
+                    let clamped = verify::clamp_i64_to_box(cbox.lower, cbox.upper, v);
+                    if clamped != cur_v && !step_cands.contains(&clamped) {
+                        step_cands.push(clamped);
+                    }
+                }
+            } else {
+                for entry in km.col_linear_entries(spec.id) {
+                    if frame.is_expired() {
+                        break;
+                    }
+                    frame.record(clock::CounterFamily::Scan, 1);
+                    let Some(act) = inc.linear_activity(entry.row_slot) else {
+                        continue;
+                    };
+                    let a = i128::from(entry.coeff);
+                    if a == 0 {
+                        continue;
+                    }
+                    let (r_lo, r_hi) = inc.linear_range(entry.row_slot);
+                    for rhs in [r_lo, r_hi].into_iter().flatten() {
+                        let slack = rhs - act;
+                        let step_floor = slack.div_euclid(a);
+                        let step_ceil = if slack % a == 0 {
+                            step_floor
+                        } else {
+                            step_floor + if (slack > 0) == (a > 0) { 1 } else { 0 }
+                        };
+                        for delta in [step_floor, step_ceil] {
+                            if let Ok(d_i64) = i64::try_from(delta) {
+                                let clamped = verify::clamp_i64_to_box(
+                                    cbox.lower,
+                                    cbox.upper,
+                                    cur_v.saturating_add(d_i64),
+                                );
+                                if clamped != cur_v && !step_cands.contains(&clamped) {
+                                    step_cands.push(clamped);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let deg_work =
+                u64::try_from(km.col_linear_entries(spec.id).len().div_ceil(4).max(1)).unwrap_or(1);
+            for &cand in &step_cands {
+                if frame.is_expired() {
+                    break;
+                }
+                frame.record(clock::CounterFamily::Polish, deg_work);
+                let dv = inc.delta_weighted_violation(km, col, cur_v, cand, &[]);
+                let do_cost =
+                    row_eval::IncrementalRows::delta_objective(obj_coeffs, col, cur_v, cand);
+                if dv < 0 {
+                    let score = (-dv, -do_cost);
+                    let take = best_improving.is_none_or(|(bv, bo, bc, _)| {
+                        score > (bv, bo) || (score == (bv, bo) && col < bc)
+                    });
+                    if take {
+                        best_improving = Some((score.0, score.1, col, cand));
+                    }
+                } else if dv == 0 && !sideways_used.contains(&col) {
+                    let take = best_sideways
+                        .is_none_or(|(bo, bc, _)| -do_cost > bo || (-do_cost == bo && col < bc));
+                    if take {
+                        best_sideways = Some((-do_cost, col, cand));
+                    }
+                }
+            }
+        }
+
+        if frame.is_expired() {
+            break;
+        }
+
+        let chosen = if let Some((_, _, col, next_v)) = best_improving {
+            Some((col, next_v, false))
+        } else if let Some((_, col, next_v)) = best_sideways {
+            Some((col, next_v, true))
+        } else {
+            None
+        };
+
+        let Some((col, next_v, is_sideways)) = chosen else {
+            break;
+        };
+        if is_sideways {
+            let _ = sideways_used.insert(col);
+        }
+        let cur_v = vals.get(col).copied().unwrap_or(0);
+        if let Some(slot_ref) = vals.get_mut(col) {
+            *slot_ref = next_v;
+        }
+        inc.update_column(km, col, cur_v, next_v, vals, frame);
+    }
+}

@@ -84,7 +84,7 @@ pub(super) fn purge_basic_and_slack_root_cuts_at_exit(
         cut_pool.mark_dormant(rref);
     }
     if compacted {
-        reapply_trail_fixings_to_lp(&env.ctx.problems.problem, root_trail, lp);
+        reapply_trail_fixings_to_lp(&env.ctx.problems.problem, root_trail, lp)?;
         resync_ledger(lp, cut_pool, &mut state.ledger, det_clock);
     }
 

@@ -263,7 +263,7 @@ pub(crate) fn run_root_cut_loop(
                 det_clock,
             )?;
             if compacted {
-                reapply_trail_fixings_to_lp(prob, root_trail, lp);
+                reapply_trail_fixings_to_lp(prob, root_trail, lp)?;
                 state.sync_phase = RootCutSyncPhase::PendingResyncAfterCompaction;
             }
             if deactivated_in_lp > 0 {
@@ -828,7 +828,7 @@ pub(crate) fn run_root_cut_loop(
                                         false,
                                     ) {
                                         Ok(kernel_trail::TightenOutcome::Tightened) => {
-                                            let _ = lp.tighten_column(col, side, val);
+                                            let _ = lp.tighten_column(col, side, val)?;
                                             rc_fixings.push(reduced_costs::GlobalFixing::new(
                                                 col, side, val, cutoff_val,
                                             ));
@@ -1000,7 +1000,7 @@ pub(crate) fn run_root_cut_loop(
                             det_clock,
                         )?;
                         if compacted {
-                            reapply_trail_fixings_to_lp(prob, root_trail, lp);
+                            reapply_trail_fixings_to_lp(prob, root_trail, lp)?;
                             resync_ledger(lp, cut_pool, &mut state.ledger, det_clock);
                         }
                         if deactivated_in_lp > 0 {
