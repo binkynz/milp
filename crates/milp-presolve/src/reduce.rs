@@ -42,11 +42,11 @@ pub fn tighten_coefficients(
 ) -> Result<bool, record::Contradiction> {
     let mut progress = false;
 
-    for r_idx in 0..ws.rows.len() {
+    for r_idx in 0..ws.form.rows.len() {
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             return Ok(progress);
         }
-        let Some(row_snap) = ws.rows.get(r_idx).cloned() else {
+        let Some(row_snap) = ws.form.rows.get(r_idx).cloned() else {
             continue;
         };
         if !row_snap.live
@@ -59,7 +59,8 @@ pub fn tighten_coefficients(
         if matches!((row_snap.lower, row_snap.upper), (Some(_), Some(_))) {
             continue;
         }
-        let Some(mut span) = math::Span::over(&row_snap.terms, &ws.boxes, &ws.opens) else {
+        let Some(mut span) = math::Span::over(&row_snap.terms, &ws.cols.boxes, &ws.cols.opens)
+        else {
             continue;
         };
 
@@ -84,13 +85,13 @@ pub fn tighten_coefficients(
                 };
                 if !math::RowMath::is_unit_span_integer(
                     slot as usize,
-                    &ws.boxes,
-                    &ws.opens,
-                    &ws.kinds,
+                    &ws.cols.boxes,
+                    &ws.cols.opens,
+                    &ws.cols.kinds,
                 ) {
                     continue;
                 }
-                let Some(&bounds) = ws.boxes.get(slot as usize) else {
+                let Some(&bounds) = ws.cols.boxes.get(slot as usize) else {
                     continue;
                 };
                 if let Some(step) =
@@ -101,18 +102,28 @@ pub fn tighten_coefficients(
                     }
                     lo = step.next_lower;
                     hi = step.next_upper;
-                    let open = ws.opens.get(slot as usize).copied().unwrap_or_default();
+                    let open = ws
+                        .cols
+                        .opens
+                        .get(slot as usize)
+                        .copied()
+                        .unwrap_or_default();
                     if !span.adjust_term_coeff(coeff, step.new_coeff, bounds, open)
-                        && let Some(next_span) = math::Span::over(&terms, &ws.boxes, &ws.opens)
+                        && let Some(next_span) =
+                            math::Span::over(&terms, &ws.cols.boxes, &ws.cols.opens)
                     {
                         span = next_span;
                     }
-                    debug_assert_eq!(math::Span::over(&terms, &ws.boxes, &ws.opens), Some(span));
+                    debug_assert_eq!(
+                        math::Span::over(&terms, &ws.cols.boxes, &ws.cols.opens),
+                        Some(span)
+                    );
                     sweep_changed = true;
                     changed = true;
-                    ws.counts.coeffs_tightened = ws.counts.coeffs_tightened.saturating_add(1);
+                    ws.log.counts.coeffs_tightened =
+                        ws.log.counts.coeffs_tightened.saturating_add(1);
                     if let Some(id) = row_snap.orig_id {
-                        ws.records.push(record::Record::CoefficientTightened {
+                        ws.log.records.push(record::Record::CoefficientTightened {
                             row: id,
                             column: problem::column::Id::new(slot),
                             coeff: step.new_coeff,
@@ -127,7 +138,7 @@ pub fn tighten_coefficients(
         }
 
         if changed {
-            if let Some(row_mut) = ws.rows.get_mut(r_idx) {
+            if let Some(row_mut) = ws.form.rows.get_mut(r_idx) {
                 row_mut.terms = terms;
                 row_mut.lower = lo;
                 row_mut.upper = hi;
@@ -158,7 +169,7 @@ pub fn merge_parallel_rows(
 ) -> Result<bool, record::Contradiction> {
     let mut buckets: BTreeMap<RowTermSignature, Vec<ParallelRowEntry>> = BTreeMap::new();
 
-    for (r_idx, row) in ws.rows.iter().enumerate() {
+    for (r_idx, row) in ws.form.rows.iter().enumerate() {
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             break;
         }
@@ -185,7 +196,7 @@ pub fn merge_parallel_rows(
         let keeper_idx = keeper.row_idx;
         let keep_flip = keeper.flip_sign;
         let keep_scale = keeper.scale_abs;
-        let keeper_id = ws.rows.get(keeper_idx).and_then(|r| r.orig_id);
+        let keeper_id = ws.form.rows.get(keeper_idx).and_then(|r| r.orig_id);
 
         for &other in group.iter().skip(1) {
             let other_idx = other.row_idx;
@@ -196,8 +207,8 @@ pub fn merge_parallel_rows(
             }
             // Rewrite `other` sides in keeper's sign/scale coordinates safely using LCM or cross multiplication:
             let (Some(k_row), Some(o_row)) = (
-                ws.rows.get(keeper_idx).cloned(),
-                ws.rows.get(other_idx).cloned(),
+                ws.form.rows.get(keeper_idx).cloned(),
+                ws.form.rows.get(other_idx).cloned(),
             ) else {
                 continue;
             };
@@ -254,7 +265,8 @@ fn resolve_row_ref(
     orig_id: Option<problem::constraint::Id>,
 ) -> Option<record::RowRef> {
     orig_id.map(record::RowRef::Original).or_else(|| {
-        ws.row_to_synthetic
+        ws.form
+            .row_to_synthetic
             .get(&r_idx)
             .copied()
             .map(record::RowRef::Synthetic)
@@ -270,7 +282,7 @@ fn absorb_parallel_row(
 ) -> Result<bool, record::Contradiction> {
     let k_ref = resolve_row_ref(ws, keeper_idx, keeper_id);
     let o_ref = resolve_row_ref(ws, other_idx, other_id);
-    let Some(k_row) = ws.rows.get_mut(keeper_idx) else {
+    let Some(k_row) = ws.form.rows.get_mut(keeper_idx) else {
         return Ok(false);
     };
     let next_lo = match (k_row.lower, o_lo) {
@@ -304,16 +316,18 @@ fn absorb_parallel_row(
     k_row.upper = next_hi;
 
     if ws.retire_row(other_idx) {
-        ws.counts.rows_removed = ws.counts.rows_removed.saturating_add(1);
+        ws.log.counts.rows_removed = ws.log.counts.rows_removed.saturating_add(1);
     }
     if matches!(log, working::RecordLog::Emit) {
         match (k_ref, o_ref) {
             (Some(record::RowRef::Original(into)), Some(record::RowRef::Original(absorbed))) => {
-                ws.records
+                ws.log
+                    .records
                     .push(record::Record::RowMerged { into, absorbed });
             }
             (Some(into), Some(absorbed)) => {
-                ws.records
+                ws.log
+                    .records
                     .push(record::Record::SyntheticRowMerged { into, absorbed });
             }
             _ => {}
@@ -330,8 +344,8 @@ pub(super) fn replay_merge_parallel_rows(
     other_idx: usize,
 ) -> Result<bool, record::Contradiction> {
     let (Some(k_row), Some(o_row)) = (
-        ws.rows.get(keeper_idx).cloned(),
-        ws.rows.get(other_idx).cloned(),
+        ws.form.rows.get(keeper_idx).cloned(),
+        ws.form.rows.get(other_idx).cloned(),
     ) else {
         return Ok(false);
     };
@@ -411,12 +425,12 @@ pub fn merge_parallel_cols(
         return Ok(false);
     }
 
-    let n = ws.boxes.len();
+    let n = ws.cols.boxes.len();
     type ColSignature = (bool, Vec<i128>, Vec<(usize, i64)>);
     let mut sig_groups: BTreeMap<ColSignature, Vec<u32>> = BTreeMap::new();
     let transpose_wu = u64::try_from(
         ws.total_live_nnz()
-            .saturating_add(ws.rows.len())
+            .saturating_add(ws.form.rows.len())
             .div_ceil(8)
             .max(1),
     )
@@ -437,16 +451,18 @@ pub fn merge_parallel_cols(
         let Ok(slot) = u32::try_from(idx) else {
             break;
         };
-        if ws.eliminated.get(idx).copied().unwrap_or(true)
-            || ws.col_guards.get(idx).copied() == Some(working::Guard::Protected)
-            || ws.level_cols.get(idx).copied().unwrap_or(false)
+        if ws.cols.eliminated.get(idx).copied().unwrap_or(true)
+            || ws.cols.col_guards.get(idx).copied() == Some(working::Guard::Protected)
+            || ws.cols.level_cols.get(idx).copied().unwrap_or(false)
             || has_live_indicator_or_card(ws, idx)
         {
             continue;
         }
-        let (Some(&b), Some(&o), Some(&kind)) =
-            (ws.boxes.get(idx), ws.opens.get(idx), ws.kinds.get(idx))
-        else {
+        let (Some(&b), Some(&o), Some(&kind)) = (
+            ws.cols.boxes.get(idx),
+            ws.cols.opens.get(idx),
+            ws.cols.kinds.get(idx),
+        ) else {
             continue;
         };
         if !o.both_bounded() || b.lower() >= b.upper() {
@@ -455,10 +471,10 @@ pub fn merge_parallel_cols(
         let is_int = matches!(kind, problem::column::Integrality::Integer);
 
         let mut row_profile = Vec::new();
-        if let Some(inc) = ws.row_inc.get(idx) {
+        if let Some(inc) = ws.inc.row_inc.get(idx) {
             let col_entries = live_by_col.get(idx).map_or(&[][..], Vec::as_slice);
             for &r_idx in inc {
-                if let Some(row) = ws.rows.get(r_idx)
+                if let Some(row) = ws.form.rows.get(r_idx)
                     && let Ok(pos) = col_entries.binary_search_by_key(&r_idx, |&(r, _)| r)
                     && let Some(&(_, coeff)) = col_entries.get(pos)
                 {
@@ -479,6 +495,7 @@ pub fn merge_parallel_cols(
             u64::try_from(row_profile.len()).unwrap_or(u64::MAX),
         );
         let obj_profile: Vec<i128> = ws
+            .form
             .objectives
             .iter()
             .map(|o| o.terms.get(&slot).copied().unwrap_or(0))
@@ -497,14 +514,14 @@ pub fn merge_parallel_cols(
         let Some(&rep) = cols.first() else {
             continue;
         };
-        let Some(&rep_box) = ws.boxes.get(rep as usize) else {
+        let Some(&rep_box) = ws.cols.boxes.get(rep as usize) else {
             continue;
         };
         let mut combined_lo = i128::from(rep_box.lower());
         let mut combined_hi = i128::from(rep_box.upper());
         let mut absorbed_list = Vec::new();
         for &other in cols.iter().skip(1) {
-            let Some(&other_box) = ws.boxes.get(other as usize) else {
+            let Some(&other_box) = ws.cols.boxes.get(other as usize) else {
                 continue;
             };
             let other_lo = other_box.lower();
@@ -535,20 +552,20 @@ pub fn merge_parallel_cols(
         let Ok(new_rep_box) = domain::Bounds::new(rep_lo64, rep_hi64) else {
             continue;
         };
-        if let Some(b) = ws.boxes.get_mut(rep as usize) {
+        if let Some(b) = ws.cols.boxes.get_mut(rep as usize) {
             *b = new_rep_box;
         }
-        ws.binary_dirty = true;
+        ws.dirty.binary_dirty = true;
 
         for (absorbed, absorbed_lower, absorbed_upper, rep_lower) in absorbed_list {
             // Remove absorbed column from all live linear rows & objectives cleanly (`rep` represents sum!).
             ws.remove_column_from_rows(absorbed);
-            for obj in &mut ws.objectives {
+            for obj in &mut ws.form.objectives {
                 obj.terms.remove(&absorbed);
             }
-            if let Some(elim) = ws.eliminated.get_mut(absorbed as usize) {
+            if let Some(elim) = ws.cols.eliminated.get_mut(absorbed as usize) {
                 *elim = true;
-                ws.counts.cols_removed = ws.counts.cols_removed.saturating_add(1);
+                ws.log.counts.cols_removed = ws.log.counts.cols_removed.saturating_add(1);
             }
             let merge = working::ParallelMerge {
                 absorbed,
@@ -557,9 +574,8 @@ pub fn merge_parallel_cols(
                 absorbed_upper,
                 rep_lower,
             };
-            ws.merges.push(merge);
-            ws.transforms.push(working::Transform::Merge(merge));
-            ws.records.push(record::Record::ColumnsMerged {
+            ws.xform.push_merge(merge);
+            ws.log.records.push(record::Record::ColumnsMerged {
                 into: problem::column::Id::new(rep),
                 absorbed: problem::column::Id::new(absorbed),
             });
@@ -578,7 +594,7 @@ fn live_row_coefficients_by_column(
     num_cols: usize,
 ) -> Vec<Vec<(usize, i64)>> {
     let mut by_col: Vec<Vec<(usize, i64)>> = vec![Vec::new(); num_cols];
-    for (r_idx, row) in ws.rows.iter().enumerate() {
+    for (r_idx, row) in ws.form.rows.iter().enumerate() {
         if !row.live {
             continue;
         }
@@ -654,17 +670,17 @@ fn normalized_row_signature(
 }
 
 pub(super) fn has_live_indicator_or_card(ws: &working::Working, idx: usize) -> bool {
-    let in_lit = ws.ind_lit_inc.get(idx).is_some_and(|v| {
+    let in_lit = ws.inc.ind_lit_inc.get(idx).is_some_and(|v| {
         v.iter()
-            .any(|&i| ws.indicators.get(i).is_some_and(|ind| ind.live))
+            .any(|&i| ws.form.indicators.get(i).is_some_and(|ind| ind.live))
     });
-    let in_pay = ws.ind_pay_inc.get(idx).is_some_and(|v| {
+    let in_pay = ws.inc.ind_pay_inc.get(idx).is_some_and(|v| {
         v.iter()
-            .any(|&i| ws.indicators.get(i).is_some_and(|ind| ind.live))
+            .any(|&i| ws.form.indicators.get(i).is_some_and(|ind| ind.live))
     });
-    let in_card = ws.card_inc.get(idx).is_some_and(|v| {
+    let in_card = ws.inc.card_inc.get(idx).is_some_and(|v| {
         v.iter()
-            .any(|&k| ws.cardinalities.get(k).is_some_and(|c| c.live))
+            .any(|&k| ws.form.cardinalities.get(k).is_some_and(|c| c.live))
     });
 
     in_lit || in_pay || in_card
@@ -745,10 +761,10 @@ mod tests {
         );
         assert_eq!(ws.fixed_value(0), Some(0));
         assert_eq!(ws.fixed_value(2), Some(5));
-        assert!(ws.records.iter().any(
+        assert!(ws.log.records.iter().any(
             |r| matches!(r, record::Record::ColumnDominated { column, value: 0 } if *column == x0)
         ));
-        assert!(ws.records.iter().any(
+        assert!(ws.log.records.iter().any(
             |r| matches!(r, record::Record::ColumnDominated { column, value: 5 } if *column == x2)
         ));
 
@@ -862,19 +878,20 @@ mod tests {
             reduce::substitute_equalities(&mut ws, space::Acceptance::Every, None, &mut clk)
                 .unwrap()
         );
-        assert!(ws.eliminated.get(s0.slot()).copied().unwrap_or(false));
-        assert!(ws.eliminated.get(c.slot()).copied().unwrap_or(false));
+        assert!(ws.cols.eliminated.get(s0.slot()).copied().unwrap_or(false));
+        assert!(ws.cols.eliminated.get(c.slot()).copied().unwrap_or(false));
         assert!(
-            ws.rows
+            ws.form
+                .rows
                 .get(r_eq.slot())
                 .is_some_and(|r| r.live && r.terms.len() == 2)
         );
-        assert!(ws.rows.get(r_def.slot()).is_some_and(|r| !r.live));
-        assert!(ws.records.iter().any(|r| matches!(
+        assert!(ws.form.rows.get(r_def.slot()).is_some_and(|r| !r.live));
+        assert!(ws.log.records.iter().any(|r| matches!(
             r,
             record::Record::BoundSubstituted { column, row } if *column == s0 && *row == r_eq
         )));
-        assert!(ws.records.iter().any(|r| matches!(
+        assert!(ws.log.records.iter().any(|r| matches!(
             r,
             record::Record::SlackFolded { column, row } if *column == c && *row == r_def
         )));
@@ -1112,7 +1129,7 @@ mod tests {
         );
         assert_eq!(ws.fixed_value(u32::try_from(c1.slot()).unwrap()), Some(2));
         assert_eq!(
-            ws.boxes.get(c2.slot()),
+            ws.cols.boxes.get(c2.slot()),
             Some(&domain::Bounds::new(0, 2).unwrap())
         );
 
@@ -1153,11 +1170,11 @@ mod tests {
             .unwrap()
         );
         assert_eq!(
-            ws_cnt.boxes.get(x1.slot()),
+            ws_cnt.cols.boxes.get(x1.slot()),
             Some(&domain::Bounds::new(0, 1).unwrap())
         );
         assert_eq!(
-            ws_cnt.boxes.get(x2.slot()),
+            ws_cnt.cols.boxes.get(x2.slot()),
             Some(&domain::Bounds::new(0, 1).unwrap())
         );
 
@@ -1195,7 +1212,7 @@ mod tests {
         );
         assert_eq!(ws_lo.fixed_value(0), Some(0));
         assert_eq!(
-            ws_lo.boxes.get(xb.slot()),
+            ws_lo.cols.boxes.get(xb.slot()),
             Some(&domain::Bounds::new(0, 1).unwrap())
         );
 
@@ -1325,7 +1342,7 @@ mod tests {
         );
         assert_eq!(ws_ex.fixed_value(0), Some(1));
         assert_eq!(
-            ws_ex.boxes.get(x2.slot()),
+            ws_ex.cols.boxes.get(x2.slot()),
             Some(&domain::Bounds::new(0, 1).unwrap())
         );
 
@@ -1730,7 +1747,11 @@ mod tests {
                 "doubleton equality substitution must succeed at deg={deg}"
             );
             assert!(
-                ws.eliminated.get(free_var.slot()).copied().unwrap_or(false),
+                ws.cols
+                    .eliminated
+                    .get(free_var.slot())
+                    .copied()
+                    .unwrap_or(false),
                 "free_var must be eliminated at deg={deg}"
             );
         }
@@ -1768,7 +1789,11 @@ mod tests {
                 "slack folding must succeed at def_len={def_len}"
             );
             assert!(
-                ws.eliminated.get(slack.slot()).copied().unwrap_or(false),
+                ws.cols
+                    .eliminated
+                    .get(slack.slot())
+                    .copied()
+                    .unwrap_or(false),
                 "slack must be folded at def_len={def_len}"
             );
         }
@@ -1827,19 +1852,19 @@ mod tests {
     fn transposed_live_coefficients_match_per_row_scan_across_ladder() {
         for k in 1..=3_usize {
             let mut ws = ladder_workspace(k, 0x5eed_u64.wrapping_add(u64::try_from(k).unwrap()));
-            if let Some(row) = ws.rows.get_mut(1) {
+            if let Some(row) = ws.form.rows.get_mut(1) {
                 row.live = false;
             }
-            let n = ws.boxes.len();
+            let n = ws.cols.boxes.len();
             let by_col = reduce::live_row_coefficients_by_column(&ws, n);
             assert_eq!(by_col.len(), n);
             for idx in 0..n {
                 let slot = u32::try_from(idx).unwrap();
-                let inc = ws.row_inc.get(idx).cloned().unwrap_or_default();
+                let inc = ws.inc.row_inc.get(idx).cloned().unwrap_or_default();
                 let scanned: Vec<(usize, i64)> = inc
                     .iter()
                     .filter_map(|&r| {
-                        let row = ws.rows.get(r)?;
+                        let row = ws.form.rows.get(r)?;
                         if !row.live {
                             return None;
                         }
@@ -1871,7 +1896,7 @@ mod tests {
     fn live_degree_memo_matches_direct_count_and_invalidates_on_rewrite() {
         for k in 1..=3_usize {
             let mut ws = ladder_workspace(k, 0xdec0_u64.wrapping_add(u64::try_from(k).unwrap()));
-            let n = ws.boxes.len();
+            let n = ws.cols.boxes.len();
             let mut memo = reduce::LiveDegreeMemo::new();
             for _ in 0..2 {
                 for idx in 0..n {
@@ -1882,7 +1907,7 @@ mod tests {
                     );
                 }
             }
-            for row in ws.rows.iter_mut().step_by(2) {
+            for row in ws.form.rows.iter_mut().step_by(2) {
                 row.live = false;
             }
             memo.invalidate();
@@ -1964,20 +1989,20 @@ mod tests {
                 let s = ws.push_linear_row(shadow_row);
                 (s, p)
             };
-            if let Some(ind_mut) = ws.indicators.get_mut(0) {
+            if let Some(ind_mut) = ws.form.indicators.get_mut(0) {
                 ind_mut.shadow_row = Some(shadow_idx);
             }
 
             let mut mclk = test_clock();
             assert!(!reduce::merge_parallel_rows(&mut ws, None, &mut mclk).unwrap());
-            assert!(ws.rows.get(shadow_idx).is_some_and(|r| r.live));
-            assert!(ws.rows.get(promoted_idx).is_some_and(|r| r.live));
+            assert!(ws.form.rows.get(shadow_idx).is_some_and(|r| r.live));
+            assert!(ws.form.rows.get(promoted_idx).is_some_and(|r| r.live));
             assert_eq!(
-                ws.rows.get(promoted_idx).and_then(|r| r.upper),
+                ws.form.rows.get(promoted_idx).and_then(|r| r.upper),
                 Some(18),
                 "promoted row must retain its tighter bound"
             );
-            assert!(ws.records.is_empty());
+            assert!(ws.log.records.is_empty());
 
             assert!(
                 !reduce::replay_merge_parallel_rows(&mut ws, shadow_idx, promoted_idx).unwrap()
@@ -1985,8 +2010,8 @@ mod tests {
             assert!(
                 !reduce::replay_merge_parallel_rows(&mut ws, promoted_idx, shadow_idx).unwrap()
             );
-            assert!(ws.rows.get(shadow_idx).is_some_and(|r| r.live));
-            assert!(ws.rows.get(promoted_idx).is_some_and(|r| r.live));
+            assert!(ws.form.rows.get(shadow_idx).is_some_and(|r| r.live));
+            assert!(ws.form.rows.get(promoted_idx).is_some_and(|r| r.live));
         }
     }
 
@@ -2015,10 +2040,10 @@ mod tests {
         // Rewrite row 0 to `x0 + x1 <= 2`, which proves headroom for x0 over x1 (`x0 + x1 <= 2 < 0 + 4`).
         // Also reverse x1's row_inc manually to confirm dominator_headroom_ok does not assume sorted row_inc.
         ws.replace_row_terms(0, vec![(0, 1), (1, 1)]);
-        if let Some(row0) = ws.rows.get_mut(0) {
+        if let Some(row0) = ws.form.rows.get_mut(0) {
             row0.upper = Some(2);
         }
-        if let Some(inc) = ws.row_inc.get_mut(x1.slot()) {
+        if let Some(inc) = ws.inc.row_inc.get_mut(x1.slot()) {
             inc.reverse();
         }
 

@@ -37,8 +37,8 @@ impl<'a> BranchBoxes<'a> {
                 *self.hi_open_override.get(idx)?,
             ))
         } else {
-            let b = self.ws.boxes.get(idx)?;
-            let o = self.ws.opens.get(idx)?;
+            let b = self.ws.cols.boxes.get(idx)?;
+            let o = self.ws.cols.opens.get(idx)?;
             Some((b.lower(), b.upper(), o.lower_open, o.upper_open))
         }
     }
@@ -114,7 +114,7 @@ pub(super) fn collect_row_implied(
         if a == 0 {
             continue;
         }
-        let Some(&kind) = boxes.ws.kinds.get(slot as usize) else {
+        let Some(&kind) = boxes.ws.cols.kinds.get(slot as usize) else {
             continue;
         };
         let is_int = matches!(kind, problem::column::Integrality::Integer);
@@ -252,7 +252,7 @@ pub(super) fn check_activated_indicator_against_rows(
         if first_a == 0 {
             return true;
         }
-        let Some(list) = boxes.ws.row_inc.get(first_col as usize) else {
+        let Some(list) = boxes.ws.inc.row_inc.get(first_col as usize) else {
             return true;
         };
         single_slice = list.as_slice();
@@ -263,7 +263,7 @@ pub(super) fn check_activated_indicator_against_rows(
             if coeff == 0 {
                 continue;
             }
-            if let Some(list) = boxes.ws.row_inc.get(slot as usize) {
+            if let Some(list) = boxes.ws.inc.row_inc.get(slot as usize) {
                 merged_rows.extend_from_slice(list);
                 scan_ops = scan_ops.saturating_add(list.len().max(1));
                 if scan_ops >= 32 {
@@ -300,7 +300,7 @@ pub(super) fn check_activated_indicator_against_rows(
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             return true;
         }
-        let Some(row) = boxes.ws.rows.get(r_idx) else {
+        let Some(row) = boxes.ws.form.rows.get(r_idx) else {
             continue;
         };
         if !row.live || row.terms.is_empty() {

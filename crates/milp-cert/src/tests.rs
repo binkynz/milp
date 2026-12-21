@@ -318,10 +318,76 @@ fn leaf_helpers_cache_basis_reuse_model_and_tag_scope_accurately() {
     d.assume_gridded_cutoff(&core_rat(2, 1))
         .expect("cutoff")
         .expect("gridded");
-    let claim_cut =
-        leaf::derive_exact_root_claim_into_dag(&mut d, &prob, lvl, &pol.lp_bridge, None, &mut clk)
-            .expect("root with cutoff");
+    let claim_cut = leaf::derive_exact_root_claim_cached_into_dag(
+        &mut d,
+        &prob,
+        lvl,
+        &pol.lp_bridge,
+        None,
+        Some(&cached_model),
+        &mut clk,
+    )
+    .expect("root with cutoff");
     assert_eq!(d.step_scope(claim_cut.step()), Some(dag::StepScope::Cutoff));
+
+    // Fresh DAG root claim using CachedLeafModel directly avoids rebuilding the model.
+    assert_eq!(
+        cached_model.kernel_model().columns().len(),
+        prob.columns().len()
+    );
+    assert_eq!(
+        cached_model.lowered_model().col_map.len(),
+        prob.columns().len()
+    );
+    let mut fresh_dag = dag::ProofDag::from_problem(&prob, lvl).expect("fresh dag");
+    let root_claim = leaf::derive_exact_root_claim_cached_into_dag(
+        &mut fresh_dag,
+        &prob,
+        lvl,
+        &pol.lp_bridge,
+        None,
+        Some(&cached_model),
+        &mut clk,
+    )
+    .expect("cached root claim");
+    assert_eq!(
+        fresh_dag.step_scope(root_claim.step()),
+        Some(dag::StepScope::Global)
+    );
+    assert!(fresh_dag.cached_basis().is_some());
+    let bytes = emit::emit_vipr_bytes(&fresh_dag, Some(&root_claim), None, 1 << 20).expect("emit");
+    assert_vipr_accepted(&bytes);
+}
+
+#[test]
+fn proof_dag_record_cut_commits_scoped_step() {
+    let (prob, x0, x1, c0, lvl) = binary_cover_problem();
+    let mut d = dag::ProofDag::from_problem(&prob, lvl).expect("dag");
+    let active = basis::NodeActiveBounds::from_dag(&d);
+
+    let rp = cut_proof::RowPremise::problem(c0, domain::Side::Lower, 1, 1);
+    let proof = global_combined_cut_proof(cut_proof::CombinedProof::new(
+        vec![(rp, 1)],
+        Vec::new(),
+        1,
+        cut_proof::RoundMode::Exact,
+    ));
+    let cut_obj = cut::Cut::new(
+        cut::SeparatorSlot::Gomory,
+        vec![(x0, -1), (x1, -1)],
+        -1,
+        proof,
+    )
+    .expect("cut");
+
+    let step = d
+        .record_cut(&cut_obj, &active, dag::StepScope::Global)
+        .expect("record cut");
+    assert_eq!(d.step_scope(step), Some(dag::StepScope::Global));
+    assert!(matches!(
+        d.get(step).map(|n| &n.kind),
+        Some(basis::ProofNodeKind::Linear { .. })
+    ));
 }
 
 #[test]

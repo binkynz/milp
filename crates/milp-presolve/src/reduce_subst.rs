@@ -6,10 +6,13 @@
 //!   Weninger (2020). Presolve reductions in mixed integer programming. INFORMS
 //!   Journal on Computing 32(2):473-506.
 
+mod fold;
+
 use std::collections::BTreeMap;
 
 use milp_core::{clock, domain, problem, space};
 
+pub(super) use self::fold::{fold_direction, row_blocks_fold};
 use super::{math, record, reduce, reduce_witness, working};
 
 pub(super) const MAX_SUBSTITUTE_FILL: i128 = 12;
@@ -88,10 +91,11 @@ impl LiveDegreeMemo {
 }
 
 pub(super) fn live_degree(ws: &working::Working, idx: usize, slot: u32) -> usize {
-    ws.row_inc.get(idx).map_or(0, |v| {
+    ws.inc.row_inc.get(idx).map_or(0, |v| {
         v.iter()
             .filter(|&&r| {
-                ws.rows
+                ws.form
+                    .rows
                     .get(r)
                     .is_some_and(|rw| rw.live && reduce::row_coeff(&rw.terms, slot) != 0)
             })
@@ -100,7 +104,8 @@ pub(super) fn live_degree(ws: &working::Working, idx: usize, slot: u32) -> usize
 }
 
 pub(super) fn is_zero_cost(ws: &working::Working, slot: u32) -> bool {
-    ws.objectives
+    ws.form
+        .objectives
         .iter()
         .all(|obj| obj.terms.get(&slot).copied().unwrap_or(0) == 0)
 }
@@ -119,6 +124,7 @@ pub(super) fn build_formula(
             s != pivot
                 && c != 0
                 && ws
+                    .cols
                     .kinds
                     .get(s as usize)
                     .copied()
@@ -194,7 +200,7 @@ pub(super) fn apply_singleton_bound_substitution(
     let Ok(idx) = usize::try_from(slot) else {
         return Ok(false);
     };
-    let (Some(&bounds), Some(&open)) = (ws.boxes.get(idx), ws.opens.get(idx)) else {
+    let (Some(&bounds), Some(&open)) = (ws.cols.boxes.get(idx), ws.cols.opens.get(idx)) else {
         return Ok(false);
     };
     let Some(a_k) = terms
@@ -256,31 +262,29 @@ pub(super) fn apply_singleton_bound_substitution(
     if remaining.is_empty() {
         return Ok(false);
     }
-    if let Some(row_mut) = ws.rows.get_mut(pivot_row_idx) {
+    if let Some(row_mut) = ws.form.rows.get_mut(pivot_row_idx) {
         row_mut.lower = new_lo;
         row_mut.upper = new_hi;
     }
     ws.replace_row_terms(pivot_row_idx, remaining);
 
-    if let Some(elim) = ws.eliminated.get_mut(idx) {
+    if let Some(elim) = ws.cols.eliminated.get_mut(idx) {
         *elim = true;
-        ws.counts.cols_removed = ws.counts.cols_removed.saturating_add(1);
+        ws.log.counts.cols_removed = ws.log.counts.cols_removed.saturating_add(1);
     }
     if let Some(id) = pivot_row_id {
-        ws.records.push(record::Record::BoundSubstituted {
+        ws.log.records.push(record::Record::BoundSubstituted {
             column: problem::column::Id::new(slot),
             row: id,
         });
-    } else if let Some(&synthetic_row) = ws.row_to_synthetic.get(&pivot_row_idx) {
-        ws.records.push(record::Record::SyntheticSubstituted {
+    } else if let Some(&synthetic_row) = ws.form.row_to_synthetic.get(&pivot_row_idx) {
+        ws.log.records.push(record::Record::SyntheticSubstituted {
             column: problem::column::Id::new(slot),
             synthetic_row,
             kind: record::SyntheticSubstitutionKind::BoundSingleton,
         });
     }
-    ws.transforms
-        .push(working::Transform::Substitute(formula.clone()));
-    ws.substitutions.push(formula);
+    ws.xform.push_substitute(formula);
 
     Ok(true)
 }
@@ -317,13 +321,18 @@ pub(super) fn apply_formula_substitution_tracking(
     let pivot = formula.column;
     let denom_i = i128::from(formula.denom);
 
-    let inc_rows = ws.row_inc.get(pivot as usize).cloned().unwrap_or_default();
+    let inc_rows = ws
+        .inc
+        .row_inc
+        .get(pivot as usize)
+        .cloned()
+        .unwrap_or_default();
     let mut pending_rewrites = Vec::new();
     for &r_idx in &inc_rows {
         if r_idx == pivot_row_idx {
             continue;
         }
-        let Some(row) = ws.rows.get(r_idx) else {
+        let Some(row) = ws.form.rows.get(r_idx) else {
             continue;
         };
         if !row.live {
@@ -430,7 +439,7 @@ pub(super) fn apply_formula_substitution_tracking(
     }
 
     let mut pending_obj_updates: Vec<(usize, i128, i128)> = Vec::new();
-    for (o_idx, obj) in ws.objectives.iter().enumerate() {
+    for (o_idx, obj) in ws.form.objectives.iter().enumerate() {
         if let Some(&c_piv) = obj.terms.get(&pivot)
             && c_piv != 0
         {
@@ -462,14 +471,14 @@ pub(super) fn apply_formula_substitution_tracking(
 
     for (r_idx, new_terms, new_lo, new_hi) in pending_rewrites {
         rewritten_rows.push(r_idx);
-        if let Some(row_mut) = ws.rows.get_mut(r_idx) {
+        if let Some(row_mut) = ws.form.rows.get_mut(r_idx) {
             row_mut.lower = new_lo;
             row_mut.upper = new_hi;
         }
         ws.replace_row_terms(r_idx, new_terms);
     }
     for (o_idx, factor, const_delta) in pending_obj_updates {
-        if let Some(obj) = ws.objectives.get_mut(o_idx) {
+        if let Some(obj) = ws.form.objectives.get_mut(o_idx) {
             let _ = obj.terms.remove(&pivot);
             if let Some(next_const) = obj.constant.checked_add(const_delta) {
                 obj.constant = next_const;
@@ -490,37 +499,40 @@ pub(super) fn apply_formula_substitution_tracking(
 
     rewritten_rows.push(pivot_row_idx);
     if ws.retire_row(pivot_row_idx) {
-        ws.counts.rows_removed = ws.counts.rows_removed.saturating_add(1);
+        ws.log.counts.rows_removed = ws.log.counts.rows_removed.saturating_add(1);
     }
-    if let Some(elim) = ws.eliminated.get_mut(pivot as usize) {
+    if let Some(elim) = ws.cols.eliminated.get_mut(pivot as usize) {
         *elim = true;
-        ws.counts.cols_removed = ws.counts.cols_removed.saturating_add(1);
+        ws.log.counts.cols_removed = ws.log.counts.cols_removed.saturating_add(1);
     }
     if let Some(id) = pivot_row_id {
         let column = problem::column::Id::new(pivot);
         match record_kind {
             SubstitutionRecordKind::Equality => {
                 if formula.denom > 1 {
-                    ws.records.push(record::Record::ScaledSubstituted {
+                    ws.log.records.push(record::Record::ScaledSubstituted {
                         column,
                         row: id,
                         denom: formula.denom,
                     });
                 } else {
-                    ws.records
+                    ws.log
+                        .records
                         .push(record::Record::Substituted { column, row: id });
                 }
             }
             SubstitutionRecordKind::SlackFold => {
-                ws.records
+                ws.log
+                    .records
                     .push(record::Record::SlackFolded { column, row: id });
             }
             SubstitutionRecordKind::BoundSingleton => {
-                ws.records
+                ws.log
+                    .records
                     .push(record::Record::BoundSubstituted { column, row: id });
             }
         }
-    } else if let Some(&synthetic_row) = ws.row_to_synthetic.get(&pivot_row_idx) {
+    } else if let Some(&synthetic_row) = ws.form.row_to_synthetic.get(&pivot_row_idx) {
         let column = problem::column::Id::new(pivot);
         let kind = match record_kind {
             SubstitutionRecordKind::Equality => {
@@ -537,15 +549,13 @@ pub(super) fn apply_formula_substitution_tracking(
                 record::SyntheticSubstitutionKind::BoundSingleton
             }
         };
-        ws.records.push(record::Record::SyntheticSubstituted {
+        ws.log.records.push(record::Record::SyntheticSubstituted {
             column,
             synthetic_row,
             kind,
         });
     }
-    ws.transforms
-        .push(working::Transform::Substitute(formula.clone()));
-    ws.substitutions.push(formula);
+    ws.xform.push_substitute(formula);
 
     Ok(true)
 }
@@ -561,23 +571,25 @@ pub(super) fn fold_continuous_inequalities(
     }
 
     let mut progress = false;
-    for idx in 0..ws.boxes.len() {
+    for idx in 0..ws.cols.boxes.len() {
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             return Ok(progress);
         }
         let Ok(slot) = u32::try_from(idx) else {
             break;
         };
-        if ws.eliminated.get(idx).copied().unwrap_or(true)
-            || ws.col_guards.get(idx).copied() == Some(working::Guard::Protected)
-            || ws.level_cols.get(idx).copied().unwrap_or(false)
+        if ws.cols.eliminated.get(idx).copied().unwrap_or(true)
+            || ws.cols.col_guards.get(idx).copied() == Some(working::Guard::Protected)
+            || ws.cols.level_cols.get(idx).copied().unwrap_or(false)
             || reduce::has_live_indicator_or_card(ws, idx)
         {
             continue;
         }
-        let (Some(&bounds), Some(&open), Some(&kind)) =
-            (ws.boxes.get(idx), ws.opens.get(idx), ws.kinds.get(idx))
-        else {
+        let (Some(&bounds), Some(&open), Some(&kind)) = (
+            ws.cols.boxes.get(idx),
+            ws.cols.opens.get(idx),
+            ws.cols.kinds.get(idx),
+        ) else {
             continue;
         };
         if !matches!(kind, problem::column::Integrality::Continuous)
@@ -620,14 +632,14 @@ fn collect_open_fold_incidents(
     col_slot: u32,
     clock: &mut clock::DetClock,
 ) -> Option<Vec<RowIncident>> {
-    let inc = ws.row_inc.get(col_idx)?;
+    let inc = ws.inc.row_inc.get(col_idx)?;
     clock.record(
         clock::CounterFamily::Scan,
         u64::try_from(inc.len().max(1)).unwrap_or(u64::MAX),
     );
     let mut live = Vec::with_capacity(MAX_FOLD_DEGREE);
     for &r_idx in inc {
-        let row = ws.rows.get(r_idx)?;
+        let row = ws.form.rows.get(r_idx)?;
         if !row.live {
             continue;
         }
@@ -657,7 +669,7 @@ fn try_fold_continuous_slack(
     other_inc: Option<RowIncident>,
     clock: &mut clock::DetClock,
 ) -> Result<bool, record::Contradiction> {
-    let Some(def_row) = ws.rows.get(def_inc.row_idx).cloned() else {
+    let Some(def_row) = ws.form.rows.get(def_inc.row_idx).cloned() else {
         return Ok(false);
     };
     if def_row.terms.len() < 2 {
@@ -676,7 +688,7 @@ fn try_fold_continuous_slack(
 
     let other_row = match other_inc {
         Some(other) => {
-            let Some(row) = ws.rows.get(other.row_idx) else {
+            let Some(row) = ws.form.rows.get(other.row_idx) else {
                 return Ok(false);
             };
             if row_blocks_fold(row, other.coeff, dir) {
@@ -725,50 +737,6 @@ fn try_fold_continuous_slack(
         SubstitutionRecordKind::SlackFold,
         clock,
     )
-}
-
-pub(super) fn fold_direction(
-    coeff: i64,
-    lower: Option<i128>,
-    upper: Option<i128>,
-) -> Option<(i128, FoldDirection)> {
-    match (lower, upper) {
-        (None, Some(hi)) => Some((
-            hi,
-            if coeff > 0 {
-                FoldDirection::Increase
-            } else {
-                FoldDirection::Decrease
-            },
-        )),
-        (Some(lo), None) => Some((
-            lo,
-            if coeff > 0 {
-                FoldDirection::Decrease
-            } else {
-                FoldDirection::Increase
-            },
-        )),
-        _ => None,
-    }
-}
-
-pub(super) fn row_blocks_fold(
-    other: &working::WorkingRow,
-    other_coeff: i64,
-    dir: FoldDirection,
-) -> bool {
-    if other.guard == working::Guard::Protected || other.shadow_of_indicator.is_some() {
-        return true;
-    }
-    match dir {
-        FoldDirection::Increase => {
-            (other_coeff > 0 && other.upper.is_some()) || (other_coeff < 0 && other.lower.is_some())
-        }
-        FoldDirection::Decrease => {
-            (other_coeff > 0 && other.lower.is_some()) || (other_coeff < 0 && other.upper.is_some())
-        }
-    }
 }
 
 #[cfg(test)]
@@ -826,7 +794,8 @@ mod tests {
         .expect("aggregate 1");
         assert!(!prog1);
         assert!(
-            !ws1.records
+            !ws1.log
+                .records
                 .iter()
                 .any(|r| matches!(r, record::Record::Substituted { .. })),
             "equality substitution must decline when objective coeff exceeds 2^46"
@@ -867,7 +836,8 @@ mod tests {
         .expect("aggregate 2");
         assert!(!prog2);
         assert!(
-            !ws2.records
+            !ws2.log
+                .records
                 .iter()
                 .any(|r| matches!(r, record::Record::Substituted { .. })),
             "equality substitution must decline when objective coeff exceeds i64::MAX"

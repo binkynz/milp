@@ -70,8 +70,8 @@ struct WorkingSnapshot {
 impl WorkingSnapshot {
     fn capture(ws: &working::Working) -> Self {
         Self {
-            counts: ws.counts,
-            records_len: ws.records.len(),
+            counts: ws.log.counts,
+            records_len: ws.log.records.len(),
         }
     }
 }
@@ -84,42 +84,51 @@ fn finish_yield(
     Ok(ReductionYield {
         status,
         cols_removed: ws
+            .log
             .counts
             .cols_removed
             .saturating_sub(before.counts.cols_removed),
         rows_removed: ws
+            .log
             .counts
             .rows_removed
             .saturating_sub(before.counts.rows_removed),
         bounds_tightened: ws
+            .log
             .counts
             .bounds_tightened
             .saturating_sub(before.counts.bounds_tightened),
         coeffs_tightened: ws
+            .log
             .counts
             .coeffs_tightened
             .saturating_sub(before.counts.coeffs_tightened),
         indicators_reduced: ws
+            .log
             .counts
             .indicators_reduced
             .saturating_sub(before.counts.indicators_reduced),
         cardinalities_reduced: ws
+            .log
             .counts
             .cardinalities_reduced
             .saturating_sub(before.counts.cardinalities_reduced),
         probing_fixings: ws
+            .log
             .counts
             .probing_fixings
             .saturating_sub(before.counts.probing_fixings),
         cliques_extracted: ws
+            .log
             .counts
             .cliques_extracted
             .saturating_sub(before.counts.cliques_extracted),
         trivial_blocks_solved: ws
+            .log
             .counts
             .trivial_blocks_solved
             .saturating_sub(before.counts.trivial_blocks_solved),
-        records_added: ws.records.len().saturating_sub(before.records_len),
+        records_added: ws.log.records.len().saturating_sub(before.records_len),
     })
 }
 
@@ -148,10 +157,10 @@ impl PresolveRule for CleanRule {
         let before = WorkingSnapshot::capture(working);
         let status = match clean::run(working, ctx.acceptance, ctx.cancel, clock) {
             Ok(true) => RuleStatus::Completed {
-                progressed: working.records.len() > before.records_len
-                    || working.counts.bounds_tightened > before.counts.bounds_tightened
-                    || working.counts.rows_removed > before.counts.rows_removed
-                    || working.counts.cols_removed > before.counts.cols_removed,
+                progressed: working.log.records.len() > before.records_len
+                    || working.log.counts.bounds_tightened > before.counts.bounds_tightened
+                    || working.log.counts.rows_removed > before.counts.rows_removed
+                    || working.log.counts.cols_removed > before.counts.cols_removed,
             },
             Ok(false) => RuleStatus::Stopped,
             Err(c) => RuleStatus::Infeasible(c),
@@ -364,7 +373,7 @@ impl PresolveRule for LinkGubsRule {
         let status = match clique::link_gubs(working, analysis, ctx.cancel, clock) {
             Ok(()) => RuleStatus::Completed {
                 progressed: (analysis.modified && !was_modified)
-                    || working.records.len() > before.records_len,
+                    || working.log.records.len() > before.records_len,
             },
             Err(c) => RuleStatus::Infeasible(c),
         };
@@ -489,7 +498,7 @@ pub(super) fn run_structure_phase(
     clock: &mut clock::DetClock,
 ) -> Result<(bool, Option<record::Contradiction>), record::PresolveError> {
     let (round_idx, effort) = round_and_effort;
-    ws.binary_dirty = false;
+    ws.dirty.binary_dirty = false;
     let clique_nnz = ws.total_live_nnz().max(1);
     let clique_cap = super::super::presolve_pass_sub_ticks(clique_nnz, 2, effort);
     if let Some(RuleStatus::Infeasible(c)) =

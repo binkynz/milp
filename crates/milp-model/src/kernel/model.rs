@@ -11,6 +11,12 @@ use milp_core::problem::{self, column, constraint, objective};
 
 use crate::policy;
 
+mod store;
+use self::store::{
+    ColumnIncidence, ConstraintStore, ModelStats, csr_col_slice, flatten_buckets,
+    record_constraint_slot, slice_range,
+};
+
 /// Errors produced when lowering a [`problem::Problem`] into [`Model`].
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
@@ -205,26 +211,11 @@ pub enum CandidateVerdict {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Model {
     columns: Vec<ColumnSpec>,
-    linear_rows: Vec<LinearRowSpec>,
-    linear_terms: Vec<CsrTerm>,
-    indicators: Vec<IndicatorSpec>,
-    indicator_terms: Vec<CsrTerm>,
-    cardinalities: Vec<CardinalitySpec>,
-    card_columns: Vec<column::Id>,
     levels: Vec<LevelSpec>,
     objective_terms: Vec<CsrTerm>,
-    col_linear_offsets: Vec<usize>,
-    col_linear_entries: Vec<ColRowEntry>,
-    lit_ind_offsets: Vec<usize>,
-    lit_ind_slots: Vec<usize>,
-    col_ind_payload_offsets: Vec<usize>,
-    col_ind_payload_entries: Vec<ColRowEntry>,
-    col_card_offsets: Vec<usize>,
-    col_card_slots: Vec<usize>,
-    constraint_slots: Vec<Option<ConstraintSlot>>,
-    integer_density_per_mille: policy::PerMille,
-    integer_cols: usize,
-    has_continuous_columns: bool,
+    constraints: ConstraintStore,
+    incidence: ColumnIncidence,
+    stats: ModelStats,
 }
 
 impl Model {
@@ -396,51 +387,57 @@ impl Model {
 
         Ok(Self {
             columns,
-            linear_rows,
-            linear_terms,
-            indicators,
-            indicator_terms,
-            cardinalities,
-            card_columns,
             levels,
             objective_terms,
-            col_linear_offsets,
-            col_linear_entries,
-            lit_ind_offsets,
-            lit_ind_slots,
-            col_ind_payload_offsets,
-            col_ind_payload_entries,
-            col_card_offsets,
-            col_card_slots,
-            constraint_slots,
-            integer_density_per_mille,
-            integer_cols: int_cols,
-            has_continuous_columns,
+            constraints: ConstraintStore {
+                linear_rows,
+                linear_terms,
+                indicators,
+                indicator_terms,
+                cardinalities,
+                card_columns,
+                constraint_slots,
+            },
+            incidence: ColumnIncidence {
+                col_linear_offsets,
+                col_linear_entries,
+                lit_ind_offsets,
+                lit_ind_slots,
+                col_ind_payload_offsets,
+                col_ind_payload_entries,
+                col_card_offsets,
+                col_card_slots,
+            },
+            stats: ModelStats {
+                integer_density_per_mille,
+                integer_cols: int_cols,
+                has_continuous_columns,
+            },
         })
     }
 
     /// Fraction of integer columns across all variables in per-mille units.
     #[must_use]
     pub const fn integer_density_per_mille(&self) -> policy::PerMille {
-        self.integer_density_per_mille
+        self.stats.integer_density_per_mille
     }
 
     /// Exact number of integer columns (including binaries).
     #[must_use]
     pub const fn num_integer_cols(&self) -> usize {
-        self.integer_cols
+        self.stats.integer_cols
     }
 
     /// Exact number of continuous columns (`num_cols - num_integer_cols`).
     #[must_use]
     pub const fn num_continuous_cols(&self) -> usize {
-        self.columns.len().saturating_sub(self.integer_cols)
+        self.columns.len().saturating_sub(self.stats.integer_cols)
     }
 
     /// Returns `true` when this model contains at least one continuous column.
     #[must_use]
     pub const fn has_continuous_columns(&self) -> bool {
-        self.has_continuous_columns
+        self.stats.has_continuous_columns
     }
 
     /// Number of problem columns.
@@ -452,34 +449,35 @@ impl Model {
     /// Number of linear constraints.
     #[must_use]
     pub fn num_linear(&self) -> usize {
-        self.linear_rows.len()
+        self.constraints.linear_rows.len()
     }
 
     /// Number of native indicator constraints.
     #[must_use]
     pub fn num_indicators(&self) -> usize {
-        self.indicators.len()
+        self.constraints.indicators.len()
     }
 
     /// Number of native cardinality constraints.
     #[must_use]
     pub fn num_cardinalities(&self) -> usize {
-        self.cardinalities.len()
+        self.constraints.cardinalities.len()
     }
 
     /// Nonzeros stored in linear rows only.
     #[must_use]
     pub fn linear_nnz(&self) -> usize {
-        self.linear_terms.len()
+        self.constraints.linear_terms.len()
     }
 
     /// Total nonzeros across linear rows, indicator payloads, and cardinalities.
     #[must_use]
     pub fn total_nnz(&self) -> usize {
-        self.linear_terms
+        self.constraints
+            .linear_terms
             .len()
-            .saturating_add(self.indicator_terms.len())
-            .saturating_add(self.card_columns.len())
+            .saturating_add(self.constraints.indicator_terms.len())
+            .saturating_add(self.constraints.card_columns.len())
     }
 
     /// Column specifications in canonical column slot order.
@@ -491,25 +489,29 @@ impl Model {
     /// Linear row descriptors in dense linear slot order.
     #[must_use]
     pub fn linear_rows(&self) -> &[LinearRowSpec] {
-        &self.linear_rows
+        &self.constraints.linear_rows
     }
 
     /// Indicator constraint descriptors in dense indicator slot order.
     #[must_use]
     pub fn indicators(&self) -> &[IndicatorSpec] {
-        &self.indicators
+        &self.constraints.indicators
     }
 
     /// Cardinality constraint descriptors in dense cardinality slot order.
     #[must_use]
     pub fn cardinalities(&self) -> &[CardinalitySpec] {
-        &self.cardinalities
+        &self.constraints.cardinalities
     }
 
     /// Kind-specific slot of constraint `id`, or `None` when `id` was not lowered.
     #[must_use]
     pub fn constraint_slot(&self, id: constraint::Id) -> Option<ConstraintSlot> {
-        self.constraint_slots.get(id.slot()).copied().flatten()
+        self.constraints
+            .constraint_slots
+            .get(id.slot())
+            .copied()
+            .flatten()
     }
 
     /// Lowered lexicographic objective levels.
@@ -521,31 +523,31 @@ impl Model {
     /// Sparse terms for linear row `row_slot`.
     #[must_use]
     pub fn linear_terms(&self, row_slot: usize) -> &[CsrTerm] {
-        let Some(spec) = self.linear_rows.get(row_slot) else {
+        let Some(spec) = self.constraints.linear_rows.get(row_slot) else {
             return &[];
         };
 
-        slice_range(&self.linear_terms, spec.start, spec.len)
+        slice_range(&self.constraints.linear_terms, spec.start, spec.len)
     }
 
     /// Sparse payload terms for indicator `ind_slot`.
     #[must_use]
     pub fn indicator_terms(&self, ind_slot: usize) -> &[CsrTerm] {
-        let Some(spec) = self.indicators.get(ind_slot) else {
+        let Some(spec) = self.constraints.indicators.get(ind_slot) else {
             return &[];
         };
 
-        slice_range(&self.indicator_terms, spec.start, spec.len)
+        slice_range(&self.constraints.indicator_terms, spec.start, spec.len)
     }
 
     /// Binary member columns for cardinality `card_slot`.
     #[must_use]
     pub fn cardinality_columns(&self, card_slot: usize) -> &[column::Id] {
-        let Some(spec) = self.cardinalities.get(card_slot) else {
+        let Some(spec) = self.constraints.cardinalities.get(card_slot) else {
             return &[];
         };
 
-        slice_range(&self.card_columns, spec.start, spec.len)
+        slice_range(&self.constraints.card_columns, spec.start, spec.len)
     }
 
     /// Linear objective terms for level slot `level_slot`.
@@ -562,8 +564,8 @@ impl Model {
     #[must_use]
     pub fn col_linear_entries(&self, col: column::Id) -> &[ColRowEntry] {
         csr_col_slice(
-            &self.col_linear_offsets,
-            &self.col_linear_entries,
+            &self.incidence.col_linear_offsets,
+            &self.incidence.col_linear_entries,
             col.slot(),
         )
     }
@@ -571,15 +573,19 @@ impl Model {
     /// Indicator constraints controlled by literal column `col`.
     #[must_use]
     pub fn literal_indicator_slots(&self, col: column::Id) -> &[usize] {
-        csr_col_slice(&self.lit_ind_offsets, &self.lit_ind_slots, col.slot())
+        csr_col_slice(
+            &self.incidence.lit_ind_offsets,
+            &self.incidence.lit_ind_slots,
+            col.slot(),
+        )
     }
 
     /// Indicator constraints whose payload contains `col`.
     #[must_use]
     pub fn col_indicator_payload_entries(&self, col: column::Id) -> &[ColRowEntry] {
         csr_col_slice(
-            &self.col_ind_payload_offsets,
-            &self.col_ind_payload_entries,
+            &self.incidence.col_ind_payload_offsets,
+            &self.incidence.col_ind_payload_entries,
             col.slot(),
         )
     }
@@ -587,7 +593,11 @@ impl Model {
     /// Cardinality constraints mentioning binary column `col`.
     #[must_use]
     pub fn col_cardinality_slots(&self, col: column::Id) -> &[usize] {
-        csr_col_slice(&self.col_card_offsets, &self.col_card_slots, col.slot())
+        csr_col_slice(
+            &self.incidence.col_card_offsets,
+            &self.incidence.col_card_slots,
+            col.slot(),
+        )
     }
 
     /// Exact `i128` dot product over `terms`, returning `None` on overflow.
@@ -644,7 +654,7 @@ impl Model {
             }
         }
 
-        for (slot, row) in self.linear_rows.iter().enumerate() {
+        for (slot, row) in self.constraints.linear_rows.iter().enumerate() {
             let terms = self.linear_terms(slot);
             nnz_touched =
                 nnz_touched.saturating_add(u64::try_from(terms.len()).unwrap_or(u64::MAX).max(1));
@@ -666,7 +676,7 @@ impl Model {
             }
         }
 
-        for (slot, ind) in self.indicators.iter().enumerate() {
+        for (slot, ind) in self.constraints.indicators.iter().enumerate() {
             let terms = self.indicator_terms(slot);
             nnz_touched =
                 nnz_touched.saturating_add(u64::try_from(terms.len()).unwrap_or(u64::MAX).max(1));
@@ -704,7 +714,7 @@ impl Model {
             }
         }
 
-        for (slot, card) in self.cardinalities.iter().enumerate() {
+        for (slot, card) in self.constraints.cardinalities.iter().enumerate() {
             let cols = self.cardinality_columns(slot);
             nnz_touched =
                 nnz_touched.saturating_add(u64::try_from(cols.len()).unwrap_or(u64::MAX).max(1));
@@ -764,56 +774,6 @@ fn side_to_endpoint(side: column::Side) -> domain::Endpoint {
     match side {
         column::Side::Finite(v) => domain::Endpoint::Finite(v),
         column::Side::Free => domain::Endpoint::Free,
-    }
-}
-
-fn slice_range<T>(slice: &[T], start: usize, len: usize) -> &[T] {
-    let end = start.saturating_add(len);
-    slice.get(start..end).unwrap_or(&[])
-}
-
-fn csr_col_slice<'a, T>(offsets: &[usize], entries: &'a [T], col_slot: usize) -> &'a [T] {
-    let Some(&start) = offsets.get(col_slot) else {
-        return &[];
-    };
-    let Some(&end) = offsets.get(col_slot.saturating_add(1)) else {
-        return &[];
-    };
-    entries.get(start..end).unwrap_or(&[])
-}
-
-fn flatten_buckets<T>(buckets: Vec<Vec<T>>) -> Result<(Vec<usize>, Vec<T>), ModelError> {
-    let mut offsets = Vec::with_capacity(buckets.len().saturating_add(1));
-    let total = buckets
-        .iter()
-        .try_fold(0_usize, |acc, b| acc.checked_add(b.len()))
-        .ok_or(ModelError::OffsetOverflow)?;
-    let mut entries = Vec::with_capacity(total);
-    offsets.push(0);
-    for bucket in buckets {
-        entries.extend(bucket);
-        offsets.push(entries.len());
-    }
-
-    Ok((offsets, entries))
-}
-
-fn record_constraint_slot(
-    table: &mut Vec<Option<ConstraintSlot>>,
-    cid: constraint::Id,
-    slot: ConstraintSlot,
-) {
-    let idx = cid.slot();
-    if idx >= table.len() {
-        let Some(len) = idx.checked_add(1) else {
-            return;
-        };
-        table.resize(len, None);
-    }
-    if let Some(cell) = table.get_mut(idx)
-        && cell.is_none_or(|existing| existing.precedence() > slot.precedence())
-    {
-        *cell = Some(slot);
     }
 }
 

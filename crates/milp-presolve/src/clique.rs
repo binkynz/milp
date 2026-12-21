@@ -37,8 +37,8 @@ mod scc;
 mod tests;
 mod tighten;
 
-pub(super) use coeff::verify_row_coeff_tighten_with_cliques;
 use coeff::*;
+pub(super) use coeff::{drop_redundant_row_side, verify_row_coeff_tighten_with_cliques};
 use cover::*;
 pub(crate) use cover_index::CoverIndex;
 use cover_index::*;
@@ -207,21 +207,23 @@ pub fn run(
         // Only retire pure `AtMostOne` linear rows (open lower bound, open guard):
         // a kept superset clique (`>=` length) already enforces every conflict inside it.
         if ws
+            .form
             .rows
             .get(r_idx)
             .is_some_and(|row| row.live && matches!(row.guard, working::Guard::Open))
         {
-            let orig_id = ws.rows.get(r_idx).and_then(|row| row.orig_id);
+            let orig_id = ws.form.rows.get(r_idx).and_then(|row| row.orig_id);
             if ws.retire_row(r_idx) {
-                ws.counts.rows_removed = ws.counts.rows_removed.saturating_add(1);
+                ws.log.counts.rows_removed = ws.log.counts.rows_removed.saturating_add(1);
                 if let Some(id) = orig_id {
-                    ws.records.push(record::Record::RowRemoved { row: id });
+                    ws.log.records.push(record::Record::RowRemoved { row: id });
                 }
                 subsumption_modified = true;
             }
         }
     }
-    ws.counts.cliques_extracted = ws
+    ws.log.counts.cliques_extracted = ws
+        .log
         .counts
         .cliques_extracted
         .saturating_add(kept_cliques.len());
@@ -232,7 +234,7 @@ pub fn run(
     // gadget for cliques of size >= 3, avoiding O(|C|^2) pairwise edge expansion.
     let mut adj: Vec<(u32, u32)> = Vec::new();
     let mut seen_imps: BTreeSet<(u32, domain::Side, i64, u32, domain::Side, i64)> = BTreeSet::new();
-    let lit_count = ws.boxes.len().saturating_mul(2);
+    let lit_count = ws.cols.boxes.len().saturating_mul(2);
     let mut next_aux_node = u32::try_from(lit_count).unwrap_or(u32::MAX);
     for (members, sense, orig_id) in &kept_cliques {
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
@@ -352,7 +354,7 @@ pub fn run(
     populate_two_var_linear_implications(ws, &mut imp_ctx, cancel, clock);
 
     // Native binary indicator unit implications: `(lit == active) => x_j bound/value`.
-    for ind in &ws.indicators {
+    for ind in &ws.form.indicators {
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             break;
         }
@@ -504,7 +506,7 @@ fn extract_gub_links(
     let mut bin_terms: Vec<(u32, i64)> = Vec::new();
     let mut non_bin: Vec<(u32, i64)> = Vec::new();
 
-    for row in &ws.rows {
+    for row in &ws.form.rows {
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             break;
         }

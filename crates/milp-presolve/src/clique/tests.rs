@@ -11,6 +11,14 @@ fn test_clock() -> clock::DetClock {
     clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform())
 }
 
+fn plain_cover_index(cliques: &kernel::structure::CliqueTable) -> clique::CoverIndex {
+    let mut out = clique::CoverIndex::default();
+    for (c_idx, rec) in cliques.records().iter().enumerate() {
+        out.register(c_idx, &rec.members, None);
+    }
+    out
+}
+
 #[test]
 fn rows_cannot_drop_each_others_side_through_their_own_cliques_across_ladder() {
     // Row A covers `0..k`, row B covers `1..=k`, both `== 1`. A clique supported by B spans
@@ -57,13 +65,14 @@ fn rows_cannot_drop_each_others_side_through_their_own_cliques_across_ladder() {
         .unwrap();
 
         let uppers = ws
+            .form
             .rows
             .iter()
             .filter(|r| r.live && r.upper == Some(1))
             .count();
         assert!(uppers >= 1, "k={k}: both rows lost their <= 1 side");
         assert!(
-            ws.rows.iter().all(|r| r.live && r.lower == Some(1)),
+            ws.form.rows.iter().all(|r| r.live && r.lower == Some(1)),
             "k={k}: lower sides must stay"
         );
     }
@@ -103,8 +112,8 @@ fn proper_subset_at_most_one_row_is_subsumed_and_retired() {
         analysis.cliques.records().first().map(|r| r.members.len()),
         Some(3)
     );
-    assert!(ws.rows.first().is_some_and(|r| r.live));
-    assert!(ws.rows.get(1).is_some_and(|r| !r.live));
+    assert!(ws.form.rows.first().is_some_and(|r| r.live));
+    assert!(ws.form.rows.get(1).is_some_and(|r| !r.live));
 }
 
 #[test]
@@ -141,7 +150,7 @@ fn mixed_polarity_clique_tightens_both_clique_and_non_clique_columns() {
 
     assert!(analysis.modified);
     assert_eq!(
-        ws.boxes.get(x2.slot()).copied(),
+        ws.cols.boxes.get(x2.slot()).copied(),
         Some(domain::Bounds::new(1, 1).unwrap())
     );
 
@@ -170,7 +179,7 @@ fn mixed_polarity_clique_tightens_both_clique_and_non_clique_columns() {
 
     assert!(analysis2.modified);
     assert_eq!(
-        ws2.boxes.get(y1.slot()).copied(),
+        ws2.cols.boxes.get(y1.slot()).copied(),
         Some(domain::Bounds::new(0, 0).unwrap())
     );
 }
@@ -247,7 +256,7 @@ fn lower_and_mixed_cliques_two_var_implications_and_coeff_tightening() {
         e.trigger == milp_model::kernel::trail::Literal::upper(x0, 0)
             && e.implied == milp_model::kernel::trail::Literal::upper(c, 5)
     }));
-    assert!(ws.counts.coeffs_tightened >= 1);
+    assert!(ws.log.counts.coeffs_tightened >= 1);
 }
 
 #[test]
@@ -425,7 +434,7 @@ fn gub_links_fix_targets_beyond_the_plain_row_span_across_ladder() {
             clique::extract_gub_links(
                 &ws,
                 &cliques,
-                &clique::CoverIndex::plain(&cliques),
+                &plain_cover_index(&cliques),
                 &mut gubs,
                 kernel::structure::global_validity(),
                 None,
@@ -500,7 +509,7 @@ fn gub_cover_search_matches_a_per_target_oracle_and_charges_list_lengths_across_
             .map(|(_, std::cmp::Reverse((c_idx, t)), _)| (t, c_idx));
 
         let mut clk = test_clock();
-        let index = clique::CoverIndex::plain(&cliques);
+        let index = plain_cover_index(&cliques);
         let search = clique::CoverSearch {
             row_id,
             cliques: &cliques,
@@ -585,7 +594,7 @@ fn large_clique_above_32_members_enters_tarjan_and_equates_literals() {
     let analysis = clique::run(&mut ws, space::Acceptance::Every, None, &mut clk).unwrap();
 
     assert!(analysis.modified);
-    assert!(ws.records.iter().any(|rec| {
+    assert!(ws.log.records.iter().any(|rec| {
         matches!(
             rec,
             record::Record::BinaryEquivalent {
@@ -632,8 +641,9 @@ fn clique_row_tightens_four_plus_terms_to_fixpoint_without_sweep_cliff() {
     let analysis = clique::run(&mut ws, space::Acceptance::Every, None, &mut clk).unwrap();
 
     assert!(analysis.modified);
-    assert_eq!(ws.counts.coeffs_tightened, 4);
+    assert_eq!(ws.log.counts.coeffs_tightened, 4);
     let tightened_row = ws
+        .form
         .rows
         .iter()
         .find(|r| r.live && r.terms.len() == 8)
@@ -789,8 +799,13 @@ fn precedence_knapsack_fixture(
 
     let mut clk = test_clock();
     let ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
-    let row_idx = ws.rows.iter().position(|r| r.terms.len() == n).unwrap();
-    let row_id = ws.rows.get(row_idx).unwrap().orig_id;
+    let row_idx = ws
+        .form
+        .rows
+        .iter()
+        .position(|r| r.terms.len() == n)
+        .unwrap();
+    let row_id = ws.form.rows.get(row_idx).unwrap().orig_id;
 
     let lit = |x: problem::column::Id, pol: kernel::structure::BinaryPolarity| {
         kernel::structure::BinaryLiteral::new(x, pol)
@@ -839,9 +854,9 @@ fn row_clique_partition_matches_rescanning_oracle_and_charges_near_linear_work()
         for n in [100_usize, 1_000, 10_000] {
             let (ws, row_idx, table, mut clk) = precedence_knapsack_fixture(n, stride);
             let (col_cliques, coverage) =
-                clique::index_clique_columns(ws.boxes.len(), &table, None, &mut clk).unwrap();
+                clique::index_clique_columns(ws.cols.boxes.len(), &table, None, &mut clk).unwrap();
             assert_eq!(coverage, clique::ColumnIndexCoverage::Indexed);
-            let row = ws.rows.get(row_idx).unwrap();
+            let row = ws.form.rows.get(row_idx).unwrap();
             assert!(
                 row.orig_id.is_some(),
                 "self-support exclusion needs a row id"
@@ -899,15 +914,15 @@ fn row_clique_partition_matches_rescanning_oracle_and_charges_near_linear_work()
 #[test]
 fn row_clique_partition_and_index_stop_smoothly_on_expiry_or_cancellation() {
     let (ws, row_idx, table, mut clk) = precedence_knapsack_fixture(200, 2);
-    let row = ws.rows.get(row_idx).unwrap();
+    let row = ws.form.rows.get(row_idx).unwrap();
     let (col_cliques, _) =
-        clique::index_clique_columns(ws.boxes.len(), &table, None, &mut clk).unwrap();
+        clique::index_clique_columns(ws.cols.boxes.len(), &table, None, &mut clk).unwrap();
 
     // An exhausted frame skips the row instead of partitioning it.
     {
         let mut frame = clk.push_frame_sub_ticks(0);
         let expired = frame.clock_mut();
-        assert!(clique::index_clique_columns(ws.boxes.len(), &table, None, expired).is_none());
+        assert!(clique::index_clique_columns(ws.cols.boxes.len(), &table, None, expired).is_none());
         assert!(
             clique::assign_row_clique_groups(
                 &ws,
@@ -925,7 +940,8 @@ fn row_clique_partition_and_index_stop_smoothly_on_expiry_or_cancellation() {
     let cancel = clock::CancelToken::new();
     cancel.cancel();
     assert!(
-        clique::index_clique_columns(ws.boxes.len(), &table, Some(&cancel), &mut clk).is_none()
+        clique::index_clique_columns(ws.cols.boxes.len(), &table, Some(&cancel), &mut clk)
+            .is_none()
     );
     assert!(
         clique::assign_row_clique_groups(

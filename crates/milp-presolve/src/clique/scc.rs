@@ -23,7 +23,7 @@ pub(crate) fn harvest_implication_scc(
     {
         return Ok(false);
     }
-    let lit_count = ws.boxes.len().saturating_mul(2);
+    let lit_count = ws.cols.boxes.len().saturating_mul(2);
     if lit_count < 2 {
         return Ok(false);
     }
@@ -265,7 +265,7 @@ pub(super) fn harvest_tarjan_equivalences(
 
     // Check contradictions (`x` and `!x` in same SCC) and direct self-forcing (`x -> !x`).
     let mut progress = false;
-    let num_cols = ws.boxes.len();
+    let num_cols = ws.cols.boxes.len();
     for col in 0..num_cols {
         if col % 32 == 0 {
             clock.record(clock::CounterFamily::Detection, 1);
@@ -298,7 +298,7 @@ pub(super) fn harvest_tarjan_equivalences(
         if graph.has_edge(pos_u32, neg_u32) {
             match ws.fix_column(col_u32, 0, record::Fixing::Implication, None) {
                 working::BoundUpdate::Infeasible => {
-                    return Err(ws.contradiction.clone().unwrap_or(
+                    return Err(ws.log.contradiction.clone().unwrap_or(
                         record::Contradiction::Column {
                             column: problem::column::Id::new(col_u32),
                             row: None,
@@ -311,7 +311,7 @@ pub(super) fn harvest_tarjan_equivalences(
         } else if graph.has_edge(neg_u32, pos_u32) {
             match ws.fix_column(col_u32, 1, record::Fixing::Implication, None) {
                 working::BoundUpdate::Infeasible => {
-                    return Err(ws.contradiction.clone().unwrap_or(
+                    return Err(ws.log.contradiction.clone().unwrap_or(
                         record::Contradiction::Column {
                             column: problem::column::Id::new(col_u32),
                             row: None,
@@ -338,7 +338,7 @@ pub(super) fn harvest_tarjan_equivalences(
         }
     }
     let mut substituted_cols = vec![false; num_cols];
-    for rec in &ws.records {
+    for rec in &ws.log.records {
         if let record::Record::BinaryEquivalent { target, .. } = rec
             && let Some(flag) = substituted_cols.get_mut(target.slot())
         {
@@ -364,7 +364,8 @@ pub(super) fn harvest_tarjan_equivalences(
             let other_col = other_lit / 2;
             if other_col == rep_col
                 || !ws.is_binary(other_col)
-                || ws.col_guards.get(other_col as usize).copied() == Some(working::Guard::Protected)
+                || ws.cols.col_guards.get(other_col as usize).copied()
+                    == Some(working::Guard::Protected)
                 || substituted_cols
                     .get(other_col as usize)
                     .copied()
@@ -397,7 +398,7 @@ pub(super) fn harvest_tarjan_equivalences(
                 shadow_of_indicator: None,
             };
             ws.push_linear_row(eq_row);
-            ws.records.push(record::Record::BinaryEquivalent {
+            ws.log.records.push(record::Record::BinaryEquivalent {
                 target: problem::column::Id::new(other_col),
                 source: problem::column::Id::new(rep_col),
                 relation: if same {

@@ -82,13 +82,6 @@ pub(super) struct Factor {
     upper: UpperTriangular,
 }
 
-#[cfg(test)]
-impl Factor {
-    pub(super) fn fill_entries(&self) -> usize {
-        self.lower.entries.len() + self.upper.entries.len()
-    }
-}
-
 struct Buckets {
     head: Vec<u32>,
     prev: Vec<u32>,
@@ -688,5 +681,58 @@ fn inv_mod<P: PrimeSpec>(a: u64) -> Option<u64> {
         None
     } else {
         Some(pow_mod::<P>(a, P::PRIME - 2))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Factor, PrimaryPrime, fold_u128};
+
+    #[test]
+    fn asymmetric_column_sparse_factor_avoids_dense_column_fill_in() {
+        // Asymmetric column-sparse LP-style matrix: 10 rows of length 6 touching dense columns
+        // (exceeding MARKOWITZ_SEARCH = 8) while the remaining columns have degree 2 in length-10 rows.
+        // Bidirectional Markowitz inspects column buckets directly and avoids dense-column fill-in.
+        let n = 22_usize;
+        let mut rows: Vec<Vec<(u32, u64)>> = Vec::with_capacity(n);
+        for r in 0..10_usize {
+            let mut row = Vec::new();
+            for k in 0..6_usize {
+                let col = u32::try_from((r + k) % 12).unwrap();
+                row.push((col, u64::try_from(k + r + 1).unwrap()));
+            }
+            row.sort_unstable_by_key(|&(c, _)| c);
+            rows.push(row);
+        }
+        for r in 10..n {
+            let mut row = Vec::new();
+            for c in 0..9_u32 {
+                row.push((c, u64::from(c) + u64::try_from(r).unwrap()));
+            }
+            if r == 10 {
+                for c in 10..n {
+                    row.push((u32::try_from(c).unwrap(), 3));
+                }
+            } else {
+                row.push((u32::try_from(r).unwrap(), 7));
+            }
+            row.sort_unstable_by_key(|&(c, _)| c);
+            rows.push(row);
+        }
+        let factor = Factor::build::<PrimaryPrime>(n, rows.clone(), None).unwrap();
+        let fill = factor.lower.entries.len() + factor.upper.entries.len();
+        assert!(fill < 260, "fill={fill}");
+        let rhs: Vec<u64> = (0..n).map(|i| (i as u64) + 1).collect();
+        let (mut work, mut x) = (vec![0_u64; n], vec![0_u64; n]);
+        factor
+            .solve_into::<PrimaryPrime>(&rhs, &mut work, &mut x)
+            .unwrap();
+        for (row, &expected) in rows.iter().zip(&rhs) {
+            let mut acc = 0_u128;
+            for &(c, v) in row {
+                acc += u128::from(v) * u128::from(x.get(c as usize).copied().unwrap());
+            }
+            assert_eq!(fold_u128::<PrimaryPrime>(acc), expected);
+        }
     }
 }

@@ -30,6 +30,7 @@ pub mod indicator;
 mod indicator_shadow;
 pub(crate) mod math;
 mod math_row;
+pub mod pacer;
 pub mod postsolve;
 pub mod probing;
 mod probing_rank;
@@ -119,6 +120,7 @@ impl Presolve {
         let mut stopped_reason: Option<clock::StopReason> = None;
         let mut any_modification = false;
         let mut gates = RoundPassGates::default();
+        let mut pace = pacer::PresolvePacer::new(pacer::PacerConfig::from_policy(policy));
         let effort = policy.effort_factor.get();
 
         for round_idx in 0..max_rounds {
@@ -134,9 +136,8 @@ impl Presolve {
                     .max(4_194_304);
             }
             let mut frame = clock.push_frame_sub_ticks(round_budget_sub_ticks);
-            let prev_nnz = ws.total_live_nnz();
-            let prev_live_cols = ws.eliminated.iter().filter(|&&e| !e).count();
-            let prev_recs = ws.records.len();
+            let round_before =
+                pacer::RoundSnapshot::capture(&ws, last_cliques.as_ref(), frame.view());
             let mut ctx = RuleContext {
                 problem,
                 policy,
@@ -256,7 +257,7 @@ impl Presolve {
             // 4. Clique/GUB/implication graph -> probing -> Tarjan SCC equivalence harvesting.
             let mut rerun_fast = false;
             if policy.structure.is_on()
-                && (round_idx == 0 || ws.binary_dirty)
+                && (round_idx == 0 || ws.dirty.binary_dirty)
                 && !clock::CancelToken::any_cancelled(cancel)
                 && !frame.is_expired()
             {
@@ -320,33 +321,14 @@ impl Presolve {
                 ));
             }
 
-            ws.counts.rounds = ws.counts.rounds.saturating_add(1);
-            let round_recs = ws.records.len().saturating_sub(prev_recs);
-            if round_recs > 0 {
+            ws.log.counts.rounds = ws.log.counts.rounds.saturating_add(1);
+            let round_after =
+                pacer::RoundSnapshot::capture(&ws, last_cliques.as_ref(), frame.view());
+            let progress = pace.finish_round(ws.log.counts.rounds, round_before, round_after);
+            if progress.modified_model() {
                 any_modification = true;
             }
-            let now_nnz = ws.total_live_nnz();
-            let now_live_cols = ws.eliminated.iter().filter(|&&e| !e).count();
-            let removed_nnz = prev_nnz.saturating_sub(now_nnz);
-            let removed_cols = prev_live_cols.saturating_sub(now_live_cols);
-            let removed_per_mille = removed_nnz
-                .saturating_mul(1_000)
-                .checked_div(prev_nnz)
-                .unwrap_or(0);
-            let removed_cols_per_mille = removed_cols
-                .saturating_mul(1_000)
-                .checked_div(prev_live_cols)
-                .unwrap_or(0);
-
-            if removed_nnz == 0 && removed_cols == 0 && round_recs == 0 {
-                break;
-            }
-            // Terminate gracefully if reduction tail drops below configured threshold once minimum rounds ran.
-            let least = policy.least_removed_per_mille.get() as usize;
-            if ws.counts.rounds >= policy.min_rounds_before_least.as_usize()
-                && removed_per_mille < least
-                && removed_cols_per_mille < least
-            {
+            if matches!(progress.decision, pacer::PaceDecision::Stop(_)) {
                 break;
             }
         }
@@ -394,10 +376,10 @@ impl Presolve {
 
         let comp_report = record::ComponentReport {
             total_components: decomp.components.len(),
-            solved_trivial: ws.counts.trivial_blocks_solved,
+            solved_trivial: ws.log.counts.trivial_blocks_solved,
         };
 
-        ws.counts.work_sub_ticks = clock.spent_sub_ticks();
+        ws.log.counts.work_sub_ticks = clock.spent_sub_ticks();
 
         if let Some(reason) = stopped_reason {
             if let Some(contradiction) = emit::first_empty_row_contradiction(&ws)? {
@@ -408,7 +390,7 @@ impl Presolve {
                 ));
             }
             if policy.partial_crush_no_rollback.is_off() && !any_modification {
-                return unchanged_outcome(problem, ws.counts, clock);
+                return unchanged_outcome(problem, ws.log.counts, clock);
             }
             let emitted = emit::emit_reduced(&ws, problem, last_cliques.as_ref(), clock)?;
             let partial = record::Reduced {
@@ -416,8 +398,8 @@ impl Presolve {
                 postsolve: emitted.postsolve,
                 structure: emitted.structure,
                 probe_observations: emitted.probe_observations,
-                records: ws.records,
-                counts: ws.counts,
+                records: ws.log.records,
+                counts: ws.log.counts,
                 components: comp_report,
             };
             return Ok(record::Outcome::Stopped(Box::new(record::Stopped {
@@ -434,12 +416,8 @@ impl Presolve {
             ));
         }
 
-        if !any_modification
-            && ws.records.is_empty()
-            && ws.substitutions.is_empty()
-            && ws.merges.is_empty()
-        {
-            return unchanged_outcome(problem, ws.counts, clock);
+        if !any_modification && ws.log.records.is_empty() && !ws.xform.has_transforms() {
+            return unchanged_outcome(problem, ws.log.counts, clock);
         }
 
         let emitted = emit::emit_reduced(&ws, problem, last_cliques.as_ref(), clock)?;
@@ -449,8 +427,8 @@ impl Presolve {
             postsolve: emitted.postsolve,
             structure: emitted.structure,
             probe_observations: emitted.probe_observations,
-            records: ws.records,
-            counts: ws.counts,
+            records: ws.log.records,
+            counts: ws.log.counts,
             components: comp_report,
         })))
     }
@@ -506,20 +484,19 @@ struct RoundPassGates {
 }
 
 fn ws_revision(ws: &working::Working) -> usize {
-    ws.records
+    ws.log
+        .records
         .len()
-        .saturating_add(ws.substitutions.len())
-        .saturating_add(ws.merges.len())
-        .saturating_add(ws.counts.cols_removed)
-        .saturating_add(ws.counts.rows_removed)
-        .saturating_add(ws.counts.bounds_tightened)
-        .saturating_add(ws.counts.coeffs_tightened)
-        .saturating_add(ws.counts.indicators_reduced)
-        .saturating_add(ws.counts.cardinalities_reduced)
-        .saturating_add(ws.counts.probing_fixings)
-        .saturating_add(ws.transforms.len())
-        .saturating_add(ws.dominated.len())
-        .saturating_add(ws.clique_weakened_rows.len())
+        .saturating_add(ws.xform.transforms.len())
+        .saturating_add(ws.log.counts.cols_removed)
+        .saturating_add(ws.log.counts.rows_removed)
+        .saturating_add(ws.log.counts.bounds_tightened)
+        .saturating_add(ws.log.counts.coeffs_tightened)
+        .saturating_add(ws.log.counts.indicators_reduced)
+        .saturating_add(ws.log.counts.cardinalities_reduced)
+        .saturating_add(ws.log.counts.probing_fixings)
+        .saturating_add(ws.xform.dominated.len())
+        .saturating_add(ws.cliques.weakened_rows.len())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -642,11 +619,11 @@ fn infeasible_outcome(
     contradiction: record::Contradiction,
     sub_ticks: u64,
 ) -> record::Outcome {
-    let mut counts = ws.counts;
+    let mut counts = ws.log.counts;
     counts.work_sub_ticks = sub_ticks;
     record::Outcome::Infeasible {
         contradiction,
-        records: ws.records.clone(),
+        records: ws.log.records.clone(),
         counts,
     }
 }
@@ -939,7 +916,8 @@ mod tests {
         let mut clk = test_clock();
         let ws = super::working::Working::from_problem(&prob, None, &mut clk).unwrap();
         assert!(
-            ws.opens
+            ws.cols
+                .opens
                 .first()
                 .is_some_and(|o| o.lower_open && o.upper_open)
         );
@@ -999,10 +977,11 @@ mod tests {
         let mut ws = super::working::Working::from_problem(&prob, None, &mut clk).unwrap();
         // Verify implied-free check still rejects fractional bound excursion on `x_cont`,
         // while doubleton box projection preserves `y_bin = 0` cleanly.
-        let rest_span = super::math::Span::over(&[(1, -1)], &ws.boxes, &ws.opens).unwrap();
+        let rest_span =
+            super::math::Span::over(&[(1, -1)], &ws.cols.boxes, &ws.cols.opens).unwrap();
         let (lo_ok, hi_ok) = super::reduce::pivot_implied_free_sides_from_rest_span(
-            *ws.boxes.first().unwrap(),
-            *ws.opens.first().unwrap(),
+            *ws.cols.boxes.first().unwrap(),
+            *ws.cols.opens.first().unwrap(),
             2,
             0,
             rest_span,

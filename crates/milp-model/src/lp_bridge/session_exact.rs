@@ -15,7 +15,7 @@ use milp_simplex::session::snapshot as simplex_snapshot;
 use milp_simplex::{bound, cert};
 
 use crate::kernel::model;
-use crate::lp_bridge::session;
+use crate::lp_bridge::{session, session_state};
 use crate::policy;
 
 /// Origin of a live simplex row: a base linear row, a cardinality row, or an active dynamic cut.
@@ -168,7 +168,7 @@ impl session::LpSession {
                     cols.len()
                 }
                 RowSource::Dynamic(d_idx) => {
-                    let cut = self.dynamic_cuts.get(d_idx)?;
+                    let cut = self.cuts.cuts.get(d_idx)?;
                     for &(col, coeff) in &cut.terms {
                         add_term(col.slot(), coeff)?;
                     }
@@ -255,7 +255,7 @@ impl session::LpSession {
                 *dst = Some(RowSource::Card(slot));
             }
         }
-        for (d_idx, entry) in self.dynamic_cuts.iter().enumerate() {
+        for (d_idx, entry) in self.cuts.cuts.iter().enumerate() {
             if entry.active
                 && let Ok(r_idx) = usize::try_from(entry.row.get())
                 && let Some(dst) = sources.get_mut(r_idx)
@@ -400,7 +400,7 @@ impl session::LpSession {
                         }
                     }
                     RowSource::Dynamic(d_idx) => {
-                        let cut = self.dynamic_cuts.get(d_idx)?;
+                        let cut = self.cuts.cuts.get(d_idx)?;
                         for &(col, coeff) in &cut.terms {
                             if coeff == 0 {
                                 continue;
@@ -565,14 +565,17 @@ impl session::LpSession {
     }
 
     pub(super) fn build_farkas_ray(&mut self, farkas: &cert::Farkas) -> Option<FarkasRay> {
-        if self.restricted_base_rows {
+        if self.row_origins.is_restricted() {
             return None;
         }
         let mults = farkas.multipliers();
         if mults.is_empty() {
             return None;
         }
-        if self.base_row_origins.is_none() {
+        if matches!(
+            self.row_origins,
+            session_state::BaseRowOriginMode::UnrestrictedUnbuilt
+        ) {
             let base_count = usize::try_from(self.lowered.simplex_model.rows()).unwrap_or(0);
             let mut origins = vec![None; base_count];
             for (slot, maybe_rid) in self.lowered.linear_row_map.iter().enumerate() {
@@ -591,9 +594,11 @@ impl session::LpSession {
                     *dst = Some(session::BaseRowOrigin::Card(slot));
                 }
             }
-            self.base_row_origins = Some(origins);
+            self.row_origins = session_state::BaseRowOriginMode::Unrestricted(origins);
         }
-        let origins = self.base_row_origins.as_ref()?;
+        let session_state::BaseRowOriginMode::Unrestricted(ref origins) = self.row_origins else {
+            return None;
+        };
         let mut entries = Vec::with_capacity(mults.len());
         for &(rid, mult) in mults {
             if mult.numerator() == 0 {
@@ -608,8 +613,8 @@ impl session::LpSession {
                     session::BaseRowOrigin::Card(slot) => FarkasRowOrigin::CardinalityRow(slot),
                 }
             } else {
-                let &d_idx = self.dynamic_cut_index.get(&rid)?;
-                let cut = self.dynamic_cuts.get(d_idx).filter(|entry| entry.active)?;
+                let &d_idx = self.cuts.index.get(&rid)?;
+                let cut = self.cuts.cuts.get(d_idx).filter(|entry| entry.active)?;
                 match cut.scope {
                     session::DynamicCutScope::Global => FarkasRowOrigin::GlobalCut {
                         terms: cut.terms.clone(),

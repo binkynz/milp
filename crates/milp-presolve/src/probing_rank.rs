@@ -27,7 +27,7 @@ pub(super) fn rank_binary_probe_candidates_metered(
     mut clock: Option<&mut clock::DetClock>,
 ) -> (Vec<u32>, Vec<u32>) {
     let big_m_scores = detect_linear_big_m_switches(ws, cancel, clock.as_deref_mut());
-    let num_cols = ws.boxes.len();
+    let num_cols = ws.cols.boxes.len();
     let mut live_row_deg = vec![0_usize; num_cols];
     for slot in 0..num_cols {
         if clock::CancelToken::any_cancelled(cancel)
@@ -37,7 +37,7 @@ pub(super) fn rank_binary_probe_candidates_metered(
         {
             break;
         }
-        if let Some(rs) = ws.row_inc.get(slot) {
+        if let Some(rs) = ws.inc.row_inc.get(slot) {
             if let Some(clk) = clock.as_deref_mut()
                 && !rs.is_empty()
             {
@@ -46,7 +46,7 @@ pub(super) fn rank_binary_probe_candidates_metered(
             }
             let deg = rs
                 .iter()
-                .filter(|&&r| ws.rows.get(r).is_some_and(|rw| rw.live))
+                .filter(|&&r| ws.form.rows.get(r).is_some_and(|rw| rw.live))
                 .count();
             if let Some(dst) = live_row_deg.get_mut(slot) {
                 *dst = deg;
@@ -71,13 +71,13 @@ pub(super) fn rank_binary_probe_candidates_metered(
         let Ok(col_slot) = u32::try_from(slot) else {
             break;
         };
-        if !ws.is_binary(col_slot) || ws.eliminated.get(slot).copied().unwrap_or(true) {
+        if !ws.is_binary(col_slot) || ws.cols.eliminated.get(slot).copied().unwrap_or(true) {
             continue;
         }
         let mut ind_impact = 0_usize;
-        if let Some(ind_list) = ws.ind_lit_inc.get(slot) {
+        if let Some(ind_list) = ws.inc.ind_lit_inc.get(slot) {
             for &i_idx in ind_list {
-                let Some(ind) = ws.indicators.get(i_idx) else {
+                let Some(ind) = ws.form.indicators.get(i_idx) else {
                     continue;
                 };
                 if !ind.live {
@@ -100,15 +100,15 @@ pub(super) fn rank_binary_probe_candidates_metered(
             }
         }
         let big_m_impact = big_m_scores.get(slot).copied().unwrap_or(0);
-        let card_cnt = ws.card_inc.get(slot).map_or(0, |v| {
+        let card_cnt = ws.inc.card_inc.get(slot).map_or(0, |v| {
             v.iter()
-                .filter(|&&k| ws.cardinalities.get(k).is_some_and(|c| c.live))
+                .filter(|&&k| ws.form.cardinalities.get(k).is_some_and(|c| c.live))
                 .count()
         });
         let row_cnt = live_row_deg.get(slot).copied().unwrap_or(0);
-        let pay_cnt = ws.ind_pay_inc.get(slot).map_or(0, |v| {
+        let pay_cnt = ws.inc.ind_pay_inc.get(slot).map_or(0, |v| {
             v.iter()
-                .filter(|&&i| ws.indicators.get(i).is_some_and(|ind| ind.live))
+                .filter(|&&i| ws.form.indicators.get(i).is_some_and(|ind| ind.live))
                 .count()
         });
         let total_impact = ind_impact
@@ -154,8 +154,8 @@ fn detect_linear_big_m_switches(
     cancel: Option<&clock::CancelToken>,
     mut clock: Option<&mut clock::DetClock>,
 ) -> Vec<usize> {
-    let mut scores = vec![0_usize; ws.boxes.len()];
-    for (r_idx, row) in ws.rows.iter().enumerate() {
+    let mut scores = vec![0_usize; ws.cols.boxes.len()];
+    for (r_idx, row) in ws.form.rows.iter().enumerate() {
         if clock::CancelToken::any_cancelled(cancel)
             || clock
                 .as_deref()
@@ -208,15 +208,20 @@ fn detect_row_big_m_switch(
             continue;
         }
         let idx = usize::try_from(slot).ok()?;
-        let (&b, &o) = (ws.boxes.get(idx)?, ws.opens.get(idx)?);
+        let (&b, &o) = (ws.cols.boxes.get(idx)?, ws.cols.opens.get(idx)?);
         if o.both_bounded() && b.is_fixed() {
             continue;
         }
-        if ws.eliminated.get(idx).copied().unwrap_or(true) {
+        if ws.cols.eliminated.get(idx).copied().unwrap_or(true) {
             return None;
         }
         total_unfixed = total_unfixed.saturating_add(1);
-        let is_unit = math::RowMath::is_unit_span_integer(idx, &ws.boxes, &ws.opens, &ws.kinds);
+        let is_unit = math::RowMath::is_unit_span_integer(
+            idx,
+            &ws.cols.boxes,
+            &ws.cols.opens,
+            &ws.cols.kinds,
+        );
         if !is_unit {
             all_unit_span = false;
         }
@@ -271,7 +276,7 @@ fn detect_row_big_m_switch(
     };
 
     let (rest_span, cand_coeff, cand_hits) =
-        span_without_candidate(&row.terms, cand_slot, &ws.boxes, &ws.opens)?;
+        span_without_candidate(&row.terms, cand_slot, &ws.cols.boxes, &ws.cols.opens)?;
     if cand_hits != 1 {
         return None;
     }
@@ -400,7 +405,7 @@ fn residual_unit_amo(
         let Ok(idx) = usize::try_from(slot) else {
             return false;
         };
-        let (Some(&b), Some(&o)) = (ws.boxes.get(idx), ws.opens.get(idx)) else {
+        let (Some(&b), Some(&o)) = (ws.cols.boxes.get(idx), ws.cols.opens.get(idx)) else {
             return false;
         };
         let coeff = i128::from(a);
@@ -410,7 +415,8 @@ fn residual_unit_amo(
             max_sum = max_sum.saturating_add(fixed);
             continue;
         }
-        if !math::RowMath::is_unit_span_integer(idx, &ws.boxes, &ws.opens, &ws.kinds) {
+        if !math::RowMath::is_unit_span_integer(idx, &ws.cols.boxes, &ws.cols.opens, &ws.cols.kinds)
+        {
             return false;
         }
         let (c_lo, c_hi) = if coeff > 0 {

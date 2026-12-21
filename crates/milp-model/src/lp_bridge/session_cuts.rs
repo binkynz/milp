@@ -174,8 +174,8 @@ impl session::LpSession {
             .simplex
             .append_row(simplex_terms, range)
             .map_err(|_| session::SessionError::CutRejected)?;
-        let idx = self.dynamic_cuts.len();
-        self.dynamic_cuts.push(session::DynamicCutRow {
+        let idx = self.cuts.cuts.len();
+        self.cuts.cuts.push(session::DynamicCutRow {
             row: rid,
             active: true,
             scope,
@@ -183,13 +183,13 @@ impl session::LpSession {
             terms: terms.to_vec(),
             range,
         });
-        self.dynamic_cut_index.insert(rid, idx);
-        self.structure_epoch.advance();
+        self.cuts.index.insert(rid, idx);
+        self.basis.structure_epoch.advance();
         self.discard_pending_presolve_warm();
-        self.loaded_basis = None;
-        self.held_basis = None;
-        self.last_farkas_ray = None;
-        self.last_vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
+        self.basis.loaded_basis = None;
+        self.basis.held_basis = None;
+        self.diag.farkas_ray = None;
+        self.diag.vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
 
         Ok(basis::DynamicRowId::from_simplex(rid))
     }
@@ -269,8 +269,8 @@ impl session::LpSession {
 
         for ((orig_idx, _, range), rid) in prepared.into_iter().zip(rids) {
             let terms = rows.get(orig_idx).map_or(&[][..], |&(terms, _)| terms);
-            let idx = self.dynamic_cuts.len();
-            self.dynamic_cuts.push(session::DynamicCutRow {
+            let idx = self.cuts.cuts.len();
+            self.cuts.cuts.push(session::DynamicCutRow {
                 row: rid,
                 active: true,
                 scope,
@@ -278,17 +278,17 @@ impl session::LpSession {
                 terms: terms.to_vec(),
                 range,
             });
-            self.dynamic_cut_index.insert(rid, idx);
+            self.cuts.index.insert(rid, idx);
             if let Some(slot) = out.get_mut(orig_idx) {
                 *slot = Some(basis::DynamicRowId::from_simplex(rid));
             }
         }
-        self.structure_epoch.advance();
+        self.basis.structure_epoch.advance();
         self.discard_pending_presolve_warm();
-        self.loaded_basis = None;
-        self.held_basis = None;
-        self.last_farkas_ray = None;
-        self.last_vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
+        self.basis.loaded_basis = None;
+        self.basis.held_basis = None;
+        self.diag.farkas_ray = None;
+        self.diag.vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
 
         Ok(out)
     }
@@ -296,8 +296,8 @@ impl session::LpSession {
     /// Associates origin reference `rref` with dynamic cut row `id`.
     pub fn set_dynamic_cut_ref(&mut self, id: basis::DynamicRowId, rref: row_origin::RowRef) {
         let target = id.into_simplex();
-        if let Some(&idx) = self.dynamic_cut_index.get(&target)
-            && let Some(entry) = self.dynamic_cuts.get_mut(idx)
+        if let Some(&idx) = self.cuts.index.get(&target)
+            && let Some(entry) = self.cuts.cuts.get_mut(idx)
         {
             entry.row_ref = Some(rref);
         }
@@ -307,7 +307,8 @@ impl session::LpSession {
     /// (`base_rows..rows`), yielding `None` for inactive or untagged rows.
     #[must_use]
     pub fn active_dynamic_cut_refs(&self) -> Vec<Option<row_origin::RowRef>> {
-        self.dynamic_cuts
+        self.cuts
+            .cuts
             .iter()
             .map(|entry| if entry.active { entry.row_ref } else { None })
             .collect()
@@ -393,7 +394,7 @@ impl session::LpSession {
                 _ => {}
             }
         }
-        for entry in &self.dynamic_cuts {
+        for entry in &self.cuts.cuts {
             if !entry.active {
                 continue;
             }
@@ -472,7 +473,7 @@ impl session::LpSession {
     /// Returns a checkpoint mark over dynamic cutting planes appended to this session.
     #[must_use]
     pub fn dynamic_cut_mark(&self) -> usize {
-        self.dynamic_cuts.len()
+        self.cuts.cuts.len()
     }
 
     /// Deactivates the specified dynamic cutting planes in place (including interior rows),
@@ -489,8 +490,8 @@ impl session::LpSession {
         &mut self,
         ids: &[basis::DynamicRowId],
     ) -> Result<(), session::SessionError> {
-        self.last_farkas_ray = None;
-        self.last_vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
+        self.diag.farkas_ray = None;
+        self.diag.vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
         if ids.is_empty() {
             return Ok(());
         }
@@ -498,7 +499,8 @@ impl session::LpSession {
         let requested: BTreeSet<simplex_model::row::Id> =
             ids.iter().map(|&id| id.into_simplex()).collect();
         let to_deactivate: Vec<simplex_model::row::Id> = self
-            .dynamic_cuts
+            .cuts
+            .cuts
             .iter()
             .filter(|entry| entry.active && requested.contains(&entry.row))
             .map(|entry| entry.row)
@@ -521,9 +523,9 @@ impl session::LpSession {
         &mut self,
         mark: usize,
     ) -> Result<(), session::SessionError> {
-        self.last_farkas_ray = None;
-        self.last_vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
-        let Some(slice) = self.dynamic_cuts.get(mark..) else {
+        self.diag.farkas_ray = None;
+        self.diag.vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
+        let Some(slice) = self.cuts.cuts.get(mark..) else {
             return Ok(());
         };
         let to_deactivate: Vec<simplex_model::row::Id> = slice
@@ -545,17 +547,17 @@ impl session::LpSession {
                 Ok(_) => {
                     let dropped: BTreeSet<simplex_model::row::Id> =
                         to_deactivate.iter().copied().collect();
-                    if let Some(slice) = self.dynamic_cuts.get_mut(start_idx..) {
+                    if let Some(slice) = self.cuts.cuts.get_mut(start_idx..) {
                         for entry in slice {
                             if dropped.contains(&entry.row) {
                                 entry.active = false;
                             }
                         }
                     }
-                    self.last_reduced_costs = None;
-                    self.structure_epoch.advance();
-                    self.loaded_basis = None;
-                    self.held_basis = None;
+                    self.diag.reduced_costs = None;
+                    self.basis.structure_epoch.advance();
+                    self.basis.loaded_basis = None;
+                    self.basis.held_basis = None;
                 }
                 Err(simplex_model::row::DeactivationError::Unrepresentable { .. }) => {
                     return self.compact_dynamic_cuts(to_deactivate, start_idx);
@@ -568,17 +570,13 @@ impl session::LpSession {
     }
 
     fn compact_inactive_dynamic_cuts_if_needed(&mut self) -> Result<(), session::SessionError> {
-        let inactive_count = self
-            .dynamic_cuts
-            .iter()
-            .filter(|entry| !entry.active)
-            .count();
+        let inactive_count = self.cuts.cuts.iter().filter(|entry| !entry.active).count();
         let compact_threshold = usize::try_from(self.lowered.simplex_model.rows())
             .unwrap_or(0)
             .div_ceil(4)
             .max(16);
         if inactive_count >= compact_threshold {
-            self.compact_dynamic_cuts(&[], self.dynamic_cuts.len())?;
+            self.compact_dynamic_cuts(&[], self.cuts.cuts.len())?;
         }
 
         Ok(())
@@ -592,7 +590,7 @@ impl session::LpSession {
         self.discard_pending_presolve_warm();
         let active_obj = self.simplex.active_objective();
         let dropped: BTreeSet<simplex_model::row::Id> = extra_drop.iter().copied().collect();
-        let cut_scan = u64::try_from(self.dynamic_cuts.len()).unwrap_or(u64::MAX);
+        let cut_scan = u64::try_from(self.cuts.cuts.len()).unwrap_or(u64::MAX);
         let compact_scan = self.simplex.model().nonzeros().saturating_add(cut_scan);
 
         let is_kept = |idx: usize, entry: &session::DynamicCutRow| {
@@ -609,7 +607,7 @@ impl session::LpSession {
                 .map_err(|_| session::SessionError::CutRejected)?;
 
             let mut kept_cuts = Vec::new();
-            for (idx, entry) in self.dynamic_cuts.iter().enumerate() {
+            for (idx, entry) in self.cuts.cuts.iter().enumerate() {
                 if is_kept(idx, entry) {
                     let new_row = renumbering
                         .get(entry.row)
@@ -626,15 +624,16 @@ impl session::LpSession {
             }
 
             self.simplex = fresh_simplex;
-            self.dynamic_cuts = kept_cuts;
-            self.dynamic_cut_index = new_index;
-            self.restricted_base_rows = false;
-            self.last_reduced_costs = None;
-            self.basis_epoch.advance();
-            self.structure_epoch.advance();
-            self.loaded_basis = None;
-            self.held_basis = None;
-            self.unrecorded_captures = self.unrecorded_captures.saturating_add(compact_scan);
+            self.cuts.cuts = kept_cuts;
+            self.cuts.index = new_index;
+            self.row_origins.clear_restricted();
+            self.diag.reduced_costs = None;
+            self.basis.basis_epoch.advance();
+            self.basis.structure_epoch.advance();
+            self.basis.loaded_basis = None;
+            self.basis.held_basis = None;
+            self.diag.unrecorded_captures =
+                self.diag.unrecorded_captures.saturating_add(compact_scan);
         } else {
             let cut_refs = self.active_dynamic_cut_refs();
             let cut_ref_count = u64::try_from(cut_refs.len()).unwrap_or(u64::MAX);
@@ -649,12 +648,12 @@ impl session::LpSession {
                 .simplex
                 .activate(active_obj)
                 .map_err(|_| session::SessionError::CutRejected)?;
-            fresh.restricted_base_rows = false;
-            fresh.last_solve_pivots = self.last_solve_pivots;
-            fresh.last_presolve_baseline_scale = self.last_presolve_baseline_scale;
-            fresh.last_solve_baseline_scale = self.last_solve_baseline_scale;
+            fresh.row_origins.clear_restricted();
+            fresh.diag.solve_pivots = self.diag.solve_pivots;
+            fresh.diag.presolve_baseline_scale = self.diag.presolve_baseline_scale;
+            fresh.diag.solve_baseline_scale = self.diag.solve_baseline_scale;
 
-            for (idx, entry) in self.dynamic_cuts.iter().enumerate() {
+            for (idx, entry) in self.cuts.cuts.iter().enumerate() {
                 if is_kept(idx, entry) {
                     let dyn_id =
                         fresh.append_scoped_integer_row(&entry.terms, entry.range, entry.scope)?;
@@ -665,7 +664,8 @@ impl session::LpSession {
             }
 
             let _ = fresh.load_basis_or_adapt(&prior_basis);
-            fresh.unrecorded_captures = self
+            fresh.diag.unrecorded_captures = self
+                .diag
                 .unrecorded_captures
                 .saturating_add(self.simplex.pending_copies())
                 .saturating_add(capture_cost)
@@ -679,23 +679,21 @@ impl session::LpSession {
     /// Number of active dynamic cutting planes appended to this session.
     #[must_use]
     pub fn dynamic_cut_count(&self) -> usize {
-        self.dynamic_cuts
-            .iter()
-            .filter(|entry| entry.active)
-            .count()
+        self.cuts.cuts.iter().filter(|entry| entry.active).count()
     }
 
     /// Returns `(active_rows, active_nnz, scanned_slots)` over dynamic cuts in this session.
     #[must_use]
     pub fn dynamic_cut_footprint(&self) -> (usize, usize, usize) {
         let (rows, nnz) = self
-            .dynamic_cuts
+            .cuts
+            .cuts
             .iter()
             .filter(|e| e.active)
             .fold((0_usize, 0_usize), |(r, n), e| {
                 (r.saturating_add(1), n.saturating_add(e.terms.len()))
             });
-        (rows, nnz, self.dynamic_cuts.len())
+        (rows, nnz, self.cuts.cuts.len())
     }
 
     /// Returns active dynamic cut row statuses directly from the current simplex iterate in
@@ -706,7 +704,8 @@ impl session::LpSession {
             return Vec::new();
         };
 
-        self.dynamic_cuts
+        self.cuts
+            .cuts
             .iter()
             .filter(|entry| entry.active)
             .filter_map(|entry| {
@@ -723,7 +722,8 @@ impl session::LpSession {
     /// Returns active dynamic cut row metadata `(row_id, terms, range)` from the current session.
     #[must_use]
     pub fn active_dynamic_cut_rows(&self) -> Vec<session::ActiveDynamicCutRow<'_>> {
-        self.dynamic_cuts
+        self.cuts
+            .cuts
             .iter()
             .filter(|entry| entry.active)
             .map(|entry| session::ActiveDynamicCutRow {

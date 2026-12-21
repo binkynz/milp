@@ -15,6 +15,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use milp_core::{clock, domain, problem, space};
 use milp_model::kernel;
 
+mod state;
+
+pub use self::state::{
+    CliqueGuardSet, ColumnStore, DirtyQueues, FormulationStore, IncidenceIndex, ReductionLog,
+    TransformLog,
+};
 pub use super::working_rows::canonicalize_terms;
 use super::{math, record};
 
@@ -168,80 +174,20 @@ pub enum Transform {
 
 /// Complete mutable presolve workspace over a canonical [`problem::Problem`].
 pub struct Working {
-    /// Reference column count of original problem.
-    pub num_orig_cols: usize,
-    /// Reference constraint count of original problem.
-    pub num_orig_constraints: usize,
-    /// Active column domain bounds.
-    pub boxes: Vec<domain::Bounds>,
-    /// Active column open-infinity descriptors.
-    pub opens: Vec<math::Open>,
-    /// Column integrality kinds.
-    pub kinds: Vec<problem::column::Integrality>,
-    /// True once a column has been fixed, substituted, merged, or dominated.
-    pub eliminated: Vec<bool>,
-    /// Column protection guards (e.g. non-eliminable holds/lazy/tie columns).
-    pub col_guards: Vec<Guard>,
-    /// Recomputed global constraint+objective lock counts across ALL active forms.
-    pub locks: Vec<kernel::structure::LockCounts>,
-    /// Column-to-linear-row incidence index (`Vec<usize>` row indices per column).
-    pub row_inc: Vec<Vec<usize>>,
-    /// Column-to-indicator-trigger incidence (`Vec<usize>` indicator indices).
-    pub ind_lit_inc: Vec<Vec<usize>>,
-    /// Column-to-indicator-payload incidence (`Vec<usize>` indicator indices).
-    pub ind_pay_inc: Vec<Vec<usize>>,
-    /// Column-to-cardinality incidence (`Vec<usize>` cardinality indices).
-    pub card_inc: Vec<Vec<usize>>,
-    /// Working linear constraints.
-    pub rows: Vec<WorkingRow>,
-    /// Working native indicator constraints.
-    pub indicators: Vec<WorkingIndicator>,
-    /// Working native cardinality constraints.
-    pub cardinalities: Vec<WorkingCardinality>,
-    /// Working objectives preserving exact multi-level objective shifts.
-    pub objectives: Vec<WorkingObjective>,
-    /// Columns appearing in pinned objective level rows or tie orders.
-    pub level_cols: Vec<bool>,
-    /// Exact elimination formulas pushed in elimination order (replayed LIFO).
-    pub substitutions: Vec<Formula>,
-    /// Parallel column merges in original slot coordinates.
-    pub merges: Vec<ParallelMerge>,
-    /// Combined chronological variable-elimination transforms (substitutions and merges).
-    pub transforms: Vec<Transform>,
-    /// Column fixing reason for eliminated fixed columns.
-    pub col_fixings: Vec<Option<record::Fixing>>,
-    /// Dominated fixed value assignment records `(col_slot, value)`.
-    pub dominated: Vec<(u32, i64)>,
-    /// Original constraint slot -> owning working row / ind / card mapping.
-    pub orig_row_map: Vec<Option<usize>>,
-    /// Synthesized row slot (`BinaryEquivalent` order) -> working row index.
-    pub synthetic_row_map: Vec<usize>,
-    /// Working row index -> synthesized row slot (`BinaryEquivalent` order).
-    pub row_to_synthetic: BTreeMap<usize, u32>,
-    /// Chronological reduction log.
-    pub records: Vec<record::Record>,
-    /// Recorded exact contradiction if primal infeasibility occurred.
-    pub contradiction: Option<record::Contradiction>,
-    /// Accumulated summary counters.
-    pub counts: record::Counts,
-    /// Probe observations collected during switch/binary probing.
-    pub probe_observations: Vec<record::ProbeObservation>,
-    /// Dirty linear row indices awaiting activity/clean rescan.
-    pub dirty_rows: Vec<usize>,
-    /// Dirty linear row membership flags.
-    pub row_in_queue: Vec<bool>,
-    /// Dirty column indices whose bounds narrowed cleanly.
-    pub dirty_cols: Vec<usize>,
-    /// Dirty column membership flags.
-    pub col_in_queue: Vec<bool>,
-    /// True when binary bounds or structure changed since the previous clique rebuild.
-    pub binary_dirty: bool,
-    /// Incrementally maintained total live nonzeros across linear, indicator, and cardinality rows.
-    pub live_nnz: usize,
-    /// Rows that lost a side (or were retired) as implied by cliques of other rows.
-    pub clique_weakened_rows: BTreeSet<usize>,
-    /// Rows whose cliques justified such a reduction, so they must keep their sides.
-    pub clique_backing_rows: BTreeSet<usize>,
+    /// Column bounds, integrality, elimination flags, guards, locks, and level membership.
+    pub cols: ColumnStore,
+    /// Bidirectional column-to-constraint incidence indices.
+    pub inc: IncidenceIndex,
+    /// Active linear rows, indicators, cardinalities, objectives, maps, and live nonzeros.
+    pub form: FormulationStore,
+    /// Chronological elimination transforms, column fixings, and dominated assignments.
+    pub xform: TransformLog,
+    /// Reduction log records, contradiction witness, counters, and probe observations.
+    pub log: ReductionLog,
+    /// Dirty row/column queues and binary-structure invalidation flag.
+    pub dirty: DirtyQueues,
+    /// Rows weakened by or backing clique-based implied reductions.
+    pub cliques: CliqueGuardSet,
 }
 
 impl Working {
@@ -481,43 +427,46 @@ impl Working {
         }
 
         let mut ws = Self {
-            num_orig_cols: num_cols,
-            num_orig_constraints: num_cons,
-            boxes,
-            opens,
-            kinds,
-            eliminated: vec![false; num_cols],
-            col_guards,
-            locks: vec![kernel::structure::LockCounts::default(); num_cols],
-            row_inc,
-            ind_lit_inc,
-            ind_pay_inc,
-            card_inc,
-            rows,
-            indicators,
-            cardinalities,
-            objectives,
-            level_cols,
-            substitutions: Vec::new(),
-            merges: Vec::new(),
-            transforms: Vec::new(),
-            col_fixings,
-            dominated: Vec::new(),
-            orig_row_map,
-            synthetic_row_map: Vec::new(),
-            row_to_synthetic: BTreeMap::new(),
-            records: Vec::new(),
-            contradiction: None,
-            counts: record::Counts::default(),
-            probe_observations: Vec::new(),
-            dirty_rows,
-            row_in_queue,
-            dirty_cols,
-            col_in_queue,
-            binary_dirty: true,
-            live_nnz,
-            clique_weakened_rows: BTreeSet::new(),
-            clique_backing_rows: BTreeSet::new(),
+            cols: ColumnStore {
+                num_orig_cols: num_cols,
+                boxes,
+                opens,
+                kinds,
+                eliminated: vec![false; num_cols],
+                col_guards,
+                locks: vec![kernel::structure::LockCounts::default(); num_cols],
+                level_cols,
+            },
+            inc: IncidenceIndex {
+                row_inc,
+                ind_lit_inc,
+                ind_pay_inc,
+                card_inc,
+            },
+            form: FormulationStore {
+                num_orig_constraints: num_cons,
+                rows,
+                indicators,
+                cardinalities,
+                objectives,
+                orig_row_map,
+                synthetic_row_map: Vec::new(),
+                row_to_synthetic: BTreeMap::new(),
+                live_nnz,
+            },
+            xform: TransformLog::with_fixings(col_fixings),
+            log: ReductionLog::default(),
+            dirty: DirtyQueues {
+                dirty_rows,
+                row_in_queue,
+                dirty_cols,
+                col_in_queue,
+                binary_dirty: true,
+            },
+            cliques: CliqueGuardSet {
+                weakened_rows: BTreeSet::new(),
+                backing_rows: BTreeSet::new(),
+            },
         };
         ws.recompute_locks(problem, clock);
         Ok(ws)
@@ -528,9 +477,9 @@ impl Working {
     pub fn is_binary(&self, slot: u32) -> bool {
         let idx = slot as usize;
         let (Some(&b), Some(&o), Some(&k)) = (
-            self.boxes.get(idx),
-            self.opens.get(idx),
-            self.kinds.get(idx),
+            self.cols.boxes.get(idx),
+            self.cols.opens.get(idx),
+            self.cols.kinds.get(idx),
         ) else {
             return false;
         };
@@ -544,7 +493,7 @@ impl Working {
     #[must_use]
     pub fn fixed_value(&self, slot: u32) -> Option<i64> {
         let idx = slot as usize;
-        let (Some(&b), Some(&o)) = (self.boxes.get(idx), self.opens.get(idx)) else {
+        let (Some(&b), Some(&o)) = (self.cols.boxes.get(idx), self.cols.opens.get(idx)) else {
             return None;
         };
         if o.both_bounded() && b.is_fixed() {
@@ -557,25 +506,28 @@ impl Working {
     /// Returns total live linear + indicator + cardinality non-zeros in `O(1)`.
     #[must_use]
     pub const fn total_live_nnz(&self) -> usize {
-        self.live_nnz
+        self.form.live_nnz
     }
 
     /// Recomputes live nonzeros from scratch (used by consistency assertions and tests).
     #[must_use]
     pub fn compute_live_nnz(&self) -> usize {
         let lin: usize = self
+            .form
             .rows
             .iter()
             .filter(|r| r.live)
             .map(|r| r.terms.len())
             .sum();
         let ind: usize = self
+            .form
             .indicators
             .iter()
             .filter(|i| i.live)
             .map(|i| i.terms.len().saturating_add(1))
             .sum();
         let card: usize = self
+            .form
             .cardinalities
             .iter()
             .filter(|c| c.live)
@@ -587,9 +539,9 @@ impl Working {
     /// Counts uneliminated unfixed binary columns.
     #[must_use]
     pub fn count_unfixed_binaries(&self) -> usize {
-        (0..self.boxes.len())
+        (0..self.cols.boxes.len())
             .filter(|&idx| {
-                !self.eliminated.get(idx).copied().unwrap_or(true)
+                !self.cols.eliminated.get(idx).copied().unwrap_or(true)
                     && u32::try_from(idx).is_ok_and(|s| self.is_binary(s))
             })
             .count()
@@ -597,38 +549,40 @@ impl Working {
 
     /// Enqueues row `r_idx` onto dirty queue if live and absent.
     pub fn mark_row_dirty(&mut self, r_idx: usize) {
-        if r_idx >= self.row_in_queue.len() {
-            self.row_in_queue.resize(r_idx.saturating_add(1), false);
+        if r_idx >= self.dirty.row_in_queue.len() {
+            self.dirty
+                .row_in_queue
+                .resize(r_idx.saturating_add(1), false);
         }
-        if self.rows.get(r_idx).is_some_and(|r| r.live)
-            && !self.row_in_queue.get(r_idx).copied().unwrap_or(true)
+        if self.form.rows.get(r_idx).is_some_and(|r| r.live)
+            && !self.dirty.row_in_queue.get(r_idx).copied().unwrap_or(true)
         {
-            if let Some(f) = self.row_in_queue.get_mut(r_idx) {
+            if let Some(f) = self.dirty.row_in_queue.get_mut(r_idx) {
                 *f = true;
             }
-            self.dirty_rows.push(r_idx);
+            self.dirty.dirty_rows.push(r_idx);
         }
     }
 
     /// Enqueues all linear rows touching column `slot`.
     pub fn mark_col_rows_dirty(&mut self, slot: u32) {
         let idx = slot as usize;
-        if idx >= self.col_in_queue.len() {
-            self.col_in_queue.resize(idx.saturating_add(1), false);
+        if idx >= self.dirty.col_in_queue.len() {
+            self.dirty.col_in_queue.resize(idx.saturating_add(1), false);
         }
-        if !self.col_in_queue.get(idx).copied().unwrap_or(true) {
-            if let Some(f) = self.col_in_queue.get_mut(idx) {
+        if !self.dirty.col_in_queue.get(idx).copied().unwrap_or(true) {
+            if let Some(f) = self.dirty.col_in_queue.get_mut(idx) {
                 *f = true;
             }
-            self.dirty_cols.push(idx);
+            self.dirty.dirty_cols.push(idx);
         }
-        let Some(inc_rows) = self.row_inc.get_mut(idx).map(std::mem::take) else {
+        let Some(inc_rows) = self.inc.row_inc.get_mut(idx).map(std::mem::take) else {
             return;
         };
         for &r_idx in &inc_rows {
             self.mark_row_dirty(r_idx);
         }
-        if let Some(v) = self.row_inc.get_mut(idx) {
+        if let Some(v) = self.inc.row_inc.get_mut(idx) {
             *v = inc_rows;
         }
     }
@@ -643,7 +597,7 @@ impl Working {
         witness: Option<problem::constraint::Id>,
     ) -> BoundUpdate {
         let idx = slot as usize;
-        let (Some(&cur), Some(&open)) = (self.boxes.get(idx), self.opens.get(idx)) else {
+        let (Some(&cur), Some(&open)) = (self.cols.boxes.get(idx), self.cols.opens.get(idx)) else {
             return BoundUpdate::Unchanged;
         };
 
@@ -700,36 +654,37 @@ impl Working {
             return BoundUpdate::Infeasible;
         };
 
-        if let Some(b) = self.boxes.get_mut(idx) {
+        if let Some(b) = self.cols.boxes.get_mut(idx) {
             *b = new_bounds;
         }
-        if let Some(o) = self.opens.get_mut(idx) {
+        if let Some(o) = self.cols.opens.get_mut(idx) {
             o.lower_open = next_lo_open;
             o.upper_open = next_hi_open;
         }
 
-        self.counts.bounds_tightened = self.counts.bounds_tightened.saturating_add(1);
+        self.log.counts.bounds_tightened = self.log.counts.bounds_tightened.saturating_add(1);
         if self
+            .cols
             .kinds
             .get(idx)
             .is_some_and(|k| matches!(k, problem::column::Integrality::Integer))
             && ((cur.lower() == 0 && cur.upper() == 1)
                 || (!next_lo_open && !next_hi_open && next_lo >= 0 && next_hi <= 1))
         {
-            self.binary_dirty = true;
+            self.dirty.binary_dirty = true;
         }
         if !next_lo_open && !next_hi_open && new_bounds.is_fixed() {
-            if let Some(f) = self.col_fixings.get_mut(idx) {
+            if let Some(f) = self.xform.col_fixings.get_mut(idx) {
                 *f = Some(fixing);
             }
-            self.records.push(record::Record::ColumnFixed {
+            self.log.records.push(record::Record::ColumnFixed {
                 column: problem::column::Id::new(slot),
                 value: new_bounds.lower(),
                 fixing,
                 witness,
             });
         } else {
-            self.records.push(record::Record::BoundTightened {
+            self.log.records.push(record::Record::BoundTightened {
                 column: problem::column::Id::new(slot),
                 lower: (!next_lo_open).then_some(next_lo),
                 upper: (!next_hi_open).then_some(next_hi),

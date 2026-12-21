@@ -148,7 +148,9 @@ fn piecewise_sweep_matches_brute_force_landing_scores() {
                 upper: domain::Endpoint::Finite(7),
                 integrality: problem::column::Integrality::Integer,
             };
-            let (got_shift, got_score, got_work) = super::compute_best_jump(&view, 0, x_cur, &cbox);
+            let mut jump_scratch = super::JumpScratch::default();
+            let (got_shift, got_score, got_work) =
+                super::compute_best_jump_with_scratch(&view, 0, x_cur, &cbox, &mut jump_scratch);
             // Four incidences priced by the sorted sweep: `3 * deg + 1`.
             assert_eq!(got_work, 13, "x={x_cur}, y={y_cur}");
             let mut expected: Option<(i128, i128)> = None;
@@ -1028,7 +1030,10 @@ fn breakout_repair_terminates_cleanly_on_continuous_zero_cost_and_untracked_over
             &km, &values, &mut frame,
         )
         .expect("inc");
-        inc.mark_linear_overflowed_for_test(0);
+        if let Some(o) = inc.linear.overflowed.get_mut(0) {
+            *o = true;
+            inc.linear.violated.insert(0);
+        }
         let target = super::BreakoutTarget {
             km: &km,
             boxes: &boxes,

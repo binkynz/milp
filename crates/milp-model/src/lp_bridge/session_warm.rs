@@ -49,9 +49,9 @@ impl session::LpSession {
         } else {
             None
         };
-        self.basis_epoch.advance();
-        self.loaded_basis = None;
-        self.held_basis = None;
+        self.basis.basis_epoch.advance();
+        self.basis.loaded_basis = None;
+        self.basis.held_basis = None;
         let _ = self.simplex.finish_polish(backup, opt_snap.as_ref(), clock);
         outcome
     }
@@ -97,20 +97,18 @@ impl session::LpSession {
                 return Ok(false);
             }
         }
-        self.unrecorded_captures = self
-            .unrecorded_captures
-            .saturating_add(self.lowered.simplex_model.nonzeros())
-            .saturating_add(copied);
+        let add = self.lowered.simplex_model.nonzeros().saturating_add(copied);
+        self.diag.unrecorded_captures = self.diag.unrecorded_captures.saturating_add(add);
         self.simplex = simplex;
-        self.basis_epoch.advance();
-        self.loaded_basis = None;
-        self.held_basis = None;
-        self.presolve_warm_state = session::PresolveWarmState::Untried;
-        self.last_reduced_costs = None;
-        self.last_farkas_ray = None;
-        self.last_vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
-        self.last_presolve_baseline_scale = 1.0;
-        self.last_solve_baseline_scale = 1.0;
+        self.basis.basis_epoch.advance();
+        self.basis.loaded_basis = None;
+        self.basis.held_basis = None;
+        self.basis.presolve_warm_state = session::PresolveWarmState::Untried;
+        self.diag.reduced_costs = None;
+        self.diag.farkas_ray = None;
+        self.diag.vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
+        self.diag.presolve_baseline_scale = 1.0;
+        self.diag.solve_baseline_scale = 1.0;
 
         Ok(true)
     }
@@ -136,17 +134,17 @@ impl session::LpSession {
         clock: &mut clock::DetClock,
     ) -> Result<session::PresolveWarmOutcome, session::SessionError> {
         if !matches!(
-            self.presolve_warm_state,
+            self.basis.presolve_warm_state,
             session::PresolveWarmState::Untried
-        ) || self.loaded_basis.is_some()
-            || !self.dynamic_cuts.is_empty()
-            || self.restricted_base_rows
+        ) || self.basis.loaded_basis.is_some()
+            || !self.cuts.cuts.is_empty()
+            || self.row_origins.is_restricted()
             || self.simplex.is_optimal()
             || self.simplex.counters().pivots > 0
         {
             return Ok(session::PresolveWarmOutcome::default());
         }
-        self.presolve_warm_state = session::PresolveWarmState::Attempted;
+        self.basis.presolve_warm_state = session::PresolveWarmState::Attempted;
 
         let warm_budget_sub = request.work.sub_ticks().max(1);
         let mut warm_frame = clock.push_frame_sub_ticks(warm_budget_sub);
@@ -287,7 +285,7 @@ impl session::LpSession {
         }
         if hit_budget {
             if !clock::CancelToken::flag_cancelled(cancel) {
-                self.presolve_warm_state =
+                self.basis.presolve_warm_state =
                     session::PresolveWarmState::Pending(Box::new(session::PendingPresolveWarm {
                         presolved,
                         red_sess,
@@ -324,13 +322,13 @@ impl session::LpSession {
         clock: &mut clock::DetClock,
     ) -> Result<session::PresolveWarmOutcome, session::SessionError> {
         let session::PresolveWarmState::Pending(mut pending) = std::mem::replace(
-            &mut self.presolve_warm_state,
+            &mut self.basis.presolve_warm_state,
             session::PresolveWarmState::Attempted,
         ) else {
             return Ok(session::PresolveWarmOutcome::default());
         };
-        if !self.dynamic_cuts.is_empty()
-            || self.restricted_base_rows
+        if !self.cuts.cuts.is_empty()
+            || self.row_origins.is_restricted()
             || self.simplex.is_optimal()
             || clock::CancelToken::flag_cancelled(cancel)
             || clock.is_frame_expired()
@@ -388,7 +386,7 @@ impl session::LpSession {
             )
         };
         if status == session::PresolveWarmStatus::BudgetPaused {
-            self.presolve_warm_state = session::PresolveWarmState::Pending(pending);
+            self.basis.presolve_warm_state = session::PresolveWarmState::Pending(pending);
         }
         Ok(session::PresolveWarmOutcome {
             applied_warm,
@@ -408,7 +406,8 @@ impl session::LpSession {
         if clock::CancelToken::flag_cancelled(cancel) || clock.is_frame_expired() {
             return Ok(None);
         }
-        let session::PresolveWarmState::Pending(ref mut pending) = self.presolve_warm_state else {
+        let session::PresolveWarmState::Pending(ref mut pending) = self.basis.presolve_warm_state
+        else {
             return Ok(None);
         };
         if pending.red_sess.iterate().is_none() {
@@ -433,15 +432,15 @@ impl session::LpSession {
     /// and unmodified, returning `true` if the basis was applied.
     pub fn apply_pending_presolve_warm(&mut self) -> bool {
         let session::PresolveWarmState::Pending(pending) = std::mem::replace(
-            &mut self.presolve_warm_state,
+            &mut self.basis.presolve_warm_state,
             session::PresolveWarmState::Attempted,
         ) else {
             return false;
         };
         if pending.red_sess.counters().pivots > 0
-            && self.loaded_basis.is_none()
-            && self.dynamic_cuts.is_empty()
-            && !self.restricted_base_rows
+            && self.basis.loaded_basis.is_none()
+            && self.cuts.cuts.is_empty()
+            && !self.row_origins.is_restricted()
             && !self.simplex.is_optimal()
             && self.simplex.counters().pivots == 0
         {
@@ -489,15 +488,14 @@ impl session::LpSession {
         }
 
         let (statuses_fp, weights_fp) = uncrushed.footprint();
-        self.unrecorded_captures = self
-            .unrecorded_captures
-            .saturating_add(u64::from(statuses_fp).saturating_add(u64::from(weights_fp)));
-        self.basis_epoch.advance();
-        self.loaded_basis = None;
-        self.last_reduced_costs = None;
-        self.last_farkas_ray = None;
-        self.last_vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
-        self.last_presolve_baseline_scale = red_baseline_scale;
+        let add = u64::from(statuses_fp).saturating_add(u64::from(weights_fp));
+        self.diag.unrecorded_captures = self.diag.unrecorded_captures.saturating_add(add);
+        self.basis.basis_epoch.advance();
+        self.basis.loaded_basis = None;
+        self.diag.reduced_costs = None;
+        self.diag.farkas_ray = None;
+        self.diag.vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
+        self.diag.presolve_baseline_scale = red_baseline_scale;
 
         true
     }
@@ -518,7 +516,7 @@ impl session::LpSession {
             return Ok(None);
         }
 
-        let captured = std::mem::take(&mut self.unrecorded_captures);
+        let captured = std::mem::take(&mut self.diag.unrecorded_captures);
         if captured > 0 {
             clock.record(clock::CounterFamily::Scan, captured);
         }
@@ -563,11 +561,9 @@ impl session::LpSession {
         let cut_ref_count = u64::try_from(cut_refs.len()).unwrap_or(u64::MAX);
         let captured =
             basis::BasisState::capture(&self.simplex, capture_weights).with_cut_refs(cut_refs);
-        self.unrecorded_captures = self
-            .unrecorded_captures
-            .saturating_add(capture_entries(&captured))
-            .saturating_add(cut_ref_count);
-        self.loaded_basis = Some(session::LoadedBasisCache {
+        let add = capture_entries(&captured).saturating_add(cut_ref_count);
+        self.diag.unrecorded_captures = self.diag.unrecorded_captures.saturating_add(add);
+        self.basis.loaded_basis = Some(session::LoadedBasisCache {
             state: captured.clone(),
             alignment: session::BasisAlignment::Aligned,
         });
@@ -577,20 +573,20 @@ impl session::LpSession {
 
     /// Loads `state` onto the underlying simplex session.
     pub fn load_basis(&mut self, state: &basis::BasisState) -> Result<(), session::SessionError> {
-        self.last_farkas_ray = None;
-        self.last_vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
+        self.diag.farkas_ray = None;
+        self.diag.vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
         self.discard_pending_presolve_warm();
-        if self.loaded_basis.as_ref().is_some_and(|cur| {
+        if self.basis.loaded_basis.as_ref().is_some_and(|cur| {
             cur.alignment == session::BasisAlignment::Aligned && cur.state.ptr_eq(state)
         }) {
             return Ok(());
         }
-        self.basis_epoch.advance();
+        self.basis.basis_epoch.advance();
         if let Err(err) = state.apply(&mut self.simplex) {
-            self.loaded_basis = None;
+            self.basis.loaded_basis = None;
             return Err(err.into());
         }
-        self.loaded_basis = Some(session::LoadedBasisCache {
+        self.basis.loaded_basis = Some(session::LoadedBasisCache {
             state: state.clone(),
             alignment: session::BasisAlignment::Aligned,
         });
@@ -604,27 +600,27 @@ impl session::LpSession {
         &mut self,
         state: &basis::BasisState,
     ) -> Result<(), session::SessionError> {
-        self.last_farkas_ray = None;
-        self.last_vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
+        self.diag.farkas_ray = None;
+        self.diag.vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
         self.discard_pending_presolve_warm();
-        if self.loaded_basis.as_ref().is_some_and(|cur| {
+        if self.basis.loaded_basis.as_ref().is_some_and(|cur| {
             cur.alignment == session::BasisAlignment::Aligned && cur.state.ptr_eq(state)
         }) {
             return Ok(());
         }
-        self.basis_epoch.advance();
+        self.basis.basis_epoch.advance();
         let dst_cut_refs = self.active_dynamic_cut_refs();
         match basis::apply_or_adapt_tracked(state, &self.lowered, &mut self.simplex, &dst_cut_refs)
         {
             Ok(true) => {
-                self.loaded_basis = Some(session::LoadedBasisCache {
+                self.basis.loaded_basis = Some(session::LoadedBasisCache {
                     state: state.clone(),
                     alignment: session::BasisAlignment::Aligned,
                 });
             }
-            Ok(false) => self.loaded_basis = None,
+            Ok(false) => self.basis.loaded_basis = None,
             Err(err) => {
-                self.loaded_basis = None;
+                self.basis.loaded_basis = None;
                 return Err(err.into());
             }
         }

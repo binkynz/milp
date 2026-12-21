@@ -30,7 +30,7 @@ pub(super) fn populate_two_var_linear_implications(
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) {
-    for row in &ws.rows {
+    for row in &ws.form.rows {
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             break;
         }
@@ -152,9 +152,9 @@ pub(super) fn record_scalar_bound_implications(
 ) {
     let var_idx = spec.var as usize;
     let (Some(&b), Some(&o), Some(&k)) = (
-        ws.boxes.get(var_idx),
-        ws.opens.get(var_idx),
-        ws.kinds.get(var_idx),
+        ws.cols.boxes.get(var_idx),
+        ws.cols.opens.get(var_idx),
+        ws.cols.kinds.get(var_idx),
     ) else {
         return;
     };
@@ -216,7 +216,7 @@ pub(super) fn extract_linear_cliques(
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) {
-    for (r_idx, row) in ws.rows.iter().enumerate() {
+    for (r_idx, row) in ws.form.rows.iter().enumerate() {
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             break;
         }
@@ -320,7 +320,7 @@ pub(super) fn extract_linear_cliques(
                 continue;
             }
             let idx = s as usize;
-            let (Some(&b), Some(&o)) = (ws.boxes.get(idx), ws.opens.get(idx)) else {
+            let (Some(&b), Some(&o)) = (ws.cols.boxes.get(idx), ws.cols.opens.get(idx)) else {
                 span_ok = false;
                 break;
             };

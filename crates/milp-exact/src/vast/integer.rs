@@ -492,13 +492,6 @@ impl integer::Integer for super::Vast {
         }
     }
 
-    #[cfg(test)]
-    fn magnitude_key(&self) -> [u64; super::LIMBS] {
-        let mut key = self.limbs;
-        key.reverse();
-        key
-    }
-
     #[inline]
     fn cmp_magnitude(&self, other: &super::Vast) -> Ordering {
         self.cmp_mag(other)

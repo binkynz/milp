@@ -106,10 +106,11 @@ pub(super) fn has_incident_witnesses(
         return true;
     }
     let col_idx = col_slot as usize;
-    let (Some(&bounds), Some(&open)) = (ws.boxes.get(col_idx), ws.opens.get(col_idx)) else {
+    let (Some(&bounds), Some(&open)) = (ws.cols.boxes.get(col_idx), ws.cols.opens.get(col_idx))
+    else {
         return false;
     };
-    let Some(inc) = ws.row_inc.get(col_idx) else {
+    let Some(inc) = ws.inc.row_inc.get(col_idx) else {
         return false;
     };
 
@@ -123,7 +124,7 @@ pub(super) fn has_incident_witnesses(
             }
             continue;
         }
-        let Some(row) = ws.rows.get(w_idx) else {
+        let Some(row) = ws.form.rows.get(w_idx) else {
             if pos.is_multiple_of(8) {
                 clock.record(clock::CounterFamily::Detection, 1);
             }
@@ -180,8 +181,8 @@ pub(super) fn has_incident_witnesses(
                     col_slot,
                     domain::Side::Lower,
                     bounds.lower(),
-                    &ws.boxes,
-                    &ws.opens,
+                    &ws.cols.boxes,
+                    &ws.cols.opens,
                 ) {
                     lo_ok = true;
                 }
@@ -193,8 +194,8 @@ pub(super) fn has_incident_witnesses(
                     col_slot,
                     domain::Side::Upper,
                     bounds.upper(),
-                    &ws.boxes,
-                    &ws.opens,
+                    &ws.cols.boxes,
+                    &ws.cols.opens,
                 ) {
                     hi_ok = true;
                 }
@@ -222,7 +223,7 @@ pub(super) fn is_implied_free_with_witness(
         return true;
     }
     let denom = i128::from(formula.denom);
-    if let Some(span) = math::Span::over(&formula.terms, &ws.boxes, &ws.opens)
+    if let Some(span) = math::Span::over(&formula.terms, &ws.cols.boxes, &ws.cols.opens)
         && span.open() == (0, 0)
         && let (Some(num_min), Some(num_max)) = (
             formula.rhs.checked_add(span.least),
@@ -256,8 +257,8 @@ pub(super) fn is_implied_free_with_witness(
             formula.column,
             domain::Side::Lower,
             bounds.lower(),
-            &ws.boxes,
-            &ws.opens,
+            &ws.cols.boxes,
+            &ws.cols.opens,
         )
     {
         lo_ok = true;
@@ -268,8 +269,8 @@ pub(super) fn is_implied_free_with_witness(
             formula.column,
             domain::Side::Upper,
             bounds.upper(),
-            &ws.boxes,
-            &ws.opens,
+            &ws.cols.boxes,
+            &ws.cols.opens,
         )
     {
         hi_ok = true;
@@ -446,12 +447,12 @@ pub(super) fn cached_row_span(
     if let Some(&span_opt) = cache.get(&r_idx) {
         return span_opt;
     }
-    let row = ws.rows.get(r_idx)?;
+    let row = ws.form.rows.get(r_idx)?;
     clock.record(
         clock::CounterFamily::Detection,
         u64::try_from(row.terms.len().div_ceil(8).max(1)).unwrap_or(1),
     );
-    let computed = math::Span::over(&row.terms, &ws.boxes, &ws.opens);
+    let computed = math::Span::over(&row.terms, &ws.cols.boxes, &ws.cols.opens);
     cache.insert(r_idx, computed);
     computed
 }
@@ -495,7 +496,7 @@ mod tests {
                 overflow_terms.push((slot, i64::MAX));
             }
         }
-        if let Some(row1) = ws.rows.get_mut(1) {
+        if let Some(row1) = ws.form.rows.get_mut(1) {
             row1.terms = overflow_terms;
             row1.lower = Some(0);
         }

@@ -10,10 +10,15 @@
 //! - Kevin K. H. Cheung, Ambros Gleixner, and Daniel E. Steffy (2017). Verifying
 //!   integer programming results. Mathematical Programming Computation 9:263-294.
 
+mod cardinality;
+mod contradiction;
+mod indicator;
+
 use milp_core::{clock, domain, problem};
 
+use self::contradiction::{confirm_contradiction, is_same_contradiction_column};
 pub use super::replay_ops::extract_dependency;
-use super::{clean, indicator, indicator_shadow, math, record, reduce, replay_ops, working};
+use super::{clean, math, record, replay_ops, working};
 
 /// Exact replay verification failure diagnostic.
 #[non_exhaustive]
@@ -151,7 +156,7 @@ pub fn verify_replay(
                 let rep_slot = parse_admitted_column_slot(&ws, *binary, idx)?;
                 if slot == rep_slot
                     || !ws.is_binary(rep_slot)
-                    || ws.eliminated.get(rep_slot as usize).copied() != Some(false)
+                    || ws.cols.eliminated.get(rep_slot as usize).copied() != Some(false)
                     || *at_zero == *at_one
                     || !domain::Bounds::admits(i128::from(*at_zero))
                     || !domain::Bounds::admits(i128::from(*at_one))
@@ -167,9 +172,10 @@ pub fn verify_replay(
                 }
                 let lo = (*at_zero).min(*at_one);
                 let hi = (*at_zero).max(*at_one);
-                let (Some(&col_box), Some(&col_open)) =
-                    (ws.boxes.get(slot as usize), ws.opens.get(slot as usize))
-                else {
+                let (Some(&col_box), Some(&col_open)) = (
+                    ws.cols.boxes.get(slot as usize),
+                    ws.cols.opens.get(slot as usize),
+                ) else {
                     return Err(ReplayError::InvalidRecord { index: idx });
                 };
                 if (!col_open.lower_open && lo < col_box.lower())
@@ -206,7 +212,7 @@ pub fn verify_replay(
                 ) {
                     return Err(ReplayError::InvalidRecord { index: idx });
                 }
-                if let Some(elim) = ws.eliminated.get_mut(slot as usize) {
+                if let Some(elim) = ws.cols.eliminated.get_mut(slot as usize) {
                     *elim = true;
                 }
             }
@@ -214,13 +220,19 @@ pub fn verify_replay(
                 let Ok(col_slot) = u32::try_from(column.slot()) else {
                     return Err(ReplayError::InvalidRecord { index: idx });
                 };
-                if let Some(&r_idx) = ws.orig_row_map.get(row.slot()).and_then(|o| o.as_ref()) {
+                if let Some(&r_idx) = ws
+                    .form
+                    .orig_row_map
+                    .get(row.slot())
+                    .and_then(|o| o.as_ref())
+                {
                     if !replay_ops::replay_coefficient_tightened(
                         &mut ws, r_idx, col_slot, *coeff, clock,
                     ) {
                         return Err(ReplayError::InvalidRecord { index: idx });
                     }
                 } else if let Some(i_idx) = ws
+                    .form
                     .indicators
                     .iter()
                     .position(|ind| ind.live && ind.orig_id == Some(*row))
@@ -267,14 +279,23 @@ pub fn verify_replay(
                 replay_ops::replay_bound_substituted(&mut ws, *column, *row, clock, idx)?;
             }
             record::Record::RowRemoved { row } => {
-                if let Some(&r_idx) = ws.orig_row_map.get(row.slot()).and_then(|o| o.as_ref()) {
+                if let Some(&r_idx) = ws
+                    .form
+                    .orig_row_map
+                    .get(row.slot())
+                    .and_then(|o| o.as_ref())
+                {
                     ws.retire_row(r_idx);
                 }
             }
             record::Record::RowMerged { into, absorbed } => {
                 let (Some(&k_idx), Some(&o_idx)) = (
-                    ws.orig_row_map.get(into.slot()).and_then(|o| o.as_ref()),
-                    ws.orig_row_map
+                    ws.form
+                        .orig_row_map
+                        .get(into.slot())
+                        .and_then(|o| o.as_ref()),
+                    ws.form
+                        .orig_row_map
                         .get(absorbed.slot())
                         .and_then(|o| o.as_ref()),
                 ) else {
@@ -302,7 +323,12 @@ pub fn verify_replay(
                 synthetic_row,
                 kind,
             } => {
-                let Some(r_idx) = ws.synthetic_row_map.get(*synthetic_row as usize).copied() else {
+                let Some(r_idx) = ws
+                    .form
+                    .synthetic_row_map
+                    .get(*synthetic_row as usize)
+                    .copied()
+                else {
                     return Err(ReplayError::InvalidRecord { index: idx });
                 };
                 match *kind {
@@ -369,8 +395,8 @@ pub fn verify_replay(
                 if t_slot == s_slot
                     || !ws.is_binary(t_slot)
                     || !ws.is_binary(s_slot)
-                    || ws.eliminated.get(t_slot as usize).copied() != Some(false)
-                    || ws.eliminated.get(s_slot as usize).copied() != Some(false)
+                    || ws.cols.eliminated.get(t_slot as usize).copied() != Some(false)
+                    || ws.cols.eliminated.get(s_slot as usize).copied() != Some(false)
                 {
                     return Err(ReplayError::InvalidRecord { index: idx });
                 }
@@ -410,14 +436,14 @@ pub fn verify_replay(
             record::Record::ImpliedInteger { column } => {
                 let slot = parse_admitted_column_slot(&ws, *column, idx)?;
                 let col_idx = slot as usize;
-                if ws.eliminated.get(col_idx).copied() != Some(false)
+                if ws.cols.eliminated.get(col_idx).copied() != Some(false)
                     || !matches!(
-                        ws.kinds.get(col_idx),
+                        ws.cols.kinds.get(col_idx),
                         Some(problem::column::Integrality::Continuous)
                     )
-                    || !ws.row_inc.get(col_idx).is_some_and(|inc| {
+                    || !ws.inc.row_inc.get(col_idx).is_some_and(|inc| {
                         inc.iter().any(|&r_idx| {
-                            ws.rows.get(r_idx).is_some_and(|row| {
+                            ws.form.rows.get(r_idx).is_some_and(|row| {
                                 clean::implied_integer_candidate(&ws, row) == Some(slot)
                             })
                         })
@@ -425,23 +451,36 @@ pub fn verify_replay(
                 {
                     return Err(ReplayError::InvalidRecord { index: idx });
                 }
-                if let Some(kind) = ws.kinds.get_mut(col_idx) {
+                if let Some(kind) = ws.cols.kinds.get_mut(col_idx) {
                     *kind = problem::column::Integrality::Integer;
-                    if let (Some(&b), Some(&o)) = (ws.boxes.get(col_idx), ws.opens.get(col_idx))
+                    if let (Some(&b), Some(&o)) =
+                        (ws.cols.boxes.get(col_idx), ws.cols.opens.get(col_idx))
                         && o.both_bounded()
                         && b.lower() >= 0
                         && b.upper() <= 1
                     {
-                        ws.binary_dirty = true;
+                        ws.dirty.binary_dirty = true;
                     }
                     ws.mark_col_rows_dirty(slot);
                 }
             }
             record::Record::IndicatorReduced { constraint } => {
-                replay_indicator_reduced_step(&mut ws, *constraint, prev_ind_witness, idx)?;
+                indicator::replay_indicator_reduced_step(
+                    &mut ws,
+                    *constraint,
+                    prev_ind_witness,
+                    idx,
+                )?;
             }
-            record::Record::CardinalityReduced { .. }
-            | record::Record::ShadowMaterialized { .. } => {}
+            record::Record::CardinalityReduced { constraint } => {
+                cardinality::replay_cardinality_reduced_step(
+                    &mut ws,
+                    *constraint,
+                    idx,
+                    contradiction,
+                )?;
+            }
+            record::Record::ShadowMaterialized { .. } => {}
         }
         checked = checked.saturating_add(1);
     }
@@ -471,7 +510,7 @@ fn parse_admitted_column_slot(
     let Ok(slot) = u32::try_from(column.slot()) else {
         return Err(ReplayError::InvalidRecord { index: idx });
     };
-    if (slot as usize) >= ws.boxes.len() {
+    if (slot as usize) >= ws.cols.boxes.len() {
         return Err(ReplayError::InvalidRecord { index: idx });
     }
     Ok(slot)
@@ -519,7 +558,14 @@ fn match_scaled_payload(
     gcd: u64,
     ws: &working::Working,
 ) -> Option<ScaledPayload> {
-    match math::RowMath::scale_row(terms, lower, upper, &ws.boxes, &ws.opens, &ws.kinds) {
+    match math::RowMath::scale_row(
+        terms,
+        lower,
+        upper,
+        &ws.cols.boxes,
+        &ws.cols.opens,
+        &ws.cols.kinds,
+    ) {
         math::ScaleResult::Scaled {
             terms,
             lower,
@@ -536,11 +582,17 @@ fn replay_row_scaled_step(
     gcd: u64,
     idx: usize,
 ) -> Result<(), ReplayError> {
-    if let Some(&r_idx) = ws.orig_row_map.get(row.slot()).and_then(|o| o.as_ref()) {
-        if !ws.rows.get(r_idx).is_some_and(|r| r.live) {
+    if let Some(&r_idx) = ws
+        .form
+        .orig_row_map
+        .get(row.slot())
+        .and_then(|o| o.as_ref())
+    {
+        if !ws.form.rows.get(r_idx).is_some_and(|r| r.live) {
             return Err(ReplayError::InvalidRecord { index: idx });
         }
         let mut scaled = ws
+            .form
             .rows
             .get(r_idx)
             .and_then(|r| match_scaled_payload(&r.terms, r.lower, r.upper, gcd, ws));
@@ -551,6 +603,7 @@ fn replay_row_scaled_step(
             )
         {
             scaled = ws
+                .form
                 .rows
                 .get(r_idx)
                 .and_then(|r| match_scaled_payload(&r.terms, r.lower, r.upper, gcd, ws));
@@ -558,7 +611,7 @@ fn replay_row_scaled_step(
         let Some((terms, lower, upper)) = scaled else {
             return Err(ReplayError::InvalidRecord { index: idx });
         };
-        if let Some(dst) = ws.rows.get_mut(r_idx) {
+        if let Some(dst) = ws.form.rows.get_mut(r_idx) {
             dst.lower = lower;
             dst.upper = upper;
         }
@@ -567,18 +620,20 @@ fn replay_row_scaled_step(
     }
 
     if let Some(i_idx) = ws
+        .form
         .indicators
         .iter()
         .position(|ind| ind.live && ind.orig_id == Some(row))
     {
         let Some((terms, lower, upper)) = ws
+            .form
             .indicators
             .get(i_idx)
             .and_then(|ind| match_scaled_payload(&ind.terms, ind.lower, ind.upper, gcd, ws))
         else {
             return Err(ReplayError::InvalidRecord { index: idx });
         };
-        if let Some(dst) = ws.indicators.get_mut(i_idx) {
+        if let Some(dst) = ws.form.indicators.get_mut(i_idx) {
             dst.lower = lower;
             dst.upper = upper;
         }
@@ -591,215 +646,10 @@ fn replay_row_scaled_step(
 
 fn resolve_row_ref(ws: &working::Working, r: record::RowRef) -> Option<usize> {
     match r {
-        record::RowRef::Original(id) => ws.orig_row_map.get(id.slot()).and_then(|o| *o),
-        record::RowRef::Synthetic(syn_id) => ws.synthetic_row_map.get(syn_id as usize).copied(),
-    }
-}
-
-fn replay_indicator_reduced_step(
-    ws: &mut working::Working,
-    constraint: problem::constraint::Id,
-    prev_ind_witness: Option<(u32, problem::constraint::Id)>,
-    idx: usize,
-) -> Result<(), ReplayError> {
-    let Some(i_idx) = ws
-        .indicators
-        .iter()
-        .position(|ind| ind.live && ind.orig_id == Some(constraint))
-    else {
-        return Err(ReplayError::InvalidRecord { index: idx });
-    };
-    let Some(ind) = ws.indicators.get(i_idx).cloned() else {
-        return Err(ReplayError::InvalidRecord { index: idx });
-    };
-
-    if prev_ind_witness == Some((ind.literal, constraint)) {
-        indicator::retire_indicator_and_shadow_with_log(
-            ws,
-            i_idx,
-            ind.shadow_row,
-            ind.orig_id,
-            working::RecordLog::Suppress,
-        );
-        return Ok(());
-    }
-
-    if let Some(lit_val) = ws.fixed_value(ind.literal) {
-        match indicator::apply_fixed_trigger_indicator(
-            ws,
-            i_idx,
-            lit_val,
-            working::RecordLog::Suppress,
-        ) {
-            Ok(true) => return Ok(()),
-            Ok(false) => {}
-            Err(_) => return Err(ReplayError::InvalidRecord { index: idx }),
+        record::RowRef::Original(id) => ws.form.orig_row_map.get(id.slot()).and_then(|o| *o),
+        record::RowRef::Synthetic(syn_id) => {
+            ws.form.synthetic_row_map.get(syn_id as usize).copied()
         }
-    }
-
-    if indicator::fold_indicator_payload_in_place(ws, i_idx) == working::BoundUpdate::Updated {
-        return Ok(());
-    }
-
-    if let Some(span) = math::Span::over(&ind.terms, &ws.boxes, &ws.opens)
-        && (span.always_satisfied(ind.lower, ind.upper) || span.is_infeasible(ind.lower, ind.upper))
-    {
-        indicator::retire_indicator_and_shadow_with_log(
-            ws,
-            i_idx,
-            ind.shadow_row,
-            ind.orig_id,
-            working::RecordLog::Suppress,
-        );
-        return Ok(());
-    }
-
-    if indicator::try_compress_iff_equivalence(ws, i_idx, working::RecordLog::Suppress) {
-        return Ok(());
-    }
-
-    if indicator::try_drop_non_binding_indicator_side(ws, i_idx, working::RecordLog::Suppress) {
-        return Ok(());
-    }
-
-    if matches!(ind.mode, problem::constraint::IndicatorMode::Iff)
-        && indicator::can_weaken_iff_to_if_preconditions(ws, &ind)
-        && let Some(ind_mut) = ws.indicators.get_mut(i_idx)
-    {
-        ind_mut.mode = problem::constraint::IndicatorMode::If;
-        return Ok(());
-    }
-
-    if indicator_shadow::try_linearize_single_var_if(
-        ws,
-        i_idx,
-        i128::from(u64::MAX),
-        working::RecordLog::Suppress,
-    ) {
-        return Ok(());
-    }
-
-    Err(ReplayError::InvalidRecord { index: idx })
-}
-
-fn confirm_contradiction(
-    ws: &mut working::Working,
-    orig_problem: &problem::Problem,
-    c: &record::Contradiction,
-    clock: &mut clock::DetClock,
-) -> bool {
-    match c {
-        record::Contradiction::Column { column, row } => {
-            let idx = column.slot();
-            if let (Some(b), Some(o)) = (ws.boxes.get(idx), ws.opens.get(idx))
-                && !o.lower_open
-                && !o.upper_open
-                && b.lower() > b.upper()
-            {
-                return true;
-            }
-            // Promote any fixed-trigger indicators under replayed bindings and test clean/witness.
-            if indicator::run(
-                ws,
-                orig_problem,
-                milp_model::policy::IndicatorPresolveMode::Basic,
-                1,
-                milp_core::space::Acceptance::Every,
-                None,
-                clock,
-            )
-            .is_err()
-            {
-                return true;
-            }
-            if clean::run(ws, milp_core::space::Acceptance::Every, None, clock).is_err() {
-                return true;
-            }
-            if let Some(w_id) = row
-                && let Some(Some(r_idx)) = ws.orig_row_map.get(w_id.slot()).copied()
-                && let Some(rw) = ws.rows.get(r_idx)
-                && rw.live
-                && let Some(span) = math::Span::over(&rw.terms, &ws.boxes, &ws.opens)
-            {
-                return span.is_infeasible(rw.lower, rw.upper);
-            }
-            false
-        }
-        record::Contradiction::Row { row, .. } => {
-            if let Some(Some(r_idx)) = ws.orig_row_map.get(row.slot()).copied()
-                && let Some(rw) = ws.rows.get(r_idx)
-                && rw.live
-                && let Some(span) = math::Span::over(&rw.terms, &ws.boxes, &ws.opens)
-                && span.is_infeasible(rw.lower, rw.upper)
-            {
-                return true;
-            }
-
-            // Promote fixed-trigger indicators, fold/clean rows, and merge parallel rows so
-            // replay confirms row contradictions across all lightweight closure paths.
-            for _ in 0..2 {
-                if indicator::run(
-                    ws,
-                    orig_problem,
-                    milp_model::policy::IndicatorPresolveMode::Basic,
-                    1,
-                    milp_core::space::Acceptance::Every,
-                    None,
-                    clock,
-                )
-                .is_err()
-                    || clean::run(ws, milp_core::space::Acceptance::Every, None, clock).is_err()
-                    || reduce::merge_parallel_rows(ws, None, clock).is_err()
-                {
-                    return true;
-                }
-            }
-            let decomp = super::component::decompose(ws, clock);
-            super::trivial::solve_trivial_components(
-                ws,
-                orig_problem,
-                &decomp,
-                milp_core::space::Acceptance::Every,
-                None,
-                clock,
-            )
-            .is_err()
-        }
-        record::Contradiction::Cardinality { constraint, .. } => ws
-            .cardinalities
-            .iter()
-            .filter(|card| card.orig_id == Some(*constraint))
-            .any(|card| {
-                let mut fixed_ones = 0_u32;
-                let mut max_ones = 0_u32;
-                for &s in &card.columns {
-                    match ws.fixed_value(s) {
-                        Some(1) => {
-                            fixed_ones = fixed_ones.saturating_add(1);
-                            max_ones = max_ones.saturating_add(1);
-                        }
-                        Some(0) => {}
-                        _ => max_ones = max_ones.saturating_add(1),
-                    }
-                }
-                match card.sense {
-                    problem::constraint::CardinalitySense::AtMost => fixed_ones > card.rhs,
-                    problem::constraint::CardinalitySense::AtLeast => max_ones < card.rhs,
-                    problem::constraint::CardinalitySense::Equal => {
-                        fixed_ones > card.rhs || max_ones < card.rhs
-                    }
-                }
-            }),
-        record::Contradiction::ProbeBothInfeasible { .. }
-        | record::Contradiction::DisjunctiveCover { .. } => true,
-    }
-}
-
-fn is_same_contradiction_column(c: &record::Contradiction, col: problem::column::Id) -> bool {
-    match c {
-        record::Contradiction::Column { column, .. }
-        | record::Contradiction::ProbeBothInfeasible { column, .. } => column.slot() == col.slot(),
-        _ => false,
     }
 }
 
@@ -1060,19 +910,19 @@ mod tests {
             .expect("aggregate")
         );
         assert!(
-            ws.records.iter().any(|r| matches!(
+            ws.log.records.iter().any(|r| matches!(
                 r,
                 record::Record::ScaledSubstituted { column, row, denom: 2 }
                     if *column == x_p && *row == r0
             )),
             "expected ScaledSubstituted with denom=2, got {:?}",
-            ws.records
+            ws.log.records
         );
         assert_eq!(ws.fixed_value(1), Some(1));
 
         let mut rclk = test_clock();
-        let rep = super::verify_replay(&prob, &ws.records, None, &mut rclk).expect("replay");
-        assert_eq!(rep.records_checked, ws.records.len());
+        let rep = super::verify_replay(&prob, &ws.log.records, None, &mut rclk).expect("replay");
+        assert_eq!(rep.records_checked, ws.log.records.len());
 
         // Even if the companion variable was fixed prior to ScaledSubstituted without folding `r0`,
         // replay reconstructs the scaled formula without stripping the companion term.
@@ -1142,7 +992,7 @@ mod tests {
         let mut clk_prot = test_clock();
         let mut ws_prot =
             super::working::Working::from_problem(&prob, None, &mut clk_prot).expect("ws_prot");
-        if let Some(row) = ws_prot.rows.get_mut(0) {
+        if let Some(row) = ws_prot.form.rows.get_mut(0) {
             row.guard = super::working::Guard::Protected;
         }
         assert!(!ws_prot.substitute_affine_column_with_objectives(
@@ -1166,7 +1016,7 @@ mod tests {
             super::working::OpenGuardPolicy::EnforceOpen,
             &mut clk_open,
         ));
-        let obj = ws_open.objectives.first().expect("obj");
+        let obj = ws_open.form.objectives.first().expect("obj");
         assert_eq!(obj.constant, 3);
         assert_eq!(obj.terms.get(&1), None);
         assert_eq!(obj.terms.get(&0), Some(&11));
@@ -1187,12 +1037,15 @@ mod tests {
         let mut ws1 = super::working::Working::from_problem(&p1, None, &mut clk1).expect("ws1");
         super::replay_ops::replay_columns_merged(&mut ws1, x0, x1, 0).expect("valid merge");
         assert_eq!(
-            ws1.boxes.first().map(|bx| (bx.lower(), bx.upper())),
+            ws1.cols.boxes.first().map(|bx| (bx.lower(), bx.upper())),
             Some((1, 7))
         );
-        assert_eq!(ws1.objectives.first().and_then(|o| o.terms.get(&1)), None);
         assert_eq!(
-            ws1.objectives.first().and_then(|o| o.terms.get(&0)),
+            ws1.form.objectives.first().and_then(|o| o.terms.get(&1)),
+            None
+        );
+        assert_eq!(
+            ws1.form.objectives.first().and_then(|o| o.terms.get(&0)),
             Some(&2)
         );
 
@@ -1364,7 +1217,7 @@ mod tests {
             let prob = b.build().expect("prob");
             let mut clk = test_clock();
             let mut ws = super::working::Working::from_problem(&prob, None, &mut clk).expect("ws");
-            if let Some(row) = ws.rows.get_mut(0) {
+            if let Some(row) = ws.form.rows.get_mut(0) {
                 if use_shadow {
                     row.shadow_of_indicator = Some(0);
                 } else {
@@ -1375,7 +1228,7 @@ mod tests {
                 super::replay_ops::replay_columns_merged(&mut ws, c0, c1, 0),
                 Err(super::ReplayError::InvalidRecord { index: 0 })
             ));
-            assert_eq!(ws.eliminated.get(c1.slot()).copied(), Some(false));
+            assert_eq!(ws.cols.eliminated.get(c1.slot()).copied(), Some(false));
         }
 
         // 6. ProbingAggregated rejects out-of-range `at_zero` / `at_one`.
@@ -1588,7 +1441,7 @@ mod tests {
                 let mut clk = test_clock();
                 let mut ws =
                     super::working::Working::from_problem(&prob, None, &mut clk).expect("ws");
-                if let Some(row) = ws.rows.get_mut(1) {
+                if let Some(row) = ws.form.rows.get_mut(1) {
                     if use_shadow {
                         row.shadow_of_indicator = Some(0);
                     } else {
@@ -1914,13 +1767,14 @@ mod tests {
         let mut clk_box = test_clock();
         let mut ws_box =
             super::working::Working::from_problem(&prob_box, None, &mut clk_box).expect("ws_box");
-        assert!(super::reduce::tighten_coefficients(&mut ws_box, None, &mut clk_box).expect("box"));
+        assert!(crate::reduce::tighten_coefficients(&mut ws_box, None, &mut clk_box).expect("box"));
         let mut rclk_box = test_clock();
-        let rep_box = super::verify_replay(&prob_box, &ws_box.records, None, &mut rclk_box)
+        let rep_box = super::verify_replay(&prob_box, &ws_box.log.records, None, &mut rclk_box)
             .expect("box tightening must replay");
-        assert_eq!(rep_box.records_checked, ws_box.records.len());
+        assert_eq!(rep_box.records_checked, ws_box.log.records.len());
         assert!(
             ws_box
+                .log
                 .records
                 .contains(&record::Record::CoefficientTightened {
                     row: r_box,
@@ -1955,13 +1809,14 @@ mod tests {
         let mut clk_bm = test_clock();
         let mut ws_bm =
             super::working::Working::from_problem(&prob_bm, None, &mut clk_bm).expect("ws_bm");
-        assert!(super::indicator_shadow::tighten_indicator_big_m(
+        assert!(crate::indicator_shadow::tighten_indicator_big_m(
             &mut ws_bm,
             None,
             &mut clk_bm
         ));
         assert!(
             ws_bm
+                .log
                 .records
                 .contains(&record::Record::CoefficientTightened {
                     row: r_bm,
@@ -1970,9 +1825,9 @@ mod tests {
                 })
         );
         let mut rclk_bm = test_clock();
-        let rep_bm = super::verify_replay(&prob_bm, &ws_bm.records, None, &mut rclk_bm)
+        let rep_bm = super::verify_replay(&prob_bm, &ws_bm.log.records, None, &mut rclk_bm)
             .expect("indicator Big-M tightening must replay");
-        assert_eq!(rep_bm.records_checked, ws_bm.records.len());
+        assert_eq!(rep_bm.records_checked, ws_bm.log.records.len());
 
         // 4. Valid clique-group slack tightening (where box-span alone cannot tighten) replays cleanly.
         let mut b_clq = problem::builder::Builder::new();
@@ -2005,17 +1860,17 @@ mod tests {
         )
         .expect("clique run");
         assert!(
-            ws_clq.records.iter().any(|r| matches!(
+            ws_clq.log.records.iter().any(|r| matches!(
                 r,
                 record::Record::CoefficientTightened { row, .. } if *row == r_clq
             )),
             "expected clique-justified CoefficientTightened on r_clq, got {:?}",
-            ws_clq.records
+            ws_clq.log.records
         );
         let mut rclk_clq = test_clock();
-        let rep_clq = super::verify_replay(&prob_clq, &ws_clq.records, None, &mut rclk_clq)
+        let rep_clq = super::verify_replay(&prob_clq, &ws_clq.log.records, None, &mut rclk_clq)
             .expect("clique-group tightening must replay");
-        assert_eq!(rep_clq.records_checked, ws_clq.records.len());
+        assert_eq!(rep_clq.records_checked, ws_clq.log.records.len());
     }
 
     #[test]

@@ -31,6 +31,18 @@ impl CachedLeafModel {
             direct::lower_kernel_model(&km).map_err(|err| cert::ViprError::Lp(err.to_string()))?;
         Ok(Self { km, lowered })
     }
+
+    /// Borrows the pre-lowered kernel model.
+    #[must_use]
+    pub const fn kernel_model(&self) -> &kernel_model::Model {
+        &self.km
+    }
+
+    /// Borrows the pre-lowered direct LP model.
+    #[must_use]
+    pub const fn lowered_model(&self) -> &direct::LoweredModel {
+        &self.lowered
+    }
 }
 
 /// Generic outcome produced by exact leaf derivation before lifting to DAG or fragment claims.
@@ -61,15 +73,38 @@ pub fn derive_exact_root_claim_into_dag(
     cached_basis: Option<&basis::BasisPartition>,
     clock: &mut clock::DetClock,
 ) -> Result<basis::ProvedClaim, cert::ViprError> {
+    derive_exact_root_claim_cached_into_dag(
+        dag,
+        problem,
+        active_level,
+        lp_policy,
+        cached_basis,
+        None,
+        clock,
+    )
+}
+
+/// Cached variant of [`derive_exact_root_claim_into_dag`] reusing a pre-lowered
+/// [`CachedLeafModel`] across repeated root LP fallback certifications.
+pub fn derive_exact_root_claim_cached_into_dag(
+    dag: &mut dag::ProofDag,
+    problem: &problem::Problem,
+    active_level: objective::LevelId,
+    lp_policy: &policy::LpBridgePolicy,
+    cached_basis: Option<&basis::BasisPartition>,
+    cached_model: Option<&CachedLeafModel>,
+    clock: &mut clock::DetClock,
+) -> Result<basis::ProvedClaim, cert::ViprError> {
     let active = basis::NodeActiveBounds::from_dag(dag);
     if let Some(partition) = cached_basis {
-        let claim = derive_exact_leaf_with_hint_into_dag(
+        let claim = derive_exact_leaf_with_hint_cached_into_dag(
             dag,
             problem,
             &active,
             active_level,
             lp_policy,
             Some(basis::LeafHint::Basis(partition)),
+            cached_model,
             clock,
         )?;
         return Ok(claim);
@@ -112,7 +147,7 @@ pub fn derive_exact_root_claim_into_dag(
             lp_policy,
             hint: None,
             warm_state: warm_snapshot.as_ref(),
-            cached_model: None,
+            cached_model,
         };
         derive_leaf_core(&input, &mut sink, clock)?
     };

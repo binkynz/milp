@@ -6,7 +6,22 @@ use milp_model::kernel::{regime, structure, trail};
 use milp_model::lp_bridge::{basis, direct, session};
 use milp_model::policy;
 
-use crate::{self as heur, adapter, dive, pool, scheduler, suite};
+use crate::{self as heur, adapter, dive, pool, scheduler, suite, verify};
+
+/// Retained LP, warm-start, dual-bound, and completion context owned by
+/// [`suite::HeurSuite`].
+#[derive(Clone, Debug, Default)]
+pub(super) struct HeurLpContext {
+    pub(super) warm_basis: Option<basis::BasisState>,
+    pub(super) lowered: Option<std::sync::Arc<direct::LoweredModel>>,
+    pub(super) shared_model: Option<std::sync::Arc<milp_model::kernel::model::Model>>,
+    pub(super) root_point: Option<Vec<f64>>,
+    pub(super) pre_lp_seed: Option<Vec<i64>>,
+    pub(super) root_row_duals: Option<Vec<f64>>,
+    pub(super) lp_cost_hint_sub_ticks: Option<u64>,
+    pub(super) dual_bound: Option<f64>,
+    pub(super) completion: verify::CompletionAccount,
+}
 
 pub(super) struct StageSelectionInput {
     pub(super) stage: heur::ExecutionStage,

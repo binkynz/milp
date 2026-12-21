@@ -13,6 +13,8 @@
 //!   Weninger (2020). Presolve reductions in mixed integer programming. INFORMS
 //!   Journal on Computing 32(2):473-506.
 
+pub(crate) mod stamp;
+
 use milp_core::{clock, domain, problem};
 use milp_model::kernel;
 
@@ -46,146 +48,77 @@ pub enum BranchOutcome {
     Interrupted,
 }
 
+/// Scratch state for incremental row-span refreshes and local implication collection.
+struct RowRefreshState {
+    touched_rows: Vec<usize>,
+    refresh_row_stamp: Vec<u32>,
+    cur_refresh_stamp: u32,
+    implied_buf: Vec<(u32, domain::Side, i64)>,
+}
+
 /// Reusable sparse incremental workspace supporting O(deg) branch propagation.
 pub struct SparseBranchEngine {
     num_cols: usize,
     base_row_spans: Vec<Option<math::Span>>,
-    /// Stamp-isolated column bound overrides for zero-allocation O(touched) rollback.
-    col_stamp: Vec<u32>,
-    cur_col_stamp: u32,
-    lo_override: Vec<i64>,
-    hi_override: Vec<i64>,
-    lo_open_override: Vec<bool>,
-    hi_open_override: Vec<bool>,
-    touched_cols: Vec<u32>,
-    queued: Vec<u32>,
-    queue: Vec<u32>,
-    /// Incremental row residual spans under current branch (`row_stamp`-isolated).
-    row_stamp: Vec<u32>,
-    cur_row_stamp: u32,
-    row_least: Vec<i128>,
-    row_most: Vec<i128>,
-    row_open_lo: Vec<usize>,
-    row_open_hi: Vec<usize>,
-    touched_rows: Vec<usize>,
-    /// Snapshot of column contributions BEFORE last queue update per `(row, col)` delta!
-    /// To make incremental residual updates O(deg) even when a column tightens multiple times,
-    /// store committed `(lo_seen, hi_seen)` per queued flush!
-    flushed_lo: Vec<i64>,
-    flushed_hi: Vec<i64>,
-    flushed_lo_open: Vec<bool>,
-    flushed_hi_open: Vec<bool>,
+    /// Stamp-isolated column bound overrides and queue for zero-allocation rollback.
+    cols: stamp::StampedColBounds,
+    /// Incremental row residual spans under the current branch.
+    rows: stamp::StampedRowSpans,
+    /// Row-refresh deduplication and local implied-bound scratch buffers.
+    refresh: RowRefreshState,
     /// Global working bounds snapshot synchronized with `base_row_spans`.
-    base_lo: Vec<i64>,
-    base_hi: Vec<i64>,
-    base_lo_open: Vec<bool>,
-    base_hi_open: Vec<bool>,
-    /// Stamp-isolated deduplication for rows recomputed during incremental base refreshes.
-    refresh_row_stamp: Vec<u32>,
-    cur_refresh_stamp: u32,
-    /// Local implied queue buffer.
-    implied_buf: Vec<(u32, domain::Side, i64)>,
+    base_bounds: stamp::ColBoundSnapshot,
 }
 
 impl SparseBranchEngine {
     /// Precomputes base `O(nnz)` spans and allocates stamped O(deg) scratch buffers.
     pub fn new(ws: &working::Working, clock: &mut clock::DetClock) -> Self {
-        let num_cols = ws.boxes.len();
-        let num_rows = ws.rows.len();
+        let num_cols = ws.cols.boxes.len();
+        let num_rows = ws.form.rows.len();
         let mut base_row_spans = Vec::with_capacity(num_rows);
         let mut scan_ops = u64::try_from(num_cols).unwrap_or(u64::MAX);
-        for row in &ws.rows {
+        for row in &ws.form.rows {
             if row.live {
                 scan_ops = scan_ops.saturating_add(u64::try_from(row.terms.len()).unwrap_or(0));
-                base_row_spans.push(math::Span::over(&row.terms, &ws.boxes, &ws.opens));
+                base_row_spans.push(math::Span::over(&row.terms, &ws.cols.boxes, &ws.cols.opens));
             } else {
                 base_row_spans.push(None);
             }
         }
         clock.record(clock::CounterFamily::Scan, scan_ops.div_ceil(8).max(1));
 
-        let flushed_lo: Vec<i64> = ws.boxes.iter().map(|b| b.lower()).collect();
-        let flushed_hi: Vec<i64> = ws.boxes.iter().map(|b| b.upper()).collect();
-        let flushed_lo_open: Vec<bool> = ws.opens.iter().map(|o| o.lower_open).collect();
-        let flushed_hi_open: Vec<bool> = ws.opens.iter().map(|o| o.upper_open).collect();
-        let base_lo = flushed_lo.clone();
-        let base_hi = flushed_hi.clone();
-        let base_lo_open = flushed_lo_open.clone();
-        let base_hi_open = flushed_hi_open.clone();
+        let flushed = stamp::ColBoundSnapshot::from_working(ws);
+        let base_bounds = flushed.clone();
 
         Self {
             num_cols,
             base_row_spans,
-            col_stamp: vec![0; num_cols],
-            cur_col_stamp: 0,
-            lo_override: vec![0; num_cols],
-            hi_override: vec![0; num_cols],
-            lo_open_override: vec![false; num_cols],
-            hi_open_override: vec![false; num_cols],
-            touched_cols: Vec::new(),
-            queued: vec![0; num_cols],
-            queue: Vec::new(),
-            row_stamp: vec![0; num_rows],
-            cur_row_stamp: 0,
-            row_least: vec![0; num_rows],
-            row_most: vec![0; num_rows],
-            row_open_lo: vec![0; num_rows],
-            row_open_hi: vec![0; num_rows],
-            touched_rows: Vec::new(),
-            flushed_lo,
-            flushed_hi,
-            flushed_lo_open,
-            flushed_hi_open,
-            base_lo,
-            base_hi,
-            base_lo_open,
-            base_hi_open,
-            refresh_row_stamp: vec![0; num_rows],
-            cur_refresh_stamp: 0,
-            implied_buf: Vec::new(),
+            cols: stamp::StampedColBounds::new(num_cols, flushed),
+            rows: stamp::StampedRowSpans::new(num_rows),
+            refresh: RowRefreshState {
+                touched_rows: Vec::new(),
+                refresh_row_stamp: vec![0; num_rows],
+                cur_refresh_stamp: 0,
+                implied_buf: Vec::new(),
+            },
+            base_bounds,
         }
     }
 
     fn ensure_col_capacity(&mut self, ws: &working::Working) {
-        let new_cols = ws.boxes.len();
+        let new_cols = ws.cols.boxes.len();
         if new_cols <= self.num_cols {
             return;
         }
-        self.col_stamp.resize(new_cols, 0);
-        self.lo_override.resize(new_cols, 0);
-        self.hi_override.resize(new_cols, 0);
-        self.lo_open_override.resize(new_cols, false);
-        self.hi_open_override.resize(new_cols, false);
-        self.queued.resize(new_cols, 0);
-        for (b, o) in ws
-            .boxes
-            .get(self.num_cols..new_cols)
-            .unwrap_or(&[])
-            .iter()
-            .zip(ws.opens.get(self.num_cols..new_cols).unwrap_or(&[]).iter())
-        {
-            self.flushed_lo.push(b.lower());
-            self.flushed_hi.push(b.upper());
-            self.flushed_lo_open.push(o.lower_open);
-            self.flushed_hi_open.push(o.upper_open);
-            self.base_lo.push(b.lower());
-            self.base_hi.push(b.upper());
-            self.base_lo_open.push(o.lower_open);
-            self.base_hi_open.push(o.upper_open);
-        }
+        self.cols.extend_from_working(ws, self.num_cols);
+        self.base_bounds.extend_from_working(ws, self.num_cols);
         self.num_cols = new_cols;
     }
 
     fn ensure_row_capacity(&mut self, num_rows: usize) {
-        if self.row_stamp.len() < num_rows {
-            self.row_stamp.resize(num_rows, 0);
-            self.row_least.resize(num_rows, 0);
-            self.row_most.resize(num_rows, 0);
-            self.row_open_lo.resize(num_rows, 0);
-            self.row_open_hi.resize(num_rows, 0);
-        }
-        if self.refresh_row_stamp.len() < num_rows {
-            self.refresh_row_stamp.resize(num_rows, 0);
+        self.rows.ensure_capacity(num_rows);
+        if self.refresh.refresh_row_stamp.len() < num_rows {
+            self.refresh.refresh_row_stamp.resize(num_rows, 0);
         }
     }
 
@@ -194,31 +127,21 @@ impl SparseBranchEngine {
         self.ensure_col_capacity(ws);
         self.base_row_spans.clear();
         let mut scan_ops = 0_u64;
-        for row in &ws.rows {
+        for row in &ws.form.rows {
             if row.live {
                 scan_ops = scan_ops.saturating_add(u64::try_from(row.terms.len()).unwrap_or(0));
-                self.base_row_spans
-                    .push(math::Span::over(&row.terms, &ws.boxes, &ws.opens));
+                self.base_row_spans.push(math::Span::over(
+                    &row.terms,
+                    &ws.cols.boxes,
+                    &ws.cols.opens,
+                ));
             } else {
                 self.base_row_spans.push(None);
             }
         }
-        for (c_idx, (b, o)) in ws.boxes.iter().zip(ws.opens.iter()).enumerate() {
-            if let Some(v) = self.base_lo.get_mut(c_idx) {
-                *v = b.lower();
-            }
-            if let Some(v) = self.base_hi.get_mut(c_idx) {
-                *v = b.upper();
-            }
-            if let Some(v) = self.base_lo_open.get_mut(c_idx) {
-                *v = o.lower_open;
-            }
-            if let Some(v) = self.base_hi_open.get_mut(c_idx) {
-                *v = o.upper_open;
-            }
-        }
+        self.base_bounds.sync_from_working(ws);
         clock.record(clock::CounterFamily::Scan, scan_ops.div_ceil(8).max(1));
-        self.ensure_row_capacity(ws.rows.len());
+        self.ensure_row_capacity(ws.form.rows.len());
     }
 
     /// Incrementally updates cached base row spans for columns whose global bounds changed
@@ -243,20 +166,22 @@ impl SparseBranchEngine {
     ) {
         self.ensure_col_capacity(ws);
         let prev_rows = self.base_row_spans.len();
-        let cur_rows = ws.rows.len();
+        let cur_rows = ws.form.rows.len();
         self.ensure_row_capacity(cur_rows);
 
-        if self.cur_refresh_stamp >= u32::MAX - 2 {
-            self.refresh_row_stamp.fill(0);
-            self.cur_refresh_stamp = 0;
+        if self.refresh.cur_refresh_stamp >= u32::MAX - 2 {
+            self.refresh.refresh_row_stamp.fill(0);
+            self.refresh.cur_refresh_stamp = 0;
         }
-        self.cur_refresh_stamp = self.cur_refresh_stamp.saturating_add(1);
+        self.refresh.cur_refresh_stamp = self.refresh.cur_refresh_stamp.saturating_add(1);
+        let cur_refresh = self.refresh.cur_refresh_stamp;
 
         let mut scan_ops = 0_u64;
 
         // 1. Compute base spans for any newly appended rows (e.g., binary equivalences).
         if cur_rows > prev_rows {
             for (offset, row) in ws
+                .form
                 .rows
                 .get(prev_rows..cur_rows)
                 .unwrap_or(&[])
@@ -264,13 +189,16 @@ impl SparseBranchEngine {
                 .enumerate()
             {
                 let r_idx = prev_rows.saturating_add(offset);
-                if let Some(st) = self.refresh_row_stamp.get_mut(r_idx) {
-                    *st = self.cur_refresh_stamp;
+                if let Some(st) = self.refresh.refresh_row_stamp.get_mut(r_idx) {
+                    *st = cur_refresh;
                 }
                 if row.live {
                     scan_ops = scan_ops.saturating_add(u64::try_from(row.terms.len()).unwrap_or(0));
-                    self.base_row_spans
-                        .push(math::Span::over(&row.terms, &ws.boxes, &ws.opens));
+                    self.base_row_spans.push(math::Span::over(
+                        &row.terms,
+                        &ws.cols.boxes,
+                        &ws.cols.opens,
+                    ));
                 } else {
                     self.base_row_spans.push(None);
                 }
@@ -279,22 +207,22 @@ impl SparseBranchEngine {
 
         // 2. Recompute base spans once per unique row rewritten by affine column substitution.
         for &agg_slot in rewritten_cols {
-            let Some(inc_rows) = ws.row_inc.get(agg_slot as usize) else {
+            let Some(inc_rows) = ws.inc.row_inc.get(agg_slot as usize) else {
                 continue;
             };
             for &r_idx in inc_rows {
-                if self.refresh_row_stamp.get(r_idx).copied() == Some(self.cur_refresh_stamp) {
+                if self.refresh.refresh_row_stamp.get(r_idx).copied() == Some(cur_refresh) {
                     continue;
                 }
-                if let Some(st) = self.refresh_row_stamp.get_mut(r_idx) {
-                    *st = self.cur_refresh_stamp;
+                if let Some(st) = self.refresh.refresh_row_stamp.get_mut(r_idx) {
+                    *st = cur_refresh;
                 }
-                let Some(row) = ws.rows.get(r_idx) else {
+                let Some(row) = ws.form.rows.get(r_idx) else {
                     continue;
                 };
                 let next_span = if row.live {
                     scan_ops = scan_ops.saturating_add(u64::try_from(row.terms.len()).unwrap_or(0));
-                    math::Span::over(&row.terms, &ws.boxes, &ws.opens)
+                    math::Span::over(&row.terms, &ws.cols.boxes, &ws.cols.opens)
                 } else {
                     None
                 };
@@ -307,41 +235,24 @@ impl SparseBranchEngine {
         // 3. Apply O(deg(c)) coefficient deltas across incident rows for bound-changed columns.
         for &c_slot in changed_cols {
             let c_idx = c_slot as usize;
-            let (Some(&b), Some(&o)) = (ws.boxes.get(c_idx), ws.opens.get(c_idx)) else {
+            let (Some(&b), Some(&o)) = (ws.cols.boxes.get(c_idx), ws.cols.opens.get(c_idx)) else {
                 continue;
             };
             let new_box = (b.lower(), b.upper(), o.lower_open, o.upper_open);
-            let (Some(&old_lo), Some(&old_hi), Some(&old_lo_o), Some(&old_hi_o)) = (
-                self.base_lo.get(c_idx),
-                self.base_hi.get(c_idx),
-                self.base_lo_open.get(c_idx),
-                self.base_hi_open.get(c_idx),
-            ) else {
+            let Some(old_box) = self.base_bounds.get(c_idx) else {
                 continue;
             };
-            let old_box = (old_lo, old_hi, old_lo_o, old_hi_o);
             if old_box == new_box {
                 continue;
             }
-            if let Some(v) = self.base_lo.get_mut(c_idx) {
-                *v = new_box.0;
-            }
-            if let Some(v) = self.base_hi.get_mut(c_idx) {
-                *v = new_box.1;
-            }
-            if let Some(v) = self.base_lo_open.get_mut(c_idx) {
-                *v = new_box.2;
-            }
-            if let Some(v) = self.base_hi_open.get_mut(c_idx) {
-                *v = new_box.3;
-            }
+            self.base_bounds.set(c_idx, new_box);
 
-            if let Some(inc_rows) = ws.row_inc.get(c_idx) {
+            if let Some(inc_rows) = ws.inc.row_inc.get(c_idx) {
                 for &r_idx in inc_rows {
-                    if self.refresh_row_stamp.get(r_idx).copied() == Some(self.cur_refresh_stamp) {
+                    if self.refresh.refresh_row_stamp.get(r_idx).copied() == Some(cur_refresh) {
                         continue;
                     }
-                    let Some(row) = ws.rows.get(r_idx) else {
+                    let Some(row) = ws.form.rows.get(r_idx) else {
                         continue;
                     };
                     if !row.live {
@@ -373,149 +284,18 @@ impl SparseBranchEngine {
     }
 
     fn begin_branch(&mut self) {
-        if self.cur_col_stamp >= u32::MAX - 2 {
-            self.col_stamp.fill(0);
-            self.queued.fill(0);
-            self.cur_col_stamp = 0;
-        }
-        self.cur_col_stamp = self.cur_col_stamp.saturating_add(1);
-        self.touched_cols.clear();
-        self.queue.clear();
-
-        if self.cur_row_stamp >= u32::MAX - 2 {
-            self.row_stamp.fill(0);
-            self.cur_row_stamp = 0;
-        }
-        self.cur_row_stamp = self.cur_row_stamp.saturating_add(1);
-        self.touched_rows.clear();
-    }
-
-    fn boxes_view<'a>(&'a self, ws: &'a working::Working) -> disjunctive_eval::BranchBoxes<'a> {
-        disjunctive_eval::BranchBoxes {
-            ws,
-            col_stamp: &self.col_stamp,
-            cur_col_stamp: self.cur_col_stamp,
-            lo_override: &self.lo_override,
-            hi_override: &self.hi_override,
-            lo_open_override: &self.lo_open_override,
-            hi_open_override: &self.hi_open_override,
-        }
-    }
-
-    fn cur_box(&self, ws: &working::Working, slot: u32) -> Option<(i64, i64, bool, bool)> {
-        self.boxes_view(ws).cur_box(slot)
-    }
-
-    fn tighten_branch_col(
-        &mut self,
-        ws: &working::Working,
-        slot: u32,
-        side: domain::Side,
-        val: i64,
-    ) -> Option<bool> {
-        let idx = slot as usize;
-        let (cur_lo, cur_hi, cur_lo_open, cur_hi_open) = self.cur_box(ws, slot)?;
-        let (new_lo, new_lo_open) = match side {
-            domain::Side::Lower => {
-                if !cur_lo_open && val <= cur_lo {
-                    (cur_lo, false)
-                } else {
-                    (val, false)
-                }
-            }
-            domain::Side::Upper => (cur_lo, cur_lo_open),
-        };
-        let (new_hi, new_hi_open) = match side {
-            domain::Side::Upper => {
-                if !cur_hi_open && val >= cur_hi {
-                    (cur_hi, false)
-                } else {
-                    (val, false)
-                }
-            }
-            domain::Side::Lower => (cur_hi, cur_hi_open),
-        };
-
-        if !new_lo_open && !new_hi_open && new_lo > new_hi {
-            return None; // Domain contradiction!
-        }
-
-        let changed = (new_lo_open != cur_lo_open)
-            || (new_hi_open != cur_hi_open)
-            || (!new_lo_open && new_lo != cur_lo)
-            || (!new_hi_open && new_hi != cur_hi);
-        if !changed {
-            return Some(false);
-        }
-
-        if self.col_stamp.get(idx).copied() != Some(self.cur_col_stamp) {
-            if let Some(st) = self.col_stamp.get_mut(idx) {
-                *st = self.cur_col_stamp;
-            }
-            if let Some(fl) = self.flushed_lo.get_mut(idx) {
-                *fl = cur_lo;
-            }
-            if let Some(fh) = self.flushed_hi.get_mut(idx) {
-                *fh = cur_hi;
-            }
-            if let Some(flo) = self.flushed_lo_open.get_mut(idx) {
-                *flo = cur_lo_open;
-            }
-            if let Some(fho) = self.flushed_hi_open.get_mut(idx) {
-                *fho = cur_hi_open;
-            }
-            self.touched_cols.push(slot);
-        }
-
-        if let Some(slot_lo) = self.lo_override.get_mut(idx) {
-            *slot_lo = new_lo;
-        }
-        if let Some(slot_hi) = self.hi_override.get_mut(idx) {
-            *slot_hi = new_hi;
-        }
-        if let Some(slot_lo_o) = self.lo_open_override.get_mut(idx) {
-            *slot_lo_o = new_lo_open;
-        }
-        if let Some(slot_hi_o) = self.hi_open_override.get_mut(idx) {
-            *slot_hi_o = new_hi_open;
-        }
-
-        if self.queued.get(idx).copied() != Some(self.cur_col_stamp) {
-            if let Some(q) = self.queued.get_mut(idx) {
-                *q = self.cur_col_stamp;
-            }
-            self.queue.push(slot);
-        }
-
-        Some(true)
+        self.cols.begin_branch();
+        self.rows.begin_branch();
+        self.refresh.touched_rows.clear();
     }
 
     fn ensure_row_span(&mut self, r_idx: usize) -> Option<math::Span> {
-        if self.row_stamp.get(r_idx).copied() == Some(self.cur_row_stamp) {
-            return Some(math::Span {
-                least: *self.row_least.get(r_idx)?,
-                most: *self.row_most.get(r_idx)?,
-                open_least: *self.row_open_lo.get(r_idx)?,
-                open_most: *self.row_open_hi.get(r_idx)?,
-            });
+        if let Some(span) = self.rows.get_stamped(r_idx) {
+            return Some(span);
         }
         let base = (*self.base_row_spans.get(r_idx)?)?;
-        if let Some(st) = self.row_stamp.get_mut(r_idx) {
-            *st = self.cur_row_stamp;
-        }
-        if let Some(rl) = self.row_least.get_mut(r_idx) {
-            *rl = base.least;
-        }
-        if let Some(rm) = self.row_most.get_mut(r_idx) {
-            *rm = base.most;
-        }
-        if let Some(ol) = self.row_open_lo.get_mut(r_idx) {
-            *ol = base.open_least;
-        }
-        if let Some(oh) = self.row_open_hi.get_mut(r_idx) {
-            *oh = base.open_most;
-        }
-        self.touched_rows.push(r_idx);
+        self.rows.store(r_idx, base);
+        self.refresh.touched_rows.push(r_idx);
 
         Some(base)
     }
@@ -534,9 +314,11 @@ impl SparseBranchEngine {
     ) -> BranchOutcome {
         self.begin_branch();
         if self
+            .cols
             .tighten_branch_col(ws, col, domain::Side::Lower, val)
             .is_none()
             || self
+                .cols
                 .tighten_branch_col(ws, col, domain::Side::Upper, val)
                 .is_none()
         {
@@ -544,38 +326,16 @@ impl SparseBranchEngine {
         }
 
         let mut head = 0_usize;
-        while let Some(&c_slot) = self.queue.get(head) {
+        while let Some(&c_slot) = self.cols.queue.get(head) {
             head = head.saturating_add(1);
             if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
                 return BranchOutcome::Interrupted;
             }
             let c_idx = c_slot as usize;
-            if let Some(q) = self.queued.get_mut(c_idx) {
-                *q = 0;
-            }
-            let Some((new_lo, new_hi, new_lo_o, new_hi_o)) = self.cur_box(ws, c_slot) else {
+            let Some((old_box, new_box)) = self.cols.flush_col(ws, c_slot) else {
                 continue;
             };
-            let (Some(&old_lo), Some(&old_hi), Some(&old_lo_o), Some(&old_hi_o)) = (
-                self.flushed_lo.get(c_idx),
-                self.flushed_hi.get(c_idx),
-                self.flushed_lo_open.get(c_idx),
-                self.flushed_hi_open.get(c_idx),
-            ) else {
-                continue;
-            };
-            if let Some(fl) = self.flushed_lo.get_mut(c_idx) {
-                *fl = new_lo;
-            }
-            if let Some(fh) = self.flushed_hi.get_mut(c_idx) {
-                *fh = new_hi;
-            }
-            if let Some(flo) = self.flushed_lo_open.get_mut(c_idx) {
-                *flo = new_lo_o;
-            }
-            if let Some(fho) = self.flushed_hi_open.get_mut(c_idx) {
-                *fho = new_hi_o;
-            }
+            let (new_lo, new_hi, new_lo_o, new_hi_o) = new_box;
 
             // 1. Direct binary implication edges.
             if !new_lo_o && !new_hi_o && new_lo == new_hi {
@@ -590,6 +350,7 @@ impl SparseBranchEngine {
                     if edge.trigger.value == new_lo {
                         clock.record(clock::CounterFamily::Propagation, 1);
                         if self
+                            .cols
                             .tighten_branch_col(
                                 ws,
                                 edge.implied.column.get(),
@@ -607,12 +368,12 @@ impl SparseBranchEngine {
             }
 
             // 2. O(deg) incremental residual activity updates on incident linear rows (NO row length cap!).
-            if let Some(inc_rows) = ws.row_inc.get(c_idx) {
+            if let Some(inc_rows) = ws.inc.row_inc.get(c_idx) {
                 for &r_idx in inc_rows {
                     if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
                         return BranchOutcome::Interrupted;
                     }
-                    let Some(row) = ws.rows.get(r_idx) else {
+                    let Some(row) = ws.form.rows.get(r_idx) else {
                         continue;
                     };
                     if !row.live {
@@ -630,26 +391,10 @@ impl SparseBranchEngine {
                     let Some(mut span) = self.ensure_row_span(r_idx) else {
                         continue;
                     };
-                    if !disjunctive_eval::apply_coeff_delta(
-                        &mut span,
-                        coeff,
-                        (old_lo, old_hi, old_lo_o, old_hi_o),
-                        (new_lo, new_hi, new_lo_o, new_hi_o),
-                    ) {
+                    if !disjunctive_eval::apply_coeff_delta(&mut span, coeff, old_box, new_box) {
                         continue;
                     }
-                    if let Some(rl) = self.row_least.get_mut(r_idx) {
-                        *rl = span.least;
-                    }
-                    if let Some(rm) = self.row_most.get_mut(r_idx) {
-                        *rm = span.most;
-                    }
-                    if let Some(ol) = self.row_open_lo.get_mut(r_idx) {
-                        *ol = span.open_least;
-                    }
-                    if let Some(oh) = self.row_open_hi.get_mut(r_idx) {
-                        *oh = span.open_most;
-                    }
+                    self.rows.update(r_idx, span);
                     clock.record(clock::CounterFamily::Propagation, 1);
 
                     if span.is_infeasible(row.lower, row.upper) {
@@ -680,13 +425,13 @@ impl SparseBranchEngine {
             if !new_lo_o
                 && !new_hi_o
                 && new_lo == new_hi
-                && let Some(lit_inds) = ws.ind_lit_inc.get(c_idx)
+                && let Some(lit_inds) = ws.inc.ind_lit_inc.get(c_idx)
             {
                 for &i_idx in lit_inds {
                     if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
                         return BranchOutcome::Interrupted;
                     }
-                    let Some(ind) = ws.indicators.get(i_idx) else {
+                    let Some(ind) = ws.form.indicators.get(i_idx) else {
                         continue;
                     };
                     if !ind.live {
@@ -698,7 +443,8 @@ impl SparseBranchEngine {
                         upper: ind.upper,
                     };
                     if ind.active_on.matches_i64(new_lo) && ind.mode.includes_if() {
-                        if let Some(span) = self.boxes_view(ws).compute_branch_span(&ind.terms) {
+                        if let Some(span) = self.cols.boxes_view(ws).compute_branch_span(&ind.terms)
+                        {
                             clock.record(
                                 clock::CounterFamily::Propagation,
                                 u64::try_from(ind.terms.len().div_ceil(8).max(1)).unwrap_or(1),
@@ -710,7 +456,7 @@ impl SparseBranchEngine {
                             }
                             if !self.propagate_row_bounds(ws, row_spec, span, clock)
                                 || !disjunctive_eval::check_activated_indicator_against_rows(
-                                    self.boxes_view(ws),
+                                    self.cols.boxes_view(ws),
                                     row_spec,
                                     cancel,
                                     clock,
@@ -723,7 +469,7 @@ impl SparseBranchEngine {
                         }
                     } else if !ind.active_on.matches_i64(new_lo)
                         && ind.mode.includes_only_if()
-                        && let Some(span) = self.boxes_view(ws).compute_branch_span(&ind.terms)
+                        && let Some(span) = self.cols.boxes_view(ws).compute_branch_span(&ind.terms)
                         && span.always_satisfied(ind.lower, ind.upper)
                     {
                         return BranchOutcome::Infeasible {
@@ -733,12 +479,12 @@ impl SparseBranchEngine {
                 }
             }
 
-            if let Some(pay_inds) = ws.ind_pay_inc.get(c_idx) {
+            if let Some(pay_inds) = ws.inc.ind_pay_inc.get(c_idx) {
                 for &i_idx in pay_inds {
                     if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
                         return BranchOutcome::Interrupted;
                     }
-                    let Some(ind) = ws.indicators.get(i_idx) else {
+                    let Some(ind) = ws.form.indicators.get(i_idx) else {
                         continue;
                     };
                     if !ind.live {
@@ -749,7 +495,8 @@ impl SparseBranchEngine {
                         lower: ind.lower,
                         upper: ind.upper,
                     };
-                    let Some(span) = self.boxes_view(ws).compute_branch_span(&ind.terms) else {
+                    let Some(span) = self.cols.boxes_view(ws).compute_branch_span(&ind.terms)
+                    else {
                         continue;
                     };
                     clock.record(
@@ -760,9 +507,11 @@ impl SparseBranchEngine {
                         // Active payload impossible -> force literal OFF!
                         let off = ind.active_on.other().value();
                         if self
+                            .cols
                             .tighten_branch_col(ws, ind.literal, domain::Side::Lower, off)
                             .is_none()
                             || self
+                                .cols
                                 .tighten_branch_col(ws, ind.literal, domain::Side::Upper, off)
                                 .is_none()
                         {
@@ -775,9 +524,11 @@ impl SparseBranchEngine {
                     {
                         let on = ind.active_on.value();
                         if self
+                            .cols
                             .tighten_branch_col(ws, ind.literal, domain::Side::Lower, on)
                             .is_none()
                             || self
+                                .cols
                                 .tighten_branch_col(ws, ind.literal, domain::Side::Upper, on)
                                 .is_none()
                         {
@@ -786,7 +537,7 @@ impl SparseBranchEngine {
                             };
                         }
                     } else if let Some((lit_lo, lit_hi, false, false)) =
-                        self.cur_box(ws, ind.literal)
+                        self.cols.cur_box(ws, ind.literal)
                         && lit_lo == lit_hi
                         && ind.active_on.matches_i64(lit_lo)
                         && ind.mode.includes_if()
@@ -798,7 +549,7 @@ impl SparseBranchEngine {
                         }
                         if !self.propagate_row_bounds(ws, row_spec, span, clock)
                             || !disjunctive_eval::check_activated_indicator_against_rows(
-                                self.boxes_view(ws),
+                                self.cols.boxes_view(ws),
                                 row_spec,
                                 cancel,
                                 clock,
@@ -813,12 +564,12 @@ impl SparseBranchEngine {
             }
 
             // 4. Native cardinality constraint propagation (`AtMost`, `AtLeast`, `Equal`).
-            if let Some(cards) = ws.card_inc.get(c_idx) {
+            if let Some(cards) = ws.inc.card_inc.get(c_idx) {
                 for &k_idx in cards {
                     if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
                         return BranchOutcome::Interrupted;
                     }
-                    let Some(card) = ws.cardinalities.get(k_idx) else {
+                    let Some(card) = ws.form.cardinalities.get(k_idx) else {
                         continue;
                     };
                     if !card.live {
@@ -831,7 +582,7 @@ impl SparseBranchEngine {
                     let mut ones = 0_u32;
                     let mut free_cols = Vec::new();
                     for &member in &card.columns {
-                        if let Some((mlo, mhi, false, false)) = self.cur_box(ws, member) {
+                        if let Some((mlo, mhi, false, false)) = self.cols.cur_box(ws, member) {
                             if mlo == 1 && mhi == 1 {
                                 ones = ones.saturating_add(1);
                             } else if mlo == 0 && mhi == 1 {
@@ -850,6 +601,7 @@ impl SparseBranchEngine {
                             if ones == card.rhs && !free_cols.is_empty() {
                                 for m in free_cols {
                                     if self
+                                        .cols
                                         .tighten_branch_col(ws, m, domain::Side::Upper, 0)
                                         .is_none()
                                     {
@@ -869,6 +621,7 @@ impl SparseBranchEngine {
                             if ones.saturating_add(free_u32) == card.rhs && !free_cols.is_empty() {
                                 for m in free_cols {
                                     if self
+                                        .cols
                                         .tighten_branch_col(ws, m, domain::Side::Lower, 1)
                                         .is_none()
                                     {
@@ -888,6 +641,7 @@ impl SparseBranchEngine {
                             if ones == card.rhs && !free_cols.is_empty() {
                                 for m in free_cols {
                                     if self
+                                        .cols
                                         .tighten_branch_col(ws, m, domain::Side::Upper, 0)
                                         .is_none()
                                     {
@@ -901,6 +655,7 @@ impl SparseBranchEngine {
                             {
                                 for m in free_cols {
                                     if self
+                                        .cols
                                         .tighten_branch_col(ws, m, domain::Side::Lower, 1)
                                         .is_none()
                                     {
@@ -917,10 +672,11 @@ impl SparseBranchEngine {
         }
 
         let changes: Vec<BranchChange> = self
+            .cols
             .touched_cols
             .iter()
             .filter_map(|&slot| {
-                let (lo, hi, false, false) = self.cur_box(ws, slot)? else {
+                let (lo, hi, false, false) = self.cols.cur_box(ws, slot)? else {
                     return None;
                 };
                 Some(BranchChange {
@@ -941,19 +697,25 @@ impl SparseBranchEngine {
         span: math::Span,
         clock: &mut clock::DetClock,
     ) -> bool {
-        let mut implied = std::mem::take(&mut self.implied_buf);
-        disjunctive_eval::collect_row_implied(self.boxes_view(ws), row, span, &mut implied, clock);
+        let mut implied = std::mem::take(&mut self.refresh.implied_buf);
+        disjunctive_eval::collect_row_implied(
+            self.cols.boxes_view(ws),
+            row,
+            span,
+            &mut implied,
+            clock,
+        );
         let mut ok = true;
         for i in 0..implied.len() {
             let Some(&(col, side, val)) = implied.get(i) else {
                 continue;
             };
-            if self.tighten_branch_col(ws, col, side, val).is_none() {
+            if self.cols.tighten_branch_col(ws, col, side, val).is_none() {
                 ok = false;
                 break;
             }
         }
-        self.implied_buf = implied;
+        self.refresh.implied_buf = implied;
         ok
     }
 }

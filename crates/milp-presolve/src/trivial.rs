@@ -32,7 +32,7 @@ pub fn solve_trivial_components(
         .objectives()
         .levels()
         .all(|(_, lvl)| lvl.rule() == problem::objective::HoldRule::exact());
-    let single_obj = ws.objectives.len() <= 1;
+    let single_obj = ws.form.objectives.len() <= 1;
 
     if matches!(acceptance, space::Acceptance::Refusing) {
         return Ok(record::ComponentReport {
@@ -52,7 +52,8 @@ pub fn solve_trivial_components(
         if comp.rows.is_empty() && comp.indicators.is_empty() && comp.cardinalities.is_empty() {
             if solve_zero_constraint_component(ws, comp, exact_holds || single_obj, clock)? {
                 solved_trivial = solved_trivial.saturating_add(1);
-                ws.counts.trivial_blocks_solved = ws.counts.trivial_blocks_solved.saturating_add(1);
+                ws.log.counts.trivial_blocks_solved =
+                    ws.log.counts.trivial_blocks_solved.saturating_add(1);
             }
             continue;
         }
@@ -62,7 +63,8 @@ pub fn solve_trivial_components(
             && solve_tiny_integer_component(ws, comp, clock)?
         {
             solved_trivial = solved_trivial.saturating_add(1);
-            ws.counts.trivial_blocks_solved = ws.counts.trivial_blocks_solved.saturating_add(1);
+            ws.log.counts.trivial_blocks_solved =
+                ws.log.counts.trivial_blocks_solved.saturating_add(1);
         }
     }
 
@@ -78,14 +80,15 @@ fn component_eligible(ws: &working::Working, comp: &component::Component) -> boo
     }
     for &slot in &comp.cols {
         let idx = slot as usize;
-        if ws.col_guards.get(idx).copied() == Some(working::Guard::Protected)
-            || ws.level_cols.get(idx).copied().unwrap_or(false)
+        if ws.cols.col_guards.get(idx).copied() == Some(working::Guard::Protected)
+            || ws.cols.level_cols.get(idx).copied().unwrap_or(false)
         {
             return false;
         }
     }
     for &r_idx in &comp.rows {
         if ws
+            .form
             .rows
             .get(r_idx)
             .is_some_and(|r| r.guard == working::Guard::Protected)
@@ -103,20 +106,20 @@ fn solve_zero_constraint_component(
     exact_levels: bool,
     clock: &mut clock::DetClock,
 ) -> Result<bool, record::Contradiction> {
-    if !exact_levels && ws.objectives.len() > 1 {
+    if !exact_levels && ws.form.objectives.len() > 1 {
         return Ok(false);
     }
 
     for &slot in &comp.cols {
         let idx = slot as usize;
-        let (Some(&b), Some(&o)) = (ws.boxes.get(idx), ws.opens.get(idx)) else {
+        let (Some(&b), Some(&o)) = (ws.cols.boxes.get(idx), ws.cols.opens.get(idx)) else {
             continue;
         };
         clock.record(clock::CounterFamily::Scan, 1);
 
         // Lexicographic sign of column across objectives: first non-zero objective coefficient fixes direction!
         let mut first_sign: i128 = 0;
-        for obj in &ws.objectives {
+        for obj in &ws.form.objectives {
             let c = obj.terms.get(&slot).copied().unwrap_or(0);
             if c != 0 {
                 first_sign = c;
@@ -150,21 +153,20 @@ fn solve_zero_constraint_component(
 
         match ws.fix_column(slot, target, record::Fixing::TrivialBlock, None) {
             working::BoundUpdate::Infeasible => {
-                return Err(ws
-                    .contradiction
-                    .clone()
-                    .unwrap_or(record::Contradiction::Column {
+                return Err(ws.log.contradiction.clone().unwrap_or(
+                    record::Contradiction::Column {
                         column: problem::column::Id::new(slot),
                         row: None,
-                    }));
+                    },
+                ));
             }
             working::BoundUpdate::Updated | working::BoundUpdate::Unchanged => {}
         }
-        if let Some(elim) = ws.eliminated.get_mut(idx)
+        if let Some(elim) = ws.cols.eliminated.get_mut(idx)
             && !*elim
         {
             *elim = true;
-            ws.counts.cols_removed = ws.counts.cols_removed.saturating_add(1);
+            ws.log.counts.cols_removed = ws.log.counts.cols_removed.saturating_add(1);
         }
     }
 
@@ -180,9 +182,11 @@ fn solve_tiny_integer_component(
     let mut ranges = Vec::with_capacity(comp.cols.len());
     for &slot in &comp.cols {
         let idx = slot as usize;
-        let (Some(&b), Some(&o), Some(&kind)) =
-            (ws.boxes.get(idx), ws.opens.get(idx), ws.kinds.get(idx))
-        else {
+        let (Some(&b), Some(&o), Some(&kind)) = (
+            ws.cols.boxes.get(idx),
+            ws.cols.opens.get(idx),
+            ws.cols.kinds.get(idx),
+        ) else {
             return Ok(false);
         };
         if !matches!(kind, problem::column::Integrality::Integer) || !o.both_bounded() {
@@ -228,16 +232,16 @@ fn solve_tiny_integer_component(
         let witness = comp
             .rows
             .first()
-            .and_then(|&r| ws.rows.get(r).and_then(|rw| rw.orig_id))
+            .and_then(|&r| ws.form.rows.get(r).and_then(|rw| rw.orig_id))
             .or_else(|| {
                 comp.indicators
                     .first()
-                    .and_then(|&i| ws.indicators.get(i).and_then(|ind| ind.orig_id))
+                    .and_then(|&i| ws.form.indicators.get(i).and_then(|ind| ind.orig_id))
             })
             .or_else(|| {
                 comp.cardinalities
                     .first()
-                    .and_then(|&k| ws.cardinalities.get(k).and_then(|c| c.orig_id))
+                    .and_then(|&k| ws.form.cardinalities.get(k).and_then(|c| c.orig_id))
             })
             .unwrap_or_else(|| problem::constraint::Id::new(0));
         let c = record::Contradiction::Row {
@@ -253,37 +257,37 @@ fn solve_tiny_integer_component(
         let val = opt_point.get(pos).copied().unwrap_or(0);
         match ws.fix_column(slot, val, record::Fixing::TrivialBlock, None) {
             working::BoundUpdate::Infeasible => {
-                return Err(ws
-                    .contradiction
-                    .clone()
-                    .unwrap_or(record::Contradiction::Column {
+                return Err(ws.log.contradiction.clone().unwrap_or(
+                    record::Contradiction::Column {
                         column: problem::column::Id::new(slot),
                         row: None,
-                    }));
+                    },
+                ));
             }
             working::BoundUpdate::Updated | working::BoundUpdate::Unchanged => {}
         }
-        if let Some(elim) = ws.eliminated.get_mut(slot as usize)
+        if let Some(elim) = ws.cols.eliminated.get_mut(slot as usize)
             && !*elim
         {
             *elim = true;
-            ws.counts.cols_removed = ws.counts.cols_removed.saturating_add(1);
+            ws.log.counts.cols_removed = ws.log.counts.cols_removed.saturating_add(1);
         }
     }
 
     for &r_idx in &comp.rows {
         if ws.retire_row(r_idx) {
-            ws.counts.rows_removed = ws.counts.rows_removed.saturating_add(1);
+            ws.log.counts.rows_removed = ws.log.counts.rows_removed.saturating_add(1);
         }
     }
     for &i_idx in &comp.indicators {
         if ws.retire_indicator(i_idx) {
-            ws.counts.indicators_reduced = ws.counts.indicators_reduced.saturating_add(1);
+            ws.log.counts.indicators_reduced = ws.log.counts.indicators_reduced.saturating_add(1);
         }
     }
     for &k_idx in &comp.cardinalities {
         if ws.retire_cardinality(k_idx) {
-            ws.counts.cardinalities_reduced = ws.counts.cardinalities_reduced.saturating_add(1);
+            ws.log.counts.cardinalities_reduced =
+                ws.log.counts.cardinalities_reduced.saturating_add(1);
         }
     }
 
@@ -349,7 +353,7 @@ fn block_point_feasible(
     };
 
     for &r_idx in &comp.rows {
-        let Some(row) = ws.rows.get(r_idx) else {
+        let Some(row) = ws.form.rows.get(r_idx) else {
             continue;
         };
         if !row.live {
@@ -369,7 +373,7 @@ fn block_point_feasible(
     }
 
     for &i_idx in &comp.indicators {
-        let Some(ind) = ws.indicators.get(i_idx) else {
+        let Some(ind) = ws.form.indicators.get(i_idx) else {
             continue;
         };
         if !ind.live {
@@ -395,7 +399,7 @@ fn block_point_feasible(
     }
 
     for &k_idx in &comp.cardinalities {
-        let Some(card) = ws.cardinalities.get(k_idx) else {
+        let Some(card) = ws.form.cardinalities.get(k_idx) else {
             continue;
         };
         if !card.live {
@@ -425,7 +429,8 @@ fn eval_lex_rank(
     ranges: &[(u32, i64, i64)],
     vals: &[i64],
 ) -> Result<Vec<i128>, ExactOverflow> {
-    ws.objectives
+    ws.form
+        .objectives
         .iter()
         .map(|obj| {
             ranges
@@ -481,7 +486,7 @@ mod tests {
                 overflow_terms.push((slot, i64::MAX));
             }
         }
-        if let Some(row) = ws.rows.get_mut(0) {
+        if let Some(row) = ws.form.rows.get_mut(0) {
             row.terms = overflow_terms;
         }
         let decomp = component::decompose(&ws, &mut clk);
@@ -513,7 +518,7 @@ mod tests {
         let mut ws = working::Working::from_problem(&prob, None, &mut clk).expect("ws");
         // Set objective coeff so `(x0=2, x1=1)` overflows `i128` while `(x0=1, x1=2)` does not;
         // fallback must refuse to fix the suboptimal point.
-        if let Some(obj) = ws.objectives.get_mut(0) {
+        if let Some(obj) = ws.form.objectives.get_mut(0) {
             obj.terms.insert(0, -(i128::MAX / 2) - 10);
             obj.terms.insert(1, 1);
         }

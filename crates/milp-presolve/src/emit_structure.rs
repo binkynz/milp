@@ -142,7 +142,7 @@ pub(super) fn merge_preserved_structure(
     let orig_to_red = ctx.orig_to_red;
     let orig_cid_to_red = ctx.orig_cid_to_red;
 
-    if (ctx.clique_structure.is_none() && ws.probe_observations.is_empty())
+    if (ctx.clique_structure.is_none() && ws.log.probe_observations.is_empty())
         || clock.is_frame_expired()
     {
         return;
@@ -378,7 +378,7 @@ pub(super) fn merge_preserved_structure(
     }
 
     let mut imp_scan = 0_usize;
-    for obs in &ws.probe_observations {
+    for obs in &ws.log.probe_observations {
         if clock.is_frame_expired() {
             return;
         }

@@ -9,7 +9,7 @@ use crate::{vast as vast_mod, wide};
 
 fn big(value: vast_mod::Vast) -> BigInt {
     let bytes: Vec<u8> = value
-        .magnitude()
+        .limbs
         .iter()
         .flat_map(|limb| limb.to_le_bytes())
         .collect();
@@ -19,6 +19,12 @@ fn big(value: vast_mod::Vast) -> BigInt {
         Ordering::Greater => Sign::Plus,
     };
     BigInt::from_biguint(sign, BigUint::from_bytes_le(&bytes))
+}
+
+fn magnitude_key(value: vast_mod::Vast) -> [u64; vast_mod::LIMBS] {
+    let mut key = value.limbs;
+    key.reverse();
+    key
 }
 
 // The value, where it lies in the 3,584-bit range.
@@ -31,7 +37,8 @@ fn vast(value: &BigInt) -> Option<vast_mod::Vast> {
     for (limb, digit) in limbs.iter_mut().zip(digits) {
         *limb = digit;
     }
-    vast_mod::Vast::signed(limbs, value.is_negative())
+    let len = vast_mod::limb::Limbs::trim(&limbs, vast_mod::LIMBS);
+    vast_mod::Vast::from_mag_strict(limbs, len, value.is_negative())
 }
 
 fn modulo(value: &BigInt, bits: u32) -> BigInt {
@@ -287,7 +294,7 @@ proptest! {
         prop_assert_eq!(a.checked_mul(&b), vast(&(&x * &y)));
         prop_assert_eq!(a.cmp(&b), x.cmp(&y));
         prop_assert_eq!(
-            a.magnitude_key().cmp(&b.magnitude_key()),
+            magnitude_key(a).cmp(&magnitude_key(b)),
             x.abs().cmp(&y.abs())
         );
         prop_assert_eq!(u64::from(a.bit_length()), x.bits());

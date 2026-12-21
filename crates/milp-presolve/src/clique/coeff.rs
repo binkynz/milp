@@ -16,7 +16,7 @@ pub(super) fn tighten_row_coefficients(
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> bool {
-    let Some(row) = ws.rows.get(r_idx).cloned() else {
+    let Some(row) = ws.form.rows.get(r_idx).cloned() else {
         return false;
     };
     if !row.live
@@ -94,14 +94,14 @@ pub(super) fn tighten_row_coefficients(
             if a.unsigned_abs() <= 1
                 || !math::RowMath::is_unit_span_integer(
                     slot as usize,
-                    &ws.boxes,
-                    &ws.opens,
-                    &ws.kinds,
+                    &ws.cols.boxes,
+                    &ws.cols.opens,
+                    &ws.cols.kinds,
                 )
             {
                 continue;
             }
-            let Some(&bounds) = ws.boxes.get(slot as usize) else {
+            let Some(&bounds) = ws.cols.boxes.get(slot as usize) else {
                 continue;
             };
             // Slack evaluation and the incremental group refresh each scan the term's group once.
@@ -142,9 +142,9 @@ pub(super) fn tighten_row_coefficients(
             }
             cur_lo = step.next_lower;
             cur_hi = step.next_upper;
-            ws.counts.coeffs_tightened = ws.counts.coeffs_tightened.saturating_add(1);
+            ws.log.counts.coeffs_tightened = ws.log.counts.coeffs_tightened.saturating_add(1);
             if let Some(id) = orig_id {
-                ws.records.push(record::Record::CoefficientTightened {
+                ws.log.records.push(record::Record::CoefficientTightened {
                     row: id,
                     column: problem::column::Id::new(slot),
                     coeff: step.new_coeff,
@@ -172,7 +172,7 @@ pub(super) fn tighten_row_coefficients(
         if !step_applied {
             break;
         }
-        if let Some(row_mut) = ws.rows.get_mut(r_idx) {
+        if let Some(row_mut) = ws.form.rows.get_mut(r_idx) {
             row_mut.terms = terms.clone();
             row_mut.lower = cur_lo;
             row_mut.upper = cur_hi;
@@ -213,11 +213,16 @@ pub(crate) fn verify_row_coeff_tighten_with_cliques(
         return false;
     };
     if old_a.unsigned_abs() <= 1
-        || !math::RowMath::is_unit_span_integer(col_slot as usize, &ws.boxes, &ws.opens, &ws.kinds)
+        || !math::RowMath::is_unit_span_integer(
+            col_slot as usize,
+            &ws.cols.boxes,
+            &ws.cols.opens,
+            &ws.cols.kinds,
+        )
     {
         return false;
     }
-    let Some(&bounds) = ws.boxes.get(col_slot as usize) else {
+    let Some(&bounds) = ws.cols.boxes.get(col_slot as usize) else {
         return false;
     };
     if row
@@ -235,7 +240,7 @@ pub(crate) fn verify_row_coeff_tighten_with_cliques(
         return false;
     }
     let Some((col_cliques, ColumnIndexCoverage::Indexed)) =
-        index_clique_columns(ws.boxes.len(), &extracted.cliques, None, clock)
+        index_clique_columns(ws.cols.boxes.len(), &extracted.cliques, None, clock)
     else {
         return false;
     };
@@ -442,7 +447,7 @@ pub(super) fn compute_clique_row_span(
             continue;
         }
         let idx = slot as usize;
-        let (Some(&b), Some(&o)) = (ws.boxes.get(idx), ws.opens.get(idx)) else {
+        let (Some(&b), Some(&o)) = (ws.cols.boxes.get(idx), ws.cols.opens.get(idx)) else {
             continue;
         };
         let a_w = i128::from(a);
@@ -481,4 +486,103 @@ pub(super) fn compute_clique_row_span(
     }
 
     Some((clique_least, open_least, clique_most, open_most))
+}
+
+/// Drops one side of a two-sided open linear row if proven redundant by either its
+/// box span or clique-backed activity bounds (preserving backing-row guards).
+pub(crate) fn drop_redundant_row_side(
+    ws: &mut working::Working,
+    r_idx: usize,
+    clock: &mut clock::DetClock,
+) -> bool {
+    let Some(row) = ws.form.rows.get(r_idx).cloned() else {
+        return false;
+    };
+    if !row.live
+        || !matches!(row.guard, working::Guard::Open)
+        || row.shadow_of_indicator.is_some()
+        || row.lower.is_none()
+        || row.upper.is_none()
+    {
+        return false;
+    }
+    let (Some(lo), Some(hi)) = (row.lower, row.upper) else {
+        return false;
+    };
+    if let Some(span) = math::Span::over(&row.terms, &ws.cols.boxes, &ws.cols.opens) {
+        let upper_red = span.open_most == 0 && span.most <= hi;
+        let lower_red = span.open_least == 0 && span.least >= lo;
+        if upper_red != lower_red
+            && let Some(r_mut) = ws.form.rows.get_mut(r_idx)
+        {
+            if upper_red {
+                r_mut.upper = None;
+            } else {
+                r_mut.lower = None;
+            }
+            ws.mark_row_dirty(r_idx);
+            return true;
+        }
+    }
+    if row.orig_id.is_none() || row.terms.len() < 2 || ws.cliques.backing_rows.contains(&r_idx) {
+        return false;
+    }
+    let extracted = extract_dedup_cliques(ws, false, None, clock);
+    if extracted.cliques.records().is_empty() {
+        return false;
+    }
+    let Some((col_cliques, ColumnIndexCoverage::Indexed)) =
+        index_clique_columns(ws.cols.boxes.len(), &extracted.cliques, None, clock)
+    else {
+        return false;
+    };
+    let Some(groups) = assign_row_clique_groups(
+        ws,
+        row.orig_id,
+        &row.terms,
+        &col_cliques,
+        &extracted.cliques,
+        None,
+        clock,
+    ) else {
+        return false;
+    };
+    if groups.is_empty() {
+        return false;
+    }
+    let Some(backing) = clique_backing_rows(ws, &extracted.cliques, &groups, row.orig_id) else {
+        return false;
+    };
+    let mut term_group: Vec<Option<usize>> = vec![None; row.terms.len()];
+    for (g_idx, grp) in groups.iter().enumerate() {
+        for &(t_idx, _, _, _) in &grp.terms {
+            if let Some(slot) = term_group.get_mut(t_idx) {
+                *slot = Some(g_idx);
+            }
+        }
+    }
+    let Some((clique_least, open_least, clique_most, open_most)) =
+        compute_clique_row_span(ws, &row.terms, &term_group, &groups)
+    else {
+        return false;
+    };
+    let upper_red = open_most == 0 && clique_most <= hi;
+    let lower_red = open_least == 0 && clique_least >= lo;
+    if upper_red == lower_red {
+        return false;
+    }
+    if let Some(r_mut) = ws.form.rows.get_mut(r_idx)
+        && r_mut.live
+    {
+        if upper_red {
+            r_mut.upper = None;
+        } else {
+            r_mut.lower = None;
+        }
+        ws.mark_row_dirty(r_idx);
+        ws.cliques.weakened_rows.insert(r_idx);
+        ws.cliques.backing_rows.extend(backing);
+        return true;
+    }
+    false
 }

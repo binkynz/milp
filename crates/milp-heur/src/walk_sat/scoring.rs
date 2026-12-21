@@ -145,24 +145,6 @@ pub(super) fn linear_row_saving(
         .saturating_sub(w.saturating_mul(after_s))
 }
 
-/// Computes the best jump landing for `col` and its weighted-violation saving.
-///
-/// Returns `(landing shift, saving, work)` where `work` counts the operations actually
-/// performed: `3 * deg + 1` for the incidence scan, event/candidate construction, and the
-/// sorted piecewise-linear sweep, plus `touches + 1` per candidate on the exact-evaluation
-/// path (indicator/cardinality incidences or skipped rows), which re-prices every candidate
-/// with an `O(touches)` delta evaluation.
-#[cfg(test)]
-pub(super) fn compute_best_jump(
-    ctx: &ScoreView<'_>,
-    col: usize,
-    cur_val: i64,
-    cbox: &trail::ColBox,
-) -> (Option<i128>, i128, u64) {
-    let mut scratch = JumpScratch::default();
-    compute_best_jump_with_scratch(ctx, col, cur_val, cbox, &mut scratch)
-}
-
 pub(super) fn compute_best_jump_with_scratch(
     ctx: &ScoreView<'_>,
     col: usize,

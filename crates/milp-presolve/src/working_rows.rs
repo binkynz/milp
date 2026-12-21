@@ -6,11 +6,14 @@
 //!   Weninger (2020). Presolve reductions in mixed integer programming. INFORMS
 //!   Journal on Computing 32(2):473-506.
 
+mod terms;
+
 use std::collections::BTreeMap;
 
 use milp_core::{clock, domain, problem};
 use milp_model::kernel;
 
+pub use self::terms::canonicalize_terms;
 use super::{math, record, working};
 
 fn insert_row_inc(row_inc: &mut [Vec<usize>], slot: u32, r_idx: usize) {
@@ -26,24 +29,24 @@ fn insert_row_inc(row_inc: &mut [Vec<usize>], slot: u32, r_idx: usize) {
 impl working::Working {
     /// Appends a synthesized or promoted linear row and registers all column and row maps.
     pub fn push_linear_row(&mut self, row: working::WorkingRow) -> usize {
-        let r_idx = self.rows.len();
+        let r_idx = self.form.rows.len();
         if row.live {
-            self.live_nnz = self.live_nnz.saturating_add(row.terms.len());
+            self.form.live_nnz = self.form.live_nnz.saturating_add(row.terms.len());
         }
         for &(slot, _) in &row.terms {
-            insert_row_inc(&mut self.row_inc, slot, r_idx);
+            insert_row_inc(&mut self.inc.row_inc, slot, r_idx);
         }
         if let Some(id) = row.orig_id {
-            if let Some(slot) = self.orig_row_map.get_mut(id.slot()) {
+            if let Some(slot) = self.form.orig_row_map.get_mut(id.slot()) {
                 *slot = Some(r_idx);
             }
         } else if row.shadow_of_indicator.is_none()
-            && let Ok(syn_id) = u32::try_from(self.synthetic_row_map.len())
+            && let Ok(syn_id) = u32::try_from(self.form.synthetic_row_map.len())
         {
-            self.synthetic_row_map.push(r_idx);
-            self.row_to_synthetic.insert(r_idx, syn_id);
+            self.form.synthetic_row_map.push(r_idx);
+            self.form.row_to_synthetic.insert(r_idx, syn_id);
         }
-        self.rows.push(row);
+        self.form.rows.push(row);
         self.mark_row_dirty(r_idx);
 
         r_idx
@@ -51,23 +54,24 @@ impl working::Working {
 
     /// Replaces linear row terms in place while preserving sorted incidence links and exact `live_nnz`.
     pub fn replace_row_terms(&mut self, r_idx: usize, new_terms: Vec<(u32, i64)>) {
-        let Some((was_live, old_len)) = self.rows.get_mut(r_idx).map(|r| {
+        let Some((was_live, old_len)) = self.form.rows.get_mut(r_idx).map(|r| {
             let old_len = r.terms.len();
             r.terms = new_terms;
             (r.live, old_len)
         }) else {
             return;
         };
-        let new_len = self.rows.get(r_idx).map_or(0, |r| r.terms.len());
+        let new_len = self.form.rows.get(r_idx).map_or(0, |r| r.terms.len());
         if was_live {
-            self.live_nnz = self
+            self.form.live_nnz = self
+                .form
                 .live_nnz
                 .saturating_sub(old_len)
                 .saturating_add(new_len);
         }
-        if let Some(terms) = self.rows.get(r_idx).map(|r| &r.terms) {
+        if let Some(terms) = self.form.rows.get(r_idx).map(|r| &r.terms) {
             for &(slot, _) in terms {
-                insert_row_inc(&mut self.row_inc, slot, r_idx);
+                insert_row_inc(&mut self.inc.row_inc, slot, r_idx);
             }
         }
         self.mark_row_dirty(r_idx);
@@ -75,43 +79,45 @@ impl working::Working {
 
     /// Retires linear row `r_idx` cleanly and updates `live_nnz`.
     pub fn retire_row(&mut self, r_idx: usize) -> bool {
-        let Some(row) = self.rows.get_mut(r_idx) else {
+        let Some(row) = self.form.rows.get_mut(r_idx) else {
             return false;
         };
         if !row.live {
             return false;
         }
         row.live = false;
-        self.live_nnz = self.live_nnz.saturating_sub(row.terms.len());
+        self.form.live_nnz = self.form.live_nnz.saturating_sub(row.terms.len());
         true
     }
 
     /// Revives a retired linear row `r_idx` cleanly and restores `live_nnz`.
     pub fn revive_row(&mut self, r_idx: usize) -> bool {
-        let Some(row) = self.rows.get_mut(r_idx) else {
+        let Some(row) = self.form.rows.get_mut(r_idx) else {
             return false;
         };
         if row.live {
             return false;
         }
         row.live = true;
-        self.live_nnz = self.live_nnz.saturating_add(row.terms.len());
+        self.form.live_nnz = self.form.live_nnz.saturating_add(row.terms.len());
         true
     }
 
     /// Removes `col_slot` from all linear rows on its incidence list while keeping `live_nnz` exact.
     pub fn remove_column_from_rows(&mut self, col_slot: u32) {
         let inc = self
+            .inc
             .row_inc
             .get(col_slot as usize)
             .cloned()
             .unwrap_or_default();
         for r_idx in inc {
-            if let Some(row_mut) = self.rows.get_mut(r_idx) {
+            if let Some(row_mut) = self.form.rows.get_mut(r_idx) {
                 let old_len = row_mut.terms.len();
                 row_mut.terms.retain(|&(s, _)| s != col_slot);
                 if row_mut.live {
-                    self.live_nnz = self
+                    self.form.live_nnz = self
+                        .form
                         .live_nnz
                         .saturating_sub(old_len)
                         .saturating_add(row_mut.terms.len());
@@ -137,10 +143,10 @@ impl working::Working {
         let Ok(t_idx) = usize::try_from(target_col) else {
             return false;
         };
-        let inc_rows = self.row_inc.get(t_idx).cloned().unwrap_or_default();
+        let inc_rows = self.inc.row_inc.get(t_idx).cloned().unwrap_or_default();
         let mut pending_rewrites = Vec::new();
         for r_idx in inc_rows {
-            let Some(row) = self.rows.get(r_idx) else {
+            let Some(row) = self.form.rows.get(r_idx) else {
                 continue;
             };
             if !row.live {
@@ -219,7 +225,7 @@ impl working::Working {
         }
 
         for (r_idx, new_terms, new_lo, new_hi) in pending_rewrites {
-            if let Some(row_mut) = self.rows.get_mut(r_idx) {
+            if let Some(row_mut) = self.form.rows.get_mut(r_idx) {
                 row_mut.lower = new_lo;
                 row_mut.upper = new_hi;
             }
@@ -241,7 +247,7 @@ impl working::Working {
         clock: &mut clock::DetClock,
     ) -> bool {
         let mut pending_obj_updates = Vec::new();
-        for (o_idx, obj) in self.objectives.iter().enumerate() {
+        for (o_idx, obj) in self.form.objectives.iter().enumerate() {
             if let Some(&c_piv) = obj.terms.get(&target_col)
                 && c_piv != 0
             {
@@ -277,7 +283,7 @@ impl working::Working {
         }
 
         for (o_idx, probe_add, const_delta) in pending_obj_updates {
-            if let Some(obj) = self.objectives.get_mut(o_idx) {
+            if let Some(obj) = self.form.objectives.get_mut(o_idx) {
                 let _ = obj.terms.remove(&target_col);
                 if let Some(next_const) = obj.constant.checked_add(const_delta) {
                     obj.constant = next_const;
@@ -297,14 +303,15 @@ impl working::Working {
 
     /// Retires native indicator `i_idx` cleanly and updates `live_nnz`.
     pub fn retire_indicator(&mut self, i_idx: usize) -> bool {
-        let Some(ind) = self.indicators.get_mut(i_idx) else {
+        let Some(ind) = self.form.indicators.get_mut(i_idx) else {
             return false;
         };
         if !ind.live {
             return false;
         }
         ind.live = false;
-        self.live_nnz = self
+        self.form.live_nnz = self
+            .form
             .live_nnz
             .saturating_sub(ind.terms.len().saturating_add(1));
         true
@@ -312,14 +319,15 @@ impl working::Working {
 
     /// Replaces native indicator `i_idx` payload terms while updating `live_nnz`.
     pub fn replace_indicator_terms(&mut self, i_idx: usize, new_terms: Vec<(u32, i64)>) {
-        let Some(ind) = self.indicators.get_mut(i_idx) else {
+        let Some(ind) = self.form.indicators.get_mut(i_idx) else {
             return;
         };
         let old_len = ind.terms.len();
         let new_len = new_terms.len();
         ind.terms = new_terms;
         if ind.live {
-            self.live_nnz = self
+            self.form.live_nnz = self
+                .form
                 .live_nnz
                 .saturating_sub(old_len)
                 .saturating_add(new_len);
@@ -328,27 +336,28 @@ impl working::Working {
 
     /// Retires native cardinality `k_idx` cleanly and updates `live_nnz`.
     pub fn retire_cardinality(&mut self, k_idx: usize) -> bool {
-        let Some(card) = self.cardinalities.get_mut(k_idx) else {
+        let Some(card) = self.form.cardinalities.get_mut(k_idx) else {
             return false;
         };
         if !card.live {
             return false;
         }
         card.live = false;
-        self.live_nnz = self.live_nnz.saturating_sub(card.columns.len());
+        self.form.live_nnz = self.form.live_nnz.saturating_sub(card.columns.len());
         true
     }
 
     /// Replaces native cardinality `k_idx` columns while updating `live_nnz`.
     pub fn replace_cardinality_columns(&mut self, k_idx: usize, new_cols: Vec<u32>) {
-        let Some(card) = self.cardinalities.get_mut(k_idx) else {
+        let Some(card) = self.form.cardinalities.get_mut(k_idx) else {
             return;
         };
         let old_len = card.columns.len();
         let new_len = new_cols.len();
         card.columns = new_cols;
         if card.live {
-            self.live_nnz = self
+            self.form.live_nnz = self
+                .form
                 .live_nnz
                 .saturating_sub(old_len)
                 .saturating_add(new_len);
@@ -357,36 +366,43 @@ impl working::Working {
 
     /// Records the first primal contradiction if none is recorded yet.
     pub fn record_contradiction(&mut self, c: record::Contradiction) {
-        if self.contradiction.is_none() {
-            self.contradiction = Some(c);
+        if self.log.contradiction.is_none() {
+            self.log.contradiction = Some(c);
         }
     }
 
     /// Returns current global `(down, up)` lock counts for column `slot`.
     #[must_use]
     pub fn lock_counts(&self, slot: u32) -> kernel::structure::LockCounts {
-        self.locks.get(slot as usize).copied().unwrap_or_default()
+        self.cols
+            .locks
+            .get(slot as usize)
+            .copied()
+            .unwrap_or_default()
     }
 
     /// Recomputes global constraint + objective + lazy lock counts across ALL active
     /// constraints (`rows`, `indicators`, `cardinalities`) simultaneously!
     pub fn recompute_locks(&mut self, problem: &problem::Problem, clock: &mut clock::DetClock) {
-        let n = self.boxes.len();
+        let n = self.cols.boxes.len();
         // Every live term below adds one or two lock increments; price them with the
         // per-row and per-column sweeps at the presolve `len / 4` term rate.
         let live_terms = self
+            .form
             .rows
             .iter()
             .filter(|row| row.live)
             .map(|row| row.terms.len())
             .chain(
-                self.indicators
+                self.form
+                    .indicators
                     .iter()
                     .filter(|ind| ind.live)
                     .map(|ind| ind.terms.len().saturating_add(1)),
             )
             .chain(
-                self.cardinalities
+                self.form
+                    .cardinalities
                     .iter()
                     .filter(|card| card.live)
                     .map(|card| card.columns.len()),
@@ -395,10 +411,11 @@ impl working::Working {
         clock.record(
             clock::CounterFamily::Scan,
             u64::try_from(
-                self.rows
+                self.form
+                    .rows
                     .len()
-                    .saturating_add(self.indicators.len())
-                    .saturating_add(self.cardinalities.len())
+                    .saturating_add(self.form.indicators.len())
+                    .saturating_add(self.form.cardinalities.len())
                     .saturating_add(n)
                     .saturating_add(live_terms)
                     .div_ceil(4)
@@ -409,7 +426,7 @@ impl working::Working {
         let mut down = vec![0_u32; n];
         let mut up = vec![0_u32; n];
 
-        for row in &self.rows {
+        for row in &self.form.rows {
             if !row.live {
                 continue;
             }
@@ -441,7 +458,7 @@ impl working::Working {
         }
 
         // Native indicators lock BOTH their trigger literal AND their payload variables!
-        for ind in &self.indicators {
+        for ind in &self.form.indicators {
             if !ind.live {
                 continue;
             }
@@ -527,7 +544,7 @@ impl working::Working {
             }
         }
 
-        for card in &self.cardinalities {
+        for card in &self.form.cardinalities {
             if !card.live {
                 continue;
             }
@@ -571,7 +588,7 @@ impl working::Working {
             }
         }
 
-        self.locks = down
+        self.cols.locks = down
             .into_iter()
             .zip(up)
             .map(|(d, u)| kernel::structure::LockCounts { down: d, up: u })
@@ -584,7 +601,7 @@ impl working::Working {
         let mut all_zero = true;
         let mut all_nonneg = true;
         let mut all_nonpos = true;
-        for obj in &self.objectives {
+        for obj in &self.form.objectives {
             let c = obj.terms.get(&slot).copied().unwrap_or(0);
             if c != 0 {
                 all_zero = false;
@@ -602,7 +619,7 @@ impl working::Working {
 
     /// Rebuilds dirty incidence clean terms `(slot, coeff)` dropping zeros & duplicates.
     pub fn fold_linear_row_in_place(&mut self, r_idx: usize) -> Option<working::BoundUpdate> {
-        let row = self.rows.get(r_idx)?;
+        let row = self.form.rows.get(r_idx)?;
         if !row.live {
             return None;
         }
@@ -627,7 +644,7 @@ impl working::Working {
         if !changed {
             return Some(working::BoundUpdate::Unchanged);
         }
-        let row = self.rows.get_mut(r_idx)?;
+        let row = self.form.rows.get_mut(r_idx)?;
         let next_lo = match row.lower {
             Some(lo) => {
                 let nl = lo.checked_sub(fixed_sum)?;
@@ -655,7 +672,8 @@ impl working::Working {
         row.lower = next_lo;
         row.upper = next_hi;
         if was_live {
-            self.live_nnz = self
+            self.form.live_nnz = self
+                .form
                 .live_nnz
                 .saturating_sub(old_len)
                 .saturating_add(new_len);
@@ -663,68 +681,6 @@ impl working::Working {
 
         Some(working::BoundUpdate::Updated)
     }
-}
-
-/// Combines duplicate columns in `terms` in exact `i128`, drops zeros, and sorts by slot.
-pub fn canonicalize_terms(
-    terms: &[(problem::column::Id, i64)],
-) -> Result<Vec<(u32, i64)>, record::PresolveError> {
-    let mut out = Vec::with_capacity(terms.len());
-    let mut prev_slot: Option<u32> = None;
-    let mut strictly_sorted = true;
-    let mut rejected = false;
-    for &(col, coeff) in terms {
-        let Ok(slot) = u32::try_from(col.slot()) else {
-            strictly_sorted = false;
-            break;
-        };
-        if prev_slot.is_some_and(|prev| slot <= prev) {
-            strictly_sorted = false;
-            break;
-        }
-        prev_slot = Some(slot);
-        if coeff == 0 {
-            continue;
-        }
-        if !domain::Coefficient::admits(i128::from(coeff)) {
-            rejected = true;
-        }
-        out.push((slot, coeff));
-    }
-    if strictly_sorted {
-        if rejected {
-            return Err(record::PresolveError::ArithmeticOverflow);
-        }
-        return Ok(out);
-    }
-
-    let mut acc: BTreeMap<u32, i128> = BTreeMap::new();
-    for &(col, coeff) in terms {
-        if coeff == 0 {
-            continue;
-        }
-        let Ok(slot) = u32::try_from(col.slot()) else {
-            return Err(record::PresolveError::ArithmeticOverflow);
-        };
-        let e = acc.entry(slot).or_insert(0_i128);
-        *e = (*e)
-            .checked_add(i128::from(coeff))
-            .ok_or(record::PresolveError::ArithmeticOverflow)?;
-    }
-
-    out.clear();
-    for (slot, val) in acc {
-        if val == 0 {
-            continue;
-        }
-        let exact = i64::try_from(val).map_err(|_| record::PresolveError::ArithmeticOverflow)?;
-        if !domain::Coefficient::admits(i128::from(exact)) {
-            return Err(record::PresolveError::ArithmeticOverflow);
-        }
-        out.push((slot, exact));
-    }
-
-    Ok(out)
 }
 
 #[cfg(test)]
@@ -752,15 +708,15 @@ mod tests {
         let mut clk =
             clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform());
         let mut ws = working::Working::from_problem(&prob, None, &mut clk).expect("ws");
-        assert_eq!(ws.row_inc.get(x1.slot()).cloned(), Some(vec![1, 2]));
+        assert_eq!(ws.inc.row_inc.get(x1.slot()).cloned(), Some(vec![1, 2]));
 
         // Replacing row 0 to include x1 must insert 0 in sorted position ahead of [1, 2].
         ws.replace_row_terms(0, vec![(0, 1), (1, 1)]);
-        assert_eq!(ws.row_inc.get(x1.slot()).cloned(), Some(vec![0, 1, 2]));
+        assert_eq!(ws.inc.row_inc.get(x1.slot()).cloned(), Some(vec![0, 1, 2]));
 
         // Replacing row 0 again with x1 must not duplicate 0.
         ws.replace_row_terms(0, vec![(0, 1), (1, 2)]);
-        assert_eq!(ws.row_inc.get(x1.slot()).cloned(), Some(vec![0, 1, 2]));
+        assert_eq!(ws.inc.row_inc.get(x1.slot()).cloned(), Some(vec![0, 1, 2]));
     }
 
     #[test]
@@ -814,7 +770,8 @@ mod tests {
             &mut clk1,
         ));
         assert_eq!(
-            ws1.objectives
+            ws1.form
+                .objectives
                 .first()
                 .and_then(|o| o.terms.get(&z1_slot).copied()),
             Some(i128::from(half_limit))
@@ -830,7 +787,8 @@ mod tests {
         )
         .expect("probing1");
         assert!(
-            !ws1.records
+            !ws1.log
+                .records
                 .iter()
                 .any(|r| matches!(r, record::Record::ProbingAggregated { .. })),
             "probing aggregation must decline when objective coeff exceeds 2^46"
@@ -838,7 +796,7 @@ mod tests {
         let _red1 = emit::emit_reduced(&ws1, &prob1, None, &mut clk1).expect("emit_reduced 1");
         let mut rclk1 =
             clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform());
-        replay::verify_replay(&prob1, &ws1.records, None, &mut rclk1).expect("replay 1");
+        replay::verify_replay(&prob1, &ws1.log.records, None, &mut rclk1).expect("replay 1");
 
         // Case 2: Probing substitution would yield `2^46 * 2^45 = 2^91 > i64::MAX`.
         let mut b2 = problem::builder::Builder::new();
@@ -895,7 +853,8 @@ mod tests {
         )
         .expect("probing2");
         assert!(
-            !ws2.records
+            !ws2.log
+                .records
                 .iter()
                 .any(|r| matches!(r, record::Record::ProbingAggregated { .. })),
             "probing aggregation must decline when objective coeff exceeds i64::MAX"
@@ -903,6 +862,6 @@ mod tests {
         let _red2 = emit::emit_reduced(&ws2, &prob2, None, &mut clk2).expect("emit_reduced 2");
         let mut rclk2 =
             clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform());
-        replay::verify_replay(&prob2, &ws2.records, None, &mut rclk2).expect("replay 2");
+        replay::verify_replay(&prob2, &ws2.log.records, None, &mut rclk2).expect("replay 2");
     }
 }

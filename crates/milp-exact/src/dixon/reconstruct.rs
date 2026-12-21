@@ -291,15 +291,6 @@ fn reconstruct_loop<P: modular::PrimeSpec>(
 
 const LEHMER_LIMIT: u128 = 1_u128 << 61;
 
-#[cfg(test)]
-pub(super) fn reconstruct(
-    residue: &BigInt,
-    modulus: &BigInt,
-    bound: &BigInt,
-) -> Option<(BigInt, BigInt)> {
-    reconstruct_bounded(residue, modulus, bound, bound)
-}
-
 // Asymmetric Wang rational reconstruction: finds `(num, den)` with `|num| <= num_bound`,
 // `0 < den <= den_bound`, and `num ≡ residue * den (mod modulus)`.
 pub(super) fn reconstruct_bounded(

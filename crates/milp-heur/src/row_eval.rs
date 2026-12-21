@@ -5,8 +5,12 @@
 //! so local search and rounding heuristics never scan satisfied rows when
 //! evaluating single-column perturbations.
 
+mod stores;
+
 use milp_core::{clock, domain, problem};
 use milp_model::kernel::model;
+
+use self::stores::{CardEvalStore, IndexedSet, IndicatorEvalStore, LinearEvalStore};
 
 /// Evaluates exact `(lo, hi)` `i128` interval violation at `act` (`0` if inside `[lo, hi]`).
 #[must_use]
@@ -38,23 +42,9 @@ pub(crate) enum RowFilterMode {
 #[derive(Clone, Debug)]
 pub struct IncrementalRows {
     mode: RowFilterMode,
-    active_linear: Vec<bool>,
-    acts: Vec<i128>,
-    overflowed: Vec<bool>,
-    ranges: Vec<(Option<i128>, Option<i128>)>,
-    active_ind: Vec<bool>,
-    ind_acts: Vec<i128>,
-    ind_overflowed: Vec<bool>,
-    ind_can_ranges: Vec<(Option<i128>, Option<i128>)>,
-    ind_must_ranges: Vec<Option<(Option<i128>, Option<i128>)>>,
-    ind_lit_active: Vec<bool>,
-    card_ones: Vec<i128>,
-    violated_linear: Vec<usize>,
-    violated_linear_pos: Vec<Option<usize>>,
-    violated_indicators: Vec<usize>,
-    violated_ind_pos: Vec<Option<usize>>,
-    violated_cards: Vec<usize>,
-    violated_card_pos: Vec<Option<usize>>,
+    pub(crate) linear: LinearEvalStore,
+    indicators: IndicatorEvalStore,
+    cards: CardEvalStore,
     has_active_constraints: bool,
 }
 
@@ -103,8 +93,7 @@ impl IncrementalRows {
         let mut acts = vec![0_i128; num_lin];
         let mut overflowed = vec![false; num_lin];
         let mut ranges = Vec::with_capacity(num_lin);
-        let mut violated_linear = Vec::new();
-        let mut violated_linear_pos = vec![None; num_lin];
+        let mut violated_linear = IndexedSet::with_universe(num_lin);
         let mut has_active_constraints = mode != RowFilterMode::PureIntegerRows || num_card > 0;
         // Dense per-row tables: activities, overflow flags, violated positions, and the
         // active filter when rows are restricted.
@@ -154,10 +143,7 @@ impl IncrementalRows {
                 range_exact_violation_i128(eff_range, sum)
             };
             if viol > 0 {
-                if let Some(pos) = violated_linear_pos.get_mut(slot) {
-                    *pos = Some(violated_linear.len());
-                }
-                violated_linear.push(slot);
+                violated_linear.insert(slot);
             }
         }
 
@@ -171,8 +157,7 @@ impl IncrementalRows {
         let mut ind_can_ranges = Vec::with_capacity(num_ind);
         let mut ind_must_ranges = Vec::with_capacity(num_ind);
         let mut ind_lit_active = vec![false; num_ind];
-        let mut violated_indicators = Vec::new();
-        let mut violated_ind_pos = vec![None; num_ind];
+        let mut violated_indicators = IndexedSet::with_universe(num_ind);
         for (slot, ind) in km.indicators().iter().enumerate() {
             if frame.is_expired() {
                 return None;
@@ -232,16 +217,12 @@ impl IncrementalRows {
                 widened.can_range,
                 widened.must_range,
             ) {
-                if let Some(pos) = violated_ind_pos.get_mut(slot) {
-                    *pos = Some(violated_indicators.len());
-                }
-                violated_indicators.push(slot);
+                violated_indicators.insert(slot);
             }
         }
 
         let mut card_ones = vec![0_i128; num_card];
-        let mut violated_cards = Vec::new();
-        let mut violated_card_pos = vec![None; num_card];
+        let mut violated_cards = IndexedSet::with_universe(num_card);
         for (slot, card) in km.cardinalities().iter().enumerate() {
             if frame.is_expired() {
                 return None;
@@ -259,32 +240,32 @@ impl IncrementalRows {
                 *o = ones;
             }
             if Self::card_violated(card, ones) {
-                if let Some(pos) = violated_card_pos.get_mut(slot) {
-                    *pos = Some(violated_cards.len());
-                }
-                violated_cards.push(slot);
+                violated_cards.insert(slot);
             }
         }
 
         Some(Self {
             mode,
-            active_linear,
-            acts,
-            overflowed,
-            ranges,
-            active_ind,
-            ind_acts,
-            ind_overflowed,
-            ind_can_ranges,
-            ind_must_ranges,
-            ind_lit_active,
-            card_ones,
-            violated_linear,
-            violated_linear_pos,
-            violated_indicators,
-            violated_ind_pos,
-            violated_cards,
-            violated_card_pos,
+            linear: LinearEvalStore {
+                active: active_linear,
+                acts,
+                overflowed,
+                ranges,
+                violated: violated_linear,
+            },
+            indicators: IndicatorEvalStore {
+                active: active_ind,
+                acts: ind_acts,
+                overflowed: ind_overflowed,
+                can_ranges: ind_can_ranges,
+                must_ranges: ind_must_ranges,
+                lit_active: ind_lit_active,
+                violated: violated_indicators,
+            },
+            cards: CardEvalStore {
+                ones: card_ones,
+                violated: violated_cards,
+            },
             has_active_constraints,
         })
     }
@@ -305,26 +286,30 @@ impl IncrementalRows {
     #[must_use]
     pub fn is_linear_active(&self, row_slot: usize) -> bool {
         if self.mode != RowFilterMode::PureIntegerRows {
-            return row_slot < self.acts.len();
+            return row_slot < self.linear.acts.len();
         }
 
-        self.active_linear.get(row_slot).copied().unwrap_or(false)
+        self.linear.active.get(row_slot).copied().unwrap_or(false)
     }
 
     /// Returns `true` when indicator `ind_slot` is tracked under the active filter mode.
     #[must_use]
     pub fn is_indicator_active(&self, ind_slot: usize) -> bool {
         if self.mode != RowFilterMode::PureIntegerRows {
-            return ind_slot < self.ind_acts.len();
+            return ind_slot < self.indicators.acts.len();
         }
 
-        self.active_ind.get(ind_slot).copied().unwrap_or(false)
+        self.indicators
+            .active
+            .get(ind_slot)
+            .copied()
+            .unwrap_or(false)
     }
 
     /// Returns total violated constraints across linear, indicator, and cardinality rows.
     #[must_use]
     pub fn total_violated(&self) -> usize {
-        self.violated_linear.len() + self.violated_indicators.len() + self.violated_cards.len()
+        self.linear.violated.len() + self.indicators.violated.len() + self.cards.violated.len()
     }
 
     /// Returns `true` when every tracked constraint holds without violation.
@@ -336,31 +321,36 @@ impl IncrementalRows {
     /// Returns active violated linear row indices in `O(1)`.
     #[must_use]
     pub fn violated_linear_rows(&self) -> &[usize] {
-        &self.violated_linear
+        self.linear.violated.as_slice()
     }
 
     /// Returns active violated indicator constraint indices in `O(1)`.
     #[must_use]
     pub fn violated_indicator_rows(&self) -> &[usize] {
-        &self.violated_indicators
+        self.indicators.violated.as_slice()
     }
 
     /// Returns active violated cardinality constraint indices in `O(1)`.
     #[must_use]
     pub fn violated_cardinality_rows(&self) -> &[usize] {
-        &self.violated_cards
+        self.cards.violated.as_slice()
     }
 
     /// Returns linear row activity at `row_slot` if active and tracked without `i128` overflow.
     #[must_use]
     pub fn linear_activity(&self, row_slot: usize) -> Option<i128> {
         if !self.is_linear_active(row_slot)
-            || self.overflowed.get(row_slot).copied().unwrap_or(true)
+            || self
+                .linear
+                .overflowed
+                .get(row_slot)
+                .copied()
+                .unwrap_or(true)
         {
             return None;
         }
 
-        self.acts.get(row_slot).copied()
+        self.linear.acts.get(row_slot).copied()
     }
 
     /// Returns the active `(lower, upper)` `i128` range bounds evaluated for linear row `row_slot`
@@ -368,7 +358,11 @@ impl IncrementalRows {
     /// [`Self::from_model_widened_continuous`]).
     #[must_use]
     pub fn linear_range(&self, row_slot: usize) -> (Option<i128>, Option<i128>) {
-        self.ranges.get(row_slot).copied().unwrap_or((None, None))
+        self.linear
+            .ranges
+            .get(row_slot)
+            .copied()
+            .unwrap_or((None, None))
     }
 
     /// Returns exact non-negative violation of linear row `row_slot`.
@@ -377,25 +371,18 @@ impl IncrementalRows {
         if !self.is_linear_active(row_slot) {
             return 0;
         }
-        if self.overflowed.get(row_slot).copied().unwrap_or(true) {
+        if self
+            .linear
+            .overflowed
+            .get(row_slot)
+            .copied()
+            .unwrap_or(true)
+        {
             return 1;
         }
-        let act = self.acts.get(row_slot).copied().unwrap_or(0);
+        let act = self.linear.acts.get(row_slot).copied().unwrap_or(0);
 
         range_exact_violation_i128(self.linear_range(row_slot), act)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn mark_linear_overflowed_for_test(&mut self, row_slot: usize) {
-        if let Some(o) = self.overflowed.get_mut(row_slot) {
-            *o = true;
-            Self::set_violated(
-                &mut self.violated_linear,
-                &mut self.violated_linear_pos,
-                row_slot,
-                true,
-            );
-        }
     }
 
     /// Updates column `col` from `old_val` to `new_val` (`vals[col]` already updated)
@@ -439,13 +426,13 @@ impl IncrementalRows {
         );
 
         let filter_active = self.mode == RowFilterMode::PureIntegerRows;
-        let active_linear = self.active_linear.as_slice();
+        let active_linear = self.linear.active.as_slice();
         for entry in lin_entries {
             let r = entry.row_slot;
             if filter_active && !active_linear.get(r).copied().unwrap_or(false) {
                 continue;
             }
-            let viol = if self.overflowed.get(r).copied().unwrap_or(false) {
+            let viol = if self.linear.overflowed.get(r).copied().unwrap_or(false) {
                 let row_terms = km.linear_terms(r);
                 frame.record(
                     clock::CounterFamily::Polish,
@@ -456,40 +443,35 @@ impl IncrementalRows {
                 } else {
                     eval_terms_checked(row_terms, vals)
                 };
-                if let Some(a) = self.acts.get_mut(r) {
+                if let Some(a) = self.linear.acts.get_mut(r) {
                     *a = exact;
                 }
-                if let Some(o) = self.overflowed.get_mut(r) {
+                if let Some(o) = self.linear.overflowed.get_mut(r) {
                     *o = ovf;
                 }
                 ovf || range_exact_violation_i128(
-                    self.ranges.get(r).copied().unwrap_or((None, None)),
+                    self.linear.ranges.get(r).copied().unwrap_or((None, None)),
                     exact,
                 ) > 0
             } else if let Some(d_act) = i128::from(entry.coeff).checked_mul(delta)
-                && let Some(cur) = self.acts.get(r).copied()
+                && let Some(cur) = self.linear.acts.get(r).copied()
                 && let Some(next) = cur.checked_add(d_act)
             {
-                if let Some(a) = self.acts.get_mut(r) {
+                if let Some(a) = self.linear.acts.get_mut(r) {
                     *a = next;
                 }
                 range_exact_violation_i128(
-                    self.ranges.get(r).copied().unwrap_or((None, None)),
+                    self.linear.ranges.get(r).copied().unwrap_or((None, None)),
                     next,
                 ) > 0
             } else {
-                if let Some(o) = self.overflowed.get_mut(r) {
+                if let Some(o) = self.linear.overflowed.get_mut(r) {
                     *o = true;
                 }
                 true
             };
 
-            Self::set_violated(
-                &mut self.violated_linear,
-                &mut self.violated_linear_pos,
-                r,
-                viol,
-            );
+            self.linear.violated.set(r, viol);
         }
 
         for &ind_slot in lit_inds {
@@ -498,25 +480,26 @@ impl IncrementalRows {
             }
             if let Some(ind) = km.indicators().get(ind_slot) {
                 let lit_active = ind.active_on.matches_i64(new_val);
-                if let Some(la) = self.ind_lit_active.get_mut(ind_slot) {
+                if let Some(la) = self.indicators.lit_active.get_mut(ind_slot) {
                     *la = lit_active;
                 }
-                let act = self.ind_acts.get(ind_slot).copied().unwrap_or(0);
-                let ovf = self.ind_overflowed.get(ind_slot).copied().unwrap_or(false);
+                let act = self.indicators.acts.get(ind_slot).copied().unwrap_or(0);
+                let ovf = self
+                    .indicators
+                    .overflowed
+                    .get(ind_slot)
+                    .copied()
+                    .unwrap_or(false);
                 let can_range = self
-                    .ind_can_ranges
+                    .indicators
+                    .can_ranges
                     .get(ind_slot)
                     .copied()
                     .unwrap_or((None, None));
-                let must_range = self.ind_must_ranges.get(ind_slot).copied().flatten();
+                let must_range = self.indicators.must_ranges.get(ind_slot).copied().flatten();
                 let viol =
                     indicator_violated_at(ind.mode, lit_active, act, ovf, can_range, must_range);
-                Self::set_violated(
-                    &mut self.violated_indicators,
-                    &mut self.violated_ind_pos,
-                    ind_slot,
-                    viol,
-                );
+                self.indicators.violated.set(ind_slot, viol);
             }
         }
 
@@ -525,7 +508,13 @@ impl IncrementalRows {
             if !self.is_indicator_active(ind_slot) {
                 continue;
             }
-            if self.ind_overflowed.get(ind_slot).copied().unwrap_or(false) {
+            if self
+                .indicators
+                .overflowed
+                .get(ind_slot)
+                .copied()
+                .unwrap_or(false)
+            {
                 let ind_terms = km.indicator_terms(ind_slot);
                 frame.record(
                     clock::CounterFamily::Polish,
@@ -536,56 +525,57 @@ impl IncrementalRows {
                 } else {
                     eval_terms_checked(ind_terms, vals)
                 };
-                if let Some(a) = self.ind_acts.get_mut(ind_slot) {
+                if let Some(a) = self.indicators.acts.get_mut(ind_slot) {
                     *a = exact;
                 }
-                if let Some(o) = self.ind_overflowed.get_mut(ind_slot) {
+                if let Some(o) = self.indicators.overflowed.get_mut(ind_slot) {
                     *o = ovf;
                 }
             } else if let Some(d_act) = i128::from(entry.coeff).checked_mul(delta)
-                && let Some(cur) = self.ind_acts.get(ind_slot).copied()
+                && let Some(cur) = self.indicators.acts.get(ind_slot).copied()
                 && let Some(next) = cur.checked_add(d_act)
             {
-                if let Some(a) = self.ind_acts.get_mut(ind_slot) {
+                if let Some(a) = self.indicators.acts.get_mut(ind_slot) {
                     *a = next;
                 }
-            } else if let Some(o) = self.ind_overflowed.get_mut(ind_slot) {
+            } else if let Some(o) = self.indicators.overflowed.get_mut(ind_slot) {
                 *o = true;
             }
             if let Some(ind) = km.indicators().get(ind_slot) {
-                let lit_active = self.ind_lit_active.get(ind_slot).copied().unwrap_or(false);
-                let act = self.ind_acts.get(ind_slot).copied().unwrap_or(0);
-                let ovf = self.ind_overflowed.get(ind_slot).copied().unwrap_or(false);
+                let lit_active = self
+                    .indicators
+                    .lit_active
+                    .get(ind_slot)
+                    .copied()
+                    .unwrap_or(false);
+                let act = self.indicators.acts.get(ind_slot).copied().unwrap_or(0);
+                let ovf = self
+                    .indicators
+                    .overflowed
+                    .get(ind_slot)
+                    .copied()
+                    .unwrap_or(false);
                 let can_range = self
-                    .ind_can_ranges
+                    .indicators
+                    .can_ranges
                     .get(ind_slot)
                     .copied()
                     .unwrap_or((None, None));
-                let must_range = self.ind_must_ranges.get(ind_slot).copied().flatten();
+                let must_range = self.indicators.must_ranges.get(ind_slot).copied().flatten();
                 let viol =
                     indicator_violated_at(ind.mode, lit_active, act, ovf, can_range, must_range);
-                Self::set_violated(
-                    &mut self.violated_indicators,
-                    &mut self.violated_ind_pos,
-                    ind_slot,
-                    viol,
-                );
+                self.indicators.violated.set(ind_slot, viol);
             }
         }
 
         for &card_slot in cards {
-            if let Some(o) = self.card_ones.get_mut(card_slot) {
+            if let Some(o) = self.cards.ones.get_mut(card_slot) {
                 *o = o.saturating_add(delta);
             }
             if let Some(card) = km.cardinalities().get(card_slot) {
-                let ones = self.card_ones.get(card_slot).copied().unwrap_or(0);
+                let ones = self.cards.ones.get(card_slot).copied().unwrap_or(0);
                 let viol = Self::card_violated(card, ones);
-                Self::set_violated(
-                    &mut self.violated_cards,
-                    &mut self.violated_card_pos,
-                    card_slot,
-                    viol,
-                );
+                self.cards.violated.set(card_slot, viol);
             }
         }
     }
@@ -617,10 +607,10 @@ impl IncrementalRows {
         let mut net: i128 = 0;
 
         let filter_active = self.mode == RowFilterMode::PureIntegerRows;
-        let active_linear = self.active_linear.as_slice();
-        let overflowed = self.overflowed.as_slice();
-        let acts = self.acts.as_slice();
-        let ranges = self.ranges.as_slice();
+        let active_linear = self.linear.active.as_slice();
+        let overflowed = self.linear.overflowed.as_slice();
+        let acts = self.linear.acts.as_slice();
+        let ranges = self.linear.ranges.as_slice();
 
         for entry in km.col_linear_entries(col_id) {
             let r = entry.row_slot;
@@ -662,14 +652,20 @@ impl IncrementalRows {
                 continue;
             }
             if let Some(ind) = km.indicators().get(ind_slot) {
-                let act = self.ind_acts.get(ind_slot).copied().unwrap_or(0);
-                let ovf = self.ind_overflowed.get(ind_slot).copied().unwrap_or(false);
+                let act = self.indicators.acts.get(ind_slot).copied().unwrap_or(0);
+                let ovf = self
+                    .indicators
+                    .overflowed
+                    .get(ind_slot)
+                    .copied()
+                    .unwrap_or(false);
                 let can_range = self
-                    .ind_can_ranges
+                    .indicators
+                    .can_ranges
                     .get(ind_slot)
                     .copied()
                     .unwrap_or((None, None));
-                let must_range = self.ind_must_ranges.get(ind_slot).copied().flatten();
+                let must_range = self.indicators.must_ranges.get(ind_slot).copied().flatten();
                 let old_lit_active = ind.active_on.matches_i64(old_val);
                 let new_lit_active = ind.active_on.matches_i64(new_val);
                 let old_bad = i128::from(indicator_violated_at(
@@ -698,9 +694,19 @@ impl IncrementalRows {
                 continue;
             }
             if let Some(ind) = km.indicators().get(ind_slot) {
-                let lit_active = self.ind_lit_active.get(ind_slot).copied().unwrap_or(false);
-                let old_act = self.ind_acts.get(ind_slot).copied().unwrap_or(0);
-                let old_ovf = self.ind_overflowed.get(ind_slot).copied().unwrap_or(false);
+                let lit_active = self
+                    .indicators
+                    .lit_active
+                    .get(ind_slot)
+                    .copied()
+                    .unwrap_or(false);
+                let old_act = self.indicators.acts.get(ind_slot).copied().unwrap_or(0);
+                let old_ovf = self
+                    .indicators
+                    .overflowed
+                    .get(ind_slot)
+                    .copied()
+                    .unwrap_or(false);
                 let (new_act, new_ovf) = if old_ovf {
                     (old_act, true)
                 } else if let Some(d_act) = i128::from(entry.coeff).checked_mul(delta)
@@ -711,11 +717,12 @@ impl IncrementalRows {
                     (old_act, true)
                 };
                 let can_range = self
-                    .ind_can_ranges
+                    .indicators
+                    .can_ranges
                     .get(ind_slot)
                     .copied()
                     .unwrap_or((None, None));
-                let must_range = self.ind_must_ranges.get(ind_slot).copied().flatten();
+                let must_range = self.indicators.must_ranges.get(ind_slot).copied().flatten();
                 let old_bad = i128::from(indicator_violated_at(
                     ind.mode, lit_active, old_act, old_ovf, can_range, must_range,
                 ));
@@ -728,7 +735,7 @@ impl IncrementalRows {
 
         for &card_slot in km.col_cardinality_slots(col_id) {
             if let Some(card) = km.cardinalities().get(card_slot) {
-                let old_ones = self.card_ones.get(card_slot).copied().unwrap_or(0);
+                let old_ones = self.cards.ones.get(card_slot).copied().unwrap_or(0);
                 let new_ones = old_ones.saturating_add(delta);
                 let rhs = i128::from(card.rhs);
                 let card_viol = |ones: i128| -> i128 {
@@ -760,34 +767,6 @@ impl IncrementalRows {
             problem::constraint::CardinalitySense::AtMost => ones <= rhs,
             problem::constraint::CardinalitySense::AtLeast => ones >= rhs,
             problem::constraint::CardinalitySense::Equal => ones == rhs,
-        }
-    }
-
-    fn set_violated(
-        list: &mut Vec<usize>,
-        pos_map: &mut [Option<usize>],
-        slot: usize,
-        is_violated: bool,
-    ) {
-        let cur_pos = pos_map.get(slot).copied().flatten();
-        if is_violated && cur_pos.is_none() {
-            if let Some(p) = pos_map.get_mut(slot) {
-                *p = Some(list.len());
-            }
-            list.push(slot);
-        } else if !is_violated && let Some(idx) = cur_pos {
-            if let Some(last) = list.last().copied() {
-                if let Some(target) = list.get_mut(idx) {
-                    *target = last;
-                }
-                if let Some(last_pos) = pos_map.get_mut(last) {
-                    *last_pos = Some(idx);
-                }
-            }
-            let _ = list.pop();
-            if let Some(p) = pos_map.get_mut(slot) {
-                *p = None;
-            }
         }
     }
 }
@@ -1092,5 +1071,24 @@ mod tests {
         assert!(inc_inactive.is_all_satisfied());
 
         let _ = frame.finish();
+    }
+
+    #[test]
+    fn indexed_set_supports_constant_time_insert_remove_and_iteration() {
+        let mut set = super::stores::IndexedSet::with_universe(5);
+        assert!(set.as_slice().is_empty());
+        set.insert(1);
+        set.insert(3);
+        set.insert(1);
+        assert_eq!(set.len(), 2);
+        assert!(set.as_slice().contains(&1));
+        assert!(set.as_slice().contains(&3));
+        assert!(!set.as_slice().contains(&2));
+        set.remove(1);
+        assert!(!set.as_slice().contains(&1));
+        assert_eq!(set.as_slice(), &[3]);
+        set.set(4, true);
+        set.set(3, false);
+        assert_eq!(set.as_slice(), &[4]);
     }
 }

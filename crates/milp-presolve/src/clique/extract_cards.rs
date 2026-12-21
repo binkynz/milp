@@ -181,7 +181,7 @@ pub(super) fn extract_cardinality_cliques(
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) {
-    for card in &ws.cardinalities {
+    for card in &ws.form.cardinalities {
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             break;
         }

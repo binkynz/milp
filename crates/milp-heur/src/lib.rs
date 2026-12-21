@@ -23,6 +23,7 @@ pub mod dive;
 mod dive_hints;
 pub(crate) mod interval_sweep;
 pub(crate) mod lock_fixing;
+pub mod manager;
 pub(crate) mod neighborhood;
 mod neighborhood_util;
 pub mod polish;

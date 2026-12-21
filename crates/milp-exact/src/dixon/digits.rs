@@ -374,12 +374,6 @@ pub(super) fn transpose_digits_le(digits: &[Vec<u64>], unknowns: usize) -> Vec<u
     out
 }
 
-#[cfg(test)]
-pub(super) fn mul_mod_pk_le<P: modular::PrimeSpec>(a: &[u64], b: &[u64], out: &mut [u64]) {
-    let mut scratch = Vec::new();
-    mul_mod_pk_le_into::<P>(a, b, out, &mut scratch);
-}
-
 pub(super) fn mul_mod_pk_le_into<P: modular::PrimeSpec>(
     a: &[u64],
     b: &[u64],
@@ -537,12 +531,6 @@ fn schoolbook_base_p_le<P: modular::PrimeSpec>(a: &[u64], b: &[u64], out: &mut [
 
 fn trim_len(xs: &[u64]) -> usize {
     xs.iter().rposition(|&d| d != 0).map_or(0, |i| i + 1)
-}
-
-#[cfg(test)]
-fn mul_base_p_full<P: modular::PrimeSpec>(a: &[u64], b: &[u64], out: &mut [u64]) {
-    let mut scratch = vec![0_u64; (a.len() + b.len()).saturating_mul(6).max(256)];
-    mul_base_p_full_scratch::<P>(a, b, out, &mut scratch);
 }
 
 fn mul_base_p_full_scratch<P: modular::PrimeSpec>(
@@ -724,6 +712,16 @@ mod tests {
 
     use crate::dixon::{digits, modular};
 
+    fn mul_mod_pk_le<P: modular::PrimeSpec>(a: &[u64], b: &[u64], out: &mut [u64]) {
+        let mut scratch = Vec::new();
+        digits::mul_mod_pk_le_into::<P>(a, b, out, &mut scratch);
+    }
+
+    fn mul_base_p_full<P: modular::PrimeSpec>(a: &[u64], b: &[u64], out: &mut [u64]) {
+        let mut scratch = vec![0_u64; (a.len() + b.len()).saturating_mul(6).max(256)];
+        super::mul_base_p_full_scratch::<P>(a, b, out, &mut scratch);
+    }
+
     fn check_karatsuba_for_prime<P: modular::PrimeSpec>() {
         let p_big = BigInt::from(P::PRIME);
         let mut p_powers = vec![p_big];
@@ -746,7 +744,7 @@ mod tests {
                 b.push(state % P::PRIME);
             }
             let mut out = vec![0_u64; n + m];
-            digits::mul_base_p_full::<P>(&a, &b, &mut out);
+            mul_base_p_full::<P>(&a, &b, &mut out);
             digits::modulus_pow(n + m + 2, &mut p_powers);
             assert_eq!(
                 digits::eval_slice::<P>(&out, &p_powers),
@@ -773,7 +771,7 @@ mod tests {
                 b.push(state % P::PRIME);
             }
             let mut out = vec![0_u64; k];
-            digits::mul_mod_pk_le::<P>(&a, &b, &mut out);
+            mul_mod_pk_le::<P>(&a, &b, &mut out);
 
             let modulus = digits::modulus_pow(k, &mut p_powers);
             let a_big = digits::eval_slice::<P>(&a, &p_powers);
@@ -789,7 +787,7 @@ mod tests {
         let a = vec![P::PRIME - 1; 100];
         let b = vec![P::PRIME - 1; 90];
         let mut out = vec![0_u64; 105];
-        digits::mul_mod_pk_le::<P>(&a, &b, &mut out);
+        mul_mod_pk_le::<P>(&a, &b, &mut out);
         let modulus = digits::modulus_pow(105, &mut p_powers);
         assert_eq!(
             digits::eval_slice::<P>(&out, &p_powers),

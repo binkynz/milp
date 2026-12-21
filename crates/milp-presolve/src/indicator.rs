@@ -18,9 +18,15 @@
 //!   Weninger (2020). Presolve reductions in mixed integer programming. INFORMS
 //!   Journal on Computing 32(2):473-506.
 
+mod retire;
+
 use milp_core::{clock, problem, space};
 use milp_model::policy;
 
+pub(super) use self::retire::{
+    can_weaken_iff_to_if_preconditions, retire_indicator_and_shadow,
+    retire_indicator_and_shadow_with_log, try_drop_non_binding_indicator_side,
+};
 use super::{indicator_shadow, math, record, working};
 
 /// Runs native indicator presolve according to `mode` and `big_m_numeric_limit`.
@@ -39,7 +45,7 @@ pub fn run(
 
     let mut progress = false;
 
-    if !ws.indicators.is_empty() {
+    if !ws.form.indicators.is_empty() {
         // Phase 0 (both Basic and SixPhase): resolve fixed trigger literals.
         progress |= resolve_fixed_triggers(ws, cancel, clock)?;
         if matches!(mode, policy::IndicatorPresolveMode::Basic)
@@ -95,11 +101,11 @@ fn resolve_fixed_triggers(
 ) -> Result<bool, record::Contradiction> {
     let mut progress = false;
 
-    for i_idx in 0..ws.indicators.len() {
+    for i_idx in 0..ws.form.indicators.len() {
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             return Ok(progress);
         }
-        let Some(ind) = ws.indicators.get(i_idx) else {
+        let Some(ind) = ws.form.indicators.get(i_idx) else {
             continue;
         };
         if !ind.live {
@@ -124,7 +130,7 @@ pub(super) fn apply_fixed_trigger_indicator(
     lit_val: i64,
     log: working::RecordLog,
 ) -> Result<bool, record::Contradiction> {
-    let Some(ind) = ws.indicators.get(i_idx).cloned() else {
+    let Some(ind) = ws.form.indicators.get(i_idx).cloned() else {
         return Ok(false);
     };
     if !ind.live {
@@ -160,7 +166,7 @@ pub(super) fn apply_fixed_trigger_indicator(
 
     // `OnlyIf`/`Iff` requires NOT(payload)! Check whether payload is always satisfied
     // (immediate contradiction) or a pure-integer one-sided linear constraint we can negate!
-    let Some(span) = math::Span::over(&ind.terms, &ws.boxes, &ws.opens) else {
+    let Some(span) = math::Span::over(&ind.terms, &ws.cols.boxes, &ws.cols.opens) else {
         return Ok(false);
     };
     if span.always_satisfied(ind.lower, ind.upper) {
@@ -179,7 +185,8 @@ pub(super) fn apply_fixed_trigger_indicator(
         return Ok(true);
     }
     let all_int = ind.terms.iter().all(|&(s, _)| {
-        ws.kinds
+        ws.cols
+            .kinds
             .get(s as usize)
             .copied()
             .is_some_and(|k| matches!(k, problem::column::Integrality::Integer))
@@ -227,7 +234,7 @@ pub(super) fn fold_indicator_payload_in_place(
     ws: &mut working::Working,
     i_idx: usize,
 ) -> working::BoundUpdate {
-    let Some(ind_snap) = ws.indicators.get(i_idx).cloned() else {
+    let Some(ind_snap) = ws.form.indicators.get(i_idx).cloned() else {
         return working::BoundUpdate::Unchanged;
     };
     if !ind_snap.live {
@@ -289,7 +296,7 @@ pub(super) fn fold_indicator_payload_in_place(
         return working::BoundUpdate::Unchanged;
     }
 
-    if let Some(ind_mut) = ws.indicators.get_mut(i_idx) {
+    if let Some(ind_mut) = ws.form.indicators.get_mut(i_idx) {
         ind_mut.lower = new_lo;
         ind_mut.upper = new_hi;
         ws.replace_indicator_terms(i_idx, kept);
@@ -306,11 +313,11 @@ fn normalize_indicator_payloads(
 ) -> Result<bool, record::Contradiction> {
     let mut progress = false;
 
-    for i_idx in 0..ws.indicators.len() {
+    for i_idx in 0..ws.form.indicators.len() {
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             return Ok(progress);
         }
-        let Some(ind_snap) = ws.indicators.get(i_idx) else {
+        let Some(ind_snap) = ws.form.indicators.get(i_idx) else {
             continue;
         };
         if !ind_snap.live {
@@ -324,24 +331,25 @@ fn normalize_indicator_payloads(
 
         if fold_indicator_payload_in_place(ws, i_idx) == working::BoundUpdate::Updated {
             if let Some(id) = orig_id {
-                ws.records
+                ws.log
+                    .records
                     .push(record::Record::IndicatorReduced { constraint: id });
             }
-            ws.counts.indicators_reduced = ws.counts.indicators_reduced.saturating_add(1);
+            ws.log.counts.indicators_reduced = ws.log.counts.indicators_reduced.saturating_add(1);
             progress = true;
         }
 
         // Exact GCD scaling & conditional unit-span coefficient tightening inside payload row.
-        let Some(ind_now) = ws.indicators.get(i_idx).cloned() else {
+        let Some(ind_now) = ws.form.indicators.get(i_idx).cloned() else {
             continue;
         };
         let scale = math::RowMath::scale_row(
             &ind_now.terms,
             ind_now.lower,
             ind_now.upper,
-            &ws.boxes,
-            &ws.opens,
-            &ws.kinds,
+            &ws.cols.boxes,
+            &ws.cols.opens,
+            &ws.cols.kinds,
         );
         if let math::ScaleResult::Scaled {
             terms,
@@ -349,26 +357,28 @@ fn normalize_indicator_payloads(
             upper,
             gcd,
         } = scale
-            && let Some(ind_mut) = ws.indicators.get_mut(i_idx)
+            && let Some(ind_mut) = ws.form.indicators.get_mut(i_idx)
         {
             ind_mut.lower = lower;
             ind_mut.upper = upper;
             ws.replace_indicator_terms(i_idx, terms);
             if let Some(id) = ind_now.orig_id {
-                ws.records.push(record::Record::RowScaled { row: id, gcd });
+                ws.log
+                    .records
+                    .push(record::Record::RowScaled { row: id, gcd });
             }
-            ws.counts.indicators_reduced = ws.counts.indicators_reduced.saturating_add(1);
+            ws.log.counts.indicators_reduced = ws.log.counts.indicators_reduced.saturating_add(1);
             progress = true;
         }
 
         // Conditional coefficient tightening inside the payload when `If` / `Iff` one-sided:
         // Safe for `If`: points with `lit != active_on` ignore payload entirely, while points with
         // `lit == active_on` must satisfy the payload over the active box!
-        let Some(ind_now) = ws.indicators.get(i_idx).cloned() else {
+        let Some(ind_now) = ws.form.indicators.get(i_idx).cloned() else {
             continue;
         };
         if matches!(ind_now.mode, problem::constraint::IndicatorMode::If)
-            && let Some(mut span) = math::Span::over(&ind_now.terms, &ws.boxes, &ws.opens)
+            && let Some(mut span) = math::Span::over(&ind_now.terms, &ws.cols.boxes, &ws.cols.opens)
         {
             let mut cur_lo = ind_now.lower;
             let mut cur_hi = ind_now.upper;
@@ -381,15 +391,16 @@ fn normalize_indicator_payloads(
                 };
                 if !math::RowMath::is_unit_span_integer(
                     slot as usize,
-                    &ws.boxes,
-                    &ws.opens,
-                    &ws.kinds,
+                    &ws.cols.boxes,
+                    &ws.cols.opens,
+                    &ws.cols.kinds,
                 ) {
                     continue;
                 }
-                let (Some(&bounds), Some(&open)) =
-                    (ws.boxes.get(slot as usize), ws.opens.get(slot as usize))
-                else {
+                let (Some(&bounds), Some(&open)) = (
+                    ws.cols.boxes.get(slot as usize),
+                    ws.cols.opens.get(slot as usize),
+                ) else {
                     continue;
                 };
                 if let Some(step) = math::RowMath::try_step_unit_span_tighten(
@@ -405,7 +416,7 @@ fn normalize_indicator_payloads(
                     cur_hi = step.next_upper;
                     if !span.adjust_term_coeff(a, step.new_coeff, bounds, open) {
                         if let Some(next_span) =
-                            math::Span::over(&updated_terms, &ws.boxes, &ws.opens)
+                            math::Span::over(&updated_terms, &ws.cols.boxes, &ws.cols.opens)
                         {
                             span = next_span;
                         } else {
@@ -413,9 +424,10 @@ fn normalize_indicator_payloads(
                         }
                     }
                     coeff_changed = true;
-                    ws.counts.coeffs_tightened = ws.counts.coeffs_tightened.saturating_add(1);
+                    ws.log.counts.coeffs_tightened =
+                        ws.log.counts.coeffs_tightened.saturating_add(1);
                     if let Some(id) = ind_now.orig_id {
-                        ws.records.push(record::Record::CoefficientTightened {
+                        ws.log.records.push(record::Record::CoefficientTightened {
                             row: id,
                             column: problem::column::Id::new(slot),
                             coeff: step.new_coeff,
@@ -425,7 +437,7 @@ fn normalize_indicator_payloads(
             }
             if coeff_changed {
                 updated_terms.retain(|&(_, c)| c != 0);
-                if let Some(ind_mut) = ws.indicators.get_mut(i_idx) {
+                if let Some(ind_mut) = ws.form.indicators.get_mut(i_idx) {
                     ind_mut.lower = cur_lo;
                     ind_mut.upper = cur_hi;
                     ws.replace_indicator_terms(i_idx, updated_terms);
@@ -450,7 +462,7 @@ fn compress_iff_equivalences(
     }
     let mut progress = false;
 
-    for i_idx in 0..ws.indicators.len() {
+    for i_idx in 0..ws.form.indicators.len() {
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             return Ok(progress);
         }
@@ -468,7 +480,7 @@ pub(super) fn try_compress_iff_equivalence(
     i_idx: usize,
     log: working::RecordLog,
 ) -> bool {
-    let Some(ind) = ws.indicators.get(i_idx) else {
+    let Some(ind) = ws.form.indicators.get(i_idx) else {
         return false;
     };
     if !ind.live || !matches!(ind.mode, problem::constraint::IndicatorMode::Iff) {
@@ -539,11 +551,11 @@ fn simplify_spans_and_dual_locks(
 ) -> Result<bool, record::Contradiction> {
     let mut progress = false;
 
-    for i_idx in 0..ws.indicators.len() {
+    for i_idx in 0..ws.form.indicators.len() {
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             return Ok(progress);
         }
-        let Some(ind) = ws.indicators.get(i_idx).cloned() else {
+        let Some(ind) = ws.form.indicators.get(i_idx).cloned() else {
             continue;
         };
         if !ind.live {
@@ -558,7 +570,7 @@ fn simplify_spans_and_dual_locks(
                 apply_fixed_trigger_indicator(ws, i_idx, lit_val, working::RecordLog::Emit)?;
             continue;
         }
-        let Some(span) = math::Span::over(&ind.terms, &ws.boxes, &ws.opens) else {
+        let Some(span) = math::Span::over(&ind.terms, &ws.cols.boxes, &ws.cols.opens) else {
             continue;
         };
         clock.record(
@@ -577,7 +589,7 @@ fn simplify_spans_and_dual_locks(
                     ind.orig_id,
                 ) {
                     working::BoundUpdate::Infeasible => {
-                        return Err(ws.contradiction.clone().unwrap_or(
+                        return Err(ws.log.contradiction.clone().unwrap_or(
                             record::Contradiction::Column {
                                 column: problem::column::Id::new(ind.literal),
                                 row: ind.orig_id,
@@ -603,7 +615,7 @@ fn simplify_spans_and_dual_locks(
                     ind.orig_id,
                 ) {
                     working::BoundUpdate::Infeasible => {
-                        return Err(ws.contradiction.clone().unwrap_or(
+                        return Err(ws.log.contradiction.clone().unwrap_or(
                             record::Contradiction::Column {
                                 column: problem::column::Id::new(ind.literal),
                                 row: ind.orig_id,
@@ -626,7 +638,7 @@ fn simplify_spans_and_dual_locks(
         // Dual-lock sense simplification for `Iff` -> `If` when objective pushes `literal` toward
         // `active_on` and zero locks oppose moving in that direction!
         if !matches!(acceptance, space::Acceptance::Refusing)
-            && let Some(ind_now) = ws.indicators.get(i_idx)
+            && let Some(ind_now) = ws.form.indicators.get(i_idx)
             && can_weaken_iff_to_if_preconditions(ws, ind_now)
         {
             let orig_id = ind_now.orig_id;
@@ -636,11 +648,13 @@ fn simplify_spans_and_dual_locks(
                 problem::constraint::ActiveOn::One => locks.up <= 1,
                 problem::constraint::ActiveOn::Zero => locks.down <= 1,
             };
-            if push_off_safe && let Some(ind_mut) = ws.indicators.get_mut(i_idx) {
+            if push_off_safe && let Some(ind_mut) = ws.form.indicators.get_mut(i_idx) {
                 ind_mut.mode = problem::constraint::IndicatorMode::If;
-                ws.counts.indicators_reduced = ws.counts.indicators_reduced.saturating_add(1);
+                ws.log.counts.indicators_reduced =
+                    ws.log.counts.indicators_reduced.saturating_add(1);
                 if let Some(id) = orig_id {
-                    ws.records
+                    ws.log
+                        .records
                         .push(record::Record::IndicatorReduced { constraint: id });
                 }
                 progress = true;
@@ -649,113 +663,6 @@ fn simplify_spans_and_dual_locks(
     }
 
     Ok(progress)
-}
-
-pub(super) fn can_weaken_iff_to_if_preconditions(
-    ws: &working::Working,
-    ind: &working::WorkingIndicator,
-) -> bool {
-    let lit_slot = ind.literal;
-    if !matches!(ind.mode, problem::constraint::IndicatorMode::Iff)
-        || !ws.is_binary(lit_slot)
-        || ws.fixed_value(lit_slot).is_some()
-        || ws.col_guards.get(lit_slot as usize).copied() != Some(working::Guard::Open)
-        || ws
-            .level_cols
-            .get(lit_slot as usize)
-            .copied()
-            .unwrap_or(false)
-        || ws.objectives.len() > 1
-        || ind.terms.iter().any(|&(s, _)| s == lit_slot)
-    {
-        return false;
-    }
-    let (all_zero, all_nonneg, all_nonpos) = ws.column_cost_sign(lit_slot);
-    !all_zero
-        && match ind.active_on {
-            problem::constraint::ActiveOn::One => all_nonpos,
-            problem::constraint::ActiveOn::Zero => all_nonneg,
-        }
-}
-
-pub(super) fn try_drop_non_binding_indicator_side(
-    ws: &mut working::Working,
-    i_idx: usize,
-    log: working::RecordLog,
-) -> bool {
-    let Some(ind) = ws.indicators.get(i_idx) else {
-        return false;
-    };
-    if !ind.live
-        || !matches!(ind.mode, problem::constraint::IndicatorMode::If)
-        || ws.fixed_value(ind.literal).is_some()
-        || ind.lower.is_none()
-        || ind.upper.is_none()
-    {
-        return false;
-    }
-    let Some(span) = math::Span::over(&ind.terms, &ws.boxes, &ws.opens) else {
-        return false;
-    };
-    let drop_lo = ind
-        .lower
-        .is_some_and(|lo| span.open_least == 0 && span.least >= lo);
-    let drop_hi = ind
-        .upper
-        .is_some_and(|hi| span.open_most == 0 && span.most <= hi);
-    if !(drop_lo || drop_hi) {
-        return false;
-    }
-    let orig_id = ind.orig_id;
-    if let Some(ind_mut) = ws.indicators.get_mut(i_idx) {
-        if drop_lo {
-            ind_mut.lower = None;
-        }
-        if drop_hi {
-            ind_mut.upper = None;
-        }
-        ws.counts.indicators_reduced = ws.counts.indicators_reduced.saturating_add(1);
-        if matches!(log, working::RecordLog::Emit)
-            && let Some(id) = orig_id
-        {
-            ws.records
-                .push(record::Record::IndicatorReduced { constraint: id });
-        }
-        return true;
-    }
-    false
-}
-
-pub(super) fn retire_indicator_and_shadow(
-    ws: &mut working::Working,
-    i_idx: usize,
-    shadow_row: Option<usize>,
-    orig_id: Option<problem::constraint::Id>,
-) {
-    retire_indicator_and_shadow_with_log(ws, i_idx, shadow_row, orig_id, working::RecordLog::Emit);
-}
-
-pub(super) fn retire_indicator_and_shadow_with_log(
-    ws: &mut working::Working,
-    i_idx: usize,
-    shadow_row: Option<usize>,
-    orig_id: Option<problem::constraint::Id>,
-    log: working::RecordLog,
-) {
-    ws.retire_indicator(i_idx);
-    if let Some(ind_mut) = ws.indicators.get_mut(i_idx) {
-        ind_mut.shadow_row = None;
-    }
-    if let Some(sr) = shadow_row {
-        ws.retire_row(sr);
-    }
-    ws.counts.indicators_reduced = ws.counts.indicators_reduced.saturating_add(1);
-    if matches!(log, working::RecordLog::Emit)
-        && let Some(id) = orig_id
-    {
-        ws.records
-            .push(record::Record::IndicatorReduced { constraint: id });
-    }
 }
 
 #[cfg(test)]
@@ -782,7 +689,7 @@ mod tests {
 
         let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
         let mut ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
-        assert!(ws.indicators.is_empty());
+        assert!(ws.form.indicators.is_empty());
 
         let progressed = indicator::run(
             &mut ws,
@@ -795,6 +702,6 @@ mod tests {
         )
         .unwrap();
         assert!(progressed);
-        assert_eq!(ws.boxes.get(x.slot()).map(|bx| bx.upper()), Some(9));
+        assert_eq!(ws.cols.boxes.get(x.slot()).map(|bx| bx.upper()), Some(9));
     }
 }

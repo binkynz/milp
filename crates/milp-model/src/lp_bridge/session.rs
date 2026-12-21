@@ -1,7 +1,6 @@
 //! Incremental LP relaxation session bridging search node domain changes,
 //! scaled cutting-plane appends, basis snapshots, and verification boundaries.
 
-use std::collections::BTreeMap;
 use std::sync::{Arc, atomic::AtomicBool};
 
 use thiserror::Error;
@@ -15,7 +14,7 @@ use milp_simplex::{
 };
 
 use crate::kernel::model;
-use crate::lp_bridge::{basis, direct, verify};
+use crate::lp_bridge::{basis, direct, session_state, verify};
 use crate::policy;
 
 pub use super::session_cuts::{LpTableau, LpTableauBasic, LpTableauPosition, LpTableauRowOrigin};
@@ -316,28 +315,10 @@ pub struct LpSession {
     pub(super) lowered: Arc<direct::LoweredModel>,
     pub(super) simplex: simplex_session::Session,
     pub(super) policy: policy::LpBridgePolicy,
-    pub(super) dynamic_cuts: Vec<DynamicCutRow>,
-    pub(super) dynamic_cut_index: BTreeMap<simplex_model::row::Id, usize>,
-    pub(super) last_reduced_costs: Option<verify::RawReducedCostBundle>,
-    pub(super) loaded_basis: Option<LoadedBasisCache>,
-    pub(super) held_basis: Option<LoadedBasisCache>,
-    pub(super) basis_epoch: BasisEpoch,
-    pub(super) structure_epoch: StructureEpoch,
-    pub(super) held_basis_epoch: BasisEpoch,
-    pub(super) last_farkas_ray: Option<FarkasRay>,
-    pub(super) base_row_origins: Option<Vec<Option<BaseRowOrigin>>>,
-    pub(super) restricted_base_rows: bool,
-    pub(super) presolve_warm_state: PresolveWarmState,
-    pub(super) last_vertex_confirmation: solve::solution::VertexConfirmation,
-    /// Dual simplex pivots executed during the latest [`Self::solve`] call.
-    pub(super) last_solve_pivots: u64,
-    /// Presolved LP sifting baseline multiplier captured for the next primary polish solve.
-    pub(super) last_presolve_baseline_scale: f64,
-    /// Full-matrix resolve baseline multiplier (`>= 1.0`) projecting a fast sifted solve.
-    pub(super) last_solve_baseline_scale: f64,
-    /// Entries basis captures and engine rebuilds touched since the last solve, recorded on that
-    /// solve's clock.
-    pub(super) unrecorded_captures: u64,
+    pub(super) cuts: session_state::DynamicCutTable,
+    pub(super) basis: session_state::BasisCacheState,
+    pub(super) row_origins: session_state::BaseRowOriginMode,
+    pub(super) diag: session_state::LastSolveDiagnostics,
 }
 
 /// Terminal or paused status of the reduced presolved LP solve.
@@ -380,23 +361,10 @@ impl LpSession {
             lowered,
             simplex,
             policy: lp_policy,
-            dynamic_cuts: Vec::new(),
-            dynamic_cut_index: BTreeMap::new(),
-            last_reduced_costs: None,
-            loaded_basis: None,
-            held_basis: None,
-            basis_epoch: BasisEpoch::default(),
-            structure_epoch: StructureEpoch::default(),
-            held_basis_epoch: BasisEpoch::default(),
-            last_farkas_ray: None,
-            base_row_origins: None,
-            restricted_base_rows: false,
-            presolve_warm_state: PresolveWarmState::Untried,
-            last_vertex_confirmation: solve::solution::VertexConfirmation::Confirmed,
-            last_solve_pivots: 0,
-            last_presolve_baseline_scale: 1.0,
-            last_solve_baseline_scale: 1.0,
-            unrecorded_captures: 0,
+            cuts: session_state::DynamicCutTable::default(),
+            basis: session_state::BasisCacheState::default(),
+            row_origins: session_state::BaseRowOriginMode::default(),
+            diag: session_state::LastSolveDiagnostics::default(),
         }
     }
 
@@ -444,7 +412,7 @@ impl LpSession {
             return Some(primal);
         }
 
-        if let PresolveWarmState::Pending(ref pending) = self.presolve_warm_state {
+        if let PresolveWarmState::Pending(ref pending) = self.basis.presolve_warm_state {
             return super::session_warm::uncrush_pending_iterate_primals(
                 pending,
                 &self.lowered.col_map,
@@ -457,13 +425,19 @@ impl LpSession {
     /// Returns `true` when an in-progress reduced presolve LP session is waiting to resume.
     #[must_use]
     pub fn has_pending_presolve_warm(&self) -> bool {
-        matches!(self.presolve_warm_state, PresolveWarmState::Pending(_))
+        matches!(
+            self.basis.presolve_warm_state,
+            PresolveWarmState::Pending(_)
+        )
     }
 
     /// Discards any paused presolved LP session, marking warm-start as attempted.
     pub fn discard_pending_presolve_warm(&mut self) {
-        if matches!(self.presolve_warm_state, PresolveWarmState::Pending(_)) {
-            self.presolve_warm_state = PresolveWarmState::Attempted;
+        if matches!(
+            self.basis.presolve_warm_state,
+            PresolveWarmState::Pending(_)
+        ) {
+            self.basis.presolve_warm_state = PresolveWarmState::Attempted;
         }
     }
 
@@ -474,8 +448,8 @@ impl LpSession {
 
     /// Switches active minimization objective to level slot `obj_slot`.
     pub fn activate_objective(&mut self, obj_slot: usize) -> Result<(), SessionError> {
-        self.last_farkas_ray = None;
-        self.last_vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
+        self.diag.farkas_ray = None;
+        self.diag.vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
         self.discard_pending_presolve_warm();
         let oid = self
             .lowered
@@ -496,42 +470,42 @@ impl LpSession {
     /// Exact safe reduced costs captured from the latest optimal [`Self::solve`] when requested.
     #[must_use]
     pub fn last_reduced_costs(&self) -> Option<&verify::RawReducedCostBundle> {
-        self.last_reduced_costs.as_ref()
+        self.diag.reduced_costs.as_ref()
     }
 
     /// Takes and clears the cached reduced-cost bundle from the latest solve.
     pub fn take_reduced_costs(&mut self) -> Option<verify::RawReducedCostBundle> {
-        self.last_reduced_costs.take()
+        self.diag.reduced_costs.take()
     }
 
     /// Puts back reduced costs taken by [`Self::take_reduced_costs`], so a temporary re-solve
     /// that is rewound afterwards leaves the caller's cached reduced costs untouched.
     pub(crate) fn restore_reduced_costs(&mut self, saved: Option<verify::RawReducedCostBundle>) {
-        self.last_reduced_costs = saved;
+        self.diag.reduced_costs = saved;
     }
 
     /// Borrows the exact Farkas ray recorded by the latest infeasible solve, if any.
     pub fn last_farkas_ray(&self) -> Option<&FarkasRay> {
-        self.last_farkas_ray.as_ref()
+        self.diag.farkas_ray.as_ref()
     }
 
     /// Vertex confirmation classification from the latest [`Self::solve`].
     #[must_use]
     pub const fn last_vertex_confirmation(&self) -> solve::solution::VertexConfirmation {
-        self.last_vertex_confirmation
+        self.diag.vertex_confirmation
     }
 
     /// Dual simplex pivots executed during the latest [`Self::solve`].
     #[must_use]
     pub const fn last_solve_pivots(&self) -> u64 {
-        self.last_solve_pivots
+        self.diag.solve_pivots
     }
 
     /// Projects `actual_sub_ticks` from the latest solve onto an un-starved full-matrix baseline.
     #[must_use]
     pub fn last_solve_anchor_sub_ticks(&self, actual_sub_ticks: u64) -> u64 {
-        if self.last_solve_baseline_scale > 1.0 && actual_sub_ticks > 0 {
-            let scaled = (actual_sub_ticks as f64) * self.last_solve_baseline_scale;
+        if self.diag.solve_baseline_scale > 1.0 && actual_sub_ticks > 0 {
+            let scaled = (actual_sub_ticks as f64) * self.diag.solve_baseline_scale;
             if scaled.is_finite() {
                 (scaled.round() as u64).max(actual_sub_ticks)
             } else {
@@ -555,20 +529,21 @@ impl LpSession {
     /// Active monotonic basis epoch counter.
     #[must_use]
     pub const fn basis_epoch(&self) -> BasisEpoch {
-        self.basis_epoch
+        self.basis.basis_epoch
     }
 
     /// Active monotonic structure epoch counter.
     #[must_use]
     pub const fn structure_epoch(&self) -> StructureEpoch {
-        self.structure_epoch
+        self.basis.structure_epoch
     }
 
     /// Returns `true` when `loaded_basis` currently holds an aligned snapshot matching the live
     /// simplex basis partition.
     #[must_use]
     pub fn has_loaded_basis(&self) -> bool {
-        self.loaded_basis
+        self.basis
+            .loaded_basis
             .as_ref()
             .is_some_and(|cur| cur.alignment == BasisAlignment::Aligned)
     }
@@ -582,19 +557,19 @@ impl LpSession {
         cancel: Option<&AtomicBool>,
         clock: &mut clock::DetClock,
     ) -> Result<LpOutcome, SessionError> {
-        self.last_farkas_ray = None;
-        self.last_vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
-        self.last_solve_pivots = 0;
+        self.diag.farkas_ray = None;
+        self.diag.vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
+        self.diag.solve_pivots = 0;
 
         let _ = self.apply_pending_presolve_warm();
 
-        let captured = std::mem::take(&mut self.unrecorded_captures);
+        let captured = std::mem::take(&mut self.diag.unrecorded_captures);
         if captured > 0 {
             clock.record(clock::CounterFamily::Scan, captured);
         }
         let before_counters = self.simplex.counters();
-        let presolve_scale = std::mem::replace(&mut self.last_presolve_baseline_scale, 1.0);
-        self.last_solve_baseline_scale = 1.0;
+        let presolve_scale = std::mem::replace(&mut self.diag.presolve_baseline_scale, 1.0);
+        self.diag.solve_baseline_scale = 1.0;
         let simplex_req = solve::Request::new(
             solve::Budget::new(solve::Pivots::new(request.pivots.get()))
                 .with_work(request.work.as_cap()),
@@ -624,27 +599,27 @@ impl LpSession {
         ) {
             Ok(res) => res,
             Err(err) => {
-                self.last_solve_pivots = self
+                self.diag.solve_pivots = self
                     .simplex
                     .counters()
                     .pivots
                     .saturating_sub(before_counters.pivots);
-                self.last_solve_baseline_scale =
+                self.diag.solve_baseline_scale =
                     self.simplex.last_solve_baseline_scale().max(presolve_scale);
-                self.basis_epoch.advance();
-                self.loaded_basis = None;
-                self.last_reduced_costs = None;
+                self.basis.basis_epoch.advance();
+                self.basis.loaded_basis = None;
+                self.diag.reduced_costs = None;
                 return Err(err.into());
             }
         };
 
         let after_counters = self.simplex.counters();
-        self.last_solve_pivots = after_counters.pivots.saturating_sub(before_counters.pivots);
-        self.last_solve_baseline_scale =
+        self.diag.solve_pivots = after_counters.pivots.saturating_sub(before_counters.pivots);
+        self.diag.solve_baseline_scale =
             self.simplex.last_solve_baseline_scale().max(presolve_scale);
         if (after_counters.pivots != before_counters.pivots
             || after_counters.search.flips != before_counters.search.flips)
-            && let Some(ref mut cur) = self.loaded_basis
+            && let Some(ref mut cur) = self.basis.loaded_basis
         {
             cur.alignment = BasisAlignment::Diverged;
         }
@@ -656,10 +631,10 @@ impl LpSession {
                 primal_dual_verified,
                 primal,
             } => {
-                self.last_vertex_confirmation = detailed
+                self.diag.vertex_confirmation = detailed
                     .vertex_confirmation
                     .unwrap_or(solve::solution::VertexConfirmation::Confirmed);
-                self.last_reduced_costs = detailed.reduced_costs;
+                self.diag.reduced_costs = detailed.reduced_costs;
 
                 Ok(LpOutcome::Optimal {
                     objective_approx,
@@ -669,26 +644,26 @@ impl LpSession {
                 })
             }
             direct::DirectOutcome::Infeasible { verified, margin } => {
-                self.loaded_basis = None;
-                self.last_reduced_costs = None;
+                self.basis.loaded_basis = None;
+                self.diag.reduced_costs = None;
                 if verified && let Some(ref farkas) = detailed.farkas {
-                    self.last_farkas_ray = self.build_farkas_ray(farkas);
+                    self.diag.farkas_ray = self.build_farkas_ray(farkas);
                 }
 
                 Ok(LpOutcome::Infeasible { verified, margin })
             }
             direct::DirectOutcome::Cutoff { safe_bound } => {
-                self.loaded_basis = None;
-                self.last_reduced_costs = None;
+                self.basis.loaded_basis = None;
+                self.diag.reduced_costs = None;
 
                 Ok(LpOutcome::Cutoff { safe_bound })
             }
             direct::DirectOutcome::Unsolved { cause, bound } => {
                 if matches!(cause, solve::Cause::Numerical(_)) {
-                    self.basis_epoch.advance();
+                    self.basis.basis_epoch.advance();
                 }
-                self.loaded_basis = None;
-                self.last_reduced_costs = None;
+                self.basis.loaded_basis = None;
+                self.diag.reduced_costs = None;
 
                 Ok(LpOutcome::Unsolved { cause, bound })
             }
@@ -702,9 +677,9 @@ impl LpSession {
 
     /// Rewinds simplex domain bounds back to `mark`.
     pub fn undo(&mut self, mark: simplex_session::trail::Mark) -> Result<(), SessionError> {
-        self.last_farkas_ray = None;
-        self.last_reduced_costs = None;
-        self.last_vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
+        self.diag.farkas_ray = None;
+        self.diag.reduced_costs = None;
+        self.diag.vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
         self.discard_pending_presolve_warm();
         self.simplex.undo(mark)?;
 
@@ -714,8 +689,8 @@ impl LpSession {
     /// Captures a single-slot hot-start hold over the current basis, factorization,
     /// and steepest-edge pricing weights.
     pub fn hold(&mut self) -> LpHold {
-        self.held_basis = self.loaded_basis.clone();
-        self.held_basis_epoch = self.basis_epoch;
+        self.basis.held_basis = self.basis.loaded_basis.clone();
+        self.basis.held_basis_epoch = self.basis.basis_epoch;
 
         LpHold(self.simplex.hold())
     }
@@ -726,7 +701,7 @@ impl LpSession {
         let rows = u64::from(self.simplex.model().rows());
         let captured = u64::from(self.simplex.model().columns())
             .saturating_add(rows.saturating_mul(2))
-            .saturating_add(u64::try_from(self.dynamic_cuts.len()).unwrap_or(u64::MAX));
+            .saturating_add(u64::try_from(self.cuts.cuts.len()).unwrap_or(u64::MAX));
         weights
             .charge_for(
                 clock::CounterFamily::Engine,
@@ -742,7 +717,7 @@ impl LpSession {
 
     /// Records on `clock` the hold, resume and capture copies owed to the next [`Self::solve`].
     pub fn settle_owed(&mut self, clock: &mut clock::DetClock) {
-        let captured = std::mem::take(&mut self.unrecorded_captures);
+        let captured = std::mem::take(&mut self.diag.unrecorded_captures);
         if captured > 0 {
             clock.record(clock::CounterFamily::Scan, captured);
         }
@@ -751,12 +726,12 @@ impl LpSession {
 
     /// Restores the basis, factorization, and pricing weights saved in `hold`.
     pub fn resume(&mut self, hold: &LpHold) -> Result<(), SessionError> {
-        self.last_farkas_ray = None;
-        self.last_vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
+        self.diag.farkas_ray = None;
+        self.diag.vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
         self.discard_pending_presolve_warm();
         self.simplex.resume(&hold.0)?;
-        self.loaded_basis = self.held_basis.clone();
-        self.basis_epoch = self.held_basis_epoch;
+        self.basis.loaded_basis = self.basis.held_basis.clone();
+        self.basis.basis_epoch = self.basis.held_basis_epoch;
 
         Ok(())
     }
@@ -768,9 +743,9 @@ impl LpSession {
         side: domain::Side,
         value: i64,
     ) -> Result<bound::Tightened, SessionError> {
-        self.last_farkas_ray = None;
-        self.last_reduced_costs = None;
-        self.last_vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
+        self.diag.farkas_ray = None;
+        self.diag.reduced_costs = None;
+        self.diag.vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
         self.discard_pending_presolve_warm();
         let sid = self
             .lowered
@@ -790,9 +765,9 @@ impl LpSession {
         side: domain::Side,
         value: i64,
     ) -> Result<bound::Tightened, SessionError> {
-        self.last_farkas_ray = None;
-        self.last_reduced_costs = None;
-        self.last_vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
+        self.diag.farkas_ray = None;
+        self.diag.reduced_costs = None;
+        self.diag.vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
         self.discard_pending_presolve_warm();
         let rid = self
             .lowered
@@ -802,7 +777,7 @@ impl LpSession {
             .flatten()
             .ok_or(SessionError::UnknownRow { slot: row_slot })?;
         let tightened = self.simplex.restrict(rid, side, value)?;
-        self.restricted_base_rows = true;
+        self.row_origins.set_restricted();
 
         Ok(tightened)
     }

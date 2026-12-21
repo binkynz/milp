@@ -97,10 +97,10 @@ enum BfsNode {
 /// in exact `O(N + M + nnz)` time and space.
 #[must_use]
 pub fn decompose(ws: &working::Working, clock: &mut clock::DetClock) -> Decomposition {
-    let n_cols = ws.boxes.len();
-    let n_rows = ws.rows.len();
-    let n_inds = ws.indicators.len();
-    let n_cards = ws.cardinalities.len();
+    let n_cols = ws.cols.boxes.len();
+    let n_rows = ws.form.rows.len();
+    let n_inds = ws.form.indicators.len();
+    let n_cards = ws.form.cardinalities.len();
 
     let mut vis_col = vec![false; n_cols];
     let mut vis_row = vec![false; n_rows];
@@ -112,7 +112,7 @@ pub fn decompose(ws: &working::Working, clock: &mut clock::DetClock) -> Decompos
 
     for start_col in 0..n_cols {
         if vis_col.get(start_col).copied().unwrap_or(true)
-            || ws.eliminated.get(start_col).copied().unwrap_or(true)
+            || ws.cols.eliminated.get(start_col).copied().unwrap_or(true)
         {
             continue;
         }
@@ -148,10 +148,10 @@ pub fn decompose(ws: &working::Working, clock: &mut clock::DetClock) -> Decompos
                     if let Ok(c_u32) = u32::try_from(c_idx) {
                         cols.push(c_u32);
                     }
-                    if let Some(inc) = ws.row_inc.get(c_idx) {
+                    if let Some(inc) = ws.inc.row_inc.get(c_idx) {
                         for &r_idx in inc {
                             if !vis_row.get(r_idx).copied().unwrap_or(true)
-                                && ws.rows.get(r_idx).is_some_and(|r| r.live)
+                                && ws.form.rows.get(r_idx).is_some_and(|r| r.live)
                             {
                                 if let Some(f) = vis_row.get_mut(r_idx) {
                                     *f = true;
@@ -160,10 +160,10 @@ pub fn decompose(ws: &working::Working, clock: &mut clock::DetClock) -> Decompos
                             }
                         }
                     }
-                    if let Some(inc) = ws.ind_lit_inc.get(c_idx) {
+                    if let Some(inc) = ws.inc.ind_lit_inc.get(c_idx) {
                         for &i_idx in inc {
                             if !vis_ind.get(i_idx).copied().unwrap_or(true)
-                                && ws.indicators.get(i_idx).is_some_and(|i| i.live)
+                                && ws.form.indicators.get(i_idx).is_some_and(|i| i.live)
                             {
                                 if let Some(f) = vis_ind.get_mut(i_idx) {
                                     *f = true;
@@ -172,10 +172,10 @@ pub fn decompose(ws: &working::Working, clock: &mut clock::DetClock) -> Decompos
                             }
                         }
                     }
-                    if let Some(inc) = ws.ind_pay_inc.get(c_idx) {
+                    if let Some(inc) = ws.inc.ind_pay_inc.get(c_idx) {
                         for &i_idx in inc {
                             if !vis_ind.get(i_idx).copied().unwrap_or(true)
-                                && ws.indicators.get(i_idx).is_some_and(|i| i.live)
+                                && ws.form.indicators.get(i_idx).is_some_and(|i| i.live)
                             {
                                 if let Some(f) = vis_ind.get_mut(i_idx) {
                                     *f = true;
@@ -184,10 +184,10 @@ pub fn decompose(ws: &working::Working, clock: &mut clock::DetClock) -> Decompos
                             }
                         }
                     }
-                    if let Some(inc) = ws.card_inc.get(c_idx) {
+                    if let Some(inc) = ws.inc.card_inc.get(c_idx) {
                         for &k_idx in inc {
                             if !vis_card.get(k_idx).copied().unwrap_or(true)
-                                && ws.cardinalities.get(k_idx).is_some_and(|k| k.live)
+                                && ws.form.cardinalities.get(k_idx).is_some_and(|k| k.live)
                             {
                                 if let Some(f) = vis_card.get_mut(k_idx) {
                                     *f = true;
@@ -199,7 +199,7 @@ pub fn decompose(ws: &working::Working, clock: &mut clock::DetClock) -> Decompos
                 }
                 BfsNode::Row(r_idx) => {
                     rows.push(r_idx);
-                    if let Some(row) = ws.rows.get(r_idx) {
+                    if let Some(row) = ws.form.rows.get(r_idx) {
                         clock.record(
                             clock::CounterFamily::Detection,
                             u64::try_from(row.terms.len()).unwrap_or(u64::MAX),
@@ -211,7 +211,7 @@ pub fn decompose(ws: &working::Working, clock: &mut clock::DetClock) -> Decompos
                 }
                 BfsNode::Ind(i_idx) => {
                     indicators.push(i_idx);
-                    if let Some(ind) = ws.indicators.get(i_idx) {
+                    if let Some(ind) = ws.form.indicators.get(i_idx) {
                         clock.record(
                             clock::CounterFamily::Detection,
                             u64::try_from(ind.terms.len().saturating_add(1)).unwrap_or(u64::MAX),
@@ -224,7 +224,7 @@ pub fn decompose(ws: &working::Working, clock: &mut clock::DetClock) -> Decompos
                 }
                 BfsNode::Card(k_idx) => {
                     cardinalities.push(k_idx);
-                    if let Some(card) = ws.cardinalities.get(k_idx) {
+                    if let Some(card) = ws.form.cardinalities.get(k_idx) {
                         clock.record(
                             clock::CounterFamily::Detection,
                             u64::try_from(card.columns.len()).unwrap_or(u64::MAX),
@@ -259,7 +259,7 @@ fn enqueue_col(
     queue: &mut Vec<BfsNode>,
 ) {
     if vis_col.get(c_idx).copied().unwrap_or(true)
-        || ws.eliminated.get(c_idx).copied().unwrap_or(true)
+        || ws.cols.eliminated.get(c_idx).copied().unwrap_or(true)
     {
         return;
     }
@@ -312,8 +312,8 @@ fn decompose_with_policy(
     };
 
     let mut fixed = Vec::new();
-    for (slot, b) in ws.boxes.iter().enumerate() {
-        let Some(open) = ws.opens.get(slot) else {
+    for (slot, b) in ws.cols.boxes.iter().enumerate() {
+        let Some(open) = ws.cols.opens.get(slot) else {
             return ProblemDecomposition::Bypassed;
         };
         if !open.lower_open && !open.upper_open && b.lower() > b.upper() {
@@ -355,11 +355,11 @@ fn decompose_with_policy(
         fixed_obj_offsets.push(total);
     }
 
-    for r_idx in 0..ws.rows.len() {
-        let Some(row) = ws.rows.get_mut(r_idx) else {
+    for r_idx in 0..ws.form.rows.len() {
+        let Some(row) = ws.form.rows.get_mut(r_idx) else {
             continue;
         };
-        match analyze_row(row, &ws.boxes, &ws.opens, clock) {
+        match analyze_row(row, &ws.cols.boxes, &ws.cols.opens, clock) {
             AnalyzeOutcome::Ok => {}
             AnalyzeOutcome::Infeasible => return ProblemDecomposition::Infeasible,
             AnalyzeOutcome::Overflow => return ProblemDecomposition::Bypassed,
@@ -367,9 +367,9 @@ fn decompose_with_policy(
     }
 
     let mut promoted_rows = Vec::new();
-    let boxes = &ws.boxes;
-    let opens = &ws.opens;
-    for ind in &mut ws.indicators {
+    let boxes = &ws.cols.boxes;
+    let opens = &ws.cols.opens;
+    for ind in &mut ws.form.indicators {
         if !ind.live {
             continue;
         }
@@ -443,18 +443,18 @@ fn decompose_with_policy(
         }
     }
     for row in promoted_rows {
-        let r_idx = ws.rows.len();
+        let r_idx = ws.form.rows.len();
         for &(slot, _) in &row.terms {
-            if let Some(list) = ws.row_inc.get_mut(slot as usize) {
+            if let Some(list) = ws.inc.row_inc.get_mut(slot as usize) {
                 list.push(r_idx);
             }
         }
-        ws.rows.push(row);
+        ws.form.rows.push(row);
     }
 
-    let boxes = &ws.boxes;
-    let opens = &ws.opens;
-    for card in &mut ws.cardinalities {
+    let boxes = &ws.cols.boxes;
+    let opens = &ws.cols.opens;
+    for card in &mut ws.form.cardinalities {
         if !card.live {
             continue;
         }
@@ -773,7 +773,7 @@ fn build_problem_slice(
     let mut orig_cid_to_slice = BTreeMap::new();
 
     for &r_idx in &comp.rows {
-        let row = ws.rows.get(r_idx)?;
+        let row = ws.form.rows.get(r_idx)?;
         if !row.live {
             continue;
         }
@@ -798,7 +798,7 @@ fn build_problem_slice(
     }
 
     for &i_idx in &comp.indicators {
-        let ind = ws.indicators.get(i_idx)?;
+        let ind = ws.form.indicators.get(i_idx)?;
         if !ind.live {
             continue;
         }
@@ -833,7 +833,7 @@ fn build_problem_slice(
     }
 
     for &k_idx in &comp.cardinalities {
-        let card = ws.cardinalities.get(k_idx)?;
+        let card = ws.form.cardinalities.get(k_idx)?;
         if !card.live {
             continue;
         }

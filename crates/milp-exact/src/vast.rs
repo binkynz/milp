@@ -109,17 +109,6 @@ impl Vast {
             .to_vec()
     }
 
-    #[cfg(test)]
-    pub(super) fn magnitude(&self) -> [u64; LIMBS] {
-        self.limbs
-    }
-
-    #[cfg(test)]
-    pub(super) fn signed(magnitude: [u64; LIMBS], negative: bool) -> Option<Vast> {
-        let len = limb::Limbs::trim(&magnitude, LIMBS);
-        Vast::from_mag_strict(magnitude, len, negative)
-    }
-
     #[inline]
     pub(super) fn is_min(&self) -> bool {
         self.sign.is_negative()

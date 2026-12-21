@@ -39,8 +39,8 @@ pub struct EmittedReduction {
 pub(crate) fn first_empty_row_contradiction(
     ws: &working::Working,
 ) -> Result<Option<record::Contradiction>, record::PresolveError> {
-    let dummy_keep = vec![None; ws.num_orig_cols];
-    for (r_idx, row) in ws.rows.iter().enumerate() {
+    let dummy_keep = vec![None; ws.cols.num_orig_cols];
+    for (r_idx, row) in ws.form.rows.iter().enumerate() {
         if !row.live {
             continue;
         }
@@ -90,14 +90,14 @@ pub fn emit_reduced(
     clique_structure: Option<&super::clique::CliqueAnalysis>,
     clock: &mut clock::DetClock,
 ) -> Result<EmittedReduction, record::PresolveError> {
-    let n = ws.num_orig_cols;
+    let n = ws.cols.num_orig_cols;
 
     // 1. Identify which original columns MUST survive in the reduced problem.
     // Any column referenced by a live row, indicator (trigger or payload), cardinality,
     // protected level row, or tie order CANNOT be dropped even if fixed on partial crush!
     let mut referenced = vec![false; n];
     let mut scan_ops = 0_u64;
-    for row in &ws.rows {
+    for row in &ws.form.rows {
         if row.live {
             scan_ops = scan_ops.saturating_add(u64::try_from(row.terms.len()).unwrap_or(0));
             for &(s, a) in &row.terms {
@@ -109,7 +109,7 @@ pub fn emit_reduced(
             }
         }
     }
-    for ind in &ws.indicators {
+    for ind in &ws.form.indicators {
         if ind.live {
             scan_ops = scan_ops
                 .saturating_add(1)
@@ -126,7 +126,7 @@ pub fn emit_reduced(
             }
         }
     }
-    for card in &ws.cardinalities {
+    for card in &ws.form.cardinalities {
         if card.live {
             scan_ops = scan_ops.saturating_add(u64::try_from(card.columns.len()).unwrap_or(0));
             for &s in &card.columns {
@@ -146,14 +146,14 @@ pub fn emit_reduced(
 
     // First substitution formula eliminating each original slot.
     let mut subst_of: Vec<Option<u32>> = vec![None; n];
-    for (idx, f) in ws.substitutions.iter().enumerate() {
+    for (idx, f) in ws.xform.substitutions().enumerate() {
         if let Some(first @ None) = subst_of.get_mut(f.column as usize) {
             *first =
                 Some(u32::try_from(idx).map_err(|_| record::PresolveError::ArithmeticOverflow)?);
         }
     }
     let mut merged_info: Vec<Option<(u32, i64)>> = vec![None; n];
-    for m in &ws.merges {
+    for m in ws.xform.merges() {
         if let Some(slot) = merged_info.get_mut(m.absorbed as usize) {
             *slot = Some((m.rep, m.absorbed_upper));
         }
@@ -168,13 +168,13 @@ pub fn emit_reduced(
         {
             continue;
         }
-        let elim = ws.eliminated.get(slot).copied().unwrap_or(false);
+        let elim = ws.cols.eliminated.get(slot).copied().unwrap_or(false);
         let is_fixed_open = ws
             .fixed_value(u32::try_from(slot).unwrap_or(u32::MAX))
             .is_some()
             && !referenced.get(slot).copied().unwrap_or(false)
-            && ws.col_guards.get(slot).copied() == Some(working::Guard::Open)
-            && !ws.level_cols.get(slot).copied().unwrap_or(false);
+            && ws.cols.col_guards.get(slot).copied() == Some(working::Guard::Open)
+            && !ws.cols.level_cols.get(slot).copied().unwrap_or(false);
 
         if elim || is_fixed_open {
             continue;
@@ -198,13 +198,13 @@ pub fn emit_reduced(
         };
         n
     ];
-    let mut obj_offsets: Vec<i128> = ws.objectives.iter().map(|o| o.constant).collect();
+    let mut obj_offsets: Vec<i128> = ws.form.objectives.iter().map(|o| o.constant).collect();
 
     for (red_idx, &orig_slot) in kept_orig_slots.iter().enumerate() {
         let (Some(&b), Some(&o), Some(&k)) = (
-            ws.boxes.get(orig_slot),
-            ws.opens.get(orig_slot),
-            ws.kinds.get(orig_slot),
+            ws.cols.boxes.get(orig_slot),
+            ws.cols.opens.get(orig_slot),
+            ws.cols.kinds.get(orig_slot),
         ) else {
             continue;
         };
@@ -255,19 +255,18 @@ pub fn emit_reduced(
             }
             continue;
         }
-        let val = ws
-            .fixed_value(u32::try_from(slot).unwrap_or(u32::MAX))
-            .unwrap_or(0);
-        let fixing = ws
-            .col_fixings
+        let slot_u32 = u32::try_from(slot).unwrap_or(u32::MAX);
+        let val = ws.fixed_value(slot_u32).unwrap_or(0);
+        let fixings = &ws.xform.col_fixings;
+        let fixing = fixings
             .get(slot)
-            .and_then(|f| *f)
+            .copied()
+            .flatten()
             .unwrap_or(record::Fixing::Dual);
         if let Some(f) = col_fates.get_mut(slot) {
             *f = postsolve::Fate::Fixed { value: val, fixing };
         }
-        let slot_u32 = u32::try_from(slot).unwrap_or(u32::MAX);
-        for (obj_i, obj) in ws.objectives.iter().enumerate() {
+        for (obj_i, obj) in ws.form.objectives.iter().enumerate() {
             if let Some(&c) = obj.terms.get(&slot_u32)
                 && let Some(off) = obj_offsets.get_mut(obj_i)
             {
@@ -285,9 +284,9 @@ pub fn emit_reduced(
     let mut direct_rep: Vec<Option<u32>> = vec![None; n];
     let mut children_lo_sum = vec![0_i128; n];
     let mut children_hi_sum = vec![0_i128; n];
-    let mut merge_entries: Vec<(u32, i64, i64)> = Vec::with_capacity(ws.merges.len());
+    let mut merge_entries: Vec<(u32, i64, i64)> = Vec::with_capacity(ws.xform.merge_count());
     let mut merge_bounds_valid = vec![true; n];
-    for m in &ws.merges {
+    for m in ws.xform.merges() {
         let abs_idx = m.absorbed as usize;
         let rep_idx = m.rep as usize;
         if let Some(slot) = direct_rep.get_mut(abs_idx) {
@@ -356,13 +355,14 @@ pub fn emit_reduced(
     let mut runs = Vec::new();
     for (rep_slot, mut members) in runs_map {
         let rep_idx = rep_slot as usize;
+        let cols = &ws.cols;
         if let Some(red_rep) = orig_to_red.get(rep_idx).copied().flatten()
-            && ws
+            && cols
                 .opens
                 .get(rep_idx)
                 .copied()
                 .is_some_and(math::Open::both_bounded)
-            && let Some(&rep_box) = ws.boxes.get(rep_idx)
+            && let Some(&rep_box) = cols.boxes.get(rep_idx)
             && let (Some(c_lo), Some(c_hi)) =
                 (children_lo_sum.get(rep_idx), children_hi_sum.get(rep_idx))
             && let (Some(rep_own_lo), Some(rep_own_hi)) = (
@@ -387,10 +387,10 @@ pub fn emit_reduced(
     // 2. Emit live constraints: linear rows (including synchronized Big-M shadows),
     // surviving native indicators, and surviving native cardinalities.
     let mut red_constraints = Vec::new();
-    let mut row_fates = vec![postsolve::RowFate::Removed; ws.num_orig_constraints];
+    let mut row_fates = vec![postsolve::RowFate::Removed; ws.form.num_orig_constraints];
     let mut orig_cid_to_red: BTreeMap<usize, problem::constraint::Id> = BTreeMap::new();
 
-    for row in &ws.rows {
+    for row in &ws.form.rows {
         if !row.live {
             continue;
         }
@@ -434,7 +434,7 @@ pub fn emit_reduced(
         }
     }
 
-    for ind in &ws.indicators {
+    for ind in &ws.form.indicators {
         if !ind.live {
             continue;
         }
@@ -482,7 +482,7 @@ pub fn emit_reduced(
         }
     }
 
-    for card in &ws.cardinalities {
+    for card in &ws.form.cardinalities {
         if !card.live {
             continue;
         }
@@ -519,7 +519,7 @@ pub fn emit_reduced(
     }
 
     // Record RowMerged records cleanly in row_fates as Joined { into }.
-    for rec in &ws.records {
+    for rec in &ws.log.records {
         if let record::Record::RowMerged { into, absorbed } = rec
             && let (Some(&red_into), Some(rf)) = (
                 orig_cid_to_red.get(&into.slot()),
@@ -531,8 +531,8 @@ pub fn emit_reduced(
     }
 
     // 3. Remap objectives, levels, tie order, priorities, annotations, and keys.
-    let mut red_objs = Vec::with_capacity(ws.objectives.len());
-    for obj in &ws.objectives {
+    let mut red_objs = Vec::with_capacity(ws.form.objectives.len());
+    for obj in &ws.form.objectives {
         let mut terms = Vec::new();
         for (&orig_slot, &coeff_wide) in &obj.terms {
             if let Some(red_id) = orig_to_red.get(orig_slot as usize).copied().flatten()
@@ -622,19 +622,19 @@ pub fn emit_reduced(
             col_fates,
             row_fates,
             reduced_to_orig,
-            substitutions: ws.substitutions.clone(),
-            transforms: ws.transforms.clone(),
+            substitutions: ws.xform.substitutions_vec(),
+            transforms: ws.xform.transforms.clone(),
             obj_offsets,
             runs,
         },
-        ws.records.clone(),
+        ws.log.records.clone(),
     );
 
     Ok(EmittedReduction {
         problem: red_problem,
         postsolve,
         structure,
-        probe_observations: ws.probe_observations.clone(),
+        probe_observations: ws.log.probe_observations.clone(),
     })
 }
 
@@ -796,7 +796,7 @@ mod tests {
             support: None,
             validity: root_val,
         });
-        ws.probe_observations.push(record::ProbeObservation {
+        ws.log.probe_observations.push(record::ProbeObservation {
             column: u32::try_from(y1.slot()).unwrap(),
             value: 1,
             verdict: record::ProbeVerdict::Feasible,

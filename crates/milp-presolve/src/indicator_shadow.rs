@@ -9,10 +9,13 @@
 //!   Weninger (2020). Presolve reductions in mixed integer programming. INFORMS
 //!   Journal on Computing 32(2):473-506.
 
+mod implications;
+
 use std::collections::BTreeMap;
 
 use milp_core::{clock, domain, problem};
 
+use self::implications::{collect_linear_two_var_implications, collect_singleton_implications};
 use super::{indicator, math, record, working};
 
 pub(super) fn synchronize_big_m_shadows(
@@ -24,18 +27,18 @@ pub(super) fn synchronize_big_m_shadows(
     let mut progress = false;
     let max_m = i128::from(big_m_limit);
 
-    for i_idx in 0..ws.indicators.len() {
+    for i_idx in 0..ws.form.indicators.len() {
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             return progress;
         }
-        let Some(ind) = ws.indicators.get(i_idx).cloned() else {
+        let Some(ind) = ws.form.indicators.get(i_idx).cloned() else {
             continue;
         };
         if !ind.live || !ind.mode.includes_if() || !ws.is_binary(ind.literal) {
             continue;
         }
         // Single-sided Big-M shadow valid for LP relaxation when payload span is finite & bounded.
-        let Some(span) = math::Span::over(&ind.terms, &ws.boxes, &ws.opens) else {
+        let Some(span) = math::Span::over(&ind.terms, &ws.cols.boxes, &ws.cols.opens) else {
             continue;
         };
         clock.record(
@@ -50,18 +53,18 @@ pub(super) fn synchronize_big_m_shadows(
                 continue;
             }
             if let Some(existing_r) = ind.shadow_row {
-                let needs_update = ws.rows.get(existing_r).is_some_and(|r| {
+                let needs_update = ws.form.rows.get(existing_r).is_some_and(|r| {
                     r.terms != spec.terms || r.lower != spec.lower || r.upper != spec.upper
                 });
                 if needs_update {
                     ws.revive_row(existing_r);
-                    if let Some(r) = ws.rows.get_mut(existing_r) {
+                    if let Some(r) = ws.form.rows.get_mut(existing_r) {
                         r.lower = spec.lower;
                         r.upper = spec.upper;
                     }
                     ws.replace_row_terms(existing_r, spec.terms);
-                    ws.counts.shadows_materialized =
-                        ws.counts.shadows_materialized.saturating_add(1);
+                    ws.log.counts.shadows_materialized =
+                        ws.log.counts.shadows_materialized.saturating_add(1);
                     progress = true;
                 }
             } else {
@@ -76,12 +79,13 @@ pub(super) fn synchronize_big_m_shadows(
                     shadow_of_indicator: Some(i_idx),
                 };
                 let r_idx = ws.push_linear_row(row);
-                if let Some(ind_mut) = ws.indicators.get_mut(i_idx) {
+                if let Some(ind_mut) = ws.form.indicators.get_mut(i_idx) {
                     ind_mut.shadow_row = Some(r_idx);
                 }
-                ws.counts.shadows_materialized = ws.counts.shadows_materialized.saturating_add(1);
+                ws.log.counts.shadows_materialized =
+                    ws.log.counts.shadows_materialized.saturating_add(1);
                 if let Some(id) = ind.orig_id {
-                    ws.records.push(record::Record::ShadowMaterialized {
+                    ws.log.records.push(record::Record::ShadowMaterialized {
                         indicator: id,
                         big_m: spec.big_m,
                     });
@@ -113,7 +117,7 @@ fn linearize_single_var_if_with_spec(
     };
     ws.push_linear_row(row);
     indicator::retire_indicator_and_shadow_with_log(ws, i_idx, ind.shadow_row, ind.orig_id, log);
-    ws.binary_dirty = true;
+    ws.dirty.binary_dirty = true;
 }
 
 pub(super) fn try_linearize_single_var_if(
@@ -122,13 +126,13 @@ pub(super) fn try_linearize_single_var_if(
     max_m: i128,
     log: working::RecordLog,
 ) -> bool {
-    let Some(ind) = ws.indicators.get(i_idx).cloned() else {
+    let Some(ind) = ws.form.indicators.get(i_idx).cloned() else {
         return false;
     };
     if !ind.live || !ws.is_binary(ind.literal) || !can_linearize_single_var_if(&ind) {
         return false;
     }
-    let Some(span) = math::Span::over(&ind.terms, &ws.boxes, &ws.opens) else {
+    let Some(span) = math::Span::over(&ind.terms, &ws.cols.boxes, &ws.cols.opens) else {
         return false;
     };
     let Some(spec) = build_big_m_shadow(&ind, span, max_m) else {
@@ -344,7 +348,7 @@ pub(super) fn matches_indicator_big_m_tighten(
     if !ws.is_binary(col_slot) {
         return false;
     }
-    ws.indicators.iter().any(|ind| {
+    ws.form.indicators.iter().any(|ind| {
         if !ind.live
             || ind.literal != col_slot
             || !ind.mode.includes_if()
@@ -353,7 +357,7 @@ pub(super) fn matches_indicator_big_m_tighten(
         {
             return false;
         }
-        let Some(span) = math::Span::over(&ind.terms, &ws.boxes, &ws.opens) else {
+        let Some(span) = math::Span::over(&ind.terms, &ws.cols.boxes, &ws.cols.opens) else {
             return false;
         };
         let Some(target) = indicator_big_m_target(ind, span) else {
@@ -372,11 +376,11 @@ pub(super) fn tighten_indicator_big_m(
     clock: &mut clock::DetClock,
 ) -> bool {
     let mut progress = false;
-    for i_idx in 0..ws.indicators.len() {
+    for i_idx in 0..ws.form.indicators.len() {
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             return progress;
         }
-        let Some(ind_ref) = ws.indicators.get(i_idx) else {
+        let Some(ind_ref) = ws.form.indicators.get(i_idx) else {
             continue;
         };
         if !ind_ref.live
@@ -387,11 +391,15 @@ pub(super) fn tighten_indicator_big_m(
         {
             continue;
         }
-        let inc_len = ws.row_inc.get(ind_ref.literal as usize).map_or(0, Vec::len);
+        let inc_len = ws
+            .inc
+            .row_inc
+            .get(ind_ref.literal as usize)
+            .map_or(0, Vec::len);
         if inc_len == 0 {
             continue;
         }
-        let Some(span) = math::Span::over(&ind_ref.terms, &ws.boxes, &ws.opens) else {
+        let Some(span) = math::Span::over(&ind_ref.terms, &ws.cols.boxes, &ws.cols.opens) else {
             continue;
         };
         clock.record(
@@ -411,6 +419,7 @@ pub(super) fn tighten_indicator_big_m(
         );
         let ind = ind_ref.clone();
         let inc_rows = ws
+            .inc
             .row_inc
             .get(ind.literal as usize)
             .cloned()
@@ -420,7 +429,7 @@ pub(super) fn tighten_indicator_big_m(
             if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
                 return progress;
             }
-            let Some(row_ref) = ws.rows.get(r_idx) else {
+            let Some(row_ref) = ws.form.rows.get(r_idx) else {
                 continue;
             };
             let opp_bound_present = match target.side {
@@ -456,16 +465,16 @@ pub(super) fn tighten_indicator_big_m(
             {
                 entry.1 = next_c64;
             }
-            if let Some(r_mut) = ws.rows.get_mut(r_idx) {
+            if let Some(r_mut) = ws.form.rows.get_mut(r_idx) {
                 match target.side {
                     domain::Side::Upper => r_mut.upper = Some(next_bound),
                     domain::Side::Lower => r_mut.lower = Some(next_bound),
                 }
             }
             ws.replace_row_terms(r_idx, new_terms);
-            ws.counts.coeffs_tightened = ws.counts.coeffs_tightened.saturating_add(1);
+            ws.log.counts.coeffs_tightened = ws.log.counts.coeffs_tightened.saturating_add(1);
             if let Some(id) = orig_id {
-                ws.records.push(record::Record::CoefficientTightened {
+                ws.log.records.push(record::Record::CoefficientTightened {
                     row: id,
                     column: problem::column::Id::new(ind.literal),
                     coeff: next_c64,
@@ -528,7 +537,7 @@ pub(super) fn pair_complementary_branches(
     let mut progress = false;
     let mut by_lit: BTreeMap<u32, LiteralBranchBucket> = BTreeMap::new();
 
-    for (i_idx, ind) in ws.indicators.iter().enumerate() {
+    for (i_idx, ind) in ws.form.indicators.iter().enumerate() {
         if !ind.live || !ind.mode.includes_if() || !ws.is_binary(ind.literal) {
             continue;
         }
@@ -541,9 +550,9 @@ pub(super) fn pair_complementary_branches(
 
     clock.record(
         clock::CounterFamily::Scan,
-        u64::try_from(ws.rows.len().div_ceil(8).max(1)).unwrap_or(1),
+        u64::try_from(ws.form.rows.len().div_ceil(8).max(1)).unwrap_or(1),
     );
-    for (r_idx, row) in ws.rows.iter().enumerate() {
+    for (r_idx, row) in ws.form.rows.iter().enumerate() {
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             return Ok(progress);
         }
@@ -596,7 +605,7 @@ pub(super) fn pair_complementary_branches(
             {
                 match ws.fix_column(lit, 0, record::Fixing::IndicatorOrCardinality, None) {
                     working::BoundUpdate::Infeasible => {
-                        return Err(ws.contradiction.clone().unwrap_or(
+                        return Err(ws.log.contradiction.clone().unwrap_or(
                             record::Contradiction::Column {
                                 column: problem::column::Id::new(lit),
                                 row: None,
@@ -618,7 +627,7 @@ pub(super) fn pair_complementary_branches(
             {
                 match ws.fix_column(lit, 1, record::Fixing::IndicatorOrCardinality, None) {
                     working::BoundUpdate::Infeasible => {
-                        return Err(ws.contradiction.clone().unwrap_or(
+                        return Err(ws.log.contradiction.clone().unwrap_or(
                             record::Contradiction::Column {
                                 column: problem::column::Id::new(lit),
                                 row: None,
@@ -657,7 +666,7 @@ pub(super) fn pair_complementary_branches(
                         None,
                     ) {
                         working::BoundUpdate::Infeasible => {
-                            return Err(ws.contradiction.clone().unwrap_or(
+                            return Err(ws.log.contradiction.clone().unwrap_or(
                                 record::Contradiction::Column {
                                     column: problem::column::Id::new(col),
                                     row: None,
@@ -677,7 +686,7 @@ pub(super) fn pair_complementary_branches(
                         None,
                     ) {
                         working::BoundUpdate::Infeasible => {
-                            return Err(ws.contradiction.clone().unwrap_or(
+                            return Err(ws.log.contradiction.clone().unwrap_or(
                                 record::Contradiction::Column {
                                     column: problem::column::Id::new(col),
                                     row: None,
@@ -693,109 +702,4 @@ pub(super) fn pair_complementary_branches(
     }
 
     Ok(progress)
-}
-
-fn record_implied_singleton_bounds(
-    ws: &working::Working,
-    col: u32,
-    coeff: i64,
-    lower: Option<i128>,
-    upper: Option<i128>,
-    map: &mut BTreeMap<u32, (Option<i64>, Option<i64>)>,
-) {
-    if coeff == 0 {
-        return;
-    }
-    let is_int = ws
-        .kinds
-        .get(col as usize)
-        .copied()
-        .is_some_and(|k| matches!(k, problem::column::Integrality::Integer));
-    let coeff_w = i128::from(coeff);
-    let (raw_lo, raw_hi) = if coeff > 0 {
-        (lower, upper)
-    } else {
-        (upper, lower)
-    };
-    let imp_lo = raw_lo.and_then(|num| {
-        let raw = if is_int {
-            math::RowMath::ceil_div(num, coeff_w)?
-        } else {
-            math::RowMath::floor_div(num, coeff_w)?
-        };
-        domain::Bounds::admits(raw)
-            .then(|| i64::try_from(raw).ok())
-            .flatten()
-    });
-    let imp_hi = raw_hi.and_then(|num| {
-        let raw = if is_int {
-            math::RowMath::floor_div(num, coeff_w)?
-        } else {
-            math::RowMath::ceil_div(num, coeff_w)?
-        };
-        domain::Bounds::admits(raw)
-            .then(|| i64::try_from(raw).ok())
-            .flatten()
-    });
-    let entry = map.entry(col).or_insert((None, None));
-    if let Some(v) = imp_lo {
-        entry.0 = Some(entry.0.map_or(v, |cur| cur.max(v)));
-    }
-    if let Some(v) = imp_hi {
-        entry.1 = Some(entry.1.map_or(v, |cur| cur.min(v)));
-    }
-}
-
-fn collect_singleton_implications(
-    ws: &working::Working,
-    ind_indices: &[usize],
-) -> BTreeMap<u32, (Option<i64>, Option<i64>)> {
-    let mut map: BTreeMap<u32, (Option<i64>, Option<i64>)> = BTreeMap::new();
-    for &i_idx in ind_indices {
-        let Some(ind) = ws.indicators.get(i_idx) else {
-            continue;
-        };
-        if ind.terms.len() != 1 {
-            continue;
-        }
-        let Some(&(col, coeff)) = ind.terms.first() else {
-            continue;
-        };
-        record_implied_singleton_bounds(ws, col, coeff, ind.lower, ind.upper, &mut map);
-    }
-
-    map
-}
-
-fn collect_linear_two_var_implications(
-    ws: &working::Working,
-    lit: u32,
-    row_indices: &[usize],
-    lit_val: i64,
-    map: &mut BTreeMap<u32, (Option<i64>, Option<i64>)>,
-) {
-    for &r_idx in row_indices {
-        let Some(row) = ws.rows.get(r_idx) else {
-            continue;
-        };
-        if !row.live || row.terms.len() != 2 {
-            continue;
-        }
-        let (Some(&(c0, a0)), Some(&(c1, a1))) = (row.terms.first(), row.terms.get(1)) else {
-            continue;
-        };
-        let (a_lit, col, a_col) = if c0 == lit {
-            (a0, c1, a1)
-        } else if c1 == lit {
-            (a1, c0, a0)
-        } else {
-            continue;
-        };
-        let Some(shift) = i128::from(a_lit).checked_mul(i128::from(lit_val)) else {
-            continue;
-        };
-        let rem_lo = row.lower.and_then(|l| l.checked_sub(shift));
-        let rem_hi = row.upper.and_then(|u| u.checked_sub(shift));
-        record_implied_singleton_bounds(ws, col, a_col, rem_lo, rem_hi, map);
-    }
 }

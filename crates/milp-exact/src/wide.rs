@@ -330,13 +330,6 @@ impl Wide {
         }
     }
 
-    // |self| as limbs from the most significant, which orders by magnitude.
-    #[cfg(test)]
-    pub(crate) fn magnitude_key(self) -> [u64; 6] {
-        let [a, b, c, d, e, f] = self.magnitude();
-        [f, e, d, c, b, a]
-    }
-
     /// Number of trailing zero bits (`384` for zero).
     pub fn trailing_zeros(self) -> u32 {
         let mut zeros = 0;

@@ -72,11 +72,11 @@ pub fn substitute_equalities_with_policy(
     };
     let mut skip_batch = 0_usize;
 
-    for r_idx in 0..ws.rows.len() {
+    for r_idx in 0..ws.form.rows.len() {
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             return Ok(progress);
         }
-        let Some(row_ref) = ws.rows.get(r_idx) else {
+        let Some(row_ref) = ws.form.rows.get(r_idx) else {
             continue;
         };
         let is_eq = row_ref.live
@@ -152,7 +152,7 @@ pub fn substitute_equalities_with_policy(
                 )?;
                 if matches!(outcome.bound_projection, BoundProjectionStatus::Updated) {
                     progress = true;
-                    if let Some(inc) = ws.row_inc.get(outcome.q_slot as usize) {
+                    if let Some(inc) = ws.inc.row_inc.get(outcome.q_slot as usize) {
                         invalidate_span_cache(ctx.row_span_cache, inc);
                     }
                 }
@@ -185,7 +185,7 @@ fn invalidate_span_cache(cache: &mut BTreeMap<usize, Option<math::Span>>, rows: 
 
 fn summarize_row(ws: &working::Working, terms: &[(u32, i64)]) -> RowSummary {
     let len = terms.len();
-    let row_span = math::Span::over(terms, &ws.boxes, &ws.opens);
+    let row_span = math::Span::over(terms, &ws.cols.boxes, &ws.cols.opens);
 
     let mut max_abs1 = 0_u128;
     let mut max_abs1_count = 0_usize;
@@ -212,6 +212,7 @@ fn summarize_row(ws: &working::Working, terms: &[(u32, i64)]) -> RowSummary {
                 max_abs2 = abs_c;
             }
             if ws
+                .cols
                 .kinds
                 .get(slot as usize)
                 .copied()
@@ -266,7 +267,7 @@ fn objective_divisible(ws: &working::Working, slot: u32, denom: i64) -> bool {
         return true;
     }
     let denom_i = i128::from(denom);
-    ws.objectives.iter().all(|obj| {
+    ws.form.objectives.iter().all(|obj| {
         let c = obj.terms.get(&slot).copied().unwrap_or(0);
         c == 0 || c % denom_i == 0
     })
@@ -311,16 +312,18 @@ fn select_pivot_candidate_with_policy(
         let Ok(idx) = usize::try_from(slot) else {
             continue;
         };
-        if ws.eliminated.get(idx).copied().unwrap_or(true)
-            || ws.col_guards.get(idx).copied() == Some(working::Guard::Protected)
-            || ws.level_cols.get(idx).copied().unwrap_or(false)
+        if ws.cols.eliminated.get(idx).copied().unwrap_or(true)
+            || ws.cols.col_guards.get(idx).copied() == Some(working::Guard::Protected)
+            || ws.cols.level_cols.get(idx).copied().unwrap_or(false)
             || reduce::has_live_indicator_or_card(ws, idx)
         {
             continue;
         }
-        let (Some(&bounds), Some(&open), Some(kind)) =
-            (ws.boxes.get(idx), ws.opens.get(idx), ws.kinds.get(idx))
-        else {
+        let (Some(&bounds), Some(&open), Some(kind)) = (
+            ws.cols.boxes.get(idx),
+            ws.cols.opens.get(idx),
+            ws.cols.kinds.get(idx),
+        ) else {
             continue;
         };
         let is_int = matches!(kind, problem::column::Integrality::Integer);
@@ -363,7 +366,7 @@ fn select_pivot_candidate_with_policy(
             continue;
         }
 
-        let inc_len = ws.row_inc.get(idx).map_or(0, Vec::len);
+        let inc_len = ws.inc.row_inc.get(idx).map_or(0, Vec::len);
         clock.record(
             clock::CounterFamily::Detection,
             u64::try_from(inc_len.div_ceil(8).max(1)).unwrap_or(1),
@@ -508,11 +511,11 @@ pub(super) fn doubleton_box_projection(
     }
     let p_idx = usize::try_from(formula.column).ok()?;
     let q_idx = usize::try_from(q_slot).ok()?;
-    let (&b_p, &o_p) = (ws.boxes.get(p_idx)?, ws.opens.get(p_idx)?);
+    let (&b_p, &o_p) = (ws.cols.boxes.get(p_idx)?, ws.cols.opens.get(p_idx)?);
     let (&b_q, &o_q, q_kind) = (
-        ws.boxes.get(q_idx)?,
-        ws.opens.get(q_idx)?,
-        ws.kinds.get(q_idx).copied()?,
+        ws.cols.boxes.get(q_idx)?,
+        ws.cols.opens.get(q_idx)?,
+        ws.cols.kinds.get(q_idx).copied()?,
     );
     let q_is_int = matches!(q_kind, problem::column::Integrality::Integer);
 
@@ -645,13 +648,12 @@ pub(super) fn apply_doubleton_substitution(
         };
         match ws.tighten_bound(q_slot, side, val, record::Fixing::Activity, pivot_row_id) {
             working::BoundUpdate::Infeasible => {
-                return Err(ws
-                    .contradiction
-                    .clone()
-                    .unwrap_or(record::Contradiction::Column {
+                return Err(ws.log.contradiction.clone().unwrap_or(
+                    record::Contradiction::Column {
                         column: problem::column::Id::new(q_slot),
                         row: pivot_row_id,
-                    }));
+                    },
+                ));
             }
             working::BoundUpdate::Updated => bound_projection = BoundProjectionStatus::Updated,
             working::BoundUpdate::Unchanged => {}
@@ -719,7 +721,7 @@ mod tests {
         let mut clk = test_clock();
         let mut ws = working::Working::from_problem(&prob, None, &mut clk).expect("ws");
         // Block `x_q` as pivot so `select_pivot_candidate_with_policy` evaluates `x_p` via doubleton.
-        if let Some(g) = ws.col_guards.get_mut(x_q.slot()) {
+        if let Some(g) = ws.cols.col_guards.get_mut(x_q.slot()) {
             *g = working::Guard::Protected;
         }
 
@@ -753,7 +755,7 @@ mod tests {
             ),
             working::BoundUpdate::Unchanged
         );
-        assert!(ws.contradiction.is_none());
+        assert!(ws.log.contradiction.is_none());
 
         let progressed = super::substitute_equalities_with_policy(
             &mut ws,
@@ -765,7 +767,7 @@ mod tests {
         )
         .expect("feasible open-upper doubleton must not fail as infeasible");
         assert!(!progressed);
-        assert!(ws.contradiction.is_none());
+        assert!(ws.log.contradiction.is_none());
     }
 
     #[test]
@@ -800,7 +802,7 @@ mod tests {
 
         let mut clk = test_clock();
         let mut ws = working::Working::from_problem(&prob, None, &mut clk).expect("ws");
-        if let Some(g) = ws.col_guards.get_mut(x_q.slot()) {
+        if let Some(g) = ws.cols.col_guards.get_mut(x_q.slot()) {
             *g = working::Guard::Protected;
         }
         let progressed = super::substitute_equalities_with_policy(
@@ -813,7 +815,7 @@ mod tests {
         )
         .expect("feasible open-lower doubleton must not fail as infeasible");
         assert!(!progressed);
-        assert!(ws.contradiction.is_none());
+        assert!(ws.log.contradiction.is_none());
     }
 
     #[test]
@@ -876,14 +878,17 @@ mod tests {
         )
         .expect("slackening closed-upper doubleton must succeed");
         assert!(progressed);
-        assert!(ws.eliminated.get(x_p.slot()).copied().unwrap_or(false));
+        assert!(ws.cols.eliminated.get(x_p.slot()).copied().unwrap_or(false));
         assert_eq!(
-            ws.boxes.get(x_q.slot()).map(|bx| (bx.lower(), bx.upper())),
+            ws.cols
+                .boxes
+                .get(x_q.slot())
+                .map(|bx| (bx.lower(), bx.upper())),
             Some((10, 100))
         );
 
         let mut rclk = test_clock();
-        replay::verify_replay(&prob, &ws.records, None, &mut rclk).expect("replay");
+        replay::verify_replay(&prob, &ws.log.records, None, &mut rclk).expect("replay");
     }
 
     #[test]
@@ -946,10 +951,10 @@ mod tests {
             &mut clk,
         );
         let contradiction = res.expect_err("doubleton projection must report contradiction");
-        assert!(!ws.eliminated.get(x_p.slot()).copied().unwrap_or(true));
+        assert!(!ws.cols.eliminated.get(x_p.slot()).copied().unwrap_or(true));
 
         let mut rclk = test_clock();
-        let rep = replay::verify_replay(&prob, &ws.records, Some(&contradiction), &mut rclk)
+        let rep = replay::verify_replay(&prob, &ws.log.records, Some(&contradiction), &mut rclk)
             .expect("replay");
         assert!(rep.contradiction_confirmed);
     }

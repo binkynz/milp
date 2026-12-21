@@ -1092,7 +1092,7 @@ fn probing_nonbinary_aggregation_and_lifting() {
                 "expected probing progress for N={n_blocks}, K={k_arity}"
             );
             let agg_count = pws
-                .records
+                .records()
                 .iter()
                 .filter(|r| {
                     matches!(
@@ -1227,7 +1227,7 @@ fn aggregate_min_fill_dynamism_continuity() {
         // `vars[0]` has divisible `2*vars[0] + sum 2*y == 8`, so `clean::infer_implied_integers` marks it integer!
         assert!(
             matches!(
-                ws.kinds.first().copied(),
+                ws.kinds().first().copied(),
                 Some(problem::column::Integrality::Integer)
             ),
             "len={len}: expected divisible x_c promoted to implied integer"
@@ -1235,7 +1235,7 @@ fn aggregate_min_fill_dynamism_continuity() {
         // `x_bad` has indivisible `2*x_bad + 3*y == 4`, so it must stay continuous!
         assert!(
             matches!(
-                ws.kinds.get(x_bad.slot()).copied(),
+                ws.kinds().get(x_bad.slot()).copied(),
                 Some(problem::column::Integrality::Continuous)
             ),
             "len={len}: expected indivisible x_bad kept continuous"
@@ -1338,12 +1338,12 @@ fn aggregate_min_fill_dynamism_continuity() {
     )
     .unwrap();
     assert!(
-        !ws_d1.eliminated.first().copied().unwrap_or(true),
+        !ws_d1.eliminated().first().copied().unwrap_or(true),
         "high-dynamism pivot h must be rejected under aggregate_max_dynamism = 1_000_000"
     );
     assert!(
         ws_d1
-            .eliminated
+            .eliminated()
             .get(c_free.slot())
             .copied()
             .unwrap_or(false),
@@ -1362,7 +1362,7 @@ fn aggregate_min_fill_dynamism_continuity() {
     )
     .unwrap();
     assert!(
-        ws_d2.eliminated.first().copied().unwrap_or(false),
+        ws_d2.eliminated().first().copied().unwrap_or(false),
         "raising aggregate_max_dynamism above 10_000_000 must allow pivot h"
     );
 
@@ -1458,12 +1458,20 @@ fn aggregate_min_fill_dynamism_continuity() {
     .unwrap();
     for (step, &c_id) in chain.iter().enumerate() {
         assert!(
-            ws_f0.eliminated.get(c_id.slot()).copied().unwrap_or(false),
+            ws_f0
+                .eliminated()
+                .get(c_id.slot())
+                .copied()
+                .unwrap_or(false),
             "chain node {step} must collapse under fill_per_mille = 0"
         );
     }
     assert!(
-        !ws_f0.eliminated.get(x_pos.slot()).copied().unwrap_or(true),
+        !ws_f0
+            .eliminated()
+            .get(x_pos.slot())
+            .copied()
+            .unwrap_or(true),
         "positive-fill pivot x_pos must be blocked under aggregate_fill_per_mille = 0"
     );
 
@@ -1482,14 +1490,14 @@ fn aggregate_min_fill_dynamism_continuity() {
     .unwrap();
     assert!(
         ws_f500
-            .eliminated
+            .eliminated()
             .get(x_pos.slot())
             .copied()
             .unwrap_or(false),
         "positive-fill pivot x_pos must be eliminated under aggregate_fill_per_mille = 500"
     );
     let _pos_x = ws_f500
-        .records
+        .records()
         .iter()
         .position(|r| {
             matches!(
@@ -1499,7 +1507,7 @@ fn aggregate_min_fill_dynamism_continuity() {
         })
         .expect("x_pos must emit Substituted record");
     let chain_substs: Vec<_> = ws_f500
-        .records
+        .records()
         .iter()
         .enumerate()
         .filter_map(|(pos, r)| match r {
@@ -1515,7 +1523,7 @@ fn aggregate_min_fill_dynamism_continuity() {
         "expected every chain link to collapse via Substituted"
     );
     let mut vclk_fill = test_clock();
-    presolve::replay::verify_replay(&prob_fill, &ws_f500.records, None, &mut vclk_fill).unwrap();
+    presolve::replay::verify_replay(&prob_fill, ws_f500.records(), None, &mut vclk_fill).unwrap();
 
     // Part D: Pure 0-1 set-partitioning (`sum x_j == 1`) preserves multi-occurrence partitioning
     // columns (`deg >= 2`) instead of expanding dense complements into partner inequalities, while
@@ -1578,13 +1586,13 @@ fn aggregate_min_fill_dynamism_continuity() {
     assert!(progressed_part);
     for (idx, &pv) in p_vars.iter().enumerate() {
         assert!(
-            !ws_part.eliminated.get(pv.slot()).copied().unwrap_or(true),
+            !ws_part.eliminated().get(pv.slot()).copied().unwrap_or(true),
             "pure set-partitioning binary p_vars[{idx}] must stay intact"
         );
     }
     assert!(
         ws_part
-            .records
+            .records()
             .iter()
             .filter(|r| matches!(r, presolve::record::Record::BoundSubstituted { .. }))
             .count()
@@ -1640,7 +1648,7 @@ fn aggregate_min_fill_dynamism_continuity() {
     .unwrap();
     assert!(
         !ws_deg
-            .eliminated
+            .eliminated()
             .get(c_shared.slot())
             .copied()
             .unwrap_or(true),
@@ -1783,24 +1791,22 @@ fn transitive_shifted_box_merges_flatten_run_split_and_preserve_optimal_face_bou
         absorbed_upper: 5,
         rep_lower: 0,
     };
-    if let Some(b_slot) = ws.boxes.get_mut(x0.slot()) {
+    if let Some(b_slot) = ws.boxes_mut().get_mut(x0.slot()) {
         *b_slot = domain::Bounds::new(-4, 5).unwrap();
     }
     ws.remove_column_from_rows(u32::try_from(x1.slot()).unwrap());
-    if let Some(e_slot) = ws.eliminated.get_mut(x1.slot()) {
+    if let Some(e_slot) = ws.eliminated_mut().get_mut(x1.slot()) {
         *e_slot = true;
     }
-    ws.merges.push(m1);
-    ws.transforms.push(presolve::working::Transform::Merge(m1));
-    if let Some(b_slot) = ws.boxes.get_mut(x2.slot()) {
+    ws.push_merge(m1);
+    if let Some(b_slot) = ws.boxes_mut().get_mut(x2.slot()) {
         *b_slot = domain::Bounds::new(-4, 10).unwrap();
     }
     ws.remove_column_from_rows(u32::try_from(x0.slot()).unwrap());
-    if let Some(e_slot) = ws.eliminated.get_mut(x0.slot()) {
+    if let Some(e_slot) = ws.eliminated_mut().get_mut(x0.slot()) {
         *e_slot = true;
     }
-    ws.merges.push(m2);
-    ws.transforms.push(presolve::working::Transform::Merge(m2));
+    ws.push_merge(m2);
 
     let emitted = presolve::emit::emit_reduced(&ws, &prob, None, &mut clk).unwrap();
     assert_eq!(emitted.postsolve.runs().len(), 1);
@@ -1837,7 +1843,7 @@ fn transitive_shifted_box_merges_flatten_run_split_and_preserve_optimal_face_bou
 
 #[test]
 fn mixed_structure_indicators_shifted_cols_dominance() {
-    // (a) Zero-indicator fast path uses minimal scan WU when ws.indicators.is_empty(),
+    // (a) Zero-indicator fast path uses minimal scan WU when ws.indicators().is_empty(),
     //     and multi-term WorkingIndicator catches infeasibility triggered on payload term [2].
     let mut b_no_ind = problem::builder::Builder::new();
     let mut obj_no = Vec::new();
@@ -1990,7 +1996,7 @@ fn mixed_structure_indicators_shifted_cols_dominance() {
         presolve::working::Working::from_problem(&prob_lvl, None, &mut clk_lvl).unwrap();
     let _ =
         presolve::clean::run(&mut ws_lvl, space::Acceptance::Every, None, &mut clk_lvl).unwrap();
-    assert!(!ws_lvl.eliminated.first().copied().unwrap_or(true));
+    assert!(!ws_lvl.eliminated().first().copied().unwrap_or(true));
 
     // (d) Shifted-box parallel column groups of size M in [2, 3, 5] with non-zero lower bounds.
     let box_templates = [(5_i64, 12_i64), (-4, 3), (0, 7), (-10, -2), (1, 9)];
@@ -2855,16 +2861,16 @@ fn probing_roi_and_aggregation_scaling_ladder() {
         .unwrap();
         assert!(prog1);
         assert!(
-            ws1.eliminated.get(leaf.slot()).copied().unwrap_or(false),
+            ws1.eliminated().get(leaf.slot()).copied().unwrap_or(false),
             "n={n_rows}: low-degree leaf must be eliminated before high-degree hub"
         );
         assert!(
-            !ws1.eliminated.get(hub.slot()).copied().unwrap_or(true),
+            !ws1.eliminated().get(hub.slot()).copied().unwrap_or(true),
             "n={n_rows}: high-fill hub (net_fill > 12) must remain blocked by per-pivot cap"
         );
         let collapsed = u_vars
             .iter()
-            .filter(|u| ws1.eliminated.get(u.slot()).copied().unwrap_or(false))
+            .filter(|u| ws1.eliminated().get(u.slot()).copied().unwrap_or(false))
             .count();
         assert_eq!(
             collapsed, n_rows,
@@ -2883,7 +2889,7 @@ fn probing_roi_and_aggregation_scaling_ladder() {
             &mut clk2,
         )
         .unwrap();
-        assert_eq!(ws1.records, ws2.records);
+        assert_eq!(ws1.records(), ws2.records());
         assert_eq!(clk1.spent_sub_ticks(), clk2.spent_sub_ticks());
 
         // Tight DetClock sub-frame must commit partial zero-fill progress instead of returning false.
@@ -2906,9 +2912,9 @@ fn probing_roi_and_aggregation_scaling_ladder() {
             prog_tight,
             "n={n_rows}: tight DetClock frame must still make incremental zero-fill progress"
         );
-        assert!(!ws_tight.records.is_empty());
+        assert!(!ws_tight.records().is_empty());
         let mut rclk = test_clock();
-        presolve::replay::verify_replay(&prob, &ws_tight.records, None, &mut rclk).unwrap();
+        presolve::replay::verify_replay(&prob, ws_tight.records(), None, &mut rclk).unwrap();
     }
 }
 
@@ -3060,23 +3066,23 @@ fn round_sweep_aggregation_policy_and_dynamism_scaling_ladder() {
             .unwrap();
             assert!(prog_zero);
             for &v in &zero_fill_vars {
-                assert!(ws_zero.eliminated.get(v.slot()).copied().unwrap_or(false));
+                assert!(ws_zero.eliminated().get(v.slot()).copied().unwrap_or(false));
             }
             for &v in &wide_dyn_vars {
-                assert!(ws_zero.eliminated.get(v.slot()).copied().unwrap_or(false));
+                assert!(ws_zero.eliminated().get(v.slot()).copied().unwrap_or(false));
             }
             for &v in &pos_fill_vars {
-                assert!(!ws_zero.eliminated.get(v.slot()).copied().unwrap_or(true));
+                assert!(!ws_zero.eliminated().get(v.slot()).copied().unwrap_or(true));
             }
             assert!(
                 !ws_zero
-                    .eliminated
+                    .eliminated()
                     .get(hi_dyn.slot())
                     .copied()
                     .unwrap_or(true)
             );
             let mut rclk0 = test_clock();
-            presolve::replay::verify_replay(&prob, &ws_zero.records, None, &mut rclk0).unwrap();
+            presolve::replay::verify_replay(&prob, ws_zero.records(), None, &mut rclk0).unwrap();
 
             // `fill_per_mille = 200` admits bounded positive-fill `pf` (`net_fill > 0`) while still
             // enforcing `aggregate_max_dynamism = 1_000_000` on `hi_dyn`, and repeats bit-exactly.
@@ -3095,7 +3101,7 @@ fn round_sweep_aggregation_policy_and_dynamism_scaling_ladder() {
             assert!(prog_pos);
             let elim_pos = pos_fill_vars
                 .iter()
-                .filter(|v| ws_pos1.eliminated.get(v.slot()).copied().unwrap_or(false))
+                .filter(|v| ws_pos1.eliminated().get(v.slot()).copied().unwrap_or(false))
                 .count();
             assert!(
                 elim_pos > 0,
@@ -3103,7 +3109,7 @@ fn round_sweep_aggregation_policy_and_dynamism_scaling_ladder() {
             );
             assert!(
                 !ws_pos1
-                    .eliminated
+                    .eliminated()
                     .get(hi_dyn.slot())
                     .copied()
                     .unwrap_or(true)
@@ -3121,10 +3127,10 @@ fn round_sweep_aggregation_policy_and_dynamism_scaling_ladder() {
                 &mut clk_pos2,
             )
             .unwrap();
-            assert_eq!(ws_pos1.records, ws_pos2.records);
+            assert_eq!(ws_pos1.records(), ws_pos2.records());
             assert_eq!(clk_pos1.spent_sub_ticks(), clk_pos2.spent_sub_ticks());
             let mut rclk1 = test_clock();
-            presolve::replay::verify_replay(&prob, &ws_pos1.records, None, &mut rclk1).unwrap();
+            presolve::replay::verify_replay(&prob, ws_pos1.records(), None, &mut rclk1).unwrap();
         }
     }
 }
@@ -3251,7 +3257,7 @@ fn probing_lifting_integer_only_no_deletion_and_roi_ladder() {
             )
             .unwrap();
             assert!(
-                !pws.records.iter().any(|rec| matches!(
+                !pws.records().iter().any(|rec| matches!(
                     rec,
                     presolve::record::Record::CoefficientTightened { .. }
                 )),
@@ -3355,16 +3361,16 @@ fn substitute_equalities_rejects_objective_indivisible_scaled_pivots() {
     .unwrap();
     assert!(changed);
     assert!(
-        !ws.eliminated.get(x.slot()).copied().unwrap_or(true),
+        !ws.eliminated().get(x.slot()).copied().unwrap_or(true),
         "scaled pivot whose objective coeff is indivisible by denom must stay uneliminated"
     );
     assert!(
-        ws.eliminated.get(z.slot()).copied().unwrap_or(false),
+        ws.eliminated().get(z.slot()).copied().unwrap_or(false),
         "scaled pivot whose objective coeff is divisible by denom should eliminate"
     );
 
     let mut rclk = test_clock();
-    presolve::replay::verify_replay(&prob, &ws.records, None, &mut rclk).unwrap();
+    presolve::replay::verify_replay(&prob, ws.records(), None, &mut rclk).unwrap();
 }
 
 #[test]
@@ -3434,7 +3440,7 @@ fn pure_linear_vub_complementary_pairing_scaling_ladder() {
             );
             for &x in &xs {
                 assert_eq!(
-                    ws.boxes.get(x.slot()).map(|bx| bx.upper()),
+                    ws.boxes().get(x.slot()).map(|bx| bx.upper()),
                     Some(9),
                     "expected x upper bound tightened to 9 for n={n_blocks}, inds={native_inds}"
                 );
@@ -3600,22 +3606,28 @@ fn witness_single_row_non_combining_and_fill_limit_ladder() {
         .unwrap();
         assert!(prog1, "deg={deg}: expected substitution progress");
         assert!(
-            !ws1.eliminated.get(p_split.slot()).copied().unwrap_or(true),
+            !ws1.eliminated()
+                .get(p_split.slot())
+                .copied()
+                .unwrap_or(true),
             "deg={deg}: split-row witnesses must never combine to eliminate p_split"
         );
         assert!(
-            ws1.eliminated
+            ws1.eliminated()
                 .get(p_single.slot())
                 .copied()
                 .unwrap_or(false),
             "deg={deg}: single witness row after {deg} non-closing rows must eliminate p_single"
         );
         assert!(
-            ws1.eliminated.get(p_unit.slot()).copied().unwrap_or(false),
+            ws1.eliminated()
+                .get(p_unit.slot())
+                .copied()
+                .unwrap_or(false),
             "deg={deg}: unit |a_k|==1 pivot with net_fill=10 must eliminate"
         );
         assert!(
-            !ws1.eliminated
+            !ws1.eliminated()
                 .get(p_scaled_coeff.slot())
                 .copied()
                 .unwrap_or(true),
@@ -3633,10 +3645,10 @@ fn witness_single_row_non_combining_and_fill_limit_ladder() {
             &mut clk2,
         )
         .unwrap();
-        assert_eq!(ws1.records, ws2.records);
+        assert_eq!(ws1.records(), ws2.records());
         assert_eq!(clk1.spent_sub_ticks(), clk2.spent_sub_ticks());
         let mut rclk = test_clock();
-        presolve::replay::verify_replay(&prob, &ws1.records, None, &mut rclk).unwrap();
+        presolve::replay::verify_replay(&prob, ws1.records(), None, &mut rclk).unwrap();
     }
 }
 
@@ -3688,11 +3700,11 @@ fn parallel_cols_row_heavy_transpose_and_append_only_inc_ladder() {
             merged,
             "n_rows={n_rows}: expected parallel columns p0/p1 merged"
         );
-        assert!(ws.eliminated.get(p1.slot()).copied().unwrap_or(false));
+        assert!(ws.eliminated().get(p1.slot()).copied().unwrap_or(false));
         assert_eq!(ws.total_live_nnz(), ws.compute_live_nnz());
 
         let mut rclk = test_clock();
-        presolve::replay::verify_replay(&prob, &ws.records, None, &mut rclk).unwrap();
+        presolve::replay::verify_replay(&prob, ws.records(), None, &mut rclk).unwrap();
     }
 }
 
@@ -3802,13 +3814,13 @@ fn delayed_yield_probing_cumulative_roi_ladder() {
         assert!(progressed);
         for &x in &late_conts {
             assert_eq!(
-                ws.boxes.get(x.slot()).map(|bx| bx.lower()),
+                ws.boxes().get(x.slot()).map(|bx| bx.lower()),
                 Some(10),
                 "({n_early}, {n_gap}, {n_late}): cumulative ROI must preserve budget across unyielding middle gap to tighten late chain"
             );
         }
         let mut rclk = test_clock();
-        presolve::replay::verify_replay(&prob, &ws.records, None, &mut rclk).unwrap();
+        presolve::replay::verify_replay(&prob, ws.records(), None, &mut rclk).unwrap();
     }
 }
 
@@ -5218,11 +5230,11 @@ fn iff_dual_lock_requires_unfixed_binary_and_rejects_fixed_trigger_and_level_col
             &mut clk,
         )
         .unwrap();
-        assert!(!ws.records.iter().any(|r| matches!(
+        assert!(!ws.records().iter().any(|r| matches!(
             r,
             presolve::record::Record::IndicatorReduced { constraint } if *constraint == r_ind
         )));
-        assert!(ws.indicators.iter().any(|ind| {
+        assert!(ws.indicators().iter().any(|ind| {
             ind.live && matches!(ind.mode, problem::constraint::IndicatorMode::Iff)
         }));
 

@@ -81,7 +81,7 @@ impl ProbeCost {
 pub fn extract_covering_groups(ws: &working::Working) -> Vec<CoveringGroup> {
     let mut groups = Vec::new();
 
-    for card in &ws.cardinalities {
+    for card in &ws.form.cardinalities {
         if !card.live || card.rhs == 0 || card.columns.len() < 2 {
             continue;
         }
@@ -151,7 +151,7 @@ pub fn extract_covering_groups(ws: &working::Working) -> Vec<CoveringGroup> {
         }
     }
 
-    for row in &ws.rows {
+    for row in &ws.form.rows {
         if let Some(group) = extract_linear_covering_group(ws, row, None)
             && group.literals.len() >= 3
         {
@@ -207,13 +207,14 @@ pub fn check_conditional_covering_refutation(
         }
         let col_idx = ch.col as usize;
         let already_fixed = ws
+            .cols
             .boxes
             .get(col_idx)
-            .zip(ws.opens.get(col_idx))
+            .zip(ws.cols.opens.get(col_idx))
             .is_some_and(|(b, o)| o.both_bounded() && b.is_fixed());
         if !already_fixed
             && ch.lower == ch.upper
-            && let Some(r_inc) = ws.row_inc.get(col_idx)
+            && let Some(r_inc) = ws.inc.row_inc.get(col_idx)
         {
             candidate_rows.extend_from_slice(r_inc);
         }
@@ -230,7 +231,7 @@ pub fn check_conditional_covering_refutation(
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             return Ok(None);
         }
-        let Some(row) = ws.rows.get(r_idx) else {
+        let Some(row) = ws.form.rows.get(r_idx) else {
             continue;
         };
         if extract_linear_covering_group(ws, row, None).is_some() {
@@ -295,8 +296,8 @@ fn extract_linear_covering_side(
             continue;
         }
         let idx = s as usize;
-        let b = ws.boxes.get(idx)?;
-        let o = ws.opens.get(idx)?;
+        let b = ws.cols.boxes.get(idx)?;
+        let o = ws.cols.opens.get(idx)?;
         let ov_b = overrides.and_then(|mp| mp.get(&s)).copied();
         let (eff_lo, eff_hi, closed) = match ov_b {
             Some((ol, oh)) => {
@@ -473,7 +474,7 @@ fn evaluate_covering_group_conditional(
             if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
                 return GroupEvalOutcome::NoRefutation;
             }
-            let Some(row) = ws.rows.get(r_idx) else {
+            let Some(row) = ws.form.rows.get(r_idx) else {
                 continue;
             };
             if !row.live {
@@ -719,7 +720,7 @@ fn build_col_switch_effects(
         });
     }
     for &col in col_effects.keys() {
-        if let Some(r_inc) = ws.row_inc.get(col as usize) {
+        if let Some(r_inc) = ws.inc.row_inc.get(col as usize) {
             ops = ops.saturating_add(r_inc.len());
             candidate_rows.extend_from_slice(r_inc);
         }
@@ -747,7 +748,7 @@ fn build_cached_cover_row(
             continue;
         }
         let idx = col as usize;
-        let (Some(&b), Some(&o)) = (ws.boxes.get(idx), ws.opens.get(idx)) else {
+        let (Some(&b), Some(&o)) = (ws.cols.boxes.get(idx), ws.cols.opens.get(idx)) else {
             continue;
         };
         let (eff_lo, eff_hi, lo_open, hi_open) =
@@ -847,7 +848,7 @@ fn compute_cover_margins_cached(
 
     for &(col, a) in &cached.affected_terms {
         let idx = col as usize;
-        let (Some(&b), Some(&o)) = (ws.boxes.get(idx), ws.opens.get(idx)) else {
+        let (Some(&b), Some(&o)) = (ws.cols.boxes.get(idx), ws.cols.opens.get(idx)) else {
             continue;
         };
         let (eff_lo, eff_hi, _, _) = effective_col_box(b, o, ctx.overrides.get(&col).copied());
@@ -922,7 +923,7 @@ fn merge_override_and_touch(
     (col, lo, hi): (u32, i64, i64),
 ) -> bool {
     let idx = col as usize;
-    let (Some(&b), Some(&o)) = (ws.boxes.get(idx), ws.opens.get(idx)) else {
+    let (Some(&b), Some(&o)) = (ws.cols.boxes.get(idx), ws.cols.opens.get(idx)) else {
         return merge_override(map, col, lo, hi);
     };
     let prev_ov = map.get(&col).copied();
@@ -934,9 +935,9 @@ fn merge_override_and_touch(
     if old_box == new_box {
         return true;
     }
-    if let Some(r_inc) = ws.row_inc.get(idx) {
+    if let Some(r_inc) = ws.inc.row_inc.get(idx) {
         for &r_idx in r_inc {
-            let Some(row) = ws.rows.get(r_idx) else {
+            let Some(row) = ws.form.rows.get(r_idx) else {
                 continue;
             };
             if !row.live {
@@ -972,14 +973,14 @@ fn collect_candidate_rows(
     for &(s_idx, _, _) in active_switches {
         if let Some(off_m) = off_maps.get(s_idx) {
             for &col in off_m.keys() {
-                if let Some(r_inc) = ws.row_inc.get(col as usize) {
+                if let Some(r_inc) = ws.inc.row_inc.get(col as usize) {
                     candidate_rows.extend_from_slice(r_inc);
                 }
             }
         }
         if let Some(on_m) = on_maps.get(s_idx) {
             for &col in on_m.keys() {
-                if let Some(r_inc) = ws.row_inc.get(col as usize) {
+                if let Some(r_inc) = ws.inc.row_inc.get(col as usize) {
                     candidate_rows.extend_from_slice(r_inc);
                 }
             }
@@ -1019,7 +1020,7 @@ pub(crate) fn run_cardinality_covering_refutations(
     let mut progress = false;
     let mut prober = SwitchProber::new(ws);
     let start_sub = clock.spent_sub_ticks();
-    let start_fixings = ws.counts.probing_fixings;
+    let start_fixings = ws.log.counts.probing_fixings;
     let mut switches_probed = 0_u64;
 
     for group in groups {
@@ -1030,7 +1031,7 @@ pub(crate) fn run_cardinality_covering_refutations(
             clock.spent_sub_ticks().saturating_sub(start_sub),
         );
         let reductions =
-            u64::try_from(ws.counts.probing_fixings.saturating_sub(start_fixings)).unwrap_or(0);
+            u64::try_from(ws.log.counts.probing_fixings.saturating_sub(start_fixings)).unwrap_or(0);
         if probing_roi.is_on()
             && switches_probed >= MIN_WARMUP_SWITCHES
             && spent_wu >= MIN_WARMUP_WORK_UNITS
@@ -1128,7 +1129,7 @@ pub(crate) fn run_cardinality_covering_refutations(
                     budget -= 1;
                     match ws.fix_column(col, trig, record::Fixing::Probed, witness) {
                         working::BoundUpdate::Infeasible => {
-                            return Err(ws.contradiction.clone().unwrap_or(
+                            return Err(ws.log.contradiction.clone().unwrap_or(
                                 record::Contradiction::Column {
                                     column: problem::column::Id::new(col),
                                     row: witness,
@@ -1136,7 +1137,8 @@ pub(crate) fn run_cardinality_covering_refutations(
                             ));
                         }
                         working::BoundUpdate::Updated => {
-                            ws.counts.probing_fixings = ws.counts.probing_fixings.saturating_add(1);
+                            ws.log.counts.probing_fixings =
+                                ws.log.counts.probing_fixings.saturating_add(1);
                             progress = true;
                             prober.invalidate_base_spans(ws);
                         }
@@ -1175,7 +1177,7 @@ pub(crate) fn run_cardinality_covering_refutations(
                 ) => {
                     match ws.fix_column(col, off_val, record::Fixing::Probed, witness) {
                         working::BoundUpdate::Infeasible => {
-                            return Err(ws.contradiction.clone().unwrap_or(
+                            return Err(ws.log.contradiction.clone().unwrap_or(
                                 record::Contradiction::Column {
                                     column: problem::column::Id::new(col),
                                     row: witness,
@@ -1183,7 +1185,8 @@ pub(crate) fn run_cardinality_covering_refutations(
                             ));
                         }
                         working::BoundUpdate::Updated => {
-                            ws.counts.probing_fixings = ws.counts.probing_fixings.saturating_add(1);
+                            ws.log.counts.probing_fixings =
+                                ws.log.counts.probing_fixings.saturating_add(1);
                             progress = true;
                             prober.invalidate_base_spans(ws);
                         }
@@ -1236,7 +1239,7 @@ pub(crate) fn run_cardinality_covering_refutations(
             if let [(_, sole_col, sole_trig)] = active_switches.as_slice() {
                 match ws.fix_column(*sole_col, *sole_trig, record::Fixing::Probed, group.source) {
                     working::BoundUpdate::Infeasible => {
-                        return Err(ws.contradiction.clone().unwrap_or(
+                        return Err(ws.log.contradiction.clone().unwrap_or(
                             record::Contradiction::Column {
                                 column: problem::column::Id::new(*sole_col),
                                 row: group.source,
@@ -1244,7 +1247,8 @@ pub(crate) fn run_cardinality_covering_refutations(
                         ));
                     }
                     working::BoundUpdate::Updated => {
-                        ws.counts.probing_fixings = ws.counts.probing_fixings.saturating_add(1);
+                        ws.log.counts.probing_fixings =
+                            ws.log.counts.probing_fixings.saturating_add(1);
                         progress = true;
                         prober.invalidate_base_spans(ws);
                     }
@@ -1285,7 +1289,7 @@ pub(crate) fn run_cardinality_covering_refutations(
             if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
                 return Ok(progress);
             }
-            let Some(row) = ws.rows.get(r_idx).cloned() else {
+            let Some(row) = ws.form.rows.get(r_idx).cloned() else {
                 continue;
             };
             if !row.live {
@@ -1353,7 +1357,8 @@ fn harvest_exactly_one_bounds(
             continue;
         }
         let idx = col as usize;
-        let (Some(&cur_box), Some(&cur_open)) = (ws.boxes.get(idx), ws.opens.get(idx)) else {
+        let (Some(&cur_box), Some(&cur_open)) = (ws.cols.boxes.get(idx), ws.cols.opens.get(idx))
+        else {
             continue;
         };
         ops = ops.saturating_add(1);
@@ -1408,16 +1413,15 @@ fn tighten_column_interval(
     for (side, val) in [(domain::Side::Lower, lo), (domain::Side::Upper, hi)] {
         match ws.tighten_bound(col, side, val, record::Fixing::Probed, witness) {
             working::BoundUpdate::Infeasible => {
-                return Err(ws
-                    .contradiction
-                    .clone()
-                    .unwrap_or(record::Contradiction::Column {
+                return Err(ws.log.contradiction.clone().unwrap_or(
+                    record::Contradiction::Column {
                         column: problem::column::Id::new(col),
                         row: witness,
-                    }));
+                    },
+                ));
             }
             working::BoundUpdate::Updated => {
-                ws.counts.probing_fixings = ws.counts.probing_fixings.saturating_add(1);
+                ws.log.counts.probing_fixings = ws.log.counts.probing_fixings.saturating_add(1);
                 updated = true;
             }
             working::BoundUpdate::Unchanged => {}
@@ -1471,7 +1475,7 @@ fn compute_cover_margins(
             continue;
         }
         let idx = col as usize;
-        let (Some(&b), Some(&o)) = (ws.boxes.get(idx), ws.opens.get(idx)) else {
+        let (Some(&b), Some(&o)) = (ws.cols.boxes.get(idx), ws.cols.opens.get(idx)) else {
             continue;
         };
         let ov_b = overrides.and_then(|mp| mp.get(&col)).copied();
@@ -1695,7 +1699,7 @@ fn evaluate_cover_side(
                 row.orig_id.or(cover_source),
             ) {
                 working::BoundUpdate::Infeasible => {
-                    return Err(ws.contradiction.clone().unwrap_or(
+                    return Err(ws.log.contradiction.clone().unwrap_or(
                         record::Contradiction::Column {
                             column: problem::column::Id::new(col),
                             row: row.orig_id.or(cover_source),
@@ -1703,7 +1707,7 @@ fn evaluate_cover_side(
                     ));
                 }
                 working::BoundUpdate::Updated => {
-                    ws.counts.probing_fixings = ws.counts.probing_fixings.saturating_add(1);
+                    ws.log.counts.probing_fixings = ws.log.counts.probing_fixings.saturating_add(1);
                     progress = true;
                 }
                 working::BoundUpdate::Unchanged => {}
@@ -1720,7 +1724,7 @@ fn evaluate_cover_side(
                 row.orig_id.or(cover_source),
             ) {
                 working::BoundUpdate::Infeasible => {
-                    return Err(ws.contradiction.clone().unwrap_or(
+                    return Err(ws.log.contradiction.clone().unwrap_or(
                         record::Contradiction::Column {
                             column: problem::column::Id::new(col),
                             row: row.orig_id.or(cover_source),
@@ -1728,7 +1732,7 @@ fn evaluate_cover_side(
                     ));
                 }
                 working::BoundUpdate::Updated => {
-                    ws.counts.probing_fixings = ws.counts.probing_fixings.saturating_add(1);
+                    ws.log.counts.probing_fixings = ws.log.counts.probing_fixings.saturating_add(1);
                     progress = true;
                 }
                 working::BoundUpdate::Unchanged => {}
@@ -1739,208 +1743,80 @@ fn evaluate_cover_side(
     Ok(progress)
 }
 
-struct SwitchProber {
-    base_row_spans: Vec<Option<Option<math::Span>>>,
-    col_stamp: Vec<u32>,
-    cur_col_stamp: u32,
-    lo_override: Vec<i64>,
-    hi_override: Vec<i64>,
-    lo_open_override: Vec<bool>,
-    hi_open_override: Vec<bool>,
-    touched_cols: Vec<u32>,
-    queued: Vec<u32>,
-    queue: Vec<u32>,
-    row_stamp: Vec<u32>,
-    cur_row_stamp: u32,
-    row_least: Vec<i128>,
-    row_most: Vec<i128>,
-    row_open_lo: Vec<usize>,
-    row_open_hi: Vec<usize>,
+/// Per-wave deduplication state for deferred row bound propagation inside [`SwitchProber`].
+struct WaveState {
     wave_row_stamp: Vec<u32>,
     cur_wave_stamp: u32,
     wave_rows: Vec<usize>,
-    flushed_lo: Vec<i64>,
-    flushed_hi: Vec<i64>,
-    flushed_lo_open: Vec<bool>,
-    flushed_hi_open: Vec<bool>,
-    implied_buf: Vec<(u32, domain::Side, i64)>,
+}
+
+/// Column membership stamp for the active switch group inside [`SwitchProber`].
+struct GroupStamp {
     group_col_stamp: Vec<u32>,
     cur_group_stamp: u32,
 }
 
+struct SwitchProber {
+    base_row_spans: Vec<Option<Option<math::Span>>>,
+    cols: disjunctive::stamp::StampedColBounds,
+    rows: disjunctive::stamp::StampedRowSpans,
+    wave: WaveState,
+    group: GroupStamp,
+    implied_buf: Vec<(u32, domain::Side, i64)>,
+}
+
 impl SwitchProber {
     fn new(ws: &working::Working) -> Self {
-        let num_cols = ws.boxes.len();
-        let num_rows = ws.rows.len();
+        let num_cols = ws.cols.boxes.len();
+        let num_rows = ws.form.rows.len();
 
         Self {
             base_row_spans: vec![None; num_rows],
-            col_stamp: vec![0; num_cols],
-            cur_col_stamp: 0,
-            lo_override: vec![0; num_cols],
-            hi_override: vec![0; num_cols],
-            lo_open_override: vec![false; num_cols],
-            hi_open_override: vec![false; num_cols],
-            touched_cols: Vec::new(),
-            queued: vec![0; num_cols],
-            queue: Vec::new(),
-            row_stamp: vec![0; num_rows],
-            cur_row_stamp: 0,
-            row_least: vec![0; num_rows],
-            row_most: vec![0; num_rows],
-            row_open_lo: vec![0; num_rows],
-            row_open_hi: vec![0; num_rows],
-            wave_row_stamp: vec![0; num_rows],
-            cur_wave_stamp: 0,
-            wave_rows: Vec::new(),
-            flushed_lo: vec![0; num_cols],
-            flushed_hi: vec![0; num_cols],
-            flushed_lo_open: vec![false; num_cols],
-            flushed_hi_open: vec![false; num_cols],
+            cols: disjunctive::stamp::StampedColBounds::new(
+                num_cols,
+                disjunctive::stamp::ColBoundSnapshot::zeros(num_cols),
+            ),
+            rows: disjunctive::stamp::StampedRowSpans::new(num_rows),
+            wave: WaveState {
+                wave_row_stamp: vec![0; num_rows],
+                cur_wave_stamp: 0,
+                wave_rows: Vec::new(),
+            },
+            group: GroupStamp {
+                group_col_stamp: vec![0; num_cols],
+                cur_group_stamp: 0,
+            },
             implied_buf: Vec::new(),
-            group_col_stamp: vec![0; num_cols],
-            cur_group_stamp: 0,
         }
     }
 
     fn begin_group(&mut self, literals: &[(u32, i64)]) {
-        if self.cur_group_stamp >= u32::MAX - 2 {
-            self.group_col_stamp.fill(0);
-            self.cur_group_stamp = 0;
+        if self.group.cur_group_stamp >= u32::MAX - 2 {
+            self.group.group_col_stamp.fill(0);
+            self.group.cur_group_stamp = 0;
         }
-        self.cur_group_stamp = self.cur_group_stamp.saturating_add(1);
+        self.group.cur_group_stamp = self.group.cur_group_stamp.saturating_add(1);
         for &(col, _) in literals {
-            if let Some(st) = self.group_col_stamp.get_mut(col as usize) {
-                *st = self.cur_group_stamp;
+            if let Some(st) = self.group.group_col_stamp.get_mut(col as usize) {
+                *st = self.group.cur_group_stamp;
             }
         }
     }
 
     fn is_group_col(&self, col: u32) -> bool {
-        self.group_col_stamp.get(col as usize).copied() == Some(self.cur_group_stamp)
+        self.group.group_col_stamp.get(col as usize).copied() == Some(self.group.cur_group_stamp)
     }
 
     fn invalidate_base_spans(&mut self, ws: &working::Working) {
-        if self.base_row_spans.len() < ws.rows.len() {
-            self.base_row_spans.resize(ws.rows.len(), None);
+        if self.base_row_spans.len() < ws.form.rows.len() {
+            self.base_row_spans.resize(ws.form.rows.len(), None);
         }
         self.base_row_spans.fill(None);
     }
 
     fn begin_branch(&mut self) {
-        if self.cur_col_stamp >= u32::MAX - 2 {
-            self.col_stamp.fill(0);
-            self.queued.fill(0);
-            self.cur_col_stamp = 0;
-        }
-        self.cur_col_stamp = self.cur_col_stamp.saturating_add(1);
-        self.touched_cols.clear();
-        self.queue.clear();
-
-        if self.cur_row_stamp >= u32::MAX - 2 {
-            self.row_stamp.fill(0);
-            self.cur_row_stamp = 0;
-        }
-        self.cur_row_stamp = self.cur_row_stamp.saturating_add(1);
-    }
-
-    fn boxes_view<'a>(&'a self, ws: &'a working::Working) -> disjunctive_eval::BranchBoxes<'a> {
-        disjunctive_eval::BranchBoxes {
-            ws,
-            col_stamp: &self.col_stamp,
-            cur_col_stamp: self.cur_col_stamp,
-            lo_override: &self.lo_override,
-            hi_override: &self.hi_override,
-            lo_open_override: &self.lo_open_override,
-            hi_open_override: &self.hi_open_override,
-        }
-    }
-
-    fn cur_box(&self, ws: &working::Working, slot: u32) -> Option<(i64, i64, bool, bool)> {
-        self.boxes_view(ws).cur_box(slot)
-    }
-
-    fn tighten_branch_col(
-        &mut self,
-        ws: &working::Working,
-        slot: u32,
-        side: domain::Side,
-        val: i64,
-    ) -> Option<bool> {
-        let idx = slot as usize;
-        let (cur_lo, cur_hi, cur_lo_open, cur_hi_open) = self.cur_box(ws, slot)?;
-        let (new_lo, new_lo_open) = match side {
-            domain::Side::Lower => {
-                if !cur_lo_open && val <= cur_lo {
-                    (cur_lo, false)
-                } else {
-                    (val, false)
-                }
-            }
-            domain::Side::Upper => (cur_lo, cur_lo_open),
-        };
-        let (new_hi, new_hi_open) = match side {
-            domain::Side::Upper => {
-                if !cur_hi_open && val >= cur_hi {
-                    (cur_hi, false)
-                } else {
-                    (val, false)
-                }
-            }
-            domain::Side::Lower => (cur_hi, cur_hi_open),
-        };
-
-        if !new_lo_open && !new_hi_open && new_lo > new_hi {
-            return None;
-        }
-        let changed = (new_lo_open != cur_lo_open)
-            || (new_hi_open != cur_hi_open)
-            || (!new_lo_open && new_lo != cur_lo)
-            || (!new_hi_open && new_hi != cur_hi);
-        if !changed {
-            return Some(false);
-        }
-
-        if self.col_stamp.get(idx).copied() != Some(self.cur_col_stamp) {
-            if let Some(st) = self.col_stamp.get_mut(idx) {
-                *st = self.cur_col_stamp;
-            }
-            if let Some(fl) = self.flushed_lo.get_mut(idx) {
-                *fl = cur_lo;
-            }
-            if let Some(fh) = self.flushed_hi.get_mut(idx) {
-                *fh = cur_hi;
-            }
-            if let Some(flo) = self.flushed_lo_open.get_mut(idx) {
-                *flo = cur_lo_open;
-            }
-            if let Some(fho) = self.flushed_hi_open.get_mut(idx) {
-                *fho = cur_hi_open;
-            }
-            self.touched_cols.push(slot);
-        }
-
-        if let Some(slot_lo) = self.lo_override.get_mut(idx) {
-            *slot_lo = new_lo;
-        }
-        if let Some(slot_hi) = self.hi_override.get_mut(idx) {
-            *slot_hi = new_hi;
-        }
-        if let Some(slot_lo_o) = self.lo_open_override.get_mut(idx) {
-            *slot_lo_o = new_lo_open;
-        }
-        if let Some(slot_hi_o) = self.hi_open_override.get_mut(idx) {
-            *slot_hi_o = new_hi_open;
-        }
-
-        if self.queued.get(idx).copied() != Some(self.cur_col_stamp) {
-            if let Some(q) = self.queued.get_mut(idx) {
-                *q = self.cur_col_stamp;
-            }
-            self.queue.push(slot);
-        }
-
-        Some(true)
+        self.cols.begin_branch();
+        self.rows.begin_branch();
     }
 
     fn ensure_row_span(
@@ -1949,44 +1825,25 @@ impl SwitchProber {
         r_idx: usize,
         clock: &mut clock::DetClock,
     ) -> Option<math::Span> {
-        if self.row_stamp.get(r_idx).copied() == Some(self.cur_row_stamp) {
-            return Some(math::Span {
-                least: *self.row_least.get(r_idx)?,
-                most: *self.row_most.get(r_idx)?,
-                open_least: *self.row_open_lo.get(r_idx)?,
-                open_most: *self.row_open_hi.get(r_idx)?,
-            });
+        if let Some(span) = self.rows.get_stamped(r_idx) {
+            return Some(span);
         }
         let cached = match self.base_row_spans.get(r_idx).copied()? {
             Some(span_opt) => span_opt?,
             None => {
-                let row = ws.rows.get(r_idx)?;
+                let row = ws.form.rows.get(r_idx)?;
                 clock.record(
                     clock::CounterFamily::Scan,
                     u64::try_from(row.terms.len().div_ceil(8).max(1)).unwrap_or(1),
                 );
-                let computed = math::Span::over(&row.terms, &ws.boxes, &ws.opens);
+                let computed = math::Span::over(&row.terms, &ws.cols.boxes, &ws.cols.opens);
                 if let Some(slot) = self.base_row_spans.get_mut(r_idx) {
                     *slot = Some(computed);
                 }
                 computed?
             }
         };
-        if let Some(st) = self.row_stamp.get_mut(r_idx) {
-            *st = self.cur_row_stamp;
-        }
-        if let Some(rl) = self.row_least.get_mut(r_idx) {
-            *rl = cached.least;
-        }
-        if let Some(rm) = self.row_most.get_mut(r_idx) {
-            *rm = cached.most;
-        }
-        if let Some(ol) = self.row_open_lo.get_mut(r_idx) {
-            *ol = cached.open_least;
-        }
-        if let Some(oh) = self.row_open_hi.get_mut(r_idx) {
-            *oh = cached.open_most;
-        }
+        self.rows.store(r_idx, cached);
 
         Some(cached)
     }
@@ -1999,13 +1856,19 @@ impl SwitchProber {
         clock: &mut clock::DetClock,
     ) -> bool {
         let mut implied = std::mem::take(&mut self.implied_buf);
-        disjunctive_eval::collect_row_implied(self.boxes_view(ws), row, span, &mut implied, clock);
+        disjunctive_eval::collect_row_implied(
+            self.cols.boxes_view(ws),
+            row,
+            span,
+            &mut implied,
+            clock,
+        );
         let mut ok = true;
         for i in 0..implied.len() {
             let Some(&(col, side, val)) = implied.get(i) else {
                 continue;
             };
-            if self.tighten_branch_col(ws, col, side, val).is_none() {
+            if self.cols.tighten_branch_col(ws, col, side, val).is_none() {
                 ok = false;
                 break;
             }
@@ -2025,9 +1888,11 @@ impl SwitchProber {
     ) -> disjunctive::BranchOutcome {
         self.begin_branch();
         if self
+            .cols
             .tighten_branch_col(ws, col, domain::Side::Lower, val)
             .is_none()
             || self
+                .cols
                 .tighten_branch_col(ws, col, domain::Side::Upper, val)
                 .is_none()
         {
@@ -2035,17 +1900,17 @@ impl SwitchProber {
         }
 
         let mut head = 0_usize;
-        while head < self.queue.len() {
-            let wave_end = self.queue.len();
-            if self.cur_wave_stamp >= u32::MAX - 2 {
-                self.wave_row_stamp.fill(0);
-                self.cur_wave_stamp = 0;
+        while head < self.cols.queue.len() {
+            let wave_end = self.cols.queue.len();
+            if self.wave.cur_wave_stamp >= u32::MAX - 2 {
+                self.wave.wave_row_stamp.fill(0);
+                self.wave.cur_wave_stamp = 0;
             }
-            self.cur_wave_stamp = self.cur_wave_stamp.saturating_add(1);
-            self.wave_rows.clear();
+            self.wave.cur_wave_stamp = self.wave.cur_wave_stamp.saturating_add(1);
+            self.wave.wave_rows.clear();
 
             while head < wave_end {
-                let Some(&c_slot) = self.queue.get(head) else {
+                let Some(&c_slot) = self.cols.queue.get(head) else {
                     break;
                 };
                 head = head.saturating_add(1);
@@ -2053,32 +1918,10 @@ impl SwitchProber {
                     return disjunctive::BranchOutcome::Interrupted;
                 }
                 let c_idx = c_slot as usize;
-                if let Some(q) = self.queued.get_mut(c_idx) {
-                    *q = 0;
-                }
-                let Some((new_lo, new_hi, new_lo_o, new_hi_o)) = self.cur_box(ws, c_slot) else {
+                let Some((old_box, new_box)) = self.cols.flush_col(ws, c_slot) else {
                     continue;
                 };
-                let (Some(&old_lo), Some(&old_hi), Some(&old_lo_o), Some(&old_hi_o)) = (
-                    self.flushed_lo.get(c_idx),
-                    self.flushed_hi.get(c_idx),
-                    self.flushed_lo_open.get(c_idx),
-                    self.flushed_hi_open.get(c_idx),
-                ) else {
-                    continue;
-                };
-                if let Some(fl) = self.flushed_lo.get_mut(c_idx) {
-                    *fl = new_lo;
-                }
-                if let Some(fh) = self.flushed_hi.get_mut(c_idx) {
-                    *fh = new_hi;
-                }
-                if let Some(flo) = self.flushed_lo_open.get_mut(c_idx) {
-                    *flo = new_lo_o;
-                }
-                if let Some(fho) = self.flushed_hi_open.get_mut(c_idx) {
-                    *fho = new_hi_o;
-                }
+                let (new_lo, new_hi, new_lo_o, new_hi_o) = new_box;
 
                 if !new_lo_o && !new_hi_o && new_lo == new_hi {
                     let cid = problem::column::Id::new(c_slot);
@@ -2092,6 +1935,7 @@ impl SwitchProber {
                         if edge.trigger.value == new_lo {
                             clock.record(clock::CounterFamily::Propagation, 1);
                             if self
+                                .cols
                                 .tighten_branch_col(
                                     ws,
                                     edge.implied.column.get(),
@@ -2108,12 +1952,12 @@ impl SwitchProber {
                     }
                 }
 
-                if let Some(inc_rows) = ws.row_inc.get(c_idx) {
+                if let Some(inc_rows) = ws.inc.row_inc.get(c_idx) {
                     for &r_idx in inc_rows {
                         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
                             return disjunctive::BranchOutcome::Interrupted;
                         }
-                        let Some(row) = ws.rows.get(r_idx) else {
+                        let Some(row) = ws.form.rows.get(r_idx) else {
                             continue;
                         };
                         if !row.live {
@@ -2131,37 +1975,24 @@ impl SwitchProber {
                         let Some(mut span) = self.ensure_row_span(ws, r_idx, clock) else {
                             continue;
                         };
-                        if !disjunctive_eval::apply_coeff_delta(
-                            &mut span,
-                            coeff,
-                            (old_lo, old_hi, old_lo_o, old_hi_o),
-                            (new_lo, new_hi, new_lo_o, new_hi_o),
-                        ) {
+                        if !disjunctive_eval::apply_coeff_delta(&mut span, coeff, old_box, new_box)
+                        {
                             continue;
                         }
-                        if let Some(rl) = self.row_least.get_mut(r_idx) {
-                            *rl = span.least;
-                        }
-                        if let Some(rm) = self.row_most.get_mut(r_idx) {
-                            *rm = span.most;
-                        }
-                        if let Some(ol) = self.row_open_lo.get_mut(r_idx) {
-                            *ol = span.open_least;
-                        }
-                        if let Some(oh) = self.row_open_hi.get_mut(r_idx) {
-                            *oh = span.open_most;
-                        }
+                        self.rows.update(r_idx, span);
                         clock.record(clock::CounterFamily::Propagation, 1);
                         if span.is_infeasible(row.lower, row.upper) {
                             return disjunctive::BranchOutcome::Infeasible {
                                 witness: row.orig_id,
                             };
                         }
-                        if self.wave_row_stamp.get(r_idx).copied() != Some(self.cur_wave_stamp) {
-                            if let Some(wst) = self.wave_row_stamp.get_mut(r_idx) {
-                                *wst = self.cur_wave_stamp;
+                        if self.wave.wave_row_stamp.get(r_idx).copied()
+                            != Some(self.wave.cur_wave_stamp)
+                        {
+                            if let Some(wst) = self.wave.wave_row_stamp.get_mut(r_idx) {
+                                *wst = self.wave.cur_wave_stamp;
                             }
-                            self.wave_rows.push(r_idx);
+                            self.wave.wave_rows.push(r_idx);
                         }
                     }
                 }
@@ -2169,13 +2000,13 @@ impl SwitchProber {
                 if !new_lo_o
                     && !new_hi_o
                     && new_lo == new_hi
-                    && let Some(lit_inds) = ws.ind_lit_inc.get(c_idx)
+                    && let Some(lit_inds) = ws.inc.ind_lit_inc.get(c_idx)
                 {
                     for &i_idx in lit_inds {
                         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
                             return disjunctive::BranchOutcome::Interrupted;
                         }
-                        let Some(ind) = ws.indicators.get(i_idx) else {
+                        let Some(ind) = ws.form.indicators.get(i_idx) else {
                             continue;
                         };
                         if !ind.live {
@@ -2187,7 +2018,8 @@ impl SwitchProber {
                             upper: ind.upper,
                         };
                         if ind.active_on.matches_i64(new_lo) && ind.mode.includes_if() {
-                            if let Some(span) = self.boxes_view(ws).compute_branch_span(&ind.terms)
+                            if let Some(span) =
+                                self.cols.boxes_view(ws).compute_branch_span(&ind.terms)
                             {
                                 clock.record(
                                     clock::CounterFamily::Propagation,
@@ -2196,7 +2028,7 @@ impl SwitchProber {
                                 if span.is_infeasible(ind.lower, ind.upper)
                                     || !self.propagate_row_bounds(ws, row_spec, span, clock)
                                     || !disjunctive_eval::check_activated_indicator_against_rows(
-                                        self.boxes_view(ws),
+                                        self.cols.boxes_view(ws),
                                         row_spec,
                                         cancel,
                                         clock,
@@ -2209,7 +2041,8 @@ impl SwitchProber {
                             }
                         } else if !ind.active_on.matches_i64(new_lo)
                             && ind.mode.includes_only_if()
-                            && let Some(span) = self.boxes_view(ws).compute_branch_span(&ind.terms)
+                            && let Some(span) =
+                                self.cols.boxes_view(ws).compute_branch_span(&ind.terms)
                             && span.always_satisfied(ind.lower, ind.upper)
                         {
                             return disjunctive::BranchOutcome::Infeasible {
@@ -2219,12 +2052,12 @@ impl SwitchProber {
                     }
                 }
 
-                if let Some(pay_inds) = ws.ind_pay_inc.get(c_idx) {
+                if let Some(pay_inds) = ws.inc.ind_pay_inc.get(c_idx) {
                     for &i_idx in pay_inds {
                         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
                             return disjunctive::BranchOutcome::Interrupted;
                         }
-                        let Some(ind) = ws.indicators.get(i_idx) else {
+                        let Some(ind) = ws.form.indicators.get(i_idx) else {
                             continue;
                         };
                         if !ind.live {
@@ -2235,7 +2068,8 @@ impl SwitchProber {
                             lower: ind.lower,
                             upper: ind.upper,
                         };
-                        let Some(span) = self.boxes_view(ws).compute_branch_span(&ind.terms) else {
+                        let Some(span) = self.cols.boxes_view(ws).compute_branch_span(&ind.terms)
+                        else {
                             continue;
                         };
                         clock.record(
@@ -2245,9 +2079,11 @@ impl SwitchProber {
                         if span.is_infeasible(ind.lower, ind.upper) && ind.mode.includes_if() {
                             let off = ind.active_on.other().value();
                             if self
+                                .cols
                                 .tighten_branch_col(ws, ind.literal, domain::Side::Lower, off)
                                 .is_none()
                                 || self
+                                    .cols
                                     .tighten_branch_col(ws, ind.literal, domain::Side::Upper, off)
                                     .is_none()
                             {
@@ -2260,9 +2096,11 @@ impl SwitchProber {
                         {
                             let on = ind.active_on.value();
                             if self
+                                .cols
                                 .tighten_branch_col(ws, ind.literal, domain::Side::Lower, on)
                                 .is_none()
                                 || self
+                                    .cols
                                     .tighten_branch_col(ws, ind.literal, domain::Side::Upper, on)
                                     .is_none()
                             {
@@ -2271,14 +2109,14 @@ impl SwitchProber {
                                 };
                             }
                         } else if let Some((lit_lo, lit_hi, false, false)) =
-                            self.cur_box(ws, ind.literal)
+                            self.cols.cur_box(ws, ind.literal)
                             && lit_lo == lit_hi
                             && ind.active_on.matches_i64(lit_lo)
                             && ind.mode.includes_if()
                             && (span.is_infeasible(ind.lower, ind.upper)
                                 || !self.propagate_row_bounds(ws, row_spec, span, clock)
                                 || !disjunctive_eval::check_activated_indicator_against_rows(
-                                    self.boxes_view(ws),
+                                    self.cols.boxes_view(ws),
                                     row_spec,
                                     cancel,
                                     clock,
@@ -2291,12 +2129,12 @@ impl SwitchProber {
                     }
                 }
 
-                if let Some(cards) = ws.card_inc.get(c_idx) {
+                if let Some(cards) = ws.inc.card_inc.get(c_idx) {
                     for &k_idx in cards {
                         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
                             return disjunctive::BranchOutcome::Interrupted;
                         }
-                        let Some(card) = ws.cardinalities.get(k_idx) else {
+                        let Some(card) = ws.form.cardinalities.get(k_idx) else {
                             continue;
                         };
                         if !card.live {
@@ -2309,7 +2147,7 @@ impl SwitchProber {
                         let mut ones = 0_u32;
                         let mut free_cols = Vec::new();
                         for &member in &card.columns {
-                            if let Some((mlo, mhi, false, false)) = self.cur_box(ws, member) {
+                            if let Some((mlo, mhi, false, false)) = self.cols.cur_box(ws, member) {
                                 if mlo == 1 && mhi == 1 {
                                     ones = ones.saturating_add(1);
                                 } else if mlo == 0 && mhi == 1 {
@@ -2352,7 +2190,11 @@ impl SwitchProber {
                             };
                             let val_to_set = i64::from(!force_hi);
                             for m in free_cols {
-                                if self.tighten_branch_col(ws, m, side, val_to_set).is_none() {
+                                if self
+                                    .cols
+                                    .tighten_branch_col(ws, m, side, val_to_set)
+                                    .is_none()
+                                {
                                     return disjunctive::BranchOutcome::Infeasible {
                                         witness: card.orig_id,
                                     };
@@ -2363,15 +2205,15 @@ impl SwitchProber {
                 }
             }
 
-            let wave_count = self.wave_rows.len();
+            let wave_count = self.wave.wave_rows.len();
             for wi in 0..wave_count {
                 if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
                     return disjunctive::BranchOutcome::Interrupted;
                 }
-                let Some(&r_idx) = self.wave_rows.get(wi) else {
+                let Some(&r_idx) = self.wave.wave_rows.get(wi) else {
                     continue;
                 };
-                let Some(row) = ws.rows.get(r_idx) else {
+                let Some(row) = ws.form.rows.get(r_idx) else {
                     continue;
                 };
                 let Some(span) = self.ensure_row_span(ws, r_idx, clock) else {
@@ -2406,10 +2248,11 @@ impl SwitchProber {
         }
 
         let changes: Vec<disjunctive::BranchChange> = self
+            .cols
             .touched_cols
             .iter()
             .filter_map(|&slot| {
-                let (lo, hi, false, false) = self.cur_box(ws, slot)? else {
+                let (lo, hi, false, false) = self.cols.cur_box(ws, slot)? else {
                     return None;
                 };
                 Some(disjunctive::BranchChange {
@@ -2545,7 +2388,7 @@ mod tests {
 
         let at_most = cover::compute_cover_margins(
             &ws,
-            ws.rows.first().unwrap(),
+            ws.form.rows.first().unwrap(),
             &table,
             None,
             cover::SideGoal::AtMost(-1),
@@ -2558,7 +2401,7 @@ mod tests {
         // -x_95 + x_43 <= 12 >= 1 (also FEASIBLE, NOT refuted!).
         let at_least = cover::compute_cover_margins(
             &ws,
-            ws.rows.get(1).unwrap(),
+            ws.form.rows.get(1).unwrap(),
             &table,
             None,
             cover::SideGoal::AtLeast(1),
@@ -2688,8 +2531,8 @@ mod tests {
                     )
                     .unwrap();
 
-                    let z_box = *ws.boxes.get(z.slot()).unwrap();
-                    let p_box = *ws.boxes.get(partial_z.slot()).unwrap();
+                    let z_box = *ws.cols.boxes.get(z.slot()).unwrap();
+                    let p_box = *ws.cols.boxes.get(partial_z.slot()).unwrap();
                     if use_exactly_one {
                         assert!(progressed, "k={k} linear={use_linear_eq}");
                         assert_eq!((z_box.lower(), z_box.upper()), (10, 80));
@@ -2698,9 +2541,9 @@ mod tests {
                             clock::WorkerId::MAIN,
                             clock::FamilyWeights::uniform(),
                         );
-                        let rep = replay::verify_replay(&prob, &ws.records, None, &mut rclk)
+                        let rep = replay::verify_replay(&prob, &ws.log.records, None, &mut rclk)
                             .expect("replay verify");
-                        assert_eq!(rep.records_checked, ws.records.len());
+                        assert_eq!(rep.records_checked, ws.log.records.len());
                     } else {
                         assert!(!progressed);
                         assert_eq!((z_box.lower(), z_box.upper()), (0, 100));
@@ -2803,11 +2646,11 @@ mod tests {
                             Some(i64::from(s == winner))
                         );
                     }
-                    let pz = *ws.boxes.get(payload_z.slot()).unwrap();
+                    let pz = *ws.cols.boxes.get(payload_z.slot()).unwrap();
                     assert_eq!((pz.lower(), pz.upper()), (17, 42));
-                    let rep = replay::verify_replay(&prob, &ws.records, None, &mut rclk)
+                    let rep = replay::verify_replay(&prob, &ws.log.records, None, &mut rclk)
                         .expect("sole survivor replay");
-                    assert_eq!(rep.records_checked, ws.records.len());
+                    assert_eq!(rep.records_checked, ws.log.records.len());
                 } else {
                     let err = res.expect_err("all switches infeasible must refute ExactlyOne");
                     assert!(matches!(
@@ -2819,7 +2662,7 @@ mod tests {
                                 ..
                             }
                     ));
-                    let rep = replay::verify_replay(&prob, &ws.records, Some(&err), &mut rclk)
+                    let rep = replay::verify_replay(&prob, &ws.log.records, Some(&err), &mut rclk)
                         .expect("all-infeasible replay");
                     assert!(rep.contradiction_confirmed);
 
@@ -2861,8 +2704,9 @@ mod tests {
                         clock::WorkerId::MAIN,
                         clock::FamilyWeights::uniform(),
                     );
-                    let rep2 = replay::verify_replay(&prob, &ws2.records, Some(&err2), &mut rclk2)
-                        .expect("direct DisjunctiveCover replay");
+                    let rep2 =
+                        replay::verify_replay(&prob, &ws2.log.records, Some(&err2), &mut rclk2)
+                            .expect("direct DisjunctiveCover replay");
                     assert!(rep2.contradiction_confirmed);
                 }
             }
@@ -3108,9 +2952,9 @@ mod tests {
                 // Verify replay soundness and Postsolve emission/uncrushing.
                 let mut rclk =
                     clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
-                let rep = replay::verify_replay(&prob, &ws.records, None, &mut rclk)
+                let rep = replay::verify_replay(&prob, &ws.log.records, None, &mut rclk)
                     .expect("replay verify");
-                assert_eq!(rep.records_checked, ws.records.len());
+                assert_eq!(rep.records_checked, ws.log.records.len());
 
                 let mut eclk =
                     clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());

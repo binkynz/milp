@@ -14,12 +14,6 @@ pub struct LpCostRecord {
 }
 
 impl LpCostRecord {
-    /// A record of one cold root solve of `sub_ticks` on a model with `nnz` nonzeros.
-    #[cfg(test)]
-    pub fn measured(sub_ticks: u64, nnz: usize) -> Self {
-        Self::measured_anchored(sub_ticks, sub_ticks, nnz)
-    }
-
     /// A record separating actual cold root `sub_ticks` (which column sifting may accelerate)
     /// from the full-matrix resolve baseline `effective_resolve_sub_ticks` (`>= sub_ticks`) used by
     /// downstream root cut and heuristic completion controllers.
@@ -86,25 +80,29 @@ impl LpCostRecord {
 
 #[cfg(test)]
 mod tests {
+    fn measured(sub_ticks: u64, nnz: usize) -> super::LpCostRecord {
+        super::LpCostRecord::measured_anchored(sub_ticks, sub_ticks, nnz)
+    }
+
     #[test]
     fn merge_keeps_the_larger_cost_rescaled_by_nonzeros_across_a_ladder() {
         for &nnz in &[40_usize, 5_000, 50_000, 500_000] {
             // A restart on the same model keeps the prior cold cost over a cheap warm re-solve.
-            let mut cur = super::LpCostRecord::measured(500, nnz);
-            cur.merge(super::LpCostRecord::measured(9_000, nnz));
+            let mut cur = measured(500, nnz);
+            cur.merge(measured(9_000, nnz));
             assert_eq!(cur.cold_root_sub_ticks(nnz), Some(9_000));
             assert_eq!(cur.effective_resolve_sub_ticks(nnz), Some(9_000));
 
             // A prior record on twice the nonzeros counts half on the current model.
-            let mut halved = super::LpCostRecord::measured(1_000, nnz);
-            halved.merge(super::LpCostRecord::measured(9_000, nnz.saturating_mul(2)));
+            let mut halved = measured(1_000, nnz);
+            halved.merge(measured(9_000, nnz.saturating_mul(2)));
             assert_eq!(halved.cold_root_sub_ticks(nnz), Some(4_500));
             assert_eq!(halved.effective_resolve_sub_ticks(nnz), Some(4_500));
 
             let mut empty = super::LpCostRecord::default();
             assert_eq!(empty.cold_root_sub_ticks(nnz), None);
             assert_eq!(empty.effective_resolve_sub_ticks(nnz), None);
-            empty.merge(super::LpCostRecord::measured(700, nnz));
+            empty.merge(measured(700, nnz));
             assert_eq!(empty.cold_root_sub_ticks(nnz), Some(700));
             assert_eq!(
                 empty.cold_root_sub_ticks(nnz.saturating_mul(3)),
@@ -119,7 +117,7 @@ mod tests {
             let mut anchored = super::LpCostRecord::measured_anchored(400, 4_000, nnz);
             assert_eq!(anchored.cold_root_sub_ticks(nnz), Some(400));
             assert_eq!(anchored.effective_resolve_sub_ticks(nnz), Some(4_000));
-            anchored.merge(super::LpCostRecord::measured(1_200, nnz));
+            anchored.merge(measured(1_200, nnz));
             assert_eq!(anchored.cold_root_sub_ticks(nnz), Some(1_200));
             assert_eq!(anchored.effective_resolve_sub_ticks(nnz), Some(4_000));
         }

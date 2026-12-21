@@ -542,11 +542,6 @@ pub(crate) fn gcd_biguint_ref(a: &BigUint, b: &BigUint) -> BigUint {
 }
 
 #[cfg(test)]
-pub(crate) fn gcd_biguint(a: BigUint, b: BigUint) -> BigUint {
-    gcd_biguint_ref(&a, &b)
-}
-
-#[cfg(test)]
 mod tests {
     use num_bigint::{BigInt, BigUint, Sign};
     use num_rational::BigRational;
@@ -716,7 +711,7 @@ mod tests {
                 &BigUint::from(3_u64),
                 &mut scratch,
             );
-            let g_ref = rational::gcd_biguint(shifted, BigUint::from(3_u64));
+            let g_ref = rational::gcd_biguint_ref(&shifted, &BigUint::from(3_u64));
             assert_eq!(g_gap, g_ref);
         }
     }

@@ -220,7 +220,7 @@ fn probe_candidate_slice(
         if !state.cost.fits(1, clock) {
             return Ok(slice_reductions);
         }
-        ws.counts.columns_probed = ws.counts.columns_probed.saturating_add(1);
+        ws.log.counts.columns_probed = ws.log.counts.columns_probed.saturating_add(1);
         slice_probes = slice_probes.saturating_add(1);
 
         let probe_start = clock.spent_sub_ticks();
@@ -402,7 +402,7 @@ fn apply_implied_branch_fixing(
     witness: Option<problem::constraint::Id>,
     changes: &[disjunctive::BranchChange],
 ) -> Result<BranchFixOutcome, record::Contradiction> {
-    ws.probe_observations.push(record::ProbeObservation {
+    ws.log.probe_observations.push(record::ProbeObservation {
         column: col_slot,
         value: infeasible_val,
         verdict: record::ProbeVerdict::Infeasible,
@@ -413,6 +413,7 @@ fn apply_implied_branch_fixing(
     match ws.fix_column(col_slot, fixed_val, record::Fixing::Probed, witness) {
         working::BoundUpdate::Infeasible => {
             return Err(ws
+                .log
                 .contradiction
                 .clone()
                 .unwrap_or(record::Contradiction::Column {
@@ -421,7 +422,7 @@ fn apply_implied_branch_fixing(
                 }));
         }
         working::BoundUpdate::Updated => {
-            ws.counts.probing_fixings = ws.counts.probing_fixings.saturating_add(1);
+            ws.log.counts.probing_fixings = ws.log.counts.probing_fixings.saturating_add(1);
             reductions = reductions.saturating_add(1);
             changed_cols.push(col_slot);
         }
@@ -438,7 +439,7 @@ fn apply_implied_branch_fixing(
         ] {
             match ws.tighten_bound(ch.col, side, val, record::Fixing::Probed, witness) {
                 working::BoundUpdate::Infeasible => {
-                    return Err(ws.contradiction.clone().unwrap_or(
+                    return Err(ws.log.contradiction.clone().unwrap_or(
                         record::Contradiction::Column {
                             column: problem::column::Id::new(ch.col),
                             row: witness,
@@ -485,10 +486,10 @@ fn record_feasible_probe(
         if ch.col == col_slot {
             continue;
         }
-        let Some(&orig) = ws.boxes.get(ch.col as usize) else {
+        let Some(&orig) = ws.cols.boxes.get(ch.col as usize) else {
             continue;
         };
-        let Some(&open) = ws.opens.get(ch.col as usize) else {
+        let Some(&open) = ws.cols.opens.get(ch.col as usize) else {
             continue;
         };
         if open.lower_open || ch.lower > orig.lower() {
@@ -511,7 +512,7 @@ fn record_feasible_probe(
         }
     }
     if learned.is_empty()
-        || ws.probe_observations.iter().any(|obs| {
+        || ws.log.probe_observations.iter().any(|obs| {
             obs.column == col_slot
                 && obs.value == val
                 && obs.verdict == record::ProbeVerdict::Feasible
@@ -524,7 +525,7 @@ fn record_feasible_probe(
     for edge in pending_edges {
         implications.insert(edge);
     }
-    ws.probe_observations.push(record::ProbeObservation {
+    ws.log.probe_observations.push(record::ProbeObservation {
         column: col_slot,
         value: val,
         verdict: record::ProbeVerdict::Feasible,
@@ -571,16 +572,15 @@ fn harvest_common_and_equiv(
             None,
         ) {
             working::BoundUpdate::Infeasible => {
-                return Err(ws
-                    .contradiction
-                    .clone()
-                    .unwrap_or(record::Contradiction::Column {
+                return Err(ws.log.contradiction.clone().unwrap_or(
+                    record::Contradiction::Column {
                         column: problem::column::Id::new(ch1.col),
                         row: None,
-                    }));
+                    },
+                ));
             }
             working::BoundUpdate::Updated => {
-                ws.counts.probing_fixings = ws.counts.probing_fixings.saturating_add(1);
+                ws.log.counts.probing_fixings = ws.log.counts.probing_fixings.saturating_add(1);
                 reductions = reductions.saturating_add(1);
                 col_changed = true;
             }
@@ -594,16 +594,15 @@ fn harvest_common_and_equiv(
             None,
         ) {
             working::BoundUpdate::Infeasible => {
-                return Err(ws
-                    .contradiction
-                    .clone()
-                    .unwrap_or(record::Contradiction::Column {
+                return Err(ws.log.contradiction.clone().unwrap_or(
+                    record::Contradiction::Column {
                         column: problem::column::Id::new(ch1.col),
                         row: None,
-                    }));
+                    },
+                ));
             }
             working::BoundUpdate::Updated => {
-                ws.counts.probing_fixings = ws.counts.probing_fixings.saturating_add(1);
+                ws.log.counts.probing_fixings = ws.log.counts.probing_fixings.saturating_add(1);
                 reductions = reductions.saturating_add(1);
                 col_changed = true;
             }
@@ -624,9 +623,9 @@ fn harvest_common_and_equiv(
         // Binary equivalence harvesting (`x_target == probe_col` or `1 - probe_col`).
         if ws.is_binary(ch1.col) {
             let ch1_open =
-                ws.col_guards.get(ch1.col as usize).copied() == Some(working::Guard::Open);
+                ws.cols.col_guards.get(ch1.col as usize).copied() == Some(working::Guard::Open);
             let probe_open =
-                ws.col_guards.get(probe_col as usize).copied() == Some(working::Guard::Open);
+                ws.cols.col_guards.get(probe_col as usize).copied() == Some(working::Guard::Open);
             let pair = (probe_col.min(ch1.col), probe_col.max(ch1.col));
             if ch1.col != probe_col && (ch1_open || probe_open) && emitted_equiv_pairs.insert(pair)
             {
@@ -657,7 +656,7 @@ fn harvest_common_and_equiv(
                     shadow_of_indicator: None,
                 };
                 ws.push_linear_row(eq_row);
-                ws.records.push(record::Record::BinaryEquivalent {
+                ws.log.records.push(record::Record::BinaryEquivalent {
                     target: problem::column::Id::new(target_col),
                     source: problem::column::Id::new(source_col),
                     relation: if same {
@@ -696,9 +695,9 @@ fn apply_probing_aggregation(
     let Ok(t_idx) = usize::try_from(target_col) else {
         return false;
     };
-    if ws.eliminated.get(t_idx).copied().unwrap_or(true)
-        || ws.col_guards.get(t_idx).copied() != Some(working::Guard::Open)
-        || ws.level_cols.get(t_idx).copied().unwrap_or(false)
+    if ws.cols.eliminated.get(t_idx).copied().unwrap_or(true)
+        || ws.cols.col_guards.get(t_idx).copied() != Some(working::Guard::Open)
+        || ws.cols.level_cols.get(t_idx).copied().unwrap_or(false)
         || reduce::has_live_indicator_or_card(ws, t_idx)
     {
         return false;
@@ -727,19 +726,17 @@ fn apply_probing_aggregation(
         return false;
     }
 
-    if let Some(elim) = ws.eliminated.get_mut(t_idx) {
+    if let Some(elim) = ws.cols.eliminated.get_mut(t_idx) {
         *elim = true;
-        ws.counts.cols_removed = ws.counts.cols_removed.saturating_add(1);
+        ws.log.counts.cols_removed = ws.log.counts.cols_removed.saturating_add(1);
     }
-    ws.records.push(record::Record::ProbingAggregated {
+    ws.log.records.push(record::Record::ProbingAggregated {
         column: problem::column::Id::new(target_col),
         binary: problem::column::Id::new(probe_col),
         at_zero,
         at_one,
     });
-    ws.transforms
-        .push(working::Transform::Substitute(formula.clone()));
-    ws.substitutions.push(formula);
+    ws.xform.push_substitute(formula);
 
     true
 }
@@ -1095,9 +1092,9 @@ mod tests {
         // Probing must stop smoothly on the unyielding yield gate rather than exhausting all 120
         // triggers or burning the full slice budget.
         assert!(
-            ws.counts.columns_probed < n_ind,
+            ws.log.counts.columns_probed < n_ind,
             "expected early yield stop before probing all {n_ind} unyielding triggers, probed {}",
-            ws.counts.columns_probed
+            ws.log.counts.columns_probed
         );
         assert!(
             spent_wu < 16_384,
@@ -1151,7 +1148,7 @@ mod tests {
 
         let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
         let ws = crate::working::Working::from_problem(&prob, None, &mut clk).expect("ws");
-        assert!(ws.indicators.is_empty());
+        assert!(ws.form.indicators.is_empty());
 
         let (priority, rest) = rank_binary_probe_candidates(&ws);
         assert!(
@@ -1253,16 +1250,19 @@ mod tests {
             .expect("probing ok");
         assert!(!progressed);
         assert!(
-            ws.counts.columns_probed >= 24,
+            ws.log.counts.columns_probed >= 24,
             "expected at least 24 warmup-equivalent probes before ROI stop, got {}",
-            ws.counts.columns_probed
+            ws.log.counts.columns_probed
         );
         assert!(
-            ws.counts.columns_probed < n_bins,
+            ws.log.counts.columns_probed < n_bins,
             "expected marginal-yield exit before probing all {n_bins} binaries, got {}",
-            ws.counts.columns_probed
+            ws.log.counts.columns_probed
         );
-        assert_eq!(ws.probe_observations.len(), ws.counts.columns_probed);
+        assert_eq!(
+            ws.log.probe_observations.len(),
+            ws.log.counts.columns_probed
+        );
     }
 
     #[test]
@@ -1305,9 +1305,9 @@ mod tests {
 
         assert!(!progressed);
         assert!(
-            ws.counts.columns_probed < n_bins / 2,
+            ws.log.counts.columns_probed < n_bins / 2,
             "expected marginal-yield exit before probing half of {n_bins} binaries, probed {}",
-            ws.counts.columns_probed
+            ws.log.counts.columns_probed
         );
         assert!(
             spent_wu < 8_192,
@@ -1378,7 +1378,7 @@ mod tests {
 
         assert!(state.progress);
         assert_eq!(
-            ws.counts.columns_probed, n_bins,
+            ws.log.counts.columns_probed, n_bins,
             "expected all {n_bins} binary columns to be probed without 512-column cliff"
         );
     }
@@ -1445,7 +1445,7 @@ mod tests {
         )
         .expect("probing slice ok");
         let spent = frame.elapsed_sub_ticks().saturating_sub(start);
-        (ws.counts.columns_probed, spent, frame.is_expired())
+        (ws.log.counts.columns_probed, spent, frame.is_expired())
     }
 
     /// Under a frame that fits a quarter of the probes, the measured probe cost stops the slice
@@ -1587,7 +1587,7 @@ mod tests {
             "expected covering refutation to prove infeasibility even after trigger slice exhaustion"
         );
         assert!(
-            ws.counts.columns_probed < n_sw,
+            ws.log.counts.columns_probed < n_sw,
             "expected trigger slice to exhaust its sub-frame before probing all {n_sw} switches"
         );
     }
@@ -1765,6 +1765,7 @@ mod tests {
             )
             .expect("slice2");
             let equiv_count = ws2
+                .log
                 .records
                 .iter()
                 .filter(|r| matches!(r, record::Record::BinaryEquivalent { .. }))
@@ -1851,9 +1852,9 @@ mod tests {
         .expect("slice ok");
         assert_eq!(red, 24);
         assert!(
-            ws.counts.columns_probed > 24,
+            ws.log.counts.columns_probed > 24,
             "expected ROI gate to continue past 24 probes when 24 BinaryEquivalent deductions cover work budget, probed {}",
-            ws.counts.columns_probed
+            ws.log.counts.columns_probed
         );
     }
 
@@ -1919,7 +1920,7 @@ mod tests {
         let mut ws = crate::working::Working::from_problem(&prob, None, &mut clk).expect("ws");
         // Mark `t`, `z1`, `z2` Protected so `x` (slot 0 < t slot 1) is the sole Open equiv col.
         for col in [t, z1, z2] {
-            if let Some(g) = ws.col_guards.get_mut(col.slot()) {
+            if let Some(g) = ws.cols.col_guards.get_mut(col.slot()) {
                 *g = super::working::Guard::Protected;
             }
         }
@@ -1931,7 +1932,7 @@ mod tests {
             let mut ws_only_x =
                 crate::working::Working::from_problem(&prob, None, &mut clk_x).expect("ws_x");
             for col in [t, z1, z2] {
-                if let Some(g) = ws_only_x.col_guards.get_mut(col.slot()) {
+                if let Some(g) = ws_only_x.cols.col_guards.get_mut(col.slot()) {
                     *g = super::working::Guard::Protected;
                 }
             }
@@ -1964,6 +1965,7 @@ mod tests {
         assert!(progressed);
 
         let equivs: Vec<_> = ws
+            .log
             .records
             .iter()
             .filter_map(|r| match r {
@@ -1980,8 +1982,8 @@ mod tests {
             vec![(x, t, record::Relation::Equal)],
             "expected one BinaryEquivalent targeting Open column x (< t): {equivs:?}"
         );
-        let syn_r_idx = ws.synthetic_row_map.first().copied().expect("syn row");
-        let syn_row = ws.rows.get(syn_r_idx).expect("row");
+        let syn_r_idx = ws.form.synthetic_row_map.first().copied().expect("syn row");
+        let syn_row = ws.form.rows.get(syn_r_idx).expect("row");
         assert_eq!(
             syn_row.terms,
             vec![
@@ -2002,7 +2004,7 @@ mod tests {
         .expect("aggregate ok");
         assert!(agg_prog);
         assert!(
-            ws.records.iter().any(|r| matches!(
+            ws.log.records.iter().any(|r| matches!(
                 r,
                 record::Record::SyntheticSubstituted { column, .. } if *column == x
             )),
@@ -2010,7 +2012,7 @@ mod tests {
         );
 
         let mut rclk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
-        crate::replay::verify_replay(&prob, &ws.records, None, &mut rclk).expect("replay ok");
+        crate::replay::verify_replay(&prob, &ws.log.records, None, &mut rclk).expect("replay ok");
 
         let emitted =
             crate::emit::emit_reduced(&ws, &prob, None, &mut clk).expect("emit reduced ok");
@@ -2093,7 +2095,7 @@ mod tests {
             let mut clk =
                 clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
             let mut ws = crate::working::Working::from_problem(&prob, None, &mut clk).expect("ws");
-            if let Some(g) = ws.col_guards.get_mut(p.slot()) {
+            if let Some(g) = ws.cols.col_guards.get_mut(p.slot()) {
                 *g = super::working::Guard::Protected;
             }
             let mut imp = milp_model::kernel::structure::ImplicationTable::new();
@@ -2121,6 +2123,7 @@ mod tests {
             assert_eq!(red, 1);
 
             let equivs: Vec<_> = ws
+                .log
                 .records
                 .iter()
                 .filter_map(|r| match r {
@@ -2137,8 +2140,8 @@ mod tests {
                 vec![(x, p, record::Relation::Complement)],
                 "open_first={open_first}: target must always be Open column x and deduplicated"
             );
-            let syn_r_idx = ws.synthetic_row_map.first().copied().expect("syn row");
-            let syn_row = ws.rows.get(syn_r_idx).expect("row");
+            let syn_r_idx = ws.form.synthetic_row_map.first().copied().expect("syn row");
+            let syn_row = ws.form.rows.get(syn_r_idx).expect("row");
             let expected_terms = if x_slot < p_slot {
                 vec![(x_slot, 1), (p_slot, 1)]
             } else {
@@ -2148,7 +2151,8 @@ mod tests {
 
             let mut rclk =
                 clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
-            crate::replay::verify_replay(&prob, &ws.records, None, &mut rclk).expect("replay ok");
+            crate::replay::verify_replay(&prob, &ws.log.records, None, &mut rclk)
+                .expect("replay ok");
 
             let agg_prog = crate::aggregate::substitute_equalities_with_policy(
                 &mut ws,
@@ -2231,10 +2235,10 @@ mod tests {
 
         let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
         let mut ws = crate::working::Working::from_problem(&prob, None, &mut clk).expect("ws");
-        if let Some(g) = ws.col_guards.get_mut(p0.slot()) {
+        if let Some(g) = ws.cols.col_guards.get_mut(p0.slot()) {
             *g = super::working::Guard::Protected;
         }
-        if let Some(g) = ws.col_guards.get_mut(p1.slot()) {
+        if let Some(g) = ws.cols.col_guards.get_mut(p1.slot()) {
             *g = super::working::Guard::Protected;
         }
         let mut imp = milp_model::kernel::structure::ImplicationTable::new();
@@ -2263,6 +2267,7 @@ mod tests {
         assert_eq!(red, 1);
 
         let equivs: Vec<_> = ws
+            .log
             .records
             .iter()
             .filter_map(|r| match r {
@@ -2277,6 +2282,6 @@ mod tests {
         assert_eq!(equivs, vec![(a, b_var, record::Relation::Equal)]);
 
         let mut rclk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
-        crate::replay::verify_replay(&prob, &ws.records, None, &mut rclk).expect("replay ok");
+        crate::replay::verify_replay(&prob, &ws.log.records, None, &mut rclk).expect("replay ok");
     }
 }

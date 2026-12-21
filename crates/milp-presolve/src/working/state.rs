@@ -1,0 +1,262 @@
+//! Decomposed storage tables owned by [`super::Working`].
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use milp_core::{domain, problem};
+use milp_model::kernel;
+
+use super::super::{math, record};
+use super::{
+    Formula, Guard, ParallelMerge, Transform, WorkingCardinality, WorkingIndicator,
+    WorkingObjective, WorkingRow,
+};
+
+/// Column domains, integrality, elimination state, protection guards, and lock counts.
+#[derive(Clone, Debug)]
+pub struct ColumnStore {
+    /// Reference column count of original problem.
+    pub num_orig_cols: usize,
+    /// Active column domain bounds.
+    pub boxes: Vec<domain::Bounds>,
+    /// Active column open-infinity descriptors.
+    pub opens: Vec<math::Open>,
+    /// Column integrality kinds.
+    pub kinds: Vec<problem::column::Integrality>,
+    /// True once a column has been fixed, substituted, merged, or dominated.
+    pub eliminated: Vec<bool>,
+    /// Column protection guards (e.g. non-eliminable holds/lazy/tie columns).
+    pub col_guards: Vec<Guard>,
+    /// Recomputed global constraint+objective lock counts across ALL active forms.
+    pub locks: Vec<kernel::structure::LockCounts>,
+    /// Columns appearing in pinned objective level rows or tie orders.
+    pub level_cols: Vec<bool>,
+}
+
+/// Bidirectional column-to-constraint incidence indices.
+#[derive(Clone, Debug)]
+pub struct IncidenceIndex {
+    /// Column-to-linear-row incidence index (`Vec<usize>` row indices per column).
+    pub row_inc: Vec<Vec<usize>>,
+    /// Column-to-indicator-trigger incidence (`Vec<usize>` indicator indices).
+    pub ind_lit_inc: Vec<Vec<usize>>,
+    /// Column-to-indicator-payload incidence (`Vec<usize>` indicator indices).
+    pub ind_pay_inc: Vec<Vec<usize>>,
+    /// Column-to-cardinality incidence (`Vec<usize>` cardinality indices).
+    pub card_inc: Vec<Vec<usize>>,
+}
+
+/// Active linear rows, indicators, cardinalities, objectives, and constraint-slot maps.
+#[derive(Clone, Debug)]
+pub struct FormulationStore {
+    /// Reference constraint count of original problem.
+    pub num_orig_constraints: usize,
+    /// Working linear constraints.
+    pub rows: Vec<WorkingRow>,
+    /// Working native indicator constraints.
+    pub indicators: Vec<WorkingIndicator>,
+    /// Working native cardinality constraints.
+    pub cardinalities: Vec<WorkingCardinality>,
+    /// Working objectives preserving exact multi-level objective shifts.
+    pub objectives: Vec<WorkingObjective>,
+    /// Original constraint slot -> owning working row index.
+    pub orig_row_map: Vec<Option<usize>>,
+    /// Synthesized row slot (`BinaryEquivalent` order) -> working row index.
+    pub synthetic_row_map: Vec<usize>,
+    /// Working row index -> synthesized row slot (`BinaryEquivalent` order).
+    pub row_to_synthetic: BTreeMap<usize, u32>,
+    /// Incrementally maintained total live nonzeros across linear, indicator, and cardinality rows.
+    pub live_nnz: usize,
+}
+
+/// Chronological variable-elimination transforms, fixing reasons, and dominated assignments.
+///
+/// Substitutions and parallel merges live solely inside [`TransformLog::transforms`], eliminating
+/// duplicate parallel vectors.
+#[derive(Clone, Debug, Default)]
+pub struct TransformLog {
+    /// Combined chronological variable-elimination transforms (substitutions and merges).
+    pub transforms: Vec<Transform>,
+    /// Column fixing reason for eliminated fixed columns.
+    pub col_fixings: Vec<Option<record::Fixing>>,
+    /// Dominated fixed value assignment records `(col_slot, value)`.
+    pub dominated: Vec<(u32, i64)>,
+}
+
+impl TransformLog {
+    /// Creates an empty transform log sized for `num_cols` column fixing reasons.
+    #[must_use]
+    pub fn with_fixings(col_fixings: Vec<Option<record::Fixing>>) -> Self {
+        Self {
+            transforms: Vec::new(),
+            col_fixings,
+            dominated: Vec::new(),
+        }
+    }
+
+    /// Appends an affine substitution transform in chronological elimination order.
+    pub fn push_substitute(&mut self, formula: Formula) {
+        self.transforms.push(Transform::Substitute(formula));
+    }
+
+    /// Appends a parallel column merge transform in chronological elimination order.
+    pub fn push_merge(&mut self, merge: ParallelMerge) {
+        self.transforms.push(Transform::Merge(merge));
+    }
+
+    /// Iterates over recorded substitution formulas in chronological elimination order.
+    pub fn substitutions(&self) -> impl Iterator<Item = &Formula> {
+        self.transforms.iter().filter_map(|t| match t {
+            Transform::Substitute(f) => Some(f),
+            Transform::Merge(_) => None,
+        })
+    }
+
+    /// Iterates over recorded parallel merges in chronological elimination order.
+    pub fn merges(&self) -> impl Iterator<Item = &ParallelMerge> {
+        self.transforms.iter().filter_map(|t| match t {
+            Transform::Merge(m) => Some(m),
+            Transform::Substitute(_) => None,
+        })
+    }
+
+    /// Materializes a cloned vector of recorded substitution formulas in elimination order.
+    #[must_use]
+    pub fn substitutions_vec(&self) -> Vec<Formula> {
+        self.substitutions().cloned().collect()
+    }
+
+    /// Returns `true` when at least one substitution or merge transform was recorded.
+    #[must_use]
+    pub fn has_transforms(&self) -> bool {
+        !self.transforms.is_empty()
+    }
+
+    /// Counts recorded parallel column merges.
+    #[must_use]
+    pub fn merge_count(&self) -> usize {
+        self.merges().count()
+    }
+}
+
+/// Chronological reduction log, first contradiction witness, counters, and probe notes.
+#[derive(Clone, Debug, Default)]
+pub struct ReductionLog {
+    /// Chronological reduction log.
+    pub records: Vec<record::Record>,
+    /// Recorded exact contradiction if primal infeasibility occurred.
+    pub contradiction: Option<record::Contradiction>,
+    /// Accumulated summary counters.
+    pub counts: record::Counts,
+    /// Probe observations collected during switch/binary probing.
+    pub probe_observations: Vec<record::ProbeObservation>,
+}
+
+/// Dirty row/column work queues and binary-structure invalidation flag.
+#[derive(Clone, Debug)]
+pub struct DirtyQueues {
+    /// Dirty linear row indices awaiting activity/clean rescan.
+    pub dirty_rows: Vec<usize>,
+    /// Dirty linear row membership flags.
+    pub row_in_queue: Vec<bool>,
+    /// Dirty column indices whose bounds narrowed cleanly.
+    pub dirty_cols: Vec<usize>,
+    /// Dirty column membership flags.
+    pub col_in_queue: Vec<bool>,
+    /// True when binary bounds or structure changed since the previous clique rebuild.
+    pub binary_dirty: bool,
+}
+
+/// Rows participating in clique-justified implied side removals.
+#[derive(Clone, Debug, Default)]
+pub struct CliqueGuardSet {
+    /// Rows that lost a side (or were retired) as implied by cliques of other rows.
+    pub weakened_rows: BTreeSet<usize>,
+    /// Rows whose cliques justified such a reduction, so they must keep their sides.
+    pub backing_rows: BTreeSet<usize>,
+}
+
+impl super::Working {
+    /// Borrows active column domain bounds.
+    #[must_use]
+    pub fn boxes(&self) -> &[domain::Bounds] {
+        &self.cols.boxes
+    }
+
+    /// Mutably borrows active column domain bounds.
+    pub fn boxes_mut(&mut self) -> &mut [domain::Bounds] {
+        &mut self.cols.boxes
+    }
+
+    /// Borrows active column open-infinity descriptors.
+    #[must_use]
+    pub fn opens(&self) -> &[math::Open] {
+        &self.cols.opens
+    }
+
+    /// Borrows column integrality kinds.
+    #[must_use]
+    pub fn kinds(&self) -> &[problem::column::Integrality] {
+        &self.cols.kinds
+    }
+
+    /// Borrows column elimination flags.
+    #[must_use]
+    pub fn eliminated(&self) -> &[bool] {
+        &self.cols.eliminated
+    }
+
+    /// Mutably borrows column elimination flags.
+    pub fn eliminated_mut(&mut self) -> &mut [bool] {
+        &mut self.cols.eliminated
+    }
+
+    /// Borrows working linear rows.
+    #[must_use]
+    pub fn rows(&self) -> &[WorkingRow] {
+        &self.form.rows
+    }
+
+    /// Borrows working native indicators.
+    #[must_use]
+    pub fn indicators(&self) -> &[WorkingIndicator] {
+        &self.form.indicators
+    }
+
+    /// Borrows chronological reduction records.
+    #[must_use]
+    pub fn records(&self) -> &[record::Record] {
+        &self.log.records
+    }
+
+    /// Borrows chronological variable-elimination transforms.
+    #[must_use]
+    pub fn transforms(&self) -> &[Transform] {
+        &self.xform.transforms
+    }
+
+    /// Records a parallel column merge transform.
+    pub fn push_merge(&mut self, merge: ParallelMerge) {
+        self.xform.push_merge(merge);
+    }
+
+    /// Records an affine substitution transform.
+    pub fn push_substitute(&mut self, formula: Formula) {
+        self.xform.push_substitute(formula);
+    }
+
+    /// Iterates over recorded parallel merges in elimination order.
+    pub fn merges(&self) -> impl Iterator<Item = &ParallelMerge> {
+        self.xform.merges()
+    }
+
+    /// Iterates over recorded substitution formulas in elimination order.
+    pub fn substitutions(&self) -> impl Iterator<Item = &Formula> {
+        self.xform.substitutions()
+    }
+
+    /// Counts currently uneliminated columns.
+    #[must_use]
+    pub fn col_count_live(&self) -> usize {
+        self.cols.eliminated.iter().filter(|&&e| !e).count()
+    }
+}

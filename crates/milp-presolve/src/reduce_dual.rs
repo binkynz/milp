@@ -37,20 +37,20 @@ pub(crate) fn dual_fix_with_policy(
     }
     ws.recompute_locks(problem, clock);
 
-    for idx in 0..ws.boxes.len() {
+    for idx in 0..ws.cols.boxes.len() {
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             return Ok(progress);
         }
         let Ok(slot) = u32::try_from(idx) else {
             break;
         };
-        if ws.eliminated.get(idx).copied().unwrap_or(true)
-            || ws.col_guards.get(idx).copied() == Some(working::Guard::Protected)
-            || ws.level_cols.get(idx).copied().unwrap_or(false)
+        if ws.cols.eliminated.get(idx).copied().unwrap_or(true)
+            || ws.cols.col_guards.get(idx).copied() == Some(working::Guard::Protected)
+            || ws.cols.level_cols.get(idx).copied().unwrap_or(false)
         {
             continue;
         }
-        let (Some(&b), Some(&o)) = (ws.boxes.get(idx), ws.opens.get(idx)) else {
+        let (Some(&b), Some(&o)) = (ws.cols.boxes.get(idx), ws.cols.opens.get(idx)) else {
             continue;
         };
         if o.both_bounded() && b.is_fixed() {
@@ -70,7 +70,7 @@ pub(crate) fn dual_fix_with_policy(
         if let Some(val) = target {
             match ws.fix_column(slot, val, record::Fixing::Dual, None) {
                 working::BoundUpdate::Infeasible => {
-                    return Err(ws.contradiction.clone().unwrap_or(
+                    return Err(ws.log.contradiction.clone().unwrap_or(
                         record::Contradiction::Column {
                             column: problem::column::Id::new(slot),
                             row: None,
@@ -201,14 +201,14 @@ fn run_marginal_singletons(
     if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
         return Ok(false);
     }
-    let mut is_merged_head = vec![false; ws.boxes.len()];
-    for merge in &ws.merges {
+    let mut is_merged_head = vec![false; ws.cols.boxes.len()];
+    for merge in ws.xform.merges() {
         if let Some(flag) = is_merged_head.get_mut(merge.rep as usize) {
             *flag = true;
         }
     }
     let (pinned_objs, level_order, has_tol_before_last) =
-        build_level_metadata(problem, ws.objectives.len());
+        build_level_metadata(problem, ws.form.objectives.len());
     let ctx = MarginalContext {
         live_degrees: &live_degrees,
         is_merged_head: &is_merged_head,
@@ -217,7 +217,7 @@ fn run_marginal_singletons(
         has_tol_before_last,
     };
 
-    let row_count = ws.rows.len();
+    let row_count = ws.form.rows.len();
     let mut terms: Vec<(u32, i64)> = Vec::new();
     let mut progress = false;
     let mut skip_batch = 0_usize;
@@ -226,7 +226,7 @@ fn run_marginal_singletons(
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             return Ok(progress);
         }
-        let Some(row) = ws.rows.get(row_idx) else {
+        let Some(row) = ws.form.rows.get(row_idx) else {
             continue;
         };
         if !row.live
@@ -292,9 +292,9 @@ fn run_marginal_singletons(
 }
 
 fn count_live_degrees(ws: &working::Working, clock: &mut clock::DetClock) -> Vec<u32> {
-    let mut degrees = vec![0_u32; ws.boxes.len()];
-    let mut ops = ws.boxes.len();
-    for row in &ws.rows {
+    let mut degrees = vec![0_u32; ws.cols.boxes.len()];
+    let mut ops = ws.cols.boxes.len();
+    for row in &ws.form.rows {
         if !row.live {
             continue;
         }
@@ -357,7 +357,7 @@ fn build_level_metadata(
 
 fn column_cost_profile(ws: &working::Working, col_slot: u32) -> LexCostProfile {
     let mut profile = LexCostProfile::ZeroAll;
-    for (obj_idx, obj) in ws.objectives.iter().enumerate() {
+    for (obj_idx, obj) in ws.form.objectives.iter().enumerate() {
         let coeff = obj.terms.get(&col_slot).copied().unwrap_or(0);
         profile = profile.merge_term(obj_idx, coeff);
     }
@@ -366,7 +366,7 @@ fn column_cost_profile(ws: &working::Working, col_slot: u32) -> LexCostProfile {
 }
 
 fn touches_pinned_objective(ws: &working::Working, pinned_objs: &[bool], col_slot: u32) -> bool {
-    ws.objectives.iter().enumerate().any(|(idx, obj)| {
+    ws.form.objectives.iter().enumerate().any(|(idx, obj)| {
         pinned_objs.get(idx).copied().unwrap_or(false)
             && obj.terms.get(&col_slot).copied().unwrap_or(0) != 0
     })
@@ -530,9 +530,9 @@ fn fix_marginal_side(
             return Ok(false);
         };
         let (Some(&bounds), Some(&open), Some(&kind), Some(&deg)) = (
-            ws.boxes.get(col_idx),
-            ws.opens.get(col_idx),
-            ws.kinds.get(col_idx),
+            ws.cols.boxes.get(col_idx),
+            ws.cols.opens.get(col_idx),
+            ws.cols.kinds.get(col_idx),
             ctx.live_degrees.get(col_idx),
         ) else {
             return Ok(false);
@@ -547,10 +547,10 @@ fn fix_marginal_side(
         let add_to_rest = |acc: i128| -> Option<i128> { acc.checked_add(term_worst?) };
 
         let open_singleton = deg == 1
-            && !ws.eliminated.get(col_idx).copied().unwrap_or(true)
+            && !ws.cols.eliminated.get(col_idx).copied().unwrap_or(true)
             && !ctx.is_merged_head.get(col_idx).copied().unwrap_or(false)
-            && ws.col_guards.get(col_idx).copied() == Some(working::Guard::Open)
-            && !ws.level_cols.get(col_idx).copied().unwrap_or(false)
+            && ws.cols.col_guards.get(col_idx).copied() == Some(working::Guard::Open)
+            && !ws.cols.level_cols.get(col_idx).copied().unwrap_or(false)
             && !reduce::has_live_indicator_or_card(ws, col_idx)
             && !touches_pinned_objective(ws, ctx.pinned_objs, col_slot)
             && open.both_bounded()
@@ -636,7 +636,7 @@ fn fix_marginal_side(
         return Ok(false);
     }
     let total_cands = continuous.len().saturating_add(integers.len());
-    if ws.objectives.len() > 1
+    if ws.form.objectives.len() > 1
         && total_cands > 1
         && !shares_single_objective(&continuous, &integers)
         && ctx.has_tol_before_last
@@ -644,7 +644,7 @@ fn fix_marginal_side(
         return Ok(false);
     }
 
-    let objectives = &ws.objectives;
+    let objectives = &ws.form.objectives;
     let level_order = ctx.level_order;
     continuous.sort_by(|lhs, rhs| cmp_candidate_order(lhs, rhs, objectives, level_order));
     integers.sort_by(|lhs, rhs| cmp_candidate_order(lhs, rhs, objectives, level_order));
@@ -724,13 +724,12 @@ fn fix_marginal_side(
                 remaining = remaining.saturating_sub(cand.delta_act);
             }
             working::BoundUpdate::Infeasible => {
-                return Err(ws
-                    .contradiction
-                    .clone()
-                    .unwrap_or(record::Contradiction::Column {
+                return Err(ws.log.contradiction.clone().unwrap_or(
+                    record::Contradiction::Column {
                         column: problem::column::Id::new(cand.col_slot),
                         row: None,
-                    }));
+                    },
+                ));
             }
         }
     }

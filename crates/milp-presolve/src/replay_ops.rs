@@ -5,10 +5,13 @@
 //! - Kevin K. H. Cheung, Ambros Gleixner, and Daniel E. Steffy (2017). Verifying
 //!   integer programming results. Mathematical Programming Computation 9:263-294.
 
+mod merge;
+
 use std::collections::BTreeSet;
 
 use milp_core::{clock, domain, problem};
 
+pub(super) use self::merge::replay_columns_merged;
 use super::{
     clique, indicator_shadow, math, record, reduce, reduce_subst, reduce_witness, replay, working,
 };
@@ -296,10 +299,11 @@ fn compute_tightened_coeff_bounds(
         return None;
     }
     let col_idx = usize::try_from(col_slot).ok()?;
-    if !math::RowMath::is_unit_span_integer(col_idx, &ws.boxes, &ws.opens, &ws.kinds) {
+    if !math::RowMath::is_unit_span_integer(col_idx, &ws.cols.boxes, &ws.cols.opens, &ws.cols.kinds)
+    {
         return None;
     }
-    let col_box = ws.boxes.get(col_idx)?;
+    let col_box = ws.cols.boxes.get(col_idx)?;
     let l = i128::from(col_box.lower());
     let lp1 = l.checked_add(1)?;
     let (next_lo, next_hi) = match (lower, upper) {
@@ -356,10 +360,10 @@ fn matches_box_span_tighten(
     old_coeff: i64,
     new_coeff: i64,
 ) -> bool {
-    let Some(col_box) = ws.boxes.get(col_slot as usize) else {
+    let Some(col_box) = ws.cols.boxes.get(col_slot as usize) else {
         return false;
     };
-    let Some(span) = math::Span::over(terms, &ws.boxes, &ws.opens) else {
+    let Some(span) = math::Span::over(terms, &ws.cols.boxes, &ws.cols.opens) else {
         return false;
     };
     math::RowMath::try_step_unit_span_tighten(row_bounds, span, col_box.lower(), old_coeff)
@@ -367,9 +371,9 @@ fn matches_box_span_tighten(
 }
 
 pub(super) fn is_open_pivot_column(ws: &working::Working, col_idx: usize) -> bool {
-    ws.eliminated.get(col_idx).copied() == Some(false)
-        && ws.col_guards.get(col_idx).copied() == Some(working::Guard::Open)
-        && !ws.level_cols.get(col_idx).copied().unwrap_or(false)
+    ws.cols.eliminated.get(col_idx).copied() == Some(false)
+        && ws.cols.col_guards.get(col_idx).copied() == Some(working::Guard::Open)
+        && !ws.cols.level_cols.get(col_idx).copied().unwrap_or(false)
         && !reduce::has_live_indicator_or_card(ws, col_idx)
 }
 
@@ -384,10 +388,12 @@ pub(super) fn replay_coefficient_tightened(
     new_coeff: i64,
     clock: &mut clock::DetClock,
 ) -> bool {
-    let Some(row) = ws.rows.get(r_idx).cloned() else {
+    let Some(row) = ws.form.rows.get(r_idx).cloned() else {
         return false;
     };
-    if !is_open_linear_row(&row) || ws.eliminated.get(col_slot as usize).copied() != Some(false) {
+    if !is_open_linear_row(&row)
+        || ws.cols.eliminated.get(col_slot as usize).copied() != Some(false)
+    {
         return false;
     }
     let Some(next) =
@@ -408,7 +414,7 @@ pub(super) fn replay_coefficient_tightened(
     if !justified {
         return false;
     }
-    if let Some(row_mut) = ws.rows.get_mut(r_idx) {
+    if let Some(row_mut) = ws.form.rows.get_mut(r_idx) {
         row_mut.lower = next.lower;
         row_mut.upper = next.upper;
     }
@@ -422,12 +428,12 @@ pub(super) fn replay_indicator_coefficient_tightened(
     col_slot: u32,
     new_coeff: i64,
 ) -> bool {
-    let Some(ind) = ws.indicators.get(i_idx).cloned() else {
+    let Some(ind) = ws.form.indicators.get(i_idx).cloned() else {
         return false;
     };
     if !ind.live
         || !matches!(ind.mode, problem::constraint::IndicatorMode::If)
-        || ws.eliminated.get(col_slot as usize).copied() != Some(false)
+        || ws.cols.eliminated.get(col_slot as usize).copied() != Some(false)
     {
         return false;
     }
@@ -446,7 +452,7 @@ pub(super) fn replay_indicator_coefficient_tightened(
     ) {
         return false;
     }
-    if let Some(ind_mut) = ws.indicators.get_mut(i_idx) {
+    if let Some(ind_mut) = ws.form.indicators.get_mut(i_idx) {
         ind_mut.lower = next.lower;
         ind_mut.upper = next.upper;
     }
@@ -461,7 +467,7 @@ fn build_row_formula_for_replay(
     rhs_val: i128,
     expected_denom: Option<i64>,
 ) -> Option<working::Formula> {
-    let row = ws.rows.get(r_idx)?;
+    let row = ws.form.rows.get(r_idx)?;
     if !is_open_linear_row(row) {
         return None;
     }
@@ -470,7 +476,7 @@ fn build_row_formula_for_replay(
         .iter()
         .copied()
         .find(|&(s, c)| s == col_slot && c != 0)?;
-    let pivot_kind = ws.kinds.get(col_slot as usize).copied()?;
+    let pivot_kind = ws.cols.kinds.get(col_slot as usize).copied()?;
     let formula = reduce::build_formula(ws, col_slot, a_piv, rhs_val, &row.terms, pivot_kind)?;
     if expected_denom.is_some_and(|d| formula.denom != d) {
         return None;
@@ -485,10 +491,14 @@ fn try_apply_equality_substitution(
     expected_denom: Option<i64>,
     clock: &mut clock::DetClock,
 ) -> bool {
-    let eq_rhs = ws.rows.get(r_idx).and_then(|r| match (r.lower, r.upper) {
-        (Some(lo), Some(hi)) if is_open_linear_row(r) && lo == hi => Some(lo),
-        _ => None,
-    });
+    let eq_rhs = ws
+        .form
+        .rows
+        .get(r_idx)
+        .and_then(|r| match (r.lower, r.upper) {
+            (Some(lo), Some(hi)) if is_open_linear_row(r) && lo == hi => Some(lo),
+            _ => None,
+        });
     let Some(formula) = eq_rhs
         .and_then(|rhs| build_row_formula_for_replay(ws, r_idx, col_slot, rhs, expected_denom))
     else {
@@ -517,7 +527,12 @@ pub(super) fn replay_equality_substitution(
     clock: &mut clock::DetClock,
     idx: usize,
 ) -> Result<(), replay::ReplayError> {
-    let Some(&r_idx) = ws.orig_row_map.get(row.slot()).and_then(|o| o.as_ref()) else {
+    let Some(&r_idx) = ws
+        .form
+        .orig_row_map
+        .get(row.slot())
+        .and_then(|o| o.as_ref())
+    else {
         return Err(replay::ReplayError::InvalidRecord { index: idx });
     };
     replay_equality_substitution_at_row(ws, column, r_idx, expected_denom, clock, idx)
@@ -535,7 +550,7 @@ pub(super) fn replay_equality_substitution_at_row(
         return Err(replay::ReplayError::InvalidRecord { index: idx });
     };
     if !is_open_pivot_column(ws, col_slot as usize)
-        || !ws.rows.get(r_idx).is_some_and(is_open_linear_row)
+        || !ws.form.rows.get(r_idx).is_some_and(is_open_linear_row)
     {
         return Err(replay::ReplayError::InvalidRecord { index: idx });
     }
@@ -558,7 +573,7 @@ fn try_apply_slack_fold(
     col_slot: u32,
     clock: &mut clock::DetClock,
 ) -> bool {
-    let Some((a_piv, lower, upper)) = ws.rows.get(r_idx).and_then(|r| {
+    let Some((a_piv, lower, upper)) = ws.form.rows.get(r_idx).and_then(|r| {
         if !is_open_linear_row(r) {
             return None;
         }
@@ -578,7 +593,7 @@ fn try_apply_slack_fold(
     if !cost_ok {
         return false;
     }
-    let Some(inc) = ws.row_inc.get(col_slot as usize) else {
+    let Some(inc) = ws.inc.row_inc.get(col_slot as usize) else {
         return false;
     };
     let mut other_rows = Vec::new();
@@ -586,7 +601,7 @@ fn try_apply_slack_fold(
         if other_idx == r_idx {
             continue;
         }
-        let Some(other_row) = ws.rows.get(other_idx) else {
+        let Some(other_row) = ws.form.rows.get(other_idx) else {
             continue;
         };
         if !other_row.live {
@@ -609,8 +624,8 @@ fn try_apply_slack_fold(
         return false;
     };
     let (Some(&bounds), Some(&open)) = (
-        ws.boxes.get(col_slot as usize),
-        ws.opens.get(col_slot as usize),
+        ws.cols.boxes.get(col_slot as usize),
+        ws.cols.opens.get(col_slot as usize),
     ) else {
         return false;
     };
@@ -622,7 +637,7 @@ fn try_apply_slack_fold(
                     &formula,
                     bounds,
                     open,
-                    ws.rows.get(w_idx),
+                    ws.form.rows.get(w_idx),
                 )
             });
     if !implied_free {
@@ -650,7 +665,12 @@ pub(super) fn replay_slack_fold(
     clock: &mut clock::DetClock,
     idx: usize,
 ) -> Result<(), replay::ReplayError> {
-    let Some(&r_idx) = ws.orig_row_map.get(row.slot()).and_then(|o| o.as_ref()) else {
+    let Some(&r_idx) = ws
+        .form
+        .orig_row_map
+        .get(row.slot())
+        .and_then(|o| o.as_ref())
+    else {
         return Err(replay::ReplayError::InvalidRecord { index: idx });
     };
     replay_slack_fold_at_row(ws, column, r_idx, clock, idx)
@@ -668,20 +688,20 @@ pub(super) fn replay_slack_fold_at_row(
     };
     if !is_open_pivot_column(ws, col_slot as usize)
         || !matches!(
-            ws.kinds.get(col_slot as usize),
+            ws.cols.kinds.get(col_slot as usize),
             Some(problem::column::Integrality::Continuous)
         )
-        || !ws.rows.get(r_idx).is_some_and(is_open_linear_row)
+        || !ws.form.rows.get(r_idx).is_some_and(is_open_linear_row)
     {
         return Err(replay::ReplayError::InvalidRecord { index: idx });
     }
-    if try_apply_slack_fold(ws, r_idx, col_slot, clock) {
-        return Ok(());
-    }
-    if matches!(
-        ws.fold_linear_row_in_place(r_idx),
-        Some(working::BoundUpdate::Updated)
-    ) && try_apply_slack_fold(ws, r_idx, col_slot, clock)
+    if try_apply_slack_fold(ws, r_idx, col_slot, clock)
+        || (matches!(
+            ws.fold_linear_row_in_place(r_idx),
+            Some(working::BoundUpdate::Updated)
+        ) && try_apply_slack_fold(ws, r_idx, col_slot, clock))
+        || (clique::drop_redundant_row_side(ws, r_idx, clock)
+            && try_apply_slack_fold(ws, r_idx, col_slot, clock))
     {
         return Ok(());
     }
@@ -701,6 +721,7 @@ fn try_apply_bound_substituted(
     clock: &mut clock::DetClock,
 ) -> bool {
     let retains_row = ws
+        .cols
         .opens
         .get(col_slot as usize)
         .is_some_and(|o| !(o.lower_open && o.upper_open));
@@ -710,7 +731,7 @@ fn try_apply_bound_substituted(
     {
         return false;
     }
-    let snap = ws.rows.get(r_idx).and_then(|r| {
+    let snap = ws.form.rows.get(r_idx).and_then(|r| {
         let (Some(lo), Some(hi)) = (r.lower, r.upper) else {
             return None;
         };
@@ -745,7 +766,12 @@ pub(super) fn replay_bound_substituted(
     clock: &mut clock::DetClock,
     idx: usize,
 ) -> Result<(), replay::ReplayError> {
-    let Some(&r_idx) = ws.orig_row_map.get(row.slot()).and_then(|o| o.as_ref()) else {
+    let Some(&r_idx) = ws
+        .form
+        .orig_row_map
+        .get(row.slot())
+        .and_then(|o| o.as_ref())
+    else {
         return Err(replay::ReplayError::InvalidRecord { index: idx });
     };
     replay_bound_substituted_at_row(ws, column, r_idx, clock, idx)
@@ -762,7 +788,7 @@ pub(super) fn replay_bound_substituted_at_row(
         return Err(replay::ReplayError::InvalidRecord { index: idx });
     };
     if !is_open_pivot_column(ws, col_slot as usize)
-        || !ws.rows.get(r_idx).is_some_and(is_open_linear_row)
+        || !ws.form.rows.get(r_idx).is_some_and(is_open_linear_row)
     {
         return Err(replay::ReplayError::InvalidRecord { index: idx });
     }
@@ -777,119 +803,4 @@ pub(super) fn replay_bound_substituted_at_row(
         return Ok(());
     }
     Err(replay::ReplayError::InvalidRecord { index: idx })
-}
-
-fn open_linear_row_profile(
-    ws: &working::Working,
-    col_idx: usize,
-    col_slot: u32,
-) -> Option<Vec<(usize, i64)>> {
-    let inc = ws.row_inc.get(col_idx)?;
-    let mut profile = Vec::new();
-    for &r_idx in inc {
-        let Some(row) = ws.rows.get(r_idx) else {
-            continue;
-        };
-        if !row.live {
-            continue;
-        }
-        let coeff = reduce::row_coeff(&row.terms, col_slot);
-        if coeff == 0 {
-            continue;
-        }
-        if row.guard == working::Guard::Protected || row.shadow_of_indicator.is_some() {
-            return None;
-        }
-        profile.push((r_idx, coeff));
-    }
-    if profile.is_empty() {
-        return None;
-    }
-    profile.sort_unstable();
-    profile.dedup();
-    Some(profile)
-}
-
-pub(super) fn replay_columns_merged(
-    ws: &mut working::Working,
-    into: problem::column::Id,
-    absorbed: problem::column::Id,
-    idx: usize,
-) -> Result<(), replay::ReplayError> {
-    let into_idx = into.slot();
-    let abs_idx = absorbed.slot();
-    if into_idx == abs_idx {
-        return Err(replay::ReplayError::InvalidRecord { index: idx });
-    }
-    let (Ok(into_slot), Ok(abs_slot)) = (u32::try_from(into_idx), u32::try_from(abs_idx)) else {
-        return Err(replay::ReplayError::InvalidRecord { index: idx });
-    };
-    for col_idx in [into_idx, abs_idx] {
-        if !is_open_pivot_column(ws, col_idx) {
-            return Err(replay::ReplayError::InvalidRecord { index: idx });
-        }
-    }
-    let (Some(&b_into), Some(&o_into), Some(&k_into), Some(&b_abs), Some(&o_abs), Some(&k_abs)) = (
-        ws.boxes.get(into_idx),
-        ws.opens.get(into_idx),
-        ws.kinds.get(into_idx),
-        ws.boxes.get(abs_idx),
-        ws.opens.get(abs_idx),
-        ws.kinds.get(abs_idx),
-    ) else {
-        return Err(replay::ReplayError::InvalidRecord { index: idx });
-    };
-    if !o_into.both_bounded()
-        || !o_abs.both_bounded()
-        || b_into.lower() >= b_into.upper()
-        || b_abs.lower() >= b_abs.upper()
-        || k_into != k_abs
-    {
-        return Err(replay::ReplayError::InvalidRecord { index: idx });
-    }
-    let same_objectives = ws.objectives.iter().all(|obj| {
-        obj.terms.get(&into_slot).copied().unwrap_or(0)
-            == obj.terms.get(&abs_slot).copied().unwrap_or(0)
-    });
-    if !same_objectives {
-        return Err(replay::ReplayError::InvalidRecord { index: idx });
-    }
-    let (Some(into_prof), Some(abs_prof)) = (
-        open_linear_row_profile(ws, into_idx, into_slot),
-        open_linear_row_profile(ws, abs_idx, abs_slot),
-    ) else {
-        return Err(replay::ReplayError::InvalidRecord { index: idx });
-    };
-    if into_prof != abs_prof {
-        return Err(replay::ReplayError::InvalidRecord { index: idx });
-    }
-    let (Some(nlo), Some(nhi)) = (
-        i128::from(b_into.lower()).checked_add(i128::from(b_abs.lower())),
-        i128::from(b_into.upper()).checked_add(i128::from(b_abs.upper())),
-    ) else {
-        return Err(replay::ReplayError::InvalidRecord { index: idx });
-    };
-    if !domain::Bounds::admits(nlo) || !domain::Bounds::admits(nhi) {
-        return Err(replay::ReplayError::InvalidRecord { index: idx });
-    }
-    let (Ok(lo64), Ok(hi64)) = (i64::try_from(nlo), i64::try_from(nhi)) else {
-        return Err(replay::ReplayError::InvalidRecord { index: idx });
-    };
-    let Ok(widened) = domain::Bounds::new(lo64, hi64) else {
-        return Err(replay::ReplayError::InvalidRecord { index: idx });
-    };
-    let Some(dst) = ws.boxes.get_mut(into_idx) else {
-        return Err(replay::ReplayError::InvalidRecord { index: idx });
-    };
-    *dst = widened;
-    ws.binary_dirty = true;
-    ws.remove_column_from_rows(abs_slot);
-    for obj in &mut ws.objectives {
-        let _ = obj.terms.remove(&abs_slot);
-    }
-    if let Some(elim) = ws.eliminated.get_mut(abs_idx) {
-        *elim = true;
-    }
-
-    Ok(())
 }

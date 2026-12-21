@@ -1,0 +1,93 @@
+//! Indicator reduction record replay helper.
+
+use milp_core::problem;
+
+use super::super::{indicator, indicator_shadow, math, working};
+use super::ReplayError;
+
+pub(super) fn replay_indicator_reduced_step(
+    ws: &mut working::Working,
+    constraint: problem::constraint::Id,
+    prev_ind_witness: Option<(u32, problem::constraint::Id)>,
+    idx: usize,
+) -> Result<(), ReplayError> {
+    let Some(i_idx) = ws
+        .form
+        .indicators
+        .iter()
+        .position(|ind| ind.live && ind.orig_id == Some(constraint))
+    else {
+        return Err(ReplayError::InvalidRecord { index: idx });
+    };
+    let Some(ind) = ws.form.indicators.get(i_idx).cloned() else {
+        return Err(ReplayError::InvalidRecord { index: idx });
+    };
+
+    if prev_ind_witness == Some((ind.literal, constraint)) {
+        indicator::retire_indicator_and_shadow_with_log(
+            ws,
+            i_idx,
+            ind.shadow_row,
+            ind.orig_id,
+            working::RecordLog::Suppress,
+        );
+        return Ok(());
+    }
+
+    if let Some(lit_val) = ws.fixed_value(ind.literal) {
+        match indicator::apply_fixed_trigger_indicator(
+            ws,
+            i_idx,
+            lit_val,
+            working::RecordLog::Suppress,
+        ) {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(_) => return Err(ReplayError::InvalidRecord { index: idx }),
+        }
+    }
+
+    if indicator::fold_indicator_payload_in_place(ws, i_idx) == working::BoundUpdate::Updated {
+        return Ok(());
+    }
+
+    if let Some(span) = math::Span::over(&ind.terms, &ws.cols.boxes, &ws.cols.opens)
+        && (span.always_satisfied(ind.lower, ind.upper) || span.is_infeasible(ind.lower, ind.upper))
+    {
+        indicator::retire_indicator_and_shadow_with_log(
+            ws,
+            i_idx,
+            ind.shadow_row,
+            ind.orig_id,
+            working::RecordLog::Suppress,
+        );
+        return Ok(());
+    }
+
+    if indicator::try_compress_iff_equivalence(ws, i_idx, working::RecordLog::Suppress) {
+        return Ok(());
+    }
+
+    if indicator::try_drop_non_binding_indicator_side(ws, i_idx, working::RecordLog::Suppress) {
+        return Ok(());
+    }
+
+    if matches!(ind.mode, problem::constraint::IndicatorMode::Iff)
+        && indicator::can_weaken_iff_to_if_preconditions(ws, &ind)
+        && let Some(ind_mut) = ws.form.indicators.get_mut(i_idx)
+    {
+        ind_mut.mode = problem::constraint::IndicatorMode::If;
+        return Ok(());
+    }
+
+    if indicator_shadow::try_linearize_single_var_if(
+        ws,
+        i_idx,
+        i128::from(u64::MAX),
+        working::RecordLog::Suppress,
+    ) {
+        return Ok(());
+    }
+
+    Err(ReplayError::InvalidRecord { index: idx })
+}

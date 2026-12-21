@@ -146,13 +146,17 @@ pub(super) fn apply_non_clique_implied_bounds(
         }
         let idx = slot as usize;
         if !ws
+            .cols
             .kinds
             .get(idx)
             .is_some_and(|k| matches!(k, problem::column::Integrality::Integer))
         {
             continue;
         }
-        let (Some(b), Some(o)) = (ws.boxes.get(idx).copied(), ws.opens.get(idx).copied()) else {
+        let (Some(b), Some(o)) = (
+            ws.cols.boxes.get(idx).copied(),
+            ws.cols.opens.get(idx).copied(),
+        ) else {
             continue;
         };
         let coeff = i128::from(a);
@@ -199,7 +203,10 @@ pub(super) fn apply_non_clique_implied_bounds(
         }
 
         // Refresh box/open in case upper-side check tightened this column.
-        let (Some(b2), Some(o2)) = (ws.boxes.get(idx).copied(), ws.opens.get(idx).copied()) else {
+        let (Some(b2), Some(o2)) = (
+            ws.cols.boxes.get(idx).copied(),
+            ws.cols.opens.get(idx).copied(),
+        ) else {
             continue;
         };
         if let Some(l) = row.lower {
@@ -255,6 +262,7 @@ pub(super) fn fix_clique_column(
     match ws.fix_column(slot, value, record::Fixing::Implication, witness) {
         working::BoundUpdate::Infeasible => {
             Err(ws
+                .log
                 .contradiction
                 .clone()
                 .unwrap_or(record::Contradiction::Column {
@@ -277,6 +285,7 @@ pub(super) fn tighten_clique_column(
     match ws.tighten_bound(slot, side, value, record::Fixing::Implication, witness) {
         working::BoundUpdate::Infeasible => {
             Err(ws
+                .log
                 .contradiction
                 .clone()
                 .unwrap_or(record::Contradiction::Column {

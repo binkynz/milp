@@ -42,9 +42,14 @@ pub(super) fn clique_backing_rows(
             if Some(support) == own {
                 return None;
             }
-            let r_idx = ws.orig_row_map.get(support.slot()).copied().flatten()?;
-            let live = ws.rows.get(r_idx).is_some_and(|r| r.live);
-            (live && !ws.clique_weakened_rows.contains(&r_idx)).then_some(r_idx)
+            let r_idx = ws
+                .form
+                .orig_row_map
+                .get(support.slot())
+                .copied()
+                .flatten()?;
+            let live = ws.form.rows.get(r_idx).is_some_and(|r| r.live);
+            (live && !ws.cliques.weakened_rows.contains(&r_idx)).then_some(r_idx)
         })
         .collect()
 }
@@ -96,17 +101,17 @@ pub(super) fn tighten_with_cliques(
         return Ok(false);
     }
     let Some((col_cliques, ColumnIndexCoverage::Indexed)) =
-        index_clique_columns(ws.boxes.len(), cliques, cancel, clock)
+        index_clique_columns(ws.cols.boxes.len(), cliques, cancel, clock)
     else {
         return Ok(false);
     };
 
     let mut progress = false;
-    for r_idx in 0..ws.rows.len() {
+    for r_idx in 0..ws.form.rows.len() {
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             break;
         }
-        let Some(row) = ws.rows.get(r_idx).cloned() else {
+        let Some(row) = ws.form.rows.get(r_idx).cloned() else {
             continue;
         };
         if !row.live || row.terms.len() < 2 {
@@ -147,7 +152,7 @@ pub(super) fn tighten_with_cliques(
         let backing_rows = (row.orig_id.is_some()
             && matches!(row.guard, working::Guard::Open)
             && !matches!(acceptance, space::Acceptance::Refusing)
-            && !ws.clique_backing_rows.contains(&r_idx))
+            && !ws.cliques.backing_rows.contains(&r_idx))
         .then(|| clique_backing_rows(ws, cliques, &groups, row.orig_id))
         .flatten();
         if let Some(backing) = backing_rows {
@@ -159,16 +164,16 @@ pub(super) fn tighten_with_cliques(
                 .is_none_or(|lo| open_least == 0 && clique_least >= lo);
             let weakened = if upper_redundant && lower_redundant {
                 if ws.retire_row(r_idx) {
-                    ws.counts.rows_removed = ws.counts.rows_removed.saturating_add(1);
+                    ws.log.counts.rows_removed = ws.log.counts.rows_removed.saturating_add(1);
                     if let Some(id) = row.orig_id {
-                        ws.records.push(record::Record::RowRemoved { row: id });
+                        ws.log.records.push(record::Record::RowRemoved { row: id });
                     }
                     true
                 } else {
                     false
                 }
             } else if upper_redundant && row.upper.is_some() {
-                if let Some(r_mut) = ws.rows.get_mut(r_idx)
+                if let Some(r_mut) = ws.form.rows.get_mut(r_idx)
                     && r_mut.live
                 {
                     r_mut.upper = None;
@@ -179,7 +184,7 @@ pub(super) fn tighten_with_cliques(
                 }
             } else if lower_redundant
                 && row.lower.is_some()
-                && let Some(r_mut) = ws.rows.get_mut(r_idx)
+                && let Some(r_mut) = ws.form.rows.get_mut(r_idx)
                 && r_mut.live
             {
                 r_mut.lower = None;
@@ -189,8 +194,8 @@ pub(super) fn tighten_with_cliques(
                 false
             };
             if weakened {
-                ws.clique_weakened_rows.insert(r_idx);
-                ws.clique_backing_rows.extend(backing);
+                ws.cliques.weakened_rows.insert(r_idx);
+                ws.cliques.backing_rows.extend(backing);
                 progress = true;
             }
         }
@@ -224,12 +229,12 @@ pub(super) fn tighten_with_gub_links(
         }
         let Some(r_idx) = link
             .support
-            .and_then(|id| ws.orig_row_map.get(id.slot()).copied().flatten())
+            .and_then(|id| ws.form.orig_row_map.get(id.slot()).copied().flatten())
         else {
             continue;
         };
         let (Some(row), Some(rec)) = (
-            ws.rows.get(r_idx).filter(|r| r.live).cloned(),
+            ws.form.rows.get(r_idx).filter(|r| r.live).cloned(),
             cliques.records().get(link.clique_index),
         ) else {
             continue;

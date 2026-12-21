@@ -214,9 +214,6 @@ pub trait Integer: Copy + fmt::Debug + Eq + Ord {
     fn exact_div_odd_u64(&self, divisor: u64, inv: u64) -> Option<Self>;
     /// Low 64 bits of `self` in two's complement.
     fn low_u64(&self) -> u64;
-    /// Magnitude ordering key (used in tests).
-    #[cfg(test)]
-    fn magnitude_key(&self) -> Self::Key;
     /// Compares `|self|` against `|other|`.
     fn cmp_magnitude(&self, other: &Self) -> Ordering;
     /// Returns `self mod modulus` in `[0, modulus)`, or `0` when `modulus == 0`.

@@ -186,11 +186,6 @@ impl integer::Integer for super::Wide {
         self.limbs[0]
     }
 
-    #[cfg(test)]
-    fn magnitude_key(&self) -> [u64; 6] {
-        (*self).magnitude_key()
-    }
-
     fn cmp_magnitude(&self, other: &super::Wide) -> Ordering {
         limb::Limbs::compare(self.magnitude(), other.magnitude())
     }

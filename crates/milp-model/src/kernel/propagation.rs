@@ -3,7 +3,6 @@
 //! and binary implications.
 
 use std::cmp::Reverse;
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use num_traits::ToPrimitive as _;
@@ -15,6 +14,12 @@ use milp_core::space::node as space_node;
 use milp_exact::number;
 
 use crate::kernel::{model, structure, trail};
+
+mod state;
+use self::state::{
+    ActivityStore, BitQueue, DirtyQueues, ObjectiveCutoffCache, PendingWorkOps, TrailSyncCache,
+    UndoEntry,
+};
 
 /// Exact `i128` minimum/maximum row activity accumulator paired with free-term counts.
 #[non_exhaustive]
@@ -300,269 +305,6 @@ pub enum PropagateOutcome {
     },
 }
 
-#[derive(Clone, Debug)]
-struct ObjectiveCutoffCache {
-    level_slot: usize,
-    terms: Vec<model::CsrTerm>,
-    col_to_term: Vec<u32>,
-    act: RowActivity,
-    /// Active non-fixed terms sorted by descending spread (`None` = infinite first, then `Reverse(sp > 0)`).
-    active_spreads: BTreeSet<(Option<Reverse<i128>>, u32)>,
-    coalesce_overflow: bool,
-    last_checked: Option<(number::Rational, bool)>,
-    obj_dirty: bool,
-}
-
-impl ObjectiveCutoffCache {
-    fn build(model: &model::Model, level_slot: usize, boxes_cache: &[trail::ColBox]) -> Self {
-        let Some(terms) = coalesce_objective_terms(model.level_terms(level_slot)) else {
-            return Self {
-                level_slot,
-                terms: Vec::new(),
-                col_to_term: Vec::new(),
-                act: RowActivity::default(),
-                active_spreads: BTreeSet::new(),
-                coalesce_overflow: true,
-                last_checked: None,
-                obj_dirty: false,
-            };
-        };
-        let act = RowActivity::compute(&terms, boxes_cache);
-        let mut col_to_term = vec![u32::MAX; model.num_cols()];
-        let mut spread_entries = Vec::with_capacity(terms.len());
-        for (idx, term) in terms.iter().enumerate() {
-            if let (Ok(idx_u32), Some(slot_cell)) =
-                (u32::try_from(idx), col_to_term.get_mut(term.column.slot()))
-                && idx_u32 != u32::MAX
-            {
-                *slot_cell = idx_u32;
-                if let Some(&cbox) = boxes_cache.get(term.column.slot()) {
-                    let sp = term_spread(term.coeff, cbox);
-                    if sp != Some(0) {
-                        spread_entries.push((sp.map(Reverse), idx_u32));
-                    }
-                }
-            }
-        }
-        let active_spreads: BTreeSet<(Option<Reverse<i128>>, u32)> =
-            spread_entries.into_iter().collect();
-
-        Self {
-            level_slot,
-            terms,
-            col_to_term,
-            act,
-            active_spreads,
-            coalesce_overflow: false,
-            last_checked: None,
-            obj_dirty: true,
-        }
-    }
-
-    fn update_term_spread(
-        &mut self,
-        term_idx: u32,
-        coeff: i64,
-        old_box: trail::ColBox,
-        new_box: trail::ColBox,
-    ) {
-        let old_sp = term_spread(coeff, old_box);
-        let new_sp = term_spread(coeff, new_box);
-        if old_sp == new_sp {
-            return;
-        }
-        if old_sp != Some(0) {
-            self.active_spreads.remove(&(old_sp.map(Reverse), term_idx));
-        }
-        if new_sp != Some(0) {
-            self.active_spreads.insert((new_sp.map(Reverse), term_idx));
-        }
-    }
-}
-
-/// Two-level bitset priority queue yielding the smallest queued `usize` slot in `O(1)` amortized time.
-///
-/// Invariant: bit `b` of `summary[s]` is `1` iff `words[s * 64 + b] != 0`, `len` equals the exact
-/// number of set bits across `words`, and `summary[..min_summary]` are all zero.
-#[derive(Clone, Debug)]
-struct BitQueue {
-    words: Vec<u64>,
-    summary: Vec<u64>,
-    len: usize,
-    min_summary: usize,
-}
-
-impl BitQueue {
-    fn new_empty(slots: usize) -> Self {
-        let num_words = slots.div_ceil(64);
-        let num_summary = num_words.div_ceil(64);
-        Self {
-            words: vec![0; num_words],
-            summary: vec![0; num_summary],
-            len: 0,
-            min_summary: num_summary,
-        }
-    }
-
-    fn fill_prefix(&mut self, slots: usize) {
-        self.clear();
-        if slots == 0 {
-            return;
-        }
-        let needed_words = slots.div_ceil(64);
-        let needed_summary = needed_words.div_ceil(64);
-        if self.words.len() < needed_words {
-            self.words.resize(needed_words, 0);
-        }
-        if self.summary.len() < needed_summary {
-            self.summary.resize(needed_summary, 0);
-        }
-        let full_words = slots / 64;
-        let rem_bits = slots % 64;
-        for w in self.words.get_mut(..full_words).unwrap_or_default() {
-            *w = u64::MAX;
-        }
-        if rem_bits > 0
-            && let Some(w) = self.words.get_mut(full_words)
-        {
-            *w = (1_u64 << rem_bits).wrapping_sub(1);
-        }
-        let full_sum = needed_words / 64;
-        let rem_sum = needed_words % 64;
-        for s in self.summary.get_mut(..full_sum).unwrap_or_default() {
-            *s = u64::MAX;
-        }
-        if rem_sum > 0
-            && let Some(s) = self.summary.get_mut(full_sum)
-        {
-            *s = (1_u64 << rem_sum).wrapping_sub(1);
-        }
-        self.len = slots;
-        self.min_summary = 0;
-    }
-
-    const fn len(&self) -> usize {
-        self.len
-    }
-
-    const fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    fn insert(&mut self, slot: usize) {
-        let word_idx = slot / 64;
-        let bit_idx = slot % 64;
-        let sum_idx = word_idx / 64;
-        let sum_bit = word_idx % 64;
-        if word_idx >= self.words.len() {
-            let new_words = word_idx.saturating_add(1);
-            self.words.resize(new_words, 0);
-            let new_summary = new_words.div_ceil(64);
-            if self.summary.len() < new_summary {
-                self.summary.resize(new_summary, 0);
-            }
-        }
-        let Some(word) = self.words.get_mut(word_idx) else {
-            return;
-        };
-        let mask = 1_u64 << bit_idx;
-        if (*word & mask) != 0 {
-            return;
-        }
-        *word |= mask;
-        self.len = self.len.saturating_add(1);
-        if let Some(sum_cell) = self.summary.get_mut(sum_idx) {
-            *sum_cell |= 1_u64 << sum_bit;
-        }
-        if sum_idx < self.min_summary {
-            self.min_summary = sum_idx;
-        }
-    }
-
-    fn pop_first(&mut self) -> Option<usize> {
-        if self.len == 0 {
-            return None;
-        }
-        let tail = self.summary.get(self.min_summary..)?;
-        let rel = tail.iter().position(|&w| w != 0)?;
-        let sum_idx = self.min_summary.saturating_add(rel);
-        self.min_summary = sum_idx;
-        let sum_word = *self.summary.get(sum_idx)?;
-        let sum_bit = usize::from(u8::try_from(sum_word.trailing_zeros()).ok()?);
-        let word_idx = sum_idx.saturating_mul(64).saturating_add(sum_bit);
-        let word_cell = self.words.get_mut(word_idx)?;
-        let word = *word_cell;
-        debug_assert_ne!(word, 0);
-        let bit_idx = usize::from(u8::try_from(word.trailing_zeros()).ok()?);
-        let new_word = word & word.wrapping_sub(1);
-        *word_cell = new_word;
-        self.len = self.len.saturating_sub(1);
-        if new_word == 0
-            && let Some(sum_cell) = self.summary.get_mut(sum_idx)
-        {
-            *sum_cell &= !(1_u64 << sum_bit);
-            if *sum_cell == 0 {
-                self.min_summary = sum_idx.saturating_add(1);
-            }
-        }
-        Some(word_idx.saturating_mul(64).saturating_add(bit_idx))
-    }
-
-    fn clear(&mut self) {
-        if self.len == 0 {
-            return;
-        }
-        for sum_idx in self.min_summary..self.summary.len() {
-            let Some(sum_cell) = self.summary.get_mut(sum_idx) else {
-                break;
-            };
-            let mut sw = *sum_cell;
-            if sw == 0 {
-                continue;
-            }
-            *sum_cell = 0;
-            let base_word = sum_idx.saturating_mul(64);
-            while sw != 0 {
-                let bit = usize::from(u8::try_from(sw.trailing_zeros()).unwrap_or(0));
-                sw &= sw.wrapping_sub(1);
-                if let Some(w) = self.words.get_mut(base_word.saturating_add(bit)) {
-                    *w = 0;
-                }
-            }
-        }
-        self.len = 0;
-        self.min_summary = self.summary.len();
-    }
-}
-
-impl PartialEq for BitQueue {
-    fn eq(&self, other: &Self) -> bool {
-        if self.len != other.len {
-            return false;
-        }
-        if self.len == 0 {
-            return true;
-        }
-        if self.words.len() == other.words.len() {
-            return self.words == other.words;
-        }
-        let max_words = self.words.len().max(other.words.len());
-        (0..max_words).all(|i| {
-            self.words.get(i).copied().unwrap_or(0) == other.words.get(i).copied().unwrap_or(0)
-        })
-    }
-}
-
-impl Eq for BitQueue {}
-
-/// A cached column box replaced at or after trail position `tag`.
-#[derive(Clone, Copy, Debug)]
-struct UndoEntry {
-    col: column::Id,
-    old_box: trail::ColBox,
-    tag: usize,
-}
-
 /// Rollback point of a [`Propagation`] cache: its undo-log length and the trail history it
 /// had synchronized, which may lag the paired trail mark.
 #[non_exhaustive]
@@ -587,31 +329,10 @@ impl Checkpoint {
 #[derive(Clone, Debug)]
 pub struct Propagation {
     model: Arc<model::Model>,
-    boxes_cache: Vec<trail::ColBox>,
-    synced_trail_len: usize,
-    /// Serial of trail entry `synced_trail_len - 1` when it was synchronized.
-    synced_serial: Option<trail::Serial>,
-    /// Cached-box changes for rollback, each tagged with a trail position at or after the entry
-    /// that caused it; tags never decrease along the log.
-    undo_log: Vec<UndoEntry>,
-    /// Trail length the cache last matched with an empty log; a shrink below it sweeps.
-    log_base_len: usize,
-    linear_act: Vec<RowActivity>,
-    /// Upper bound on each linear row's largest current term spread (`None`: unbounded);
-    /// a row whose slack is at least this bound cannot tighten any term and is not scanned.
-    linear_max_spreads: Vec<Option<i128>>,
-    ind_act: Vec<RowActivity>,
-    card_act: Vec<CardActivity>,
-    linear_queue: BitQueue,
-    ind_queue: BitQueue,
-    card_queue: BitQueue,
-    col_struct_queue: BitQueue,
-    objective_cache: Option<ObjectiveCutoffCache>,
-    /// Two watched member positions per exactly-one clique index; hints only.
-    clique_watches: Vec<[usize; 2]>,
-    setup_ops: u64,
-    pending_propagation_ops: u64,
-    pending_scan_ops: u64,
+    sync: TrailSyncCache,
+    activities: ActivityStore,
+    queues: DirtyQueues,
+    work: PendingWorkOps,
 }
 
 impl Propagation {
@@ -620,9 +341,15 @@ impl Propagation {
     #[must_use]
     pub fn new(model: Arc<model::Model>) -> Self {
         let mut prop = Self::new_idle(model);
-        prop.linear_queue.fill_prefix(prop.model.num_linear());
-        prop.ind_queue.fill_prefix(prop.model.num_indicators());
-        prop.card_queue.fill_prefix(prop.model.num_cardinalities());
+        prop.queues
+            .linear_queue
+            .fill_prefix(prop.model.num_linear());
+        prop.queues
+            .ind_queue
+            .fill_prefix(prop.model.num_indicators());
+        prop.queues
+            .card_queue
+            .fill_prefix(prop.model.num_cardinalities());
         debug_assert!(
             prop.model
                 .columns()
@@ -630,8 +357,13 @@ impl Propagation {
                 .enumerate()
                 .all(|(i, c)| c.id.slot() == i)
         );
-        prop.col_struct_queue.fill_prefix(prop.model.num_cols());
-        prop.setup_ops = prop.setup_ops.saturating_add(usize_ops(prop.queued_len()));
+        prop.queues
+            .col_struct_queue
+            .fill_prefix(prop.model.num_cols());
+        prop.work.setup_ops = prop
+            .work
+            .setup_ops
+            .saturating_add(usize_ops(prop.queued_len()));
         prop
     }
 
@@ -684,24 +416,32 @@ impl Propagation {
 
         Self {
             model,
-            boxes_cache,
-            synced_trail_len: 0,
-            synced_serial: None,
-            undo_log: Vec::new(),
-            log_base_len: 0,
-            linear_act,
-            linear_max_spreads,
-            ind_act,
-            card_act,
-            linear_queue,
-            ind_queue,
-            card_queue,
-            col_struct_queue,
-            objective_cache: None,
-            clique_watches: Vec::new(),
-            setup_ops: usize_ops(touched),
-            pending_propagation_ops: 0,
-            pending_scan_ops: 0,
+            sync: TrailSyncCache {
+                boxes_cache,
+                synced_trail_len: 0,
+                synced_serial: None,
+                undo_log: Vec::new(),
+                log_base_len: 0,
+            },
+            activities: ActivityStore {
+                linear_act,
+                linear_max_spreads,
+                ind_act,
+                card_act,
+                objective_cache: None,
+                clique_watches: Vec::new(),
+            },
+            queues: DirtyQueues {
+                linear_queue,
+                ind_queue,
+                card_queue,
+                col_struct_queue,
+            },
+            work: PendingWorkOps {
+                setup_ops: usize_ops(touched),
+                pending_propagation_ops: 0,
+                pending_scan_ops: 0,
+            },
         }
     }
 
@@ -785,7 +525,7 @@ impl Propagation {
     /// right after building the propagator.
     #[must_use]
     pub const fn setup_ops(&self) -> u64 {
-        self.setup_ops
+        self.work.setup_ops
     }
 
     /// Records work done by clock-free maintenance calls ([`Self::sync_from_trail`],
@@ -797,52 +537,53 @@ impl Propagation {
     /// [`Self::propagate_objective_cutoff`] call this themselves, so the counters only need an
     /// explicit flush where a caller holding a clock rolls back without propagating next.
     pub fn record_pending_work(&mut self, clock: &mut clock::DetClock) {
-        if self.pending_propagation_ops > 0 {
+        if self.work.pending_propagation_ops > 0 {
             clock.record(
                 clock::CounterFamily::Propagation,
-                self.pending_propagation_ops,
+                self.work.pending_propagation_ops,
             );
-            self.pending_propagation_ops = 0;
+            self.work.pending_propagation_ops = 0;
         }
-        if self.pending_scan_ops > 0 {
-            clock.record(clock::CounterFamily::Scan, self.pending_scan_ops);
-            self.pending_scan_ops = 0;
+        if self.work.pending_scan_ops > 0 {
+            clock.record(clock::CounterFamily::Scan, self.work.pending_scan_ops);
+            self.work.pending_scan_ops = 0;
         }
     }
 
     fn add_pending_propagation(&mut self, ops: u64) {
-        self.pending_propagation_ops = self.pending_propagation_ops.saturating_add(ops);
+        self.work.pending_propagation_ops = self.work.pending_propagation_ops.saturating_add(ops);
     }
 
     fn add_pending_scan(&mut self, ops: u64) {
-        self.pending_scan_ops = self.pending_scan_ops.saturating_add(ops);
+        self.work.pending_scan_ops = self.work.pending_scan_ops.saturating_add(ops);
     }
 
     fn queued_len(&self) -> usize {
-        self.linear_queue
+        self.queues
+            .linear_queue
             .len()
-            .saturating_add(self.ind_queue.len())
-            .saturating_add(self.card_queue.len())
-            .saturating_add(self.col_struct_queue.len())
+            .saturating_add(self.queues.ind_queue.len())
+            .saturating_add(self.queues.card_queue.len())
+            .saturating_add(self.queues.col_struct_queue.len())
     }
 
     /// Captures a rollback checkpoint for the cached boxes, row activities, and synced history.
     #[must_use]
     pub fn mark(&self) -> Checkpoint {
         Checkpoint {
-            undo_len: self.undo_log.len(),
-            synced_len: self.synced_trail_len,
-            serial: self.synced_serial,
+            undo_len: self.sync.undo_log.len(),
+            synced_len: self.sync.synced_trail_len,
+            serial: self.sync.synced_serial,
         }
     }
 
     /// Returns `true` when any row, indicator, cardinality, or structure queue retains work.
     #[must_use]
     pub fn has_pending_work(&self) -> bool {
-        !self.linear_queue.is_empty()
-            || !self.ind_queue.is_empty()
-            || !self.card_queue.is_empty()
-            || !self.col_struct_queue.is_empty()
+        !self.queues.linear_queue.is_empty()
+            || !self.queues.ind_queue.is_empty()
+            || !self.queues.card_queue.is_empty()
+            || !self.queues.col_struct_queue.is_empty()
     }
 
     /// Synchronizes cached boxes and activities from fixed `trail` bounds without queueing rows
@@ -864,13 +605,13 @@ impl Propagation {
         }
         self.add_pending_scan(usize_ops(ncols.saturating_add(self.queued_len())));
         self.add_pending_propagation(restore_ops);
-        self.undo_log.clear();
-        self.log_base_len = trail.len();
-        self.linear_queue.clear();
-        self.ind_queue.clear();
-        self.card_queue.clear();
-        self.col_struct_queue.clear();
-        if let Some(cache) = self.objective_cache.as_mut() {
+        self.sync.undo_log.clear();
+        self.sync.log_base_len = trail.len();
+        self.queues.linear_queue.clear();
+        self.queues.ind_queue.clear();
+        self.queues.card_queue.clear();
+        self.queues.col_struct_queue.clear();
+        if let Some(cache) = self.activities.objective_cache.as_mut() {
             cache.last_checked = None;
             cache.obj_dirty = true;
         }
@@ -878,8 +619,8 @@ impl Propagation {
     }
 
     fn mark_synced(&mut self, trail: &trail::Trail) {
-        self.synced_trail_len = trail.len();
-        self.synced_serial = trail.len().checked_sub(1).and_then(|i| trail.serial_at(i));
+        self.sync.synced_trail_len = trail.len();
+        self.sync.synced_serial = trail.len().checked_sub(1).and_then(|i| trail.serial_at(i));
     }
 
     /// Rolls cached column boxes and incremental row activities back to `cp` without queueing
@@ -890,8 +631,8 @@ impl Propagation {
     /// work counters drained by [`Self::record_pending_work`].
     pub fn rollback_to(&mut self, cp: Checkpoint) {
         let mut restore_ops = 0_u64;
-        while self.undo_log.len() > cp.undo_len {
-            let Some(UndoEntry { col, old_box, .. }) = self.undo_log.pop() else {
+        while self.sync.undo_log.len() > cp.undo_len {
+            let Some(UndoEntry { col, old_box, .. }) = self.sync.undo_log.pop() else {
                 break;
             };
             restore_ops =
@@ -899,32 +640,32 @@ impl Propagation {
         }
         self.add_pending_propagation(restore_ops);
         self.add_pending_scan(usize_ops(self.queued_len()));
-        self.linear_queue.clear();
-        self.ind_queue.clear();
-        self.card_queue.clear();
-        self.col_struct_queue.clear();
+        self.queues.linear_queue.clear();
+        self.queues.ind_queue.clear();
+        self.queues.card_queue.clear();
+        self.queues.col_struct_queue.clear();
         if (restore_ops > 0
-            || self.synced_trail_len != cp.synced_len
-            || self.synced_serial != cp.serial)
-            && let Some(cache) = self.objective_cache.as_mut()
+            || self.sync.synced_trail_len != cp.synced_len
+            || self.sync.synced_serial != cp.serial)
+            && let Some(cache) = self.activities.objective_cache.as_mut()
         {
             cache.last_checked = None;
             cache.obj_dirty = true;
         }
-        self.synced_trail_len = cp.synced_len;
-        self.synced_serial = cp.serial;
+        self.sync.synced_trail_len = cp.synced_len;
+        self.sync.synced_serial = cp.serial;
     }
 
     /// Length of the trail prefix the cache still shares with its synced history: all of it
     /// when the last synced entry is still in place, else a binary search on entry serials, or
     /// the empty prefix when that entry came from another trail instance.
     fn shared_prefix_len(&mut self, trail: &trail::Trail) -> usize {
-        let Some(last) = self.synced_serial else {
+        let Some(last) = self.sync.synced_serial else {
             return 0;
         };
-        let at = self.synced_trail_len.saturating_sub(1);
+        let at = self.sync.synced_trail_len.saturating_sub(1);
         if trail.serial_at(at) == Some(last) {
-            return self.synced_trail_len;
+            return self.sync.synced_trail_len;
         }
         self.add_pending_scan(u64::from(
             usize::BITS.saturating_sub(trail.len().leading_zeros()),
@@ -951,35 +692,36 @@ impl Propagation {
         let tag = new_len.saturating_sub(1);
         let shared = self.shared_prefix_len(trail);
         let mut adjust_ops = 0_u64;
-        if shared < self.synced_trail_len {
+        if shared < self.sync.synced_trail_len {
             let mut popped = Vec::new();
-            while let Some(&UndoEntry { col, old_box, tag }) = self.undo_log.last()
+            while let Some(&UndoEntry { col, old_box, tag }) = self.sync.undo_log.last()
                 && tag >= shared
             {
-                self.undo_log.pop();
+                self.sync.undo_log.pop();
                 adjust_ops =
                     adjust_ops.saturating_add(self.restore_col_box_without_enqueue(col, old_box));
                 popped.push(col);
             }
-            if shared < self.log_base_len {
+            if shared < self.sync.log_base_len {
                 // The log does not reach below its base: compare every column instead.
                 popped = self.model.columns().iter().map(|spec| spec.id).collect();
-                self.log_base_len = shared;
+                self.sync.log_base_len = shared;
             } else {
                 popped.sort_unstable();
                 popped.dedup();
             }
             self.add_pending_scan(usize_ops(popped.len()));
             for &col in &popped {
-                let (Some(&old_box), Some(&new_box)) =
-                    (self.boxes_cache.get(col.slot()), target.get(col.slot()))
-                else {
+                let (Some(&old_box), Some(&new_box)) = (
+                    self.sync.boxes_cache.get(col.slot()),
+                    target.get(col.slot()),
+                ) else {
                     continue;
                 };
                 let widened = new_box.lower < old_box.lower || new_box.upper > old_box.upper;
                 let ops = if widened {
                     // An unlogged widening: later shrinks below here compare every column.
-                    self.log_base_len = self.log_base_len.max(new_len);
+                    self.sync.log_base_len = self.sync.log_base_len.max(new_len);
                     self.restore_col_box_without_enqueue(col, new_box)
                 } else {
                     self.apply_col_change(col, new_box, tag)
@@ -987,7 +729,7 @@ impl Propagation {
                 adjust_ops = adjust_ops.saturating_add(ops);
             }
             if !popped.is_empty()
-                && let Some(cache) = self.objective_cache.as_mut()
+                && let Some(cache) = self.activities.objective_cache.as_mut()
             {
                 cache.last_checked = None;
                 cache.obj_dirty = true;
@@ -1015,7 +757,7 @@ impl Propagation {
         clock: &mut clock::DetClock,
     ) -> PropagateOutcome {
         self.sync_from_trail(trail);
-        debug_assert_eq!(self.synced_trail_len, trail.len());
+        debug_assert_eq!(self.sync.synced_trail_len, trail.len());
         let outcome = self.drain_queues(trail, st, level, lineage, clock);
         self.record_pending_work(clock);
 
@@ -1036,10 +778,10 @@ impl Propagation {
     ) -> PropagateOutcome {
         let mut applied = 0_usize;
 
-        while !self.linear_queue.is_empty()
-            || !self.ind_queue.is_empty()
-            || !self.card_queue.is_empty()
-            || !self.col_struct_queue.is_empty()
+        while !self.queues.linear_queue.is_empty()
+            || !self.queues.ind_queue.is_empty()
+            || !self.queues.card_queue.is_empty()
+            || !self.queues.col_struct_queue.is_empty()
         {
             self.record_pending_work(clock);
             if clock.is_frame_expired() {
@@ -1047,7 +789,7 @@ impl Propagation {
             }
             self.add_pending_propagation(1);
 
-            if let Some(row_slot) = self.linear_queue.pop_first() {
+            if let Some(row_slot) = self.queues.linear_queue.pop_first() {
                 match self.propagate_linear_row(row_slot, trail, clock) {
                     StepOutcome::Ok(added) => applied = applied.saturating_add(added),
                     StepOutcome::Conflict {
@@ -1063,7 +805,7 @@ impl Propagation {
                 continue;
             }
 
-            if let Some(ind_slot) = self.ind_queue.pop_first() {
+            if let Some(ind_slot) = self.queues.ind_queue.pop_first() {
                 match self.propagate_indicator(ind_slot, trail, clock) {
                     StepOutcome::Ok(added) => applied = applied.saturating_add(added),
                     StepOutcome::Conflict {
@@ -1079,7 +821,7 @@ impl Propagation {
                 continue;
             }
 
-            if let Some(card_slot) = self.card_queue.pop_first() {
+            if let Some(card_slot) = self.queues.card_queue.pop_first() {
                 match self.propagate_cardinality(card_slot, trail, clock) {
                     StepOutcome::Ok(added) => applied = applied.saturating_add(added),
                     StepOutcome::Conflict {
@@ -1095,7 +837,7 @@ impl Propagation {
                 continue;
             }
 
-            if let Some(col_slot) = self.col_struct_queue.pop_first()
+            if let Some(col_slot) = self.queues.col_struct_queue.pop_first()
                 && let Ok(slot_u32) = u32::try_from(col_slot)
             {
                 let col = column::Id::new(slot_u32);
@@ -1126,16 +868,19 @@ impl Propagation {
         cutoff: &number::Rational,
         prune_ties: bool,
     ) -> bool {
-        self.objective_cache.as_ref().is_some_and(|cache| {
-            cache.level_slot == level_slot
-                && !cache.obj_dirty
-                && cache
-                    .last_checked
-                    .as_ref()
-                    .is_some_and(|(prev_cut, prev_ties)| {
-                        prev_cut == cutoff && *prev_ties == prune_ties
-                    })
-        })
+        self.activities
+            .objective_cache
+            .as_ref()
+            .is_some_and(|cache| {
+                cache.level_slot == level_slot
+                    && !cache.obj_dirty
+                    && cache
+                        .last_checked
+                        .as_ref()
+                        .is_some_and(|(prev_cut, prev_ties)| {
+                            prev_cut == cutoff && *prev_ties == prune_ties
+                        })
+            })
     }
 
     /// Propagates an active-level objective cutoff bound (`c^T x + offset <= cutoff`, or
@@ -1164,19 +909,21 @@ impl Propagation {
         };
 
         let needs_rebuild = self
+            .activities
             .objective_cache
             .as_ref()
             .is_none_or(|c| c.level_slot != level_slot);
         if needs_rebuild {
-            let cache = ObjectiveCutoffCache::build(&self.model, level_slot, &self.boxes_cache);
+            let cache =
+                ObjectiveCutoffCache::build(&self.model, level_slot, &self.sync.boxes_cache);
             clock.record(
                 clock::CounterFamily::Propagation,
                 u64::try_from(cache.terms.len().max(1)).unwrap_or(u64::MAX),
             );
-            self.objective_cache = Some(cache);
+            self.activities.objective_cache = Some(cache);
         }
 
-        let Some(cache_ref) = self.objective_cache.as_ref() else {
+        let Some(cache_ref) = self.activities.objective_cache.as_ref() else {
             return PropagateOutcome::Consistent { applied: 0 };
         };
         if cache_ref.coalesce_overflow || cache_ref.terms.is_empty() {
@@ -1214,7 +961,7 @@ impl Propagation {
                 });
         if no_tightenable {
             clock.record(clock::CounterFamily::Propagation, 1);
-            if let Some(cache_mut) = self.objective_cache.as_mut() {
+            if let Some(cache_mut) = self.activities.objective_cache.as_mut() {
                 cache_mut.last_checked = Some((cutoff.clone(), prune_ties));
                 cache_mut.obj_dirty = false;
             }
@@ -1244,19 +991,24 @@ impl Propagation {
         let mut applied = 0_usize;
         for idx in candidates {
             if clock.is_frame_expired() {
-                if let Some(cache_mut) = self.objective_cache.as_mut() {
+                if let Some(cache_mut) = self.activities.objective_cache.as_mut() {
                     cache_mut.last_checked = None;
                     cache_mut.obj_dirty = true;
                 }
                 return PropagateOutcome::BudgetExpired { applied };
             }
-            let Some(&term) = self.objective_cache.as_ref().and_then(|c| c.terms.get(idx)) else {
+            let Some(&term) = self
+                .activities
+                .objective_cache
+                .as_ref()
+                .and_then(|c| c.terms.get(idx))
+            else {
                 continue;
             };
-            let Some(&cbox) = self.boxes_cache.get(term.column.slot()) else {
+            let Some(&cbox) = self.sync.boxes_cache.get(term.column.slot()) else {
                 continue;
             };
-            let Some(cur_act) = self.objective_cache.as_ref().map(|c| c.act) else {
+            let Some(cur_act) = self.activities.objective_cache.as_ref().map(|c| c.act) else {
                 continue;
             };
             let rhs = if cbox.integrality == column::Integrality::Integer {
@@ -1279,7 +1031,8 @@ impl Propagation {
                 Ok(n) => {
                     if n > 0 {
                         applied = applied.saturating_add(n);
-                        if let Some(next_act) = self.objective_cache.as_ref().map(|c| c.act)
+                        if let Some(next_act) =
+                            self.activities.objective_cache.as_ref().map(|c| c.act)
                             && next_act.overflow_terms == 0
                             && next_act.free_min == 0
                             && next_act.min_finite > int_rhs
@@ -1300,7 +1053,7 @@ impl Propagation {
             }
         }
 
-        if let Some(cache_mut) = self.objective_cache.as_mut() {
+        if let Some(cache_mut) = self.activities.objective_cache.as_mut() {
             cache_mut.last_checked = Some((cutoff.clone(), prune_ties));
             cache_mut.obj_dirty = false;
         }
@@ -1313,14 +1066,18 @@ impl Propagation {
     /// touched (see [`Self::adjust_col_activities`]).
     fn apply_col_change(&mut self, col: column::Id, new_box: trail::ColBox, tag: usize) -> u64 {
         let slot = col.slot();
-        let Some(&old_box) = self.boxes_cache.get(slot) else {
+        let Some(&old_box) = self.sync.boxes_cache.get(slot) else {
             return 0;
         };
         if old_box == new_box {
             return 0;
         }
-        let tag = self.undo_log.last().map_or(tag, |last| tag.max(last.tag));
-        self.undo_log.push(UndoEntry { col, old_box, tag });
+        let tag = self
+            .sync
+            .undo_log
+            .last()
+            .map_or(tag, |last| tag.max(last.tag));
+        self.sync.undo_log.push(UndoEntry { col, old_box, tag });
         self.adjust_col_activities(col, old_box, new_box, true)
     }
 
@@ -1332,7 +1089,7 @@ impl Propagation {
         target_box: trail::ColBox,
     ) -> u64 {
         let slot = col.slot();
-        let Some(&old_box) = self.boxes_cache.get(slot) else {
+        let Some(&old_box) = self.sync.boxes_cache.get(slot) else {
             return 0;
         };
         if old_box == target_box {
@@ -1353,25 +1110,25 @@ impl Propagation {
         enqueue: bool,
     ) -> u64 {
         let slot = col.slot();
-        if let Some(cell) = self.boxes_cache.get_mut(slot) {
+        if let Some(cell) = self.sync.boxes_cache.get_mut(slot) {
             *cell = new_box;
         }
         let mut touched = 1_usize;
 
         for entry in self.model.col_linear_entries(col) {
             touched = touched.saturating_add(1);
-            if let Some(act) = self.linear_act.get_mut(entry.row_slot) {
+            if let Some(act) = self.activities.linear_act.get_mut(entry.row_slot) {
                 if !act.try_adjust_term(entry.coeff, old_box, new_box) {
                     let terms = self.model.linear_terms(entry.row_slot);
                     touched = touched.saturating_add(terms.len());
-                    *act = RowActivity::compute(terms, &self.boxes_cache);
+                    *act = RowActivity::compute(terms, &self.sync.boxes_cache);
                 }
                 if enqueue {
-                    self.linear_queue.insert(entry.row_slot);
+                    self.queues.linear_queue.insert(entry.row_slot);
                 }
             }
             // Tightening only shrinks spreads, so only a widening can raise the bound.
-            if let Some(ub) = self.linear_max_spreads.get_mut(entry.row_slot) {
+            if let Some(ub) = self.activities.linear_max_spreads.get_mut(entry.row_slot) {
                 *ub = max_spread_bound(*ub, term_spread(entry.coeff, new_box));
             }
         }
@@ -1380,20 +1137,20 @@ impl Propagation {
             let ind_slots = self.model.literal_indicator_slots(col);
             touched = touched.saturating_add(ind_slots.len());
             for &ind_slot in ind_slots {
-                self.ind_queue.insert(ind_slot);
+                self.queues.ind_queue.insert(ind_slot);
             }
         }
 
         for entry in self.model.col_indicator_payload_entries(col) {
             touched = touched.saturating_add(1);
-            if let Some(act) = self.ind_act.get_mut(entry.row_slot) {
+            if let Some(act) = self.activities.ind_act.get_mut(entry.row_slot) {
                 if !act.try_adjust_term(entry.coeff, old_box, new_box) {
                     let terms = self.model.indicator_terms(entry.row_slot);
                     touched = touched.saturating_add(terms.len());
-                    *act = RowActivity::compute(terms, &self.boxes_cache);
+                    *act = RowActivity::compute(terms, &self.sync.boxes_cache);
                 }
                 if enqueue {
-                    self.ind_queue.insert(entry.row_slot);
+                    self.queues.ind_queue.insert(entry.row_slot);
                 }
             }
         }
@@ -1401,7 +1158,7 @@ impl Propagation {
         let card_slots = self.model.col_cardinality_slots(col);
         touched = touched.saturating_add(card_slots.len());
         for &card_slot in card_slots {
-            if let Some(ca) = self.card_act.get_mut(card_slot) {
+            if let Some(ca) = self.activities.card_act.get_mut(card_slot) {
                 if CardActivity::is_one(old_box) != CardActivity::is_one(new_box) {
                     if CardActivity::is_one(new_box) {
                         ca.fixed_ones = ca.fixed_ones.saturating_add(1);
@@ -1417,17 +1174,17 @@ impl Propagation {
                     }
                 }
                 if enqueue {
-                    self.card_queue.insert(card_slot);
+                    self.queues.card_queue.insert(card_slot);
                 }
             }
         }
 
         if enqueue {
             touched = touched.saturating_add(1);
-            self.col_struct_queue.insert(slot);
+            self.queues.col_struct_queue.insert(slot);
         }
 
-        if let Some(cache) = self.objective_cache.as_mut()
+        if let Some(cache) = self.activities.objective_cache.as_mut()
             && !cache.coalesce_overflow
         {
             touched = touched.saturating_add(1);
@@ -1439,7 +1196,7 @@ impl Propagation {
             {
                 if !cache.act.try_adjust_term(term.coeff, old_box, new_box) {
                     touched = touched.saturating_add(cache.terms.len());
-                    cache.act = RowActivity::compute(&cache.terms, &self.boxes_cache);
+                    cache.act = RowActivity::compute(&cache.terms, &self.sync.boxes_cache);
                 }
                 cache.update_term_spread(term_idx, term.coeff, old_box, new_box);
                 if enqueue {
@@ -1484,7 +1241,7 @@ impl Propagation {
         let Some(spec) = self.model.linear_rows().get(row_slot).copied() else {
             return StepOutcome::Ok(0);
         };
-        let Some(act) = self.linear_act.get(row_slot).copied() else {
+        let Some(act) = self.activities.linear_act.get(row_slot).copied() else {
             return StepOutcome::Ok(0);
         };
         if act.overflow_terms > 0 {
@@ -1494,7 +1251,12 @@ impl Propagation {
             return StepOutcome::constraint_conflict(spec.id);
         }
         let (row_lo, row_hi) = spec.range.bounds();
-        let max_sp = self.linear_max_spreads.get(row_slot).copied().flatten();
+        let max_sp = self
+            .activities
+            .linear_max_spreads
+            .get(row_slot)
+            .copied()
+            .flatten();
         let check_hi = row_hi.filter(|&u| {
             act.free_min <= 1
                 && (act.free_max > 0 || act.max_finite > i128::from(u))
@@ -1523,10 +1285,10 @@ impl Propagation {
             let Some(&term) = self.model.linear_terms(row_slot).get(idx) else {
                 continue;
             };
-            let Some(&cbox) = self.boxes_cache.get(term.column.slot()) else {
+            let Some(&cbox) = self.sync.boxes_cache.get(term.column.slot()) else {
                 continue;
             };
-            let Some(cur_act) = self.linear_act.get(row_slot).copied() else {
+            let Some(cur_act) = self.activities.linear_act.get(row_slot).copied() else {
                 continue;
             };
             if let Some(lit) = derive_bound_literal(term, cbox, cur_act, spec.range) {
@@ -1540,13 +1302,13 @@ impl Propagation {
                     Err(()) => return StepOutcome::constraint_conflict(spec.id),
                 }
             }
-            let after = self.boxes_cache.get(term.column.slot()).copied();
+            let after = self.sync.boxes_cache.get(term.column.slot()).copied();
             scanned_spread = max_spread_bound(
                 scanned_spread,
                 after.and_then(|b| term_spread(term.coeff, b)),
             );
         }
-        if let Some(ub) = self.linear_max_spreads.get_mut(row_slot) {
+        if let Some(ub) = self.activities.linear_max_spreads.get_mut(row_slot) {
             *ub = scanned_spread;
         }
 
@@ -1562,10 +1324,10 @@ impl Propagation {
         let Some(ind) = self.model.indicators().get(ind_slot).copied() else {
             return StepOutcome::Ok(0);
         };
-        let Some(lit_box) = self.boxes_cache.get(ind.literal.slot()).copied() else {
+        let Some(lit_box) = self.sync.boxes_cache.get(ind.literal.slot()).copied() else {
             return StepOutcome::Ok(0);
         };
-        let Some(act) = self.ind_act.get(ind_slot).copied() else {
+        let Some(act) = self.activities.ind_act.get(ind_slot).copied() else {
             return StepOutcome::Ok(0);
         };
         clock.record(
@@ -1614,10 +1376,10 @@ impl Propagation {
                 let Some(&term) = self.model.indicator_terms(ind_slot).get(idx) else {
                     continue;
                 };
-                let Some(&cbox) = self.boxes_cache.get(term.column.slot()) else {
+                let Some(&cbox) = self.sync.boxes_cache.get(term.column.slot()) else {
                     continue;
                 };
-                let Some(cur_act) = self.ind_act.get(ind_slot).copied() else {
+                let Some(cur_act) = self.activities.ind_act.get(ind_slot).copied() else {
                     continue;
                 };
                 if let Some(lit) = derive_bound_literal(term, cbox, cur_act, ind.range) {
@@ -1642,6 +1404,7 @@ impl Propagation {
             let all_int = terms.iter().all(|t| {
                 t.coeff == 0
                     || self
+                        .sync
                         .boxes_cache
                         .get(t.column.slot())
                         .is_some_and(|b| b.integrality == column::Integrality::Integer)
@@ -1660,10 +1423,10 @@ impl Propagation {
                     let Some(&term) = self.model.indicator_terms(ind_slot).get(idx) else {
                         continue;
                     };
-                    let Some(&cbox) = self.boxes_cache.get(term.column.slot()) else {
+                    let Some(&cbox) = self.sync.boxes_cache.get(term.column.slot()) else {
                         continue;
                     };
-                    let Some(cur_act) = self.ind_act.get(ind_slot).copied() else {
+                    let Some(cur_act) = self.activities.ind_act.get(ind_slot).copied() else {
                         continue;
                     };
                     if let Some(lit) = derive_bound_literal(term, cbox, cur_act, neg_range) {
@@ -1693,7 +1456,7 @@ impl Propagation {
         let Some(card) = self.model.cardinalities().get(card_slot).copied() else {
             return StepOutcome::Ok(0);
         };
-        let Some(ca) = self.card_act.get(card_slot).copied() else {
+        let Some(ca) = self.activities.card_act.get(card_slot).copied() else {
             return StepOutcome::Ok(0);
         };
         clock.record(
@@ -1723,7 +1486,7 @@ impl Propagation {
                 let Some(&col) = self.model.cardinality_columns(card_slot).get(idx) else {
                     continue;
                 };
-                let Some(&cbox) = self.boxes_cache.get(col.slot()) else {
+                let Some(&cbox) = self.sync.boxes_cache.get(col.slot()) else {
                     continue;
                 };
                 if !CardActivity::is_one(cbox) && CardActivity::can_be_one(cbox) {
@@ -1745,7 +1508,7 @@ impl Propagation {
                 let Some(&col) = self.model.cardinality_columns(card_slot).get(idx) else {
                     continue;
                 };
-                let Some(&cbox) = self.boxes_cache.get(col.slot()) else {
+                let Some(&cbox) = self.sync.boxes_cache.get(col.slot()) else {
                     continue;
                 };
                 if !CardActivity::is_one(cbox) && CardActivity::can_be_one(cbox) {
@@ -1774,7 +1537,7 @@ impl Propagation {
         lineage: Option<&space_node::Lineage>,
         clock: &mut clock::DetClock,
     ) -> StepOutcome {
-        let Some(&cbox) = self.boxes_cache.get(col.slot()) else {
+        let Some(&cbox) = self.sync.boxes_cache.get(col.slot()) else {
             return StepOutcome::Ok(0);
         };
         let mut added = 0_usize;
@@ -1848,7 +1611,7 @@ impl Propagation {
                 let mut open_pos = [None, None];
                 for (pos, &member) in rec.members.iter().enumerate() {
                     let lit = member.to_trail_literal();
-                    let Some(&mbox) = self.boxes_cache.get(member.column.slot()) else {
+                    let Some(&mbox) = self.sync.boxes_cache.get(member.column.slot()) else {
                         non_false = non_false.saturating_add(1);
                         continue;
                     };
@@ -1897,7 +1660,7 @@ impl Propagation {
                 if true_count == 1 {
                     for &member in &rec.members {
                         let lit = member.to_trail_literal();
-                        let Some(&mbox) = self.boxes_cache.get(member.column.slot()) else {
+                        let Some(&mbox) = self.sync.boxes_cache.get(member.column.slot()) else {
                             continue;
                         };
                         if !lit.holds_in(mbox) && !lit.falsified_by(mbox) {
@@ -1951,12 +1714,13 @@ impl Propagation {
             })
         };
         let [w0, w1] = self
+            .activities
             .clique_watches
             .get(clique_idx)
             .copied()
             .unwrap_or([0, 1]);
-        let s0 = state(&self.boxes_cache, w0);
-        let s1 = state(&self.boxes_cache, w1);
+        let s0 = state(&self.sync.boxes_cache, w0);
+        let s1 = state(&self.sync.boxes_cache, w1);
         clock.record(clock::CounterFamily::Propagation, 2);
         if s0 == Some(WatchState::True) || s1 == Some(WatchState::True) {
             return true;
@@ -1977,7 +1741,7 @@ impl Propagation {
             }
             scanned = scanned.saturating_add(1);
             if matches!(
-                state(&self.boxes_cache, pos),
+                state(&self.sync.boxes_cache, pos),
                 Some(WatchState::Open | WatchState::True)
             ) {
                 replacement = Some(pos);
@@ -1996,14 +1760,14 @@ impl Propagation {
 
     /// Stores the watches of clique `clique_idx`, growing the table (charged as Scan).
     fn set_clique_watches(&mut self, clique_idx: usize, watches: [usize; 2]) {
-        if clique_idx >= self.clique_watches.len()
+        if clique_idx >= self.activities.clique_watches.len()
             && let Some(len) = clique_idx.checked_add(1)
         {
-            let grown = len.saturating_sub(self.clique_watches.len());
-            self.clique_watches.resize(len, [0, 1]);
+            let grown = len.saturating_sub(self.activities.clique_watches.len());
+            self.activities.clique_watches.resize(len, [0, 1]);
             self.add_pending_scan(usize_ops(grown));
         }
-        if let Some(slot) = self.clique_watches.get_mut(clique_idx) {
+        if let Some(slot) = self.activities.clique_watches.get_mut(clique_idx) {
             *slot = watches;
         }
     }
@@ -2025,7 +1789,7 @@ fn compute_row_max_spread(terms: &[model::CsrTerm], boxes: &[trail::ColBox]) -> 
 }
 
 /// `|coeff| * (upper - lower)` of one row term, `None` when unbounded or overflowing.
-fn term_spread(coeff: i64, cbox: trail::ColBox) -> Option<i128> {
+pub(super) fn term_spread(coeff: i64, cbox: trail::ColBox) -> Option<i128> {
     if coeff == 0 {
         return Some(0);
     }
@@ -2263,29 +2027,6 @@ fn cutoff_activity_limits(
     let cont_rhs = ceil_inc.checked_sub(offset)?;
 
     Some((int_rhs, cont_rhs))
-}
-
-fn coalesce_objective_terms(terms: &[model::CsrTerm]) -> Option<Vec<model::CsrTerm>> {
-    let mut merged = terms.to_vec();
-    merged.sort_by_key(|t| t.column);
-    let mut out: Vec<model::CsrTerm> = Vec::with_capacity(merged.len());
-    for term in merged {
-        if term.coeff == 0 {
-            continue;
-        }
-        if let Some(last) = out.last_mut()
-            && last.column == term.column
-        {
-            last.coeff = last.coeff.checked_add(term.coeff)?;
-            if last.coeff == 0 {
-                let _ = out.pop();
-            }
-        } else {
-            out.push(term);
-        }
-    }
-
-    Some(out)
 }
 
 fn derive_upper_cutoff_literal(
@@ -2895,8 +2636,8 @@ mod tests {
         let tr_root = trail::Trail::from_model(&km);
         let mut prop = propagation::Propagation::new_idle(Arc::clone(&km));
         prop.sync_root_boxes_idle(&tr_root);
-        let baseline_act = prop.linear_act.clone();
-        let baseline_boxes = prop.boxes_cache.clone();
+        let baseline_act = prop.activities.linear_act.clone();
+        let baseline_boxes = prop.sync.boxes_cache.clone();
 
         let mut tr = trail::Trail::from_model(&km);
         let tr_mark = tr.mark();
@@ -2913,9 +2654,9 @@ mod tests {
 
         tr.rollback_to(tr_mark);
         prop.rollback_to(prop_mark);
-        assert_eq!(prop.linear_act, baseline_act);
-        assert_eq!(prop.boxes_cache, baseline_boxes);
-        assert!(prop.linear_queue.is_empty());
+        assert_eq!(prop.activities.linear_act, baseline_act);
+        assert_eq!(prop.sync.boxes_cache, baseline_boxes);
+        assert!(prop.queues.linear_queue.is_empty());
 
         // Node 2: longer trail of decisions + rollback.
         let tr_mark2 = tr.mark();
@@ -2929,9 +2670,9 @@ mod tests {
         ));
         tr.rollback_to(tr_mark2);
         prop.rollback_to(prop_mark2);
-        assert_eq!(prop.linear_act, baseline_act);
-        assert_eq!(prop.boxes_cache, baseline_boxes);
-        assert!(prop.linear_queue.is_empty());
+        assert_eq!(prop.activities.linear_act, baseline_act);
+        assert_eq!(prop.sync.boxes_cache, baseline_boxes);
+        assert!(prop.queues.linear_queue.is_empty());
     }
 
     #[test]
@@ -2978,7 +2719,7 @@ mod tests {
 
         let parent_tr_mark = tr.mark();
         let parent_prop_mark = prop.mark();
-        let parent_synced_len = prop.synced_trail_len;
+        let parent_synced_len = prop.sync.synced_trail_len;
         let parent_boxes = tr.boxes().to_vec();
 
         // Branch child 1 on x2 = 1 -> x3 = 0, then roll back to parent checkpoint.
@@ -2992,8 +2733,8 @@ mod tests {
 
         tr.rollback_to(parent_tr_mark);
         prop.rollback_to(parent_prop_mark);
-        assert_eq!(prop.synced_trail_len, parent_synced_len);
-        assert_eq!(prop.boxes_cache, parent_boxes);
+        assert_eq!(prop.sync.synced_trail_len, parent_synced_len);
+        assert_eq!(prop.sync.boxes_cache, parent_boxes);
         assert!(!prop.has_pending_work());
 
         // Sibling branch x3 = 1 -> x2 = 0 from parent checkpoint matches fresh propagation exactly.
@@ -3496,8 +3237,8 @@ mod tests {
                             tr_inc.rollback_to(mark);
                             tr_dense.rollback_to(mark);
                             marks.truncate(keep);
-                            dense.log_base_len = usize::MAX;
-                            shrinks += usize::from(tr_inc.len() < inc.synced_trail_len);
+                            dense.sync.log_base_len = usize::MAX;
+                            shrinks += usize::from(tr_inc.len() < inc.sync.synced_trail_len);
                             inc.sync_from_trail(&tr_inc);
                             dense.sync_from_trail(&tr_dense);
                         }
@@ -3540,12 +3281,21 @@ mod tests {
                         }
                     }
                     assert_eq!(tr_inc.boxes(), tr_dense.boxes(), "n={n} step={step}");
-                    assert_eq!(inc.boxes_cache, dense.boxes_cache, "n={n} step={step}");
-                    assert_eq!(inc.linear_act, dense.linear_act, "n={n} step={step}");
-                    assert_eq!(inc.linear_queue, dense.linear_queue, "n={n} step={step}");
-                    if tr_inc.len() == inc.synced_trail_len {
+                    assert_eq!(
+                        inc.sync.boxes_cache, dense.sync.boxes_cache,
+                        "n={n} step={step}"
+                    );
+                    assert_eq!(
+                        inc.activities.linear_act, dense.activities.linear_act,
+                        "n={n} step={step}"
+                    );
+                    assert_eq!(
+                        inc.queues.linear_queue, dense.queues.linear_queue,
+                        "n={n} step={step}"
+                    );
+                    if tr_inc.len() == inc.sync.synced_trail_len {
                         assert_eq!(
-                            inc.boxes_cache.as_slice(),
+                            inc.sync.boxes_cache.as_slice(),
                             tr_inc.boxes(),
                             "n={n} step={step}"
                         );
@@ -3583,10 +3333,13 @@ mod tests {
     fn assert_matches_fresh(prop: &propagation::Propagation, tr: &trail::Trail, what: &str) {
         let mut fresh = propagation::Propagation::new_idle(Arc::clone(&prop.model));
         fresh.sync_from_trail(tr);
-        assert_eq!(prop.synced_trail_len, tr.len(), "{what}");
-        assert_eq!(prop.boxes_cache.as_slice(), tr.boxes(), "{what}");
-        assert_eq!(prop.boxes_cache, fresh.boxes_cache, "{what}");
-        assert_eq!(prop.linear_act, fresh.linear_act, "{what}");
+        assert_eq!(prop.sync.synced_trail_len, tr.len(), "{what}");
+        assert_eq!(prop.sync.boxes_cache.as_slice(), tr.boxes(), "{what}");
+        assert_eq!(prop.sync.boxes_cache, fresh.sync.boxes_cache, "{what}");
+        assert_eq!(
+            prop.activities.linear_act, fresh.activities.linear_act,
+            "{what}"
+        );
     }
 
     /// Pushes `lits` as decisions on `tr`, each propagated by a throwaway propagator.
@@ -3642,10 +3395,10 @@ mod tests {
             let root = tr.mark();
             let mut prop = propagation::Propagation::new_idle(Arc::clone(&km));
             propagate_all(&mut prop, &mut tr, &heads);
-            assert_eq!(prop.synced_trail_len, k * len);
+            assert_eq!(prop.sync.synced_trail_len, k * len);
             tr.rollback_to(root);
             grow_elsewhere(&km, &mut tr, &tails);
-            assert!(tr.len() >= prop.synced_trail_len);
+            assert!(tr.len() >= prop.sync.synced_trail_len);
             prop.sync_from_trail(&tr);
             assert_matches_fresh(&prop, &tr, &format!("regrown k={k}"));
 
@@ -3676,7 +3429,7 @@ mod tests {
             let mut clone = tr.clone();
             clone.rollback_to(root);
             grow_elsewhere(&km, &mut clone, &tails);
-            assert!(clone.len() >= prop.synced_trail_len);
+            assert!(clone.len() >= prop.sync.synced_trail_len);
             prop.sync_from_trail(&clone);
             assert_matches_fresh(&prop, &clone, &format!("clone k={k}"));
             prop.sync_from_trail(&tr);
@@ -3712,10 +3465,10 @@ mod tests {
             let _ = prop.propagate(&mut tr, &st, level0, None, &mut clk);
             assert_eq!(tr.box_of(y).and_then(|b| b.fixed_value()), Some(0));
             tr.rollback_to(mark);
-            prop.pending_scan_ops = 0;
+            prop.work.pending_scan_ops = 0;
             prop.sync_from_trail(&tr);
-            assert_eq!(prop.boxes_cache.as_slice(), tr.boxes());
-            scans.push(prop.pending_scan_ops);
+            assert_eq!(prop.sync.boxes_cache.as_slice(), tr.boxes());
+            scans.push(prop.work.pending_scan_ops);
         }
         assert!(scans.windows(2).all(|w| w.first() == w.last()), "{scans:?}");
     }
@@ -3967,7 +3720,11 @@ mod tests {
             prop.propagate_objective_cutoff(0, &cutoff, false, &mut tr, &mut clk),
             propagation::PropagateOutcome::Consistent { applied: 0 }
         ));
-        let cache = prop.objective_cache.as_ref().expect("cache built");
+        let cache = prop
+            .activities
+            .objective_cache
+            .as_ref()
+            .expect("cache built");
         assert_eq!(cache.terms.len(), 2);
         assert_eq!(cache.col_to_term.len(), km.num_cols());
         assert_eq!(cache.col_to_term.get(x0.slot()).copied(), Some(0));
@@ -3990,7 +3747,11 @@ mod tests {
         );
         prop.sync_from_trail(&tr);
         assert!(!prop.is_objective_cutoff_clean(0, &cutoff, false));
-        let updated = prop.objective_cache.as_ref().expect("cache present");
+        let updated = prop
+            .activities
+            .objective_cache
+            .as_ref()
+            .expect("cache present");
         assert_eq!(updated.act.min_finite, 3);
     }
 

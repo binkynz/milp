@@ -29,8 +29,6 @@ use num_bigint::BigInt;
 use num_rational::BigRational;
 use num_traits::{One as _, ToPrimitive as _, Zero as _};
 
-#[cfg(test)]
-use self::bound::HARD_MAX_STEPS;
 use self::bound::{compute_max_steps_big, compute_max_steps_i64};
 
 const MIN_HINT_DIGITS_FOR_SEEDED: usize = 8;
@@ -1008,6 +1006,7 @@ mod tests {
     use num_rational::BigRational;
     use num_traits::{One as _, Signed as _, Zero as _};
 
+    use super::bound::HARD_MAX_STEPS;
     use super::{digits, modular, reconstruct};
     use crate::{dixon, rational};
 
@@ -1438,14 +1437,14 @@ mod tests {
         let path_rows = vec![vec![(0_u32, huge)]];
         let path_rhs = vec![BigInt::one()];
         let capped = super::compute_max_steps_big(1, &path_rows, &path_rhs);
-        assert_eq!(capped, super::HARD_MAX_STEPS);
+        assert_eq!(capped, HARD_MAX_STEPS);
 
         // Checkpoint schedule reaches above 1024 and always hits the final step.
-        for cap in [16_usize, 1024, 1350, super::HARD_MAX_STEPS] {
+        for cap in [16_usize, 1024, 1350, HARD_MAX_STEPS] {
             assert!(super::is_checkpoint(cap - 1, cap), "cap={cap}");
         }
-        assert!(super::is_checkpoint(1279, super::HARD_MAX_STEPS));
-        assert!(super::is_checkpoint(2047, super::HARD_MAX_STEPS));
+        assert!(super::is_checkpoint(1279, HARD_MAX_STEPS));
+        assert!(super::is_checkpoint(2047, HARD_MAX_STEPS));
     }
 
     #[test]
@@ -1679,14 +1678,14 @@ mod tests {
             let inv = ((t0 % &modulus) + &modulus) % &modulus;
             let residue = (((&num * &inv) % &modulus) + &modulus) % &modulus;
             assert_eq!(
-                super::reconstruct::reconstruct(&residue, &modulus, &bound),
+                super::reconstruct::reconstruct_bounded(&residue, &modulus, &bound, &bound),
                 euclid(&residue)
             );
         }
 
         let huge_res = (&modulus / 3_u32) + 1_u32;
         assert_eq!(
-            super::reconstruct::reconstruct(&huge_res, &modulus, &bound),
+            super::reconstruct::reconstruct_bounded(&huge_res, &modulus, &bound, &bound),
             euclid(&huge_res)
         );
     }
@@ -1769,55 +1768,6 @@ mod tests {
 
         check_factor::<modular::PrimaryPrime>();
         check_factor::<modular::SecondaryPrime>();
-
-        // Asymmetric column-sparse LP-style matrix: 10 rows of length 6 touching dense columns
-        // (exceeding MARKOWITZ_SEARCH = 8) while the remaining columns have degree 2 in length-10 rows.
-        // Bidirectional Markowitz inspects column buckets directly and avoids dense-column fill-in.
-        let n = 22_usize;
-        let mut rows: Vec<Vec<(u32, u64)>> = Vec::with_capacity(n);
-        for r in 0..10_usize {
-            let mut row = Vec::new();
-            for k in 0..6_usize {
-                let col = u32::try_from((r + k) % 12).unwrap();
-                row.push((col, u64::try_from(k + r + 1).unwrap()));
-            }
-            row.sort_unstable_by_key(|&(c, _)| c);
-            rows.push(row);
-        }
-        for r in 10..n {
-            let mut row = Vec::new();
-            for c in 0..9_u32 {
-                row.push((c, u64::from(c) + u64::try_from(r).unwrap()));
-            }
-            if r == 10 {
-                for c in 10..n {
-                    row.push((u32::try_from(c).unwrap(), 3));
-                }
-            } else {
-                row.push((u32::try_from(r).unwrap(), 7));
-            }
-            row.sort_unstable_by_key(|&(c, _)| c);
-            rows.push(row);
-        }
-        let factor =
-            modular::Factor::build::<modular::PrimaryPrime>(n, rows.clone(), None).unwrap();
-        assert!(
-            factor.fill_entries() < 260,
-            "fill={}",
-            factor.fill_entries()
-        );
-        let rhs: Vec<u64> = (0..n).map(|i| (i as u64) + 1).collect();
-        let (mut work, mut x) = (vec![0_u64; n], vec![0_u64; n]);
-        factor
-            .solve_into::<modular::PrimaryPrime>(&rhs, &mut work, &mut x)
-            .unwrap();
-        for (row, &expected) in rows.iter().zip(&rhs) {
-            let mut acc = 0_u128;
-            for &(c, v) in row {
-                acc += u128::from(v) * u128::from(x.get(c as usize).copied().unwrap());
-            }
-            assert_eq!(modular::fold_u128::<modular::PrimaryPrime>(acc), expected);
-        }
     }
 
     #[test]

@@ -620,7 +620,7 @@ fn registry_solo_rule_executes_every_rule_id_and_emits_replayable_output() {
         let emitted = emit::emit_reduced(&ws, &prob, cliques.as_ref(), &mut clk)
             .expect("emit reduced after solo rule");
         let mut rclk = test_clock();
-        replay::verify_replay(&prob, &ws.records, None, &mut rclk)
+        replay::verify_replay(&prob, &ws.log.records, None, &mut rclk)
             .unwrap_or_else(|e| panic!("solo rule {id} replay failed: {e}"));
         let red_res = eval_problem_exact_int(&emitted.problem).expect("reduced solvable");
         assert!(
@@ -710,4 +710,149 @@ proptest! {
             assert_mixed_replay_and_ablation(&prob, &ov, &format!("mixed:disable:{id}"));
         }
     }
+}
+
+#[test]
+fn mixed_cardinality_reduced_replay_allows_subsequent_substitution() {
+    let mut b = problem::builder::Builder::new();
+    let x0 = b.add_binary().unwrap();
+    let x1 = b.add_binary().unwrap();
+    let x2 = b.add_continuous(0, 3).unwrap();
+    let _x3 = b.add_continuous(0, 3).unwrap();
+    let o = |t| problem::constraint::Origin::Model(problem::constraint::Tag::new(t));
+    b.add_linear_domain(
+        vec![(x2, 1), (x0, 1), (x1, -1)],
+        domain::Range::Equal(3),
+        o(1),
+    )
+    .unwrap();
+    b.add_indicator(
+        x0,
+        problem::constraint::ActiveOn::Zero,
+        problem::constraint::IndicatorMode::If,
+        vec![(x1, 1)],
+        problem::scalar::LinearRange::le(0),
+        o(2),
+    )
+    .unwrap();
+    b.add_cardinality(
+        vec![x0, x1],
+        problem::constraint::CardinalitySense::AtMost,
+        1,
+        o(3),
+    )
+    .unwrap();
+    b.objective(vec![(x2, 1)]).unwrap();
+    let prob = b.build().unwrap();
+
+    let mut ov = AblationOverrides::default();
+    ov.disable(ComponentId::Presolve(PresolveRuleId::Probing));
+    assert_mixed_replay_and_ablation(&prob, &ov, "cardinality_reduced_replay");
+}
+
+#[test]
+fn mixed_clique_scc_and_indicator_contradiction_replay_confirm() {
+    // Case 1: Clique/SCC contradiction on binary column `x0` (`row: None`).
+    let mut b1 = problem::builder::Builder::new();
+    let x0 = b1.add_binary().unwrap();
+    let x1 = b1.add_binary().unwrap();
+    let x2 = b1.add_binary().unwrap();
+    let x3 = b1.add_binary().unwrap();
+    let _x4 = b1.add_continuous(0, 3).unwrap();
+    let o = |t| problem::constraint::Origin::Model(problem::constraint::Tag::new(t));
+    b1.add_linear_domain(
+        vec![(x2, 2), (x0, -1), (x1, 2)],
+        domain::Range::Equal(1),
+        o(1),
+    )
+    .unwrap();
+    b1.add_indicator(
+        x0,
+        problem::constraint::ActiveOn::Zero,
+        problem::constraint::IndicatorMode::If,
+        vec![(x1, 1)],
+        problem::scalar::LinearRange::le(0),
+        o(2),
+    )
+    .unwrap();
+    b1.add_cardinality(
+        vec![x0, x1, x2, x3],
+        problem::constraint::CardinalitySense::AtMost,
+        1,
+        o(3),
+    )
+    .unwrap();
+    b1.objective(vec![]).unwrap();
+    let prob1 = b1.build().unwrap();
+    assert_mixed_replay_and_ablation(&prob1, &AblationOverrides::default(), "scc_contradiction");
+
+    // Case 2: Indicator + cardinality contradiction with `Clean` disabled.
+    let mut b2 = problem::builder::Builder::new();
+    let y0 = b2.add_binary().unwrap();
+    let y1 = b2.add_binary().unwrap();
+    let y2 = b2.add_binary().unwrap();
+    let _y3 = b2.add_continuous(0, 3).unwrap();
+    b2.add_linear_domain(vec![(y1, 1), (y0, -1)], domain::Range::Equal(1), o(1))
+        .unwrap();
+    b2.add_indicator(
+        y2,
+        problem::constraint::ActiveOn::Zero,
+        problem::constraint::IndicatorMode::If,
+        vec![(y1, 1), (y0, 1)],
+        problem::scalar::LinearRange::le(0),
+        o(2),
+    )
+    .unwrap();
+    b2.add_cardinality(
+        vec![y0, y1, y2],
+        problem::constraint::CardinalitySense::AtMost,
+        1,
+        o(3),
+    )
+    .unwrap();
+    b2.objective(vec![]).unwrap();
+    let prob2 = b2.build().unwrap();
+    let mut no_clean = AblationOverrides::default();
+    no_clean.disable(ComponentId::Presolve(PresolveRuleId::Clean));
+    assert_mixed_replay_and_ablation(&prob2, &no_clean, "indicator_clean_disabled");
+}
+
+#[test]
+fn mixed_slack_fold_after_clique_side_drop_replays_cleanly() {
+    let mut b = problem::builder::Builder::new();
+    let x0 = b.add_binary().unwrap();
+    let x1 = b.add_binary().unwrap();
+    let x2 = b.add_continuous(0, 3).unwrap();
+    let o = |t| problem::constraint::Origin::Model(problem::constraint::Tag::new(t));
+    b.add_linear_domain(vec![(x0, 1)], domain::Range::AtMost(0), o(1))
+        .unwrap();
+    b.add_linear_domain(
+        vec![(x1, -1), (x0, 2), (x2, 1)],
+        domain::Range::Equal(5),
+        o(2),
+    )
+    .unwrap();
+    b.add_linear_domain(vec![(x0, 1)], domain::Range::AtMost(0), o(3))
+        .unwrap();
+    b.add_indicator(
+        x0,
+        problem::constraint::ActiveOn::Zero,
+        problem::constraint::IndicatorMode::If,
+        vec![(x1, 1), (x1, 2)],
+        problem::scalar::LinearRange::le(0),
+        o(4),
+    )
+    .unwrap();
+    b.add_cardinality(
+        vec![x0, x1],
+        problem::constraint::CardinalitySense::AtMost,
+        1,
+        o(5),
+    )
+    .unwrap();
+    b.objective(vec![(x2, 1)]).unwrap();
+    let prob = b.build().unwrap();
+    let mut no_clean = AblationOverrides::default();
+    no_clean.disable(ComponentId::Presolve(PresolveRuleId::Clean));
+    assert_mixed_replay_and_ablation(&prob, &no_clean, "slack_fold_clique_side_drop");
 }

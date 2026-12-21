@@ -151,17 +151,9 @@ pub struct HeurSuite {
     pub heur_policy: policy::HeurPolicy,
     /// Validated LP bridge policy for simplex dives and completions.
     pub lp_policy: policy::LpBridgePolicy,
-    warm_basis: Option<basis::BasisState>,
-    lowered: Option<Arc<direct::LoweredModel>>,
-    shared_model: Option<Arc<model::Model>>,
-    root_point: Option<Vec<f64>>,
-    pre_lp_seed: Option<Vec<i64>>,
-    root_row_duals: Option<Vec<f64>>,
-    lp_cost_hint_sub_ticks: Option<u64>,
+    lp_ctx: suite_dispatch::HeurLpContext,
     last_stage_work: StageWorkSummary,
     last_delta: scheduler::SchedulerDelta,
-    dual_bound: Option<f64>,
-    completion: verify::CompletionAccount,
 }
 
 impl HeurSuite {
@@ -174,17 +166,9 @@ impl HeurSuite {
             pool: pool::CandidatePool::new(8),
             heur_policy,
             lp_policy,
-            warm_basis: None,
-            lowered: None,
-            shared_model: None,
-            root_point: None,
-            pre_lp_seed: None,
-            root_row_duals: None,
-            lp_cost_hint_sub_ticks: None,
+            lp_ctx: suite_dispatch::HeurLpContext::default(),
             last_stage_work: StageWorkSummary::default(),
             last_delta: scheduler::SchedulerDelta::new(),
-            dual_bound: None,
-            completion: verify::CompletionAccount::default(),
         }
     }
 
@@ -227,47 +211,47 @@ impl HeurSuite {
 
     /// Attaches an optional finite dual objective bound used for relative gap checks.
     pub fn set_dual_bound(&mut self, dual_bound: Option<f64>) {
-        self.dual_bound = dual_bound.filter(|v| v.is_finite());
+        self.lp_ctx.dual_bound = dual_bound.filter(|v| v.is_finite());
     }
 
     /// Attaches an optional pre-cut warm LP basis used to initialize simplex dives and pumps.
     pub fn set_warm_basis(&mut self, warm_basis: Option<basis::BasisState>) {
-        self.warm_basis = warm_basis;
+        self.lp_ctx.warm_basis = warm_basis;
     }
 
     /// Attaches an optional pre-lowered LP model shared across LP-backed heuristics.
     pub fn set_lowered_model(&mut self, lowered: Option<Arc<direct::LoweredModel>>) {
-        self.lowered = lowered;
+        self.lp_ctx.lowered = lowered;
     }
 
     /// Attaches an optional shared `Arc<model::Model>` reused by LP dives without cloning.
     pub fn set_shared_model(&mut self, model: Option<Arc<model::Model>>) {
-        self.shared_model = model;
+        self.lp_ctx.shared_model = model;
     }
 
     /// Stores a pre-LP primal seed assignment consumed by subsequent root rules.
     pub fn set_pre_lp_seed(&mut self, seed: Option<Vec<i64>>) {
-        self.pre_lp_seed = seed;
+        self.lp_ctx.pre_lp_seed = seed;
     }
 
     /// Takes and clears the stored pre-LP primal seed assignment.
     pub fn take_pre_lp_seed(&mut self) -> Option<Vec<i64>> {
-        self.pre_lp_seed.take()
+        self.lp_ctx.pre_lp_seed.take()
     }
 
     /// Attaches an optional root LP primal vector used to orient `DiveArm::Linesearch`.
     pub fn set_root_point(&mut self, root_point: Option<Vec<f64>>) {
-        self.root_point = root_point;
+        self.lp_ctx.root_point = root_point;
     }
 
     /// Attaches optional root LP linear-row dual multipliers used to guide `SetCover`.
     pub fn set_root_row_duals(&mut self, duals: Option<Vec<f64>>) {
-        self.root_row_duals = duals;
+        self.lp_ctx.root_row_duals = duals;
     }
 
     /// Attaches an optional reference LP solve cost in sub-ticks for scaling heuristic LP caps.
     pub fn set_lp_cost_hint_sub_ticks(&mut self, lp_cost_sub_ticks: u64) {
-        self.lp_cost_hint_sub_ticks = (lp_cost_sub_ticks > 0).then_some(lp_cost_sub_ticks);
+        self.lp_ctx.lp_cost_hint_sub_ticks = (lp_cost_sub_ticks > 0).then_some(lp_cost_sub_ticks);
     }
 
     /// Work for the next fresh completion attempt.
@@ -276,20 +260,20 @@ impl HeurSuite {
             km,
             metrics,
             &self.lp_policy,
-            self.lp_cost_hint_sub_ticks,
+            self.lp_ctx.lp_cost_hint_sub_ticks,
         );
 
-        self.completion.grant_sub_ticks(seed, 0)
+        self.lp_ctx.completion.grant_sub_ticks(seed, 0)
     }
 
     /// Hands out the completion account (its measured cost and parked attempt).
     pub fn take_completion_account(&mut self) -> verify::CompletionAccount {
-        std::mem::take(&mut self.completion)
+        std::mem::take(&mut self.lp_ctx.completion)
     }
 
     /// Adopts a completion account handed out by another suite of the same model.
     pub fn adopt_completion_account(&mut self, account: verify::CompletionAccount) {
-        self.completion.adopt(account);
+        self.lp_ctx.completion.adopt(account);
     }
 
     /// Notifies the scheduler of a global dual-bound improvement, halving standard miss backoff
@@ -356,8 +340,8 @@ impl HeurSuite {
         if let Some(root_pt) = hints.root_point {
             // The slice compare touches up to every entry; a refresh copies them all.
             let mut touched = root_pt.len();
-            if self.root_point.as_deref() != Some(root_pt) {
-                self.root_point = Some(root_pt.to_vec());
+            if self.lp_ctx.root_point.as_deref() != Some(root_pt) {
+                self.lp_ctx.root_point = Some(root_pt.to_vec());
                 touched = touched.saturating_add(root_pt.len());
             }
             clock.record(
@@ -365,7 +349,7 @@ impl HeurSuite {
                 u64::try_from(touched.max(1)).unwrap_or(u64::MAX),
             );
         } else if req.stage == heur::ExecutionStage::Root
-            && self.root_point.is_none()
+            && self.lp_ctx.root_point.is_none()
             && let Some(rel) = req.relaxation
         {
             let cached: Vec<f64> = req
@@ -378,7 +362,7 @@ impl HeurSuite {
                 clock::CounterFamily::Scan,
                 u64::try_from(cached.len().max(1)).unwrap_or(u64::MAX),
             );
-            self.root_point = Some(cached);
+            self.lp_ctx.root_point = Some(cached);
         }
         self.last_stage_work = StageWorkSummary::default();
         self.last_delta = scheduler::SchedulerDelta::new();
@@ -397,6 +381,7 @@ impl HeurSuite {
         let node_lp_sub = req.metrics.phase_sub_ticks(metrics::Phase::NodeLp);
         let root_lp_sub = req.metrics.phase_sub_ticks(metrics::Phase::RootLp);
         let eff_root_lp_sub = self
+            .lp_ctx
             .lp_cost_hint_sub_ticks
             .map_or(root_lp_sub, |h| root_lp_sub.max(h));
         let lns_prior =
@@ -466,7 +451,7 @@ impl HeurSuite {
                 req.model,
                 req.metrics,
                 &self.lp_policy,
-                self.lp_cost_hint_sub_ticks,
+                self.lp_ctx.lp_cost_hint_sub_ticks,
             )
         } else {
             0
@@ -485,18 +470,23 @@ impl HeurSuite {
                 ))
         };
         let attempt_comp_cap = if model_has_cont {
-            attempt_cap(&self.completion, None, 0)
+            attempt_cap(&self.lp_ctx.completion, None, 0)
         } else {
             0
         };
         // A parked attempt is owed its own grant on top of the fresh attempts.
         let resume_extra = self
+            .lp_ctx
             .completion
             .resumable(live_lp.is_some())
             .filter(|_| model_has_cont)
             .map_or(0, |p| {
-                attempt_cap(&self.completion, Some(&p.basis), p.invested_sub_ticks)
-                    .saturating_sub(attempt_comp_cap)
+                attempt_cap(
+                    &self.lp_ctx.completion,
+                    Some(&p.basis),
+                    p.invested_sub_ticks,
+                )
+                .saturating_sub(attempt_comp_cap)
             });
         let stage_comp_cap = attempt_comp_cap
             .saturating_mul(u64::try_from(total_rules.max(1)).unwrap_or(u64::MAX))
@@ -659,16 +649,19 @@ impl HeurSuite {
                 st,
                 suite_dispatch::DispatchShared {
                     pool: &self.pool,
-                    shared_model: self.shared_model.as_ref(),
-                    warm_basis: self.warm_basis.as_ref(),
-                    lowered: self.lowered.as_ref(),
-                    root_point: suite_dispatch::root_point_hint(hints, self.root_point.as_deref()),
+                    shared_model: self.lp_ctx.shared_model.as_ref(),
+                    warm_basis: self.lp_ctx.warm_basis.as_ref(),
+                    lowered: self.lp_ctx.lowered.as_ref(),
+                    root_point: suite_dispatch::root_point_hint(
+                        hints,
+                        self.lp_ctx.root_point.as_deref(),
+                    ),
                     pseudocosts: hints.pseudocosts,
                     local_boxes,
-                    pre_lp_seed: self.pre_lp_seed.as_deref(),
+                    pre_lp_seed: self.lp_ctx.pre_lp_seed.as_deref(),
                     live_lp: live_lp.as_deref_mut(),
-                    root_row_duals: self.root_row_duals.as_deref(),
-                    lp_cost_hint_sub_ticks: self.lp_cost_hint_sub_ticks,
+                    root_row_duals: self.lp_ctx.root_row_duals.as_deref(),
+                    lp_cost_hint_sub_ticks: self.lp_ctx.lp_cost_hint_sub_ticks,
                 },
                 clock,
             )?;
@@ -697,7 +690,11 @@ impl HeurSuite {
 
             // Decoupled sibling ClockFrame for mixed-integer continuous LP completion; an
             // attempt interrupted on its budget resumes first from the basis it reached.
-            let has_resume = self.completion.resumable(live_lp.is_some()).is_some();
+            let has_resume = self
+                .lp_ctx
+                .completion
+                .resumable(live_lp.is_some())
+                .is_some();
             if cand.is_none()
                 && (!skeletons.is_empty() || has_resume)
                 && !clock.is_frame_expired()
@@ -710,7 +707,7 @@ impl HeurSuite {
                     clock,
                 );
                 let resumed = if has_resume {
-                    self.completion.take_pending()
+                    self.lp_ctx.completion.take_pending()
                 } else {
                     None
                 };
@@ -761,7 +758,7 @@ impl HeurSuite {
                             || clock::CancelToken::any_cancelled(req.cancel)
                         {
                             if let Some(basis) = warm {
-                                self.completion.park(verify::PendingCompletion {
+                                self.lp_ctx.completion.park(verify::PendingCompletion {
                                     skeleton: skel,
                                     basis,
                                     invested_sub_ticks: invested,
@@ -771,6 +768,7 @@ impl HeurSuite {
                         }
                         let attempt_t0 = comp_frame.elapsed_sub_ticks();
                         let grant = self
+                            .lp_ctx
                             .completion
                             .grant_sub_ticks(comp_seed, invested)
                             .saturating_add(overhead);
@@ -788,9 +786,11 @@ impl HeurSuite {
                         )?;
                         let attempt_spent =
                             comp_frame.elapsed_sub_ticks().saturating_sub(attempt_t0);
-                        self.completion.record(invested, attempt_spent, attempt.end);
+                        self.lp_ctx
+                            .completion
+                            .record(invested, attempt_spent, attempt.end);
                         if let Some(basis) = attempt.resume_basis {
-                            self.completion.park(verify::PendingCompletion {
+                            self.lp_ctx.completion.park(verify::PendingCompletion {
                                 skeleton: skel,
                                 basis,
                                 invested_sub_ticks: invested.saturating_add(attempt_spent),
@@ -824,7 +824,7 @@ impl HeurSuite {
                 } else if let Some((skeleton, Some(basis), invested_sub_ticks)) =
                     attempts.into_iter().next()
                 {
-                    self.completion.park(verify::PendingCompletion {
+                    self.lp_ctx.completion.park(verify::PendingCompletion {
                         skeleton,
                         basis,
                         invested_sub_ticks,
@@ -837,7 +837,7 @@ impl HeurSuite {
             if let Some(ref mut pf) = lock_partial_fixing
                 && let Some(seed) = pf.seed.take()
             {
-                self.pre_lp_seed = Some(seed);
+                self.lp_ctx.pre_lp_seed = Some(seed);
             }
             if cand.is_none()
                 && let Some(avail_fix_budget) = suite_pre_lp::lock_fixing_submip_budget(
@@ -931,7 +931,7 @@ impl HeurSuite {
                         gap_closed_frac = scheduler::compute_improvement_frac_and_ppm(
                             prev_best_obj.as_ref(),
                             &c.objective,
-                            self.dual_bound,
+                            self.lp_ctx.dual_bound,
                         )
                         .0;
                         scheduler::IncumbentOutcome::FoundIncumbent
@@ -1014,19 +1014,19 @@ impl HeurSuite {
                             st,
                             suite_dispatch::DispatchShared {
                                 pool: &self.pool,
-                                shared_model: self.shared_model.as_ref(),
-                                warm_basis: self.warm_basis.as_ref(),
-                                lowered: self.lowered.as_ref(),
+                                shared_model: self.lp_ctx.shared_model.as_ref(),
+                                warm_basis: self.lp_ctx.warm_basis.as_ref(),
+                                lowered: self.lp_ctx.lowered.as_ref(),
                                 root_point: suite_dispatch::root_point_hint(
                                     hints,
-                                    self.root_point.as_deref(),
+                                    self.lp_ctx.root_point.as_deref(),
                                 ),
                                 pseudocosts: hints.pseudocosts,
                                 local_boxes,
-                                pre_lp_seed: self.pre_lp_seed.as_deref(),
+                                pre_lp_seed: self.lp_ctx.pre_lp_seed.as_deref(),
                                 live_lp: None,
                                 root_row_duals: None,
-                                lp_cost_hint_sub_ticks: self.lp_cost_hint_sub_ticks,
+                                lp_cost_hint_sub_ticks: self.lp_ctx.lp_cost_hint_sub_ticks,
                             },
                             clock,
                         )?;
@@ -1054,7 +1054,7 @@ impl HeurSuite {
                             let frac = scheduler::compute_improvement_frac_and_ppm(
                                 jump_prev_best.as_ref(),
                                 &jc.objective,
-                                self.dual_bound,
+                                self.lp_ctx.dual_bound,
                             )
                             .0;
                             discovered.push(jc);
@@ -2446,7 +2446,7 @@ mod tests {
             assert!(!cands.is_empty(), "n={n}: rounded point not completed");
             // The completion ran on the live LP and handed it back unchanged.
             assert_eq!(live_lp.primal_iterate(), Some(primal), "n={n}");
-            assert!(!suite.completion.resumable(true).is_some(), "n={n}");
+            assert!(!suite.lp_ctx.completion.resumable(true).is_some(), "n={n}");
         }
     }
 
@@ -2494,7 +2494,7 @@ mod tests {
             let found_probe =
                 root_rounding_on_live_lp(&mut probe, &km, &rel, &full, &mut live_lp, &mut clk);
             assert!(!found_probe.is_empty(), "n={n}");
-            let uncapped = probe.completion.grant_sub_ticks(1, 0);
+            let uncapped = probe.lp_ctx.completion.grant_sub_ticks(1, 0);
             let mut m = metrics::Metrics::default();
             m.merge_lp_cost(lp_cost::LpCostRecord::measured_anchored(
                 1,
@@ -2508,6 +2508,7 @@ mod tests {
             let mut found = false;
             for _ in 0..24 {
                 let (warm, invested) = suite
+                    .lp_ctx
                     .completion
                     .resumable(true)
                     .map_or((None, 0), |p| (Some(p.basis.clone()), p.invested_sub_ticks));
@@ -2518,6 +2519,7 @@ mod tests {
                     weights,
                 );
                 let grant = suite
+                    .lp_ctx
                     .completion
                     .grant_sub_ticks(seed, invested)
                     .saturating_add(overhead);
@@ -2525,11 +2527,11 @@ mod tests {
                     root_rounding_on_live_lp(&mut suite, &km, &rel, &m, &mut live_lp, &mut clk);
                 assert_eq!(live_lp.primal_iterate(), Some(primal.clone()), "n={n}");
                 if cands.is_empty() {
-                    let after = suite.completion.resumable(true).expect("parked");
+                    let after = suite.lp_ctx.completion.resumable(true).expect("parked");
                     let spent = after.invested_sub_ticks.saturating_sub(invested);
                     attempts.push((grant, spent, verify::AttemptEnd::Expired));
                 } else {
-                    let total = suite.completion.grant_sub_ticks(1, 0);
+                    let total = suite.lp_ctx.completion.grant_sub_ticks(1, 0);
                     attempts.push((
                         grant,
                         total.saturating_sub(invested),
@@ -2540,7 +2542,7 @@ mod tests {
                 }
             }
             assert!(found, "n={n}: resumed completion never settled");
-            assert!(suite.completion.resumable(true).is_none(), "n={n}");
+            assert!(suite.lp_ctx.completion.resumable(true).is_none(), "n={n}");
             assert!(
                 attempts.len() >= 2,
                 "n={n}: the seed did not starve the first attempt"
@@ -2554,7 +2556,7 @@ mod tests {
                 }
             }
             let count = u64::try_from(attempts.len()).expect("count");
-            let settled_total = suite.completion.grant_sub_ticks(1, 0);
+            let settled_total = suite.lp_ctx.completion.grant_sub_ticks(1, 0);
             assert!(
                 settled_total <= uncapped.saturating_mul(2).saturating_add(count * quantum),
                 "n={n}: settled {settled_total} vs uncapped {uncapped}, {count} attempts"

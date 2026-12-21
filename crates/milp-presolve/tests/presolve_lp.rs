@@ -38,7 +38,8 @@ fn equality_substitution_declines_objective_above_coeff_limit_and_lowers_to_lp()
     .expect("aggregate 1");
     assert!(!prog1);
     assert!(
-        !ws1.records
+        !ws1.log
+            .records
             .iter()
             .any(|r| matches!(r, record::Record::Substituted { .. })),
         "equality substitution must decline when objective coeff exceeds 2^46"
@@ -79,7 +80,8 @@ fn equality_substitution_declines_objective_above_coeff_limit_and_lowers_to_lp()
     .expect("aggregate 2");
     assert!(!prog2);
     assert!(
-        !ws2.records
+        !ws2.log
+            .records
             .iter()
             .any(|r| matches!(r, record::Record::Substituted { .. })),
         "equality substitution must decline when objective coeff exceeds i64::MAX"
@@ -137,7 +139,8 @@ fn probing_substitution_declines_objective_above_coeff_limit_and_lowers_to_lp() 
     )
     .expect("probing1");
     assert!(
-        !ws1.records
+        !ws1.log
+            .records
             .iter()
             .any(|r| matches!(r, record::Record::ProbingAggregated { .. })),
         "probing aggregation must decline when objective coeff exceeds 2^46"
@@ -145,7 +148,7 @@ fn probing_substitution_declines_objective_above_coeff_limit_and_lowers_to_lp() 
     let red1 = emit::emit_reduced(&ws1, &prob1, None, &mut clk1).expect("emit_reduced 1");
     direct::lower_problem(&red1.problem).expect("LP lowering 1 must succeed");
     let mut rclk1 = clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform());
-    replay::verify_replay(&prob1, &ws1.records, None, &mut rclk1).expect("replay 1");
+    replay::verify_replay(&prob1, &ws1.log.records, None, &mut rclk1).expect("replay 1");
 
     // Case 2: Probing substitution would yield `2^46 * 2^45 = 2^91 > i64::MAX`.
     let mut b2 = problem::builder::Builder::new();
@@ -191,7 +194,8 @@ fn probing_substitution_declines_objective_above_coeff_limit_and_lowers_to_lp() 
     )
     .expect("probing2");
     assert!(
-        !ws2.records
+        !ws2.log
+            .records
             .iter()
             .any(|r| matches!(r, record::Record::ProbingAggregated { .. })),
         "probing aggregation must decline when objective coeff exceeds i64::MAX"
@@ -199,5 +203,5 @@ fn probing_substitution_declines_objective_above_coeff_limit_and_lowers_to_lp() 
     let red2 = emit::emit_reduced(&ws2, &prob2, None, &mut clk2).expect("emit_reduced 2");
     direct::lower_problem(&red2.problem).expect("LP lowering 2 must succeed");
     let mut rclk2 = clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform());
-    replay::verify_replay(&prob2, &ws2.records, None, &mut rclk2).expect("replay 2");
+    replay::verify_replay(&prob2, &ws2.log.records, None, &mut rclk2).expect("replay 2");
 }

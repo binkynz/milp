@@ -28,16 +28,6 @@ pub(crate) struct CoverIndex {
 }
 
 impl CoverIndex {
-    /// Indexes every clique of `cliques` as plain.
-    #[cfg(test)]
-    pub(super) fn plain(cliques: &kernel::structure::CliqueTable) -> Self {
-        let mut out = Self::default();
-        for (c_idx, rec) in cliques.records().iter().enumerate() {
-            out.register(c_idx, &rec.members, None);
-        }
-        out
-    }
-
     /// Records the family of one knapsack row, `lits` (with their heaviness) in weight order;
     /// its cliques are bound by [`Self::register`] as they are kept.
     pub(super) fn add_family(
