@@ -1,10 +1,10 @@
 //! LP-assisted strong-branching selection loop with probing, caching, dominance, and learning.
 
-use milp_core::clock;
-use milp_core::domain;
 use milp_core::problem::column;
+use milp_core::{clock, domain, invariant};
 use milp_exact::number;
 use milp_model::kernel::pseudocost as kpc;
+use milp_simplex::bound;
 
 use super::budget;
 use super::probe_eval;
@@ -359,9 +359,18 @@ impl super::ReliabilitySelector {
                         self.probe_cache.evict_node(node_key);
                         return Err(branch::BranchError::Session(err));
                     }
-                    if let Err(err) = lp.tighten_column(cand.col, forced_side, forced_val) {
-                        self.probe_cache.evict_node(node_key);
-                        return Err(branch::BranchError::Session(err));
+                    match lp.tighten_column(cand.col, forced_side, forced_val) {
+                        Ok(bound::Tightened::Applied | bound::Tightened::Unchanged) => {}
+                        Ok(bound::Tightened::Empty) => {
+                            self.probe_cache.evict_node(node_key);
+                            return Err(branch::BranchError::Invariant(invariant::Error::new(
+                                &"branch::select::lp_select::lp_box_desync",
+                            )));
+                        }
+                        Err(err) => {
+                            self.probe_cache.evict_node(node_key);
+                            return Err(branch::BranchError::Session(err));
+                        }
                     }
                     extra_fixings.push(branch::DomainBoundChange::new(
                         cand.col,

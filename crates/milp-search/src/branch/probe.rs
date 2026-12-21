@@ -1,13 +1,13 @@
 //! Strong-branching LP probing engine operating strictly through [`milp_model::lp_bridge::session::LpSession`]
 //! and [`trail::BranchTrail`] with strict prefix determinism on [`clock::DetClock`].
 
-use milp_core::clock;
-use milp_core::domain;
 use milp_core::problem::column;
+use milp_core::{clock, domain, invariant};
 use milp_exact::number;
 use milp_model::kernel::{conflict, metrics};
 use milp_model::lp_bridge::session;
 use milp_model::policy;
+use milp_simplex::bound;
 
 use crate::branch::{self, learn, pseudocost, state, store, trail};
 
@@ -280,9 +280,17 @@ fn run_arm_inner(
         }
     }
 
-    let _ = lp
+    match lp
         .tighten_column(col, side, bound)
-        .map_err(branch::BranchError::Session)?;
+        .map_err(branch::BranchError::Session)?
+    {
+        bound::Tightened::Applied | bound::Tightened::Unchanged => {}
+        bound::Tightened::Empty => {
+            return Err(branch::BranchError::Invariant(invariant::Error::new(
+                &"branch::probe::run_arm_inner::lp_box_desync",
+            )));
+        }
+    }
 
     if clock::CancelToken::any_cancelled(cancel)
         || clock.is_frame_expired()

@@ -3,11 +3,13 @@
 
 use milp_core::clock;
 use milp_core::domain;
+use milp_core::invariant;
 use milp_core::problem::objective;
 use milp_core::space::validity;
 use milp_model::kernel::{
     cert_policy, conflict, metrics, model, propagation, trail as kernel_trail,
 };
+use milp_simplex::bound;
 use milp_sym::propagate as sym_prop;
 
 use crate::branch::{self, learn, state, store, trail};
@@ -172,11 +174,19 @@ pub fn tighten_and_propagate_node(
                 {
                     return Ok(false);
                 }
-                let _ = st
+                match st
                     .engine
                     .lp
                     .tighten_column(delta.column, delta.side, delta.value)
-                    .map_err(branch::BranchError::Session)?;
+                    .map_err(branch::BranchError::Session)?
+                {
+                    bound::Tightened::Applied | bound::Tightened::Unchanged => {}
+                    bound::Tightened::Empty => {
+                        return Err(branch::BranchError::Invariant(invariant::Error::new(
+                            &"branch::explain::propagate::lp_box_desync",
+                        )));
+                    }
+                }
             }
         } else if !trail::tighten_trail_and_lp(
             st.engine.trail,

@@ -1051,6 +1051,116 @@ mod tests {
     }
 
     #[test]
+    fn root_face_fixings_rejects_lp_box_desync_on_tightened_empty() {
+        use std::sync::Arc;
+
+        use milp_simplex::bound;
+
+        use crate::branch::{reduced_costs, state, trail};
+
+        let mut mb = builder::Builder::new();
+        let x0 = mb.add_binary().expect("x0");
+        let x1 = mb.add_binary().expect("x1");
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x0, 1), (x1, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj");
+        let prob = Arc::new(mb.build().expect("prob"));
+        let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
+        let ctx = state::LevelContext::new(bundle, 0, None);
+        let mip = policy::MipPolicy::default();
+        let mut lp = session::LpSession::from_problem(&prob, mip.lp_bridge).expect("lp");
+        let mut root_trail = trail::BranchTrail::from_model(&ctx.problems.kernel_model);
+        let mut fixings = reduced_costs::GlobalFixingTable::default();
+        let mut deltas = Vec::new();
+        let cutoff_val = ctx
+            .objective
+            .base_validity
+            .join(ctx.objective.cutoff_validity())
+            .expect("cutoff validity");
+
+        // Desync the LP box relative to `root_trail`: LP fixes x0 >= 1 while trail keeps [0, 1].
+        assert_eq!(
+            lp.tighten_column(x0, domain::Side::Lower, 1).expect("lp"),
+            bound::Tightened::Applied
+        );
+        let res = super::resolve_step::apply_root_face_fixings(
+            ctx.objective.active_level,
+            cutoff_val,
+            &[(x0, domain::Side::Upper, 0)],
+            &mut root_trail,
+            &mut lp,
+            &mut fixings,
+            &mut deltas,
+        );
+        assert!(
+            matches!(res, Err(crate::SearchError::Invariant { .. })),
+            "expected loud invariant error on Tightened::Empty, got {res:?}"
+        );
+        assert!(deltas.is_empty());
+    }
+
+    #[test]
+    fn reapply_trail_fixings_rejects_lp_box_desync_on_tightened_empty() {
+        use std::sync::Arc;
+
+        use milp_model::kernel::trail as kernel_trail;
+        use milp_simplex::bound;
+
+        use crate::branch::{state, trail};
+
+        for (trail_side, trail_val, lp_side, lp_val) in [
+            (domain::Side::Upper, 0_i64, domain::Side::Lower, 1_i64),
+            (domain::Side::Lower, 1_i64, domain::Side::Upper, 0_i64),
+        ] {
+            let mut mb = builder::Builder::new();
+            let x0 = mb.add_binary().expect("x0");
+            mb.add_level(
+                objective::Sense::Minimize,
+                vec![(x0, 1)],
+                0_i64,
+                objective::HoldRule::exact(),
+            )
+            .expect("obj");
+            let prob = Arc::new(mb.build().expect("prob"));
+            let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
+            let ctx = state::LevelContext::new(bundle, 0, None);
+            let mip = policy::MipPolicy::default();
+            let mut lp = session::LpSession::from_problem(&prob, mip.lp_bridge).expect("lp");
+            let mut root_trail = trail::BranchTrail::from_model(&ctx.problems.kernel_model);
+
+            assert_eq!(
+                root_trail
+                    .tighten(
+                        x0,
+                        trail_side,
+                        trail_val,
+                        kernel_trail::TrailReason::ObjectiveCutoff {
+                            level: ctx.objective.active_level,
+                        },
+                        trail::BoxOrigin::Exact,
+                        false,
+                    )
+                    .expect("trail"),
+                kernel_trail::TightenOutcome::Tightened
+            );
+            assert_eq!(
+                lp.tighten_column(x0, lp_side, lp_val).expect("lp"),
+                bound::Tightened::Applied
+            );
+
+            let res = aging::reapply_trail_fixings_to_lp(&prob, &root_trail, &mut lp);
+            assert!(
+                matches!(res, Err(crate::SearchError::Invariant { .. })),
+                "expected loud invariant error on Tightened::Empty for {trail_side:?}, got {res:?}"
+            );
+        }
+    }
+
+    #[test]
     fn separate_step_preserves_cutoff_reach_and_does_not_widen_across_lex_levels() {
         use std::sync::Arc;
 

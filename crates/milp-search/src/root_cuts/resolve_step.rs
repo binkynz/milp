@@ -1,9 +1,10 @@
 //! Post-cut LP re-solve, reduced-cost fixing, integrality closure, and tail-off purge.
 
-use milp_core::clock;
+use milp_core::{clock, invariant};
 use milp_cuts::control as scheduler;
 use milp_model::kernel::{metrics, trail as kernel_trail};
 use milp_model::lp_bridge::{basis, session};
+use milp_simplex::bound;
 
 use super::aging;
 use super::phase;
@@ -430,9 +431,16 @@ pub(super) fn apply_root_face_fixings(
             false,
         ) {
             Ok(kernel_trail::TightenOutcome::Tightened) => {
-                // `Tightened::Empty` leaves the LP interval unmodified; `root_trail` holds the
-                // exact fixing and any crossed LP box is caught on the next solve or trail sync.
-                let _ = lp.tighten_column(col, side, val)?;
+                match lp.tighten_column(col, side, val)? {
+                    bound::Tightened::Applied | bound::Tightened::Unchanged => {}
+                    bound::Tightened::Empty => {
+                        return Err(search::SearchError::Invariant {
+                            detail: invariant::Error::new(
+                                &"root_cuts::apply_root_face_fixings::lp_box_desync",
+                            ),
+                        });
+                    }
+                }
                 rc_fixings.push(reduced_costs::GlobalFixing::new(col, side, val, cutoff_val));
                 deltas.push(
                     trail::PendingBoundDelta::new(col, side, val, trail::BoxOrigin::Exact)

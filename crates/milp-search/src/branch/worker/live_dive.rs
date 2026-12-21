@@ -1,10 +1,11 @@
 //! Credit-gated warm-basis live-node diving request, result, and step execution.
 
 use milp_core::problem::column;
-use milp_core::{clock, domain};
+use milp_core::{clock, domain, invariant};
 use milp_model::kernel::{dive, trail as kernel_trail};
 use milp_model::lp_bridge::session;
 use milp_model::policy;
+use milp_simplex::bound;
 
 use super::live_dive_ops;
 use super::path_cache;
@@ -288,11 +289,21 @@ impl super::WorkerState {
                                     delta_ok = false;
                                     break;
                                 }
-                                let _ = self
+                                match self
                                     .relaxation
                                     .lp
                                     .tighten_column(delta.column, delta.side, delta.value)
-                                    .map_err(branch::BranchError::Session)?;
+                                    .map_err(branch::BranchError::Session)?
+                                {
+                                    bound::Tightened::Applied | bound::Tightened::Unchanged => {}
+                                    bound::Tightened::Empty => {
+                                        return Err(branch::BranchError::Invariant(
+                                            invariant::Error::new(
+                                                &"branch::worker::live_dive::lp_box_desync",
+                                            ),
+                                        ));
+                                    }
+                                }
                             }
                         } else if !trail::tighten_trail_and_lp(
                             &mut self.relaxation.trail,

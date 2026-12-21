@@ -1,10 +1,11 @@
 //! Node-level reversible domain trail wrapping [`milp_model::kernel::trail::Trail`] with
 //! exact-vs-steering origin metadata, symmetry taint bits, and pending bound delta records.
 
-use milp_core::domain;
 use milp_core::problem::column;
+use milp_core::{domain, invariant};
 use milp_model::kernel::{model, trail as kernel_trail};
 use milp_model::lp_bridge::session;
+use milp_simplex::bound;
 
 use crate::branch;
 
@@ -393,9 +394,17 @@ pub fn tighten_trail_and_lp(
         if lp_would_cross(lp, col, side, val) {
             return Ok(false);
         }
-        let _ = lp
+        match lp
             .tighten_column(col, side, val)
-            .map_err(branch::BranchError::Session)?;
+            .map_err(branch::BranchError::Session)?
+        {
+            bound::Tightened::Applied | bound::Tightened::Unchanged => {}
+            bound::Tightened::Empty => {
+                return Err(branch::BranchError::Invariant(invariant::Error::new(
+                    &"branch::trail::tighten_trail_and_lp::lp_box_desync",
+                )));
+            }
+        }
     }
 
     Ok(true)
@@ -417,9 +426,17 @@ pub fn sync_trail_entries_to_lp(
         if lp_would_cross(lp, entry.column, entry.side, entry.applied) {
             return Ok(false);
         }
-        let _ = lp
+        match lp
             .tighten_column(entry.column, entry.side, entry.applied)
-            .map_err(branch::BranchError::Session)?;
+            .map_err(branch::BranchError::Session)?
+        {
+            bound::Tightened::Applied | bound::Tightened::Unchanged => {}
+            bound::Tightened::Empty => {
+                return Err(branch::BranchError::Invariant(invariant::Error::new(
+                    &"branch::trail::sync_trail_entries_to_lp::lp_box_desync",
+                )));
+            }
+        }
     }
 
     Ok(true)

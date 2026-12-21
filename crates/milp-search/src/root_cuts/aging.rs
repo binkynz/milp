@@ -2,11 +2,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use milp_core::{clock, domain, problem, row_origin};
+use milp_core::{clock, domain, invariant, problem, row_origin};
 use milp_cuts::control::round;
 use milp_cuts::pool;
 use milp_model::lp_bridge::{basis, session};
 use milp_model::policy;
+use milp_simplex::bound;
 
 use super::phase;
 use crate as search;
@@ -210,7 +211,7 @@ pub(super) fn reapply_trail_fixings_to_lp(
     prob: &problem::Problem,
     root_trail: &trail::BranchTrail,
     lp: &mut session::LpSession,
-) -> Result<(), session::SessionError> {
+) -> Result<(), search::SearchError> {
     // Apply net final bounds per touched column without attempting to widen already-tighter LP bounds.
     let mut seen = BTreeSet::new();
     for entry in root_trail.kernel().entries() {
@@ -222,17 +223,33 @@ pub(super) fn reapply_trail_fixings_to_lp(
             continue;
         };
         let cur = lp.column_bounds(col);
-        // `Tightened::Empty` leaves the LP interval unmodified without skipping later trail
-        // columns; callers immediately re-solve the LP after compaction to handle infeasibility.
         if let Some(lo) = final_box.lower.finite()
             && cur.is_none_or(|b| lo > b.lower())
         {
-            let _ = lp.tighten_column(col, domain::Side::Lower, lo)?;
+            match lp.tighten_column(col, domain::Side::Lower, lo)? {
+                bound::Tightened::Applied | bound::Tightened::Unchanged => {}
+                bound::Tightened::Empty => {
+                    return Err(search::SearchError::Invariant {
+                        detail: invariant::Error::new(
+                            &"root_cuts::reapply_trail_fixings_to_lp::lp_box_desync",
+                        ),
+                    });
+                }
+            }
         }
         if let Some(hi) = final_box.upper.finite()
             && cur.is_none_or(|b| hi < b.upper())
         {
-            let _ = lp.tighten_column(col, domain::Side::Upper, hi)?;
+            match lp.tighten_column(col, domain::Side::Upper, hi)? {
+                bound::Tightened::Applied | bound::Tightened::Unchanged => {}
+                bound::Tightened::Empty => {
+                    return Err(search::SearchError::Invariant {
+                        detail: invariant::Error::new(
+                            &"root_cuts::reapply_trail_fixings_to_lp::lp_box_desync",
+                        ),
+                    });
+                }
+            }
         }
     }
 

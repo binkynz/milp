@@ -8,6 +8,7 @@ use milp_model::kernel::{cert_policy, cut, cut_proof, metrics, trail};
 use milp_model::lp_bridge::session;
 use milp_model::policy;
 use milp_presolve::postsolve;
+use milp_simplex::bound;
 
 use super::records;
 use super::slice_policy;
@@ -272,11 +273,12 @@ pub(super) fn maybe_polish_deferred_root_dual_bound(
     if lp
         .activate_objective(tree.ctx_arc.objective.active_slot)
         .is_ok()
-        && rp
-            .deltas
-            .iter()
-            .try_for_each(|&(col, side, val)| lp.tighten_column(col, side, val).map(|_| ()))
-            .is_ok()
+        && rp.deltas.iter().all(|&(col, side, val)| {
+            matches!(
+                lp.tighten_column(col, side, val),
+                Ok(bound::Tightened::Applied | bound::Tightened::Unchanged)
+            )
+        })
     {
         if !rp.cuts.is_empty() {
             let batch_rows: Vec<(&[(problem::column::Id, i64)], domain::Range)> = rp
