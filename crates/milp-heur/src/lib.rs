@@ -474,7 +474,7 @@ pub struct HeurExecResult {
     /// Primary candidate outcome emitted by the heuristic invocation.
     pub outcome: HeurOutcome,
     pub(crate) skeletons: Vec<verify::PendingSkeleton>,
-    pub(crate) lock_fixing_partial: Option<adapter::LockFixingPartialFixing>,
+    pub(crate) lock_fixing_partial: Option<adapter::context::LockFixingPartialFixing>,
     pub(crate) submip_reach: submip::SubMipReach,
 }
 
@@ -500,8 +500,8 @@ pub struct HeurContext<'a> {
     pub pool: &'a pool::CandidatePool,
     /// Pre-extracted structural model graph shared across rules in the stage.
     pub structure: &'a kernel::structure::Structure,
-    pub(crate) artifacts: adapter::SharedLpArtifacts<'a>,
-    pub(crate) ctrl: adapter::RunControl<'a>,
+    pub(crate) artifacts: adapter::context::SharedLpArtifacts<'a>,
+    pub(crate) ctrl: adapter::context::RunControl<'a>,
 }
 
 impl<'a> HeurContext<'a> {
@@ -516,12 +516,12 @@ impl<'a> HeurContext<'a> {
             input,
             pool,
             structure,
-            artifacts: adapter::SharedLpArtifacts::empty(if input.incumbent.is_some() {
+            artifacts: adapter::context::SharedLpArtifacts::empty(if input.incumbent.is_some() {
                 kernel::regime::IncumbentState::Present
             } else {
                 kernel::regime::IncumbentState::Absent
             }),
-            ctrl: adapter::RunControl::default(),
+            ctrl: adapter::context::RunControl::default(),
         }
     }
 
@@ -529,8 +529,8 @@ impl<'a> HeurContext<'a> {
         input: HeurRunInput<'a>,
         pool: &'a pool::CandidatePool,
         structure: &'a kernel::structure::Structure,
-        artifacts: adapter::SharedLpArtifacts<'a>,
-        ctrl: adapter::RunControl<'a>,
+        artifacts: adapter::context::SharedLpArtifacts<'a>,
+        ctrl: adapter::context::RunControl<'a>,
     ) -> Self {
         Self {
             input,

@@ -1783,7 +1783,7 @@ fn aggregator_allows_unit_pivots_across_heterogeneous_scales_and_solves_exactly(
 
 #[test]
 fn restore_basis_carries_adapted_weights_and_reweighs_only_unmapped_basics_across_ladder() {
-    use crate::dual::{devex_weight as weight, iteration};
+    use crate::dual::devex_weight as weight;
 
     for k in [1_usize, 2, 3] {
         let mut b = builder::Builder::new();
@@ -1987,9 +1987,10 @@ fn restore_basis_carries_adapted_weights_and_reweighs_only_unmapped_basics_acros
             warm_eng.dual().pricing().weights().provenance(),
             weight::Provenance::Exact
         );
-        let mut expected_debt = iteration::Debt::default();
+        let mut expected_debt = crate::basis::work::Debt::default();
         expected_debt.owe(
-            iteration::Work::refactor(orig.rows()).plus(iteration::Work::reweigh(stale_count)),
+            crate::basis::work::Work::refactor(orig.rows())
+                .plus(crate::basis::work::Work::reweigh(stale_count)),
         );
         assert_eq!(warm_eng.dual().debt(), expected_debt, "k={k}");
 

@@ -77,7 +77,7 @@ pub(super) fn record_child_lp_pseudocost(
         .filter(|v| v.is_finite())
         .unwrap_or(0.5);
     let per_unit = pseudocost::compute_unit_gain_f64(lp_value, parent_obj, child_obj, dir);
-    let unit_gain_ppm = pseudocost::float_to_clamped_ppm(per_unit);
+    let unit_gain_ppm = pseudocost::scoring::float_to_clamped_ppm(per_unit);
     let scoring = worker.policies.mip.branch.scoring;
     worker
         .policies

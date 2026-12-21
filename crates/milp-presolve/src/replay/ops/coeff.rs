@@ -127,7 +127,7 @@ pub(in crate::replay) fn replay_coefficient_tightened(
                 new_coeff,
             ) || indicator_shadow::matches_indicator_big_m_tighten(
                 ws, &row, col_slot, new_coeff,
-            ) || clique::verify_row_coeff_tighten_with_cliques(
+            ) || clique::coeff::verify_row_coeff_tighten_with_cliques(
                 ws, &row, col_slot, new_coeff, clock,
             ))
         {
@@ -138,7 +138,7 @@ pub(in crate::replay) fn replay_coefficient_tightened(
             ws.replace_row_terms(r_idx, next.terms);
             return true;
         }
-        if attempt != 0 || !clique::drop_redundant_row_side(ws, r_idx, clock) {
+        if attempt != 0 || !clique::coeff::drop_redundant_row_side(ws, r_idx, clock) {
             return false;
         }
     }

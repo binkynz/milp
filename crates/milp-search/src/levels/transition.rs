@@ -144,7 +144,7 @@ pub(super) fn advance_blocks_to_next_level(
 
         if !postsolve_is_identity {
             let ps_ref = level_postsolve.as_deref();
-            if !ps_ref.is_some_and(coordinator::is_column_identity) {
+            if !ps_ref.is_some_and(coordinator::records::is_column_identity) {
                 block.working.carried_basis = None;
             }
             block.working.carried_pseudocosts =
@@ -157,7 +157,7 @@ pub(super) fn advance_blocks_to_next_level(
                         if ps.is_identity() {
                             Some(pending)
                         } else {
-                            coordinator::remap_pending_pseudocosts(pending, |col| {
+                            coordinator::records::remap_pending_pseudocosts(pending, |col| {
                                 ps.unmerged_original_column(col)
                             })
                         }

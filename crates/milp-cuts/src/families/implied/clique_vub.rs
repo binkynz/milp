@@ -36,7 +36,7 @@ fn vub_rows_exact_linear(
         return false;
     };
     let comb = pf::CombinedProof::new(rel.rows.clone(), rel.cols.clone(), 1, pf::RoundMode::Exact);
-    exact::is_combined_proof_certifiable(
+    exact::coarsen::is_combined_proof_certifiable(
         env.model.problem,
         env.relaxation.col_sides,
         scope,
@@ -68,7 +68,7 @@ fn clique_rows_exact_linear(
         terms.push(term);
     }
     let comb = pf::CombinedProof::new(rows.to_vec(), Vec::new(), 1, pf::RoundMode::Exact);
-    exact::is_combined_proof_certifiable(
+    exact::coarsen::is_combined_proof_certifiable(
         env.model.problem,
         env.relaxation.col_sides,
         scope,

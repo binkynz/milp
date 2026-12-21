@@ -3,7 +3,7 @@
 
 #![deny(dead_code)]
 
-mod derive;
+pub(crate) mod derive;
 mod limits;
 #[cfg(test)]
 mod tests;
@@ -13,7 +13,6 @@ use std::time::Duration;
 
 use thiserror::Error;
 
-pub(crate) use self::derive::derive_policies;
 pub use self::limits::{
     AbsoluteTolerance, ByteLimit, Limits, ProofMemoryLimit, Seed, TimeLimit, ToleranceRatio,
     TreeMemoryLimit, WorkUnits,

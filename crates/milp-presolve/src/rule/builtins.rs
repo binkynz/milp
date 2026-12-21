@@ -319,7 +319,7 @@ impl PresolveRule for DualFixRule {
         clock: &mut clock::DetClock,
     ) -> Result<super::ReductionYield, record::PresolveError> {
         let before = WorkingSnapshot::capture(working);
-        let status = map_progress(reduce::dual_fix_with_policy(
+        let status = map_progress(reduce::dual::dual_fix_with_policy(
             working,
             ctx.problem,
             ctx.acceptance,
@@ -444,7 +444,7 @@ impl PresolveRule for ImplicationSccRule {
             return Ok(super::ReductionYield::unchanged());
         };
         let before = WorkingSnapshot::capture(working);
-        let status = map_progress(clique::harvest_implication_scc(
+        let status = map_progress(clique::scc::harvest_implication_scc(
             working,
             &analysis.implications,
             ctx.acceptance,

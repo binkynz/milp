@@ -742,7 +742,7 @@ pub(crate) mod tests {
     fn limits(retry: bool) -> ratio::Limits {
         let feasibility = policy::Feasibility {
             primal: policy::Feasibility::default().primal,
-            dual: policy::DUAL_FEASIBILITY,
+            dual: policy::numerical::DUAL_FEASIBILITY,
         };
         let attempt = if retry {
             recovery::Attempt::Retry
@@ -791,7 +791,7 @@ pub(crate) mod tests {
                         directed,
                         directed,
                         (step * directed, 1.0),
-                        policy::DUAL_FEASIBILITY,
+                        policy::numerical::DUAL_FEASIBILITY,
                         width,
                     )
                 })
@@ -901,7 +901,7 @@ pub(crate) mod tests {
                         1.0,
                         1.0,
                         (0.0, 1.0),
-                        policy::DUAL_FEASIBILITY,
+                        policy::numerical::DUAL_FEASIBILITY,
                         width,
                     )
                 })
@@ -943,7 +943,7 @@ pub(crate) mod tests {
                     1.0,
                     1.0,
                     (0.0, 1.0),
-                    policy::DUAL_FEASIBILITY,
+                    policy::numerical::DUAL_FEASIBILITY,
                     width,
                 )
             })

@@ -31,7 +31,7 @@ pub(super) fn run_dive_with_session(
     lp_handle: DiveLpHandle<'_>,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
-) -> Result<verify::RuleOutcome, heur::HeurError> {
+) -> Result<verify::completion_stage::RuleOutcome, heur::HeurError> {
     let lp = lp_handle.session;
     let frame_start = clock.spent_sub_ticks();
     let arm = req.arm;
@@ -91,17 +91,19 @@ pub(super) fn run_dive_with_session(
         clock::CounterFamily::Scan,
         verify::objective_coeffs_ops(km, opts.active_slot).saturating_mul(2),
     );
-    if !verify::setup_fits_frame(
+    if !verify::completion_stage::setup_fits_frame(
         clock,
-        verify::propagation_setup_ops(km, opts.shared_model, opts.local_boxes),
+        verify::completion_stage::propagation_setup_ops(km, opts.shared_model, opts.local_boxes),
     ) {
-        return Ok(verify::RuleOutcome::None);
+        return Ok(verify::completion_stage::RuleOutcome::None);
     }
-    let km_arc = verify::shared_or_cloned_model(km, opts.shared_model, clock);
+    let km_arc = verify::completion_stage::shared_or_cloned_model(km, opts.shared_model, clock);
     let mut prop = propagation::Propagation::new(Arc::clone(&km_arc));
     clock.record(clock::CounterFamily::Scan, prop.setup_ops());
-    let Some(mut cur_trail) = verify::trail_from_model_and_boxes(km, opts.local_boxes) else {
-        return Ok(verify::RuleOutcome::None);
+    let Some(mut cur_trail) =
+        verify::completion_stage::trail_from_model_and_boxes(km, opts.local_boxes)
+    else {
+        return Ok(verify::completion_stage::RuleOutcome::None);
     };
     clock.record(
         clock::CounterFamily::Scan,
@@ -113,21 +115,27 @@ pub(super) fn run_dive_with_session(
         .map_or(problem::objective::LevelId::new(0), |l| l.id);
 
     if relaxation.is_none() || opts.local_boxes.is_some() {
-        let init_prop_cap = verify::initial_propagation_cap_sub_ticks(clock, km);
+        let init_prop_cap = verify::completion_stage::initial_propagation_cap_sub_ticks(clock, km);
         let mut pframe = clock.push_frame_sub_ticks(init_prop_cap.max(1));
         let init_out = prop.propagate(&mut cur_trail, st, level_id, None, pframe.clock_mut());
         let _ = pframe.finish();
         match init_out {
             propagation::PropagateOutcome::Consistent { .. } => {}
             propagation::PropagateOutcome::BudgetExpired { .. } => {
-                if !verify::setup_fits_frame(
+                if !verify::completion_stage::setup_fits_frame(
                     clock,
-                    verify::propagation_setup_ops(km, Some(&km_arc), opts.local_boxes),
+                    verify::completion_stage::propagation_setup_ops(
+                        km,
+                        Some(&km_arc),
+                        opts.local_boxes,
+                    ),
                 ) {
-                    return Ok(verify::RuleOutcome::None);
+                    return Ok(verify::completion_stage::RuleOutcome::None);
                 }
-                let Some(fresh) = verify::trail_from_model_and_boxes(km, opts.local_boxes) else {
-                    return Ok(verify::RuleOutcome::None);
+                let Some(fresh) =
+                    verify::completion_stage::trail_from_model_and_boxes(km, opts.local_boxes)
+                else {
+                    return Ok(verify::completion_stage::RuleOutcome::None);
                 };
                 clock.record(
                     clock::CounterFamily::Scan,
@@ -138,14 +146,14 @@ pub(super) fn run_dive_with_session(
                 clock.record(clock::CounterFamily::Scan, prop.setup_ops());
             }
             propagation::PropagateOutcome::Conflict { .. } => {
-                return Ok(verify::RuleOutcome::None);
+                return Ok(verify::completion_stage::RuleOutcome::None);
             }
         }
     }
 
     let mut synced_lp_len = 0_usize;
     if !branch::sync_dive_trail_into_lp(&cur_trail, &mut synced_lp_len, lp, clock)? {
-        return Ok(verify::RuleOutcome::None);
+        return Ok(verify::completion_stage::RuleOutcome::None);
     }
 
     let (mut cur_primal, mut cur_obj) = if let Some(rel) = relaxation {
@@ -182,11 +190,11 @@ pub(super) fn run_dive_with_session(
                     branch::obj_dot(&obj_coeffs, &primal)
                 };
                 if !obj.is_finite() || lp_cutoff.is_some_and(|cut| obj > (cut as f64) + 1e-6) {
-                    return Ok(verify::RuleOutcome::None);
+                    return Ok(verify::completion_stage::RuleOutcome::None);
                 }
                 (primal, obj)
             }
-            _ => return Ok(verify::RuleOutcome::None),
+            _ => return Ok(verify::completion_stage::RuleOutcome::None),
         }
     };
 
@@ -229,8 +237,8 @@ pub(super) fn run_dive_with_session(
             (dive_work_cap.sub_ticks() / 8).max(clock::DetClock::work_units_to_sub_ticks(4_096))
         })
         .max(1);
-    let mut early_outcome: Option<verify::RuleOutcome> = None;
-    let target = verify::CompletionTarget::new(
+    let mut early_outcome: Option<verify::completion_stage::RuleOutcome> = None;
+    let target = verify::completion_stage::CompletionTarget::new(
         heur::CandidateSource::Diving,
         rule,
         opts.defer_completion,
@@ -560,7 +568,7 @@ pub(super) fn run_dive_with_session(
         return Ok(found);
     }
 
-    let mut outcome = verify::RuleOutcome::None;
+    let mut outcome = verify::completion_stage::RuleOutcome::None;
     if (!clock.is_frame_expired() || opts.defer_completion)
         && !clock::CancelToken::any_cancelled(cancel)
         && lp_cutoff.is_none_or(|cut| cur_obj <= (cut as f64) + 1e-6)

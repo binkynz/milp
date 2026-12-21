@@ -223,7 +223,7 @@ fn perturbation_off_degeneracy_triggers_bland_and_stall_exits_trouble_dual() {
             (
                 allowance,
                 weights::StepBoundary::InPlace,
-                crate::state::partition::ColumnScope::All,
+                crate::state::partition::scope::ColumnScope::All,
             ),
             &mut clk,
         )
@@ -299,7 +299,7 @@ fn flush_touched_to_clock_absorbs_chuzr_and_phase1_finish_preserves_perturbation
                 counters: &mut cnt,
                 cancel: None,
             },
-            crate::state::partition::ColumnScope::All,
+            crate::state::partition::scope::ColumnScope::All,
         ),
         &mut clk,
     )
@@ -355,7 +355,7 @@ fn pse_updates_match_direct_recomputation_and_active_mask_excludes_columns() {
     bs.recompute_primals(&scaling, &mut st).unwrap();
     let _ = bs.recompute_duals(&mut st, &scaling).unwrap();
 
-    pr.seed_weights_scoped(&scaling, &st, partition::ColumnScope::All)
+    pr.seed_weights_scoped(&scaling, &st, partition::scope::ColumnScope::All)
         .unwrap();
     let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
 
@@ -370,7 +370,7 @@ fn pse_updates_match_direct_recomputation_and_active_mask_excludes_columns() {
                 polish: ratio::PolishMode::Standard,
                 retry_guard: None,
             },
-            partition::ColumnScope::Mask(&mask),
+            partition::scope::ColumnScope::Mask(&mask),
             &mut clk,
             |_| false,
         )
@@ -385,7 +385,7 @@ fn pse_updates_match_direct_recomputation_and_active_mask_excludes_columns() {
     bs.ftran_column(&scaling, entering.var).unwrap();
     let alpha_p = bs.workspace().column().value(pos0).unwrap();
     bs.btran_unit(pos0).unwrap();
-    bs.price_indexed_scoped(&scaling, &st, partition::ColumnScope::All)
+    bs.price_indexed_scoped(&scaling, &st, partition::scope::ColumnScope::All)
         .unwrap();
     st.placement()
         .pivot(
@@ -407,7 +407,7 @@ fn pse_updates_match_direct_recomputation_and_active_mask_excludes_columns() {
         &st,
         entering.var,
         (pos0, leaving, alpha_p),
-        partition::ColumnScope::All,
+        partition::scope::ColumnScope::All,
     )
     .unwrap();
     let _ = bs.primal_exchange(pos0, entering.var).unwrap();
@@ -475,7 +475,7 @@ fn pick_entering_flushes_scans_and_honors_mid_sweep_det_clock_budget() {
                 polish: ratio::PolishMode::Standard,
                 retry_guard: None,
             },
-            partition::ColumnScope::All,
+            partition::scope::ColumnScope::All,
             frame.clock_mut(),
             |c| c.is_frame_expired(),
         )
@@ -515,7 +515,7 @@ fn tabu_cols_bitmap_filters_and_resets_cleanly() {
                 polish: ratio::PolishMode::Standard,
                 retry_guard: None,
             },
-            partition::ColumnScope::All,
+            partition::scope::ColumnScope::All,
             &mut clk,
             |_| false,
         )
@@ -537,7 +537,7 @@ fn tabu_cols_bitmap_filters_and_resets_cleanly() {
                 polish: ratio::PolishMode::Standard,
                 retry_guard: None,
             },
-            partition::ColumnScope::All,
+            partition::scope::ColumnScope::All,
             &mut clk,
             |_| false,
         )
@@ -552,7 +552,7 @@ fn tabu_cols_bitmap_filters_and_resets_cleanly() {
 fn scan_contiguous_chunk8_matches_scalar_across_widths_and_guards() {
     let pick_pair = |fast_state: &state::State,
                      guarded_state: &state::State,
-                     scope: partition::ColumnScope<'_>,
+                     scope: partition::scope::ColumnScope<'_>,
                      tabu: Option<slot::Var>| {
         let vars = fast_state.partition().vars();
         let mut pr_fast = pricing::Pricing::new(vars, policy::PrimalPricing::Devex);
@@ -590,7 +590,7 @@ fn scan_contiguous_chunk8_matches_scalar_across_widths_and_guards() {
                     polish: ratio::PolishMode::Standard,
                     retry_guard: None,
                 },
-                partition::ColumnScope::Mask(&[]),
+                partition::scope::ColumnScope::Mask(&[]),
                 &mut clk_scalar,
                 |_| false,
             )
@@ -634,7 +634,7 @@ fn scan_contiguous_chunk8_matches_scalar_across_widths_and_guards() {
         st.set_reduced(logical, f64::NAN).unwrap();
         st_steered.set_reduced(logical, f64::NAN).unwrap();
 
-        let (fast, scalar) = pick_pair(&st, &st_steered, partition::ColumnScope::All, None);
+        let (fast, scalar) = pick_pair(&st, &st_steered, partition::scope::ColumnScope::All, None);
         match (fast, scalar) {
             (pricing::PickOutcome::Found(f), pricing::PickOutcome::Found(s)) => {
                 assert_eq!(f.var, s.var, "var mismatch width={n}");
@@ -655,7 +655,7 @@ fn scan_contiguous_chunk8_matches_scalar_across_widths_and_guards() {
             && n >= 2
         {
             let v0 = slot::Var::from(first_col);
-            let (guarded, _) = pick_pair(&st, &st, partition::ColumnScope::All, Some(v0));
+            let (guarded, _) = pick_pair(&st, &st, partition::scope::ColumnScope::All, Some(v0));
             if let pricing::PickOutcome::Found(g) = guarded {
                 assert_ne!(g.var, v0, "tabu guard skipped width={n}");
             }
@@ -692,7 +692,7 @@ fn scan_contiguous_chunk8_matches_scalar_across_widths_and_guards() {
                 polish: ratio::PolishMode::Standard,
                 retry_guard: None,
             },
-            partition::ColumnScope::All,
+            partition::scope::ColumnScope::All,
             &mut clk,
             |_| false,
         )

@@ -136,7 +136,7 @@ pub(super) fn run_completion_attempt(
     }
     let factor_rate = u64::from(clock.weights().rate(clock::CounterFamily::Factorisation)).max(1);
     let dixon_limit = linear::Limit::Steps((rem_sub / factor_rate).max(1));
-    let Some(cont_rationals) = completion_working::reconstruct_basis_rationals(
+    let Some(cont_rationals) = completion_working::reconstruct::reconstruct_basis_rationals(
         ctx,
         &basis_snap,
         dixon_limit,

@@ -13,8 +13,6 @@ use crate::factor::policy as factor_policy;
 use crate::state::{self, partition};
 use crate::{counter, policy, scale, session, slot};
 
-pub(crate) use crate::basis::recovery::Change;
-
 // One basis change as the ratio test chose it: the leaving row, the entering variable, the dual
 // step length and the pivot element α_rq as the pivot row priced it.
 #[derive(Clone, Copy, Debug, PartialEq)]

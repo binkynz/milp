@@ -205,7 +205,7 @@ impl Account {
             .saturating_add(scratch.solves.ftran);
         self.drift.solves.ftran_count = self.drift.solves.ftran_count.saturating_add(1);
 
-        if gain.is_finite() && gain > policy::DUAL_FEASIBILITY {
+        if gain.is_finite() && gain > policy::numerical::DUAL_FEASIBILITY {
             self.interval.non_degenerate = self.interval.non_degenerate.saturating_add(1);
         }
     }

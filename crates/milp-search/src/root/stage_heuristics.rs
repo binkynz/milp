@@ -536,7 +536,7 @@ pub(super) fn run_stage_heuristics(
         );
         let root_lb_ret = entry.root_lb.clone();
         let suspended = Some(Box::new(super::SuspendedRootStage {
-            point: super::RootResumePoint::Stage4 {
+            point: super::types::RootResumePoint::Stage4 {
                 before_lp_fixings: entry.before_lp_fixings,
                 lowered: entry.lowered,
                 final_root_node: Box::new(entry.final_root_node),

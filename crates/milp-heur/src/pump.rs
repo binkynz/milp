@@ -89,21 +89,21 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
     live_lp: Option<&mut session::LpSession>,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
-) -> Result<verify::RuleOutcome, heur::HeurError> {
+) -> Result<verify::completion_stage::RuleOutcome, heur::HeurError> {
     let frame_start = clock.spent_sub_ticks();
     let relaxation = req.relaxation;
     let heur_policy = req.heur_policy;
     let lp_policy = req.lp_policy;
     let cfg = req.cfg;
     if clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel) {
-        return Ok(verify::RuleOutcome::None);
+        return Ok(verify::completion_stage::RuleOutcome::None);
     }
     if heur_policy.dive_and_pump.feasibility_pump_enabled == policy::Switch::Off {
-        return Ok(verify::RuleOutcome::None);
+        return Ok(verify::completion_stage::RuleOutcome::None);
     }
 
     let rule = Some(heur::RuleFamily::FeasibilityPump);
-    let comp_target = verify::CompletionTarget::new(
+    let comp_target = verify::completion_stage::CompletionTarget::new(
         heur::CandidateSource::FeasibilityPump,
         rule,
         opts.defer_completion,
@@ -115,7 +115,7 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
         None => {
             owned_st = structure::Structure::extract_from_model(km, clock);
             if clock.is_frame_expired() {
-                return Ok(verify::RuleOutcome::None);
+                return Ok(verify::completion_stage::RuleOutcome::None);
             }
             &owned_st
         }
@@ -123,11 +123,13 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
 
     let ncols = km.num_cols();
     if ncols == 0 {
-        return Ok(verify::RuleOutcome::None);
+        return Ok(verify::completion_stage::RuleOutcome::None);
     }
 
-    let Some(mut trial_trail) = verify::trail_from_model_and_boxes(km, opts.local_boxes) else {
-        return Ok(verify::RuleOutcome::None);
+    let Some(mut trial_trail) =
+        verify::completion_stage::trail_from_model_and_boxes(km, opts.local_boxes)
+    else {
+        return Ok(verify::completion_stage::RuleOutcome::None);
     };
     clock.record(
         clock::CounterFamily::Scan,
@@ -225,14 +227,14 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
             search_cap.saturating_sub(clock.spent_sub_ticks().saturating_sub(frame_start))
         });
         if search_rem == Some(0) {
-            return Ok(verify::RuleOutcome::None);
+            return Ok(verify::completion_stage::RuleOutcome::None);
         }
         let mut init_frame = clock.push_frame_sub_ticks(search_rem.unwrap_or(u64::MAX / 4));
         let solved = lp_engine.solve_original(pivots_cap, cancel, init_frame.clock_mut())?;
         let _ = init_frame.finish();
         match solved {
             Some(v) => v,
-            None => return Ok(verify::RuleOutcome::None),
+            None => return Ok(verify::completion_stage::RuleOutcome::None),
         }
     };
 
@@ -267,10 +269,13 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
 
     let rounds_limit = heur_policy.dive_and_pump.feasibility_pump_rounds.get();
 
-    if !verify::setup_fits_frame(clock, verify::propagator_setup_ops(km, opts.shared_model)) {
-        return Ok(verify::RuleOutcome::None);
+    if !verify::completion_stage::setup_fits_frame(
+        clock,
+        verify::completion_stage::propagator_setup_ops(km, opts.shared_model),
+    ) {
+        return Ok(verify::completion_stage::RuleOutcome::None);
     }
-    let km_arc = verify::shared_or_cloned_model(km, opts.shared_model, clock);
+    let km_arc = verify::completion_stage::shared_or_cloned_model(km, opts.shared_model, clock);
     let mut prop = propagation::Propagation::new(Arc::clone(&km_arc));
     clock.record(clock::CounterFamily::Scan, prop.setup_ops());
     let level_id = km
@@ -284,9 +289,9 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
     let frame_rem_now =
         frame_total_budget.saturating_sub(clock.spent_sub_ticks().saturating_sub(frame_start));
     if frame_rem_now == 0 || clock.is_frame_expired() {
-        return Ok(verify::RuleOutcome::None);
+        return Ok(verify::completion_stage::RuleOutcome::None);
     }
-    let init_prop_cap = verify::initial_propagation_cap_sub_ticks(clock, km)
+    let init_prop_cap = verify::completion_stage::initial_propagation_cap_sub_ticks(clock, km)
         .min(frame_rem_now)
         .max(1);
     {
@@ -296,17 +301,23 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
         match out {
             propagation::PropagateOutcome::Consistent { .. } => {}
             propagation::PropagateOutcome::Conflict { .. } => {
-                return Ok(verify::RuleOutcome::None);
+                return Ok(verify::completion_stage::RuleOutcome::None);
             }
             propagation::PropagateOutcome::BudgetExpired { .. } => {
-                if !verify::setup_fits_frame(
+                if !verify::completion_stage::setup_fits_frame(
                     clock,
-                    verify::propagation_setup_ops(km, Some(&km_arc), opts.local_boxes),
+                    verify::completion_stage::propagation_setup_ops(
+                        km,
+                        Some(&km_arc),
+                        opts.local_boxes,
+                    ),
                 ) {
-                    return Ok(verify::RuleOutcome::None);
+                    return Ok(verify::completion_stage::RuleOutcome::None);
                 }
-                let Some(fresh) = verify::trail_from_model_and_boxes(km, opts.local_boxes) else {
-                    return Ok(verify::RuleOutcome::None);
+                let Some(fresh) =
+                    verify::completion_stage::trail_from_model_and_boxes(km, opts.local_boxes)
+                else {
+                    return Ok(verify::completion_stage::RuleOutcome::None);
                 };
                 clock.record(
                     clock::CounterFamily::Scan,
@@ -431,7 +442,7 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
                 binary_only,
                 clock,
             )? {
-                return Ok(verify::RuleOutcome::Candidate(cand));
+                return Ok(verify::completion_stage::RuleOutcome::Candidate(cand));
             }
         }
     }
@@ -466,25 +477,27 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
             )?;
             let _ = rframe.finish();
             match repair_out {
-                verify::RuleOutcome::Candidate(cand) => {
-                    return Ok(verify::RuleOutcome::Candidate(cand));
+                verify::completion_stage::RuleOutcome::Candidate(cand) => {
+                    return Ok(verify::completion_stage::RuleOutcome::Candidate(cand));
                 }
-                verify::RuleOutcome::PendingSkeletons(list) => {
+                verify::completion_stage::RuleOutcome::PendingSkeletons(list) => {
                     for skel in list {
-                        verify::push_unique_skeleton(&mut skeletons, skel, clock);
+                        verify::completion_stage::push_unique_skeleton(&mut skeletons, skel, clock);
                     }
                 }
-                verify::RuleOutcome::None => {}
+                verify::completion_stage::RuleOutcome::None => {}
             }
         }
     }
 
     if let Some(cand) = best_cand {
-        Ok(verify::RuleOutcome::Candidate(cand))
+        Ok(verify::completion_stage::RuleOutcome::Candidate(cand))
     } else if !skeletons.is_empty() {
-        Ok(verify::RuleOutcome::PendingSkeletons(skeletons))
+        Ok(verify::completion_stage::RuleOutcome::PendingSkeletons(
+            skeletons,
+        ))
     } else {
-        Ok(verify::RuleOutcome::None)
+        Ok(verify::completion_stage::RuleOutcome::None)
     }
 }
 
@@ -512,10 +525,9 @@ mod tests {
         };
         match super::run_feasibility_pump_with_live_lp(km, st_opt, req, opts, None, cancel, clock)?
         {
-            crate::verify::RuleOutcome::Candidate(c) => Ok(Some(c)),
-            crate::verify::RuleOutcome::PendingSkeletons(_) | crate::verify::RuleOutcome::None => {
-                Ok(None)
-            }
+            crate::verify::completion_stage::RuleOutcome::Candidate(c) => Ok(Some(c)),
+            crate::verify::completion_stage::RuleOutcome::PendingSkeletons(_)
+            | crate::verify::completion_stage::RuleOutcome::None => Ok(None),
         }
     }
 
@@ -1044,7 +1056,10 @@ mod tests {
         )
         .expect("pump with live_lp ok");
         let _ = frame.finish();
-        assert!(matches!(out, crate::verify::RuleOutcome::Candidate(_)));
+        assert!(matches!(
+            out,
+            crate::verify::completion_stage::RuleOutcome::Candidate(_)
+        ));
         assert_eq!(live_lp.primal_iterate(), Some(orig_primal));
     }
 }

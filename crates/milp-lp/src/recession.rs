@@ -105,7 +105,7 @@ pub fn settle(
 
     let (bounds, rows) = build_recession_model(mirror.prime_bounds, mirror.rows);
     let Ok((mut sess, col_ids, row_ids)) =
-        session::rebuild_simplex_session(&bounds, &rows, mirror.objective, policy)
+        session::model::rebuild_simplex_session(&bounds, &rows, mirror.objective, policy)
     else {
         return RecessionVerdict::Undecided {
             reason: crate::StopReason::Aborted,

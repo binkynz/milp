@@ -14,10 +14,9 @@ fn run_set_cover(
         row_duals: None,
     };
     match super::run_set_cover_in_suite(km, st_opt, relaxation, lp_policy, opts, cancel, clock)? {
-        crate::verify::RuleOutcome::Candidate(c) => Ok(Some(c)),
-        crate::verify::RuleOutcome::PendingSkeletons(_) | crate::verify::RuleOutcome::None => {
-            Ok(None)
-        }
+        crate::verify::completion_stage::RuleOutcome::Candidate(c) => Ok(Some(c)),
+        crate::verify::completion_stage::RuleOutcome::PendingSkeletons(_)
+        | crate::verify::completion_stage::RuleOutcome::None => Ok(None),
     }
 }
 use milp_core::{clock, problem};
@@ -261,7 +260,7 @@ fn set_cover_uses_lp_row_duals_to_guide_selection_weights() {
     )
     .expect("ok");
     let _ = frame.finish();
-    let crate::verify::RuleOutcome::Candidate(cand) = out else {
+    let crate::verify::completion_stage::RuleOutcome::Candidate(cand) = out else {
         panic!("expected Candidate from dual-guided set cover, got {out:?}");
     };
     assert_eq!(cand.objective, number::Rational::from(6_i64));
@@ -408,7 +407,7 @@ fn finalize_ranked_solutions_scales_across_one_to_four_without_repair_limit_clif
         has_relaxation: false,
         local_boxes: None,
         lp_policy: &lp_pol,
-        target: crate::verify::CompletionTarget::new(
+        target: crate::verify::completion_stage::CompletionTarget::new(
             crate::CandidateSource::Rounding,
             Some(crate::RuleFamily::SetCover),
             false,
@@ -462,17 +461,17 @@ fn finalize_ranked_solutions_scales_across_one_to_four_without_repair_limit_clif
                 .expect("finalize ok");
         match k {
             1 | 2 => assert!(
-                matches!(out, crate::verify::RuleOutcome::None),
+                matches!(out, crate::verify::completion_stage::RuleOutcome::None),
                 "first two non-repairable solutions should yield None at k={k}"
             ),
             3 => {
-                let crate::verify::RuleOutcome::Candidate(cand) = out else {
+                let crate::verify::completion_stage::RuleOutcome::Candidate(cand) = out else {
                     panic!("k=3 must reach 3rd ranked solution without repair_limit=2 cliff");
                 };
                 assert_eq!(cand.objective, number::Rational::from(12_i64));
             }
             4 => {
-                let crate::verify::RuleOutcome::Candidate(cand) = out else {
+                let crate::verify::completion_stage::RuleOutcome::Candidate(cand) = out else {
                     panic!("k=4 must reach 4th ranked solution and pick better objective");
                 };
                 assert_eq!(cand.objective, number::Rational::from(4_i64));

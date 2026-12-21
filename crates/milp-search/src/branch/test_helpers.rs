@@ -87,7 +87,7 @@ pub(super) fn run_node_cut_round(
         controller.seed_from_pool_history(cut_pool.accepted_by_slot());
     }
     let budget = controller.next_round_budget();
-    let mut runtime = tree_cuts::NodeCutRoundRuntime {
+    let mut runtime = tree_cuts::round::NodeCutRoundRuntime {
         cut_pool,
         controller: &mut controller,
         budget,
@@ -96,7 +96,8 @@ pub(super) fn run_node_cut_round(
         rc_raw_cutoff: None,
         ablation: None,
     };
-    let (res, _, _) = tree_cuts::run_node_cut_round_with_controller(req, trail, lp, &mut runtime)?;
+    let (res, _, _) =
+        tree_cuts::round::run_node_cut_round_with_controller(req, trail, lp, &mut runtime)?;
 
     Ok(res)
 }

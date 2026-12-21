@@ -439,7 +439,7 @@ pub(super) fn collect_conservation_bases(
                 cons_env = cons_env.with_derived_vubs(derived);
             }
             let mut cons_ops = 0_u64;
-            let cons_res = mir_aggr::collect_conservation_chain_bases(
+            let cons_res = mir_aggr::chain::collect_conservation_chain_bases(
                 &cons_env,
                 bases,
                 &mut cons_ops,

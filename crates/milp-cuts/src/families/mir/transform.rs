@@ -69,7 +69,7 @@ impl SlackOrigin {
 
 #[derive(Clone, Debug)]
 pub(super) struct MirTransformed {
-    pub(super) integers: Vec<exact::ShiftedIntVar>,
+    pub(super) integers: Vec<exact::shifted::ShiftedIntVar>,
     pub(super) slacks: Vec<(i128, SlackOrigin)>,
     pub(super) row_premises: Vec<(cut_proof::RowPremise, i128)>,
     pub(super) col_premises: Vec<(cut_proof::ColumnPremise, i128)>,
@@ -394,7 +394,13 @@ impl MirTransformed {
             .map(|(col, coeff)| {
                 let sides = env.relaxation.col_sides.get(col.slot())?;
                 let val = env.relaxation.point.get(col.slot()).copied().unwrap_or(0.0);
-                exact::ShiftedIntVar::new(col, sides.exact_lower(), sides.exact_upper(), coeff, val)
+                exact::shifted::ShiftedIntVar::new(
+                    col,
+                    sides.exact_lower(),
+                    sides.exact_upper(),
+                    coeff,
+                    val,
+                )
             })
             .collect::<Option<Vec<_>>>()
         else {

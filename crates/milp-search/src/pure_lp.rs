@@ -73,15 +73,10 @@ impl PureLpResult {
     }
 }
 
-pub(crate) use self::eligibility::is_pure_lp_eligible;
-pub(crate) use self::ray::{
-    detect_unbounded_ray_with_held_levels, original_ray_at_with_held_levels,
-};
-
-mod eligibility;
+pub(crate) mod eligibility;
 mod feasibility;
 mod helpers;
-mod ray;
+pub(crate) mod ray;
 
 /// Solves a pure continuous single-level problem cleanly through simplex, restricting
 /// earlier-level recession checks to `held_levels`.
@@ -144,7 +139,8 @@ pub(crate) fn solve_pure_lp_with_held_levels(
     // The LP is the whole solve: bound it and its exact verification together by the root-stage
     // and global work budgets only, not by the per-node work cap.
     let remaining = search::remaining_work_sub_ticks(mip_policy, global_clock);
-    let mut req = root_cuts::root_lp_request(mip_policy, problem.constraints().len(), remaining);
+    let mut req =
+        root_cuts::purge::root_lp_request(mip_policy, problem.constraints().len(), remaining);
     let allowance = helpers::Allowance {
         cap: (mip_policy.search.budgets.root_stage_cap.is_some() || remaining.is_some())
             .then_some(req.work),
@@ -220,7 +216,7 @@ pub(crate) fn solve_pure_lp_with_held_levels(
             best.outcome.status = search::SolveStatus::Optimal;
             best.outcome.best_dual_bound = Some(inc.point.objective.clone());
             best.outcome.work_spent_sub_ticks = global_clock.level_sub_ticks();
-            best.optimality = super::commit::build_opt_witness(problem, inc, active_level);
+            best.optimality = super::commit::verify::build_opt_witness(problem, inc, active_level);
             return Ok(best);
         }
         best.restate_stop(reason, global_clock.level_sub_ticks());

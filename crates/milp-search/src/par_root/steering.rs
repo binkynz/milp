@@ -298,7 +298,7 @@ pub(super) fn run_single_thread_steering_heuristics(
     m_snap.record_phase(metrics::Phase::RootLp, root_lp_spent);
 
     let setup_sub =
-        search::root::lp_role_setup_sub_ticks(&mip_policy.execution.family_weights(), km);
+        search::root::schedule::lp_role_setup_sub_ticks(&mip_policy.execution.family_weights(), km);
     #[derive(Clone, Copy)]
     enum SeedSource {
         None,

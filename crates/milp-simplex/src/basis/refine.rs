@@ -101,7 +101,7 @@ impl recompute::Recompute {
         scaling: &scale::Scaling,
         state: &mut state::State,
         tolerance: f64,
-        scope: partition::ColumnScope<'_>,
+        scope: partition::scope::ColumnScope<'_>,
     ) -> Result<maintenance::Residual, session::InvariantError> {
         let missing = session::InvariantError {
             at: "recompute::refine_duals",

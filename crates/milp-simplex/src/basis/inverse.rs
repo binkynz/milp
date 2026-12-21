@@ -167,7 +167,7 @@ impl Inverse {
     }
 
     /// How well `alpha_rq` from the pivot row and `alpha_q[r]` from the column solve agree.
-    pub(crate) fn agreement(&self, priced: f64, solved: f64) -> policy::Agreement {
+    pub(crate) fn agreement(&self, priced: f64, solved: f64) -> policy::numerical::Agreement {
         self.mismatch.agreement(priced, solved)
     }
 
@@ -390,7 +390,10 @@ mod tests {
 
         let first_tol = inv.pivot_tolerance();
         assert_eq!(inv.ladder().0, policy::LU_THRESHOLDS[0]);
-        assert_eq!(inv.agreement(1.0, 10.0), policy::Agreement::Reject);
+        assert_eq!(
+            inv.agreement(1.0, 10.0),
+            policy::numerical::Agreement::Reject
+        );
 
         // `tighten_once` raises current threshold without spending mismatch budget or raising
         // pivot tolerance.

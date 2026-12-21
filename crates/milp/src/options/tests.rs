@@ -28,7 +28,7 @@ fn options_derive_policies_validates_all_presets() {
                 .with_limits(options::Limits::nodes(NonZeroU64::new(100).expect("100"))),
         );
 
-    let derived = options::derive_policies(&opts, None).expect("derives");
+    let derived = options::derive::derive_policies(&opts, None).expect("derives");
     assert_eq!(derived.mip.execution.seed, 42);
     assert_eq!(derived.mip.execution.workers.get(), 2);
     assert_eq!(
@@ -43,12 +43,12 @@ fn options_derive_policies_validates_all_presets() {
 
     let sol_opts = options::Options::search_only()
         .with_limits(options::Limits::solutions(NonZeroU32::new(3).expect("3")));
-    let sol_derived = options::derive_policies(&sol_opts, None).expect("sol derives");
+    let sol_derived = options::derive::derive_policies(&sol_opts, None).expect("sol derives");
     assert!(sol_derived.mip.heur.enabled.is_off());
 
     let cert = options::Certification::new()
         .with_proof_memory(options::ByteLimit::from_mib(32).expect("32 MiB"));
-    let cert_derived = options::derive_policies(&opts, Some(&cert)).expect("cert derives");
+    let cert_derived = options::derive::derive_policies(&opts, Some(&cert)).expect("cert derives");
     assert!(cert_derived.mip.cert.verify_closed_leaves.is_on());
 
     let abs = options::AbsoluteTolerance::from_decimal(&exact::Decimal::from_i64(2)).expect("abs");
@@ -84,7 +84,7 @@ fn options_derive_policies_validates_all_presets() {
         options::Limits::new().with_tree_memory(options::ByteLimit::from_mib(4).expect("4 MiB")),
     );
     assert!(matches!(
-        options::derive_policies(&too_small_tree, None),
+        options::derive::derive_policies(&too_small_tree, None),
         Err(options::OptionsError::InvalidPolicy { .. })
     ));
 }
@@ -121,7 +121,7 @@ fn per_level_overrides_resolve_independently_and_can_override_unsettled_to_stop(
                 .with_limits(options::Limits::solutions(NonZeroU32::new(3).expect("3"))),
         );
 
-    let derived = options::derive_policies(&opts, None).expect("derives");
+    let derived = options::derive::derive_policies(&opts, None).expect("derives");
     assert_eq!(
         derived.mip.search.lex_hold.unsettled_exact,
         mip_policy::UnsettledExactMode::DropHold
@@ -238,8 +238,9 @@ fn options_limits_reject_zero_and_overflowing_values_and_validate_oob_levels() {
     let cert_opts = options::Options::new()
         .with_emphasis(options::Emphasis::Thorough)
         .with_certification(options::Certification::new());
-    let cert_derived = options::derive_policies(&cert_opts, cert_opts.certification.as_ref())
-        .expect("thorough + cert derives cleanly");
+    let cert_derived =
+        options::derive::derive_policies(&cert_opts, cert_opts.certification.as_ref())
+            .expect("thorough + cert derives cleanly");
     assert!(cert_derived.mip.cert.verify_closed_leaves.is_on());
     #[cfg(feature = "vipr")]
     {

@@ -14,23 +14,14 @@ use milp_model::policy;
 
 use crate::branch::{self, candidate_lazy, state, store, trail, tree_cuts};
 
-mod candidates;
+pub(crate) mod candidates;
 mod integral;
-mod polish;
+pub(crate) mod polish;
 pub use self::candidates::collect_fractional_candidates;
-pub(crate) use self::candidates::{
-    DenseCandidateScores, collect_fractional_candidates_basic_dense,
-    collect_fractional_candidates_dense, has_fractional_integer_in,
-};
 pub use self::integral::{
     IntegralNodeDisposition, IntegralNodeRequest, LeafClosureProof, evaluate_integral_node,
     fallback_branch_rejected_integral,
 };
-pub(crate) use self::polish::{
-    DualPolishRequest, polish_optimal_dual_bound, should_polish_dual_bound,
-};
-pub(crate) use super::tree_cuts::NodeCutRoundRequest;
-pub(crate) use super::tree_cuts::TreeCutController;
 
 /// Checks whether a verified dual lower bound `node_lb` is dominated by `incumbent_bound`.
 #[must_use]
@@ -233,7 +224,7 @@ pub(crate) fn solve_relaxation_with_tree_cuts_and_basis(
             } else {
                 scheduler::RoundBudget::new(0, 0, 0)
             };
-            let mut runtime = tree_cuts::NodeCutRoundRuntime {
+            let mut runtime = tree_cuts::round::NodeCutRoundRuntime {
                 cut_pool: pool,
                 controller: &mut controller,
                 budget,
@@ -243,8 +234,8 @@ pub(crate) fn solve_relaxation_with_tree_cuts_and_basis(
                 ablation: Some(&tree_cuts.ablation),
             };
             let (round_res, round_stats, cut_basis) =
-                tree_cuts::run_node_cut_round_with_controller(
-                    NodeCutRoundRequest {
+                tree_cuts::round::run_node_cut_round_with_controller(
+                    tree_cuts::NodeCutRoundRequest {
                         ctx: req.ctx,
                         node: req.node,
                         primals: primal,

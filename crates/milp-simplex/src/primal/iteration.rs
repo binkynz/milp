@@ -34,7 +34,7 @@ impl primal::Primal {
         basis: &mut basis::Basis,
         state: &mut state::State,
         env: &mut primal::RunEnv<'_>,
-        scope: partition::ColumnScope<'_>,
+        scope: partition::scope::ColumnScope<'_>,
         clock: &mut clock::DetClock,
     ) -> Result<dual_iter::Exit, session::InvariantError> {
         let tolerances = basis.tolerances();
@@ -154,7 +154,7 @@ impl primal::Primal {
             &scale::Scaling,
             f64,
             ratio::PolishMode,
-            partition::ColumnScope<'_>,
+            partition::scope::ColumnScope<'_>,
         ),
         clock: &mut clock::DetClock,
     ) -> Result<pricing::PickOutcome, session::InvariantError> {
@@ -228,7 +228,7 @@ impl primal::Primal {
         basis: &mut basis::Basis,
         state: &mut state::State,
         env: &mut primal::RunEnv<'_>,
-        (allowance, scope): (domain::Allowance, partition::ColumnScope<'_>),
+        (allowance, scope): (domain::Allowance, partition::scope::ColumnScope<'_>),
         clock: &mut clock::DetClock,
     ) -> Result<OptimalAction, session::InvariantError> {
         let vars = state.partition().vars();
@@ -322,7 +322,7 @@ impl primal::Primal {
             slot::Var,
             u32,
             domain::Allowance,
-            partition::ColumnScope<'_>,
+            partition::scope::ColumnScope<'_>,
         ),
         clock: &mut clock::DetClock,
     ) -> Result<Option<dual_iter::Exit>, session::InvariantError> {

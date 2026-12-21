@@ -84,7 +84,7 @@ pub(crate) fn finalize_early_result(
         incumbent: None,
         ray: None,
         optimality: None,
-        carryover: coordinator::LevelCarryover {
+        carryover: coordinator::records::LevelCarryover {
             final_basis: input.clone_state.carried_basis,
             surviving_cuts: input.clone_state.carried_cuts,
             surviving_clauses: input.clone_state.carried_clauses,
@@ -95,12 +95,12 @@ pub(crate) fn finalize_early_result(
             cached_reduced: None,
         },
         heur_delta,
-        telemetry: coordinator::LevelTelemetry {
+        telemetry: coordinator::records::LevelTelemetry {
             metrics: global_metrics,
             cumulative_sub_ticks: global_clock.cumulative_sub_ticks(),
             cumulative_stats: global_clock.cumulative_stats(),
         },
-        cert: coordinator::LevelCertResult {
+        cert: coordinator::records::LevelCertResult {
             vipr_status: if cert_pol.emit_vipr_certificate {
                 crate::ViprStatus::NotProven
             } else {
@@ -236,7 +236,7 @@ fn certify_candidate_ray(
         clock::WorkerId::MAIN,
         input.mip_policy.execution.family_weights(),
     );
-    let res = search::pure_lp::original_ray_at_with_held_levels(
+    let res = search::pure_lp::ray::original_ray_at_with_held_levels(
         cand_ray.cloned(),
         &input.ctx.problems.original_problem,
         input.active_level,
@@ -292,7 +292,7 @@ pub(crate) fn finalize_tree_search(
     observer: &mut dyn search::SearchObserver,
 ) -> Result<coordinator::SingleLevelResult, search::SearchError> {
     let (mut heur_scheduler, mut heur_delta) = heur;
-    let polished_inc = commit::maybe_run_polish(commit::PolishCallContext {
+    let polished_inc = commit::polish::maybe_run_polish(commit::polish::PolishCallContext {
         ctx: input.ctx,
         mip_policy: input.mip_policy,
         current_incumbent: coord.primal_dual.incumbent.take(),
@@ -361,7 +361,7 @@ pub(crate) fn finalize_tree_search(
     let opt_witness = if final_status == search::SolveStatus::Optimal
         && let Some(ref inc) = polished_inc
     {
-        commit::build_opt_witness(
+        commit::verify::build_opt_witness(
             &input.ctx.problems.original_problem,
             inc,
             input.active_level,
@@ -438,7 +438,7 @@ pub(crate) fn finalize_tree_search(
         incumbent: polished_inc,
         ray,
         optimality: opt_witness,
-        carryover: coordinator::LevelCarryover {
+        carryover: coordinator::records::LevelCarryover {
             final_basis,
             surviving_cuts,
             surviving_clauses,
@@ -449,12 +449,12 @@ pub(crate) fn finalize_tree_search(
             cached_reduced,
         },
         heur_delta,
-        telemetry: coordinator::LevelTelemetry {
+        telemetry: coordinator::records::LevelTelemetry {
             metrics: global_metrics,
             cumulative_sub_ticks: global_clock.cumulative_sub_ticks(),
             cumulative_stats: global_clock.cumulative_stats(),
         },
-        cert: coordinator::LevelCertResult {
+        cert: coordinator::records::LevelCertResult {
             vipr_status,
             #[cfg(feature = "vipr")]
             vipr_proof,

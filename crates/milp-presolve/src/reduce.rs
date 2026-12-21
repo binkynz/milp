@@ -13,10 +13,10 @@
 //! - M. W. P. Savelsbergh (1994). Preprocessing and probing techniques for mixed
 //!   integer programming problems. ORSA Journal on Computing 6(4):445-454.
 
-mod dominance;
-mod dual;
-mod subst;
-mod witness;
+pub(crate) mod dominance;
+pub(crate) mod dual;
+pub(crate) mod subst;
+pub(crate) mod witness;
 
 use std::collections::BTreeMap;
 
@@ -24,18 +24,6 @@ use milp_core::{clock, domain, problem, space};
 use milp_exact::integer;
 use milp_model::policy;
 
-pub(crate) use self::dominance::{DominanceScope, fix_dominated_cols_with_policy};
-pub(crate) use self::dual::dual_fix_with_policy;
-pub(crate) use self::subst::{
-    FoldDirection, LiveDegreeMemo, MAX_PIVOT_DENOM, MAX_SCALED_SUBSTITUTE_FILL,
-    MAX_SUBSTITUTE_FILL, SubstitutionRecordKind, apply_formula_substitution_tracking,
-    apply_singleton_bound_substitution, build_formula, fold_continuous_inequalities,
-    fold_direction, is_zero_cost, live_degree, row_blocks_fold,
-};
-pub(crate) use self::witness::{
-    PivotRowIntegrality, has_incident_witnesses, is_implied_free_with_witness,
-    pivot_implied_free_sides_from_rest_span,
-};
 use super::{aggregate, math, record, replay, working};
 
 /// Runs Savelsbergh unit-span coefficient tightening on open linear constraints
@@ -625,11 +613,11 @@ pub fn fix_dominated_cols(
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Result<bool, record::Contradiction> {
-    fix_dominated_cols_with_policy(
+    dominance::fix_dominated_cols_with_policy(
         ws,
         acceptance,
         policy::Switch::On,
-        DominanceScope::OpenAndBounded,
+        dominance::DominanceScope::OpenAndBounded,
         cancel,
         clock,
     )
@@ -642,7 +630,7 @@ pub fn dual_fix(
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Result<bool, record::Contradiction> {
-    dual_fix_with_policy(ws, problem, acceptance, policy::Switch::On, cancel, clock)
+    dual::dual_fix_with_policy(ws, problem, acceptance, policy::Switch::On, cancel, clock)
 }
 fn normalized_row_signature(
     terms: &[(u32, i64)],
@@ -1903,13 +1891,13 @@ mod tests {
         for k in 1..=3_usize {
             let mut ws = ladder_workspace(k, 0xdec0_u64.wrapping_add(u64::try_from(k).unwrap()));
             let n = ws.cols.boxes.len();
-            let mut memo = reduce::LiveDegreeMemo::new();
+            let mut memo = reduce::subst::LiveDegreeMemo::new();
             for _ in 0..2 {
                 for idx in 0..n {
                     let slot = u32::try_from(idx).unwrap();
                     assert_eq!(
                         memo.degree(&ws, idx, slot),
-                        reduce::live_degree(&ws, idx, slot)
+                        reduce::subst::live_degree(&ws, idx, slot)
                     );
                 }
             }
@@ -1921,7 +1909,7 @@ mod tests {
                 let slot = u32::try_from(idx).unwrap();
                 assert_eq!(
                     memo.degree(&ws, idx, slot),
-                    reduce::live_degree(&ws, idx, slot)
+                    reduce::subst::live_degree(&ws, idx, slot)
                 );
             }
         }
@@ -2054,11 +2042,11 @@ mod tests {
         }
 
         assert!(
-            reduce::fix_dominated_cols_with_policy(
+            reduce::dominance::fix_dominated_cols_with_policy(
                 &mut ws,
                 space::Acceptance::Every,
                 policy::Switch::Off,
-                reduce::DominanceScope::OpenAndBounded,
+                reduce::dominance::DominanceScope::OpenAndBounded,
                 None,
                 &mut clk,
             )

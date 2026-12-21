@@ -360,8 +360,13 @@ fn map_proj_to_orig_and_verify(
         && spec.override_objective.is_none()
         && verify::has_continuous_columns(orig_km)
     {
-        let target = verify::CompletionTarget::new(spec.source, spec.rule, false, spec.active_slot);
-        if let Some(cand) = verify::verify_rational_candidate_at(
+        let target = verify::completion_stage::CompletionTarget::new(
+            spec.source,
+            spec.rule,
+            false,
+            spec.active_slot,
+        );
+        if let Some(cand) = verify::check::verify_rational_candidate_at(
             orig_km,
             None,
             orig_rats,
@@ -381,7 +386,12 @@ fn map_proj_to_orig_and_verify(
         orig_km,
         &orig_vals,
         lp_policy,
-        verify::CompletionTarget::new(spec.source, spec.rule, false, spec.active_slot),
+        verify::completion_stage::CompletionTarget::new(
+            spec.source,
+            spec.rule,
+            false,
+            spec.active_slot,
+        ),
         cancel,
         frame.clock_mut(),
     )?;

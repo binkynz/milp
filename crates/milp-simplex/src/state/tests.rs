@@ -55,7 +55,7 @@ fn flipping_moves_only_wrong_signed_nonbasics_and_their_values() {
 
     let flipped = state
         .placement()
-        .flip_infeasible(policy::DUAL_FEASIBILITY)
+        .flip_infeasible(policy::numerical::DUAL_FEASIBILITY)
         .unwrap();
 
     assert_eq!(flipped, 1);
@@ -394,7 +394,7 @@ fn dense_and_sparse_price_step_produce_identical_reduced_costs_and_crossed() {
 
     let leaving = var(cols);
     let theta = 0.4;
-    let tol = policy::DUAL_FEASIBILITY;
+    let tol = policy::numerical::DUAL_FEASIBILITY;
     dense_state
         .price
         .step(
@@ -626,7 +626,7 @@ fn all_lower_structural_price_step_matches_general_path() {
     assert!(!sparse_row.is_dense_tidy());
 
     let leaving = var(cols + 1);
-    let tol = policy::DUAL_FEASIBILITY;
+    let tol = policy::numerical::DUAL_FEASIBILITY;
     dense_state
         .price
         .step(
@@ -754,10 +754,14 @@ fn load_all_plain_working_matches_general_mask_path_bit_for_bit() {
 
         let all_mask = vec![true; cols as usize];
         let fast_res = fast_state
-            .load_duals_scoped(&solved, &scaling, partition::ColumnScope::All)
+            .load_duals_scoped(&solved, &scaling, partition::scope::ColumnScope::All)
             .unwrap();
         let ref_res = ref_state
-            .load_duals_scoped(&solved, &scaling, partition::ColumnScope::Mask(&all_mask))
+            .load_duals_scoped(
+                &solved,
+                &scaling,
+                partition::scope::ColumnScope::Mask(&all_mask),
+            )
             .unwrap();
 
         assert_eq!(
@@ -785,7 +789,7 @@ fn load_all_plain_working_matches_general_mask_path_bit_for_bit() {
         let short_solved = scattered::Scattered::new(rows - 1);
         assert!(
             fast_state
-                .load_duals_scoped(&short_solved, &scaling, partition::ColumnScope::All)
+                .load_duals_scoped(&short_solved, &scaling, partition::scope::ColumnScope::All)
                 .is_err()
         );
     }

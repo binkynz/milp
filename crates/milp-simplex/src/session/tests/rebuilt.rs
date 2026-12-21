@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::dual::{devex_weight as weight, iteration};
+use crate::dual::devex_weight as weight;
 use crate::index::Key as _;
 use crate::model::{
     self, column, row, {builder, fixture, generator},
@@ -126,8 +126,8 @@ fn statuses(rebuilt: &mut rebuilt::Rebuilt) -> Vec<snapshot::Status> {
         .collect()
 }
 
-fn owed(works: impl IntoIterator<Item = iteration::Work>) -> iteration::Debt {
-    let mut debt = iteration::Debt::default();
+fn owed(works: impl IntoIterator<Item = crate::basis::work::Work>) -> crate::basis::work::Debt {
+    let mut debt = crate::basis::work::Debt::default();
     for work in works {
         debt.owe(work);
     }
@@ -244,13 +244,13 @@ fn a_weighted_rebuild_carries_the_kept_weights_bit_for_bit() {
             assert_eq!(provenance(&mut kept), weight::Provenance::Exact, "{name}");
             assert_eq!(
                 kept.engine().dual().debt(),
-                owed([iteration::Work::refactor(rows)])
+                owed([crate::basis::work::Work::refactor(rows)])
             );
             assert_eq!(
                 dropped.engine().dual().debt(),
                 owed([
-                    iteration::Work::refactor(rows),
-                    iteration::Work::reweigh(rows)
+                    crate::basis::work::Work::refactor(rows),
+                    crate::basis::work::Work::reweigh(rows)
                 ])
             );
             for (position, (ours, exact)) in weights(&mut kept)
@@ -420,7 +420,10 @@ fn a_snapshot_with_given_weights_loads_them_as_unweighed() {
         other.dual().pricing().weights().provenance(),
         weight::Provenance::Unweighed
     );
-    assert_eq!(other.dual().debt(), owed([iteration::Work::refactor(rows)]));
+    assert_eq!(
+        other.dual().debt(),
+        owed([crate::basis::work::Work::refactor(rows)])
+    );
     assert_eq!(
         snap.weights().unwrap().weights(),
         engine
@@ -556,15 +559,15 @@ fn a_repaired_rebuild_weighs_only_the_rows_it_changed() {
         assert_eq!(
             dropped.engine().dual().debt(),
             owed([
-                iteration::Work::refactor(rows),
-                iteration::Work::reweigh(rows)
+                crate::basis::work::Work::refactor(rows),
+                crate::basis::work::Work::reweigh(rows)
             ])
         );
         let debt = kept.engine().dual().debt();
         let weighed = (0..rows).find(|&count| {
             debt == owed([
-                iteration::Work::refactor(rows),
-                iteration::Work::reweigh(count),
+                crate::basis::work::Work::refactor(rows),
+                crate::basis::work::Work::reweigh(count),
             ])
         });
         assert!(weighed.is_some(), "{name}: {debt:?}");

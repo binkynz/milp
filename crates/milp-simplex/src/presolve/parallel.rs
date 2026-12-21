@@ -298,7 +298,7 @@ impl working::Working {
                 continue;
             };
             let g = terms.iter().fold(0_u64, |acc, &(_, v)| {
-                working::gcd_u64(acc, v.unsigned_abs())
+                integer::gcd_u64(acc, v.unsigned_abs())
             });
             if g == 0 {
                 continue;
@@ -366,7 +366,7 @@ impl working::Working {
                 if !keeper.status.is_alive() || !other_row.status.is_alive() {
                     continue;
                 }
-                let g = working::gcd_u64(keeper_gcd, other.gcd);
+                let g = integer::gcd_u64(keeper_gcd, other.gcd);
                 if g == 0 {
                     continue;
                 }

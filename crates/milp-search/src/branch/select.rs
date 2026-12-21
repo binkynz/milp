@@ -388,7 +388,7 @@ impl ReliabilitySelector {
                 objective_approx,
                 branch::BranchDirection::Down,
             );
-            let ppm = pseudocost::float_to_clamped_ppm(per_unit);
+            let ppm = pseudocost::scoring::float_to_clamped_ppm(per_unit);
             self.table.record_observation(
                 cand.col,
                 branch::BranchDirection::Down,
@@ -417,7 +417,7 @@ impl ReliabilitySelector {
                 objective_approx,
                 branch::BranchDirection::Up,
             );
-            let ppm = pseudocost::float_to_clamped_ppm(per_unit);
+            let ppm = pseudocost::scoring::float_to_clamped_ppm(per_unit);
             self.table.record_observation(
                 cand.col,
                 branch::BranchDirection::Up,
@@ -492,7 +492,7 @@ mod tests {
             ) else {
                 return Err(branch::BranchError::EmptyCandidateSet);
             };
-            let score_ppm = pseudocost::float_to_clamped_ppm(winner.raw_score);
+            let score_ppm = pseudocost::scoring::float_to_clamped_ppm(winner.raw_score);
 
             let bounds = milp_model::kernel::pseudocost::split_bounds_around_lp(
                 winner.cand.lp_value,
@@ -3110,8 +3110,10 @@ mod tests {
                     select::IncumbentPresence::Present,
                 ] {
                     for pseudo_cap in [None, Some(10.0)] {
-                        let global_priors =
-                            pseudocost::resolved_global_priors(sel.table(), Some(sel.steering()));
+                        let global_priors = pseudocost::scoring::resolved_global_priors(
+                            sel.table(),
+                            Some(sel.steering()),
+                        );
                         let mut ranked_all: Vec<select::RankedCandidate<'_>> = candidates
                             .iter()
                             .map(|c| {

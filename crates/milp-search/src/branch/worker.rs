@@ -13,7 +13,9 @@ use milp_model::lp_bridge::{direct, session};
 use milp_model::policy;
 use milp_sym::propagate as sym_prop;
 
-use crate::branch::{self, eval, learn, pseudocost, reduced_costs, select, state, store, trail};
+use crate::branch::{
+    self, learn, pseudocost, reduced_costs, select, state, store, trail, tree_cuts,
+};
 
 mod learning;
 mod live_dive;
@@ -125,7 +127,7 @@ pub struct WorkerState {
     /// Epoch-scoped outputs queued for delta synchronization (`pending.learned_clauses`, etc.).
     pub pending: PendingWorkerOutput,
     active_path: path_cache::ActivePathCache,
-    tree_cuts: eval::TreeCutController,
+    tree_cuts: tree_cuts::TreeCutController,
 }
 
 impl WorkerState {
@@ -188,7 +190,7 @@ impl WorkerState {
                 root_trail_mark,
                 root_lp_mark,
             ),
-            tree_cuts: eval::TreeCutController::default(),
+            tree_cuts: tree_cuts::TreeCutController::default(),
         })
     }
 

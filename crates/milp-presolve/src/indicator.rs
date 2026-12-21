@@ -18,15 +18,11 @@
 //!   Weninger (2020). Presolve reductions in mixed integer programming. INFORMS
 //!   Journal on Computing 32(2):473-506.
 
-mod retire;
+pub(super) mod retire;
 
 use milp_core::{clock, problem, space};
 use milp_model::policy;
 
-pub(super) use self::retire::{
-    can_weaken_iff_to_if_preconditions, retire_indicator_and_shadow,
-    retire_indicator_and_shadow_with_log, try_drop_non_binding_indicator_side,
-};
 use super::{indicator_shadow, math, record, working};
 
 /// Runs native indicator presolve according to `mode` and `big_m_numeric_limit`.
@@ -91,7 +87,7 @@ pub fn run(
     }
 
     // Phase 6: Complementary binary branch pairing across indicator and 2-var linear trigger buckets.
-    progress |= indicator_shadow::pair_complementary_branches(ws, cancel, clock)?;
+    progress |= indicator_shadow::pairing::pair_complementary_branches(ws, cancel, clock)?;
 
     Ok(progress)
 }
@@ -155,14 +151,14 @@ pub(super) fn apply_fixed_trigger_indicator(
             };
             ws.push_linear_row(promoted);
         }
-        retire_indicator_and_shadow_with_log(ws, i_idx, ind.shadow_row, ind.orig_id, log);
+        retire::retire_indicator_and_shadow_with_log(ws, i_idx, ind.shadow_row, ind.orig_id, log);
         return Ok(true);
     }
 
     // Trigger fixed OFF:
     if !ind.mode.includes_only_if() {
         // `If` is vacuously satisfied when trigger is off.
-        retire_indicator_and_shadow_with_log(ws, i_idx, ind.shadow_row, ind.orig_id, log);
+        retire::retire_indicator_and_shadow_with_log(ws, i_idx, ind.shadow_row, ind.orig_id, log);
         return Ok(true);
     }
 
@@ -183,7 +179,7 @@ pub(super) fn apply_fixed_trigger_indicator(
         return Err(c);
     }
     if span.is_infeasible(ind.lower, ind.upper) {
-        retire_indicator_and_shadow_with_log(ws, i_idx, ind.shadow_row, ind.orig_id, log);
+        retire::retire_indicator_and_shadow_with_log(ws, i_idx, ind.shadow_row, ind.orig_id, log);
         return Ok(true);
     }
     let all_int = ind.terms.iter().all(|&(s, _)| {
@@ -193,40 +189,29 @@ pub(super) fn apply_fixed_trigger_indicator(
             .copied()
             .is_some_and(|k| matches!(k, problem::column::Integrality::Integer))
     });
-    if all_int {
-        match (ind.lower, ind.upper) {
+    if all_int
+        && let Some((lower, upper)) = match (ind.lower, ind.upper) {
             (None, Some(u)) if math::side_fits(u.saturating_add(1)) => {
-                let negated = working::WorkingRow {
-                    terms: ind.terms,
-                    lower: Some(u.saturating_add(1)),
-                    upper: None,
-                    live: true,
-                    guard: working::Guard::Open,
-                    origin: ind.origin,
-                    orig_id: ind.orig_id,
-                    shadow_of_indicator: None,
-                };
-                ws.push_linear_row(negated);
-                retire_indicator_and_shadow_with_log(ws, i_idx, ind.shadow_row, ind.orig_id, log);
-                return Ok(true);
+                Some((Some(u.saturating_add(1)), None))
             }
             (Some(l), None) if math::side_fits(l.saturating_sub(1)) => {
-                let negated = working::WorkingRow {
-                    terms: ind.terms,
-                    lower: None,
-                    upper: Some(l.saturating_sub(1)),
-                    live: true,
-                    guard: working::Guard::Open,
-                    origin: ind.origin,
-                    orig_id: ind.orig_id,
-                    shadow_of_indicator: None,
-                };
-                ws.push_linear_row(negated);
-                retire_indicator_and_shadow_with_log(ws, i_idx, ind.shadow_row, ind.orig_id, log);
-                return Ok(true);
+                Some((None, Some(l.saturating_sub(1))))
             }
-            _ => {}
+            _ => None,
         }
+    {
+        ws.push_linear_row(working::WorkingRow {
+            terms: ind.terms,
+            lower,
+            upper,
+            live: true,
+            guard: working::Guard::Open,
+            origin: ind.origin,
+            orig_id: ind.orig_id,
+            shadow_of_indicator: None,
+        });
+        retire::retire_indicator_and_shadow_with_log(ws, i_idx, ind.shadow_row, ind.orig_id, log);
+        return Ok(true);
     }
 
     Ok(false)
@@ -551,7 +536,7 @@ pub(super) fn try_compress_iff_equivalence(
     let shadow_row = ind.shadow_row;
     let orig_id = ind.orig_id;
     ws.push_linear_row(eq_row);
-    retire_indicator_and_shadow_with_log(ws, i_idx, shadow_row, orig_id, log);
+    retire::retire_indicator_and_shadow_with_log(ws, i_idx, shadow_row, orig_id, log);
 
     true
 }
@@ -612,7 +597,7 @@ fn simplify_spans_and_dual_locks(
                     working::BoundUpdate::Updated | working::BoundUpdate::Unchanged => {}
                 }
             }
-            retire_indicator_and_shadow(ws, i_idx, ind.shadow_row, ind.orig_id);
+            retire::retire_indicator_and_shadow(ws, i_idx, ind.shadow_row, ind.orig_id);
             progress = true;
             continue;
         }
@@ -638,7 +623,7 @@ fn simplify_spans_and_dual_locks(
                     working::BoundUpdate::Updated | working::BoundUpdate::Unchanged => {}
                 }
             }
-            retire_indicator_and_shadow(ws, i_idx, ind.shadow_row, ind.orig_id);
+            retire::retire_indicator_and_shadow(ws, i_idx, ind.shadow_row, ind.orig_id);
             progress = true;
             continue;
         }
@@ -661,7 +646,7 @@ fn simplify_spans_and_dual_locks(
         }
 
         // Drop non-binding side of a two-sided `If` indicator payload when always satisfied.
-        if try_drop_non_binding_indicator_side(ws, i_idx, working::RecordLog::Emit) {
+        if retire::try_drop_non_binding_indicator_side(ws, i_idx, working::RecordLog::Emit) {
             progress = true;
         }
 
@@ -669,7 +654,7 @@ fn simplify_spans_and_dual_locks(
         // `active_on` and zero locks oppose moving in that direction!
         if !matches!(acceptance, space::Acceptance::Refusing)
             && let Some(ind_now) = ws.form.indicators.get(i_idx)
-            && can_weaken_iff_to_if_preconditions(ws, ind_now)
+            && retire::can_weaken_iff_to_if_preconditions(ws, ind_now)
         {
             let orig_id = ind_now.orig_id;
             let lit_slot = ind_now.literal;

@@ -544,7 +544,7 @@ mod tests {
         let mut pre_clk =
             clock::DetClock::new(clock::WorkerId::MAIN, mip_policy.execution.family_weights());
         let mut g_clk = clock::GlobalClock::new(mip_policy.execution.family_weights());
-        let (pre_out, _) = crate::restart::run_bounded_presolve(
+        let (pre_out, _) = crate::restart::execute::run_bounded_presolve(
             &prob,
             mip_policy.presolve,
             milp_core::space::Acceptance::Every,
@@ -557,7 +557,7 @@ mod tests {
         let prob_arc = Arc::new(prob);
         match pre_out {
             milp_presolve::record::Outcome::Reduced(red) => Arc::new(
-                crate::restart::build_level_ctx(
+                crate::restart::root_restart::build_level_ctx(
                     Arc::new(red.problem),
                     prob_arc,
                     red.postsolve,
@@ -571,7 +571,7 @@ mod tests {
                 structure,
                 ..
             } => Arc::new(
-                crate::restart::build_level_ctx(
+                crate::restart::root_restart::build_level_ctx(
                     Arc::clone(&prob_arc),
                     prob_arc,
                     *postsolve,

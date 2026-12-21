@@ -6,13 +6,11 @@
 //!
 //! - Garth P. McCormick (1976). Computability of global solutions to factorable nonconvex programs: Part I - Convex underestimating problems. Mathematical Programming 10(1):147-175.
 
-mod chain;
-mod share;
+pub(crate) mod chain;
+pub(crate) mod share;
 
 use rand::{Rng as _, SeedableRng as _};
 
-pub(crate) use self::chain::{Chain, Extreme};
-pub(crate) use self::share::{Floor, Share};
 use crate::model::fixture;
 
 // Generates the fixed suite of committed test instances.
@@ -36,18 +34,18 @@ pub(crate) fn committed() -> Vec<fixture::Instance> {
         sources,
         stocked_percent: 30,
     });
-    let chains = [Extreme::NearZero, Extreme::NearOne].map(|share| Chain {
+    let chains = [chain::Extreme::NearZero, chain::Extreme::NearOne].map(|share| chain::Chain {
         items: 20,
         seed: 1,
         share,
         spend: 1_000_000,
     });
-    let shares = shapes.iter().map(|&(items, sources)| Share {
+    let shares = shapes.iter().map(|&(items, sources)| share::Share {
         items,
         sources,
         stocked_percent: 20,
         seed: 1,
-        floor: Floor::Reachable,
+        floor: share::Floor::Reachable,
     });
     let stresses = shapes.iter().map(|&(items, sources)| Stress {
         items,
@@ -65,7 +63,7 @@ pub(crate) fn committed() -> Vec<fixture::Instance> {
         .map(|generator| generator.instance())
         .chain(scenarios.map(|generator| generator.instance()))
         .chain(jobs.map(|generator| generator.instance()))
-        .chain(chains.iter().map(Chain::instance))
+        .chain(chains.iter().map(chain::Chain::instance))
         .chain(shares.map(|generator| generator.instance()))
         .chain(stresses.map(|generator| generator.instance()))
         .chain(infeasibles.iter().map(Infeasible::instance))
@@ -85,12 +83,12 @@ impl Infeasible {
             Infeasible::SharedStock => Infeasible::shared_stock(),
             Infeasible::ContradictoryStock => Infeasible::contradictory_stock(),
             Infeasible::ShareFloor => {
-                let mut instance = Share {
+                let mut instance = share::Share {
                     items: 15,
                     sources: 25,
                     stocked_percent: 20,
                     seed: 1,
-                    floor: Floor::Unreachable,
+                    floor: share::Floor::Unreachable,
                 }
                 .instance();
                 instance.name = "infeasible-share-floor".to_owned();

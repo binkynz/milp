@@ -327,7 +327,7 @@ impl Builder {
             });
         }
 
-        let activity = constraint::Activity::of_cardinality(&cols, &self.matrix.columns)
+        let activity = constraint::sum::Activity::of_cardinality(&cols, &self.matrix.columns)
             .ok_or_else(|| invariant::Error::new(&"builder::add_cardinality"))?;
         if !activity.meets(sense.to_domain_range(rhs)) {
             return Err(Error::Unreachable);

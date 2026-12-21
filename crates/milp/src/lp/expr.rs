@@ -30,17 +30,17 @@ impl LpExpr {
 
     /// Builds `self <= rhs` row specification.
     pub fn le(self, rhs: impl model::IntoCoeff) -> LpRowSpec {
-        self.into_interval(None, Some(model::coerce_coeff(rhs)))
+        self.into_interval(None, Some(model::expr::coerce_coeff(rhs)))
     }
 
     /// Builds `self >= rhs` row specification.
     pub fn ge(self, rhs: impl model::IntoCoeff) -> LpRowSpec {
-        self.into_interval(Some(model::coerce_coeff(rhs)), None)
+        self.into_interval(Some(model::expr::coerce_coeff(rhs)), None)
     }
 
     /// Builds `self == rhs` row specification.
     pub fn eq(self, rhs: impl model::IntoCoeff) -> LpRowSpec {
-        match model::coerce_coeff(rhs) {
+        match model::expr::coerce_coeff(rhs) {
             Ok(v) => self.into_interval(Some(Ok(v.clone())), Some(Ok(v))),
             Err(e) => LpRowSpec::from_error(e.into()),
         }
@@ -49,8 +49,8 @@ impl LpExpr {
     /// Builds `lower <= self <= upper` row specification.
     pub fn between(self, lower: impl model::IntoCoeff, upper: impl model::IntoCoeff) -> LpRowSpec {
         self.into_interval(
-            Some(model::coerce_coeff(lower)),
-            Some(model::coerce_coeff(upper)),
+            Some(model::expr::coerce_coeff(lower)),
+            Some(model::expr::coerce_coeff(upper)),
         )
     }
 
@@ -224,7 +224,7 @@ macro_rules! impl_lp_scalar_mul {
         impl Mul<super::Var> for $ty {
             type Output = LpExpr;
             fn mul(self, var: super::Var) -> Self::Output {
-                match model::coerce_coeff(self) {
+                match model::expr::coerce_coeff(self) {
                     Ok(c) => LpExpr::term(var, c),
                     Err(e) => LpExpr {
                         error: Some(super::LpError::Build(e)),
@@ -242,7 +242,7 @@ macro_rules! impl_lp_scalar_mul {
         impl Mul<LpExpr> for $ty {
             type Output = LpExpr;
             fn mul(self, mut expr: LpExpr) -> Self::Output {
-                match model::coerce_coeff(self) {
+                match model::expr::coerce_coeff(self) {
                     Ok(c) => {
                         if expr.error.is_some() {
                             return expr;

@@ -51,19 +51,22 @@ pub(super) enum RestartStep {
 }
 
 impl RestartStep {
-    pub(super) const fn into_exit(self) -> Option<restart::TreeExit> {
+    pub(super) const fn into_exit(self) -> Option<restart::finalize::TreeExit> {
         match self {
             Self::Continue => None,
-            Self::Infeasible => Some(restart::TreeExit::Infeasible),
-            Self::Unbounded => Some(restart::TreeExit::Unbounded),
+            Self::Infeasible => Some(restart::finalize::TreeExit::Infeasible),
+            Self::Unbounded => Some(restart::finalize::TreeExit::Unbounded),
         }
     }
 }
 
-pub(super) fn retain_tables(retention: restart::TableRetention, ctx: &state::LevelContext) -> bool {
+pub(super) fn retain_tables(
+    retention: restart::finalize::TableRetention,
+    ctx: &state::LevelContext,
+) -> bool {
     match retention {
-        restart::TableRetention::PreserveWorkingSpace => true,
-        restart::TableRetention::OnlyWhenIdentity => ctx.problems.postsolve.is_identity(),
+        restart::finalize::TableRetention::PreserveWorkingSpace => true,
+        restart::finalize::TableRetention::OnlyWhenIdentity => ctx.problems.postsolve.is_identity(),
     }
 }
 

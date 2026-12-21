@@ -194,7 +194,10 @@ impl LpSession {
         }
 
         if let PresolveWarmState::Pending(ref pending) = self.basis.presolve_warm_state {
-            return self::warm::uncrush_pending_iterate_primals(pending, &self.lowered.col_map);
+            return self::warm::presolve::uncrush_pending_iterate_primals(
+                pending,
+                &self.lowered.col_map,
+            );
         }
 
         None

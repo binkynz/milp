@@ -12,14 +12,13 @@
 
 #![deny(dead_code)]
 
-mod numerical;
+pub(crate) mod numerical;
 
 pub use self::numerical::{
     AcceptancePolicy, DenseBump, DensityRatio, Feasibility, Mismatch, NumericalPolicy,
     Perturbation, PerturbationPolicy, Pivoting, Raise, RefactorPolicy, RefactorTrigger, Schedule,
     Step, Window,
 };
-pub(crate) use self::numerical::{Agreement, DUAL_FEASIBILITY};
 
 /// Exhaustive solver configuration passed when constructing a [`crate::session::Session`].
 ///

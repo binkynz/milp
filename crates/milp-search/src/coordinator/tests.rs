@@ -101,7 +101,7 @@ fn deferred_root_polish_lifts_near_integer_bound_once_incumbent_enters_window() 
         coord,
         barrier_runner,
         steering: branch::pseudocost::SteeringTable::new(),
-        root: super::RootCarryover {
+        root: super::records::RootCarryover {
             basis: Some(basis.clone()),
             deferred_polish: Some(super::DeferredRootPolish {
                 lowered: Arc::clone(&lowered),
@@ -113,14 +113,14 @@ fn deferred_root_polish_lifts_near_integer_bound_once_incumbent_enters_window() 
             initial_root_dual: Some(unpolished.clone()),
             sub_mip_sub_ticks: 0,
         },
-        rc_handoff: super::ReducedCostHandoff::default(),
-        symmetry: super::SymmetryRuntime::default(),
-        restart: super::RestartRuntime {
+        rc_handoff: super::records::ReducedCostHandoff::default(),
+        symmetry: super::records::SymmetryRuntime::default(),
+        restart: super::records::RestartRuntime {
             restarts_done: 0,
             monitor: super::restart::RestartMonitor::new(0, Some(&unpolished), None),
             pending_root: None,
         },
-        prior: super::PriorTreeState {
+        prior: super::records::PriorTreeState {
             metrics: super::metrics::Metrics::new(),
             heur: super::heur::scheduler::HeurScheduler::default(),
             #[cfg(feature = "vipr")]

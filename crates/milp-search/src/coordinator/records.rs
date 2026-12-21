@@ -42,7 +42,7 @@ pub(crate) struct RestartRuntime {
     pub(crate) restarts_done: u32,
     pub(crate) monitor: restart::RestartMonitor,
     /// Restarted root stage stopped by a slice budget, resumed before the next tree epoch.
-    pub(crate) pending_root: Option<restart::SuspendedRestartRoot>,
+    pub(crate) pending_root: Option<restart::root_restart::SuspendedRestartRoot>,
 }
 
 /// Current and entry-root reduced-cost fixing tables handed off to subsequent levels.
@@ -108,7 +108,7 @@ pub(super) struct RootStopOutcomeState {
 /// Carried reduced-space state and retention mode finalized on a Node 0 stop.
 pub(super) struct RootStopCarryover {
     pub(super) initial_postsolve: Arc<postsolve::Postsolve>,
-    pub(super) table_retention: restart::TableRetention,
+    pub(super) table_retention: restart::finalize::TableRetention,
     pub(super) carried_pseudocost_table: Option<Arc<branch::PseudocostTable>>,
     pub(super) carried_orig_fixings: Vec<branch::reduced_costs::GlobalFixing>,
 }

@@ -10,18 +10,9 @@ use crate as search;
 use crate::branch::{reduced_costs, state};
 use crate::{commit, root};
 
-mod execute;
-mod finalize;
-mod root_restart;
-pub(crate) use self::execute::run_bounded_presolve;
-pub(crate) use self::finalize::{
-    TableRetention, TreeExit, TreeFinalizeInput, TreeRootState, finalize_early_result,
-    finalize_tree_search,
-};
-pub(crate) use self::root_restart::{
-    RootRestartHooks, RootRestartOutcome, SuspendedRestartRoot, apply_clean_frontier_restart,
-    apply_root_restart, build_level_ctx, run_restarted_root,
-};
+pub(crate) mod execute;
+pub(crate) mod finalize;
+pub(crate) mod root_restart;
 
 /// Dual bound progress observed during one barrier epoch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,9 +36,9 @@ pub(crate) struct EpochProgress {
 }
 
 impl EpochProgress {
-    /// Builds [`EpochProgress`] from a barrier [`commit::CommitSummary`].
+    /// Builds [`EpochProgress`] from a barrier [`commit::epoch::CommitSummary`].
     #[must_use]
-    pub(crate) const fn from_summary(summary: &commit::CommitSummary) -> Self {
+    pub(crate) const fn from_summary(summary: &commit::epoch::CommitSummary) -> Self {
         Self {
             dual: if summary.dual_bound_improved {
                 DualProgress::Improved
@@ -81,7 +72,7 @@ pub(crate) enum PreRestartSymmetry {
     Present,
 }
 
-/// Launch or resume specification for [`run_restarted_root`].
+/// Launch or resume specification for [`root_restart::run_restarted_root`].
 pub(crate) enum RestartRootResume {
     /// Launch a freshly restarted root stage.
     Fresh {
@@ -91,7 +82,7 @@ pub(crate) enum RestartRootResume {
     },
     /// Resume a slice-suspended restarted root stage.
     Suspended {
-        pending: SuspendedRestartRoot,
+        pending: root_restart::SuspendedRestartRoot,
         cut_schedule: root::RootCutSchedule,
     },
 }
@@ -533,20 +524,20 @@ mod tests {
         }
     }
 
-    fn run_restart(fx: &mut RestartFixture) -> super::RootRestartOutcome {
+    fn run_restart(fx: &mut RestartFixture) -> super::root_restart::RootRestartOutcome {
         let mip = policy::MipPolicy::default();
         let mut clock = clock::GlobalClock::new(mip.execution.family_weights());
         let mut metrics = metrics::Metrics::new();
         let mut heur_scheduler = heur::scheduler::HeurScheduler::default();
         let mut heur_delta = heur::scheduler::SchedulerDelta::new();
         let mut observer = search::NullObserver;
-        super::apply_root_restart(
+        super::root_restart::apply_root_restart(
             &mut fx.coord,
             &mut fx.ctx,
             &mut fx.runner,
             &mip,
             None,
-            super::RootRestartHooks {
+            super::root_restart::RootRestartHooks {
                 global_clock: &mut clock,
                 global_metrics: &mut metrics,
                 heur_scheduler: &mut heur_scheduler,
@@ -584,7 +575,10 @@ mod tests {
                 .map(|i| i.point.objective.clone());
 
             let outcome = run_restart(&mut fx);
-            assert!(matches!(outcome, super::RootRestartOutcome::Restarted(_)));
+            assert!(matches!(
+                outcome,
+                super::root_restart::RootRestartOutcome::Restarted(_)
+            ));
             assert!(!Arc::ptr_eq(&old_ctx, &fx.ctx));
             assert_eq!(fx.coord.restart.generation, 1);
             let inc = fx
@@ -643,14 +637,17 @@ mod tests {
                 .map(|i| i.point.objective.clone());
 
             let outcome = run_restart(&mut fx);
-            assert!(matches!(outcome, super::RootRestartOutcome::Closed));
+            assert!(matches!(
+                outcome,
+                super::root_restart::RootRestartOutcome::Closed
+            ));
             assert!(fx.coord.tree.frontier.is_empty());
             assert_eq!(fx.coord.primal_dual.best_dual_bound, inc);
 
             fx.coord.primal_dual.incumbent = None;
             assert!(matches!(
                 run_restart(&mut fx),
-                super::RootRestartOutcome::Infeasible
+                super::root_restart::RootRestartOutcome::Infeasible
             ));
         }
     }
@@ -774,7 +771,8 @@ mod tests {
             super::RestartDecision::RestartRoot
         );
 
-        let applied = super::apply_clean_frontier_restart(&mut coord, &ctx, None, &mip, &mut m);
+        let applied =
+            super::root_restart::apply_clean_frontier_restart(&mut coord, &ctx, None, &mip, &mut m);
         assert_eq!(applied, Some(true));
         assert_eq!(coord.tables.cuts.table.len(), 1);
         assert_eq!(coord.restart.fixings_at_restart, 1);
@@ -1109,7 +1107,7 @@ mod tests {
         )]);
         coord.fixings.table = fixed_again;
         assert_eq!(
-            super::apply_clean_frontier_restart(&mut coord, &ctx, None, &mip, &mut m),
+            super::root_restart::apply_clean_frontier_restart(&mut coord, &ctx, None, &mip, &mut m),
             Some(true)
         );
         let cleaned_root = coord.tree.frontier.pop_next().expect("cleaned root");
@@ -1450,7 +1448,7 @@ mod tests {
         .expect("obj");
         let prob = Arc::new(b.build().expect("prob"));
 
-        // 1. Direct apply_root_restart under SymmetryTrigger::Root preserves `ctx.symmetry` and syncs workers.
+        // 1. Direct root_restart::apply_root_restart under SymmetryTrigger::Root preserves `ctx.symmetry` and syncs workers.
         for trigger in [
             policy::SymmetryTrigger::Root,
             policy::SymmetryTrigger::FirstBranch,
@@ -1463,7 +1461,7 @@ mod tests {
             let mut ctx_val = state::LevelContext::new(bundle, 0, None);
             let mut sym_clk =
                 clock::DetClock::new(clock::WorkerId::MAIN, mip.execution.family_weights());
-            let det = coordinator::run_bounded_symmetry(
+            let det = coordinator::records::run_bounded_symmetry(
                 &ctx_val.problems.problem,
                 &mip,
                 None,
@@ -1519,13 +1517,13 @@ mod tests {
             let mut heur_scheduler = heur::scheduler::HeurScheduler::default();
             let mut heur_delta = heur::scheduler::SchedulerDelta::new();
             let mut observer = search::NullObserver;
-            let outcome = super::apply_root_restart(
+            let outcome = super::root_restart::apply_root_restart(
                 &mut coord,
                 &mut ctx,
                 &mut runner,
                 &mip,
                 None,
-                super::RootRestartHooks {
+                super::root_restart::RootRestartHooks {
                     global_clock: &mut global_clock,
                     global_metrics: &mut global_metrics,
                     heur_scheduler: &mut heur_scheduler,
@@ -1534,8 +1532,11 @@ mod tests {
                 },
                 root::RootCutSchedule::RunInStage3,
             )
-            .expect("apply_root_restart");
-            assert!(matches!(outcome, super::RootRestartOutcome::Restarted(_)));
+            .expect("root_restart::apply_root_restart");
+            assert!(matches!(
+                outcome,
+                super::root_restart::RootRestartOutcome::Restarted(_)
+            ));
             assert!(
                 ctx.symmetry.as_ref().is_some_and(|s| !s.is_empty()),
                 "symmetry must remain active after restart for {trigger:?}"
@@ -1543,7 +1544,7 @@ mod tests {
         }
 
         // 1b. Verify worker slots on a 2-worker BarrierRunner actually receive synced sym_prop
-        //     after apply_root_restart by dispatching symmetry-dominated orbitope nodes.
+        //     after root_restart::apply_root_restart by dispatching symmetry-dominated orbitope nodes.
         {
             use crate::epoch;
 
@@ -1606,7 +1607,7 @@ mod tests {
             let mut ctx_val = state::LevelContext::new(bundle, 0, None);
             let mut sym_clk =
                 clock::DetClock::new(clock::WorkerId::MAIN, mip.execution.family_weights());
-            let det = coordinator::run_bounded_symmetry(
+            let det = coordinator::records::run_bounded_symmetry(
                 &ctx_val.problems.problem,
                 &mip,
                 None,
@@ -1659,13 +1660,13 @@ mod tests {
             let mut heur_scheduler = heur::scheduler::HeurScheduler::default();
             let mut heur_delta = heur::scheduler::SchedulerDelta::new();
             let mut observer = search::NullObserver;
-            let outcome = super::apply_root_restart(
+            let outcome = super::root_restart::apply_root_restart(
                 &mut coord,
                 &mut ctx,
                 &mut runner,
                 &mip,
                 None,
-                super::RootRestartHooks {
+                super::root_restart::RootRestartHooks {
                     global_clock: &mut global_clock,
                     global_metrics: &mut global_metrics,
                     heur_scheduler: &mut heur_scheduler,
@@ -1675,7 +1676,10 @@ mod tests {
                 root::RootCutSchedule::RunInStage3,
             )
             .expect("orb restart");
-            assert!(matches!(outcome, super::RootRestartOutcome::Restarted(_)));
+            assert!(matches!(
+                outcome,
+                super::root_restart::RootRestartOutcome::Restarted(_)
+            ));
 
             // Build two symmetry-dominated nodes (forcing x_{0,1} = 1 with x_{0,0} = 0 violates
             // orbitope lex order). Both worker slots must fathom by symmetry with 0 LP solves.
@@ -1931,13 +1935,13 @@ mod tests {
                     exact_held: &[],
                     held_levels: proof::HeldLevels::AllEarlier,
                     cancel: None,
-                    state: root::RootStageResume {
+                    state: root::types::RootStageResume {
                         warm_basis: None,
                         resume: None,
                         prior_root_lp_sub_ticks: 0,
                         prior_lp_cost: milp_model::kernel::lp_cost::LpCostRecord::default(),
                     },
-                    schedule: root::RootStageSchedule {
+                    schedule: root::types::RootStageSchedule {
                         cut_schedule: root::RootCutSchedule::DeferToNextSlice,
                         pre_lp_cap: mip.search.budgets.root_stage_cap,
                     },
@@ -2002,13 +2006,13 @@ mod tests {
         let mut hsched_a = heur::scheduler::HeurScheduler::default();
         let mut hdelta_a = heur::scheduler::SchedulerDelta::new();
         let mut obs_a = search::NullObserver;
-        let resumed_present = super::run_restarted_root(
+        let resumed_present = super::root_restart::run_restarted_root(
             &mut coord_a,
             &mut ctx,
             &mut runner_a,
             &mip,
             None,
-            super::RootRestartHooks {
+            super::root_restart::RootRestartHooks {
                 global_clock: &mut gclk_a,
                 global_metrics: &mut gmet_a,
                 heur_scheduler: &mut hsched_a,
@@ -2016,7 +2020,7 @@ mod tests {
                 observer: &mut obs_a,
             },
             super::RestartRootResume::Suspended {
-                pending: super::SuspendedRestartRoot {
+                pending: super::root_restart::SuspendedRestartRoot {
                     stage: stage_a,
                     root_lp_sub_ticks: lp_a,
                     symmetry_status: super::SymmetryDetectionStatus::Pending,
@@ -2027,7 +2031,7 @@ mod tests {
         )
         .expect("resume present");
         match resumed_present {
-            super::RootRestartOutcome::Restarted(restarted) => {
+            super::root_restart::RootRestartOutcome::Restarted(restarted) => {
                 assert_eq!(
                     restarted.symmetry_status,
                     super::SymmetryDetectionStatus::Checked
@@ -2037,7 +2041,7 @@ mod tests {
         }
         assert!(
             ctx.symmetry.is_some(),
-            "resuming SuspendedRestartRoot with PreRestartSymmetry::Present must restore symmetry"
+            "resuming root_restart::SuspendedRestartRoot with PreRestartSymmetry::Present must restore symmetry"
         );
 
         // Case B: Suspended with Pending + PreRestartSymmetry::Absent defers to FirstBranch.
@@ -2049,13 +2053,13 @@ mod tests {
         let mut hsched_b = heur::scheduler::HeurScheduler::default();
         let mut hdelta_b = heur::scheduler::SchedulerDelta::new();
         let mut obs_b = search::NullObserver;
-        let resumed_absent = super::run_restarted_root(
+        let resumed_absent = super::root_restart::run_restarted_root(
             &mut coord_b,
             &mut ctx,
             &mut runner_b,
             &mip,
             None,
-            super::RootRestartHooks {
+            super::root_restart::RootRestartHooks {
                 global_clock: &mut gclk_b,
                 global_metrics: &mut gmet_b,
                 heur_scheduler: &mut hsched_b,
@@ -2063,7 +2067,7 @@ mod tests {
                 observer: &mut obs_b,
             },
             super::RestartRootResume::Suspended {
-                pending: super::SuspendedRestartRoot {
+                pending: super::root_restart::SuspendedRestartRoot {
                     stage: stage_b,
                     root_lp_sub_ticks: lp_b,
                     symmetry_status: super::SymmetryDetectionStatus::Pending,
@@ -2074,7 +2078,7 @@ mod tests {
         )
         .expect("resume absent");
         match resumed_absent {
-            super::RootRestartOutcome::Restarted(restarted) => {
+            super::root_restart::RootRestartOutcome::Restarted(restarted) => {
                 assert_eq!(
                     restarted.symmetry_status,
                     super::SymmetryDetectionStatus::Pending
@@ -2216,13 +2220,13 @@ mod tests {
         let mut hdelta = heur::scheduler::SchedulerDelta::new();
         let mut obs = search::NullObserver;
 
-        let out = super::run_restarted_root(
+        let out = super::root_restart::run_restarted_root(
             &mut coord,
             &mut ctx,
             &mut runner,
             &mip,
             None,
-            super::RootRestartHooks {
+            super::root_restart::RootRestartHooks {
                 global_clock: &mut gclk,
                 global_metrics: &mut gmet,
                 heur_scheduler: &mut hsched,
@@ -2238,7 +2242,7 @@ mod tests {
         .expect("unbounded restarted root");
         assert!(matches!(
             out,
-            super::RootRestartOutcome::Unbounded { ray: Some(_) }
+            super::root_restart::RootRestartOutcome::Unbounded { ray: Some(_) }
         ));
         assert!(coord.primal_dual.best_dual_bound.is_none());
         assert!(coord.tree.frontier.is_empty());
@@ -2247,7 +2251,7 @@ mod tests {
     #[test]
     fn run_restarted_root_infeasible_with_incumbent_rebuilds_worker_slots() {
         // Original problem has x >= 1, y >= 1; fixed incumbent sets x=1, y=1.
-        // Calling run_restarted_root on an infeasible ctx (x >= 2, x <= 1) with an incumbent
+        // Calling root_restart::run_restarted_root on an infeasible ctx (x >= 2, x <= 1) with an incumbent
         // must rebuild worker slots onto the restarted formulation before returning Restarted.
         let mut b = problem::builder::Builder::new();
         let x = b.add_binary().expect("x");
@@ -2336,13 +2340,13 @@ mod tests {
         let mut hdelta = heur::scheduler::SchedulerDelta::new();
         let mut obs = search::NullObserver;
 
-        let out = super::run_restarted_root(
+        let out = super::root_restart::run_restarted_root(
             &mut coord,
             &mut new_ctx,
             &mut runner,
             &mip,
             None,
-            super::RootRestartHooks {
+            super::root_restart::RootRestartHooks {
                 global_clock: &mut gclk,
                 global_metrics: &mut gmet,
                 heur_scheduler: &mut hsched,
@@ -2356,7 +2360,10 @@ mod tests {
             },
         )
         .expect("infeasible with incumbent restarted root");
-        assert!(matches!(out, super::RootRestartOutcome::Restarted(_)));
+        assert!(matches!(
+            out,
+            super::root_restart::RootRestartOutcome::Restarted(_)
+        ));
         assert_eq!(
             coord.primal_dual.best_dual_bound,
             Some(number::Rational::from(2_i64))
@@ -2405,7 +2412,8 @@ mod tests {
         );
         let st = structure::Structure::default();
         let ctx = Arc::new(
-            super::build_level_ctx(Arc::clone(&prob), Arc::clone(&prob), ps, st, 0).expect("ctx"),
+            super::root_restart::build_level_ctx(Arc::clone(&prob), Arc::clone(&prob), ps, st, 0)
+                .expect("ctx"),
         );
         let mut coord = commit::CoordinatorState::new(commit::CoordinatorInit {
             mip_policy: mip,
@@ -2421,24 +2429,24 @@ mod tests {
         coord.tables.clauses.table = Arc::new(
             milp_model::kernel::conflict::ConflictStore::from_policy(&mip.kernel),
         );
-        let res = super::finalize_tree_search(
-            super::TreeFinalizeInput {
+        let res = super::finalize::finalize_tree_search(
+            super::finalize::TreeFinalizeInput {
                 ctx: &ctx,
                 #[cfg(feature = "vipr")]
                 prob: &prob,
                 active_level: problem::objective::LevelId::new(0),
                 mip_policy: &mip,
-                root: super::TreeRootState {
+                root: super::finalize::TreeRootState {
                     basis: None,
                     postsolve: None,
                     reduced_costs: None,
                     dual_bound: None,
                 },
-                exit: Some(super::TreeExit::Infeasible),
+                exit: Some(super::finalize::TreeExit::Infeasible),
                 candidate_ray: None,
                 #[cfg(not(feature = "vipr"))]
                 cert_pol: milp_model::kernel::cert_policy::CertificationPolicy::default(),
-                table_retention: super::TableRetention::OnlyWhenIdentity,
+                table_retention: super::finalize::TableRetention::OnlyWhenIdentity,
                 cancel: None,
             },
             coord,
@@ -2480,7 +2488,8 @@ mod tests {
         let ps = postsolve::Postsolve::identity();
         let st = structure::Structure::default();
         let ctx = Arc::new(
-            super::build_level_ctx(Arc::clone(&prob), Arc::clone(&prob), ps, st, 0).expect("ctx"),
+            super::root_restart::build_level_ctx(Arc::clone(&prob), Arc::clone(&prob), ps, st, 0)
+                .expect("ctx"),
         );
         let mut coord = commit::CoordinatorState::new(commit::CoordinatorInit {
             mip_policy: mip,
@@ -2495,14 +2504,14 @@ mod tests {
         });
         coord.tree.leaf_closure_proof = branch::eval::LeafClosureProof::Unproved;
 
-        let res = super::finalize_tree_search(
-            super::TreeFinalizeInput {
+        let res = super::finalize::finalize_tree_search(
+            super::finalize::TreeFinalizeInput {
                 ctx: &ctx,
                 #[cfg(feature = "vipr")]
                 prob: &prob,
                 active_level: problem::objective::LevelId::new(0),
                 mip_policy: &mip,
-                root: super::TreeRootState {
+                root: super::finalize::TreeRootState {
                     basis: None,
                     postsolve: None,
                     reduced_costs: None,
@@ -2512,7 +2521,7 @@ mod tests {
                 candidate_ray: None,
                 #[cfg(not(feature = "vipr"))]
                 cert_pol: milp_model::kernel::cert_policy::CertificationPolicy::default(),
-                table_retention: super::TableRetention::OnlyWhenIdentity,
+                table_retention: super::finalize::TableRetention::OnlyWhenIdentity,
                 cancel: None,
             },
             coord,

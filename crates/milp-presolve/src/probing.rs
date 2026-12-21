@@ -115,10 +115,10 @@ pub(crate) fn run_with_policy(
     }
 
     // Generalized conditional cardinality covering refutations (sum y_s <= K, K >= 1).
-    let groups = cover::extract_covering_groups(ws);
+    let groups = cover::extract::extract_covering_groups(ws);
     if !groups.is_empty() {
         let mut cover_frame = clock.push_frame_sub_ticks(cover_cap_sub);
-        let any_cover_progress = cover::run_cardinality_covering_refutations(
+        let any_cover_progress = cover::refute::run_cardinality_covering_refutations(
             ws,
             implications,
             &groups,
@@ -370,11 +370,11 @@ fn maybe_refute_branch(
     let before = env.clock.spent_sub_ticks();
     let witness = {
         let mut ref_frame = env.clock.push_frame_sub_ticks(state.cond_cover_rem);
-        cover::check_conditional_covering_refutation(
+        cover::conditional::check_conditional_covering_refutation(
             env.ws,
             env.engine,
             env.implications,
-            cover::ProbeRefutationContext {
+            cover::conditional::ProbeRefutationContext {
                 probe_col: col_slot,
                 probe_val,
                 changes,
@@ -641,19 +641,20 @@ mod tests {
                     let out1 = eng2.probe_branch(&ws2, &imp2, ic, 1, None, &mut c2);
                     if let crate::disjunctive::BranchOutcome::Feasible { ref changes } = out1 {
                         let t1 = c2.spent_sub_ticks();
-                        let ref_res = crate::cover::check_conditional_covering_refutation(
-                            &ws2,
-                            &mut eng2,
-                            &imp2,
-                            crate::cover::ProbeRefutationContext {
-                                probe_col: ic,
-                                probe_val: 1,
-                                changes,
-                            },
-                            None,
-                            &mut c2,
-                        )
-                        .expect("cover ok");
+                        let ref_res =
+                            crate::cover::conditional::check_conditional_covering_refutation(
+                                &ws2,
+                                &mut eng2,
+                                &imp2,
+                                crate::cover::conditional::ProbeRefutationContext {
+                                    probe_col: ic,
+                                    probe_val: 1,
+                                    changes,
+                                },
+                                None,
+                                &mut c2,
+                            )
+                            .expect("cover ok");
                         cond_cover_wu = clock::DetClock::sub_ticks_to_work_units(
                             c2.spent_sub_ticks().saturating_sub(t1),
                         );
@@ -856,7 +857,7 @@ mod tests {
         let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
         let mut ws = crate::working::Working::from_problem(&prob, None, &mut clk).expect("ws");
         let mut imp = milp_model::kernel::structure::ImplicationTable::new();
-        let groups = crate::cover::extract_covering_groups(&ws);
+        let groups = crate::cover::extract::extract_covering_groups(&ws);
         assert_eq!(groups.len(), 12);
 
         let before_wu = clock::DetClock::sub_ticks_to_work_units(clk.spent_sub_ticks());
@@ -1276,7 +1277,7 @@ mod tests {
         let upd = ws2.fix_column(z_slot, 0, record::Fixing::Dual, None);
         assert_eq!(upd, crate::working::BoundUpdate::Updated);
         assert!(
-            crate::emit::first_empty_row_contradiction(&ws2)
+            crate::emit::fold::first_empty_row_contradiction(&ws2)
                 .expect("empty check")
                 .is_some(),
             "first_empty_row_contradiction must detect folded infeasible empty row"

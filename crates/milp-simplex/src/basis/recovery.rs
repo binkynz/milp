@@ -68,24 +68,24 @@ impl Recovery {
     /// would hide any cycle longer than the refactorisation interval.
     pub(crate) fn rebuilt(
         &mut self,
-        verified: basis::Verified,
+        verified: basis::verify::Verified,
         partition: &partition::Partition,
     ) -> Option<RebuildStop> {
         let moved = match verified {
-            basis::Verified::Trouble(trouble) => {
+            basis::verify::Verified::Trouble(trouble) => {
                 return Some(RebuildStop::Trouble(trouble));
             }
-            basis::Verified::Cancelled => return Some(RebuildStop::Cancelled),
-            basis::Verified::Trusted(moved) => moved,
-            basis::Verified::Carried => basis::Moved::Refactored,
+            basis::verify::Verified::Cancelled => return Some(RebuildStop::Cancelled),
+            basis::verify::Verified::Trusted(moved) => moved,
+            basis::verify::Verified::Carried => basis::verify::Moved::Refactored,
         };
 
         match (moved, self.rule) {
-            (basis::Moved::Kept, _) | (basis::Moved::Refactored, policy::Window::Kept) => {}
-            (basis::Moved::Refactored, policy::Window::Reset) | (basis::Moved::Repaired, _) => {
-                self.cycle.rehash(partition)
-            }
-            (basis::Moved::Backtracked(change), _) => {
+            (basis::verify::Moved::Kept, _)
+            | (basis::verify::Moved::Refactored, policy::Window::Kept) => {}
+            (basis::verify::Moved::Refactored, policy::Window::Reset)
+            | (basis::verify::Moved::Repaired, _) => self.cycle.rehash(partition),
+            (basis::verify::Moved::Backtracked(change), _) => {
                 self.tabu.forbid(change);
                 self.cycle.rehash(partition);
             }

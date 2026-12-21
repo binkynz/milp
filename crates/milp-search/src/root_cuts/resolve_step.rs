@@ -97,7 +97,7 @@ pub(super) fn resolve_after_cuts_step(
                 {
                     state.root_node.bound.lower = Some(exact_lb);
                 }
-                if eval::should_polish_dual_bound(
+                if eval::polish::should_polish_dual_bound(
                     lctx.mip_policy.cert.mode,
                     lctx.initial_incumbent.map(|i| &i.point.objective),
                     state.root_node.bound.lower.as_ref(),
@@ -247,7 +247,7 @@ pub(super) fn resolve_after_cuts_step(
             let has_frac = if muts.lp.has_settled_basis()
                 && muts.lp.basic_row_count() < prob.columns().len()
             {
-                let found = eval::has_fractional_integer_in(
+                let found = eval::candidates::has_fractional_integer_in(
                     prob,
                     muts.root_trail,
                     &primal,
@@ -271,7 +271,7 @@ pub(super) fn resolve_after_cuts_step(
                 }
                 found
             } else {
-                eval::has_fractional_integer_in(
+                eval::candidates::has_fractional_integer_in(
                     prob,
                     muts.root_trail,
                     &primal,

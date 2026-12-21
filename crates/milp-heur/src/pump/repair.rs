@@ -25,7 +25,7 @@ impl PumpCompletionState {
 pub(super) struct PumpVerifyCtx<'a> {
     pub(super) km: &'a model::Model,
     pub(super) lp_policy: &'a policy::LpBridgePolicy,
-    pub(super) comp_target: verify::CompletionTarget,
+    pub(super) comp_target: verify::completion_stage::CompletionTarget,
     pub(super) lp_cost_hint_sub_ticks: Option<u64>,
     pub(super) cancel: Option<&'a clock::CancelToken>,
 }
@@ -35,7 +35,7 @@ pub(super) fn pump_completion_cap_sub(
     policy_cap_sub: u64,
     lp_cost_hint_sub_ticks: Option<u64>,
 ) -> u64 {
-    adapter::inline_completion_cap_sub(nnz, nnz, policy_cap_sub, lp_cost_hint_sub_ticks)
+    adapter::context::inline_completion_cap_sub(nnz, nnz, policy_cap_sub, lp_cost_hint_sub_ticks)
 }
 
 pub(super) enum PumpCompletionOutcome {
@@ -56,7 +56,7 @@ pub(super) fn try_complete_pump_point(
     }
     if !verify::has_continuous_columns(ctx.km) || ctx.comp_target.defer_completion {
         return Ok(
-            match verify::complete_or_defer_i64(
+            match verify::completion_stage::complete_or_defer_i64(
                 ctx.km,
                 vals,
                 ctx.lp_policy,
@@ -64,16 +64,20 @@ pub(super) fn try_complete_pump_point(
                 ctx.cancel,
                 clock,
             )? {
-                verify::RuleOutcome::Candidate(cand) => PumpCompletionOutcome::Candidate(cand),
-                verify::RuleOutcome::PendingSkeletons(list) => {
+                verify::completion_stage::RuleOutcome::Candidate(cand) => {
+                    PumpCompletionOutcome::Candidate(cand)
+                }
+                verify::completion_stage::RuleOutcome::PendingSkeletons(list) => {
                     PumpCompletionOutcome::PendingSkeletons(list)
                 }
-                verify::RuleOutcome::None => PumpCompletionOutcome::InfeasibleOrSkipped,
+                verify::completion_stage::RuleOutcome::None => {
+                    PumpCompletionOutcome::InfeasibleOrSkipped
+                }
             },
         );
     }
 
-    let skel_hash = verify::hash_int_columns(ctx.km, vals);
+    let skel_hash = verify::check::hash_int_columns(ctx.km, vals);
     clock.record(
         clock::CounterFamily::Scan,
         u64::try_from(ctx.km.num_cols().div_ceil(16).max(1)).unwrap_or(1),
@@ -96,7 +100,7 @@ pub(super) fn try_complete_pump_point(
         ctx.km,
         vals,
         ctx.lp_policy,
-        verify::CompletionTarget {
+        verify::completion_stage::CompletionTarget {
             defer_completion: false,
             work_cap_override_sub_ticks: Some(skel_sub),
             ..ctx.comp_target

@@ -173,7 +173,7 @@ fn worker_pauses_cleanly_when_cancelled_during_strong_branching() {
         (
             1.5,
             Some(number::Rational::from(1_i128)),
-            super::eval::LeafClosureProof::Proven,
+            crate::branch::eval::LeafClosureProof::Proven,
             &[0.5, 0.5, 0.5, 0.0],
             None,
         ),
@@ -546,7 +546,7 @@ fn worker_records_child_lp_pseudocost_observation_and_inference_gains() {
         *slot = 2;
     }
     w.policies.inference_max = w.policies.inference_max.max(2);
-    let mut cands = crate::branch::eval::collect_fractional_candidates_dense(
+    let mut cands = crate::branch::eval::candidates::collect_fractional_candidates_dense(
         &ctx.problems.problem,
         &w.relaxation.trail,
         &[0.5, 0.5, 0.5],

@@ -213,7 +213,7 @@ pub(super) fn run_level_block_passes(
                 coordinator::SliceControl {
                     mode: phase_mode,
                     cached_reduced: block.cached_reduced.take(),
-                    table_retention: restart::TableRetention::PreserveWorkingSpace,
+                    table_retention: restart::finalize::TableRetention::PreserveWorkingSpace,
                     resumable: block.resumable.take(),
                 },
                 &slice_policy,

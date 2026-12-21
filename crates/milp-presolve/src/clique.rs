@@ -26,20 +26,16 @@ use milp_model::kernel;
 
 use super::{record, working};
 
-mod coeff;
+pub(super) mod coeff;
 mod cover;
-mod cover_index;
+pub(crate) mod cover_index;
 mod extract;
 mod extract_cards;
 mod fix;
-mod scc;
+pub(crate) mod scc;
 #[cfg(test)]
 mod tests;
 mod tighten;
-
-pub(super) use coeff::{drop_redundant_row_side, verify_row_coeff_tighten_with_cliques};
-pub(crate) use cover_index::CoverIndex;
-pub(crate) use scc::harvest_implication_scc;
 
 /// Candidate binary clique extracted before subsumption and table insertion.
 struct RawClique {
@@ -62,7 +58,7 @@ pub struct CliqueAnalysis {
     /// Whether any column fixings or binary equivalences occurred in `Working`.
     pub modified: bool,
     /// Covering-clique index over `cliques`.
-    pub(crate) cover: CoverIndex,
+    pub(crate) cover: cover_index::CoverIndex,
 }
 
 /// Extracts deduplicated cliques from `ws` without mutating `ws` or `cover`/`gubs`.
@@ -74,7 +70,7 @@ struct ExtractedCliques {
         Option<problem::constraint::Id>,
     )>,
     gubs: kernel::structure::GubTable,
-    cover: CoverIndex,
+    cover: cover_index::CoverIndex,
     retired_rows: Vec<usize>,
 }
 
@@ -87,7 +83,7 @@ fn extract_dedup_cliques(
     let mut cliques = kernel::structure::CliqueTable::new();
     let mut gubs = kernel::structure::GubTable::new();
     let mut raw_cliques: Vec<RawClique> = Vec::new();
-    let mut cover = CoverIndex::default();
+    let mut cover = cover_index::CoverIndex::default();
     let root_val = kernel::structure::global_validity();
 
     extract::extract_linear_cliques(ws, &mut raw_cliques, &mut cover, cancel, clock);
@@ -493,7 +489,7 @@ pub(super) fn link_gubs(
 fn extract_gub_links(
     ws: &working::Working,
     cliques: &kernel::structure::CliqueTable,
-    index: &CoverIndex,
+    index: &cover_index::CoverIndex,
     gubs: &mut kernel::structure::GubTable,
     validity: milp_core::space::validity::Validity,
     cancel: Option<&clock::CancelToken>,

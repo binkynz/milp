@@ -18,11 +18,9 @@ use crate::{env as separate, exact, families::mir};
 
 // Mathematical aggregation chain depth (up to 2 partner elimination steps).
 
-mod chain;
+pub(crate) mod chain;
 mod seed;
 mod telescope;
-
-pub(crate) use self::chain::collect_conservation_chain_bases;
 
 pub(super) const AGGR_CHAIN_DEPTH: usize = 2;
 const MAX_TRIPLET_WEIGHT: i128 = 1_000_000_000;
@@ -837,7 +835,8 @@ mod tests {
 
             let mut work = 0_u64;
             let cons =
-                mir_aggr::collect_conservation_chain_bases(&env, &bases, &mut work, 50_000).bases;
+                mir_aggr::chain::collect_conservation_chain_bases(&env, &bases, &mut work, 50_000)
+                    .bases;
             assert!(
                 !cons.is_empty(),
                 "K={k}: expected telescoped pure-integer knapsack base"
@@ -853,7 +852,8 @@ mod tests {
 
             // Tiny budget bounds cleanly without blowup.
             let mut tight_work = 0_u64;
-            let _ = mir_aggr::collect_conservation_chain_bases(&env, &bases, &mut tight_work, 2);
+            let _ =
+                mir_aggr::chain::collect_conservation_chain_bases(&env, &bases, &mut tight_work, 2);
             assert!(tight_work <= 3);
 
             // CutRound feeds telescoped knapsack into Knapsack/Mir/StrongCg and emits pure-integer cut.
@@ -940,7 +940,8 @@ mod tests {
         );
         let mut work = 0_u64;
         let closed =
-            mir_aggr::collect_conservation_chain_bases(&env, &bases, &mut work, 10_000).bases;
+            mir_aggr::chain::collect_conservation_chain_bases(&env, &bases, &mut work, 10_000)
+                .bases;
         assert!(
             closed.iter().any(|base| {
                 base.derivation.upper() == 1
@@ -994,7 +995,8 @@ mod tests {
         );
         let mut work3 = 0_u64;
         let blocked =
-            mir_aggr::collect_conservation_chain_bases(&env3, &bases3, &mut work3, 10_000).bases;
+            mir_aggr::chain::collect_conservation_chain_bases(&env3, &bases3, &mut work3, 10_000)
+                .bases;
         assert!(
             blocked.is_empty(),
             "degree-3 linking continuous variable must not telescope: {blocked:?}"

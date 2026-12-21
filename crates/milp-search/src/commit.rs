@@ -11,33 +11,23 @@ use milp_model::kernel::{conflict, estimate};
 use milp_model::policy;
 
 mod cache;
-mod epoch;
-mod polish;
-mod records;
-mod verify;
+pub(crate) mod epoch;
+pub(crate) mod polish;
+pub(crate) mod records;
+pub(crate) mod verify;
 
-pub(crate) use self::epoch::{CommitSummary, CommitTargets, commit_barrier_epoch};
-pub(crate) use self::polish::{PolishCallContext, maybe_run_polish};
-pub(crate) use self::records::{
-    GlobalFixingsState, PrimalDualState, RestartBaseline, SearchTreeState, SharedTables,
-    SnapshotLedger, VersionedTable, push_distinct_incumbent_entry,
-};
-pub(crate) use self::verify::{
-    StartOffers, apply_incumbent_reduced_cost_fixings, build_opt_witness,
-    verify_carried_or_warm_incumbent,
-};
 use crate as search;
 use crate::branch::{self, eval, pseudocost, reduced_costs, state, store};
 
 /// Mutable coordinator-owned shared search state conserved across barrier commits.
 pub(crate) struct CoordinatorState {
     pub(crate) epoch_index: u64,
-    pub(crate) tables: SharedTables,
-    pub(crate) fixings: GlobalFixingsState,
-    pub(crate) tree: SearchTreeState,
-    pub(crate) primal_dual: PrimalDualState,
-    pub(crate) restart: RestartBaseline,
-    pub(crate) snapshots: SnapshotLedger,
+    pub(crate) tables: records::SharedTables,
+    pub(crate) fixings: records::GlobalFixingsState,
+    pub(crate) tree: records::SearchTreeState,
+    pub(crate) primal_dual: records::PrimalDualState,
+    pub(crate) restart: records::RestartBaseline,
+    pub(crate) snapshots: records::SnapshotLedger,
 }
 
 impl CoordinatorState {
@@ -54,28 +44,28 @@ impl CoordinatorState {
 
         Self {
             epoch_index: 0,
-            tables: SharedTables {
-                cuts: VersionedTable::new(init.cut_pool),
-                clauses: VersionedTable::new(conflict_store),
-                pseudocosts: VersionedTable::new(branch::PseudocostTable::new(
+            tables: records::SharedTables {
+                cuts: records::VersionedTable::new(init.cut_pool),
+                clauses: records::VersionedTable::new(conflict_store),
+                pseudocosts: records::VersionedTable::new(branch::PseudocostTable::new(
                     0x9e37_79b9_7f4a_7c15,
                 )),
                 pending_pseudocosts: pseudocost::PendingPseudocostUpdates::new(),
             },
-            fixings: GlobalFixingsState {
+            fixings: records::GlobalFixingsState {
                 table: init.fixings,
                 rev: 0,
                 active_cache: Mutex::new(None),
                 orig_fixings: Vec::new(),
             },
-            tree: SearchTreeState {
+            tree: records::SearchTreeState {
                 frontier: init.frontier,
                 node_allocator: allocator,
                 paused_tasks: Vec::new(),
                 tree_estimate: estimate::TreeEstimator::default(),
                 leaf_closure_proof: eval::LeafClosureProof::Proven,
             },
-            primal_dual: PrimalDualState {
+            primal_dual: records::PrimalDualState {
                 incumbent: init.incumbent,
                 incumbent_rev: inc_rev,
                 incumbent_kernel_pool: pool,
@@ -85,8 +75,8 @@ impl CoordinatorState {
                 solutions_found: 0,
                 candidate_ray: None,
             },
-            restart: RestartBaseline::default(),
-            snapshots: SnapshotLedger {
+            restart: records::RestartBaseline::default(),
+            snapshots: records::SnapshotLedger {
                 last_primals: init.root_primals.map(Arc::new),
                 last_frac_snapshot: None,
                 last_frac_snapshot_rev: 0,
@@ -180,7 +170,7 @@ pub(crate) fn push_incumbent_kernel_pool(
     pool: &mut Vec<Arc<heur::PrimalCandidate>>,
     cand: heur::PrimalCandidate,
 ) -> bool {
-    push_distinct_incumbent_entry(
+    records::push_distinct_incumbent_entry(
         pool,
         Arc::new(cand),
         |existing, item| existing.values == item.values,
@@ -355,7 +345,12 @@ mod tests {
             root_primals: None,
         });
         assert_eq!(
-            super::apply_incumbent_reduced_cost_fixings(&mut coord, &ctx, &mip, Some(&rc_table)),
+            super::verify::apply_incumbent_reduced_cost_fixings(
+                &mut coord,
+                &ctx,
+                &mip,
+                Some(&rc_table)
+            ),
             0
         );
 
@@ -369,8 +364,12 @@ mod tests {
             },
             vec![number::Rational::from(9_i64)],
         ));
-        let added =
-            super::apply_incumbent_reduced_cost_fixings(&mut coord, &ctx, &mip, Some(&rc_table));
+        let added = super::verify::apply_incumbent_reduced_cost_fixings(
+            &mut coord,
+            &ctx,
+            &mip,
+            Some(&rc_table),
+        );
         assert_eq!(added, 1);
         assert!(
             coord
@@ -419,7 +418,7 @@ mod tests {
         let mip = policy::MipPolicy::default();
         let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, mip.execution.family_weights());
         let mut gclk = clock::GlobalClock::new(mip.execution.family_weights());
-        let (pre_out, _) = crate::restart::run_bounded_presolve(
+        let (pre_out, _) = crate::restart::execute::run_bounded_presolve(
             &orig_prob,
             mip.presolve,
             space::Acceptance::Every,
@@ -430,14 +429,16 @@ mod tests {
         )
         .expect("presolve ok");
         let ctx = match pre_out {
-            milp_presolve::record::Outcome::Reduced(red) => crate::restart::build_level_ctx(
-                Arc::new(red.problem),
-                orig_prob,
-                red.postsolve,
-                red.structure,
-                0,
-            )
-            .expect("ctx"),
+            milp_presolve::record::Outcome::Reduced(red) => {
+                crate::restart::root_restart::build_level_ctx(
+                    Arc::new(red.problem),
+                    orig_prob,
+                    red.postsolve,
+                    red.structure,
+                    0,
+                )
+                .expect("ctx")
+            }
             other => panic!("expected Reduced presolve outcome, got {other:?}"),
         };
         let inc = crate::test_support::incumbent(
@@ -526,12 +527,12 @@ mod tests {
             node_tasks::WorkerTaskResult {
                 worker_id: clock::WorkerId::new(wid),
                 epoch_delta: ep_delta,
-                tree: node_tasks::WorkerTreeOutput {
+                tree: node_tasks::snapshot::WorkerTreeOutput {
                     spawned: Vec::new(),
                     paused_task: None,
                     tree_delta: super::estimate::TreeDelta::default(),
                 },
-                primal: node_tasks::WorkerPrimalOutput {
+                primal: node_tasks::snapshot::WorkerPrimalOutput {
                     candidates: Vec::new(),
                     heur_delta: wd,
                     last_primals: None,
@@ -557,12 +558,12 @@ mod tests {
                 true,
             ),
         ];
-        super::commit_barrier_epoch(
+        super::epoch::commit_barrier_epoch(
             &mut coord,
             &ctx,
             &mip,
             r1,
-            super::CommitTargets {
+            super::epoch::CommitTargets {
                 global_clock: &mut gclk,
                 global_metrics: &mut metrics,
                 heur_scheduler: &mut heur_scheduler,
@@ -591,12 +592,12 @@ mod tests {
                 false,
             ),
         ];
-        super::commit_barrier_epoch(
+        super::epoch::commit_barrier_epoch(
             &mut coord,
             &ctx,
             &mip,
             r2,
-            super::CommitTargets {
+            super::epoch::CommitTargets {
                 global_clock: &mut gclk,
                 global_metrics: &mut metrics,
                 heur_scheduler: &mut heur_scheduler,
@@ -615,12 +616,12 @@ mod tests {
             make_worker(2, None, 1, false),
             make_worker(3, None, 1, false),
         ];
-        super::commit_barrier_epoch(
+        super::epoch::commit_barrier_epoch(
             &mut coord,
             &ctx,
             &mip,
             r3,
-            super::CommitTargets {
+            super::epoch::CommitTargets {
                 global_clock: &mut gclk,
                 global_metrics: &mut metrics,
                 heur_scheduler: &mut heur_scheduler,
@@ -652,12 +653,12 @@ mod tests {
             make_worker(2, Some(crate::branch::SbRoundOutcome::ZeroGain), 0, false),
             make_worker(3, Some(crate::branch::SbRoundOutcome::ZeroGain), 0, false),
         ];
-        super::commit_barrier_epoch(
+        super::epoch::commit_barrier_epoch(
             &mut coord,
             &ctx,
             &mip,
             r4,
-            super::CommitTargets {
+            super::epoch::CommitTargets {
                 global_clock: &mut gclk,
                 global_metrics: &mut metrics,
                 heur_scheduler: &mut heur_scheduler,
@@ -788,12 +789,12 @@ mod tests {
             let worker = node_tasks::WorkerTaskResult {
                 worker_id: clock::WorkerId::new(0),
                 epoch_delta: crate::branch::worker::WorkerEpochDelta::default(),
-                tree: node_tasks::WorkerTreeOutput {
+                tree: node_tasks::snapshot::WorkerTreeOutput {
                     spawned: Vec::new(),
                     paused_task: None,
                     tree_delta: estimate::TreeDelta::default(),
                 },
-                primal: node_tasks::WorkerPrimalOutput {
+                primal: node_tasks::snapshot::WorkerPrimalOutput {
                     candidates: Vec::new(),
                     heur_delta: scheduler::SchedulerDelta::new(),
                     last_primals: None,
@@ -806,12 +807,12 @@ mod tests {
                 vipr_fragment: None,
             };
 
-            super::commit_barrier_epoch(
+            super::epoch::commit_barrier_epoch(
                 &mut coord,
                 &ctx,
                 &mip,
                 vec![worker],
-                super::CommitTargets {
+                super::epoch::CommitTargets {
                     global_clock: &mut gclk,
                     global_metrics: &mut metrics,
                     heur_scheduler: &mut heur_scheduler,

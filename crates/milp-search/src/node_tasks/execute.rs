@@ -510,12 +510,12 @@ pub(crate) fn execute_worker_assignment(
     let epoch_delta = slot.state.flush_epoch_output();
     let clock_delta = slot.state.runtime.clock.take_delta();
 
-    let tree = super::WorkerTreeOutput {
+    let tree = super::snapshot::WorkerTreeOutput {
         spawned,
         paused_task,
         tree_delta,
     };
-    let primal = super::WorkerPrimalOutput {
+    let primal = super::snapshot::WorkerPrimalOutput {
         candidates,
         heur_delta,
         last_primals,

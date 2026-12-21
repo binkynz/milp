@@ -5,7 +5,7 @@
 //! optimization with Steepest-Edge / Devex pricing (`pricing`, `ratio`), deterministic
 //! anti-degeneracy perturbation (`perturbation`), Zobrist cycle guard with bounded Bland bursts,
 //! unperturbed polish (`acceptance`), chunked `DetClock` resumption, and optional active-column
-//! column subset masking (`partition::ColumnScope`) for outer sifting.
+//! column subset masking (`partition::scope::ColumnScope`) for outer sifting.
 //!
 //! # References
 //!
@@ -119,7 +119,7 @@ impl Primal {
                 pricing: pricing::Pricing::new(total_vars, settings.primal_pricing),
                 expand: ratio::ExpandState::new(settings.numerical.feasibility.primal),
                 perturbation: perturbation::Perturbation::new(settings.perturbation),
-                debt: dual_iter::Debt::default(),
+                debt: crate::basis::work::Debt::default(),
             },
             verify: engine_state::VerifyState {
                 strictness: verification::Strictness::Loose,
@@ -133,7 +133,7 @@ impl Primal {
             stall: engine_state::StallState::new(),
             run: engine_state::RunState {
                 ratio_scratch: long_step::RatioScratch::default(),
-                budget: basis::Budget::new(solve::Pivots::new(0), basis::Work::NONE),
+                budget: basis::work::Budget::new(solve::Pivots::new(0), basis::work::Work::NONE),
                 previous_basis_fingerprint: state::partition::Fingerprint::default(),
                 rebuilds_since_polish: 0,
                 pivot_rejects: 0,
@@ -271,7 +271,7 @@ impl Primal {
 
     pub(crate) fn begin(&mut self, basis: &mut basis::Basis, pivots: solve::Pivots) {
         basis.begin();
-        self.run.budget = basis::Budget::new(pivots, self.core.debt.settle());
+        self.run.budget = basis::work::Budget::new(pivots, self.core.debt.settle());
         self.core
             .expand
             .reset(basis.tolerances().numerical.feasibility.primal);
@@ -303,7 +303,7 @@ impl Primal {
         counters: &mut counter::Counters,
         pivots: solve::Pivots,
     ) {
-        self.run.budget = basis::Budget::new(pivots, self.core.debt.settle());
+        self.run.budget = basis::work::Budget::new(pivots, self.core.debt.settle());
         self.verify.retry.resume(state, counters);
     }
 
@@ -317,13 +317,13 @@ impl Primal {
         self.iterate_filtered(basis, state, env, None, clock)
     }
 
-    /// Runs primal simplex iterations restricted to an explicit [`partition::ColumnScope`].
+    /// Runs primal simplex iterations restricted to an explicit [`partition::scope::ColumnScope`].
     pub(crate) fn iterate_scoped(
         &mut self,
         basis: &mut basis::Basis,
         state: &mut state::State,
         env: RunEnv<'_>,
-        scope: partition::ColumnScope<'_>,
+        scope: partition::scope::ColumnScope<'_>,
         clock: &mut clock::DetClock,
     ) -> Result<dual_iter::Exit, session::InvariantError> {
         let before = env.counters.pivots;
@@ -353,7 +353,7 @@ impl Primal {
         active_mask: Option<&[bool]>,
         clock: &mut clock::DetClock,
     ) -> Result<dual_iter::Exit, session::InvariantError> {
-        let scope = partition::ColumnScope::from_mask(active_mask);
+        let scope = partition::scope::ColumnScope::from_mask(active_mask);
         self.iterate_scoped(basis, state, env, scope, clock)
     }
 
@@ -380,7 +380,7 @@ impl Primal {
         basis: &mut basis::Basis,
         state: &mut state::State,
         env: RunEnv<'_>,
-        scope: partition::ColumnScope<'_>,
+        scope: partition::scope::ColumnScope<'_>,
         clock: &mut clock::DetClock,
     ) -> Result<(), session::InvariantError> {
         if self.core.phase.mode() == phase::PhaseMode::PhaseII

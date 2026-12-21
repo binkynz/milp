@@ -142,7 +142,7 @@ pub(super) fn run_deferred_root_pass(
         } else {
             (scheduler::IncumbentOutcome::NoImprovement, 0.0)
         };
-        let lp_sub = epoch::tree_lp_axis_sub_ticks(
+        let lp_sub = scheduler::tree_lp_axis_sub_ticks(
             rule.lns_class() == heur::LnsClass::Lns,
             node_lp_sub,
             root_lp_sub,
@@ -361,7 +361,7 @@ pub(super) fn run_tree_heur_pass(
         .metrics
         .phase_sub_ticks(metrics::Phase::RootLp);
     let is_lns = heur_rule.lns_class() == heur::LnsClass::Lns;
-    let lp_sub = epoch::tree_lp_axis_sub_ticks(is_lns, node_lp_sub, root_lp_sub);
+    let lp_sub = scheduler::tree_lp_axis_sub_ticks(is_lns, node_lp_sub, root_lp_sub);
 
     // Propagate any post-incumbent CutoffJump delta from run_rules_with_live_lp so
     // CutoffJump ROI, misses, and spend are merged alongside the primary rule.
@@ -418,7 +418,7 @@ pub(super) fn run_tree_heur_pass(
             jump_outcome,
             jump_frac,
             jump_spent,
-            epoch::tree_lp_axis_sub_ticks(false, node_lp_sub, root_lp_sub),
+            scheduler::tree_lp_axis_sub_ticks(false, node_lp_sub, root_lp_sub),
         );
         out.heur_delta.record_tree_work(jump_spent);
         jump_spent

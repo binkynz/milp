@@ -78,7 +78,8 @@ pub(super) fn run_opening_lp(
         let warm_cap = Some(burst_cap.unwrap_or_else(|| {
             policy::DetBudget::from_ticks(steering::SINGLE_THREAD_LP_BURST_TICKS).sub_ticks()
         }));
-        let warm_req = root_cuts::root_lp_request(mip_policy, prob.constraints().len(), warm_cap);
+        let warm_req =
+            root_cuts::purge::root_lp_request(mip_policy, prob.constraints().len(), warm_cap);
         let warm_out = if let Some(rem) = global_rem {
             let mut stop_guard = det_clock.push_stop_frame_sub_ticks(rem.max(1));
             primary_lp.presolve_warm_start(
@@ -184,7 +185,7 @@ pub(super) fn run_opening_lp(
                 rem.max(floor)
             });
             let polish_req =
-                root_cuts::root_lp_request(mip_policy, prob.constraints().len(), polish_cap);
+                root_cuts::purge::root_lp_request(mip_policy, prob.constraints().len(), polish_cap);
             let t_polish = det_clock.spent_sub_ticks();
             let out = if let Some(rem) = global_rem.map(|g| g.saturating_sub(warm_spent).max(1)) {
                 let mut stop_guard = det_clock.push_stop_frame_sub_ticks(rem);
@@ -265,7 +266,7 @@ pub(super) fn run_opening_lp(
                                     det_clock,
                                     ray_rem,
                                     |active_clk| {
-                                        pure_lp::detect_unbounded_ray_with_held_levels(
+                                        pure_lp::ray::detect_unbounded_ray_with_held_levels(
                                             prob,
                                             ctx.objective.active_level,
                                             held_levels,
@@ -465,7 +466,8 @@ pub(super) fn run_opening_lp(
             }
             let t1 = det_clock.spent_sub_ticks();
             let rem_after = search::remaining_work_sub_ticks(mip_policy, global_clock);
-            let req2 = root_cuts::root_lp_request(mip_policy, prob.constraints().len(), rem_after);
+            let req2 =
+                root_cuts::purge::root_lp_request(mip_policy, prob.constraints().len(), rem_after);
             let pass2 = steering::solve_pass2_with_optional_presolve_resume(
                 primary_lp,
                 req2,
@@ -544,7 +546,7 @@ pub(super) fn run_opening_lp(
                                     det_clock,
                                     ray_rem,
                                     |active_clk| {
-                                        pure_lp::detect_unbounded_ray_with_held_levels(
+                                        pure_lp::ray::detect_unbounded_ray_with_held_levels(
                                             prob,
                                             ctx.objective.active_level,
                                             held_levels,

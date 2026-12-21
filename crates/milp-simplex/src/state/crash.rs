@@ -235,7 +235,7 @@ impl<'a> Profile<'a> {
     }
 
     fn is_row_dual_bad(&self, row: usize, cand_y: f64) -> bool {
-        let tol = policy::DUAL_FEASIBILITY;
+        let tol = policy::numerical::DUAL_FEASIBILITY;
         match self
             .row_kind
             .get(row)
@@ -267,7 +267,7 @@ impl<'a> Profile<'a> {
         let Some(row_entries) = self.scaling.by_row().line(r_u32) else {
             return false;
         };
-        let tol = policy::DUAL_FEASIBILITY;
+        let tol = policy::numerical::DUAL_FEASIBILITY;
         for (var, entry) in row_entries {
             work.dual_scan_budget = work.dual_scan_budget.saturating_sub(1);
             let k = var.slot();

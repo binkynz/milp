@@ -391,7 +391,7 @@ impl Presolve {
         ws.log.counts.work_sub_ticks = clock.spent_sub_ticks();
 
         if let Some(reason) = stopped_reason {
-            if let Some(contradiction) = emit::first_empty_row_contradiction(&ws)? {
+            if let Some(contradiction) = emit::fold::first_empty_row_contradiction(&ws)? {
                 return Ok(infeasible_outcome(
                     &ws,
                     contradiction,
@@ -417,7 +417,7 @@ impl Presolve {
             })));
         }
 
-        if let Some(contradiction) = emit::first_empty_row_contradiction(&ws)? {
+        if let Some(contradiction) = emit::fold::first_empty_row_contradiction(&ws)? {
             return Ok(infeasible_outcome(
                 &ws,
                 contradiction,
@@ -987,13 +987,13 @@ mod tests {
         // while doubleton box projection preserves `y_bin = 0` cleanly.
         let rest_span =
             super::math::Span::over(&[(1, -1)], &ws.cols.boxes, &ws.cols.opens).unwrap();
-        let (lo_ok, hi_ok) = super::reduce::pivot_implied_free_sides_from_rest_span(
+        let (lo_ok, hi_ok) = super::reduce::witness::pivot_implied_free_sides_from_rest_span(
             *ws.cols.boxes.first().unwrap(),
             *ws.cols.opens.first().unwrap(),
             2,
             0,
             rest_span,
-            super::reduce::PivotRowIntegrality::HasContinuous,
+            super::reduce::witness::PivotRowIntegrality::HasContinuous,
         );
         assert!(!(lo_ok && hi_ok));
         let _sub =

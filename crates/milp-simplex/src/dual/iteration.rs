@@ -18,14 +18,12 @@ use crate::state::{self, domain};
 use crate::{policy, session};
 use crate::{scale, slot, solve};
 
-pub(crate) use crate::basis::{Budget, Debt, Work};
-
 // Mutable per-iteration stepping state owned by `Dual`.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct StepState {
     pub(crate) ratio: ratio::Ratio,
     pub(crate) perturbation: perturbation::Perturbation,
-    pub(crate) budget: Budget,
+    pub(crate) budget: crate::basis::work::Budget,
     pub(crate) progress: Progress,
 }
 
@@ -101,7 +99,7 @@ impl<'d> Iteration<'d> {
                 },
                 state,
                 scaling,
-                |var| recovery.tabu(pivot::Change::new(position, var)),
+                |var| recovery.tabu(recovery::Change::new(position, var)),
             )?
         };
 
@@ -169,11 +167,11 @@ impl<'d> Iteration<'d> {
             .column(scaling, position, pivot.entering())?;
         let tolerances = self.basis.tolerances();
         let drift = match self.basis.inverse().agreement(pivot.priced(), alpha) {
-            policy::Agreement::Reject => {
+            policy::numerical::Agreement::Reject => {
                 return self.reject(state, scaling, counters, position, pivot.entering(), cancel);
             }
-            policy::Agreement::Agree => None,
-            policy::Agreement::Drifting => Some(factor_policy::Reason::PivotMismatch),
+            policy::numerical::Agreement::Agree => None,
+            policy::numerical::Agreement::Drifting => Some(factor_policy::Reason::PivotMismatch),
         };
 
         let reason = pivot.apply(state, scaling, &mut self.basis, &self.step.ratio, counters)?;
@@ -182,7 +180,7 @@ impl<'d> Iteration<'d> {
             workspace.column().count() + workspace.flip().count(),
             workspace.row().count() + workspace.rho().count(),
         );
-        self.step.budget.charge(Work::PIVOT);
+        self.step.budget.charge(crate::basis::work::Work::PIVOT);
         let was_blocked = self.basis.recovery().blocked();
         let visit =
             self.basis
@@ -205,7 +203,7 @@ impl<'d> Iteration<'d> {
         let reason = reason.or(drift);
         if let Some(reason) = reason {
             let verified = self.basis.rebuild(
-                basis::VerifyEnv {
+                basis::verify::VerifyEnv {
                     state,
                     scaling,
                     counters,
@@ -273,7 +271,7 @@ impl<'d> Iteration<'d> {
 
         let reason = factor_policy::Reason::HiddenSlope;
         let verified = self.basis.rebuild(
-            basis::VerifyEnv {
+            basis::verify::VerifyEnv {
                 state,
                 scaling,
                 counters,
@@ -302,17 +300,17 @@ impl<'d> Iteration<'d> {
     ) -> Result<Option<Exit>, session::InvariantError> {
         let reason = factor_policy::Reason::PivotMismatch;
         counters.rejected();
-        self.step.budget.charge(Work::PIVOT);
+        self.step.budget.charge(crate::basis::work::Work::PIVOT);
         self.basis
             .recovery_mut()
-            .forbid(pivot::Change::new(position, entering));
+            .forbid(recovery::Change::new(position, entering));
 
         if self.basis.mismatched() == inverse::Escalation::Exhausted {
             return Ok(Some(Exit::Trouble(solve::Trouble::PivotInstability)));
         }
 
         let verified = self.basis.rebuild(
-            basis::VerifyEnv {
+            basis::verify::VerifyEnv {
                 state,
                 scaling,
                 counters,
@@ -590,12 +588,15 @@ mod tests_cycle {
             repeated |=
                 recovery.pivoted(position, entering, &partition) == recovery::Visit::Repeated;
             if step % 10 == 0 {
-                assert_eq!(recovery.rebuilt(basis::Verified::Carried, &partition), None);
+                assert_eq!(
+                    recovery.rebuilt(basis::verify::Verified::Carried, &partition),
+                    None
+                );
             }
         }
         (
             repeated,
-            recovery.tabu(pivot::Change::new(position, member(0))),
+            recovery.tabu(recovery::Change::new(position, member(0))),
         )
     }
 
@@ -617,8 +618,8 @@ mod tests_cycle {
         let (state, _) = ring();
         let position = slot::Position::from_slot(0);
         for moved in [
-            basis::Moved::Repaired,
-            basis::Moved::Backtracked(pivot::Change::new(position, member(1))),
+            basis::verify::Moved::Repaired,
+            basis::verify::Moved::Backtracked(recovery::Change::new(position, member(1))),
         ] {
             let mut recovery = recovery::Recovery::new(policy::Window::Kept);
             let mut partition = state.partition().clone();
@@ -628,7 +629,7 @@ mod tests_cycle {
                 .unwrap();
             let _ = recovery.pivoted(position, member(1), &partition);
             assert_eq!(
-                recovery.rebuilt(basis::Verified::Trusted(moved), &partition),
+                recovery.rebuilt(basis::verify::Verified::Trusted(moved), &partition),
                 None
             );
             partition
@@ -640,15 +641,14 @@ mod tests_cycle {
             );
         }
         assert_eq!(
-            basis::Moved::Refactored.then(basis::Moved::Repaired),
-            basis::Moved::Repaired
+            basis::verify::Moved::Refactored.then(basis::verify::Moved::Repaired),
+            basis::verify::Moved::Repaired
         );
         assert_eq!(
-            basis::Moved::Repaired.then(basis::Moved::Backtracked(pivot::Change::new(
-                position,
-                member(1)
-            ))),
-            basis::Moved::Backtracked(pivot::Change::new(position, member(1)))
+            basis::verify::Moved::Repaired.then(basis::verify::Moved::Backtracked(
+                recovery::Change::new(position, member(1))
+            )),
+            basis::verify::Moved::Backtracked(recovery::Change::new(position, member(1)))
         );
     }
 
@@ -770,7 +770,7 @@ mod tests_cycle {
                             },
                             &state,
                             &scaling,
-                            |var| recovery.tabu(pivot::Change::new(position, var)),
+                            |var| recovery.tabu(recovery::Change::new(position, var)),
                         )
                         .unwrap();
                     let ratio::Choice::Enter { var, .. } = choice else {
@@ -781,7 +781,7 @@ mod tests_cycle {
             };
             caught.reentered_tabu |= basis
                 .recovery()
-                .tabu(pivot::Change::new(position, entering));
+                .tabu(recovery::Change::new(position, entering));
             let priced = basis.workspace().row().value(entering).unwrap();
             let pivot = pivot::Pivot::new(leaving, entering, 0.0, priced);
             let refactorisations =
@@ -799,7 +799,7 @@ mod tests_cycle {
                 caught.refactorisations_before = Some(refactorisations);
                 caught.tabu = basis
                     .recovery()
-                    .tabu(pivot::Change::new(position, entering));
+                    .tabu(recovery::Change::new(position, entering));
             }
         }
         caught.cycles = counters.search.cycles;

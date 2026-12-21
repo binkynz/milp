@@ -12,7 +12,7 @@ use std::ops::Range;
 
 use crate::basis::{inverse, maintenance, workspace};
 use crate::counter::{self, diagnostics as counter_diag};
-use crate::dual::{devex, iteration, pricing, tally};
+use crate::dual::{devex, pricing, tally};
 use crate::index::{self, Key as _};
 use crate::policy;
 use crate::session::{self, snapshot};
@@ -29,8 +29,8 @@ use crate::state::partition;
 /// Outcome of work-budgeted exact steepest-edge initialization (`Weights::reweigh_within_budget`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReweighOutcome {
-    Complete(iteration::Work),
-    BudgetExhausted(iteration::Work),
+    Complete(crate::basis::work::Work),
+    BudgetExhausted(crate::basis::work::Work),
 }
 
 #[derive(Debug, PartialEq)]
@@ -220,7 +220,7 @@ impl Weights {
         inverse: &mut inverse::Inverse,
         workspace: &mut workspace::Workspace,
         tolerances: policy::PricingPolicy,
-    ) -> Result<iteration::Work, session::InvariantError> {
+    ) -> Result<crate::basis::work::Work, session::InvariantError> {
         if std::mem::take(&mut self.pending) == Pending::Reweigh {
             return match self.reweigh_within_budget(
                 0..self.count(),
@@ -239,7 +239,7 @@ impl Weights {
                 }
             };
         }
-        Ok(iteration::Work::NONE)
+        Ok(crate::basis::work::Work::NONE)
     }
 
     // `leaving` gave its place to `entering` at a pivot under Devex weights.
@@ -308,7 +308,7 @@ impl Weights {
         inverse: &mut inverse::Inverse,
         workspace: &mut workspace::Workspace,
         floor: f64,
-    ) -> Result<iteration::Work, session::InvariantError> {
+    ) -> Result<crate::basis::work::Work, session::InvariantError> {
         match self.reweigh_within_budget(slots, inverse, workspace, floor, None)? {
             ReweighOutcome::Complete(work) | ReweighOutcome::BudgetExhausted(work) => Ok(work),
         }
@@ -325,12 +325,14 @@ impl Weights {
     ) -> Result<ReweighOutcome, session::InvariantError> {
         let total_rows = slots.end.saturating_sub(slots.start);
         if total_rows == 0 {
-            return Ok(ReweighOutcome::Complete(iteration::Work::NONE));
+            return Ok(ReweighOutcome::Complete(crate::basis::work::Work::NONE));
         }
         if let Some(budget) = work_budget
             && policy::estimated_dse_init_work(total_rows, inverse.factor_nonzeros()) > budget
         {
-            return Ok(ReweighOutcome::BudgetExhausted(iteration::Work::NONE));
+            return Ok(ReweighOutcome::BudgetExhausted(
+                crate::basis::work::Work::NONE,
+            ));
         }
 
         let is_full = slots.start == 0 && slots.end == self.count();
@@ -344,9 +346,9 @@ impl Weights {
                 self.pending = Pending::Nothing;
                 self.keys = Keys::Outdated;
                 self.devex.adopt(Provenance::Unweighed, self.count());
-                return Ok(ReweighOutcome::BudgetExhausted(iteration::Work::reweigh(
-                    done,
-                )));
+                return Ok(ReweighOutcome::BudgetExhausted(
+                    crate::basis::work::Work::reweigh(done),
+                ));
             }
             self.weigh(slot::Position::from_slot(slot), inverse, workspace, floor)?;
             done = done.saturating_add(1);
@@ -362,7 +364,9 @@ impl Weights {
             self.provenance = Provenance::Exact;
             self.devex.adopt(self.provenance, self.count());
         }
-        Ok(ReweighOutcome::Complete(iteration::Work::reweigh(done)))
+        Ok(ReweighOutcome::Complete(crate::basis::work::Work::reweigh(
+            done,
+        )))
     }
 
     // The listed positions only, one BTRAN each, leaving where the weights came from as it was:
@@ -373,8 +377,9 @@ impl Weights {
         inverse: &mut inverse::Inverse,
         workspace: &mut workspace::Workspace,
         floor: f64,
-    ) -> Result<iteration::Work, session::InvariantError> {
-        let work = iteration::Work::reweigh(u32::try_from(positions.len()).unwrap_or(u32::MAX));
+    ) -> Result<crate::basis::work::Work, session::InvariantError> {
+        let work =
+            crate::basis::work::Work::reweigh(u32::try_from(positions.len()).unwrap_or(u32::MAX));
         self.keys = Keys::Outdated;
 
         for &position in positions {

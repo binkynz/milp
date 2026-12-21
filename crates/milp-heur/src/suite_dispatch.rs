@@ -95,7 +95,7 @@ pub(super) fn dispatch_rule_in_frame(
     shared: DispatchShared<'_>,
     clock: &mut clock::DetClock,
 ) -> Result<(heur::HeurExecResult, u64, u64), heur::HeurError> {
-    let mark = adapter::HeurClockMark::start(clock);
+    let mark = adapter::context::HeurClockMark::start(clock);
     let mut frame = clock.push_frame(spec.budget.as_cap());
     let mut rule_adapter = adapter::RuleAdapter::new(spec.rule, spec.lp_policy);
     let input = heur::HeurRunInput::new(
@@ -110,8 +110,8 @@ pub(super) fn dispatch_rule_in_frame(
         input,
         shared.pool,
         st,
-        adapter::SharedLpArtifacts {
-            lp: adapter::LpRelaxationRefs {
+        adapter::context::SharedLpArtifacts {
+            lp: adapter::context::LpRelaxationRefs {
                 shared_model: shared.shared_model,
                 warm_basis: shared.warm_basis,
                 lowered: shared.lowered,
@@ -121,7 +121,7 @@ pub(super) fn dispatch_rule_in_frame(
                     .flatten(),
                 pseudocosts: shared.pseudocosts,
             },
-            hints: adapter::LpDomainHints {
+            hints: adapter::context::LpDomainHints {
                 local_boxes: shared.local_boxes,
                 pre_lp_seed: shared.pre_lp_seed,
                 lp_cost_hint_sub_ticks: shared.lp_cost_hint_sub_ticks,
@@ -131,7 +131,7 @@ pub(super) fn dispatch_rule_in_frame(
             active_slot: req.active_slot,
             incumbent_state: spec.incumbent_state,
         },
-        adapter::RunControl {
+        adapter::context::RunControl {
             cancel: req.cancel,
             sub_presolver: req.sub_presolver,
             sub_solver: req.sub_solver,

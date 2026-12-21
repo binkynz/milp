@@ -13,23 +13,12 @@ use milp_model::policy;
 
 use crate as heur;
 
-mod check;
-mod completion_stage;
+pub(crate) mod check;
+pub(crate) mod completion_stage;
 mod objective;
 
-pub(crate) use self::check::{
-    count_pure_int_violations_metered, hash_int_columns, verify_full_i64_point_at,
-    verify_integer_values_at, verify_rational_candidate_at,
-};
 pub use self::check::{
     pure_integer_rows_satisfied, verify_integer_values, verify_rational_candidate,
-};
-pub(crate) use self::completion_stage::{
-    CompletionTarget, RuleOutcome, SkeletonCompletionCtx, complete_or_defer_i64,
-    complete_pending_skeleton, completion_overhead_sub_ticks, initial_propagation_cap_sub_ticks,
-    model_clone_ops, propagation_setup_ops, propagator_setup_ops, push_unique_skeleton,
-    rank_skeletons_by_int_obj, setup_fits_frame, shared_or_cloned_model, trail_clone_ops,
-    trail_from_model_and_boxes,
 };
 pub use self::completion_stage::{PendingSkeleton, objective_coeffs_ops, trail_setup_ops};
 pub use self::objective::{
@@ -122,7 +111,7 @@ impl CompletionAccount {
     }
 }
 
-/// Result of one [`complete_pending_skeleton`] attempt.
+/// Result of one [`completion_stage::complete_pending_skeleton`] attempt.
 pub(crate) struct SkeletonCompletion {
     pub(crate) candidate: Option<heur::PrimalCandidate>,
     pub(crate) end: AttemptEnd,
@@ -155,7 +144,7 @@ pub fn complete_and_verify_i64(
         km,
         vals,
         lp_policy,
-        CompletionTarget::new(source, rule, false, 0),
+        completion_stage::CompletionTarget::new(source, rule, false, 0),
         cancel,
         clock,
     )
@@ -165,7 +154,7 @@ pub(crate) fn complete_and_verify_target(
     km: &model::Model,
     vals: &[i64],
     lp_policy: &policy::LpBridgePolicy,
-    target: CompletionTarget,
+    target: completion_stage::CompletionTarget,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Result<Option<heur::PrimalCandidate>, heur::HeurError> {
@@ -178,7 +167,7 @@ pub(crate) fn complete_and_verify_target(
     }
 
     if !has_continuous_columns(km) {
-        return verify_integer_values_at(
+        return check::verify_integer_values_at(
             km,
             vals,
             target.active_slot,
@@ -215,13 +204,20 @@ pub(crate) fn complete_and_verify_target(
     );
 
     match status {
-        completion::CompletionStatus::OptimalExact { values } => verify_rational_candidate_at(
-            km,
-            None,
-            values,
-            CompletionTarget::new(target.source, target.rule, false, target.active_slot),
-            clock,
-        ),
+        completion::CompletionStatus::OptimalExact { values } => {
+            check::verify_rational_candidate_at(
+                km,
+                None,
+                values,
+                completion_stage::CompletionTarget::new(
+                    target.source,
+                    target.rule,
+                    false,
+                    target.active_slot,
+                ),
+                clock,
+            )
+        }
         completion::CompletionStatus::Infeasible | completion::CompletionStatus::Undecided => {
             Ok(None)
         }
@@ -326,7 +322,7 @@ mod tests {
         let mut prev = 0_u64;
         for n in [64_usize, 1_024, 16_384] {
             let km = knapsack_rows_model(n);
-            let cap = super::initial_propagation_cap_sub_ticks(&clk, &km);
+            let cap = super::completion_stage::initial_propagation_cap_sub_ticks(&clk, &km);
             let nnz = u64::try_from(km.total_nnz()).unwrap_or(u64::MAX);
             let rows_cols = u64::try_from(km.columns().len().saturating_mul(2)).unwrap_or(0);
             let sweep = clk.weights().charge_for(
@@ -577,17 +573,17 @@ mod tests {
         ];
         let mut clk =
             clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
-        super::rank_skeletons_by_int_obj(&km, 1, &mut skels, &mut clk);
+        super::completion_stage::rank_skeletons_by_int_obj(&km, 1, &mut skels, &mut clk);
         assert_eq!(
             skels.first().map(|s| s.values.as_slice()),
             Some(&[0, 1, 0][..])
         );
         let mut frame = clk.push_frame(clock::QuantizedCap::from_ticks(100_000));
         let top = skels.first().expect("top");
-        let cand = super::complete_pending_skeleton(
+        let cand = super::completion_stage::complete_pending_skeleton(
             &km,
             top,
-            crate::verify::SkeletonCompletionCtx {
+            crate::verify::completion_stage::SkeletonCompletionCtx {
                 lp_policy: &policy::LpBridgePolicy::default(),
                 live_lp: None,
                 warm: None,

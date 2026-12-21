@@ -202,7 +202,7 @@ pub(super) fn ensure_lp_primals_step(
             if let Some(rc) = muts.lp.take_reduced_costs() {
                 state.best_reduced_costs = Some(rc);
             }
-            if eval::should_polish_dual_bound(
+            if eval::polish::should_polish_dual_bound(
                 lctx.mip_policy.cert.mode,
                 lctx.initial_incumbent.map(|i| &i.point.objective),
                 state.root_node.bound.lower.as_ref(),

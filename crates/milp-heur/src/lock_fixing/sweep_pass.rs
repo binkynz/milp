@@ -13,7 +13,7 @@ pub(super) struct InitSweepCtx<'a> {
     pub(super) metrics: &'a super::OrderMetrics,
     pub(super) base_boxes: &'a [trail::ColBox],
     pub(super) lp_policy: &'a policy::LpBridgePolicy,
-    pub(super) target: verify::CompletionTarget,
+    pub(super) target: verify::completion_stage::CompletionTarget,
     pub(super) frame_start: u64,
     pub(super) frame_budget_sub_ticks: Option<u64>,
     pub(super) mixed_split: Option<(u64, u64)>,
@@ -110,7 +110,7 @@ pub(super) fn run_initial_sweep_pass(
     let _ = sweep_frame.finish();
 
     if let Some(sat_vals) = swept_sat_vals {
-        match verify::complete_or_defer_i64(
+        match verify::completion_stage::complete_or_defer_i64(
             ctx.km,
             &sat_vals,
             ctx.lp_policy,
@@ -118,18 +118,18 @@ pub(super) fn run_initial_sweep_pass(
             cancel,
             clock,
         )? {
-            verify::RuleOutcome::Candidate(cand) => {
+            verify::completion_stage::RuleOutcome::Candidate(cand) => {
                 return Ok(Some(super::LockFixingSuiteResult {
                     candidate: Some(cand),
                     ..super::LockFixingSuiteResult::default()
                 }));
             }
-            verify::RuleOutcome::PendingSkeletons(list) => {
+            verify::completion_stage::RuleOutcome::PendingSkeletons(list) => {
                 for skel in list {
-                    verify::push_unique_skeleton(skeletons, skel, clock);
+                    verify::completion_stage::push_unique_skeleton(skeletons, skel, clock);
                 }
             }
-            verify::RuleOutcome::None => {}
+            verify::completion_stage::RuleOutcome::None => {}
         }
     }
 

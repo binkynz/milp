@@ -17,8 +17,7 @@ use std::ops::Range;
 use crate::basis::{self as shared_basis, inverse, maintenance, workspace};
 use crate::counter::diagnostics as counter_diag;
 use crate::dual::{
-    devex_account as account, devex_weight as weight, iteration, pivot,
-    pricing_selection as selection,
+    devex_account as account, devex_weight as weight, pivot, pricing_selection as selection,
 };
 use crate::policy;
 use crate::session::{self, snapshot};
@@ -266,7 +265,7 @@ impl Pricing {
         inverse: &mut inverse::Inverse,
         workspace: &mut workspace::Workspace,
         tolerances: policy::PricingPolicy,
-    ) -> Result<iteration::Work, session::InvariantError> {
+    ) -> Result<crate::basis::work::Work, session::InvariantError> {
         let work = self.weights.renew(inverse, workspace, tolerances)?;
         self.rewritten();
         Ok(work)
@@ -316,7 +315,7 @@ impl Pricing {
         inverse: &mut inverse::Inverse,
         workspace: &mut workspace::Workspace,
         floor: f64,
-    ) -> Result<iteration::Work, session::InvariantError> {
+    ) -> Result<crate::basis::work::Work, session::InvariantError> {
         let work = self.weights.reweigh(slots, inverse, workspace, floor)?;
         self.rewritten();
         Ok(work)
@@ -343,7 +342,7 @@ impl Pricing {
         inverse: &mut inverse::Inverse,
         workspace: &mut workspace::Workspace,
         floor: f64,
-    ) -> Result<iteration::Work, session::InvariantError> {
+    ) -> Result<crate::basis::work::Work, session::InvariantError> {
         let work = self
             .weights
             .reweigh_listed(positions, inverse, workspace, floor)?;

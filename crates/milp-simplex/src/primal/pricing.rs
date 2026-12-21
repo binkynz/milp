@@ -2,7 +2,7 @@
 //!
 //! Coordinates cyclic column selection with an O(1) bitmap tabu filter, bounded candidate
 //! shortlist cache, Bland anti-cycling fallback, optional column active-set masking
-//! (`partition::ColumnScope`), and delegation to [`weights::EdgeWeights`] for Steepest Edge / Devex scaling.
+//! (`partition::scope::ColumnScope`), and delegation to [`weights::EdgeWeights`] for Steepest Edge / Devex scaling.
 //!
 //! # References
 //!
@@ -228,7 +228,7 @@ impl Pricing {
         &mut self,
         scaling: &scale::Scaling,
         state: &state::State,
-        scope: partition::ColumnScope<'_>,
+        scope: partition::scope::ColumnScope<'_>,
         next_idx: &mut u32,
     ) -> Result<bool, session::InvariantError> {
         if *next_idx == 0 {
@@ -255,7 +255,7 @@ impl Pricing {
     pub(crate) fn pick_entering(
         &mut self,
         env: PickEnv<'_>,
-        scope: partition::ColumnScope<'_>,
+        scope: partition::scope::ColumnScope<'_>,
         clock: &mut clock::DetClock,
         mut poll_budget: impl FnMut(&mut clock::DetClock) -> bool,
     ) -> Result<PickOutcome, session::InvariantError> {
@@ -337,7 +337,7 @@ impl Pricing {
         while self.sweep_remaining > 0 {
             let chunk = self.sweep_remaining.min(slice_len);
             let next_cursor = self.cursor.checked_add(chunk);
-            let fast_contiguous = matches!(scope, partition::ColumnScope::All)
+            let fast_contiguous = matches!(scope, partition::scope::ColumnScope::All)
                 && table.retry_guard.is_none()
                 && table.fixed.1 == 0
                 && !self.has_tabu_cols()
@@ -409,7 +409,7 @@ impl Pricing {
     fn pick_bland(
         &mut self,
         env: PickEnv<'_>,
-        scope: partition::ColumnScope<'_>,
+        scope: partition::scope::ColumnScope<'_>,
         clock: &mut clock::DetClock,
         poll_budget: &mut impl FnMut(&mut clock::DetClock) -> bool,
     ) -> Result<PickOutcome, session::InvariantError> {
@@ -477,7 +477,7 @@ impl Pricing {
         state: &state::State,
         entering: slot::Var,
         leaving: (slot::Position, slot::Var, f64),
-        scope: partition::ColumnScope<'_>,
+        scope: partition::scope::ColumnScope<'_>,
     ) -> Result<(), session::InvariantError> {
         let scans = self
             .weights
@@ -495,7 +495,7 @@ impl Pricing {
         state: &state::State,
         step_class: ratio::StepClass,
         boundary: weights::StepBoundary,
-        scope: partition::ColumnScope<'_>,
+        scope: partition::scope::ColumnScope<'_>,
     ) -> Result<(), session::InvariantError> {
         let scans = self
             .weights
@@ -535,7 +535,7 @@ mod tests {
             &mut self,
             scaling: &scale::Scaling,
             state: &state::State,
-            scope: partition::ColumnScope<'_>,
+            scope: partition::scope::ColumnScope<'_>,
         ) -> Result<(), session::InvariantError> {
             let mut next_idx = 0_u32;
             while !self.seed_weights_chunk_scoped(scaling, state, scope, &mut next_idx)? {}

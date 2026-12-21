@@ -144,7 +144,7 @@ impl super::HeurSuite {
                            invested: u64| {
             completion
                 .grant_sub_ticks(comp_seed, invested)
-                .saturating_add(verify::completion_overhead_sub_ticks(
+                .saturating_add(verify::completion_stage::completion_overhead_sub_ticks(
                     req.model,
                     live_lp.as_deref(),
                     warm,
@@ -211,7 +211,7 @@ impl super::HeurSuite {
             }
             // Scale root LNS sub-MIP calls continuously from RootLp and one useful call.
             let root_lns_cap = if req.stage == heur::ExecutionStage::Root && is_lns_rule {
-                adapter::root_lns_cap_sub_ticks(eff_root_lp_sub, capped_need)
+                adapter::context::root_lns_cap_sub_ticks(eff_root_lp_sub, capped_need)
             } else {
                 None
             };
@@ -308,7 +308,7 @@ impl super::HeurSuite {
                 regime::IncumbentState::Absent
             };
             let rule_heur_policy = if rule.lns_class() == heur::LnsClass::Lns {
-                adapter::cap_submip_policy(self.heur_policy, allowance.sub_ticks())
+                adapter::context::cap_submip_policy(self.heur_policy, allowance.sub_ticks())
             } else {
                 self.heur_policy
             };

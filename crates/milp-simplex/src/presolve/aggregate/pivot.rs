@@ -1,5 +1,7 @@
 //! Equality pivot substitution and row-merge application for LP aggregation.
 
+use milp_exact::integer;
+
 use crate::model::{column, term};
 use crate::presolve::{self, singletons, working};
 
@@ -219,7 +221,7 @@ impl working::Working {
             scanned_ops = scanned_ops.saturating_add(
                 u64::try_from(r2.entries.len().saturating_add(row_terms.len())).unwrap_or(u64::MAX),
             );
-            let g = working::gcd_u64(a_e.unsigned_abs(), coeff_e.unsigned_abs());
+            let g = integer::gcd_u64(a_e.unsigned_abs(), coeff_e.unsigned_abs());
             if g == 0 {
                 return super::PivotOutcome::Kept { scanned_ops };
             }
@@ -259,14 +261,14 @@ impl working::Working {
             };
 
             let mut row_g = merged.entries.iter().fold(0_u128, |acc, &(_, v)| {
-                working::gcd_u128(acc, v.unsigned_abs())
+                integer::gcd_u128(acc, v.unsigned_abs())
             });
             if row_g > 1 {
                 if let Some(lo) = new_lo_i128 {
-                    row_g = working::gcd_u128(row_g, lo.unsigned_abs());
+                    row_g = integer::gcd_u128(row_g, lo.unsigned_abs());
                 }
                 if let Some(hi) = new_hi_i128 {
-                    row_g = working::gcd_u128(row_g, hi.unsigned_abs());
+                    row_g = integer::gcd_u128(row_g, hi.unsigned_abs());
                 }
             }
             let div_g = if row_g > 1 {

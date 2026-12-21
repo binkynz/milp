@@ -23,7 +23,7 @@ pub(super) fn replay_indicator_reduced_step(
     };
 
     if prev_ind_witness == Some((ind.literal, constraint)) {
-        indicator::retire_indicator_and_shadow_with_log(
+        indicator::retire::retire_indicator_and_shadow_with_log(
             ws,
             i_idx,
             ind.shadow_row,
@@ -50,7 +50,7 @@ pub(super) fn replay_indicator_reduced_step(
         let always = span.always_satisfied(ind.lower, ind.upper);
         let infeasible = span.is_infeasible(ind.lower, ind.upper);
         if (always && !ind.mode.includes_only_if()) || (infeasible && !ind.mode.includes_if()) {
-            indicator::retire_indicator_and_shadow_with_log(
+            indicator::retire::retire_indicator_and_shadow_with_log(
                 ws,
                 i_idx,
                 ind.shadow_row,
@@ -89,12 +89,16 @@ pub(super) fn replay_indicator_reduced_step(
         return Ok(());
     }
 
-    if indicator::try_drop_non_binding_indicator_side(ws, i_idx, working::RecordLog::Suppress) {
+    if indicator::retire::try_drop_non_binding_indicator_side(
+        ws,
+        i_idx,
+        working::RecordLog::Suppress,
+    ) {
         return Ok(());
     }
 
     if matches!(ind.mode, problem::constraint::IndicatorMode::Iff)
-        && indicator::can_weaken_iff_to_if_preconditions(ws, &ind)
+        && indicator::retire::can_weaken_iff_to_if_preconditions(ws, &ind)
         && let Some(ind_mut) = ws.form.indicators.get_mut(i_idx)
     {
         ind_mut.mode = problem::constraint::IndicatorMode::If;

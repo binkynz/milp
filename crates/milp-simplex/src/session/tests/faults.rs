@@ -143,7 +143,8 @@ fn a_corrupted_entry_of_u_is_refactorised_away_at_acceptance() {
 
     let before = ours.counters();
     inverse(&mut ours).corrupt(4.0).unwrap();
-    let mut budget = shared_basis::Budget::new(solve::Pivots::new(64), shared_basis::Work::NONE);
+    let mut budget =
+        shared_basis::work::Budget::new(solve::Pivots::new(64), shared_basis::work::Work::NONE);
     let verified = {
         let env = shared_basis::verify::VerifyEnv {
             state: &mut ours.state,

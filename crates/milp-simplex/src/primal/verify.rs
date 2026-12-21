@@ -40,7 +40,9 @@ impl super::Primal {
     ) -> Result<dual::StartOutcome, session::InvariantError> {
         let vars = state.partition().vars();
         let pass = state.rescale_costs(exponent);
-        self.run.budget.charge(basis::Work::entries(pass.count()));
+        self.run
+            .budget
+            .charge(basis::work::Work::entries(pass.count()));
         self.verify.retry = self.verify.retry.round(exponent);
         basis.recompute_duals(state, env.scaling)?;
         self.core.pricing.invalidate_shortlist(vars);
@@ -82,7 +84,7 @@ impl super::Primal {
                         basis,
                         env.scaling,
                         state,
-                        partition::ColumnScope::All,
+                        partition::scope::ColumnScope::All,
                     )?;
                     self.core.pricing.invalidate_shortlist(vars);
                     self.stall.bland_remaining = super::BLAND_BURST_LEN;
@@ -168,7 +170,7 @@ impl super::Primal {
             let _ = basis.inverse_mut().tighten();
         }
         let mut adapter = acceptance::PricingAdapter::new(&mut self.core.pricing, vars);
-        let verify_env = basis::VerifyEnv {
+        let verify_env = basis::verify::VerifyEnv {
             state,
             scaling: env.scaling,
             counters: env.counters,
@@ -181,17 +183,17 @@ impl super::Primal {
             factor_policy::Reason::PossiblyOptimal,
         )?;
         match verified {
-            basis::Verified::Cancelled => {
+            basis::verify::Verified::Cancelled => {
                 return Ok(Some(verification::Settlement::Stop(
                     solve::Cause::Cancelled,
                 )));
             }
-            basis::Verified::Trouble(trouble) => {
+            basis::verify::Verified::Trouble(trouble) => {
                 return Ok(Some(verification::Settlement::Stop(
                     solve::Cause::Numerical(trouble),
                 )));
             }
-            basis::Verified::Trusted(_) | basis::Verified::Carried => {}
+            basis::verify::Verified::Trusted(_) | basis::verify::Verified::Carried => {}
         }
         basis.refine_primals(env.scaling, state)?;
         basis.recompute_duals(state, env.scaling)?;
@@ -200,9 +202,12 @@ impl super::Primal {
             .phase
             .rebuild_from_primal(env.model, state, allowance)?
         {
-            self.core
-                .phase
-                .price_phase1(basis, env.scaling, state, partition::ColumnScope::All)?;
+            self.core.phase.price_phase1(
+                basis,
+                env.scaling,
+                state,
+                partition::scope::ColumnScope::All,
+            )?;
             self.stall.bland_remaining = super::BLAND_BURST_LEN;
         }
         self.core.pricing.invalidate_shortlist(vars);
@@ -214,7 +219,7 @@ impl super::Primal {
         basis: &mut basis::Basis,
         position: slot::Position,
         model: &model::Model,
-        env: basis::VerifyEnv<'_>,
+        env: basis::verify::VerifyEnv<'_>,
         clock: &mut clock::DetClock,
     ) -> Result<Option<solve::Cause>, session::InvariantError> {
         let reason = factor_policy::Reason::PossiblyInfeasible;
@@ -233,7 +238,7 @@ impl super::Primal {
                 let vars = state.partition().vars();
                 let partition = state.partition().clone();
                 let mut adapter = acceptance::PricingAdapter::new(&mut self.core.pricing, vars);
-                let verify_env = basis::VerifyEnv {
+                let verify_env = basis::verify::VerifyEnv {
                     state,
                     scaling,
                     counters,
@@ -264,7 +269,7 @@ impl super::Primal {
                     self.handoff_to_phase2(
                         basis,
                         state,
-                        (&run_env, partition::ColumnScope::All),
+                        (&run_env, partition::scope::ColumnScope::All),
                         clock,
                     )?;
                 } else {
@@ -272,7 +277,7 @@ impl super::Primal {
                         basis,
                         scaling,
                         state,
-                        partition::ColumnScope::All,
+                        partition::scope::ColumnScope::All,
                     )?;
                 }
                 self.core.pricing.invalidate_shortlist(vars);

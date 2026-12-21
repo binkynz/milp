@@ -96,7 +96,7 @@ pub(crate) fn run_root_worker_task(
             let t_lp = clk.spent_sub_ticks();
             let frame_cap = env.worker_stage_budget_sub_ticks.max(1);
             let mut frame = clk.push_bounded_frame_sub_ticks(frame_cap, env.stop_cap());
-            let req = crate::root_cuts::root_lp_request(
+            let req = crate::root_cuts::purge::root_lp_request(
                 &env.mip_policy,
                 prob.constraints().len(),
                 Some(frame_cap),
@@ -213,7 +213,7 @@ fn run_dive_worker_task(
     mut delta: metrics::MetricsDelta,
 ) -> Result<RootTaskOutput, search::SearchError> {
     let t_heur = clk.spent_sub_ticks();
-    let setup_sub = search::root::lp_role_setup_sub_ticks(
+    let setup_sub = search::root::schedule::lp_role_setup_sub_ticks(
         &env.mip_policy.execution.family_weights(),
         &env.ctx.problems.kernel_model,
     );

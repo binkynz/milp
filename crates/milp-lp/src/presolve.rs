@@ -599,7 +599,7 @@ pub(crate) fn postsolve_and_verify(
         }
     }
 
-    if !verify::verify_orig_primals(input.prime_bounds, input.rows, &primals, &common_den) {
+    if !verify::primal::verify_orig_primals(input.prime_bounds, input.rows, &primals, &common_den) {
         return None;
     }
 

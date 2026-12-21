@@ -171,7 +171,7 @@ pub(super) fn build_or_reuse_level_ctx(
         if cert_pol.emit_vipr_certificate {
             presolve_pol.enabled = policy::Switch::Off;
         }
-        let (presolve_out, pre_spent) = restart::run_bounded_presolve(
+        let (presolve_out, pre_spent) = restart::execute::run_bounded_presolve(
             prob,
             presolve_pol,
             acceptance,
@@ -243,14 +243,14 @@ pub(super) fn build_or_reuse_level_ctx(
                     },
                 )));
             }
-            presolve_record::Outcome::Reduced(reduced) => restart::build_level_ctx(
+            presolve_record::Outcome::Reduced(reduced) => restart::root_restart::build_level_ctx(
                 Arc::new(reduced.problem),
                 Arc::clone(prob),
                 reduced.postsolve,
                 reduced.structure,
                 active_level.slot(),
             )?,
-            presolve_record::Outcome::Stopped(stopped) => restart::build_level_ctx(
+            presolve_record::Outcome::Stopped(stopped) => restart::root_restart::build_level_ctx(
                 Arc::new(stopped.partial.problem),
                 Arc::clone(prob),
                 stopped.partial.postsolve,
@@ -261,7 +261,7 @@ pub(super) fn build_or_reuse_level_ctx(
                 postsolve: ps,
                 structure: st,
                 ..
-            } => restart::build_level_ctx(
+            } => restart::root_restart::build_level_ctx(
                 Arc::clone(prob),
                 Arc::clone(prob),
                 *ps,

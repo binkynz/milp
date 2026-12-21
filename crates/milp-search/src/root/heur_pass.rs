@@ -28,7 +28,7 @@ pub(super) fn try_certify_unbounded_at_incumbent(
         return None;
     }
     let res = search::with_optional_stop_frame(main_clk, rem, |active_clk| {
-        pure_lp::original_ray_at_with_held_levels(
+        pure_lp::ray::original_ray_at_with_held_levels(
             ray.cloned(),
             &ctx.problems.original_problem,
             active_level,

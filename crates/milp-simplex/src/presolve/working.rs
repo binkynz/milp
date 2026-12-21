@@ -686,5 +686,3 @@ pub(super) fn div_exact_u64(val: value::Value, divisor: u64) -> Option<value::Va
     let den = wide::Wide::from_limbs(val.denominator()).checked_mul_i128(i128::from(divisor))?;
     value::Value::fraction(num, u32::from(val.exponent()), den)
 }
-
-pub(super) use milp_exact::integer::{gcd_u64, gcd_u128};

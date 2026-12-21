@@ -362,7 +362,7 @@ fn crash_bixby_skips_flip_inducing_boxed_placements_across_ladder() {
         .unwrap();
         let flips = state
             .placement()
-            .flip_infeasible(policy::DUAL_FEASIBILITY)
+            .flip_infeasible(policy::numerical::DUAL_FEASIBILITY)
             .unwrap();
         assert!(
             flips <= u32::try_from(k).unwrap(),
@@ -421,7 +421,7 @@ fn row_induces_bad_duals_handles_boxed_drift_and_bounded_scan_budget() {
     // Slight negative drift within dual tolerance on a lower-rested boxed column should still
     // catch a push below -tol (not silently flip sign check to > tol).
     if let Some(d_slot) = work.d_est.get_mut(slot::Var::from(x1).slot()) {
-        *d_slot = -0.5 * policy::DUAL_FEASIBILITY;
+        *d_slot = -0.5 * policy::numerical::DUAL_FEASIBILITY;
     }
     assert!(profile.row_induces_bad_duals(0, slot::Var::from(x0).slot(), 1.0, &mut work));
 

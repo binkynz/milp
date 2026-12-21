@@ -5,16 +5,12 @@
 use milp_core::problem::column;
 use milp_model::policy;
 
-mod scoring;
-mod steering;
+pub(crate) mod scoring;
+pub(crate) mod steering;
 
 pub use self::scoring::{
     compute_unit_gain_f64, estimate, fractional_step, preferred_direction, score_from_gains,
 };
-pub(crate) use self::scoring::{
-    estimate_with_entries, float_to_clamped_ppm, resolved_global_priors, score_from_gains_with_col,
-};
-pub(crate) use self::steering::SteeringColumn;
 pub use self::steering::{SteeringDelta, SteeringTable};
 use crate::branch;
 
@@ -303,7 +299,7 @@ mod tests {
     ) -> (u64, branch::BranchScoreOrigin) {
         let (score, origin) = score_candidate(cand, entry, global_priors_ppm, None, scoring);
 
-        (pseudocost::float_to_clamped_ppm(score), origin)
+        (pseudocost::scoring::float_to_clamped_ppm(score), origin)
     }
 
     fn global_fallback_mean(table: &branch::PseudocostTable, dir: branch::BranchDirection) -> f64 {
@@ -896,13 +892,13 @@ mod tests {
         steering.record_inference(c_down_only, 3.0);
         steering.record_closure(c_both);
 
-        let (gd, gu) = pseudocost::resolved_global_priors(&table, Some(&steering));
+        let (gd, gu) = pseudocost::scoring::resolved_global_priors(&table, Some(&steering));
         let distances = [0.0_f64, 0.25, 0.5, 0.75, 1.0];
         for c in [c_both, c_down_only, c_none] {
             let entry = table.entry(c);
             let st_col = steering.column(c);
             for &dist in &distances {
-                let d_fast = pseudocost::estimate_with_entries(
+                let d_fast = pseudocost::scoring::estimate_with_entries(
                     entry,
                     st_col,
                     gd,
@@ -918,7 +914,7 @@ mod tests {
                 );
                 assert_eq!(d_fast.to_bits(), d_ref.to_bits());
 
-                let u_fast = pseudocost::estimate_with_entries(
+                let u_fast = pseudocost::scoring::estimate_with_entries(
                     entry,
                     st_col,
                     gu,
@@ -942,7 +938,7 @@ mod tests {
                     inference_gain_ppm: 200_000,
                     priority_class: metadata::PriorityClass::new(0),
                 };
-                let fast_score = pseudocost::score_from_gains_with_col(
+                let fast_score = pseudocost::scoring::score_from_gains_with_col(
                     &cand,
                     d_fast,
                     u_fast,

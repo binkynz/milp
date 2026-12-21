@@ -15,16 +15,14 @@ use crate::basis::{self as shared_basis, inverse, recovery, unscaled, verificati
 use crate::bound::vertex;
 use crate::cert as certificate;
 use crate::counter::{self, diagnostics as counter_diag};
-use crate::dual::{self, acceptance, basis as dual_basis, iteration};
+use crate::dual::{self, acceptance, basis as dual_basis};
 use crate::factor::policy as factor_policy;
 use crate::{model, scale, slot, solve, state};
-
-pub(crate) use crate::basis::verification::Settlement;
 
 // Per-solve session status, acceptance state, debt, and retry state carried across resumes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::dual) struct Session {
-    pub(in crate::dual) debt: iteration::Debt,
+    pub(in crate::dual) debt: crate::basis::work::Debt,
     pub(in crate::dual) acceptance: acceptance::Acceptance,
     pub(in crate::dual) strictness: verification::Strictness,
     pub(in crate::dual) vertex_confirmation: solve::solution::VertexConfirmation,
@@ -139,7 +137,7 @@ impl dual::Dual {
         &mut self,
         basis: &mut shared_basis::Basis,
         position: slot::Position,
-        env: shared_basis::VerifyEnv<'_>,
+        env: shared_basis::verify::VerifyEnv<'_>,
     ) -> Result<Option<solve::Cause>, crate::session::InvariantError> {
         let reason = factor_policy::Reason::PossiblyInfeasible;
         env.counters.uncertified();
@@ -172,7 +170,7 @@ impl dual::Dual {
         scaling: &scale::Scaling,
         counters: &mut counter::Counters,
         cancel: Option<&AtomicBool>,
-    ) -> Result<Settlement, crate::session::InvariantError> {
+    ) -> Result<verification::Settlement, crate::session::InvariantError> {
         match self.session.strictness {
             verification::Strictness::Loose => {
                 self.session.strictness = verification::Strictness::Strict;
@@ -186,20 +184,20 @@ impl dual::Dual {
                         .dual_basis(basis)
                         .refactor(state, scaling, counters, None, cancel)?
                     else {
-                        return Ok(Settlement::Stop(solve::Cause::Cancelled));
+                        return Ok(verification::Settlement::Stop(solve::Cause::Cancelled));
                     };
                     self.step.budget.charge(work);
                 }
                 state.lose_moved();
                 self.dual_basis(basis).primal(state, scaling)?;
-                Ok(Settlement::Continue)
+                Ok(verification::Settlement::Continue)
             }
             verification::Strictness::Strict => {
                 let tolerance = basis.tolerances().numerical.feasibility.dual;
                 let retreated = verification::retreat_steering(model, state, tolerance)?;
                 if retreated == 0 {
                     let settlement = verification::settle_steered(model, state, tolerance)?;
-                    if settlement == Settlement::Settled {
+                    if settlement == verification::Settlement::Settled {
                         self.session.vertex_confirmation =
                             solve::solution::VertexConfirmation::SteeredSurrogate;
                     }
@@ -215,18 +213,18 @@ impl dual::Dual {
                         .dual_basis(basis)
                         .refactor(state, scaling, counters, None, cancel)?
                     else {
-                        return Ok(Settlement::Stop(solve::Cause::Cancelled));
+                        return Ok(verification::Settlement::Stop(solve::Cause::Cancelled));
                     };
                     self.step.budget.charge(work);
                 }
                 state.lose_moved();
                 self.dual_basis(basis).primal(state, scaling)?;
-                Ok(Settlement::Continue)
+                Ok(verification::Settlement::Continue)
             }
             verification::Strictness::Retreated => {
                 let tolerance = basis.tolerances().numerical.feasibility.dual;
                 let settlement = verification::settle_steered(model, state, tolerance)?;
-                if settlement == Settlement::Settled {
+                if settlement == verification::Settlement::Settled {
                     self.session.vertex_confirmation =
                         solve::solution::VertexConfirmation::SteeredSurrogate;
                 }
@@ -250,14 +248,14 @@ impl dual::Dual {
 
 #[cfg(test)]
 mod tests {
-    use crate::dual::{self, iteration};
+    use crate::dual;
 
     impl dual::Dual {
         pub(crate) fn spend_retry(&mut self) {
             self.session.retry = self.session.retry.spent();
         }
 
-        pub(crate) fn debt(&self) -> iteration::Debt {
+        pub(crate) fn debt(&self) -> crate::basis::work::Debt {
             self.session.debt
         }
     }

@@ -196,8 +196,8 @@ impl State {
     }
 
     // The parts that say where each variable rests and what it is worth, lent together.
-    pub(crate) fn placement(&mut self) -> partition::Placement<'_> {
-        partition::Placement::new(
+    pub(crate) fn placement(&mut self) -> partition::placement::Placement<'_> {
+        partition::placement::Placement::new(
             &mut self.domain,
             &mut self.partition,
             &mut self.nonbasic,
@@ -415,7 +415,7 @@ impl State {
         &mut self,
         solved: &scattered::Scattered<slot::Row>,
         scaling: &scale::Scaling,
-        scope: partition::ColumnScope<'_>,
+        scope: partition::scope::ColumnScope<'_>,
     ) -> Result<f64, session::InvariantError> {
         self.price
             .load_scoped(solved, scaling, &self.costs, &self.partition, scope)
@@ -425,7 +425,7 @@ impl State {
         &mut self,
         solved: &scattered::Scattered<slot::Row>,
         scaling: &scale::Scaling,
-        scope: partition::ColumnScope<'_>,
+        scope: partition::scope::ColumnScope<'_>,
     ) -> Result<(f64, f64), session::InvariantError> {
         self.price
             .load_compensated_scoped(solved, scaling, &self.costs, &self.partition, scope)
@@ -436,7 +436,7 @@ impl State {
         solved: &scattered::Scattered<slot::Row>,
         scaling: &scale::Scaling,
         w_basic: &[f64],
-        scope: partition::ColumnScope<'_>,
+        scope: partition::scope::ColumnScope<'_>,
     ) -> Result<(f64, u64), session::InvariantError> {
         self.price
             .load_phase1_scoped(solved, scaling, w_basic, &self.partition, scope)

@@ -120,7 +120,7 @@ pub(crate) fn commit_barrier_epoch(
             coord.snapshots.last_primals = Some(Arc::new(primals));
         }
         if let Some(snap) = res.primal.frac_snapshot
-            && node_tasks::is_better_frac_snapshot(&snap, best_epoch_snap.as_ref())
+            && node_tasks::snapshot::is_better_frac_snapshot(&snap, best_epoch_snap.as_ref())
         {
             best_epoch_snap = Some(snap);
         }

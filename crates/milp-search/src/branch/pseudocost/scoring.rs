@@ -73,7 +73,7 @@ pub(crate) fn resolved_global_priors(
 #[inline]
 pub(crate) fn estimate_with_entries(
     entry: Option<&branch::PseudocostEntry>,
-    st_col: Option<&super::SteeringColumn>,
+    st_col: Option<&super::steering::SteeringColumn>,
     global_prior: f64,
     dir: branch::BranchDirection,
     distance: f64,
@@ -151,7 +151,10 @@ pub(crate) fn score_from_gains_with_col(
     cand: &branch::BranchCandidate,
     down_gain: f64,
     up_gain: f64,
-    steering: Option<(&super::SteeringTable, Option<&super::SteeringColumn>)>,
+    steering: Option<(
+        &super::SteeringTable,
+        Option<&super::steering::SteeringColumn>,
+    )>,
     scoring: &policy::BranchScoringPolicy,
 ) -> f64 {
     let d = if down_gain.is_finite() && down_gain > 0.0 {

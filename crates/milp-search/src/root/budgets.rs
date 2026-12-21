@@ -211,11 +211,11 @@ pub(super) fn apply_before_lp_fixings_to_trail(
     }
 }
 
-pub(super) fn resume_point_lb(point: &super::RootResumePoint) -> Option<number::Rational> {
+pub(super) fn resume_point_lb(point: &super::types::RootResumePoint) -> Option<number::Rational> {
     match point {
-        super::RootResumePoint::ParRoot { root_lb, .. }
-        | super::RootResumePoint::RootCuts { root_lb, .. }
-        | super::RootResumePoint::Stage4 { root_lb, .. } => root_lb.clone(),
+        super::types::RootResumePoint::ParRoot { root_lb, .. }
+        | super::types::RootResumePoint::RootCuts { root_lb, .. }
+        | super::types::RootResumePoint::Stage4 { root_lb, .. } => root_lb.clone(),
     }
 }
 
@@ -275,7 +275,7 @@ pub(super) fn record_verified_incumbent(
     pool: &mut Vec<search::IncumbentRecord>,
     inc: search::IncumbentRecord,
 ) {
-    let _ = commit::push_distinct_incumbent_entry(
+    let _ = commit::records::push_distinct_incumbent_entry(
         pool,
         inc,
         |existing, item| existing.point.values == item.point.values,

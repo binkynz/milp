@@ -70,7 +70,7 @@ pub(crate) enum Restored {
 #[derive(Clone, Copy)]
 struct VerifyOptions<'a> {
     adjust: maintenance::NonbasicAdjust,
-    scope: partition::ColumnScope<'a>,
+    scope: partition::scope::ColumnScope<'a>,
     defer_rebuild_count: bool,
 }
 
@@ -216,7 +216,7 @@ impl super::Basis {
             budget,
             VerifyOptions {
                 adjust: maintenance::NonbasicAdjust::FlipDualInfeasible,
-                scope: partition::ColumnScope::All,
+                scope: partition::scope::ColumnScope::All,
                 defer_rebuild_count,
             },
         )?;
@@ -236,7 +236,13 @@ impl super::Basis {
         budget: &mut work::Budget,
         reason: factor_policy::Reason,
     ) -> Result<Verified, session::InvariantError> {
-        self.verify_primal_scoped(env, pricing, budget, reason, partition::ColumnScope::All)
+        self.verify_primal_scoped(
+            env,
+            pricing,
+            budget,
+            reason,
+            partition::scope::ColumnScope::All,
+        )
     }
 
     /// Restricted variant of [`super::Basis::verify_primal`] confining dual recomputation to `scope`.
@@ -246,7 +252,7 @@ impl super::Basis {
         pricing: &mut impl super::BasisPricing,
         budget: &mut work::Budget,
         reason: factor_policy::Reason,
-        scope: partition::ColumnScope<'_>,
+        scope: partition::scope::ColumnScope<'_>,
     ) -> Result<Verified, session::InvariantError> {
         let verified = self.run_verification(
             Attempt::first(reason, self.maintenance.trust.check()),
@@ -280,7 +286,7 @@ impl super::Basis {
             budget,
             VerifyOptions {
                 adjust: maintenance::NonbasicAdjust::FlipDualInfeasible,
-                scope: partition::ColumnScope::All,
+                scope: partition::scope::ColumnScope::All,
                 defer_rebuild_count: false,
             },
         )?;
@@ -427,7 +433,7 @@ impl super::Basis {
         state: &mut state::State,
         scaling: &scale::Scaling,
         adjust: maintenance::NonbasicAdjust,
-        scope: partition::ColumnScope<'_>,
+        scope: partition::scope::ColumnScope<'_>,
     ) -> Result<(maintenance::Health, u32), session::InvariantError> {
         let clean_routine = moved == Moved::Refactored
             && matches!(
@@ -586,7 +592,7 @@ mod tests {
             .unwrap();
         basis.begin();
 
-        let mut budget = basis::Budget::new(solve::Pivots::new(64), basis::Work::NONE);
+        let mut budget = basis::work::Budget::new(solve::Pivots::new(64), basis::work::Work::NONE);
         let verified = basis
             .verify_primal(
                 verify::VerifyEnv {
@@ -646,7 +652,8 @@ mod tests {
                 .unwrap();
             basis.begin();
             let _ = basis.maintenance.recompute.take_passed();
-            let mut budget = basis::Budget::new(solve::Pivots::new(64), basis::Work::NONE);
+            let mut budget =
+                basis::work::Budget::new(solve::Pivots::new(64), basis::work::Work::NONE);
             let verified = basis
                 .rebuild(
                     verify::VerifyEnv {
@@ -722,14 +729,14 @@ mod tests {
         let halved = basis.inverse().ladder().2;
         assert_eq!(halved, 50);
 
-        let mut budget = basis::Budget::new(solve::Pivots::new(64), basis::Work::NONE);
+        let mut budget = basis::work::Budget::new(solve::Pivots::new(64), basis::work::Work::NONE);
         fn rebuild_with(
             basis: &mut basis::Basis,
             st: &mut state::State,
             scaling: &scale::Scaling,
             counters: &mut counter::Counters,
             pricing: &mut DummyPricing,
-            budget: &mut basis::Budget,
+            budget: &mut basis::work::Budget,
             reason: factor_policy::Reason,
         ) -> verify::Verified {
             basis
@@ -1014,7 +1021,7 @@ mod tests {
             )
             .unwrap();
         let target = policy::RefactorTrigger::Amortised.limit(model.rows());
-        let mut budget = basis::Budget::new(solve::Pivots::new(64), basis::Work::NONE);
+        let mut budget = basis::work::Budget::new(solve::Pivots::new(64), basis::work::Work::NONE);
         for _ in 0..=factor_policy::CLEAN_LIMIT_RECOVERY_STREAK * 2 {
             basis.distrust();
             basis.begin();

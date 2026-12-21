@@ -17,7 +17,7 @@ pub(super) struct CompletionPassCfg<'a> {
     pub(super) stage_comp_cap: u64,
     pub(super) had_incumbent: bool,
     pub(super) search_spent: u64,
-    pub(super) lock_fixing_partial: Option<&'a adapter::LockFixingPartialFixing>,
+    pub(super) lock_fixing_partial: Option<&'a adapter::context::LockFixingPartialFixing>,
 }
 
 pub(super) struct CompletionPassOut {
@@ -56,7 +56,12 @@ impl super::HeurSuite {
             return Ok(None);
         }
 
-        verify::rank_skeletons_by_int_obj(req.model, req.active_slot, skeletons, clock);
+        verify::completion_stage::rank_skeletons_by_int_obj(
+            req.model,
+            req.active_slot,
+            skeletons,
+            clock,
+        );
         let resumed = if has_resume {
             self.lp_ctx.completion.take_pending()
         } else {
@@ -90,12 +95,12 @@ impl super::HeurSuite {
             .min(headroom);
         if comp_cap > 0 {
             let weights = clock.weights();
-            let comp_mark = crate::adapter::HeurClockMark::start(clock);
+            let comp_mark = crate::adapter::context::HeurClockMark::start(clock);
             let mut comp_frame = clock.push_frame_sub_ticks(comp_cap);
             let mut best_comp: Option<heur::PrimalCandidate> = None;
             let mut live_lp = live_lp;
             for (skel, warm, invested) in attempts {
-                let overhead = verify::completion_overhead_sub_ticks(
+                let overhead = verify::completion_stage::completion_overhead_sub_ticks(
                     req.model,
                     live_lp.as_deref(),
                     warm.as_ref(),
@@ -123,10 +128,10 @@ impl super::HeurSuite {
                     .completion
                     .grant_sub_ticks(cfg.comp_seed, invested)
                     .saturating_add(overhead);
-                let attempt = verify::complete_pending_skeleton(
+                let attempt = verify::completion_stage::complete_pending_skeleton(
                     req.model,
                     &skel,
-                    verify::SkeletonCompletionCtx {
+                    verify::completion_stage::SkeletonCompletionCtx {
                         lp_policy: &self.lp_policy,
                         live_lp: live_lp.as_deref_mut(),
                         warm: warm.as_ref(),
@@ -183,7 +188,7 @@ impl super::HeurSuite {
         &mut self,
         req: &super::SuiteStageRequest<'_>,
         rule: heur::RuleFamily,
-        lock_partial_fixing: Option<adapter::LockFixingPartialFixing>,
+        lock_partial_fixing: Option<adapter::context::LockFixingPartialFixing>,
         search_spent: &mut u64,
         rule_spent_total: &mut u64,
         clock: &mut clock::DetClock,

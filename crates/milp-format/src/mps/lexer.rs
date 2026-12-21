@@ -1,13 +1,12 @@
 //! Fixed-format card lexing, deterministic name indexing, and section header classification
 //! for the MPS reader.
 
-mod name_map;
+pub(super) mod name_map;
 
 use milp_core::problem::constraint;
 use milp_core::raw as core_raw;
 use milp_exact::decimal;
 
-pub(super) use self::name_map::NameMap;
 use crate::mps;
 
 pub(super) enum ColumnCard<'a> {
@@ -98,7 +97,7 @@ pub(super) fn fixed_row(number: usize, line: &str) -> Result<(mps::Kind, &str), 
 pub(super) fn fixed_column<'a>(
     number: usize,
     line: &'a str,
-    rows: &NameMap<'a>,
+    rows: &name_map::NameMap<'a>,
     out: &mut Vec<mps::Entry>,
 ) -> Result<ColumnCard<'a>, mps::Error> {
     let malformed = |reason| mps::Error::Malformed {
@@ -141,7 +140,7 @@ pub(super) fn fixed_column<'a>(
 pub(super) fn fixed_entries<'a>(
     number: usize,
     line: &'a str,
-    rows: &NameMap<'a>,
+    rows: &name_map::NameMap<'a>,
     out: &mut Vec<mps::Entry>,
 ) -> Result<(), mps::Error> {
     let malformed = || mps::Error::Malformed {
@@ -162,7 +161,7 @@ pub(super) fn fixed_entries<'a>(
 pub(super) fn fixed_bound<'a>(
     number: usize,
     line: &'a str,
-    columns: &NameMap<'a>,
+    columns: &name_map::NameMap<'a>,
 ) -> Result<mps::Bound, mps::Error> {
     let malformed = |reason| mps::Error::Malformed {
         line: number,
@@ -241,8 +240,8 @@ pub(super) enum ResolvedSosCard<'a> {
 pub(super) fn free_indicator<'a>(
     number: usize,
     tokens: &[&'a str],
-    rows: &NameMap<'a>,
-    columns: &NameMap<'a>,
+    rows: &name_map::NameMap<'a>,
+    columns: &name_map::NameMap<'a>,
 ) -> Result<mps::Indicator, mps::Error> {
     let [kind, row_name, col_name, trigger_tok] = tokens else {
         return Err(mps::Error::Malformed {
@@ -279,8 +278,8 @@ pub(super) fn free_indicator<'a>(
 pub(super) fn fixed_indicator<'a>(
     number: usize,
     line: &'a str,
-    rows: &NameMap<'a>,
-    columns: &NameMap<'a>,
+    rows: &name_map::NameMap<'a>,
+    columns: &name_map::NameMap<'a>,
 ) -> Result<mps::Indicator, mps::Error> {
     let malformed = |reason| mps::Error::Malformed {
         line: number,
@@ -334,7 +333,7 @@ pub(super) fn fixed_indicator<'a>(
 pub(super) fn fixed_sos_resolved<'a>(
     number: usize,
     line: &'a str,
-    columns: &NameMap<'a>,
+    columns: &name_map::NameMap<'a>,
 ) -> Result<ResolvedSosCard<'a>, mps::Error> {
     match fixed_sos(number, line)? {
         SosCard::Set {
@@ -364,7 +363,7 @@ pub(super) fn free_sos<'a>(
     line: &'a str,
     tokens: &[&'a str],
     has_active_sos: bool,
-    columns: &NameMap<'a>,
+    columns: &name_map::NameMap<'a>,
 ) -> Result<ResolvedSosCard<'a>, mps::Error> {
     let starts_col1 = line.as_bytes().first() == Some(&b' ')
         && line
@@ -564,7 +563,7 @@ fn marker(number: usize, token: &str) -> Result<core_raw::RawVarKind, mps::Error
 
 fn pairs(
     number: usize,
-    rows: &NameMap<'_>,
+    rows: &name_map::NameMap<'_>,
     (row1, val1): (&str, &str),
     (row2, val2): (&str, &str),
     out: &mut Vec<mps::Entry>,
@@ -585,7 +584,7 @@ fn pairs(
 
 fn entry(
     number: usize,
-    rows: &NameMap<'_>,
+    rows: &name_map::NameMap<'_>,
     row: &str,
     value: &str,
 ) -> Result<mps::Entry, mps::Error> {

@@ -49,12 +49,12 @@ pub(crate) fn run_set_cover_in_suite(
     opts: SetCoverSuiteOpts<'_>,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
-) -> Result<verify::RuleOutcome, heur::HeurError> {
+) -> Result<verify::completion_stage::RuleOutcome, heur::HeurError> {
     if clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel) {
-        return Ok(verify::RuleOutcome::None);
+        return Ok(verify::completion_stage::RuleOutcome::None);
     }
 
-    let target = verify::CompletionTarget::new(
+    let target = verify::completion_stage::CompletionTarget::new(
         heur::CandidateSource::Rounding,
         Some(heur::RuleFamily::SetCover),
         opts.defer_completion,
@@ -66,7 +66,7 @@ pub(crate) fn run_set_cover_in_suite(
         None => {
             owned_st = structure::Structure::extract_from_model(km, clock);
             if clock.is_frame_expired() {
-                return Ok(verify::RuleOutcome::None);
+                return Ok(verify::completion_stage::RuleOutcome::None);
             }
             &owned_st
         }
@@ -74,7 +74,7 @@ pub(crate) fn run_set_cover_in_suite(
 
     let ncols = km.num_cols();
     if ncols == 0 {
-        return Ok(verify::RuleOutcome::None);
+        return Ok(verify::completion_stage::RuleOutcome::None);
     }
 
     let cover = {
@@ -90,13 +90,13 @@ pub(crate) fn run_set_cover_in_suite(
         );
         let _ = setup_frame.finish();
         let Some(c) = extracted else {
-            return Ok(verify::RuleOutcome::None);
+            return Ok(verify::completion_stage::RuleOutcome::None);
         };
         c
     };
 
     if cover.cover_rows.is_empty() {
-        return Ok(verify::RuleOutcome::None);
+        return Ok(verify::completion_stage::RuleOutcome::None);
     }
 
     let obj_coeffs = verify::objective_coeffs_i64_at(km, opts.active_slot);

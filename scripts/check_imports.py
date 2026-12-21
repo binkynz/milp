@@ -191,7 +191,7 @@ def extract_scoped_use_statements(
     clean_source: str,
     base_mod_path: tuple[str, ...],
 ) -> list[tuple[int, bool, tuple[str, ...], str]]:
-    """Extract `(line_number, is_pub, effective_mod_path, statement_body)`."""
+    """Extract `(line_number, is_pub_facade, effective_mod_path, statement_body)`."""
     results: list[tuple[int, bool, tuple[str, ...], str]] = []
     use_re = re.compile(r"(pub(?:\s*\([^)]*\))?\s+)?use\s+")
     brace_depth = 0
@@ -230,7 +230,8 @@ def extract_scoped_use_statements(
         if is_ident_start and (clean_source.startswith("use", i) or clean_source.startswith("pub", i)):
             um = use_re.match(clean_source, i)
             if um:
-                is_pub = um.group(1) is not None
+                vis = um.group(1)
+                is_pub_facade = vis is not None and "(" not in vis
                 stmt_start = um.end()
                 stmt_line = line_no
                 eff_mod = base_mod_path + tuple(s[1] for s in stack)
@@ -244,7 +245,7 @@ def extract_scoped_use_statements(
                         u_depth = max(0, u_depth - 1)
                     elif uc == ";" and u_depth == 0:
                         body = clean_source[stmt_start:j]
-                        results.append((stmt_line, is_pub, eff_mod, body))
+                        results.append((stmt_line, is_pub_facade, eff_mod, body))
                         line_no += clean_source[i : j + 1].count("\n")
                         i = j + 1
                         break
@@ -423,9 +424,10 @@ def collect_bare_non_std_imports(
 ) -> list[tuple[pathlib.Path, int, str]]:
     """Return remaining bare non-`std` type/enum/const/free-fn imports.
 
-    Exempts `std`/`core`/`alloc`, `pub use`, `as _`, single-segment imports,
-    `self`/`*`/`super`, derive macros, workspace `macro_rules!`, traits (when
-    not shadowed by a type of the same name), and owning module imports.
+    Exempts `std`/`core`/`alloc`, unrestricted `pub use` facades, `as _`,
+    single-segment imports, `self`/`*`/`super`, derive macros, workspace
+    `macro_rules!`, traits (when not shadowed by a type of the same name), and
+    owning module imports.
     """
     decl_mods: set[str] = set()
     decl_traits: set[str] = set()
@@ -433,11 +435,13 @@ def collect_bare_non_std_imports(
     decl_macros: set[str] = set()
 
     for crate_dir, rs_file, clean, _scoped_uses in parsed_files:
-        stem = rs_file.stem
-        if stem not in ("lib", "main", "mod"):
-            decl_mods.add(stem)
-        for part in rs_file.relative_to(crate_dir).parts[1:-1]:
-            decl_mods.add(part)
+        rel_parts = rs_file.relative_to(crate_dir).parts
+        if rel_parts[0] == "src":
+            stem = rs_file.stem
+            if stem not in ("lib", "main", "mod"):
+                decl_mods.add(stem)
+            for part in rel_parts[1:-1]:
+                decl_mods.add(part)
         for m in MOD_NAME_RE.finditer(clean):
             decl_mods.add(m.group(1))
         for m in TRAIT_NAME_RE.finditer(clean):

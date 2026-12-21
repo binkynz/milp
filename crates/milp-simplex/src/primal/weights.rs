@@ -185,7 +185,7 @@ impl EdgeWeights {
         &mut self,
         scaling: &scale::Scaling,
         state: &solver_state::State,
-        scope: partition::ColumnScope<'_>,
+        scope: partition::scope::ColumnScope<'_>,
     ) -> Result<u64, session::InvariantError> {
         let mut scan_ops = 0_u64;
         let mut next_idx = 0_u32;
@@ -205,7 +205,7 @@ impl EdgeWeights {
         &mut self,
         scaling: &scale::Scaling,
         state: &solver_state::State,
-        scope: partition::ColumnScope<'_>,
+        scope: partition::scope::ColumnScope<'_>,
         next_idx: &mut u32,
     ) -> Result<(u64, bool), session::InvariantError> {
         let missing = session::InvariantError {
@@ -299,7 +299,7 @@ impl EdgeWeights {
         state: &solver_state::State,
         entering: slot::Var,
         leaving: (slot::Position, slot::Var, f64),
-        scope: partition::ColumnScope<'_>,
+        scope: partition::scope::ColumnScope<'_>,
     ) -> Result<u64, session::InvariantError> {
         let (pos, leaving_var, alpha_p) = leaving;
         let arm = self.arm();
@@ -366,7 +366,7 @@ impl EdgeWeights {
         state: &solver_state::State,
         step_class: ratio::StepClass,
         boundary: StepBoundary,
-        scope: partition::ColumnScope<'_>,
+        scope: partition::scope::ColumnScope<'_>,
     ) -> Result<u64, session::InvariantError> {
         if step_class == ratio::StepClass::Positive {
             self.ctrl.interval.non_degenerate = self.ctrl.interval.non_degenerate.saturating_add(1);
@@ -540,7 +540,7 @@ mod tests {
                 state,
                 step_class,
                 boundary,
-                partition::ColumnScope::All,
+                partition::scope::ColumnScope::All,
             )
         }
     }
@@ -578,7 +578,7 @@ mod tests {
         }
         bs.recompute_primals(&scaling, &mut st).unwrap();
         let _ = bs.recompute_duals(&mut st, &scaling).unwrap();
-        pr.seed_weights_scoped(&scaling, &st, partition::ColumnScope::All)
+        pr.seed_weights_scoped(&scaling, &st, partition::scope::ColumnScope::All)
             .unwrap();
         assert_eq!(pr.take_work_ops().devex_resets, 1);
 
@@ -588,7 +588,7 @@ mod tests {
         bs.ftran_column(&scaling, x0_var).unwrap();
         let alpha_p = bs.workspace().column().value(pos0).unwrap();
         bs.btran_unit(pos0).unwrap();
-        bs.price_indexed_scoped(&scaling, &st, partition::ColumnScope::All)
+        bs.price_indexed_scoped(&scaling, &st, partition::scope::ColumnScope::All)
             .unwrap();
         st.placement()
             .pivot(
@@ -610,7 +610,7 @@ mod tests {
             &st,
             x0_var,
             (pos0, leaving, alpha_p),
-            partition::ColumnScope::All,
+            partition::scope::ColumnScope::All,
         )
         .unwrap();
         let w_leaving = *pr.weights_ref().norms.weights.get(leaving).unwrap();
@@ -625,7 +625,7 @@ mod tests {
         bs.ftran_column(&scaling, x1_var).unwrap();
         let alpha_1 = bs.workspace().column().value(pos0).unwrap();
         bs.btran_unit(pos0).unwrap();
-        bs.price_indexed_scoped(&scaling, &st, partition::ColumnScope::All)
+        bs.price_indexed_scoped(&scaling, &st, partition::scope::ColumnScope::All)
             .unwrap();
         st.placement()
             .pivot(
@@ -641,7 +641,7 @@ mod tests {
             &st,
             x1_var,
             (pos0, pos0_var, alpha_1),
-            partition::ColumnScope::All,
+            partition::scope::ColumnScope::All,
         )
         .unwrap();
         assert_eq!(pr.take_work_ops().devex_resets, 1);

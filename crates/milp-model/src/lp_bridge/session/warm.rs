@@ -7,11 +7,10 @@ use milp_core::clock;
 use milp_simplex::session::snapshot as simplex_snapshot;
 use milp_simplex::{bound, policy as simplex_policy, session as simplex_session, solve};
 
-pub(super) use self::presolve::uncrush_pending_iterate_primals;
 use crate::lp_bridge::{basis, direct, session};
 use crate::policy;
 
-mod presolve;
+pub(super) mod presolve;
 
 impl session::LpSession {
     /// Re-solves from the current basis under unperturbed strict feasibility tolerances

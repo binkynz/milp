@@ -16,7 +16,7 @@ impl super::Primal {
         env: super::RunEnv<'_>,
         clock: &mut clock::DetClock,
     ) -> Result<dual::StartOutcome, session::InvariantError> {
-        self.start_scoped(basis, state, env, partition::ColumnScope::All, clock)
+        self.start_scoped(basis, state, env, partition::scope::ColumnScope::All, clock)
     }
 
     /// Initializes primal basis, weights, primal iterate, and initial Phase I/II duals restricted
@@ -26,7 +26,7 @@ impl super::Primal {
         basis: &mut basis::Basis,
         state: &mut state::State,
         mut env: super::RunEnv<'_>,
-        scope: partition::ColumnScope<'_>,
+        scope: partition::scope::ColumnScope<'_>,
         clock: &mut clock::DetClock,
     ) -> Result<dual::StartOutcome, session::InvariantError> {
         let factor_out = self.start_factor_only(basis, state, &mut env, clock)?;
@@ -87,7 +87,7 @@ impl super::Primal {
         basis: &mut basis::Basis,
         state: &mut state::State,
         env: super::RunEnv<'_>,
-        scope: partition::ColumnScope<'_>,
+        scope: partition::scope::ColumnScope<'_>,
         clock: &mut clock::DetClock,
     ) -> Result<dual::StartOutcome, session::InvariantError> {
         loop {

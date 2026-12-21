@@ -385,9 +385,9 @@ pub(super) fn run_node_step_inner(
                 let mut own_lb =
                     safe_bound.map(|sb| spec.ctx.objective.bound_from_safe(sb.value()));
                 let mut node_lb = own_lb.clone().max(node.bound.lower.clone());
-                let polish_out = eval::polish_optimal_dual_bound(
+                let polish_out = eval::polish::polish_optimal_dual_bound(
                     &mut worker.relaxation.lp,
-                    eval::DualPolishRequest {
+                    eval::polish::DualPolishRequest {
                         ctx: spec.ctx,
                         certified: worker.policies.mip.cert.mode,
                         incumbent: spec.incumbent_bound,

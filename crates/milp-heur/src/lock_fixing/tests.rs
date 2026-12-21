@@ -242,7 +242,7 @@ fn orders_share_the_job_budget_without_an_up_front_split() {
     for (pigeons, holes) in [(3_usize, 2_usize), (5, 4), (8, 7)] {
         let km = pigeonhole_model(pigeons, holes);
         let clk = clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
-        let pass = verify::initial_propagation_cap_sub_ticks(&clk, &km);
+        let pass = verify::completion_stage::initial_propagation_cap_sub_ticks(&clk, &km);
         let mut prev = 0_u64;
         for passes in [1_u64, 2, 4, 8] {
             let budget = pass.saturating_mul(passes);
@@ -308,7 +308,7 @@ fn one_order_completes_a_full_pass_within_the_stage_job_budget_across_sizes() {
         let ints = u64::try_from(km.num_integer_cols()).unwrap();
         let job_budget = gate.fix_propagate.sub_ticks(nnz, ints) / 2;
         let clk = clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
-        let pass = verify::initial_propagation_cap_sub_ticks(&clk, &km);
+        let pass = verify::completion_stage::initial_propagation_cap_sub_ticks(&clk, &km);
         assert!(
             job_budget > pass,
             "{groups}x{width}: the job must afford one priced pass"

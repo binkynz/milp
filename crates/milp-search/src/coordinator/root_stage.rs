@@ -21,7 +21,7 @@ pub(super) struct RootStageExecEnv<'a> {
     pub(super) prob: &'a Arc<problem::Problem>,
     pub(super) active_level: problem::objective::LevelId,
     pub(super) mode: super::SolvePhaseMode,
-    pub(super) table_retention: restart::TableRetention,
+    pub(super) table_retention: restart::finalize::TableRetention,
     pub(super) mip_policy: &'a policy::MipPolicy,
     pub(super) cert_pol: cert_policy::CertificationPolicy,
     pub(super) execution: &'a exec::Execution,
@@ -142,10 +142,10 @@ pub(super) fn run_root_stage_or_resume(
                     )
                 }
                 _ => {
-                    let inc = commit::verify_carried_or_warm_incumbent(
+                    let inc = commit::verify::verify_carried_or_warm_incumbent(
                         &ctx_arc,
                         mip_policy,
-                        commit::StartOffers {
+                        commit::verify::StartOffers {
                             carried: input.clone_state.carried_incumbent.take(),
                             warm_starts: &input.warm_start_points,
                             discovery: search::Discovery::new(
@@ -279,13 +279,13 @@ pub(super) fn run_root_stage_or_resume(
                     exact_held: &input.exact_held,
                     held_levels: proof::HeldLevels::Only(&held_level_ids),
                     cancel,
-                    state: root::RootStageResume {
+                    state: root::types::RootStageResume {
                         warm_basis: input.clone_state.carried_basis.as_ref(),
                         resume: resume_root,
                         prior_root_lp_sub_ticks,
                         prior_lp_cost: prior_metrics.lp_cost(),
                     },
-                    schedule: root::RootStageSchedule {
+                    schedule: root::types::RootStageSchedule {
                         cut_schedule,
                         pre_lp_cap: mip_policy.search.budgets.root_stage_cap,
                     },

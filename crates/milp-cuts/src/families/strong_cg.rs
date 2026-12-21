@@ -250,7 +250,7 @@ fn rescue_single_complement(
     env: &separate::SeparationEnv<'_>,
     bases: &[separate::BaseInequality],
     row: &pure_row::PureRow,
-    comp_cands: &[&exact::ShiftedIntVar],
+    comp_cands: &[&exact::shifted::ShiftedIntVar],
     divisors: &[i128],
     work: &mut u64,
 ) -> Option<RescueSeed> {
@@ -336,13 +336,14 @@ fn separate_pure_row(
         return None;
     }
 
-    let mut comp_cands: Vec<&exact::ShiftedIntVar> = row
+    let mut comp_cands: Vec<&exact::shifted::ShiftedIntVar> = row
         .integers
         .iter()
         .filter(|v| v.complementable() && v.interior(INTERIOR_TOL))
         .collect();
     comp_cands.sort_by(|l, r| {
-        let share = |v: &&exact::ShiftedIntVar| v.range().map_or(0.0, |rng| v.distance() / rng);
+        let share =
+            |v: &&exact::shifted::ShiftedIntVar| v.range().map_or(0.0, |rng| v.distance() / rng);
         share(r)
             .total_cmp(&share(l))
             .then_with(|| l.col.cmp(&r.col))

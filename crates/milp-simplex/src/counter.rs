@@ -4,9 +4,8 @@
 //! without reading a clock.
 
 pub mod diagnostics;
-mod touched;
+pub(crate) mod touched;
 
-pub(crate) use self::touched::ClockWorkDeltas;
 pub use self::touched::{
     Btran, Ftran, LinearTouched, PassTouched, Purposes, RootTouched, Touched, WidthTouched,
 };

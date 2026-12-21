@@ -16,7 +16,7 @@ pub(super) struct TailCompleteInput<'a> {
     pub(super) primal: &'a [f64],
     pub(super) obj_i64: &'a [i64],
     pub(super) lp_policy: &'a policy::LpBridgePolicy,
-    pub(super) target: verify::CompletionTarget,
+    pub(super) target: verify::completion_stage::CompletionTarget,
     pub(super) sweep_cap: Option<u64>,
     pub(super) cancel: Option<&'a clock::CancelToken>,
 }
@@ -297,7 +297,7 @@ fn round_values_from_trail(
 pub(super) fn tail_complete(
     inp: &mut TailCompleteInput<'_>,
     clock: &mut clock::DetClock,
-) -> Result<verify::RuleOutcome, heur::HeurError> {
+) -> Result<verify::completion_stage::RuleOutcome, heur::HeurError> {
     let vals = if inp.sweep_cap != Some(0) {
         let mut frame = clock.push_frame_sub_ticks(inp.sweep_cap.unwrap_or(u64::MAX / 4));
         let mut work_trail = inp.cur_trail.clone();
@@ -339,7 +339,7 @@ pub(super) fn tail_complete(
         let expired = frame.is_expired();
         let _ = frame.finish();
         if expired && inp.sweep_cap.is_none() && !inp.target.defer_completion {
-            return Ok(verify::RuleOutcome::None);
+            return Ok(verify::completion_stage::RuleOutcome::None);
         }
         rounded
     } else {
@@ -347,22 +347,34 @@ pub(super) fn tail_complete(
     };
 
     if clock.is_frame_expired() && !inp.target.defer_completion {
-        return Ok(verify::RuleOutcome::None);
+        return Ok(verify::completion_stage::RuleOutcome::None);
     }
 
-    verify::complete_or_defer_i64(inp.km, &vals, inp.lp_policy, inp.target, inp.cancel, clock)
+    verify::completion_stage::complete_or_defer_i64(
+        inp.km,
+        &vals,
+        inp.lp_policy,
+        inp.target,
+        inp.cancel,
+        clock,
+    )
 }
 
 pub(super) fn try_tail_on_unsolved(
     inp: &mut TailCompleteInput<'_>,
     clock: &mut clock::DetClock,
-) -> Result<Option<verify::RuleOutcome>, heur::HeurError> {
+) -> Result<Option<verify::completion_stage::RuleOutcome>, heur::HeurError> {
     match tail_complete(inp, clock)? {
-        verify::RuleOutcome::Candidate(cand) => Ok(Some(verify::RuleOutcome::Candidate(cand))),
-        verify::RuleOutcome::PendingSkeletons(list) if !list.is_empty() => {
-            Ok(Some(verify::RuleOutcome::PendingSkeletons(list)))
+        verify::completion_stage::RuleOutcome::Candidate(cand) => {
+            Ok(Some(verify::completion_stage::RuleOutcome::Candidate(cand)))
         }
-        verify::RuleOutcome::PendingSkeletons(_) | verify::RuleOutcome::None => Ok(None),
+        verify::completion_stage::RuleOutcome::PendingSkeletons(list) if !list.is_empty() => {
+            Ok(Some(
+                verify::completion_stage::RuleOutcome::PendingSkeletons(list),
+            ))
+        }
+        verify::completion_stage::RuleOutcome::PendingSkeletons(_)
+        | verify::completion_stage::RuleOutcome::None => Ok(None),
     }
 }
 
@@ -372,7 +384,7 @@ pub(super) fn try_unsolved_step_tail(
     lp_cutoff: Option<i64>,
     cur_obj: f64,
     clock: &mut clock::DetClock,
-) -> Result<Option<verify::RuleOutcome>, heur::HeurError> {
+) -> Result<Option<verify::completion_stage::RuleOutcome>, heur::HeurError> {
     if clock.is_frame_expired()
         || clock::CancelToken::any_cancelled(inp.cancel)
         || lp_cutoff.is_some_and(|cut| cur_obj > (cut as f64) + 1e-6)

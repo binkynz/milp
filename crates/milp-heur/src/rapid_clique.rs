@@ -37,13 +37,13 @@ pub(crate) fn run_rapid_clique_in_suite(
     opts: RapidCliqueSuiteOpts<'_>,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
-) -> Result<verify::RuleOutcome, heur::HeurError> {
+) -> Result<verify::completion_stage::RuleOutcome, heur::HeurError> {
     if clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel) {
-        return Ok(verify::RuleOutcome::None);
+        return Ok(verify::completion_stage::RuleOutcome::None);
     }
 
     let rule = Some(heur::RuleFamily::RapidClique);
-    let target = verify::CompletionTarget::new(
+    let target = verify::completion_stage::CompletionTarget::new(
         heur::CandidateSource::Rounding,
         rule,
         opts.defer_completion,
@@ -55,7 +55,7 @@ pub(crate) fn run_rapid_clique_in_suite(
         None => {
             owned_st = structure::Structure::extract_from_model(km, clock);
             if clock.is_frame_expired() {
-                return Ok(verify::RuleOutcome::None);
+                return Ok(verify::completion_stage::RuleOutcome::None);
             }
             &owned_st
         }
@@ -63,38 +63,40 @@ pub(crate) fn run_rapid_clique_in_suite(
 
     let ncols = km.num_cols();
     if ncols == 0 {
-        return Ok(verify::RuleOutcome::None);
+        return Ok(verify::completion_stage::RuleOutcome::None);
     }
 
     let mut tracker = {
         let mut frame = clock.push_frame(clock::QuantizedCap::from_sub_ticks(u64::MAX / 4));
         let Some(t) = tracker::ClauseTracker::build(km, st, &mut frame) else {
             let _ = frame.finish();
-            return Ok(verify::RuleOutcome::None);
+            return Ok(verify::completion_stage::RuleOutcome::None);
         };
         let _ = frame.finish();
         t
     };
 
     if tracker.graph.clauses.is_empty() {
-        return Ok(verify::RuleOutcome::None);
+        return Ok(verify::completion_stage::RuleOutcome::None);
     }
 
-    if !verify::setup_fits_frame(
+    if !verify::completion_stage::setup_fits_frame(
         clock,
-        verify::propagation_setup_ops(km, opts.shared_model, opts.local_boxes),
+        verify::completion_stage::propagation_setup_ops(km, opts.shared_model, opts.local_boxes),
     ) {
-        return Ok(verify::RuleOutcome::None);
+        return Ok(verify::completion_stage::RuleOutcome::None);
     }
-    let Some(mut base_trail) = verify::trail_from_model_and_boxes(km, opts.local_boxes) else {
-        return Ok(verify::RuleOutcome::None);
+    let Some(mut base_trail) =
+        verify::completion_stage::trail_from_model_and_boxes(km, opts.local_boxes)
+    else {
+        return Ok(verify::completion_stage::RuleOutcome::None);
     };
     clock.record(
         clock::CounterFamily::Scan,
         verify::trail_setup_ops(km, opts.local_boxes),
     );
     let obj_coeffs = verify::objective_coeffs_i64_at(km, opts.active_slot);
-    let km_arc = verify::shared_or_cloned_model(km, opts.shared_model, clock);
+    let km_arc = verify::completion_stage::shared_or_cloned_model(km, opts.shared_model, clock);
     let mut base_prop = propagation::Propagation::new(Arc::clone(&km_arc));
     clock.record(clock::CounterFamily::Scan, base_prop.setup_ops());
     let level_id = km
@@ -106,7 +108,7 @@ pub(crate) fn run_rapid_clique_in_suite(
         propagation::PropagateOutcome::Consistent { .. } => {}
         propagation::PropagateOutcome::Conflict { .. }
         | propagation::PropagateOutcome::BudgetExpired { .. } => {
-            return Ok(verify::RuleOutcome::None);
+            return Ok(verify::completion_stage::RuleOutcome::None);
         }
     }
 
@@ -162,7 +164,7 @@ pub(crate) fn run_rapid_clique_in_suite(
         };
 
         let cand_outcome = if let Some(cand) = leaf_cand {
-            verify::RuleOutcome::Candidate(cand)
+            verify::completion_stage::RuleOutcome::Candidate(cand)
         } else {
             let eval_boxes = if solved {
                 let boxes = cur_trail.boxes().to_vec();
@@ -178,11 +180,13 @@ pub(crate) fn run_rapid_clique_in_suite(
             };
 
             let (vals, _) = seed_and_sweep_boxes(km, st, &eval_boxes, &obj_coeffs, cancel, clock);
-            verify::complete_or_defer_i64(km, &vals, lp_policy, target, cancel, clock)?
+            verify::completion_stage::complete_or_defer_i64(
+                km, &vals, lp_policy, target, cancel, clock,
+            )?
         };
 
         match cand_outcome {
-            verify::RuleOutcome::Candidate(cand) => {
+            verify::completion_stage::RuleOutcome::Candidate(cand) => {
                 let better = best
                     .as_ref()
                     .is_none_or(|prev| cand.objective < prev.objective);
@@ -190,12 +194,12 @@ pub(crate) fn run_rapid_clique_in_suite(
                     best = Some(cand);
                 }
             }
-            verify::RuleOutcome::PendingSkeletons(list) => {
+            verify::completion_stage::RuleOutcome::PendingSkeletons(list) => {
                 for skel in list {
-                    verify::push_unique_skeleton(&mut skeletons, skel, clock);
+                    verify::completion_stage::push_unique_skeleton(&mut skeletons, skel, clock);
                 }
             }
-            verify::RuleOutcome::None => {}
+            verify::completion_stage::RuleOutcome::None => {}
         }
         if solved && obj_coeffs.iter().all(|&c| c == 0) && (best.is_some() || !skeletons.is_empty())
         {
@@ -204,11 +208,13 @@ pub(crate) fn run_rapid_clique_in_suite(
     }
 
     if let Some(cand) = best {
-        Ok(verify::RuleOutcome::Candidate(cand))
+        Ok(verify::completion_stage::RuleOutcome::Candidate(cand))
     } else if !skeletons.is_empty() {
-        Ok(verify::RuleOutcome::PendingSkeletons(skeletons))
+        Ok(verify::completion_stage::RuleOutcome::PendingSkeletons(
+            skeletons,
+        ))
     } else {
-        Ok(verify::RuleOutcome::None)
+        Ok(verify::completion_stage::RuleOutcome::None)
     }
 }
 
@@ -271,10 +277,9 @@ mod tests {
             active_slot: 0,
         };
         match super::run_rapid_clique_in_suite(km, st_opt, lp_policy, opts, cancel, clock)? {
-            crate::verify::RuleOutcome::Candidate(cand) => Ok(Some(cand)),
-            crate::verify::RuleOutcome::PendingSkeletons(_) | crate::verify::RuleOutcome::None => {
-                Ok(None)
-            }
+            crate::verify::completion_stage::RuleOutcome::Candidate(cand) => Ok(Some(cand)),
+            crate::verify::completion_stage::RuleOutcome::PendingSkeletons(_)
+            | crate::verify::completion_stage::RuleOutcome::None => Ok(None),
         }
     }
     use milp_core::{clock, domain, problem};

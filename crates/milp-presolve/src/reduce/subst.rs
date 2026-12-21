@@ -6,13 +6,12 @@
 //!   Weninger (2020). Presolve reductions in mixed integer programming. INFORMS
 //!   Journal on Computing 32(2):473-506.
 
-mod fold;
+pub(crate) mod fold;
 
 use std::collections::BTreeMap;
 
 use milp_core::{clock, domain, problem};
 
-pub(crate) use self::fold::{fold_continuous_inequalities, fold_direction, row_blocks_fold};
 use super as reduce;
 use super::super::{math, record, working};
 

@@ -30,7 +30,7 @@ pub(crate) fn split_mixed_integer_frame_budget_with_hint(
     if !verify::has_continuous_columns(km) || total == 0 {
         return None;
     }
-    let completion_min = adapter::inline_completion_cap_sub(
+    let completion_min = adapter::context::inline_completion_cap_sub(
         km.total_nnz(),
         km.num_cols(),
         lp_policy.node_work_cap.sub_ticks(),

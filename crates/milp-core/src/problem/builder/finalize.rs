@@ -227,7 +227,8 @@ impl super::Builder {
                 return Err(super::Error::CoefficientOutOfRange);
             }
         }
-        let activity = constraint::Activity::of(&terms, &self.matrix.columns).ok_or_else(at)?;
+        let activity =
+            constraint::sum::Activity::of(&terms, &self.matrix.columns).ok_or_else(at)?;
         if !activity.meets(range) {
             return Err(super::Error::Unreachable);
         }

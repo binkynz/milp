@@ -18,25 +18,16 @@ use crate::branch::{self, candidate, eval, reduced_costs, state, store, worker};
 use crate::{self as search};
 
 mod gating;
-mod snapshot;
-#[cfg(feature = "vipr")]
-pub(crate) use self::snapshot::EpochViprContext;
-pub(crate) use self::snapshot::{
-    EpochBoundsSnapshot, EpochClockContext, EpochPrimalSnapshots, EpochRuntimeMeta,
-    EpochSharedTables, SharedTableSnapshot, WorkerHeurRuntime, WorkerPrimalOutput,
-    WorkerSyncCursors, WorkerTreeOutput, is_better_frac_snapshot,
-};
+pub(crate) mod snapshot;
 
 mod cut_sync;
-mod execute;
+pub(crate) mod execute;
 mod live_dive;
 mod tree_heur;
 mod tree_heur_ctx;
 
 #[cfg(test)]
 mod tests;
-
-pub(crate) use self::execute::execute_worker_assignment;
 
 pub(super) const PARALLEL_SLICE_MULTIPLIER: u64 = 16;
 
@@ -151,8 +142,8 @@ pub(crate) fn cutoff_rule_for_ctx(ctx: &state::LevelContext) -> candidate::Cutof
 pub(crate) struct WorkerTaskResult {
     pub(crate) worker_id: clock::WorkerId,
     pub(crate) epoch_delta: worker::WorkerEpochDelta,
-    pub(crate) tree: WorkerTreeOutput,
-    pub(crate) primal: WorkerPrimalOutput,
+    pub(crate) tree: snapshot::WorkerTreeOutput,
+    pub(crate) primal: snapshot::WorkerPrimalOutput,
     pub(crate) separated_cuts: Vec<cut::Cut>,
     pub(crate) leaf_closure_proof: eval::LeafClosureProof,
     pub(crate) clock_delta: clock::ClockDelta,
@@ -169,8 +160,8 @@ pub(crate) struct WorkerSlot {
     pub(crate) worker_cuts: Vec<pool::WorkerCutRecord>,
     pub(crate) local_clauses: conflict::ConflictStore,
     pub(crate) local_pool: pool::CutPool,
-    pub(crate) cursors: WorkerSyncCursors,
-    pub(crate) heur_runtime: WorkerHeurRuntime,
+    pub(crate) cursors: snapshot::WorkerSyncCursors,
+    pub(crate) heur_runtime: snapshot::WorkerHeurRuntime,
 }
 
 impl WorkerSlot {
@@ -209,8 +200,8 @@ impl WorkerSlot {
             worker_cuts: Vec::new(),
             local_clauses,
             local_pool,
-            cursors: WorkerSyncCursors::default(),
-            heur_runtime: WorkerHeurRuntime::default(),
+            cursors: snapshot::WorkerSyncCursors::default(),
+            heur_runtime: snapshot::WorkerHeurRuntime::default(),
         })
     }
 }
@@ -219,13 +210,13 @@ impl WorkerSlot {
 pub(crate) struct EpochSharedView {
     pub(crate) ctx: Arc<state::LevelContext>,
     pub(crate) mip_policy: policy::MipPolicy,
-    pub(crate) tables: EpochSharedTables,
-    pub(crate) bounds: EpochBoundsSnapshot,
-    pub(crate) primals: EpochPrimalSnapshots,
-    pub(crate) clock_ctx: EpochClockContext,
-    pub(crate) runtime: EpochRuntimeMeta,
+    pub(crate) tables: snapshot::EpochSharedTables,
+    pub(crate) bounds: snapshot::EpochBoundsSnapshot,
+    pub(crate) primals: snapshot::EpochPrimalSnapshots,
+    pub(crate) clock_ctx: snapshot::EpochClockContext,
+    pub(crate) runtime: snapshot::EpochRuntimeMeta,
     #[cfg(feature = "vipr")]
-    pub(crate) vipr: EpochViprContext,
+    pub(crate) vipr: snapshot::EpochViprContext,
 }
 
 /// Bundled parameters calling [`incumbent_from_heur_candidate`].

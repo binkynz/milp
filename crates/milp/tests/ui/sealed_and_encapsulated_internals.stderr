@@ -29,14 +29,11 @@ help: you might have meant to use an associated function to build this type
    |
    = and 1 other candidate
 
-error[E0603]: function `derive_policies` is private
+error[E0425]: cannot find function `derive_policies` in module `options`
  --> $DIR/sealed_and_encapsulated_internals.rs:9:22
   |
 9 |     let _ = options::derive_policies(opts, None);
-  |                      ^^^^^^^^^^^^^^^ private function
-  |
-note: the function `derive_policies` is defined here
- --> crates/milp/src/options.rs:948:0
+  |                      ^^^^^^^^^^^^^^^ not found in `options`
 
 error[E0603]: static `ZERO_RATIONAL` is private
   --> $DIR/sealed_and_encapsulated_internals.rs:10:20
@@ -78,5 +75,5 @@ note: required by a bound in `Scalar`
 
 error: aborting due to 5 previous errors
 
-Some errors have detailed explanations: E0277, E0423, E0433, E0603.
+Some errors have detailed explanations: E0277, E0423, E0425, E0433, E0603.
 For more information about an error, try `rustc --explain E0277`.

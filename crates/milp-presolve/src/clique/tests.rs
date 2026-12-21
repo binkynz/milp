@@ -15,8 +15,8 @@ fn test_clock() -> clock::DetClock {
     clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform())
 }
 
-fn plain_cover_index(cliques: &kernel::structure::CliqueTable) -> clique::CoverIndex {
-    let mut out = clique::CoverIndex::default();
+fn plain_cover_index(cliques: &kernel::structure::CliqueTable) -> clique::cover_index::CoverIndex {
+    let mut out = clique::cover_index::CoverIndex::default();
     for (c_idx, rec) in cliques.records().iter().enumerate() {
         out.register(c_idx, &rec.members, None);
     }

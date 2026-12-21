@@ -87,7 +87,7 @@ impl super::SimplexEngine for dual::Dual {
     fn unconfirmed(
         &mut self,
         ctx: &mut super::EngineCtx<'_>,
-    ) -> Result<dual::session::Settlement, session::InvariantError> {
+    ) -> Result<verification::Settlement, session::InvariantError> {
         dual::Dual::unconfirmed(
             self,
             ctx.basis,
@@ -120,7 +120,7 @@ impl super::SimplexEngine for dual::Dual {
         ctx: &mut super::EngineCtx<'_>,
         position: slot::Position,
     ) -> Result<Option<solve::Cause>, session::InvariantError> {
-        let env = shared_basis::VerifyEnv {
+        let env = shared_basis::verify::VerifyEnv {
             state: ctx.state,
             scaling: ctx.scaling,
             counters: ctx.counters,
@@ -207,7 +207,7 @@ impl super::SimplexEngine for primal::Primal {
     fn unconfirmed(
         &mut self,
         ctx: &mut super::EngineCtx<'_>,
-    ) -> Result<dual::session::Settlement, session::InvariantError> {
+    ) -> Result<verification::Settlement, session::InvariantError> {
         primal::Primal::unconfirmed(
             self,
             ctx.basis,
@@ -247,7 +247,7 @@ impl super::SimplexEngine for primal::Primal {
         ctx: &mut super::EngineCtx<'_>,
         position: slot::Position,
     ) -> Result<Option<solve::Cause>, session::InvariantError> {
-        let env = shared_basis::VerifyEnv {
+        let env = shared_basis::verify::VerifyEnv {
             state: ctx.state,
             scaling: ctx.scaling,
             counters: ctx.counters,
@@ -389,7 +389,7 @@ impl super::SimplexEngine for SiftingDriver<'_> {
     fn unconfirmed(
         &mut self,
         ctx: &mut super::EngineCtx<'_>,
-    ) -> Result<dual::session::Settlement, session::InvariantError> {
+    ) -> Result<verification::Settlement, session::InvariantError> {
         if self.uses_dual_terminal() {
             super::SimplexEngine::unconfirmed(self.dual, ctx)
         } else {

@@ -927,18 +927,18 @@ mod tests {
         let mut prev = 0;
         for root_lp in [1_u64, 1_000, 12_000, 100_000, 4_000_000] {
             for useful in [1_u64, 5_000, 50_000, 9_000_000] {
-                let cap = adapter::root_lns_cap_sub_ticks(wu(root_lp), wu(useful));
+                let cap = adapter::context::root_lns_cap_sub_ticks(wu(root_lp), wu(useful));
                 assert_eq!(cap, Some(wu((2 * root_lp).max(useful))));
             }
-            let cap = adapter::root_lns_cap_sub_ticks(wu(root_lp), 0).unwrap_or(0);
+            let cap = adapter::context::root_lns_cap_sub_ticks(wu(root_lp), 0).unwrap_or(0);
             assert!(cap > prev);
             prev = cap;
         }
-        assert_eq!(adapter::root_lns_cap_sub_ticks(0, wu(5_000)), None);
+        assert_eq!(adapter::context::root_lns_cap_sub_ticks(0, wu(5_000)), None);
 
         let mut base_pol = policy::HeurPolicy::default();
         base_pol.submip.submip_work_cap = policy::DetBudget::from_ticks(4_096);
-        let clamped = adapter::cap_submip_policy(base_pol, wu(24_000));
+        let clamped = adapter::context::cap_submip_policy(base_pol, wu(24_000));
         assert_eq!(
             clamped.submip.submip_work_cap.sub_ticks(),
             policy::DetBudget::from_sub_ticks(wu(24_000)).sub_ticks()
@@ -1177,7 +1177,7 @@ mod tests {
         let prob = mb.build().unwrap();
         let km = model::Model::from_problem(&prob).unwrap();
         assert_eq!(
-            adapter::pre_lp_fixing_submip_cap_sub(&km, &sub_pol),
+            adapter::context::pre_lp_fixing_submip_cap_sub(&km, &sub_pol),
             wu(48_000)
         );
 
@@ -1205,7 +1205,7 @@ mod tests {
         let sw_prob = sw.build().unwrap();
         let sw_km = model::Model::from_problem(&sw_prob).unwrap();
         assert_eq!(
-            adapter::pre_lp_fixing_submip_cap_sub(&sw_km, &sub_pol),
+            adapter::context::pre_lp_fixing_submip_cap_sub(&sw_km, &sub_pol),
             wu(8_192)
         );
     }
@@ -1751,7 +1751,7 @@ mod tests {
                     .completion
                     .resumable(true)
                     .map_or((None, 0), |p| (Some(p.basis.clone()), p.invested_sub_ticks));
-                let overhead = verify::completion_overhead_sub_ticks(
+                let overhead = verify::completion_stage::completion_overhead_sub_ticks(
                     &km,
                     Some(&live_lp),
                     warm.as_ref(),
@@ -1869,12 +1869,13 @@ mod tests {
             let km = facility_model(n);
             let gate = suite_pre_lp::lock_fixing_submip_min_sub(&km);
             let ids: Vec<_> = km.columns().iter().map(|c| c.id).collect();
-            let partial = |fixed: usize| adapter::LockFixingPartialFixing {
+            let partial = |fixed: usize| adapter::context::LockFixingPartialFixing {
                 seed: None,
                 fixed: ids.iter().take(fixed).map(|&c| (c, 0_i64)).collect(),
                 free_integers: n,
             };
-            let raw = adapter::pre_lp_fixing_submip_cap_sub(&km, &suite.heur_policy.submip);
+            let raw =
+                adapter::context::pre_lp_fixing_submip_cap_sub(&km, &suite.heur_policy.submip);
             for (stage_budget, spent) in [(None, 0_u64), (Some(raw * 2), raw), (Some(gate), 1)] {
                 let req = |stage| super::SuiteStageRequest {
                     stage,
@@ -1948,7 +1949,7 @@ mod tests {
         // inline completion cap grows monotonically without hitting a hidden constant plateau.
         let mut prev_cap = 0_u64;
         for &nnz in &[256_usize, 4_096, 32_768, 131_072] {
-            let cap = super::adapter::inline_completion_cap_sub(nnz, nnz, big_cap, None);
+            let cap = super::adapter::context::inline_completion_cap_sub(nnz, nnz, big_cap, None);
             assert!(
                 cap > prev_cap,
                 "nnz={nnz}: completion cap stalled at {cap} <= {prev_cap}"
@@ -1956,7 +1957,7 @@ mod tests {
             prev_cap = cap;
         }
         assert_eq!(
-            super::adapter::inline_completion_cap_sub(131_072, 131_072, big_cap, None),
+            super::adapter::context::inline_completion_cap_sub(131_072, 131_072, big_cap, None),
             wu(131_072 * 32)
         );
 

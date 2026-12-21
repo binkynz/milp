@@ -6,9 +6,8 @@
 //! - P. Bonami, A. Lodi, A. Tramontani, S. Wiese (2015). On mathematical programming with
 //!   indicator constraints. Mathematical Programming 151(1):191-223.
 
-mod sum;
+pub(crate) mod sum;
 
-pub(crate) use self::sum::Activity;
 pub use self::sum::Sum;
 use crate::problem::{column, objective};
 use crate::{domain, index};

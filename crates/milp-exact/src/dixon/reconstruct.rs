@@ -236,7 +236,12 @@ fn reconstruct_loop<P: modular::PrimeSpec>(
             continue;
         }
         let u_prefix = u_digits.get_mut(..prefix_len)?;
-        digits::mul_mod_pk_le_into::<P>(col_prefix, &den_digits, u_prefix, &mut mul_scratch);
+        digits::karatsuba::mul_mod_pk_le_into::<P>(
+            col_prefix,
+            &den_digits,
+            u_prefix,
+            &mut mul_scratch,
+        );
         if let Some(centered) = try_small_centered::<P>(
             u_prefix,
             &bounds.num_bound,
@@ -249,7 +254,12 @@ fn reconstruct_loop<P: modular::PrimeSpec>(
             continue;
         }
 
-        digits::mul_mod_pk_le_into::<P>(col_digits, &den_digits, &mut u_digits, &mut mul_scratch);
+        digits::karatsuba::mul_mod_pk_le_into::<P>(
+            col_digits,
+            &den_digits,
+            &mut u_digits,
+            &mut mul_scratch,
+        );
         if let Some(centered) = try_small_centered::<P>(
             &u_digits,
             &bounds.num_bound,

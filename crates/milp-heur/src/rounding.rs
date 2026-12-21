@@ -46,8 +46,9 @@ pub fn run_rounding(
         active_slot: 0,
     };
     match run_rounding_in_suite(km, st_opt, relaxation, lp_policy, opts, cancel, clock)? {
-        verify::RuleOutcome::Candidate(c) => Ok(Some(c)),
-        verify::RuleOutcome::PendingSkeletons(_) | verify::RuleOutcome::None => Ok(None),
+        verify::completion_stage::RuleOutcome::Candidate(c) => Ok(Some(c)),
+        verify::completion_stage::RuleOutcome::PendingSkeletons(_)
+        | verify::completion_stage::RuleOutcome::None => Ok(None),
     }
 }
 
@@ -59,9 +60,9 @@ pub(crate) fn run_rounding_in_suite(
     opts: RoundingSuiteOpts<'_>,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
-) -> Result<verify::RuleOutcome, heur::HeurError> {
+) -> Result<verify::completion_stage::RuleOutcome, heur::HeurError> {
     if clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel) {
-        return Ok(verify::RuleOutcome::None);
+        return Ok(verify::completion_stage::RuleOutcome::None);
     }
     let frame_start = clock.spent_sub_ticks();
     let stage = opts.stage;
@@ -71,15 +72,19 @@ pub(crate) fn run_rounding_in_suite(
         heur::CandidateSource::Rounding
     };
     let rule = Some(heur::RuleFamily::Rounding);
-    let target =
-        verify::CompletionTarget::new(source, rule, opts.defer_completion, opts.active_slot);
+    let target = verify::completion_stage::CompletionTarget::new(
+        source,
+        rule,
+        opts.defer_completion,
+        opts.active_slot,
+    );
     let owned_st;
     let st = match st_opt {
         Some(existing) => existing,
         None => {
             owned_st = structure::Structure::extract_from_model(km, clock);
             if clock.is_frame_expired() {
-                return Ok(verify::RuleOutcome::None);
+                return Ok(verify::completion_stage::RuleOutcome::None);
             }
             &owned_st
         }
@@ -87,7 +92,7 @@ pub(crate) fn run_rounding_in_suite(
 
     let ncols = km.num_cols();
     if ncols == 0 {
-        return Ok(verify::RuleOutcome::None);
+        return Ok(verify::completion_stage::RuleOutcome::None);
     }
 
     let obj_coeffs = verify::objective_coeffs_i64_at(km, opts.active_slot);
@@ -112,28 +117,30 @@ pub(crate) fn run_rounding_in_suite(
             cancel,
             clock,
         )? {
-            verify::RuleOutcome::Candidate(cand) => {
+            verify::completion_stage::RuleOutcome::Candidate(cand) => {
                 best = Some(cand);
             }
-            verify::RuleOutcome::PendingSkeletons(list) => {
+            verify::completion_stage::RuleOutcome::PendingSkeletons(list) => {
                 for skel in list {
-                    verify::push_unique_skeleton(&mut skeletons, skel, clock);
+                    verify::completion_stage::push_unique_skeleton(&mut skeletons, skel, clock);
                 }
             }
-            verify::RuleOutcome::None => {}
+            verify::completion_stage::RuleOutcome::None => {}
         }
     }
 
-    if !verify::setup_fits_frame(
+    if !verify::completion_stage::setup_fits_frame(
         clock,
-        verify::propagation_setup_ops(km, opts.shared_model, opts.local_boxes),
+        verify::completion_stage::propagation_setup_ops(km, opts.shared_model, opts.local_boxes),
     ) {
         return Ok(finish_rounding_outcome(best, skeletons));
     }
-    let km_arc = verify::shared_or_cloned_model(km, opts.shared_model, clock);
+    let km_arc = verify::completion_stage::shared_or_cloned_model(km, opts.shared_model, clock);
     let mut prop = propagation::Propagation::new(Arc::clone(&km_arc));
     clock.record(clock::CounterFamily::Scan, prop.setup_ops());
-    let Some(mut root_trail) = verify::trail_from_model_and_boxes(km, opts.local_boxes) else {
+    let Some(mut root_trail) =
+        verify::completion_stage::trail_from_model_and_boxes(km, opts.local_boxes)
+    else {
         return Ok(finish_rounding_outcome(best, skeletons));
     };
     clock.record(
@@ -173,7 +180,9 @@ pub(crate) fn run_rounding_in_suite(
         match out {
             propagation::PropagateOutcome::Consistent { .. } => true,
             propagation::PropagateOutcome::BudgetExpired { .. } => {
-                let Some(fresh) = verify::trail_from_model_and_boxes(km, opts.local_boxes) else {
+                let Some(fresh) =
+                    verify::completion_stage::trail_from_model_and_boxes(km, opts.local_boxes)
+                else {
                     return Ok(finish_rounding_outcome(best, skeletons));
                 };
                 clock.record(
@@ -249,7 +258,7 @@ pub(crate) fn run_rounding_in_suite(
         // Trail copy plus the dense value vector fill.
         clock.record(
             clock::CounterFamily::Scan,
-            verify::trail_clone_ops(&root_trail)
+            verify::completion_stage::trail_clone_ops(&root_trail)
                 .saturating_add(u64::try_from(ncols).unwrap_or(u64::MAX)),
         );
         let rem_prop_budget =
@@ -332,8 +341,10 @@ pub(crate) fn run_rounding_in_suite(
                 || (verify::has_continuous_columns(km)
                     && verify::pure_integer_rows_satisfied(km, &vals, clock)))
         {
-            match verify::complete_or_defer_i64(km, &vals, lp_policy, target, cancel, clock)? {
-                verify::RuleOutcome::Candidate(cand) => {
+            match verify::completion_stage::complete_or_defer_i64(
+                km, &vals, lp_policy, target, cancel, clock,
+            )? {
+                verify::completion_stage::RuleOutcome::Candidate(cand) => {
                     let better = best
                         .as_ref()
                         .is_none_or(|prev| cand.objective < prev.objective);
@@ -341,12 +352,12 @@ pub(crate) fn run_rounding_in_suite(
                         best = Some(cand);
                     }
                 }
-                verify::RuleOutcome::PendingSkeletons(list) => {
+                verify::completion_stage::RuleOutcome::PendingSkeletons(list) => {
                     for skel in list {
-                        verify::push_unique_skeleton(&mut skeletons, skel, clock);
+                        verify::completion_stage::push_unique_skeleton(&mut skeletons, skel, clock);
                     }
                 }
-                verify::RuleOutcome::None => {}
+                verify::completion_stage::RuleOutcome::None => {}
             }
         }
         if mode_search_expired || clock.is_frame_expired() {
@@ -360,13 +371,13 @@ pub(crate) fn run_rounding_in_suite(
 fn finish_rounding_outcome(
     best: Option<heur::PrimalCandidate>,
     skeletons: Vec<verify::PendingSkeleton>,
-) -> verify::RuleOutcome {
+) -> verify::completion_stage::RuleOutcome {
     if let Some(cand) = best {
-        verify::RuleOutcome::Candidate(cand)
+        verify::completion_stage::RuleOutcome::Candidate(cand)
     } else if !skeletons.is_empty() {
-        verify::RuleOutcome::PendingSkeletons(skeletons)
+        verify::completion_stage::RuleOutcome::PendingSkeletons(skeletons)
     } else {
-        verify::RuleOutcome::None
+        verify::completion_stage::RuleOutcome::None
     }
 }
 
@@ -544,17 +555,17 @@ fn try_direct_integral_lp(
     relaxed: &[f64],
     local_boxes: Option<&[trail::ColBox]>,
     lp_policy: &policy::LpBridgePolicy,
-    target: verify::CompletionTarget,
+    target: verify::completion_stage::CompletionTarget,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
-) -> Result<verify::RuleOutcome, heur::HeurError> {
+) -> Result<verify::completion_stage::RuleOutcome, heur::HeurError> {
     let mut vals = Vec::with_capacity(km.num_cols());
     for (col, spec) in km.columns().iter().enumerate() {
         let rx = relaxed.get(col).copied().unwrap_or(0.0);
         if spec.integrality == problem::column::Integrality::Integer {
             let rounded = rx.round();
             if (rx - rounded).abs() > 1e-7 {
-                return Ok(verify::RuleOutcome::None);
+                return Ok(verify::completion_stage::RuleOutcome::None);
             }
             let (lo, hi) = local_boxes
                 .and_then(|boxes| boxes.get(col))
@@ -565,7 +576,7 @@ fn try_direct_integral_lp(
         }
     }
 
-    verify::complete_or_defer_i64(km, &vals, lp_policy, target, cancel, clock)
+    verify::completion_stage::complete_or_defer_i64(km, &vals, lp_policy, target, cancel, clock)
 }
 
 fn pick_rounding_target(
@@ -942,7 +953,7 @@ mod tests {
         let _ = frame.finish();
         assert!(matches!(
             out,
-            crate::verify::RuleOutcome::PendingSkeletons(_)
+            crate::verify::completion_stage::RuleOutcome::PendingSkeletons(_)
         ));
     }
 

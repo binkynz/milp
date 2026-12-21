@@ -13,7 +13,7 @@ impl super::Price {
         scaling: &scale::Scaling,
         costs: &cost::Costs,
         partition: &partition::Partition,
-        scope: partition::ColumnScope<'_>,
+        scope: partition::scope::ColumnScope<'_>,
     ) -> Result<f64, session::InvariantError> {
         let (residual, _, _) = self.load_with_costs(
             solved,
@@ -32,7 +32,7 @@ impl super::Price {
         scaling: &scale::Scaling,
         costs: &cost::Costs,
         partition: &partition::Partition,
-        scope: partition::ColumnScope<'_>,
+        scope: partition::scope::ColumnScope<'_>,
     ) -> Result<(f64, f64), session::InvariantError> {
         let (residual, _, max_basic_abs) = self.load_with_costs(
             solved,
@@ -51,7 +51,7 @@ impl super::Price {
         scaling: &scale::Scaling,
         w_basic: &[f64],
         partition: &partition::Partition,
-        scope: partition::ColumnScope<'_>,
+        scope: partition::scope::ColumnScope<'_>,
     ) -> Result<(f64, u64), session::InvariantError> {
         let (residual, scanned, _) = self.load_with_costs(
             solved,
@@ -107,7 +107,7 @@ impl super::Price {
         costs: CostSource<'_>,
         partition: &partition::Partition,
         mode: DotMode,
-        scope: partition::ColumnScope<'_>,
+        scope: partition::scope::ColumnScope<'_>,
     ) -> Result<(f64, u64, f64), session::InvariantError> {
         let missing = session::InvariantError { at: "price::load" };
         self.crossed.clear();
@@ -121,7 +121,7 @@ impl super::Price {
             y_slice.copy_from_slice(src);
         }
 
-        if let (partition::ColumnScope::All, DotMode::Plain, CostSource::Working(working)) =
+        if let (partition::scope::ColumnScope::All, DotMode::Plain, CostSource::Working(working)) =
             (scope, mode, costs)
         {
             let residual = self.load_all_plain_working(scaling, working, partition)?;
@@ -150,7 +150,7 @@ impl super::Price {
         let mut scanned = rows as u64;
 
         match scope {
-            partition::ColumnScope::WorkingSet {
+            partition::scope::ColumnScope::WorkingSet {
                 structurals: active_struct,
                 ..
             } => {
@@ -189,7 +189,7 @@ impl super::Price {
                     *d_values.get_mut(col).ok_or(missing)? = cost - dot;
                 }
             }
-            partition::ColumnScope::All | partition::ColumnScope::Mask(_) => {
+            partition::scope::ColumnScope::All | partition::scope::ColumnScope::Mask(_) => {
                 for col in 0..structurals {
                     let side = *sides.get(col).ok_or(missing)?;
                     let slot_col = u32::try_from(col).map_err(|_| missing)?;

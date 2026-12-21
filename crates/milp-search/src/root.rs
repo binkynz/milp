@@ -10,11 +10,6 @@ use milp_model::kernel::metrics;
 use milp_model::lp_bridge::session;
 use milp_model::policy;
 
-pub(crate) use self::schedule::lp_role_setup_sub_ticks;
-pub(crate) use self::types::{
-    ResumableRootCutSession, RootModelState, RootPrimalDual, RootResumePoint, RootStageResume,
-    RootStageSchedule, RootTreeHandoff,
-};
 use crate as search;
 use crate::branch::{reduced_costs, state, store, trail};
 
@@ -22,7 +17,7 @@ mod budgets;
 mod heur_init;
 mod heur_pass;
 mod parallel;
-mod schedule;
+pub(crate) mod schedule;
 mod stage_before_lp;
 mod stage_cuts;
 mod stage_handoff;
@@ -31,7 +26,7 @@ mod stage_heuristics_par;
 mod stage_par_root;
 #[cfg(test)]
 mod tests;
-mod types;
+pub(crate) mod types;
 
 pub(super) struct RootStageCtx<'a> {
     pub(super) ctx: &'a Arc<state::LevelContext>,
@@ -43,7 +38,7 @@ pub(super) struct RootStageCtx<'a> {
     pub(super) has_frac_lazy: bool,
     pub(super) root_stage_cap_sub: Option<u64>,
     pub(super) prior_root_lp_sub_ticks: u64,
-    pub(super) schedule: RootStageSchedule,
+    pub(super) schedule: types::RootStageSchedule,
 }
 
 pub(super) struct RootStageMut<'a> {
@@ -63,7 +58,7 @@ pub(super) struct RootStageMut<'a> {
 
 /// Suspended Node 0 state returned on [`RootStageOutcome::Stopped`] for cross-slice resume.
 pub(crate) struct SuspendedRootStage {
-    pub(crate) point: RootResumePoint,
+    pub(crate) point: types::RootResumePoint,
     pub(crate) incumbent: Option<search::IncumbentRecord>,
     /// Completion account of the root heuristics, with any parked attempt.
     pub(crate) completion: heur_verify::CompletionAccount,
@@ -72,10 +67,10 @@ pub(crate) struct SuspendedRootStage {
 
 /// Frontier handoff payload returned inside [`RootStageOutcome::ReadyForTree`].
 pub(crate) struct RootReadyState {
-    pub(crate) model: RootModelState,
+    pub(crate) model: types::RootModelState,
     pub(crate) frontier: store::FrontierQueue,
-    pub(crate) bounds: RootPrimalDual,
-    pub(crate) handoff: RootTreeHandoff,
+    pub(crate) bounds: types::RootPrimalDual,
+    pub(crate) handoff: types::RootTreeHandoff,
     /// Completion account the tree heuristics of worker 0 adopt.
     pub(crate) completion: heur_verify::CompletionAccount,
 }
@@ -116,7 +111,7 @@ pub(crate) enum RootCutSchedule {
     RunInStage3,
     /// Run Stage 3 cutting planes while persisting LP and controller state if stopped mid-loop.
     RunInStage3Resumable,
-    /// Checkpoint at [`RootResumePoint::RootCuts`] after Stage 2 when caller cuts are enabled.
+    /// Checkpoint at [`types::RootResumePoint::RootCuts`] after Stage 2 when caller cuts are enabled.
     DeferToNextSlice,
 }
 
@@ -129,8 +124,8 @@ pub(crate) struct RootStageRequest<'a> {
     pub(crate) exact_held: &'a [number::Rational],
     pub(crate) held_levels: proof::HeldLevels<'a>,
     pub(crate) cancel: Option<&'a clock::CancelToken>,
-    pub(crate) state: RootStageResume<'a>,
-    pub(crate) schedule: RootStageSchedule,
+    pub(crate) state: types::RootStageResume<'a>,
+    pub(crate) schedule: types::RootStageSchedule,
 }
 
 /// Mutable search targets updated during [`run_root_stage`].
@@ -233,7 +228,7 @@ pub(crate) fn run_root_stage(
     };
 
     let stage4_entry = match resume_point.take() {
-        Some(RootResumePoint::Stage4 {
+        Some(types::RootResumePoint::Stage4 {
             before_lp_fixings,
             lowered,
             final_root_node,
@@ -283,7 +278,7 @@ pub(crate) fn run_root_stage(
         other_resume => {
             let mut node_allocator = store::NodeAllocator::new(0, 1);
             let (stage3_entry, resumed_into_cuts, resumed_cut_state) = match other_resume {
-                Some(RootResumePoint::RootCuts {
+                Some(types::RootResumePoint::RootCuts {
                     before_lp_fixings,
                     lowered,
                     lp_primals,
@@ -356,7 +351,7 @@ pub(crate) fn run_root_stage(
                 }
                 par_or_fresh => {
                     let par_entry = match par_or_fresh {
-                        Some(RootResumePoint::ParRoot {
+                        Some(types::RootResumePoint::ParRoot {
                             before_lp_fixings,
                             lowered,
                             root_basis,

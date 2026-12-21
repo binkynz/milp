@@ -5,11 +5,10 @@
 //! leaves and 4-way output-blocked multiplication modulo 61-bit primes `P_1 = 2^61 - 1` and
 //! `P_2 = 2^61 - 31`.
 
-mod karatsuba;
+pub(super) mod karatsuba;
 
 use num_traits::{One as _, Signed as _, ToPrimitive as _, Zero as _};
 
-pub(super) use self::karatsuba::mul_mod_pk_le_into;
 use super::modular;
 
 const MUL_CHUNK: usize = 64;
@@ -394,7 +393,7 @@ mod tests {
 
     fn mul_mod_pk_le<P: modular::PrimeSpec>(a: &[u64], b: &[u64], out: &mut [u64]) {
         let mut scratch = Vec::new();
-        digits::mul_mod_pk_le_into::<P>(a, b, out, &mut scratch);
+        super::karatsuba::mul_mod_pk_le_into::<P>(a, b, out, &mut scratch);
     }
 
     fn mul_base_p_full<P: modular::PrimeSpec>(a: &[u64], b: &[u64], out: &mut [u64]) {

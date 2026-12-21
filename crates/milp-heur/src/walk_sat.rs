@@ -160,7 +160,7 @@ pub(crate) fn run_walk_sat_in_suite(
     opts: WalkSatSuiteOpts<'_>,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
-) -> Result<verify::RuleOutcome, heur::HeurError> {
+) -> Result<verify::completion_stage::RuleOutcome, heur::HeurError> {
     run_walk_sat_inner(
         km,
         st_opt,
@@ -180,7 +180,7 @@ pub(crate) fn run_walk_sat_from_seed_in_suite(
     opts: WalkSatSuiteOpts<'_>,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
-) -> Result<verify::RuleOutcome, heur::HeurError> {
+) -> Result<verify::completion_stage::RuleOutcome, heur::HeurError> {
     run_walk_sat_inner(
         km,
         st_opt,
@@ -200,9 +200,9 @@ pub(super) fn run_walk_sat_inner(
     opts: WalkSatSuiteOpts<'_>,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
-) -> Result<verify::RuleOutcome, heur::HeurError> {
+) -> Result<verify::completion_stage::RuleOutcome, heur::HeurError> {
     if clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel) {
-        return Ok(verify::RuleOutcome::None);
+        return Ok(verify::completion_stage::RuleOutcome::None);
     }
 
     let cfg = opts.cfg;
@@ -212,7 +212,7 @@ pub(super) fn run_walk_sat_inner(
         WalkSatMode::Feasibility => Some(heur::RuleFamily::FeasibilityJump),
         WalkSatMode::Cutoff { .. } => Some(heur::RuleFamily::CutoffJump),
     };
-    let target = verify::CompletionTarget::new(
+    let target = verify::completion_stage::CompletionTarget::new(
         heur::CandidateSource::Rounding,
         rule,
         opts.defer_completion,
@@ -224,7 +224,7 @@ pub(super) fn run_walk_sat_inner(
         None => {
             owned_st = structure::Structure::extract_from_model(km, clock);
             if clock.is_frame_expired() {
-                return Ok(verify::RuleOutcome::None);
+                return Ok(verify::completion_stage::RuleOutcome::None);
             }
             &owned_st
         }
@@ -232,7 +232,7 @@ pub(super) fn run_walk_sat_inner(
 
     let ncols = km.num_cols();
     if ncols == 0 {
-        return Ok(verify::RuleOutcome::None);
+        return Ok(verify::completion_stage::RuleOutcome::None);
     }
 
     let obj_coeffs = verify::objective_coeffs_i64_at(km, opts.active_slot);
@@ -257,7 +257,7 @@ pub(super) fn run_walk_sat_inner(
             (Some(lo), Some(hi)) if lo > hi
         )
     }) {
-        return Ok(verify::RuleOutcome::None);
+        return Ok(verify::completion_stage::RuleOutcome::None);
     }
 
     let is_mixed = verify::has_continuous_columns(km);
@@ -334,7 +334,7 @@ pub(super) fn run_walk_sat_inner(
     };
 
     if clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel) {
-        return Ok(verify::RuleOutcome::None);
+        return Ok(verify::completion_stage::RuleOutcome::None);
     }
 
     let is_mixed_feas = is_mixed && matches!(mode, WalkSatMode::Feasibility);
@@ -514,35 +514,41 @@ pub(super) fn run_walk_sat_inner(
             clock,
         )? {
             pass::WalkPassOutcome::Candidate(cand) => {
-                return Ok(verify::RuleOutcome::Candidate(cand));
+                return Ok(verify::completion_stage::RuleOutcome::Candidate(cand));
             }
             pass::WalkPassOutcome::Skeleton(vals)
                 if first_try(km, &vals, &mut memo.tried_int_hashes, clock) =>
             {
                 match pass::complete_walk_skeleton(km, &vals, lp_policy, target, cancel, clock)? {
-                    verify::RuleOutcome::Candidate(cand) => {
-                        return Ok(verify::RuleOutcome::Candidate(cand));
+                    verify::completion_stage::RuleOutcome::Candidate(cand) => {
+                        return Ok(verify::completion_stage::RuleOutcome::Candidate(cand));
                     }
-                    verify::RuleOutcome::PendingSkeletons(list) => {
+                    verify::completion_stage::RuleOutcome::PendingSkeletons(list) => {
                         for skel in list {
-                            verify::push_unique_skeleton(&mut pending_skeletons, skel, clock);
+                            verify::completion_stage::push_unique_skeleton(
+                                &mut pending_skeletons,
+                                skel,
+                                clock,
+                            );
                         }
                     }
-                    verify::RuleOutcome::None => {}
+                    verify::completion_stage::RuleOutcome::None => {}
                 }
             }
             pass::WalkPassOutcome::Skeleton(_) | pass::WalkPassOutcome::None => {}
         }
         if !pending_skeletons.is_empty() {
             if is_mixed_feas {
-                verify::rank_skeletons_by_int_obj(
+                verify::completion_stage::rank_skeletons_by_int_obj(
                     km,
                     opts.active_slot,
                     &mut pending_skeletons,
                     clock,
                 );
             }
-            return Ok(verify::RuleOutcome::PendingSkeletons(pending_skeletons));
+            return Ok(verify::completion_stage::RuleOutcome::PendingSkeletons(
+                pending_skeletons,
+            ));
         }
     }
 
@@ -569,26 +575,37 @@ pub(super) fn run_walk_sat_inner(
         && first_try(km, &repaired, &mut memo.tried_int_hashes, clock)
     {
         match pass::complete_walk_skeleton(km, &repaired, lp_policy, target, cancel, clock)? {
-            verify::RuleOutcome::Candidate(cand) => {
-                return Ok(verify::RuleOutcome::Candidate(cand));
+            verify::completion_stage::RuleOutcome::Candidate(cand) => {
+                return Ok(verify::completion_stage::RuleOutcome::Candidate(cand));
             }
-            verify::RuleOutcome::PendingSkeletons(list) => {
+            verify::completion_stage::RuleOutcome::PendingSkeletons(list) => {
                 for skel in list {
-                    verify::push_unique_skeleton(&mut pending_skeletons, skel, clock);
+                    verify::completion_stage::push_unique_skeleton(
+                        &mut pending_skeletons,
+                        skel,
+                        clock,
+                    );
                 }
             }
-            verify::RuleOutcome::None => {}
+            verify::completion_stage::RuleOutcome::None => {}
         }
     }
 
     if !pending_skeletons.is_empty() {
         if is_mixed_feas {
-            verify::rank_skeletons_by_int_obj(km, opts.active_slot, &mut pending_skeletons, clock);
+            verify::completion_stage::rank_skeletons_by_int_obj(
+                km,
+                opts.active_slot,
+                &mut pending_skeletons,
+                clock,
+            );
         }
-        return Ok(verify::RuleOutcome::PendingSkeletons(pending_skeletons));
+        return Ok(verify::completion_stage::RuleOutcome::PendingSkeletons(
+            pending_skeletons,
+        ));
     }
 
-    Ok(verify::RuleOutcome::None)
+    Ok(verify::completion_stage::RuleOutcome::None)
 }
 
 /// Records the integer assignment of `vals` and reports whether it is new to this run.
@@ -599,7 +616,7 @@ pub(super) fn first_try(
     clock: &mut clock::DetClock,
 ) -> bool {
     charge_clock_dense_scan(clock, vals.len());
-    tried_int_hashes.insert(verify::hash_int_columns(km, vals))
+    tried_int_hashes.insert(verify::check::hash_int_columns(km, vals))
 }
 
 /// Start point of one walk pass.

@@ -89,7 +89,7 @@ pub(super) fn prove_primal_feasibility(
         .map_or(active_level, |(id, _)| id);
     let zero_lowered = Arc::new(direct::lower_problem(&zero_prob)?);
     let mut zero_lp = session::LpSession::from_lowered(zero_lowered, mip_policy.lp_bridge);
-    let mut req = root_cuts::root_lp_request(
+    let mut req = root_cuts::purge::root_lp_request(
         mip_policy,
         zero_prob.constraints().len(),
         Some(allowance.left(global_clock).sub_ticks()),
@@ -362,7 +362,7 @@ fn prove_feasibility_along_ray(
     let rel_prob = Arc::new(builder.build().map_err(map_build_err)?);
     let rel_lowered = Arc::new(direct::lower_problem(&rel_prob)?);
     let mut rel_lp = session::LpSession::from_lowered(rel_lowered, mip_policy.lp_bridge);
-    let mut req = root_cuts::root_lp_request(
+    let mut req = root_cuts::purge::root_lp_request(
         mip_policy,
         rel_prob.constraints().len(),
         Some(allowance.left(global_clock).sub_ticks()),

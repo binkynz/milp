@@ -20,7 +20,7 @@ impl super::EdgeWeights {
         state: &solver_state::State,
         entering: slot::Var,
         (_, leaving_var, alpha_p): (slot::Position, slot::Var, f64),
-        scope: partition::ColumnScope<'_>,
+        scope: partition::scope::ColumnScope<'_>,
     ) -> Result<(u64, u64), session::InvariantError> {
         let missing = session::InvariantError {
             at: "primal_weights::update_pse",
@@ -100,7 +100,7 @@ impl super::EdgeWeights {
         state: &solver_state::State,
         entering: slot::Var,
         (leaving_var, alpha_p): (slot::Var, f64),
-        scope: partition::ColumnScope<'_>,
+        scope: partition::scope::ColumnScope<'_>,
     ) -> Result<u64, session::InvariantError> {
         let missing = session::InvariantError {
             at: "primal_weights::update_devex",
@@ -172,14 +172,14 @@ impl super::EdgeWeights {
     pub(crate) fn rectify_devex_scoped(
         &mut self,
         state: &solver_state::State,
-        scope: partition::ColumnScope<'_>,
+        scope: partition::scope::ColumnScope<'_>,
     ) -> u64 {
         self.norms.ref_set.clear();
         let sides = state.partition().side_slice();
         let vars = state.partition().vars();
         let structurals = state.partition().structurals();
         let touched = match scope {
-            partition::ColumnScope::WorkingSet {
+            partition::scope::ColumnScope::WorkingSet {
                 structurals: active_struct,
                 ..
             } => {
@@ -207,7 +207,7 @@ impl super::EdgeWeights {
                     .unwrap_or(u64::MAX)
                     .saturating_add(u64::from(vars.saturating_sub(structurals)))
             }
-            partition::ColumnScope::All | partition::ColumnScope::Mask(_) => {
+            partition::scope::ColumnScope::All | partition::scope::ColumnScope::Mask(_) => {
                 for (slot, &side) in sides.iter().take(vars as usize).enumerate() {
                     if side != 0 {
                         self.norms

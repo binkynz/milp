@@ -1213,7 +1213,8 @@ mod tests {
             .expect("obj");
             let prob = mb.build().expect("prob");
             let mip_pol = policy::MipPolicy::default();
-            let full_req = root_cuts::root_lp_request(&mip_pol, prob.constraints().len(), None);
+            let full_req =
+                root_cuts::purge::root_lp_request(&mip_pol, prob.constraints().len(), None);
 
             let mut fw_lp = session::LpSession::from_problem(&prob, mip_pol.lp_bridge).expect("lp");
             let mut fw_clk =
@@ -1311,7 +1312,7 @@ mod tests {
                     .expect("warm");
                 assert!(lp_exp.has_pending_presolve_warm());
                 let req_tiny =
-                    root_cuts::root_lp_request(&mip_pol, prob.constraints().len(), Some(1));
+                    root_cuts::purge::root_lp_request(&mip_pol, prob.constraints().len(), Some(1));
                 let mut delta_exp = metrics::MetricsDelta::new();
                 let pass2_exp = steering::solve_pass2_with_optional_presolve_resume(
                     &mut lp_exp,
@@ -1392,8 +1393,11 @@ mod tests {
                     .expect("warm");
                 assert!(lp_work.has_pending_presolve_warm());
                 let work_cap = (pass2_ok_spent / 2).max(16);
-                let req_work =
-                    root_cuts::root_lp_request(&mip_pol, prob.constraints().len(), Some(work_cap));
+                let req_work = root_cuts::purge::root_lp_request(
+                    &mip_pol,
+                    prob.constraints().len(),
+                    Some(work_cap),
+                );
                 let mut delta_work = metrics::MetricsDelta::new();
                 let pass2_work = steering::solve_pass2_with_optional_presolve_resume(
                     &mut lp_work,

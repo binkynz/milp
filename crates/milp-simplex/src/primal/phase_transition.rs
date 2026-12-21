@@ -21,7 +21,7 @@ impl primal::Primal {
         basis: &mut basis::Basis,
         state: &mut state::State,
         env: &primal::RunEnv<'_>,
-        (allowance, scope): (domain::Allowance, partition::ColumnScope<'_>),
+        (allowance, scope): (domain::Allowance, partition::scope::ColumnScope<'_>),
         clock: &mut clock::DetClock,
     ) -> Result<(), session::InvariantError> {
         if self.core.phase.mode() == phase::PhaseMode::PhaseI {
@@ -71,7 +71,7 @@ impl primal::Primal {
         &mut self,
         basis: &mut basis::Basis,
         state: &mut state::State,
-        (env, scope): (&primal::RunEnv<'_>, partition::ColumnScope<'_>),
+        (env, scope): (&primal::RunEnv<'_>, partition::scope::ColumnScope<'_>),
         clock: &mut clock::DetClock,
     ) -> Result<(), session::InvariantError> {
         let primal_tol = basis.tolerances().numerical.feasibility.primal;
@@ -114,7 +114,7 @@ impl primal::Primal {
         basis: &mut basis::Basis,
         state: &mut state::State,
         env: &mut primal::RunEnv<'_>,
-        (allowance, scope): (domain::Allowance, partition::ColumnScope<'_>),
+        (allowance, scope): (domain::Allowance, partition::scope::ColumnScope<'_>),
         clock: &mut clock::DetClock,
     ) -> Result<Phase1Finish, session::InvariantError> {
         let vars = state.partition().vars();
@@ -198,12 +198,12 @@ impl primal::Primal {
         basis: &mut basis::Basis,
         state: &mut state::State,
         env: &mut primal::RunEnv<'_>,
-        (reason, scope): (factor_policy::Reason, partition::ColumnScope<'_>),
+        (reason, scope): (factor_policy::Reason, partition::scope::ColumnScope<'_>),
     ) -> Result<Option<dual_iter::Exit>, session::InvariantError> {
         let vars = state.partition().vars();
         let partition = state.partition().clone();
         let mut adapter = acceptance::PricingAdapter::new(&mut self.core.pricing, vars);
-        let verify_env = basis::VerifyEnv {
+        let verify_env = basis::verify::VerifyEnv {
             state,
             scaling: env.scaling,
             counters: env.counters,

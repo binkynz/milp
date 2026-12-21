@@ -279,14 +279,14 @@ impl Trust {
         self.trigger = CheckTrigger::ResidualOrDrift;
     }
 
-    pub(crate) fn verified(&mut self, verified: basis::Verified) {
+    pub(crate) fn verified(&mut self, verified: basis::verify::Verified) {
         match verified {
-            basis::Verified::Trusted(_) => {
+            basis::verify::Verified::Trusted(_) => {
                 self.standing = Standing::Verified(Drift::NONE);
                 self.trigger = CheckTrigger::FreshOrLoad;
             }
-            basis::Verified::Carried => {}
-            basis::Verified::Trouble(_) | basis::Verified::Cancelled => {
+            basis::verify::Verified::Carried => {}
+            basis::verify::Verified::Trouble(_) | basis::verify::Verified::Cancelled => {
                 self.standing = Standing::Unverified;
                 self.trigger = CheckTrigger::ResidualOrDrift;
             }
@@ -566,7 +566,7 @@ mod tests {
             .load_duals_scoped(
                 &wrong_y,
                 &scaling,
-                crate::state::partition::ColumnScope::All,
+                crate::state::partition::scope::ColumnScope::All,
             )
             .unwrap();
         assert!(initial_res > 0.1, "expected nonzero initial dual residual");
@@ -578,7 +578,7 @@ mod tests {
                 &scaling,
                 &mut state,
                 1e-9,
-                crate::state::partition::ColumnScope::All,
+                crate::state::partition::scope::ColumnScope::All,
             )
             .unwrap();
         assert_eq!(refined, maintenance::Residual::Within);

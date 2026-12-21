@@ -86,7 +86,7 @@ impl Recompute {
         state: &mut state::State,
         scaling: &scale::Scaling,
         tolerance: f64,
-    ) -> Result<basis::Restored, session::InvariantError> {
+    ) -> Result<basis::verify::Restored, session::InvariantError> {
         let missing = session::InvariantError {
             at: "restoration::apply",
         };
@@ -97,7 +97,7 @@ impl Recompute {
             touched = touched.saturating_add(1);
             if state.partition().is_basic(var)? {
                 self.charge(counter::Pass::over(touched));
-                return Ok(basis::Restored::Fallback);
+                return Ok(basis::verify::Restored::Fallback);
             }
         }
 
@@ -108,7 +108,7 @@ impl Recompute {
             let d = state.costs().base(var)? - dot;
             if !d.is_finite() {
                 self.charge(counter::Pass::over(touched));
-                return Ok(basis::Restored::Fallback);
+                return Ok(basis::verify::Restored::Fallback);
             }
             state.set_reduced(var, d)?;
         }
@@ -119,7 +119,7 @@ impl Recompute {
             let _ = state.placement().flip_if_infeasible(var, tolerance)?;
         }
         state.restore_costs();
-        Ok(basis::Restored::Carried)
+        Ok(basis::verify::Restored::Carried)
     }
 
     /// `y = B⁻ᵀc_B` under the working costs and `d` from it.
@@ -135,7 +135,7 @@ impl Recompute {
             scaling,
             state,
             tolerance,
-            partition::ColumnScope::All,
+            partition::scope::ColumnScope::All,
         )
     }
 
@@ -146,7 +146,7 @@ impl Recompute {
         scaling: &scale::Scaling,
         state: &mut state::State,
         tolerance: f64,
-        scope: partition::ColumnScope<'_>,
+        scope: partition::scope::ColumnScope<'_>,
     ) -> Result<maintenance::Residual, session::InvariantError> {
         self.pass_over_scoped(scaling, state, scope);
         self.positions.clear();
@@ -222,7 +222,7 @@ impl Recompute {
             state,
             tolerances,
             maintenance::NonbasicAdjust::FlipDualInfeasible,
-            partition::ColumnScope::All,
+            partition::scope::ColumnScope::All,
         )
     }
 
@@ -234,7 +234,7 @@ impl Recompute {
         scaling: &scale::Scaling,
         state: &mut state::State,
         tolerances: &policy::SimplexPolicy,
-        scope: partition::ColumnScope<'_>,
+        scope: partition::scope::ColumnScope<'_>,
     ) -> Result<maintenance::Health, session::InvariantError> {
         self.check_inner(
             inverse,
@@ -253,7 +253,7 @@ impl Recompute {
         state: &mut state::State,
         tolerances: &policy::SimplexPolicy,
         adjust: maintenance::NonbasicAdjust,
-        scope: partition::ColumnScope<'_>,
+        scope: partition::scope::ColumnScope<'_>,
     ) -> Result<maintenance::Health, session::InvariantError> {
         let settle = match adjust {
             maintenance::NonbasicAdjust::FlipDualInfeasible => primal::SettleKind::Standard,
@@ -377,10 +377,10 @@ impl Recompute {
         &mut self,
         scaling: &scale::Scaling,
         state: &state::State,
-        scope: partition::ColumnScope<'_>,
+        scope: partition::scope::ColumnScope<'_>,
     ) {
         match scope {
-            partition::ColumnScope::WorkingSet {
+            partition::scope::ColumnScope::WorkingSet {
                 structurals,
                 nonzeros,
                 ..
@@ -391,7 +391,7 @@ impl Recompute {
                     .saturating_add(nonzeros);
                 self.charge(counter::Pass::over(touched));
             }
-            partition::ColumnScope::Mask(_) => {
+            partition::scope::ColumnScope::Mask(_) => {
                 let by_col = scaling.by_column();
                 let col_count = scaling.structurals();
                 let mut active_count = 0_u64;
@@ -410,7 +410,7 @@ impl Recompute {
                     .saturating_add(active_nnz);
                 self.charge(counter::Pass::over(touched));
             }
-            partition::ColumnScope::All => self.pass_over(scaling, state),
+            partition::scope::ColumnScope::All => self.pass_over(scaling, state),
         }
     }
 

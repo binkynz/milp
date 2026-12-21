@@ -185,7 +185,11 @@ pub(super) fn run_pump_stage(
                 }
                 repair::PumpCompletionOutcome::PendingSkeletons(list) => {
                     for skel in list {
-                        verify::push_unique_skeleton(state.skeletons, skel, clock);
+                        verify::completion_stage::push_unique_skeleton(
+                            state.skeletons,
+                            skel,
+                            clock,
+                        );
                     }
                     if max_frac_err <= 1e-6 || alpha_ppm == 0 {
                         break;
@@ -298,7 +302,11 @@ pub(super) fn run_pump_stage(
                     }
                     repair::PumpCompletionOutcome::PendingSkeletons(list) => {
                         for skel in list {
-                            verify::push_unique_skeleton(state.skeletons, skel, clock);
+                            verify::completion_stage::push_unique_skeleton(
+                                state.skeletons,
+                                skel,
+                                clock,
+                            );
                         }
                         if alpha_ppm == 0 {
                             break;
@@ -539,7 +547,11 @@ pub(super) fn run_pump_stage(
                 }
                 repair::PumpCompletionOutcome::PendingSkeletons(list) => {
                     for skel in list {
-                        verify::push_unique_skeleton(state.skeletons, skel, clock);
+                        verify::completion_stage::push_unique_skeleton(
+                            state.skeletons,
+                            skel,
+                            clock,
+                        );
                     }
                 }
                 repair::PumpCompletionOutcome::InfeasibleOrSkipped
@@ -625,15 +637,15 @@ fn try_mid_pump_escape(
             *mid_repair_spent_sub =
                 mid_repair_spent_sub.saturating_add(clock.spent_sub_ticks().saturating_sub(mid_t0));
             match mid_out {
-                verify::RuleOutcome::Candidate(cand) => {
+                verify::completion_stage::RuleOutcome::Candidate(cand) => {
                     return Ok(Some(cand));
                 }
-                verify::RuleOutcome::PendingSkeletons(list) => {
+                verify::completion_stage::RuleOutcome::PendingSkeletons(list) => {
                     for skel in list {
-                        verify::push_unique_skeleton(skeletons, skel, clock);
+                        verify::completion_stage::push_unique_skeleton(skeletons, skel, clock);
                     }
                 }
-                verify::RuleOutcome::None => {}
+                verify::completion_stage::RuleOutcome::None => {}
             }
         }
     }

@@ -23,7 +23,7 @@ pub(super) struct TreeResumeEnv<'a> {
     pub(super) prob: &'a problem::Problem,
     pub(super) active_level: problem::objective::LevelId,
     pub(super) mode: super::SolvePhaseMode,
-    pub(super) table_retention: restart::TableRetention,
+    pub(super) table_retention: restart::finalize::TableRetention,
     pub(super) mip_policy: &'a policy::MipPolicy,
     pub(super) cancel: Option<&'a clock::CancelToken>,
     #[cfg(not(feature = "vipr"))]
@@ -84,10 +84,10 @@ pub(super) fn run_tree_search_loop(
         .iter()
         .any(|f| f.capabilities() == space::lazy::Capabilities::Fractional);
 
-    let mut exit: Option<restart::TreeExit> = match initial_restart {
+    let mut exit: Option<restart::finalize::TreeExit> = match initial_restart {
         slice_policy::RestartStep::Continue => None,
-        slice_policy::RestartStep::Infeasible => Some(restart::TreeExit::Infeasible),
-        slice_policy::RestartStep::Unbounded => Some(restart::TreeExit::Unbounded),
+        slice_policy::RestartStep::Infeasible => Some(restart::finalize::TreeExit::Infeasible),
+        slice_policy::RestartStep::Unbounded => Some(restart::finalize::TreeExit::Unbounded),
     };
 
     loop {
@@ -108,7 +108,7 @@ pub(super) fn run_tree_search_loop(
         if let clock::CheckOutcome::Stop(reason) =
             search::check_budget(mip_policy, &global_clock, cancel)
         {
-            exit = Some(restart::TreeExit::Stopped(reason));
+            exit = Some(restart::finalize::TreeExit::Stopped(reason));
             break;
         }
         if let Some(pending) = tree.restart.pending_root.take() {
@@ -132,7 +132,9 @@ pub(super) fn run_tree_search_loop(
         }
         let est_mem = memory::logical_bytes_for_count(tree.coord.tree.frontier.len(), 2_048);
         if est_mem >= mip_policy.search.epoch.tree_memory_limit.get() {
-            exit = Some(restart::TreeExit::Stopped(clock::StopReason::MemoryLimit));
+            exit = Some(restart::finalize::TreeExit::Stopped(
+                clock::StopReason::MemoryLimit,
+            ));
             break;
         }
 
@@ -142,13 +144,17 @@ pub(super) fn run_tree_search_loop(
         if let Some(node_cap) = mip_policy.search.budgets.node_limit
             && combined_metrics.nodes_processed() >= node_cap.get()
         {
-            exit = Some(restart::TreeExit::Stopped(clock::StopReason::WorkLimit));
+            exit = Some(restart::finalize::TreeExit::Stopped(
+                clock::StopReason::WorkLimit,
+            ));
             break;
         }
         if let Some(sol_cap) = mip_policy.search.budgets.solution_limit
             && tree.coord.primal_dual.solutions_found >= sol_cap.get()
         {
-            exit = Some(restart::TreeExit::Stopped(clock::StopReason::WorkLimit));
+            exit = Some(restart::finalize::TreeExit::Stopped(
+                clock::StopReason::WorkLimit,
+            ));
             break;
         }
 
@@ -205,7 +211,7 @@ pub(super) fn run_tree_search_loop(
             if let clock::CheckOutcome::Stop(reason) =
                 search::check_budget(mip_policy, &global_clock, cancel)
             {
-                exit = Some(restart::TreeExit::Stopped(reason));
+                exit = Some(restart::finalize::TreeExit::Stopped(reason));
                 break;
             }
         }
@@ -325,16 +331,18 @@ pub(super) fn run_tree_search_loop(
 
         let results = tree.barrier_runner.run_epoch(&plan, &view, cancel)?;
         if results.is_empty() && clock::CancelToken::any_cancelled(cancel) {
-            exit = Some(restart::TreeExit::Stopped(clock::StopReason::Cancelled));
+            exit = Some(restart::finalize::TreeExit::Stopped(
+                clock::StopReason::Cancelled,
+            ));
             break;
         }
 
-        let summary = commit::commit_barrier_epoch(
+        let summary = commit::epoch::commit_barrier_epoch(
             &mut tree.coord,
             &tree.ctx_arc,
             mip_policy,
             results,
-            commit::CommitTargets {
+            commit::epoch::CommitTargets {
                 global_clock: &mut global_clock,
                 global_metrics: &mut global_metrics,
                 heur_scheduler: &mut heur_scheduler,
@@ -358,7 +366,7 @@ pub(super) fn run_tree_search_loop(
                 .notify_dual_bound_improved(&mip_policy.heur.submip);
         }
         if summary.incumbent_improved {
-            let _ = commit::apply_incumbent_reduced_cost_fixings(
+            let _ = commit::verify::apply_incumbent_reduced_cost_fixings(
                 &mut tree.coord,
                 &tree.ctx_arc,
                 mip_policy,
@@ -428,7 +436,7 @@ pub(super) fn run_tree_search_loop(
         match restart_decision {
             restart::RestartDecision::None => {}
             restart::RestartDecision::CleanFrontier => {
-                if let Some(applied) = restart::apply_clean_frontier_restart(
+                if let Some(applied) = restart::root_restart::apply_clean_frontier_restart(
                     &mut tree.coord,
                     &tree.ctx_arc,
                     tree.root.basis.as_ref(),
@@ -456,7 +464,7 @@ pub(super) fn run_tree_search_loop(
                             u32::try_from(tree.coord.restart.generation).unwrap_or(u32::MAX);
                         tree.barrier_runner.clean_frontier_epoch_sync(epoch_gen);
                     } else {
-                        exit = Some(restart::TreeExit::Infeasible);
+                        exit = Some(restart::finalize::TreeExit::Infeasible);
                         break;
                     }
                 }
@@ -518,13 +526,15 @@ pub(super) fn run_tree_search_loop(
                 })
                 .collect();
             if after_paused == prev_paused {
-                exit = Some(restart::TreeExit::Stopped(clock::StopReason::WorkLimit));
+                exit = Some(restart::finalize::TreeExit::Stopped(
+                    clock::StopReason::WorkLimit,
+                ));
                 break;
             }
         }
     }
 
-    if let Some(restart::TreeExit::Stopped(reason)) = exit
+    if let Some(restart::finalize::TreeExit::Stopped(reason)) = exit
         && env.mode == super::SolvePhaseMode::TreeQuantum
     {
         let status =
@@ -597,14 +607,14 @@ pub(super) fn run_tree_search_loop(
     let mut vipr_recorder = tree.prior.vipr_recorder;
     let candidate_ray = tree.coord.primal_dual.candidate_ray.take();
 
-    let result = restart::finalize_tree_search(
-        restart::TreeFinalizeInput {
+    let result = restart::finalize::finalize_tree_search(
+        restart::finalize::TreeFinalizeInput {
             ctx: &tree.ctx_arc,
             #[cfg(feature = "vipr")]
             prob: env.prob,
             active_level,
             mip_policy,
-            root: restart::TreeRootState {
+            root: restart::finalize::TreeRootState {
                 basis: tree.root.basis,
                 reduced_costs: slice_policy::handoff_reduced_costs(
                     slice_policy::Formulation::of(&tree.ctx_arc, &tree.root.initial_postsolve),

@@ -25,7 +25,7 @@ struct RoundSweepCtx<'a> {
     max_cum_fill: i128,
     cum_net_fill: i128,
     max_dynamism: policy::PositiveU64,
-    degrees: &'a mut reduce::LiveDegreeMemo,
+    degrees: &'a mut reduce::subst::LiveDegreeMemo,
     row_span_cache: &'a mut BTreeMap<usize, Option<math::Span>>,
 }
 
@@ -61,7 +61,7 @@ pub fn substitute_equalities_with_policy(
     let initial_nnz = i128::try_from(ws.total_live_nnz()).unwrap_or(i128::MAX);
     let max_cum_fill = initial_nnz.saturating_mul(i128::from(fill_per_mille.get())) / 1_000;
     let mut progress = false;
-    let mut degrees = reduce::LiveDegreeMemo::new();
+    let mut degrees = reduce::subst::LiveDegreeMemo::new();
     let mut row_span_cache = BTreeMap::new();
     let mut ctx = RoundSweepCtx {
         max_cum_fill,
@@ -118,12 +118,12 @@ pub fn substitute_equalities_with_policy(
         let mut rewritten_rows = Vec::new();
         let applied = match choice {
             RoundPivotChoice::Implied(formula, net_fill) => {
-                let ok = reduce::apply_formula_substitution_tracking(
+                let ok = reduce::subst::apply_formula_substitution_tracking(
                     ws,
                     r_idx,
                     orig_id,
                     formula,
-                    reduce::SubstitutionRecordKind::Equality,
+                    reduce::subst::SubstitutionRecordKind::Equality,
                     &mut rewritten_rows,
                     clock,
                 )?;
@@ -133,7 +133,7 @@ pub fn substitute_equalities_with_policy(
                 ok
             }
             RoundPivotChoice::SingletonBound(formula) => {
-                let ok = reduce::apply_singleton_bound_substitution(
+                let ok = reduce::subst::apply_singleton_bound_substitution(
                     ws, r_idx, orig_id, &terms, lo, formula, clock,
                 )?;
                 if ok {
@@ -171,7 +171,8 @@ pub fn substitute_equalities_with_policy(
     }
 
     if !clock::CancelToken::any_cancelled(cancel) && !clock.is_frame_expired() {
-        progress |= reduce::fold_continuous_inequalities(ws, acceptance, cancel, clock)?;
+        progress |=
+            reduce::subst::fold::fold_continuous_inequalities(ws, acceptance, cancel, clock)?;
     }
 
     Ok(progress)
@@ -359,7 +360,7 @@ fn select_pivot_candidate_with_policy(
         let Ok(denom) = i64::try_from(denom_abs / g) else {
             continue;
         };
-        if denom < 1 || (denom > 1 && (is_int || denom > reduce::MAX_PIVOT_DENOM)) {
+        if denom < 1 || (denom > 1 && (is_int || denom > reduce::subst::MAX_PIVOT_DENOM)) {
             continue;
         }
         if !objective_divisible(ws, slot, denom) {
@@ -378,9 +379,9 @@ fn select_pivot_candidate_with_policy(
 
         let scaled = denom > 1;
         let max_fill = if a_k.unsigned_abs() == 1 {
-            reduce::MAX_SUBSTITUTE_FILL
+            reduce::subst::MAX_SUBSTITUTE_FILL
         } else {
-            reduce::MAX_SCALED_SUBSTITUTE_FILL
+            reduce::subst::MAX_SCALED_SUBSTITUTE_FILL
         };
         let net_fill = pivot_net_fill(terms.len(), deg);
         let fill_ok = net_fill <= 0
@@ -398,21 +399,21 @@ fn select_pivot_candidate_with_policy(
                 .row_span
                 .and_then(|sp| sp.without_term(a_k, bounds, open))
                 .map_or((false, false), |rest_sp| {
-                    reduce::pivot_implied_free_sides_from_rest_span(
+                    reduce::witness::pivot_implied_free_sides_from_rest_span(
                         bounds,
                         open,
                         a_k,
                         rhs_eq,
                         rest_sp,
                         if is_int && rest_all_int {
-                            reduce::PivotRowIntegrality::AllInteger
+                            reduce::witness::PivotRowIntegrality::AllInteger
                         } else {
-                            reduce::PivotRowIntegrality::HasContinuous
+                            reduce::witness::PivotRowIntegrality::HasContinuous
                         },
                     )
                 });
             if ((lo_piv && hi_piv)
-                || reduce::has_incident_witnesses(
+                || reduce::witness::has_incident_witnesses(
                     ws,
                     pivot_row_idx,
                     slot,
@@ -421,7 +422,8 @@ fn select_pivot_candidate_with_policy(
                     cancel,
                     clock,
                 ))
-                && let Some(formula) = reduce::build_formula(ws, slot, a_k, rhs_eq, terms, *kind)
+                && let Some(formula) =
+                    reduce::subst::build_formula(ws, slot, a_k, rhs_eq, terms, *kind)
             {
                 best_implied = Some((scaled, formula.denom, deg, net_fill, formula));
                 continue;
@@ -430,11 +432,11 @@ fn select_pivot_candidate_with_policy(
 
         if best_implied.is_none()
             && deg == 1
-            && reduce::is_zero_cost(ws, slot)
+            && reduce::subst::is_zero_cost(ws, slot)
             && best_singleton
                 .as_ref()
                 .is_none_or(|b| (b.0, b.1, b.2.column) > (scaled, denom, slot))
-            && let Some(formula) = reduce::build_formula(ws, slot, a_k, rhs_eq, terms, *kind)
+            && let Some(formula) = reduce::subst::build_formula(ws, slot, a_k, rhs_eq, terms, *kind)
         {
             best_singleton = Some((scaled, formula.denom, formula));
             continue;
@@ -447,7 +449,7 @@ fn select_pivot_candidate_with_policy(
             && best_doubleton
                 .as_ref()
                 .is_none_or(|b| (b.0, b.1, b.2, b.3.column) > (scaled, denom, deg, slot))
-            && let Some(formula) = reduce::build_formula(ws, slot, a_k, rhs_eq, terms, *kind)
+            && let Some(formula) = reduce::subst::build_formula(ws, slot, a_k, rhs_eq, terms, *kind)
             && doubleton_box_projection(ws, &formula).is_some()
         {
             best_doubleton = Some((scaled, formula.denom, deg, formula));
@@ -631,12 +633,12 @@ pub(super) fn apply_doubleton_substitution(
 
     // Substitute using the pre-tightening formula first so any companion fixing
     // appears after `Substituted`/`ScaledSubstituted` in the replay log.
-    let applied = reduce::apply_formula_substitution_tracking(
+    let applied = reduce::subst::apply_formula_substitution_tracking(
         ws,
         pivot_row_idx,
         pivot_row_id,
         formula.clone(),
-        reduce::SubstitutionRecordKind::Equality,
+        reduce::subst::SubstitutionRecordKind::Equality,
         rewritten_rows,
         clock,
     )?;

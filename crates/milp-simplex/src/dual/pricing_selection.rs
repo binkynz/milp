@@ -5,10 +5,9 @@
 //! Uses [`crate::crossover::Crossover`] over exact comparison and heap work units without
 //! changing the row picked.
 
-mod scoring;
+pub(crate) mod scoring;
 mod shortlist;
 
-pub(crate) use self::scoring::Choice;
 use crate::counter::diagnostics as counter_diag;
 use crate::crossover;
 use crate::dual::{
@@ -287,7 +286,7 @@ impl Selection {
             && chosen
                 != self
                     .best_choice(state, weights, allowance, &excluded)?
-                    .map(Choice::leaving)
+                    .map(scoring::Choice::leaving)
         {
             return Err(session::InvariantError {
                 at: "pricing::choose list",
@@ -300,7 +299,7 @@ impl Selection {
         &mut self,
         rows: &scoring::Rows<'_>,
         excluded: &impl Fn(slot::Position) -> bool,
-    ) -> Result<Option<Choice>, session::InvariantError> {
+    ) -> Result<Option<scoring::Choice>, session::InvariantError> {
         let Some(floor) = self.shortlist.floor else {
             return Ok(None);
         };
@@ -312,7 +311,7 @@ impl Selection {
         std::mem::swap(&mut dirty, &mut self.shortlist.dirty);
         let mut kept = std::mem::take(&mut self.shortlist.kept);
         kept.clear();
-        let mut best: Option<Choice> = None;
+        let mut best: Option<scoring::Choice> = None;
         let mut checked = 0_u64;
         let mut failed = false;
 
@@ -338,7 +337,7 @@ impl Selection {
                 continue;
             }
             let weight = rows.weight(position)?;
-            let score = Choice::score(infeasibility, weight);
+            let score = scoring::Choice::score(infeasibility, weight);
             if floor.admits(score, var) {
                 if let Some(flag) = self.shortlist.in_entries.get_mut(position)
                     && !*flag
@@ -347,7 +346,7 @@ impl Selection {
                     kept.push(position);
                 }
                 if !excluded(position) {
-                    best = Choice::better(best, position, var, (infeasibility, weight));
+                    best = scoring::Choice::better(best, position, var, (infeasibility, weight));
                 }
             }
         }
@@ -364,7 +363,7 @@ impl Selection {
                     continue;
                 }
                 let weight = rows.weight(position)?;
-                let score = Choice::score(infeasibility, weight);
+                let score = scoring::Choice::score(infeasibility, weight);
                 if floor.admits(score, var) {
                     let mut fresh = true;
                     if let Some(flag) = self.shortlist.in_entries.get_mut(position) {
@@ -375,7 +374,8 @@ impl Selection {
                         }
                     }
                     if fresh && !excluded(position) {
-                        best = Choice::better(best, position, var, (infeasibility, weight));
+                        best =
+                            scoring::Choice::better(best, position, var, (infeasibility, weight));
                     }
                 }
             }
@@ -427,7 +427,7 @@ impl Selection {
         }
 
         self.shortlist.clear();
-        let mut best: Option<Choice> = None;
+        let mut best: Option<scoring::Choice> = None;
         let mut cross_best: Option<scoring::CrossBest> = None;
         let mut ordered = scoring::Order::Free;
         let collect_shortlist = examined >= shortlist::Shortlist::MIN_LISTED;
@@ -464,7 +464,7 @@ impl Selection {
                 if skip_bound > 0.0 && sq < skip_bound * weight {
                     dropped_floor.raise(shortlist::Shortlist::EVICT_SAFETY * kth_floor.0, None);
                 } else {
-                    let score = Choice::score(infeasibility, weight);
+                    let score = scoring::Choice::score(infeasibility, weight);
                     if score.is_finite() {
                         let beats = |&(s, v, _): &(f64, slot::Var, slot::Position)| -> bool {
                             s > score || (s == score && v < var)
@@ -496,13 +496,13 @@ impl Selection {
                             var: None,
                         };
                     }
-                    best = Choice::better(best, position, var, (infeasibility, weight));
+                    best = scoring::Choice::better(best, position, var, (infeasibility, weight));
                 }
                 return Ok(true);
             }
 
             // For un-shortlisted lists (including `rows <= 200`), use bounded division-free
-            // cross-multiplication within `[1e-75, 1e75]`, falling back to exact `Choice::score`
+            // cross-multiplication within `[1e-75, 1e75]`, falling back to exact `scoring::Choice::score`
             // division only on near-ties or out-of-range magnitudes.
             cross_best = Some(match cross_best {
                 None => scoring::CrossBest::first(position, var, infeasibility, weight, sq),
@@ -546,7 +546,7 @@ impl Selection {
                 }
                 self.tally
                     .chose(best.map_or(pivot::Tie::Alone, |best| best.tie()));
-                best.map(Choice::leaving)
+                best.map(scoring::Choice::leaving)
             }
             scoring::Order::Positions => {
                 self.shortlist.clear();
@@ -573,7 +573,7 @@ impl Selection {
                 return Ok(None);
             }
             let weight = rows.weight(position)?;
-            let score = Choice::score(infeasibility, weight);
+            let score = scoring::Choice::score(infeasibility, weight);
             let leaving = pivot::Leaving {
                 position,
                 var,
@@ -606,7 +606,7 @@ impl Selection {
         let best = self.best_choice(state, weights, allowance, excluded)?;
         self.tally
             .chose(best.map_or(pivot::Tie::Alone, |best| best.tie()));
-        Ok(best.map(Choice::leaving))
+        Ok(best.map(scoring::Choice::leaving))
     }
 
     fn best_choice(
@@ -615,8 +615,8 @@ impl Selection {
         weights: &weight::Weights,
         allowance: domain::Allowance,
         excluded: impl Fn(slot::Position) -> bool,
-    ) -> Result<Option<Choice>, session::InvariantError> {
-        let mut best: Option<Choice> = None;
+    ) -> Result<Option<scoring::Choice>, session::InvariantError> {
+        let mut best: Option<scoring::Choice> = None;
         let rows = scoring::Rows::new(state, weights, allowance, "pricing::best_choice");
 
         for ((position, var), &weight) in state.partition().positions().zip(weights.values()) {
@@ -626,7 +626,7 @@ impl Selection {
 
             let infeasibility = rows.var_infeasibility(var)?;
             if infeasibility != 0.0 {
-                best = Choice::better(best, position, var, (infeasibility, weight));
+                best = scoring::Choice::better(best, position, var, (infeasibility, weight));
             }
         }
         Ok(best)
@@ -662,11 +662,11 @@ mod tests {
     use crate::index::Key as _;
     use crate::slot;
 
-    fn chosen(candidates: &[(u32, f64)]) -> selection::Choice {
+    fn chosen(candidates: &[(u32, f64)]) -> selection::scoring::Choice {
         candidates
             .iter()
             .fold(None, |best, &(slot, infeasibility)| {
-                selection::Choice::better(
+                selection::scoring::Choice::better(
                     best,
                     slot::Position::from_slot(slot),
                     slot::Var::from_slot(slot),
@@ -703,14 +703,14 @@ mod tests {
         // Choose tiny infeasibility (~2^-18) so score = sq / weight < 2^-1034 (subnormal f64).
         let infeas = f64::from_bits(0x3ED0_0000_0000_0001);
         let sq = infeas * infeas;
-        let top = selection::Choice::better(
+        let top = selection::scoring::Choice::better(
             None,
             slot::Position::from_slot(1),
             slot::Var::from_slot(10),
             (infeas, weight),
         )
         .unwrap();
-        let top_score = selection::Choice::score(infeas, weight);
+        let top_score = selection::scoring::Choice::score(infeas, weight);
         // Use exact subnormal bit pattern 2^-1034 (runtime `2.0_f64.powi(-1034)` overflows
         // denominator 2^1034 to inf -> 0.0 in unoptimized debug builds).
         let bound_subnormal = f64::from_bits(1_u64 << (52 - 12));
@@ -727,7 +727,7 @@ mod tests {
         let bound = best_threshold * weight;
         let below = bound >= f64::MIN_POSITIVE && sq < bound;
         assert!(!below);
-        let next = selection::Choice::better(
+        let next = selection::scoring::Choice::better(
             Some(top),
             slot::Position::from_slot(0),
             slot::Var::from_slot(2),
@@ -749,7 +749,7 @@ mod tests {
             (3, 5.0, 1.0),
         ];
         let expected = cases.iter().fold(None, |best, &(slot, infeas, weight)| {
-            selection::Choice::better(
+            selection::scoring::Choice::better(
                 best,
                 slot::Position::from_slot(slot),
                 slot::Var::from_slot(slot),
@@ -866,7 +866,7 @@ mod tests {
             let expected_first = sel
                 .best_choice(&st, &weights, allowance, |_| false)
                 .unwrap()
-                .map(selection::Choice::leaving)
+                .map(selection::scoring::Choice::leaving)
                 .unwrap();
             assert_eq!(first, expected_first);
 
@@ -888,7 +888,7 @@ mod tests {
             let expected_second = sel
                 .best_choice(&st, &weights, allowance, |_| false)
                 .unwrap()
-                .map(selection::Choice::leaving)
+                .map(selection::scoring::Choice::leaving)
                 .unwrap();
             assert_eq!(second, expected_second, "tied_count={tied_count}");
             if tied_count > 1 {

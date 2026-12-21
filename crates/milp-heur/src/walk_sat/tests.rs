@@ -26,10 +26,9 @@ fn run_walk_sat(
         pre_lp_seed: None,
     };
     match super::run_walk_sat_in_suite(km, st_opt, relaxation, lp_policy, opts, cancel, clock)? {
-        super::verify::RuleOutcome::Candidate(c) => Ok(Some(c)),
-        super::verify::RuleOutcome::PendingSkeletons(_) | super::verify::RuleOutcome::None => {
-            Ok(None)
-        }
+        super::verify::completion_stage::RuleOutcome::Candidate(c) => Ok(Some(c)),
+        super::verify::completion_stage::RuleOutcome::PendingSkeletons(_)
+        | super::verify::completion_stage::RuleOutcome::None => Ok(None),
     }
 }
 
@@ -623,15 +622,15 @@ fn walk_sat_deferred_mixed_feas_yields_to_fallbacks() {
     .expect("walk_sat_in_suite ok");
     let _ = frame.finish();
 
-    let crate::verify::RuleOutcome::PendingSkeletons(skeletons) = out else {
+    let crate::verify::completion_stage::RuleOutcome::PendingSkeletons(skeletons) = out else {
         panic!("expected PendingSkeletons when defer_completion=true, got {out:?}");
     };
     let first = skeletons.first().expect("non-empty pending skeletons");
     let mut comp_frame = clk.push_frame(clock::QuantizedCap::from_ticks(1_000));
-    let cand = crate::verify::complete_pending_skeleton(
+    let cand = crate::verify::completion_stage::complete_pending_skeleton(
         &km,
         first,
-        crate::verify::SkeletonCompletionCtx {
+        crate::verify::completion_stage::SkeletonCompletionCtx {
             lp_policy: &lp_pol,
             live_lp: None,
             warm: None,
@@ -694,7 +693,10 @@ fn relaxed_pass_reserve_preserves_lp_free_fallback_with_pre_lp_seed() {
     )
     .expect("walk_sat_in_suite ok");
     let _ = frame.finish();
-    assert!(matches!(out, crate::verify::RuleOutcome::Candidate(_)));
+    assert!(matches!(
+        out,
+        crate::verify::completion_stage::RuleOutcome::Candidate(_)
+    ));
 }
 
 #[test]
@@ -1477,7 +1479,7 @@ fn hub_cover_matches_violated_long_rows_reached_through_partners_across_ladder()
 fn full_point_screen_rejects_any_violated_row_and_certifies_feasible_points() {
     for &n in &[1_usize, 4, 33] {
         let km = vub_demand_model(n);
-        let target = verify::CompletionTarget::new(
+        let target = verify::completion_stage::CompletionTarget::new(
             crate::CandidateSource::Rounding,
             Some(crate::RuleFamily::FeasibilityJump),
             false,
@@ -1499,13 +1501,13 @@ fn full_point_screen_rejects_any_violated_row_and_certifies_feasible_points() {
                 left -= *c;
             }
         }
-        let ok = verify::verify_full_i64_point_at(&km, &feasible, target, &mut clk);
+        let ok = verify::check::verify_full_i64_point_at(&km, &feasible, target, &mut clk);
         assert_eq!(ok.expect("verify").is_some(), left == 0, "n={n}");
         // Breaking the demand row, or a single VUB row, is rejected by the screen.
         let mut short = feasible.clone();
         short.iter_mut().skip(1).step_by(2).for_each(|c| *c = 0);
         assert!(
-            verify::verify_full_i64_point_at(&km, &short, target, &mut clk)
+            verify::check::verify_full_i64_point_at(&km, &short, target, &mut clk)
                 .expect("verify")
                 .is_none()
         );
@@ -1515,7 +1517,7 @@ fn full_point_screen_rejects_any_violated_row_and_certifies_feasible_points() {
         }
         if vub_broken.get(1).copied().unwrap_or(0) > 0 {
             assert!(
-                verify::verify_full_i64_point_at(&km, &vub_broken, target, &mut clk)
+                verify::check::verify_full_i64_point_at(&km, &vub_broken, target, &mut clk)
                     .expect("verify")
                     .is_none()
             );
@@ -1761,7 +1763,7 @@ fn zero_violation_point_is_certified_directly_and_lp_completion_only_improves_it
         if let Some(v) = vals.get_mut(1) {
             *v = 4;
         }
-        let target = crate::verify::CompletionTarget::new(
+        let target = crate::verify::completion_stage::CompletionTarget::new(
             crate::CandidateSource::Rounding,
             Some(crate::RuleFamily::FeasibilityJump),
             false,

@@ -19,7 +19,7 @@ pub(super) struct FinalizeCoverContext<'a> {
     pub(super) has_relaxation: bool,
     pub(super) local_boxes: Option<&'a [trail::ColBox]>,
     pub(super) lp_policy: &'a policy::LpBridgePolicy,
-    pub(super) target: verify::CompletionTarget,
+    pub(super) target: verify::completion_stage::CompletionTarget,
     pub(super) cancel: Option<&'a clock::CancelToken>,
 }
 
@@ -27,7 +27,7 @@ pub(super) fn finalize_cover_solution(
     ctx: &FinalizeCoverContext<'_>,
     selected: &[bool],
     clock: &mut clock::DetClock,
-) -> Result<verify::RuleOutcome, heur::HeurError> {
+) -> Result<verify::completion_stage::RuleOutcome, heur::HeurError> {
     let km = ctx.km;
     let st = ctx.st;
     let cover = ctx.cover;
@@ -82,8 +82,10 @@ pub(super) fn finalize_cover_solution(
     }
 
     if has_non_cover_int || !verify::pure_integer_rows_satisfied(km, &full_vals, clock) {
-        let Some(base_trail) = verify::trail_from_model_and_boxes(km, ctx.local_boxes) else {
-            return Ok(verify::RuleOutcome::None);
+        let Some(base_trail) =
+            verify::completion_stage::trail_from_model_and_boxes(km, ctx.local_boxes)
+        else {
+            return Ok(verify::completion_stage::RuleOutcome::None);
         };
         clock.record(
             clock::CounterFamily::Scan,
@@ -91,11 +93,14 @@ pub(super) fn finalize_cover_solution(
         );
         let mut sweep_boxes: Option<Vec<trail::ColBox>> = None;
         if has_non_cover_int {
-            if !verify::setup_fits_frame(clock, verify::propagator_setup_ops(km, ctx.shared_model))
-            {
-                return Ok(verify::RuleOutcome::None);
+            if !verify::completion_stage::setup_fits_frame(
+                clock,
+                verify::completion_stage::propagator_setup_ops(km, ctx.shared_model),
+            ) {
+                return Ok(verify::completion_stage::RuleOutcome::None);
             }
-            let km_arc = verify::shared_or_cloned_model(km, ctx.shared_model, clock);
+            let km_arc =
+                verify::completion_stage::shared_or_cloned_model(km, ctx.shared_model, clock);
             let mut prop = propagation::Propagation::new(km_arc);
             clock.record(clock::CounterFamily::Scan, prop.setup_ops());
             let mut t_trail = base_trail.clone();
@@ -121,7 +126,8 @@ pub(super) fn finalize_cover_solution(
                     .levels()
                     .get(ctx.target.active_slot)
                     .map_or(problem::objective::LevelId::new(0), |l| l.id);
-                let prop_cap = verify::initial_propagation_cap_sub_ticks(clock, km);
+                let prop_cap =
+                    verify::completion_stage::initial_propagation_cap_sub_ticks(clock, km);
                 let mut pframe = clock.push_frame_sub_ticks(prop_cap);
                 let prop_out = prop.propagate(&mut t_trail, st, level_id, None, pframe.clock_mut());
                 let _ = pframe.finish();
@@ -136,7 +142,7 @@ pub(super) fn finalize_cover_solution(
                     }
                     sweep_boxes = Some(t_trail.boxes().to_vec());
                 } else if verify::pure_integer_rows_satisfied(km, &full_vals, clock) {
-                    return Ok(verify::RuleOutcome::None);
+                    return Ok(verify::completion_stage::RuleOutcome::None);
                 }
             }
         }
@@ -167,7 +173,14 @@ pub(super) fn finalize_cover_solution(
         }
     }
 
-    verify::complete_or_defer_i64(km, &full_vals, ctx.lp_policy, ctx.target, ctx.cancel, clock)
+    verify::completion_stage::complete_or_defer_i64(
+        km,
+        &full_vals,
+        ctx.lp_policy,
+        ctx.target,
+        ctx.cancel,
+        clock,
+    )
 }
 
 pub(super) fn finalize_ranked_solutions(
@@ -176,7 +189,7 @@ pub(super) fn finalize_ranked_solutions(
     active_slot: usize,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
-) -> Result<verify::RuleOutcome, heur::HeurError> {
+) -> Result<verify::completion_stage::RuleOutcome, heur::HeurError> {
     let mut best: Option<heur::PrimalCandidate> = None;
     let mut skeletons: Vec<verify::PendingSkeleton> = Vec::new();
     for sol in solutions {
@@ -184,7 +197,7 @@ pub(super) fn finalize_ranked_solutions(
             break;
         }
         match finalize_cover_solution(fctx, &sol.selected, clock)? {
-            verify::RuleOutcome::Candidate(cand) => {
+            verify::completion_stage::RuleOutcome::Candidate(cand) => {
                 let better = best
                     .as_ref()
                     .is_none_or(|prev| cand.objective < prev.objective);
@@ -192,22 +205,29 @@ pub(super) fn finalize_ranked_solutions(
                     best = Some(cand);
                 }
             }
-            verify::RuleOutcome::PendingSkeletons(list) => {
+            verify::completion_stage::RuleOutcome::PendingSkeletons(list) => {
                 for skel in list {
-                    verify::push_unique_skeleton(&mut skeletons, skel, clock);
+                    verify::completion_stage::push_unique_skeleton(&mut skeletons, skel, clock);
                 }
             }
-            verify::RuleOutcome::None => {}
+            verify::completion_stage::RuleOutcome::None => {}
         }
     }
 
     if let Some(cand) = best {
-        return Ok(verify::RuleOutcome::Candidate(cand));
+        return Ok(verify::completion_stage::RuleOutcome::Candidate(cand));
     }
     if !skeletons.is_empty() {
-        verify::rank_skeletons_by_int_obj(fctx.km, active_slot, &mut skeletons, clock);
-        return Ok(verify::RuleOutcome::PendingSkeletons(skeletons));
+        verify::completion_stage::rank_skeletons_by_int_obj(
+            fctx.km,
+            active_slot,
+            &mut skeletons,
+            clock,
+        );
+        return Ok(verify::completion_stage::RuleOutcome::PendingSkeletons(
+            skeletons,
+        ));
     }
 
-    Ok(verify::RuleOutcome::None)
+    Ok(verify::completion_stage::RuleOutcome::None)
 }

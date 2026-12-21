@@ -169,7 +169,7 @@ pub(crate) fn probe_candidate_with_learning(
         pseudocosts.map(|(_, st)| st),
         req.scoring_policy,
     );
-    let combined_score_ppm = pseudocost::float_to_clamped_ppm(combined_score);
+    let combined_score_ppm = pseudocost::scoring::float_to_clamped_ppm(combined_score);
 
     Ok(StrongProbeOutcome {
         col: cand.col,

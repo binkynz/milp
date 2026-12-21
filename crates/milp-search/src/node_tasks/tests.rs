@@ -127,24 +127,24 @@ fn worker_cut_sync_detects_pool_eviction_and_generation_reuse_cleanly() {
     let mk_view = |pool_arc: Arc<pool::CutPool>, rev: u64| super::EpochSharedView {
         ctx: Arc::clone(&ctx),
         mip_policy: mip,
-        tables: super::EpochSharedTables {
-            pool: super::SharedTableSnapshot {
+        tables: super::snapshot::EpochSharedTables {
+            pool: super::snapshot::SharedTableSnapshot {
                 table: Some(pool_arc),
                 rev,
                 last_writer: None,
             },
-            clauses: super::SharedTableSnapshot {
+            clauses: super::snapshot::SharedTableSnapshot {
                 table: Some(Arc::new(conflict::ConflictStore::from_policy(&mip.kernel))),
                 rev: 1,
                 last_writer: None,
             },
-            pseudocosts: super::SharedTableSnapshot {
+            pseudocosts: super::snapshot::SharedTableSnapshot {
                 table: Some(Arc::new(super::branch::PseudocostTable::new(1))),
                 rev: 1,
                 last_writer: None,
             },
         },
-        bounds: super::EpochBoundsSnapshot {
+        bounds: super::snapshot::EpochBoundsSnapshot {
             global_fixings: Arc::new(Vec::<reduced_costs::GlobalFixing>::new()),
             best_dual_bound: None,
             incumbent_bound: None,
@@ -152,27 +152,27 @@ fn worker_cut_sync_detects_pool_eviction_and_generation_reuse_cleanly() {
             held_limits: Arc::new(Vec::new()),
             nodes_explored: 0,
         },
-        primals: super::EpochPrimalSnapshots {
+        primals: super::snapshot::EpochPrimalSnapshots {
             incumbent_kernel_pool: Arc::new(Vec::new()),
             incumbent_rev: 0,
             root_primals: None,
             frac_snapshot: None,
         },
-        clock_ctx: super::EpochClockContext {
+        clock_ctx: super::snapshot::EpochClockContext {
             remaining_work_sub_ticks: None,
             epoch_index: 0,
             metrics: metrics::Metrics::new(),
             level_sub_ticks_at_epoch_start: 0,
             cumulative_sub_ticks_at_epoch_start: 0,
         },
-        runtime: super::EpochRuntimeMeta {
+        runtime: super::snapshot::EpochRuntimeMeta {
             heur_scheduler: Arc::new(scheduler::HeurScheduler::default()),
             search_regime: milp_model::kernel::regime::SearchRegime::default(),
             topology: worker::ExecutionTopology::SingleWorker,
             num_workers: 1,
         },
         #[cfg(feature = "vipr")]
-        vipr: super::EpochViprContext {
+        vipr: super::snapshot::EpochViprContext {
             snapshot: None,
             leaf_model: None,
         },
@@ -222,24 +222,24 @@ fn tree_heur_budget_proportions_lns_to_node_lp_on_low_lp_blocks() {
     let view = super::EpochSharedView {
         ctx,
         mip_policy: mip,
-        tables: super::EpochSharedTables {
-            pool: super::SharedTableSnapshot {
+        tables: super::snapshot::EpochSharedTables {
+            pool: super::snapshot::SharedTableSnapshot {
                 table: Some(Arc::new(pool::CutPool::with_capacity(4))),
                 rev: 1,
                 last_writer: None,
             },
-            clauses: super::SharedTableSnapshot {
+            clauses: super::snapshot::SharedTableSnapshot {
                 table: Some(Arc::new(conflict::ConflictStore::from_policy(&mip.kernel))),
                 rev: 1,
                 last_writer: None,
             },
-            pseudocosts: super::SharedTableSnapshot {
+            pseudocosts: super::snapshot::SharedTableSnapshot {
                 table: Some(Arc::new(super::branch::PseudocostTable::new(1))),
                 rev: 1,
                 last_writer: None,
             },
         },
-        bounds: super::EpochBoundsSnapshot {
+        bounds: super::snapshot::EpochBoundsSnapshot {
             global_fixings: Arc::new(Vec::<reduced_costs::GlobalFixing>::new()),
             best_dual_bound: None,
             incumbent_bound: Some(milp_exact::number::Rational::from(10_i64)),
@@ -247,27 +247,27 @@ fn tree_heur_budget_proportions_lns_to_node_lp_on_low_lp_blocks() {
             held_limits: Arc::new(Vec::new()),
             nodes_explored: 1,
         },
-        primals: super::EpochPrimalSnapshots {
+        primals: super::snapshot::EpochPrimalSnapshots {
             incumbent_kernel_pool: Arc::new(Vec::new()),
             incumbent_rev: 1,
             root_primals: None,
             frac_snapshot: None,
         },
-        clock_ctx: super::EpochClockContext {
+        clock_ctx: super::snapshot::EpochClockContext {
             remaining_work_sub_ticks: None,
             epoch_index: 1,
             metrics,
             level_sub_ticks_at_epoch_start: 0,
             cumulative_sub_ticks_at_epoch_start: 0,
         },
-        runtime: super::EpochRuntimeMeta {
+        runtime: super::snapshot::EpochRuntimeMeta {
             heur_scheduler: Arc::new(scheduler::HeurScheduler::default()),
             search_regime: milp_model::kernel::regime::SearchRegime::default(),
             topology: worker::ExecutionTopology::SingleWorker,
             num_workers: 1,
         },
         #[cfg(feature = "vipr")]
-        vipr: super::EpochViprContext {
+        vipr: super::snapshot::EpochViprContext {
             snapshot: None,
             leaf_model: None,
         },
@@ -311,7 +311,7 @@ fn tree_heur_budget_proportions_lns_to_node_lp_on_low_lp_blocks() {
     high_metrics.record_phase(metrics::Phase::RootLp, wu(2_000_000));
     high_metrics.record_phase(metrics::Phase::NodeLp, wu(6_000_000));
     let high_view = super::EpochSharedView {
-        clock_ctx: super::EpochClockContext {
+        clock_ctx: super::snapshot::EpochClockContext {
             metrics: high_metrics,
             ..view.clock_ctx
         },
@@ -396,24 +396,24 @@ fn single_worker_execute_preserves_plunge_child_order() {
     let view = super::EpochSharedView {
         ctx: Arc::clone(&ctx),
         mip_policy: mip,
-        tables: super::EpochSharedTables {
-            pool: super::SharedTableSnapshot {
+        tables: super::snapshot::EpochSharedTables {
+            pool: super::snapshot::SharedTableSnapshot {
                 table: Some(Arc::new(pool::CutPool::with_capacity(4))),
                 rev: 1,
                 last_writer: None,
             },
-            clauses: super::SharedTableSnapshot {
+            clauses: super::snapshot::SharedTableSnapshot {
                 table: Some(Arc::new(conflict::ConflictStore::from_policy(&mip.kernel))),
                 rev: 1,
                 last_writer: None,
             },
-            pseudocosts: super::SharedTableSnapshot {
+            pseudocosts: super::snapshot::SharedTableSnapshot {
                 table: Some(Arc::new(super::branch::PseudocostTable::new(2))),
                 rev: 1,
                 last_writer: None,
             },
         },
-        bounds: super::EpochBoundsSnapshot {
+        bounds: super::snapshot::EpochBoundsSnapshot {
             global_fixings: Arc::new(Vec::<reduced_costs::GlobalFixing>::new()),
             best_dual_bound: None,
             incumbent_bound: None,
@@ -421,27 +421,27 @@ fn single_worker_execute_preserves_plunge_child_order() {
             held_limits: Arc::new(Vec::new()),
             nodes_explored: 0,
         },
-        primals: super::EpochPrimalSnapshots {
+        primals: super::snapshot::EpochPrimalSnapshots {
             incumbent_kernel_pool: Arc::new(Vec::new()),
             incumbent_rev: 0,
             root_primals: None,
             frac_snapshot: None,
         },
-        clock_ctx: super::EpochClockContext {
+        clock_ctx: super::snapshot::EpochClockContext {
             remaining_work_sub_ticks: None,
             epoch_index: 0,
             metrics: metrics::Metrics::new(),
             level_sub_ticks_at_epoch_start: 0,
             cumulative_sub_ticks_at_epoch_start: 0,
         },
-        runtime: super::EpochRuntimeMeta {
+        runtime: super::snapshot::EpochRuntimeMeta {
             heur_scheduler: Arc::new(scheduler::HeurScheduler::default()),
             search_regime: milp_model::kernel::regime::SearchRegime::default(),
             topology: worker::ExecutionTopology::SingleWorker,
             num_workers: 1,
         },
         #[cfg(feature = "vipr")]
-        vipr: super::EpochViprContext {
+        vipr: super::snapshot::EpochViprContext {
             snapshot: None,
             leaf_model: None,
         },
@@ -456,8 +456,8 @@ fn single_worker_execute_preserves_plunge_child_order() {
         apply_tree_cuts: false,
         work_cap_sub_ticks: mip.search.epoch.epoch_work_budget.sub_ticks(),
     };
-    let res =
-        super::execute_worker_assignment(&mut slot, &assignment, &view, None).expect("worker step");
+    let res = super::execute::execute_worker_assignment(&mut slot, &assignment, &view, None)
+        .expect("worker step");
 
     assert_eq!(
         res.tree.spawned.len(),
@@ -556,24 +556,24 @@ fn worker_cut_sync_retains_root_cuts_in_generation_order_before_tree_cuts() {
     let view = super::EpochSharedView {
         ctx,
         mip_policy: mip,
-        tables: super::EpochSharedTables {
-            pool: super::SharedTableSnapshot {
+        tables: super::snapshot::EpochSharedTables {
+            pool: super::snapshot::SharedTableSnapshot {
                 table: Some(Arc::new(shared_pool)),
                 rev: 1,
                 last_writer: None,
             },
-            clauses: super::SharedTableSnapshot {
+            clauses: super::snapshot::SharedTableSnapshot {
                 table: Some(Arc::new(conflict::ConflictStore::from_policy(&mip.kernel))),
                 rev: 1,
                 last_writer: None,
             },
-            pseudocosts: super::SharedTableSnapshot {
+            pseudocosts: super::snapshot::SharedTableSnapshot {
                 table: Some(Arc::new(super::branch::PseudocostTable::new(1))),
                 rev: 1,
                 last_writer: None,
             },
         },
-        bounds: super::EpochBoundsSnapshot {
+        bounds: super::snapshot::EpochBoundsSnapshot {
             global_fixings: Arc::new(Vec::<reduced_costs::GlobalFixing>::new()),
             best_dual_bound: None,
             incumbent_bound: None,
@@ -581,27 +581,27 @@ fn worker_cut_sync_retains_root_cuts_in_generation_order_before_tree_cuts() {
             held_limits: Arc::new(Vec::new()),
             nodes_explored: 0,
         },
-        primals: super::EpochPrimalSnapshots {
+        primals: super::snapshot::EpochPrimalSnapshots {
             incumbent_kernel_pool: Arc::new(Vec::new()),
             incumbent_rev: 0,
             root_primals: None,
             frac_snapshot: None,
         },
-        clock_ctx: super::EpochClockContext {
+        clock_ctx: super::snapshot::EpochClockContext {
             remaining_work_sub_ticks: None,
             epoch_index: 0,
             metrics: metrics::Metrics::new(),
             level_sub_ticks_at_epoch_start: 0,
             cumulative_sub_ticks_at_epoch_start: 0,
         },
-        runtime: super::EpochRuntimeMeta {
+        runtime: super::snapshot::EpochRuntimeMeta {
             heur_scheduler: Arc::new(scheduler::HeurScheduler::default()),
             search_regime: milp_model::kernel::regime::SearchRegime::default(),
             topology: worker::ExecutionTopology::SingleWorker,
             num_workers: 1,
         },
         #[cfg(feature = "vipr")]
-        vipr: super::EpochViprContext {
+        vipr: super::snapshot::EpochViprContext {
             snapshot: None,
             leaf_model: None,
         },
@@ -675,24 +675,24 @@ fn worker_cut_sync_scales_past_256_active_root_cuts_without_thrashing() {
     let view = super::EpochSharedView {
         ctx,
         mip_policy: mip,
-        tables: super::EpochSharedTables {
-            pool: super::SharedTableSnapshot {
+        tables: super::snapshot::EpochSharedTables {
+            pool: super::snapshot::SharedTableSnapshot {
                 table: Some(Arc::new(shared_pool)),
                 rev: 1,
                 last_writer: None,
             },
-            clauses: super::SharedTableSnapshot {
+            clauses: super::snapshot::SharedTableSnapshot {
                 table: Some(Arc::new(conflict::ConflictStore::from_policy(&mip.kernel))),
                 rev: 1,
                 last_writer: None,
             },
-            pseudocosts: super::SharedTableSnapshot {
+            pseudocosts: super::snapshot::SharedTableSnapshot {
                 table: Some(Arc::new(super::branch::PseudocostTable::new(1))),
                 rev: 1,
                 last_writer: None,
             },
         },
-        bounds: super::EpochBoundsSnapshot {
+        bounds: super::snapshot::EpochBoundsSnapshot {
             global_fixings: Arc::new(Vec::<reduced_costs::GlobalFixing>::new()),
             best_dual_bound: None,
             incumbent_bound: None,
@@ -700,27 +700,27 @@ fn worker_cut_sync_scales_past_256_active_root_cuts_without_thrashing() {
             held_limits: Arc::new(Vec::new()),
             nodes_explored: 0,
         },
-        primals: super::EpochPrimalSnapshots {
+        primals: super::snapshot::EpochPrimalSnapshots {
             incumbent_kernel_pool: Arc::new(Vec::new()),
             incumbent_rev: 0,
             root_primals: None,
             frac_snapshot: None,
         },
-        clock_ctx: super::EpochClockContext {
+        clock_ctx: super::snapshot::EpochClockContext {
             remaining_work_sub_ticks: None,
             epoch_index: 0,
             metrics: metrics::Metrics::new(),
             level_sub_ticks_at_epoch_start: 0,
             cumulative_sub_ticks_at_epoch_start: 0,
         },
-        runtime: super::EpochRuntimeMeta {
+        runtime: super::snapshot::EpochRuntimeMeta {
             heur_scheduler: Arc::new(scheduler::HeurScheduler::default()),
             search_regime: milp_model::kernel::regime::SearchRegime::default(),
             topology: worker::ExecutionTopology::SingleWorker,
             num_workers: 1,
         },
         #[cfg(feature = "vipr")]
-        vipr: super::EpochViprContext {
+        vipr: super::snapshot::EpochViprContext {
             snapshot: None,
             leaf_model: None,
         },
@@ -763,24 +763,24 @@ fn tree_lns_cap_reaches_submip_work_cap_and_deferred_root_fires_once() {
     let view = super::EpochSharedView {
         ctx: Arc::clone(&ctx),
         mip_policy: mip,
-        tables: super::EpochSharedTables {
-            pool: super::SharedTableSnapshot {
+        tables: super::snapshot::EpochSharedTables {
+            pool: super::snapshot::SharedTableSnapshot {
                 table: Some(Arc::new(pool::CutPool::with_capacity(4))),
                 rev: 1,
                 last_writer: None,
             },
-            clauses: super::SharedTableSnapshot {
+            clauses: super::snapshot::SharedTableSnapshot {
                 table: Some(Arc::new(conflict::ConflictStore::from_policy(&mip.kernel))),
                 rev: 1,
                 last_writer: None,
             },
-            pseudocosts: super::SharedTableSnapshot {
+            pseudocosts: super::snapshot::SharedTableSnapshot {
                 table: Some(Arc::new(super::branch::PseudocostTable::new(1))),
                 rev: 1,
                 last_writer: None,
             },
         },
-        bounds: super::EpochBoundsSnapshot {
+        bounds: super::snapshot::EpochBoundsSnapshot {
             global_fixings: Arc::new(Vec::<reduced_costs::GlobalFixing>::new()),
             best_dual_bound: None,
             incumbent_bound: None,
@@ -788,27 +788,27 @@ fn tree_lns_cap_reaches_submip_work_cap_and_deferred_root_fires_once() {
             held_limits: Arc::new(Vec::new()),
             nodes_explored: 16,
         },
-        primals: super::EpochPrimalSnapshots {
+        primals: super::snapshot::EpochPrimalSnapshots {
             incumbent_kernel_pool: Arc::new(Vec::new()),
             incumbent_rev: 0,
             root_primals: None,
             frac_snapshot: None,
         },
-        clock_ctx: super::EpochClockContext {
+        clock_ctx: super::snapshot::EpochClockContext {
             remaining_work_sub_ticks: None,
             epoch_index: 2,
             metrics: high_metrics,
             level_sub_ticks_at_epoch_start: 0,
             cumulative_sub_ticks_at_epoch_start: 0,
         },
-        runtime: super::EpochRuntimeMeta {
+        runtime: super::snapshot::EpochRuntimeMeta {
             heur_scheduler: Arc::new(scheduler::HeurScheduler::default()),
             search_regime: milp_model::kernel::regime::SearchRegime::default(),
             topology: worker::ExecutionTopology::SingleWorker,
             num_workers: 1,
         },
         #[cfg(feature = "vipr")]
-        vipr: super::EpochViprContext {
+        vipr: super::snapshot::EpochViprContext {
             snapshot: None,
             leaf_model: None,
         },
@@ -839,13 +839,15 @@ fn tree_lns_cap_reaches_submip_work_cap_and_deferred_root_fires_once() {
         apply_tree_cuts: false,
         work_cap_sub_ticks: mip.search.epoch.epoch_work_budget.sub_ticks(),
     };
-    let res1 = super::execute_worker_assignment(&mut slot, &assign, &view, None).expect("run1");
+    let res1 =
+        super::execute::execute_worker_assignment(&mut slot, &assign, &view, None).expect("run1");
     assert!(slot.heur_runtime.deferred_root_fired);
     assert!(res1.primal.heur_delta.deferred_root_fired);
     assert!(!res1.primal.heur_delta.events.is_empty());
     assert!(!res1.primal.candidates.is_empty());
 
-    let res2 = super::execute_worker_assignment(&mut slot, &assign, &view, None).expect("run2");
+    let res2 =
+        super::execute::execute_worker_assignment(&mut slot, &assign, &view, None).expect("run2");
     assert!(res2.primal.heur_delta.events.is_empty());
 }
 
@@ -917,24 +919,24 @@ fn node_batch_executes_credit_gated_live_node_dive_without_tree_heur_slot() {
     let view = super::EpochSharedView {
         ctx: Arc::clone(&ctx),
         mip_policy: mip,
-        tables: super::EpochSharedTables {
-            pool: super::SharedTableSnapshot {
+        tables: super::snapshot::EpochSharedTables {
+            pool: super::snapshot::SharedTableSnapshot {
                 table: Some(Arc::new(pool::CutPool::with_capacity(8))),
                 rev: 1,
                 last_writer: None,
             },
-            clauses: super::SharedTableSnapshot {
+            clauses: super::snapshot::SharedTableSnapshot {
                 table: Some(Arc::new(conflict::ConflictStore::from_policy(&mip.kernel))),
                 rev: 1,
                 last_writer: None,
             },
-            pseudocosts: super::SharedTableSnapshot {
+            pseudocosts: super::snapshot::SharedTableSnapshot {
                 table: Some(Arc::new(super::branch::PseudocostTable::new(1))),
                 rev: 1,
                 last_writer: None,
             },
         },
-        bounds: super::EpochBoundsSnapshot {
+        bounds: super::snapshot::EpochBoundsSnapshot {
             global_fixings: Arc::new(Vec::<reduced_costs::GlobalFixing>::new()),
             best_dual_bound: None,
             incumbent_bound: None,
@@ -942,27 +944,27 @@ fn node_batch_executes_credit_gated_live_node_dive_without_tree_heur_slot() {
             held_limits: Arc::new(Vec::new()),
             nodes_explored: 4,
         },
-        primals: super::EpochPrimalSnapshots {
+        primals: super::snapshot::EpochPrimalSnapshots {
             incumbent_kernel_pool: Arc::new(Vec::new()),
             incumbent_rev: 0,
             root_primals: None,
             frac_snapshot: None,
         },
-        clock_ctx: super::EpochClockContext {
+        clock_ctx: super::snapshot::EpochClockContext {
             remaining_work_sub_ticks: None,
             epoch_index: 1,
             metrics: m,
             level_sub_ticks_at_epoch_start: 0,
             cumulative_sub_ticks_at_epoch_start: 0,
         },
-        runtime: super::EpochRuntimeMeta {
+        runtime: super::snapshot::EpochRuntimeMeta {
             heur_scheduler: Arc::new(scheduler::HeurScheduler::default()),
             search_regime: milp_model::kernel::regime::SearchRegime::default(),
             topology: worker::ExecutionTopology::SingleWorker,
             num_workers: 1,
         },
         #[cfg(feature = "vipr")]
-        vipr: super::EpochViprContext {
+        vipr: super::snapshot::EpochViprContext {
             snapshot: None,
             leaf_model: None,
         },
@@ -978,7 +980,7 @@ fn node_batch_executes_credit_gated_live_node_dive_without_tree_heur_slot() {
         work_cap_sub_ticks: mip.search.epoch.epoch_work_budget.sub_ticks(),
     };
 
-    let res = super::execute_worker_assignment(&mut slot, &assign, &view, None)
+    let res = super::execute::execute_worker_assignment(&mut slot, &assign, &view, None)
         .expect("node batch with live dive ok");
     assert!(
         !res.primal.candidates.is_empty(),
@@ -1080,24 +1082,24 @@ fn live_node_dive_not_suppressed_by_tie_bound_on_earlier_lex_level() {
     let view = super::EpochSharedView {
         ctx: Arc::clone(&ctx),
         mip_policy: mip,
-        tables: super::EpochSharedTables {
-            pool: super::SharedTableSnapshot {
+        tables: super::snapshot::EpochSharedTables {
+            pool: super::snapshot::SharedTableSnapshot {
                 table: Some(Arc::new(pool::CutPool::with_capacity(8))),
                 rev: 1,
                 last_writer: None,
             },
-            clauses: super::SharedTableSnapshot {
+            clauses: super::snapshot::SharedTableSnapshot {
                 table: Some(Arc::new(conflict::ConflictStore::from_policy(&mip.kernel))),
                 rev: 1,
                 last_writer: None,
             },
-            pseudocosts: super::SharedTableSnapshot {
+            pseudocosts: super::snapshot::SharedTableSnapshot {
                 table: Some(Arc::new(super::branch::PseudocostTable::new(1))),
                 rev: 1,
                 last_writer: None,
             },
         },
-        bounds: super::EpochBoundsSnapshot {
+        bounds: super::snapshot::EpochBoundsSnapshot {
             global_fixings: Arc::new(Vec::<reduced_costs::GlobalFixing>::new()),
             best_dual_bound: None,
             incumbent_bound: Some(inc_bound),
@@ -1105,7 +1107,7 @@ fn live_node_dive_not_suppressed_by_tie_bound_on_earlier_lex_level() {
             held_limits: Arc::new(Vec::new()),
             nodes_explored: 4,
         },
-        primals: super::EpochPrimalSnapshots {
+        primals: super::snapshot::EpochPrimalSnapshots {
             incumbent_kernel_pool: Arc::new(Vec::new()),
             incumbent_rev: 0,
             root_primals: None,
@@ -1122,21 +1124,21 @@ fn live_node_dive_not_suppressed_by_tie_bound_on_earlier_lex_level() {
                 ),
             })),
         },
-        clock_ctx: super::EpochClockContext {
+        clock_ctx: super::snapshot::EpochClockContext {
             remaining_work_sub_ticks: None,
             epoch_index: 1,
             metrics: m,
             level_sub_ticks_at_epoch_start: 0,
             cumulative_sub_ticks_at_epoch_start: 0,
         },
-        runtime: super::EpochRuntimeMeta {
+        runtime: super::snapshot::EpochRuntimeMeta {
             heur_scheduler: Arc::new(scheduler::HeurScheduler::default()),
             search_regime: milp_model::kernel::regime::SearchRegime::default(),
             topology: worker::ExecutionTopology::SingleWorker,
             num_workers: 1,
         },
         #[cfg(feature = "vipr")]
-        vipr: super::EpochViprContext {
+        vipr: super::snapshot::EpochViprContext {
             snapshot: None,
             leaf_model: None,
         },
@@ -1152,7 +1154,7 @@ fn live_node_dive_not_suppressed_by_tie_bound_on_earlier_lex_level() {
         work_cap_sub_ticks: mip.search.epoch.epoch_work_budget.sub_ticks(),
     };
 
-    let res = super::execute_worker_assignment(&mut slot, &assign, &view, None)
+    let res = super::execute::execute_worker_assignment(&mut slot, &assign, &view, None)
         .expect("earlier lex tie node batch ok");
     assert!(
         !res.primal.heur_delta.events.is_empty(),
@@ -1196,24 +1198,24 @@ fn worker_tree_heur_candidate_sets_found_candidate_and_skips_redundant_live_dive
     let view = super::EpochSharedView {
         ctx: Arc::clone(&ctx),
         mip_policy: mip,
-        tables: super::EpochSharedTables {
-            pool: super::SharedTableSnapshot {
+        tables: super::snapshot::EpochSharedTables {
+            pool: super::snapshot::SharedTableSnapshot {
                 table: Some(Arc::new(pool::CutPool::with_capacity(8))),
                 rev: 1,
                 last_writer: None,
             },
-            clauses: super::SharedTableSnapshot {
+            clauses: super::snapshot::SharedTableSnapshot {
                 table: Some(Arc::new(conflict::ConflictStore::from_policy(&mip.kernel))),
                 rev: 1,
                 last_writer: None,
             },
-            pseudocosts: super::SharedTableSnapshot {
+            pseudocosts: super::snapshot::SharedTableSnapshot {
                 table: Some(Arc::new(super::branch::PseudocostTable::new(1))),
                 rev: 1,
                 last_writer: None,
             },
         },
-        bounds: super::EpochBoundsSnapshot {
+        bounds: super::snapshot::EpochBoundsSnapshot {
             global_fixings: Arc::new(Vec::<reduced_costs::GlobalFixing>::new()),
             best_dual_bound: None,
             incumbent_bound: None,
@@ -1221,27 +1223,27 @@ fn worker_tree_heur_candidate_sets_found_candidate_and_skips_redundant_live_dive
             held_limits: Arc::new(Vec::new()),
             nodes_explored: 4,
         },
-        primals: super::EpochPrimalSnapshots {
+        primals: super::snapshot::EpochPrimalSnapshots {
             incumbent_kernel_pool: Arc::new(Vec::new()),
             incumbent_rev: 0,
             root_primals: None,
             frac_snapshot: None,
         },
-        clock_ctx: super::EpochClockContext {
+        clock_ctx: super::snapshot::EpochClockContext {
             remaining_work_sub_ticks: None,
             epoch_index: 1,
             metrics: m,
             level_sub_ticks_at_epoch_start: 0,
             cumulative_sub_ticks_at_epoch_start: 0,
         },
-        runtime: super::EpochRuntimeMeta {
+        runtime: super::snapshot::EpochRuntimeMeta {
             heur_scheduler: Arc::new(scheduler::HeurScheduler::default()),
             search_regime: milp_model::kernel::regime::SearchRegime::default(),
             topology: worker::ExecutionTopology::Parallel,
             num_workers: 2,
         },
         #[cfg(feature = "vipr")]
-        vipr: super::EpochViprContext {
+        vipr: super::snapshot::EpochViprContext {
             snapshot: None,
             leaf_model: None,
         },
@@ -1257,7 +1259,7 @@ fn worker_tree_heur_candidate_sets_found_candidate_and_skips_redundant_live_dive
         work_cap_sub_ticks: mip.search.epoch.epoch_work_budget.sub_ticks(),
     };
 
-    let res = super::execute_worker_assignment(&mut slot, &assign, &view, None)
+    let res = super::execute::execute_worker_assignment(&mut slot, &assign, &view, None)
         .expect("node batch with periodic heur ok");
     assert!(
         !res.primal.candidates.is_empty(),
@@ -1320,24 +1322,24 @@ fn live_dive_does_not_refill_after_restart_slot_rebuild_and_scales_across_worker
         super::EpochSharedView {
             ctx: Arc::clone(&ctx),
             mip_policy: mp,
-            tables: super::EpochSharedTables {
-                pool: super::SharedTableSnapshot {
+            tables: super::snapshot::EpochSharedTables {
+                pool: super::snapshot::SharedTableSnapshot {
                     table: Some(Arc::new(pool::CutPool::with_capacity(8))),
                     rev: 1,
                     last_writer: None,
                 },
-                clauses: super::SharedTableSnapshot {
+                clauses: super::snapshot::SharedTableSnapshot {
                     table: Some(Arc::new(conflict::ConflictStore::from_policy(&mp.kernel))),
                     rev: 1,
                     last_writer: None,
                 },
-                pseudocosts: super::SharedTableSnapshot {
+                pseudocosts: super::snapshot::SharedTableSnapshot {
                     table: Some(Arc::new(super::branch::PseudocostTable::new(1))),
                     rev: 1,
                     last_writer: None,
                 },
             },
-            bounds: super::EpochBoundsSnapshot {
+            bounds: super::snapshot::EpochBoundsSnapshot {
                 global_fixings: Arc::new(Vec::<reduced_costs::GlobalFixing>::new()),
                 best_dual_bound: None,
                 incumbent_bound: None,
@@ -1345,27 +1347,27 @@ fn live_dive_does_not_refill_after_restart_slot_rebuild_and_scales_across_worker
                 held_limits: Arc::new(Vec::new()),
                 nodes_explored: 50,
             },
-            primals: super::EpochPrimalSnapshots {
+            primals: super::snapshot::EpochPrimalSnapshots {
                 incumbent_kernel_pool: Arc::new(Vec::new()),
                 incumbent_rev: 0,
                 root_primals: None,
                 frac_snapshot: None,
             },
-            clock_ctx: super::EpochClockContext {
+            clock_ctx: super::snapshot::EpochClockContext {
                 remaining_work_sub_ticks: None,
                 epoch_index: 5,
                 metrics: m.clone(),
                 level_sub_ticks_at_epoch_start: 0,
                 cumulative_sub_ticks_at_epoch_start: 0,
             },
-            runtime: super::EpochRuntimeMeta {
+            runtime: super::snapshot::EpochRuntimeMeta {
                 heur_scheduler: Arc::new(hs),
                 search_regime: milp_model::kernel::regime::SearchRegime::default(),
                 topology: topo,
                 num_workers: usize::from(workers_u16),
             },
             #[cfg(feature = "vipr")]
-            vipr: super::EpochViprContext {
+            vipr: super::snapshot::EpochViprContext {
                 snapshot: None,
                 leaf_model: None,
             },
@@ -1442,24 +1444,24 @@ fn tree_lns_assignments_do_not_inherit_local_boxes_while_standard_and_deferred_d
     let view = super::EpochSharedView {
         ctx,
         mip_policy: mip,
-        tables: super::EpochSharedTables {
-            pool: super::SharedTableSnapshot {
+        tables: super::snapshot::EpochSharedTables {
+            pool: super::snapshot::SharedTableSnapshot {
                 table: Some(Arc::new(pool::CutPool::with_capacity(4))),
                 rev: 1,
                 last_writer: None,
             },
-            clauses: super::SharedTableSnapshot {
+            clauses: super::snapshot::SharedTableSnapshot {
                 table: Some(Arc::new(conflict::ConflictStore::from_policy(&mip.kernel))),
                 rev: 1,
                 last_writer: None,
             },
-            pseudocosts: super::SharedTableSnapshot {
+            pseudocosts: super::snapshot::SharedTableSnapshot {
                 table: Some(Arc::new(super::branch::PseudocostTable::new(1))),
                 rev: 1,
                 last_writer: None,
             },
         },
-        bounds: super::EpochBoundsSnapshot {
+        bounds: super::snapshot::EpochBoundsSnapshot {
             global_fixings: Arc::new(Vec::<reduced_costs::GlobalFixing>::new()),
             best_dual_bound: None,
             incumbent_bound: None,
@@ -1467,27 +1469,27 @@ fn tree_lns_assignments_do_not_inherit_local_boxes_while_standard_and_deferred_d
             held_limits: Arc::new(Vec::new()),
             nodes_explored: 0,
         },
-        primals: super::EpochPrimalSnapshots {
+        primals: super::snapshot::EpochPrimalSnapshots {
             incumbent_kernel_pool: Arc::new(Vec::new()),
             incumbent_rev: 0,
             root_primals: None,
             frac_snapshot: None,
         },
-        clock_ctx: super::EpochClockContext {
+        clock_ctx: super::snapshot::EpochClockContext {
             remaining_work_sub_ticks: None,
             epoch_index: 0,
             metrics: metrics::Metrics::new(),
             level_sub_ticks_at_epoch_start: 0,
             cumulative_sub_ticks_at_epoch_start: 0,
         },
-        runtime: super::EpochRuntimeMeta {
+        runtime: super::snapshot::EpochRuntimeMeta {
             heur_scheduler: Arc::new(scheduler::HeurScheduler::default()),
             search_regime: milp_model::kernel::regime::SearchRegime::default(),
             topology: worker::ExecutionTopology::SingleWorker,
             num_workers: 1,
         },
         #[cfg(feature = "vipr")]
-        vipr: super::EpochViprContext {
+        vipr: super::snapshot::EpochViprContext {
             snapshot: None,
             leaf_model: None,
         },
@@ -1633,24 +1635,24 @@ fn worker_assignment_prunes_dead_below_clauses_and_preserves_global_clauses() {
     let view = super::EpochSharedView {
         ctx,
         mip_policy: mip,
-        tables: super::EpochSharedTables {
-            pool: super::SharedTableSnapshot {
+        tables: super::snapshot::EpochSharedTables {
+            pool: super::snapshot::SharedTableSnapshot {
                 table: None,
                 rev: 1,
                 last_writer: None,
             },
-            clauses: super::SharedTableSnapshot {
+            clauses: super::snapshot::SharedTableSnapshot {
                 table: None,
                 rev: 1,
                 last_writer: Some((clock::WorkerId::MAIN, 1)),
             },
-            pseudocosts: super::SharedTableSnapshot {
+            pseudocosts: super::snapshot::SharedTableSnapshot {
                 table: None,
                 rev: 1,
                 last_writer: None,
             },
         },
-        bounds: super::EpochBoundsSnapshot {
+        bounds: super::snapshot::EpochBoundsSnapshot {
             global_fixings: Arc::new(Vec::<reduced_costs::GlobalFixing>::new()),
             best_dual_bound: None,
             incumbent_bound: None,
@@ -1658,27 +1660,27 @@ fn worker_assignment_prunes_dead_below_clauses_and_preserves_global_clauses() {
             held_limits: Arc::new(Vec::new()),
             nodes_explored: 0,
         },
-        primals: super::EpochPrimalSnapshots {
+        primals: super::snapshot::EpochPrimalSnapshots {
             incumbent_kernel_pool: Arc::new(Vec::new()),
             incumbent_rev: 0,
             root_primals: None,
             frac_snapshot: None,
         },
-        clock_ctx: super::EpochClockContext {
+        clock_ctx: super::snapshot::EpochClockContext {
             remaining_work_sub_ticks: None,
             epoch_index: 0,
             metrics: metrics::Metrics::new(),
             level_sub_ticks_at_epoch_start: 0,
             cumulative_sub_ticks_at_epoch_start: 0,
         },
-        runtime: super::EpochRuntimeMeta {
+        runtime: super::snapshot::EpochRuntimeMeta {
             heur_scheduler: Arc::new(scheduler::HeurScheduler::default()),
             search_regime: milp_model::kernel::regime::SearchRegime::default(),
             topology: worker::ExecutionTopology::SingleWorker,
             num_workers: 1,
         },
         #[cfg(feature = "vipr")]
-        vipr: super::EpochViprContext {
+        vipr: super::snapshot::EpochViprContext {
             snapshot: None,
             leaf_model: None,
         },
@@ -1694,7 +1696,7 @@ fn worker_assignment_prunes_dead_below_clauses_and_preserves_global_clauses() {
         apply_tree_cuts: false,
     };
 
-    let res = super::execute_worker_assignment(&mut slot, &assign, &view, None)
+    let res = super::execute::execute_worker_assignment(&mut slot, &assign, &view, None)
         .expect("worker assignment");
     assert!(res.tree.spawned.is_empty());
     assert!(!slot.local_clauses.has_local_clauses());

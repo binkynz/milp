@@ -12,10 +12,10 @@
 //!   Wiley, New York.
 
 mod bounds;
-mod coarsen;
+pub(crate) mod coarsen;
 mod dynamism;
 mod mir;
-mod shifted;
+pub(crate) mod shifted;
 
 use milp_core::domain;
 use milp_core::problem::{self, column};
@@ -28,9 +28,7 @@ pub use self::bounds::{
     BoundSides, Shift, SideAuthority, read_col_bound_sides, read_row_bound_sides,
     read_session_col_bound_sides, read_session_row_bound_sides,
 };
-pub(crate) use self::coarsen::{certifiable_combined_proof, is_combined_proof_certifiable};
 pub use self::mir::MirRounding;
-pub(crate) use self::shifted::ShiftedIntVar;
 
 /// Exact problem, bound-side, lineage, and certification context for fallback cut finalization.
 #[derive(Clone, Copy)]
@@ -459,7 +457,7 @@ pub(super) fn verify_vipr_cut(ctx: &FallbackContext<'_>, built: cut::Cut) -> Opt
                 .map(|&(col, c)| (col, i128::from(c)))
                 .collect();
             let upper_i128 = i128::from(built.upper());
-            let fixed = certifiable_combined_proof(
+            let fixed = coarsen::certifiable_combined_proof(
                 ctx.problem,
                 ctx.bound_sides,
                 built.proof().validity,

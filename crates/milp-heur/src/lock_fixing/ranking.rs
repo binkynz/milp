@@ -11,21 +11,35 @@ pub(super) fn try_emit_partial_or_repaired(
     current_vals: &[i64],
     best_partial: Option<&[i64]>,
     lp_policy: &policy::LpBridgePolicy,
-    target: verify::CompletionTarget,
+    target: verify::completion_stage::CompletionTarget,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
-) -> Result<verify::RuleOutcome, heur::HeurError> {
-    let first = verify::complete_or_defer_i64(km, current_vals, lp_policy, target, cancel, clock)?;
-    if !matches!(first, verify::RuleOutcome::None) {
+) -> Result<verify::completion_stage::RuleOutcome, heur::HeurError> {
+    let first = verify::completion_stage::complete_or_defer_i64(
+        km,
+        current_vals,
+        lp_policy,
+        target,
+        cancel,
+        clock,
+    )?;
+    if !matches!(first, verify::completion_stage::RuleOutcome::None) {
         return Ok(first);
     }
     if let Some(partial_vals) = best_partial
         && partial_vals != current_vals
     {
-        return verify::complete_or_defer_i64(km, partial_vals, lp_policy, target, cancel, clock);
+        return verify::completion_stage::complete_or_defer_i64(
+            km,
+            partial_vals,
+            lp_policy,
+            target,
+            cancel,
+            clock,
+        );
     }
 
-    Ok(verify::RuleOutcome::None)
+    Ok(verify::completion_stage::RuleOutcome::None)
 }
 
 pub(super) fn compute_order_metrics(

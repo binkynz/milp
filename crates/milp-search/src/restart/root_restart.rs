@@ -84,7 +84,7 @@ pub(super) fn detect_restarted_symmetry_if_due(
     let mut sym_clk =
         clock::DetClock::new(clock::WorkerId::MAIN, mip_policy.execution.family_weights());
     let rem_sym = search::remaining_work_sub_ticks(mip_policy, global_clock);
-    let sym_det = coordinator::run_bounded_symmetry(
+    let sym_det = coordinator::records::run_bounded_symmetry(
         &ctx_arc.problems.problem,
         mip_policy,
         rem_sym,
@@ -150,7 +150,7 @@ pub(crate) fn apply_root_restart(
     let col_map = |old_col| restarted_column(ctx_arc, &new_ctx, old_col);
     coord.tables.pseudocosts.table = Arc::new(coord.tables.pseudocosts.table.remapped(col_map));
     coord.tables.pseudocosts.rev = coord.tables.pseudocosts.rev.saturating_add(1);
-    coord.tables.pending_pseudocosts = match coordinator::remap_pending_pseudocosts(
+    coord.tables.pending_pseudocosts = match coordinator::records::remap_pending_pseudocosts(
         std::mem::take(&mut coord.tables.pending_pseudocosts),
         col_map,
     ) {
@@ -248,13 +248,13 @@ pub(crate) fn run_restarted_root(
             exact_held: &held_limits,
             held_levels: proof::HeldLevels::Only(&held_level_ids),
             cancel,
-            state: root::RootStageResume {
+            state: root::types::RootStageResume {
                 warm_basis: None,
                 resume: stage,
                 prior_root_lp_sub_ticks,
                 prior_lp_cost: hooks.global_metrics.lp_cost(),
             },
-            schedule: root::RootStageSchedule {
+            schedule: root::types::RootStageSchedule {
                 cut_schedule,
                 pre_lp_cap: mip_policy.search.budgets.root_stage_cap,
             },
@@ -278,7 +278,7 @@ pub(crate) fn run_restarted_root(
         .saturating_sub(clock_before)
         .saturating_sub(root_metrics.total_phase_sub_ticks());
     root_metrics.record_phase(metrics::Phase::RestartLexHandoff, unattributed);
-    coordinator::merge_into_metrics(hooks.global_metrics, &root_metrics);
+    coordinator::metrics_merge::merge_into_metrics(hooks.global_metrics, &root_metrics);
     coord.tables.cuts.table = cut_pool;
 
     let (incumbents, root_dual, next) = match root_out {

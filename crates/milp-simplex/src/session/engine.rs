@@ -6,15 +6,14 @@
 //! and Sifting engine state lazily on first dispatch so Dual and MIP child-node solves pay zero
 //! allocation or invalidation cost for unused engines.
 
-mod impls;
+pub(in crate::session) mod impls;
 
 use std::sync::atomic::AtomicBool;
 
 use milp_core::clock;
 use milp_exact::value;
 
-pub(in crate::session) use self::impls::SiftingDriver;
-use crate::basis::{self as shared_basis, unscaled};
+use crate::basis::{self as shared_basis, unscaled, verification};
 use crate::bound::vertex;
 use crate::cert;
 use crate::counter::{self, diagnostics as counter_diag};
@@ -75,7 +74,7 @@ pub(in crate::session) trait SimplexEngine {
     fn unconfirmed(
         &mut self,
         ctx: &mut EngineCtx<'_>,
-    ) -> Result<dual::session::Settlement, session::InvariantError>;
+    ) -> Result<verification::Settlement, session::InvariantError>;
 
     fn retry(
         &mut self,
@@ -141,14 +140,14 @@ impl EngineBank {
         &mut self,
         scaling: &scale::Scaling,
         settings: policy::SimplexPolicy,
-    ) -> SiftingDriver<'_> {
+    ) -> impls::SiftingDriver<'_> {
         let primal = self
             .primal
             .get_or_insert_with(|| Box::new(primal::Primal::new(scaling, settings)));
         let sifting = self
             .sifting
             .get_or_insert_with(|| Box::new(sifting::Sifting::new(scaling, settings)));
-        SiftingDriver::new(sifting, &mut self.dual, primal)
+        impls::SiftingDriver::new(sifting, &mut self.dual, primal)
     }
 
     pub(in crate::session) fn grow(&mut self, scaling: &scale::Scaling) {

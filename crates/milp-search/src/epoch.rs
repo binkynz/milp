@@ -44,8 +44,6 @@ pub(crate) fn mark_direct_sibling_explored(
     }
 }
 
-pub(crate) use scheduler::tree_lp_axis_sub_ticks;
-
 /// Work (sub-ticks) of one useful tree call of the LNS `rule`, within the per-call cap: the
 /// scheduler's measured entry and dive, priced before samples by [`scheduler::LnsCostPrior::for_tree`].
 #[must_use]
@@ -1462,11 +1460,11 @@ mod tests {
         m.record_phase(metrics::Phase::NodeLp, wu(400_000));
 
         assert_eq!(
-            super::tree_lp_axis_sub_ticks(true, wu(100_000), wu(200_000)),
+            super::scheduler::tree_lp_axis_sub_ticks(true, wu(100_000), wu(200_000)),
             wu(200_000)
         );
         assert_eq!(
-            super::tree_lp_axis_sub_ticks(false, wu(100_000), wu(200_000)),
+            super::scheduler::tree_lp_axis_sub_ticks(false, wu(100_000), wu(200_000)),
             wu(100_000)
         );
 

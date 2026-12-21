@@ -636,7 +636,7 @@ pub(crate) mod tests {
             1e-9,
             &policy::Feasibility {
                 primal: policy::Feasibility::default().primal,
-                dual: policy::DUAL_FEASIBILITY,
+                dual: policy::numerical::DUAL_FEASIBILITY,
             },
             ratio::Relaxation::Harris,
         );
@@ -730,7 +730,7 @@ pub(crate) mod tests {
             1e-9,
             &policy::Feasibility {
                 primal: policy::Feasibility::default().primal,
-                dual: policy::DUAL_FEASIBILITY,
+                dual: policy::numerical::DUAL_FEASIBILITY,
             },
             ratio::Relaxation::Harris,
         );
@@ -806,7 +806,7 @@ pub(crate) mod tests {
             policy::ZERO * 0.01,
             &policy::Feasibility {
                 primal: policy::Feasibility::default().primal,
-                dual: policy::DUAL_FEASIBILITY,
+                dual: policy::numerical::DUAL_FEASIBILITY,
             },
             ratio::Relaxation::Harris,
         );
@@ -919,7 +919,7 @@ pub(crate) mod tests {
             1e-9,
             &policy::Feasibility {
                 primal: policy::Feasibility::default().primal,
-                dual: policy::DUAL_FEASIBILITY,
+                dual: policy::numerical::DUAL_FEASIBILITY,
             },
             ratio::Relaxation::Harris,
         );

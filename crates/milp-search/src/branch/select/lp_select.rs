@@ -51,7 +51,8 @@ impl super::ReliabilitySelector {
         let primal_urgency = self.search_regime.steering().primal_urgency;
         let pseudo_cap = self.pseudo_cutoff_cap(lp_ctx.parent_obj, lp_ctx.cutoff);
 
-        let global_priors = pseudocost::resolved_global_priors(&self.table, Some(&self.steering));
+        let global_priors =
+            pseudocost::scoring::resolved_global_priors(&self.table, Some(&self.steering));
         let mut ranked_all: Vec<super::RankedCandidate<'_>> = eligible
             .iter()
             .copied()
@@ -461,7 +462,7 @@ impl super::ReliabilitySelector {
         let Some(winner) = winner else {
             return Ok(super::LpSelectOutcome::TightenedResolve(extra_fixings));
         };
-        let score_ppm = pseudocost::float_to_clamped_ppm(winner.raw_score);
+        let score_ppm = pseudocost::scoring::float_to_clamped_ppm(winner.raw_score);
 
         let cur_bounds = trail
             .bounds(winner.cand.col)

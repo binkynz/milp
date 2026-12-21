@@ -5,7 +5,7 @@
 //! buffer to amortize denominator reductions.
 
 mod dual;
-mod primal;
+pub(crate) mod primal;
 #[cfg(test)]
 mod tests;
 
@@ -16,7 +16,6 @@ use milp_exact::{number, rational};
 use milp_simplex::session::snapshot as simplex_snapshot;
 
 pub use self::dual::{dual_row_sign_ok, rc_sign_ok, verify_duals, verify_duals_and_bound};
-pub(crate) use self::primal::verify_orig_primals;
 pub use self::primal::{verify_linear_row_rational, verify_primals};
 
 /// Controls whether exact dual multiplier and reduced-cost rationals are materialized.

@@ -202,7 +202,7 @@ pub(super) fn run_stage_par_root(
                 mip_policy.search.lex_hold.carry_warm_basis,
             ));
             let suspended = Some(Box::new(super::SuspendedRootStage {
-                point: super::RootResumePoint::ParRoot {
+                point: super::types::RootResumePoint::ParRoot {
                     before_lp_fixings,
                     lowered: Some(lowered),
                     root_basis: Some(partial_basis),
@@ -280,7 +280,7 @@ pub(super) fn run_stage_par_root(
     let empty_u64: BTreeMap<problem::column::Id, u64> = BTreeMap::new();
     let cancel_atomic = rctx.cancel.map(clock::CancelToken::as_atomic);
     let mut polish_delta = metrics::MetricsDelta::new();
-    root_cuts::polish_root_lp_dual_bound(
+    root_cuts::purge::polish_root_lp_dual_bound(
         ctx,
         mip_policy,
         &mut primary_lp,
@@ -405,7 +405,7 @@ pub(super) fn run_stage_par_root(
                         )));
                     }
                     let mut polish_delta2 = metrics::MetricsDelta::new();
-                    root_cuts::polish_root_lp_dual_bound(
+                    root_cuts::purge::polish_root_lp_dual_bound(
                         ctx,
                         mip_policy,
                         &mut primary_lp,
@@ -581,7 +581,7 @@ pub(super) fn run_stage_par_root(
             &before_lp_fixings,
         );
         let suspended = Some(Box::new(super::SuspendedRootStage {
-            point: super::RootResumePoint::RootCuts {
+            point: super::types::RootResumePoint::RootCuts {
                 before_lp_fixings,
                 lowered,
                 lp_primals,
@@ -590,7 +590,7 @@ pub(super) fn run_stage_par_root(
                 root_lb: root_lb.clone(),
                 root_rc_raw,
                 root_heur_spent,
-                cut_session: Some(Box::new(super::ResumableRootCutSession {
+                cut_session: Some(Box::new(super::types::ResumableRootCutSession {
                     primary_lp: Box::new(primary_lp),
                     root_trail,
                     cut_loop_state: None,

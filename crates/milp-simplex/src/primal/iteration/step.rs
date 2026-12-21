@@ -14,10 +14,10 @@ struct ExchangePost<'a> {
     leaving: ratio::Leaving,
     touched: &'a [slot::Position],
     phase_mode: phase::PhaseMode,
-    agreement: policy::Agreement,
+    agreement: policy::numerical::Agreement,
     refactor_reason: Option<factor_policy::Reason>,
     allowance: domain::Allowance,
-    scope: partition::ColumnScope<'a>,
+    scope: partition::scope::ColumnScope<'a>,
 }
 
 impl primal::Primal {
@@ -31,7 +31,7 @@ impl primal::Primal {
             f64,
             ratio::StepClass,
             domain::Allowance,
-            partition::ColumnScope<'_>,
+            partition::scope::ColumnScope<'_>,
         ),
         clock: &mut clock::DetClock,
     ) -> Result<(), session::InvariantError> {
@@ -48,7 +48,7 @@ impl primal::Primal {
         }
         env.counters.flipped(1);
         env.counters.pivoted();
-        self.run.budget.charge(basis::Work::PIVOT);
+        self.run.budget.charge(basis::work::Work::PIVOT);
         self.run.col_tabu_retried = primal::ColTabuRetry::Idle;
         self.core.pricing.clear_tabu_cols();
         self.core.pricing.invalidate_shortlist(vars);
@@ -90,7 +90,7 @@ impl primal::Primal {
             pricing::Entering,
             ratio::Leaving,
             domain::Allowance,
-            partition::ColumnScope<'_>,
+            partition::scope::ColumnScope<'_>,
         ),
         clock: &mut clock::DetClock,
     ) -> Result<Option<dual_iter::Exit>, session::InvariantError> {
@@ -107,7 +107,7 @@ impl primal::Primal {
                     at: "primal::pivots",
                 })?;
         let agreement = basis.inverse().agreement(priced, leaving.alpha);
-        if agreement == policy::Agreement::Reject {
+        if agreement == policy::numerical::Agreement::Reject {
             self.run.pivot_rejects = self.run.pivot_rejects.saturating_add(1);
             env.counters.rejected();
             basis
@@ -138,7 +138,7 @@ impl primal::Primal {
         self.run.pivot_rejects = 0;
         let touched: Vec<slot::Position> = basis.workspace().column().keys_slice().to_vec();
         state.placement().pivot_primal(
-            partition::PrimalExchange {
+            partition::placement::PrimalExchange {
                 position: leaving.position,
                 entering: entering.var,
                 side: leaving.side,
@@ -195,7 +195,7 @@ impl primal::Primal {
         self.core.pricing.clear_tabu_cols();
         self.run.col_tabu_retried = primal::ColTabuRetry::Idle;
         env.counters.pivoted();
-        self.run.budget.charge(basis::Work::PIVOT);
+        self.run.budget.charge(basis::work::Work::PIVOT);
 
         let fp = state.partition().fingerprint();
         if fp == self.run.previous_basis_fingerprint || visit == recovery::Visit::Repeated {
@@ -230,7 +230,7 @@ impl primal::Primal {
         clock: &mut clock::DetClock,
     ) -> Result<Option<dual_iter::Exit>, session::InvariantError> {
         let vars = state.partition().vars();
-        let boundary = if post.agreement == policy::Agreement::Drifting {
+        let boundary = if post.agreement == policy::numerical::Agreement::Drifting {
             if let Some(exit) = self.verify_and_rebuild_primal(
                 basis,
                 state,
@@ -310,7 +310,7 @@ impl primal::Primal {
         (allowance, boundary, scope): (
             domain::Allowance,
             weights::StepBoundary,
-            partition::ColumnScope<'_>,
+            partition::scope::ColumnScope<'_>,
         ),
         clock: &mut clock::DetClock,
     ) -> Result<(), session::InvariantError> {

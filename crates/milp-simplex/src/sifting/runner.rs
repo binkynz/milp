@@ -310,7 +310,7 @@ impl super::Sifting {
                                     let _ = basis.recompute_duals_scoped(
                                         state,
                                         env.scaling,
-                                        partition::ColumnScope::All,
+                                        partition::scope::ColumnScope::All,
                                     )?;
                                     self.engines.terminal = session::ActiveEngine::Primal;
                                     self.stage =
@@ -506,7 +506,7 @@ impl super::Sifting {
                             basis,
                             state,
                             run_env,
-                            partition::ColumnScope::All,
+                            partition::scope::ColumnScope::All,
                             clock,
                         )?;
                         Ok(self.advance_primal_stage(

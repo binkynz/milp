@@ -2,7 +2,6 @@
 
 use crate::basis::{self, unscaled, verification};
 use crate::counter::{self, diagnostics as counter_diag};
-use crate::dual::iteration as dual_iter;
 use crate::primal;
 use crate::primal::long_step;
 use crate::primal::perturbation;
@@ -19,7 +18,7 @@ pub(super) struct PrimalCore {
     pub(super) pricing: pricing::Pricing,
     pub(super) expand: ratio::ExpandState,
     pub(super) perturbation: perturbation::Perturbation,
-    pub(super) debt: dual_iter::Debt,
+    pub(super) debt: crate::basis::work::Debt,
 }
 
 impl PrimalCore {
@@ -77,7 +76,7 @@ impl StallState {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct RunState {
     pub(super) ratio_scratch: long_step::RatioScratch,
-    pub(super) budget: basis::Budget,
+    pub(super) budget: basis::work::Budget,
     pub(super) previous_basis_fingerprint: state::partition::Fingerprint,
     pub(super) rebuilds_since_polish: u32,
     pub(super) pivot_rejects: u32,
@@ -90,5 +89,5 @@ pub(super) struct RunState {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct ClockedStats {
     pub(super) touched: counter::Touched,
-    pub(super) work: counter::ClockWorkDeltas,
+    pub(super) work: counter::touched::ClockWorkDeltas,
 }

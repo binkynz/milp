@@ -599,7 +599,7 @@ mod tests {
             &mut bs,
             &scaling,
             &mut st,
-            crate::state::partition::ColumnScope::All,
+            crate::state::partition::scope::ColumnScope::All,
         )
         .unwrap();
 

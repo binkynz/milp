@@ -6,9 +6,9 @@
 //! [`Model::minimize`] / [`Model::maximize`] / [`Model::add_level`], then finalize via a single
 //! fallible [`Model::build`] into an immutable, `Send + Sync` [`BuiltModel`].
 
-mod bounds;
+pub(crate) mod bounds;
 mod build;
-mod expr;
+pub(crate) mod expr;
 mod types;
 
 use std::fmt;
@@ -16,9 +16,7 @@ use std::sync::Arc;
 
 use milp_core::problem::{self, column, objective};
 
-pub(crate) use self::bounds::RawVarBounds;
 pub use self::bounds::{Bounds, ConstraintRange, IntBounds, RealBounds};
-pub(crate) use self::expr::coerce_coeff;
 pub use self::expr::{
     CardinalityConstraint, ExprTerm, IndicatorConstraint, IntoCoeff, IntoConstraint,
     IntoLinearExpr, IntoRhs, LinearConstraint, LinearExpr, Trigger, eq, ge, le, range, sum,
@@ -181,7 +179,11 @@ impl Model {
     /// Adds an integer variable constrained to `bounds` (`0..=10`, `0..10`, `0..`, `..=10`, `..`).
     pub fn int_var(&mut self, bounds: impl bounds::IntBounds) -> Result<Var, BuildError> {
         let pair = bounds.into_raw_int_bounds()?;
-        self.push_var(RawVarBounds::from_pair(pair), VarKind::Integer, None)
+        self.push_var(
+            bounds::RawVarBounds::from_pair(pair),
+            VarKind::Integer,
+            None,
+        )
     }
 
     /// Adds a named integer variable constrained to `bounds`.
@@ -192,7 +194,7 @@ impl Model {
     ) -> Result<Var, BuildError> {
         let pair = bounds.into_raw_int_bounds()?;
         self.push_var(
-            RawVarBounds::from_pair(pair),
+            bounds::RawVarBounds::from_pair(pair),
             VarKind::Integer,
             Some(name.into()),
         )
@@ -212,7 +214,11 @@ impl Model {
     /// or [`exact::Rational`] / [`exact::Decimal`] intervals).
     pub fn real_var(&mut self, bounds: impl bounds::RealBounds) -> Result<Var, BuildError> {
         let pair = bounds.into_raw_real_bounds()?;
-        self.push_var(RawVarBounds::from_pair(pair), VarKind::Continuous, None)
+        self.push_var(
+            bounds::RawVarBounds::from_pair(pair),
+            VarKind::Continuous,
+            None,
+        )
     }
 
     /// Adds a named continuous variable constrained to `bounds`.
@@ -223,7 +229,7 @@ impl Model {
     ) -> Result<Var, BuildError> {
         let pair = bounds.into_raw_real_bounds()?;
         self.push_var(
-            RawVarBounds::from_pair(pair),
+            bounds::RawVarBounds::from_pair(pair),
             VarKind::Continuous,
             Some(name.into()),
         )
@@ -376,8 +382,12 @@ impl Model {
     }
 }
 
-pub(crate) fn extract_real_bounds(bounds: impl RealBounds) -> Result<RawVarBounds, BuildError> {
-    bounds.into_raw_real_bounds().map(RawVarBounds::from_pair)
+pub(crate) fn extract_real_bounds(
+    bounds: impl RealBounds,
+) -> Result<bounds::RawVarBounds, BuildError> {
+    bounds
+        .into_raw_real_bounds()
+        .map(bounds::RawVarBounds::from_pair)
 }
 
 /// Immutable, validated canonical model ready for solving, exact LP lowering, or checking.

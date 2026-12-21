@@ -226,7 +226,9 @@ pub fn verify_replay(
                     .get(row.slot())
                     .and_then(|o| o.as_ref())
                 {
-                    if !ops::replay_coefficient_tightened(&mut ws, r_idx, col_slot, *coeff, clock) {
+                    if !ops::coeff::replay_coefficient_tightened(
+                        &mut ws, r_idx, col_slot, *coeff, clock,
+                    ) {
                         return Err(ReplayError::InvalidRecord { index: idx });
                     }
                 } else if let Some(i_idx) = ws
@@ -235,7 +237,7 @@ pub fn verify_replay(
                     .iter()
                     .position(|ind| ind.live && ind.orig_id == Some(*row))
                 {
-                    if !ops::replay_indicator_coefficient_tightened(
+                    if !ops::coeff::replay_indicator_coefficient_tightened(
                         &mut ws, i_idx, col_slot, *coeff,
                     ) {
                         return Err(ReplayError::InvalidRecord { index: idx });
@@ -245,7 +247,7 @@ pub fn verify_replay(
                 }
             }
             record::Record::ColumnsMerged { into, absorbed } => {
-                ops::replay_columns_merged(&mut ws, *into, *absorbed, idx)?;
+                ops::merge::replay_columns_merged(&mut ws, *into, *absorbed, idx)?;
             }
             record::Record::Substituted { column, row } => {
                 ops::replay_equality_substitution(&mut ws, *column, *row, Some(1), clock, idx)?;
@@ -1029,7 +1031,7 @@ mod tests {
 
         let mut clk1 = test_clock();
         let mut ws1 = super::working::Working::from_problem(&p1, None, &mut clk1).expect("ws1");
-        super::ops::replay_columns_merged(&mut ws1, x0, x1, 0).expect("valid merge");
+        super::ops::merge::replay_columns_merged(&mut ws1, x0, x1, 0).expect("valid merge");
         assert_eq!(
             ws1.cols.boxes.first().map(|bx| (bx.lower(), bx.upper())),
             Some((1, 7))
@@ -1219,7 +1221,7 @@ mod tests {
                 }
             }
             assert!(matches!(
-                super::ops::replay_columns_merged(&mut ws, c0, c1, 0),
+                super::ops::merge::replay_columns_merged(&mut ws, c0, c1, 0),
                 Err(super::ReplayError::InvalidRecord { index: 0 })
             ));
             assert_eq!(ws.cols.eliminated.get(c1.slot()).copied(), Some(false));

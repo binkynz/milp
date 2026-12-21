@@ -7,7 +7,7 @@ use milp_core::problem::{builder, column, constraint, objective};
 use milp_core::space::{node as space_node, validity};
 use milp_exact::number;
 
-use crate::branch::{eval, state, store};
+use crate::branch::{eval, state, store, tree_cuts};
 
 #[test]
 fn bound_dominance_checks_at_most_and_strictly_better_incumbent() {
@@ -72,41 +72,41 @@ fn should_polish_dual_bound_triggers_for_small_gap_or_integer_lattice_window() {
     let lb_wide = milp_exact::number::Rational::from(99_i128);
     let lb_near_int = milp_exact::number::Rational::new(999_999, 10_000).unwrap();
     // Absent incumbent must never polish, even when node_lb is within 1e-5 below an integer.
-    assert!(!eval::should_polish_dual_bound(
+    assert!(!eval::polish::should_polish_dual_bound(
         policy::CertifiedMode::Off,
         None,
         Some(&lb_wide),
     ));
-    assert!(!eval::should_polish_dual_bound(
+    assert!(!eval::polish::should_polish_dual_bound(
         policy::CertifiedMode::Off,
         None,
         Some(&lb_near_int),
     ));
-    assert!(!eval::should_polish_dual_bound(
+    assert!(!eval::polish::should_polish_dual_bound(
         policy::CertifiedMode::Vipr,
         Some(&inc),
         Some(&milp_exact::number::Rational::new(999_999_999, 10_000_000).unwrap()),
     ));
     // Wide gap (> 1e-7 * max(1, |inc|)) must not polish.
-    assert!(!eval::should_polish_dual_bound(
+    assert!(!eval::polish::should_polish_dual_bound(
         policy::CertifiedMode::Off,
         Some(&inc),
         Some(&lb_near_int),
     ));
     // Zero or negative gap must not polish.
-    assert!(!eval::should_polish_dual_bound(
+    assert!(!eval::polish::should_polish_dual_bound(
         policy::CertifiedMode::Off,
         Some(&inc),
         Some(&inc),
     ));
     // Within 1e-7 * max(1, |inc|) and non-Vipr must polish.
     let lb_tiny_gap = milp_exact::number::Rational::new(999_999_990, 10_000_000).unwrap();
-    assert!(eval::should_polish_dual_bound(
+    assert!(eval::polish::should_polish_dual_bound(
         policy::CertifiedMode::Off,
         Some(&inc),
         Some(&lb_tiny_gap),
     ));
-    assert!(eval::should_polish_dual_bound(
+    assert!(eval::polish::should_polish_dual_bound(
         policy::CertifiedMode::Checked,
         Some(&inc),
         Some(&lb_tiny_gap),
@@ -187,7 +187,7 @@ fn post_cut_lp_resolve_respects_remaining_frame_budget() {
         let mut unframed_metrics = kernel_metrics::MetricsDelta::new();
         let before_unframed = clk.spent_sub_ticks();
         let unframed_res = crate::branch::test_helpers::run_node_cut_round(
-            eval::NodeCutRoundRequest {
+            tree_cuts::NodeCutRoundRequest {
                 ctx: &ctx,
                 node: &node,
                 primals: &primal,
@@ -217,7 +217,7 @@ fn post_cut_lp_resolve_respects_remaining_frame_budget() {
         let frame_cap = (total_unframed_sub / 2).max(1);
         let mut frame = clk.push_frame_sub_ticks(frame_cap);
         let framed_res = crate::branch::test_helpers::run_node_cut_round(
-            eval::NodeCutRoundRequest {
+            tree_cuts::NodeCutRoundRequest {
                 ctx: &ctx,
                 node: &node,
                 primals: &primal,
@@ -310,7 +310,7 @@ fn collect_fractional_candidates_basic_matches_dense_across_width_ladder() {
         let inference_gains: Vec<u64> = (0..cols)
             .map(|i| u64::try_from((i % 4) * 10).unwrap_or(0))
             .collect();
-        let expected = eval::collect_fractional_candidates_dense(
+        let expected = eval::candidates::collect_fractional_candidates_dense(
             &prob,
             &tr,
             &primals,
@@ -318,11 +318,11 @@ fn collect_fractional_candidates_basic_matches_dense_across_width_ladder() {
             4.0,
             &inference_gains,
         );
-        let basic = eval::collect_fractional_candidates_basic_dense(
+        let basic = eval::candidates::collect_fractional_candidates_basic_dense(
             &prob,
             &tr,
             &primals,
-            eval::DenseCandidateScores {
+            eval::candidates::DenseCandidateScores {
                 conflict_scores: &conflict_scores,
                 conflict_max: 4.0,
                 inference_gains: &inference_gains,
@@ -332,7 +332,12 @@ fn collect_fractional_candidates_basic_matches_dense_across_width_ladder() {
         assert_eq!(basic, expected, "cols={cols}, rhs={upper_rhs}");
         let basic_ids: Vec<column::Id> = lp.basic_mip_columns().collect();
         assert_eq!(
-            eval::has_fractional_integer_in(&prob, &tr, &primals, basic_ids.into_iter()),
+            eval::candidates::has_fractional_integer_in(
+                &prob,
+                &tr,
+                &primals,
+                basic_ids.into_iter()
+            ),
             !expected.is_empty()
         );
     }

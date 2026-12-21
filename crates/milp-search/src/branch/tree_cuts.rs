@@ -14,9 +14,7 @@ use milp_model::{ablation, policy};
 use crate::branch::{eval, state, store};
 
 mod controller;
-mod round;
-
-pub(super) use self::round::{NodeCutRoundRuntime, run_node_cut_round_with_controller};
+pub(super) mod round;
 
 pub(super) const MIN_TREE_CUT_WORK_SUB_TICKS: u64 =
     clock::DetClock::work_units_to_sub_ticks(16_384);

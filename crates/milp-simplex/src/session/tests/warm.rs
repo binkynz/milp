@@ -45,7 +45,11 @@ fn dual_feasible(engine: &session::Session) -> bool {
 
     state
         .price()
-        .ensure_feasible(state.partition(), state.domain(), policy::DUAL_FEASIBILITY)
+        .ensure_feasible(
+            state.partition(),
+            state.domain(),
+            policy::numerical::DUAL_FEASIBILITY,
+        )
         .is_ok()
 }
 
@@ -66,7 +70,7 @@ fn a_fixed_variable_whose_reduced_cost_changed_sign_is_dual_feasible_after_undo(
         engine.state().partition().status(x0).unwrap(),
         partition::Status::Lower
     );
-    assert!(engine.state().price().reduced(x0).unwrap() < -policy::DUAL_FEASIBILITY);
+    assert!(engine.state().price().reduced(x0).unwrap() < -policy::numerical::DUAL_FEASIBILITY);
 
     engine.undo(root).unwrap();
 
@@ -759,7 +763,7 @@ fn nonbasic_only_cost_restoration_skips_full_reprice_and_matches_cold() {
             .basis
             .restore_carried(&mut engine.state, engine.spec.problem.scaling())
             .unwrap(),
-        shared_basis::Restored::Carried
+        shared_basis::verify::Restored::Carried
     );
     assert_eq!(engine.state.price().y(), &y_before);
     engine.tally();
@@ -823,7 +827,7 @@ fn basic_cost_alteration_falls_back_cleanly_to_full_reprice() {
             .basis
             .restore_carried(&mut engine.state, engine.spec.problem.scaling())
             .unwrap(),
-        shared_basis::Restored::Fallback
+        shared_basis::verify::Restored::Fallback
     );
     assert_eq!(engine.state, snapshot_state);
     engine.tally();
@@ -905,7 +909,7 @@ fn cancelling_shifts_and_absorbed_wide_shifts_restore_bitwise_with_reprice() {
             .basis
             .restore_carried(&mut engine.state, engine.spec.problem.scaling())
             .unwrap(),
-        shared_basis::Restored::Carried
+        shared_basis::verify::Restored::Carried
     );
     assert_eq!(
         engine.state.price().reduced(var).unwrap().to_bits(),

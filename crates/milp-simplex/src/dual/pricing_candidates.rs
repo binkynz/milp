@@ -374,8 +374,12 @@ mod tests {
             let slot = u32::try_from(slot).unwrap();
             if infeasibility != 0.0 && !excluded.get(slot as usize).unwrap() {
                 let var = slot::Var::from_slot(slot);
-                best =
-                    selection::Choice::better(best, position(slot), var, (infeasibility, weight));
+                best = selection::scoring::Choice::better(
+                    best,
+                    position(slot),
+                    var,
+                    (infeasibility, weight),
+                );
             }
         }
         best.map(|best| (best.leaving(), best.tie()))
@@ -393,7 +397,7 @@ mod tests {
                     var,
                     infeasibility,
                 },
-                selection::Choice::score(infeasibility, weight),
+                selection::scoring::Choice::score(infeasibility, weight),
             )
         })
     }

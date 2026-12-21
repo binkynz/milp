@@ -40,7 +40,7 @@ impl workspace::Workspace {
         scaling: &scale::Scaling,
         state: &state::State,
         finish: PriceFinish,
-        scope: partition::ColumnScope<'_>,
+        scope: partition::scope::ColumnScope<'_>,
     ) -> Result<(), session::InvariantError> {
         let rho_count = self.tableau.rho.count();
         let estimated_entries: usize = self
@@ -123,7 +123,7 @@ impl workspace::Workspace {
         scaling: &scale::Scaling,
         state: &state::State,
         density: PriceDensity,
-        scope: partition::ColumnScope<'_>,
+        scope: partition::scope::ColumnScope<'_>,
     ) -> Result<(), session::InvariantError> {
         let missing = session::InvariantError {
             at: "price::price_rows",
@@ -254,7 +254,7 @@ impl workspace::Workspace {
         scaling: &scale::Scaling,
         partition: &partition::Partition,
         output: ColumnOutput,
-        scope: partition::ColumnScope<'_>,
+        scope: partition::scope::ColumnScope<'_>,
     ) -> Result<(), session::InvariantError> {
         let missing = session::InvariantError {
             at: "price::price_columns",
@@ -311,7 +311,7 @@ impl workspace::Workspace {
                     continue;
                 }
                 if (check_side && *sides.get(slot).ok_or(missing)? == 0)
-                    || (matches!(scope, partition::ColumnScope::Mask(_))
+                    || (matches!(scope, partition::scope::ColumnScope::Mask(_))
                         && !scope.allows(var, structurals_u32))
                 {
                     continue;
@@ -601,7 +601,7 @@ mod tests {
                     &scaling,
                     st.partition(),
                     price::ColumnOutput::Listed,
-                    partition::ColumnScope::All,
+                    partition::scope::ColumnScope::All,
                 )
                 .unwrap();
 
@@ -718,7 +718,7 @@ mod tests {
                     &scaling,
                     st.partition(),
                     price::ColumnOutput::Listed,
-                    partition::ColumnScope::All,
+                    partition::scope::ColumnScope::All,
                 )
                 .unwrap();
             assert_eq!(

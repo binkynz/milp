@@ -91,7 +91,7 @@ pub(super) fn finalize_levels_outcome(
         } else if acc.final_opt.is_none() || !fctx.problem.tie().entries().is_empty() {
             acc.final_opt = assembled_incumbent
                 .as_ref()
-                .and_then(|rec| commit::build_opt_witness(fctx.problem, rec, last_lvl_id));
+                .and_then(|rec| commit::verify::build_opt_witness(fctx.problem, rec, last_lvl_id));
         }
     }
 

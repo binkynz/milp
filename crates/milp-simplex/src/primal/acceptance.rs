@@ -89,9 +89,9 @@ pub(crate) struct VerifyContext<'a> {
     pub(crate) model: &'a model::Model,
     pub(crate) scaling: &'a scale::Scaling,
     pub(crate) counters: &'a mut counter::Counters,
-    pub(crate) budget: &'a mut basis::Budget,
+    pub(crate) budget: &'a mut basis::work::Budget,
     pub(crate) allowance: domain::Allowance,
-    pub(crate) scope: partition::ColumnScope<'a>,
+    pub(crate) scope: partition::scope::ColumnScope<'a>,
     pub(crate) dual_scope: DualCheckScope,
     pub(crate) cancel: Option<&'a AtomicBool>,
 }
@@ -116,7 +116,7 @@ pub(crate) fn verify_phase2_optimum(
         );
     if need_verify {
         let mut adapter = PricingAdapter::new(pricing, vars);
-        let env = basis::VerifyEnv {
+        let env = basis::verify::VerifyEnv {
             state,
             scaling: ctx.scaling,
             counters: ctx.counters,
@@ -130,14 +130,16 @@ pub(crate) fn verify_phase2_optimum(
             ctx.scope,
         )?;
         match verified {
-            basis::Verified::Cancelled => return Ok(PhaseTwoVerdict::Cancelled),
-            basis::Verified::Trouble(trouble) => return Ok(PhaseTwoVerdict::Trouble(trouble)),
-            basis::Verified::Trusted(moved) => {
-                if moved != basis::Moved::Kept {
+            basis::verify::Verified::Cancelled => return Ok(PhaseTwoVerdict::Cancelled),
+            basis::verify::Verified::Trouble(trouble) => {
+                return Ok(PhaseTwoVerdict::Trouble(trouble));
+            }
+            basis::verify::Verified::Trusted(moved) => {
+                if moved != basis::verify::Moved::Kept {
                     pricing.mark_weights_for_reset();
                 }
             }
-            basis::Verified::Carried => {}
+            basis::verify::Verified::Carried => {}
         }
 
         if restored {
@@ -170,7 +172,7 @@ pub(crate) fn verify_phase2_optimum(
 /// returning `(improving, vars_scanned)`.
 pub(crate) fn has_improving_dual(
     state: &state::State,
-    (scope, structurals): (partition::ColumnScope<'_>, u32),
+    (scope, structurals): (partition::scope::ColumnScope<'_>, u32),
     dual_tol: f64,
     retry_guard: Option<unscaled::RetryDualGuard<'_>>,
 ) -> Result<(bool, u64), session::InvariantError> {

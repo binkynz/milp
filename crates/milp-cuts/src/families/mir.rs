@@ -569,7 +569,7 @@ mod tests {
         for a in [2_i128, 4, 8, 12] {
             let x = column::Id::new(0);
             let transformed = super::transform::MirTransformed {
-                integers: vec![exact::ShiftedIntVar {
+                integers: vec![exact::shifted::ShiftedIntVar {
                     col: x,
                     lower: Some(0),
                     upper: Some(10),
@@ -634,7 +634,7 @@ mod tests {
 
             let transformed = super::transform::MirTransformed {
                 integers: vec![
-                    exact::ShiftedIntVar {
+                    exact::shifted::ShiftedIntVar {
                         col: x,
                         lower: Some(0),
                         upper: Some(10),
@@ -642,7 +642,7 @@ mod tests {
                         shift: exact::Shift::Lower(0),
                         val: 0.375_f64,
                     },
-                    exact::ShiftedIntVar {
+                    exact::shifted::ShiftedIntVar {
                         col: y,
                         lower: Some(0),
                         upper: Some(10),

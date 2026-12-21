@@ -14,7 +14,7 @@ use crate::branch::{self, pseudocost, reduced_costs, state};
 #[cfg(feature = "vipr")]
 use crate::vipr_bridge;
 
-mod metrics_merge;
+pub(crate) mod metrics_merge;
 mod root_helpers;
 mod root_outcomes;
 mod root_stage;
@@ -25,7 +25,6 @@ mod tree_loop;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use self::metrics_merge::merge_into_metrics;
 use crate::{self as search, barrier, commit, holds, pure_lp, restart, root};
 
 /// Execution phase mode for a single-level solve invocation.
@@ -79,12 +78,7 @@ pub(crate) struct DeferredRootPolish {
     cuts: Vec<(pool::StampedRowRef, cut::Cut)>,
 }
 
-mod records;
-pub(crate) use self::records::{
-    LevelCarryover, LevelCertResult, LevelTelemetry, PriorTreeState, ReducedCostHandoff,
-    RestartRuntime, RootCarryover, SymmetryRuntime, is_column_identity, remap_pending_pseudocosts,
-    run_bounded_symmetry,
-};
+pub(crate) mod records;
 
 /// Suspended `EpochTreeSearch` state preserved across `TreeQuantum` slices.
 pub(crate) struct ResumableTreeState {
@@ -92,11 +86,11 @@ pub(crate) struct ResumableTreeState {
     pub(crate) coord: commit::CoordinatorState,
     pub(crate) barrier_runner: barrier::BarrierRunner,
     pub(crate) steering: pseudocost::SteeringTable,
-    pub(crate) root: RootCarryover,
-    pub(crate) rc_handoff: ReducedCostHandoff,
-    pub(crate) symmetry: SymmetryRuntime,
-    pub(crate) restart: RestartRuntime,
-    pub(crate) prior: PriorTreeState,
+    pub(crate) root: records::RootCarryover,
+    pub(crate) rc_handoff: records::ReducedCostHandoff,
+    pub(crate) symmetry: records::SymmetryRuntime,
+    pub(crate) restart: records::RestartRuntime,
+    pub(crate) prior: records::PriorTreeState,
 }
 
 /// Resumable single-block execution state conserved across `MULTI_BLOCK_PASSES`.
@@ -142,7 +136,7 @@ impl ResumableBlockState {
 pub(crate) struct SliceControl {
     pub(crate) mode: SolvePhaseMode,
     pub(crate) cached_reduced: Option<CachedReducedState>,
-    pub(crate) table_retention: restart::TableRetention,
+    pub(crate) table_retention: restart::finalize::TableRetention,
     pub(crate) resumable: Option<ResumableBlockState>,
 }
 
@@ -163,10 +157,10 @@ pub(crate) struct SingleLevelResult {
     pub(crate) incumbent: Option<search::IncumbentRecord>,
     pub(crate) ray: Option<proof::Ray>,
     pub(crate) optimality: Option<proof::Optimality>,
-    pub(crate) carryover: LevelCarryover,
+    pub(crate) carryover: records::LevelCarryover,
     pub(crate) heur_delta: heur::scheduler::SchedulerDelta,
-    pub(crate) telemetry: LevelTelemetry,
-    pub(crate) cert: LevelCertResult,
+    pub(crate) telemetry: records::LevelTelemetry,
+    pub(crate) cert: records::LevelCertResult,
 }
 
 /// Result returned by [`solve_single_level_with_control`] carrying optional suspended state.
@@ -189,7 +183,7 @@ pub(crate) fn solve_single_level(
         SliceControl {
             mode: SolvePhaseMode::Full,
             cached_reduced: None,
-            table_retention: restart::TableRetention::OnlyWhenIdentity,
+            table_retention: restart::finalize::TableRetention::OnlyWhenIdentity,
             resumable: None,
         },
         mip_policy,
@@ -231,7 +225,7 @@ pub(crate) fn solve_single_level_with_control(
     if let clock::CheckOutcome::Stop(reason) =
         search::check_budget(mip_policy, &global_clock, cancel)
     {
-        let mut res = restart::finalize_early_result(
+        let mut res = restart::finalize::finalize_early_result(
             active_level,
             search::SolveStatus::UnsettledStopped { reason },
             input,
@@ -276,7 +270,7 @@ pub(crate) fn solve_single_level_with_control(
         vipr_bridge::init_tree_vipr_state(cert_pol, &prob, active_level, mip_policy)?;
 
     if control.resumable.is_none()
-        && pure_lp::is_pure_lp_eligible(&prob, mip_policy, &input.held_limits)
+        && pure_lp::eligibility::is_pure_lp_eligible(&prob, mip_policy, &input.held_limits)
     {
         return setup::run_pure_lp_fast_path(
             input,
@@ -451,7 +445,7 @@ pub(crate) fn solve_single_level_with_control(
         coord.fixings.orig_fixings = carried_orig_fixings;
     }
     if coord.primal_dual.incumbent.is_some() {
-        let _ = commit::apply_incumbent_reduced_cost_fixings(
+        let _ = commit::verify::apply_incumbent_reduced_cost_fixings(
             &mut coord,
             &ctx_arc,
             mip_policy,
@@ -507,24 +501,24 @@ pub(crate) fn solve_single_level_with_control(
         coord,
         barrier_runner,
         steering,
-        root: RootCarryover {
+        root: records::RootCarryover {
             basis: root_basis,
             deferred_polish: deferred_root_polish,
             initial_postsolve,
             initial_root_dual,
             sub_mip_sub_ticks: root_sub_mip_sub_ticks,
         },
-        rc_handoff: ReducedCostHandoff {
+        rc_handoff: records::ReducedCostHandoff {
             root: root_reduced_costs,
             entry: None,
         },
-        symmetry: SymmetryRuntime::default(),
-        restart: RestartRuntime {
+        symmetry: records::SymmetryRuntime::default(),
+        restart: records::RestartRuntime {
             restarts_done: 0,
             monitor: restart_monitor,
             pending_root: None,
         },
-        prior: PriorTreeState {
+        prior: records::PriorTreeState {
             metrics: prior_metrics,
             heur: prior_heur,
             #[cfg(feature = "vipr")]

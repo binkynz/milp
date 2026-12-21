@@ -551,7 +551,7 @@ mod tests {
 
     #[test]
     fn adapted_weights_reweigh_only_stale_positions_and_preserve_provenance() {
-        use crate::dual::{devex_weight as weight, iteration};
+        use crate::dual::devex_weight as weight;
         use crate::model::{row, term};
 
         let instance = generator::Job {
@@ -635,9 +635,10 @@ mod tests {
                 weight::Provenance::Exact,
                 "extra_cuts={extra_cuts}"
             );
-            let mut expected_debt = iteration::Debt::default();
+            let mut expected_debt = crate::basis::work::Debt::default();
             expected_debt.owe(
-                iteration::Work::refactor(ext_rows).plus(iteration::Work::reweigh(extra_cuts)),
+                crate::basis::work::Work::refactor(ext_rows)
+                    .plus(crate::basis::work::Work::reweigh(extra_cuts)),
             );
             assert_eq!(
                 target.dual().debt(),
@@ -680,7 +681,8 @@ mod tests {
                 weight::Provenance::Unweighed
             );
             expected_debt.owe(
-                iteration::Work::refactor(ext_rows).plus(iteration::Work::reweigh(extra_cuts)),
+                crate::basis::work::Work::refactor(ext_rows)
+                    .plus(crate::basis::work::Work::reweigh(extra_cuts)),
             );
             assert_eq!(target.dual().debt(), expected_debt);
         }

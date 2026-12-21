@@ -3,7 +3,6 @@
 use std::sync::Arc;
 
 use super::fixtures;
-use crate::dual::iteration;
 use crate::dual::pricing;
 use crate::index::Key as _;
 use crate::model::{
@@ -239,8 +238,8 @@ fn a_rebuild_that_keeps_every_row_keeps_the_boxes() {
     assert_eq!(dropped.engine().counters().rebuilds.routine.load, 1);
 }
 
-fn owed(works: impl IntoIterator<Item = iteration::Work>) -> iteration::Debt {
-    let mut debt = iteration::Debt::default();
+fn owed(works: impl IntoIterator<Item = crate::basis::work::Work>) -> crate::basis::work::Debt {
+    let mut debt = crate::basis::work::Debt::default();
     for work in works {
         debt.owe(work);
     }
@@ -262,7 +261,7 @@ fn a_weighted_rebuild_that_drops_rows_keeps_the_factor_schedule() {
         let snapshot = old.basis(snapshot::Weights::Keep);
         old.load(&snapshot).unwrap();
         let owing = old.dual().debt();
-        assert_ne!(owing, iteration::Debt::default(), "{name}");
+        assert_ne!(owing, crate::basis::work::Debt::default(), "{name}");
         let drop = fixtures::basic_rows(&old, 3);
         assert!(!drop.is_empty(), "{name}");
 
@@ -271,13 +270,13 @@ fn a_weighted_rebuild_that_drops_rows_keeps_the_factor_schedule() {
         let rows = kept.engine().model().rows();
         assert_eq!(kept.engine().counters().rebuilds.routine.load, 1, "{name}");
         let mut expected = owing;
-        expected.owe(iteration::Work::refactor(rows));
+        expected.owe(crate::basis::work::Work::refactor(rows));
         assert_eq!(kept.engine().dual().debt(), expected, "{name}");
         assert_eq!(
             dropped.engine().dual().debt(),
             owed([
-                iteration::Work::refactor(rows),
-                iteration::Work::reweigh(rows)
+                crate::basis::work::Work::refactor(rows),
+                crate::basis::work::Work::reweigh(rows)
             ]),
             "{name}"
         );
@@ -543,7 +542,7 @@ fn mid_loop_reweigh_budget_retains_computed_weights_and_load_adapts_to_devex() {
     let crate::dual::devex_weight::ReweighOutcome::BudgetExhausted(work) = outcome else {
         panic!("expected mid-loop BudgetExhausted for budget={mid_budget}, est={est}");
     };
-    assert_ne!(work, crate::dual::iteration::Work::NONE);
+    assert_ne!(work, crate::basis::work::Work::NONE);
     // Exact prefix BTRANs computed before hitting `mid_budget` must be retained (`!= 1.0`),
     // not wiped back to `1.0`.
     assert!(

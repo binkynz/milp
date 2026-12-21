@@ -118,7 +118,7 @@ impl Acceptance {
         let reason = factor_policy::Reason::PossiblyOptimal;
 
         let verified = basis.rebuild(
-            basis::VerifyEnv {
+            basis::verify::VerifyEnv {
                 state,
                 scaling,
                 counters,
@@ -165,7 +165,7 @@ impl Acceptance {
         state.restore_costs();
         step.perturbation.stop();
         let verified = basis.verify_duals(
-            basis::VerifyEnv {
+            basis::verify::VerifyEnv {
                 state,
                 scaling,
                 counters,
@@ -214,8 +214,8 @@ impl Acceptance {
         let mut repriced = false;
         if altered || crossed {
             perturbation.stop();
-            let carried =
-                !crossed && basis.restore_carried(state, scaling)? == dual_basis::Restored::Carried;
+            let carried = !crossed
+                && basis.restore_carried(state, scaling)? == basis::verify::Restored::Carried;
             if !carried {
                 state.restore_costs();
                 basis.reprice(state, scaling)?;

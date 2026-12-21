@@ -3,7 +3,6 @@
 use std::sync::Arc;
 
 use crate::dual::devex_account as account;
-use crate::dual::iteration;
 use crate::dual::pricing;
 use crate::index::Key as _;
 use crate::model::{
@@ -386,8 +385,8 @@ fn weights(engine: &session::Session) -> Vec<f64> {
     engine.dual().pricing().weights().values().to_vec()
 }
 
-fn owed(works: impl IntoIterator<Item = iteration::Work>) -> iteration::Debt {
-    let mut debt = iteration::Debt::default();
+fn owed(works: impl IntoIterator<Item = crate::basis::work::Work>) -> crate::basis::work::Debt {
+    let mut debt = crate::basis::work::Debt::default();
     for work in works {
         debt.owe(work);
     }
@@ -441,17 +440,17 @@ fn a_batch_is_one_refactorisation_and_its_rows_exact_weights() {
             assert_eq!(
                 batch.dual().debt(),
                 owed([
-                    iteration::Work::refactor(rows + count),
-                    iteration::Work::reweigh(count),
-                    iteration::Work::entries(3 * u64::from(count)),
+                    crate::basis::work::Work::refactor(rows + count),
+                    crate::basis::work::Work::reweigh(count),
+                    crate::basis::work::Work::entries(3 * u64::from(count)),
                 ])
             );
             assert_eq!(
                 single.dual().debt(),
                 owed((1..=count).flat_map(|added| {
                     [
-                        iteration::Work::refactor(rows + added),
-                        iteration::Work::reweigh(1),
+                        crate::basis::work::Work::refactor(rows + added),
+                        crate::basis::work::Work::reweigh(1),
                     ]
                 }))
             );
@@ -515,14 +514,17 @@ fn a_refused_batch_names_its_row_and_changes_nothing() {
 #[test]
 fn a_batch_is_charged_by_its_entries() {
     let charged = |entries: u64| {
-        let work = iteration::Work::entries(entries);
+        let work = crate::basis::work::Work::entries(entries);
         let at = |count: u32| work.reaches(solve::Pivots::new(count));
         (1..=u32::MAX)
             .take_while(|&count| at(count))
             .last()
             .unwrap_or(0)
     };
-    assert_eq!(iteration::Work::entries(0), iteration::Work::NONE);
+    assert_eq!(
+        crate::basis::work::Work::entries(0),
+        crate::basis::work::Work::NONE
+    );
     // 5,000 rows of two entries and 5,000 rows of 500: ⌈10,000 / 1,024⌉ and ⌈2,500,000 / 1,024⌉.
     assert_eq!(charged(5_000 * 2), 10);
     assert_eq!(charged(5_000 * 500), 2_442);
@@ -568,7 +570,10 @@ fn a_batch_on_a_fresh_engine_waits_for_the_first_solve_to_factorise() {
 
     assert_eq!(ids, vec![row::Id::new(1), row::Id::new(2)]);
     assert_eq!(engine.counters().rebuilds.routine.cut, 0);
-    assert_eq!(engine.dual().debt(), owed([iteration::Work::entries(4)]));
+    assert_eq!(
+        engine.dual().debt(),
+        owed([crate::basis::work::Work::entries(4)])
+    );
     // x0 + x1 ≤ 1 and x1 + x2 ≤ 1 with three chosen: x1 = 0, x0 = x2 = 1 and one of x3, x4.
     assert_eq!(objective(&mut engine), 1.0 + 3.0 + 4.0);
 }

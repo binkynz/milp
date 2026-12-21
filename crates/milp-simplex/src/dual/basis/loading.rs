@@ -3,7 +3,7 @@
 use std::sync::atomic::AtomicBool;
 
 use crate::basis::{self, inverse};
-use crate::dual::{devex_weight as pricing_weight, iteration, pricing};
+use crate::dual::{devex_weight as pricing_weight, pricing};
 use crate::factor::{self, policy as factor_policy, route};
 use crate::index::Key as _;
 use crate::policy;
@@ -16,7 +16,7 @@ impl<'b> super::DualBasis<'b> {
         coverage: pricing::Coverage,
         state: &state::State,
         scaling: &scale::Scaling,
-    ) -> Result<iteration::Work, session::InvariantError> {
+    ) -> Result<crate::basis::work::Work, session::InvariantError> {
         let structurals = match state.partition().has_structurals(scaling.structurals()) {
             true => pricing::StructuralPresence::Present,
             false => pricing::StructuralPresence::Absent,
@@ -52,7 +52,7 @@ impl<'b> super::DualBasis<'b> {
         scaling: &scale::Scaling,
         counters: &mut counter::Counters,
         cancel: Option<&AtomicBool>,
-    ) -> Result<Option<iteration::Work>, session::InvariantError> {
+    ) -> Result<Option<crate::basis::work::Work>, session::InvariantError> {
         let coverage = self.pricing.load(None);
         let Some(refactored) = self.refactor(state, scaling, counters, None, cancel)? else {
             return Ok(None);
@@ -68,7 +68,7 @@ impl<'b> super::DualBasis<'b> {
         scaling: &scale::Scaling,
         counters: &mut counter::Counters,
         carried: Option<&snapshot::Carried>,
-    ) -> Result<iteration::Work, session::InvariantError> {
+    ) -> Result<crate::basis::work::Work, session::InvariantError> {
         self.shared.distrust_for_load();
         let coverage = self.pricing.load(carried);
         let Some(refactored) = self.refactor(
@@ -103,12 +103,12 @@ impl<'b> super::DualBasis<'b> {
         state: &mut state::State,
         scaling: &scale::Scaling,
         counters: &mut counter::Counters,
-    ) -> Result<iteration::Work, session::InvariantError> {
+    ) -> Result<crate::basis::work::Work, session::InvariantError> {
         let factored = self.shared.inverse.status() == inverse::Status::Factored;
         self.shared.grow(scaling);
         let position = self.pricing.append(1.0);
         if !factored {
-            return Ok(iteration::Work::NONE);
+            return Ok(crate::basis::work::Work::NONE);
         }
 
         self.shared.distrust_for_cut();
@@ -144,10 +144,10 @@ impl<'b> super::DualBasis<'b> {
         counters: &mut counter::Counters,
         (count, nonzeros): (u32, u64),
         charge: rowset::Charge,
-    ) -> Result<iteration::Work, session::InvariantError> {
+    ) -> Result<crate::basis::work::Work, session::InvariantError> {
         let passes = match charge {
-            rowset::Charge::Batch => iteration::Work::entries(nonzeros),
-            rowset::Charge::Rows => iteration::Work::NONE,
+            rowset::Charge::Batch => crate::basis::work::Work::entries(nonzeros),
+            rowset::Charge::Rows => crate::basis::work::Work::NONE,
         };
         let factored = self.shared.inverse.status() == inverse::Status::Factored;
         self.shared.grow(scaling);
@@ -171,7 +171,7 @@ impl<'b> super::DualBasis<'b> {
         counters: &mut counter::Counters,
         first: slot::Position,
         count: u32,
-    ) -> Result<iteration::Work, session::InvariantError> {
+    ) -> Result<crate::basis::work::Work, session::InvariantError> {
         let Some(refactored) = self.refactor(
             state,
             scaling,
@@ -204,7 +204,7 @@ impl<'b> super::DualBasis<'b> {
         counters: &mut counter::Counters,
         first: slot::Position,
         count: u32,
-    ) -> Result<iteration::Work, session::InvariantError> {
+    ) -> Result<crate::basis::work::Work, session::InvariantError> {
         let missing = session::InvariantError {
             at: "dual_basis::cuts_as_rows",
         };
@@ -260,7 +260,7 @@ impl<'b> super::DualBasis<'b> {
         }
 
         let floor = self.shared.tolerances().pricing.dse_weight_floor;
-        let mut owed = iteration::Work::NONE;
+        let mut owed = crate::basis::work::Work::NONE;
         for at in slot..=last {
             if at == last && saved {
                 let (vals, tag) = basis::BasisPricing::weight_slice(self.pricing);
@@ -278,7 +278,9 @@ impl<'b> super::DualBasis<'b> {
                 floor,
             );
             self.shared.inverse.count_as(route::Extent::Whole);
-            owed = owed.plus(iteration::Work::refactor(rows)).plus(reweighed?);
+            owed = owed
+                .plus(crate::basis::work::Work::refactor(rows))
+                .plus(reweighed?);
         }
         Ok(owed)
     }

@@ -21,17 +21,9 @@ use crate as heur;
 use crate::neighborhood_util;
 use crate::submip;
 
-pub(crate) use crate::submip::SubMipStopMode;
-
-mod incumbent;
+pub(crate) mod incumbent;
 mod prop;
-mod rens;
-
-pub(crate) use self::incumbent::{
-    LocalBranchingRadius, run_crossover_with_context, run_dins_with_context,
-    run_local_branching_with_context, run_proximity_with_context, run_rins_with_context,
-};
-pub(crate) use self::rens::run_rens_with_context;
+pub(crate) mod rens;
 
 const MAX_COMPATIBLE_ROUND_DIFF: f64 = 0.25;
 
@@ -217,7 +209,7 @@ mod tests {
             sub_presolver: None,
             sub_solver: None,
         };
-        let out = super::run_rens_with_context(km, relaxation, ctx, cancel, clock)?;
+        let out = super::rens::run_rens_with_context(km, relaxation, ctx, cancel, clock)?;
 
         Ok(out.candidate)
     }

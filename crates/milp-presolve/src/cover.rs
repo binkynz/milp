@@ -17,19 +17,15 @@ use milp_core::{clock, problem};
 
 use super::math;
 
-mod conditional;
-mod extract;
+pub(crate) mod conditional;
+pub(crate) mod extract;
 mod margins;
 mod margins_cached;
 mod prober;
-mod refute;
+pub(crate) mod refute;
 
 #[cfg(test)]
 mod tests;
-
-pub(crate) use self::conditional::{ProbeRefutationContext, check_conditional_covering_refutation};
-pub(crate) use self::extract::extract_covering_groups;
-pub(crate) use self::refute::run_cardinality_covering_refutations;
 
 /// Strictly ascending `(col_slot, (lower, upper))` entries with unique column keys.
 pub(super) type SortedBounds = Vec<(u32, (i64, i64))>;

@@ -20,11 +20,6 @@ use milp_core::{clock, domain};
 use milp_model::kernel::{regime, structure};
 use milp_model::policy;
 
-pub(crate) use self::context::{
-    HeurClockMark, LockFixingPartialFixing, LpDomainHints, LpRelaxationRefs, RunControl,
-    SharedLpArtifacts, cap_submip_policy, inline_completion_cap_sub, pre_lp_fixing_submip_cap_sub,
-    root_lns_cap_sub_ticks,
-};
 pub use self::context::{SIBLING_COMPLETION_MIN_WU, sibling_completion_cap_for_policy};
 use crate as heur;
 use crate::{
@@ -58,12 +53,12 @@ impl RuleAdapter {
             st,
             pool,
             input,
-            SharedLpArtifacts::empty(if input.incumbent.is_some() {
+            context::SharedLpArtifacts::empty(if input.incumbent.is_some() {
                 regime::IncumbentState::Present
             } else {
                 regime::IncumbentState::Absent
             }),
-            RunControl {
+            context::RunControl {
                 cancel,
                 sub_presolver: None,
                 sub_solver: None,
@@ -78,8 +73,8 @@ impl RuleAdapter {
         st: &structure::Structure,
         pool: &pool::CandidatePool,
         input: heur::HeurRunInput<'_>,
-        artifacts: SharedLpArtifacts<'_>,
-        ctrl: RunControl<'_>,
+        artifacts: context::SharedLpArtifacts<'_>,
+        ctrl: context::RunControl<'_>,
         clock: &mut clock::DetClock,
     ) -> Result<heur::HeurExecResult, heur::HeurError> {
         let cancel = ctrl.cancel;
@@ -107,7 +102,7 @@ impl RuleAdapter {
             parent_lowered: artifacts.lp.lowered.map(Arc::as_ref),
         });
         let sub_heur_policy = if self.rule.lns_class() == heur::LnsClass::Lns {
-            cap_submip_policy(*input.policy, input.budget.sub_ticks())
+            context::cap_submip_policy(*input.policy, input.budget.sub_ticks())
         } else {
             *input.policy
         };
@@ -124,7 +119,7 @@ impl RuleAdapter {
             sub_solver: ctrl.sub_solver,
         };
         let mut skeletons: Vec<verify::PendingSkeleton> = Vec::new();
-        let mut lock_fixing_partial: Option<LockFixingPartialFixing> = None;
+        let mut lock_fixing_partial: Option<context::LockFixingPartialFixing> = None;
         let mut submip_reach = submip::SubMipReach::NotRun;
 
         let frame_budget = Some(input.budget.as_cap().sub_ticks());
@@ -146,12 +141,12 @@ impl RuleAdapter {
                     cancel,
                     frame.clock_mut(),
                 )? {
-                    verify::RuleOutcome::Candidate(c) => Some(c),
-                    verify::RuleOutcome::PendingSkeletons(list) => {
+                    verify::completion_stage::RuleOutcome::Candidate(c) => Some(c),
+                    verify::completion_stage::RuleOutcome::PendingSkeletons(list) => {
                         skeletons = list;
                         None
                     }
-                    verify::RuleOutcome::None => None,
+                    verify::completion_stage::RuleOutcome::None => None,
                 }
             }
             heur::RuleFamily::LockFixing => {
@@ -177,7 +172,7 @@ impl RuleAdapter {
                         || (lf.free_integers > 0
                             && lf.fixed.len().saturating_mul(2) >= lf.free_integers))
                 {
-                    lock_fixing_partial = Some(LockFixingPartialFixing {
+                    lock_fixing_partial = Some(context::LockFixingPartialFixing {
                         seed: lf.partial,
                         fixed: lf.fixed,
                         free_integers: lf.free_integers,
@@ -201,12 +196,12 @@ impl RuleAdapter {
                     cancel,
                     frame.clock_mut(),
                 )? {
-                    verify::RuleOutcome::Candidate(c) => Some(c),
-                    verify::RuleOutcome::PendingSkeletons(list) => {
+                    verify::completion_stage::RuleOutcome::Candidate(c) => Some(c),
+                    verify::completion_stage::RuleOutcome::PendingSkeletons(list) => {
                         skeletons = list;
                         None
                     }
-                    verify::RuleOutcome::None => None,
+                    verify::completion_stage::RuleOutcome::None => None,
                 }
             }
             heur::RuleFamily::DepGraph => {
@@ -223,12 +218,12 @@ impl RuleAdapter {
                     cancel,
                     frame.clock_mut(),
                 )? {
-                    verify::RuleOutcome::Candidate(c) => Some(c),
-                    verify::RuleOutcome::PendingSkeletons(list) => {
+                    verify::completion_stage::RuleOutcome::Candidate(c) => Some(c),
+                    verify::completion_stage::RuleOutcome::PendingSkeletons(list) => {
                         skeletons = list;
                         None
                     }
-                    verify::RuleOutcome::None => None,
+                    verify::completion_stage::RuleOutcome::None => None,
                 }
             }
             heur::RuleFamily::RapidClique => {
@@ -245,12 +240,12 @@ impl RuleAdapter {
                     cancel,
                     frame.clock_mut(),
                 )? {
-                    verify::RuleOutcome::Candidate(c) => Some(c),
-                    verify::RuleOutcome::PendingSkeletons(list) => {
+                    verify::completion_stage::RuleOutcome::Candidate(c) => Some(c),
+                    verify::completion_stage::RuleOutcome::PendingSkeletons(list) => {
                         skeletons = list;
                         None
                     }
-                    verify::RuleOutcome::None => None,
+                    verify::completion_stage::RuleOutcome::None => None,
                 }
             }
             heur::RuleFamily::IntervalSweep => interval_sweep::run_interval_sweep_in_suite(
@@ -281,12 +276,12 @@ impl RuleAdapter {
                     cancel,
                     frame.clock_mut(),
                 )? {
-                    verify::RuleOutcome::Candidate(c) => Some(c),
-                    verify::RuleOutcome::PendingSkeletons(list) => {
+                    verify::completion_stage::RuleOutcome::Candidate(c) => Some(c),
+                    verify::completion_stage::RuleOutcome::PendingSkeletons(list) => {
                         skeletons = list;
                         None
                     }
-                    verify::RuleOutcome::None => None,
+                    verify::completion_stage::RuleOutcome::None => None,
                 }
             }
             heur::RuleFamily::FeasibilityJump => {
@@ -330,12 +325,12 @@ impl RuleAdapter {
                     )?
                 };
                 match outcome {
-                    verify::RuleOutcome::Candidate(c) => Some(c),
-                    verify::RuleOutcome::PendingSkeletons(list) => {
+                    verify::completion_stage::RuleOutcome::Candidate(c) => Some(c),
+                    verify::completion_stage::RuleOutcome::PendingSkeletons(list) => {
                         skeletons = list;
                         None
                     }
-                    verify::RuleOutcome::None => None,
+                    verify::completion_stage::RuleOutcome::None => None,
                 }
             }
             heur::RuleFamily::CutoffJump => {
@@ -385,12 +380,12 @@ impl RuleAdapter {
                     cancel,
                     frame.clock_mut(),
                 )? {
-                    verify::RuleOutcome::Candidate(c) => Some(c),
-                    verify::RuleOutcome::PendingSkeletons(list) => {
+                    verify::completion_stage::RuleOutcome::Candidate(c) => Some(c),
+                    verify::completion_stage::RuleOutcome::PendingSkeletons(list) => {
                         skeletons = list;
                         None
                     }
-                    verify::RuleOutcome::None => None,
+                    verify::completion_stage::RuleOutcome::None => None,
                 }
             }
             heur::RuleFamily::FeasibilityPump => match pump::run_feasibility_pump_with_live_lp(
@@ -416,12 +411,12 @@ impl RuleAdapter {
                 cancel,
                 frame.clock_mut(),
             )? {
-                verify::RuleOutcome::Candidate(c) => Some(c),
-                verify::RuleOutcome::PendingSkeletons(list) => {
+                verify::completion_stage::RuleOutcome::Candidate(c) => Some(c),
+                verify::completion_stage::RuleOutcome::PendingSkeletons(list) => {
                     skeletons = list;
                     None
                 }
-                verify::RuleOutcome::None => None,
+                verify::completion_stage::RuleOutcome::None => None,
             },
             heur::RuleFamily::Dive(arm) => {
                 match dive::run_dive_with_live_lp(
@@ -452,16 +447,16 @@ impl RuleAdapter {
                     cancel,
                     frame.clock_mut(),
                 )? {
-                    verify::RuleOutcome::Candidate(c) => Some(c),
-                    verify::RuleOutcome::PendingSkeletons(list) => {
+                    verify::completion_stage::RuleOutcome::Candidate(c) => Some(c),
+                    verify::completion_stage::RuleOutcome::PendingSkeletons(list) => {
                         skeletons = list;
                         None
                     }
-                    verify::RuleOutcome::None => None,
+                    verify::completion_stage::RuleOutcome::None => None,
                 }
             }
             heur::RuleFamily::Rens => match input.relaxation {
-                Some(rel) => neighborhood::run_rens_with_context(
+                Some(rel) => neighborhood::rens::run_rens_with_context(
                     input.model,
                     rel,
                     sub_ctx,
@@ -472,7 +467,7 @@ impl RuleAdapter {
                 None => None,
             },
             heur::RuleFamily::Rins => match (input.relaxation, input.incumbent) {
-                (Some(rel), Some(inc)) => neighborhood::run_rins_with_context(
+                (Some(rel), Some(inc)) => neighborhood::incumbent::run_rins_with_context(
                     input.model,
                     rel,
                     inc,
@@ -485,20 +480,22 @@ impl RuleAdapter {
             },
             heur::RuleFamily::Crossover => {
                 match (input.incumbent, pool.diverse_partner(input.model)) {
-                    (Some(inc), Some(partner)) => neighborhood::run_crossover_with_context(
-                        input.model,
-                        inc,
-                        partner.candidate.values.as_slice(),
-                        sub_ctx,
-                        cancel,
-                        frame.clock_mut(),
-                    )?
-                    .into_parts(&mut submip_reach),
+                    (Some(inc), Some(partner)) => {
+                        neighborhood::incumbent::run_crossover_with_context(
+                            input.model,
+                            inc,
+                            partner.candidate.values.as_slice(),
+                            sub_ctx,
+                            cancel,
+                            frame.clock_mut(),
+                        )?
+                        .into_parts(&mut submip_reach)
+                    }
                     _ => None,
                 }
             }
             heur::RuleFamily::Dins => match input.relaxation {
-                Some(rel) => neighborhood::run_dins_with_context(
+                Some(rel) => neighborhood::incumbent::run_dins_with_context(
                     input.model,
                     rel,
                     pool,
@@ -510,10 +507,10 @@ impl RuleAdapter {
                 None => None,
             },
             heur::RuleFamily::LocalBranching => match input.incumbent {
-                Some(inc) => neighborhood::run_local_branching_with_context(
+                Some(inc) => neighborhood::incumbent::run_local_branching_with_context(
                     input.model,
                     inc,
-                    neighborhood::LocalBranchingRadius::PolicyAuto(input.relaxation),
+                    neighborhood::incumbent::LocalBranchingRadius::PolicyAuto(input.relaxation),
                     sub_ctx,
                     cancel,
                     frame.clock_mut(),
@@ -522,7 +519,7 @@ impl RuleAdapter {
                 None => None,
             },
             heur::RuleFamily::Proximity => match input.incumbent {
-                Some(inc) => neighborhood::run_proximity_with_context(
+                Some(inc) => neighborhood::incumbent::run_proximity_with_context(
                     input.model,
                     inc,
                     sub_ctx,

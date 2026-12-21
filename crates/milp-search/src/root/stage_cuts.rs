@@ -90,7 +90,7 @@ pub(super) fn run_stage_cuts(
         .effective_resolve_sub_ticks(km.total_nnz())
         .map_or(epoch_root_lp, |eff| eff.max(epoch_root_lp));
     let cuts_out = root_cuts::run_root_cut_loop(
-        root_cuts::RootCutLoopRequest {
+        root_cuts::io::RootCutLoopRequest {
             ctx,
             mip_policy,
             initial_node: root_node,
@@ -103,7 +103,7 @@ pub(super) fn run_stage_cuts(
             ablation: rmut.heur_scheduler.ablation_overrides(),
             cancel: rctx.cancel,
         },
-        root_cuts::RootCutLoopTargets {
+        root_cuts::io::RootCutLoopTargets {
             lp: &mut primary_lp,
             root_trail: &mut root_trail,
             cut_pool: rmut.cut_pool,
@@ -186,7 +186,7 @@ pub(super) fn run_stage_cuts(
                 &before_lp_fixings,
             );
             let suspended = Some(Box::new(super::SuspendedRootStage {
-                point: super::RootResumePoint::RootCuts {
+                point: super::types::RootResumePoint::RootCuts {
                     before_lp_fixings,
                     lowered,
                     lp_primals: updated_primals,
@@ -195,7 +195,7 @@ pub(super) fn run_stage_cuts(
                     root_lb: merged_lb.clone(),
                     root_rc_raw,
                     root_heur_spent,
-                    cut_session: Some(Box::new(super::ResumableRootCutSession {
+                    cut_session: Some(Box::new(super::types::ResumableRootCutSession {
                         primary_lp,
                         root_trail,
                         cut_loop_state: cut_state,
@@ -270,7 +270,7 @@ pub(super) fn run_stage_cuts(
             }
             let mut final_node = branch_ready.root_node;
             let mut polish_delta3 = metrics::MetricsDelta::new();
-            root_cuts::polish_root_lp_dual_bound(
+            root_cuts::purge::polish_root_lp_dual_bound(
                 ctx,
                 mip_policy,
                 &mut primary_lp,

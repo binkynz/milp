@@ -20,11 +20,11 @@ pub(super) fn collect_optimal_candidates(
     let num_rows = worker.relaxation.lp.basic_row_count();
     let num_cols = spec.ctx.problems.problem.columns().len();
     let mut cands = if worker.relaxation.lp.has_settled_basis() && num_rows < num_cols {
-        let out = eval::collect_fractional_candidates_basic_dense(
+        let out = eval::candidates::collect_fractional_candidates_basic_dense(
             &spec.ctx.problems.problem,
             &worker.relaxation.trail,
             primals,
-            eval::DenseCandidateScores {
+            eval::candidates::DenseCandidateScores {
                 conflict_scores: &worker.policies.conflict_scores,
                 conflict_max: worker.policies.conflict_max,
                 inference_gains: &[],
@@ -39,7 +39,7 @@ pub(super) fn collect_optimal_candidates(
         if num_cols <= 4_096 {
             debug_assert_eq!(
                 out,
-                eval::collect_fractional_candidates_dense(
+                eval::candidates::collect_fractional_candidates_dense(
                     &spec.ctx.problems.problem,
                     &worker.relaxation.trail,
                     primals,
@@ -55,7 +55,7 @@ pub(super) fn collect_optimal_candidates(
             clock::CounterFamily::Scan,
             u64::try_from(num_cols).unwrap_or(u64::MAX),
         );
-        eval::collect_fractional_candidates_dense(
+        eval::candidates::collect_fractional_candidates_dense(
             &spec.ctx.problems.problem,
             &worker.relaxation.trail,
             primals,

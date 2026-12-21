@@ -168,8 +168,8 @@ impl WorkingSet {
     }
 
     #[inline]
-    pub(crate) fn scope(&self) -> partition::ColumnScope<'_> {
-        partition::ColumnScope::WorkingSet {
+    pub(crate) fn scope(&self) -> partition::scope::ColumnScope<'_> {
+        partition::scope::ColumnScope::WorkingSet {
             mask: &self.mask,
             structurals: &self.active_struct,
             nonzeros: self.active_nnz,

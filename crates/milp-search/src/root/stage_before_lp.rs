@@ -90,7 +90,7 @@ pub(super) fn run_stage_before_lp(
         search::check_budget(rctx.mip_policy, rmut.global_clock, rctx.cancel)
     {
         let suspended = Some(Box::new(super::SuspendedRootStage {
-            point: super::RootResumePoint::ParRoot {
+            point: super::types::RootResumePoint::ParRoot {
                 before_lp_fixings: blf,
                 lowered: None,
                 root_basis: None,

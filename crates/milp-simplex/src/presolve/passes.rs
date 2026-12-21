@@ -5,6 +5,8 @@
 //! - Erling D. Andersen, Knud D. Andersen (1995). Presolving in linear programming. Mathematical Programming 71(2):221-245.
 //! - Tobias Achterberg, Robert E. Bixby, Zonghao Gu, Edward Rothberg, Dieter Weninger (2020). Presolve reductions in mixed integer programming. INFORMS Journal on Computing 32(2):473-506.
 
+use milp_exact::integer;
+
 use crate::model::{column, term};
 use crate::presolve::{self, working};
 
@@ -33,7 +35,7 @@ impl working::Working {
             scanned = scanned.saturating_add(u64::try_from(row.entries.len()).unwrap_or(u64::MAX));
             let mut g = 0_u64;
             for &(_, coeff) in &row.entries {
-                g = working::gcd_u64(g, coeff.unsigned_abs());
+                g = integer::gcd_u64(g, coeff.unsigned_abs());
                 if g == 1 {
                     break;
                 }
@@ -99,7 +101,7 @@ impl working::Working {
                 }
                 let cost = self.col_cost(obj_idx, c_idx);
                 if cost != 0 {
-                    g = working::gcd_u128(g, cost.unsigned_abs());
+                    g = integer::gcd_u128(g, cost.unsigned_abs());
                     if g == 1 {
                         break;
                     }

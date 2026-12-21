@@ -75,7 +75,7 @@ pub(crate) struct Dual {
     pub(in crate::dual) session: session::Session,
     pub(in crate::dual) telemetry: iteration::Telemetry,
     clocked_touched: counter::Touched,
-    clocked_work: counter::ClockWorkDeltas,
+    clocked_work: counter::touched::ClockWorkDeltas,
     warm_probe: WarmProbeMode,
 }
 
@@ -107,11 +107,14 @@ impl Dual {
                     settings.perturbation.mode,
                     settings.perturbation.raise,
                 ),
-                budget: iteration::Budget::new(solve::Pivots::new(0), iteration::Work::NONE),
+                budget: crate::basis::work::Budget::new(
+                    solve::Pivots::new(0),
+                    crate::basis::work::Work::NONE,
+                ),
                 progress: iteration::Progress::new(),
             },
             session: session::Session {
-                debt: iteration::Debt::default(),
+                debt: crate::basis::work::Debt::default(),
                 acceptance: acceptance::Acceptance::new(settings.acceptance.cleanup_rounds),
                 strictness: verification::Strictness::Loose,
                 vertex_confirmation: solve::solution::VertexConfirmation::Confirmed,
@@ -126,7 +129,7 @@ impl Dual {
                 retried: counter_diag::Retried::default(),
             },
             clocked_touched: counter::Touched::default(),
-            clocked_work: counter::ClockWorkDeltas::default(),
+            clocked_work: counter::touched::ClockWorkDeltas::default(),
             warm_probe: WarmProbeMode::Standard,
         }
     }
@@ -212,7 +215,7 @@ impl Dual {
         cutoff: Option<f64>,
     ) {
         basis.begin();
-        self.step.budget = iteration::Budget::new(pivots, self.session.debt.settle());
+        self.step.budget = crate::basis::work::Budget::new(pivots, self.session.debt.settle());
         self.step.progress.begin(cutoff);
         self.step.perturbation.begin();
         self.session.acceptance.begin();
@@ -230,7 +233,7 @@ impl Dual {
         pivots: solve::Pivots,
         cutoff: Option<i64>,
     ) {
-        self.step.budget = iteration::Budget::new(pivots, self.session.debt.settle());
+        self.step.budget = crate::basis::work::Budget::new(pivots, self.session.debt.settle());
         self.session.retry.resume(state, counters);
         self.step
             .progress
@@ -319,7 +322,7 @@ impl Dual {
             if !state.costs().altered() {
                 true
             } else if basis.trust().accept() == maintenance::Accept::Carry {
-                basis.restore_carried(state, scaling)? == shared_basis::Restored::Carried
+                basis.restore_carried(state, scaling)? == shared_basis::verify::Restored::Carried
             } else {
                 false
             }
@@ -472,7 +475,7 @@ impl Dual {
     fn take_clock_work_deltas(
         &mut self,
         basis: &mut shared_basis::Basis,
-    ) -> counter::ClockWorkDeltas {
+    ) -> counter::touched::ClockWorkDeltas {
         let mut deltas = basis.take_clock_work_deltas();
         let (dse_update, refresh, devex) = self.pricing.take_clock_work_deltas();
         deltas.dse_update = dse_update;

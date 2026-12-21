@@ -32,11 +32,6 @@ pub(crate) mod verify;
 pub(crate) mod work;
 pub(crate) mod workspace;
 
-#[cfg(any(test, debug_assertions))]
-pub(crate) use self::verification::Audit;
-pub(crate) use self::verify::{Moved, Restored, Verified, VerifyEnv};
-pub(crate) use self::work::{Budget, Debt, Work};
-
 /// Callback bridge letting [`Basis`] synchronize engine-specific pricing weights on refactorisation,
 /// basis repair, and fallback restore without coupling [`crate::basis`] to a specific solver.
 pub(crate) trait BasisPricing {
@@ -82,7 +77,7 @@ pub(crate) struct Basis {
     copied: u64,
     start_basis: StartBasis,
     #[cfg(any(test, debug_assertions))]
-    audit: Audit,
+    audit: verification::Audit,
 }
 
 /// Lean snapshot of the factored basis and maintenance state restored by a hold, omitting
@@ -112,7 +107,7 @@ impl Basis {
             copied: 0,
             start_basis: StartBasis::Slack,
             #[cfg(any(test, debug_assertions))]
-            audit: Audit::new(scaling.rows()),
+            audit: verification::Audit::new(scaling.rows()),
         }
     }
 
@@ -242,7 +237,7 @@ impl Basis {
         self.maintenance.grow(scaling.rows());
         #[cfg(any(test, debug_assertions))]
         {
-            self.audit = Audit::new(scaling.rows());
+            self.audit = verification::Audit::new(scaling.rows());
         }
     }
 
@@ -254,7 +249,7 @@ impl Basis {
         pricing: &mut impl BasisPricing,
         reason: Option<factor_policy::Reason>,
         cancel: Option<&AtomicBool>,
-    ) -> Result<Option<Work>, session::InvariantError> {
+    ) -> Result<Option<work::Work>, session::InvariantError> {
         self.maintenance.trust.distrust();
         pricing.invalidate();
         self.inverse.settle();
@@ -264,7 +259,7 @@ impl Basis {
         {
             return Ok(None);
         }
-        Ok(Some(Work::refactor(scaling.rows())))
+        Ok(Some(work::Work::refactor(scaling.rows())))
     }
 
     /// Factorises the basis matrix and synchronizes `pricing` and the clean fallback snapshot.
@@ -373,9 +368,9 @@ impl Basis {
         &mut self,
         state: &mut state::State,
         scaling: &scale::Scaling,
-    ) -> Result<Restored, session::InvariantError> {
+    ) -> Result<verify::Restored, session::InvariantError> {
         if self.inverse.status() != inverse::Status::Factored {
-            return Ok(Restored::Fallback);
+            return Ok(verify::Restored::Fallback);
         }
 
         self.maintenance.recompute.restore_carried(
@@ -400,14 +395,14 @@ impl Basis {
         state: &mut state::State,
         scaling: &scale::Scaling,
     ) -> Result<maintenance::Residual, session::InvariantError> {
-        self.recompute_duals_scoped(state, scaling, partition::ColumnScope::All)
+        self.recompute_duals_scoped(state, scaling, partition::scope::ColumnScope::All)
     }
 
     pub(crate) fn recompute_duals_scoped(
         &mut self,
         state: &mut state::State,
         scaling: &scale::Scaling,
-        scope: partition::ColumnScope<'_>,
+        scope: partition::scope::ColumnScope<'_>,
     ) -> Result<maintenance::Residual, session::InvariantError> {
         self.maintenance.recompute.duals_scoped(
             &mut self.inverse,
@@ -480,7 +475,7 @@ impl Basis {
         &mut self,
         scaling: &scale::Scaling,
         state: &state::State,
-        scope: partition::ColumnScope<'_>,
+        scope: partition::scope::ColumnScope<'_>,
     ) -> Result<(), session::InvariantError> {
         self.workspace.price_indexed_scoped(scaling, state, scope)
     }
@@ -502,7 +497,7 @@ impl Basis {
         &mut self,
         scaling: &scale::Scaling,
         state: &state::State,
-        scope: partition::ColumnScope<'_>,
+        scope: partition::scope::ColumnScope<'_>,
     ) -> Result<(), session::InvariantError> {
         self.workspace
             .price_tau_for_pse_scoped(scaling, state, scope)
@@ -528,13 +523,13 @@ impl Basis {
         touched
     }
 
-    pub(crate) fn take_clock_work_deltas(&mut self) -> counter::ClockWorkDeltas {
+    pub(crate) fn take_clock_work_deltas(&mut self) -> counter::touched::ClockWorkDeltas {
         let (factor, eliminated, replaced) = self.inverse.take_clock_work_deltas();
-        counter::ClockWorkDeltas {
+        counter::touched::ClockWorkDeltas {
             factor,
             eliminated,
             replaced,
-            ..counter::ClockWorkDeltas::default()
+            ..counter::touched::ClockWorkDeltas::default()
         }
     }
 

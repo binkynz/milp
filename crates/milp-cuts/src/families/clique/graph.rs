@@ -310,7 +310,7 @@ fn clique_rows_exact_unit(
         terms.push(term);
     }
     let comb = cp::CombinedProof::new(rows.to_vec(), Vec::new(), 1, cp::RoundMode::Exact);
-    crate::exact::is_combined_proof_certifiable(
+    crate::exact::coarsen::is_combined_proof_certifiable(
         env.model.problem,
         env.relaxation.col_sides,
         scope,

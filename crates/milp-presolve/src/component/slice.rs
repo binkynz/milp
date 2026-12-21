@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use milp_core::{clock, domain, problem};
 
-use crate::{emit, math, working};
+use crate::{emit_structure, math, working};
 
 pub(super) enum AnalyzeOutcome {
     Ok,
@@ -292,15 +292,15 @@ pub(super) fn build_problem_slice(
         ));
     }
 
-    let tie = emit::remap_tie(parent.tie(), &parent_to_slice);
-    let priorities = emit::remap_priorities(parent.priorities(), &kept_orig_slots);
-    let annotations = emit::remap_annotations(
+    let tie = emit_structure::remap_tie(parent.tie(), &parent_to_slice);
+    let priorities = emit_structure::remap_priorities(parent.priorities(), &kept_orig_slots);
+    let annotations = emit_structure::remap_annotations(
         parent.annotations(),
         &kept_orig_slots,
         constraints.len(),
         &orig_cid_to_slice,
     );
-    let keys = emit::remap_keys(
+    let keys = emit_structure::remap_keys(
         parent.keys(),
         &kept_orig_slots,
         constraints.len(),

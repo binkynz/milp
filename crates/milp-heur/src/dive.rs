@@ -171,8 +171,9 @@ pub fn run_dive_with_hints(
         active_slot: 0,
     };
     match run_dive_in_suite(km, st_opt, req, opts, cancel, clock)? {
-        verify::RuleOutcome::Candidate(c) => Ok(Some(c)),
-        verify::RuleOutcome::PendingSkeletons(_) | verify::RuleOutcome::None => Ok(None),
+        verify::completion_stage::RuleOutcome::Candidate(c) => Ok(Some(c)),
+        verify::completion_stage::RuleOutcome::PendingSkeletons(_)
+        | verify::completion_stage::RuleOutcome::None => Ok(None),
     }
 }
 
@@ -194,8 +195,9 @@ pub fn run_dive_shared(
         active_slot: 0,
     };
     match run_dive_in_suite(km, st_opt, req, opts, cancel, clock)? {
-        verify::RuleOutcome::Candidate(c) => Ok(Some(c)),
-        verify::RuleOutcome::PendingSkeletons(_) | verify::RuleOutcome::None => Ok(None),
+        verify::completion_stage::RuleOutcome::Candidate(c) => Ok(Some(c)),
+        verify::completion_stage::RuleOutcome::PendingSkeletons(_)
+        | verify::completion_stage::RuleOutcome::None => Ok(None),
     }
 }
 
@@ -206,7 +208,7 @@ pub(crate) fn run_dive_in_suite(
     opts: DiveSuiteOpts<'_>,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
-) -> Result<verify::RuleOutcome, heur::HeurError> {
+) -> Result<verify::completion_stage::RuleOutcome, heur::HeurError> {
     run_dive_with_live_lp(km, st_opt, req, opts, None, cancel, clock)
 }
 
@@ -218,9 +220,9 @@ pub(crate) fn run_dive_with_live_lp(
     live_lp: Option<&mut session::LpSession>,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
-) -> Result<verify::RuleOutcome, heur::HeurError> {
+) -> Result<verify::completion_stage::RuleOutcome, heur::HeurError> {
     if clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel) {
-        return Ok(verify::RuleOutcome::None);
+        return Ok(verify::completion_stage::RuleOutcome::None);
     }
 
     let owned_st;
@@ -229,14 +231,14 @@ pub(crate) fn run_dive_with_live_lp(
         None => {
             owned_st = structure::Structure::extract_from_model(km, clock);
             if clock.is_frame_expired() {
-                return Ok(verify::RuleOutcome::None);
+                return Ok(verify::completion_stage::RuleOutcome::None);
             }
             &owned_st
         }
     };
 
     if km.num_cols() == 0 {
-        return Ok(verify::RuleOutcome::None);
+        return Ok(verify::completion_stage::RuleOutcome::None);
     }
 
     if let Some(live) = live_lp {
@@ -995,7 +997,7 @@ mod tests {
             primal: &primal,
             obj_i64: &obj_i64,
             lp_policy: &lp_pol,
-            target: crate::verify::CompletionTarget::new(
+            target: crate::verify::completion_stage::CompletionTarget::new(
                 crate::CandidateSource::Diving,
                 Some(heur::RuleFamily::Dive(
                     milp_model::kernel::dive::DiveArm::Fractional,
@@ -1008,7 +1010,10 @@ mod tests {
         };
         let out = tail::tail_complete(&mut inp, frame.clock_mut()).expect("tail_complete ok");
         let _ = frame.finish();
-        assert!(matches!(out, crate::verify::RuleOutcome::Candidate(_)));
+        assert!(matches!(
+            out,
+            crate::verify::completion_stage::RuleOutcome::Candidate(_)
+        ));
     }
 
     #[test]
@@ -1078,7 +1083,7 @@ mod tests {
         )
         .expect("dive_in_suite ok");
         let _ = frame.finish();
-        let crate::verify::RuleOutcome::PendingSkeletons(skels) = out else {
+        let crate::verify::completion_stage::RuleOutcome::PendingSkeletons(skels) = out else {
             panic!("expected PendingSkeletons under defer_completion=true, got {out:?}");
         };
         let first = skels.first().expect("skeleton");
@@ -1170,7 +1175,10 @@ mod tests {
         )
         .expect("live_lp dive ok");
         let _ = frame.finish();
-        assert!(matches!(out, crate::verify::RuleOutcome::Candidate(_)));
+        assert!(matches!(
+            out,
+            crate::verify::completion_stage::RuleOutcome::Candidate(_)
+        ));
 
         // Verify live_lp bounds and active objective slot 0 were restored cleanly.
         let after_bounds: Vec<_> = [x0, x1, z]

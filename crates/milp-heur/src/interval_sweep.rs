@@ -265,13 +265,13 @@ pub(crate) fn run_interval_sweep_in_suite(
             .div_ceil(8)
             .max(1),
     );
-    if !verify::setup_fits_frame(
+    if !verify::completion_stage::setup_fits_frame(
         clock,
-        verify::propagation_setup_ops(km, opts.shared_model, None),
+        verify::completion_stage::propagation_setup_ops(km, opts.shared_model, None),
     ) {
         return Ok(None);
     }
-    let km_arc = verify::shared_or_cloned_model(km, opts.shared_model, clock);
+    let km_arc = verify::completion_stage::shared_or_cloned_model(km, opts.shared_model, clock);
     let mut prop = propagation::Propagation::new(km_arc);
     clock.record(clock::CounterFamily::Scan, prop.setup_ops());
     let mut base_trail = trail::Trail::from_model(km);
@@ -357,7 +357,7 @@ pub(crate) fn run_interval_sweep_in_suite(
             km,
             &vals,
             lp_policy,
-            verify::CompletionTarget::new(
+            verify::completion_stage::CompletionTarget::new(
                 heur::CandidateSource::Rounding,
                 rule,
                 false,

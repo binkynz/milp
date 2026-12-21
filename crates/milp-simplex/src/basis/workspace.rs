@@ -191,7 +191,7 @@ impl Workspace {
         scaling: &scale::Scaling,
         state: &state::State,
     ) -> Result<(), session::InvariantError> {
-        self.price_indexed_scoped(scaling, state, partition::ColumnScope::All)
+        self.price_indexed_scoped(scaling, state, partition::scope::ColumnScope::All)
     }
 
     /// Restricted variant of [`Workspace::price_indexed`] confining priced entries to `scope`.
@@ -199,7 +199,7 @@ impl Workspace {
         &mut self,
         scaling: &scale::Scaling,
         state: &state::State,
-        scope: partition::ColumnScope<'_>,
+        scope: partition::scope::ColumnScope<'_>,
     ) -> Result<(), session::InvariantError> {
         self.price_inner(scaling, state, price::PriceFinish::TidyExact, scope)
     }
@@ -210,7 +210,7 @@ impl Workspace {
         &mut self,
         scaling: &scale::Scaling,
         state: &state::State,
-        scope: partition::ColumnScope<'_>,
+        scope: partition::scope::ColumnScope<'_>,
     ) -> Result<(), session::InvariantError> {
         std::mem::swap(&mut self.tableau.rho, &mut self.tableau.pse_tau);
         let finish = if scope.is_restricted() {
@@ -237,7 +237,7 @@ impl Workspace {
             scaling,
             state,
             price::PriceFinish::TidyDense,
-            partition::ColumnScope::All,
+            partition::scope::ColumnScope::All,
         )
     }
 
@@ -252,7 +252,7 @@ impl Workspace {
             scaling,
             state,
             price::PriceFinish::DeferDenseTidy,
-            partition::ColumnScope::All,
+            partition::scope::ColumnScope::All,
         )
     }
 

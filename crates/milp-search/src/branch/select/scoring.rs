@@ -62,7 +62,7 @@ pub(super) fn conditioned_cached_arm_gain(
 pub(super) fn score_unprobed_conditioned(
     cand: &branch::BranchCandidate,
     entry: Option<&branch::PseudocostEntry>,
-    st_col: Option<&pseudocost::SteeringColumn>,
+    st_col: Option<&pseudocost::steering::SteeringColumn>,
     env: probe_eval::UnprobedScoreEnv<'_>,
 ) -> (f64, branch::BranchScoreOrigin) {
     let has_own = entry.is_some_and(|e| e.down_obs > 0 || e.up_obs > 0)
@@ -75,14 +75,14 @@ pub(super) fn score_unprobed_conditioned(
     };
     let d_step = pseudocost::fractional_step(cand.lp_value, branch::BranchDirection::Down);
     let u_step = pseudocost::fractional_step(cand.lp_value, branch::BranchDirection::Up);
-    let d_raw = pseudocost::estimate_with_entries(
+    let d_raw = pseudocost::scoring::estimate_with_entries(
         entry,
         st_col,
         env.global_priors.0,
         branch::BranchDirection::Down,
         d_step,
     );
-    let u_raw = pseudocost::estimate_with_entries(
+    let u_raw = pseudocost::scoring::estimate_with_entries(
         entry,
         st_col,
         env.global_priors.1,
@@ -90,7 +90,7 @@ pub(super) fn score_unprobed_conditioned(
         u_step,
     );
     if env.pseudo_cap.is_none() {
-        let s = pseudocost::score_from_gains_with_col(
+        let s = pseudocost::scoring::score_from_gains_with_col(
             cand,
             d_raw,
             u_raw,
@@ -101,7 +101,7 @@ pub(super) fn score_unprobed_conditioned(
     }
     let d_cond = condition_pre_incumbent_gain(d_raw, env.pseudo_cap);
     let u_cond = condition_pre_incumbent_gain(u_raw, env.pseudo_cap);
-    let base = pseudocost::score_from_gains_with_col(
+    let base = pseudocost::scoring::score_from_gains_with_col(
         cand,
         d_cond,
         u_cond,
@@ -125,7 +125,7 @@ pub(super) fn apply_pre_incumbent_nudge(
     cand: &branch::BranchCandidate,
     steering: Option<(
         &pseudocost::SteeringTable,
-        Option<&pseudocost::SteeringColumn>,
+        Option<&pseudocost::steering::SteeringColumn>,
     )>,
     scoring_mode: policy::HybridBranchMode,
     inc_presence: super::IncumbentPresence,
@@ -358,7 +358,7 @@ pub(super) fn select_near_best_candidate<'a>(
     if candidates.is_empty() {
         return None;
     }
-    let global_priors = pseudocost::resolved_global_priors(env.table, Some(env.steering));
+    let global_priors = pseudocost::scoring::resolved_global_priors(env.table, Some(env.steering));
     let mut probe_cursor = budget::FirstIndexCursor::new(probed_scores.iter().map(|ep| ep.col));
     let mut max_lock = 0_u64;
     for &c in candidates {
@@ -421,7 +421,7 @@ pub(super) fn select_near_best_candidate<'a>(
 
 pub(super) fn compute_near_best_tie_score(
     cand: &branch::BranchCandidate,
-    st_col: Option<&pseudocost::SteeringColumn>,
+    st_col: Option<&pseudocost::steering::SteeringColumn>,
     env: &probe_eval::CandidateSelectionEnv<'_>,
     max_lock: u64,
 ) -> f64 {

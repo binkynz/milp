@@ -8,11 +8,8 @@
 //! - Achim Koberstein, Uwe H. Suhl (2007). Progress in the dual simplex method for large scale LP problems: practical dual phase I algorithms. Computational Optimization and Applications 37(1):49-65.
 //! - Albert L. Zobrist (1970). A new hashing method with application for game playing. Technical Report 88, Computer Sciences Department, University of Wisconsin, Madison.
 
-mod placement;
-mod scope;
-
-pub(crate) use self::placement::{Placement, PrimalExchange};
-pub(crate) use self::scope::ColumnScope;
+pub(crate) mod placement;
+pub(crate) mod scope;
 
 use crate::index::{self, Key as _};
 use crate::session::{self, snapshot};

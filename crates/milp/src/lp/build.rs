@@ -248,7 +248,7 @@ pub(super) fn build_from_built(built: &model::BuiltModel) -> Result<lp::LpSolver
 }
 
 fn default_simplex_policy() -> Result<milp_simplex::policy::SimplexPolicy, lp::LpError> {
-    options::derive_policies(&options::Options::default(), None)
+    options::derive::derive_policies(&options::Options::default(), None)
         .map(|d| d.simplex)
         .map_err(|e| lp::LpError::Simplex {
             detail: e.to_string(),

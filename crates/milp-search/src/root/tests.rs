@@ -289,13 +289,13 @@ fn resumable_root_cuts_persist_lp_session_and_controller_without_re_solve_on_res
             exact_held: &[],
             held_levels: milp_core::proof::HeldLevels::AllEarlier,
             cancel: None,
-            state: super::RootStageResume {
+            state: super::types::RootStageResume {
                 warm_basis: None,
                 resume: None,
                 prior_root_lp_sub_ticks: 0,
                 prior_lp_cost: milp_model::kernel::lp_cost::LpCostRecord::default(),
             },
-            schedule: super::RootStageSchedule {
+            schedule: super::types::RootStageSchedule {
                 cut_schedule: super::RootCutSchedule::DeferToNextSlice,
                 pre_lp_cap: mip_policy.search.budgets.root_stage_cap,
             },
@@ -323,7 +323,7 @@ fn resumable_root_cuts_persist_lp_session_and_controller_without_re_solve_on_res
     };
     assert!(matches!(
         susp1.point,
-        super::RootResumePoint::RootCuts {
+        super::types::RootResumePoint::RootCuts {
             cut_session: Some(ref sess),
             ..
         } if sess.cut_loop_state.is_none()
@@ -343,13 +343,13 @@ fn resumable_root_cuts_persist_lp_session_and_controller_without_re_solve_on_res
             exact_held: &[],
             held_levels: milp_core::proof::HeldLevels::AllEarlier,
             cancel: None,
-            state: super::RootStageResume {
+            state: super::types::RootStageResume {
                 warm_basis: None,
                 resume: Some(susp1),
                 prior_root_lp_sub_ticks: root_lp_after_init,
                 prior_lp_cost: milp_model::kernel::lp_cost::LpCostRecord::default(),
             },
-            schedule: super::RootStageSchedule {
+            schedule: super::types::RootStageSchedule {
                 cut_schedule: super::RootCutSchedule::RunInStage3Resumable,
                 pre_lp_cap: tight_pol.search.budgets.root_stage_cap,
             },
@@ -380,7 +380,7 @@ fn resumable_root_cuts_persist_lp_session_and_controller_without_re_solve_on_res
     };
     assert!(matches!(
         susp2.point,
-        super::RootResumePoint::RootCuts {
+        super::types::RootResumePoint::RootCuts {
             cut_session: Some(ref sess),
             ..
         } if sess.cut_loop_state.is_some()
@@ -396,13 +396,13 @@ fn resumable_root_cuts_persist_lp_session_and_controller_without_re_solve_on_res
             exact_held: &[],
             held_levels: milp_core::proof::HeldLevels::AllEarlier,
             cancel: None,
-            state: super::RootStageResume {
+            state: super::types::RootStageResume {
                 warm_basis: None,
                 resume: Some(susp2),
                 prior_root_lp_sub_ticks: root_lp_after_tight,
                 prior_lp_cost: milp_model::kernel::lp_cost::LpCostRecord::default(),
             },
-            schedule: super::RootStageSchedule {
+            schedule: super::types::RootStageSchedule {
                 cut_schedule: super::RootCutSchedule::RunInStage3Resumable,
                 pre_lp_cap: mip_policy.search.budgets.root_stage_cap,
             },
@@ -813,7 +813,7 @@ fn lp_role_setup_is_added_only_to_lp_guided_roles_and_scales_with_model() {
     let mut prev_setup = 0_u64;
     for n in [16_usize, 256, 4_096] {
         let km = chain_model(n);
-        let setup = super::lp_role_setup_sub_ticks(&weights, &km);
+        let setup = super::schedule::lp_role_setup_sub_ticks(&weights, &km);
         assert!(
             setup > prev_setup,
             "setup must grow with the model ({n} columns)"
@@ -1151,7 +1151,7 @@ fn stage4_suspends_resumably_on_work_limit_under_resumable_schedule() {
     let root_node =
         crate::branch::store::StoredNode::root(milp_core::space::node::NodeId::new(0, 0), 0);
     let susp_in = Box::new(super::SuspendedRootStage {
-        point: super::RootResumePoint::Stage4 {
+        point: super::types::RootResumePoint::Stage4 {
             before_lp_fixings: Vec::new(),
             lowered,
             final_root_node: Box::new(root_node),
@@ -1180,13 +1180,13 @@ fn stage4_suspends_resumably_on_work_limit_under_resumable_schedule() {
             exact_held: &[],
             held_levels: milp_core::proof::HeldLevels::AllEarlier,
             cancel: None,
-            state: super::RootStageResume {
+            state: super::types::RootStageResume {
                 warm_basis: None,
                 resume: Some(susp_in),
                 prior_root_lp_sub_ticks: 0,
                 prior_lp_cost: milp_model::kernel::lp_cost::LpCostRecord::default(),
             },
-            schedule: super::RootStageSchedule {
+            schedule: super::types::RootStageSchedule {
                 cut_schedule: super::RootCutSchedule::RunInStage3Resumable,
                 pre_lp_cap: tight_pol.search.budgets.root_stage_cap,
             },
@@ -1207,7 +1207,7 @@ fn stage4_suspends_resumably_on_work_limit_under_resumable_schedule() {
         super::RootStageOutcome::Stopped {
             suspended: Some(ref susp),
             ..
-        } if matches!(susp.point, super::RootResumePoint::Stage4 { .. })
+        } if matches!(susp.point, super::types::RootResumePoint::Stage4 { .. })
     ));
 }
 
@@ -1283,7 +1283,7 @@ fn stage4_dispatches_identically_under_single_and_double_work_budget() {
         let root_node =
             crate::branch::store::StoredNode::root(milp_core::space::node::NodeId::new(0, 0), 0);
         let susp_in = Box::new(super::SuspendedRootStage {
-            point: super::RootResumePoint::Stage4 {
+            point: super::types::RootResumePoint::Stage4 {
                 before_lp_fixings: Vec::new(),
                 lowered: std::sync::Arc::clone(&lowered),
                 final_root_node: Box::new(root_node),
@@ -1312,13 +1312,13 @@ fn stage4_dispatches_identically_under_single_and_double_work_budget() {
                 exact_held: &[],
                 held_levels: milp_core::proof::HeldLevels::AllEarlier,
                 cancel: None,
-                state: super::RootStageResume {
+                state: super::types::RootStageResume {
                     warm_basis: None,
                     resume: Some(susp_in),
                     prior_root_lp_sub_ticks: wu(50_000),
                     prior_lp_cost: milp_model::kernel::lp_cost::LpCostRecord::default(),
                 },
-                schedule: super::RootStageSchedule {
+                schedule: super::types::RootStageSchedule {
                     cut_schedule: super::RootCutSchedule::RunInStage3Resumable,
                     pre_lp_cap: mip_policy.search.budgets.root_stage_cap,
                 },
@@ -1431,7 +1431,7 @@ fn parallel_stage4_four_workers_respect_per_worker_stop_frames_without_overrun()
         let root_node =
             crate::branch::store::StoredNode::root(milp_core::space::node::NodeId::new(0, 0), 0);
         let susp_in = Box::new(super::SuspendedRootStage {
-            point: super::RootResumePoint::Stage4 {
+            point: super::types::RootResumePoint::Stage4 {
                 before_lp_fixings: Vec::new(),
                 lowered: std::sync::Arc::clone(&lowered),
                 final_root_node: Box::new(root_node),
@@ -1460,13 +1460,13 @@ fn parallel_stage4_four_workers_respect_per_worker_stop_frames_without_overrun()
                 exact_held: &[],
                 held_levels: milp_core::proof::HeldLevels::AllEarlier,
                 cancel: None,
-                state: super::RootStageResume {
+                state: super::types::RootStageResume {
                     warm_basis: None,
                     resume: Some(susp_in),
                     prior_root_lp_sub_ticks: wu(40_000),
                     prior_lp_cost: milp_model::kernel::lp_cost::LpCostRecord::default(),
                 },
-                schedule: super::RootStageSchedule {
+                schedule: super::types::RootStageSchedule {
                     cut_schedule: super::RootCutSchedule::RunInStage3Resumable,
                     pre_lp_cap: mip_policy.search.budgets.root_stage_cap,
                 },
@@ -1506,7 +1506,7 @@ fn parallel_stage4_four_workers_respect_per_worker_stop_frames_without_overrun()
                 assert!(
                     matches!(
                         susp.point,
-                        super::RootResumePoint::Stage4 {
+                        super::types::RootResumePoint::Stage4 {
                             stage4_completed_mask,
                             parallel_pass_done: false,
                             ..

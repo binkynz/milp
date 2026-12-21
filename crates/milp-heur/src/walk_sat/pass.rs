@@ -345,7 +345,7 @@ pub(super) fn run_walk_sat_pass_with_completion(
                     && verify::pure_integer_rows_satisfied(km, &state.vals, frame.clock_mut())
                 {
                     scoring::charge_dense_scan(&mut frame, ncols);
-                    let skel_hash = verify::hash_int_columns(km, &state.vals);
+                    let skel_hash = verify::check::hash_int_columns(km, &state.vals);
                     if !memo.tried_int_hashes.contains(&skel_hash) {
                         if frame.is_expired() {
                             break;
@@ -356,7 +356,7 @@ pub(super) fn run_walk_sat_pass_with_completion(
                             comp.lp_policy.node_work_cap.sub_ticks(),
                             ctx.cfg.lp_cost_hint_sub_ticks,
                         );
-                        let target = verify::CompletionTarget::new(
+                        let target = verify::completion_stage::CompletionTarget::new(
                             comp.source,
                             comp.rule,
                             false,
@@ -497,7 +497,7 @@ pub(super) fn run_walk_sat_pass_with_completion(
                 u64::try_from(ncols.div_ceil(8).max(1)).unwrap_or(u64::MAX),
             );
             memo.tried_int_hashes
-                .contains(&verify::hash_int_columns(km, &fallback))
+                .contains(&verify::check::hash_int_columns(km, &fallback))
         } else {
             false
         };
@@ -517,11 +517,11 @@ pub(super) fn verify_then_complete(
     km: &model::Model,
     vals: &[i64],
     lp_policy: &policy::LpBridgePolicy,
-    target: verify::CompletionTarget,
+    target: verify::completion_stage::CompletionTarget,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Result<Option<heur::PrimalCandidate>, heur::HeurError> {
-    let direct = verify::verify_full_i64_point_at(km, vals, target, clock)?;
+    let direct = verify::check::verify_full_i64_point_at(km, vals, target, clock)?;
     if direct.is_some() && clock.is_frame_expired() {
         return Ok(direct);
     }
@@ -539,24 +539,28 @@ pub(super) fn complete_walk_skeleton(
     km: &model::Model,
     vals: &[i64],
     lp_policy: &policy::LpBridgePolicy,
-    target: verify::CompletionTarget,
+    target: verify::completion_stage::CompletionTarget,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
-) -> Result<verify::RuleOutcome, heur::HeurError> {
+) -> Result<verify::completion_stage::RuleOutcome, heur::HeurError> {
     if !verify::has_continuous_columns(km) {
-        return verify::complete_or_defer_i64(km, vals, lp_policy, target, cancel, clock);
+        return verify::completion_stage::complete_or_defer_i64(
+            km, vals, lp_policy, target, cancel, clock,
+        );
     }
     if target.defer_completion {
-        if let Some(direct) = verify::verify_full_i64_point_at(km, vals, target, clock)? {
-            return Ok(verify::RuleOutcome::Candidate(direct));
+        if let Some(direct) = verify::check::verify_full_i64_point_at(km, vals, target, clock)? {
+            return Ok(verify::completion_stage::RuleOutcome::Candidate(direct));
         }
-        return verify::complete_or_defer_i64(km, vals, lp_policy, target, cancel, clock);
+        return verify::completion_stage::complete_or_defer_i64(
+            km, vals, lp_policy, target, cancel, clock,
+        );
     }
 
     Ok(
         match verify_then_complete(km, vals, lp_policy, target, cancel, clock)? {
-            Some(cand) => verify::RuleOutcome::Candidate(cand),
-            None => verify::RuleOutcome::None,
+            Some(cand) => verify::completion_stage::RuleOutcome::Candidate(cand),
+            None => verify::completion_stage::RuleOutcome::None,
         },
     )
 }
@@ -567,7 +571,7 @@ pub(super) fn walk_sat_completion_cap_sub(
     policy_cap_sub: u64,
     lp_cost_hint_sub_ticks: Option<u64>,
 ) -> u64 {
-    adapter::inline_completion_cap_sub(nnz, ncols, policy_cap_sub, lp_cost_hint_sub_ticks)
+    adapter::context::inline_completion_cap_sub(nnz, ncols, policy_cap_sub, lp_cost_hint_sub_ticks)
 }
 
 pub(super) fn remaining_search_budget(

@@ -7,12 +7,11 @@ use milp_core::{clock, domain, problem};
 use milp_exact::{linear, number};
 use milp_simplex::{policy as simplex_policy, session as simplex_session, solve};
 
-pub(super) use self::reconstruct::reconstruct_basis_rationals;
 use crate::kernel::model;
 use crate::lp_bridge::{basis, completion, session, verify};
 use crate::policy;
 
-mod reconstruct;
+pub(super) mod reconstruct;
 
 /// Certifies the continuous basis vertex of an already-solved working LP `lp` against `km`,
 /// reconstructing exact rational values directly from the tight basis rows when possible.

@@ -132,7 +132,7 @@ pub(crate) fn solve(
                     .flip(&[entering.var], basis.workspace().flip())?;
                 counters.flipped(flipped);
                 counters.pivoted();
-                step.budget.charge(iteration::Work::PIVOT);
+                step.budget.charge(crate::basis::work::Work::PIVOT);
                 progress.degenerate_streak = if box_step <= primal_tol {
                     progress.degenerate_streak.saturating_add(1)
                 } else {
@@ -244,7 +244,7 @@ fn apply_pivot(
             at: "cleanup::apply_pivot",
         })?;
     let agreement = basis.inverse().agreement(priced, leaving.alpha);
-    if agreement == policy::Agreement::Reject {
+    if agreement == policy::numerical::Agreement::Reject {
         let Some(work) = basis.refactor(
             state,
             scaling,
@@ -286,9 +286,9 @@ fn apply_pivot(
             .pivoting()
             .primal_exchange(leaving.position, leaving.var, entering.var)?;
     counters.pivoted();
-    step.budget.charge(iteration::Work::PIVOT);
+    step.budget.charge(crate::basis::work::Work::PIVOT);
 
-    if agreement == policy::Agreement::Drifting || refactor_reason.is_some() {
+    if agreement == policy::numerical::Agreement::Drifting || refactor_reason.is_some() {
         let reason = refactor_reason.or(Some(factor_policy::Reason::PivotMismatch));
         let Some(work) = basis.refactor(state, scaling, counters, reason, cancel)? else {
             return Ok(PivotOutcome::Cancelled);
@@ -474,7 +474,10 @@ mod tests {
                 defaults.perturbation.mode,
                 defaults.perturbation.raise,
             ),
-            budget: iteration::Budget::new(solve::Pivots::new(1_000), iteration::Work::NONE),
+            budget: crate::basis::work::Budget::new(
+                solve::Pivots::new(1_000),
+                crate::basis::work::Work::NONE,
+            ),
             progress: iteration::Progress::new(),
         };
 
@@ -706,7 +709,10 @@ mod tests {
                 defaults.perturbation.mode,
                 defaults.perturbation.raise,
             ),
-            budget: iteration::Budget::new(solve::Pivots::new(1_000), iteration::Work::NONE),
+            budget: crate::basis::work::Budget::new(
+                solve::Pivots::new(1_000),
+                crate::basis::work::Work::NONE,
+            ),
             progress: iteration::Progress::new(),
         };
         let mut progress_full = cleanup::Progress::default();
@@ -740,7 +746,10 @@ mod tests {
                 defaults.perturbation.mode,
                 defaults.perturbation.raise,
             ),
-            budget: iteration::Budget::new(solve::Pivots::new(1), iteration::Work::NONE),
+            budget: crate::basis::work::Budget::new(
+                solve::Pivots::new(1),
+                crate::basis::work::Work::NONE,
+            ),
             progress: iteration::Progress::new(),
         };
         let mut progress_chunk = cleanup::Progress::default();
@@ -762,8 +771,10 @@ mod tests {
                 cleanup::Outcome::Budget => {
                     assert!(progress_chunk.is_active());
                     budget_stops += 1;
-                    step_chunk.budget =
-                        iteration::Budget::new(solve::Pivots::new(1), iteration::Work::NONE);
+                    step_chunk.budget = crate::basis::work::Budget::new(
+                        solve::Pivots::new(1),
+                        crate::basis::work::Work::NONE,
+                    );
                 }
                 cleanup::Outcome::Optimal => break,
                 other => panic!("unexpected cleanup outcome: {other:?}"),

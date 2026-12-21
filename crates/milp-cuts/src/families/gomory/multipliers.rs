@@ -616,7 +616,7 @@ mod tests {
                 .iter()
                 .map(|&(c, v)| (c, i128::from(v)))
                 .collect();
-            assert!(exact::is_combined_proof_certifiable(
+            assert!(exact::coarsen::is_combined_proof_certifiable(
                 &prob,
                 &col_sides,
                 cut.proof().validity,
@@ -627,7 +627,7 @@ mod tests {
             // Double-counting rem_comp in the divisor (5 * 4 * 4 = 80) must fail exact verification.
             let mut wrong_div = comb.clone();
             wrong_div.divisor = 80;
-            assert!(!exact::is_combined_proof_certifiable(
+            assert!(!exact::coarsen::is_combined_proof_certifiable(
                 &prob,
                 &col_sides,
                 cut.proof().validity,

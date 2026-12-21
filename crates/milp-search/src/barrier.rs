@@ -345,12 +345,12 @@ impl BarrierRunner {
                 milp_cert::leaf::CachedLeafModel::from_problem(&input.ctx.problems.problem)
                     .map_err(search::SearchError::from)?,
             );
-            node_tasks::EpochViprContext {
+            node_tasks::snapshot::EpochViprContext {
                 snapshot: Some(snapshot),
                 leaf_model: Some(leaf_model),
             }
         } else {
-            node_tasks::EpochViprContext {
+            node_tasks::snapshot::EpochViprContext {
                 snapshot: None,
                 leaf_model: None,
             }
@@ -393,24 +393,24 @@ impl BarrierRunner {
         Ok(Arc::new(node_tasks::EpochSharedView {
             ctx: Arc::clone(input.ctx),
             mip_policy: *input.mip_policy,
-            tables: node_tasks::EpochSharedTables {
-                pool: node_tasks::SharedTableSnapshot {
+            tables: node_tasks::snapshot::EpochSharedTables {
+                pool: node_tasks::snapshot::SharedTableSnapshot {
                     table: shared_pool,
                     rev: input.coord.tables.cuts.rev,
                     last_writer: input.coord.tables.cuts.last_writer,
                 },
-                clauses: node_tasks::SharedTableSnapshot {
+                clauses: node_tasks::snapshot::SharedTableSnapshot {
                     table: shared_clauses,
                     rev: input.coord.tables.clauses.rev,
                     last_writer: input.coord.tables.clauses.last_writer,
                 },
-                pseudocosts: node_tasks::SharedTableSnapshot {
+                pseudocosts: node_tasks::snapshot::SharedTableSnapshot {
                     table: shared_pseudocosts,
                     rev: input.coord.tables.pseudocosts.rev,
                     last_writer: input.coord.tables.pseudocosts.last_writer,
                 },
             },
-            bounds: node_tasks::EpochBoundsSnapshot {
+            bounds: node_tasks::snapshot::EpochBoundsSnapshot {
                 global_fixings: input
                     .coord
                     .active_global_fixings_slice(input.ctx.objective.active_level),
@@ -425,7 +425,7 @@ impl BarrierRunner {
                 held_limits: Arc::new(input.coord.primal_dual.held_limits.clone()),
                 nodes_explored: input.metrics.nodes_processed(),
             },
-            primals: node_tasks::EpochPrimalSnapshots {
+            primals: node_tasks::snapshot::EpochPrimalSnapshots {
                 incumbent_kernel_pool: Arc::new(
                     input.coord.primal_dual.incumbent_kernel_pool.clone(),
                 ),
@@ -433,7 +433,7 @@ impl BarrierRunner {
                 root_primals: input.coord.snapshots.last_primals.clone(),
                 frac_snapshot: input.coord.snapshots.last_frac_snapshot.clone(),
             },
-            clock_ctx: node_tasks::EpochClockContext {
+            clock_ctx: node_tasks::snapshot::EpochClockContext {
                 remaining_work_sub_ticks: search::remaining_work_sub_ticks(
                     input.mip_policy,
                     input.global_clock,
@@ -443,7 +443,7 @@ impl BarrierRunner {
                 level_sub_ticks_at_epoch_start: input.global_clock.level_sub_ticks(),
                 cumulative_sub_ticks_at_epoch_start: input.global_clock.cumulative_sub_ticks(),
             },
-            runtime: node_tasks::EpochRuntimeMeta {
+            runtime: node_tasks::snapshot::EpochRuntimeMeta {
                 heur_scheduler: Arc::new(input.heur_scheduler.clone()),
                 search_regime: input.search_regime,
                 topology,
@@ -478,7 +478,8 @@ impl BarrierRunner {
             let mut slot = slot_arc
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let res = node_tasks::execute_worker_assignment(&mut slot, assign, view, cancel)?;
+            let res =
+                node_tasks::execute::execute_worker_assignment(&mut slot, assign, view, cancel)?;
 
             return Ok(vec![res]);
         }
@@ -503,7 +504,7 @@ impl BarrierRunner {
                 let mut slot = slot_arc
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let res = node_tasks::execute_worker_assignment(
+                let res = node_tasks::execute::execute_worker_assignment(
                     &mut slot,
                     &assign,
                     &view_arc,

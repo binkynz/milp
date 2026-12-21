@@ -16,14 +16,12 @@ use std::sync::atomic::AtomicBool;
 mod loading;
 
 use crate::basis::{self, inverse, maintenance, recovery, workspace};
-use crate::dual::{devex_weight as pricing_weight, iteration, pivot, pricing, trace};
+use crate::dual::{devex_weight as pricing_weight, pivot, pricing, trace};
 use crate::factor::policy as factor_policy;
 use crate::policy;
 use crate::session;
 use crate::state::domain;
 use crate::{counter, scale, slot, state};
-
-pub(crate) use crate::basis::{Restored, Verified};
 
 /// Borrowed coordinator pairing the shared [`basis::Basis`] with dual [`pricing::Pricing`].
 pub(crate) struct DualBasis<'b> {
@@ -157,7 +155,7 @@ impl<'b> DualBasis<'b> {
         counters: &mut counter::Counters,
         reason: Option<factor_policy::Reason>,
         cancel: Option<&AtomicBool>,
-    ) -> Result<Option<iteration::Work>, session::InvariantError> {
+    ) -> Result<Option<crate::basis::work::Work>, session::InvariantError> {
         self.shared
             .refactor(state, scaling, counters, self.pricing, reason, cancel)
     }
@@ -168,7 +166,7 @@ impl<'b> DualBasis<'b> {
         scaling: &scale::Scaling,
         counters: &mut counter::Counters,
         cancel: Option<&AtomicBool>,
-    ) -> Result<Option<iteration::Work>, session::InvariantError> {
+    ) -> Result<Option<crate::basis::work::Work>, session::InvariantError> {
         if self.pricing.weights().provenance() == pricing_weight::Provenance::Unweighed {
             self.shared.distrust();
             self.start_unweighed(state, scaling, counters, cancel)
@@ -199,7 +197,7 @@ impl<'b> DualBasis<'b> {
         &mut self,
         state: &mut state::State,
         scaling: &scale::Scaling,
-    ) -> Result<Restored, session::InvariantError> {
+    ) -> Result<basis::verify::Restored, session::InvariantError> {
         self.shared.restore_carried(state, scaling)
     }
 
@@ -238,19 +236,19 @@ impl<'b> DualBasis<'b> {
 
     pub(crate) fn rebuild(
         &mut self,
-        env: basis::VerifyEnv<'_>,
-        budget: &mut iteration::Budget,
+        env: basis::verify::VerifyEnv<'_>,
+        budget: &mut crate::basis::work::Budget,
         reason: factor_policy::Reason,
-    ) -> Result<Verified, session::InvariantError> {
+    ) -> Result<basis::verify::Verified, session::InvariantError> {
         self.shared.rebuild(env, self.pricing, budget, reason)
     }
 
     pub(crate) fn verify_duals(
         &mut self,
-        env: basis::VerifyEnv<'_>,
-        budget: &mut iteration::Budget,
+        env: basis::verify::VerifyEnv<'_>,
+        budget: &mut crate::basis::work::Budget,
         reason: factor_policy::Reason,
-    ) -> Result<Verified, session::InvariantError> {
+    ) -> Result<basis::verify::Verified, session::InvariantError> {
         self.shared.verify_duals(env, self.pricing, budget, reason)
     }
 
@@ -352,9 +350,9 @@ impl<'b> Pivoting<'b> {
         Ok(())
     }
 
-    pub(crate) fn renew(self) -> Result<iteration::Work, session::InvariantError> {
+    pub(crate) fn renew(self) -> Result<crate::basis::work::Work, session::InvariantError> {
         if self.inverse.status() != inverse::Status::Factored {
-            return Ok(iteration::Work::NONE);
+            return Ok(crate::basis::work::Work::NONE);
         }
         self.pricing
             .renew(self.inverse, self.workspace, self.tolerances)
@@ -486,7 +484,7 @@ impl<'b> Pivoting<'b> {
 #[cfg(test)]
 mod tests {
     use crate::dual::basis;
-    use crate::dual::{iteration, pricing};
+    use crate::dual::pricing;
     use crate::{scale, session, slot, state};
 
     impl super::DualBasis<'_> {
@@ -508,7 +506,7 @@ mod tests {
         pub(crate) fn reweigh_slot(
             &mut self,
             slot: u32,
-        ) -> Result<iteration::Work, session::InvariantError> {
+        ) -> Result<crate::basis::work::Work, session::InvariantError> {
             let floor = self.shared.tolerances().pricing.dse_weight_floor;
             self.pricing.reweigh(
                 slot..slot.saturating_add(1),

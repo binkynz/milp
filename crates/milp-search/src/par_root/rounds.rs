@@ -570,7 +570,7 @@ pub(super) fn run_parallel_rounds(
                 ..
             })
         )
-        && let Some(ray) = pure_lp::detect_unbounded_ray_with_held_levels(
+        && let Some(ray) = pure_lp::ray::detect_unbounded_ray_with_held_levels(
             prob,
             ctx.objective.active_level,
             held_levels,

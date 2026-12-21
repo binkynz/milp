@@ -320,7 +320,7 @@ pub(super) fn evaluate_probe_arms(
         ctx,
     );
     let st_col = tables.1.column(cand.col);
-    let base_score = pseudocost::score_from_gains_with_col(
+    let base_score = pseudocost::scoring::score_from_gains_with_col(
         cand,
         d_gain,
         u_gain,

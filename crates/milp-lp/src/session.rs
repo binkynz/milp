@@ -6,7 +6,7 @@
 //! simplex session in place and unwind incrementally on [`crate::ExactLpRelaxation::restore`]; full
 //! rebuilds happen only when a fractional tightening forces a column-scale change.
 
-mod model;
+pub(crate) mod model;
 mod solve;
 mod surrogate;
 #[cfg(test)]
@@ -21,7 +21,6 @@ use milp_exact::number;
 use milp_simplex::{policy as simplex_policy, session as simplex_session};
 
 pub use self::model::SessionModel;
-pub(crate) use self::model::rebuild_simplex_session;
 use crate::polish;
 use crate::scale;
 
@@ -77,7 +76,7 @@ impl ExactLpSession {
         policy: simplex_policy::SimplexPolicy,
     ) -> Result<Self, crate::LpError> {
         let (sess, col_ids, row_ids) =
-            rebuild_simplex_session(&prime_bounds, &rows, &objective, policy)?;
+            model::rebuild_simplex_session(&prime_bounds, &rows, &objective, policy)?;
         let model = SessionModel::new(col_ids, row_ids, prime_bounds, rows, objective, col_scales);
 
         Ok(Self {

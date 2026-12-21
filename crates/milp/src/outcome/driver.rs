@@ -105,7 +105,7 @@ fn dispatch(
     observer: Option<&mut dyn outcome::Observer>,
     ablation: Option<&milp_model::ablation::AblationOverrides>,
 ) -> Result<outcome::Outcome, outcome::SolveError> {
-    let derived = options::derive_policies(opts, cert.as_ref()).map_err(|e| {
+    let derived = options::derive::derive_policies(opts, cert.as_ref()).map_err(|e| {
         outcome::SolveError::InvalidOptions {
             detail: e.to_string(),
         }

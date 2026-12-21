@@ -101,7 +101,7 @@ fn pivot_row() -> scattered::Scattered<slot::Var> {
 fn limits_of(attempt: recovery::Attempt, pivot: f64) -> ratio::Limits {
     let feasibility = policy::Feasibility {
         primal: policy::Feasibility::default().primal,
-        dual: policy::DUAL_FEASIBILITY,
+        dual: policy::numerical::DUAL_FEASIBILITY,
     };
     ratio::Limits::of(attempt, pivot, &feasibility, ratio::Relaxation::Harris)
 }
@@ -157,7 +157,7 @@ fn without_the_relaxation_the_ratio_test_takes_the_first_breakpoint_as_it_is() {
         1e-9,
         &policy::Feasibility {
             primal: policy::Feasibility::default().primal,
-            dual: policy::DUAL_FEASIBILITY,
+            dual: policy::numerical::DUAL_FEASIBILITY,
         },
         ratio::Relaxation::Textbook,
     );
@@ -470,7 +470,12 @@ fn harris_groups_near_ties_and_picks_the_largest_pivot() {
     let (mut state, scaling) = covering();
     reduced(
         &mut state,
-        [1.0, 2.0 + 0.5 * policy::DUAL_FEASIBILITY, 3.0, 0.0],
+        [
+            1.0,
+            2.0 + 0.5 * policy::numerical::DUAL_FEASIBILITY,
+            3.0,
+            0.0,
+        ],
     );
     let mut row = pivot_row();
     row.add(slot::Var::from_slot(1), -1.0, scattered::Mode::Sparse)
@@ -614,17 +619,26 @@ fn a_deferred_perturbation_applied_on_a_stall_is_charged_its_passes() {
 fn a_sign_disagreeing_pivot_is_rejected_and_a_loose_one_refactorises() {
     let mismatch = policy::Pivoting::default().mismatch;
 
-    assert_eq!(mismatch.agreement(0.5, -0.5), policy::Agreement::Reject);
-    assert_eq!(mismatch.agreement(0.0, 0.0), policy::Agreement::Reject);
+    assert_eq!(
+        mismatch.agreement(0.5, -0.5),
+        policy::numerical::Agreement::Reject
+    );
+    assert_eq!(
+        mismatch.agreement(0.0, 0.0),
+        policy::numerical::Agreement::Reject
+    );
     assert_eq!(
         mismatch.agreement(0.5, 0.5 * (1.0 + 1e-6)),
-        policy::Agreement::Reject
+        policy::numerical::Agreement::Reject
     );
     assert_eq!(
         mismatch.agreement(0.5, 0.5 * (1.0 + 1e-8)),
-        policy::Agreement::Drifting
+        policy::numerical::Agreement::Drifting
     );
-    assert_eq!(mismatch.agreement(-0.5, -0.5), policy::Agreement::Agree);
+    assert_eq!(
+        mismatch.agreement(-0.5, -0.5),
+        policy::numerical::Agreement::Agree
+    );
 }
 
 // Each row gets two attempts of its own: another row's failures never use them up.
@@ -667,17 +681,20 @@ fn a_pivot_back_to_a_recent_basis_is_forbidden() {
 
     assert_eq!(away, recovery::Visit::New);
     assert_eq!(back, recovery::Visit::Repeated);
-    assert!(recovery.tabu(pivot::Change::new(position, logical)));
-    assert!(!recovery.tabu(pivot::Change::new(position, column)));
+    assert!(recovery.tabu(recovery::Change::new(position, logical)));
+    assert!(!recovery.tabu(recovery::Change::new(position, column)));
 }
 
 #[test]
 fn the_budget_counts_every_charge_after_what_was_owed() {
-    let mut budget = iteration::Budget::new(crate::solve::Pivots::new(3), iteration::Work::PIVOT);
+    let mut budget = crate::basis::work::Budget::new(
+        crate::solve::Pivots::new(3),
+        crate::basis::work::Work::PIVOT,
+    );
 
-    budget.charge(iteration::Work::PIVOT);
+    budget.charge(crate::basis::work::Work::PIVOT);
     assert!(!budget.exhausted());
-    budget.charge(iteration::Work::PIVOT);
+    budget.charge(crate::basis::work::Work::PIVOT);
     assert!(budget.exhausted());
 }
 
@@ -761,7 +778,7 @@ fn a_pivot_whose_priced_sign_disagrees_with_the_fresh_column_is_rejected_and_mad
     assert!(
         basis
             .recovery()
-            .tabu(pivot::Change::new(position, entering))
+            .tabu(recovery::Change::new(position, entering))
     );
     assert_eq!(
         state.partition().status(entering).unwrap(),
@@ -810,7 +827,7 @@ fn a_row_whose_only_entering_choice_is_tabu_waits_instead_of_stepping_past_it() 
     let position = slot::Position::from_slot(0);
     basis
         .recovery_mut()
-        .forbid(pivot::Change::new(position, entering));
+        .forbid(recovery::Change::new(position, entering));
     let leaving = pivot::Leaving {
         infeasibility: -1.0,
         ..below_lower()
@@ -873,7 +890,7 @@ fn the_start_of_a_solve_is_dual_feasible_under_its_perturbed_working_costs() {
 
     let _ = started(&mut state, &scaling, policy::Perturbation::On);
 
-    let epsilon = policy::DUAL_FEASIBILITY;
+    let epsilon = policy::numerical::DUAL_FEASIBILITY;
     assert!(state.costs().altered());
     assert_eq!(
         state.partition().status(slot::Var::from_slot(3)).unwrap(),
@@ -1221,7 +1238,7 @@ mod remedies {
         assert_eq!(dual.pricing().mode(), pricing::Mode::Dse);
         assert_ne!(
             dual.dual_basis(&mut basis).pivoting().renew().unwrap(),
-            iteration::Work::NONE
+            crate::basis::work::Work::NONE
         );
         assert_eq!(dual.pricing().weights().values(), &[1.0, 1.0]);
         assert_eq!(
@@ -1231,7 +1248,7 @@ mod remedies {
         assert_eq!(dual.take_diagnostics(&mut basis).devex.devex_recalls, 1);
         assert_eq!(
             dual.dual_basis(&mut basis).pivoting().renew().unwrap(),
-            iteration::Work::NONE
+            crate::basis::work::Work::NONE
         );
     }
 
@@ -1269,7 +1286,7 @@ mod remedies {
             .unwrap();
         assert_eq!(
             dual.dual_basis(&mut basis).pivoting().renew().unwrap(),
-            iteration::Work::NONE
+            crate::basis::work::Work::NONE
         );
         assert_eq!(dual.pricing().weights().values(), &[7.0, 9.0]);
 
@@ -1278,7 +1295,7 @@ mod remedies {
         let _ = weights.load(None);
         assert_eq!(
             dual.dual_basis(&mut basis).pivoting().renew().unwrap(),
-            iteration::Work::NONE
+            crate::basis::work::Work::NONE
         );
         assert_eq!(dual.pricing().weights().values(), &[1.0, 1.0]);
     }
@@ -1334,7 +1351,7 @@ mod remedies {
 
         assert_eq!(
             dual.dual_basis(&mut basis).pivoting().renew().unwrap(),
-            iteration::Work::NONE
+            crate::basis::work::Work::NONE
         );
         assert_ne!(
             dual.pricing().weights().provenance(),
@@ -1614,7 +1631,7 @@ mod remedies {
         assert_eq!(dual.pricing().mode(), pricing::Mode::Dse);
         assert_ne!(
             dual.dual_basis(&mut basis).pivoting().renew().unwrap(),
-            iteration::Work::NONE
+            crate::basis::work::Work::NONE
         );
         assert_eq!(
             dual.pricing().weights().provenance(),
@@ -1687,7 +1704,7 @@ mod remedies {
         assert_eq!(recovery_diag.devex.devex_recalls, 0);
         assert_ne!(
             dual2.dual_basis(&mut basis2).pivoting().renew().unwrap(),
-            iteration::Work::NONE
+            crate::basis::work::Work::NONE
         );
         assert_eq!(
             dual2.pricing().weights().provenance(),

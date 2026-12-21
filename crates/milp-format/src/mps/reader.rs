@@ -45,8 +45,8 @@ struct DocBuffer {
 }
 
 struct NameIndex<'a> {
-    rows: lexer::NameMap<'a>,
-    columns: lexer::NameMap<'a>,
+    rows: lexer::name_map::NameMap<'a>,
+    columns: lexer::name_map::NameMap<'a>,
     last_column: Option<(&'a str, usize)>,
 }
 
@@ -75,8 +75,8 @@ impl<'a> Parser<'a> {
                 sections: mps::Sections::default(),
             },
             names: NameIndex {
-                rows: lexer::NameMap::new(),
-                columns: lexer::NameMap::new(),
+                rows: lexer::name_map::NameMap::new(),
+                columns: lexer::name_map::NameMap::new(),
                 last_column: None,
             },
             cursor: ReadCursor {
@@ -542,8 +542,8 @@ impl<'a> Parser<'a> {
         &mut self,
         free_res: Result<T, mps::Error>,
         parse_fixed: impl FnOnce(
-            &lexer::NameMap<'a>,
-            &lexer::NameMap<'a>,
+            &lexer::name_map::NameMap<'a>,
+            &lexer::name_map::NameMap<'a>,
             &mut Vec<mps::Entry>,
         ) -> Result<T, mps::Error>,
     ) -> Result<T, mps::Error> {

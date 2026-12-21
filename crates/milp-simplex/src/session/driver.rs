@@ -627,11 +627,11 @@ fn step_engine<E: engine::SimplexEngine>(
                 engine.scope(),
             )?;
             let settled = match fit {
-                vertex::Fit::Within => dual::session::Settlement::Settled,
+                vertex::Fit::Within => verification::Settlement::Settled,
                 vertex::Fit::Outside => engine.unconfirmed(ctx)?,
             };
             match settled {
-                dual::session::Settlement::Settled => match engine.check(ctx)? {
+                verification::Settlement::Settled => match engine.check(ctx)? {
                     unscaled::Ruling::Optimal => Step::Optimal,
                     unscaled::Ruling::Recheck => Step::Continue,
                     unscaled::Ruling::Retry(exponent) => {
@@ -653,8 +653,8 @@ fn step_engine<E: engine::SimplexEngine>(
                         Step::Stop(solve::Cause::Numerical(solve::Trouble::Dual))
                     }
                 },
-                dual::session::Settlement::Continue => Step::Continue,
-                dual::session::Settlement::Stop(cause) => Step::Stop(cause),
+                verification::Settlement::Continue => Step::Continue,
+                verification::Settlement::Stop(cause) => Step::Stop(cause),
             }
         }
         iteration::Exit::Budget => Step::Stop(solve::Cause::Budget),

@@ -229,7 +229,7 @@ impl PhaseState {
         basis: &mut basis::Basis,
         scaling: &scale::Scaling,
         state: &mut state::State,
-        scope: partition::ColumnScope<'_>,
+        scope: partition::scope::ColumnScope<'_>,
     ) -> Result<f64, session::InvariantError> {
         if self.infeasible.is_empty() {
             self.mode = PhaseMode::PhaseII;
@@ -255,7 +255,7 @@ impl PhaseState {
         basis: &mut basis::Basis,
         state: &mut state::State,
         update: StepUpdate<'_>,
-        scope: partition::ColumnScope<'_>,
+        scope: partition::scope::ColumnScope<'_>,
     ) -> Result<bool, session::InvariantError> {
         let missing = session::InvariantError {
             at: "primal_phase::update_after_step",
@@ -466,8 +466,13 @@ mod tests {
         assert_eq!(ph.state_at(pos0), Some(phase::ViolateState::BelowLower));
         assert_eq!(ph.state_at(pos1), Some(phase::ViolateState::Feasible));
 
-        ph.price_phase1(&mut bs, &scaling, &mut st, partition::ColumnScope::All)
-            .unwrap();
+        ph.price_phase1(
+            &mut bs,
+            &scaling,
+            &mut st,
+            partition::scope::ColumnScope::All,
+        )
+        .unwrap();
         let s0_var = st.partition().basic_at(pos0).unwrap();
         let (s0_low, _) = st.domain().get(s0_var).unwrap();
         let expected_gap = (s0_low - st.primal().value(s0_var).unwrap()).max(0.0);
@@ -514,7 +519,7 @@ mod tests {
                     touched: &[],
                     exchanged: Some((pos1, s1_var, x0_var, 0.0, 1.0)),
                 },
-                partition::ColumnScope::All,
+                partition::scope::ColumnScope::All,
             )
             .unwrap()
         );

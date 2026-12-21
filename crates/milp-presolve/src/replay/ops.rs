@@ -5,17 +5,13 @@
 //! - Kevin K. H. Cheung, Ambros Gleixner, and Daniel E. Steffy (2017). Verifying
 //!   integer programming results. Mathematical Programming Computation 9:263-294.
 
-mod coeff;
-mod merge;
+pub(super) mod coeff;
+pub(super) mod merge;
 
 use std::collections::BTreeSet;
 
 use milp_core::{clock, problem};
 
-pub(super) use self::coeff::{
-    replay_coefficient_tightened, replay_indicator_coefficient_tightened,
-};
-pub(super) use self::merge::replay_columns_merged;
 use super as replay;
 use super::super::{clique, record, reduce, working};
 
@@ -307,7 +303,8 @@ fn build_row_formula_for_replay(
         .copied()
         .find(|&(s, c)| s == col_slot && c != 0)?;
     let pivot_kind = ws.cols.kinds.get(col_slot as usize).copied()?;
-    let formula = reduce::build_formula(ws, col_slot, a_piv, rhs_val, &row.terms, pivot_kind)?;
+    let formula =
+        reduce::subst::build_formula(ws, col_slot, a_piv, rhs_val, &row.terms, pivot_kind)?;
     if expected_denom.is_some_and(|d| formula.denom != d) {
         return None;
     }
@@ -336,12 +333,12 @@ fn try_apply_equality_substitution(
     };
     let mut ignored = Vec::new();
     matches!(
-        reduce::apply_formula_substitution_tracking(
+        reduce::subst::apply_formula_substitution_tracking(
             ws,
             r_idx,
             None,
             formula,
-            reduce::SubstitutionRecordKind::Equality,
+            reduce::subst::SubstitutionRecordKind::Equality,
             &mut ignored,
             clock,
         ),
@@ -412,13 +409,13 @@ fn try_apply_slack_fold(
     }) else {
         return false;
     };
-    let Some((rhs, dir)) = reduce::fold_direction(a_piv, lower, upper) else {
+    let Some((rhs, dir)) = reduce::subst::fold::fold_direction(a_piv, lower, upper) else {
         return false;
     };
     let (_, all_nonneg, all_nonpos) = ws.column_cost_sign(col_slot);
     let cost_ok = match dir {
-        reduce::FoldDirection::Increase => all_nonpos,
-        reduce::FoldDirection::Decrease => all_nonneg,
+        reduce::subst::FoldDirection::Increase => all_nonpos,
+        reduce::subst::FoldDirection::Decrease => all_nonneg,
     };
     if !cost_ok {
         return false;
@@ -441,7 +438,9 @@ fn try_apply_slack_fold(
         if other_coeff == 0 {
             continue;
         }
-        if !is_open_linear_row(other_row) || reduce::row_blocks_fold(other_row, other_coeff, dir) {
+        if !is_open_linear_row(other_row)
+            || reduce::subst::fold::row_blocks_fold(other_row, other_coeff, dir)
+        {
             return false;
         }
         if !other_rows.contains(&other_idx) {
@@ -457,27 +456,28 @@ fn try_apply_slack_fold(
     ) else {
         return false;
     };
-    let implied_free = reduce::is_implied_free_with_witness(ws, &formula, bounds, open, None)
-        || other_rows.iter().any(|&w_idx| {
-            reduce::is_implied_free_with_witness(
-                ws,
-                &formula,
-                bounds,
-                open,
-                ws.form.rows.get(w_idx),
-            )
-        });
+    let implied_free =
+        reduce::witness::is_implied_free_with_witness(ws, &formula, bounds, open, None)
+            || other_rows.iter().any(|&w_idx| {
+                reduce::witness::is_implied_free_with_witness(
+                    ws,
+                    &formula,
+                    bounds,
+                    open,
+                    ws.form.rows.get(w_idx),
+                )
+            });
     if !implied_free {
         return false;
     }
     let mut ignored = Vec::new();
     matches!(
-        reduce::apply_formula_substitution_tracking(
+        reduce::subst::apply_formula_substitution_tracking(
             ws,
             r_idx,
             None,
             formula,
-            reduce::SubstitutionRecordKind::SlackFold,
+            reduce::subst::SubstitutionRecordKind::SlackFold,
             &mut ignored,
             clock,
         ),
@@ -514,7 +514,7 @@ fn drop_blocking_redundant_incident_sides(
             return None;
         }
         let &(_, a_piv) = r.terms.iter().find(|&&(s, c)| s == col_slot && c != 0)?;
-        let (_, dir) = reduce::fold_direction(a_piv, r.lower, r.upper)?;
+        let (_, dir) = reduce::subst::fold::fold_direction(a_piv, r.lower, r.upper)?;
         Some(dir)
     }) else {
         return false;
@@ -533,9 +533,9 @@ fn drop_blocking_redundant_incident_sides(
                 && is_open_linear_row(other)
                 && other.lower.is_some()
                 && other.upper.is_some()
-                && reduce::row_blocks_fold(other, other_coeff, dir)
+                && reduce::subst::fold::row_blocks_fold(other, other_coeff, dir)
         });
-        if blocks_two_sided && clique::drop_redundant_row_side(ws, other_idx, clock) {
+        if blocks_two_sided && clique::coeff::drop_redundant_row_side(ws, other_idx, clock) {
             dropped = true;
         }
     }
@@ -566,7 +566,7 @@ pub(super) fn replay_slack_fold_at_row(
             ws.fold_linear_row_in_place(r_idx),
             Some(working::BoundUpdate::Updated)
         ) && try_apply_slack_fold(ws, r_idx, col_slot, clock))
-        || (clique::drop_redundant_row_side(ws, r_idx, clock)
+        || (clique::coeff::drop_redundant_row_side(ws, r_idx, clock)
             && try_apply_slack_fold(ws, r_idx, col_slot, clock))
         || (drop_blocking_redundant_incident_sides(ws, r_idx, col_slot, clock)
             && try_apply_slack_fold(ws, r_idx, col_slot, clock))
@@ -594,8 +594,8 @@ fn try_apply_bound_substituted(
         .get(col_slot as usize)
         .is_some_and(|o| !(o.lower_open && o.upper_open));
     if retains_row
-        && (reduce::live_degree(ws, col_slot as usize, col_slot) > 1
-            || !reduce::is_zero_cost(ws, col_slot))
+        && (reduce::subst::live_degree(ws, col_slot as usize, col_slot) > 1
+            || !reduce::subst::is_zero_cost(ws, col_slot))
     {
         return false;
     }
@@ -622,7 +622,9 @@ fn try_apply_bound_substituted(
         return false;
     };
     matches!(
-        reduce::apply_singleton_bound_substitution(ws, r_idx, None, &terms, rhs_eq, formula, clock),
+        reduce::subst::apply_singleton_bound_substitution(
+            ws, r_idx, None, &terms, rhs_eq, formula, clock
+        ),
         Ok(true)
     )
 }
@@ -1047,14 +1049,14 @@ mod tests {
             let mut ws = working::Working::from_problem(&prob, None, &mut clk).expect("ws");
 
             // Invalid zero or unchanged coeff rejected.
-            assert!(!super::replay_coefficient_tightened(
+            assert!(!super::coeff::replay_coefficient_tightened(
                 &mut ws,
                 r0.slot(),
                 0,
                 0,
                 &mut clk
             ));
-            assert!(!super::replay_coefficient_tightened(
+            assert!(!super::coeff::replay_coefficient_tightened(
                 &mut ws,
                 r0.slot(),
                 0,
@@ -1062,7 +1064,7 @@ mod tests {
                 &mut clk
             ));
             // Valid tightening reduces x coeff 3 -> 2 and rhs 3 -> 2.
-            assert!(super::replay_coefficient_tightened(
+            assert!(super::coeff::replay_coefficient_tightened(
                 &mut ws,
                 r0.slot(),
                 0,

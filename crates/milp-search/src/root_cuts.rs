@@ -13,15 +13,12 @@ use crate as search;
 use crate::branch::{reduced_costs, state, store, trail};
 
 mod aging;
-mod io;
-mod phase;
+pub(crate) mod io;
+pub(crate) mod phase;
 mod prepare;
-mod purge;
+pub(crate) mod purge;
 mod resolve_step;
 mod separate_step;
-pub(crate) use self::io::{RootCutLoopRequest, RootCutLoopTargets};
-pub(crate) use self::phase::{AppliedCutLedger, RootCutCounters, RootCutSyncPhase};
-pub(crate) use self::purge::{polish_root_lp_dual_bound, root_lp_request};
 
 const MAX_ROOT_LP_SEED_WU: u64 = 524_288;
 const RESUME_ROOT_LP_FALLBACK_WU: u64 = 4_096;
@@ -56,10 +53,10 @@ pub(crate) struct ResumableRootCutLoopState {
     pub(crate) root_node: store::StoredNode,
     pub(crate) last_primals: Option<Vec<f64>>,
     pub(crate) controller: scheduler::CutLoopController,
-    pub(crate) counters: RootCutCounters,
-    pub(crate) sync_phase: RootCutSyncPhase,
+    pub(crate) counters: phase::RootCutCounters,
+    pub(crate) sync_phase: phase::RootCutSyncPhase,
     pub(crate) best_reduced_costs: Option<verify::RawReducedCostBundle>,
-    pub(crate) ledger: AppliedCutLedger,
+    pub(crate) ledger: phase::AppliedCutLedger,
 }
 
 /// Frontier handoff payload returned inside [`RootCutLoopOutcome::ReadyForBranch`].
@@ -116,8 +113,8 @@ fn attach_resume_state(
 /// fractional lazy callbacks, reduced-cost fixing, and safe post-purge re-solving, optionally
 /// persisting and resuming [`ResumableRootCutLoopState`] across quantum slices.
 pub(crate) fn run_root_cut_loop(
-    req_in: RootCutLoopRequest<'_>,
-    targets: RootCutLoopTargets<'_>,
+    req_in: io::RootCutLoopRequest<'_>,
+    targets: io::RootCutLoopTargets<'_>,
 ) -> Result<RootCutLoopOutcome, search::SearchError> {
     let ctx = req_in.ctx;
     let mip_policy = req_in.mip_policy;
@@ -170,13 +167,13 @@ pub(crate) fn run_root_cut_loop(
             );
             let measured_lp =
                 aging::measured_root_lp_sub_ticks(req_in.root_lp_sub_ticks, targets.det_clock);
-            let mut sync_phase = RootCutSyncPhase::Steady;
+            let mut sync_phase = phase::RootCutSyncPhase::Steady;
             let root_lp_seed = if measured_lp > 0 {
                 measured_lp.min(max_lp_seed).max(1)
             } else if req_in.initial_primals.is_some() {
                 clock::DetClock::work_units_to_sub_ticks(RESUME_ROOT_LP_FALLBACK_WU)
             } else {
-                sync_phase = RootCutSyncPhase::NeedsInitialReseed;
+                sync_phase = phase::RootCutSyncPhase::NeedsInitialReseed;
                 clock::DetClock::work_units_to_sub_ticks(FRESH_ROOT_LP_FALLBACK_WU)
             };
             let mut controller = scheduler::CutLoopController::new(
@@ -194,7 +191,7 @@ pub(crate) fn run_root_cut_loop(
                 root_node: req_in.initial_node,
                 last_primals: req_in.initial_primals,
                 controller,
-                counters: RootCutCounters {
+                counters: phase::RootCutCounters {
                     max_rounds,
                     rounds_done: 0,
                     applied_refs_total: 0,
@@ -202,7 +199,7 @@ pub(crate) fn run_root_cut_loop(
                 },
                 sync_phase,
                 best_reduced_costs: None,
-                ledger: AppliedCutLedger::default(),
+                ledger: phase::AppliedCutLedger::default(),
             })
         }
     };
@@ -324,7 +321,7 @@ pub(crate) fn run_root_cut_loop(
                 lctx.initial_incumbent.map(|i| &i.point.objective),
                 clock::CancelToken::any_cancelled(lctx.cancel),
             );
-            state.sync_phase = RootCutSyncPhase::Steady;
+            state.sync_phase = phase::RootCutSyncPhase::Steady;
             state.counters.rounds_done = state.counters.rounds_done.saturating_add(1);
             break;
         }
@@ -350,9 +347,12 @@ pub(crate) fn run_root_cut_loop(
             .cut_loop
             .defer_purge_to_next_round
             .is_on()
-            && !matches!(state.sync_phase, RootCutSyncPhase::NeedsInitialReseed)
+            && !matches!(
+                state.sync_phase,
+                phase::RootCutSyncPhase::NeedsInitialReseed
+            )
         {
-            state.sync_phase = RootCutSyncPhase::PendingPurge { lp_work: 0 };
+            state.sync_phase = phase::RootCutSyncPhase::PendingPurge { lp_work: 0 };
         }
     }
 
@@ -926,15 +926,15 @@ mod tests {
                 1_000,
                 None,
             ),
-            counters: super::RootCutCounters {
+            counters: super::phase::RootCutCounters {
                 max_rounds: 4,
                 rounds_done: 1,
                 applied_refs_total: 2,
                 lazy_rounds_done: 0,
             },
-            sync_phase: super::RootCutSyncPhase::Steady,
+            sync_phase: super::phase::RootCutSyncPhase::Steady,
             best_reduced_costs: None,
-            ledger: super::AppliedCutLedger {
+            ledger: super::phase::AppliedCutLedger {
                 applied_dyn_rows: BTreeMap::from([(d_basic, r_basic), (d_tight, r_tight)]),
                 applied_order: vec![(m_basic, d_basic, r_basic), (m_tight, d_tight, r_tight)],
                 slack_streaks: BTreeMap::from([(r_basic, 1), (r_tight, 0)]),

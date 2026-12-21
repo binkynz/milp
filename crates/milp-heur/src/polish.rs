@@ -168,7 +168,7 @@ pub(crate) fn run_polish_detailed(
                 km,
                 &int_seed,
                 lp_policy,
-                verify::CompletionTarget::new(
+                verify::completion_stage::CompletionTarget::new(
                     heur::CandidateSource::Polish,
                     rule,
                     false,

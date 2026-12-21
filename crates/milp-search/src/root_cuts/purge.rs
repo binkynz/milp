@@ -300,7 +300,7 @@ pub(super) fn resolve_after_purge(
                     node.bound.lower = Some(exact_lb);
                 }
             }
-            if eval::should_polish_dual_bound(
+            if eval::polish::should_polish_dual_bound(
                 mip_policy.cert.mode,
                 initial_incumbent.map(|i| &i.point.objective),
                 node.bound.lower.as_ref(),
@@ -362,7 +362,7 @@ pub(crate) fn polish_root_lp_dual_bound(
     ),
     cancel_atomic: Option<&std::sync::atomic::AtomicBool>,
 ) {
-    if !eval::should_polish_dual_bound(mip_policy.cert.mode, incumbent, root_lb.as_ref()) {
+    if !eval::polish::should_polish_dual_bound(mip_policy.cert.mode, incumbent, root_lb.as_ref()) {
         return;
     }
     let (det_clock, global_clock, delta) = clock_ctx;
@@ -373,9 +373,9 @@ pub(crate) fn polish_root_lp_dual_bound(
     };
     let before = det_clock.spent_sub_ticks();
     let mut frame = det_clock.push_stop_frame_sub_ticks(frame_cap);
-    let pol = eval::polish_optimal_dual_bound(
+    let pol = eval::polish::polish_optimal_dual_bound(
         lp,
-        eval::DualPolishRequest {
+        eval::polish::DualPolishRequest {
             ctx,
             certified: mip_policy.cert.mode,
             incumbent,

@@ -10,18 +10,14 @@
 //!   Weninger (2020). Presolve reductions in mixed integer programming. INFORMS
 //!   Journal on Computing 32(2):473-506.
 
-mod fold;
+pub(crate) mod fold;
 
 use std::collections::BTreeMap;
 
 use milp_core::{clock, problem};
 use milp_model::kernel;
 
-pub(crate) use self::fold::first_empty_row_contradiction;
-pub(super) use super::emit_structure::{
-    MergeContext, merge_preserved_structure, remap_annotations, remap_keys, remap_priorities,
-    remap_tie,
-};
+use super::emit_structure;
 use super::{math, postsolve, record, working};
 
 /// Output bundle returned by compiling a finalized [`working::Working`] state.
@@ -522,15 +518,15 @@ pub fn emit_reduced(
         ));
     }
 
-    let red_tie = remap_tie(orig.tie(), &orig_to_red);
-    let red_priorities = remap_priorities(orig.priorities(), &kept_orig_slots);
-    let red_annotations = remap_annotations(
+    let red_tie = emit_structure::remap_tie(orig.tie(), &orig_to_red);
+    let red_priorities = emit_structure::remap_priorities(orig.priorities(), &kept_orig_slots);
+    let red_annotations = emit_structure::remap_annotations(
         orig.annotations(),
         &kept_orig_slots,
         red_constraints.len(),
         &orig_cid_to_red,
     );
-    let red_keys = remap_keys(
+    let red_keys = emit_structure::remap_keys(
         orig.keys(),
         &kept_orig_slots,
         red_constraints.len(),
@@ -553,9 +549,9 @@ pub fn emit_reduced(
     let km = kernel::model::Model::from_problem(&red_problem)
         .map_err(|_| record::PresolveError::ArithmeticOverflow)?;
     let mut structure = kernel::structure::Structure::extract_from_model(&km, clock);
-    merge_preserved_structure(
+    emit_structure::merge_preserved_structure(
         &mut structure,
-        &MergeContext {
+        &emit_structure::MergeContext {
             km: &km,
             ws,
             clique_structure,
@@ -665,7 +661,7 @@ mod tests {
             gubs: structure::GubTable::new(),
             implications: structure::ImplicationTable::new(),
             modified: false,
-            cover: clique::CoverIndex::default(),
+            cover: clique::cover_index::CoverIndex::default(),
         };
         let root_val = structure::global_validity();
         let c_idx = ca.cliques.insert(structure::CliqueRecord {

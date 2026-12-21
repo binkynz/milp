@@ -159,20 +159,20 @@ pub(super) fn run_stage_handoff(
 
     Ok(super::RootStageOutcome::ReadyForTree(Box::new(
         super::RootReadyState {
-            model: super::RootModelState {
+            model: super::types::RootModelState {
                 lowered,
                 root_basis,
                 root_primals: final_primals,
                 root_reduced_costs: safe_rc_table,
             },
             frontier,
-            bounds: super::RootPrimalDual {
+            bounds: super::types::RootPrimalDual {
                 best_dual_bound: root_lb,
                 incumbent: rmut.best_incumbent.take(),
                 verified_incumbents: std::mem::take(rmut.verified_incumbents),
                 candidate_ray: rmut.candidate_ray.take(),
             },
-            handoff: super::RootTreeHandoff {
+            handoff: super::types::RootTreeHandoff {
                 zero_root_flags,
                 root_deltas,
                 root_cuts,

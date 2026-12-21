@@ -238,7 +238,7 @@ pub(super) fn dfs_clauses(
                     clock,
                 );
                 if all_linear_sat
-                    && let Ok(Some(cand)) = verify::verify_integer_values_at(
+                    && let Ok(Some(cand)) = verify::check::verify_integer_values_at(
                         ctx.km,
                         &vals,
                         ctx.active_slot,

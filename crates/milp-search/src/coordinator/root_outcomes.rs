@@ -23,7 +23,7 @@ pub(super) struct RootOutcomeEnv<'a> {
     pub(super) prob: &'a Arc<problem::Problem>,
     pub(super) active_level: problem::objective::LevelId,
     pub(super) mode: super::SolvePhaseMode,
-    pub(super) table_retention: restart::TableRetention,
+    pub(super) table_retention: restart::finalize::TableRetention,
     pub(super) mip_policy: &'a policy::MipPolicy,
     pub(super) root_policy: &'a policy::MipPolicy,
     pub(super) cert_pol: cert_policy::CertificationPolicy,
@@ -97,7 +97,7 @@ pub(super) fn handle_root_infeasible(
     } else {
         crate::ViprStatus::NotRequested
     };
-    let mut res = restart::finalize_early_result(
+    let mut res = restart::finalize::finalize_early_result(
         active_level,
         search::SolveStatus::Infeasible,
         input,
@@ -145,7 +145,7 @@ pub(super) fn handle_root_unbounded(
     // ray), the level never claims unboundedness.
     let mut ray_clock =
         clock::DetClock::new(clock::WorkerId::MAIN, mip_policy.execution.family_weights());
-    let ray = pure_lp::original_ray_at_with_held_levels(
+    let ray = pure_lp::ray::original_ray_at_with_held_levels(
         ray,
         orig_prob,
         active_level,
@@ -258,7 +258,7 @@ pub(super) fn handle_root_optimal(
         Some(&incumbent.point.objective),
         global_clock.cumulative_sub_ticks(),
     );
-    let final_inc = commit::maybe_run_polish(commit::PolishCallContext {
+    let final_inc = commit::polish::maybe_run_polish(commit::polish::PolishCallContext {
         ctx: &ctx_arc,
         mip_policy: root_policy,
         current_incumbent: Some(incumbent),
@@ -273,7 +273,7 @@ pub(super) fn handle_root_optimal(
         observer,
     });
     let opt_w = final_inc.as_ref().and_then(|inc| {
-        commit::build_opt_witness(&ctx_arc.problems.original_problem, inc, active_level)
+        commit::verify::build_opt_witness(&ctx_arc.problems.original_problem, inc, active_level)
     });
     #[cfg(feature = "vipr")]
     let (vipr_proof, vipr_status) = vipr_bridge::emit_root_vipr_opt(
@@ -399,7 +399,7 @@ pub(super) fn handle_root_stopped(
             clock::StopReason::WorkLimit | clock::StopReason::Cancelled
         ) {
         let sol_count = u32::from(merged_inc.is_some());
-        commit::maybe_run_polish(commit::PolishCallContext {
+        commit::polish::maybe_run_polish(commit::polish::PolishCallContext {
             ctx: &ctx_arc,
             mip_policy: root_policy,
             current_incumbent: merged_inc,
@@ -430,15 +430,15 @@ pub(super) fn handle_root_stopped(
     let resumable = if mode != super::SolvePhaseMode::Full && !gap_closed {
         suspended.map(|mut susp| {
             susp.incumbent = commit::merge_inc(susp.incumbent, final_inc.clone());
-            if let root::RootResumePoint::ParRoot {
+            if let root::types::RootResumePoint::ParRoot {
                 root_basis: Some(ref bas),
                 ..
             }
-            | root::RootResumePoint::RootCuts {
+            | root::types::RootResumePoint::RootCuts {
                 root_basis: Some(ref bas),
                 ..
             }
-            | root::RootResumePoint::Stage4 {
+            | root::types::RootResumePoint::Stage4 {
                 root_basis: Some(ref bas),
                 ..
             } = susp.point
@@ -464,7 +464,7 @@ pub(super) fn handle_root_stopped(
             input.held_limits.iter().map(|h| h.level()).collect();
         let mut ray_clock =
             clock::DetClock::new(clock::WorkerId::MAIN, mip_policy.execution.family_weights());
-        let orig = pure_lp::original_ray_at_with_held_levels(
+        let orig = pure_lp::ray::original_ray_at_with_held_levels(
             Some(ray),
             &ctx_arc.problems.original_problem,
             active_level,

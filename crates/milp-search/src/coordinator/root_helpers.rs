@@ -21,7 +21,7 @@ use crate::{self as search, commit, holds, restart, root};
 /// previous slice suspended, and resets the tree's root-derived state to the result.
 pub(super) fn run_root_restart(
     tree: &mut super::ResumableTreeState,
-    resume: Option<restart::SuspendedRestartRoot>,
+    resume: Option<restart::root_restart::SuspendedRestartRoot>,
     env: &tree_loop::TreeResumeEnv<'_>,
     accounting: (
         &mut clock::GlobalClock,
@@ -39,7 +39,7 @@ pub(super) fn run_root_restart(
     };
     let fresh = resume.is_none();
     let formulation = slice_policy::Formulation::of(&tree.ctx_arc, &tree.root.initial_postsolve);
-    let hooks = restart::RootRestartHooks {
+    let hooks = restart::root_restart::RootRestartHooks {
         global_clock: &mut *global_clock,
         global_metrics: &mut *global_metrics,
         heur_scheduler,
@@ -47,7 +47,7 @@ pub(super) fn run_root_restart(
         observer: &mut *observer,
     };
     let outcome = match resume {
-        None => restart::apply_root_restart(
+        None => restart::root_restart::apply_root_restart(
             &mut tree.coord,
             &mut tree.ctx_arc,
             &mut tree.barrier_runner,
@@ -56,7 +56,7 @@ pub(super) fn run_root_restart(
             hooks,
             cut_schedule,
         )?,
-        Some(pending) => restart::run_restarted_root(
+        Some(pending) => restart::root_restart::run_restarted_root(
             &mut tree.coord,
             &mut tree.ctx_arc,
             &mut tree.barrier_runner,
@@ -81,22 +81,23 @@ pub(super) fn run_root_restart(
         global_clock.cumulative_sub_ticks(),
     );
     let (restarted, sym_status) = match outcome {
-        restart::RootRestartOutcome::Skipped | restart::RootRestartOutcome::Closed => {
+        restart::root_restart::RootRestartOutcome::Skipped
+        | restart::root_restart::RootRestartOutcome::Closed => {
             return Ok(slice_policy::RestartStep::Continue);
         }
-        restart::RootRestartOutcome::Infeasible => {
+        restart::root_restart::RootRestartOutcome::Infeasible => {
             return Ok(slice_policy::RestartStep::Infeasible);
         }
-        restart::RootRestartOutcome::Unbounded { ray } => {
+        restart::root_restart::RootRestartOutcome::Unbounded { ray } => {
             tree.coord.primal_dual.candidate_ray =
                 ray.or_else(|| tree.coord.primal_dual.candidate_ray.take());
             return Ok(slice_policy::RestartStep::Unbounded);
         }
-        restart::RootRestartOutcome::Restarted(restarted) => {
+        restart::root_restart::RootRestartOutcome::Restarted(restarted) => {
             let sym_status = restarted.symmetry_status;
             (Some(restarted), sym_status)
         }
-        restart::RootRestartOutcome::Suspended(pending) => {
+        restart::root_restart::RootRestartOutcome::Suspended(pending) => {
             let sym_status = pending.symmetry_status;
             // Only a stop the loop's own budget check repeats is resumed; any other leaves the
             // bare restarted root on the frontier.
@@ -205,7 +206,11 @@ pub(super) fn maybe_polish_deferred_root_dual_bound(
         .as_ref()
         .is_some_and(|db| {
             tree.root.initial_root_dual.as_ref() == Some(db)
-                && eval::should_polish_dual_bound(mip_policy.cert.mode, Some(&inc_obj), Some(db))
+                && eval::polish::should_polish_dual_bound(
+                    mip_policy.cert.mode,
+                    Some(&inc_obj),
+                    Some(db),
+                )
         });
     if !should_run {
         return;
@@ -257,9 +262,9 @@ pub(super) fn maybe_polish_deferred_root_dual_bound(
             let mut root_lb = safe_bound
                 .map(|sb| tree.ctx_arc.objective.bound_from_safe(sb.value()))
                 .max(tree.coord.primal_dual.best_dual_bound.clone());
-            let pol = eval::polish_optimal_dual_bound(
+            let pol = eval::polish::polish_optimal_dual_bound(
                 &mut lp,
-                eval::DualPolishRequest {
+                eval::polish::DualPolishRequest {
                     ctx: &tree.ctx_arc,
                     certified: mip_policy.cert.mode,
                     incumbent: Some(&inc_obj),
@@ -339,7 +344,7 @@ pub(super) fn finalize_root_stop_result(
         )
     };
     let opt_w = if gap_closed && let Some(ref inc) = payload.outcome.final_inc {
-        commit::build_opt_witness(
+        commit::verify::build_opt_witness(
             &ctx_arc.problems.original_problem,
             inc,
             payload.active_level,

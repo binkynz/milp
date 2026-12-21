@@ -10,13 +10,12 @@
 //!   Journal on Computing 32(2):473-506.
 
 mod implications;
-mod pairing;
+pub(super) mod pairing;
 
 use std::collections::BTreeMap;
 
 use milp_core::{clock, domain, problem};
 
-pub(super) use self::pairing::pair_complementary_branches;
 use super::{indicator, math, record, working};
 
 pub(super) fn synchronize_big_m_shadows(
@@ -117,7 +116,13 @@ fn linearize_single_var_if_with_spec(
         shadow_of_indicator: None,
     };
     ws.push_linear_row(row);
-    indicator::retire_indicator_and_shadow_with_log(ws, i_idx, ind.shadow_row, ind.orig_id, log);
+    indicator::retire::retire_indicator_and_shadow_with_log(
+        ws,
+        i_idx,
+        ind.shadow_row,
+        ind.orig_id,
+        log,
+    );
     ws.dirty.binary_dirty = true;
 }
 

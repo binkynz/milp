@@ -200,7 +200,7 @@ fn exactly_one_disjunctive_bounds_parametric_and_replay_sound() {
                     clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
                 let mut ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
                 let imp = kernel::structure::ImplicationTable::new();
-                let groups = cover::extract_covering_groups(&ws);
+                let groups = cover::extract::extract_covering_groups(&ws);
                 assert_eq!(groups.len(), 1);
                 let expected_sense = if use_exactly_one {
                     cover::GroupSense::ExactlyOne
@@ -210,7 +210,7 @@ fn exactly_one_disjunctive_bounds_parametric_and_replay_sound() {
                 assert_eq!(groups.first().map(|g| g.sense), Some(expected_sense));
 
                 let mut cost = cover::ProbeCost::default();
-                let progressed = cover::run_cardinality_covering_refutations(
+                let progressed = cover::refute::run_cardinality_covering_refutations(
                     &mut ws,
                     &imp,
                     &groups,
@@ -308,7 +308,7 @@ fn exactly_one_sole_survivor_and_all_infeasible_parametric() {
                 clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
             let mut ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
             let imp = kernel::structure::ImplicationTable::new();
-            let groups = cover::extract_covering_groups(&ws);
+            let groups = cover::extract::extract_covering_groups(&ws);
             assert_eq!(groups.len(), 1);
             assert_eq!(
                 groups.first().map(|g| g.sense),
@@ -316,7 +316,7 @@ fn exactly_one_sole_survivor_and_all_infeasible_parametric() {
             );
 
             let mut cost = cover::ProbeCost::default();
-            let res = cover::run_cardinality_covering_refutations(
+            let res = cover::refute::run_cardinality_covering_refutations(
                 &mut ws,
                 &imp,
                 &groups,
@@ -360,7 +360,7 @@ fn exactly_one_sole_survivor_and_all_infeasible_parametric() {
                 let mut clk2 =
                     clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
                 let mut ws2 = working::Working::from_problem(&prob, None, &mut clk2).unwrap();
-                let groups2 = cover::extract_covering_groups(&ws2);
+                let groups2 = cover::extract::extract_covering_groups(&ws2);
                 for &y in &ys {
                     let _ = ws2.fix_column(
                         u32::try_from(y.slot()).unwrap(),
@@ -370,7 +370,7 @@ fn exactly_one_sole_survivor_and_all_infeasible_parametric() {
                     );
                 }
                 let mut cost2 = cover::ProbeCost::default();
-                let err2 = cover::run_cardinality_covering_refutations(
+                let err2 = cover::refute::run_cardinality_covering_refutations(
                     &mut ws2,
                     &imp,
                     &groups2,
@@ -440,9 +440,9 @@ fn exactly_one_does_not_misclassify_prefixed_one_or_incomplete_budget() {
     let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
     let mut ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
     let imp = kernel::structure::ImplicationTable::new();
-    let groups = cover::extract_covering_groups(&ws);
+    let groups = cover::extract::extract_covering_groups(&ws);
     let mut cost = cover::ProbeCost::default();
-    let progressed = cover::run_cardinality_covering_refutations(
+    let progressed = cover::refute::run_cardinality_covering_refutations(
         &mut ws,
         &imp,
         &groups,
@@ -464,7 +464,7 @@ fn exactly_one_does_not_misclassify_prefixed_one_or_incomplete_budget() {
     let mut cost_tight = cover::ProbeCost::default();
     cost_tight.record(100);
     let mut frame = clk_tight.push_frame_sub_ticks(150);
-    let res = cover::run_cardinality_covering_refutations(
+    let res = cover::refute::run_cardinality_covering_refutations(
         &mut ws_tight,
         &imp,
         &groups,
@@ -609,7 +609,7 @@ fn at_least_cardinality_and_linear_complemented_covering_parametric_and_replay_s
                 clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
             let mut ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
             let imp = kernel::structure::ImplicationTable::new();
-            let groups = cover::extract_covering_groups(&ws);
+            let groups = cover::extract::extract_covering_groups(&ws);
             assert_eq!(groups.len(), 1);
             let g = groups.first().unwrap();
             assert_eq!(g.budget_k, 2);
@@ -620,7 +620,7 @@ fn at_least_cardinality_and_linear_complemented_covering_parametric_and_replay_s
             }
 
             let mut cost = cover::ProbeCost::default();
-            let progressed = cover::run_cardinality_covering_refutations(
+            let progressed = cover::refute::run_cardinality_covering_refutations(
                 &mut ws,
                 &imp,
                 &groups,
@@ -731,7 +731,7 @@ fn at_least_cardinality_accounts_for_prefixed_ones_and_complemented_budget_k_gt_
             None,
         );
 
-        let groups = cover::extract_covering_groups(&ws);
+        let groups = cover::extract::extract_covering_groups(&ws);
         assert_eq!(groups.len(), 1);
         let g = groups.first().unwrap();
         assert_eq!(g.literals.len(), k);
@@ -812,7 +812,7 @@ fn conditional_linear_at_least_and_ranged_covering_refutation_parametric() {
             let mut clk =
                 clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
             let ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
-            assert!(cover::extract_covering_groups(&ws).is_empty());
+            assert!(cover::extract::extract_covering_groups(&ws).is_empty());
 
             let imp = kernel::structure::ImplicationTable::new();
             let mut eng = crate::disjunctive::SparseBranchEngine::new(&ws, &mut clk);
@@ -821,11 +821,11 @@ fn conditional_linear_at_least_and_ranged_covering_refutation_parametric() {
             let crate::disjunctive::BranchOutcome::Feasible { changes } = out else {
                 panic!("expected feasible probe before conditional covering refutation");
             };
-            let ref_res = cover::check_conditional_covering_refutation(
+            let ref_res = cover::conditional::check_conditional_covering_refutation(
                 &ws,
                 &mut eng,
                 &imp,
-                cover::ProbeRefutationContext {
+                cover::conditional::ProbeRefutationContext {
                     probe_col: t_slot,
                     probe_val: 1,
                     changes: &changes,
