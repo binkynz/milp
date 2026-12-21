@@ -382,7 +382,12 @@ impl AutomorphismVerifier {
             return true;
         }
         let mut seen = BTreeMap::new();
+        let mut prev_col: Option<u32> = None;
         for &(col, img) in &perm.support {
+            if prev_col.is_some_and(|prev| prev >= col) {
+                return false;
+            }
+            prev_col = Some(col);
             let idx = col as usize;
             let img_idx = img as usize;
             if idx >= self.num_cols || img_idx >= self.num_cols {

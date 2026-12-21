@@ -1,14 +1,14 @@
 //! Threaded-`DetClock` solve driver for [`super::ExactLpSession`].
 
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use num_traits::ToPrimitive as _;
 
 use milp_core::clock;
 use milp_exact::number;
 use milp_simplex::{
-    cert as simplex_cert, policy as simplex_policy, session as simplex_session,
-    solve as simplex_solve,
+    cert as simplex_cert, model as simplex_model, policy as simplex_policy,
+    session as simplex_session, solve as simplex_solve,
 };
 
 use super::{ExactLpSession, SessionPhase};
@@ -50,6 +50,25 @@ impl ExactLpSession {
             .map_err(map_simplex_snapshot_err)?;
         self.session
             .set_perturbation_seed(self.policy.perturbation.seed);
+
+        if cancel_atomic.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            self.record_elapsed(clk, call_start_sub);
+            return Ok(LpSolution::unsolved_with_stop(
+                StopReason::Cancelled,
+                None,
+                self.pivots(),
+                self.work_units(),
+            ));
+        }
+        if opts.work_limit == Some(0) {
+            self.record_elapsed(clk, call_start_sub);
+            return Ok(LpSolution::unsolved_with_stop(
+                StopReason::WorkLimit,
+                None,
+                self.pivots(),
+                self.work_units(),
+            ));
+        }
 
         let clean_for_presolve = match opts.presolve {
             LpPresolve::Off => false,
@@ -134,23 +153,52 @@ impl ExactLpSession {
                     .iter()
                     .any(|&(lo, hi)| lo.is_none() || hi.is_none())
                     || view.row_ray_candidates().next().is_some();
+                let mut recession_stop = None;
                 let candidate_ray = if has_steered_side {
                     let mirror = self.model.as_view();
                     let ray_start = clk.spent_sub_ticks();
-                    let ray =
-                        recession::extract_unbounded_ray_mirror(&mirror, &view).or_else(|| {
-                            call_budget
-                                .remaining_budget()
-                                .filter(|_| recession::rests_outward(&view))
-                                .and_then(|ray_b| {
-                                    recession::ray(&mirror, self.policy, ray_b, cancel_atomic, clk)
-                                })
-                        });
+                    let ray = match recession::extract_unbounded_ray_mirror(&mirror, &view) {
+                        Some(ray) => Some(ray),
+                        None => match call_budget
+                            .remaining_budget()
+                            .filter(|_| recession::rests_outward(&view))
+                        {
+                            Some(ray_b) => match recession::settle(
+                                &mirror,
+                                self.policy,
+                                ray_b,
+                                cancel_atomic,
+                                clk,
+                            ) {
+                                recession::RecessionVerdict::Ray(ray) => Some(ray),
+                                recession::RecessionVerdict::Bounded => None,
+                                recession::RecessionVerdict::Undecided { reason } => {
+                                    if matches!(
+                                        reason,
+                                        StopReason::Cancelled | StopReason::WorkLimit
+                                    ) {
+                                        recession_stop = Some(reason);
+                                    }
+                                    None
+                                }
+                            },
+                            None => None,
+                        },
+                    };
                     call_budget.record_work(clk.spent_sub_ticks().saturating_sub(ray_start));
                     ray
                 } else {
                     None
                 };
+                if let Some(reason) = recession_stop {
+                    self.record_elapsed(clk, call_start_sub);
+                    return Ok(LpSolution::unsolved_with_stop(
+                        reason,
+                        safe_dual_bound,
+                        self.pivots(),
+                        self.work_units(),
+                    ));
+                }
                 let solve_pivots = self.session.counters().pivots.saturating_sub(pivots_before);
                 call_budget.record_pivots(solve_pivots);
                 if let Some(ray) = candidate_ray {
@@ -298,7 +346,11 @@ impl ExactLpSession {
                 need_duals: NeedDuals::Yes,
             },
             mirror: Some(&mirror),
-            budget: call_budget.remaining_budget(),
+            budget: Some(
+                call_budget
+                    .remaining_budget()
+                    .unwrap_or(polish::ZERO_BUDGET),
+            ),
         };
         let verified =
             polish::verify_or_polish_optimal(&polish_ctx, &mut self.session, cancel, clk)?;
@@ -354,19 +406,20 @@ impl ExactLpSession {
             LpSense::Maximize => number::Rational::from(-1_i128),
         };
         let sigma = self.model.objective().rescale.sigma();
-        let scale_dual_val = |val: number::Rational, scale_factor: &number::Rational| {
-            if val.is_zero() {
-                return number::Rational::zero();
-            }
-            let ratio = (&sign * scale_factor)
-                .checked_div(sigma)
-                .unwrap_or_else(number::Rational::zero);
-            match ratio.as_i128() {
-                Some(1) => val,
-                Some(-1) => val.negated(),
-                _ => val * ratio,
-            }
-        };
+        let scale_dual_val =
+            |val: number::Rational, scale_factor: &number::Rational| -> Result<_, LpError> {
+                if val.is_zero() {
+                    return Ok(number::Rational::zero());
+                }
+                let ratio = (&sign * scale_factor)
+                    .checked_div(sigma)
+                    .ok_or(LpError::Overflow)?;
+                Ok(match ratio.as_i128() {
+                    Some(1) => val,
+                    Some(-1) => val.negated(),
+                    _ => val * ratio,
+                })
+            };
         let duals = if reconstructed.duals_min.is_empty() {
             Vec::new()
         } else {
@@ -375,7 +428,7 @@ impl ExactLpSession {
                 .into_iter()
                 .zip(self.model.rows())
                 .map(|(y, row)| scale_dual_val(y, &row.scale))
-                .collect()
+                .collect::<Result<Vec<_>, LpError>>()?
         };
         let reduced_costs = if reconstructed.reduced_costs_min.is_empty() {
             Vec::new()
@@ -385,7 +438,7 @@ impl ExactLpSession {
                 .into_iter()
                 .zip(self.model.col_scales())
                 .map(|(rc, cs)| scale_dual_val(rc, cs))
-                .collect()
+                .collect::<Result<Vec<_>, LpError>>()?
         };
 
         let unscaled_primals: Vec<number::Rational> = scaled_primals
@@ -393,12 +446,12 @@ impl ExactLpSession {
             .zip(self.model.col_scales())
             .map(|(x_s, cs)| {
                 if cs.as_i128() == Some(1) {
-                    x_s
+                    Ok(x_s)
                 } else {
-                    x_s.checked_div(cs).unwrap_or_else(number::Rational::zero)
+                    x_s.checked_div(cs).ok_or(LpError::Overflow)
                 }
             })
-            .collect();
+            .collect::<Result<Vec<_>, LpError>>()?;
 
         let orig_obj = self.model.objective().rescale.unscale(&scaled_obj);
         let safe_dual = Some(orig_obj.clone());
@@ -408,7 +461,9 @@ impl ExactLpSession {
             let st = basis_snap
                 .status(sid)
                 .map(BasisStatus::from_simplex)
-                .unwrap_or(BasisStatus::Basic);
+                .ok_or_else(|| LpError::Simplex {
+                    detail: "basis snapshot missing structural column status".to_owned(),
+                })?;
             basis.push(st);
         }
 
@@ -450,21 +505,29 @@ impl ExactLpSession {
         farkas: &simplex_cert::Farkas,
         work_units: u64,
     ) -> LpSolution {
+        self.infeasible_solution_with_row_ids(farkas, self.model.row_ids(), work_units)
+    }
+
+    pub(super) fn infeasible_solution_with_row_ids(
+        &self,
+        farkas: &simplex_cert::Farkas,
+        row_ids: &[Option<simplex_model::row::Id>],
+        work_units: u64,
+    ) -> LpSolution {
         let (raw_mults, margin) = dyadic::multiplier_to_rational(farkas);
         let mut unscaled_mults = Vec::with_capacity(raw_mults.len());
         for (srow, mult) in raw_mults {
-            if let Some(row_slot) = self.model.find_user_row(srow)
+            if mult.is_zero() {
+                continue;
+            }
+            if let Some(row_slot) = row_ids.iter().position(|opt| *opt == Some(srow))
                 && let Ok(row_u32) = u32::try_from(row_slot)
+                && let Some(row) = self.model.rows().get(row_slot)
             {
-                let rs = self
-                    .model
-                    .rows()
-                    .get(row_slot)
-                    .map(|r| r.scale.clone())
-                    .unwrap_or_else(number::Rational::one);
-                unscaled_mults.push((Row::from_slot(row_u32), mult * rs));
+                unscaled_mults.push((Row::from_slot(row_u32), mult * &row.scale));
             }
         }
+        unscaled_mults.sort_by_key(|(r, _)| *r);
         LpSolution::new(
             Status::Infeasible,
             Some(StopReason::Completed),

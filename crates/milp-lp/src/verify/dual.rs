@@ -230,9 +230,8 @@ fn compute_at_y_big(ctx: &EvalContext<'_>, y_n_nums: &[BigInt]) -> Option<Vec<Bi
         let r_idx = usize::try_from(r_slot).ok()?;
         let row = ctx.rows.get(r_idx)?;
         for &(c_idx, coeff) in row.terms {
-            if let Some(acc) = at_y.get_mut(c_idx) {
-                *acc += y * coeff;
-            }
+            let acc = at_y.get_mut(c_idx)?;
+            *acc += y * coeff;
         }
     }
 

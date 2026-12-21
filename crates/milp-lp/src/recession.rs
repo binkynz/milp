@@ -297,7 +297,9 @@ pub fn verify_linear_recession_ray(
         };
         let mut activity = 0_i128;
         for &(slot, coeff) in &row.terms {
-            let s = steps.get(slot).copied().unwrap_or(0);
+            let Some(&s) = steps.get(slot) else {
+                return false;
+            };
             let Some(prod) = i128::from(coeff).checked_mul(s) else {
                 return false;
             };
@@ -316,7 +318,9 @@ pub fn verify_linear_recession_ray(
     }
     let mut obj_slope = 0_i128;
     for &(slot, coeff) in obj_terms {
-        let s = steps.get(slot).copied().unwrap_or(0);
+        let Some(&s) = steps.get(slot) else {
+            return false;
+        };
         let Some(prod) = i128::from(coeff).checked_mul(s) else {
             return false;
         };

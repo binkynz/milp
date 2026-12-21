@@ -70,7 +70,7 @@ impl ExactLpSession {
         }
         let mut phase = match feas_out {
             simplex_solve::Outcome::Infeasible(farkas) => FeasPhase::Infeasible(Box::new(
-                self.infeasible_solution(&farkas, self.work_units()),
+                self.infeasible_solution_with_row_ids(&farkas, &feas_row_ids, self.work_units()),
             )),
             simplex_solve::Outcome::Optimal(feas_view) => {
                 if feas_view.vertex_confirmation()
@@ -117,7 +117,7 @@ impl ExactLpSession {
                     &verify_target,
                     &mut feas_sess,
                     cancel,
-                    call_budget.remaining_budget(),
+                    call_budget.remaining_budget().or(Some(polish::ZERO_BUDGET)),
                     clk,
                 )?;
                 call_budget.record_work(clk.spent_sub_ticks().saturating_sub(polish_start));
@@ -130,9 +130,12 @@ impl ExactLpSession {
                     polish::FeasPolishOutcome::Infeasible { farkas, pivots } => {
                         call_budget.record_pivots(pivots);
                         feas_pivots = feas_pivots.saturating_add(pivots);
-                        phase = FeasPhase::Infeasible(Box::new(
-                            self.infeasible_solution(&farkas, self.work_units()),
-                        ));
+                        phase =
+                            FeasPhase::Infeasible(Box::new(self.infeasible_solution_with_row_ids(
+                                &farkas,
+                                &feas_row_ids,
+                                self.work_units(),
+                            )));
                     }
                     polish::FeasPolishOutcome::Stopped { reason, pivots } => {
                         call_budget.record_pivots(pivots);
@@ -266,9 +269,11 @@ impl ExactLpSession {
         self.pivots_offset = self.pivots_offset.saturating_add(rel_pivots);
 
         match rel_res {
-            RelOutcome::Infeasible(farkas) => {
-                Ok(Some(self.infeasible_solution(&farkas, self.work_units())))
-            }
+            RelOutcome::Infeasible(farkas) => Ok(Some(self.infeasible_solution_with_row_ids(
+                &farkas,
+                &rel_row_ids,
+                self.work_units(),
+            ))),
             RelOutcome::ConfirmedOptimal => {
                 let costs_min = vec![0_i64; n];
                 let target = VerifyTarget {

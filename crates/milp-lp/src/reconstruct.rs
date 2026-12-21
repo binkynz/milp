@@ -423,10 +423,10 @@ pub(crate) fn reconstruct_basis_exact_with_limit(
     let dual_rhs: Vec<BigInt> = basic_cols
         .iter()
         .map(|&c_slot| {
-            let cost = target.costs_min.get(c_slot as usize).copied().unwrap_or(0);
-            BigInt::from(cost)
+            let cost = target.costs_min.get(c_slot as usize).copied()?;
+            Some(BigInt::from(cost))
         })
-        .collect();
+        .collect::<Option<Vec<_>>>()?;
 
     let pair = linear::solve_pair_i64_scaled_with(
         k,
@@ -590,10 +590,8 @@ fn reconstruct_rational_fallback(
                     rhs -= BigRational::from_integer(BigInt::from(coeff) * BigInt::from(nb_val));
                 }
             } else {
-                map.insert(
-                    b_slot as usize,
-                    BigRational::from_integer(BigInt::from(coeff)),
-                );
+                *map.entry(b_slot as usize).or_insert_with(BigRational::zero) +=
+                    BigRational::from_integer(BigInt::from(coeff));
             }
         }
         eqs.push((map, rhs));

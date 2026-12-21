@@ -110,3 +110,87 @@ fn make_row_info_computes_bounds_for_bounded_and_free_cols() {
     assert_eq!(info.free_lower, SideFreedom::Bounded);
     assert_eq!(info.free_upper, SideFreedom::Bounded);
 }
+
+#[test]
+fn make_row_info_ignores_zero_coeff_on_free_col() {
+    let cols = [
+        ActiveCol {
+            lower: 0,
+            upper: 4,
+            free_lower: SideFreedom::Bounded,
+            free_upper: SideFreedom::Bounded,
+        },
+        ActiveCol {
+            lower: 0,
+            upper: 0,
+            free_lower: SideFreedom::Free,
+            free_upper: SideFreedom::Free,
+        },
+    ];
+    let terms = [(0_usize, 2_i64), (1_usize, 0_i64)];
+    let info = make_row_info(&terms, Some(domain::Range::AtLeast(1)), &cols).expect("row info");
+    assert_eq!(info.free_lower, SideFreedom::Bounded);
+    assert_eq!(info.free_upper, SideFreedom::Bounded);
+    assert_eq!(info.box_lower, 1);
+    assert_eq!(info.box_upper, 8);
+}
+
+#[test]
+fn make_row_info_marks_tautological_none_range_as_free() {
+    let info = make_row_info(&[], None, &[]).expect("tautological row info");
+    assert_eq!(info.free_lower, SideFreedom::Free);
+    assert_eq!(info.free_upper, SideFreedom::Free);
+    assert!(super::dual_row_sign_ok(
+        &info,
+        simplex_snapshot::Status::Lower,
+        super::SignClass::Zero,
+    ));
+    assert!(!super::dual_row_sign_ok(
+        &info,
+        simplex_snapshot::Status::Lower,
+        super::SignClass::Positive,
+    ));
+    assert!(!super::dual_row_sign_ok(
+        &info,
+        simplex_snapshot::Status::Upper,
+        super::SignClass::Negative,
+    ));
+}
+
+#[test]
+fn verify_duals_big_rejects_out_of_bounds_column_index() {
+    let cols = [ActiveCol {
+        lower: 0,
+        upper: 10,
+        free_lower: SideFreedom::Bounded,
+        free_upper: SideFreedom::Bounded,
+    }];
+    let bad_terms = [(5_usize, 1_i64)];
+    let rows = [RowInfo {
+        terms: &bad_terms,
+        range: Some(domain::Range::AtLeast(0)),
+        box_lower: 0,
+        box_upper: 10,
+        free_lower: SideFreedom::Bounded,
+        free_upper: SideFreedom::Free,
+    }];
+    let costs_min = [0_i64];
+    let col_statuses = [simplex_snapshot::Status::Lower];
+    let row_statuses = [simplex_snapshot::Status::Lower];
+    let col_to_basic = [u32::MAX];
+    let nonbasic_rows = [0_u32];
+    let ctx = EvalContext {
+        cols: &cols,
+        rows: &rows,
+        costs_min: &costs_min,
+        offset_min: 0,
+        col_statuses: &col_statuses,
+        row_statuses: &row_statuses,
+        col_to_basic: &col_to_basic,
+        nonbasic_rows: &nonbasic_rows,
+        need_duals: NeedDuals::Yes,
+    };
+    let wide_den = BigInt::from(1_i128) << 140_usize;
+    let y_nums = [wide_den.clone()];
+    assert!(verify_duals(&ctx, &y_nums, &wide_den).is_none());
+}

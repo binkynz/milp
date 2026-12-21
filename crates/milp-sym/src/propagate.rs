@@ -420,6 +420,10 @@ impl SymmetryPropagator {
                 }
                 OrbitalStatus::Cooldown
             } else {
+                if clock::CancelToken::any_cancelled(cancel) || frame.clock_mut().is_frame_expired()
+                {
+                    return PropagationOutcome::Stopped { fixings };
+                }
                 let before = fixings.len();
                 if !propagate_orbital_group_masked(
                     group,

@@ -53,9 +53,14 @@ pub(super) fn propagate_orbital_group_masked(
         init_scan_ops =
             init_scan_ops.saturating_add(u64::try_from(moved.len()).unwrap_or(u64::MAX));
         let bounds_ok = moved.iter().all(|&(src, dst)| {
-            branch_cols.contains(&src)
-                || branch_cols.contains(&dst)
-                || bounds.get(src as usize) == bounds.get(dst as usize)
+            if branch_cols.contains(&src) || branch_cols.contains(&dst) {
+                return true;
+            }
+            let (Some(b_src), Some(b_dst)) = (bounds.get(src as usize), bounds.get(dst as usize))
+            else {
+                return false;
+            };
+            b_src == b_dst
         });
         if !bounds_ok {
             *active = false;
@@ -165,11 +170,11 @@ fn stabilize_and_fix_orbit(
     scratch: &mut OrbitFixScratch<'_>,
     clock: &mut clock::DetClock,
 ) -> bool {
+    scratch.queue.clear();
     let seed_idx = seed as usize;
     if seed_idx >= scratch.visited_cols.len() {
         return true;
     }
-    scratch.queue.clear();
     for flag in scratch.visited_cols.iter_mut() {
         *flag = false;
     }
@@ -267,7 +272,10 @@ fn update_stabilizer_mask(
             if val_src.is_some() || val_dst.is_some() {
                 val_src == val_dst
             } else if !ctx.branch_cols.contains(&src) && !ctx.branch_cols.contains(&dst) {
-                ctx.bounds.get(src as usize) == ctx.bounds.get(dst as usize)
+                match (ctx.bounds.get(src as usize), ctx.bounds.get(dst as usize)) {
+                    (Some(b_src), Some(b_dst)) => b_src == b_dst,
+                    _ => false,
+                }
             } else {
                 true
             }

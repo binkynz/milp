@@ -179,11 +179,32 @@ pub fn scale_rational_row_outward<K: Copy + Ord>(
     upper: Option<&BigRational>,
     max_shift: u8,
 ) -> Result<ShiftedScaledRow<K>, ScalingError> {
-    let mut lcm_den = BigInt::one();
-    for (_, coeff) in terms {
-        if !coeff.is_zero() {
-            lcm_den = integer::lcm_bigint(&lcm_den, coeff.denom());
+    match (lower, upper) {
+        (Some(lo), Some(hi)) if lo > hi => return Err(ScalingError::CrossedRange),
+        (None, None) => return Err(ScalingError::InfiniteConstraint),
+        _ => {}
+    }
+
+    let mut combined: BTreeMap<K, BigRational> = BTreeMap::new();
+    for &(key, ref coeff) in terms {
+        if coeff.is_zero() {
+            continue;
         }
+        let next = match combined.remove(&key) {
+            Some(prev) => prev + coeff,
+            None => coeff.clone(),
+        };
+        if !next.is_zero() {
+            combined.insert(key, next);
+        }
+    }
+    if combined.is_empty() {
+        return Err(ScalingError::EmptyTerms);
+    }
+
+    let mut lcm_den = BigInt::one();
+    for coeff in combined.values() {
+        lcm_den = integer::lcm_bigint(&lcm_den, coeff.denom());
     }
     if let Some(lo) = lower {
         lcm_den = integer::lcm_bigint(&lcm_den, lo.denom());
@@ -193,12 +214,9 @@ pub fn scale_rational_row_outward<K: Copy + Ord>(
     }
 
     let max_mult = BigInt::one() << usize::from(max_shift);
-    let mut int_coeffs: Vec<(K, BigInt)> = Vec::with_capacity(terms.len());
+    let mut int_coeffs: Vec<(K, BigInt)> = Vec::with_capacity(combined.len());
     let mut coeff_gcd = BigInt::zero();
-    for &(key, ref q) in terms {
-        if q.is_zero() {
-            continue;
-        }
+    for (key, q) in combined {
         let num = q.numer() * (&lcm_den / q.denom());
         coeff_gcd = integer::gcd_bigint(&coeff_gcd, &num);
         int_coeffs.push((key, num));
@@ -363,6 +381,9 @@ pub(crate) fn scale_objective(
     let mut combined: BTreeMap<usize, BigRational> = BTreeMap::new();
     for &(idx, ref c) in terms {
         let cs = col_scales.get(idx).ok_or(ScalingError::OutOfRange)?;
+        if cs.is_zero() {
+            return Err(ScalingError::OutOfRange);
+        }
         if c.is_zero() {
             continue;
         }
@@ -469,14 +490,26 @@ pub(crate) fn rescale_objective_for_col(
         return Ok(obj.clone());
     }
     let mult_big = mult.to_big_rational();
+    if mult_big.is_zero() {
+        return Err(ScalingError::OutOfRange);
+    }
     let mut combined: BTreeMap<usize, BigRational> = BTreeMap::new();
     for &(c, coeff) in &obj.terms {
+        if coeff == 0 {
+            continue;
+        }
         let big = if c == col_idx {
             BigRational::from_integer(BigInt::from(coeff)) / &mult_big
         } else {
             BigRational::from_integer(BigInt::from(coeff))
         };
-        combined.insert(c, big);
+        let next = match combined.remove(&c) {
+            Some(prev) => prev + big,
+            None => big,
+        };
+        if !next.is_zero() {
+            combined.insert(c, next);
+        }
     }
 
     let common_den = exact_rational::Rational::common_denom(combined.values());
@@ -577,7 +610,7 @@ fn try_integer_bounds(
                 if !domain::Bounds::admits(v) {
                     return None;
                 }
-                Some(i64::try_from(v).ok())
+                Some(Some(i64::try_from(v).ok()?))
             }
         }
     };

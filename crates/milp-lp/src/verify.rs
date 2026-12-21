@@ -201,8 +201,8 @@ pub(crate) fn make_row_info<'a>(
             range: None,
             box_lower: 0,
             box_upper: 0,
-            free_lower: SideFreedom::Bounded,
-            free_upper: SideFreedom::Bounded,
+            free_lower: SideFreedom::Free,
+            free_upper: SideFreedom::Free,
         });
     };
 
@@ -211,6 +211,9 @@ pub(crate) fn make_row_info<'a>(
     let (mut st_lo, mut st_hi) = (false, false);
     for &(c_idx, coeff) in terms {
         let col = cols.get(c_idx)?;
+        if coeff == 0 {
+            continue;
+        }
         let at_lo = i128::from(coeff).checked_mul(i128::from(col.lower))?;
         let at_hi = i128::from(coeff).checked_mul(i128::from(col.upper))?;
         low = low.saturating_add(at_lo.min(at_hi));

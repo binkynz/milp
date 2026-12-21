@@ -3,6 +3,9 @@
 //! Technique: Andersen and Andersen (1995) exact linear presolve reductions with exact rational
 //! postsolve verification and fail-closed direct fallback.
 
+#[cfg(test)]
+mod tests;
+
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -130,7 +133,7 @@ pub(crate) fn try_solve_presolved(
                 &scaled_primals,
                 prior_pivots,
                 work_units,
-            ),
+            )?,
             0,
         ));
     }
@@ -184,7 +187,7 @@ pub(crate) fn try_solve_presolved(
                     ))
                 }
                 simplex_solve::Cause::Budget => {
-                    let stop = if opts.work_limit.is_some() {
+                    let stop = if opts.work_limit.is_some() || opts.pivot_limit.is_some() {
                         StopReason::WorkLimit
                     } else {
                         StopReason::Aborted
@@ -217,6 +220,9 @@ pub(crate) fn try_solve_presolved(
                 });
             }
             let mut red_pivots = red_sess.counters().pivots;
+            let polish_budget =
+                remaining_presolve_budget_after_pivots(opts, red_pivots, work_clock)
+                    .unwrap_or(polish::ZERO_BUDGET);
             let polish_ctx = PolishContext {
                 target: VerifyTarget {
                     prime_bounds: &reduced.bounds,
@@ -227,7 +233,7 @@ pub(crate) fn try_solve_presolved(
                     need_duals: NeedDuals::ScaledOnly,
                 },
                 mirror: None,
-                budget: None,
+                budget: Some(polish_budget),
             };
             let (red_primal_nums, red_obj_num, common_den) = match polish::verify_or_polish_optimal(
                 &polish_ctx,
@@ -252,6 +258,21 @@ pub(crate) fn try_solve_presolved(
                     };
                     red_pivots = red_pivots.saturating_add(extra_pivots);
                     (primal_nums, objective_min_num, common_den)
+                }
+                Ok(VerifiedBasis::Unsolved {
+                    reason: reason @ (StopReason::WorkLimit | StopReason::Cancelled),
+                }) => {
+                    let work_units =
+                        clock::DetClock::sub_ticks_to_work_units(work_clock.spent_sub_ticks());
+                    return Ok(done_run(
+                        LpSolution::unsolved_with_stop(
+                            reason,
+                            None,
+                            prior_pivots.saturating_add(red_pivots),
+                            work_units,
+                        ),
+                        red_pivots,
+                    ));
                 }
                 _ => {
                     return Ok(PresolvedRun::Fallback {
@@ -279,7 +300,7 @@ pub(crate) fn try_solve_presolved(
                     &orig_scaled_primals,
                     prior_pivots.saturating_add(red_pivots),
                     work_units,
-                ),
+                )?,
                 red_pivots,
             ))
         }
@@ -340,8 +361,23 @@ fn remaining_presolve_budget(
     opts: &LpOptions,
     work_clock: &clock::DetClock,
 ) -> Option<simplex_solve::Budget> {
+    remaining_presolve_budget_after_pivots(opts, 0, work_clock)
+}
+
+fn remaining_presolve_budget_after_pivots(
+    opts: &LpOptions,
+    spent_pivots: u64,
+    work_clock: &clock::DetClock,
+) -> Option<simplex_solve::Budget> {
     let mut budget = match opts.pivot_limit {
-        Some(p) => simplex_solve::Budget::new(simplex_solve::Pivots::new(p)),
+        Some(p) => {
+            let rem = u64::from(p).saturating_sub(spent_pivots);
+            if rem == 0 {
+                return None;
+            }
+            let rem_u32 = u32::try_from(rem).unwrap_or(u32::MAX);
+            simplex_solve::Budget::new(simplex_solve::Pivots::new(rem_u32))
+        }
         None => simplex_solve::Budget::new(simplex_solve::Pivots::new(u32::MAX)),
     };
     if let Some(work_units) = opts.work_limit {
@@ -394,21 +430,23 @@ fn build_presolved_optimal_solution(
     scaled_primals: &[number::Rational],
     total_pivots: u64,
     work_units: u64,
-) -> LpSolution {
-    let unscaled_primals: Vec<number::Rational> = scaled_primals
-        .iter()
-        .zip(input.col_scales)
-        .map(|(x_s, cs)| {
-            if cs.as_i128() == Some(1) {
-                x_s.clone()
-            } else {
-                x_s.checked_div(cs).unwrap_or_else(number::Rational::zero)
-            }
-        })
-        .collect();
+) -> Result<LpSolution, LpError> {
+    let mut unscaled_primals = Vec::with_capacity(scaled_primals.len());
+    for (x_s, cs) in scaled_primals.iter().zip(input.col_scales) {
+        if cs.as_i128() == Some(1) {
+            unscaled_primals.push(x_s.clone());
+        } else {
+            unscaled_primals.push(x_s.checked_div(cs).ok_or(LpError::Overflow)?);
+        }
+    }
 
     let orig_obj = input.objective.rescale.unscale(scaled_obj);
-    LpSolution::optimal_primals_only(orig_obj, unscaled_primals, total_pivots, work_units)
+    Ok(LpSolution::optimal_primals_only(
+        orig_obj,
+        unscaled_primals,
+        total_pivots,
+        work_units,
+    ))
 }
 
 /// Uncrushes reduced integer numerators through `stack` and verifies every original bound, row,

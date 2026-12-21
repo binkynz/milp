@@ -6,7 +6,7 @@ use std::sync::atomic::AtomicBool;
 
 use num_bigint::BigInt;
 use num_rational::BigRational;
-use num_traits::{One as _, Signed as _};
+use num_traits::{One as _, Signed as _, Zero as _};
 
 use milp_core::{clock, domain};
 use milp_exact::{integer, linear, number};
@@ -569,4 +569,445 @@ fn scale_dyadic_and_reconstruct_helpers() {
         )
         .is_none()
     );
+}
+
+#[test]
+fn scale_outward_rejects_crossed_infinite_and_combines_duplicates() {
+    // Regression: crossed rational range [5/4, 6/5] must not round outward into [1, 2].
+    assert_eq!(
+        scale::scale_rational_row_outward(
+            &[(0_u32, big_rat(1, 1))],
+            Some(&big_rat(5, 4)),
+            Some(&big_rat(6, 5)),
+            20,
+        ),
+        Err(scale::ScalingError::CrossedRange)
+    );
+    assert_eq!(
+        scale::scale_rational_row_outward(&[(0_u32, big_rat(1, 1))], None, None, 20),
+        Err(scale::ScalingError::InfiniteConstraint)
+    );
+    // Duplicate terms that cancel to zero must return EmptyTerms.
+    assert_eq!(
+        scale::scale_rational_row_outward(
+            &[(0_u32, big_rat(1, 3)), (0_u32, big_rat(-1, 3))],
+            None,
+            Some(&big_rat(0, 1)),
+            20,
+        ),
+        Err(scale::ScalingError::EmptyTerms)
+    );
+    // Duplicate non-cancelling terms must be summed cleanly in ascending key order.
+    let combined = scale::scale_rational_row_outward(
+        &[
+            (1_u32, big_rat(1, 2)),
+            (0_u32, big_rat(1, 3)),
+            (0_u32, big_rat(1, 6)),
+        ],
+        Some(&big_rat(0, 1)),
+        Some(&big_rat(1, 1)),
+        20,
+    )
+    .expect("combines duplicates");
+    assert_eq!(combined.terms, vec![(0, 1), (1, 1)]);
+    assert_eq!(combined.range, domain::Range::between(0, 2).expect("range"));
+
+    // Exact clearing rejects coefficients exceeding i64 domain limits and duplicate cancellation.
+    assert_eq!(
+        scale::scale_rational_row(
+            [(0_u32, rat(1, 1)), (0, rat(-1, 1))],
+            Some(rat(0, 1)),
+            Some(rat(0, 1)),
+        ),
+        Err(scale::ScalingError::EmptyTerms)
+    );
+    assert_eq!(
+        scale::scale_rational_row(
+            [(0_u32, rat(i128::from(i64::MAX) + 1, 1))],
+            Some(rat(1, 1)),
+            None,
+        ),
+        Err(scale::ScalingError::OutOfRange)
+    );
+}
+
+#[test]
+fn dyadic_and_direct_linear_system_extreme_edge_cases() {
+    // Boundary exponents and i64::MIN normalization.
+    let min_num = dyadic::from_simplex_parts(i64::MIN, 0).expect("i64::MIN normalized");
+    assert_eq!(min_num.numerator, -1);
+    assert_eq!(min_num.exponent, -63);
+    assert_eq!(min_num.to_rational(), rat(i128::from(i64::MIN), 1));
+
+    assert!(dyadic::from_simplex_parts(1, i16::try_from(dyadic::MAX_EXPONENT).unwrap()).is_some());
+    assert!(dyadic::from_simplex_parts(1, -i16::try_from(dyadic::MAX_EXPONENT).unwrap()).is_some());
+    assert_eq!(
+        dyadic::from_simplex_parts(1, -i16::try_from(dyadic::MAX_EXPONENT + 1).unwrap()),
+        None
+    );
+
+    // Zero denominator rejected.
+    assert_eq!(
+        reconstruct::rational_from_scaled_numerator(BigInt::from(1), &BigInt::zero()),
+        None
+    );
+
+    // DirectLinearSystem promotes cleanly to BigInt when duplicate terms overflow i64.
+    let mut sys = reconstruct::DirectLinearSystem::with_capacity(2);
+    sys.push_row(&[(0, i64::MAX), (0, 2), (1, 1)], BigInt::from(i64::MAX) + 3);
+    sys.push_row(&[(1, 1)], BigInt::from(1));
+    assert_eq!(sys.row_count(), 2);
+    assert_eq!(sys.nnz(), 3);
+    let solved = sys
+        .solve(
+            2,
+            linear::DixonPolicy::AlwaysFirst,
+            linear::Limit::Unlimited,
+            None,
+        )
+        .expect("solves promoted wide system");
+    let (nums, den) = solved.solution;
+    assert_eq!(
+        reconstruct::rational_from_scaled_numerator(nums.first().expect("x0").clone(), &den),
+        Some(rat(1, 1))
+    );
+    assert_eq!(
+        reconstruct::rational_from_scaled_numerator(nums.get(1).expect("x1").clone(), &den),
+        Some(rat(1, 1))
+    );
+}
+
+#[test]
+fn verify_empty_row_dual_sign_only_allows_zero() {
+    // Regression: a tautological empty row carries Free sides and only admits a zero dual.
+    let empty_row = RowInfo {
+        terms: &[],
+        range: None,
+        box_lower: 0,
+        box_upper: 0,
+        free_lower: SideFreedom::Free,
+        free_upper: SideFreedom::Free,
+    };
+    assert!(verify::dual_row_sign_ok(
+        &empty_row,
+        simplex_snapshot::Status::Lower,
+        SignClass::Zero,
+    ));
+    assert!(!verify::dual_row_sign_ok(
+        &empty_row,
+        simplex_snapshot::Status::Lower,
+        SignClass::Positive,
+    ));
+    assert!(!verify::dual_row_sign_ok(
+        &empty_row,
+        simplex_snapshot::Status::Upper,
+        SignClass::Negative,
+    ));
+
+    // Active rows built by external verifiers may set `range: None` with bounded sides and
+    // must still accept complementary nonzero multipliers.
+    let active_bounded = RowInfo {
+        terms: &[(0, 1)],
+        range: None,
+        box_lower: 2,
+        box_upper: 5,
+        free_lower: SideFreedom::Bounded,
+        free_upper: SideFreedom::Bounded,
+    };
+    assert!(verify::dual_row_sign_ok(
+        &active_bounded,
+        simplex_snapshot::Status::Lower,
+        SignClass::Positive,
+    ));
+    assert!(verify::dual_row_sign_ok(
+        &active_bounded,
+        simplex_snapshot::Status::Upper,
+        SignClass::Negative,
+    ));
+    assert!(!verify::dual_row_sign_ok(
+        &active_bounded,
+        simplex_snapshot::Status::Lower,
+        SignClass::Negative,
+    ));
+}
+
+#[test]
+fn free_vars_empty_rows_zero_rhs_and_maximize_unbounded_ray() {
+    // Doubly free and singly free variables with zero RHS equality and tautological cuts.
+    let x = Var::from_slot(0);
+    let y = Var::from_slot(1);
+    let mut sess = ExactLpSession::from_rational(
+        &[(None, None), (None, Some(rat(5, 1)))],
+        &[
+            (
+                vec![(x, rat(1, 1)), (y, rat(-1, 1))],
+                Some(rat(0, 1)),
+                Some(rat(0, 1)),
+            ),
+            (
+                vec![(x, rat(1, 1)), (y, rat(1, 1))],
+                Some(rat(2, 1)),
+                Some(rat(6, 1)),
+            ),
+        ],
+        LpSense::Maximize,
+        &[(x, rat(1, 1)), (y, rat(2, 1))],
+        &rat(0, 1),
+        simplex_policy::SimplexPolicy::default(),
+    )
+    .expect("session");
+
+    // Empty / cancelling tautological rows accepted; contradicting empty row rejected.
+    let empty_id = sess.add_cut_row(&[], None).expect("empty tautological row");
+    assert_eq!(empty_id, Row::from_slot(2));
+    let cancel_ok = sess
+        .add_cut_row(
+            &[(x, rat(2, 1)), (x, rat(-2, 1))],
+            Some(domain::Range::Equal(0)),
+        )
+        .expect("cancelling zero row");
+    assert_eq!(cancel_ok, Row::from_slot(3));
+    assert_eq!(
+        sess.add_cut_row(
+            &[(x, rat(1, 1)), (x, rat(-1, 1))],
+            Some(domain::Range::AtLeast(1)),
+        ),
+        Err(LpError::UnreachableRow)
+    );
+
+    let mut clk = main_clock();
+    for scaling in [LpScaling::Equilibrated, LpScaling::None] {
+        let sol = sess
+            .solve(
+                &LpOptions::new()
+                    .with_scaling(scaling)
+                    .with_presolve(LpPresolve::Off),
+                &mut clk,
+            )
+            .expect("solves");
+        assert_eq!(sol.status(), Status::Optimal);
+        assert_eq!(sol.primal(x), Some(&rat(3, 1)));
+        assert_eq!(sol.primal(y), Some(&rat(3, 1)));
+        assert_eq!(sol.objective(), Some(&rat(9, 1)));
+    }
+
+    // Maximize unbounded ray sign convention: x + y -> +inf along (+1, +1) with c_min^T d < 0.
+    let mut unb = ExactLpSession::from_rational(
+        &[(Some(rat(0, 1)), None), (Some(rat(0, 1)), None)],
+        &[(
+            vec![(x, rat(1, 1)), (y, rat(-1, 1))],
+            Some(rat(0, 1)),
+            Some(rat(0, 1)),
+        )],
+        LpSense::Maximize,
+        &[(x, rat(2, 1)), (y, rat(3, 1))],
+        &rat(0, 1),
+        simplex_policy::SimplexPolicy::default(),
+    )
+    .expect("unbounded max session");
+    let unb_sol = unb
+        .solve(&LpOptions::new(), &mut clk)
+        .expect("solves unbounded max");
+    assert_eq!(unb_sol.status(), Status::Unbounded);
+    let ray = unb_sol.ray().expect("ray");
+    assert!(ray.step(x) > 0);
+    assert_eq!(ray.step(x), ray.step(y));
+    assert!(recession::verify_linear_recession_ray(
+        unb.mirror().prime_bounds(),
+        unb.mirror().rows(),
+        &unb.mirror().objective().terms,
+        &[ray.step(x), ray.step(y)],
+    ));
+
+    // Out-of-bounds term slot in verify_linear_recession_ray must fail closed.
+    assert!(!recession::verify_linear_recession_ray(
+        &[(None, None)],
+        &[MirrorRow {
+            terms: vec![(5, 1)],
+            range: Some(domain::Range::AtMost(0)),
+            scale: rat(1, 1),
+        }],
+        &[(0, -1)],
+        &[1],
+    ));
+    assert!(!recession::verify_linear_recession_ray(
+        &[(None, None)],
+        &[],
+        &[(3, -1)],
+        &[1],
+    ));
+    // i128 overflow in verify_linear_recession_ray fails closed.
+    assert!(!recession::verify_linear_recession_ray(
+        &[(None, None)],
+        &[MirrorRow {
+            terms: vec![(0, i64::MAX)],
+            range: Some(domain::Range::Equal(0)),
+            scale: rat(1, 1),
+        }],
+        &[(0, -1)],
+        &[i128::MAX],
+    ));
+}
+
+#[test]
+fn fractional_bounds_farkas_scaling_parity_and_chained_rescales() {
+    // Fractional variable bounds + fractional rows: individually reachable rows whose
+    // combination is infeasible under both scaling modes (forces a real multi-row Farkas proof).
+    let x = Var::from_slot(0);
+    let y = Var::from_slot(1);
+    for scaling in [LpScaling::Equilibrated, LpScaling::None] {
+        let mut sess = ExactLpSession::from_rational(
+            &[
+                (Some(rat(0, 1)), Some(rat(1, 2))),
+                (Some(rat(0, 1)), Some(rat(1, 1))),
+            ],
+            &[
+                (vec![(x, rat(1, 1)), (y, rat(1, 1))], Some(rat(1, 1)), None),
+                (vec![(x, rat(1, 1)), (y, rat(-1, 1))], Some(rat(1, 2)), None),
+            ],
+            LpSense::Minimize,
+            &[(x, rat(1, 1)), (y, rat(1, 1))],
+            &rat(0, 1),
+            simplex_policy::SimplexPolicy::default(),
+        )
+        .expect("infeasible fractional session");
+        let mut clk = main_clock();
+        let sol = sess
+            .solve(
+                &LpOptions::new()
+                    .with_scaling(scaling)
+                    .with_presolve(LpPresolve::Off),
+                &mut clk,
+            )
+            .expect("solves");
+        assert_eq!(sol.status(), Status::Infeasible);
+        let farkas = sol.farkas().expect("farkas proof");
+        assert!(farkas.margin().is_positive());
+        let mults = farkas.multipliers();
+        assert!(!mults.is_empty());
+        // Contract: non-zero multipliers sorted in strictly ascending row order.
+        for pair in mults {
+            assert!(!pair.1.is_zero());
+        }
+        for win in mults.windows(2) {
+            if let [a, b] = win {
+                assert!(a.0 < b.0);
+            }
+        }
+    }
+
+    // Chained fractional tighten_bound calls rescale column twice, then restore cleanly.
+    let mut sess = ExactLpSession::from_rational(
+        &[(Some(rat(0, 1)), Some(rat(2, 1)))],
+        &[(vec![(x, rat(1, 1))], Some(rat(0, 1)), Some(rat(2, 1)))],
+        LpSense::Maximize,
+        &[(x, rat(6, 1))],
+        &rat(0, 1),
+        simplex_policy::SimplexPolicy::default(),
+    )
+    .expect("session");
+    let mut clk = main_clock();
+    let m0 = sess.mark();
+    assert_eq!(
+        sess.tighten_bound(x, Side::Lower, &rat(1, 3))
+            .expect("lo 1/3"),
+        Tightened::Applied
+    );
+    assert_eq!(
+        sess.tighten_bound(x, Side::Upper, &rat(1, 2))
+            .expect("hi 1/2"),
+        Tightened::Applied
+    );
+    assert_eq!(
+        sess.tighten_bound(x, Side::Upper, &rat(1, 2))
+            .expect("same hi"),
+        Tightened::Unchanged
+    );
+    assert_eq!(
+        sess.tighten_bound(x, Side::Lower, &rat(2, 3))
+            .expect("crossed"),
+        Tightened::Empty
+    );
+    assert!(matches!(
+        sess.tighten_bound(x, Side::Lower, &rat(1, 4)),
+        Err(LpError::WidensBound { .. })
+    ));
+    let s1 = sess.solve(&LpOptions::new(), &mut clk).expect("s1");
+    assert_eq!(s1.status(), Status::Optimal);
+    assert_eq!(s1.primal(x), Some(&rat(1, 2)));
+    assert_eq!(s1.objective(), Some(&rat(3, 1)));
+
+    sess.restore(m0).expect("restore m0");
+    let s0 = sess.solve(&LpOptions::new(), &mut clk).expect("s0");
+    assert_eq!(s0.status(), Status::Optimal);
+    assert_eq!(s0.primal(x), Some(&rat(2, 1)));
+    assert_eq!(s0.objective(), Some(&rat(12, 1)));
+}
+
+#[test]
+fn work_limit_zero_cancel_and_presolve_pivot_limit_stop_reason() {
+    let (mut sess, _, _) = make_sample_session();
+    let mut clk = main_clock();
+
+    // Pre-set cancel takes effect even when work_limit is 0.
+    let cancel = clock::CancelToken::new();
+    cancel.cancel();
+    let cancelled = sess
+        .solve(
+            &LpOptions::new().with_cancel(cancel).with_work_limit(0),
+            &mut clk,
+        )
+        .expect("cancelled");
+    assert_eq!(cancelled.status(), Status::Unsolved);
+    assert_eq!(cancelled.stop_reason(), Some(StopReason::Cancelled));
+    assert_eq!(clk.spent_sub_ticks(), 0);
+
+    // work_limit = 0 stops immediately with WorkLimit and spends zero clock work.
+    let zero_work = sess
+        .solve(
+            &LpOptions::new()
+                .with_presolve(LpPresolve::Auto)
+                .with_work_limit(0),
+            &mut clk,
+        )
+        .expect("work limit 0");
+    assert_eq!(zero_work.status(), Status::Unsolved);
+    assert_eq!(zero_work.stop_reason(), Some(StopReason::WorkLimit));
+    assert_eq!(clk.spent_sub_ticks(), 0);
+
+    // Regression: pivot_limit hit during presolved solve must report StopReason::WorkLimit.
+    let x = Var::from_slot(0);
+    let y = Var::from_slot(1);
+    let z = Var::from_slot(2);
+    let mut ps_sess = ExactLpSession::from_rational(
+        &[
+            (Some(rat(0, 1)), Some(rat(10, 1))),
+            (Some(rat(0, 1)), Some(rat(10, 1))),
+            (Some(rat(0, 1)), Some(rat(10, 1))),
+        ],
+        &[
+            (
+                vec![(x, rat(1, 1)), (y, rat(2, 1)), (z, rat(1, 1))],
+                Some(rat(4, 1)),
+                Some(rat(8, 1)),
+            ),
+            (vec![(x, rat(3, 1)), (y, rat(-1, 1))], Some(rat(1, 1)), None),
+        ],
+        LpSense::Minimize,
+        &[(x, rat(5, 1)), (y, rat(1, 1)), (z, rat(3, 1))],
+        &rat(0, 1),
+        simplex_policy::SimplexPolicy::default(),
+    )
+    .expect("presolve session");
+    let mut ps_clk = main_clock();
+    let piv_stop = ps_sess
+        .solve(
+            &LpOptions::new()
+                .with_presolve(LpPresolve::Force)
+                .with_pivot_limit(0),
+            &mut ps_clk,
+        )
+        .expect("pivot limit 0");
+    assert_eq!(piv_stop.status(), Status::Unsolved);
+    assert_eq!(piv_stop.stop_reason(), Some(StopReason::WorkLimit));
 }

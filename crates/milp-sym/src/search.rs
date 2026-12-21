@@ -193,6 +193,14 @@ pub fn discover_generators(
             stop_reason: SearchStopReason::TrivialNoSymmetry,
         };
     }
+    if clock::CancelToken::any_cancelled(cancel) {
+        return SearchResult {
+            generators: Vec::new(),
+            nodes_visited: 0,
+            candidates_checked: 0,
+            stop_reason: SearchStopReason::Cancelled,
+        };
+    }
 
     let mut frame = clock.push_frame(limits.budget);
     let mut partition = refine::OrderedPartition::from_graph(sym_graph);

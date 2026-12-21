@@ -20,6 +20,11 @@ use crate::{
 /// Default per-rung simplex pivot ceiling for tight-tolerance polishing.
 pub const POLISH_PIVOTS: u32 = 20_000;
 
+/// Exhausted budget passed when a caller's finite pivot or work budget is spent so polishing
+/// refuses to run instead of interpreting `None` as unlimited.
+pub(crate) const ZERO_BUDGET: simplex_solve::Budget =
+    simplex_solve::Budget::new(simplex_solve::Pivots::new(0)).with_work(clock::QuantizedCap::ZERO);
+
 /// Inputs bundled for basis verification and tight-tolerance polishing fallback.
 pub struct PolishContext<'a> {
     /// Scaled-space verification target.
@@ -433,4 +438,18 @@ fn next_polish_budget(
         next = next.with_work(clock::QuantizedCap::from_sub_ticks(rem_sub));
     }
     Some(next)
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::clock;
+
+    use super::{ZERO_BUDGET, next_polish_budget};
+
+    #[test]
+    fn zero_budget_refuses_to_run_polish_whereas_none_is_capped_unlimited() {
+        let clk = clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+        assert!(next_polish_budget(Some(ZERO_BUDGET), 0, 0, &clk).is_none());
+        assert!(next_polish_budget(None, 0, 0, &clk).is_some());
+    }
 }
